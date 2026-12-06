@@ -975,6 +975,18 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 requested,
             });
         }
+        // Loud trap before any mutation: reaching an unjoined retirement would
+        // either raise DP for render effects the guest cannot yet observe or
+        // silently slip the deadline to whenever the host renderer finishes.
+        if let Some(unjoined) = self
+            .pending_dpc_retirements
+            .iter()
+            .find(|retirement| !retirement.redeemed && retirement.deadline <= requested)
+        {
+            return Err(DeviceFault::DpcRetirementUnjoined {
+                deadline: unjoined.deadline,
+            });
+        }
         let mut notifications = Vec::new();
         while let Some((&key, &event)) = self.events.first_key_value() {
             if key.0 > requested {
@@ -1255,6 +1267,40 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     let notification = DeviceNotification::RcpTaskComplete(completion);
                     notifications.push(notification);
                     self.record(DeviceTraceKind::NotificationReady(notification));
+                }
+                DeviceEvent::DpcRetire { token } => {
+                    let retirement = self
+                        .pending_dpc_retirements
+                        .pop_front()
+                        .expect("a DPC retirement event owns its queued retirement");
+                    assert_eq!(
+                        (retirement.token, retirement.deadline),
+                        (token, key.0),
+                        "DPC retirements fire in queue order at their own deadlines"
+                    );
+                    assert!(
+                        retirement.redeemed,
+                        "the pre-advance trap admits only redeemed retirements"
+                    );
+                    if retirement.completion == DpcRetirementCompletion::FullSync {
+                        if self.pending_dp == Some(token) {
+                            // Hand the DP slot to a FullSync retirement queued
+                            // behind this one; it reserved nothing itself.
+                            self.pending_dp = self
+                                .pending_dpc_retirements
+                                .iter()
+                                .find(|queued| {
+                                    queued.completion == DpcRetirementCompletion::FullSync
+                                })
+                                .map(|queued| queued.token);
+                        }
+                        let completion = RcpTaskCompletion::Dp;
+                        self.record(DeviceTraceKind::RcpTaskComplete(completion));
+                        self.raise_interrupt(InterruptSource::Dp);
+                        let notification = DeviceNotification::RcpTaskComplete(completion);
+                        notifications.push(notification);
+                        self.record(DeviceTraceKind::NotificationReady(notification));
+                    }
                 }
                 DeviceEvent::Dp { token } => {
                     if self.pending_dp != Some(token) {

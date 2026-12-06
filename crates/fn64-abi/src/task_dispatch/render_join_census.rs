@@ -466,7 +466,7 @@ pub(crate) fn armed() -> bool {
 /// hand Step 2 a number it must not act on. `LaterGraphicsAndDmemDependency`
 /// carries both dependencies at once and is likewise not skippable on RDRAM
 /// grounds alone.
-const CAUSE_COUNT: usize = 4;
+const CAUSE_COUNT: usize = 5;
 
 const fn cause_index(cause: crate::RenderBatchJoinCause) -> usize {
     match cause {
@@ -474,6 +474,7 @@ const fn cause_index(cause: crate::RenderBatchJoinCause) -> usize {
         crate::RenderBatchJoinCause::LaterGraphics => 1,
         crate::RenderBatchJoinCause::DmemDependency => 2,
         crate::RenderBatchJoinCause::LaterGraphicsAndDmemDependency => 3,
+        crate::RenderBatchJoinCause::RdpDeadline => 4,
     }
 }
 
@@ -482,6 +483,7 @@ const CAUSE_LABELS: [&str; CAUSE_COUNT] = [
     "later_graphics",
     "dmem_dependency",
     "later_graphics_and_dmem",
+    "rdp_deadline",
 ];
 
 /// Every cause, in slot order, so the reporter can walk causes rather than
@@ -492,6 +494,7 @@ const CAUSES: [crate::RenderBatchJoinCause; CAUSE_COUNT] = [
     crate::RenderBatchJoinCause::LaterGraphics,
     crate::RenderBatchJoinCause::DmemDependency,
     crate::RenderBatchJoinCause::LaterGraphicsAndDmemDependency,
+    crate::RenderBatchJoinCause::RdpDeadline,
 ];
 
 /// Whether an RDRAM-disjoint verdict is even meaningful for this cause.
@@ -522,7 +525,7 @@ static DISJOINT_BATCH_BYTES: [AtomicU64; CAUSE_COUNT] = [ZERO; CAUSE_COUNT];
 
 /// Observe one join that `osSpTaskStartGo_recomp` is about to perform.
 ///
-/// Called immediately before `advance_async_lle_render_task`, while the batch
+/// Called immediately before `join_async_lle_render_task`, while the batch
 /// is still pending, so `words` is the in-flight command stream and `header`
 /// is the task that is about to run after it. `cause` is the same value the
 /// join itself is given, so the census cannot disagree with the join about why
@@ -913,6 +916,7 @@ mod tests {
             crate::RenderBatchJoinCause::ViVisibility,
             crate::RenderBatchJoinCause::DmemDependency,
             crate::RenderBatchJoinCause::LaterGraphicsAndDmemDependency,
+            crate::RenderBatchJoinCause::RdpDeadline,
         ] {
             assert!(
                 !cause_is_rdram_only(cause),

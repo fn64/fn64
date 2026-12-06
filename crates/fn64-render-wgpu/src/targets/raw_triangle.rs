@@ -22,9 +22,10 @@
 //! using the first guest row as its base. All bands finish before the next
 //! command can observe the target.
 //! Depth-bearing draws and combiner census runs remain scalar because they
-//! carry cross-row mutable state. `FN64_PARALLEL_RASTER=0` selects the scalar
-//! A/B lane; absent selects parallelism, and every other value traps rather
-//! than silently changing the lane.
+//! carry cross-row mutable state. Absent or `FN64_PARALLEL_RASTER=0` selects
+//! the inline scalar lane (avoiding per-triangle global Rayon contention);
+//! `FN64_PARALLEL_RASTER=1` opts in to parallel scanline bands, and every
+//! other value traps rather than silently changing the lane.
 //!
 //! # Draw census
 //!
@@ -747,7 +748,12 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
                 Some(value) => panic!(
                     "FN64_PARALLEL_RASTER must be exactly 0 or 1, got {value:?}"
                 ),
-                None => true,
+                // Inline scalar raster avoids per-triangle global Rayon
+                // fork/join contention (Darwin background-QoS worker demotion
+                // caused 73-763 ms stalls under CPU load; ABBA Studio runs
+                // proved inline wins on wait tail and audio reliability).
+                // Keep FN64_PARALLEL_RASTER=1 as an explicit opt-in for experiments.
+                None => false,
             };
             eprintln!(
                 "[fn64-render-wgpu] FN64_PARALLEL_RASTER={} (scanline threshold {} covered-range pixels)",

@@ -43,7 +43,7 @@ pub struct VirtualTimeAdvance {
 /// same-cycle fixpoint in the fixed device-before-timer order while guest
 /// coroutines remain suspended.
 fn commit_time_target(target: u64) -> u32 {
-    commit_time_target_with_settle(target, settle_renderer_before_vi)
+    commit_time_target_with_settle(target, settle_renderer_before_boundary)
 }
 
 fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u64)) -> u32 {
@@ -86,11 +86,12 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             .filter(|deadline| *deadline <= target)
             .min()
             .unwrap_or(target);
-        // Exact interleaving: the scheduler selects VI boundary V while a
-        // raw-DPC worker is still running; the forced join publishes FullSync
-        // at the fabric's earlier `now + 1`. Restarting here prevents the
-        // executor from advancing straight to V and delivering that DP edge
-        // at the wrong emulated cycle.
+        // Exact interleaving: settlement may schedule a device deadline
+        // earlier than the selected boundary (a test-injected or future
+        // settle that publishes DP at `now + 1`). Restarting here prevents the
+        // executor from advancing straight past it and delivering that edge
+        // at the wrong emulated cycle. A retirement-deadline join adds none:
+        // its DP edge is the boundary itself.
         if refreshed_boundary < boundary {
             assert!(
                 refreshed_boundary >= sim_time(),
@@ -127,28 +128,22 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
     }
 }
 
-fn settle_renderer_before_vi(now: u64) {
-    if crate::task_dispatch::async_lle_render_pending()
-        && crate::next_vi_deadline().is_some_and(|deadline| deadline <= now)
+/// Join a raw-DPC batch exactly when its deterministic retirement deadline
+/// is the boundary about to be committed; never earlier.
+///
+/// The fabric's `DpcRetire` event is itself a device deadline, so the
+/// selected boundary is never later than it. At the deadline the join blocks
+/// (`RdpDeadline`) and redeems the retirement, which the following device
+/// advance then fires. At any earlier boundary -- notably a VI edge -- there
+/// is no join and no wall-clock poll: the worker keeps the backend, RDRAM
+/// still holds the previous completed frame, and the retrace presents that
+/// field (see `present_render_backend`). Worker speed therefore never changes
+/// which guest cycle observes the batch.
+fn settle_renderer_before_boundary(boundary: u64) {
+    if crate::task_dispatch::async_retirement_deadline()
+        .is_some_and(|deadline| deadline.get() <= boundary)
     {
-        // VI samples guest RDRAM at this boundary. Join before entering the
-        // device-fabric borrow so publication/copyback cannot re-enter it.
-        //
-        // Under audio-priority presentation the join is nonblocking: an
-        // unfinished worker re-presents the previous field (RDRAM still holds
-        // the prior completed frame) instead of stalling guest time -- and
-        // with it audio production -- on the renderer. The batch joins at
-        // the next boundary where it has finished, or at its LaterGraphics/
-        // DmemDependency dependency joins, whichever comes first.
-        if crate::task_dispatch::audio_priority_vi_presentation() {
-            let _still_pending = crate::task_dispatch::try_advance_async_lle_render_task(
-                crate::RenderBatchJoinCause::ViVisibility,
-            );
-        } else {
-            crate::task_dispatch::advance_async_lle_render_task(
-                crate::RenderBatchJoinCause::ViVisibility,
-            );
-        }
+        crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::RdpDeadline);
     }
 }
 

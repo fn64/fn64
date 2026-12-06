@@ -47,7 +47,7 @@ note = "Census of AOT/generation activation events."
 
 [FN64_AUDIO_PRIORITY_JOIN_BUDGET_MS]
 class = "diagnostic"
-note = "Tunes the audio-priority bounded VI join budget; perf-tuning knob, not a player setting. Since task 2.2b fn64-abi no longer reads it: fn64-shell resolves it (--audio-priority-join-budget-ms > fn64.toml > this variable > 3ms) and installs the result through set_audio_priority_join_budget_ms, so it is read at exactly one place."
+note = "Retained for command-line and fn64.toml compatibility only: fn64-shell still resolves it (--audio-priority-join-budget-ms > fn64.toml > this variable) but only prints that it is ignored. Raw-DPC retirement is a deterministic emulated deadline with no host join budget (fn64-abi task_dispatch module doc)."
 
 [FN64_AUDIO_TASK_DUMP_COUNT]
 class = "diagnostic"
@@ -144,10 +144,6 @@ note = "Selects which audio task index to dump."
 [FN64_EXECUTOR_SPLIT]
 class = "diagnostic"
 note = "Enables the coroutine-executor split instrumentation/Cell used by task_dispatch lifecycle timing."
-
-[FN64_EXPERIMENT_EARLY_DMA_IDLE]
-class = "diagnostic"
-note = "Named 'experiment' in its own doc comment: opt-in A/B for the immutable-worker-handoff DMA-idle path."
 
 [FN64_FAST_MUTATION_JOURNAL]
 class = "diagnostic"
@@ -1071,7 +1067,7 @@ note = "Build-time display title override for the linked game window, generated 
 
 [FN64_AUDIO_PRIORITY]
 class = "user"
-note = "Enables audio-priority scheduling in the shell; a player/porter-facing runtime setting."
+note = "Retained for command-line and fn64.toml compatibility only; selects nothing. A VI edge before a raw-DPC retirement deadline always re-presents the previous field (fn64-abi task_dispatch module doc)."
 
 [FN64_AV_SYNC_CUE_ID]
 class = "diagnostic"

@@ -64,6 +64,10 @@ pub struct DeviceFabric<R: RomStorage, T: PiTimingModel> {
     /// Distinct from `pending_dpc`: nothing is in flight, but the DP is
     /// architecturally busy and CURRENT names the stalled command.
     pub(crate) stalled_dpc: Option<StalledDpc>,
+    /// Handed-off DPC batches awaiting their deterministic retirement
+    /// deadline, in strictly nondecreasing deadline order. Every entry but
+    /// the last is redeemed; at most one ticket is outstanding at a time.
+    pub(crate) pending_dpc_retirements: VecDeque<PendingDpcRetirement>,
     pub(crate) si_dram_addr: RdramAddr,
     pub(crate) si_dma_error: bool,
     pub(crate) pending_si: Option<PendingSi>,
@@ -130,6 +134,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             },
             pending_dpc: None,
             stalled_dpc: None,
+            pending_dpc_retirements: VecDeque::new(),
             si_dram_addr: RdramAddr::from_offset(0),
             si_dma_error: false,
             pending_si: None,
@@ -236,7 +241,8 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             // conflicting START/END believing the pipe is free.
             dp_busy: self.pending_dp.is_some()
                 || self.pending_dpc.is_some()
-                || self.stalled_dpc.is_some(),
+                || self.stalled_dpc.is_some()
+                || !self.pending_dpc_retirements.is_empty(),
             dpc_start: self.dpc.start,
             dpc_end: self.dpc.end,
             dpc_current: self.dpc.current,
@@ -274,6 +280,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     DeviceEvent::Vi { token } => (token, ScheduledDeviceEventKind::Vi),
                     DeviceEvent::Sp { token } => (token, ScheduledDeviceEventKind::Sp),
                     DeviceEvent::Dp { token } => (token, ScheduledDeviceEventKind::Dp),
+                    DeviceEvent::DpcRetire { token } => {
+                        (token, ScheduledDeviceEventKind::DpcRetire)
+                    }
                 };
                 ScheduledDeviceEventSnapshot {
                     at,
@@ -944,6 +953,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 received_token: token,
             });
         }
+        // A handed-off batch owns a scheduled retirement; rolling its
+        // registers back underneath that event would let the deadline retire
+        // a batch that never ran. Cancel the retirement ticket first.
+        if self.outstanding_dpc_retirement().is_some() {
+            return Err(DeviceFault::DpcRetirementOutstanding);
+        }
         // Reverse only the admission-owned registers. The four performance
         // counters and any counter-clear issued during admission are NOT rolled
         // back: a wholesale `self.dpc = pending.rollback` would resurrect a
@@ -955,6 +970,187 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.dpc.status = pending.rollback.status;
         self.pending_dpc = None;
         Ok(())
+    }
+
+    /// The one unredeemed handed-off batch retirement, if any.
+    pub fn outstanding_dpc_retirement(&self) -> Option<PendingDpcRetirement> {
+        self.pending_dpc_retirements
+            .back()
+            .copied()
+            .filter(|retirement| !retirement.redeemed)
+    }
+
+    /// Every scheduled batch retirement, oldest first.
+    pub fn pending_dpc_retirements(&self) -> impl Iterator<Item = PendingDpcRetirement> + '_ {
+        self.pending_dpc_retirements.iter().copied()
+    }
+
+    /// Atomically hand the active first member of a raw-DPC batch to an
+    /// asynchronous renderer and schedule the batch's retirement.
+    ///
+    /// Command DMA has ingested the immutable range once the renderer owns
+    /// it, so DMA_BUSY clears and CURRENT advances to END (*RSP Programmer's
+    /// Guide*, "RDP command buffer operation", p. 100); END_VALID and
+    /// CMD_BUSY stay set until the member's terminal commit. The retirement
+    /// fires at `now + latency`, a deterministic emulated instant chosen by
+    /// the caller's workload policy. A `FullSync` batch reserves the sole DP
+    /// completion slot now, so no other FullSync can be scheduled ahead of it.
+    ///
+    /// A redeemed predecessor still awaiting its own deadline may hold the DP
+    /// slot; the new retirement queues behind it and inherits the slot when
+    /// the predecessor fires. Every check precedes mutation.
+    pub fn hand_off_dpc_batch(
+        &mut self,
+        first_token: u64,
+        latency: Cycles,
+        completion: DpcRetirementCompletion,
+    ) -> Result<DpcRetirementTicket, DeviceFault> {
+        assert!(
+            latency.get() > 0,
+            "a DPC retirement latency must be nonzero"
+        );
+        let pending = self
+            .pending_dpc
+            .ok_or(DeviceFault::NoPendingDpcSubmission)?;
+        if pending.submission.token != first_token {
+            return Err(DeviceFault::StaleDpcSubmission {
+                pending_token: pending.submission.token,
+                received_token: first_token,
+            });
+        }
+        if self.outstanding_dpc_retirement().is_some() {
+            return Err(DeviceFault::DpcRetirementOutstanding);
+        }
+        let deadline = self
+            .now
+            .checked_add(latency)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        if self
+            .pending_dpc_retirements
+            .back()
+            .is_some_and(|previous| previous.deadline > deadline)
+        {
+            return Err(DeviceFault::DpcRetirementOutstanding);
+        }
+        let token = self.next_event_sequence;
+        let next_event_sequence = token.checked_add(1).ok_or(DeviceFault::DeadlineOverflow)?;
+        let reserve_dp = match (completion, self.pending_dp) {
+            (DpcRetirementCompletion::NoInterrupt, _) => false,
+            (DpcRetirementCompletion::FullSync, None) => true,
+            (DpcRetirementCompletion::FullSync, Some(owner))
+                if self.pending_dpc_retirements.iter().any(|queued| {
+                    queued.token == owner && queued.completion == DpcRetirementCompletion::FullSync
+                }) =>
+            {
+                false
+            }
+            (DpcRetirementCompletion::FullSync, Some(_)) => return Err(DeviceFault::DpBusy),
+        };
+
+        self.next_event_sequence = next_event_sequence;
+        let active = self
+            .pending_dpc
+            .as_mut()
+            .expect("pending DPC submission was checked above");
+        active.dma_completed_early = true;
+        self.dpc.current = active.submission.end;
+        self.dpc.status &= !DPC_STATUS_DMA_BUSY;
+        if reserve_dp {
+            self.pending_dp = Some(token);
+        }
+        self.pending_dpc_retirements
+            .push_back(PendingDpcRetirement {
+                token,
+                deadline,
+                completion,
+                redeemed: false,
+            });
+        self.events
+            .insert((deadline, token), DeviceEvent::DpcRetire { token });
+        Ok(DpcRetirementTicket {
+            token,
+            deadline,
+            completion,
+        })
+    }
+
+    /// Record that the host joined the renderer and committed every batch
+    /// member, so the scheduled retirement may fire at its deadline.
+    pub fn redeem_dpc_retirement(
+        &mut self,
+        ticket: DpcRetirementTicket,
+    ) -> Result<(), DeviceFault> {
+        let index = self.dpc_retirement_index(&ticket)?;
+        if self.pending_dpc.is_some() {
+            return Err(DeviceFault::DpcRetirementMembersUncommitted);
+        }
+        self.pending_dpc_retirements[index].redeemed = true;
+        Ok(())
+    }
+
+    /// Move an outstanding retirement to the next cycle when that is earlier
+    /// than its scheduled deadline, never ahead of a queued predecessor.
+    /// Used when a later graphics task forces the join before the deadline.
+    pub fn pull_in_dpc_retirement(
+        &mut self,
+        ticket: &mut DpcRetirementTicket,
+    ) -> Result<crate::EmulatedInstant, DeviceFault> {
+        let index = self.dpc_retirement_index(ticket)?;
+        let next_cycle = self
+            .now
+            .checked_add(Cycles::new(1))
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let floor = index
+            .checked_sub(1)
+            .map(|previous| self.pending_dpc_retirements[previous].deadline)
+            .map_or(next_cycle, |previous| previous.max(next_cycle));
+        let retirement = &mut self.pending_dpc_retirements[index];
+        if floor < retirement.deadline {
+            let event = self
+                .events
+                .remove(&(retirement.deadline, retirement.token))
+                .expect("a scheduled DPC retirement owns its event");
+            self.events.insert((floor, retirement.token), event);
+            retirement.deadline = floor;
+            ticket.deadline = floor;
+        }
+        Ok(ticket.deadline)
+    }
+
+    /// Withdraw an unredeemed retirement (renderer rejection). The handed-off
+    /// member transaction is then rolled back with
+    /// [`Self::cancel_dpc_submission`], which restores CURRENT and DMA_BUSY.
+    pub fn cancel_dpc_retirement(
+        &mut self,
+        ticket: DpcRetirementTicket,
+    ) -> Result<(), DeviceFault> {
+        let index = self.dpc_retirement_index(&ticket)?;
+        let retirement = self
+            .pending_dpc_retirements
+            .remove(index)
+            .expect("indexed DPC retirement exists");
+        self.events
+            .remove(&(retirement.deadline, retirement.token))
+            .expect("a scheduled DPC retirement owns its event");
+        if self.pending_dp == Some(retirement.token) {
+            self.pending_dp = None;
+        }
+        Ok(())
+    }
+
+    fn dpc_retirement_index(&self, ticket: &DpcRetirementTicket) -> Result<usize, DeviceFault> {
+        let index = self
+            .pending_dpc_retirements
+            .iter()
+            .position(|retirement| retirement.token == ticket.token)
+            .ok_or(DeviceFault::UnknownDpcRetirement {
+                token: ticket.token,
+            })?;
+        assert!(
+            !self.pending_dpc_retirements[index].redeemed,
+            "a live DPC retirement ticket names an already redeemed retirement"
+        );
+        Ok(index)
     }
 
     pub const fn si_status(&self) -> u32 {

@@ -1039,6 +1039,25 @@ pub(crate) fn start_live_dp_full_sync() -> Result<fn64_runtime::DpFullSyncSchedu
     })
 }
 
+/// Hand an RSP task batch's active first DPC member to the renderer worker:
+/// command fetch completes now and the batch retires at `now + latency`.
+pub(crate) fn hand_off_live_dpc_batch(
+    first_token: u64,
+    latency: fn64_runtime::Cycles,
+    completion: fn64_runtime::DpcRetirementCompletion,
+) -> Result<fn64_runtime::DpcRetirementTicket, DeviceFault> {
+    with_host(|host| {
+        host.device_fabric
+            .hand_off_dpc_batch(first_token, latency, completion)
+    })
+}
+
+pub(crate) fn cancel_live_dpc_retirement(
+    ticket: fn64_runtime::DpcRetirementTicket,
+) -> Result<(), DeviceFault> {
+    with_host(|host| host.device_fabric.cancel_dpc_retirement(ticket))
+}
+
 pub(crate) fn set_live_sp_pc(pc: u32) {
     with_host(|host| host.device_fabric.set_sp_pc(pc));
 }

@@ -150,13 +150,13 @@ pub struct Cli {
     #[arg(long, value_name = "BACKEND")]
     pub render: Option<RenderBackendKind>,
 
-    /// Re-present the previous field instead of blocking guest time (and audio
-    /// production) on an unfinished renderer join. On by default.
-    /// (`FN64_AUDIO_PRIORITY`)
+    /// Accepted for compatibility; selects nothing. A VI edge before a raw-DPC
+    /// batch's deterministic retirement deadline always re-presents the
+    /// previous field. (`FN64_AUDIO_PRIORITY`)
     #[arg(long, value_name = "BOOL")]
     pub audio_priority: Option<bool>,
 
-    /// Milliseconds the audio-priority bounded VI join may spend waiting.
+    /// Accepted for compatibility; ignored. No host join budget exists.
     /// (`FN64_AUDIO_PRIORITY_JOIN_BUDGET_MS`)
     #[arg(long, value_name = "MS")]
     pub audio_priority_join_budget_ms: Option<u32>,
@@ -406,10 +406,9 @@ pub struct RenderKnobs {
 pub struct AudioKnobs {
     /// `false` is `FN64_NO_AUDIO`: no host output stream is opened.
     pub enabled: bool,
-    /// Re-present the previous field rather than block on an unfinished join.
+    /// Compatibility knob; `false` only prints that it is ignored.
     pub priority: bool,
-    /// Bound on the audio-priority VI join, in milliseconds. `None` leaves the
-    /// ABI's own default in place.
+    /// Compatibility knob; a value only prints that it is ignored.
     pub priority_join_budget_ms: Option<u32>,
 }
 
@@ -948,7 +947,9 @@ impl Knobs {
         out.push_str(&format!("priority = {}\n", self.audio.priority));
         match self.audio.priority_join_budget_ms {
             Some(ms) => out.push_str(&format!("priority-join-budget-ms = {ms}\n")),
-            None => out.push_str("# priority-join-budget-ms = 0   (unset: the ABI default)\n"),
+            None => {
+                out.push_str("# priority-join-budget-ms = 0   (ignored: no host join budget)\n")
+            }
         }
 
         out.push_str("\n[video]\n");

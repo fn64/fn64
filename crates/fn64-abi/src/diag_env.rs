@@ -1,10 +1,9 @@
 //! The one permitted process-environment read site in this crate.
 //!
 //! Task 2.2 moved every `user`-class knob onto `fn64-shell`'s typed `Knobs`.
-//! In this crate that left the audio-priority pair, which is now installed by
-//! the host through `task_dispatch::set_audio_priority_join_budget_ms` and
-//! `set_audio_priority_vi_presentation` rather than read from the
-//! environment at all.
+//! In this crate that left the audio-priority pair, which the raw-DPC
+//! retirement deadline has since made obsolete: no join budget or
+//! presentation policy is configurable at all (`task_dispatch` module doc).
 //!
 //! What remains are the `diagnostic`-class sinks: census counters, task and
 //! stream dumps, timing probes, trace switches. They are set by a gate

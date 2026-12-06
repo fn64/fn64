@@ -628,15 +628,7 @@ impl PresentationTraceSink {
                 .and_then(|span| span.cpu_time)
                 .map(|elapsed| elapsed.as_nanos().to_string())
                 .unwrap_or_else(|| "null".to_string());
-            let join_cause = match observation.join.map(|join| join.cause) {
-                Some(fn64_abi::RenderBatchJoinCause::ViVisibility) => "\"vi_visibility\"",
-                Some(fn64_abi::RenderBatchJoinCause::LaterGraphics) => "\"later_graphics\"",
-                Some(fn64_abi::RenderBatchJoinCause::DmemDependency) => "\"dmem_dependency\"",
-                Some(fn64_abi::RenderBatchJoinCause::LaterGraphicsAndDmemDependency) => {
-                    "\"later_graphics_and_dmem_dependency\""
-                }
-                None => "null",
-            };
+            let join_cause = join_cause_json(observation.join.map(|join| join.cause));
             let join_request_ns = observation
                 .join
                 .map(|span| self.relative_ns(span.requested_at).to_string())
@@ -797,15 +789,7 @@ impl PresentationTraceSink {
                 fn64_abi::RenderBatchHostThread::Emulation => "emulation",
                 fn64_abi::RenderBatchHostThread::RdpWorker => "rdp_worker",
             };
-            let coherence_reason = match observation.coherence_reason {
-                Some(fn64_abi::RenderBatchJoinCause::ViVisibility) => "\"vi_visibility\"",
-                Some(fn64_abi::RenderBatchJoinCause::LaterGraphics) => "\"later_graphics\"",
-                Some(fn64_abi::RenderBatchJoinCause::DmemDependency) => "\"dmem_dependency\"",
-                Some(fn64_abi::RenderBatchJoinCause::LaterGraphicsAndDmemDependency) => {
-                    "\"later_graphics_and_dmem_dependency\""
-                }
-                None => "null",
-            };
+            let coherence_reason = join_cause_json(observation.coherence_reason);
             let resumed_from = observation
                 .resumed_from_admission_generation
                 .map(|value| value.to_string())
@@ -926,6 +910,20 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), WriteNewError> {
             path: path.to_owned(),
             source,
         })
+}
+
+/// JSON value for an optional render-batch join cause.
+fn join_cause_json(cause: Option<fn64_abi::RenderBatchJoinCause>) -> &'static str {
+    match cause {
+        Some(fn64_abi::RenderBatchJoinCause::ViVisibility) => "\"vi_visibility\"",
+        Some(fn64_abi::RenderBatchJoinCause::LaterGraphics) => "\"later_graphics\"",
+        Some(fn64_abi::RenderBatchJoinCause::DmemDependency) => "\"dmem_dependency\"",
+        Some(fn64_abi::RenderBatchJoinCause::LaterGraphicsAndDmemDependency) => {
+            "\"later_graphics_and_dmem_dependency\""
+        }
+        Some(fn64_abi::RenderBatchJoinCause::RdpDeadline) => "\"rdp_deadline\"",
+        None => "null",
+    }
 }
 
 #[cfg(test)]

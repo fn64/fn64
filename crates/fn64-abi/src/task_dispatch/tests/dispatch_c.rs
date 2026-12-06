@@ -15,50 +15,45 @@ fn rspboot_waits_only_for_a_busy_dmem_dpc_source() {
     ));
 }
 
+/// Handoff to the raw-DPC worker ends the XBUS DMEM fetch unconditionally:
+/// DMA_BUSY clears and CURRENT reaches END while CMD_BUSY stays set until the
+/// retirement deadline, so rspboot never waits on an async-owned fetch.
 #[test]
-fn early_dma_idle_gate_changes_only_the_handed_off_dmem_fetch_completion() {
-    const GATE: &str = "FN64_EXPERIMENT_EARLY_DMA_IDLE";
-    unsafe { std::env::remove_var(GATE) };
-    let off_submission = with_host(|host| {
+fn worker_handoff_ends_the_dmem_fetch_but_not_the_command() {
+    let submission = with_host(|host| {
         host.device_fabric
             .request_dpc_submission(fn64_runtime::DpcSubmissionSource::Dmem, 0x100, 0x108)
             .unwrap()
             .unwrap()
     });
-    crate::task_dispatch::maybe_complete_dpc_dma_after_worker_handoff(off_submission.token);
     with_host(|host| {
         let status = host.device_fabric.snapshot().dpc_status;
         assert_ne!(status & fn64_runtime::DPC_STATUS_DMA_BUSY, 0);
-        assert_ne!(status & fn64_runtime::DPC_STATUS_CMD_BUSY, 0);
-        assert_ne!(status & fn64_runtime::DPC_STATUS_END_VALID, 0);
-        assert_eq!(host.device_fabric.snapshot().dpc_current, 0x100);
         assert!(rspboot_waits_for_live_dmem_dpc(status));
-        host.device_fabric
-            .commit_dpc_submission(off_submission.token)
-            .unwrap();
     });
-
-    unsafe { std::env::set_var(GATE, "yes") };
-    let on_submission = with_host(|host| {
-        host.device_fabric
-            .request_dpc_submission(fn64_runtime::DpcSubmissionSource::Dmem, 0x100, 0x108)
-            .unwrap()
-            .unwrap()
-    });
-    crate::task_dispatch::maybe_complete_dpc_dma_after_worker_handoff(on_submission.token);
+    let ticket = crate::pi::hand_off_live_dpc_batch(
+        submission.token,
+        fn64_runtime::Cycles::new(10),
+        fn64_runtime::DpcRetirementCompletion::NoInterrupt,
+    )
+    .unwrap();
+    let deadline = ticket.deadline();
     with_host(|host| {
-        let status = host.device_fabric.snapshot().dpc_status;
+        let snapshot = host.device_fabric.snapshot();
+        let status = snapshot.dpc_status;
         assert_eq!(status & fn64_runtime::DPC_STATUS_DMA_BUSY, 0);
         assert_ne!(status & fn64_runtime::DPC_STATUS_CMD_BUSY, 0);
         assert_ne!(status & fn64_runtime::DPC_STATUS_END_VALID, 0);
-        assert_eq!(host.device_fabric.snapshot().dpc_current, 0x108);
+        assert_eq!(snapshot.dpc_current, 0x108);
         assert!(!rspboot_waits_for_live_dmem_dpc(status));
         host.device_fabric
-            .prepare_dpc_commit(on_submission.token)
+            .prepare_dpc_commit(submission.token)
             .unwrap()
             .commit();
+        host.device_fabric.redeem_dpc_retirement(ticket).unwrap();
     });
-    unsafe { std::env::remove_var(GATE) };
+    crate::advance_virtual_time(deadline.get());
+    assert!(with_host(|host| host.device_fabric.outstanding_dpc_retirement()).is_none());
 }
 
 #[test]

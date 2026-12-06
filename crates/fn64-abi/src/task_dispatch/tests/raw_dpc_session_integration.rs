@@ -862,12 +862,15 @@ fn threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification() 
     assert!(!with_host(|host| host
         .device_fabric
         .interrupt_pending(fn64_runtime::InterruptSource::Dp)));
-    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
-        assert!(cell.borrow().is_none());
-        cell.replace(Some(pending));
-    });
+    crate::task_dispatch::schedule_raw_dpc_task_batch(pending, 1);
+    let workload_deadline = crate::task_dispatch::async_retirement_deadline()
+        .expect("handoff must park a workload-derived retirement deadline");
+    assert_eq!(
+        with_host(|host| host.device_fabric.next_deadline()),
+        Some(workload_deadline)
+    );
 
-    advance_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
     let mut batches = Vec::new();
     crate::drain_render_batch_observations(&mut batches);
     assert_eq!(batches.len(), 1);
@@ -875,10 +878,21 @@ fn threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification() 
     let scheduled_cycle = batches[0].completion_cycle;
     let deadline = with_host(|host| {
         assert!(host.device_fabric.snapshot().dp_busy);
+        assert_eq!(
+            host.device_fabric.next_deadline(),
+            Some(
+                host.device_fabric
+                    .now()
+                    .checked_add(fn64_runtime::Cycles::new(1))
+                    .unwrap()
+            ),
+            "a later graphics task pulls the retirement to now+1"
+        );
         host.device_fabric
             .next_deadline()
             .expect("joined FullSync batch must schedule DP")
     });
+    assert!(deadline <= workload_deadline);
 
     let mut completions = Vec::new();
     crate::drain_render_batch_dp_completion_observations(&mut completions);

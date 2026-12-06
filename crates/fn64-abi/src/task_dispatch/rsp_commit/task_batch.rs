@@ -289,6 +289,9 @@ pub(crate) struct PendingRawDpcTaskBatch {
     /// on this struct survives the worker handoff carrying them. `None` in
     /// every unarmed run, so the clone is not paid for by default.
     census_command_words: Option<Vec<u32>>,
+    /// Exact structural plus declared TMEM/color footprint of every member,
+    /// the sole input to the batch's deterministic retirement deadline.
+    retirement_workload: fn64_render::RawDpcWorkloadInputs,
 }
 
 struct PendingRawDpcVisualMemberEvidence {
@@ -312,6 +315,24 @@ impl PendingRawDpcTaskBatch {
     /// classifies as indeterminate rather than as a false disjoint.
     pub(crate) fn census_command_words(&self) -> &[u32] {
         self.census_command_words.as_deref().unwrap_or(&[])
+    }
+
+    /// Token of the member activated at handoff; the fabric retirement is
+    /// bound to it.
+    pub(crate) fn first_dpc_token(&self) -> u64 {
+        self.reserved[0].token
+    }
+
+    pub(crate) fn retirement_workload(&self) -> fn64_render::RawDpcWorkloadInputs {
+        self.retirement_workload
+    }
+
+    pub(crate) fn retirement_completion(&self) -> fn64_runtime::DpcRetirementCompletion {
+        if self.full_sync_count == 0 {
+            fn64_runtime::DpcRetirementCompletion::NoInterrupt
+        } else {
+            fn64_runtime::DpcRetirementCompletion::FullSync
+        }
     }
 
     pub(crate) fn note_join(&mut self, cause: crate::RenderBatchJoinCause) {
@@ -374,6 +395,7 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
     let real = unsafe { renderer_rdram_slice(rdram) };
     let mut structural_workloads =
         crate::render_observation::enabled().then(|| Vec::with_capacity(member_count));
+    let mut batch_structural = fn64_render::RawRdpStructuralWorkload::default();
     let requests: Vec<_> = runs
         .iter()
         .map(|run| {
@@ -382,6 +404,7 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
                 .complete()
                 .expect("a coalesced task run has no incomplete command tail");
             let sites = workload.sync_sites().full();
+            batch_structural = batch_structural.merge(workload);
             if let Some(workloads) = structural_workloads.as_mut() {
                 workloads.push(workload);
             }
@@ -537,6 +560,16 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
             unique_bytes,
         );
     }
+    let retirement_workload = planned.iter().fold(
+        fn64_render::RawDpcWorkloadInputs::new(batch_structural, 0, 0),
+        |inputs, member| {
+            inputs.merge(fn64_render::RawDpcWorkloadInputs::new(
+                fn64_render::RawRdpStructuralWorkload::default(),
+                member.declared_tmem_load_bytes(),
+                member.declared_color_write_bytes(),
+            ))
+        },
+    );
     let use_guest_read_arena = task_guest_read_arena_enabled();
     let mut guest_read_arena = TaskGuestReadCaptureArena::new(real, deferred_dpc_history);
     let planned_with_reads =
@@ -627,9 +660,6 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
             .expect("task-batch raw-DPC backend vanished");
         backend.start_raw_dpc_task_batch(bounds, render_observation.is_some())
     });
-    if prepared.is_none() {
-        maybe_complete_dpc_dma_after_worker_handoff(first_active.token);
-    }
     let mut pending = PendingRawDpcTaskBatch {
         rdram: rdram as usize,
         reservation,
@@ -648,6 +678,7 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
         join_cause: None,
         visual_evidence,
         census_command_words,
+        retirement_workload,
     };
     let Some(prepared) = prepared else {
         return RawDpcTaskBatchDispatch::Pending(pending);
@@ -662,28 +693,6 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
         .result
         .unwrap_or_else(|error| panic!("execute_raw_dpc_task_batch: {error}"));
     finish_raw_dpc_task_batch_via_session(prepared, pending)
-}
-
-/// Whether the immutable-worker-handoff DMA-idle experiment is enabled.
-/// Only `1`, `true`, `yes`, and `on` (case-insensitive, trimmed) enable it.
-pub fn early_dma_idle_experiment_enabled() -> bool {
-    crate::diag_env::diag_env("FN64_EXPERIMENT_EARLY_DMA_IDLE").is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
-}
-
-pub(crate) fn maybe_complete_dpc_dma_after_worker_handoff(token: u64) {
-    if !early_dma_idle_experiment_enabled() {
-        return;
-    }
-    with_host(|host| {
-        host.device_fabric
-            .complete_dpc_dma_after_worker_handoff(token)
-    })
-    .unwrap_or_else(|error| panic!("completing DPC DMA after worker handoff: {error}"));
 }
 
 fn finish_raw_dpc_task_batch_via_session(
@@ -944,19 +953,6 @@ pub(crate) fn poll_raw_dpc_worker(wait: bool) -> Option<ThreadedRawDpcBatchExecu
             .as_mut()
             .expect("pending raw-DPC worker lost its registered backend")
             .poll_raw_dpc_task_batch(wait)
-    })
-}
-
-/// Bounded-wait variant of [`poll_raw_dpc_worker`]: gives the worker up to
-/// `budget` to finish before returning `None`.
-pub(crate) fn poll_raw_dpc_worker_bounded(
-    budget: std::time::Duration,
-) -> Option<ThreadedRawDpcBatchExecution> {
-    RENDER_BACKEND.with(|cell| {
-        cell.borrow_mut()
-            .as_mut()
-            .expect("pending raw-DPC worker lost its registered backend")
-            .poll_raw_dpc_task_batch_bounded(budget)
     })
 }
 

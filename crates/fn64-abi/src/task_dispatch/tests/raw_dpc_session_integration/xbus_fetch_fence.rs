@@ -1,11 +1,12 @@
-//! Forced-interleaving oracle for the XBUS DMEM command-fetch fence and the
-//! `FN64_EXPERIMENT_EARLY_DMA_IDLE` experiment.
+//! Forced-interleaving oracle for the raw-DPC handoff: the XBUS DMEM fetch
+//! ends at handoff, and DP retires at a workload-derived deadline no matter
+//! when the worker finishes.
 //!
 //! The threaded raw-DPC path hands an RSP task's coalesced DPC runs to the
-//! `fn64-rdp` worker as immutable owned command words. The default arm keeps
-//! `DPC_STATUS_DMA_BUSY` set until the emulation thread joins the worker, so a
-//! following RSP boot (`rspboot_waits_for_live_dmem_dpc`) forces that join.
-//! The experiment clears DMA_BUSY at handoff instead.
+//! `fn64-rdp` worker as immutable owned command words. Handoff clears
+//! `DPC_STATUS_DMA_BUSY` and advances CURRENT to member 0's END, so a
+//! following RSP boot (`rspboot_waits_for_live_dmem_dpc`) never waits on the
+//! worker; CMD_BUSY stays set until the retirement deadline fixed at handoff.
 //!
 //! Every interleaving here is forced, not timed: the real `WgpuBackend` runs
 //! on the real worker but blocks inside `execute_raw_dpc_task_batch` until the
@@ -18,11 +19,12 @@
 //! (TMEM load + FullSync).
 
 use super::audio_priority_join::{
-    register_gated_threaded_backend, start_gated_batch, GateHandles, PUBLISHED_TMEM_LEN,
+    device_now, dispatch_and_park_gated_task, dp_pending, forbid_blocking_join,
+    register_gated_threaded_backend, start_gated_batch, wait_for_batch_body, write_imem_program,
+    GateHandles, ParkedBatch, PUBLISHED_TMEM_LEN, SP_STEPS,
 };
 use super::*;
 
-const GATE: &str = "FN64_EXPERIMENT_EARLY_DMA_IDLE";
 const MEMBER0: (u32, u32) = (0x100, 0x120);
 const MEMBER1: (u32, u32) = (0x200, 0x228);
 const DPC_BUSY_BITS: u32 = fn64_runtime::DPC_STATUS_END_VALID
@@ -51,6 +53,20 @@ fn guest_dpc() -> GuestDpc {
     }
 }
 
+/// When the gated worker is allowed to finish, relative to guest time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerFinish {
+    /// Released and finished before guest time moves at all.
+    AtHandoff,
+    /// Released and finished 40,000 cycles after handoff.
+    After40kCycles,
+    /// Released only once the emulation thread has begun its blocking join
+    /// at the deadline.
+    AfterJoinBlocks,
+}
+
+const LATE_WORKER_CYCLES: u64 = 40_000;
+
 #[derive(Clone, Copy)]
 enum PendingGuestWrites {
     None,
@@ -59,52 +75,62 @@ enum PendingGuestWrites {
     OverwriteCommandsAndTextureSource,
 }
 
-struct ArmObservation {
+struct RunObservation {
+    parked: ParkedBatch,
     pending: GuestDpc,
     rspboot_waits: bool,
-    joined: GuestDpc,
-    join_at: u64,
-    dp_deadline: u64,
+    /// Guest DPC one cycle before the deadline.
+    before_deadline: GuestDpc,
+    dp_before_deadline: bool,
+    /// Guest DPC at the deadline.
+    retired: GuestDpc,
+    dp_at_deadline: bool,
+    batch: crate::RenderBatchObservation,
     tmem: Vec<Vec<Option<u8>>>,
 }
 
-/// `GATE` is process-global and `cargo test` runs this module's tests on
-/// parallel threads of one process; each arm holds this for its whole
-/// lifetime so a sibling arm cannot flip the gate between handoff and join.
-static ARM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn lock_arm() -> std::sync::MutexGuard<'static, ()> {
-    ARM_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Run `body` on a fresh emulation thread. The executor's clock is
+/// thread-local and survives `load_rom`, so one thread per run keeps every
+/// run's guest time starting from zero.
+fn on_fresh_emulation_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::spawn(body)
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
-fn run_arm(early: bool, writes: PendingGuestWrites, delay_before_join: u64) -> ArmObservation {
-    let _arm = lock_arm();
+fn run(finish: WorkerFinish, writes: PendingGuestWrites) -> RunObservation {
+    on_fresh_emulation_thread(move || {
+        crate::set_render_batch_observation_enabled(true);
+        run_on_this_thread(finish, writes)
+    })
+}
+
+fn run_on_this_thread(finish: WorkerFinish, writes: PendingGuestWrites) -> RunObservation {
     crate::load_rom(Vec::new());
-    if early {
-        unsafe { std::env::set_var(GATE, "1") };
-    } else {
-        unsafe { std::env::remove_var(GATE) };
-    }
     let mut rdram = rdram_with_texture_source();
     let gate: GateHandles = register_gated_threaded_backend(rdram.len());
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
     });
-    start_gated_batch(&mut rdram, &gate);
+    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    assert!(SP_STEPS > LATE_WORKER_CYCLES);
+    assert_eq!(
+        parked.deadline,
+        parked.handoff_at + SP_STEPS + 1,
+        "the SP floor dominates this fixture's workload estimate"
+    );
 
     // The worker provably holds the batch here.
     let pending = guest_dpc();
     let rspboot_waits = rspboot_waits_for_live_dmem_dpc(pending.status);
-    assert!(
-        with_host(|host| host.device_fabric.next_deadline()).is_none(),
-        "no DP completion may be scheduled while the worker still owns the batch"
+    assert_eq!(
+        with_host(|host| host.device_fabric.outstanding_dpc_retirement())
+            .map(|retirement| retirement.deadline().get()),
+        Some(parked.deadline),
+        "the retirement is scheduled at handoff, before the worker replies"
     );
-    assert!(!with_host(|host| host
-        .device_fabric
-        .interrupt_pending(fn64_runtime::InterruptSource::Dp)));
+    assert!(!dp_pending());
 
     if let PendingGuestWrites::OverwriteCommandsAndTextureSource = writes {
         with_host(|host| {
@@ -127,30 +153,55 @@ fn run_arm(early: bool, writes: PendingGuestWrites, delay_before_join: u64) -> A
         }
     }
 
-    // DP is scheduled on the device clock. `load_rom` resets that clock but
-    // not the executor's, so a second arm in one process must not mix them.
-    let device_now = || with_host(|host| host.device_fabric.snapshot().now.get());
-    if delay_before_join != 0 {
-        crate::advance_virtual_time(device_now() + delay_before_join);
+    let release = |gate: &GateHandles| {
+        gate.release.send(()).unwrap();
+        wait_for_batch_body(gate);
+    };
+    match finish {
+        WorkerFinish::AtHandoff => release(&gate),
+        WorkerFinish::After40kCycles => {
+            let forbidden = forbid_blocking_join("late worker, before release");
+            crate::advance_virtual_time(parked.handoff_at + LATE_WORKER_CYCLES);
+            forbidden.disarm();
+            assert!(crate::task_dispatch::async_lle_render_pending());
+            release(&gate);
+        }
+        WorkerFinish::AfterJoinBlocks => {}
     }
-    let join_at = device_now();
-    gate.release.send(()).unwrap();
-    advance_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+
+    let forbidden = forbid_blocking_join("one cycle before the deadline");
+    crate::advance_virtual_time(parked.deadline - 1);
+    forbidden.disarm();
+    assert!(crate::task_dispatch::async_lle_render_pending());
+    let before_deadline = guest_dpc();
+    let dp_before_deadline = dp_pending();
+
+    if finish == WorkerFinish::AfterJoinBlocks {
+        let release = gate.release.clone();
+        crate::task_dispatch::set_before_blocking_render_join_hook(move || {
+            release.send(()).unwrap();
+        });
+    }
+    crate::advance_virtual_time(parked.deadline);
+    assert_eq!(device_now(), parked.deadline);
     assert!(!crate::task_dispatch::async_lle_render_pending());
-    let joined = guest_dpc();
-    let dp_deadline = with_host(|host| host.device_fabric.next_deadline())
-        .expect("the joined FullSync member must schedule DP")
-        .get();
+    let retired = guest_dpc();
+    let dp_at_deadline = dp_pending();
+    let mut batches = Vec::new();
+    crate::drain_render_batch_observations(&mut batches);
+    let [batch] = <[_; 1]>::try_from(batches).expect("one batch observation");
     let tmem = gate.published_tmem.lock().unwrap().clone();
     drop(gate);
     teardown();
-    unsafe { std::env::remove_var(GATE) };
-    ArmObservation {
+    RunObservation {
+        parked,
         pending,
         rspboot_waits,
-        joined,
-        join_at,
-        dp_deadline,
+        before_deadline,
+        dp_before_deadline,
+        retired,
+        dp_at_deadline,
+        batch,
         tmem,
     }
 }
@@ -160,94 +211,70 @@ fn run_arm(early: bool, writes: PendingGuestWrites, delay_before_join: u64) -> A
 /// buffer operation" (p. 100) has command DMA advance CURRENT eight bytes per
 /// transfer until it reaches END, and `docs/RDP-SILICON-VECTORS.md` separates
 /// that ingestion progress from FullSync retirement. A finished fetch with
-/// CURRENT still at START is therefore a state no guest can reconcile: CMD_BUSY
-/// says execution continues, DMA_BUSY says ingestion ended, CURRENT says
-/// nothing was ingested.
-fn assert_fetch_state_is_self_consistent(dpc: GuestDpc, arm: &str) {
+/// CURRENT still at START is therefore a state no guest can reconcile.
+fn assert_fetch_state_is_self_consistent(dpc: GuestDpc) {
     let pending = dpc.status & fn64_runtime::DPC_STATUS_CMD_BUSY != 0;
     let fetch_done = dpc.status & fn64_runtime::DPC_STATUS_DMA_BUSY == 0;
     if pending && fetch_done {
         assert_eq!(
             dpc.current, dpc.end,
-            "{arm}: DMA_BUSY is clear while CMD_BUSY is set, but CURRENT {:#x} has not reached \
-             END {:#x}: {dpc:x?}",
+            "DMA_BUSY is clear while CMD_BUSY is set, but CURRENT {:#x} has not reached END \
+             {:#x}: {dpc:x?}",
             dpc.current, dpc.end
         );
     }
 }
 
 #[test]
-fn both_fence_arms_expose_a_self_consistent_fetch_state_while_the_worker_owns_the_batch() {
-    let default = run_arm(false, PendingGuestWrites::None, 0);
-    let early = run_arm(true, PendingGuestWrites::None, 0);
+fn handoff_ends_the_fetch_and_keeps_the_command_busy_until_the_deadline() {
+    let observed = run(WorkerFinish::AtHandoff, PendingGuestWrites::None);
 
-    // Both arms expose only member 0 while pending; the RSP program's later
-    // member-1 START/END writes are not guest-visible until the join.
-    for (arm, observation) in [("default", &default), ("early", &early)] {
-        assert_eq!(
-            (observation.pending.start, observation.pending.end),
-            MEMBER0,
-            "{arm}"
-        );
-        assert_ne!(
-            observation.pending.status & fn64_runtime::DPC_STATUS_XBUS_DMEM_DMA,
-            0,
-            "{arm}"
-        );
-        assert_fetch_state_is_self_consistent(observation.pending, arm);
-    }
-    assert_eq!(
-        default.pending.status & DPC_BUSY_BITS,
-        DPC_BUSY_BITS,
-        "the default arm keeps the fetch fence until the join"
+    // Only member 0 is guest-visible while pending; the RSP program's later
+    // member-1 START/END writes land when the batch commits.
+    assert_eq!((observed.pending.start, observed.pending.end), MEMBER0);
+    assert_ne!(
+        observed.pending.status & fn64_runtime::DPC_STATUS_XBUS_DMEM_DMA,
+        0
     );
-    assert_eq!(default.pending.current, MEMBER0.0);
-    assert!(default.rspboot_waits);
-
-    // The experiment differs from the default only in fetch completion.
+    assert_fetch_state_is_self_consistent(observed.pending);
     assert_eq!(
-        early.pending.status,
-        default.pending.status & !fn64_runtime::DPC_STATUS_DMA_BUSY
+        observed.pending.status & DPC_BUSY_BITS,
+        fn64_runtime::DPC_STATUS_END_VALID | fn64_runtime::DPC_STATUS_CMD_BUSY,
+        "handoff clears DMA_BUSY only"
     );
-    assert_eq!(early.pending.current, MEMBER0.1);
-    assert!(!early.rspboot_waits);
+    assert_eq!(observed.pending.current, MEMBER0.1);
+    assert!(!observed.rspboot_waits);
+    assert_eq!(
+        observed.before_deadline, observed.pending,
+        "nothing guest-visible changes before the deadline, even with the worker finished"
+    );
+    assert!(!observed.dp_before_deadline);
 
-    // After the join the arms are indistinguishable.
-    for observation in [&default, &early] {
-        assert_eq!(
-            observation.joined,
-            GuestDpc {
-                start: MEMBER1.0,
-                end: MEMBER1.1,
-                current: MEMBER1.1,
-                status: observation.joined.status & !DPC_BUSY_BITS,
-            }
-        );
-        assert_ne!(
-            observation.joined.status & fn64_runtime::DPC_STATUS_XBUS_DMEM_DMA,
-            0
-        );
-    }
-    assert_eq!(default.joined, early.joined);
-    assert_eq!(default.tmem, early.tmem);
+    assert_eq!(
+        observed.retired,
+        GuestDpc {
+            start: MEMBER1.0,
+            end: MEMBER1.1,
+            current: MEMBER1.1,
+            status: observed.retired.status & !DPC_BUSY_BITS,
+        }
+    );
+    assert_ne!(
+        observed.retired.status & fn64_runtime::DPC_STATUS_XBUS_DMEM_DMA,
+        0
+    );
+    assert!(observed.dp_at_deadline);
 }
 
-/// The DMEM-dependency join is not needed for render correctness: guest
-/// overwrites of both members' DMEM command words and of the RDRAM texture
-/// source, made after handoff and before the join, cannot reach the worker's
-/// owned inputs.
+/// Guest overwrites of both members' DMEM command words and of the RDRAM
+/// texture source, made after handoff and before retirement, cannot reach the
+/// worker's owned inputs.
 #[test]
 fn guest_overwrites_after_fetch_handoff_cannot_change_the_rendered_batch() {
-    let reference = run_arm(false, PendingGuestWrites::None, 0);
-    let early_overwritten = run_arm(
-        true,
+    let reference = run(WorkerFinish::AtHandoff, PendingGuestWrites::None);
+    let overwritten = run(
+        WorkerFinish::AfterJoinBlocks,
         PendingGuestWrites::OverwriteCommandsAndTextureSource,
-        0,
-    );
-    let default_overwritten = run_arm(
-        false,
-        PendingGuestWrites::OverwriteCommandsAndTextureSource,
-        0,
     );
 
     assert_eq!(reference.tmem.len(), 2, "one publication per member");
@@ -261,37 +288,97 @@ fn guest_overwrites_after_fetch_handoff_cannot_change_the_rendered_batch() {
             .all(|byte| *byte != 0xa5),
         "the reference must not contain the overwrite byte, or the comparison is vacuous"
     );
-    assert_eq!(early_overwritten.tmem, reference.tmem);
-    assert_eq!(default_overwritten.tmem, reference.tmem);
-    assert_eq!(early_overwritten.joined, reference.joined);
+    assert_eq!(overwritten.tmem, reference.tmem);
+    assert_eq!(overwritten.retired, reference.retired);
 }
 
-/// FullSync is still scheduled at the emulated instant of the join, in both
-/// arms. Guest DP-completion time is therefore a function of where the join
-/// lands, not of when fetch completed. Removing the DMEM-dependency join
-/// (the experiment) moves FullSync later in guest time whenever the next
-/// forced join is later.
+/// **DP lands at the exact workload deadline whether the worker finishes at
+/// handoff, 40,000 cycles later, or only after the emulation thread has begun
+/// blocking on it.** An early worker never retires before `deadline - 1`.
+/// Host speed changes only how long the deadline join waits.
 #[test]
-fn full_sync_follows_the_join_instant_not_the_fetch_handoff_in_both_arms() {
-    const DELAY: u64 = 40_000;
-    let mut latencies = Vec::new();
-    for early in [false, true] {
-        let immediate = run_arm(early, PendingGuestWrites::None, 0);
-        let delayed = run_arm(early, PendingGuestWrites::None, DELAY);
-        assert_eq!(delayed.join_at - immediate.join_at, DELAY);
+fn dp_retires_at_the_workload_deadline_however_late_the_worker_finishes() {
+    let runs: Vec<(WorkerFinish, RunObservation)> = [
+        WorkerFinish::AtHandoff,
+        WorkerFinish::After40kCycles,
+        WorkerFinish::AfterJoinBlocks,
+    ]
+    .into_iter()
+    .map(|finish| (finish, run(finish, PendingGuestWrites::None)))
+    .collect();
+
+    let (_, first) = &runs[0];
+    for (finish, observed) in &runs {
         assert_eq!(
-            delayed.dp_deadline - immediate.dp_deadline,
-            DELAY,
-            "early={early}: the DP deadline must move exactly with the join"
+            observed.parked.deadline - observed.parked.handoff_at,
+            first.parked.deadline - first.parked.handoff_at,
+            "{finish:?}: the deadline is a function of the workload alone"
+        );
+        assert!(
+            !observed.dp_before_deadline,
+            "{finish:?}: DP before deadline-1"
+        );
+        assert_ne!(
+            observed.before_deadline.status & fn64_runtime::DPC_STATUS_CMD_BUSY,
+            0,
+            "{finish:?}"
+        );
+        assert!(observed.dp_at_deadline, "{finish:?}: DP at the deadline");
+        assert_eq!(observed.retired, first.retired, "{finish:?}");
+        assert_eq!(observed.tmem, first.tmem, "{finish:?}");
+        assert_eq!(
+            observed.batch.join.map(|join| join.cause),
+            Some(crate::RenderBatchJoinCause::RdpDeadline),
+            "{finish:?}: the only join is the deadline's"
         );
         assert_eq!(
-            delayed.dp_deadline - delayed.join_at,
-            immediate.dp_deadline - immediate.join_at
+            observed.batch.completion_cycle.get() - observed.parked.handoff_at,
+            first.batch.completion_cycle.get() - first.parked.handoff_at,
+            "{finish:?}"
         );
-        assert_eq!(delayed.tmem, immediate.tmem);
-        latencies.push(immediate.dp_deadline - immediate.join_at);
     }
-    assert_eq!(latencies[0], latencies[1]);
+}
+
+/// A later graphics task joins the outstanding batch and pulls its retirement
+/// in to the next cycle, ahead of its workload deadline, so the new task's
+/// handoff queues behind it.
+#[test]
+fn a_later_graphics_task_pulls_the_retirement_to_the_next_cycle() {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    let forbidden = forbid_blocking_join("before the later graphics task");
+    crate::advance_virtual_time(parked.handoff_at + 1_000);
+    forbidden.disarm();
+
+    let release = gate.release.clone();
+    crate::task_dispatch::set_before_blocking_render_join_hook(move || {
+        release.send(()).unwrap();
+    });
+    crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    let now = device_now();
+    assert_eq!(now, parked.handoff_at + 1_000);
+    assert!(!crate::task_dispatch::async_lle_render_pending());
+    assert_eq!(
+        with_host(|host| host
+            .device_fabric
+            .pending_dpc_retirements()
+            .last()
+            .map(|r| r.deadline().get())),
+        Some(now + 1),
+        "LaterGraphics pulls the retirement to now+1"
+    );
+    assert!(now + 1 < parked.deadline);
+    assert!(!dp_pending());
+    crate::advance_virtual_time(now + 1);
+    assert!(dp_pending());
+    drop(gate);
+    teardown();
 }
 
 // ---------------------------------------------------------------------
@@ -304,7 +391,7 @@ fn full_sync_follows_the_join_instant_not_the_fetch_handoff_in_both_arms() {
 // effects-retirement observation. No allowed source orders an RDP color-image
 // write against a CPU store to the same bytes made before that interrupt, so
 // the overlapping cases below have no documented winner; the tests pin which
-// one fn64 picks and that both fence arms pick the same one. A store outside
+// one fn64 picks. A store outside
 // every declared write range has a documented outcome: the RDP never writes
 // it, so it must survive.
 // ---------------------------------------------------------------------
@@ -396,10 +483,13 @@ fn guest_store16(rdram: &mut [u8], x: u32, y: u32, value: u16) {
     crate::fn64_c_rdram_write(0x8000_0000 | u64::from(offset), 2, u64::from(value));
 }
 
-/// `start_gated_batch` generalized to caller-chosen member command lists,
-/// placed at `MEMBERS` in DMEM and submitted by one RSP program through COP0
-/// so they coalesce into one transactional task batch.
-fn start_gated_members(rdram: &mut [u8], gate: &GateHandles, members: [Vec<u32>; 2]) {
+/// Overlap fixture members, placed at `MEMBERS` in DMEM and submitted by one
+/// RSP program through COP0 so they coalesce into one transactional batch.
+fn start_gated_members(
+    rdram: &mut [u8],
+    gate: &GateHandles,
+    members: [Vec<u32>; 2],
+) -> ParkedBatch {
     let mut program = Vec::new();
     with_host(|host| {
         let memory = host.device_fabric.rsp_memory_mut();
@@ -422,67 +512,34 @@ fn start_gated_members(rdram: &mut [u8], gate: &GateHandles, members: [Vec<u32>;
             program.extend([addiu_zero(4, end), mtc0(4, 9)]);
         }
         program.push(0x0000_000d);
-        let bytes: Vec<u8> = program.iter().copied().flat_map(u32::to_be_bytes).collect();
-        memory
-            .write_bytes(
-                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0),
-                &bytes,
-            )
-            .expect("IMEM program write must succeed");
+        write_imem_program(memory, &program);
     });
-    let task_addr = RdramAddr::from_offset(0);
-    install_running_task_lineage(task_addr, RspTaskAdmissionGeneration::first());
-    let mut result = unsafe {
-        dispatch_lle_task(
-            rdram.as_mut_ptr(),
-            Some(task_addr),
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-    };
-    let pending = result
-        .pending_raw_dpc_task_batch
-        .take()
-        .expect("the threaded backend must return an owned pending batch");
-    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
-        assert!(cell.borrow().is_none());
-        cell.replace(Some(pending));
-    });
-    gate.entered
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .expect("the gated raw-DPC worker must enter its batch");
-    assert!(crate::task_dispatch::async_lle_render_pending());
+    dispatch_and_park_gated_task(rdram, gate, SP_STEPS)
 }
 
 struct OverlapObservation {
     pending: GuestDpc,
-    rspboot_waits: bool,
     poison: Vec<u8>,
-    /// Guest-visible color image after the stores, before the join.
-    before_join: Vec<u8>,
-    /// Guest-visible color image immediately after the join.
-    after_join: Vec<u8>,
-    join_at: u64,
-    dp_deadline: u64,
-    dp_pending_at_copyback: bool,
-    /// Image after one more guest store, made after the join, inside the
+    /// Guest-visible color image after the stores, with the worker finished,
+    /// one cycle before the deadline.
+    before_deadline: Vec<u8>,
+    /// Guest-visible color image at the deadline.
+    at_deadline: Vec<u8>,
+    dp_at_deadline: bool,
+    /// Image after one more guest store, made after retirement, inside the
     /// rectangle.
-    after_post_join_store: Vec<u8>,
+    after_post_retirement_store: Vec<u8>,
 }
 
-const POST_JOIN_STORE: (u32, u32, u16) = (RECT_X.0 + 2, RECT_Y.0, 0x7a07);
+const POST_RETIREMENT_STORE: (u32, u32, u16) = (RECT_X.0 + 2, RECT_Y.0, 0x7a07);
 
-fn run_overlap_arm(early: bool, stores: &[GuestStore]) -> OverlapObservation {
-    let _arm = lock_arm();
+fn run_overlap(stores: &[GuestStore]) -> OverlapObservation {
+    let stores = stores.to_vec();
+    on_fresh_emulation_thread(move || run_overlap_on_this_thread(&stores))
+}
+
+fn run_overlap_on_this_thread(stores: &[GuestStore]) -> OverlapObservation {
     crate::load_rom(Vec::new());
-    if early {
-        unsafe { std::env::set_var(GATE, "1") };
-    } else {
-        unsafe { std::env::remove_var(GATE) };
-    }
     let mut rdram = rdram_with_texture_source();
     let poison = poison_fill_target(&mut rdram);
     let gate = register_gated_threaded_backend(rdram.len());
@@ -490,7 +547,7 @@ fn run_overlap_arm(early: bool, stores: &[GuestStore]) -> OverlapObservation {
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
     });
-    start_gated_members(
+    let parked = start_gated_members(
         &mut rdram,
         &gate,
         [
@@ -500,42 +557,32 @@ fn run_overlap_arm(early: bool, stores: &[GuestStore]) -> OverlapObservation {
     );
 
     let pending = guest_dpc();
-    let rspboot_waits = rspboot_waits_for_live_dmem_dpc(pending.status);
-    assert!(with_host(|host| host.device_fabric.next_deadline()).is_none());
     for store in stores {
         guest_store16(&mut rdram, store.x, store.y, store.value);
     }
-    let before_join = read_fill_target_logical(&rdram);
-
-    let join_at = with_host(|host| host.device_fabric.snapshot().now.get());
     gate.release.send(()).unwrap();
-    advance_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    wait_for_batch_body(&gate);
+    crate::advance_virtual_time(parked.deadline - 1);
+    assert!(crate::task_dispatch::async_lle_render_pending());
+    let before_deadline = read_fill_target_logical(&rdram);
+
+    crate::advance_virtual_time(parked.deadline);
     assert!(!crate::task_dispatch::async_lle_render_pending());
-    let after_join = read_fill_target_logical(&rdram);
-    let dp_pending_at_copyback = with_host(|host| {
-        host.device_fabric
-            .interrupt_pending(fn64_runtime::InterruptSource::Dp)
-    });
-    let dp_deadline = with_host(|host| host.device_fabric.next_deadline())
-        .expect("the joined FullSync member must schedule DP")
-        .get();
-    let (x, y, value) = POST_JOIN_STORE;
+    let at_deadline = read_fill_target_logical(&rdram);
+    let dp_at_deadline = dp_pending();
+    let (x, y, value) = POST_RETIREMENT_STORE;
     guest_store16(&mut rdram, x, y, value);
-    let after_post_join_store = read_fill_target_logical(&rdram);
+    let after_post_retirement_store = read_fill_target_logical(&rdram);
 
     drop(gate);
     teardown();
-    unsafe { std::env::remove_var(GATE) };
     OverlapObservation {
         pending,
-        rspboot_waits,
         poison,
-        before_join,
-        after_join,
-        join_at,
-        dp_deadline,
-        dp_pending_at_copyback,
-        after_post_join_store,
+        before_deadline,
+        at_deadline,
+        dp_at_deadline,
+        after_post_retirement_store,
     }
 }
 
@@ -560,7 +607,7 @@ fn rdp_wins_inside_rect(before_join: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn guest_stores_into_the_pending_color_image_resolve_identically_in_both_fence_arms() {
+fn guest_stores_into_the_pending_color_image_resolve_at_the_retirement_deadline() {
     let stores = overlap_stores();
     for class in [
         OverlapClass::Disjoint,
@@ -584,17 +631,16 @@ fn guest_stores_into_the_pending_color_image_resolve_identically_in_both_fence_a
         .collect();
     assert!(partial.contains(&true) && partial.contains(&false));
 
-    let reference = run_overlap_arm(false, &[]);
-    let default = run_overlap_arm(false, &stores);
-    let early = run_overlap_arm(true, &stores);
+    let reference = run_overlap(&[]);
+    let observed = run_overlap(&stores);
 
     // Reference: the batch paints exactly the rectangle over the poison, so
     // every assertion below compares against a non-vacuous fill.
     assert_eq!(
-        reference.after_join,
+        reference.at_deadline,
         rdp_wins_inside_rect(&reference.poison)
     );
-    assert_ne!(reference.after_join, reference.poison);
+    assert_ne!(reference.at_deadline, reference.poison);
     for y in RECT_Y.0..=RECT_Y.1 {
         for x in RECT_X.0..=RECT_X.1 {
             assert_ne!(
@@ -615,66 +661,53 @@ fn guest_stores_into_the_pending_color_image_resolve_identically_in_both_fence_a
         );
     }
 
-    for (arm, observation) in [("default", &default), ("early", &early)] {
-        // The worker's output is invisible until the join, in both arms:
-        // the guest reads its own stores over the poison and no fill byte.
-        let mut expected_before = observation.poison.clone();
-        for store in &stores {
-            let offset = pixel_offset(store.x, store.y);
-            expected_before[offset..offset + 2].copy_from_slice(&store.value.to_be_bytes());
+    // The worker's output is invisible until the deadline even though it has
+    // finished: the guest reads its own stores over the poison and no fill
+    // byte.
+    let mut expected_before = observed.poison.clone();
+    for store in &stores {
+        let offset = pixel_offset(store.x, store.y);
+        expected_before[offset..offset + 2].copy_from_slice(&store.value.to_be_bytes());
+    }
+    assert_eq!(observed.before_deadline, expected_before);
+    assert_eq!(
+        observed.pending.status & fn64_runtime::DPC_STATUS_CMD_BUSY,
+        fn64_runtime::DPC_STATUS_CMD_BUSY,
+        "CMD_BUSY stays set while the batch is outstanding"
+    );
+
+    assert_eq!(
+        observed.at_deadline,
+        rdp_wins_inside_rect(&observed.before_deadline),
+        "post-retirement image"
+    );
+    for store in &stores {
+        let pixel = halfword_at(&observed.at_deadline, store.x, store.y);
+        let fill = expected_fill_halfword(OVERLAP_FILL_COLOR, store.x);
+        if in_rect(store.x, store.y) {
+            assert_eq!(
+                pixel, fill,
+                "{store:?} overlaps a declared write; fn64 retires the RDP write at the \
+                 deadline, after the store"
+            );
+        } else {
+            assert_eq!(
+                pixel, store.value,
+                "{store:?} is outside every declared write range and must survive copyback"
+            );
         }
-        assert_eq!(observation.before_join, expected_before, "{arm}");
-        assert_eq!(
-            observation.pending.status & fn64_runtime::DPC_STATUS_CMD_BUSY,
-            fn64_runtime::DPC_STATUS_CMD_BUSY,
-            "{arm}: CMD_BUSY stays set while the worker owns the batch"
-        );
-
-        assert_eq!(
-            observation.after_join,
-            rdp_wins_inside_rect(&observation.before_join),
-            "{arm}: post-join image"
-        );
-        for store in &stores {
-            let observed = halfword_at(&observation.after_join, store.x, store.y);
-            let fill = expected_fill_halfword(OVERLAP_FILL_COLOR, store.x);
-            if in_rect(store.x, store.y) {
-                assert_eq!(
-                    observed, fill,
-                    "{arm}: {store:?} overlaps a declared write; fn64 retires the RDP write \
-                     at the join, after the store"
-                );
-            } else {
-                assert_eq!(
-                    observed, store.value,
-                    "{arm}: {store:?} is outside every declared write range and must survive \
-                     copyback"
-                );
-            }
-        }
-
-        // DP completion is not guest-visible at the copyback instant, so a
-        // guest that waits for it (the documented synchronization) cannot
-        // have stored before the bytes landed.
-        assert!(!observation.dp_pending_at_copyback, "{arm}");
-        assert!(observation.dp_deadline >= observation.join_at, "{arm}");
-
-        // After the join, a guest store wins over the retired fill.
-        let (x, y, value) = POST_JOIN_STORE;
-        assert!(in_rect(x, y));
-        let mut expected_post = observation.after_join.clone();
-        let offset = pixel_offset(x, y);
-        expected_post[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
-        assert_eq!(observation.after_post_join_store, expected_post, "{arm}");
     }
 
-    // The arms differ only in whether the RSP must wait for the join.
-    assert!(default.rspboot_waits);
-    assert!(!early.rspboot_waits);
-    assert_eq!(default.before_join, early.before_join);
-    assert_eq!(default.after_join, early.after_join);
-    assert_eq!(
-        default.dp_deadline - default.join_at,
-        early.dp_deadline - early.join_at
-    );
+    // The bytes and the DP interrupt become guest-visible at the same guest
+    // instant, so a guest that waits for DP (the documented synchronization)
+    // cannot observe one without the other.
+    assert!(observed.dp_at_deadline);
+
+    // After retirement, a guest store wins over the retired fill.
+    let (x, y, value) = POST_RETIREMENT_STORE;
+    assert!(in_rect(x, y));
+    let mut expected_post = observed.at_deadline.clone();
+    let offset = pixel_offset(x, y);
+    expected_post[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
+    assert_eq!(observed.after_post_retirement_store, expected_post);
 }

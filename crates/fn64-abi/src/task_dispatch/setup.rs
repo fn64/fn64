@@ -521,14 +521,13 @@ pub(crate) fn present_render_backend(
         retrace_at.get(),
         "live VI presentation noise seed must match its exact retrace edge"
     );
-    // Audio-priority presentation: while a raw-DPC worker still owns the
-    // backend, this retrace re-presents the previous field (the window keeps
-    // its last texture) instead of joining -- blocking here stalls guest time
-    // and with it audio production. The skipped-join count is recorded at the
-    // `settle_renderer_before_vi` seam that made this retrace's decision.
-    if crate::task_dispatch::audio_priority_vi_presentation()
-        && crate::task_dispatch::async_lle_render_pending()
-    {
+    // A raw-DPC batch before its retirement deadline still owns the backend,
+    // and none of its effects are guest-visible yet: RDRAM holds the previous
+    // completed frame. This retrace therefore presents that field (the window
+    // keeps its last texture) rather than joining early, which would let host
+    // renderer speed choose guest-visible timing.
+    if crate::task_dispatch::async_lle_render_pending() {
+        crate::task_dispatch::note_vi_join_skip();
         return;
     }
     let started = PHASE_TIMING.with(Cell::get).then(std::time::Instant::now);

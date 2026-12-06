@@ -117,6 +117,11 @@ pub struct PumpSample {
     pub render_join_dmem_dependency_waits: u64,
     pub render_join_wait_later_graphics_and_dmem_dependency_ns: u64,
     pub render_join_later_graphics_and_dmem_dependency_waits: u64,
+    /// Blocking joins at a raw-DPC retirement deadline. Outside
+    /// `render_join_wait_ns`: they happen between guest slices, not inside
+    /// the executor.
+    pub render_join_rdp_deadline_waits: u64,
+    pub render_join_wait_rdp_deadline_ns: u64,
     pub render_join_wait_max_ns: u64,
     /// Worker-thread wall time: visible for comparison, never additive with
     /// pump wall time or phase-tree closure.
@@ -551,6 +556,8 @@ struct PhaseSnapshot {
     render_join_dmem_dependency_waits: u64,
     render_join_wait_later_graphics_and_dmem_dependency_ns: u64,
     render_join_later_graphics_and_dmem_dependency_waits: u64,
+    render_join_rdp_deadline_waits: u64,
+    render_join_wait_rdp_deadline_ns: u64,
     render_join_wait_max_ns: u64,
     render_batch_worker_ns: u64,
     render_batch_worker_cpu_ns: u64,
@@ -610,6 +617,8 @@ impl Totals {
                     .render_join_wait_later_graphics_and_dmem_dependency_ns,
                 render_join_later_graphics_and_dmem_dependency_waits: p
                     .render_join_later_graphics_and_dmem_dependency_waits,
+                render_join_rdp_deadline_waits: p.render_join_rdp_deadline_waits,
+                render_join_wait_rdp_deadline_ns: p.render_join_wait_rdp_deadline_ns,
                 render_join_wait_max_ns: p.render_join_wait_max_ns,
                 render_batch_worker_ns: p.render_batch_worker_ns,
                 render_batch_worker_cpu_ns: p.render_batch_worker_cpu_ns,
@@ -726,6 +735,12 @@ impl Totals {
             render_join_later_graphics_and_dmem_dependency_waits: a
                 .render_join_later_graphics_and_dmem_dependency_waits
                 .saturating_sub(b.render_join_later_graphics_and_dmem_dependency_waits),
+            render_join_rdp_deadline_waits: a
+                .render_join_rdp_deadline_waits
+                .saturating_sub(b.render_join_rdp_deadline_waits),
+            render_join_wait_rdp_deadline_ns: a
+                .render_join_wait_rdp_deadline_ns
+                .saturating_sub(b.render_join_wait_rdp_deadline_ns),
             render_join_wait_max_ns: a.render_join_wait_max_ns,
             render_batch_worker_ns: a
                 .render_batch_worker_ns
@@ -2770,18 +2785,22 @@ pub fn render_report(samples: &[PumpSample], renderer: &str, sequence: usize) ->
             ));
         }
         if samples.iter().any(|s| {
-            s.render_join_waits > 0 || s.render_batches > 0 || s.prior_interval.batches > 0
+            s.render_join_waits > 0
+                || s.render_join_rdp_deadline_waits > 0
+                || s.render_batches > 0
+                || s.prior_interval.batches > 0
         }) {
             out.push_str(
                 "[raw-dpc] Worker wall time is recorded at batch completion and can overlap guest execution.\n\
                  [raw-dpc] sequence: idx,non_vi_join_waits,non_vi_join_ns,max_non_vi_join_ns,\
                  later_graphics_waits,later_graphics_ns,dmem_dependency_waits,dmem_dependency_ns,\
                  later_graphics_and_dmem_waits,later_graphics_and_dmem_ns,completed_batches,worker_wall_ns,worker_cpu_ns,worker_cpu_missing_batches,\
-                 prior_interval_batches,prior_interval_worker_wall_ns,prior_interval_worker_cpu_ns,prior_interval_worker_cpu_missing_batches\n",
+                 prior_interval_batches,prior_interval_worker_wall_ns,prior_interval_worker_cpu_ns,prior_interval_worker_cpu_missing_batches,\
+                 rdp_deadline_waits,rdp_deadline_ns\n",
             );
             for (i, s) in samples.iter().take(sequence).enumerate() {
                 out.push_str(&format!(
-                    "[raw-dpc-seq] {i},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    "[raw-dpc-seq] {i},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                     s.render_join_waits,
                     s.render_join_wait_ns,
                     s.render_join_wait_max_ns,
@@ -2799,6 +2818,8 @@ pub fn render_report(samples: &[PumpSample], renderer: &str, sequence: usize) ->
                     s.prior_interval.wall_ns,
                     s.prior_interval.cpu_ns,
                     s.prior_interval.cpu_missing,
+                    s.render_join_rdp_deadline_waits,
+                    s.render_join_wait_rdp_deadline_ns,
                 ));
             }
         }
@@ -3646,6 +3667,8 @@ mod tests {
             render_join_wait_dmem_dependency_ns: 80,
             render_join_later_graphics_and_dmem_dependency_waits: 3,
             render_join_wait_later_graphics_and_dmem_dependency_ns: 130,
+            render_join_rdp_deadline_waits: 7,
+            render_join_wait_rdp_deadline_ns: 210,
             render_batches: 4,
             render_batch_worker_ns: 900,
             render_batch_worker_cpu_ns: 320,
@@ -3667,9 +3690,9 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
-                "1,6,370,160,1,160,2,80,3,130,4,900,320,1,2,50,40,0",
-                "2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+                "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+                "1,6,370,160,1,160,2,80,3,130,4,900,320,1,2,50,40,0,7,210",
+                "2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
             ]
         );
         assert!(!render_report(&[idle], "test", 1).contains("[raw-dpc"));
@@ -3874,6 +3897,8 @@ mod tests {
                 render_join_dmem_dependency_waits: 2,
                 render_join_wait_later_graphics_and_dmem_dependency_ns: 100,
                 render_join_later_graphics_and_dmem_dependency_waits: 1,
+                render_join_rdp_deadline_waits: 4,
+                render_join_wait_rdp_deadline_ns: 90,
                 render_join_wait_max_ns: 100,
                 render_batch_worker_ns: 1_100,
                 render_batch_worker_cpu_ns: 650,
@@ -3894,6 +3919,8 @@ mod tests {
             100
         );
         assert_eq!(sample.render_join_wait_max_ns, 100);
+        assert_eq!(sample.render_join_rdp_deadline_waits, 4);
+        assert_eq!(sample.render_join_wait_rdp_deadline_ns, 90);
         assert_eq!(sample.render_batch_worker_ns, 600);
         assert_eq!(sample.render_batch_worker_cpu_ns, 450);
         assert_eq!(sample.render_batch_worker_cpu_missing, 1);

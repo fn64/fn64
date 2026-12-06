@@ -807,51 +807,24 @@ mod game {
 
             configure_audio_tasks();
 
-            // Audio-priority presentation: at a VI edge with an unfinished
-            // renderer worker, re-present the previous field instead of
-            // blocking guest time (and audio production) on the join.
-            // Default on in the interactive shell; `--audio-priority false`
-            // restores the strict join for A/B measurement.
-            let audio_priority = knobs.audio.priority;
-            // Installed through fn64-abi's typed setter, NOT by writing the
-            // environment variable its `OnceLock` also reads.
-            //
-            // The first version of this did write it, with a SAFETY comment
-            // claiming `boot()` was still single-threaded. That was false:
-            // `wire_audio` above has already called
-            // `CpalBackend::preactivate_host_stream`, so the CoreAudio
-            // callback thread is running by the time control reaches here.
-            // `setenv` racing a `getenv` on another thread is a
-            // use-after-free -- the writer can free the old environ block
-            // while the reader holds a pointer into it -- so the bridge was
-            // unsound, not merely inelegant.
-            //
-            // Task 2.2b deleted fn64-abi's own `FN64_AUDIO_PRIORITY_JOIN_
-            // BUDGET_MS` arm, so this setter is now the ONLY way a budget
-            // other than the 3ms default gets installed. The variable still
-            // works because `Knobs::resolve` reads it (flag > `fn64.toml` >
-            // env > default) and the resolved value arrives here.
-            if let Some(ms) = knobs.audio.priority_join_budget_ms {
-                fn64_abi::set_audio_priority_join_budget_ms(u64::from(ms));
-                println!("[fn64-shell] audio-priority VI join budget: {ms}ms");
+            // `--audio-priority` and its join budget configured the old
+            // wall-clock VI join. Raw-DPC retirement is now one deterministic
+            // emulated deadline (fn64-abi `task_dispatch` module doc): a VI
+            // edge before it always re-presents the previous field and no
+            // host budget exists. The knobs stay accepted so existing command
+            // lines and `fn64.toml` files keep parsing; they select nothing.
+            if !knobs.audio.priority {
+                println!(
+                    "[fn64-shell] --audio-priority false ignored: raw-DPC retirement is a \
+                     deterministic emulated deadline"
+                );
             }
-            fn64_abi::set_audio_priority_vi_presentation(audio_priority);
-            println!(
-                "[fn64-shell] audio-priority VI presentation: {}",
-                if audio_priority {
-                    "ON (--audio-priority false to disable)"
-                } else {
-                    "OFF"
-                }
-            );
-            println!(
-                "[fn64-shell] early DMA-idle experiment: {}",
-                if fn64_abi::early_dma_idle_experiment_enabled() {
-                    "ON"
-                } else {
-                    "OFF"
-                }
-            );
+            if let Some(ms) = knobs.audio.priority_join_budget_ms {
+                println!(
+                    "[fn64-shell] audio-priority VI join budget {ms}ms ignored: no host join \
+                     budget exists"
+                );
+            }
 
             let controller_replay = knobs.controller_replay.as_deref().map(|path| {
                 crate::controller_replay::install(path).unwrap_or_else(|error| {
@@ -2096,6 +2069,8 @@ mod game {
                     let (ai_length_reads, ai_length_last) = fn64_abi::ai_length_stats();
                     let present_cache = self.present_cache.stats();
                     let vi_join_skips = fn64_abi::audio_priority_vi_join_skips();
+                    let (rdp_deadline_waits, rdp_deadline_ns) =
+                        fn64_abi::rdp_deadline_stall_stats();
                     println!(
                         "[fn64-shell] present heartbeat: VI swap #{swaps} ({state}, \
                          rgba_hash={rgba_hash:016x}; visual correctness not inferred); \
@@ -2114,6 +2089,7 @@ mod game {
                          ai_status_reads/busy={ai_status_reads}/{ai_busy_returns} \
                          ai_length_reads/last={ai_length_reads}/{ai_length_last} \
                          vi_join_skips={vi_join_skips} \
+                         rdp_deadline_waits={rdp_deadline_waits} rdp_deadline_ns={rdp_deadline_ns} \
                          guest/stream_hz={audio_rates:?}; present_cache: mode={} \
                          requests={} hits={} misses={} successful_presents={} failed_presents={} \
                          invalidations={} dependency_samples={} dependency_bytes={} \

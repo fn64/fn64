@@ -236,6 +236,8 @@ impl ThreadedRenderBackend {
         let worker = std::thread::Builder::new()
             .name("fn64-rdp".to_string())
             .spawn(move || {
+                #[cfg(target_os = "macos")]
+                set_render_worker_qos_user_initiated();
                 let slow_probe = std::cell::OnceCell::new();
                 let mut slow_rows = 0;
                 let mut measured_ordinal = 0;
@@ -390,6 +392,8 @@ impl ThreadedRenderBackend {
             return None;
         }
         let completion = if wait {
+            #[cfg(test)]
+            run_before_blocking_render_join_hook();
             match self.completion_rx.recv() {
                 Ok(completion) => completion,
                 Err(_) => {
@@ -403,28 +407,6 @@ impl ThreadedRenderBackend {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.resume_worker_panic("receiving a raw-DPC batch from the persistent worker")
                 }
-            }
-        };
-        Some(self.accept_completion(completion))
-    }
-
-    /// Bounded-wait poll: give the worker at most `budget` to finish, then
-    /// report it still running. The audio-priority VI join uses this so the
-    /// common almost-done batch still joins (no re-presented field), while a
-    /// heavy batch cannot stall guest time -- and audio production -- for
-    /// more than the budget.
-    fn poll_raw_dpc_task_batch_bounded(
-        &mut self,
-        budget: std::time::Duration,
-    ) -> Option<ThreadedRawDpcBatchExecution> {
-        if !self.in_flight {
-            return None;
-        }
-        let completion = match self.completion_rx.recv_timeout(budget) {
-            Ok(completion) => completion,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                self.resume_worker_panic("receiving a raw-DPC batch from the persistent worker")
             }
         };
         Some(self.accept_completion(completion))
@@ -477,6 +459,59 @@ impl ThreadedRenderBackend {
         }
         self.deferred_non_rdp_writes.push(write);
         self.deferred_write_disposition
+    }
+}
+
+/// Ask the scheduler to treat the persistent renderer worker like the
+/// emulation thread's own interactive work. A raw-DPC batch can be joined at
+/// its retirement deadline, so a worker demoted to an efficiency core turns
+/// directly into emulation-thread blocking.
+#[cfg(target_os = "macos")]
+fn set_render_worker_qos_user_initiated() {
+    // SAFETY: affects only the calling thread's scheduling class and retains
+    // no pointer.
+    let status = unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0)
+    };
+    assert_eq!(
+        status, 0,
+        "pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED) failed for fn64-rdp"
+    );
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_BLOCKING_RENDER_JOIN: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+}
+
+/// Run `hook` on this thread once the next blocking renderer join has
+/// committed to waiting, immediately before its `recv`. Tests use it to
+/// release a gated worker only after the emulation thread reached the join,
+/// forcing the "worker unfinished at the join" interleaving.
+#[cfg(test)]
+pub(crate) fn set_before_blocking_render_join_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_BLOCKING_RENDER_JOIN.with(|cell| {
+        assert!(
+            cell.replace(Some(Box::new(hook))).is_none(),
+            "a blocking-join hook is already installed"
+        );
+    });
+}
+
+/// Remove an installed hook that no join consumed. Returns whether one was
+/// installed.
+#[cfg(test)]
+pub(crate) fn clear_before_blocking_render_join_hook() -> bool {
+    BEFORE_BLOCKING_RENDER_JOIN.with(|cell| cell.borrow_mut().take().is_some())
+}
+
+#[cfg(test)]
+fn run_before_blocking_render_join_hook() {
+    // `try_with`: a backend dropped during thread-local destruction joins
+    // its in-flight worker after this slot may already be gone.
+    if let Ok(Some(hook)) = BEFORE_BLOCKING_RENDER_JOIN.try_with(|cell| cell.borrow_mut().take()) {
+        hook();
     }
 }
 
@@ -562,16 +597,6 @@ impl RegisteredRenderBackend {
         }
     }
 
-    pub(crate) fn poll_raw_dpc_task_batch_bounded(
-        &mut self,
-        budget: std::time::Duration,
-    ) -> Option<ThreadedRawDpcBatchExecution> {
-        match self {
-            Self::Local(_) => None,
-            Self::Threaded(backend) => backend.poll_raw_dpc_task_batch_bounded(budget),
-        }
-    }
-
     pub(crate) fn observe_non_rdp_write16(
         &mut self,
         write: fn64_render::NonRdpWrite16,
@@ -638,7 +663,7 @@ thread_local! {
     /// One graphics RSP task whose immutable raw-DPC batch is executing on
     /// the renderer worker. The emulation thread remains the sole owner of
     /// guest memory, DPC publication, and interrupt scheduling.
-    pub(crate) static ASYNC_LLE_RENDER_CONTINUATION: RefCell<Option<PendingRawDpcTaskBatch>> = const { RefCell::new(None) };
+    pub(crate) static ASYNC_LLE_RENDER_CONTINUATION: RefCell<Option<ScheduledRawDpcTaskBatch>> = const { RefCell::new(None) };
     /// Reused full-RDRAM raw-DPC transaction image. Dispatch overwrites the
     /// physical prefix and complete command suffix before renderer admission.
     pub(crate) static RAW_DPC_STAGING_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -859,6 +884,11 @@ thread_local! {
     pub(crate) static RENDER_JOIN_DMEM_DEPENDENCY_WAITS: Cell<u64> = const { Cell::new(0) };
     pub(crate) static RENDER_JOIN_WAIT_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_NS: Cell<u64> = const { Cell::new(0) };
     pub(crate) static RENDER_JOIN_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_WAITS: Cell<u64> = const { Cell::new(0) };
+    /// Blocking joins at a batch's retirement deadline. These run at the
+    /// scheduler boundary (`commit_time_target`), outside `executor_ns`, so
+    /// they are deliberately NOT part of `RENDER_JOIN_WAIT_NS`'s nesting.
+    pub(crate) static RENDER_JOIN_WAIT_RDP_DEADLINE_NS: Cell<u64> = const { Cell::new(0) };
+    pub(crate) static RENDER_JOIN_RDP_DEADLINE_WAITS: Cell<u64> = const { Cell::new(0) };
     /// Maximum non-VI join wait since the last phase-timing snapshot.
     pub(crate) static RENDER_JOIN_WAIT_MAX_NS: Cell<u64> = const { Cell::new(0) };
     pub(crate) static AUDIO_DISPATCH_NS: Cell<u64> = const { Cell::new(0) };
@@ -1095,47 +1125,172 @@ pub(crate) fn advance_hle_render_task() {
     }
 }
 
-/// Poll or join one hardware-overlapped RDP task. Renderer execution owns no
-/// live guest borrow; only this emulation-thread completion path can validate
-/// payloads, mutate RDRAM, publish DPC state, or schedule DP.
-pub(crate) fn advance_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
-    let Some(mut pending) = ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take())
-    else {
-        return;
-    };
-    pending.note_join(cause);
-    let started = (cause != crate::RenderBatchJoinCause::ViVisibility
-        && PHASE_TIMING.with(Cell::get))
-    .then(std::time::Instant::now);
-    let result = poll_pending_raw_dpc_task_batch(pending, true);
-    if let Some(started) = started {
-        note_render_join_wait(cause, started.elapsed().as_nanos() as u64);
+/// One graphics task's raw-DPC batch running on the renderer worker, with
+/// the device-fabric retirement it must redeem before that deadline.
+pub(crate) struct ScheduledRawDpcTaskBatch {
+    pending: Option<PendingRawDpcTaskBatch>,
+    retirement: Option<fn64_runtime::DpcRetirementTicket>,
+    /// Device-fabric instant of the handoff, when the deadline was committed.
+    scheduled_at: fn64_runtime::EmulatedInstant,
+}
+
+impl ScheduledRawDpcTaskBatch {
+    fn deadline(&self) -> fn64_runtime::EmulatedInstant {
+        self.retirement
+            .as_ref()
+            .expect("scheduled raw-DPC batch missing retirement ticket")
+            .deadline()
     }
-    match result {
-        Ok(pending) => {
-            ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.replace(Some(pending)));
-        }
-        Err((full_sync, render_observation)) => {
-            complete_joined_render_batch(full_sync, render_observation);
+
+    fn into_parts(
+        mut self,
+    ) -> (
+        PendingRawDpcTaskBatch,
+        fn64_runtime::DpcRetirementTicket,
+        fn64_runtime::EmulatedInstant,
+    ) {
+        let pending = self
+            .pending
+            .take()
+            .expect("scheduled raw-DPC batch missing pending batch");
+        let retirement = self
+            .retirement
+            .take()
+            .expect("scheduled raw-DPC batch missing retirement ticket");
+        (pending, retirement, self.scheduled_at)
+    }
+}
+
+impl Drop for ScheduledRawDpcTaskBatch {
+    fn drop(&mut self) {
+        // On process exit or test unwind, cancel the fabric retirement BEFORE
+        // `pending`'s `LiveDpcTransaction` drops and calls `cancel_dpc_submission`
+        // (which traps loudly if a retirement ticket is still outstanding).
+        if let Some(ticket) = self.retirement.take() {
+            let _ = crate::pi::cancel_live_dpc_retirement(ticket);
         }
     }
 }
 
-/// Publication tail shared by the blocking and nonblocking join paths:
-/// schedule DP FullSync at the current emulated instant and seal the batch
-/// observation.
-fn complete_joined_render_batch(
-    full_sync: fn64_render::DpFullSyncStatus,
-    render_observation: Option<crate::render_observation::CompletedRenderBatchObservation>,
-) {
+/// Hand a just-dispatched graphics batch to the fabric and park it.
+///
+/// Called right after the task's SP completion is scheduled at
+/// `now + sp_steps.max(1)`. The batch retires at
+/// `now + clamp(estimate, sp + 1, vi_field_interval)`: the RDP cannot retire
+/// before the RSP finished producing its commands, and one batch never spans
+/// a whole VI field. Without a configured VI field there is no presentation
+/// period to bound, so the estimate stands. The handoff also completes
+/// command fetch, so a following RSP boot never waits on this batch.
+pub(crate) fn schedule_raw_dpc_task_batch(pending: PendingRawDpcTaskBatch, sp_steps: u64) {
+    let estimate = fn64_render::estimate_rdp_retirement_cycles(
+        fn64_render::RdpRetirementPolicyId::DEFAULT.model(),
+        &pending.retirement_workload(),
+    );
+    let floor = sp_steps
+        .max(1)
+        .checked_add(1)
+        .expect("raw-DPC retirement floor overflow");
+    let cap = with_host(|host| host.device_fabric.vi_field_interval())
+        .map_or(u64::MAX, fn64_runtime::Cycles::get)
+        .max(floor);
+    let latency = estimate.get().clamp(floor, cap);
+    let scheduled_at = with_host(|host| host.device_fabric.now());
+    let retirement = crate::pi::hand_off_live_dpc_batch(
+        pending.first_dpc_token(),
+        fn64_runtime::Cycles::new(latency),
+        pending.retirement_completion(),
+    )
+    .unwrap_or_else(|error| panic!("handing off raw-DPC task batch: {error}"));
+    let scheduled = ScheduledRawDpcTaskBatch {
+        pending: Some(pending),
+        retirement: Some(retirement),
+        scheduled_at,
+    };
+    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+        assert!(
+            cell.borrow().is_none(),
+            "a second threaded graphics task cannot overtake the outstanding RDP batch"
+        );
+        cell.replace(Some(scheduled));
+    });
+}
+
+/// The outstanding batch's deterministic retirement deadline, if any.
+pub(crate) fn async_retirement_deadline() -> Option<fn64_runtime::EmulatedInstant> {
+    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(ScheduledRawDpcTaskBatch::deadline)
+    })
+}
+
+/// Blocking join of the outstanding batch, then redemption of its retirement.
+///
+/// Renderer execution owns no live guest borrow; only this emulation-thread
+/// path validates payloads, mutates RDRAM, publishes DPC state, and redeems
+/// the fabric retirement. A `LaterGraphics` join first pulls the retirement
+/// in to the next cycle, because the later task's own handoff must queue
+/// behind it.
+///
+/// Interleaving closed here: the renderer worker finishes at an arbitrary
+/// host time while the emulation thread approaches the retirement deadline.
+/// The old VI-edge poll (`recv_timeout` with a wall-clock budget) let that
+/// race choose the guest cycle of DP completion -- two identical runs
+/// published FullSync for raw batch 37 at 175,008,727 or 175,517,175
+/// depending only on whether the worker beat the budget. Now the DP instant
+/// is fixed at handoff, joins happen only at that deadline or at a guest
+/// event (a later graphics task), and the join always blocks; worker speed
+/// changes host wall time, never guest time. Forced by the gated-worker tests
+/// in `xbus_fetch_fence` and `audio_priority_join` (worker finished early,
+/// finished 40,000 cycles later, and released only after this join began
+/// waiting).
+pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
+    let Some(scheduled) = ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take())
+    else {
+        return;
+    };
+    let (mut pending, mut retirement, scheduled_at) = scheduled.into_parts();
+    assert_ne!(
+        cause,
+        crate::RenderBatchJoinCause::ViVisibility,
+        "a VI edge before the retirement deadline presents the previous field instead of joining"
+    );
+    pending.note_join(cause);
+    let started = (cause == crate::RenderBatchJoinCause::RdpDeadline
+        || PHASE_TIMING.with(Cell::get))
+    .then(std::time::Instant::now);
+    let result = poll_pending_raw_dpc_task_batch(pending, true);
+    if let Some(started) = started {
+        let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if cause == crate::RenderBatchJoinCause::RdpDeadline {
+            RDP_DEADLINE_STALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            RDP_DEADLINE_STALL_NS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+        }
+        if PHASE_TIMING.with(Cell::get) {
+            note_render_join_wait(cause, elapsed);
+        }
+    }
+    let Err((full_sync, render_observation)) = result else {
+        unreachable!("a blocking raw-DPC join cannot leave the batch pending")
+    };
+    assert_eq!(
+        full_sync == fn64_render::DpFullSyncStatus::Reached,
+        retirement.completion() == fn64_runtime::DpcRetirementCompletion::FullSync,
+        "raw-DPC batch FullSync disagrees with the retirement it reserved at handoff"
+    );
+    if cause == crate::RenderBatchJoinCause::LaterGraphics {
+        with_host(|host| host.device_fabric.pull_in_dpc_retirement(&mut retirement))
+            .unwrap_or_else(|error| panic!("pulling in raw-DPC retirement: {error}"));
+    }
+    let deadline = retirement.deadline();
+    with_host(|host| host.device_fabric.redeem_dpc_retirement(retirement))
+        .unwrap_or_else(|error| panic!("redeeming raw-DPC retirement: {error}"));
     if full_sync == fn64_render::DpFullSyncStatus::Reached {
-        let schedule = crate::pi::start_live_dp_full_sync()
-            .unwrap_or_else(|error| panic!("threaded raw-DPC FullSync completion: {error}"));
         if let Some(observation) = render_observation.as_ref() {
-            crate::render_observation::install_render_batch_dp_schedule(
+            crate::render_observation::install_render_batch_dp_deadline(
                 observation.batch_id(),
-                crate::emulated_now(),
-                schedule,
+                scheduled_at,
+                deadline,
             );
         }
     }
@@ -1146,119 +1301,32 @@ fn complete_joined_render_batch(
     }
 }
 
-/// Nonblocking VI-edge join (audio-priority presentation): complete the
-/// pending batch only if its worker has ALREADY finished; otherwise leave it
-/// running and return `true` so the caller presents the previous field.
-///
-/// Blocking the pump at a VI edge to wait for the renderer stalls guest time
-/// itself -- including audio production, which starves the output ring during
-/// render-heavy scenes (measured: ~50k underrun sample slots per second).
-/// Hardware never has this coupling: a slow RDP delays only the game's own
-/// DP-completion wait, while VI keeps scanning the previous framebuffer. This
-/// path reproduces that: RDRAM still holds the prior completed frame (batch
-/// results commit only at join, on this thread), so the skipped join is a
-/// clean frame re-present, and DP FullSync is scheduled when the batch truly
-/// completes.
-pub(crate) fn try_advance_async_lle_render_task(cause: crate::RenderBatchJoinCause) -> bool {
-    let Some(mut pending) = ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take())
-    else {
-        return false;
-    };
-    let started = (cause != crate::RenderBatchJoinCause::ViVisibility
-        && PHASE_TIMING.with(Cell::get))
-    .then(std::time::Instant::now);
-    let prepared =
-        crate::task_dispatch::rsp_commit::poll_raw_dpc_worker_bounded(audio_priority_join_budget());
-    if let Some(started) = started {
-        note_render_join_wait(cause, started.elapsed().as_nanos() as u64);
-    }
-    let Some(prepared) = prepared else {
-        ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.replace(Some(pending)));
-        VI_JOIN_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return true;
-    };
-    pending.note_join(cause);
-    match crate::task_dispatch::rsp_commit::finish_prepared_raw_dpc_task_batch(pending, prepared) {
-        Ok(_) => unreachable!("a prepared raw-DPC worker result cannot remain pending"),
-        Err((full_sync, render_observation)) => {
-            complete_joined_render_batch(full_sync, render_observation);
-        }
-    }
-    false
+/// Blocking joins forced by a retirement deadline, and the host time they
+/// waited. Process-wide, always on: one pair per deadline join.
+static RDP_DEADLINE_STALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RDP_DEADLINE_STALL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(joins, nanoseconds)` spent blocking on the renderer at retirement
+/// deadlines.
+pub fn rdp_deadline_stall_stats() -> (u64, u64) {
+    (
+        RDP_DEADLINE_STALLS.load(std::sync::atomic::Ordering::Relaxed),
+        RDP_DEADLINE_STALL_NS.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
-/// The budget a host may install before the first VI edge, in milliseconds.
-///
-/// `0` means "nothing installed", which is why it is not a legal budget: a
-/// zero-millisecond join would skip unconditionally. An `AtomicU64` rather
-/// than a `OnceLock<u64>` so the setter is callable from a host that has
-/// already started other threads -- which the shell has, since its audio
-/// stream is playing by the time it resolves this.
-static INSTALLED_BUDGET_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Install the audio-priority VI join budget from a host's resolved
-/// configuration, in milliseconds.
-///
-/// Takes precedence over `FN64_AUDIO_PRIORITY_JOIN_BUDGET_MS`. This exists so
-/// a shell with a typed config surface (fn64-shell's `Knobs`) can supply the
-/// value directly instead of writing it back into the process environment for
-/// this module to read -- `setenv` racing a `getenv` on a live audio callback
-/// thread is a use-after-free, so the env round-trip was never safe once the
-/// host had spawned anything.
-///
-/// Must be called before the first VI edge; after that the budget is latched.
-/// A `0` is ignored (it is the "unset" sentinel, and a zero budget would mean
-/// "always skip").
-pub fn set_audio_priority_join_budget_ms(ms: u64) {
-    INSTALLED_BUDGET_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// How long a VI-edge join waits for the in-flight batch before skipping.
-/// Light scenes usually finish inside this budget (no visual change); heavy
-/// scenes exceed it and skip, keeping audio production unblocked.
-///
-/// Resolution order: a host-installed value (see
-/// [`set_audio_priority_join_budget_ms`]), then the 3ms default.
-///
-/// Task 2.2b deleted the `FN64_AUDIO_PRIORITY_JOIN_BUDGET_MS` arm that sat
-/// between them. The variable still works -- `fn64-shell` resolves it in its
-/// own `Knobs` (flag > `fn64.toml` > env compat > default) and installs the
-/// result through the setter above -- but this crate no longer reads it, so
-/// there is exactly one place that decides what the budget is, and a caller
-/// that is not the shell gets the documented default rather than whatever
-/// happened to be exported into the process.
-fn audio_priority_join_budget() -> std::time::Duration {
-    static BUDGET_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let ms = *BUDGET_MS.get_or_init(|| {
-        match INSTALLED_BUDGET_MS.load(std::sync::atomic::Ordering::Relaxed) {
-            0 => 3,
-            installed => installed,
-        }
-    });
-    std::time::Duration::from_millis(ms)
-}
-
-/// Skipped VI-edge joins under audio-priority presentation (each one is a
-/// re-presented field). Monotonic process-wide diagnostic counter.
+/// VI retraces that re-presented the previous field because a raw-DPC batch
+/// was still before its retirement deadline. Monotonic diagnostic counter.
 static VI_JOIN_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Name retained for heartbeat/parser compatibility; counts retraces that
+/// presented the previous field without joining (see [`VI_JOIN_SKIPS`]).
 pub fn audio_priority_vi_join_skips() -> u64 {
     VI_JOIN_SKIPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Host presentation policy: when enabled, a VI edge with an unfinished
-/// renderer worker re-presents the previous field instead of blocking guest
-/// time on the join. Default off -- gates, tests, and deterministic captures
-/// keep the strict join; the interactive shell opts in.
-static AUDIO_PRIORITY_VI_PRESENTATION: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_audio_priority_vi_presentation(enabled: bool) {
-    AUDIO_PRIORITY_VI_PRESENTATION.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn audio_priority_vi_presentation() -> bool {
-    AUDIO_PRIORITY_VI_PRESENTATION.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn note_vi_join_skip() {
+    VI_JOIN_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Task 6.2 Step 1: classify the join about to happen, without disturbing it.
@@ -1279,13 +1347,15 @@ fn note_render_join_census(
     // extent by the same factor.
     let rdram_bytes = u32::try_from(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE).unwrap_or(u32::MAX);
     ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
-        if let Some(pending) = cell.borrow().as_ref() {
-            crate::task_dispatch::render_join_census::note_join(
-                header,
-                pending.census_command_words(),
-                rdram_bytes,
-                cause,
-            );
+        if let Some(scheduled) = cell.borrow().as_ref() {
+            if let Some(pending) = scheduled.pending.as_ref() {
+                crate::task_dispatch::render_join_census::note_join(
+                    header,
+                    pending.census_command_words(),
+                    rdram_bytes,
+                    cause,
+                );
+            }
         }
     });
 }
@@ -1529,6 +1599,10 @@ pub struct PhaseTiming {
     pub render_join_wait_later_graphics_and_dmem_dependency_ns: u64,
     pub render_join_later_graphics_and_dmem_dependency_waits: u64,
     pub render_join_wait_max_ns: u64,
+    /// Retirement-deadline joins; outside `executor_ns` and excluded from the
+    /// non-VI totals above.
+    pub render_join_wait_rdp_deadline_ns: u64,
+    pub render_join_rdp_deadline_waits: u64,
     /// Wall time on the worker thread; it overlaps pump wall time and is not
     /// part of the phase-counter closure tree.
     pub render_batch_worker_ns: u64,
@@ -1674,6 +1748,8 @@ pub fn phase_timing() -> PhaseTiming {
         render_join_later_graphics_and_dmem_dependency_waits:
             RENDER_JOIN_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_WAITS.with(Cell::get),
         render_join_wait_max_ns: RENDER_JOIN_WAIT_MAX_NS.with(|max| max.replace(0)),
+        render_join_wait_rdp_deadline_ns: RENDER_JOIN_WAIT_RDP_DEADLINE_NS.with(Cell::get),
+        render_join_rdp_deadline_waits: RENDER_JOIN_RDP_DEADLINE_WAITS.with(Cell::get),
         render_batch_worker_ns: worker.wall_ns,
         render_batch_worker_cpu_ns: worker.cpu_ns,
         render_batch_worker_cpu_missing: worker.missing_cpu_batches,
@@ -1728,6 +1804,11 @@ pub(crate) fn note_executor_split(
 /// `PHASE_TIMING` before taking the clock, so this helper is only reached on
 /// armed runs.
 fn note_render_join_wait(cause: crate::RenderBatchJoinCause, elapsed: u64) {
+    if cause == crate::RenderBatchJoinCause::RdpDeadline {
+        RENDER_JOIN_WAIT_RDP_DEADLINE_NS.with(|total| total.set(total.get().saturating_add(elapsed)));
+        RENDER_JOIN_RDP_DEADLINE_WAITS.with(|calls| calls.set(calls.get().saturating_add(1)));
+        return;
+    }
     RENDER_JOIN_WAIT_NS.with(|total| total.set(total.get().saturating_add(elapsed)));
     RENDER_JOIN_WAITS.with(|calls| calls.set(calls.get().saturating_add(1)));
     RENDER_JOIN_WAIT_MAX_NS.with(|max| max.set(max.get().max(elapsed)));
@@ -1747,6 +1828,9 @@ fn note_render_join_wait(cause: crate::RenderBatchJoinCause, elapsed: u64) {
             &RENDER_JOIN_WAIT_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_NS,
             &RENDER_JOIN_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_WAITS,
         ),
+        crate::RenderBatchJoinCause::RdpDeadline => {
+            unreachable!("retirement-deadline joins are accounted above")
+        }
     };
     ns.with(|total| total.set(total.get().saturating_add(elapsed)));
     waits.with(|calls| calls.set(calls.get().saturating_add(1)));
@@ -2126,7 +2210,12 @@ pub fn take_process_exit_render_batch_incomplete_observation(
     crate::render_observation::record_process_exit_pending_render_batch_dp(crate::emulated_now());
     ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
         let mut pending = cell.borrow_mut();
-        let observation = pending.as_mut()?.render_observation.take()?;
+        let observation = pending
+            .as_mut()?
+            .pending
+            .as_mut()?
+            .render_observation
+            .take()?;
         // Exact terminal interleaving: consume only the diagnostic metadata.
         // The continuation and renderer worker remain untouched; polling here
         // could publish guest writes or device completion solely for tracing.
@@ -2166,6 +2255,7 @@ pub fn take_process_exit_guest_task_observations() -> Vec<crate::GuestTaskObserv
         if let Some(observation) = cell
             .borrow_mut()
             .as_mut()
+            .and_then(|scheduled| scheduled.pending.as_mut())
             .and_then(PendingRawDpcTaskBatch::take_process_exit_guest_task_observation)
         {
             observations.push(observation);
@@ -2807,30 +2897,25 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
     let o = task_addr.offset() as usize;
     let header = loaded.header;
     let is_gfx = header.task_type == M_GFXTASK;
-    let later_graphics = is_gfx && async_lle_render_pending();
-    let dmem_dependency = live_rspboot_waits_for_async_dmem_dpc();
-    if later_graphics || dmem_dependency {
-        // Interleavings closed here: a later graphics task cannot overtake
-        // the prior batch's sole renderer authority, and an RSP boot cannot
-        // synchronously spin while that batch still consumes its shared DMEM
-        // command buffer. Hardware makes the latter boot poll XBUS DMA_BUSY;
-        // joining the same typed DP owner releases that exact dependency.
-        let cause = match (later_graphics, dmem_dependency) {
-            (true, true) => crate::RenderBatchJoinCause::LaterGraphicsAndDmemDependency,
-            (true, false) => crate::RenderBatchJoinCause::LaterGraphics,
-            (false, true) => crate::RenderBatchJoinCause::DmemDependency,
-            (false, false) => unreachable!("join predicate was checked above"),
-        };
-        // Task 6.2 Step 1 (instrumentation only, no behavior change): record
-        // whether this join's next-task inputs actually share a byte with the
-        // in-flight batch's declared ranges. Tagged by `cause` because only
-        // `LaterGraphics` is an RDRAM question: a `DmemDependency` join is
-        // about the shared DMEM command buffer, so an RDRAM-disjoint verdict
-        // is NOT evidence that one is skippable. Zero cost unless
-        // `FN64_RENDER_JOIN_CENSUS=1`.
+    if is_gfx && async_lle_render_pending() {
+        // Interleaving closed here: a later graphics task cannot overtake the
+        // prior batch's sole renderer authority. The join pulls that batch's
+        // retirement in to the next cycle so this task's own handoff queues
+        // behind it.
+        let cause = crate::RenderBatchJoinCause::LaterGraphics;
+        // Task 6.2 Step 1 (instrumentation only): record whether this join's
+        // next-task inputs share a byte with the in-flight batch's declared
+        // ranges. Zero cost unless `FN64_RENDER_JOIN_CENSUS=1`.
         note_render_join_census(&header, cause);
-        advance_async_lle_render_task(cause);
+        join_async_lle_render_task(cause);
     }
+    // Handoff clears DMA_BUSY for every batch, so an RSP boot polling the
+    // XBUS fetch fence never waits on graphics. A set fence here means a
+    // regression would make audio wait on the renderer: trap instead.
+    assert!(
+        !live_rspboot_waits_for_async_dmem_dpc(),
+        "osSpTaskStartGo_recomp: an RSP boot would wait on an in-flight graphics batch's DMEM fetch"
+    );
     let audio_policy = (header.task_type == M_AUDTASK)
         .then(|| require_audio_task_execution_policy(task_addr, &header));
     if header.task_type == M_AUDTASK {
@@ -2981,20 +3066,15 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
             )
         };
         if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
+            let sp_steps = pre_ucode_steps.saturating_add(lle.steps);
             crate::pi::start_live_rcp_task_with_latency(
                 fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-                pre_ucode_steps.saturating_add(lle.steps),
+                sp_steps,
             )
             .unwrap_or_else(|error| {
                 panic!("osSpTaskStartGo_recomp threaded gfx SP completion: {error}")
             });
-            ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
-                assert!(
-                    cell.borrow().is_none(),
-                    "a second threaded graphics task cannot overtake the outstanding RDP batch"
-                );
-                cell.replace(Some(pending));
-            });
+            schedule_raw_dpc_task_batch(pending, sp_steps);
             retire_rsp_task_lineage_after_synchronous_result(
                 task_addr,
                 "threaded gfx RSP completion",
@@ -3147,22 +3227,17 @@ pub unsafe extern "C" fn osSpTaskStartGo_recomp(rdram: *mut u8, ctx: *mut Recomp
                     )
                 };
                 if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
+                    let sp_steps = pre_ucode_steps.saturating_add(lle.steps);
                     crate::pi::start_live_rcp_task_with_latency(
                         fn64_runtime::RcpTaskCompletionPlan::SpOnly,
-                        pre_ucode_steps.saturating_add(lle.steps),
+                        sp_steps,
                     )
                     .unwrap_or_else(|error| {
                         panic!(
                             "osSpTaskStartGo_recomp threaded gfx fallback SP completion: {error}"
                         )
                     });
-                    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
-                        assert!(
-                            cell.borrow().is_none(),
-                            "a second threaded graphics task cannot overtake the outstanding RDP batch"
-                        );
-                        cell.replace(Some(pending));
-                    });
+                    schedule_raw_dpc_task_batch(pending, sp_steps);
                     retire_rsp_task_lineage_after_synchronous_result(
                         task_addr,
                         "threaded gfx fallback RSP completion",

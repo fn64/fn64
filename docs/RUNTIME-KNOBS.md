@@ -2,14 +2,13 @@
 <!-- Classification source of truth: docs/knobs.toml -->
 # Runtime knob registry
 
-288 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+287 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
 | fn64-abi | `FN64_ABI_RUN_ABORT_CHECK` | `crates/fn64-abi/src/dispatch.rs` | 6 | runtime | diagnostic | Test/harness-only abort-mode instrumentation for ABI run(); toggled by test_support and pi/tests, but the read site itself lives in non-test dispatch/thread code. |
 | fn64-abi | `FN64_ABSENT_N64DD` | `crates/fn64-abi/src/pi/timing.rs` | 2 | runtime | diagnostic | PI timing model A/B: forces the absent-64DD timing branch for measurement. |
 | fn64-abi | `FN64_ACTIVATION_CENSUS` | `crates/fn64-abi/src/recompiled/snapshots.rs` | 2 | runtime | diagnostic | Census of AOT/generation activation events. |
-| fn64-abi | `FN64_AUDIO_PRIORITY_JOIN_BUDGET_MS` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 4 | unknown | diagnostic | Tunes the audio-priority bounded VI join budget; perf-tuning knob, not a player setting. Since task 2.2b fn64-abi no longer reads it: fn64-shell resolves it (--audio-priority-join-budget-ms > fn64.toml > this variable > 3ms) and installs the result through set_audio_priority_join_budget_ms, so it is read at exactly one place. |
 | fn64-abi | `FN64_AUDIO_TASK_DUMP_COUNT` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 2 | unknown | diagnostic | How many audio tasks the one-shot dump captures. |
 | fn64-abi | `FN64_AUDIO_TASK_DUMP_DIR` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 2 | runtime | diagnostic | Output directory for the audio-task dump. |
 | fn64-abi | `FN64_AUDIO_TASK_DUMP_SKIP` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 2 | unknown | diagnostic | Skip count before the audio-task dump starts capturing. |
@@ -33,7 +32,6 @@
 | fn64-abi | `FN64_DUMP_AUDIO_TASK` | `crates/fn64-abi/src/task_dispatch/rsp_commit/audio_task.rs` | 5 | runtime | diagnostic | Dumps decoded audio-task structures. |
 | fn64-abi | `FN64_DUMP_AUDIO_TASK_INDEX` | `crates/fn64-abi/src/task_dispatch/rsp_commit/audio_task.rs` | 3 | runtime | diagnostic | Selects which audio task index to dump. |
 | fn64-abi | `FN64_EXECUTOR_SPLIT` | `crates/fn64-abi/src/counter_tree.rs` | 32 | runtime | diagnostic | Enables the coroutine-executor split instrumentation/Cell used by task_dispatch lifecycle timing. |
-| fn64-abi | `FN64_EXPERIMENT_EARLY_DMA_IDLE` | `crates/fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs` | 1 | runtime | diagnostic | Named 'experiment' in its own doc comment: opt-in A/B for the immutable-worker-handoff DMA-idle path. |
 | fn64-abi | `FN64_FAST_MUTATION_JOURNAL` | `crates/fn64-abi/src/recompiled/live_program.rs` | 3 | runtime | diagnostic | Enables the fast mutation-journal instrumentation path. |
 | fn64-abi | `FN64_FRAME_CENSUS` | `crates/fn64-abi/src/frame_census/mod.rs` | 12 | unknown | diagnostic | Top-level frame census gate; see also FN64_PROFILE. |
 | fn64-abi | `FN64_FRAME_CENSUS_POPULATIONS` | `crates/fn64-abi/src/frame_census/mod.rs` | 11 | unknown | diagnostic | Population breakdown for the frame census. |
@@ -239,7 +237,7 @@
 | fn64-render-wgpu | `FN64_INCREMENTAL_TEXTURE_PLANES` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 2 | runtime | diagnostic | A/B control for incremental texture-plane upload. |
 | fn64-render-wgpu | `FN64_MOVE_COLOR_ACCUMULATOR` | `crates/fn64-render-wgpu/src/production/color.rs` | 3 | runtime | diagnostic | Defaults-on A/B control for the moved color-accumulator implementation; strict 0/1 with a panic on any other value. |
 | fn64-render-wgpu | `FN64_OWN_COLOR_COMMAND_INPUT` | `crates/fn64-render-wgpu/src/production/color.rs` | 2 | runtime | diagnostic | A/B control for the own-color command-input path. |
-| fn64-render-wgpu | `FN64_PARALLEL_RASTER` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 4 | runtime | diagnostic | A/B control enabling parallel CPU rasterization. |
+| fn64-render-wgpu | `FN64_PARALLEL_RASTER` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 6 | runtime | diagnostic | A/B control enabling parallel CPU rasterization. |
 | fn64-render-wgpu | `FN64_PARALLEL_VI_DITHER` | `crates/fn64-render-wgpu/src/vi_scanout.rs` | 4 | runtime | diagnostic | A/B control for parallel VI-dither. |
 | fn64-render-wgpu | `FN64_PREPARED_TRIANGLE_COMBINER` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 2 | runtime | diagnostic | A/B control for the prepared-triangle combiner path. |
 | fn64-render-wgpu | `FN64_RAW_DPC_EXEC_CENSUS` | `crates/fn64-render-wgpu/src/production/census.rs` | 2 | runtime | diagnostic | Census of raw-DPC execution events. |
@@ -263,7 +261,8 @@
 | fn64-runtime | `FN64_DEBUG_SEND` | `crates/fn64-runtime/src/diagnostics.rs` | 2 | runtime | diagnostic | fn64-runtime debug logging of MMIO/queue sends. |
 | fn64-runtime | `FN64_EXECUTOR_YIELD_CENSUS` | `crates/fn64-runtime/src/executor_census.rs` | 2 | unknown | diagnostic | Census of executor yield points. |
 | fn64-shell | `FN64_APP_TITLE` | `crates/fn64-shell/src/app_identity.rs` | 1 | build-time | build-time | Build-time display title override for the linked game window, generated icon and app bundle. Without an override, the shell reads the title from the validated ROM. |
-| fn64-shell | `FN64_AUDIO_PRIORITY` | `crates/fn64-shell/src/cli.rs` | 5 | unknown | user | Enables audio-priority scheduling in the shell; a player/porter-facing runtime setting. |
+| fn64-shell | `FN64_AUDIO_PRIORITY` | `crates/fn64-shell/src/cli.rs` | 5 | unknown | user | Retained for command-line and fn64.toml compatibility only; selects nothing. A VI edge before a raw-DPC retirement deadline always re-presents the previous field (fn64-abi task_dispatch module doc). |
+| fn64-shell | `FN64_AUDIO_PRIORITY_JOIN_BUDGET_MS` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Retained for command-line and fn64.toml compatibility only: fn64-shell still resolves it (--audio-priority-join-budget-ms > fn64.toml > this variable) but only prints that it is ignored. Raw-DPC retirement is a deterministic emulated deadline with no host join budget (fn64-abi task_dispatch module doc). |
 | fn64-shell | `FN64_AUDIO_UNDERRUN_SEQ` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 4 | unknown | diagnostic | Census-aligned host audio underrun rows (requires FN64_PUMP_CENSUS=1); keeps the ordinary enhanced presentation path. |
 | fn64-shell | `FN64_AV_SYNC_CUE_ID` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Names one AV-sync cue for correlation with a capture. |
 | fn64-shell | `FN64_AV_SYNC_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 1 | unknown | diagnostic | Dumps frames around an AV-sync cue. |

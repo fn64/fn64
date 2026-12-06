@@ -1481,6 +1481,7 @@ fn try_encode_device_component(
             ScheduledDeviceEventKind::Vi => 4,
             ScheduledDeviceEventKind::Sp => 5,
             ScheduledDeviceEventKind::Dp => 6,
+            ScheduledDeviceEventKind::DpcRetire => 8,
         });
     }
     push_u64(&mut out, snapshot.next_event_sequence);

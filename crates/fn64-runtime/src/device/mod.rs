@@ -21,7 +21,7 @@
 //! deterministic policy here uses eight setup cycles plus one cycle per
 //! 64-bit beat and does not claim bus-cycle accuracy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use crate::mmio::{AI_STATUS_BUSY, AI_STATUS_ENABLED, AI_STATUS_FULL};
@@ -951,6 +951,21 @@ pub enum DeviceFault {
     },
     #[error("DPC transaction completion without a pending submission")]
     NoPendingDpcSubmission,
+    /// A second DPC batch handoff, or a submission cancel, while a handed-off
+    /// batch's retirement is still unredeemed; or a handoff whose deadline
+    /// would precede an already scheduled retirement.
+    #[error("a handed-off DPC batch retirement is still outstanding")]
+    DpcRetirementOutstanding,
+    /// Device time reached a handed-off batch's retirement deadline before
+    /// the host joined the renderer and redeemed its ticket.
+    #[error("DPC batch retirement at {deadline:?} was reached before its renderer join")]
+    DpcRetirementUnjoined { deadline: crate::EmulatedInstant },
+    /// A ticket names no scheduled retirement.
+    #[error("DPC retirement token {token} is not scheduled")]
+    UnknownDpcRetirement { token: u64 },
+    /// Redemption while a batch member transaction is still uncommitted.
+    #[error("DPC retirement redeemed while a batch member transaction is still pending")]
+    DpcRetirementMembersUncommitted,
     #[error(
         "DPC transaction token {received_token} does not own pending token {pending_token}"
     )]
@@ -1092,6 +1107,7 @@ pub(crate) enum DeviceEvent {
     Vi { token: u64 },
     Sp { token: u64 },
     Dp { token: u64 },
+    DpcRetire { token: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1104,6 +1120,78 @@ pub enum ScheduledDeviceEventKind {
     Vi,
     Sp,
     Dp,
+    DpcRetire,
+}
+
+/// What retiring a handed-off DPC batch makes guest-visible at its deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DpcRetirementCompletion {
+    /// The batch reached SYNC_FULL: the deadline raises MI-DP and the batch
+    /// holds the sole DP completion slot (`pending_dp`) until then.
+    FullSync,
+    /// No SYNC_FULL: the deadline only ends the batch's emulated execution.
+    NoInterrupt,
+}
+
+/// One scheduled DPC batch retirement in the device fabric.
+///
+/// `redeemed` records that the host joined the renderer and committed every
+/// member before the deadline; an unredeemed retirement whose deadline is due
+/// is a loud fault, never a silent late completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingDpcRetirement {
+    pub(crate) token: u64,
+    pub(crate) deadline: crate::EmulatedInstant,
+    pub(crate) completion: DpcRetirementCompletion,
+    pub(crate) redeemed: bool,
+}
+
+impl PendingDpcRetirement {
+    pub const fn token(self) -> u64 {
+        self.token
+    }
+
+    pub const fn deadline(self) -> crate::EmulatedInstant {
+        self.deadline
+    }
+
+    pub const fn completion(self) -> DpcRetirementCompletion {
+        self.completion
+    }
+
+    pub const fn redeemed(self) -> bool {
+        self.redeemed
+    }
+}
+
+/// Sole host-side authority over one outstanding DPC batch retirement.
+///
+/// Move-only: no `Clone`, no public constructor. It is minted only by
+/// [`DeviceFabric::hand_off_dpc_batch`] and consumed only by
+/// [`DeviceFabric::redeem_dpc_retirement`] or
+/// [`DeviceFabric::cancel_dpc_retirement`]. Dropping it leaves the fabric
+/// retirement unredeemed, so advancing time to its deadline faults with
+/// [`DeviceFault::DpcRetirementUnjoined`].
+#[must_use = "an outstanding DPC retirement must be redeemed or cancelled before its deadline"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct DpcRetirementTicket {
+    pub(crate) token: u64,
+    pub(crate) deadline: crate::EmulatedInstant,
+    pub(crate) completion: DpcRetirementCompletion,
+}
+
+impl DpcRetirementTicket {
+    pub const fn token(&self) -> u64 {
+        self.token
+    }
+
+    pub const fn deadline(&self) -> crate::EmulatedInstant {
+        self.deadline
+    }
+
+    pub const fn completion(&self) -> DpcRetirementCompletion {
+        self.completion
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

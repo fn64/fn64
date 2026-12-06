@@ -447,6 +447,39 @@ impl ExactValidatedRawDpcPlan {
         self.journal_identity
     }
 
+    /// Bytes this plan declared as color-image writes: every `RenderTarget`
+    /// write access on a `ColorFramebuffer` RDRAM region, counted once per
+    /// access (a texture rectangle's two triangle halves share one span).
+    ///
+    /// Raw triangles push zero accesses (see [`RdpTriangleCommand`]), so
+    /// their pixels are absent here; callers costing a batch must charge
+    /// triangles structurally rather than read this as total RDP writes.
+    pub(crate) fn declared_color_write_bytes(&self) -> u64 {
+        self.accesses
+            .iter()
+            .filter(|access| {
+                access.purpose() == AccessPurpose::RenderTarget
+                    && matches!(
+                        access.region(),
+                        fn64_render_ir::ResourceRegion::Rdram {
+                            resource: fn64_render_ir::RdramResource::ColorFramebuffer,
+                            ..
+                        }
+                    )
+            })
+            .map(|access| u64::from(access.region().declared_bytes()))
+            .sum()
+    }
+
+    /// Bytes this plan declared as TMEM load destinations.
+    pub(crate) fn declared_tmem_load_bytes(&self) -> u64 {
+        self.accesses
+            .iter()
+            .filter(|access| access.purpose() == AccessPurpose::TmemLoadDestination)
+            .map(|access| u64::from(access.region().declared_bytes()))
+            .sum()
+    }
+
     /// Lend every semantic command, then every resource access, to
     /// `visitor`. Order matches construction order; no field is moved.
     /// Generic over `V: ExactRawDpcPlanVisitor`, monomorphized per

@@ -3,43 +3,34 @@
 //! lifecycle. Split into concern submodules; items are re-exported here so
 //! `crate::task_dispatch::X` and cross-submodule `use super::*` both resolve.
 //!
-//! # The audio-priority bounded VI join
+//! # Raw-DPC retirement: one deterministic deadline
 //!
-//! One contract in here is load-bearing enough to name. Under audio-priority
-//! presentation ([`set_audio_priority_vi_presentation`]) a VI edge that finds
-//! the raw-DPC renderer worker still running does **not** block on it:
+//! A graphics task's raw-DPC batch runs on the `fn64-rdp` worker while guest
+//! time continues. Its guest-visible completion never depends on when that
+//! worker finishes:
 //!
-//! 1. [`try_advance_async_lle_render_task`] waits at most
-//!    `audio_priority_join_budget()` -- the host-installed
-//!    [`set_audio_priority_join_budget_ms`], else 3ms -- for the worker,
-//!    through `ThreadedRenderBackend::poll_raw_dpc_task_batch_bounded`'s
-//!    `recv_timeout`.
-//! 2. On timeout it leaves the batch running, increments `VI_JOIN_SKIPS`
-//!    (readable as [`audio_priority_vi_join_skips`]), and returns `true`.
-//! 3. `present_render_backend` then takes its early return, so
-//!    `RenderBackend::present` is never called for that retrace and no new
-//!    `PresentedSourceFieldGeneration` is minted: the host keeps displaying
-//!    the field it already owns. RDRAM still holds the prior completed frame
-//!    (batch results commit only at the join, on this thread), so the skipped
-//!    join is a clean frame re-present rather than a tear.
+//! 1. Right after the task's SP completion is scheduled,
+//!    [`schedule_raw_dpc_task_batch`] hands the batch to the device fabric.
+//!    Command fetch completes at once (DMA_BUSY clears, CURRENT = END), so
+//!    an RSP boot -- audio included -- never waits on graphics; a fence still
+//!    set at `osSpTaskStartGo_recomp` is a loud trap. The fabric schedules a
+//!    `DpcRetire` event at `now + clamp(estimate, sp + 1, vi_field)`, where
+//!    the estimate is `fn64_render::RdpCostModel::COMPATIBILITY_V1`
+//!    (compatibility policy, not silicon timing), and returns a move-only
+//!    `DpcRetirementTicket`.
+//! 2. The batch is joined (blocking) and its ticket redeemed only when
+//!    that deadline is the next scheduler boundary (`RdpDeadline`), or when a
+//!    later graphics task starts (`LaterGraphics`, which first pulls the
+//!    retirement in to `now + 1`). Reaching the deadline unredeemed is a
+//!    `DeviceFault::DpcRetirementUnjoined` trap.
+//! 3. A VI edge before the deadline does not join: `present_render_backend`
+//!    returns early, RDRAM still holds the previous completed frame, and the
+//!    host keeps the field it already owns ([`audio_priority_vi_join_skips`]
+//!    counts these retraces).
 //!
-//! Why it exists: blocking the pump at a VI edge stalls guest time itself,
-//! including audio production, which starved the output ring during
-//! render-heavy scenes (~50k underrun sample slots per second). Hardware has
-//! no such coupling -- a slow RDP delays only the game's own DP-completion
-//! wait while VI keeps scanning the previous framebuffer.
-//!
-//! Note that the counter and the re-present live in **different functions**:
-//! the increment is in `lifecycle.rs`, the re-present is the early return in
-//! `setup.rs`'s `present_render_backend`.
-//!
-//! The contract is pinned end to end by
-//! `tests::raw_dpc_session_integration::audio_priority_join`, whose two tests
-//! drive the real threaded worker and the real production retrace path:
-//! `a_vi_edge_whose_renderer_has_not_replied_skips_within_budget_and_re_presents`
-//! (bounded, one skip, byte-identical field) and
-//! `a_vi_edge_whose_renderer_replied_in_budget_joins_with_no_skip_and_presents_the_new_field`
-//! (zero skips, a strictly later field generation).
+//! There is no wall-clock budget anywhere on this path. The forced
+//! interleavings live in `tests::raw_dpc_session_integration::{xbus_fetch_fence,
+//! audio_priority_join}`.
 
 use super::*;
 use sha2::{Digest, Sha256};

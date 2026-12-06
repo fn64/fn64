@@ -1,128 +1,43 @@
-//! The audio-priority bounded VI join contract, named.
+//! The raw-DPC retirement deadline against a renderer worker that has not
+//! replied: guest time, presentation, and audio-side RSP work proceed on the
+//! guest clock alone.
 //!
-//! The 2026-08-31 fix made the VI-edge join **nonblocking under
-//! audio-priority presentation**: `try_advance_async_lle_render_task` waits
-//! at most `audio_priority_join_budget()` for the in-flight raw-DPC worker,
-//! and on timeout leaves the batch running, counts one `VI_JOIN_SKIPS`, and
-//! returns `true` so `present_render_backend` re-presents the previous
-//! field instead of stalling guest time -- and with it audio production --
-//! on the renderer.
-//!
-//! Before this module `rg 'vi_join|audio_priority'` matched no test in this
-//! crate at all: the load-bearing behavior had a mechanism, a counter, and a
-//! knob, but nothing that would notice if any of the three stopped working.
+//! Before the deadline policy, a VI edge polled the worker with a wall-clock
+//! `recv_timeout` budget and, on timeout, re-presented the previous field.
+//! That kept audio flowing but let host speed choose the guest cycle at which
+//! DP completed. Now the batch's retirement instant is fixed at handoff
+//! (`schedule_raw_dpc_task_batch`), a VI edge before it re-presents without
+//! touching the worker at all, and the only join before the deadline is a
+//! later graphics task's.
 //!
 //! **These tests drive the real path, not a model of it.** The backend is a
 //! genuine `fn64_render_wgpu::WgpuBackend` registered through the production
 //! `set_threaded_render_backend`, so `execute_raw_dpc_task_batch` really runs
-//! on the real dedicated `fn64-rdp` worker thread and the join really goes
-//! through `ThreadedRenderBackend::poll_raw_dpc_task_batch_bounded`'s
-//! `recv_timeout`. The only test-owned part is a `GatedRawDpcBackend`
-//! wrapper that makes the worker's own `execute_raw_dpc_task_batch` block on
-//! a barrier, which is how a test creates the "worker has not replied yet"
-//! condition without needing a genuinely slow GPU. That is the same
-//! technique `lifecycle.rs`'s own `DeferredWriteBackend` tests use.
+//! on the dedicated `fn64-rdp` worker thread, and guest time moves only
+//! through `advance_virtual_time` (the host's `commit_time_target`). The only
+//! test-owned part is `GatedRawDpcBackend`, which makes the worker block on a
+//! channel until the test releases it. Every interleaving is therefore
+//! forced: no assertion depends on host wall time.
 //!
-//! ## Two contract facts these tests pin, both of which are easy to get
-//! wrong from the brief's one-line description
-//!
-//! 1. **The skip counter and the re-present live in different functions.**
-//!    `VI_JOIN_SKIPS` increments inside
-//!    `task_dispatch::try_advance_async_lle_render_task` (lifecycle.rs). The
-//!    re-present is *not* there: it is the early `return` at the top of
-//!    `task_dispatch::present_render_backend`, which bails out whenever
-//!    `audio_priority_vi_presentation() && async_lle_render_pending()`. So a
-//!    skipped join is observed as **`RenderBackend::present` never being
-//!    called at all** for that retrace.
-//!
-//! 2. **"The previous field is re-presented" therefore means no new field is
-//!    minted.** `present_render_backend` mints a fresh
-//!    `PresentedSourceFieldGeneration` only after a successful backend
-//!    `present`. Taking the early return skips that entirely, so
-//!    `take_presented_source_field()` yields `None` and the host window keeps
-//!    displaying the RGBA bytes it already owns. The "same digest" the brief
-//!    asks for is thus asserted as *the field bytes the host still holds are
-//!    unchanged, because no new ones were produced* -- and, independently,
-//!    that guest RDRAM at the framebuffer still holds the prior completed
-//!    frame, which is the reason a re-present is a clean frame rather than a
-//!    tear.
-//!
-//! ## Timing assertions and flake risk
-//!
-//! Test 1 asserts an **upper** bound on how long the VI edge takes: the
-//! installed budget plus generous slack. An upper bound can only flake if
-//! the machine descheduled the thread for longer than the slack, so the
-//! slack is deliberately many times the budget (see `TIMEOUT_SLACK_MS`).
-//! The
-//! assertion that actually carries the contract is the skip count, which is
-//! exact and timing-independent given a worker held on a barrier: the worker
-//! provably cannot reply, so `recv_timeout` provably times out.
-//!
-//! Test 2 makes **no** upper-bound timing assertion at all. It releases the
-//! worker before the join and asserts zero skips, which is the correct
-//! statement -- asserting that a real GPU batch finishes inside a few
-//! milliseconds would be a genuine flake, and is not what the contract says.
-//!
-//! ## Budget installation and process scope
-//!
-//! `INSTALLED_BUDGET_MS` is a process-global `AtomicU64` and
-//! `audio_priority_join_budget()` latches its value into a `OnceLock` at the
-//! first join. Under nextest -- this workspace's authoritative gate, one
-//! process per test (`.config/nextest.toml`) -- each test therefore gets its
-//! own fresh statics and cannot disturb any other. To stay correct under a
-//! shared-process `cargo test` as well, these tests never assume a
-//! particular latched budget: test 1 reads the budget back through the
-//! elapsed bound it asserts (which holds for the 3ms default and for any
-//! installed value up to `MAX_TOLERATED_BUDGET_MS`), and both tests compare
-//! **deltas** of `audio_priority_vi_join_skips()` rather than absolute
-//! values. `AUDIO_PRIORITY_VI_PRESENTATION` is a plain flag with no latch,
-//! so each test restores it in teardown.
+//! A regression that joined at a VI edge would deadlock on the held gate, so
+//! those advances arm `forbid_blocking_join`, which turns that join into a
+//! named panic instead of a hang.
 
 use super::*;
 
-/// The budget these tests install. Small enough that test 1 is fast, large
-/// enough that it is not confusable with zero (which is the "unset"
-/// sentinel `set_audio_priority_join_budget_ms` deliberately ignores).
-const TEST_BUDGET_MS: u64 = 5;
-
-/// The largest budget this file's elapsed assertion tolerates. If a shared
-/// process latched some other budget first, an elapsed time under this bound
-/// still proves the join was *bounded* -- which is the contract -- rather
-/// than proving the exact number, which the latch may not let us choose.
-const MAX_TOLERATED_BUDGET_MS: u64 = 50;
-
-/// Slack over the budget for the elapsed upper bound. Deliberately large
-/// relative to the budget: this is a scheduler-noise allowance on a
-/// contended CI box, not a precision measurement. The contract being tested
-/// is "bounded, not unbounded", and an unbounded join would block until the
-/// worker was released -- which in test 1 is *after* the assertion, so a
-/// regression fails by deadlock or by an elapsed time far beyond any slack,
-/// never by a few milliseconds of jitter.
-const TIMEOUT_SLACK_MS: u64 = 250;
-
-/// The budget test 2 installs. Large on purpose: that test's claim is "a
-/// reply that arrives inside the budget is joined, not skipped", so the
-/// budget must comfortably cover the microseconds between the worker
-/// finishing its batch body and its completion landing in the channel.
-/// Making it generous removes a race; it does not weaken the claim, because
-/// the reply genuinely does arrive inside it.
-///
-/// Installing a *different* budget here than test 1 relies on nextest's
-/// one-process-per-test model (`.config/nextest.toml`), under which
-/// `audio_priority_join_budget()`'s `OnceLock` latch is per test. Under a
-/// shared-process `cargo test` whichever test joins first would latch its
-/// value for both -- which is why test 1's elapsed bound tolerates any
-/// budget up to `MAX_TOLERATED_BUDGET_MS` and both tests assert skip
-/// *deltas* rather than absolute counts, so the pair still passes in either
-/// order and in either runner.
-const JOINED_BUDGET_MS: u64 = 30;
+/// RSP steps charged to the gated graphics task by the deadline tests. Large
+/// enough that the
+/// retirement floor (`sp_steps + 1`) dominates the fixture's workload
+/// estimate, so every deadline below is exactly `handoff + SP_STEPS + 1`, and
+/// larger than the 40,000-cycle late-worker case.
+pub(super) const SP_STEPS: u64 = 100_000;
 
 /// A `FullBackend` that delegates every method to a real `WgpuBackend` and
 /// changes exactly one thing: `execute_raw_dpc_task_batch` blocks on a
 /// channel until the test releases it.
 ///
 /// This is how a test manufactures the "renderer worker has not replied yet"
-/// state that the audio-priority join exists to handle. Nothing else is
+/// state at a chosen guest instant. Nothing else is
 /// faked -- the batch really executes on the real worker thread, against the
 /// real backend, and produces the real result once released. The wrapper
 /// tells no lies: it only delays.
@@ -254,10 +169,10 @@ impl fn64_render::RawDpcBackend for GatedRawDpcBackend {
         self.inner.execute_raw_dpc(bound)
     }
 
-    /// The one delayed method. Blocking here is what puts the real
-    /// `fn64-rdp` worker into the state the audio-priority join exists for:
-    /// the emulation thread reaches a VI edge while the worker still owns
-    /// the backend and has sent nothing on its completion channel.
+    /// The one delayed method. Blocking here puts the real `fn64-rdp` worker
+    /// into the state the retirement deadline must be immune to: guest time
+    /// advances while the worker still owns the backend and has sent nothing
+    /// on its completion channel.
     ///
     /// Everything else on this impl is verbatim delegation, so the batch
     /// really is planned, executed, and published by the production
@@ -335,10 +250,10 @@ pub(super) struct GateHandles {
 }
 
 /// Register a real `WgpuBackend`, wrapped so its raw-DPC execution can be
-/// gated, on the **threaded** worker -- the only registration under which
-/// `poll_raw_dpc_task_batch_bounded` does anything (the `Local` arm returns
-/// `None` unconditionally, which is a fact the tests below depend on and is
-/// why neither uses `set_render_backend`).
+/// gated, on the **threaded** worker -- the only registration that defers a
+/// batch past its RSP task (the `Local` backend completes synchronously and
+/// schedules no retirement), which is why none of these tests uses
+/// `set_render_backend`.
 pub(super) fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
     let (mut inner, session) =
         fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
@@ -377,45 +292,110 @@ pub(super) fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
     }
 }
 
-/// Undo everything these tests register, including the presentation policy
-/// flag, so a shared-process run leaves no audio-priority state behind.
-///
-/// `INSTALLED_BUDGET_MS` is deliberately **not** reset to zero here: zero is
-/// the "unset" sentinel and `audio_priority_join_budget()` has already
-/// latched by this point, so storing it back would be a lie about what the
-/// process will use. Under nextest the whole process ends here anyway.
-fn teardown_audio_priority() {
-    crate::task_dispatch::set_audio_priority_vi_presentation(false);
+/// Undo everything these tests register.
+fn teardown_gated() {
     teardown();
 }
 
-/// Drive the batch far enough that a raw-DPC worker owns the backend and a
-/// `PendingRawDpcTaskBatch` is installed in `ASYNC_LLE_RENDER_CONTINUATION`,
-/// exactly as `dispatch_lle_task` leaves it in production.
+/// A gated graphics task after its handoff: SP completion and DP retirement
+/// are both scheduled on the device clock.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ParkedBatch {
+    pub(super) handoff_at: u64,
+    pub(super) sp_done_at: u64,
+    pub(super) deadline: u64,
+}
+
+/// Device-clock now. `load_rom` resets the device clock but not the
+/// executor's, so tests address time on this clock only.
+pub(super) fn device_now() -> u64 {
+    with_host(|host| host.device_fabric.snapshot().now.get())
+}
+
+pub(super) fn dp_pending() -> bool {
+    with_host(|host| {
+        host.device_fabric
+            .interrupt_pending(fn64_runtime::InterruptSource::Dp)
+    })
+}
+
+/// Run the RSP program already in IMEM through `dispatch_lle_task` exactly as
+/// `osSpTaskStartGo_recomp`'s threaded graphics arm does: dispatch, schedule
+/// the SP completion, hand the batch to the fabric, park it.
+///
+/// Returns once the worker has confirmed it is inside
+/// `execute_raw_dpc_task_batch`, so the caller is not racing the handoff.
+pub(super) fn dispatch_and_park_gated_task(
+    rdram: &mut [u8],
+    gate: &GateHandles,
+    sp_steps: u64,
+) -> ParkedBatch {
+    let task_addr = RdramAddr::from_offset(0);
+    install_running_task_lineage(task_addr, RspTaskAdmissionGeneration::first());
+    let mut result = unsafe {
+        dispatch_lle_task(
+            rdram.as_mut_ptr(),
+            Some(task_addr),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let pending = result
+        .pending_raw_dpc_task_batch
+        .take()
+        .expect("the threaded backend must return an owned pending batch");
+    assert!(
+        !crate::task_dispatch::async_lle_render_pending(),
+        "no earlier continuation may be outstanding"
+    );
+    let handoff_at = device_now();
+    crate::pi::start_live_rcp_task_with_latency(
+        fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+        sp_steps,
+    )
+    .expect("the gated graphics task's SP completion must schedule");
+    crate::task_dispatch::schedule_raw_dpc_task_batch(pending, sp_steps);
+    crate::task_dispatch::retire_rsp_task_lineage_after_synchronous_result(
+        task_addr,
+        "gated graphics task",
+    );
+    gate.entered
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the gated raw-DPC worker must enter its batch");
+    assert!(crate::task_dispatch::async_lle_render_pending());
+    let deadline = crate::task_dispatch::async_retirement_deadline()
+        .expect("a parked batch carries its retirement deadline")
+        .get();
+    ParkedBatch {
+        handoff_at,
+        sp_done_at: handoff_at + sp_steps,
+        deadline,
+    }
+}
+
+/// Stage the proven two-member XBUS batch and park it on a gated worker.
 ///
 /// This is the real RSP-driven producer: an IMEM program writes
 /// DPC_START/DPC_END twice through COP0, the same shape
 /// `threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification`
-/// uses, so the two runs coalesce into one transactional task batch handed
-/// to the worker thread.
-///
-/// Returns once the worker has confirmed it is inside
-/// `execute_raw_dpc_task_batch`, so the caller is not racing the handoff.
-pub(super) fn start_gated_batch(rdram: &mut [u8], gate: &GateHandles) {
+/// uses, so the two runs coalesce into one transactional task batch. Member 0
+/// at DMEM `0x100` is a TMEM load; member 1 at `0x200` is a TMEM load plus
+/// FullSync. It must be TMEM-load bearing: the production plan/execute path
+/// refuses a batch that reaches execution with zero TMEM loads.
+pub(super) fn start_gated_batch(
+    rdram: &mut [u8],
+    gate: &GateHandles,
+    sp_steps: u64,
+) -> ParkedBatch {
     const DPC_START: u32 = 0x100;
     const DPC_START_2: u32 = 0x200;
-    // The proven two-run fixture. It must be TMEM-load bearing: the
-    // production plan/execute path refuses a batch that reaches execution
-    // with zero TMEM loads ("raw-DPC plan reached execution with zero TMEM
-    // loads"), so a pure state-and-fill split is not an admissible batch and
-    // could not be used to reach the worker at all. This is the same pair
-    // `threaded_rsp_batch_joins_its_full_sync_receipt_to_the_real_dp_notification`
-    // uses.
     let first_bytes = words_to_be_bytes(&one_load_block_words());
     let second_bytes = words_to_be_bytes(&one_load_block_then_full_sync_words());
     let dpc_end = DPC_START + first_bytes.len() as u32;
     let dpc_end_2 = DPC_START_2 + second_bytes.len() as u32;
-    let task_addr = RdramAddr::from_offset(0);
 
     with_host(|host| {
         let memory = host.device_fabric.rsp_memory_mut();
@@ -443,129 +423,52 @@ pub(super) fn start_gated_batch(rdram: &mut [u8], gate: &GateHandles) {
             mtc0(4, 9),
             0x0000_000d,
         ];
-        let bytes: Vec<u8> = program.into_iter().flat_map(u32::to_be_bytes).collect();
-        memory
-            .write_bytes(
-                fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0),
-                &bytes,
-            )
-            .expect("IMEM program write must succeed");
+        write_imem_program(memory, &program);
     });
-    install_running_task_lineage(task_addr, RspTaskAdmissionGeneration::first());
-
-    let mut result = unsafe {
-        dispatch_lle_task(
-            rdram.as_mut_ptr(),
-            Some(task_addr),
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-    };
-    let pending = result
-        .pending_raw_dpc_task_batch
-        .take()
-        .expect("the threaded backend must return an owned pending batch");
-    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| {
-        assert!(
-            cell.borrow().is_none(),
-            "no earlier continuation may be outstanding"
-        );
-        cell.replace(Some(pending));
-    });
-
-    gate.entered
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .expect("the gated raw-DPC worker must enter its batch");
-    assert!(
-        crate::task_dispatch::async_lle_render_pending(),
-        "a gated worker must leave an async raw-DPC continuation pending"
-    );
+    dispatch_and_park_gated_task(rdram, gate, sp_steps)
 }
 
-/// How long the watchdog in [`drive_vi_edge`] gives the whole VI edge before
-/// declaring the join unbounded. Two orders of magnitude above the ~5ms the
-/// bounded path actually takes, and well inside nextest's own (unconfigured,
-/// therefore default) slow-test handling, so it fires as an assertion long
-/// before a timeout could.
-const JOIN_WATCHDOG_SECS: u64 = 5;
+pub(super) fn write_imem_program(memory: &mut fn64_runtime::RspMemory, program: &[u32]) {
+    let bytes: Vec<u8> = program.iter().copied().flat_map(u32::to_be_bytes).collect();
+    memory
+        .write_bytes(
+            fn64_runtime::RspMemAddr::from_parts(fn64_runtime::RspMemoryBank::Imem, 0),
+            &bytes,
+        )
+        .expect("IMEM program write must succeed");
+}
 
-/// The VI-edge sequence the production host runs: `settle_renderer_before_vi`
-/// decides the join, then the retrace drain presents. Both halves are
-/// exercised because the skip counter lives in the first and the re-present
-/// lives in the second.
-///
-/// # Why the watchdog
-///
-/// The elapsed bound this returns can only be *checked* once the join has
-/// returned. If the budget were made unbounded -- the pre-fix behavior, and
-/// the thing a regression would restore -- `try_advance_async_lle_render_task`
-/// would block inside `recv_timeout` until the worker's release, which test 1
-/// performs only after every assertion. The test would then hang until the
-/// runner killed it: a real kill, but a slow and unnamed one (measured at
-/// 545s, since `.config/nextest.toml` configures no timeout).
-///
-/// A watchdog thread converts that into a named assertion in seconds. It has
-/// to be a *watchdog* rather than the more obvious "run the join on a spawned
-/// thread and `recv_timeout` it": `ASYNC_LLE_RENDER_CONTINUATION` and
-/// `RENDER_BACKEND` are `thread_local!`, so a join invoked on another thread
-/// would find no continuation, return `false` immediately, and prove nothing.
-/// The join must stay on this thread; only the timer moves.
-///
-/// The watchdog aborts the process rather than panicking, because a panic on
-/// a non-test thread would not fail this test -- the test thread is parked in
-/// `recv_timeout` and would never observe it. The abort message names the
-/// contract, so the failure is self-describing.
-fn drive_vi_edge() -> (bool, std::time::Duration) {
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    let watchdog = std::thread::spawn(move || {
-        if done_rx
-            .recv_timeout(std::time::Duration::from_secs(JOIN_WATCHDOG_SECS))
-            .is_err()
-        {
-            eprintln!(
-                "audio-priority VI join watchdog: the VI edge did not return within \
-                 {JOIN_WATCHDOG_SECS}s. The join is UNBOUNDED -- it is blocking on the \
-                 renderer worker instead of timing out after its budget, which is exactly \
-                 the stall the audio-priority bounded join exists to prevent."
-            );
-            std::process::abort();
-        }
+/// Turn any blocking render join until [`ForbiddenJoin::disarm`] into a
+/// named panic. With the gate held such a join would wait forever; the
+/// assertion it replaces is "this advance did not join".
+#[must_use]
+pub(super) struct ForbiddenJoin(&'static str);
+
+impl ForbiddenJoin {
+    pub(super) fn disarm(self) {
+        assert!(
+            crate::task_dispatch::clear_before_blocking_render_join_hook(),
+            "{}: the forbidden-join hook was consumed",
+            self.0
+        );
+    }
+}
+
+pub(super) fn forbid_blocking_join(context: &'static str) -> ForbiddenJoin {
+    crate::task_dispatch::set_before_blocking_render_join_hook(move || {
+        panic!(
+            "{context}: the emulation thread began a blocking render join before the retirement \
+             deadline"
+        );
     });
-
-    let started = std::time::Instant::now();
-    let still_pending = crate::task_dispatch::try_advance_async_lle_render_task(
-        crate::RenderBatchJoinCause::ViVisibility,
-    );
-    let elapsed = started.elapsed();
-    let presentation = ntsc_replicate_presentation(
-        FILL_TARGET_ADDR,
-        FILL_TARGET_WIDTH,
-        FILL_TARGET_WIDTH,
-        FILL_TARGET_HEIGHT,
-    );
-    crate::task_dispatch::present_render_backend(
-        presentation,
-        fn64_runtime::EmulatedInstant::new(presentation.noise_seed),
-    );
-
-    // Disarm. A send error only means the watchdog already gave up, which it
-    // cannot have done without aborting the process first.
-    let _ = done_tx.send(());
-    watchdog
-        .join()
-        .expect("the VI-edge watchdog thread panicked");
-    (still_pending, elapsed)
+    ForbiddenJoin(context)
 }
 
 /// Present one real field, and return the guest bytes behind it.
 ///
-/// This establishes the "previous field" that a skipped join must
-/// re-present. It runs the full production retrace path, so the delivery it
-/// mints is a genuine `PresentedSourceFieldDelivery::Ready` and the RGBA
-/// bytes the host owns afterwards are the ones a re-present keeps showing.
+/// This establishes the "previous field" that a retrace before the deadline
+/// must re-present. It runs the full production retrace path, so the
+/// delivery it mints is a genuine `PresentedSourceFieldDelivery::Ready`.
 fn present_previous_field(
     rdram: &mut [u8],
 ) -> (crate::vi::PresentedSourceFieldGeneration, Vec<u8>, Vec<u8>) {
@@ -582,15 +485,8 @@ fn present_previous_field(
     );
     let delivered = crate::take_presented_source_field()
         .expect("the baseline retrace must mint a field to be re-presented later");
-    assert!(
-        matches!(
-            delivered,
-            crate::vi::PresentedSourceFieldDelivery::Ready { .. }
-        ),
-        "the baseline retrace must deliver a ready field"
-    );
     let crate::vi::PresentedSourceFieldDelivery::Ready { field, .. } = &delivered else {
-        unreachable!("just asserted Ready")
+        panic!("the baseline retrace must deliver a ready field")
     };
     let rgba = field.rgba8().to_vec();
     assert!(
@@ -600,196 +496,173 @@ fn present_previous_field(
     (delivered.generation(), contents, rgba)
 }
 
-/// **Contract, half 1: a renderer worker that has not replied does not stall
-/// the VI edge. The join returns inside the budget, counts exactly one skip,
-/// and the previous field is re-presented.**
-///
-/// The worker is held inside `execute_raw_dpc_task_batch` on a channel for
-/// the whole of the assertion window, so it provably cannot reply: this is
-/// not a "probably slow enough" test. An unbounded join -- the pre-fix
-/// behavior, and what a regression would restore -- would block right here
-/// until the release at the end of the test, which is *after* every
-/// assertion, so a regression cannot pass by luck.
-///
-/// The three assertions are the three halves of the fix:
-///
-/// - **bounded**: elapsed is under budget + slack (an upper bound, so
-///   scheduler noise can only add, never subtract -- see the module comment
-///   on flake risk);
-/// - **counted**: `audio_priority_vi_join_skips()` goes up by exactly one,
-///   which is exact and timing-independent;
-/// - **re-presented**: `RenderBackend::present` is never reached, so no new
-///   `PresentedSourceFieldGeneration` is minted past the baseline one and the
-///   host keeps the RGBA bytes it already owns; and the guest bytes behind
-///   that field are unchanged, which is *why* re-presenting it is clean.
+/// A VI field shorter than the batch's floor, so the deadline lands strictly
+/// between the first and second retrace after handoff.
+const VI_INTERVAL: u64 = 60_000;
+
+/// **A real VI edge before the retirement deadline re-presents the previous
+/// field without joining, while the worker provably cannot reply.** Then the
+/// batch retires exactly at its deadline, on the guest clock.
 #[test]
-fn a_vi_edge_whose_renderer_has_not_replied_skips_within_budget_and_re_presents() {
+fn a_vi_edge_before_the_retirement_deadline_presents_the_previous_field_without_joining() {
     crate::load_rom(Vec::new());
-    crate::task_dispatch::set_audio_priority_join_budget_ms(TEST_BUDGET_MS);
-    crate::task_dispatch::set_audio_priority_vi_presentation(true);
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
     });
-
-    // The field the skipped retrace must keep showing.
     let (previous_generation, previous_bytes, previous_rgba) = present_previous_field(&mut rdram);
 
+    let armed_at = device_now();
+    crate::vi::arm_vi_retrace(VI_INTERVAL);
+    let vi_edge = with_host(|host| host.device_fabric.next_deadline())
+        .expect("an armed VI schedules its first edge")
+        .get();
+    assert_eq!(vi_edge, armed_at + VI_INTERVAL);
+
     let skips_before = crate::audio_priority_vi_join_skips();
-    start_gated_batch(&mut rdram, &gate);
-    let (still_pending, elapsed) = drive_vi_edge();
-
-    // bounded.
-    assert!(
-        still_pending,
-        "a VI join that timed out must report the batch still pending, so the caller re-presents"
-    );
-    let bound = std::time::Duration::from_millis(MAX_TOLERATED_BUDGET_MS + TIMEOUT_SLACK_MS);
-    assert!(
-        elapsed < bound,
-        "the audio-priority VI join must return within its budget plus slack, not block on the \
-         renderer: took {elapsed:?}, bound {bound:?}"
-    );
-
-    // counted.
+    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    assert_eq!(parked.handoff_at, armed_at);
     assert_eq!(
-        crate::audio_priority_vi_join_skips(),
-        skips_before + 1,
-        "one timed-out VI join must count exactly one skip"
+        parked.deadline,
+        parked.handoff_at + SP_STEPS + 1,
+        "a field cap below the SP floor yields to the floor"
     );
+    assert!(vi_edge < parked.deadline && parked.deadline < armed_at + 2 * VI_INTERVAL);
 
-    // re-presented: `present_render_backend` took its early return, so no
-    // backend present happened and no new field generation was minted past
-    // the baseline.
-    assert!(
-        crate::take_presented_source_field().is_none(),
-        "a skipped join must not mint a new presented field -- the host keeps the bytes it owns"
-    );
-    assert!(
-        crate::last_render_error().is_none(),
-        "a skipped join must not surface a render error"
-    );
-
-    // ...and the guest bytes behind the field the host is still displaying
-    // are byte-identical to what they were, which is what makes re-presenting
-    // it a clean frame rather than a tear.
-    assert_eq!(
-        read_fill_target_logical(&rdram),
-        previous_bytes,
-        "a skipped join must leave the previous completed frame's guest bytes untouched"
-    );
+    let forbidden = forbid_blocking_join("VI edge before the deadline");
+    let advance = crate::advance_virtual_time(vi_edge);
+    forbidden.disarm();
+    assert_eq!(advance.vi_retrace_ticks(), 1, "the VI edge really fired");
     assert!(
         crate::task_dispatch::async_lle_render_pending(),
-        "a skipped join must leave the batch running rather than dropping it"
+        "the batch stays parked across a VI edge before its deadline"
     );
-
-    // Release the worker and join it, so teardown does not block in
-    // `ThreadedRenderBackend::drop` and the batch's own effects are not left
-    // half-applied for a later test in the same process.
-    gate.release
-        .send(())
-        .expect("releasing the gated raw-DPC worker");
-    crate::task_dispatch::advance_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
-
-    // The re-present really was a *re*-present of the same field: the next
-    // successful retrace over the same unchanged guest memory mints a
-    // strictly later generation but hands back **byte-identical pixels**.
-    // That is the digest the brief asks for, taken from the real RGBA the
-    // host would put on screen -- so "the previous field is re-presented" is
-    // asserted as an image, not merely as an absent counter.
-    let (next_generation, _, next_rgba) = present_previous_field(&mut rdram);
+    assert_eq!(crate::audio_priority_vi_join_skips(), skips_before + 1);
     assert!(
-        next_generation > previous_generation,
-        "the retrace after the skip must mint a later generation than the field it re-presented"
+        crate::take_presented_source_field().is_none(),
+        "the retrace re-presents the host's previous field and mints none"
     );
-    assert_eq!(
-        next_rgba, previous_rgba,
-        "the field surrounding a skipped join must be byte-identical -- the skip re-presents the \
-         previous image rather than producing a new or torn one"
-    );
+    assert!(crate::last_render_error().is_none());
+    assert_eq!(read_fill_target_logical(&rdram), previous_bytes);
+    assert!(!dp_pending());
 
-    teardown_audio_priority();
-}
-
-/// **Contract, half 2: a renderer worker that replies inside the budget is
-/// joined normally. Zero skips, and the new field is presented.**
-///
-/// This is the case that makes the fix a *bounded* join rather than a
-/// blanket "never wait": light scenes finish inside the budget and show no
-/// visual change at all. Without this half, deleting the join entirely and
-/// always skipping would still pass half 1.
-///
-/// The worker is released **before** the VI edge and its batch body awaited,
-/// so `recv_timeout` finds the result already queued or arriving within
-/// microseconds. That is deliberate: asserting that a real GPU batch happens
-/// to finish inside a few milliseconds would be a genuine flake and is not
-/// what the contract claims. What is asserted is the consequence -- a worker
-/// whose reply is available is joined, not skipped.
-#[test]
-fn a_vi_edge_whose_renderer_replied_in_budget_joins_with_no_skip_and_presents_the_new_field() {
-    crate::load_rom(Vec::new());
-    crate::task_dispatch::set_audio_priority_join_budget_ms(JOINED_BUDGET_MS);
-    crate::task_dispatch::set_audio_priority_vi_presentation(true);
-    let mut rdram = rdram_with_texture_source();
-    let gate = register_gated_threaded_backend(rdram.len());
-    with_host(|host| {
-        host.runtime_rdram = rdram.as_mut_ptr();
-        host.runtime_rdram_len = rdram.len();
-    });
-
-    let (previous_generation, _, _) = present_previous_field(&mut rdram);
-
-    let skips_before = crate::audio_priority_vi_join_skips();
-    start_gated_batch(&mut rdram, &gate);
-
-    // Release first, and wait until the batch body has actually returned, so
-    // the bounded poll below meets a reply that is already in flight. No
-    // dependence on GPU speed.
     gate.release
         .send(())
         .expect("releasing the gated raw-DPC worker");
     wait_for_batch_body(&gate);
-
-    let (still_pending, _elapsed) = drive_vi_edge();
-
+    let advance = crate::advance_virtual_time(parked.deadline - 1);
+    assert_eq!(advance.vi_retrace_ticks(), 0);
+    assert!(crate::task_dispatch::async_lle_render_pending());
     assert!(
-        !still_pending,
-        "a worker that already replied must be joined at the VI edge, not skipped"
+        !dp_pending(),
+        "a finished worker does not retire before its deadline"
     );
+    let advance = crate::advance_virtual_time(parked.deadline);
+    assert_eq!(advance.vi_retrace_ticks(), 0);
+    assert!(!crate::task_dispatch::async_lle_render_pending());
+    assert!(dp_pending(), "DP retires exactly at the workload deadline");
+
+    let (next_generation, _, next_rgba) = present_previous_field(&mut rdram);
+    assert!(next_generation > previous_generation);
     assert_eq!(
-        crate::audio_priority_vi_join_skips(),
-        skips_before,
-        "a join that met a ready worker must count no skip"
+        next_rgba, previous_rgba,
+        "the field around the skipped retrace is byte-identical"
     );
-    assert!(
-        !crate::task_dispatch::async_lle_render_pending(),
-        "a completed join must clear the async raw-DPC continuation"
-    );
+    teardown_gated();
+}
 
-    // The new field: `present_render_backend` ran its full body this time,
-    // so a fresh, strictly later generation was minted -- the opposite of
-    // half 1's outcome on the same seam.
-    let delivered = crate::take_presented_source_field()
-        .expect("a joined VI edge must present, minting a new field generation");
-    assert!(
-        matches!(
-            delivered,
-            crate::vi::PresentedSourceFieldDelivery::Ready { .. }
-        ),
-        "the joined retrace must deliver a ready field, not an unsupported one"
-    );
-    assert!(
-        delivered.generation() > previous_generation,
-        "a joined retrace must present a NEW field, not re-present the previous generation"
-    );
-    assert!(
-        crate::last_render_error().is_none(),
-        "a joined present must not surface a render error"
-    );
+/// `sw $rt, offset($0)`.
+fn sw_zero(rt: u32, offset: u32) -> u32 {
+    (0x2b << 26) | (rt << 16) | (offset & 0xffff)
+}
 
-    teardown_audio_priority();
+/// **An audio LLE task runs to SP completion while the graphics gate is
+/// held.** The handoff completed command fetch, so the following RSP task
+/// never waits on the worker, and its own SP completion lands on the guest
+/// clock before the graphics batch's deadline.
+#[test]
+fn an_audio_lle_task_runs_to_sp_completion_while_the_graphics_gate_is_held() {
+    const SENTINEL_DMEM: u32 = 0x300;
+    const SENTINEL: u32 = 0x0a0d;
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    // A one-step graphics task, so the workload estimate -- not the SP
+    // floor -- sets the deadline and leaves room for the audio task after
+    // the graphics SP completion.
+    let parked = start_gated_batch(&mut rdram, &gate, 1);
+    let estimate = parked.deadline - parked.handoff_at;
+    assert!(estimate > 2, "the workload estimate dominates the floor");
+
+    let forbidden = forbid_blocking_join("graphics SP completion");
+    crate::advance_virtual_time(parked.sp_done_at);
+    assert!(!with_host(|host| host.device_fabric.snapshot().sp_busy));
+    assert!(crate::task_dispatch::async_lle_render_pending());
+
+    let status = with_host(|host| host.device_fabric.snapshot().dpc_status);
+    assert!(
+        !rspboot_waits_for_live_dmem_dpc(status),
+        "the next RSP boot must not wait on an async-owned fetch: {status:#x}"
+    );
+    with_host(|host| {
+        let program = [
+            addiu_zero(5, SENTINEL),
+            sw_zero(5, SENTINEL_DMEM),
+            0x0000_000d,
+        ];
+        write_imem_program(host.device_fabric.rsp_memory_mut(), &program);
+    });
+    crate::pi::set_live_sp_pc(0);
+    let result =
+        unsafe { dispatch_lle_task(rdram.as_mut_ptr(), None, false, None, None, None, None) };
+    assert!(result.pending_raw_dpc_task_batch.is_none());
+    crate::pi::start_live_rcp_task_with_latency(
+        fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+        result.steps,
+    )
+    .expect("the audio task's SP completion must schedule behind the graphics batch");
+    let audio_done = device_now() + result.steps.max(1);
+    assert!(audio_done < parked.deadline);
+    crate::advance_virtual_time(audio_done);
+    forbidden.disarm();
+    assert!(
+        !with_host(|host| host.device_fabric.snapshot().sp_busy),
+        "the audio task reached SP completion"
+    );
+    assert!(crate::task_dispatch::async_lle_render_pending());
+    assert!(!dp_pending());
+    let sentinel = with_host(|host| {
+        let word = host
+            .device_fabric
+            .rsp_memory_mut()
+            .read_bytes(
+                fn64_runtime::RspMemAddr::from_parts(
+                    fn64_runtime::RspMemoryBank::Dmem,
+                    u16::try_from(SENTINEL_DMEM).unwrap(),
+                ),
+                4,
+            )
+            .unwrap();
+        u32::from_be_bytes(word.try_into().unwrap())
+    });
+    assert_eq!(sentinel, SENTINEL, "the audio task's program really ran");
+    let status = with_host(|host| host.device_fabric.snapshot().dpc_status);
+    assert_eq!(status & fn64_runtime::DPC_STATUS_DMA_BUSY, 0, "{status:#x}");
+    assert_ne!(status & fn64_runtime::DPC_STATUS_CMD_BUSY, 0, "{status:#x}");
+
+    gate.release
+        .send(())
+        .expect("releasing the gated raw-DPC worker");
+    crate::advance_virtual_time(parked.deadline);
+    assert!(!crate::task_dispatch::async_lle_render_pending());
+    assert!(dp_pending());
+    teardown_gated();
 }
 
 /// Block until the gated backend reports that its batch body has returned.
@@ -797,16 +670,8 @@ fn a_vi_edge_whose_renderer_replied_in_budget_joins_with_no_skip_and_presents_th
 /// This is the wrapper's own `finished` signal, fired after the real
 /// `WgpuBackend::execute_raw_dpc_task_batch` returns and therefore just
 /// before the worker loop sends on its completion channel. Waiting on it
-/// deliberately does **not** consume the completion -- consuming it here
-/// would bypass the very join test 2 is about.
-///
-/// A handoff window remains between this signal and the worker's `send`.
-/// Test 2 closes it not by racing but by installing a budget far larger than
-/// any plausible scheduling delay (see `JOINED_BUDGET_MS`), so the bounded
-/// `recv_timeout` waits out the window instead of skipping. That keeps the
-/// test's claim honest: it asserts "a reply that arrives inside the budget
-/// is joined", which is exactly the contract, rather than asserting a
-/// particular wall-clock speed.
+/// deliberately does **not** consume the completion, so the join under test
+/// still receives it.
 pub(super) fn wait_for_batch_body(gate: &GateHandles) {
     gate.finished
         .recv_timeout(std::time::Duration::from_secs(30))

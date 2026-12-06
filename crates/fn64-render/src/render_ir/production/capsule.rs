@@ -33,6 +33,18 @@ impl PlannedRawDpcSubmission {
     pub const fn guest_read_plan(&self) -> &DeferredGuestReadPlan {
         self.preflight.guest_read_plan()
     }
+
+    /// Declared color-image write bytes; see
+    /// `ExactValidatedRawDpcPlan::declared_color_write_bytes` for what raw
+    /// triangles leave out.
+    pub fn declared_color_write_bytes(&self) -> u64 {
+        self.plan.declared_color_write_bytes()
+    }
+
+    /// Declared TMEM load-destination bytes.
+    pub fn declared_tmem_load_bytes(&self) -> u64 {
+        self.plan.declared_tmem_load_bytes()
+    }
 }
 
 /// Sealed transport: publicly nameable only because it crosses the

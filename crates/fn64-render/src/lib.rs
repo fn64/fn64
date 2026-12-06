@@ -41,6 +41,7 @@ mod microcode_identity;
 mod presentation_geometry;
 mod raw_dpc_batch;
 mod rdp_completion;
+mod rdp_retirement_estimate;
 mod render_ir;
 mod settings;
 pub mod vi_public_filters;
@@ -78,6 +79,10 @@ pub use rdp_completion::{
     count_raw_rdp_full_sync_sites, inspect_raw_rdp_full_sync, inspect_raw_rdp_structural_workload,
     raw_rdp_command_width, RawRdpRectangleCommandCounts, RawRdpScan, RawRdpStructuralWorkload,
     RawRdpSyncSiteCounts, RawRdpTriangleCommandCounts,
+};
+pub use rdp_retirement_estimate::{
+    estimate_rdp_retirement_cycles, RawDpcWorkloadInputs, RdpCostModel, RdpCpuCycles,
+    RdpRetirementPolicyId,
 };
 pub use render_ir::{
     decode_raw_dpc_capture, ir_effect_content_digest, new_raw_dpc_roles, preflight_raw_dpc_capture,

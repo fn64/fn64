@@ -1,8 +1,8 @@
 # wgpu-hal 30.0.0 on macOS
 
 Both shell manifests pin the published wgpu-hal 30.0.0 crate with a local
-patch. Its upstream archive has SHA-256
-`cf765132d8d5f50e192e7880464890c13f4e7457aafe8e5466e8174586e9f101`.
+patch.
+Pinned upstream crates.io archive SHA-256: `cf765132d8d5f50e192e7880464890c13f4e7457aafe8e5466e8174586e9f101`.
 The package includes the upstream MIT and Apache licenses.
 
 In `src/metal/surface.rs`, the occlusion query calls `NSView.window` and

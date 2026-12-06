@@ -45,9 +45,10 @@ pub use clock::{EmulatedInstant, OsTime};
 pub use device::{
     AiDmaAdmission, AiDmaId, AiDmaRequest, AiDmaStart, Cycles, DeviceEvidenceSnapshot,
     DeviceFabric, DeviceFault, DeviceMmioWriteEffect, DeviceNotification, DeviceSnapshot,
-    DeviceTraceEvent, DeviceTraceKind, DeviceTraceSummary, DpFullSyncSchedule, DpcSubmission,
-    DpcSubmissionSource, FixedPiTiming, InterruptOccurrence, InterruptSource, MmioAddr,
-    PendingAiSnapshot, PendingDpcSnapshot, PendingPiSnapshot, PendingSiSnapshot,
+    DeviceTraceEvent, DeviceTraceKind, DeviceTraceSummary, DpFullSyncSchedule,
+    DpcRetirementCompletion, DpcRetirementTicket, DpcSubmission, DpcSubmissionSource,
+    FixedPiTiming, InterruptOccurrence, InterruptSource, MmioAddr, PendingAiSnapshot,
+    PendingDpcRetirement, PendingDpcSnapshot, PendingPiSnapshot, PendingSiSnapshot,
     PendingSpDmaSnapshot, PiDmaRequest, PiDomain, PiDomainTiming, PiTimingModel, PifControlCommand,
     PreparedHostInterruptService, QueuedAiSnapshot, RcpPiTiming, RcpTaskCompletion,
     RcpTaskCompletionPlan, RspExecutionState, ScheduledDeviceEventKind,

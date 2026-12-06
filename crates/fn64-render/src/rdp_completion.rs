@@ -186,6 +186,33 @@ impl RawRdpStructuralWorkload {
         self.sync_sites
     }
 
+    /// Sum two disjoint command ranges' structural counts, e.g. every member
+    /// of one RSP task batch. Counts are exact wire facts, so the sum of two
+    /// scans equals the scan of their concatenation.
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        let mut variants = self.triangles.variants;
+        for (sum, add) in variants.iter_mut().zip(other.triangles.variants) {
+            *sum += add;
+        }
+        Self {
+            command_count: self.command_count + other.command_count,
+            wire_bytes: self.wire_bytes + other.wire_bytes,
+            triangles: RawRdpTriangleCommandCounts { variants },
+            rectangles: RawRdpRectangleCommandCounts {
+                texture: self.rectangles.texture + other.rectangles.texture,
+                texture_flipped: self.rectangles.texture_flipped + other.rectangles.texture_flipped,
+                fill: self.rectangles.fill + other.rectangles.fill,
+            },
+            sync_sites: RawRdpSyncSiteCounts {
+                load: self.sync_sites.load + other.sync_sites.load,
+                pipe: self.sync_sites.pipe + other.sync_sites.pipe,
+                tile: self.sync_sites.tile + other.sync_sites.tile,
+                full: self.sync_sites.full + other.sync_sites.full,
+            },
+        }
+    }
+
     fn record(&mut self, opcode: u8, width: usize) {
         self.command_count += 1;
         self.wire_bytes += width;

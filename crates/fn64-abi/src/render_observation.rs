@@ -117,8 +117,15 @@ pub enum RenderBatchHostThread {
 pub enum RenderBatchJoinCause {
     ViVisibility,
     LaterGraphics,
+    /// Retained for trace schema stability. Handoff now clears DMA_BUSY
+    /// unconditionally, so an RSP boot never waits on graphics and this join
+    /// no longer occurs.
     DmemDependency,
+    /// Retained for trace schema stability; zero for the same reason.
     LaterGraphicsAndDmemDependency,
+    /// The batch's deterministic retirement deadline reached the next
+    /// scheduler boundary before its worker had been joined.
+    RdpDeadline,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -408,20 +415,13 @@ pub(crate) fn enabled() -> bool {
     ENABLED.with(Cell::get)
 }
 
-/// Bind a committed device schedule receipt to its exact diagnostic batch.
+/// Bind a committed DP deadline to its exact diagnostic batch.
 ///
-/// The caller invokes this only after `start_dp_full_sync` succeeds. The
-/// fabric owns one DP completion slot, so diagnostic ownership is likewise a
-/// single typed pending record rather than a best-effort map.
-pub(crate) fn install_render_batch_dp_schedule(
-    batch_id: u64,
-    scheduled_cycle: fn64_runtime::EmulatedInstant,
-    schedule: fn64_runtime::DpFullSyncSchedule,
-) {
-    install_render_batch_dp_deadline(batch_id, scheduled_cycle, schedule.deadline());
-}
-
-fn install_render_batch_dp_deadline(
+/// `scheduled_cycle` is the device instant at which the deadline was
+/// committed (a raw-DPC batch's handoff). The fabric owns one DP completion
+/// slot, so diagnostic ownership is likewise a single typed pending record
+/// rather than a best-effort map.
+pub(crate) fn install_render_batch_dp_deadline(
     batch_id: u64,
     scheduled_cycle: fn64_runtime::EmulatedInstant,
     deadline: fn64_runtime::EmulatedInstant,
