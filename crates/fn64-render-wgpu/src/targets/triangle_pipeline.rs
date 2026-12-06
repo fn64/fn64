@@ -135,6 +135,7 @@ use crate::shader_manifest::{
     COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL, COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT,
     COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT, TRIANGLE_PIPELINE_FRAGMENT_ENTRY_POINT,
     TRIANGLE_PIPELINE_VERTEX_ENTRY_POINT, TRIANGLE_PIPELINE_VERTEX_WGSL,
+    PRESENTATION_STATUS_REDUCE_ENTRY_POINT, PRESENTATION_STATUS_REDUCE_WGSL,
 };
 use crate::state::{AlphaCompare, Color4, CoverageDestination, OtherMode, PrimColor};
 use crate::tmem::{
@@ -937,6 +938,75 @@ impl UninitializedTrianglePipeline {
             uncaptured.record(error.to_string());
         }));
 
+        TrianglePipelineRenderer::assemble(Some(instance), adapter.get_info(), device, queue, errors)
+            .map(TrianglePipelineDeviceOutcome::Ready)
+    }
+}
+
+impl TrianglePipelineRenderer {
+    /// The features and limits [`Self::from_shared_device`] requires, which a
+    /// presenter requests when it creates the device it will share.
+    pub fn shared_device_requirements() -> (wgpu::Features, wgpu::Limits) {
+        let features = if compute_gpu_timing_enabled() {
+            wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
+        (features, wgpu::Limits::default())
+    }
+
+    /// Build the renderer on a device its owner already created, so its
+    /// textures can be sampled by that owner's other pipelines without a
+    /// host round trip. The device must meet [`Self::shared_device_requirements`].
+    ///
+    /// Uncaptured errors on a shared device poison this renderer and then
+    /// panic, which is wgpu's default for the owner's own work.
+    pub fn from_shared_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+    ) -> Result<Box<Self>, TrianglePipelineError> {
+        let (features, limits) = Self::shared_device_requirements();
+        if !limits.check_limits(&device.limits()) {
+            return Err(TrianglePipelineError::SharedDeviceLimits {
+                adapter: adapter_info.name,
+            });
+        }
+        if !device.features().contains(features) {
+            return Err(TrianglePipelineError::TimestampQueryUnsupported {
+                adapter: adapter_info.name,
+            });
+        }
+        let errors = Arc::new(BoundedErrorSink::default());
+        let uncaptured = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |error| {
+            uncaptured.record(error.to_string());
+            panic!("wgpu uncaptured error on the shared presentation device: {error}");
+        }));
+        Self::assemble(None, adapter_info, device, queue, errors)
+    }
+
+    fn assemble(
+        instance: Option<wgpu::Instance>,
+        adapter_info: wgpu::AdapterInfo,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        errors: Arc<BoundedErrorSink>,
+    ) -> Result<Box<Self>, TrianglePipelineError> {
+        let presentation_status_reduce_shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fn64-presentation-status-reduce"),
+                source: wgpu::ShaderSource::Wgsl(PRESENTATION_STATUS_REDUCE_WGSL.into()),
+            });
+        let presentation_status_reduce_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("fn64-presentation-status-reduce"),
+                layout: None,
+                module: &presentation_status_reduce_shader,
+                entry_point: Some(PRESENTATION_STATUS_REDUCE_ENTRY_POINT),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
         let vertex_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fn64-triangle-pipeline-vertex"),
             source: wgpu::ShaderSource::Wgsl(TRIANGLE_PIPELINE_VERTEX_WGSL.into()),
@@ -1322,10 +1392,10 @@ impl UninitializedTrianglePipeline {
             ));
         }
 
-        Ok(TrianglePipelineDeviceOutcome::Ready(Box::new(
+        Ok(Box::new(
             TrianglePipelineRenderer {
                 _instance: instance,
-                adapter_info: adapter.get_info(),
+                adapter_info,
                 device,
                 queue,
                 pipelines,
@@ -1335,6 +1405,9 @@ impl UninitializedTrianglePipeline {
                 compute_triangle_color_pipeline,
                 framebuffer_color_dummy_buffer,
                 geometry_span: None,
+                retained_span_targets: None,
+                presentation_resources: None,
+                presentation_status_reduce_pipeline,
                 fixture_upload: FixtureUpload::new(),
                 compute_hot_color_buffers: Vec::new(),
                 compute_hot_color_chain_status_readback: None,
@@ -1342,7 +1415,7 @@ impl UninitializedTrianglePipeline {
                 compute_hot_color_resource_generations: 0,
                 errors,
             },
-        )))
+        ))
     }
 }
 
@@ -1425,12 +1498,63 @@ struct GeometrySpanTargets {
     extent: TriangleTargetExtent,
     color: wgpu::Texture,
     depth: wgpu::Texture,
+    /// A uniform seed is cleared by the span's first submission instead of uploaded.
+    pending_clear: Option<wgpu::Color>,
     draws: usize,
+}
+
+/// Initial color for a host-resolution geometry span.
+pub(crate) enum GeometrySpanSeed<'a> {
+    /// Tightly packed RGBA8, one value per target pixel.
+    Pixels(&'a [u8]),
+    /// One RGBA8 value covering every target pixel.
+    Uniform([u8; 4]),
+}
+
+/// Span attachments retained across spans of one extent, so a steady stream
+/// of same-sized presentation rasters allocates no textures.
+struct RetainedSpanTargets {
+    extent: TriangleTargetExtent,
+    color: wgpu::Texture,
+    depth: wgpu::Texture,
+}
+
+/// Presentation-raster resources retained for one extent: the status
+/// attachment, the framebuffer-read snapshot, and the four-byte status reduction.
+struct PresentationRasterResources {
+    extent: TriangleTargetExtent,
+    status_view: wgpu::TextureView,
+    snapshot: wgpu::Buffer,
+    first_failure: wgpu::Buffer,
+    first_failure_readback: wgpu::Buffer,
+    reduce_bind_group: wgpu::BindGroup,
+}
+
+/// `presentation_status_reduce.wgsl` packs the failing pixel index above an
+/// eight-bit status code.
+const PRESENTATION_STATUS_MAX_PIXELS: u64 = 1 << 24;
+const PRESENTATION_STATUS_ALL_OK: u32 = u32::MAX;
+
+/// The GPU-resident result of one presentation raster.
+pub(crate) struct PresentationRaster {
+    pub color: wgpu::Texture,
+    /// The first non-OK `tmem_sample.wgsl` status in row-major pixel order.
+    pub first_failure: Option<PresentationStatusFailure>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentationStatusFailure {
+    pub pixel: usize,
+    pub status: u32,
 }
 
 pub struct TrianglePipelineRenderer {
     geometry_span: Option<GeometrySpanTargets>,
-    _instance: wgpu::Instance,
+    retained_span_targets: Option<RetainedSpanTargets>,
+    presentation_resources: Option<PresentationRasterResources>,
+    presentation_status_reduce_pipeline: wgpu::ComputePipeline,
+    /// `None` when the device was supplied by its owner, such as the shell's presenter.
+    _instance: Option<wgpu::Instance>,
     adapter_info: wgpu::AdapterInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1987,24 +2111,64 @@ impl TrianglePipelineRenderer {
         &mut self,
         key: super::ColorTargetKey,
         extent: TriangleTargetExtent,
-        seed: &[u8],
+        seed: GeometrySpanSeed<'_>,
     ) {
-        let color = self.triangle_attachment(extent, COLOR_FORMAT, true);
-        self.queue.write_texture(
-            color.as_image_copy(),
-            seed,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(extent.width * 4),
-                rows_per_image: Some(extent.height),
-            },
-            color.size(),
-        );
+        let (color, depth) = match &self.retained_span_targets {
+            Some(retained) if retained.extent == extent => {
+                (retained.color.clone(), retained.depth.clone())
+            }
+            _ => {
+                let color = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("fn64-geometry-span-color"),
+                    size: wgpu::Extent3d {
+                        width: extent.width,
+                        height: extent.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: COLOR_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let depth = self.triangle_attachment(extent, DEPTH_FORMAT, false);
+                self.retained_span_targets = Some(RetainedSpanTargets {
+                    extent,
+                    color: color.clone(),
+                    depth: depth.clone(),
+                });
+                (color, depth)
+            }
+        };
+        let pending_clear = match seed {
+            GeometrySpanSeed::Pixels(pixels) => {
+                self.queue.write_texture(
+                    color.as_image_copy(),
+                    pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(extent.width * 4),
+                        rows_per_image: Some(extent.height),
+                    },
+                    color.size(),
+                );
+                None
+            }
+            GeometrySpanSeed::Uniform(rgba) => {
+                let [r, g, b, a] = rgba.map(|channel| f64::from(channel) / 255.0);
+                Some(wgpu::Color { r, g, b, a })
+            }
+        };
         self.geometry_span = Some(GeometrySpanTargets {
             key,
             extent,
             color,
-            depth: self.triangle_attachment(extent, DEPTH_FORMAT, false),
+            depth,
+            pending_clear,
             draws: 0,
         });
     }
@@ -3410,6 +3574,175 @@ impl TrianglePipelineRenderer {
         self.submit_with_readback(fixtures, TriangleReadbackMode::Full)
     }
 
+    /// Clear a uniformly seeded span before its first draw or framebuffer snapshot.
+    fn encode_pending_span_clear(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+    ) {
+        let Some(clear) = self
+            .geometry_span
+            .as_mut()
+            .and_then(|span| span.pending_clear.take())
+        else {
+            return;
+        };
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("fn64-triangle-pipeline-span-seed-clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+
+    /// Encode every draw, in order, as maximal runs of render passes; each
+    /// framebuffer-reading draw is a singleton run preceded by its snapshot.
+    /// The returned bind groups must outlive `encoder.finish()`.
+    fn encode_fixture_runs(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        fixtures: &[TriangleFixture],
+        layout: &FixtureLayout,
+        targets: FixtureRunTargets<'_>,
+    ) -> Vec<wgpu::BindGroup> {
+        let reads_framebuffer_color: Vec<bool> = fixtures
+            .iter()
+            .map(|draw| draw.blend_params.reads_framebuffer_color)
+            .collect();
+        let runs = split_fixture_runs(&reads_framebuffer_color);
+        let mut bind_groups: Vec<wgpu::BindGroup> = Vec::new();
+        for (run_index, &(start, end)) in runs.iter().enumerate() {
+            let run_reads_framebuffer_color = reads_framebuffer_color[start];
+            let framebuffer_snapshot = if run_reads_framebuffer_color {
+                // This run's one fixture reads framebuffer color: snapshot
+                // the live color attachment (already
+                // `RENDER_ATTACHMENT | COPY_SRC`) at `padded_bytes_per_row`
+                // stride before opening this run's pass, so the shader
+                // reads every earlier-ordered draw's committed output.
+                let buffer = targets.snapshot.expect("reading draw requires a snapshot");
+                let [x, y, width, height] = framebuffer_snapshot_bounds(&fixtures[start]);
+                if width != 0 && height != 0 {
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: targets.color_texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x, y, z: 0 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: u64::from(y) * u64::from(targets.padded_bytes_per_row)
+                                    + u64::from(x) * 4,
+                                bytes_per_row: Some(targets.padded_bytes_per_row),
+                                rows_per_image: None,
+                            },
+                        },
+                        wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                Some(buffer)
+            } else {
+                None
+            };
+
+            for index in start..end {
+                bind_groups.push(self.fixture_upload.bind_group(
+                    index,
+                    layout,
+                    &self.device,
+                    &self.bind_group_layout,
+                    &self.framebuffer_color_dummy_buffer,
+                    framebuffer_snapshot,
+                ));
+            }
+
+            let is_first_run = run_index == 0;
+            let load_op_color = if is_first_run && targets.clear_color {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            let load_op_depth = if is_first_run && targets.clear_depth {
+                wgpu::LoadOp::Clear(1.0)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("fn64-triangle-pipeline-pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: targets.color_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: load_op_color,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    // The status attachment's `LoadOp::Load` on every
+                    // non-first run is load-bearing: `complete()`'s
+                    // `status_readback` copies the status texture to the CPU
+                    // exactly once, after every run's pass has ended, so a
+                    // `LoadOp::Clear` here on any non-first run would
+                    // silently discard every prior run's
+                    // `tmem_sample_status` writes.
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: targets.status_view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: if is_first_run {
+                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: load_op_depth,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for index in start..end {
+                let fixture = &fixtures[index];
+                let pipeline = depth_pipeline_index(
+                    fixture.depth_compare_enabled,
+                    fixture.depth_update_enabled,
+                );
+                pass.set_pipeline(&self.pipelines[pipeline]);
+                pass.set_bind_group(0, &bind_groups[index], &[]);
+                pass.set_vertex_buffer(0, self.fixture_upload.vertices(layout, index));
+                pass.draw(0..3, 0..1);
+            }
+        }
+        bind_groups
+    }
+
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) fn draw_presentation_color_and_status(
         &mut self,
         fixtures: &[TriangleFixture],
@@ -3418,6 +3751,227 @@ impl TrianglePipelineRenderer {
             .submit_with_readback(fixtures, TriangleReadbackMode::Presentation)?
             .read_attachments()?;
         Ok((output.color_rgba8, output.tmem_sample_status))
+    }
+
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Uncaptured device errors recorded since construction, with the first message.
+    pub(crate) fn poisoned(&self) -> Option<TrianglePipelineError> {
+        let count = self.errors.count();
+        (count != 0).then(|| TrianglePipelineError::DevicePoisoned {
+            count,
+            first: self.errors.first(),
+        })
+    }
+
+    /// Draw into the open geometry span and leave its color on the GPU.
+    ///
+    /// `append` encodes consumer work against the finished color in the same
+    /// submission. Only four bytes return to the host: the first non-OK TMEM
+    /// sample status in row-major order, exactly what a CPU scan of the full
+    /// status attachment would report. The caller must not publish anything
+    /// `append` produced unless `first_failure` is `None`.
+    ///
+    /// # Panics
+    /// If no geometry span is open or `fixtures` is empty.
+    pub(crate) fn draw_presentation_resident(
+        &mut self,
+        fixtures: &[TriangleFixture],
+        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+    ) -> Result<PresentationRaster, TrianglePipelineError> {
+        assert!(
+            !fixtures.is_empty(),
+            "draw_presentation_resident requires at least one fixture"
+        );
+        if let Some(poisoned) = self.poisoned() {
+            return Err(poisoned);
+        }
+        let span = self
+            .geometry_span
+            .as_ref()
+            .expect("presentation raster requires an open geometry span");
+        let (extent, color_texture, depth_texture, retained_depth) = (
+            span.extent,
+            span.color.clone(),
+            span.depth.clone(),
+            span.draws > 0,
+        );
+        for fixture in fixtures {
+            validate_triangle_extent(fixture.extent)?;
+            if fixture.extent != extent {
+                return Err(TrianglePipelineError::MixedExtent {
+                    first: extent,
+                    other: fixture.extent,
+                });
+            }
+        }
+        if u64::from(extent.width) * u64::from(extent.height) >= PRESENTATION_STATUS_MAX_PIXELS {
+            return Err(TrianglePipelineError::PresentationStatusTooLarge {
+                width: extent.width,
+                height: extent.height,
+            });
+        }
+        let padded_bytes_per_row = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let layout = FixtureLayout::new(&self.device.limits());
+        self.fixture_upload.upload(
+            &layout,
+            &self.device,
+            &self.queue,
+            fixtures,
+            padded_bytes_per_row / 4,
+        );
+        self.ensure_presentation_resources(extent, padded_bytes_per_row);
+        let resources = self
+            .presentation_resources
+            .as_ref()
+            .expect("presentation resources were just ensured");
+        let (status_view, snapshot, first_failure, first_failure_readback, reduce_bind_group) = (
+            resources.status_view.clone(),
+            resources.snapshot.clone(),
+            resources.first_failure.clone(),
+            resources.first_failure_readback.clone(),
+            resources.reduce_bind_group.clone(),
+        );
+        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.queue.write_buffer(
+            &first_failure,
+            0,
+            &PRESENTATION_STATUS_ALL_OK.to_le_bytes(),
+        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fn64-presentation-raster"),
+            });
+        self.encode_pending_span_clear(&mut encoder, &color_view);
+        let _bind_groups = self.encode_fixture_runs(
+            &mut encoder,
+            fixtures,
+            &layout,
+            FixtureRunTargets {
+                color_texture: &color_texture,
+                color_view: &color_view,
+                depth_view: &depth_view,
+                status_view: &status_view,
+                snapshot: Some(&snapshot),
+                padded_bytes_per_row,
+                clear_color: false,
+                clear_depth: !retained_depth,
+            },
+        );
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fn64-presentation-status-reduce"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.presentation_status_reduce_pipeline);
+            pass.set_bind_group(0, &reduce_bind_group, &[]);
+            pass.dispatch_workgroups(extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&first_failure, 0, &first_failure_readback, 0, 4);
+        append(&mut encoder, &color_texture);
+        let submission = self.queue.submit([encoder.finish()]);
+        if let Some(span) = &mut self.geometry_span {
+            span.draws += fixtures.len();
+        }
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(POLL_TIMEOUT),
+            })
+            .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))?;
+        let packed = map_and_read(&self.device, &first_failure_readback)?;
+        if let Some(poisoned) = self.poisoned() {
+            return Err(poisoned);
+        }
+        let packed = u32::from_le_bytes(packed[..4].try_into().expect("four status bytes"));
+        Ok(PresentationRaster {
+            color: color_texture,
+            first_failure: (packed != PRESENTATION_STATUS_ALL_OK).then(|| {
+                PresentationStatusFailure {
+                    pixel: (packed >> 8) as usize,
+                    status: packed & 0xff,
+                }
+            }),
+        })
+    }
+
+    fn ensure_presentation_resources(
+        &mut self,
+        extent: TriangleTargetExtent,
+        padded_bytes_per_row: u32,
+    ) {
+        if self
+            .presentation_resources
+            .as_ref()
+            .is_some_and(|resources| resources.extent == extent)
+        {
+            return;
+        }
+        let status = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fn64-presentation-tmem-sample-status"),
+            size: wgpu::Extent3d {
+                width: extent.width,
+                height: extent.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: STATUS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let status_view = status.create_view(&wgpu::TextureViewDescriptor::default());
+        let snapshot = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-presentation-framebuffer-color-snapshot"),
+            size: u64::from(padded_bytes_per_row) * u64::from(extent.height),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let first_failure = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-presentation-first-status-failure"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let first_failure_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-presentation-first-status-failure-readback"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let reduce_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fn64-presentation-status-reduce"),
+            layout: &self.presentation_status_reduce_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&status_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: first_failure.as_entire_binding(),
+                },
+            ],
+        });
+        self.presentation_resources = Some(PresentationRasterResources {
+            extent,
+            status_view,
+            snapshot,
+            first_failure,
+            first_failure_readback,
+            reduce_bind_group,
+        });
     }
 
     fn submit_with_readback(
@@ -3557,141 +4111,36 @@ impl TrianglePipelineRenderer {
         // the prior single-pass code did -- only the number of passes that
         // produced the color texture's content changes, not how it is read
         // back.
-        let reads_framebuffer_color: Vec<bool> = fixtures
-            .iter()
-            .map(|draw| draw.blend_params.reads_framebuffer_color)
-            .collect();
-        let runs = split_fixture_runs(&reads_framebuffer_color);
         // Copies and reading passes are encoded in order. Each pass finishes
         // reading the scratch buffer before the following copy may overwrite it.
-        let snapshot = reads_framebuffer_color.iter().any(|&reads| reads).then(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("fn64-triangle-pipeline-framebuffer-color-snapshot"),
-                size: snapshot_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        // Kept alive until `encoder.finish()`: every bind group built below.
-        let mut bind_groups: Vec<wgpu::BindGroup> = Vec::new();
-        for (run_index, &(start, end)) in runs.iter().enumerate() {
-            let run_reads_framebuffer_color = reads_framebuffer_color[start];
-            let framebuffer_snapshot = if run_reads_framebuffer_color {
-                // This run's one fixture reads framebuffer color: snapshot
-                // the live color attachment (already
-                // `RENDER_ATTACHMENT | COPY_SRC`) at `padded_bytes_per_row`
-                // stride before opening this run's pass, so the shader
-                // reads every earlier-ordered draw's committed output.
-                let buffer = snapshot.as_ref().expect("reading draw requires a snapshot");
-                let [x, y, width, height] = framebuffer_snapshot_bounds(&fixtures[start]);
-                if width != 0 && height != 0 {
-                    encoder.copy_texture_to_buffer(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &color_texture,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d { x, y, z: 0 },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyBufferInfo {
-                            buffer,
-                            layout: wgpu::TexelCopyBufferLayout {
-                                offset: u64::from(y) * u64::from(padded_bytes_per_row)
-                                    + u64::from(x) * 4,
-                                bytes_per_row: Some(padded_bytes_per_row),
-                                rows_per_image: None,
-                            },
-                        },
-                        wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-                Some(buffer)
-            } else {
-                None
-            };
-
-            for index in start..end {
-                bind_groups.push(self.fixture_upload.bind_group(
-                    index,
-                    &layout,
-                    &self.device,
-                    &self.bind_group_layout,
-                    &self.framebuffer_color_dummy_buffer,
-                    framebuffer_snapshot,
-                ));
-            }
-
-            let is_first_run = run_index == 0;
-            let load_op_color = if is_first_run && !seeded_color {
-                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-            } else {
-                wgpu::LoadOp::Load
-            };
-            let load_op_depth = if is_first_run && !retained_depth {
-                wgpu::LoadOp::Clear(1.0)
-            } else {
-                wgpu::LoadOp::Load
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("fn64-triangle-pipeline-pass"),
-                color_attachments: &[
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &color_view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: load_op_color,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                    // The status attachment's `LoadOp::Load` on every
-                    // non-first run is load-bearing: `complete()`'s
-                    // `status_readback` copies the status texture to the CPU
-                    // exactly once, after every run's pass has ended, so a
-                    // `LoadOp::Clear` here on any non-first run would
-                    // silently discard every prior run's
-                    // `tmem_sample_status` writes.
-                    Some(wgpu::RenderPassColorAttachment {
-                        view: &status_view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: if is_first_run {
-                                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                            } else {
-                                wgpu::LoadOp::Load
-                            },
-                            store: wgpu::StoreOp::Store,
-                        },
-                    }),
-                ],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: load_op_depth,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+        let snapshot = fixtures
+            .iter()
+            .any(|draw| draw.blend_params.reads_framebuffer_color)
+            .then(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fn64-triangle-pipeline-framebuffer-color-snapshot"),
+                    size: snapshot_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
             });
-            for index in start..end {
-                let fixture = &fixtures[index];
-                let pipeline = depth_pipeline_index(
-                    fixture.depth_compare_enabled,
-                    fixture.depth_update_enabled,
-                );
-                pass.set_pipeline(&self.pipelines[pipeline]);
-                pass.set_bind_group(0, &bind_groups[index], &[]);
-                pass.set_vertex_buffer(0, self.fixture_upload.vertices(&layout, index));
-                pass.draw(0..3, 0..1);
-            }
-        }
+        self.encode_pending_span_clear(&mut encoder, &color_view);
+        // Kept alive until `encoder.finish()`.
+        let _bind_groups = self.encode_fixture_runs(
+            &mut encoder,
+            fixtures,
+            &layout,
+            FixtureRunTargets {
+                color_texture: &color_texture,
+                color_view: &color_view,
+                depth_view: &depth_view,
+                status_view: &status_view,
+                snapshot: snapshot.as_ref(),
+                padded_bytes_per_row,
+                clear_color: !seeded_color,
+                clear_depth: !retained_depth,
+            },
+        );
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -3780,8 +4229,20 @@ impl TrianglePipelineRenderer {
     }
 }
 
+struct FixtureRunTargets<'a> {
+    color_texture: &'a wgpu::Texture,
+    color_view: &'a wgpu::TextureView,
+    depth_view: &'a wgpu::TextureView,
+    status_view: &'a wgpu::TextureView,
+    snapshot: Option<&'a wgpu::Buffer>,
+    padded_bytes_per_row: u32,
+    clear_color: bool,
+    clear_depth: bool,
+}
+
 enum TriangleReadbackMode {
     Full,
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     Presentation,
 }
 
@@ -4092,6 +4553,12 @@ pub enum TrianglePipelineError {
     CompletionCallbackNotObserved,
     #[error("triangle-pipeline readback failed: {0}")]
     Readback(String),
+    #[error("shared device on {adapter:?} lacks the triangle pipeline's WebGPU default limits")]
+    SharedDeviceLimits { adapter: String },
+    #[error(
+        "presentation status reduction cannot index a {width}x{height} target in 24 bits"
+    )]
+    PresentationStatusTooLarge { width: u32, height: u32 },
 }
 
 #[cfg(test)]

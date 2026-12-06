@@ -589,7 +589,7 @@ impl FramePresenter {
         presenter: &Presenter,
         surface_size: (u32, u32),
         video: &VideoConfig,
-        staged_rgba: &[u8],
+        staged_rgba: Option<&[u8]>,
     ) -> Result<GameScreenshot, crate::screenshot::CaptureError> {
         use crate::screenshot::CaptureError;
         if surface_size.0 == 0 || surface_size.1 == 0 {
@@ -598,24 +598,27 @@ impl FramePresenter {
         self.refresh_texture(presenter);
         let source = presenter.texture();
         let (width, height) = (source.width() as usize, source.height() as usize);
-        if staged_rgba.len() != width * height * 4 {
-            return Err(CaptureError::MalformedFrame {
-                width,
-                height,
-                len: staged_rgba.len(),
-            });
+        // A skipped surface acquisition can leave a newer VI field in CPU
+        // staging. A device-staged field (`None`) is already in the texture.
+        if let Some(staged_rgba) = staged_rgba {
+            if staged_rgba.len() != width * height * 4 {
+                return Err(CaptureError::MalformedFrame {
+                    width,
+                    height,
+                    len: staged_rgba.len(),
+                });
+            }
+            presenter.queue().write_texture(
+                source.as_image_copy(),
+                staged_rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(source.width() * 4),
+                    rows_per_image: Some(source.height()),
+                },
+                source.size(),
+            );
         }
-        // A skipped surface acquisition can leave a newer VI field in CPU staging.
-        presenter.queue().write_texture(
-            source.as_image_copy(),
-            staged_rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(source.width() * 4),
-                rows_per_image: Some(source.height()),
-            },
-            source.size(),
-        );
         self.read_game_viewport(presenter.device(), presenter.queue(), surface_size, video)
     }
 

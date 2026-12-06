@@ -63,7 +63,7 @@ pub use texrect::{
     TexrectTileBinding,
 };
 pub(crate) use triangle_pipeline::{
-    admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch,
+    admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch, GeometrySpanSeed,
     ResolvedFragmentBlendParams,
 };
 pub use triangle_pipeline::{

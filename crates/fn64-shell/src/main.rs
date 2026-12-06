@@ -1246,9 +1246,12 @@ mod game {
                 .map_or(0, |r| r.reads(fn64_runtime::ControllerPort::ALL[0]));
             let stage_hash = if game_surface && self.pump_census.armed() {
                 use sha2::Digest as _;
-                self.presenter
-                    .as_ref()
-                    .map(|presenter| format!("{:x}", sha2::Sha256::digest(presenter.frame())))
+                self.presenter.as_ref().map(|presenter| {
+                    let staged = presenter
+                        .staged_rgba8()
+                        .unwrap_or_else(|error| panic!("stage_sha256 readback failed: {error}"));
+                    format!("{:x}", sha2::Sha256::digest(&*staged))
+                })
             } else {
                 None
             };
@@ -1670,14 +1673,21 @@ mod game {
                 FrameChoice::Buffered(field) => {
                     if let Ok(image) = field.presentation_geometry() {
                         let width = self.fb_width as u32 * image.scale();
-                        presenter.resize_buffer(width, image.height());
-                        let stride = image.width() as usize * 4;
-                        for (src, dst) in image
-                            .rgba8()
-                            .chunks_exact(stride)
-                            .zip(presenter.frame_mut().chunks_exact_mut(width as usize * 4))
-                        {
-                            dst.copy_from_slice(&src[..dst.len()]);
+                        // A field composed on the presenter's device is copied
+                        // texture to texture; any other is staged from host bytes.
+                        let on_device = image.resident_image().is_some_and(|resident| {
+                            presenter.stage_geometry(resident, width, image.height())
+                        });
+                        if !on_device {
+                            presenter.resize_buffer(width, image.height());
+                            let stride = image.width() as usize * 4;
+                            for (src, dst) in image
+                                .rgba8()
+                                .chunks_exact(stride)
+                                .zip(presenter.frame_mut().chunks_exact_mut(width as usize * 4))
+                            {
+                                dst.copy_from_slice(&src[..dst.len()]);
+                            }
                         }
                         if self.staged_render_scale != requested
                             && self.geometry_submitted[usize::from(requested == 4)] == 0
@@ -2153,7 +2163,14 @@ mod game {
                     .as_ref()
                     .ok_or(CaptureError::NoViewport)?
                     .inner_size();
-                let presenter = self.presenter.as_ref().ok_or(CaptureError::NoViewport)?;
+                let presenter = self.presenter.as_mut().ok_or(CaptureError::NoViewport)?;
+                presenter.flush_staged_copy();
+                let presenter = &*presenter;
+                let host = if presenter.staged_on_host() {
+                    Some(presenter.staged_rgba8().map_err(CaptureError::Readback)?)
+                } else {
+                    None
+                };
                 let renderer = self
                     .frame_presenter
                     .get_or_insert_with(|| crate::zoom_fill::FramePresenter::new(presenter));
@@ -2161,7 +2178,7 @@ mod game {
                     presenter,
                     (size.width, size.height),
                     &self.video,
-                    presenter.frame(),
+                    host.as_deref(),
                 )?;
                 let path = crate::screenshot::capture(
                     dir,
@@ -2297,6 +2314,16 @@ mod game {
             match Presenter::new(Arc::clone(&window), FB_WIDTH as u32, FB_HEIGHT as u32) {
                 Ok(mut px) => {
                     px.set_occluded(self.surface_occluded);
+                    if let (Some(control), Some((device, queue, info))) =
+                        (self.video.geometry_control.as_ref(), px.geometry_device())
+                    {
+                        if !control.attach_shared_device(device, queue, info) {
+                            println!(
+                                "[fn64-shell] presentation geometry opened its own device first; \
+                                 enhanced fields will be read back"
+                            );
+                        }
+                    }
                     self.overlay.prepare(&px);
                     // Compile and submit the exact ordinary presentation path
                     // before the emulated/host wall epoch can be established.

@@ -3772,6 +3772,64 @@ mod host_gpu_tests {
         );
     }
 
+    fn read_texture_rgba8(renderer: &TrianglePipelineRenderer, texture: &wgpu::Texture) -> Vec<u8> {
+        let (width, height) = (texture.width(), texture.height());
+        let pitch = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = renderer.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(pitch * height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = renderer.device().create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(height),
+                },
+            },
+            texture.size(),
+        );
+        renderer.queue().submit([encoder.finish()]);
+        let padded = map_and_read(renderer.device(), &buffer).unwrap();
+        strip_row_padding(&padded, pitch as usize, width as usize * 4, height as usize)
+    }
+
+    #[test]
+    fn required_host_uniform_span_seed_clears_to_the_uploaded_bytes() {
+        let mut renderer = tlut_renderer();
+        let key = crate::ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(0x2000).unwrap(),
+            crate::ColorTargetExtent::try_new(EXTENT.width, EXTENT.height).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let pixels = (EXTENT.width * EXTENT.height) as usize;
+        // Every channel value, each in every channel position, through both seeds.
+        for value in 0..=255u8 {
+            let rgba = [value, value.wrapping_add(85), value.wrapping_add(170), !value];
+            let mut seeded = Vec::new();
+            for seed in [
+                super::GeometrySpanSeed::Uniform(rgba),
+                super::GeometrySpanSeed::Pixels(&rgba.repeat(pixels)),
+            ] {
+                renderer.begin_geometry_span(key, EXTENT, seed);
+                let raster = renderer
+                    .draw_presentation_resident(&[uniform_yellow_at(0.75)], |_, _| {})
+                    .unwrap();
+                renderer.reset_geometry_span();
+                seeded.push(read_texture_rgba8(&renderer, &raster.color));
+            }
+            assert_eq!(seeded[0], seeded[1], "seed {rgba:?}");
+            // Pixel (7, 7) lies outside the covering triangle, so the seed survives.
+            assert_eq!(&seeded[0][seeded[0].len() - 4..], &rgba, "seed {rgba:?}");
+        }
+    }
+
     #[test]
     fn required_host_presentation_readback_matches_full_depth_tested_color_and_status() {
         let mut renderer = tlut_renderer();
@@ -3799,6 +3857,34 @@ mod host_gpu_tests {
             assert_eq!(color, full.color_rgba8);
             assert_eq!(status, full.tmem_sample_status);
             assert_eq!(status[9], expected_status);
+            // The resident path reports the same first failing pixel from four
+            // bytes, and a transparent uniform seed clears like the full path.
+            let key = crate::ColorTargetKey::try_new(
+                fn64_render_ir::PhysicalAddress::try_new(0x2000).unwrap(),
+                crate::ColorTargetExtent::try_new(EXTENT.width, EXTENT.height).unwrap(),
+                crate::ColorTargetFormat::Rgba16,
+            )
+            .unwrap();
+            renderer.begin_geometry_span(key, EXTENT, super::GeometrySpanSeed::Uniform([0; 4]));
+            let mut appended = false;
+            let raster = renderer
+                .draw_presentation_resident(&fixtures, |_, color| {
+                    appended = color.width() == EXTENT.width;
+                })
+                .unwrap();
+            renderer.reset_geometry_span();
+            assert!(appended);
+            let first = full
+                .tmem_sample_status
+                .iter()
+                .position(|&status| status != TMEM_SAMPLE_STATUS_OK)
+                .map(|pixel| super::PresentationStatusFailure {
+                    pixel,
+                    status: full.tmem_sample_status[pixel],
+                });
+            assert_eq!(raster.first_failure, first);
+            assert_eq!(first.is_some(), expected_status != TMEM_SAMPLE_STATUS_OK);
+            assert_eq!(read_texture_rgba8(&renderer, &raster.color), full.color_rgba8);
             if expected_status == TMEM_SAMPLE_STATUS_OK {
                 assert_close_rgba8(rgba8_at(&full, 1, 1), expected_interpolated_rgba8(1, 1), 2);
                 assert_eq!(depth_at(&full, 1, 1), 0.5);
@@ -3821,7 +3907,7 @@ mod host_gpu_tests {
         )
         .unwrap();
         let seed = [22, 44, 88, 255].repeat(64);
-        renderer.begin_geometry_span(key, EXTENT, &seed);
+        renderer.begin_geometry_span(key, EXTENT, super::GeometrySpanSeed::Pixels(&seed));
         let first = renderer
             .submit_triangle(covering_triangle_fixture())
             .unwrap()

@@ -1,9 +1,11 @@
 //! Publication and scanout identity for the optional host-resolution image.
 
 mod detail;
+mod gpu_compose;
 mod trace;
 mod worker;
 
+pub use gpu_compose::GpuComposedImage;
 pub use trace::SelectRow as GeometryTraceSelect;
 
 use super::WgpuBackend;
@@ -74,6 +76,43 @@ impl PresentationGeometryControl {
         self.0.wait_for(field, timeout)
     }
 
+    /// What a device passed to [`Self::attach_shared_device`] must support.
+    pub fn shared_device_requirements() -> (wgpu::Features, wgpu::Limits) {
+        crate::TrianglePipelineRenderer::shared_device_requirements()
+    }
+
+    /// Compose on a presenter's device so the presenter can sample results in
+    /// place. Returns `false`, attaching nothing, when the worker has already
+    /// opened its pipeline; its results then stay on its own device and are
+    /// read back.
+    #[must_use]
+    pub fn attach_shared_device(
+        &self,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+    ) -> bool {
+        let mut slot = self
+            .0
+            .shared_device
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.opened {
+            return false;
+        }
+        slot.offered = Some(SharedDevice {
+            device,
+            queue,
+            adapter_info,
+        });
+        true
+    }
+
+    /// Diagnostic timing only: rasterize every job even when its draws match the cached image.
+    pub fn disable_raster_reuse(&self) {
+        self.0.raster_reuse_disabled.store(true, Ordering::Release);
+    }
+
     /// Changing density invalidates every seed and draw accumulated at the old density.
     pub fn set_scale(&self, scale: Option<PresentationGeometryScale>) {
         let code = scale.map_or(0, |value| value as u64);
@@ -91,6 +130,20 @@ impl PresentationGeometryControl {
             }
         }
     }
+}
+
+pub(super) struct SharedDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_info: wgpu::AdapterInfo,
+}
+
+/// A presenter's device, adopted when the worker opens its pipeline. Once the
+/// pipeline is open the device it runs on is fixed.
+#[derive(Default)]
+pub(super) struct DeviceSlot {
+    opened: bool,
+    offered: Option<SharedDevice>,
 }
 
 #[derive(Default)]
@@ -490,6 +543,23 @@ impl LiveGeometry {
     }
 }
 
+/// A seed whose every guest pixel is one color is cleared on the device.
+fn uniform_seed(bank: &PublishedGeometry) -> Option<[u8; 4]> {
+    let key = bank.key;
+    let bpp = key.format().bytes_per_pixel() as usize;
+    let mut pixels = bank.seed.chunks_exact(bpp);
+    let first = pixels.next()?;
+    if !pixels.all(|pixel| pixel == first) {
+        return None;
+    }
+    Some(match key.format() {
+        crate::ColorTargetFormat::Rgba16 => {
+            fn64_render::presented_rgba5551_to_rgba8888(u16::from_be_bytes([first[0], first[1]]))
+        }
+        crate::ColorTargetFormat::Rgba32 => [first[0], first[1], first[2], first[3]],
+    })
+}
+
 fn expand_seed(bank: &PublishedGeometry, scale: u32) -> Vec<u8> {
     let key = bank.key;
     let bpp = key.format().bytes_per_pixel() as usize;
@@ -632,7 +702,7 @@ impl LiveGeometry {
             return reason;
         }
         if !self.worker_started {
-            if let Err(reason) = control.0.start(worker_renderer()) {
+            if let Err(reason) = control.0.start(worker_renderer(Arc::clone(&control.0))) {
                 control.0.close();
                 return reason;
             }
@@ -650,7 +720,29 @@ impl Drop for LiveGeometry {
     }
 }
 
-fn open_worker_pipeline() -> Result<Box<crate::TrianglePipelineRenderer>, Refusal> {
+fn open_worker_pipeline(
+    shared: &worker::Shared,
+) -> Result<Box<crate::TrianglePipelineRenderer>, Refusal> {
+    let device = {
+        let mut slot = shared
+            .shared_device
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.opened = true;
+        slot.offered.take()
+    };
+    if let Some(SharedDevice {
+        device,
+        queue,
+        adapter_info,
+    }) = device
+    {
+        return crate::TrianglePipelineRenderer::from_shared_device(device, queue, adapter_info)
+            .map_err(|error| {
+                eprintln!("[fn64-render-wgpu] presentation geometry on the shared device failed: {error}");
+                Refusal::GpuRenderFailed
+            });
+    }
     let request = crate::UninitializedTrianglePipeline::new(crate::HeadlessBackend::default());
     match pollster::block_on(request.request()) {
         Ok(crate::TrianglePipelineDeviceOutcome::Ready(pipeline)) => Ok(pipeline),
@@ -658,16 +750,21 @@ fn open_worker_pipeline() -> Result<Box<crate::TrianglePipelineRenderer>, Refusa
     }
 }
 
+/// The last raster, resident in the pipeline's retained span color. A later
+/// field of the same scene composes against it without rasterizing again.
 struct CachedRaster {
     stamp: u64,
     key: ColorTargetKey,
     generation: u64,
     draws: Arc<Vec<Arc<DrawInputs>>>,
-    pixels: Vec<u8>,
+    color: wgpu::Texture,
 }
 
-fn worker_renderer() -> impl FnMut(worker::Job) -> fn64_render::PresentedPostViField {
+fn worker_renderer(
+    shared: Arc<worker::Shared>,
+) -> impl FnMut(worker::Job) -> fn64_render::PresentedPostViField {
     let mut pipe: Option<Result<Box<crate::TrianglePipelineRenderer>, Refusal>> = None;
+    let mut composer: Option<gpu_compose::GpuComposer> = None;
     let mut cached: Option<CachedRaster> = None;
     move |job| {
         let worker::Job {
@@ -677,7 +774,7 @@ fn worker_renderer() -> impl FnMut(worker::Job) -> fn64_render::PresentedPostViF
         } = job;
         let image = (|| {
             let pipeline = pipe
-                .get_or_insert_with(open_worker_pipeline)
+                .get_or_insert_with(|| open_worker_pipeline(&shared))
                 .as_mut()
                 .map_err(|err| *err)?;
             let (_, extent) =
@@ -687,15 +784,31 @@ fn worker_renderer() -> impl FnMut(worker::Job) -> fn64_render::PresentedPostViF
             {
                 return Err(Refusal::GpuRenderFailed);
             }
-            let reuse = cached.as_ref().is_some_and(|cached| {
-                cached.stamp == epoch.scale
-                    && cached.key == geometry.key
-                    && cached.generation == geometry.generation
-                    && Arc::ptr_eq(&cached.draws, &geometry.draws)
+            let scale = geometry.scale.factor();
+            let tables = detail::tables(&native, geometry.key, scale)?;
+            if (tables.geometry_width, tables.geometry_height) != (extent.width, extent.height) {
+                return Err(Refusal::UnsupportedScanout);
+            }
+            let composer = composer.get_or_insert_with(|| {
+                gpu_compose::GpuComposer::new(pipeline.device(), pipeline.queue())
             });
+            let prepared = composer.prepare(native.rgba8(), &tables, scale);
+            let reuse = !shared.raster_reuse_disabled.load(Ordering::Acquire)
+                && cached.as_ref().is_some_and(|cached| {
+                    cached.stamp == epoch.scale
+                        && cached.key == geometry.key
+                        && cached.generation == geometry.generation
+                        && Arc::ptr_eq(&cached.draws, &geometry.draws)
+                });
             if reuse {
                 trace::record(trace::Kind::Raster, native.presentation().noise_seed, 0, 1);
+                if pipeline.poisoned().is_some() {
+                    return Err(Refusal::GpuRenderFailed);
+                }
+                composer.submit(&cached.as_ref().unwrap().color, &prepared);
             } else {
+                // The next raster overwrites the retained span color in place.
+                cached = None;
                 let mut fixtures = Vec::new();
                 let extents = extents(geometry.key, geometry.scale);
                 for member in geometry.draws.iter() {
@@ -708,13 +821,21 @@ fn worker_renderer() -> impl FnMut(worker::Job) -> fn64_render::PresentedPostViF
                         .map_err(|_| Refusal::UnsupportedTask)?,
                     );
                 }
-                pipeline.begin_geometry_span(
-                    geometry.key,
-                    extent,
-                    &expand_seed(&geometry, geometry.scale.factor()),
-                );
+                let expanded;
+                let seed = match uniform_seed(&geometry) {
+                    Some(rgba) => crate::targets::GeometrySpanSeed::Uniform(rgba),
+                    None => {
+                        expanded = expand_seed(&geometry, scale);
+                        crate::targets::GeometrySpanSeed::Pixels(&expanded)
+                    }
+                };
+                pipeline.begin_geometry_span(geometry.key, extent, seed);
                 let raster_started = trace::armed().then(std::time::Instant::now);
-                let result = WgpuBackend::submit_presentation_geometry_checked(pipeline, &fixtures);
+                let result = WgpuBackend::submit_presentation_geometry_resident(
+                    pipeline,
+                    &fixtures,
+                    |encoder, color| composer.encode(encoder, color, &prepared),
+                );
                 pipeline.reset_geometry_span();
                 if let Some(started) = raster_started {
                     trace::record(
@@ -724,21 +845,23 @@ fn worker_renderer() -> impl FnMut(worker::Job) -> fn64_render::PresentedPostViF
                         0,
                     );
                 }
-                let pixels = result.map_err(|_| Refusal::GpuRenderFailed)?;
+                let color = result.map_err(|_| Refusal::GpuRenderFailed)?;
                 cached = Some(CachedRaster {
                     stamp: epoch.scale,
                     key: geometry.key,
                     generation: geometry.generation,
                     draws: Arc::clone(&geometry.draws),
-                    pixels,
+                    color,
                 });
             }
-            detail::compose(
-                &native,
-                geometry.key,
-                geometry.scale.factor(),
-                &cached.as_ref().unwrap().pixels,
+            fn64_render::PresentationGeometry::resident(
+                tables.origin,
+                scale,
+                tables.native_width * scale,
+                tables.native_height * scale,
+                prepared.output,
             )
+            .map_err(|_| Refusal::UnsupportedScanout)
         })();
         native.set_presentation_geometry(image);
         native

@@ -1075,10 +1075,20 @@ In the pinned MIT RT64 source, `src/hle/rt64_state.cpp` records native
 framebuffer work on its graphics worker, waits for execution and copies
 affected color/depth rows back to guest RAM when render-to-RAM is enabled.
 fn64's default wgpu path uses CPU raster for guest writes. Its enhanced
-path draws geometry on GPU and combines that result with the VI field in
-`crates/fn64-render-wgpu/src/production/presentation_geometry/detail.rs`
-on CPU. A GPU version of either step needs both an end-to-end timing gain
-and matching pixels. The legacy RT64 game adapter also copies a full
+path draws geometry on GPU and, since 2026-12-06, also combines that result
+with the VI field on GPU: `presentation_detail_compose.wgsl` ports the CPU
+reference kept in
+`crates/fn64-render-wgpu/src/production/presentation_geometry/detail.rs`,
+and a 4-byte status reduction replaces the full status readback. With the
+shell presenter's device attached, the composed texture is copied into
+presentation staging without a host round trip. Evidence: a host-GPU
+byte-parity test against the CPU reference at 2× and 4× (14 of 15 shader
+mutants killed; the survivor is equivalent), byte-identical frozen fields
+f164/f170 at 2× and 4×, and warm 4× f164 headless Metal replay waits of
+8.6/7.9 ms against 13.5/13.6 ms before (two interleaved reps of 20, forced
+re-raster), plus about 1.0 ms when a caller reads the image back. A GPU
+version of the guest-write raster still needs both an end-to-end timing
+gain and matching pixels. The legacy RT64 game adapter also copies a full
 physical RDRAM image to and from scratch in `rsp_commit/scheduled.rs`;
 the 600-pump boot check is a compatibility result only.
 

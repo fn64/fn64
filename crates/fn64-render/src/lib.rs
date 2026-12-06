@@ -46,7 +46,9 @@ mod render_ir;
 mod settings;
 pub mod vi_public_filters;
 mod vi_source;
-pub use presentation_geometry::{PresentationGeometry, PresentationGeometryUnavailable};
+pub use presentation_geometry::{
+    PresentationGeometry, PresentationGeometryUnavailable, ResidentPresentationImage,
+};
 mod visual_differential;
 
 use std::{

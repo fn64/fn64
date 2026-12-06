@@ -513,7 +513,7 @@ pub use native_contract::{
     NATIVE_FILL_WORKLOAD_SHA256,
 };
 pub use production::{
-    task_cpu_phase_running_totals, GeometryTraceSelect, PresentationGeometryControl,
+    task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationGeometryControl,
     PresentationGeometryScale,
     TaskCpuPhaseRunningTotals, WgpuBackend,
     WgpuBackendConstructionError, WgpuRawDpcExecutionError,

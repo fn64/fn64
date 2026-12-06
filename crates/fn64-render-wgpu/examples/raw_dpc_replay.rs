@@ -48,6 +48,10 @@
 //! The text file contains the decimal retrace cycle followed by all 14
 //! decimal VI register words in hardware order (whitespace-separated).
 //! The native RGBA readback must match the supplied live field byte for byte.
+//! `FN64_RAW_DPC_REPLAY_PRESENT_REPEAT=<n>` then re-presents the same retrace
+//! n more times and prints per-repeat worker wait and host readback times.
+//! Unless `FN64_RAW_DPC_REPLAY_PRESENT_REUSE=1`, every repeat rasterizes again
+//! instead of reusing the cached geometry image.
 
 use std::{
     collections::HashMap,
@@ -230,6 +234,78 @@ impl FieldReplay {
             output.height(),
             output.rgba8(),
         );
+        let expected_image = Sha256::digest(output.rgba8());
+        self.repeat_presentation(backend, postimage, expected_image);
+    }
+
+    fn repeat_presentation(
+        &self,
+        backend: &mut WgpuBackend,
+        postimage: &[u8],
+        expected_image: impl AsRef<[u8]>,
+    ) {
+        let repeat = std::env::var("FN64_RAW_DPC_REPLAY_PRESENT_REPEAT")
+            .ok()
+            .map_or(0, |value| {
+                value
+                    .parse::<usize>()
+                    .expect("FN64_RAW_DPC_REPLAY_PRESENT_REPEAT must be a count")
+            });
+        if repeat == 0 {
+            return;
+        }
+        let reuse = env_binary_flag("FN64_RAW_DPC_REPLAY_PRESENT_REUSE");
+        if !reuse {
+            backend.presentation_geometry_control().disable_raster_reuse();
+        }
+        println!("post_vi_repeat={repeat} raster_reuse={}", u8::from(reuse));
+        let mut waits = Vec::with_capacity(repeat);
+        let mut readbacks = Vec::with_capacity(repeat);
+        for _ in 0..repeat {
+            backend
+                .present(fn64_render::PresentRequest::live(
+                    self.presentation,
+                    fn64_runtime::PhysicalRdramRead::from_storage(postimage),
+                ))
+                .expect("present repeated register field");
+            let fn64_render::PresentedPostViFieldAvailability::Ready(field) =
+                backend.take_presented_post_vi_field()
+            else {
+                panic!("post-VI delivery unavailable")
+            };
+            let started = Instant::now();
+            let field = backend
+                .presentation_geometry_control()
+                .wait_for_field(&field, std::time::Duration::from_secs(30))
+                .expect("wait for repeated native field");
+            waits.push(started.elapsed());
+            let output = field
+                .presentation_geometry()
+                .expect("repeated geometry field refused");
+            let started = Instant::now();
+            let bytes = output.rgba8();
+            readbacks.push(started.elapsed());
+            let digest = Sha256::digest(bytes);
+            assert_eq!(
+                digest.as_slice(),
+                expected_image.as_ref(),
+                "repeated presentation changed the enhanced image"
+            );
+        }
+        let summary = |name: &str, samples: &mut Vec<Duration>| {
+            samples.sort_unstable();
+            let total: Duration = samples.iter().sum();
+            let us = |d: Duration| d.as_secs_f64() * 1e6;
+            println!(
+                "post_vi_repeat_{name}_us mean={:.0} p50={:.0} min={:.0} max={:.0}",
+                us(total) / samples.len() as f64,
+                us(samples[samples.len() / 2]),
+                us(samples[0]),
+                us(samples[samples.len() - 1]),
+            );
+        };
+        summary("wait", &mut waits);
+        summary("readback", &mut readbacks);
     }
 }
 

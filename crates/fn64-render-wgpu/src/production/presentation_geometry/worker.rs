@@ -39,6 +39,8 @@ pub(super) struct Shared {
     slots: Mutex<Slots>,
     changed: Condvar,
     thread: OnceLock<thread::Thread>,
+    pub raster_reuse_disabled: AtomicBool,
+    pub shared_device: Mutex<super::DeviceSlot>,
 }
 
 impl Shared {

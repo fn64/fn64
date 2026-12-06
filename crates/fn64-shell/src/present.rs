@@ -15,6 +15,21 @@
 //! this port -- the frame tripwire hashes that CPU buffer, upstream of every
 //! GPU object here.
 //!
+//! ## Device-resident geometry fields
+//!
+//! An enhanced (2x/4x) geometry field is composed on this presenter's own
+//! device: [`Presenter::new`] requests the features and limits presentation
+//! geometry needs and `main.rs` attaches the device to the geometry worker.
+//! [`Presenter::stage_geometry`] then records a texture-to-texture copy of
+//! the composed image's visible columns into the staging texture, encoded by
+//! the next submitted render; no host buffer or `write_texture` is involved.
+//! The composed texture is `Rgba8Unorm` holding the same sRGB-encoded bytes
+//! the CPU path uploads, and the copy into the `Rgba8UnormSrgb` staging
+//! texture is a raw byte copy (WebGPU allows copies between formats that
+//! differ only in their sRGB suffix), so sampling and gamma are unchanged.
+//! Diagnostics that need host bytes call [`Presenter::staged_rgba8`], which
+//! reads the device image back only on that request.
+//!
 //! ## Gamma: both ends of the blit must be sRGB
 //!
 //! The staging texture is `Rgba8UnormSrgb`, matching what `pixels` created,
@@ -91,6 +106,21 @@ pub struct Presenter {
     /// CPU-side tightly-packed RGBA8888 of the pending field. Owned here so
     /// `frame_mut`/`render` keep the previous presenter's call shape.
     frame: Vec<u8>,
+    staged: Staged,
+    adapter_info: wgpu::AdapterInfo,
+    /// Whether the device meets presentation geometry's requirements.
+    geometry_device: bool,
+}
+
+/// Where the staged field's bytes live.
+enum Staged {
+    /// `frame`, uploaded by every submitted render.
+    Host,
+    /// A device image not yet copied into `texture`. Holding it keeps the
+    /// composer from reusing the texture before the copy is submitted.
+    PendingCopy(std::sync::Arc<dyn fn64_render::ResidentPresentationImage>),
+    /// Already in `texture`; `frame` is stale.
+    Device,
 }
 
 /// Choose the swapchain format, preferring an sRGB one.
@@ -229,10 +259,21 @@ impl Presenter {
             apply_limit_buckets: false,
         }))
         .map_err(|e| PresentError::Setup(format!("request_adapter: {e}")))?;
+        // Presentation geometry composes on this device when the adapter can
+        // carry it; otherwise geometry keeps its own device and is read back.
+        let (geometry_features, geometry_limits) =
+            fn64_render_wgpu::PresentationGeometryControl::shared_device_requirements();
+        let geometry_device = adapter.features().contains(geometry_features)
+            && geometry_limits.check_limits(&adapter.limits());
+        let (required_features, required_limits) = if geometry_device {
+            (geometry_features, geometry_limits)
+        } else {
+            (wgpu::Features::empty(), wgpu::Limits::downlevel_defaults())
+        };
         let (device, queue) = pollster_block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("fn64 presentation device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_features,
+            required_limits: required_limits.using_resolution(adapter.limits()),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
@@ -253,12 +294,21 @@ impl Presenter {
             surface_format.is_srgb(),
             capabilities.formats.len()
         );
+        if !geometry_device {
+            println!(
+                "[fn64-shell] presentation device lacks geometry's features or limits; \
+                 enhanced fields will be read back from a separate device"
+            );
+        }
 
         let (width, height) = (width.max(1), height.max(1));
         let texture = Self::make_texture(&device, width, height);
         let mut presenter = Self {
             surface: SurfaceAccess::Blocking(std::sync::Arc::new(surface)),
             backend: adapter.get_info().backend,
+            adapter_info: adapter.get_info(),
+            geometry_device,
+            staged: Staged::Host,
             device,
             queue,
             surface_format,
@@ -284,7 +334,9 @@ impl Presenter {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     }
@@ -366,13 +418,112 @@ impl Presenter {
         self.surface_format
     }
 
-    /// The CPU-side RGBA8888 staging buffer for the next presented field.
-    pub fn frame(&self) -> &[u8] {
-        &self.frame
+    /// The device presentation geometry should compose on, or `None` when
+    /// this adapter cannot carry it.
+    pub(crate) fn geometry_device(&self) -> Option<(wgpu::Device, wgpu::Queue, wgpu::AdapterInfo)> {
+        self.geometry_device.then(|| {
+            (
+                self.device.clone(),
+                self.queue.clone(),
+                self.adapter_info.clone(),
+            )
+        })
     }
 
+    /// The CPU-side RGBA8888 staging buffer for the next presented field;
+    /// writing it makes the host bytes the staged field again.
     pub fn frame_mut(&mut self) -> &mut [u8] {
+        self.staged = Staged::Host;
         &mut self.frame
+    }
+
+    /// Stage the leftmost `width` columns of a device-resident geometry image.
+    ///
+    /// Returns `false`, staging nothing, when the image is not a composed
+    /// texture on this presenter's device; the caller stages host bytes.
+    pub(crate) fn stage_geometry(
+        &mut self,
+        image: &std::sync::Arc<dyn fn64_render::ResidentPresentationImage>,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some(composed) = image
+            .as_any()
+            .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
+        else {
+            return false;
+        };
+        if composed.device() != &self.device {
+            return false;
+        }
+        let source = composed.texture();
+        assert!(
+            width <= source.width() && height == source.height(),
+            "staged geometry {width}x{height} exceeds composed {}x{}",
+            source.width(),
+            source.height()
+        );
+        self.resize_buffer(width, height);
+        self.staged = Staged::PendingCopy(std::sync::Arc::clone(image));
+        true
+    }
+
+    fn encode_pending_copy(&self, encoder: &mut wgpu::CommandEncoder) {
+        let Staged::PendingCopy(image) = &self.staged else {
+            return;
+        };
+        let composed = image
+            .as_any()
+            .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
+            .expect("stage_geometry admits only composed textures");
+        let (width, height) = self.texture_size;
+        encoder.copy_texture_to_texture(
+            composed.texture().as_image_copy(),
+            self.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Submit a staged device copy now, so the staging texture holds the field.
+    pub(crate) fn flush_staged_copy(&mut self) {
+        if !matches!(self.staged, Staged::PendingCopy(_)) {
+            return;
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fn64 staged geometry copy"),
+            });
+        self.encode_pending_copy(&mut encoder);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.staged = Staged::Device;
+    }
+
+    /// Whether the staged field lives in host memory (`frame_mut`'s buffer).
+    pub(crate) fn staged_on_host(&self) -> bool {
+        matches!(self.staged, Staged::Host)
+    }
+
+    /// Tightly packed RGBA8888 of the staged field, reading a device-staged
+    /// field back. Diagnostic paths only: every call on a device field waits
+    /// for the GPU.
+    pub(crate) fn staged_rgba8(&self) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+        let (width, height) = self.texture_size;
+        let source = match &self.staged {
+            Staged::Host => return Ok(std::borrow::Cow::Borrowed(&self.frame)),
+            Staged::PendingCopy(image) => image
+                .as_any()
+                .downcast_ref::<fn64_render_wgpu::GpuComposedImage>()
+                .expect("stage_geometry admits only composed textures")
+                .texture(),
+            Staged::Device => &self.texture,
+        };
+        read_texture_rgba8(&self.device, &self.queue, source, width, height)
+            .map(std::borrow::Cow::Owned)
     }
 
     /// Resize the guest field. Replaces the staging texture (so any bind
@@ -386,6 +537,7 @@ impl Presenter {
         self.texture = Self::make_texture(&self.device, width, height);
         self.texture_size = (width, height);
         self.frame = vec![0u8; (width as usize) * (height as usize) * 4];
+        self.staged = Staged::Host;
     }
 
     /// Resize the window surface. Reconfigures the swapchain.
@@ -420,7 +572,13 @@ impl Presenter {
             || reconfigure = true,
             |surface_texture| {
                 let (width, height) = self.texture_size;
-                self.queue.write_texture(
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fn64 presentation encoder"),
+                        });
+                match self.staged {
+                    Staged::Host => self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self.texture,
                         mip_level: 0,
@@ -438,18 +596,19 @@ impl Presenter {
                         height,
                         depth_or_array_layers: 1,
                     },
-                );
+                    ),
+                    Staged::PendingCopy(_) => self.encode_pending_copy(&mut encoder),
+                    Staged::Device => {}
+                }
                 let view = surface_texture
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("fn64 presentation encoder"),
-                        });
                 encode(&mut encoder, &view, &self.device, &self.queue);
                 self.queue.submit(std::iter::once(encoder.finish()));
                 self.queue.present(surface_texture);
+                if matches!(self.staged, Staged::PendingCopy(_)) {
+                    self.staged = Staged::Device;
+                }
             },
         )?;
         if reconfigure {
@@ -462,6 +621,69 @@ impl Presenter {
         }
         Ok(outcome)
     }
+}
+
+fn read_texture_rgba8(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let row = width as usize * 4;
+    let pitch = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("fn64 staged field readback"),
+        size: u64::from(pitch) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("fn64 staged field readback"),
+    });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let submission = queue.submit(std::iter::once(encoder.finish()));
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.try_send(result);
+        });
+    let timeout = std::time::Duration::from_secs(10);
+    device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(timeout),
+        })
+        .map_err(|error| format!("staged field readback poll: {error}"))?;
+    receiver
+        .recv_timeout(timeout)
+        .map_err(|_| "staged field readback map callback was not observed".to_string())?
+        .map_err(|error| format!("staged field readback map: {error}"))?;
+    let mapped = buffer
+        .slice(..)
+        .get_mapped_range()
+        .map_err(|error| format!("staged field readback range: {error}"))?;
+    let mut rgba = Vec::with_capacity(row * height as usize);
+    for line in mapped.chunks_exact(pitch as usize) {
+        rgba.extend_from_slice(&line[..row]);
+    }
+    Ok(rgba)
 }
 
 fn render_acquired(

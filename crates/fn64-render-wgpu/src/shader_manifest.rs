@@ -106,6 +106,18 @@ pub const COMPUTE_TRIANGLE_COVERAGE_WGSL: &str =
 pub const COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT: &str = "compute_triangle_coverage";
 pub const COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT: &str = "compute_triangle_hot_color";
 
+/// Repository-owned host-presentation compute, not an emulation behavior
+/// claim: the integer port of `production/presentation_geometry/detail.rs`'s
+/// CPU compose, byte-checked against it by `gpu_compose`'s host-GPU tests.
+pub const PRESENTATION_DETAIL_COMPOSE_WGSL: &str =
+    include_str!("shaders/presentation_detail_compose.wgsl");
+pub const PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT: &str = "compose_detail";
+/// Reduces a presentation raster's per-pixel TMEM status attachment to the
+/// first failing pixel, preserving the row-major CPU scan's answer.
+pub const PRESENTATION_STATUS_REDUCE_WGSL: &str =
+    include_str!("shaders/presentation_status_reduce.wgsl");
+pub const PRESENTATION_STATUS_REDUCE_ENTRY_POINT: &str = "reduce_status";
+
 /// Exact compute-raster module assembly. Compute-owned resources live in
 /// bind group 1. The compute-only TMEM variant retains the proven sampler
 /// arithmetic while widening group 0 into immutable per-dispatch state

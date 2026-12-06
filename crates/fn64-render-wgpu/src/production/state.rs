@@ -1348,7 +1348,7 @@ impl WgpuBackend {
         self.triangle_pipeline
             .as_mut()
             .unwrap()
-            .begin_geometry_span(key, extent, &seed);
+            .begin_geometry_span(key, extent, crate::targets::GeometrySpanSeed::Pixels(&seed));
         Ok(())
     }
 
@@ -1568,63 +1568,79 @@ impl WgpuBackend {
         Ok(output)
     }
 
-    pub(super) fn submit_presentation_geometry_checked(
+    /// Rasterize into the open span, run `append` on the resident color in the
+    /// same submission, and refuse the result when any fragment's TMEM sample failed.
+    pub(super) fn submit_presentation_geometry_resident(
         pipeline: &mut TrianglePipelineRenderer,
         fixtures: &[crate::targets::TriangleFixture],
-    ) -> Result<Vec<u8>, WgpuRawDpcExecutionError> {
-        let (color, status) = pipeline
-            .draw_presentation_color_and_status(fixtures)
+        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+    ) -> Result<wgpu::Texture, WgpuRawDpcExecutionError> {
+        let raster = pipeline
+            .draw_presentation_resident(fixtures, append)
             .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
-        Self::check_geometry_status(fixtures, &status)?;
-        Ok(color)
+        if let Some(failure) = raster.first_failure {
+            Self::report_geometry_status(fixtures, failure.status)?;
+        }
+        Ok(raster.color)
     }
 
     fn check_geometry_status(
         fixtures: &[crate::targets::TriangleFixture],
         sample_status: &[u32],
     ) -> Result<(), WgpuRawDpcExecutionError> {
+        match sample_status
+            .iter()
+            .find(|&&status| status != TMEM_SAMPLE_STATUS_OK)
+        {
+            Some(&status) => Self::report_geometry_status(fixtures, status),
+            None => Ok(()),
+        }
+    }
+
+    fn report_geometry_status(
+        fixtures: &[crate::targets::TriangleFixture],
+        status: u32,
+    ) -> Result<(), WgpuRawDpcExecutionError> {
         // Observable shader failure status (card audit repair): propagate
         // any fragment's non-OK `tmem_sample.wgsl` status to a named Rust
         // execution error -- never silently accepted as though the batch's
         // texture sampling succeeded everywhere.
-        if let Some(&status) = sample_status
+        assert_ne!(
+            status, TMEM_SAMPLE_STATUS_OK,
+            "an OK status is not a failure"
+        );
+        // **Measure the tile, do not infer it.** The status attachment
+        // is per-pixel over the whole batch, so a status code alone
+        // names no triangle. Attribution is exact for the format
+        // refusal specifically: `tmem_sample.wgsl` raises
+        // `TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT` from a pure predicate
+        // over `TileBindingParams` alone, before any addressing runs,
+        // so re-evaluating that same predicate over this batch's own
+        // fixtures identifies exactly the fixtures that could have
+        // written it. For the other statuses (which depend on the
+        // fragment's UVs, not only its tile) the first bound fixture is
+        // reported instead, and the triangle index is the only field
+        // that is then approximate.
+        let culprit = fixtures
             .iter()
-            .find(|&&status| status != TMEM_SAMPLE_STATUS_OK)
-        {
-            // **Measure the tile, do not infer it.** The status attachment
-            // is per-pixel over the whole batch, so a status code alone
-            // names no triangle. Attribution is exact for the format
-            // refusal specifically: `tmem_sample.wgsl` raises
-            // `TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT` from a pure predicate
-            // over `TileBindingParams` alone, before any addressing runs,
-            // so re-evaluating that same predicate over this batch's own
-            // fixtures identifies exactly the fixtures that could have
-            // written it. For the other statuses (which depend on the
-            // fragment's UVs, not only its tile) the first bound fixture is
-            // reported instead, and the triangle index is the only field
-            // that is then approximate.
-            let culprit = fixtures
-                .iter()
-                .position(|fixture| {
-                    fixture.tile_binding.bound != 0
-                        && !fixture.tile_binding.is_supported_direct_format()
-                })
-                .or_else(|| {
-                    fixtures
-                        .iter()
-                        .position(|fixture| fixture.tile_binding.bound != 0)
-                })
-                .unwrap_or(0);
-            let tile = fixtures[culprit].tile_binding;
-            return Err(WgpuRawDpcExecutionError::TmemSampleFailed {
-                status,
-                triangle_index: culprit,
-                tile_format: tile.format,
-                tile_pixel_size: tile.pixel_size,
-                tile_lut_mode: tile.lut_mode,
-            });
-        }
-        Ok(())
+            .position(|fixture| {
+                fixture.tile_binding.bound != 0
+                    && !fixture.tile_binding.is_supported_direct_format()
+            })
+            .or_else(|| {
+                fixtures
+                    .iter()
+                    .position(|fixture| fixture.tile_binding.bound != 0)
+            })
+            .unwrap_or(0);
+        let tile = fixtures[culprit].tile_binding;
+        Err(WgpuRawDpcExecutionError::TmemSampleFailed {
+            status,
+            triangle_index: culprit,
+            tile_format: tile.format,
+            tile_pixel_size: tile.pixel_size,
+            tile_lut_mode: tile.lut_mode,
+        })
     }
 
     /// Each projection is the physical TMEM snapshot at that draw's command position.

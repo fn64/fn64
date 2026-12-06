@@ -1,0 +1,792 @@
+//! Device-resident detail compose: `presentation_detail_compose.wgsl` over a
+//! resident geometry raster, into a small pool of output textures that a
+//! presenter on the same device samples without a host round trip.
+
+use super::detail::ComposeTables;
+use crate::shader_manifest::{
+    PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT, PRESENTATION_DETAIL_COMPOSE_WGSL,
+};
+use fn64_render::{RenderError, ResidentPresentationImage};
+use std::sync::Arc;
+use std::time::Duration;
+
+const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Ready slot, presenter staging and one image in flight; anything beyond is
+/// allocated unpooled rather than overwritten while a holder may sample it.
+const POOLED_OUTPUTS: usize = 3;
+
+/// One composed RGBA8 image in device memory.
+///
+/// The texture is `Rgba8Unorm` holding sRGB-encoded bytes, exactly the CPU
+/// compose's bytes. It carries no sRGB view format; a presenter that needs
+/// sRGB sampling copies it into its own `Rgba8UnormSrgb` texture, which
+/// WebGPU permits between formats that differ only in their sRGB suffix.
+#[derive(Debug)]
+pub struct GpuComposedImage {
+    texture: wgpu::Texture,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+impl GpuComposedImage {
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+}
+
+impl ResidentPresentationImage for GpuComposedImage {
+    fn read_rgba8(&self) -> Result<Vec<u8>, RenderError> {
+        let failed = |reason: String| RenderError::Backend {
+            backend: "presentation-geometry-readback",
+            reason,
+        };
+        let (width, height) = (self.texture.width(), self.texture.height());
+        let row = width as usize * 4;
+        let pitch = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-presentation-geometry-readback"),
+            size: u64::from(pitch) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fn64-presentation-geometry-readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(height),
+                },
+            },
+            self.texture.size(),
+        );
+        let submission = self.queue.submit([encoder.finish()]);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.try_send(result);
+            });
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(READBACK_TIMEOUT),
+            })
+            .map_err(|error| failed(error.to_string()))?;
+        receiver
+            .recv_timeout(READBACK_TIMEOUT)
+            .map_err(|_| failed("map callback was not observed".into()))?
+            .map_err(|error| failed(error.to_string()))?;
+        let mapped = buffer
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| failed(error.to_string()))?;
+        let mut rgba = Vec::with_capacity(row * height as usize);
+        for line in mapped.chunks_exact(pitch as usize) {
+            rgba.extend_from_slice(&line[..row]);
+        }
+        Ok(rgba)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A growable storage buffer rewritten in place each compose.
+struct StorageBuffer {
+    label: &'static str,
+    buffer: Option<wgpu::Buffer>,
+}
+
+impl StorageBuffer {
+    const fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            buffer: None,
+        }
+    }
+
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> wgpu::Buffer {
+        let size = bytes.len() as u64;
+        let buffer = match &self.buffer {
+            Some(buffer) if buffer.size() >= size => buffer.clone(),
+            _ => {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(self.label),
+                    size: size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.buffer = Some(buffer.clone());
+                buffer
+            }
+        };
+        queue.write_buffer(&buffer, 0, bytes);
+        buffer
+    }
+}
+
+/// One prepared dispatch; encode it against the geometry raster it was sized for.
+pub(super) struct PreparedCompose {
+    bind_inputs: [wgpu::Buffer; 4],
+    native: (u32, u32),
+    geometry: (u32, u32),
+    pub output: Arc<GpuComposedImage>,
+}
+
+pub(super) struct GpuComposer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    params: wgpu::Buffer,
+    native: StorageBuffer,
+    xs: StorageBuffer,
+    ys: StorageBuffer,
+    pool: Vec<Arc<GpuComposedImage>>,
+}
+
+impl GpuComposer {
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fn64-presentation-detail-compose"),
+            source: wgpu::ShaderSource::Wgsl(PRESENTATION_DETAIL_COMPOSE_WGSL.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fn64-presentation-detail-compose"),
+            layout: None,
+            module: &module,
+            entry_point: Some(PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-presentation-detail-compose-params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            pipeline,
+            params,
+            native: StorageBuffer::new("fn64-presentation-detail-compose-native"),
+            xs: StorageBuffer::new("fn64-presentation-detail-compose-axis-x"),
+            ys: StorageBuffer::new("fn64-presentation-detail-compose-axis-y"),
+            pool: Vec::new(),
+        }
+    }
+
+    /// An output no other holder can still sample. Queue order makes reuse
+    /// safe once a holder drops its handle: the holder's last submission that
+    /// read the texture precedes this compose's submission on the same queue.
+    fn acquire(&mut self, width: u32, height: u32) -> Arc<GpuComposedImage> {
+        self.pool.retain(|image| {
+            Arc::strong_count(image) > 1
+                || (image.texture.width(), image.texture.height()) == (width, height)
+        });
+        if let Some(idle) = self.pool.iter().find(|image| {
+            Arc::strong_count(image) == 1
+                && (image.texture.width(), image.texture.height()) == (width, height)
+        }) {
+            return Arc::clone(idle);
+        }
+        let image = Arc::new(GpuComposedImage {
+            texture: self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("fn64-presentation-detail-composed"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }),
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+        });
+        if self.pool.len() < POOLED_OUTPUTS {
+            self.pool.push(Arc::clone(&image));
+        }
+        image
+    }
+
+    /// Upload the native field and axis tables and choose an output image.
+    pub(super) fn prepare(
+        &mut self,
+        native_rgba8: &[u8],
+        tables: &ComposeTables,
+        scale: u32,
+    ) -> PreparedCompose {
+        assert_eq!(
+            native_rgba8.len(),
+            tables.native_width as usize * tables.native_height as usize * 4,
+            "native field bytes must match its extent"
+        );
+        assert_eq!(tables.xs.len(), (tables.native_width * scale) as usize);
+        assert_eq!(tables.ys.len(), (tables.native_height * scale) as usize);
+        let params: Vec<u8> = [tables.native_width, tables.native_height, scale, 0]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        self.queue.write_buffer(&self.params, 0, &params);
+        let words = |values: &[u32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let native = self.native.write(&self.device, &self.queue, native_rgba8);
+        let xs = self.xs.write(&self.device, &self.queue, &words(&tables.xs));
+        let ys = self.ys.write(&self.device, &self.queue, &words(&tables.ys));
+        let output = self.acquire(tables.native_width * scale, tables.native_height * scale);
+        PreparedCompose {
+            bind_inputs: [self.params.clone(), native, xs, ys],
+            native: (tables.native_width, tables.native_height),
+            geometry: (tables.geometry_width, tables.geometry_height),
+            output,
+        }
+    }
+
+    /// # Panics
+    /// If `geometry` is not the raster extent `prepare` was given.
+    pub(super) fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        geometry: &wgpu::Texture,
+        prepared: &PreparedCompose,
+    ) {
+        assert_eq!(
+            (geometry.width(), geometry.height()),
+            prepared.geometry,
+            "compose geometry raster extent"
+        );
+        let [params, native, xs, ys] = &prepared.bind_inputs;
+        let geometry_view = geometry.create_view(&wgpu::TextureViewDescriptor::default());
+        let output_view = prepared
+            .output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fn64-presentation-detail-compose"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: native.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: xs.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: ys.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&geometry_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&output_view),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("fn64-presentation-detail-compose"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(
+            prepared.native.0.div_ceil(8),
+            prepared.native.1.div_ceil(8),
+            1,
+        );
+    }
+
+    /// Compose against an already resident raster in its own submission.
+    pub(super) fn submit(&self, geometry: &wgpu::Texture, prepared: &PreparedCompose) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fn64-presentation-detail-compose"),
+            });
+        self.encode(&mut encoder, geometry, prepared);
+        self.queue.submit([encoder.finish()]);
+    }
+}
+
+#[cfg(all(test, feature = "host-gpu-tests"))]
+mod tests {
+    use super::super::detail;
+    use super::*;
+    use crate::{ColorTargetExtent, ColorTargetFormat, ColorTargetKey};
+    use fn64_render::{PresentedPostViField, ViPresentation, ViScanoutRegisters, ViScanoutState};
+
+    const KEY_ADDRESS: u32 = 0x2000;
+
+    struct Scene {
+        name: &'static str,
+        /// Native extent, then guest target extent.
+        native: (u32, u32),
+        target: (u32, u32),
+        /// First guest row the VI origin names.
+        origin_row: u32,
+        x_scale: u32,
+        y_scale: u32,
+        native_rgba8: Vec<u8>,
+        geometry: Box<dyn Fn(u32) -> Vec<u8>>,
+    }
+
+    fn field(scene: &Scene) -> (PresentedPostViField, ColorTargetKey) {
+        let (width, height) = scene.native;
+        let (target_width, target_height) = scene.target;
+        let mut words = [0; 14];
+        words[0] = 0x13202;
+        words[1] = KEY_ADDRESS + scene.origin_row * target_width * 2;
+        words[2] = target_width;
+        words[9] = (12 << 16) | (12 + width);
+        words[10] = (20 << 16) | (20 + 2 * height);
+        words[12] = scene.x_scale;
+        words[13] = scene.y_scale;
+        let presentation = ViPresentation {
+            blanked: false,
+            fade: None,
+            repeat_line: false,
+            noise_seed: 0,
+            scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+        };
+        let field =
+            PresentedPostViField::rgba8888(presentation, width, height, scene.native_rgba8.clone())
+                .unwrap();
+        let key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(KEY_ADDRESS).unwrap(),
+            ColorTargetExtent::try_new(target_width, target_height).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        (field, key)
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+        fn byte(&mut self) -> u8 {
+            self.next() as u8
+        }
+    }
+
+    fn opaque(rgb: [u8; 3], alpha: u8) -> [u8; 4] {
+        [rgb[0], rgb[1], rgb[2], alpha]
+    }
+
+    fn image(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| pixel(x, y))
+            .collect()
+    }
+
+    const LIT: [u8; 3] = [225, 194, 161];
+    const DARK: [u8; 3] = [24, 32, 41];
+    const SOFT: [u8; 3] = [124, 113, 101];
+    const MATERIALS: [[u8; 3]; 5] = [LIT, DARK, SOFT, [200, 40, 60], [30, 180, 90]];
+
+    fn scenes() -> Vec<Scene> {
+        let diagonal = |w: u32, h: u32| {
+            image(w, h, move |x, y| {
+                opaque(if x >= y { LIT } else { DARK }, 255)
+            })
+        };
+        let sharp = |w: u32, h: u32| {
+            Box::new(move |s: u32| {
+                image(w * s, h * s, move |x, y| {
+                    opaque(if x >= y { LIT } else { DARK }, 0)
+                })
+            }) as Box<dyn Fn(u32) -> Vec<u8>>
+        };
+        let mut softened = diagonal(19, 13);
+        for i in 0..13 {
+            let at = 4 * (i * 19 + i) as usize;
+            softened[at..at + 3].copy_from_slice(&SOFT);
+        }
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let noise: Vec<u8> = (0..23 * 17 * 4).map(|_| rng.byte()).collect();
+        let blocks: Vec<u8> = image(21, 15, |x, y| {
+            let material = MATERIALS[((x / 3 + y / 2 * 5) as usize * 7 + (x * y) as usize) % 5];
+            opaque(material, (x * 11 + y) as u8)
+        });
+        vec![
+            Scene {
+                name: "flat",
+                native: (17, 11),
+                target: (17, 11),
+                origin_row: 0,
+                x_scale: 1024,
+                y_scale: 1024,
+                native_rgba8: image(17, 11, |_, _| [90, 140, 200, 77]),
+                geometry: Box::new(|s| {
+                    let mut rng = Rng(7);
+                    (0..17 * 11 * s * s * 4).map(|_| rng.byte()).collect()
+                }),
+            },
+            Scene {
+                name: "high-contrast edge",
+                native: (19, 13),
+                target: (19, 13),
+                origin_row: 0,
+                x_scale: 1024,
+                y_scale: 1024,
+                native_rgba8: diagonal(19, 13),
+                geometry: sharp(19, 13),
+            },
+            Scene {
+                name: "silhouette mix",
+                native: (19, 13),
+                target: (19, 13),
+                origin_row: 0,
+                x_scale: 1024,
+                y_scale: 1024,
+                native_rgba8: softened,
+                geometry: sharp(19, 13),
+            },
+            Scene {
+                name: "clamped border, origin offset and VI resample phase",
+                native: (12, 9),
+                target: (18, 14),
+                origin_row: 3,
+                // Step 1.5 with no offset clamps the first 4x samples at zero.
+                x_scale: 0x600,
+                y_scale: 0x0180_04c0,
+                native_rgba8: image(12, 9, |x, y| {
+                    opaque(if (x + 2 * y) % 5 < 2 { LIT } else { DARK }, 200)
+                }),
+                geometry: Box::new(|s| {
+                    image(18 * s, 14 * s, move |x, y| {
+                        opaque(
+                            if (x + 2 * y) % (5 * s) < 2 * s {
+                                LIT
+                            } else {
+                                DARK
+                            },
+                            9,
+                        )
+                    })
+                }),
+            },
+            Scene {
+                name: "gradient",
+                native: (23, 17),
+                target: (23, 17),
+                origin_row: 0,
+                x_scale: 1024,
+                y_scale: 1024,
+                native_rgba8: image(23, 17, |x, y| [(x * 11) as u8, (y * 15) as u8, 128, 255]),
+                geometry: Box::new(|s| {
+                    image(23 * s, 17 * s, move |x, y| {
+                        [
+                            (x * 11 / s) as u8 ^ 3,
+                            (y * 15 / s) as u8,
+                            255 - (x + y) as u8,
+                            0,
+                        ]
+                    })
+                }),
+            },
+            Scene {
+                name: "noise",
+                native: (23, 17),
+                target: (23, 17),
+                origin_row: 0,
+                x_scale: 1024,
+                y_scale: 1024,
+                native_rgba8: noise,
+                geometry: Box::new(|s| {
+                    let mut rng = Rng(0xdead_beef_cafe);
+                    (0..23 * 17 * s * s * 4).map(|_| rng.byte()).collect()
+                }),
+            },
+            Scene {
+                name: "jittered material blocks",
+                native: (21, 15),
+                target: (21, 16),
+                origin_row: 1,
+                x_scale: 1024,
+                y_scale: 1024,
+                native_rgba8: blocks,
+                geometry: Box::new(|s| {
+                    image(21 * s, 16 * s, move |x, y| {
+                        let (nx, ny) = (x / s, (y / s).saturating_sub(1));
+                        let base = MATERIALS
+                            [((nx / 3 + ny / 2 * 5) as usize * 7 + (nx * ny) as usize) % 5];
+                        let jitter =
+                            (Rng(u64::from(x * 977 + y * 131 + 1)).next() % 41) as i32 - 20;
+                        let c = |v: u8| (i32::from(v) + jitter).clamp(0, 255) as u8;
+                        [c(base[0]), c(base[1]), c(base[2]), 0]
+                    })
+                }),
+            },
+        ]
+        .into_iter()
+        .chain((0..4).map(|seed| {
+            let mut rng = Rng(0x5eed_0000 + seed);
+            let palette = (0..6)
+                .map(|_| [0; 3].map(|_| LEVELS[rng.next() as usize % LEVELS.len()]))
+                .collect();
+            lattice(seed, palette)
+        }))
+        // Two materials whose contrast sits at MIN_EDGE_CONTRAST - 1, at it and
+        // beyond it, with equal spreads on two or three channels.
+        .chain(
+            [
+                [33, 33, 0],
+                [32, 32, 5],
+                [34, 34, 34],
+                [33, 0, 33],
+                [0, 33, 33],
+                [33, 33, 33],
+                [32, 31, 32],
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(seed, delta)| {
+                let base = [60u8, 70, 80];
+                let other = [0, 1, 2].map(|c| base[c] + delta[c]);
+                lattice(100 + seed as u64, vec![base, other])
+            }),
+        )
+        .collect()
+    }
+
+    const LEVELS: [u8; 8] = [0, 17, 33, 34, 50, 66, 67, 100];
+
+    /// Channels and geometry offsets sit on and beside every compose threshold
+    /// (16, 32, 33), so ties and boundary comparisons occur on many pixels.
+    fn lattice(seed: u64, palette: Vec<[u8; 3]>) -> Scene {
+        const OFFSETS: [i32; 11] = [-33, -32, -17, -16, -15, 0, 15, 16, 17, 32, 33];
+        let (width, height) = (40, 30);
+        let mut rng = Rng(0x1a77_1ce0 + seed);
+        let materials: Vec<usize> = (0..width * height)
+            .map(|_| rng.next() as usize % palette.len())
+            .collect();
+        let native = image(width, height, |x, y| {
+            opaque(palette[materials[(y * width + x) as usize]], (x ^ y) as u8)
+        });
+        Scene {
+            name: "threshold lattice",
+            native: (width, height),
+            target: (width, height),
+            origin_row: 0,
+            x_scale: 1024,
+            y_scale: 1024,
+            native_rgba8: native,
+            geometry: Box::new(move |s| {
+                let mut rng = Rng(0xfeed_0000 + seed * 4 + u64::from(s));
+                (0..width * height * s * s)
+                    .flat_map(|_| {
+                        let base = palette[rng.next() as usize % palette.len()];
+                        let mut offset = || {
+                            if rng.next() % 3 == 0 {
+                                0
+                            } else {
+                                OFFSETS[rng.next() as usize % OFFSETS.len()]
+                            }
+                        };
+                        let channel = |v: u8, o: i32| (i32::from(v) + o).clamp(0, 255) as u8;
+                        let rgb = [
+                            channel(base[0], offset()),
+                            channel(base[1], offset()),
+                            channel(base[2], offset()),
+                        ];
+                        opaque(rgb, 0)
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        }
+    }
+
+    fn device() -> (wgpu::Device, wgpu::Queue) {
+        let request = crate::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative);
+        let crate::TrianglePipelineDeviceOutcome::Ready(pipeline) =
+            pollster::block_on(request.request()).unwrap()
+        else {
+            panic!("host GPU required")
+        };
+        (pipeline.device().clone(), pipeline.queue().clone())
+    }
+
+    fn geometry_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+    ) -> wgpu::Texture {
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            rgba8,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        texture
+    }
+
+    /// The shell presenter stages a composed image by copying its visible
+    /// columns into an `Rgba8UnormSrgb` texture; the copy must be raw bytes.
+    #[test]
+    fn required_host_composed_image_copies_into_srgb_staging_byte_for_byte() {
+        let (device, queue) = device();
+        let mut composer = GpuComposer::new(&device, &queue);
+        let scene = scenes().into_iter().find(|s| s.name == "gradient").unwrap();
+        let (field, key) = field(&scene);
+        let scale = 4;
+        let geometry = (scene.geometry)(scale);
+        let tables = detail::tables(&field, key, scale).unwrap();
+        let raster = geometry_texture(
+            &device,
+            &queue,
+            tables.geometry_width,
+            tables.geometry_height,
+            &geometry,
+        );
+        let prepared = composer.prepare(field.rgba8(), &tables, scale);
+        composer.submit(&raster, &prepared);
+        let full = prepared.output.read_rgba8().unwrap();
+        let (width, height) = (
+            prepared.output.texture().width() - scale,
+            prepared.output.texture().height(),
+        );
+        let staging = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_texture(
+            prepared.output.texture().as_image_copy(),
+            staging.as_image_copy(),
+            staging.size(),
+        );
+        queue.submit([encoder.finish()]);
+        let staged = GpuComposedImage {
+            texture: staging,
+            device: device.clone(),
+            queue: queue.clone(),
+        }
+        .read_rgba8()
+        .unwrap();
+        let stride = prepared.output.texture().width() as usize * 4;
+        let cropped: Vec<u8> = full
+            .chunks_exact(stride)
+            .flat_map(|row| &row[..width as usize * 4])
+            .copied()
+            .collect();
+        assert_eq!(staged, cropped);
+    }
+
+    #[test]
+    fn required_host_gpu_compose_matches_cpu_compose_byte_for_byte() {
+        let (device, queue) = device();
+        let mut composer = GpuComposer::new(&device, &queue);
+        for scene in scenes() {
+            let (field, key) = field(&scene);
+            for scale in [2, 4] {
+                let geometry = (scene.geometry)(scale);
+                let cpu = detail::compose(&field, key, scale, &geometry)
+                    .unwrap_or_else(|refusal| panic!("{}: {refusal:?}", scene.name));
+                let tables = detail::tables(&field, key, scale).unwrap();
+                let raster = geometry_texture(
+                    &device,
+                    &queue,
+                    tables.geometry_width,
+                    tables.geometry_height,
+                    &geometry,
+                );
+                let prepared = composer.prepare(field.rgba8(), &tables, scale);
+                composer.submit(&raster, &prepared);
+                let gpu = prepared.output.read_rgba8().unwrap();
+                assert_eq!(
+                    (cpu.width(), cpu.height(), cpu.origin()),
+                    (
+                        prepared.output.texture().width(),
+                        prepared.output.texture().height(),
+                        tables.origin
+                    ),
+                    "{} at {scale}x",
+                    scene.name
+                );
+                if let Some(at) = cpu.rgba8().iter().zip(&gpu).position(|(a, b)| a != b) {
+                    let pixel = at / 4;
+                    let width = cpu.width() as usize;
+                    panic!(
+                        "{} at {scale}x: first mismatch at ({}, {}): cpu {:?} gpu {:?}",
+                        scene.name,
+                        pixel % width,
+                        pixel / width,
+                        &cpu.rgba8()[pixel * 4..pixel * 4 + 4],
+                        &gpu[pixel * 4..pixel * 4 + 4],
+                    );
+                }
+                assert_eq!(cpu.rgba8().len(), gpu.len());
+            }
+        }
+    }
+}

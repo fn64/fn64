@@ -1,18 +1,19 @@
 //! Carry geometry detail into the delivered VI field while preserving its material colors.
 
 use crate::{ColorTargetFormat, ColorTargetKey};
+#[cfg(test)]
+use fn64_render::PresentationGeometry;
 use fn64_render::{
-    PresentationGeometry, PresentationGeometryUnavailable, PresentedPostViField, ViAaMode,
-    ViPixelType, ViScaleAxis, ViScanoutField,
+    PresentationGeometryUnavailable, PresentedPostViField, ViAaMode, ViPixelType, ViScaleAxis,
+    ViScanoutField,
 };
+#[cfg(test)]
 use rayon::prelude::*;
 
 struct Mapping {
     x: Axis,
     y: Axis,
     origin: u32,
-    width: u32,
-    height: u32,
     bytes: usize,
     stride: usize,
 }
@@ -75,13 +76,51 @@ fn mapping(
         x,
         y,
         origin: regs.origin(),
-        width: width * scale,
-        height: height * scale,
         bytes,
         stride: geometry_width as usize,
     })
 }
 
+/// The exact sampling inputs of one compose, narrowed for device upload.
+pub(super) struct ComposeTables {
+    pub xs: Vec<u32>,
+    pub ys: Vec<u32>,
+    pub origin: u32,
+    pub native_width: u32,
+    pub native_height: u32,
+    /// The required geometry raster extent.
+    pub geometry_width: u32,
+    pub geometry_height: u32,
+}
+
+pub(super) fn tables(
+    field: &PresentedPostViField,
+    key: ColorTargetKey,
+    scale: u32,
+) -> Result<ComposeTables, PresentationGeometryUnavailable> {
+    use PresentationGeometryUnavailable::UnsupportedScanout;
+    let map = mapping(field, key, scale)?;
+    let narrow = |samples: Vec<usize>| {
+        samples
+            .into_iter()
+            .map(|sample| u32::try_from(sample).map_err(|_| UnsupportedScanout))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let geometry_width = u32::try_from(map.stride).map_err(|_| UnsupportedScanout)?;
+    Ok(ComposeTables {
+        xs: narrow(map.x.samples())?,
+        ys: narrow(map.y.samples())?,
+        origin: map.origin,
+        native_width: field.width(),
+        native_height: field.height(),
+        geometry_width,
+        geometry_height: u32::try_from(map.bytes / 4 / map.stride)
+            .map_err(|_| UnsupportedScanout)?,
+    })
+}
+
+/// CPU reference for `presentation_detail_compose.wgsl`.
+#[cfg(test)]
 pub(super) fn compose(
     field: &PresentedPostViField,
     key: ColorTargetKey,
@@ -100,8 +139,14 @@ pub(super) fn compose(
         4 => raster::<4>(field.rgba8(), geometry_rgba8, map.stride, &x, &y),
         _ => unreachable!(),
     };
-    PresentationGeometry::rgba8888(map.origin, scale, map.width, map.height, out)
-        .map_err(|_| UnsupportedScanout)
+    PresentationGeometry::rgba8888(
+        map.origin,
+        scale,
+        field.width() * scale,
+        field.height() * scale,
+        out,
+    )
+    .map_err(|_| UnsupportedScanout)
 }
 
 struct Axis {
@@ -169,12 +214,16 @@ fn axis_samples(
 
 // Two RGBA5551 code steps allow the GPU raster and native VI resampler
 // to round the same material differently. Stronger disagreements keep the VI color.
+#[cfg(test)]
 const MATERIAL_TOLERANCE: u8 = 16;
 // At a VI-filtered boundary even the closest native tap can already
 // contain part of the other material.
+#[cfg(test)]
 const FILTERED_MATERIAL_TOLERANCE: u8 = 2 * MATERIAL_TOLERANCE;
+#[cfg(test)]
 const MIN_EDGE_CONTRAST: u8 = FILTERED_MATERIAL_TOLERANCE + 1;
 
+#[cfg(test)]
 #[inline]
 fn rgb_distance(a: [u8; 4], b: [u8; 4]) -> u8 {
     a[0].abs_diff(b[0])
@@ -182,6 +231,7 @@ fn rgb_distance(a: [u8; 4], b: [u8; 4]) -> u8 {
         .max(a[2].abs_diff(b[2]))
 }
 
+#[cfg(test)]
 fn matches_material_mix(base: [u8; 4], left: [u8; 4], right: [u8; 4], axis: usize) -> bool {
     let span = i32::from(right[axis]) - i32::from(left[axis]);
     if span <= 0 {
@@ -194,6 +244,7 @@ fn matches_material_mix(base: [u8; 4], left: [u8; 4], right: [u8; 4], axis: usiz
     })
 }
 
+#[cfg(test)]
 fn material_samples<const S: usize>(
     samples: &[[[u8; 4]; S]; S],
     native: &[[u8; 4]],
@@ -223,6 +274,7 @@ fn material_samples<const S: usize>(
     Some(mapped)
 }
 
+#[cfg(test)]
 fn raster<const S: usize>(
     native: &[u8],
     geometry: &[u8],
