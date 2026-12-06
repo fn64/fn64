@@ -95,6 +95,7 @@ use crate::tmem::{
 use crate::{CombineParams, CycleType, OtherMode, TextureLutMode, TmemByteSource};
 
 mod prepared;
+mod span_programs;
 pub(crate) use prepared::PreparedRawTriangleCheckpointPatch;
 // execute_prepared_raw_triangle_row_bin_prefix/PreparedRawTriangleRaster's one
 // production caller (acff_row_bins.rs) was deleted as a disproved experiment
@@ -933,9 +934,14 @@ impl TriangleCombiner {
 }
 
 fn combine_texel_rgb_times_shade_alpha(inputs: crate::CombinerInputs, texel: [u8; 4]) -> [u8; 4] {
+    combine_texel_rgb_times_shade_alpha_parts(inputs.shade_color[3], texel)
+}
+
+#[inline]
+fn combine_texel_rgb_times_shade_alpha_parts(shade_alpha: f32, texel: [u8; 4]) -> [u8; 4] {
     // The one-cycle combiner selects texel0 RGB times interpolated shade alpha,
     // with no wrap-clamp overflow; alpha passes through from texel0.
-    let scale = |channel| (f32::from(channel) * inputs.shade_color[3]).round() as u8;
+    let scale = |channel| (f32::from(channel) * shade_alpha).round() as u8;
     [scale(texel[0]), scale(texel[1]), scale(texel[2]), texel[3]]
 }
 
@@ -980,7 +986,8 @@ fn select_fragment_program(
     let shade_alpha = format == ColorTargetFormat::Rgba16
         && evaluation == TexrectCombinerEvaluation::OneCycle
         && shading.combine() == CombineParams::from_wire(0xfc15_fe2b, 0xffff_f3f9)
-        && blend_state.other_mode == OtherMode::from_wire(0x0008_acff, 0x0f0a_7008)
+        && matches!(blend_state.other_mode.high(), 0x0008_acff | 0x0008_8cff)
+        && blend_state.other_mode.low() == 0x0f0a_7008
         && triangle.flags().shaded()
         && triangle.flags().textured();
     let generic = || {
@@ -1052,7 +1059,7 @@ impl CoverageFogRgba16Program {
         (format == ColorTargetFormat::Rgba16
             && combine.low() == 0xfc15_fea3
             && combine.high() == 0xf00f_f23f
-            && matches!(other_mode.high(), 0x0018_ac8f | 0x0018_acff)
+            && matches!(other_mode.high(), 0x0018_ac8f | 0x0018_acff | 0x0018_acef)
             && other_mode.low() == 0x0f0a_7008
             && evaluation == TexrectCombinerEvaluation::TwoCycle
             && shaded
@@ -1291,17 +1298,32 @@ fn write_source_over_full_coverage_rgba16(dest: &mut [u8], combined: [u8; 4]) ->
 /// operand is in `[0, 1]`, so the generic combiner's cross-cycle wrap and
 /// final wrap-clamp stages are identities for both closed programs.
 fn combine_fog_lerp(inputs: crate::CombinerInputs, texel: [u8; 4]) -> [u8; 4] {
+    combine_fog_lerp_parts(
+        inputs.env_color,
+        inputs.prim_color,
+        inputs.shade_color[3],
+        texel,
+    )
+}
+
+#[inline]
+fn combine_fog_lerp_parts(
+    env_color: [f32; 4],
+    prim_color: [f32; 4],
+    shade_alpha: f32,
+    texel: [u8; 4],
+) -> [u8; 4] {
     let texel = texel.map(|channel| f32::from(channel) / 255.0);
     let first_rgb = [
-        texel[0] * inputs.shade_color[3],
-        texel[1] * inputs.shade_color[3],
-        texel[2] * inputs.shade_color[3],
+        texel[0] * shade_alpha,
+        texel[1] * shade_alpha,
+        texel[2] * shade_alpha,
     ];
     let combined = [
-        (inputs.env_color[0] - first_rgb[0]) * inputs.prim_color[0] + first_rgb[0],
-        (inputs.env_color[1] - first_rgb[1]) * inputs.prim_color[1] + first_rgb[1],
-        (inputs.env_color[2] - first_rgb[2]) * inputs.prim_color[2] + first_rgb[2],
-        texel[3] * inputs.prim_color[3],
+        (env_color[0] - first_rgb[0]) * prim_color[0] + first_rgb[0],
+        (env_color[1] - first_rgb[1]) * prim_color[1] + first_rgb[1],
+        (env_color[2] - first_rgb[2]) * prim_color[2] + first_rgb[2],
+        texel[3] * prim_color[3],
     ];
     combined.map(|channel| (channel * 255.0).round() as u8)
 }
@@ -1310,13 +1332,22 @@ fn combine_fog_lerp(inputs: crate::CombinerInputs, texel: [u8; 4]) -> [u8; 4] {
 /// `(Primitive - Environment) * Texel0 + Environment` for RGB and
 /// `Texel0Alpha * PrimitiveAlpha` for alpha.
 fn combine_full_coverage(inputs: crate::CombinerInputs, texel: [u8; 4]) -> [u8; 4] {
+    combine_full_coverage_parts(inputs.env_color, inputs.prim_color, texel)
+}
+
+#[inline]
+fn combine_full_coverage_parts(
+    env_color: [f32; 4],
+    prim_color: [f32; 4],
+    texel: [u8; 4],
+) -> [u8; 4] {
     let texel = texel.map(|channel| f32::from(channel) / 255.0);
     let mut combined = [0.0; 4];
     for channel in 0..3 {
-        let product = (inputs.prim_color[channel] - inputs.env_color[channel]) * texel[channel];
-        combined[channel] = product + inputs.env_color[channel];
+        let product = (prim_color[channel] - env_color[channel]) * texel[channel];
+        combined[channel] = product + env_color[channel];
     }
-    combined[3] = texel[3] * inputs.prim_color[3];
+    combined[3] = texel[3] * prim_color[3];
     combined.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
@@ -1409,6 +1440,41 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
     mut depth: Option<RawTriangleDepth<'_>>,
     base_y: u32,
 ) -> Result<(), TexrectExecutionError> {
+    if depth.is_none()
+        && format == ColorTargetFormat::Rgba16
+        && incremental_texture_planes
+        && !force_exact_stepping()
+        && !crate::combiner::census::enabled()
+        && span_programs::enabled()
+    {
+        if let (Some(sampler), Some(binding), Some(planes)) =
+            (prepared_sampler, texture.as_ref(), texture_planes)
+        {
+            let draw = span_programs::SpanDraw {
+                width,
+                triangle,
+                rows,
+                base_y,
+                shade,
+                texture_planes: planes,
+                perspective,
+                sampler,
+                tmem: binding.tmem,
+                first_row_parity: first_row_parity(binding.tile),
+            };
+            if let Some(result) = span_programs::try_raster(
+                draw,
+                bytes,
+                exact_coverage.as_deref_mut(),
+                fragment_program,
+                base_inputs,
+                blend_state,
+                stages,
+            ) {
+                return result;
+            }
+        }
+    }
     let mut bound_sampler = match (prepared_sampler, texture.as_ref()) {
         (Some(sampler), Some(binding)) => Some(sampler.bind(binding.tmem)),
         (None, _) => None,
@@ -1461,19 +1527,9 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
     // ADDRESSING without a further run.
     let mut coordinate_range: Option<(i16, i16, i16, i16)> = None;
     let bytes_per_pixel = format.bytes_per_pixel() as usize;
-    // **First-row parity comes from the tile's own T origin, not a
-    // constant** -- `execute_texture_rectangle`'s own rule, applied here for
-    // the identical reason: the reader owes the WRITER the same parity, or
-    // the two disagree about which TMEM rows carry the XOR4 bank exchange.
-    // A frozen `Even` is correct only for an even T origin, and WM2000's
-    // measured sprite-strip tile has `low_t.integer() == 47`, an odd one.
-    let first_row_parity = texture.as_ref().map(|texture| {
-        if texture.tile.size().low_t().integer() & 1 == 1 {
-            TmemFirstRowParity::Odd
-        } else {
-            TmemFirstRowParity::Even
-        }
-    });
+    let first_row_parity = texture
+        .as_ref()
+        .map(|texture| first_row_parity(texture.tile));
     for row in rows {
         let attribute_samples = triangle_span::AttributeSampleRow::new(triangle, row.y as i32);
         let attribute_span = triangle_span::AttributeSpanRow::new(triangle, row.y as i32);
@@ -1839,6 +1895,20 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
         }
     }
     Ok(())
+}
+
+/// **First-row parity comes from the tile's own T origin, not a constant** --
+/// `execute_texture_rectangle`'s own rule, applied here for the identical
+/// reason: the reader owes the WRITER the same parity, or the two disagree
+/// about which TMEM rows carry the XOR4 bank exchange. A frozen `Even` is
+/// correct only for an even T origin, and WM2000's measured sprite-strip tile
+/// has `low_t.integer() == 47`, an odd one.
+fn first_row_parity(tile: TexrectTileBinding) -> TmemFirstRowParity {
+    if tile.size().low_t().integer() & 1 == 1 {
+        TmemFirstRowParity::Odd
+    } else {
+        TmemFirstRowParity::Even
+    }
 }
 
 mod draw_census {

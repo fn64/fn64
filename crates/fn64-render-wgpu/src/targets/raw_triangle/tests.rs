@@ -19,6 +19,7 @@ use crate::{Color4, CombineParams, PrimColor};
 mod row_command_bins;
 mod env_texel_lerp;
 mod shade_alpha;
+mod span_programs;
 mod stepping_differential;
 
 const RDRAM_BYTES: u32 = 8 * 1024 * 1024;
@@ -1367,7 +1368,7 @@ fn coverage_fog_specialization_admission_is_closed_over_every_required_predicate
             )
             .is_some()
         };
-    for mode_high in [0x0018_ac8f, 0x0018_acff] {
+    for mode_high in [0x0018_ac8f, 0x0018_acff, 0x0018_acef] {
         assert!(admit(
             ColorTargetFormat::Rgba16,
             0xfc15_fea3,
@@ -1753,7 +1754,7 @@ fn full_coverage_combiner_matches_generic_over_alpha_and_channel_boundaries() {
 fn coverage_fog_specialization_matches_generic_at_every_alpha_pair_and_channel_boundaries() {
     let prepared =
         PreparedTwoCycleCombiner::new(CombineParams::from_wire(0xfc15_fea3, 0xf00f_f23f));
-    for mode_high in [0x0018_ac8f, 0x0018_acff] {
+    for mode_high in [0x0018_ac8f, 0x0018_acff, 0x0018_acef] {
         let other_mode = OtherMode::from_wire(mode_high, 0x0f0a_7008);
         for texel_alpha in 0u16..=255 {
             for primitive_alpha in 0u16..=255 {
@@ -1846,7 +1847,11 @@ fn coverage_fog_specialization_matches_generic_bytes_for_both_exact_modes() {
         (0x7f01_fe80, 0x20e0_6088),
     ];
 
-    for (mode_high, mode_name) in [(0x0018_ac8f, "pattern/noise"), (0x0018_acff, "disabled")] {
+    for (mode_high, mode_name) in [
+        (0x0018_ac8f, "pattern/noise"),
+        (0x0018_acff, "disabled"),
+        (0x0018_acef, "disabled/noise"),
+    ] {
         for (material_index, &(environment, primitive)) in materials.iter().enumerate() {
             let mut resident = Vec::with_capacity((width * height * 2) as usize);
             for pixel in 0..width * height {
@@ -1998,7 +2003,7 @@ fn coverage_fog_specialization_matches_generic_bytes_for_both_exact_modes() {
     for _ in 0..width * height {
         resident.extend_from_slice(&FLAT_RESIDENT_WORD.to_be_bytes());
     }
-    for mode_high in [0x0018_ac8f, 0x0018_acff] {
+    for mode_high in [0x0018_ac8f, 0x0018_acff, 0x0018_acef] {
         let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
         let candidate = registry.begin_candidate(key).unwrap();
         let bytes = execute_raw_triangle(
@@ -2269,6 +2274,26 @@ fn generic_exact_coverage_terminal(
     primitive_coverage: crate::Coverage,
     memory_coverage: crate::Coverage,
 ) -> ([u8; 2], crate::Coverage) {
+    generic_exact_coverage_terminal_at(
+        other_mode,
+        combined,
+        resident,
+        primitive_coverage,
+        memory_coverage,
+        3,
+        5,
+    )
+}
+
+fn generic_exact_coverage_terminal_at(
+    other_mode: OtherMode,
+    combined: [u8; 4],
+    resident: [u8; 2],
+    primitive_coverage: crate::Coverage,
+    memory_coverage: crate::Coverage,
+    x: u32,
+    y: u32,
+) -> ([u8; 2], crate::Coverage) {
     let registers = TexrectBlendRegisters::default();
     let state = registers.mode_state(other_mode);
     let stages = TexrectFragmentStages::try_new(other_mode, registers.blend_color()).unwrap();
@@ -2279,8 +2304,8 @@ fn generic_exact_coverage_terminal(
         combined,
         state,
         stages,
-        3,
-        5,
+        x,
+        y,
         primitive_coverage,
         memory_coverage,
         true,
@@ -2291,7 +2316,7 @@ fn generic_exact_coverage_terminal(
 
 #[test]
 fn coverage_fog_exact_coverage_terminal_matches_generic_domain() {
-    for mode_high in [0x0018_ac8f, 0x0018_acff] {
+    for mode_high in [0x0018_ac8f, 0x0018_acff, 0x0018_acef] {
         let other_mode = OtherMode::from_wire(mode_high, 0x0f0a_7008);
         for alpha in 0u16..=255 {
             let combined = [
@@ -2324,6 +2349,48 @@ fn coverage_fog_exact_coverage_terminal_matches_generic_domain() {
                         (generic, generic_coverage),
                         "mode={mode_high:#010x} alpha={alpha} primitive={primitive_count} memory={memory_count}"
                     );
+                }
+            }
+        }
+    }
+}
+
+/// Pattern and Noise alpha dither are position-dependent, so the fixed-pixel
+/// domain sweep above cannot alone show the closed terminal ignores them.
+#[test]
+fn coverage_fog_exact_coverage_terminal_ignores_alpha_dither_position() {
+    for mode_high in [0x0018_ac8f, 0x0018_acef] {
+        let other_mode = OtherMode::from_wire(mode_high, 0x0f0a_7008);
+        for alpha in 0u16..=255 {
+            let combined = [
+                alpha.wrapping_mul(29) as u8,
+                alpha.wrapping_mul(71).wrapping_add(9) as u8,
+                alpha.wrapping_mul(137).wrapping_add(17) as u8,
+                alpha as u8,
+            ];
+            for coverage_pair in 0u8..64 {
+                let primitive = crate::Coverage::new(coverage_pair / 8 + 1);
+                let memory = crate::Coverage::new(coverage_pair % 8 + 1);
+                let resident_word = (u16::from(alpha) << 8) ^ (u16::from(coverage_pair) * 0x0101);
+                let resident =
+                    ((resident_word & !1) | u16::from((memory.stored() >> 2) & 1)).to_be_bytes();
+                let mut specialized = resident;
+                let specialized_coverage = write_alpha_weighted_rgba16_with_coverage(
+                    &mut specialized,
+                    combined,
+                    primitive,
+                    memory,
+                );
+                for y in 0..4 {
+                    for x in 0..4 {
+                        assert_eq!(
+                            (specialized, specialized_coverage),
+                            generic_exact_coverage_terminal_at(
+                                other_mode, combined, resident, primitive, memory, x, y,
+                            ),
+                            "mode={mode_high:#010x} alpha={alpha} pair={coverage_pair} x={x} y={y}"
+                        );
+                    }
                 }
             }
         }

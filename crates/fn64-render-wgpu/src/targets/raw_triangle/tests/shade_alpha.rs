@@ -23,13 +23,28 @@ fn shade_alpha_combiner_matches_generic_for_every_channel_and_shade_alpha() {
             selection,
         )
     };
-    assert_eq!(
-        matches!(
-            selected(SHADE_ALPHA_MODE, FragmentProgramSelection::AdmitExact),
-            RawTriangleFragmentProgram::ShadeAlphaRgba16
-        ),
-        exact_fragment_programs_enabled()
-    );
+    for mode in SHADE_ALPHA_MODES {
+        assert_eq!(
+            matches!(
+                selected(mode, FragmentProgramSelection::AdmitExact),
+                RawTriangleFragmentProgram::ShadeAlphaRgba16
+            ),
+            exact_fragment_programs_enabled()
+        );
+    }
+    // Average and the reserved filter encoding are not admitted.
+    for filter in [0x1000, 0x3000] {
+        assert!(matches!(
+            selected(
+                OtherMode::from_wire(
+                    (SHADE_ALPHA_MODE.high() & !0x3000) | filter,
+                    SHADE_ALPHA_MODE.low()
+                ),
+                FragmentProgramSelection::AdmitExact,
+            ),
+            RawTriangleFragmentProgram::GenericTerminal(TriangleCombiner::Generic)
+        ));
+    }
     assert!(matches!(
         selected(SHADE_ALPHA_MODE, FragmentProgramSelection::GenericOracle),
         RawTriangleFragmentProgram::GenericTerminal(TriangleCombiner::Generic)
@@ -57,11 +72,24 @@ fn shade_alpha_combiner_matches_generic_for_every_channel_and_shade_alpha() {
     }
 }
 
+/// Bilinear (`0x0008_acff`) and point (`0x0008_8cff`): the filter selects
+/// the sampler only, so both share this terminal.
+const SHADE_ALPHA_MODES: [OtherMode; 2] = [
+    SHADE_ALPHA_MODE,
+    OtherMode::from_wire(0x0008_8cff, 0x0f0a_7008),
+];
+
 #[test]
 fn shade_alpha_terminal_matches_generic_color_and_physical_coverage() {
+    for mode in SHADE_ALPHA_MODES {
+        shade_alpha_terminal_matches_generic_in(mode);
+    }
+}
+
+fn shade_alpha_terminal_matches_generic_in(mode: OtherMode) {
     let registers = TexrectBlendRegisters::default();
-    let state = registers.mode_state(SHADE_ALPHA_MODE);
-    let stages = TexrectFragmentStages::try_new(SHADE_ALPHA_MODE, registers.blend_color()).unwrap();
+    let state = registers.mode_state(mode);
+    let stages = TexrectFragmentStages::try_new(mode, registers.blend_color()).unwrap();
     for texel_alpha in 0..=u8::MAX {
         let combined = [
             texel_alpha ^ 0x84,
@@ -98,7 +126,7 @@ fn shade_alpha_terminal_matches_generic_color_and_physical_coverage() {
                 assert_eq!(
                     (actual, specialized),
                     (expected, generic),
-                    "texel alpha {texel_alpha}, primitive {primitive:?}, resident {resident:?}"
+                    "{mode:?} texel alpha {texel_alpha}, primitive {primitive:?}, resident {resident:?}"
                 );
             }
         }

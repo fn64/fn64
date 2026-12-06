@@ -1165,6 +1165,10 @@ note = "Per-sequence breakdown for the pump census."
 class = "diagnostic"
 note = "Warmup pump count before the pump census starts counting."
 
+[FN64_RAW_TRIANGLE_SPAN_PROGRAMS]
+class = "diagnostic"
+note = "A/B control: 0 keeps raw-triangle draws on the scalar loop instead of specialized span programs."
+
 [FN64_RESIDENT_SECTIONS]
 class = "user"
 note = "Overrides the always-resident section count for a title; documented example override for games whose resident layout differs from the OoT/NWXE defaults."

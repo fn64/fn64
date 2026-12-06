@@ -626,6 +626,24 @@ impl AttributeSampleRow {
         (mask != 0).then(|| CoverageMask::from_bits(mask))
     }
 
+    /// The integer pixels `[start, end)` whose eight samples are all covered:
+    /// the intersection of every sample line's half-open covered interval.
+    /// For every `x` inside it [`Self::coverage_mask`] returns
+    /// [`CoverageMask::FULL`]; `None` when a sample line is outside `[yh, yl)`
+    /// or the intersection is empty.
+    pub(crate) fn full_coverage_span(&self) -> Option<(i32, i32)> {
+        let mut start = i32::MIN;
+        let mut end = i32::MAX;
+        for line in &self.lines {
+            let line = line.as_ref()?;
+            for (line_start, line_end) in line.covered_x {
+                start = start.max(line_start);
+                end = end.min(line_end);
+            }
+        }
+        (start < end).then_some((start, end))
+    }
+
     /// Counts all eight checkerboard samples while retaining the first
     /// covered sample used by shade interpolation. One row walk supplies
     /// both facts so exact primitive coverage does not double edge tests.
