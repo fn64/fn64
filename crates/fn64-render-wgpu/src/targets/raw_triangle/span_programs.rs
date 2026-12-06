@@ -33,6 +33,9 @@ use super::super::texrect::{
     TexrectFragmentStages,
 };
 use super::super::ColorTargetFormat;
+use super::closed_programs::{
+    ClosedCombiner, ClosedShadeReads, ShadePassthroughProgram, SourceOverProgram,
+};
 use super::{
     combine_fog_lerp_parts, combine_full_coverage_parts, combine_texel_rgb_times_shade_alpha_parts,
     write_alpha_weighted_rgba16_with_coverage, write_coverage_fog_rgba16,
@@ -108,6 +111,17 @@ mod test_override {
 enum ShadeReads {
     None,
     AlphaOnly,
+    Rgba,
+}
+
+impl ShadeReads {
+    const fn of(reads: ClosedShadeReads) -> Self {
+        match reads {
+            ClosedShadeReads::None => Self::None,
+            ClosedShadeReads::AlphaOnly => Self::AlphaOnly,
+            ClosedShadeReads::Rgba => Self::Rgba,
+        }
+    }
 }
 
 /// One fragment program's combiner and terminal, exactly as the scalar loop
@@ -401,6 +415,116 @@ impl SpanProgram for ShadeAlphaSpan {
     }
 }
 
+/// One closed combiner fixed at compile time, so each span walk is
+/// monomorphized over its algebra.
+trait ClosedKind: Copy {
+    const COMBINER: ClosedCombiner;
+}
+
+macro_rules! closed_kinds {
+    ($($kind:ident),* $(,)?) => {$(
+        #[derive(Clone, Copy)]
+        struct $kind;
+        impl ClosedKind for $kind {
+            const COMBINER: ClosedCombiner = ClosedCombiner::$kind;
+        }
+    )*};
+}
+
+closed_kinds!(
+    TexelEnvLerp,
+    PrimEnvByTexel,
+    FogLerp,
+    TexelTimesShadeAlpha,
+    PrimTimesTexel,
+    ShadeEnvLerp,
+);
+
+#[derive(Clone, Copy)]
+struct SourceOverSpan<K: ClosedKind> {
+    program: SourceOverProgram,
+    env: [f32; 4],
+    prim: [f32; 4],
+    _kind: K,
+}
+
+impl<K: ClosedKind> SpanProgram for SourceOverSpan<K> {
+    const SHADE: ShadeReads = ShadeReads::of(K::COMBINER.shade_reads());
+
+    #[inline(always)]
+    fn write_plain(
+        self,
+        dest: &mut [u8],
+        shade: [f32; 4],
+        texel: [u8; 4],
+        column: u32,
+        row: u32,
+    ) -> Result<(), TexrectExecutionError> {
+        let combined = K::COMBINER.combine(self.env, self.prim, shade, texel);
+        self.program.write(dest, combined, column, row);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_covered(
+        self,
+        dest: &mut [u8],
+        shade: [f32; 4],
+        texel: [u8; 4],
+        column: u32,
+        row: u32,
+        primitive: Coverage,
+        memory: Coverage,
+    ) -> Result<Coverage, TexrectExecutionError> {
+        let combined = K::COMBINER.combine(self.env, self.prim, shade, texel);
+        Ok(self
+            .program
+            .write_with_coverage(dest, combined, column, row, primitive, memory))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ShadePassthroughSpan {
+    program: ShadePassthroughProgram,
+    env: [f32; 4],
+    prim: [f32; 4],
+}
+
+impl SpanProgram for ShadePassthroughSpan {
+    const SHADE: ShadeReads = ShadeReads::of(ShadePassthroughProgram::COMBINER.shade_reads());
+
+    #[inline(always)]
+    fn write_plain(
+        self,
+        dest: &mut [u8],
+        shade: [f32; 4],
+        texel: [u8; 4],
+        _: u32,
+        _: u32,
+    ) -> Result<(), TexrectExecutionError> {
+        let combined = ShadeEnvLerp::COMBINER.combine(self.env, self.prim, shade, texel);
+        self.program.write(dest, combined);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_covered(
+        self,
+        dest: &mut [u8],
+        shade: [f32; 4],
+        texel: [u8; 4],
+        _: u32,
+        _: u32,
+        primitive: Coverage,
+        memory: Coverage,
+    ) -> Result<Coverage, TexrectExecutionError> {
+        let combined = ShadeEnvLerp::COMBINER.combine(self.env, self.prim, shade, texel);
+        Ok(self
+            .program
+            .write_with_coverage(dest, combined, primitive, memory))
+    }
+}
+
 /// Everything one textured draw's walk needs besides its program.
 pub(super) struct SpanDraw<'a, S: TmemByteSource + ?Sized> {
     pub(super) width: u32,
@@ -462,6 +586,39 @@ pub(super) fn try_raster<S: TmemByteSource + ?Sized>(
                 blend_state,
                 stages,
             },
+        ),
+        RawTriangleFragmentProgram::SourceOverRgba16(program) => {
+            macro_rules! source_over {
+                ($kind:ident) => {
+                    walk(
+                        draw,
+                        bytes,
+                        coverage,
+                        SourceOverSpan {
+                            program,
+                            env,
+                            prim,
+                            _kind: $kind,
+                        },
+                    )
+                };
+            }
+            match program.combiner {
+                ClosedCombiner::TexelEnvLerp => source_over!(TexelEnvLerp),
+                ClosedCombiner::PrimEnvByTexel => source_over!(PrimEnvByTexel),
+                ClosedCombiner::FogLerp => source_over!(FogLerp),
+                ClosedCombiner::TexelTimesShadeAlpha => source_over!(TexelTimesShadeAlpha),
+                ClosedCombiner::PrimTimesTexel => source_over!(PrimTimesTexel),
+                ClosedCombiner::ShadeEnvLerp => {
+                    unreachable!("ShadeEnvLerp is admitted only by ShadePassthroughProgram")
+                }
+            }
+        }
+        RawTriangleFragmentProgram::ShadePassthroughRgba16(program) => walk(
+            draw,
+            bytes,
+            coverage,
+            ShadePassthroughSpan { program, env, prim },
         ),
         // Measured 3-4% slower than the scalar loop: the generic combiner
         // and blender dominate, and the walk's savings do not cover them.
@@ -527,6 +684,14 @@ impl<P: SpanProgram> RowContext<'_, P> {
                     run.shade[3] =
                         triangle_span::AttributeSpanRow::step(self.shade[3], run.shade[3]);
                 }
+                ShadeReads::Rgba => {
+                    for component in 0..4 {
+                        run.shade[component] = triangle_span::AttributeSpanRow::step(
+                            self.shade[component],
+                            run.shade[component],
+                        );
+                    }
+                }
             }
             for component in 0..3 {
                 run.texture[component] = triangle_span::AttributeSpanRow::step(
@@ -539,6 +704,12 @@ impl<P: SpanProgram> RowContext<'_, P> {
                 ShadeReads::None => {}
                 ShadeReads::AlphaOnly => {
                     run.shade[3] = self.span.interpolate(self.shade[3], x as i32);
+                }
+                ShadeReads::Rgba => {
+                    for component in 0..4 {
+                        run.shade[component] =
+                            self.span.interpolate(self.shade[component], x as i32);
+                    }
                 }
             }
             for component in 0..3 {
@@ -556,6 +727,12 @@ impl<P: SpanProgram> RowContext<'_, P> {
         let shade = match P::SHADE {
             ShadeReads::None => [0.0; 4],
             ShadeReads::AlphaOnly => [0.0, 0.0, 0.0, shade_value(3)],
+            ShadeReads::Rgba => [
+                shade_value(0),
+                shade_value(1),
+                shade_value(2),
+                shade_value(3),
+            ],
         };
         let (s, t) = triangle_span::texture_coordinates_s10_5(run.texture, self.perspective);
         let request = PointSampleRequest::new(

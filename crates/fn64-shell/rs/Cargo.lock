@@ -899,6 +899,7 @@ dependencies = [
  "fn64-render",
  "fn64-render-ir",
  "fn64-runtime",
+ "libc",
  "pollster",
  "rayon",
  "thiserror 2.0.18",

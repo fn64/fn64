@@ -32,7 +32,7 @@ use super::*;
 /// threshold is a screen-registered function this crate's two ports
 /// disagree about, so no endpoint argument applies -- picking one would be
 /// picking a side.
-pub(super) const NOISE_DITHER_THRESHOLD: AlphaCompareNoise = AlphaCompareNoise(7);
+pub(in crate::targets) const NOISE_DITHER_THRESHOLD: AlphaCompareNoise = AlphaCompareNoise(7);
 
 /// Which stage a noise/ordered-dither refusal came from, so the error names
 /// the mode that could not be evaluated rather than "dither" in general.

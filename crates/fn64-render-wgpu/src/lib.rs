@@ -312,7 +312,9 @@
 //! integration, combiner/texture-sample consumption of the returned UV,
 //! draw-path or production-DPC wiring, or RT64 visual/pixel/silicon parity
 //! or performance claim.
-#![forbid(unsafe_code)]
+// Denied rather than forbidden for exactly one exception: the raster band
+// pool's Darwin QoS call (`targets/raw_triangle/band_pool.rs`).
+#![deny(unsafe_code)]
 
 mod alpha_compare;
 mod blend;

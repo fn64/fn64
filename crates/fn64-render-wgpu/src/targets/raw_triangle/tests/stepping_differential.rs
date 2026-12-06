@@ -586,7 +586,13 @@ fn the_two_arms_agree_across_the_parallel_threshold() {
         })
     };
 
+    let before = crate::targets::raw_triangle::banded_draws();
     let incremental = render(Stepping::Incremental);
+    assert_eq!(
+        crate::targets::raw_triangle::banded_draws(),
+        before + 1,
+        "the parallel-sized fixture must reach the band pool"
+    );
     let exact = render(Stepping::Exact);
 
     assert_ne!(
@@ -612,12 +618,12 @@ fn the_two_arms_agree_across_the_parallel_threshold() {
 
 #[test]
 fn partial_band_matches_scalar_exact_coverage() {
-    let (width, height) = (256, 25);
+    let (width, height) = (256, 45);
     let key = key_at(width, height);
     let triangle = triangle(
         true,
-        22 << 2,
-        22 << 2,
+        42 << 2,
+        42 << 2,
         3 << 2,
         242 << 16,
         -(1 << 16),
@@ -627,13 +633,14 @@ fn partial_band_matches_scalar_exact_coverage() {
         -(1 << 16),
     );
     let rows = triangle_span::covered_rows(&triangle, width, height);
-    assert_eq!(rows.len(), 19);
-    assert!(rows[0].x1 > rows[18].x1);
+    // Four whole eight-row bands and a seven-row tail, from guest row 3.
+    assert_eq!(rows.len(), 39);
+    assert!(rows[0].x1 > rows[38].x1);
     assert!(rows
         .iter()
         .enumerate()
         .all(|(i, row)| row.y == 3 + i as u32));
-    assert!(rows.iter().map(|row| row.x1 - row.x0).sum::<u32>() >= 4096);
+    assert!(rows.iter().map(|row| row.x1 - row.x0).sum::<u32>() >= 8_192);
 
     let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
@@ -662,8 +669,16 @@ fn partial_band_matches_scalar_exact_coverage() {
             .unwrap()
         })
     };
+    let scalar_draws = crate::targets::raw_triangle::banded_draws();
     let scalar = render(Stepping::Exact);
+    let before = crate::targets::raw_triangle::banded_draws();
+    assert_eq!(before, scalar_draws, "the exact arm stays inline");
     let banded = render(Stepping::Incremental);
+    assert_eq!(
+        crate::targets::raw_triangle::banded_draws(),
+        before + 1,
+        "the fixture must reach the band pool"
+    );
     assert_eq!(banded.device_bytes(), scalar.device_bytes());
     assert_eq!(banded.coverage(), scalar.coverage());
 

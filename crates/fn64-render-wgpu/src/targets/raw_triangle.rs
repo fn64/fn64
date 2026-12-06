@@ -16,16 +16,20 @@
 //!
 //! # Parallel scanlines
 //!
-//! A depth-free triangle with at least 4,096 pixels across its declared row
-//! runs uses a persistent work-stealing pool over exclusive whole scanlines.
-//! Each worker runs the scalar pixel body on up to eight contiguous rows,
-//! using the first guest row as its base. All bands finish before the next
-//! command can observe the target.
-//! Depth-bearing draws and combiner census runs remain scalar because they
-//! carry cross-row mutable state. Absent or `FN64_PARALLEL_RASTER=0` selects
-//! the inline scalar lane (avoiding per-triangle global Rayon contention);
-//! `FN64_PARALLEL_RASTER=1` opts in to parallel scanline bands, and every
-//! other value traps rather than silently changing the lane.
+//! A depth-free triangle over at least 16 contiguous rows and 8,192 declared
+//! pixels runs its rows as eight-row bands, drained by the calling thread
+//! with help from [`band_pool`]'s dedicated `USER_INITIATED` workers. Each
+//! band runs the same per-draw path a whole
+//! draw takes (span program first, scalar loop otherwise) with its first
+//! guest row as its base, and all bands finish before the next command can
+//! observe the target. Rows carry no state across a row boundary, so the
+//! bytes and hidden coverage are the inline lane's. A band error is
+//! re-derived by the inline lane so the reported pixel is the first one in
+//! scan order. Smaller draws, depth-bearing draws and combiner census runs
+//! stay inline. Absent or `FN64_PARALLEL_RASTER=1` enables the band lane;
+//! `FN64_PARALLEL_RASTER=0` keeps every draw inline as the same-binary
+//! control, and every other value traps rather than silently changing the
+//! lane.
 //!
 //! # Draw census
 //!
@@ -66,7 +70,6 @@
 //! [`raster_triangle`]'s loop and
 //! `a_declared_pixel_with_no_subpixel_coverage_is_not_painted`.
 
-use rayon::prelude::*;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -94,8 +97,11 @@ use crate::tmem::{
 };
 use crate::{CombineParams, CycleType, OtherMode, TextureLutMode, TmemByteSource};
 
+mod band_pool;
+mod closed_programs;
 mod prepared;
 mod span_programs;
+use closed_programs::{ClosedShadeReads, ShadePassthroughProgram, SourceOverProgram};
 pub(crate) use prepared::PreparedRawTriangleCheckpointPatch;
 // execute_prepared_raw_triangle_row_bin_prefix/PreparedRawTriangleRaster's one
 // production caller (acff_row_bins.rs) was deleted as a disproved experiment
@@ -563,6 +569,34 @@ fn execute_raw_triangle_generic_oracle<'a, S: TmemByteSource + ?Sized>(
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
+fn execute_raw_triangle_with_coverage_generic_oracle<'a, S: TmemByteSource + ?Sized>(
+    candidate: &CandidateColorTarget,
+    other_mode: OtherMode,
+    triangle: &RawTriangle,
+    shading: TexrectShading,
+    blend_registers: TexrectBlendRegisters,
+    resident_bytes: impl Into<Cow<'a, [u8]>>,
+    declared: &[fn64_render_ir::ResourceAccess],
+    texture: Option<RawTriangleTexture<'_, S>>,
+    coverage: ColorCoverageState,
+) -> Result<CompletedColorTargetWrite, TexrectExecutionError> {
+    execute_raw_triangle_selected(
+        candidate,
+        other_mode,
+        triangle,
+        shading,
+        blend_registers,
+        resident_bytes,
+        declared,
+        texture,
+        None,
+        Some(coverage),
+        FragmentProgramSelection::GenericOracle,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn execute_raw_triangle_fog_noise_generic_terminal_oracle<'a, S: TmemByteSource + ?Sized>(
     candidate: &CandidateColorTarget,
     other_mode: OtherMode,
@@ -689,6 +723,19 @@ pub(crate) fn with_stepping<R>(stepping: Stepping, body: impl FnOnce() -> R) -> 
     result
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Draws this thread sent to the band pool, so a band test can prove it
+    /// left the inline lane.
+    static BANDED_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Draws the calling thread has dispatched to the band pool.
+#[cfg(test)]
+pub(crate) fn banded_draws() -> u64 {
+    BANDED_DRAWS.with(std::cell::Cell::get)
+}
+
 /// True when this thread is running the `Stepping::Exact` arm.
 ///
 /// Always `false` outside tests, where the compiler folds it away.
@@ -738,7 +785,8 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
     mut exact_coverage: Option<&mut [u8]>,
     fragment_selection: FragmentProgramSelection,
 ) -> Result<(), TexrectExecutionError> {
-    const MIN_PARALLEL_PIXELS: u64 = 4_096;
+    const MIN_PARALLEL_PIXELS: u64 = 8_192;
+    const MIN_PARALLEL_ROWS: usize = 16;
 
     fn parallel_enabled() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -749,12 +797,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
                 Some(value) => panic!(
                     "FN64_PARALLEL_RASTER must be exactly 0 or 1, got {value:?}"
                 ),
-                // Inline scalar raster avoids per-triangle global Rayon
-                // fork/join contention (Darwin background-QoS worker demotion
-                // caused 73-763 ms stalls under CPU load; ABBA Studio runs
-                // proved inline wins on wait tail and audio reliability).
-                // Keep FN64_PARALLEL_RASTER=1 as an explicit opt-in for experiments.
-                None => false,
+                None => true,
             };
             eprintln!(
                 "[fn64-render-wgpu] FN64_PARALLEL_RASTER={} (scanline threshold {} covered-range pixels)",
@@ -797,15 +840,18 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
     // and carrying it as a value makes both arms honour it.
     let exact_stepping = force_exact_stepping();
     let incremental_texture_planes = incremental_texture_planes_enabled() && !exact_stepping;
+    let use_span_programs = span_programs::enabled();
 
     let declared_pixels: u64 = rows.iter().map(|row| u64::from(row.x1 - row.x0)).sum();
     let contiguous_rows = rows
         .windows(2)
         .all(|pair| pair[0].y.checked_add(1) == Some(pair[1].y));
     let census_pixels = crate::combiner::census::enabled();
+    let mut band_error = None;
     if depth.is_none()
         && !census_pixels
         && contiguous_rows
+        && rows.len() >= MIN_PARALLEL_ROWS
         && declared_pixels >= MIN_PARALLEL_PIXELS
         && parallel_enabled()
         // The exact arm's shade override is a thread-local that rayon
@@ -846,26 +892,43 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
                     evaluation,
                     fragment_program,
                     incremental_texture_planes,
+                    use_span_programs,
                     prepared_sampler,
                     coverage,
                     None,
                     band[0].y,
                 )
             };
+        #[cfg(test)]
+        BANDED_DRAWS.with(|draws| draws.set(draws.get() + 1));
+        let coverage_stride = width as usize;
+        let mut coverage_bands = exact_coverage.as_deref_mut().map(|coverage| {
+            coverage[first_y * coverage_stride..end_y * coverage_stride]
+                .chunks_mut(coverage_stride * ROWS_PER_BAND)
+        });
         let bands = color
-            .par_chunks_mut(row_stride * ROWS_PER_BAND)
-            .zip_eq(rows.par_chunks(ROWS_PER_BAND));
-        if let Some(coverage) = exact_coverage.as_deref_mut() {
-            let width = width as usize;
-            let coverage = &mut coverage[first_y * width..end_y * width];
-            return bands
-                .zip_eq(coverage.par_chunks_mut(width * ROWS_PER_BAND))
-                .try_for_each(|((color, band), coverage)| shade_band(color, Some(coverage), band));
+            .chunks_mut(row_stride * ROWS_PER_BAND)
+            .zip(rows.chunks(ROWS_PER_BAND))
+            .map(|(color, band)| {
+                let coverage = coverage_bands
+                    .as_mut()
+                    .map(|bands| bands.next().expect("coverage rows match color rows"));
+                (color, band, coverage)
+            });
+        let banded = band_pool::drain(bands, |(color, band, coverage)| {
+            shade_band(color, coverage, band)
+        });
+        // Bands report in claim order; the inline lane below names the first
+        // failing pixel in scan order. No refusal reads destination bytes,
+        // so the bands' partial writes cannot change which pixel fails, and
+        // a refused draw discards these bytes.
+        match banded {
+            Ok(()) => return Ok(()),
+            Err(error) => band_error = Some(error),
         }
-        return bands.try_for_each(|(color, band)| shade_band(color, None, band));
     }
 
-    raster_triangle_scalar(
+    let inline = raster_triangle_scalar(
         bytes,
         format,
         width,
@@ -882,11 +945,19 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
         evaluation,
         fragment_program,
         incremental_texture_planes,
+        use_span_programs,
         prepared_sampler,
         exact_coverage,
         depth,
         0,
-    )
+    );
+    if let Some(band_error) = band_error {
+        assert!(
+            inline.is_err(),
+            "a band refused a draw the inline lane completes: {band_error:?}"
+        );
+    }
+    inline
 }
 
 #[derive(Clone, Copy)]
@@ -899,14 +970,19 @@ enum RawTriangleFragmentProgram {
     CoverageFogRgba16GenericTerminal(CoverageFogRgba16Program),
     FogNoiseRgba16(FogNoiseRgba16Program),
     FogNoiseRgba16GenericTerminal(FogNoiseRgba16Program),
+    SourceOverRgba16(SourceOverProgram),
+    ShadePassthroughRgba16(ShadePassthroughProgram),
 }
 
 impl RawTriangleFragmentProgram {
     const fn reads_shade(self) -> bool {
-        !matches!(
-            self,
-            Self::FullCoverageRgba16(_) | Self::EnvTexelLerpSourceOverRgba16(_)
-        )
+        match self {
+            Self::FullCoverageRgba16(_) | Self::EnvTexelLerpSourceOverRgba16(_) => false,
+            Self::SourceOverRgba16(program) => {
+                !matches!(program.combiner.shade_reads(), ClosedShadeReads::None)
+            }
+            _ => true,
+        }
     }
 }
 
@@ -983,6 +1059,21 @@ fn select_fragment_program(
         triangle.flags().shaded(),
         triangle.flags().textured(),
     );
+    let source_over = SourceOverProgram::try_admit(
+        format,
+        shading,
+        blend_state,
+        evaluation,
+        triangle.flags().shaded(),
+        triangle.flags().textured(),
+    );
+    let shade_passthrough = ShadePassthroughProgram::try_admit(
+        format,
+        shading,
+        blend_state,
+        evaluation,
+        triangle.flags().shaded(),
+    );
     let shade_alpha = format == ColorTargetFormat::Rgba16
         && evaluation == TexrectCombinerEvaluation::OneCycle
         && shading.combine() == CombineParams::from_wire(0xfc15_fe2b, 0xffff_f3f9)
@@ -1008,6 +1099,8 @@ fn select_fragment_program(
             .or_else(|| coverage_fog.map(RawTriangleFragmentProgram::CoverageFogRgba16))
             .or_else(|| fog_noise.map(RawTriangleFragmentProgram::FogNoiseRgba16))
             .or_else(|| shade_alpha.then_some(RawTriangleFragmentProgram::ShadeAlphaRgba16))
+            .or_else(|| source_over.map(RawTriangleFragmentProgram::SourceOverRgba16))
+            .or_else(|| shade_passthrough.map(RawTriangleFragmentProgram::ShadePassthroughRgba16))
             .unwrap_or_else(generic),
         FragmentProgramSelection::AdmitExact => coverage_fog
             .map(RawTriangleFragmentProgram::CoverageFogRgba16GenericTerminal)
@@ -1262,13 +1355,32 @@ impl EnvTexelLerpSourceOverRgba16Program {
 /// coverage bit.
 #[inline]
 fn write_source_over_rgba16(dest: &mut [u8], combined: [u8; 4], stored_coverage_bit: u16) {
+    let alpha_five = combined[3] >> 3;
+    write_source_over_weighted_rgba16(
+        dest,
+        combined,
+        (alpha_five << 3) | (alpha_five >> 2),
+        stored_coverage_bit,
+    );
+}
+
+/// Source-over of `combined`'s RGB onto the expanded resident RGB5 with
+/// `weight` as the blender's `A`, packed with the given stored coverage bit.
+/// The integer form equals the generic blender's `f32` composite and its
+/// round-half-away for every weight (`tests/closed_programs.rs`).
+#[inline(always)]
+fn write_source_over_weighted_rgba16(
+    dest: &mut [u8],
+    combined: [u8; 4],
+    weight: u8,
+    stored_coverage_bit: u16,
+) {
     let resident = u16::from_be_bytes([dest[0], dest[1]]);
     let expand_five = |five: u16| -> u32 {
         let five = u32::from(five);
         (five << 3) | (five >> 2)
     };
-    let alpha_five = combined[3] >> 3;
-    let alpha = u32::from((alpha_five << 3) | (alpha_five >> 2));
+    let alpha = u32::from(weight);
     let blend = |source: u8, destination_five: u16| -> u16 {
         let source = u32::from(source);
         let destination = expand_five(destination_five);
@@ -1435,6 +1547,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
     evaluation: TexrectCombinerEvaluation,
     fragment_program: RawTriangleFragmentProgram,
     incremental_texture_planes: bool,
+    use_span_programs: bool,
     prepared_sampler: Option<PreparedTextureSampler>,
     mut exact_coverage: Option<&mut [u8]>,
     mut depth: Option<RawTriangleDepth<'_>>,
@@ -1445,7 +1558,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
         && incremental_texture_planes
         && !force_exact_stepping()
         && !crate::combiner::census::enabled()
-        && span_programs::enabled()
+        && use_span_programs
     {
         if let (Some(sampler), Some(binding), Some(planes)) =
             (prepared_sampler, texture.as_ref(), texture_planes)
@@ -1783,6 +1896,36 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             crate::Coverage::new(coverage[pixel]),
                         )
                     }
+                    RawTriangleFragmentProgram::SourceOverRgba16(program) => {
+                        let combined = program.combiner.combine(
+                            inputs.env_color,
+                            inputs.prim_color,
+                            inputs.shade_color,
+                            texel,
+                        );
+                        program.write_with_coverage(
+                            &mut bytes[offset..offset + bytes_per_pixel],
+                            combined,
+                            x,
+                            row.y,
+                            primitive_coverage.expect("exact coverage destination resolved a mask"),
+                            crate::Coverage::new(coverage[pixel]),
+                        )
+                    }
+                    RawTriangleFragmentProgram::ShadePassthroughRgba16(program) => {
+                        let combined = ShadePassthroughProgram::COMBINER.combine(
+                            inputs.env_color,
+                            inputs.prim_color,
+                            inputs.shade_color,
+                            texel,
+                        );
+                        program.write_with_coverage(
+                            &mut bytes[offset..offset + bytes_per_pixel],
+                            combined,
+                            primitive_coverage.expect("exact coverage destination resolved a mask"),
+                            crate::Coverage::new(coverage[pixel]),
+                        )
+                    }
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
                         let combined =
                             combiner.combine(shading.combine(), inputs, texel, evaluation);
@@ -1849,6 +1992,29 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             x,
                             row.y,
                         )?;
+                    }
+                    RawTriangleFragmentProgram::SourceOverRgba16(program) => {
+                        let combined = program.combiner.combine(
+                            inputs.env_color,
+                            inputs.prim_color,
+                            inputs.shade_color,
+                            texel,
+                        );
+                        program.write(
+                            &mut bytes[offset..offset + bytes_per_pixel],
+                            combined,
+                            x,
+                            row.y,
+                        );
+                    }
+                    RawTriangleFragmentProgram::ShadePassthroughRgba16(program) => {
+                        let combined = ShadePassthroughProgram::COMBINER.combine(
+                            inputs.env_color,
+                            inputs.prim_color,
+                            inputs.shade_color,
+                            texel,
+                        );
+                        program.write(&mut bytes[offset..offset + bytes_per_pixel], combined);
                     }
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
                         let combined =

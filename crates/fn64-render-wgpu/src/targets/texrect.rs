@@ -255,7 +255,7 @@ pub(in crate::targets) use combine::{
 };
 pub(in crate::targets) use fragment::{
     blend_and_write_pixel, blend_and_write_pixel_with_coverage, require_blendable_mode,
-    TexrectFragmentStages,
+    TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
 };
 
 #[cfg(test)]

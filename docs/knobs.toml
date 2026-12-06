@@ -971,7 +971,7 @@ note = "A/B control for the own-color command-input path."
 
 [FN64_PARALLEL_RASTER]
 class = "diagnostic"
-note = "A/B control enabling parallel CPU rasterization."
+note = "A/B control for the raw-triangle band lane, on when absent: =0 keeps every draw inline (the same-binary control); =1 or unset splits depth-free triangles of at least 16 contiguous rows and 8,192 pixels into eight-row bands that the calling thread drains with help from a dedicated four-worker USER_INITIATED pool. Any other value traps."
 
 [FN64_PARALLEL_VI_DITHER]
 class = "diagnostic"

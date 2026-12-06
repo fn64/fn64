@@ -646,7 +646,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
             self.assertEqual(metadata["CFBundleName"], "Ring & Ropes")
             app_id = "org.fn64.game." + "a" * 64
             self.assertEqual(metadata["CFBundleIdentifier"], app_id)
-            self.assertEqual(metadata["FN64RawRaster"], "inline")
+            self.assertNotIn("FN64RawRaster", metadata)
             output_icons = root / "check.iconset"
             subprocess.run(["iconutil", "-c", "iconset", contents / "Resources" / metadata["CFBundleIconFile"],
                             "-o", output_icons], check=True)
@@ -663,7 +663,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
                           if k not in ("ROM", "FN64_RENDER", "FN64_BOOT_CONTEXT", "FN64_PARALLEL_RASTER")}
             default = json.loads(subprocess.check_output([app_exe], env=launch_env, cwd="/"))
             self.assertIn("--settings", default["argv"])
-            self.assertEqual(default["parallel_raster"], "0")
+            self.assertIsNone(default["parallel_raster"])
             override_env = {**launch_env, "FN64_PARALLEL_RASTER": "1"}
             overridden = json.loads(subprocess.check_output([app_exe], env=override_env, cwd="/"))
             self.assertEqual(overridden["parallel_raster"], "1")
@@ -671,7 +671,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
                                                        "two words"], env=launch_env, cwd="/"))
             self.assertEqual(game["bundle"], app_id)
             self.assertEqual(game["dd"], "1")
-            self.assertEqual(game["parallel_raster"], "0")
+            self.assertIsNone(game["parallel_raster"])
             rom = Path(game["rom"])
             self.assertEqual(rom.name, paths["rom"].name)
             self.assertEqual(rom.read_bytes(), b"synthetic-rom-v1\n")

@@ -570,7 +570,6 @@ if [[ -n "$PACKAGE_DIR" ]]; then
   exec python3 "$SCRIPT_DIR/package-macos-game.py" \
     --shell "$SHELL_BIN" --expect-shell-sha256 "$SHELL_SHA256" \
     --rom "$ROM" --boot-context "$BOOT_CONTEXT" --render "$RENDER" \
-    --raw-raster inline \
     --output-dir "$PACKAGE_DIR"
 fi
 # The renderer and the boot context are FLAGS now (`fn64 --help` lists every

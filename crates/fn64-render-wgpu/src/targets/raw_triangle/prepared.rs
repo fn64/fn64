@@ -1,4 +1,5 @@
 use super::*;
+use rayon::prelude::*;
 use std::ops::Range;
 
 use crate::targets::{ColorCoverageState, ColorTargetExtent, ColorTargetKey, ExactColorRowBandMut};
@@ -517,6 +518,7 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
             self.evaluation,
             self.fragment_program,
             self.incremental_texture_planes,
+            super::span_programs::enabled(),
             self.prepared_sampler,
             Some(coverage),
             depth,

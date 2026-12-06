@@ -47,7 +47,7 @@ const fn program(
 }
 
 /// Every closed program the span loop admits.
-const PROGRAMS: [ProgramCase; 9] = [
+const PROGRAMS: [ProgramCase; 15] = [
     program(
         "full-coverage",
         0xfc30_9661,
@@ -111,25 +111,65 @@ const PROGRAMS: [ProgramCase; 9] = [
         0x0008_8cff,
         0x0f0a_7008,
     ),
+    CLOSED_PROGRAMS[0],
+    CLOSED_PROGRAMS[1],
+    CLOSED_PROGRAMS[2],
+    CLOSED_PROGRAMS[3],
+    CLOSED_PROGRAMS[4],
+    CLOSED_PROGRAMS[5],
 ];
 
-/// Measured WM2000 keys that still take the generic terminal. The span loop
-/// measured 3-4% slower than the scalar loop on these, so they stay scalar.
-const SCALAR_PROGRAMS: [ProgramCase; 8] = [
+/// The measured Brood keys `closed_programs` admits. Each is also rendered
+/// against the generic-terminal oracle, not only against the scalar loop
+/// running the same closed program.
+const CLOSED_PROGRAMS: [ProgramCase; 6] = [
     program(
-        "fog-pattern-ac8f",
+        "source-over-texel-env-lerp-acff",
+        0xfcff_c2a3,
+        0xf00c_fe3f,
+        0x0018_acff,
+        0x0050_4240,
+    ),
+    program(
+        "source-over-prim-env-texel-ec8f",
+        0xfc30_fe61,
+        0x55fe_f379,
+        0x0008_ec8f,
+        0x0050_4240,
+    ),
+    program(
+        "source-over-fog-lerp-ac8f",
         0xfc15_96a3,
         0xf0ff_fe38,
         0x0018_ac8f,
         0x0050_4240,
     ),
     program(
-        "generic-1c-fc30fe61",
-        0xfc30_fe61,
-        0x55fe_f379,
+        "source-over-texel-shade-alpha-acef",
+        0xfc15_962b,
+        0xff2f_ffff,
+        0x0008_acef,
+        0x0050_4240,
+    ),
+    program(
+        "source-over-prim-times-texel-ec8f",
+        0xfc30_b261,
+        0xff67_ffff,
         0x0008_ec8f,
         0x0050_4240,
     ),
+    program(
+        "shade-passthrough-acff",
+        0xfc45_fea3,
+        0xf00f_f83f,
+        0x0018_acff,
+        0x0f0a_4000,
+    ),
+];
+
+/// Measured WM2000 keys that still take the generic terminal. The span loop
+/// measured 3-4% slower than the scalar loop on these, so they stay scalar.
+const SCALAR_PROGRAMS: [ProgramCase; 4] = [
     program(
         "generic-1c-fc45fe8b",
         0xfc45_fe8b,
@@ -143,20 +183,6 @@ const SCALAR_PROGRAMS: [ProgramCase; 8] = [
         0xff64_fe7f,
         0x0008_acff,
         0x0050_4240,
-    ),
-    program(
-        "generic-2c-fcffc2a3",
-        0xfcff_c2a3,
-        0xf00c_fe3f,
-        0x0018_acff,
-        0x0050_4240,
-    ),
-    program(
-        "generic-2c-fc45fea3",
-        0xfc45_fea3,
-        0xf00f_f83f,
-        0x0018_acff,
-        0x0f0a_4000,
     ),
     program(
         "generic-2c-fc1596a3-ac8f",
@@ -175,10 +201,14 @@ const SCALAR_PROGRAMS: [ProgramCase; 8] = [
 ];
 
 fn shading(case: ProgramCase) -> TexrectShading {
+    shading_with(case, 0x7f31_c2a0, 0x58e0_3c9b)
+}
+
+fn shading_with(case: ProgramCase, env: u32, prim: u32) -> TexrectShading {
     TexrectShading::new(
         case.combine,
-        Color4::from_wire(0x7f31_c2a0),
-        PrimColor::from_wire(PRIM_LOD_W0, 0x58e0_3c9b),
+        Color4::from_wire(env),
+        PrimColor::from_wire(PRIM_LOD_W0, prim),
     )
 }
 
@@ -221,11 +251,25 @@ struct Rendered {
 enum Lane {
     SpanIncremental,
     ScalarExact,
+    /// The scalar loop with exact stepping and the generic combiner and
+    /// blender in place of every closed program.
+    ScalarExactGeneric,
 }
 
 fn render(
     lane: Lane,
     case: ProgramCase,
+    triangle: &RawTriangle,
+    tmem: &BenchTmem,
+    tracked: bool,
+) -> Option<Rendered> {
+    render_shaded(lane, case, shading(case), triangle, tmem, tracked)
+}
+
+fn render_shaded(
+    lane: Lane,
+    case: ProgramCase,
+    shading: TexrectShading,
     triangle: &RawTriangle,
     tmem: &BenchTmem,
     tracked: bool,
@@ -240,41 +284,63 @@ fn render(
         tmem,
         lut_mode: crate::TextureLutMode::Disabled,
     });
-    let draw = || {
-        if tracked {
-            execute_raw_triangle_with_coverage(
-                &candidate,
-                case.other_mode,
-                triangle,
-                shading(case),
-                TexrectBlendRegisters::default(),
-                &bytes,
-                &declared,
-                texture,
-                None,
-                coverage.clone(),
-            )
-        } else {
-            execute_raw_triangle(
-                &candidate,
-                case.other_mode,
-                triangle,
-                shading(case),
-                TexrectBlendRegisters::default(),
-                &bytes,
-                &declared,
-                texture,
-                None,
-            )
-        }
+    let generic = lane == Lane::ScalarExactGeneric;
+    let draw = || match (tracked, generic) {
+        (true, false) => execute_raw_triangle_with_coverage(
+            &candidate,
+            case.other_mode,
+            triangle,
+            shading,
+            TexrectBlendRegisters::default(),
+            &bytes,
+            &declared,
+            texture,
+            None,
+            coverage.clone(),
+        ),
+        (true, true) => execute_raw_triangle_with_coverage_generic_oracle(
+            &candidate,
+            case.other_mode,
+            triangle,
+            shading,
+            TexrectBlendRegisters::default(),
+            &bytes,
+            &declared,
+            texture,
+            coverage.clone(),
+        ),
+        (false, false) => execute_raw_triangle(
+            &candidate,
+            case.other_mode,
+            triangle,
+            shading,
+            TexrectBlendRegisters::default(),
+            &bytes,
+            &declared,
+            texture,
+            None,
+        ),
+        (false, true) => execute_raw_triangle_generic_oracle(
+            &candidate,
+            case.other_mode,
+            triangle,
+            shading,
+            TexrectBlendRegisters::default(),
+            &bytes,
+            &declared,
+            texture,
+            None,
+        ),
     };
     let before = test_override::fast_draws();
     let result = match lane {
         Lane::SpanIncremental => with_stepping(Stepping::Incremental, draw),
-        Lane::ScalarExact => test_override::with_scalar(|| with_stepping(Stepping::Exact, draw)),
+        Lane::ScalarExact | Lane::ScalarExactGeneric => {
+            test_override::with_scalar(|| with_stepping(Stepping::Exact, draw))
+        }
     };
     let ran_span = test_override::fast_draws() != before;
-    if result.is_ok() || lane == Lane::ScalarExact {
+    if result.is_ok() || lane != Lane::SpanIncremental {
         let admitted = PROGRAMS.iter().any(|program| program.name == case.name);
         assert_eq!(
             ran_span,
@@ -589,6 +655,107 @@ fn span_programs_match_exact_scalar_for_every_admitted_program() {
             case.name,
             totals.interior_pixels,
             totals.edge_pixels
+        );
+    }
+}
+
+/// Every closed Brood program equals the generic combiner and blender: the
+/// span loop with production stepping against the scalar loop with exact
+/// stepping and the generic terminal, over generated triangles with clipped
+/// rows, edge pixels and holes, both coverage modes, and a spread of
+/// environment and primitive colors including the 0x00/0xff endpoints.
+#[test]
+fn closed_programs_match_the_generic_oracle() {
+    const MATERIALS: [(u32, u32); 5] = [
+        (0x7f31_c2a0, 0x58e0_3c9b),
+        (0x0000_0000, 0xffff_ffff),
+        (0xffff_ffff, 0x0000_0000),
+        (0x10f0_8001, 0xc7_3a_ff_80),
+        (0x80_80_80_80, 0x01_fe_7f_c0),
+    ];
+    let tmem = mixed_alpha_tmem();
+    let key = key_at(WIDTH, HEIGHT);
+    let (initial, _) = resident(key);
+    let shapes = [
+        WShape::Generated,
+        WShape::Zero,
+        WShape::Negative,
+        WShape::CrossesZero,
+    ];
+    for (index, case) in CLOSED_PROGRAMS.into_iter().enumerate() {
+        let mut rng = Lcg(0x0c10_5ed0 + index as u64);
+        let (mut compared, mut changed, mut interior, mut edge) = (0u64, 0u64, 0u64, 0u64);
+        for draw in 0..200u32 {
+            let plane_case = generated_case(&mut rng, shapes[draw as usize % shapes.len()]);
+            let Some(triangle) = plane_case_triangle(&plane_case) else {
+                continue;
+            };
+            for row in triangle_span::covered_rows(&triangle, WIDTH, HEIGHT) {
+                let samples = triangle_span::AttributeSampleRow::new(&triangle, row.y as i32);
+                let full = samples
+                    .full_coverage_span()
+                    .map(|(start, end)| {
+                        (end.min(row.x1 as i32) - start.max(row.x0 as i32)).max(0) as u64
+                    })
+                    .unwrap_or(0);
+                interior += full;
+                edge += u64::from(row.x1 - row.x0) - full;
+            }
+            let (env, prim) = MATERIALS[draw as usize % MATERIALS.len()];
+            let shading = shading_with(case, env, prim);
+            for tracked in [false, true] {
+                let span = render_shaded(
+                    Lane::SpanIncremental,
+                    case,
+                    shading,
+                    &triangle,
+                    &tmem,
+                    tracked,
+                );
+                let generic = render_shaded(
+                    Lane::ScalarExactGeneric,
+                    case,
+                    shading,
+                    &triangle,
+                    &tmem,
+                    tracked,
+                );
+                assert_eq!(
+                    span.is_some(),
+                    generic.is_some(),
+                    "{} draw {draw} tracked={tracked}: one lane refused",
+                    case.name
+                );
+                let (Some(span), Some(generic)) = (span, generic) else {
+                    continue;
+                };
+                if span != generic {
+                    let pixel = span
+                        .color
+                        .chunks_exact(2)
+                        .zip(generic.color.chunks_exact(2))
+                        .position(|(a, b)| a != b);
+                    panic!(
+                        "{} draw {draw} tracked={tracked} env={env:#010x} prim={prim:#010x}: \
+                         closed program diverged from the generic oracle at pixel {pixel:?} \
+                         (coverage equal {}) for {plane_case:?}",
+                        case.name,
+                        span.coverage == generic.coverage,
+                    );
+                }
+                compared += 1;
+                changed += span
+                    .color
+                    .chunks_exact(2)
+                    .zip(initial.chunks_exact(2))
+                    .filter(|(a, b)| a != b)
+                    .count() as u64;
+            }
+        }
+        assert!(
+            compared >= 100 && changed > 1_000 && interior > 5_000 && edge > 1_000,
+            "{}: compared {compared}, changed {changed}, interior {interior}, edge {edge}",
+            case.name
         );
     }
 }

@@ -17,6 +17,7 @@ use crate::raw_dpc::RawTriangle;
 use crate::{Color4, CombineParams, PrimColor};
 
 mod row_command_bins;
+mod closed_programs;
 mod env_texel_lerp;
 mod shade_alpha;
 mod span_programs;
