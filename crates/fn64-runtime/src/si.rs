@@ -86,6 +86,14 @@ pub struct ContInput {
     pub stick_y: i8,
 }
 
+impl ContInput {
+    /// Four-byte Joybus read-buttons response in PIF wire order.
+    pub fn read_data_response(self) -> [u8; 4] {
+        let [bhi, blo] = self.button.to_be_bytes();
+        [bhi, blo, self.stick_x as u8, self.stick_y as u8]
+    }
+}
+
 /// Future-affecting controller identities, input, and motor state retained by
 /// the executor-owned PIF model. This is a release-evidence projection, not a
 /// Joybus response packet: all four physical slots remain represented even
@@ -226,9 +234,7 @@ impl PifModel {
     /// `CONT_ABSENT` bit / the pad's `errno` first, matching real libultra's
     /// own documented query-before-read usage pattern.
     pub fn read_data_response(&self, port: usize) -> [u8; 4] {
-        let input = self.input(port);
-        let [bhi, blo] = input.button.to_be_bytes();
-        [bhi, blo, input.stick_x as u8, input.stick_y as u8]
+        self.input(port).read_data_response()
     }
 }
 

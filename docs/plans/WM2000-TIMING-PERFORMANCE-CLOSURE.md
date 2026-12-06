@@ -1,11 +1,1159 @@
 # WM2000 timing and performance closure
 
-Status: active execution plan, updated 2026-08-30. This document is the authoritative
+Status: active execution plan, updated 2026-12-05. This document is the authoritative
 resume point for the current WM2000 timing/performance closure. Historical
 measurements and implementation narratives remain in
 `WM2000-30HZ-OPTIMIZATION-LOOP.md`, `WM2000-COMPUTE-RASTER.md`, and
 `perf-method.md`; when they disagree with this document's current frontier,
 re-measure rather than carrying a quoted number forward.
+
+## December 6 Studio mandatory render waits
+
+In the private priority-inheritance prototype, eight counterbalanced 2× runs
+passed the 48 Hz enhanced playback gate under release-build load. Inheritance
+reduced mandatory wait p99 from 9.5–10.3 ms to 5.85–5.96 ms. Distinct
+enhanced throughput also fell, from 51.6–52.8 Hz to 49.0–49.8 Hz. The guest
+swap sequences differed and both arms had zero audio loss. The prototype
+remains private. Receipts are under
+`2026-12-06-rdp-join-donation/` in the verified-runs directory.
+
+The playback grader's `distinct_enhanced_hz` counts successful enhanced
+submissions whose native field identity or render scale changed relative
+to the preceding counted submission. Two native fields can produce identical
+enhanced pixels. Measuring visible motion also requires the spacing of
+pixel changes and, for physical display cadence, display timestamps.
+In eight loaded matches the different-image queue prevented overwrite of
+distinct rasters, but both settings had overlapping estimated unique-image
+counts. That estimate used raster identity and can miss compositing changes.
+The queue remains private. See the Studio receipt in
+`/Volumes/External/fn64-geom-ordered/RECEIPT.md`.
+
+The 60-swap heartbeat is too coarse to diagnose imminent ring starvation.
+In the callback-timestamped failure (`fn64-offcpu-early/run1`), swap 1560
+reported 79.25 ms buffered before the first loss window. By swap 1620 the
+ring had recovered to 101.77 ms despite 4,282 missing stereo sample slots.
+Minimum heartbeat reserves across the eight passing runs ranged from 71.4
+to 85.5 ms. A reserve-triggered scheduling experiment would need ring depth
+at each mandatory join and the time to the next audio delivery.
+
+## December 6 Studio 2× texture upload verification
+
+The renderer stores shared texture-memory images in fixed-size GPU pages and
+uploads the changed span of each affected page. On a 1,332-field match trace,
+1,013 fields issued zero pool writes. Measured pool traffic was 77,050,368
+bytes. Rewriting the whole pool at the observed entry counts would have
+transferred 1,302,635,520 bytes. Per-draw uploads still transferred
+2,333,181,952 bytes.
+
+Fields 118–120 matched the preceding pool implementation on native and
+enhanced pixels and guest RDRAM postimages. Both ordinary candidate runs,
+both controls, and the write-counting run passed the 4,300-pump 2× gate
+with zero audio loss on a host with no sampled builds. Distinct enhanced
+rates overlapped across arms. Contended audio loss remains open.
+The private receipt is under
+`2026-12-05-boot33/presentation-raster-split-2026-12-06/tmem-paged/`
+in the verified-runs directory.
+
+## December 5 local performance gate
+
+**Release status.** The MacBook HUD build is `2d665da8…`. The previous
+`06f52055…` bundle is retained in the private extensions run's `previous/`.
+Two title-neutral changes reduced the boot hitch and preserved the tested
+guest state and images. Enhanced playback still has intermittent audio loss.
+The timing comparisons below used the signed builds named in each row.
+The HUD build passed a Studio window check for a native-to-2× transition
+(639×237 to 1278×474) and for returning to the original camera at 2×.
+The MacBook signature and runtime hash were verified after installation.
+
+The newer signed WM2000 bundle (runtime `4d7a702a…`, launcher
+`d064bc8f…`) is staged separately on the MacBook. Its ordinary launcher
+selected inline raw raster on Studio with no environment override. The
+4,300-update 4× match passed with a 33.02 ms maximum interval, 14.39 ms
+peak start debt and zero audio loss. Studio receipts are under
+`worker-state/transition-2475-isolate/candidate-b-inline-bundle/`.
+The current playback target is the Mac Studio. Launch
+`bundle/WrestleMania 2000.app` inside that receipt directory for the repeat.
+
+For the C++ boot comparison, the two Studio receipts above and in
+`short-launch-unset-650/` place the first **guest swap** at pump 41
+(702.61 and 703.70 ms respectively). A display timestamp for the first
+visible game image requires independent capture. The public C++ title
+at `f6839c1d` recompiled the retail ROM on Studio; its native macOS host
+build stopped before linking. Cross-engine boot timing remains unmeasured.
+
+For a moving window on Studio, attach with
+`xcrun xctrace record --template 'Metal System Trace' --output OUT.trace --time-limit 13s --attach PID`.
+Extract its displayed frames with
+`python3 tools/summarize_xctrace_display_frames.py --trace OUT.trace --pid PID`.
+For a standard replay, start the existing playback grader's `record`
+command and attach Instruments to its game subprocess. The recorder
+protects the current user's fn64 data directory from writes and records
+launch and exit timestamps. Those timestamps bracket the process run;
+they do not calibrate individual game updates against display events.
+The attached calibration matched Metal presented times within 0.667 µs
+for 338 frames. Trace gaps can leave frames unverified; repeated images
+can produce separate presents. Calibration used a windowed Metal probe.
+
+The wgpu game presents from a separate command buffer, so it never gets
+a direct link. The summarizer then infers the unique same-process chain
+root between consecutive present requests. Each inferred frame needs one
+matching presented-handler row. The time conversion is documented in the
+tool. Ambiguous windows and unknown roots stay unverified. So do shared
+blocks, trace loss and the first request.
+
+The conversion matched the probe within 0.5 µs on 315 and 339 rows.
+With direct links disabled, both calibration traces kept every status
+and timestamp. In the 4× match replay, 730 inferred frames were all
+corroborated within 0.3 µs. An earlier private join reported eight
+one-vsync disagreements. It paired handlers by row order, and two
+handler rows predate the trace. Matching by time removes that offset.
+
+Handlers prove a same-process presentation at that time. They do not
+choose which request it belongs to. In calibration run 1, two blocks
+assigned to the wrong request still matched handlers. The command-buffer
+window makes that choice. Layer identity is unsupported, because display
+blocks carry no layer id. Results are attributed per process.
+
+### Boot field 33
+
+In ten matched Studio boots the RDRAM accessor candidate `3ed17478`
+reduced this field's median from 19.89 to 15.80 ms (maximum 17.41 ms).
+It won every pair. The private comparison is in
+`worker-state/boot33-isolate/cand1/boot-pairs-10/comparison.json`.
+Both full 4× match runs lost audio with concurrent builds observed.
+Peak start debt reached 239.17 and 785.51 ms respectively. Three subsequent
+4,300-update Studio matches passed consecutively with zero audio underruns
+or dropped slots. Each had zero build observations in 73 samples. Maximum
+update gaps were 34.74, 34.02 and 32.75 ms; peak start debt was 19.83,
+14.33 and 12.40 ms. Each used the ordinary launcher at 4× widescreen with
+the raster override unset. Receipts are in the candidate directory under
+`gate-4300-4x-unset-quiet-{1,2,3}/`.
+
+At 2×, the same signed runtime and replay passed once and failed once with
+concurrent builds. Both averaged 59.8 Hz. Peak start debt reached 7.1 ms
+in the pass and 262.9 ms in the failure. The failure lost 17,804 audio
+slots to underrun and dropped 5,030 slots. The first sustained slowdown
+began at guest swap 1125. Pump 2315 took 88.9 ms. Phase timing was off,
+so the receipts cannot assign that interval to guest execution or a render
+wait. For the next Studio capture, enable `FN64_PHASE_TIMING=1` and align
+the first debt increase by guest swap. The paired grades are in
+`gate-2x.zQXtMf/grade.json` and `gate-4300-2x-contended-pass-1.aux/grade.json`.
+
+The phase-timed 2× follow-up passed with 12.4 ms peak debt and zero audio loss
+(`gate-4300-2x-phase-contended-1.aux/grade.json`). Builds appeared in 47 of 73
+snapshots. New recorder receipts include a one-second build-tool timeline
+with monotonic milliseconds since launcher observation began. A null tool
+list marks a failed observation. Presence alone does not measure CPU load.
+
+In the passing 2× timeline capture (`cand1/timeline-2x.mQCHuN/window/runtime.log`),
+pump 519 spent 34.08 of its 38.98 ms waiting for the raw render worker.
+The worker took 38.59 ms wall and 15.99 ms CPU. In the preceding waiting
+pump (517), both worker measurements were 17.37 ms. Pump 520 consequently
+started 23.46 ms late. Cargo and Clippy appeared in the surrounding 8–10 s
+launcher snapshots. The 22.60 ms off-CPU interval has no scheduler trace
+to identify its cause. This occurred well before the match-entry failure.
+
+The follow-up scheduler capture (`cand1/rdp-thread-states-1125/run2/`)
+showed ordinary pacing at match entry but failed later. Between swaps 2040
+and 2100 the runtime reported 774 underrun slots and zero dropped slots.
+At pumps 4172–4176 five consecutive DMEM joins consumed 90.27 ms. The
+associated workers totaled 96.48 ms wall and 32.36 ms CPU. Start debt
+rose from 31.95 to 79.05 ms by pump 4177. Scheduler tracing had already
+ended, and heartbeat granularity leaves the exact underrun pump unknown.
+
+The Studio rolling System Trace helper and receipts are under
+`/Volumes/External/fn64-retro-capture/`. Replaying the heartbeat trigger
+offline flagged all four retained failing full runs. In the validation
+match the final counters showed zero audio loss and peak debt was 7.35 ms.
+The target exited normally. The earliest retained clock marker preceded
+exit by 11.95 s. Offline alignment of this passing run bounded starts and
+ends for pumps 3397–4299 to a 245 µs interval using the final exit write,
+or 726 µs when that write was withheld. The latter is the relevant test
+for an in-match stop. Reanalysis reproduced `offline-alignment/aligned.json`
+byte for byte and rejected a one-pump heartbeat shift. The bounds depend
+on the observed main-thread waits in this recording. Live triggering and
+alignment on a failing match still need verification. Instruments
+used about 4.1 GB of internal temporary storage over the 69 s recording.
+
+That alignment had to fit the census origin from a 614 MB syscall export.
+On Darwin an armed census now prints one `[pump-census-clock]` line at the
+start of its report instead. The line holds a CLOCK_MONOTONIC_RAW bracket
+around one `Instant` read and that read's offset from `wall_origin`, so
+`origin_raw_lo_ns..origin_raw_hi_ns` places census time 0 on the raw clock.
+The bracket is read once when the origin is fixed. A second bracket at report
+time checks the rate: `rate_check=DIVERGED` means no single offset holds for
+the run, for example across system sleep. Arming adds six clock reads per run
+and none per pump. The unarmed path is unchanged. Other platforms print
+`NOT EMITTED`. In one 900-pump 2× Studio capture (GameRuntime `f7ee5313…`,
+built from the dirty working tree, not cand1), the bracket was 42 ns wide
+and the two brackets agreed within [−1, 41] ns over 15.05 s. As a held-out
+check, 128 raw-renderer batch finish reads (`[raw-dpc-slow-batch]`, ordinals
+297–424, finishing 10.7–14.9 s after the origin) were placed in the pump or gap where
+`[raw-dpc-seq]` counted them. On their own they bound the origin to a
+2.49 ms interval, and the anchor sits inside it with 0.64 and 1.85 ms to
+spare. A one-pump shift of the anchor in either direction violates all 128
+rows, while ±100 µs violates none. So this check rules out pump-scale errors
+but cannot resolve the anchor's sub-millisecond width. It was not compared
+against a System Trace. Receipt: `/Volumes/External/fn64-clock-anchor-capture/`.
+
+For the earlier of the two contention failures, a 300-pump capture covers
+the first slow audio-task start (pump 155), debt exceeding 100 ms (pump
+232), and the first heartbeat reporting an underrun. Across swaps 60–120,
+110 pumps running an audio task with or after graphics accounted for
+1,149.8 ms of excess pump time versus the per-pump quiet median. Neither
+late callbacks nor callback lock failures were recorded. The task-start
+path can wait for full worker completion while the XBUS DMA-busy bit is
+set. The saved runs lack per-batch phase timing; the pump classification
+alone cannot apportion time inside those waits. The analysis and regrade
+are under `cand1/underrun-isolate/` in the boot isolation receipts.
+
+When interpreting the five-second prefix, the worker wall timer starts
+after the render thread receives a batch and stops before it signals
+completion. Time queued before receipt and subsequent host copyback fall
+outside this span. The pump census samples completed spans, so a pump's
+worker CPU total need not belong to a graphics task submitted in that pump.
+Completions during presentation or between pumps fall outside both
+snapshots. In the 300-update controlled-load experiment, the per-batch
+probe counted 127 batches while the unloaded pump census counted 11.
+The census now also reads the cumulative totals between pumps and prints
+`[raw-dpc-window]` rows: before the window, inside pumps, between pumps,
+after the last pump, and their closure against the final cumulative read.
+Two unloaded 300-pump Studio replays (shell sha256 `8c016dd2`) counted
+127 of 127 probe batches: 5 and 9 inside pumps, 122 and 118 between.
+The recorder verified runtime `8c016dd290a6…` before and after both
+captures. Their logs and launch receipts are retained under
+`worker-state/worker-window-validation/{r1,r2}/`.
+Window worker CPU equalled the probe sum exactly; window wall exceeded
+it by 0.23 ms, because the census clock reads bracket the probe's.
+
+Three runs with 18 or 36 synthetic CPU workers and no stack sampler
+finished with zero audio underruns. With 18 workers and a 1 ms process
+sampler, both runs lost audio after swap 120. That timing differs from
+the earlier build-contended failure. The load workers and game inherited
+nice 5. Receipts are under `cand1/cpu-load-diff/`.
+
+This field has 10,159 executor turns, no graphics tasks and 10,106 thread-6
+resumes. Three installed Studio controls took 45.13, 46.50 and 68.41 ms.
+A narrow phase probe attributed 34.64 of 35.17 ms to the executor. The
+composite profile correctly refused a verdict without linked resume splits.
+
+The exact difference between 33- and 34-field traces contains 5,048 PI DMA
+starts, 5,065 receives, and 4,910 each of queue creation and cache
+invalidation. Of the transfers, 4,671 read four bytes from distinct ROM
+addresses into one guest buffer using one completion queue. Across three
+runs the synchronous measured shim phases took 6.19, 2.04 and 1.99 ms.
+The 5,080 checkpoints each charged 250 virtual cycles. Those charges are
+fn64 policy. The public Mupen debugger can report ambiguous PI lengths
+and uses a dummy controller; original-hardware VI placement remains open.
+The earlier deferred-checkpoint experiment below halved crossings without
+a reliable speedup. Neither result warrants changing guest timing.
+
+1. **RDRAM writes.** The ABI now returns backed RDRAM writes directly to the
+   existing store path. Field 33 had 1,100,216 such device-decoder calls.
+   Ten same-binary pairs saved a median 6.24 ms (six wall-time wins).
+   Another ten pairs measured a median 115.73 million fewer process
+   instructions, 12.42 million fewer process cycles and 4.30 ms less main
+   thread CPU time. All ten reduced instructions and cycles. A separate
+   private experiment bypassing page bookkeeping won only three of eight
+   wall-time pairs. Production retains the bookkeeping.
+2. **Overlay lookup.** A stack marker asserted the exact field and exposed
+   canonical overlay address lookup in 29/120 samples. Direct iteration
+   over active load-base mappings removes the second hash lookup for each
+   resident section. Static reload, eviction and relocation tests cover the
+   address semantics. Three-second macOS samples after renderer registration
+   captured 35–36 marked stacks per launch; some one-second samples missed it.
+
+Each production comparison below used one discarded warmup per bundle and
+ten alternating-order pairs in fresh processes, with existing host caches.
+The saved time is the median paired difference. Compare the combined build
+directly; timings of separate batches cannot be added.
+
+| Machine and comparison | Before median | After median | Paired saving | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Studio M5 Max, installed → RDRAM | 63.14 ms | 57.00 ms | 6.99 ms | 8/10 |
+| MacBook M5 Pro, installed → RDRAM | 46.64 ms | 44.74 ms | 1.89 ms | 9/10 |
+| Studio, RDRAM → RDRAM + overlay | 63.09 ms | 40.66 ms | 15.48 ms | 9/10 |
+| Studio, installed → RDRAM + overlay | 59.81 ms | 44.62 ms | 15.88 ms | 9/10 |
+
+Both changes preserved 40 fields of guest work and presentation-input hashes,
+10,267 ordered PI rows, eight threads' yield counts, and the entire 8 MiB
+RAM snapshot at executor step 19,500. At fight read 1260, swap 1326, both
+camera modes' guest and post-VI images matched the installed build byte for
+byte at 2× and 4×. These comparisons cover the measured state and pose.
+
+### Enhanced playback frontier
+
+| Machine and build | Outcome |
+| --- | --- |
+| Studio, RDRAM (`0c7f24d4…`) | Native/2×/4× passed with zero audio loss. Host pumps averaged 59.81–59.82 Hz. Fresh enhanced fields averaged 57.56 Hz at 2× and 31.00 Hz at 4×. |
+| MacBook, RDRAM | A visible 2× fight lost 28,904 underrun and 15,000 dropped sample slots. Row 4065 spans 378.19 ms, including 359.89 ms outside the pump, presentation and intended wait. The follow-up occluded windows cannot attribute the cause. |
+| Studio, combined (`356994ea…`), 2× | One run fell 1,630.72 ms behind schedule at row 2390 despite a maximum individual interval of 77.79 ms. Rows 2160–2399 took 5.37 s of pump work versus 1.39 s in the RDRAM-only release run. Final losses were 149,422 underrun and 135,506 dropped slots. Subsequent matched phase probes took 1.35/1.42 s with zero audio loss; the repeated complete 2× fight passed. |
+| Studio, combined, 4× | Row 4744 spent 145.21 ms in the pump and 1.37 ms presenting. It had 57 executor steps, one graphics task and one audio task. Peak lateness reached 183.26 ms at row 4747, and 11,764 sample slots went empty (122.54 ms). The matched-pose image gate passed. |
+| MacBook, combined, reserved display | Native remained visible across all 14 match checkpoints. Row 2893 took 376.19 ms, with 11.87 ms in the pump, 0.47 ms in presentation and 363.85 ms outside both and the intended wait. The audio device ran short by 299.31 ms. The window helper failed to keep the 2× window visible and 4× changed visibility mid-match. Neither enhanced run certifies visible throughput. |
+
+**Current investigation.** Keep the XBUS/DMEM overwrite dependency intact.
+In a 5,100-field 4× probe, every one of the 756 fight pumps over 16.72 ms
+in rows 3200–5099 waited for a DMEM dependency. Median wait on those fields
+was 9.91 ms; the 145 ms outlier did not recur. A separate native control
+matched 215 observations by executor-step counts, swap status, two graphics
+tasks, one audio task, one DMEM-only wait and one completed raw batch.
+Common-population weighted within-group medians were 11.73/18.49 ms of
+pump work and 4.42/9.87 ms waiting at native/4×. These are workload
+classes, not identical renderer batches. The enhancement and raw workers
+can overlap. Target their execution and shared GPU resources before
+changing synchronization. Field 2475's transition is a separate event;
+its nearby index shifts across runs.
+
+A three-second stack sample during a visible 4× fight collected 1,148
+samples on each renderer worker. On the raw worker, 46 samples included
+`new_for_fill`. On the geometry worker, 400 included `submit_geometry_checked`
+and 42 included `map_and_read_prefix`. These counts include descendants
+and the workers run concurrently. The separate MacBook gaps near 360 ms
+outside reported work warrant event-loop timing before attributing them to
+either renderer.
+
+With a bounded pump sequence, `[wall-callback-seq]` now splits the
+outside residual by application callback, wait and framework dispatch.
+The gate joins the largest residual to its pump index. In a 4,300-pump
+Studio native match all 4,299 splits reconstructed the residual within
+the printed 0.00005 ms rounding. The game averaged 59.81 Hz with zero
+audio loss and a 53.69 ms maximum start-to-start gap. The largest
+residual was 11.42 ms, of which 11.19 ms lay between framework callbacks
+after the deadline. The MacBook's earlier ~360 ms residuals preceded the
+new probe. AppKit logged a `sendAction:` near each incident, but the
+timestamp bounds permit other explanations.
+See `event-gap-investigation/{studio-native-grade,accounting}.json`.
+
+Lazily initializing the fill coverage plane reduced median CPU execution
+on the captured 29-member fight task from 5.923 to 5.659 ms (five of six
+paired wins). Both paths matched the historical ordered writes and full
+8 MiB RDRAM postimage. All 29 visual observations lacked exact coverage,
+so this fixture establishes guest-write parity only.
+
+The enhanced geometry worker now skips copying depth to host memory.
+Depth testing and texture-status validation remain active. On a 1,178-draw
+fight field the independent repeat of the 14-pair comparison measured
+6.682→6.305 ms at 2× (12/14 faster) and 10.739→9.223 ms at 4× (14/14).
+Production worker replay matched output pixels, ordered writes, and full
+RDRAM at both densities. In the 7,400-pump Studio 4× window the match
+averaged 41.21 distinct enhanced submissions/second. Nevertheless it
+lost 240.58 ms of audio. Peak debt was 306.43 ms at pump 1481. Pumps
+1438–1480 spent 930.63 of 989.86 ms in the pump; callback accounting
+assigns only 15.06 ms to the residual. This incident differs from the
+MacBook's large gaps outside the pump. See `geometry-depth-readback/`
+for `lead-pairs/summary.json`, `wgpu-worker-1/receipt.json` and
+`studio-4x-grade.json`.
+
+A shorter replay with phase timers enabled reached the same pump range
+with three more prior swaps. Its 4× run spent 261.39 ms inside those pumps,
+and a native run with matching work counts spent 264.11 ms. The 930.63 ms
+stall did not recur. Its cause needs a phase trace from an affected run.
+See `geometry-depth-readback/early-phases-result.json`.
+
+A separate 7,400-pump diagnostic ended with an occluded window and just
+157 successful presentations. It measured a late stall on pumps 6335–6987.
+Of 14.99 s elapsed, 14.75 s were inside the pump and 8.77 s were spent
+waiting for the raw renderer to release the RSP DMEM dependency. On pumps
+6407, 6575 and 6809 each wait accounted for 192–199 ms of 201–208 ms total.
+This identifies a slow raw worker in that run. The earlier continuously
+visible 4× incident lacks the per-pump dependency trace needed to compare.
+See `geometry-depth-readback/full-phase-4x/peak-detail.json`.
+
+In a subsequent 7,400-pump presentation trace, 97 of 8,719 raw batches
+took more than 33.33 ms. All 97 blocked the emulation thread on DMEM.
+The longest batch took 282.06 ms, with only 10.02 ms of scheduled CPU
+time on the raw worker thread and a 278.33 ms join. For 79 DMEM joins
+over 33.33 ms, 4.841 of 5.179 seconds of waiting overlapped the recorded
+worker execution spans. Only 0.183 s preceded execution and 0.155 s
+followed it. The longest join overlapped execution for 276.74 ms. The
+split is retained in `late-raw-worker/join-timeline.json`. Rayon row workers
+run on other threads. Two five-second stack samples saw the renderer
+waiting on Rayon and preparing texture memory, but neither sampled the
+longest batch. The full presentation trace requests native frames and
+submitted zero enhanced images. Use its per-batch CPU evidence separately
+from the ordinary 4× playback gate. See `late-raw-worker/review-batch.json`.
+
+Adjacent triangles that select the same texture-load prefix now reuse its
+GPU texture-memory projection. Rasterization still receives one projection
+per triangle. On a captured fight field with 542 projections in 85 calls,
+counterbalanced runs measured 3.49→0.98 ms and 3.45→0.98 ms for this
+step. All 20 measured pairs improved, with two warmup pairs per run.
+Each pair compared every projected byte and validity bit. The production
+worker's 2× and 4× pixels, ordered writes, and final 8 MiB of game memory
+matched the prior output. See `late-raw-worker/prefix-pairs-{0,1}/results.json`
+and `late-raw-worker/production-pixels-final/receipt.json`. The first
+ordinary 7,400-pump 4× match passed with zero audio loss, 29.24 distinct
+enhanced submissions per second and 65.29 ms peak start debt. All 39 match
+checkpoints were visible. See `late-raw-worker/candidate-4x/grade.json`.
+
+In the enhanced phase-timing repeat, all 3,885 raw batches observed
+completing during pumps had a thread-CPU sample. On pump 5081 the sole completed batch occupied the
+worker for 84.14 ms, using 7.37 ms of its thread CPU time. The guest
+waited 76.78 ms on DMEM. The 30 single-batch, single-DMEM-wait pumps
+with worker time above 33.33 ms used 16.36% of that wall time on the
+raw worker thread. A host process sample near the stall recorded Swift
+compiler processes using about 11 CPU cores. Those four-second samples
+establish competing work; they cannot allocate the worker's wait time
+to the compiler. The match missed 148.46 ms of audio and reached
+218.93 ms peak start debt. All 38 match checkpoints remained visible.
+See `late-raw-worker/enhanced-phase-4x/{grade,worker-summary,host-load}.json`.
+
+The same signed binary and input route tested two switches independently
+in visible 7,400-pump 4× windows. With scalar raw rasterization alone,
+audio loss was zero and distinct enhanced submissions averaged 27.60/s.
+With four shared Rayon threads alone, submissions averaged 50.63/s but
+audio lost 31.50 ms; pump 4700 spent 102.13 ms in presentation.
+With both switches the three matches delivered 51.83, 47.13 and 23.37
+distinct enhanced submissions/s and lost 0, 42.58 and 3,434.31 ms of
+audio. Only the first passed. On pump 3692 of the last run the emulation
+thread waited 289.18 ms on DMEM while one batch completed with 149.98 ms
+worker wall time and 7.13 ms worker CPU. Serial raw rasterization thus
+still has a long-wait case. These were sequential runs under varying
+host load. The shipping worker defaults retain their prior values.
+
+An isolated composition experiment used the retained native field and
+GPU-generated geometry, checking every resulting RGB byte against the
+production worker. At 4× the median was 1.68 ms with 18 threads and
+4.58 ms with four. At 2× it was 0.73 and 1.71 ms respectively. Both
+densities favored 18 threads in all 14 measured pairs. This rules out
+a faster isolated compositor as the explanation for the best four-thread
+playback run. See `late-raw-worker/detail-pairs.json`,
+`scalar-phase-4x/grade.json`, `pool4-phase-4x/grade.json` and the three
+`pool4-scalar-4x*/grade.json` receipts in that directory.
+
+A subsequent 7,400-pump 4× playback run on the Studio used scalar raw
+rasterization and four Rayon threads. It passed all 39 visibility checkpoints
+and delivered 47.06 distinct enhanced submissions per second, with zero
+dropped or underrun audio samples. The 17 raw batches above 25 ms spent
+99.42% of their combined wall time on the worker CPU. The longest took
+29.48 ms wall and 28.84 ms CPU. All 156 libproc samples taken entirely
+inside these intervals reported running. The non-CPU stall from pump 3692
+of the earlier run did not recur. The receipt is in
+`worker-state/scalar-visible/{summary.json,game/grade.json}`.
+
+A separate 16-second Instruments recording aligned 20 slow startup batches
+to 32 in-process clock markers. The endpoint uncertainty widths stayed under
+53 microseconds. Of their combined 532.22 ms, the raw thread was running
+for 512.71 ms, preempted for 15.44 ms and interrupted for 4.08 ms. Of
+509 on-CPU timer samples inside those intervals, 385 included the scalar
+triangle rasterizer and 181 included texture sampling. The most frequent
+leaf was `BoundPreparedTextureSampler::read` (77 samples).
+
+We tested moving the texture-cache miss into a separate function. The
+baseline replay binary already inlined the read, while the linked game
+had a separate read symbol. The outlined miss introduced a bounds check
+in the replay binary. On a 1,168-draw scalar match field, the candidate
+was slower in 11 of 16 counterbalanced pairs. Its
+median paired cost increased by 0.43 ms in the first eight pairs and
+0.34 ms in the second eight. The 4× image, ordered writes and complete
+RDRAM postimage matched, including an independent replay of both binaries.
+The production sampler retains the original implementation. The measurements
+are in `worker-state/texture-analysis/{series-0,series-1,lead-parity}.json`.
+
+After the Instruments recording ended, the lightweight probe caught a
+different case. Batch 2446 took 54.67 ms wall and 7.74 ms CPU. Seventeen
+of its 22 fully enclosed probes saw the thread waiting, and five saw it
+running. Two other batches took 45.28 and 38.61 ms with only running-state
+observations. The late waits have no switch-out stack in this capture.
+The traced launch lost 6.21 ms of audio and does not pass the playback
+gate. See `worker-state/early-system-trace/{aligned,sample-batches,summary}.json`.
+
+A whole-match stack probe subsequently located waits inside the raw worker.
+It followed that named thread without suspending it, accepted stacks only
+between two waiting observations with matching registers, and joined the
+complete probe interval to a logged batch. Across three synthetic controls
+it identified 789 sleep or semaphore waits and recorded zero waits during
+nine busy intervals. Targeted Time Profiler sampling had missed every
+deliberate sleep in its first control, even with waiting-thread recording
+enabled. See `worker-state/wait-stack/control-no4fg3qw/verified.json` and
+`worker-state/wait-profile/smoke-a.json`.
+
+With shipping raster and thread-pool settings, 29 accepted wait stacks fell
+inside five slow batches during the 7,400-pump 4× match. Twenty-one were
+in the macOS allocator under `ColorCoverageState::patch_for_byte_range`:
+14 in batch 2026 (68.51 ms wall, 11.04 ms CPU) and seven in batch 2035
+(42.14 ms wall, 11.29 ms CPU). The other eight showed a Rayon latch while
+parallel triangle rows completed. These are stack counts, not durations.
+This match missed the playback gate with 879.52 ms peak start debt. In a
+separate scalar/four-thread run the probe captured only the idle receiver,
+with zero stacks inside the 35 slow batches. That run passed with 52.14
+distinct enhanced submissions per second and zero audio loss. The two
+receipts are in `worker-state/{default-wait-stack,whole-match-wait-stack}/`.
+
+Sparse checkpoints now own one contiguous snapshot of the coverage cells
+named by their ordered writes. On the retained 164-packet field, 158
+checkpoints captured 161,896 cells in 9,308 ranges. Constructing those
+snapshots took 158 heap allocations instead of 9,308. Total allocation
+requests across construction fell by 148,928 bytes and the reallocation
+count remained 1,466. An earlier version built a temporary fragment list
+that increased requested bytes; the retained version builds the final
+patch list directly. In two sets of eight warm pairs, median construction
+savings were 0.050 and 0.011 ms. See `worker-state/coverage-refined/summary.json`.
+
+Publication also allocated a full zeroed coverage plane whenever a resident
+already existed, then discarded it on reinstating the original plane.
+Transferring the resident plane directly eliminated 158 zeroed allocations
+of 115,200 bytes each on this field. Median commit time fell from 0.557 to
+0.386 ms, with all eight paired comparisons faster. The candidate and
+control used identical construction code in this experiment. Both produced
+the same ordered guest writes, full memory, 4× image, and raw resident color
+and coverage digests at all 161 publication points with a target. The stock
+visual transcript declined all 164 exact observations because 161 targets
+contained unknown coverage and three had no published target. Raw cell
+digests include each unknown sentinel. See `worker-state/coverage-commit/paired.json`.
+
+The combined production-source replay reproduced the original five artifacts.
+The local signed game then ran the normal visible playback gate with shipping
+worker settings. All three scales failed. Native, 2×, and 4× peak pump gaps
+were 113.33, 157.38, and 179.31 ms. Their final audio underrun counters
+corresponded to 28.19, 318.52, and 3,302.56 ms. Peak scheduling debt at 4×
+was 3,378.88 ms at pump 4457. These sequential runs saw varying host load.
+The isolated allocation and commit improvements establish no end-to-end
+pacing improvement. See `worker-state/coverage-combined-proof/run-1/receipt.json`
+and `worker-state/coverage-final/standard/grade.json`.
+
+With only raw triangle parallelism disabled on that same final binary, a
+second 4× match delivered 30.01 distinct enhanced fields/s, with 111.03 ms
+maximum pump gap, 461.45 ms peak start debt and 386.13 ms of underrun.
+It still failed the gate. The earlier first packed build had 133 of 174
+in-batch wait-stack observations inside a Rayon latch. This identifies the
+next scheduling experiment; these sequential runs do not justify a new
+default. Independent original-versus-final field replays also matched both
+2× and 4× images byte for byte. See `worker-state/coverage-final/field-comparison.json`
+and `worker-state/coverage-final/scalar-only-4x/grade.json`.
+The frozen 164-packet field routed seven of 1,168 triangles through that
+parallel path, accounting for 547 of 9,347 rows. All seven were textured
+and used the exact coverage buffer. Their first rows were nonzero and their
+row counts included a partial eight-row band. An instrumented baseline
+retained the same write digest and RDRAM hash. The distribution is in
+`worker-state/row-bands/field-164-control/histogram.json`.
+
+The renderer now sends at most eight contiguous rows to each scalar raster
+call. On the 164-packet field this grouped the seven parallel draws into
+73 bands. In two counterbalanced sets of six warm comparisons, the seven
+draws together saved a median 0.45 and 0.54 ms versus one row per call.
+Against one-row calls using the same presliced buffers, the bands saved
+0.53 and 0.36 ms. Whole-field execution improved in four of six and five
+of six pairs, with median gains of 0.24 and 0.27 ms. The 29-packet replay
+has the same eligible geometry counts and offers limited additional coverage.
+Both replays preserved ordered guest writes, RDRAM and resident coverage.
+The 164-packet field also reproduced the previous 2× and 4× images byte
+for byte. The separate 220-row test without a coverage buffer matched the
+scalar oracle across ten independent processes, including its final
+four-row band. See `worker-state/row-bands/experiment/verified-summary.json`,
+`worker-state/row-bands/experiment/no-coverage/verified.json` and
+`worker-state/row-bands/signed/images.json`.
+
+The signed eight-row build completed the 7,400-pump visible 4× match
+at 29.92 distinct enhanced fields/s. The pacing and audio gates failed.
+The longest pump gap was 398.72 ms, peak start debt was 2,104.91 ms, and
+the final callback reported 293,082 empty and 147,062 dropped sample
+slots. The empty slots correspond to 3,052.94 ms at 48 kHz stereo.
+This was a single run with changing host load. Live pacing remains open. See
+`worker-state/row-bands/signed/standard-4x/grade.json`.
+
+A separate 5,500-pump run bracketed dispatch on the original one-row
+renderer with the same raw clock as the worker trace. All 13 logged
+dispatches above 3 ms fell inside three slow raw batches on the same
+thread. Across their 127.70 ms, 26.57 ms elapsed before the first row
+entered, 2.50 ms from first entry through last row completion and 98.62 ms
+from last completion until the caller returned. Of the fourteen thread-state
+observations wholly within that final interval, ten found the caller waiting
+and four found it running. The three batches all had 36 members. Another 33 slow batches
+fell outside the requested observation window. This localizes the longest
+interval on this trace to the return from the parallel iterator. Its
+underlying scheduler cause remains open. The shorter diagnostic run
+passed its own playback gate. The signed 7,400-pump test above remains
+the release check. Measurements are in
+`worker-state/row-wait-baseline-live/row-wait-summary.json` and
+`worker-state/row-wait-baseline-live/phase-state-counts.json`.
+
+### Raster worker return latency
+
+Two 7,400-pump 4× diagnostic matches used the same input schedule, a 3 ms
+draw threshold and a 25 ms parent-batch threshold. The eight-row observer
+reproduced the one-row control's complete retained 4× image, RDRAM,
+ordered writes and resident coverage. The table includes only draws
+wholly inside a recorded batch on the same raw worker.
+
+| Schedule | Joined slow draws | Before first callback | First entry to last completion | Last completion to caller return |
+| --- | ---: | ---: | ---: | ---: |
+| One row | 43 | 125.08 ms | 7.75 ms | 322.97 ms |
+| Eight rows | 91 | 234.87 ms | 27.03 ms | 681.91 ms |
+
+Returning to the caller accounted for 71% and 72% of the respective
+totals. Both recorders reached their 128-record limits on each run.
+The different populations and varying host load preclude inferring a
+speedup from these totals. Both matches failed pacing and audio. See
+`worker-state/dispatch-tail/{one-row,eight-row}/phases.json` and their
+`game/grade.json` receipts.
+
+A same-binary frozen replay tested entering the global Rayon pool once
+per task batch. It moved execution onto a pool worker and returned before
+guest publication. The three batches contained seven, zero and zero
+parallel draws respectively. Across two counterbalanced sets of six
+pairs, the seven draws saved 0.104 and 0.090 ms median. Total batch
+execution, including the handoff, took 0.345 and 0.051 ms longer.
+All five field artifacts matched. Whole-batch pool entry was rejected.
+See `worker-state/row-batch-entry/verified.json`.
+
+A second same-binary experiment kept the raw caller on its original thread
+and gave only the raster iterator a dedicated 18-thread Rayon pool. The
+control used the existing 18-thread global pool. The proof checked worker
+identity inside each callback, including the separate no-coverage path.
+Both pool modes reproduced all five field artifacts. The 7,400-pump
+matches delayed the raw-batch recorder by 65 seconds and neither
+recorder reached its cap. On the dedicated pool, 47 joined slow draws
+spent 440.29 of 623.26 ms after the last band completed. On the shared
+pool, 12 joined slow draws spent 123.66 of 153.93 ms there. The return
+delay therefore occurs even when composition uses a separate pool.
+Both matches failed the unchanged playback gate. Dedicated and shared
+pools had 198.28 and 132.07 ms worst pump gaps and 316.40 and 132.63 ms
+equivalent audio underruns. Host load varied between launches. Pool
+isolation remains a private experiment.
+
+All 89 dispatches above 3 ms in the two late-match windows covered
+4,260–6,310 declared pixels. The earlier eight-row run also captured nine
+slow dispatches at or above 8,192 pixels. See
+`worker-state/dispatch-tail/{exclusive-late,shared-late}/result.json` and
+`worker-state/dispatch-tail/sizes.json`.
+
+Raising the private parallel cutoff from 4,096 to 8,192 pixels put the
+switchable draws on the calling thread. On the 164-packet field, median
+time saved across its seven switchable draws was 4.52 and 0.22 ms in two
+six-pair series. On a different 170-packet field, six switched and the
+median savings were 3.20 and 1.34 ms. The second series on that field
+took 0.71 ms longer overall. Under the two cutoffs, ordered writes,
+RDRAM, resident coverage and the complete 4× images matched on both
+fields. The older `late-geometry-ow0uk13g/fixed4.ppm` has different pixels
+from both current arms, with matching original writes and RAM. Its visual
+difference remains unattributed.
+
+A third command window exercised seven switchable draws and four that
+stayed parallel at both cutoffs, up to 19,024 pixels. Its ordered writes
+and full memory matched between arms. This window used an earlier RAM
+snapshot from the same capture and has no recorded display image.
+Forty independent test processes also checked the parallel color and
+coverage paths against the scalar oracle, including a 9,253-pixel draw
+with a three-row tail. See `worker-state/raw-cutoff/verified-summary.json`
+and `worker-state/raw-cutoff-proof/verified.json`.
+
+In two standard 7,400-pump matches on the same signed binary, both
+cutoffs failed the playback gate. At 8,192 pixels, 4× delivered 33.09
+distinct enhanced fields/s, accumulated 1,619 ms peak start debt and
+2,856 ms of audio underrun. At 4,096 pixels it delivered 30.58 fields/s
+with 19,598 ms peak debt and 22,786 ms of underrun. The host load varied
+between these sequential runs; this pair provides no reliable estimate
+of a cutoff's effect on audio. The current gate reports the pump and
+time breakdown for the longest host interval separately from the pump
+with the worst accumulated debt. At 8,192 pixels the worst interval
+was pump 1243 (543.56 ms, including 542.86 ms in the pump). At 4,096
+it was pump 1067 (424.68 ms, including 422.86 ms in the pump).
+The largest increments in audio underruns occurred between guest swaps
+540–600 (1,179 ms) and 480–540 (5,601 ms), respectively. Those early
+windows provide a shorter profiling target.
+See `worker-state/dispatch-tail/standard-{8192,4096}/grade-with-longest-interval.json`.
+
+The 4,300-pump follow-up at 8,192 pixels enabled phase timing. Pump 973
+took 768.56 ms and waited 763.71 ms for the raw renderer's DMEM dependency.
+One 34-member batch completed. Its worker span lasted 766.81 ms and used
+14.13 ms of CPU on the calling worker. The independently bracketed raw
+record (ordinal 464) had the same CPU count. The external state sampler
+captured six observations inside it, all reported running or runnable.
+The largest possible unsampled gap was 440.62 ms. The cause of the
+remaining wall time is unresolved. The run reached controller read 1390.
+See `worker-state/dispatch-tail/early-8192/early-and-full-peaks.json` and
+`worker-state/dispatch-tail/early-8192/summary.json`.
+
+A six-second Instruments scheduler trace aligned 13 complete worker batches
+to the host clock. These took 25–32 ms each. Across them the worker spent
+343.4 ms running, 25.2 ms preempted and 5.4 ms blocked. The capture missed
+the long stall. Its state proportions apply only to those 13 batches.
+See `worker-state/dispatch-tail/system-short-8192/aligned.json`.
+
+The blocking dependency itself is visible in the implementation.
+`rspboot_waits_for_live_dmem_dpc` tests the XBUS and DMA-busy bits while a
+batch is pending. The worker already owns the captured command words at
+handoff. The default path keeps DMA busy until rasterization and guest
+copyback finish. The private early-idle experiment clears DMA busy at
+handoff while CURRENT still points to the start of the active member.
+The final commit advances CURRENT. FullSync is scheduled at the emulated
+instant when the completed batch is joined. Any change to this fence needs
+separate checks of fetch registers, FullSync timing and guest write ordering.
+The RSP Programmer’s Guide describes command DMA advancing CURRENT by eight
+bytes per transfer until it reaches END. [RDP command buffer operation](https://ultra64.ca/files/documentation/silicon-graphics/SGI_Nintendo_64_RSP_Programmers_Guide.pdf#page=100).
+See `crates/fn64-abi/src/task_dispatch/rsp_commit/task_batch.rs`,
+`crates/fn64-abi/src/task_dispatch/lifecycle.rs` and
+`crates/fn64-runtime/src/device/fabric.rs`.
+
+An alternating four-run scout used one signed 4× binary, the same route
+and 4,300 pumps. The default fence recorded 1,640 and 1,584 DMEM waits
+and reached controller reads 1,562 and 1,576. Early DMA idle eliminated
+those waits but reached only reads 1,378 and 1,376, missing the required
+match checkpoint at 1,500 twice. All four runs had zero audio underruns.
+Worst pump intervals were 52.5–56.5 ms. Neither arm reproduced the older
+769 ms stall under this host load. Each cross-arm pair first differed
+at sampled display swap 600. The two controls also differed at one later
+sample (1140). These are presented-image heartbeats, not hashes of the
+buffer submitted by the game. Keep early idle experimental. See
+`worker-state/fetch-fence/scout.json`. New playback receipts record
+`FN64_EXPERIMENT_EARLY_DMA_IDLE` alongside the other worker settings.
+
+A second signed build observed actual guest events in default/early/default
+order. It retained every submitted VI buffer's 480×237 RGBA16 byte-range
+hash at `osViSwapBuffer`, independent of display scaling, and recorded
+scheduled and serviced guest DP completion cycles. Against **both** controls
+early release first changed FullSync number 131 from guest cycle 481,161,404
+to 484,607,822. Submitted pixels first changed at swap 487, at the same
+address, dimensions and pixel type. In each cross-arm pair, 200 of the first
+1,629 submitted images differed. The two controls themselves first differed
+at FullSync 271 and submitted swap 1,111 (51/2,107 common image hashes
+differed). This establishes repeat variation in guest-visible playback with
+identical executable bytes, independently of the early-release regression.
+No CPU MMIO read of DP STATUS/CURRENT was observed. The separately observed
+RSP status reads returned DMA_BUSY clear in all three runs. Six DP completions
+per run were outside the raw schedule hook. The probe measures the submitted
+range at the call, not a later scanout or every guest memory writer. Keep the
+two-control comparison as a correctness gate for future timing work. The
+different-model review and frozen command replay cannot establish a
+silicon-correct deadline. See `worker-state/fetch-fence/guest-evidence.json`
+and `docs/RDP-SILICON-VECTORS.md`.
+
+The ROM-free `xbus_fetch_fence` tests hold the render worker on a channel.
+Overwriting both fetched command lists and the texture source leaves the
+two-member fixture's published TMEM identical. The experimental early-idle
+path now advances CURRENT to END when it clears DMA_BUSY. In both modes,
+moving the join 40,000 guest cycles later also moves the DP completion
+deadline 40,000 cycles later. A deterministic deadline independent of the
+host join remains necessary before enabling early idle.
+
+A fourth test covers guest CPU halfword stores into the batch's color image
+while the worker is held. They go through the generated-C store hook. The
+fixture fills a partial rectangle (x 4–11, y 2–4) over a poisoned 16×8
+RGBA16 target. Both modes produce the same image before and after the join.
+Before the join the guest reads only its own stores. After the join, stores
+outside the rectangle survive. That includes pixels adjacent to all four
+edges and the outside half of a store run that straddles the left edge.
+Every rectangle pixel carries the fill: the straddling run's inside half
+and a store over exactly one declared row. CMD_BUSY stays set and DP is not
+pending when copyback lands. A store made after the join wins. Disabling
+the threaded copyback fails the test. No stale copyback touches bytes
+outside the declared ranges, so no defect was found. The *RDP Command
+Summary* “Sync Full” (p. 41) orders RDP writes only before the DP
+interrupt. It sets no order between an RDP write and an earlier overlapping
+CPU store. fn64 retires the RDP write at the join, so the RDP wins. On
+hardware the RDP would write at a raster time that fn64 does not model. A
+racing store between that time and the join would win on hardware but
+loses here. Early idle lengthens that window because the RSP no longer
+waits for the join. Closing it needs the same join-independent retirement
+deadline.
+
+Two shorter default runs (1,300 pumps each) located a branch that changes
+guest time. For raw batch 37 both runs admitted the same six command streams,
+1,315 ordered guest reads and 13,874,752 logical read bytes at guest cycle
+173,959,826. The command and read digests, all preceding recorded events
+and the pending VI deadline matched. At cycle 175,008,726 the
+`recv_timeout` in `ThreadedRenderBackend::poll_raw_dpc_task_batch_bounded`
+returned ready in one run and timed out in the other. Ready published
+the DP interrupt at 175,008,727. Timeout published it at 175,517,175
+after the DMEM join. A third run forced exactly this poll to defer before
+consuming its result. It reproduced the later interrupt and the timeout
+control's guest DP completion sequence through ordinal 112. The first
+submitted framebuffer difference between the natural controls was swap
+181. The forced run matched the timeout control's submitted hashes through
+swap 548. Subsequent independent polls limit attribution of any one pixel
+difference. Input hashing changes the host workload, so these ordinals
+locate a timing mechanism, not its frequency in an ordinary build. The
+one-shot intervention does not reveal whether the skipped worker was ready.
+See `worker-state/join-frontier/control-a_control-b.json` and
+`worker-state/join-frontier/control-b_deferred-37.json`.
+
+A private diagnostic replay then checked whether the poll decisions alone
+were sufficient to reproduce each observed history. It validated each
+admission, input digest, poll cycle, VI deadline, join and commit against
+the selected 240-batch recording. At a recorded Ready it waited for the
+real worker result; at a recorded Timeout it left the result pending.
+The game clock, interrupts and framebuffer contents came from normal
+execution. Two fresh runs per recording reproduced every recorded guest
+event: 240 schedules, 240 DP interrupts, and 240 submitted buffers with
+their per-swap RSP read observations. The two original recordings shared
+their final interrupt time and framebuffer hash despite differing at 44
+intermediate interrupt times and one intermediate framebuffer. Comparing
+only the final checkpoint would have accepted both. This is a repeatable
+workload for regression tests; neither recording establishes the hardware
+timing policy. Raw elapsed times include the input hashing and any forced
+worker waits. See `worker-state/join-replay/verified.json`.
+
+After the GPU raster and enhanced-geometry differential, two 4,300-pump
+GPU windows still had a DMEM join inside their longest interval. The first
+wait was 108.37 ms of a 115.91 ms interval. The second was 44.34 ms of
+74.68 ms. A separate 2,550-pump Studio run profiled the same signed app
+while reproducing the 240-batch guest prefix. The 40 ms slow-batch probe
+captured 12 batches. Every batch included at least one observed waiting
+state on the RDP worker. Of the 206 thread-state samples bracketed inside
+those batches, 128 observed waiting and 78 observed running or runnable.
+Batch 864 was the longest at 64.09 ms wall and 15.27 ms worker CPU, with
+17 waiting observations among 22 samples.
+
+A two-second stack sample of this worker also found wait stacks in both
+the Metal device (11 samples) and the Rayon raster latch (8). Its largest
+single wait, 168 samples, was the worker waiting for a new command. That
+idle wait provides no evidence of an in-flight bottleneck. The aggregate
+stack counts do not identify the wait primitive for batch 864 or the
+earlier 115.91 ms interval. See
+`worker-state/coverage-final/{longest-joins,worker-states}.json` and
+`worker-state/coverage-final/rdp-stack.txt`.
+
+A subsequent 4× Studio match used the validated wait-stack observer on
+the same signed binary. Its largest DMEM wait was 136.23 ms at pump
+2809. That pump recorded one worker completion with 7,394,834 ns of
+thread CPU, matching batch 2709 (139.86 ms wall). Two stable stacks
+inside that batch identified the Rayon latch in raw triangle rasterization.
+Across nine batches above 40 ms, 14 observations showed that latch and
+one showed Metal; the counts measure observations, not time spent waiting.
+The longest host interval occurred separately at pump 3964, with 440.38 ms
+in presentation. The host also had active simulator and model workloads.
+
+Keeping GPU compute enabled and selecting scalar triangle rows on the
+same binary left a 61.84 ms DMEM wait and 178.40 ms of missing audio.
+The parallel run missed 861.69 ms of audio. Both reproduced the 822
+recorded decisions and 720 guest events through batch 240, and both
+failed the 4,300-pump playback gate. Wall-time differences between these
+two launches do not establish a tuning gain. The signed runtime reported
+a 4,096-pixel cutoff even though its inherited study settings requested
+8,192. The older private cutoff experiments used a different executable.
+See `worker-state/join-replay/{same-batch-gpu-b,same-batch-serial-gpu-b}/`
+for the signed runtime identities, logs, joined stacks and grades.
+
+A private timing build then measured elapsed time inside the triangle
+row dispatch and the triangle pipeline's indexed and readback polls.
+Pump 3322 had the longest host interval (79.83 ms) and largest DMEM
+wait (68.77 ms). Its one worker completion shared the exact CPU duration
+of batch 3486. Six row dispatches occupied 63.26 ms of that batch's
+71.40 ms wall time; it issued neither kind of triangle-pipeline poll.
+This measures time inside the row dispatch, including work on its peers.
+With scalar rows the same build had no measured batch over 40 ms after
+warmup. It still lost 248 audio sample slots (2.58 ms). Both runs
+reproduced the first 240 batches. See
+`worker-state/join-replay/{phase-parallel-gpu-b,phase-serial-gpu-b}/{phases,grade}.json`.
+
+A private scheduling experiment split an eligible triangle's scanlines
+between the calling render thread and one Rayon job. The existing path
+submits eight-row bands. On two captured match fields (164 and 170
+packets), both paths produced identical ordered guest writes, post-task
+RDRAM, visual transcripts and complete 4× images. In six alternating
+pairs per field, with four warmups and ten measured field replays per
+process, the median paired savings in full task time were 0.71 ms and
+0.99 ms. Five of six pairs improved on each field. The experiment changes
+both caller participation and partition size. See
+`worker-state/caller-row-scout/scout.json`.
+
+Four 4,300-pump 4× matches on one signed binary reproduced the recorded
+240-batch prefix. In candidate/control/control/candidate order, peak
+pump gaps were 174.03, 53.51, 93.93 and 97.11 ms; underruns were
+282.38, 129.90, 185.23 and 151.48 ms. All four exceeded the 100 ms
+start-debt budget and lost audio. The candidate remains private.
+In the first candidate match, a 129-member batch took 152.44 ms wall
+and 6.72 ms worker CPU with zero parallel raw-triangle row dispatches
+and zero measured triangle-pipeline polls. The second control provides
+a contrasting 36-member batch in which six row dispatches took 77.17
+of 85.28 ms. A single explanation for both tails would contradict the
+scoped measurements. Host workloads varied across the launches. See
+`worker-state/caller-row-scout/live.json` and the per-window host snapshots.
+
+With per-member timing and wait-stack sampling enabled, another match
+captured a second slow 129-member batch (3247). All 129 members followed
+the CPU path. Their summed stage time was 76.79 ms of the batch's
+77.22 ms wall time. Member 125668, six raw triangle draws with
+`fcffb3ff/ff64fe7f/0008acff/00504240`, occupied 36.05 ms. The worker
+used 6.28 ms of thread CPU across the whole batch. The stack observer
+captured no stable waiting stack within this batch, so the primitive or
+scheduling delay behind the 36.05 ms remains open. In other slow batches
+of this launch the caller-participation experiment still waited on the
+Rayon scope's completion latch. Two color and physical-coverage regression
+tests passed ten fresh processes each on the private candidate, including
+an odd 19-row triangle starting at guest row 3. See
+`worker-state/join-replay/caller-on-residual/{runtime.log,joined.json,phases.json}`
+and `worker-state/caller-row-scout/unit/`.
+
+Two Studio System Trace captures measured the scheduling of these CPU
+members. The private probe brackets CPU-path member execution and geometry
+preparation with the raw monotonic clock and the calling thread's CPU
+clock, ending before sparse checkpointing and publication. Five members
+crossed 1 ms in the first capture. Instruments measured 1.15–3.65 ms of
+preemption in those intervals. None had the six-draw program of member
+125668, so this capture leaves its original 36.05 ms delay unattributed.
+
+A second probe recorded member index 1 whenever it returned six draws in
+a 129-member batch. All 537 observations with the target program had a
+median elapsed time of 0.095 ms, a median thread CPU time of 0.094 ms,
+and a maximum elapsed time of 0.292 ms. The trace fully resolved 154
+target observations. The same trace captured two slow 36-member batches.
+Of batch 3330's 103.70 ms, the worker ran for 18.68 ms, was runnable
+for 40.83 ms, preempted for 33.09 ms, blocked for 11.06 ms and
+interrupted for 0.04 ms. Its independent thread CPU clock measured
+18.72 ms. In batch 3348 the runnable and preempted states accounted
+for 53.18 of 67.66 ms. Both observations require a complete thread
+timeline across calibrated endpoint bounds. A third batch was excluded
+because 57.52 ms of its timeline were missing. The trace does not identify
+which process delayed the renderer. See
+`worker-state/cpu-member-scheduling/members.json` and
+`worker-state/cpu-member-all-six/{members,batch-scheduling}.json`.
+
+Four serial 4× studio matches then changed only the requested QoS of
+the raw render thread, in default/initiated/initiated/default order.
+Every window reproduced the 822 decisions and 720 guest events in its
+240-batch prefix. Independent sampling showed modal running priorities
+of 31/31 in both default runs and 37/37 in both initiated runs.
+Each setting passed the existing playback gate once and failed it once.
+In run order the worst pump gaps were 71.70, 201.61, 53.62 and 53.37 ms;
+missing audio was 141.63, 112.21, 0 and 0 ms. The higher priority did
+not yield a repeatable playback improvement. Keep the default. All
+measurements of the six-draw shape came after the replay prefix. This is
+a comparison of the same controller route and observed draw class, not
+an identical sequence of timed match draws. See
+`worker-state/cpu-member-all-six/qos.json`.
+
+The Instruments process-scoped thread-state table also identifies the
+thread that preempted the raw worker on some transitions. A streaming
+reader recovered all 121 expected scheduler rows across the two calibrated
+batches. In batch 3348, 66 of 92 preemptions named a `clippy-driver`
+process; one named `cargo`. Batch 3330 instead had four transitions
+attributed to GameRuntime, eight to other processes and four without a
+named preemptor. These are transition counts. A thread named at switch-out
+need not run for the rest of the interval. The original trace sufficed,
+without a new game recording. See
+`worker-state/cpu-member-all-six/occupancy-review/batch-actors.json`.
+
+The installed Studio app then ran three consecutive 4,300-pump 4× match
+windows with its ordinary renderer settings. The first two passed with
+zero missing or dropped audio slots. The third reached match read 1549
+but lost 946.46 ms of audio and dropped 76,824 slots. Peak start debt
+was 1,015.93 ms at pump 760; the longest interval was 114.45 ms at
+pump 745, including 112.25 ms in the game pump and 1.57 ms in presentation.
+No build process appeared in 126 samples of this failed window, while
+40 of 127 samples of the first passing window observed build processes.
+Dependencies inside the installed app's long pump remain unresolved.
+A separate 1,250-pump profile did not reproduce it (36.79 ms worst
+interval); the installed binary supplied no per-pump worker CPU/join
+breakdown. Resume with the installed build's pump-745 workload and the
+first audio loss between swaps 240 and 300. Private receipts and the
+binary identity are in `worker-state/cpu-member-all-six/installed-4x*`
+and `worker-state/cpu-member-all-six/installed-early-profile/`.
+The signed app from the failed run is preserved beside those receipts in
+`worker-state/cpu-member-all-six/installed-app-recovery/`. Its
+`identity.json` records the runtime SHA-256 and the failed capture.
+
+Follow-up analysis of the existing `installed-4x*` and `installed-early-profile`
+logs plus scoped 1,050-pump phase/task-batch captures on the same installed
+binary (`06f52055ee67...`) localized both the swap 240–300 audio loss and the
+pump 700–760 tail. Guest cadence and audio output were deterministic across
+all runs through pump 760. In `installed-4x-third`, debt was 0.4 ms at swap
+280 (pump 605, ~74.1 ms audio ring cushion) and jumped across pumps 611–614
+(80.87 and 107.40 ms pumps -> 164.8 ms debt), draining the ring between swaps
+280 and 300 (`non_contention=90,860`, `contention=0`, `late_callbacks=0`).
+When debt exceeded ~10 ms, skipping the ~11 ms post-even-pump sleep forced
+every subsequent odd pump into synchronous `DmemDependency` waits on 13–16 ms
+31-member CPU batches (including pump 745, which takes 3.3–4.9 ms when debt is
+zero), climbing to 1,015.93 ms debt at pump 760 (`1015.9 - 74.1 = 941.8 ms` vs
+946.46 ms underrun); debt recovery at 63–79 Hz (`reanchors=0`) then overflowed
+the ~240 ms ring (76,824 dropped slots). On a quiet host (`installed-1050-quiet-control`),
+pumps 607–617, 705–720, and 987–997 still run 59-member 100%-CPU batches
+(27.7–37.8 ms each, `comp=0.00 ms`), pushing debt to 67.23 ms at pump 998.
+Under live non-build host contention invisible to `--observe-build-contention`
+(`python` at 1,307% CPU and `bfs` at 412% CPU with `0/18` build samples in
+`installed-1050-baseline-monitored`), `vi_scanout`'s `scanout_pool().install`
+parked the UI-priority main thread on 3 Default-QoS workers and stalled
+`vi_present_ns` up to 43.61–47.13 ms (111 pumps > 3 ms in 1,050 pumps), while
+single-threaded main-thread `probe_ns` stayed <= 0.43 ms and
+`FN64_PARALLEL_VI_DITHER=0` stayed <= 4.70 ms (`p99=2.86 ms`). Optimizing
+`restore_dither_row_typed` and `resample_bilinear_restored_row_stream`
+(`crates/fn64-render/src/vi_public_filters.rs`, `crates/fn64-render-wgpu/src/vi_scanout.rs`)
+and defaulting `FN64_PARALLEL_VI_DITHER` to inline reduced 480×240→479×237
+inline row-stream median time from 1,974.5 µs to 649.1 µs (faster than the
+prior 937.1 µs `scanout_pool` baseline) while remaining bit-identical across
+all 14,400 extent cases (10/10 clean `vi_scanout` test runs). On a private
+signed candidate bundle (`71b6709e57bd...`), 1,050-pump 4× playback matched
+8/8 swap heartbeats against `installed-1050-quiet-control` and held
+`vi_present_ms` to 1.252 ms median / 1.442 ms max (0 > 3 ms under 10/19 build
+and 579% host CPU load); across 4,300 pumps under 73/73 `cargo`+`rustc`
+saturation, `vi_present_ms` stayed 1.245 ms median / 2.403 ms max (0 > 3 ms
+over 3,096 presentations). The remaining 4,300-pump failure frontier under
+heavy build/host contention is `DmemDependency` waits on the Default-QoS
+raw-DPC worker (e.g., 201.00 ms wait / 196.38 ms worker wall / 7.55 ms worker
+CPU at pump 2619) plus the 31–38 ms 59-member CPU batches at pumps 607–617,
+705–720, and 987–997. At pump 2619 the 188.83 ms difference between worker
+wall time and its own thread CPU time has no scheduler-state breakdown in
+this capture. Rayon threads accrue CPU separately. See
+`worker-state/installed-745-localize/`.
+
+A later System Trace on the same signed candidate closed four combat batches
+under build contention (72 of 73 host samples). Across batches 3081, 3105
+and 3132 the raw worker blocked for 73.42 ms on Rayon raster completion.
+For 56 ms of that wait no Rayon worker ran and the only ready Rayon workers
+had yielded to Darwin background priority. Batch 3079 instead spent 38.22 ms
+preempted with no latch wait. These intervals are separate from pump 2619
+and from the earlier audio loss. The calibrated timelines and waker chains
+are in `worker-state/raw-dpc-wall-attribution/`.
+
+On candidate `71b6709e`, four 4× match replays alternated parallel and
+inline raw raster in ABBA order. Both inline runs passed with zero audio
+loss. One parallel run passed and the other lost 20 ms. Maximum combat
+DMEM waits were 7.36 and 8.94 ms inline, versus 20.20 and 23.47 ms parallel.
+Host load varied. All four agreed at the 14 sampled framebuffer checkpoints
+from swap 1260 through 2040; earlier transition hashes varied even between
+repeats of the same mode. See `worker-state/scalar-raster-71b6709e/`.
+
+In the early 59-member scalar raw-raster batches (pumps 607–617, 705–720,
+and 987–997), `early-system-trace/sample-batches.json` attributed 385/509
+on-CPU samples (75.6%) to `raster_triangle_scalar`, including 143/509
+(28.1%) in `blend_fragment`, `combine_one_texel`,
+`blend_and_write_pixel_with_coverage`, and `coverage_result`. A 1,050-pump
+`FN64_DRAW_CENSUS=1` run on `71b6709e` showed 100% of the first 50,000
+draws (58.85M pixels, 3,416 ms) used one-cycle
+`combine=0xfc5196a3/0x112cfe7f` (`RGB=(Env-Texel0)*Prim+Texel0`,
+`A=Texel0*Prim`, no `Shade` read) with RGBA16 source-over Noise-dither
+modes `0x0008acef/0x005041c8` (`CLR_ON_CVG` + `CVG_DST_WRAP`) and
+`0x0008acef/0x00504240` (`CVG_DST_FULL`). Adding an exact closed integer
+program (`EnvTexelLerpSourceOverRgba16Program`, gated by
+`FN64_EXACT_FRAGMENT_PROGRAMS`) and skipping dead per-pixel shade
+interpolation in `crates/fn64-render-wgpu/src/targets/raw_triangle.rs`
+preserved byte-identical postimage, ordered writes, and visual transcript
+on the frozen 19-member control replay (60 `0x005041c8` triangles) and
+byte-identical RDRAM, ordered writes, and 4× image on the frozen 164-packet
+field. In ten counterbalanced scalar release pairs on the frozen control
+replay, `execute` p50 fell from 15.944 to 12.986 ms (median paired saving
+2.937 ms, 18.4%, 10/10 wins; triangle census dropped from 48.18 to
+30.24 ns/pixel). On a private signed candidate (`03679ea7…`) with
+`FN64_PARALLEL_RASTER=0`, four 1,050-pump ABBA runs (`exact=0` vs `1`,
+8/8 identical swap heartbeats) cut 607–617 six-batch CPU from
+168.41/167.66 to 105.99/105.29 ms (DMEM wait 134.28/124.25 to
+28.52/22.37 ms), 987–997 six-batch CPU from 147.93/148.41 to
+93.76/94.50 ms (wait 105.45/76.80 to 15.41/10.53 ms), and 1,050-pump peak
+start debt from 34.62/26.76 ms (pump 618) to 3.19/5.77 ms. A 4,300-pump
+4× scalar playback check on `03679ea7…` (`0/73` build contention) passed
+all budgets: 59.81 Hz host pump, 50.97 ms max gap, 36.31 ms max start debt
+(at transition pump 2476), 12.97 ms largest DMEM wait (pump 1247), zero
+underrun/dropped audio slots, 30.66 distinct enhanced fields/s, 14/14
+visible match checkpoints matching `71b6709e`'s scalar `rgba_hash` values.
+Texture sampling (`BoundPreparedTextureSampler`, 181/509 prior samples)
+and parallel-mode Rayon tail latency remain untouched; this does not
+certify parallel-raster pacing under build contention. See
+`worker-state/early-59m-opt/`.
+
+The loading transition after cumulative swap 1207 recurred in all 59
+saved runs examined. Align by swap count because the pump index varies.
+System Trace measured 51.71 ms running in a 51.92 ms interval. The
+double-precision COP1 fast paths and RDRAM store changes in candidate
+`4d7a702a` reduced the mean transition interval from 52.42 to 30.00 ms
+in a four-run ABBA comparison. The full Studio 4× scalar run passed with
+a 33.01 ms maximum interval (pump 33), 16.75 ms peak start debt, zero
+audio loss and 14 matching staged-image hashes. None of 73 host samples
+observed a build. The timing series and full-match grade are under
+`worker-state/transition-2475-isolate/`. The release FPU oracle initially
+missed the interpreter library in Cargo's per-unit build directory. With
+the integration harness locating the library and its dependencies, all 45
+release oracle tests passed, including the three emitted whole-function cases.
+
+For a renderer cross-check, one signed WM2000 executable booted with wgpu
+and native RT64 on the Studio, using the original camera, 1× resolution
+and the same replay. Both completed 600 host pumps. For matched pixel
+inputs, replay of retail members 115983–116011 used the same captured 8 MiB
+RDRAM and original terminal FullSync in both renderers. The task contained
+113 textured triangles. The native 480×240 RGB555 output matched on 107,235
+of 115,200 pixels. Of those RGB matches, 3,578 differed only in the low
+alpha/coverage bit. Across the 7,965 RGB differences, wgpu was brighter
+at 4,045 pixels and darker at 3,920 on an encoded-luma measure. Three fresh
+processes per backend reproduced the output. This one pre-VI ring image
+does not establish a hardware lighting target. wgpu used its CPU raster
+path for these guest bytes. The signed playback log independently confirms
+wgpu GPU geometry at 4×. See `worker-state/rt64-retail-field/results.json`,
+`worker-state/rt64-compare/pixel-summary.json` and
+`worker-state/rt64-game-comparison/{rt64,wgpu}-600/receipt.json`.
+
+In the pinned MIT RT64 source, `src/hle/rt64_state.cpp` records native
+framebuffer work on its graphics worker, waits for execution and copies
+affected color/depth rows back to guest RAM when render-to-RAM is enabled.
+fn64's default wgpu path uses CPU raster for guest writes. Its enhanced
+path draws geometry on GPU and combines that result with the VI field in
+`crates/fn64-render-wgpu/src/production/presentation_geometry/detail.rs`
+on CPU. A GPU version of either step needs both an end-to-end timing gain
+and matching pixels. The legacy RT64 game adapter also copies a full
+physical RDRAM image to and from scratch in `rsp_commit/scheduled.rs`;
+the 600-pump boot check is a compatibility result only.
+
+### Reproduce and grade
+
+- `python3 scripts/compare-wm2000-boot.py --baseline OLD.app --candidate NEW.app --out NEW_DIRECTORY`
+  protects saves, verifies the ROM and boot context, and compares the 40-field
+  workload. An explicitly occluded window invalidates a pair and permits
+  one bounded retry with retained evidence.
+- `python3 scripts/check-wm2000-playback.py verify --app GAME.app --out NEW_DIRECTORY`
+  checks native/2×/4× audio, gaps, visible submitted fields and a maximum
+  100 ms start debt. Saved-window grading accepts `--max-start-debt-ms 100`.
+  The first 2× failure exceeds this bound on 445 rows.
+  The grader records the triangle raster mode and pixel cutoff printed
+  by the running renderer. An explicit parallel-mode request or a recorded
+  private cutoff request must match this observation. Older receipts can
+  report an observed cutoff without asserting which cutoff was requested.
+  Use `record --observe-build-contention` to record once-per-second
+observations of active Cargo, rustc, Clippy driver and xcodebuild processes.
+The window and grade retain sample and error counts. This observation
+is optional and separate from the playback budgets. It covers builds
+starting after preflight, subject to the sampling interval.
+- For attribution, arm `FN64_FRAME_CENSUS=1` and `FN64_PHASE_TIMING=1`
+  with the bounded pump sequence. `[raw-dpc-seq]` gives timed non-VI joins,
+  causes and completed raw-worker wall time by the same pump index. Its
+  final columns give the scheduled CPU time on that worker and the count
+  of completed batches for which the CPU clock was unavailable. A batch
+  publishes its count and both clocks together. The grader reports these
+  measurements for the pump with the greatest total wait on DMEM. Counts
+  group completions between pump entry and exit. The `prior_interval_*`
+  columns hold completions since the previous pump's exit and are never
+  joined to that pump's waits. `[raw-dpc-window]` gives whole-window
+  totals; the grader checks their closure and reports
+  `raw_worker_window`. Worker and guest
+  times overlap, and the CPU clock excludes parallel raster threads.
+  `FN64_PRESENTATION_TRACE` selects native diagnostic presentation and
+  cannot reproduce enhanced playout. For underruns during enhanced playout,
+  set `FN64_AUDIO_UNDERRUN_SEQ=1` with the census instead. It drains the same
+  bounded callback queue but leaves the presentation path selected. The
+  `[audio-underrun-seq]` rows carry callback time from census `wall_origin`,
+  missing slots, ring depth, reason and phase. The `[audio-underrun-window]`
+  line carries telemetry loss and the rows up to the final-totals cut. The
+  recorder stores the mode in `window.json` `diagnostic_modes`. The grader
+  joins each row to its host pump and reports whether the rows close against
+  `[fn64-audio-playback] phase=final`.
+- On macOS, also set `FN64_RAW_DPC_SLOW_BATCH_US=25000` for timed raw
+  worker intervals. The arming line supplies the actual process and thread
+  IDs. For a late-match capture, `FN64_RAW_DPC_SLOW_BATCH_SKIP_MS` delays
+  batch admission from probe arming so startup leaves the 128 slots
+  available. The summarizer checks the recorded start-time cutoff and accepts
+  older captures. Build `raw_worker_state` with `cargo build -p fn64-abi --example raw_worker_state`
+  before playback and run the resulting binary as
+  `raw_worker_state PID THREAD_ID SECONDS > samples.csv`.
+  Run `python3 tools/summarize_wm2000_worker_state.py runtime.log samples.csv`
+  to join fully enclosed observations. Darwin libproc groups running and
+  runnable threads. Use calibrated Instruments thread states to distinguish
+  time spent on CPU from time spent ready to run.
+  Add `--state waiting` to find batches with an actual waiting observation
+  and rank them by the difference between wall time and thread CPU time.
+  This difference also includes time spent preempted.
+- `scripts/review-gate.sh --playback` exercises the ROM-free gates. Local
+  suites passed 552 ABI, 343 runtime and 237 shell tests. The PI, overlay,
+  raw sequence and fixed headless settings regressions passed ten times each.
+  The settings renderer consumes egui texture deltas before/after painting;
+  its headless test explicitly discards textures after collecting shapes.
+
+Private receipts are under `~/.local/share/fn64/verified-runs/2026-12-05-boot33/`.
+Boot evidence includes `mmio-result.json`, `hardware-result.json`,
+`marker-summary.txt`, `ledger-result.json`, `overlay-differential.json`,
+`{production,overlay,combined}-pairs/comparison.json` and
+`mbp-boot-comparison.json`. Playback evidence includes
+`production-playback/verified.json`, `mbp-failed-2x/runtime.log`,
+`overlay-failure-regrade.json`, `overlay-second-pass.json`,
+`overlay-geometry-{2x,4x}/verified.json`, `join-4x.json`, `compare-joins.json`,
+`steady-4x.sample` and `mbp-display-reserved.json`.
 
 ## Outcome
 
@@ -96,6 +1244,28 @@ diagonal striping, uninterrupted audio, or the final performance bar is fixed.
   22/149 middle-capture members, changed exact identities, and slowed execution
   from roughly 12.3 to 19.6 ms. Do not retry it without first solving durable
   cross-packet TMEM authority and admission.
+- Narrowing the whole-function renderer-only write observer to `NonRdpWrite16`
+  events was not shown to help. This scout used a typed subscription with
+  separate Range and halfword slots. Page epochs, the boundary observer and
+  every halfword notification were unchanged. On the cand1 residual trace, the
+  observer accounts for only part of the 12/77 pump-33 bucket. Over the whole
+  trace, the observer body was leaf in 2 of 1,078 fn64 samples, and event
+  construction plus the indirect call took about 9 of
+  `notify_cpu_instruction_store_aligned`'s 38. The other samples were the
+  thread-local lookup, the `RefCell` check and the epoch store, which stay.
+  The same-source baseline and candidate shared one build, layout and
+  settings. Five counterbalanced `compare-wm2000-boot.py` runs gave 51
+  measured pairs. All 40 fields matched on guest tuple and present SHA, with
+  zero exclusions. Pump 33 split by whole-process speed regime: pump 31 took
+  0.70 ms in the fast regime and 1.72 ms in the slow one. The slow regime held
+  37 baseline and 33 candidate runs, with medians of 27.50 and 27.74 ms
+  (−0.24 ms). The fast regime held only 3 and 7 runs, with medians of 16.87
+  and 14.36 ms. The pre-registered bar required a saving in both regimes, and
+  this missed it. Running under `taskpolicy -t 0 -l 0` did not move runs out
+  of the slow regime. The candidate was removed. This is not a proof of zero
+  benefit: the effect is below this host's regime noise. Revisit it only with
+  a regime-controlled instrument. Receipts:
+  `~/.local/share/fn64/verified-runs/2026-12-05-boot33/worker-state/observer-subscription/`.
 - Reverse-order intra-member copyback coalescing is rejected for the measured
   red-transition workload: approximately 0.017 ms copyback reduction. New
   evidence or a materially different population is required before reprioritizing.

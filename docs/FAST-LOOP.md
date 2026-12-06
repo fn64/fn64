@@ -2,6 +2,30 @@
 
 Two tooling levers cut per-job time (measured 2026-07-16):
 
+## Local native CPU recompilation
+
+From the workspace root, capture the locked release build's Cargo messages
+once. The generic ROM gate uses their artifact paths to link the emitted Rust
+against the same runtime build, including on Cargo 1.100's split build layout.
+Keep the messages in a private run directory and refresh them when rebuilding
+the tool. The macOS build uses the system linker by default.
+
+```sh
+run_dir=$(mktemp -d)
+cargo build --locked --release -p fn64-discover --bin fn64-discover \
+  --message-format=json-render-diagnostics > "$run_dir/cargo.jsonl" &&
+FN64_CARGO_ARTIFACTS="$run_dir/cargo.jsonl" \
+FN64_DISCOVER_ROM=/absolute/private/game.z64 \
+FN64_RECOMPILE_REPORT="$run_dir/receipt.json" \
+cargo run --locked --release -p fn64-discover --bin fn64-discover -- gate-rom-recompile
+```
+
+The receipt covers discovered CPU code and bounded native execution probes.
+Its runner hash identifies emitted source. Comparing final executables also
+requires the same compiler, runtime artifacts, target and flags. The gate
+remaps its per-run temporary source directory before compiling shards and the
+probe driver so that embedded source locations are stable.
+
 ## Mechanical discovery feedback
 
 For a previously built `fn64-discover` binary, use the compact feedback path
@@ -224,19 +248,34 @@ serializes libtest. The nextest wrapper binds `CARGO_BUILD_JOBS=1` because
 nextest's own `-j1` controls test processes, not Cargo compiler concurrency.
 
 ## 1. `scripts/native-emit.sh` — cache the deterministic whole-ROM emit
-`recompile_rom` emits a BIT-IDENTICAL 139MB Rust-recompiled crate for the same
-(ROM + oot.toml + recompiler binary). Re-emitting per job wastes ~2-4s + 133MB.
-`native-emit.sh` content-addresses the emit (hash of those 3 inputs) into
-`/tmp/fn64-emit-cache/<hash>` and reuses it. Measured: **~2-4s emit -> 0.13s
-cache hit.** Use it instead of calling recompile_rom directly:
-```
+
+The cache captures the ROM, config, referenced symbol dump, optional profile,
+and workspace executable reported by Cargo. It hashes those exact bytes and
+the ROM path recorded in the gap report. Each hit verifies the SHA-256 of the
+manifest, report, crate root, and every source shard. A fresh emit reads
+private copies of the captured inputs and publishes the complete generation
+under `$FN64_EMIT_CACHE` (default `/tmp/fn64-emit-cache`). Callers receive
+its directory on stdout. Concurrent misses for the same key share one emit.
+
+```sh
 ./scripts/native-emit.sh --selftest
 ./scripts/native-emit.sh --dry-run
-RECOMP_RS_DIR="$(./scripts/native-emit.sh)"   # emits on miss, instant on hit
+RECOMP_RS_DIR="$(./scripts/native-emit.sh)"
+./scripts/native-emit.sh --force   # compare one fresh emit with any verified generation
+./scripts/native-emit.sh --audit   # compare two fresh emits and any verified generation
 ```
-The driver build and cache-miss emitter are separate 2048 MiB/40%-free guarded
-process groups; the Cargo build is fixed at `-j1`. A failed guarded build or
-emit exits loudly and cannot produce a cache-hit claim.
+
+The driver build and each fresh emit run in separate guarded process groups
+with a 2048 MiB limit and 40% minimum free memory. The Cargo build uses
+`-j1`. A failed or divergent emit preserves the previous generation.
+`scripts/lane-parity.sh` uses this cache when `RECOMP_RS_DIR` is unset.
+The WM2000 play launcher manages its own emission and reuse receipt.
+
+On the local NWXE cartridge, two fresh snapshot-mode emits and the retained
+ordinary emit matched across all 67 generated files (42,080,005 bytes).
+The next ordinary cache lookup reused the audited tree. The private receipt
+is `2026-12-05-widescreen/installed-native/rom-emit-snapshot-audit/verified.json`.
+The fast local review gate runs the cache tests with a synthetic cartridge.
 
 ## 2. Shared `CARGO_TARGET_DIR` — reuse compiled deps across worktrees
 Every worktree cold-compiles the same deps into its own `target/` (GBs, minutes).

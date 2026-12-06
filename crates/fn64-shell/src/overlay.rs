@@ -14,7 +14,7 @@
 
 use crate::gamepad::{apply_deadzone_f, Gamepads};
 use crate::input_map::{BindTarget, InputConfig, N64Button, StickDir};
-use crate::present::{PresentError, Presenter};
+use crate::present::{PresentError, PresentOutcome, Presenter};
 use crate::video_config::VideoConfig;
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -49,12 +49,9 @@ pub enum Tab {
 
 pub struct Overlay {
     pub open: bool,
+    pub before_game: bool,
     /// The selected settings tab, persisted across redraws (not to disk).
     tab: Tab,
-    /// The always-cheap stack/framerate HUD (F3), independent of the settings
-    /// panel: a player who wants to SEE which stack a build is on should not
-    /// have to open a modal that neutralizes their input to read it.
-    pub hud: bool,
     pub capture: Option<Capture>,
     ctx: egui::Context,
     renderer: Option<egui_wgpu::Renderer>,
@@ -80,8 +77,8 @@ impl Overlay {
         ctx.set_visuals(visuals);
         Overlay {
             open: false,
+            before_game: false,
             tab: Tab::default(),
-            hud: false,
             capture: None,
             ctx,
             renderer: None,
@@ -112,12 +109,8 @@ impl Overlay {
     /// Whether anything at all needs the egui pass this frame. `present()`
     /// takes the plain blit path when this is false, so a run with both
     /// surfaces closed pays exactly what it paid before.
-    pub fn active(&self) -> bool {
-        self.open || self.hud
-    }
-
-    pub fn toggle_hud(&mut self) {
-        self.hud = !self.hud;
+    pub fn active(&self, video: &VideoConfig) -> bool {
+        self.open || video.hud_visible()
     }
 
     pub fn toggle(&mut self) {
@@ -131,11 +124,9 @@ impl Overlay {
 
     /// Translate the few winit window events egui needs. Call for every
     /// window event while the overlay is open; cheap no-ops otherwise.
-    pub fn on_window_event(&mut self, event: &WindowEvent, scale_factor: f32) {
-        // Keyed to `open`, not `active()`: the HUD is a read-only overlay with
-        // no widgets, so feeding it pointer events would only accumulate a
-        // queue nothing drains.
-        if !self.open {
+    pub fn on_window_event(&mut self, event: &WindowEvent, scale_factor: f32, hud_visible: bool) {
+        if !self.open && !hud_visible {
+            self.events.clear();
             return;
         }
         match event {
@@ -226,15 +217,17 @@ impl Overlay {
     pub fn render_over(
         &mut self,
         presenter: &mut Presenter,
-        window_size: (u32, u32),
-        scale_factor: f32,
+        window: &winit::window::Window,
         config: &mut InputConfig,
         video: &mut VideoConfig,
         gamepads: &Gamepads,
         hud: Option<&HudReadout>,
         frame_presenter: &mut crate::zoom_fill::FramePresenter,
-    ) -> Result<(), PresentError> {
-        let (width, height) = window_size;
+    ) -> Result<PresentOutcome, PresentError> {
+        let size = window.inner_size();
+        let was_wide = crate::widescreen::enabled();
+        let (width, height) = (size.width.max(1), size.height.max(1));
+        let scale_factor = window.scale_factor() as f32;
         let mut raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -259,7 +252,7 @@ impl Overlay {
         let full_output = self.ctx.clone().run_ui(raw, |ui| {
             let ctx = ui.ctx();
             if let Some(readout) = hud {
-                draw_hud(ctx, readout);
+                draw_hud(ctx, readout, video, !settings_open, &mut video_dirty);
             }
             if settings_open {
                 draw_ui(
@@ -273,6 +266,7 @@ impl Overlay {
                     &mut dirty,
                     &mut video_dirty,
                     &mut close_requested,
+                    self.before_game,
                 );
             }
         });
@@ -291,40 +285,64 @@ impl Overlay {
             video.save();
         }
 
+        // Before Play no VI fields drive redraws. egui asks for a second
+        // pass after measuring the panel on its first (invisible) pass.
+        if self.before_game
+            && self.open
+            && full_output.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .is_zero()
+        {
+            window.request_redraw();
+        }
+
         let pixels_per_point = full_output.pixels_per_point;
         let primitives = self.ctx.tessellate(full_output.shapes, pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [width, height],
             pixels_per_point,
         };
-        let renderer = &mut self.renderer;
-        let textures_delta = full_output.textures_delta;
+        let mut textures_delta = full_output.textures_delta;
         frame_presenter.prepare(presenter);
-        let viewport = crate::zoom_fill::presentation_viewport((width, height), video.zoom_fill);
-        let surface_format = presenter.surface_texture_format();
-
-        presenter.render_with(|encoder, target, device, queue| {
-            // The game framebuffer first, with display aspect independent of
-            // the VI field's sample dimensions...
-            frame_presenter.encode(encoder, target, viewport);
-
-            // ...then the egui pass on top, LoadOp::Load to keep it.
-            let renderer = renderer.get_or_insert_with(|| {
-                egui_wgpu::Renderer::new(
-                    device,
-                    surface_format,
-                    egui_wgpu::RendererOptions {
-                        msaa_samples: 1,
-                        depth_stencil_format: None,
-                        ..Default::default()
-                    },
-                )
-            });
-            for (id, deltas) in &textures_delta.set {
-                for delta in deltas {
-                    renderer.update_texture(device, queue, *id, delta);
-                }
+        if was_wide != crate::widescreen::enabled()
+            && window.fullscreen().is_none()
+            && !window.is_maximized()
+        {
+            let aspect = if crate::widescreen::enabled() {
+                crate::video_config::CameraAspect::Widescreen
+            } else {
+                crate::video_config::CameraAspect::Original
+            };
+            let limit = window
+                .current_monitor()
+                .map_or(u32::MAX, |m| m.size().width);
+            let (target_width, target_height) = aspect.window_size(height, limit);
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
+                target_width.max(1),
+                target_height.max(1),
+            ));
+        }
+        let viewport =
+            crate::zoom_fill::presentation_viewport((width, height), video.frame_shape());
+        let renderer = self.renderer.get_or_insert_with(|| {
+            egui_wgpu::Renderer::new(
+                presenter.device(),
+                presenter.surface_texture_format(),
+                egui_wgpu::RendererOptions {
+                    msaa_samples: 1,
+                    depth_stencil_format: None,
+                    ..Default::default()
+                },
+            )
+        });
+        // egui emits each font atlas update once, even if this window has no drawable.
+        for (id, deltas) in textures_delta.set.drain() {
+            for delta in deltas {
+                renderer.update_texture(presenter.device(), presenter.queue(), id, &delta);
             }
+        }
+        let outcome = presenter.render_with(|encoder, target, device, queue| {
+            frame_presenter.encode(encoder, target, viewport, video.display_filter);
             let user_buffers =
                 renderer.update_buffers(device, queue, encoder, &primitives, &screen);
             debug_assert!(user_buffers.is_empty(), "no egui paint callbacks in use");
@@ -347,16 +365,15 @@ impl Overlay {
                 });
                 renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
             }
-            for id in &textures_delta.free {
-                renderer.free_texture(id);
-            }
-        })
+        });
+        for id in textures_delta.free.drain() {
+            renderer.free_texture(&id);
+        }
+        outcome
     }
 }
 
-/// Everything the on-screen HUD paints: the build's fixed stack identity plus
-/// the live timing line. Assembled by the caller from `crate::stack`, so the
-/// drawing code here never re-derives a fact it could get wrong.
+/// Identity, staged image, and timing for the field being presented.
 pub struct HudReadout {
     /// `(label, value)` identity rows -- see `stack::hud_identity`.
     pub identity: [(&'static str, String); 2],
@@ -365,15 +382,58 @@ pub struct HudReadout {
     /// a HUD that displays 0.0 fps for the first second teaches the reader to
     /// distrust it.
     pub live: Option<String>,
+    pub geometry: String,
+    pub camera: String,
+    pub profile: Option<&'static str>,
+    pub geometry_supported: bool,
+    pub scale_shortcut: bool,
     /// True when the renderer is a silent fallback, so the panel can carry the
     /// alarm colour rather than only the text.
     pub alarm: bool,
 }
 
-/// A compact top-left panel. Deliberately not a window: no title bar, no
-/// interaction, no hit-testing -- it must not become the thing that perturbs
-/// the measurement it displays.
-fn draw_hud(ctx: &egui::Context, readout: &HudReadout) {
+pub fn geometry_readout(
+    selected: Option<crate::video_config::RenderResolution>,
+    staged_scale: u32,
+    width: u32,
+    height: u32,
+) -> String {
+    let setting = selected.map_or_else(
+        || "upscaling unavailable".to_owned(),
+        |scale| format!("{}× selected", scale.factor()),
+    );
+    if staged_scale == 1 {
+        format!("Native (1×) · {width}×{height} · {setting}")
+    } else {
+        format!("{staged_scale}× active · {width}×{height} · {setting}")
+    }
+}
+
+pub fn camera_readout(
+    field: crate::video_config::CameraAspect,
+    selected: Option<crate::video_config::CameraAspect>,
+) -> String {
+    use crate::video_config::CameraAspect::{Original, Widescreen};
+    let active = match field {
+        Original => "4:3",
+        Widescreen => "16:9",
+    };
+    let setting = match selected {
+        None => "widescreen unavailable",
+        Some(Original) => "4:3 selected",
+        Some(Widescreen) => "16:9 selected",
+    };
+    format!("{active} active · {setting}")
+}
+
+/// The HUD accepts pointer input in game. Settings takes over when its modal is open.
+fn draw_hud(
+    ctx: &egui::Context,
+    readout: &HudReadout,
+    video: &mut VideoConfig,
+    interactive: bool,
+    video_dirty: &mut bool,
+) {
     let frame = egui::Frame::new()
         .fill(Color32::from_black_alpha(190))
         .corner_radius(CornerRadius::same(4))
@@ -391,15 +451,21 @@ fn draw_hud(ctx: &egui::Context, readout: &HudReadout) {
         // Offset from the corner so it clears a window manager's rounding and
         // stays readable in borderless fullscreen.
         .fixed_pos(Pos2::new(10.0, 10.0))
-        .interactable(false)
+        .movable(false)
+        .interactable(interactive)
         .show(ctx, |ui| {
             frame.show(ui, |ui| {
-                for (label, value) in &readout.identity {
+                for (label, value) in readout
+                    .identity
+                    .iter()
+                    .map(|(label, value)| (*label, value))
+                    .chain([("3D", &readout.geometry), ("Camera", &readout.camera)])
+                {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(*label).color(MUTED).small().strong());
+                        ui.label(RichText::new(label).color(MUTED).small().strong());
                         ui.label(
                             RichText::new(value)
-                                .color(if readout.alarm && *label == "GPU" {
+                                .color(if readout.alarm && label == "GPU" {
                                     START_RED
                                 } else {
                                     INK
@@ -408,6 +474,17 @@ fn draw_hud(ctx: &egui::Context, readout: &HudReadout) {
                                 .monospace(),
                         );
                     });
+                }
+                if let Some(id) = readout.profile.filter(|_| interactive) {
+                    camera_selector(ui, video, id, video_dirty);
+                    if readout.geometry_supported {
+                        let label = if readout.scale_shortcut {
+                            "3D resolution  F4"
+                        } else {
+                            "3D resolution"
+                        };
+                        resolution_selector(ui, video, id, video_dirty, label);
+                    }
                 }
                 ui.label(
                     RichText::new(readout.live.as_deref().unwrap_or("measuring…"))
@@ -450,6 +527,7 @@ fn draw_ui(
     dirty: &mut bool,
     video_dirty: &mut bool,
     close_requested: &mut bool,
+    before_game: bool,
 ) {
     // Dim the game underneath so the panel reads as a modal layer.
     egui::Area::new(egui::Id::new("fn64-dim"))
@@ -533,7 +611,8 @@ fn draw_ui(
             ui.add_space(6.0);
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(RichText::new("Done").strong()).clicked() {
+                let action = if before_game { "Play" } else { "Done" };
+                if ui.button(RichText::new(action).strong()).clicked() {
                     *close_requested = true;
                 }
                 ui.label(
@@ -637,11 +716,84 @@ fn draw_input_tab(
     }
 }
 
-/// The Video tab: the overscan crop and the zoom-to-fill toggle.
-fn draw_video_tab(ui: &mut egui::Ui, video: &mut VideoConfig, video_dirty: &mut bool) {
-    ui.label(RichText::new("DISPLAY").color(MUTED).small().strong());
-    ui.add_space(4.0);
+/// Player-facing composition and scaling of the final field.
+fn camera_selector(ui: &mut egui::Ui, video: &mut VideoConfig, id: &str, video_dirty: &mut bool) {
+    use crate::video_config::CameraAspect::{Original, Widescreen};
+    ui.horizontal(|ui| {
+        ui.label("Game camera");
+        let mut selected = if crate::widescreen::enabled() {
+            Widescreen
+        } else {
+            Original
+        };
+        for (aspect, label) in [(Original, "Original 4:3"), (Widescreen, "Widescreen 16:9")] {
+            if ui.selectable_value(&mut selected, aspect, label).changed() {
+                video.game_cameras.insert(id.to_owned(), aspect);
+                crate::widescreen::request(aspect);
+                *video_dirty = true;
+            }
+        }
+    });
+}
 
+pub fn scale_shortcut_unbound(config: &InputConfig) -> bool {
+    config.button_for_key(KeyCode::F4).is_none() && config.stick_axis(KeyCode::F4).is_none()
+}
+
+fn resolution_selector(
+    ui: &mut egui::Ui,
+    video: &mut VideoConfig,
+    id: &str,
+    video_dirty: &mut bool,
+    label: &str,
+) {
+    use crate::video_config::RenderResolution::{Double, Native, Quadruple};
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut resolution = video.game_resolution();
+        for (scale, name) in [(Native, "Native"), (Double, "2×"), (Quadruple, "4×")] {
+            if ui.selectable_value(&mut resolution, scale, name).changed() {
+                video.set_game_resolution(id, scale);
+                *video_dirty = true;
+            }
+        }
+    });
+}
+
+fn draw_video_tab(ui: &mut egui::Ui, video: &mut VideoConfig, video_dirty: &mut bool) {
+    use crate::video_config::DisplayFilter;
+    ui.label(RichText::new("DISPLAY").color(MUTED).small().strong());
+    let mut hud = video.hud_visible();
+    if ui
+        .checkbox(&mut hud, "Show fn64 HUD (F3 in game)")
+        .changed()
+    {
+        video.set_hud(hud);
+        *video_dirty = true;
+    }
+    if let Some(id) = crate::widescreen::profile_id() {
+        camera_selector(ui, video, id, video_dirty);
+        ui.label(RichText::new("Widescreen expands the match camera horizontally. Menus keep their original framing.").color(MUTED).small());
+        if video.geometry_control.is_some() {
+            resolution_selector(ui, video, id, video_dirty, "3D resolution");
+        }
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Display filter");
+        for (filter, name) in [
+            (DisplayFilter::Sharp, "Sharp"),
+            (DisplayFilter::Smooth, "Smooth"),
+        ] {
+            if ui
+                .selectable_value(&mut video.display_filter, filter, name)
+                .changed()
+            {
+                *video_dirty = true;
+            }
+        }
+    });
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.label("Overscan crop");
         if ui
@@ -661,16 +813,19 @@ fn draw_video_tab(ui: &mut egui::Ui, video: &mut VideoConfig, video_dirty: &mut 
     );
 
     ui.add_space(8.0);
+    if crate::widescreen::profile_id().is_some() {
+        return;
+    }
     if ui
-        .checkbox(&mut video.zoom_fill, "Zoom to fill window")
+        .checkbox(&mut video.zoom_fill, "Stretch image to fill window")
         .changed()
     {
         *video_dirty = true;
     }
     ui.label(
         RichText::new(
-            "Stretch the picture to fill the whole window instead of keeping the \
-             original N64 4:3 display aspect with a matte. Distorts the aspect ratio.",
+            "Off preserves the original 4:3 picture. Stretch changes the shape of the picture. \
+             The game camera keeps the same field of view.",
         )
         .color(MUTED)
         .small(),
@@ -896,5 +1051,177 @@ mod tests {
         assert!(overlay.open);
         assert_eq!(overlay.capture, None);
         assert!(!overlay.reset_armed);
+    }
+
+    fn label_center(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+    }
+    fn click(pos: Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn hud_changes_game_camera_and_resolution_while_playing() {
+        use crate::video_config::{CameraAspect::Widescreen, RenderResolution::Double};
+
+        let ctx = Overlay::new().ctx;
+        let mut video = VideoConfig {
+            persist: false,
+            ..Default::default()
+        };
+        let readout = HudReadout {
+            identity: crate::stack::hud_identity("wgpu"),
+            camera: "4:3 active".into(),
+            geometry: "Native (1×)".into(),
+            profile: Some("test-game"),
+            geometry_supported: true,
+            scale_shortcut: true,
+            alarm: false,
+            live: None,
+        };
+        let mut frame = |events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 480.))),
+                events,
+                ..Default::default()
+            };
+            let mut dirty = false;
+            let mut output = ctx.run_ui(raw, |ui| {
+                draw_hud(ui.ctx(), &readout, &mut video, true, &mut dirty);
+            });
+            output.textures_delta.clear();
+            (output, dirty)
+        };
+        frame(Vec::new());
+        let (layout, _) = frame(Vec::new());
+        let scale = label_center(&layout, "2×").expect("HUD scale choice");
+        let (layout, dirty) = frame(click(scale));
+        assert!(dirty);
+        let wide = label_center(&layout, "Widescreen 16:9").expect("HUD widescreen choice");
+        let (_, dirty) = frame(click(wide));
+        assert!(dirty);
+        assert_eq!(video.game_resolutions.get("test-game"), Some(&Double));
+        assert_eq!(video.game_cameras.get("test-game"), Some(&Widescreen));
+        crate::widescreen::request(crate::video_config::CameraAspect::Original);
+    }
+
+    #[test]
+    fn hud_distinguishes_staged_extensions_from_selected_settings() {
+        use crate::video_config::CameraAspect::{Original, Widescreen};
+        use crate::video_config::RenderResolution::Quadruple;
+        assert_eq!(
+            geometry_readout(Some(Quadruple), 1, 480, 237),
+            "Native (1×) · 480×237 · 4× selected"
+        );
+        assert_eq!(
+            geometry_readout(Some(Quadruple), 4, 1916, 948),
+            "4× active · 1916×948 · 4× selected"
+        );
+        assert_eq!(
+            camera_readout(Original, Some(Widescreen)),
+            "4:3 active · 16:9 selected"
+        );
+        assert_eq!(
+            camera_readout(Widescreen, Some(Widescreen)),
+            "16:9 active · 16:9 selected"
+        );
+        assert_eq!(
+            camera_readout(Original, None),
+            "4:3 active · widescreen unavailable"
+        );
+        assert_eq!(
+            geometry_readout(None, 1, 320, 240),
+            "Native (1×) · 320×240 · upscaling unavailable"
+        );
+    }
+
+    #[test]
+    fn video_panel_changes_filter_and_completes_with_play_or_done() {
+        use crate::video_config::DisplayFilter;
+
+        let pads = Gamepads::new();
+        for (before_game, action) in [(true, "Play"), (false, "Done")] {
+            let ctx = Overlay::new().ctx;
+            let mut config = scratch_config();
+            let mut video = VideoConfig {
+                persist: false,
+                ..Default::default()
+            };
+            let mut tab = Tab::Video;
+            let mut capture = None;
+            let mut reset_armed = false;
+            let mut frame = |events| {
+                let mut input_dirty = false;
+                let mut video_dirty = false;
+                let mut closed = false;
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 480.))),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(raw, |ui| {
+                    draw_ui(
+                        ui.ctx(),
+                        &mut config,
+                        &mut video,
+                        &pads,
+                        &mut tab,
+                        &mut capture,
+                        &mut reset_armed,
+                        &mut input_dirty,
+                        &mut video_dirty,
+                        &mut closed,
+                        before_game,
+                    );
+                });
+                // This headless test inspects widget shapes without a texture renderer.
+                output.textures_delta.clear();
+                assert!(!input_dirty);
+                (
+                    output,
+                    video.display_filter,
+                    video_dirty,
+                    closed,
+                    video.hud_visible(),
+                )
+            };
+            let (first, initial_filter, dirty, closed, hud_open) = frame(Vec::new());
+            assert_eq!(initial_filter, DisplayFilter::Sharp);
+            assert!(!dirty && !closed && !hud_open);
+            if label_center(&first, action).is_none() {
+                assert!(
+                    first.viewport_output[&egui::ViewportId::ROOT]
+                        .repaint_delay
+                        .is_zero(),
+                    "egui must request another frame while the window is sizing"
+                );
+            }
+            let (layout, ..) = frame(Vec::new());
+            let toggle = label_center(&layout, "Show fn64 HUD (F3 in game)").expect("HUD checkbox");
+            let (layout, _, dirty, closed, hud_open) = frame(click(toggle));
+            assert!(hud_open && dirty && !closed);
+            let smooth = label_center(&layout, "Smooth").expect("visible Smooth selector");
+            let (selected, filter, dirty, closed, _) = frame(click(smooth));
+            assert_eq!(filter, DisplayFilter::Smooth);
+            assert!(dirty && !closed);
+            let button = label_center(&selected, action).expect("visible panel action");
+            let (_, filter, dirty, closed, hud_open) = frame(click(button));
+            assert_eq!(filter, DisplayFilter::Smooth);
+            assert!(!dirty && closed && hud_open);
+        }
     }
 }

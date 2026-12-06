@@ -1123,9 +1123,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                             {
                                 static PROBE: std::sync::OnceLock<bool> =
                                     std::sync::OnceLock::new();
-                                if *PROBE
-                                    .get_or_init(|| crate::diag_env::diag_env_present("FN64_BOOT_PROBE"))
-                                {
+                                if *PROBE.get_or_init(|| {
+                                    crate::diag_env::diag_env_present("FN64_BOOT_PROBE")
+                                }) {
                                     eprintln!(
                                         "[boot-probe] PifToDram response: {:02x?}",
                                         self.pif_ram
@@ -1505,7 +1505,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         // ever a genuine precondition of a correct commit -- only
         // CURRENT/END/required-status (the three bits `commit` itself
         // clears) are.
-        let live_matches_admission = live.current == submission.start
+        let admitted_current = if pending.dma_completed_early {
+            submission.end
+        } else {
+            submission.start
+        };
+        let live_matches_admission = live.current == admitted_current
             && live.end == submission.end
             && (live.status & required_status) == required_status;
         if !live_matches_admission {

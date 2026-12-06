@@ -19,6 +19,9 @@ import os
 identity = os.environ.get('FAKE_ID', 'stable')
 value = float(os.environ.get('FAKE_MS', '10'))
 print('selected_window_packets=140 replay_packets=140 combined_window=1 task_batch_window=1 task_batches=3 terminal_stream_bytes=8 warmup=10 repeat=1 committed_fnv1a=' + identity + ' postimage_sha256=post-' + identity)
+if 'FAKE_GPU_MEMBERS' in os.environ:
+    gpu = int(os.environ['FAKE_GPU_MEMBERS'])
+    print(f'task_cpu_members={140 - gpu} task_compute_members={gpu} across_repeats=1')
 for name, scale in [('execute', 1.0), ('total', 2.0)]:
     sample = value * scale
     print(f'{name:>11} mean_ms={sample:.3f} p50_ms={sample:.3f} p95_ms={sample:.3f} p99_ms={sample:.3f} max_ms={sample:.3f}')
@@ -115,6 +118,26 @@ class ReplayBenchmarkTest(unittest.TestCase):
         self.assertNotIn(str(self.root), json.dumps(summary))
         self.assertIn("identity mismatch", process.stderr)
 
+    def test_gpu_gate_requires_a_candidate_dispatch_on_the_first_pair(self) -> None:
+        process, _ = self.run_tool("scout", extra=[
+            "--require-candidate-task-compute", "--candidate-env", "FAKE_GPU_MEMBERS=0",
+        ])
+        self.assertIn("candidate executed no task compute", process.stderr)
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(len(list(self.root.glob("output-*/*.log"))), 2)
+
+    def test_gpu_gate_accepts_mixed_execution_and_records_candidate_counts(self) -> None:
+        process, summary = self.run_tool("scout", extra=[
+            "--require-candidate-task-compute", "--candidate-env", "FAKE_GPU_MEMBERS=12",
+        ])
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(summary["legs"][1]["task_compute_members"], 12)
+
+    def test_gpu_gate_requires_a_receipt_from_the_candidate_binary(self) -> None:
+        process, _ = self.run_tool("scout", extra=["--require-candidate-task-compute"])
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIn("missing task execution receipt", process.stderr)
+
     def test_quiet_machine_preflight_rejects_compiler_process(self) -> None:
         fake_ps = self.tools / "ps"
         fake_ps.write_text("#!/bin/sh\nprintf '%s\\n' /usr/bin/cargo\n")
@@ -122,6 +145,17 @@ class ReplayBenchmarkTest(unittest.TestCase):
         self.assertNotEqual(process.returncode, 0)
         self.assertIsNone(summary)
         self.assertIn("quiet-machine preflight", process.stderr)
+
+    def test_quiet_machine_preflight_matches_full_clippy_driver_basename(self) -> None:
+        fake_ps = self.tools / "ps"
+        fake_ps.write_text(
+            "#!/bin/sh\nprintf '%s\\n' '/Rust Tools/bin/clippy-driver' "
+            "'/opt/clippy-driver tools/helper' '/bin/clippy-driver-old'\n"
+        )
+        process, summary = self.run_tool("scout")
+        self.assertNotEqual(process.returncode, 0)
+        self.assertIsNone(summary)
+        self.assertIn("quiet-machine preflight found 1 ", process.stderr)
 
 
 if __name__ == "__main__":

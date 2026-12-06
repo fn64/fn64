@@ -1103,8 +1103,8 @@ pub(super) mod task_compute_census {
         enabled()
     }
 
-    pub(in crate::production) fn cpu_started() -> Option<std::time::Instant> {
-        (enabled() || super::task_cpu_phase_census::wants_member_clock())
+    pub(in crate::production) fn cpu_started(trace_slow_task: bool) -> Option<std::time::Instant> {
+        (trace_slow_task || enabled() || super::task_cpu_phase_census::wants_member_clock())
             .then(std::time::Instant::now)
     }
 
@@ -1562,4 +1562,157 @@ pub(super) mod raw_dpc_plan_census {
             assert_eq!(super::accounted_ns(u64::MAX, 1, 1), u64::MAX);
         }
     }
+}
+
+/// One worst CPU member per task crossing the sum-of-CPU-member-time threshold.
+/// Holding its index avoids examining or copying any draw until a task qualifies.
+pub(super) struct SlowCpuTaskTrace {
+    threshold_ns: u64,
+    task: u64,
+    first_ordinal: u64,
+    total_ns: u64,
+    slowest: Option<SlowCpuMember>,
+}
+
+struct SlowCpuMember {
+    index: usize,
+    ordinal: u64,
+    reason: TaskComputeCpuReason,
+    carry_combine: Option<[u32; 2]>,
+    carry_other: Option<[u32; 2]>,
+    ns: u64,
+}
+
+impl SlowCpuTaskTrace {
+    pub(super) fn begin(first_ordinal: u64) -> Option<Self> {
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            OnceLock,
+        };
+        static THRESHOLD_NS: OnceLock<Option<u64>> = OnceLock::new();
+        static STARTED: AtomicU64 = AtomicU64::new(0);
+        let threshold_ns = (*THRESHOLD_NS.get_or_init(|| {
+            crate::diag_env::diag_env("FN64_TASK_CPU_MEMBER_TRACE_MS").map(|s| {
+                s.parse::<u64>().ok().filter(|n| *n > 0).and_then(|n| n.checked_mul(1_000_000))
+                    .expect("FN64_TASK_CPU_MEMBER_TRACE_MS must be a positive whole number of milliseconds fitting u64 nanoseconds")
+            })
+        }))?;
+        Some(Self {
+            threshold_ns,
+            task: STARTED.fetch_add(1, Ordering::Relaxed) + 1,
+            first_ordinal,
+            total_ns: 0,
+            slowest: None,
+        })
+    }
+
+    pub(super) fn record(
+        &mut self,
+        index: usize,
+        ordinal: u64,
+        reason: TaskComputeCpuReason,
+        carry_in: &RawDpcCarryIn,
+        ns: u64,
+    ) {
+        self.total_ns = self.total_ns.saturating_add(ns);
+        if self
+            .slowest
+            .as_ref()
+            .is_none_or(|previous| previous.ns < ns)
+        {
+            self.slowest = Some(SlowCpuMember {
+                index,
+                ordinal,
+                reason,
+                carry_combine: carry_in.draw.combine.map(|s| [s.low(), s.high()]),
+                carry_other: carry_in.draw.other_mode.map(|s| [s.high(), s.low()]),
+                ns,
+            });
+        }
+    }
+
+    fn qualifying_member(&self) -> Option<&SlowCpuMember> {
+        self.slowest
+            .as_ref()
+            .filter(|_| self.total_ns >= self.threshold_ns)
+    }
+
+    pub(super) fn report<'a>(
+        self,
+        members: usize,
+        cpu_members: usize,
+        fetch: impl FnOnce(
+            usize,
+        ) -> (
+            fn64_render_ir::SubmissionIdentity,
+            &'a [Result<RetrievedTriangleDraw, MissingTriangleDrawState>],
+        ),
+    ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static QUALIFYING: AtomicU64 = AtomicU64::new(0);
+        const LIMIT: u64 = 256;
+        let Some(worst) = self.qualifying_member() else {
+            return;
+        };
+        let row = QUALIFYING.fetch_add(1, Ordering::Relaxed);
+        if row >= LIMIT {
+            if row == LIMIT {
+                eprintln!("[slow-cpu-member] capped after {LIMIT} qualifying tasks");
+            }
+            return;
+        }
+        let (submission, draws) = fetch(worst.index);
+        let mut raw = 0;
+        let mut texrect = 0;
+        let mut first = None;
+        let mut mixed = false;
+        for draw in draws.iter().flatten() {
+            match draw.source {
+                fn64_render::TriangleSource::RawTriangle => raw += 1,
+                fn64_render::TriangleSource::TextureRectangle => texrect += 1,
+            }
+            let state = [
+                draw.combine_params.low(),
+                draw.combine_params.high(),
+                draw.other_mode.high(),
+                draw.other_mode.low(),
+            ];
+            mixed |= *first.get_or_insert(state) != state;
+        }
+        let carry_combine = worst.carry_combine;
+        let carry_other = worst.carry_other;
+        eprintln!("[slow-cpu-member] task={} first_ordinal={} members={members} cpu_members={cpu_members} cpu_total_ms={:.3} index={} ordinal={} member_ms={:.3} reason={:?} submission={} raw_draws={raw} texrect_draws={texrect} unresolved_draws={} first_draw_combine_other={first:08x?} mixed_draw_states={mixed} carry_combine={carry_combine:08x?} carry_other={carry_other:08x?}",
+            self.task, self.first_ordinal, self.total_ns as f64 / 1e6, worst.index, worst.ordinal, worst.ns as f64 / 1e6, worst.reason, submission.digest(), draws.len()-raw-texrect);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn slow_cpu_member_trace_selects_the_worst_in_a_qualifying_task_even_if_each_member_is_below_threshold(
+) {
+    let mut task = SlowCpuTaskTrace {
+        threshold_ns: 10,
+        task: 1,
+        first_ordinal: 21,
+        total_ns: 0,
+        slowest: None,
+    };
+    let add = |task: &mut SlowCpuTaskTrace, index, ns| {
+        task.record(
+            index,
+            21 + index as u64,
+            TaskComputeCpuReason::ComputeDisabled,
+            &RawDpcCarryIn::default(),
+            ns,
+        )
+    };
+    add(&mut task, 0, 3);
+    add(&mut task, 1, 6);
+    assert!(task.qualifying_member().is_none());
+    add(&mut task, 2, 1);
+    assert_eq!(task.qualifying_member().unwrap().ordinal, 22);
+    add(&mut task, 3, 6);
+    assert_eq!(task.qualifying_member().unwrap().index, 1);
+    add(&mut task, 4, 9);
+    assert_eq!(task.qualifying_member().unwrap().ns, 9);
 }

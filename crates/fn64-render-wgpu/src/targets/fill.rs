@@ -607,6 +607,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         key.range(),
         claimed,
         device_bytes,
+        None,
     ))
 }
 
@@ -756,6 +757,7 @@ pub(crate) fn execute_fill_rectangle_owned(
         key.range(),
         rectangle,
         device_bytes,
+        None,
     ))
 }
 

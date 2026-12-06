@@ -2316,8 +2316,14 @@ DeviceFabric `RcpTaskComplete(Dp)` notification. A clean notification emits
 `render_batch_dp_completion` with `completion_cycle == deadline_cycle`; clean
 process exit instead emits `render_batch_dp_incomplete` without advancing the
 device for tracing. Both records join by monotonic batch ID and are distinct
-from renderer-worker completion: host readiness publishes the batch but is
-not DP timing authority. A batch without FullSync legitimately has no DP
+from renderer-worker completion. In the current implementation the bounded VI
+poll uses a host timeout. Its outcome selects the guest instant at which the
+batch is published and FullSync is scheduled. Identical WM2000 command and
+guest-read inputs produced different guest interrupt times in two default
+runs; deferring one poll reproduced the later interrupt. See
+[`WM2000-TIMING-PERFORMANCE-CLOSURE.md`](plans/WM2000-TIMING-PERFORMANCE-CLOSURE.md)
+for the measured case. Hardware timing remains a separate authority.
+A batch without FullSync legitimately has no DP
 terminal record. These records expose the current policy for measurement;
 they neither justify nor select its deadline.
 Schema v8 additionally brackets backend VI scanout separately from window

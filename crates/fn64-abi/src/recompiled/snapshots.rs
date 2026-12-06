@@ -1655,10 +1655,12 @@ pub(super) fn activate_fetch_generation(
         return catalog
             .activate_for_fetch_with(at.pc, |vaddr| read_logical_byte(vaddr & 0x1fff_ffff))
             .map(|resolution| resolution.entry)
-            .map_err(|error| ActivateFetchGenerationError::ClosedAotPackSelectionFailed {
-                miss,
-                error: error.to_string(),
-            });
+            .map_err(
+                |error| ActivateFetchGenerationError::ClosedAotPackSelectionFailed {
+                    miss,
+                    error: error.to_string(),
+                },
+            );
     }
     let mut regions = live.executable_regions.borrow_mut();
     let observed = regions

@@ -409,12 +409,11 @@ fn resolve_catalog_transfer_with_activation(
                     error: error.to_string(),
                 }
             })?;
-            live.resolve_transfer(source_bank, target_pc).map_err(|fault| {
-                RunnersDispatchError::ActivatedTargetUnresolved {
+            live.resolve_transfer(source_bank, target_pc)
+                .map_err(|fault| RunnersDispatchError::ActivatedTargetUnresolved {
                     target_pc,
                     fault: fault.to_string(),
-                }
-            })
+                })
         }
         Err(fault) => Err(RunnersDispatchError::TargetUnresolved {
             target_pc,

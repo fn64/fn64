@@ -185,8 +185,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
     let words = load_texrect_and_trailing_raw_triangle_words();
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
-    let (planned, source_bytes) =
-        plan_with_deterministic_reads(&mut backend, &mut session, words);
+    let (planned, source_bytes) = plan_with_deterministic_reads(&mut backend, &mut session, words);
     let read_capture = guest_read_capture(&planned, &source_bytes);
     let bound = session.finalize_and_submit(planned, read_capture).unwrap();
 
@@ -335,8 +334,7 @@ fn a_flat_raw_triangles_pixels_reach_the_committed_guest_write_payload() {
         Err(error) => {
             let message = error.to_string();
             assert!(
-                message.contains("TriangleDrawBeforeCreate")
-                    || message.contains("no GPU adapter"),
+                message.contains("TriangleDrawBeforeCreate") || message.contains("no GPU adapter"),
                 "the only tolerated failure is the adapterless GPU raster path, got: {error}"
             );
             return;
@@ -506,8 +504,7 @@ fn a_texrect_composed_with_a_trailing_raw_triangle_executes() {
     publish_one_fill(&mut backend, &mut session, whole_target_fill_words());
 
     let words = load_texrect_and_trailing_raw_triangle_words();
-    let (planned, source_bytes) =
-        plan_with_deterministic_reads(&mut backend, &mut session, words);
+    let (planned, source_bytes) = plan_with_deterministic_reads(&mut backend, &mut session, words);
     let read_capture = guest_read_capture(&planned, &source_bytes);
     let bound = session.finalize_and_submit(planned, read_capture).unwrap();
     let submission = bound.submission();
@@ -521,8 +518,7 @@ fn a_texrect_composed_with_a_trailing_raw_triangle_executes() {
         Err(error) => {
             let message = error.to_string();
             assert!(
-                message.contains("TriangleDrawBeforeCreate")
-                    || message.contains("no GPU adapter"),
+                message.contains("TriangleDrawBeforeCreate") || message.contains("no GPU adapter"),
                 "a mixed texrect+raw-triangle packet must not be refused for being \
                  mixed; the only tolerated failure here is the adapterless triangle \
                  path, got: {error}"
@@ -776,8 +772,7 @@ fn a_fill_a_tmem_load_and_a_texrect_compose_into_one_published_image() {
     // if every sampled texel happened to equal the fill color, every
     // assertion above would pass with no texel fetch at all.
     let inside_offset = (((TEXRECT_Y0 * FILL_TARGET_WIDTH) + TEXRECT_X0) * 2) as usize;
-    let inside_value =
-        u16::from_be_bytes([resident[inside_offset], resident[inside_offset + 1]]);
+    let inside_value = u16::from_be_bytes([resident[inside_offset], resident[inside_offset + 1]]);
     assert_ne!(
         inside_value,
         expected_fill_halfword(COMPOSED_FILL_COLOR, TEXRECT_X0),
@@ -895,24 +890,23 @@ fn the_gpu_projection_list_gives_each_sprite_its_own_tmem_image() {
     let capture = guest_read_capture_per_read(&planned, &per_read_bytes);
     let bound = session.finalize_and_submit(planned, capture).unwrap();
 
-    let (_prepared, _triangles, _pending, draw_tmem, _probe, _replacement) =
-        execute_raw_dpc_inner(
-            &mut backend.coordinator,
-            bound,
-            backend
-                .raw_dpc_carry_in_before_last_plan
-                .unwrap_or_else(|| RawDpcCarryIn::capture(&backend.rdp_state)),
-            &mut backend.color_targets,
-            backend.configured_target_extent,
-            true,
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("the sprite strip must execute");
+    let (_prepared, _triangles, _pending, draw_tmem, _probe, _replacement) = execute_raw_dpc_inner(
+        &mut backend.coordinator,
+        bound,
+        backend
+            .raw_dpc_carry_in_before_last_plan
+            .unwrap_or_else(|| RawDpcCarryIn::capture(&backend.rdp_state)),
+        &mut backend.color_targets,
+        backend.configured_target_extent,
+        true,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("the sprite strip must execute");
 
     let projections =
         draw_tmem.expect("a load-bearing packet must carry per-triangle TMEM projections");
@@ -978,24 +972,23 @@ fn a_cpu_only_draw_omits_diagnostic_tmem_projections() {
     let capture = guest_read_capture_per_read(&planned, &per_read_bytes);
     let bound = session.finalize_and_submit(planned, capture).unwrap();
 
-    let (_prepared, triangles, _pending, draw_tmem, _probe, _replacement) =
-        execute_raw_dpc_inner(
-            &mut backend.coordinator,
-            bound,
-            backend
-                .raw_dpc_carry_in_before_last_plan
-                .unwrap_or_else(|| RawDpcCarryIn::capture(&backend.rdp_state)),
-            &mut backend.color_targets,
-            backend.configured_target_extent,
-            false,
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("the CPU-raster sprite strip must execute");
+    let (_prepared, triangles, _pending, draw_tmem, _probe, _replacement) = execute_raw_dpc_inner(
+        &mut backend.coordinator,
+        bound,
+        backend
+            .raw_dpc_carry_in_before_last_plan
+            .unwrap_or_else(|| RawDpcCarryIn::capture(&backend.rdp_state)),
+        &mut backend.color_targets,
+        backend.configured_target_extent,
+        false,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("the CPU-raster sprite strip must execute");
 
     assert_eq!(triangles.len(), SPRITE_STRIP_PAIRS * 2);
     assert!(
@@ -1219,24 +1212,23 @@ fn a_triangle_before_the_first_load_projects_durable_tmem_not_the_post_image() {
     let capture = guest_read_capture_per_read(&planned, &distinct);
     let bound = session.finalize_and_submit(planned, capture).unwrap();
 
-    let (_prepared, _triangles, _pending, draw_tmem, _probe, _replacement) =
-        execute_raw_dpc_inner(
-            &mut backend.coordinator,
-            bound,
-            backend
-                .raw_dpc_carry_in_before_last_plan
-                .unwrap_or_else(|| RawDpcCarryIn::capture(&backend.rdp_state)),
-            &mut backend.color_targets,
-            backend.configured_target_extent,
-            true,
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect("a texrect before the packet's own load reads durable TMEM and executes");
+    let (_prepared, _triangles, _pending, draw_tmem, _probe, _replacement) = execute_raw_dpc_inner(
+        &mut backend.coordinator,
+        bound,
+        backend
+            .raw_dpc_carry_in_before_last_plan
+            .unwrap_or_else(|| RawDpcCarryIn::capture(&backend.rdp_state)),
+        &mut backend.color_targets,
+        backend.configured_target_extent,
+        true,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a texrect before the packet's own load reads durable TMEM and executes");
 
     let projections = draw_tmem.expect("a load-bearing packet carries projections");
     assert_eq!(projections.len(), 4, "two texrects, two triangles each");
@@ -1297,15 +1289,9 @@ fn wm2000_sixth_packet_positions_map_each_texrect_to_the_load_before_it() {
         .collect();
     let selected: Vec<Option<u32>> = TEXRECT_COMMANDS
         .iter()
-        .map(|texrect| {
-            prefixes
-                .iter()
-                .rev()
-                .find(|(load, _)| *load < *texrect)
-                .map(|(load, _)| *load)
-                // Cross-check: the index arithmetic above must agree
-                // with the production selector on the same input.
-                .filter(|_| prefix_before(&prefixes, *texrect).is_some())
+        .map(|&texrect| {
+            crate::production::color::prefix_index_before(&prefixes, texrect)
+                .map(|index| prefixes[index].0)
         })
         .collect();
 
@@ -1562,13 +1548,7 @@ fn three_fills_and_three_texrects_compose_in_command_order() {
                     // the rasterized origin the executor used -- not
                     // from the wire corner, which copy-cycle rounding
                     // can move.
-                    expected_texel_halfword(
-                        committed,
-                        tile,
-                        draw,
-                        x - draw.left(),
-                        y - draw.top(),
-                    )
+                    expected_texel_halfword(committed, tile, draw, x - draw.left(), y - draw.top())
                 }
                 other => panic!("no command #{other} exists in this fixture"),
             };
@@ -1633,13 +1613,7 @@ fn the_later_of_two_overlapping_texrects_wins_the_intersection() {
             let from_first = x >= first.left() && x < first.right();
             let from_second = x >= second.left() && x < second.right();
             let by_first = || {
-                expected_texel_halfword(
-                    committed,
-                    tile,
-                    first,
-                    x - first.left(),
-                    y - first.top(),
-                )
+                expected_texel_halfword(committed, tile, first, x - first.left(), y - first.top())
             };
             let by_second = || {
                 expected_texel_halfword(
@@ -2798,8 +2772,7 @@ fn a_texrect_before_its_load_observably_differs_from_one_after_it() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
     let forward_words = fill_load_and_copy_texrect_words();
-    let (_, forward) =
-        plan_and_execute_composed(&mut backend, &mut session, forward_words.clone());
+    let (_, forward) = plan_and_execute_composed(&mut backend, &mut session, forward_words.clone());
     assert!(
         forward.is_ok(),
         "the forward order (load, then texrect) must execute: {forward:?}"
@@ -3001,8 +2974,7 @@ fn a_second_packet_composes_into_the_color_image_the_first_one_declared() {
     configure_fill_target_height(&mut backend);
 
     // Packet one: declares the color image and fills the whole target.
-    let (_, first) =
-        plan_and_execute_fill(&mut backend, &mut session, whole_target_fill_words());
+    let (_, first) = plan_and_execute_fill(&mut backend, &mut session, whole_target_fill_words());
     first.expect("the declaring packet must execute, or carry-in is untested");
     assert!(
         backend.rdp_state.color_image().is_some(),
@@ -3015,8 +2987,7 @@ fn a_second_packet_composes_into_the_color_image_the_first_one_declared() {
     // nothing to derive it from, which is exactly the shape WM2000
     // aborted on. A second fill would leave the old derivation working
     // and this test asserting nothing.
-    let (_, second) =
-        plan_and_execute_fill(&mut backend, &mut session, second_words_for_control());
+    let (_, second) = plan_and_execute_fill(&mut backend, &mut session, second_words_for_control());
 
     // **The positive control IS the refusal, and it names the derived
     // key.** This packet still fails -- the first packet's fill was
@@ -3145,7 +3116,12 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
         .plan
         .triangles
         .iter()
-        .map(|planned| planned.draw.as_ref().expect("each texrect retrieves draw state"))
+        .map(|planned| {
+            planned
+                .draw
+                .as_ref()
+                .expect("each texrect retrieves draw state")
+        })
         .collect();
     let texel = [32.0 / 255.0, 64.0 / 255.0, 128.0 / 255.0, 1.0];
     for (index, draw) in draws.iter().enumerate() {

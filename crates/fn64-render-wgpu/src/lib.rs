@@ -326,9 +326,9 @@ mod coverage;
 mod depth_mode;
 mod depth_strict_less;
 mod device;
+mod diag_env;
 mod endian_swap;
 mod formats_dither;
-mod diag_env;
 mod knobs;
 mod lifecycle;
 mod math_hlsli;
@@ -492,6 +492,7 @@ pub use formats_dither::{
     alpha_dither_value, float4_to_rgba32, float_to_uint8, Rgba32Packed, FORMATS_DITHER_ENTRY_POINT,
     FORMATS_DITHER_WGSL,
 };
+pub use knobs::{ProbePolicy, WgpuKnobs};
 pub use lifecycle::{
     NativeCompletionIdentity, StagedWgpuEffect, WgpuBackendCompletion, WgpuRenderError,
     FILL_FIXTURE_BYTES, FILL_FIXTURE_HEIGHT, FILL_FIXTURE_TEST_COLOR, FILL_FIXTURE_TEST_OUTPUT,
@@ -511,9 +512,10 @@ pub use native_contract::{
     NATIVE_FILL_TARGET_START, NATIVE_FILL_TRANSACTION_SEQUENCE, NATIVE_FILL_WIDTH,
     NATIVE_FILL_WORKLOAD_SHA256,
 };
-pub use knobs::{ProbePolicy, WgpuKnobs};
 pub use production::{
-    task_cpu_phase_running_totals, TaskCpuPhaseRunningTotals, WgpuBackend,
+    task_cpu_phase_running_totals, GeometryTraceSelect, PresentationGeometryControl,
+    PresentationGeometryScale,
+    TaskCpuPhaseRunningTotals, WgpuBackend,
     WgpuBackendConstructionError, WgpuRawDpcExecutionError,
 };
 pub use random::{RandomState, RANDOM_ENTRY_POINT, RANDOM_WGSL};

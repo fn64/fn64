@@ -72,6 +72,14 @@
 //! assigned a fabricated interval. All clocks are the `Instant`s the shell
 //! already reads for its heartbeat pump/present timing; this collector adds no
 //! hot clock read.
+//!
+//! Every census `*_ms`/`*_ns` time is an offset from `wall_origin`, which has
+//! no meaning outside this process. On Darwin the report therefore starts with
+//! one `[pump-census-clock]` line placing that origin on CLOCK_MONOTONIC_RAW,
+//! the clock external traces (System Trace signposts, the raw-renderer slow
+//! batch probe) are joined on. The bracket is read once when the origin is
+//! fixed and once more at report time; the second read is a rate check, not a
+//! second anchor. Arming adds six clock reads per run, none per pump.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -113,7 +121,14 @@ pub struct PumpSample {
     /// Worker-thread wall time: visible for comparison, never additive with
     /// pump wall time or phase-tree closure.
     pub render_batch_worker_ns: u64,
+    pub render_batch_worker_cpu_ns: u64,
+    pub render_batch_worker_cpu_missing: u64,
     pub render_batches: u64,
+    /// Worker completions published between the previous pump's exit read and
+    /// this pump's entry read (process start for the first pump ever). Kept
+    /// apart from the in-pump fields above so a completion is never joined to
+    /// a DMEM wait in a pump it did not finish inside.
+    pub prior_interval: WorkerTotals,
     pub audio_lle_ns: u64,
     pub audio_lle_calls: u64,
     pub vi_present_ns: u64,
@@ -220,6 +235,286 @@ struct PendingWallCadence {
     present_ended: Option<Instant>,
 }
 
+/// Host-side wall time between two pumps, excluding the recorded present spans.
+/// The OS/framework portion also includes descheduling; it is not a CPU clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CallbackPhase {
+    PumpTail,
+    AboutToWait,
+    Redraw,
+    Window,
+    Lifecycle,
+    AwaitWake,
+    Dispatch,
+}
+
+const CALLBACK_PHASES: [&str; 7] = [
+    "pump_tail",
+    "about_to_wait",
+    "redraw",
+    "window",
+    "lifecycle",
+    "await_wake",
+    "dispatch",
+];
+
+#[derive(Default)]
+struct CallbackRow {
+    before_last_present: [u64; 7],
+    after_deadline: [u64; 7],
+    slowest_callback: (&'static str, u64),
+    longest_gap: (&'static str, u64),
+}
+
+struct CallbackInterval {
+    cursor: Instant,
+    deadline: Instant,
+    phase: CallbackPhase,
+    name: &'static str,
+    current_ns: u64,
+    since_present: [u64; 7],
+    row: CallbackRow,
+}
+
+impl CallbackInterval {
+    fn new(pump_end: Instant, deadline: Instant) -> Self {
+        Self {
+            cursor: pump_end,
+            deadline,
+            phase: CallbackPhase::PumpTail,
+            name: "pump_tail",
+            current_ns: 0,
+            since_present: [0; 7],
+            row: CallbackRow::default(),
+        }
+    }
+
+    fn advance(&mut self, at: Instant) {
+        let elapsed = at.duration_since(self.cursor).as_nanos() as u64;
+        let late = at
+            .saturating_duration_since(self.cursor.max(self.deadline))
+            .as_nanos() as u64;
+        let bucket = self.phase as usize;
+        self.current_ns += elapsed;
+        self.since_present[bucket] += elapsed;
+        self.row.after_deadline[bucket] += late;
+        self.cursor = at;
+    }
+
+    fn boundary(&mut self, at: Instant, phase: CallbackPhase, name: &'static str) {
+        self.advance(at);
+        if matches!(
+            self.phase,
+            CallbackPhase::AwaitWake | CallbackPhase::Dispatch
+        ) {
+            if self.current_ns > self.row.longest_gap.1 {
+                self.row.longest_gap = (name, self.current_ns);
+            }
+        } else if self.current_ns > self.row.slowest_callback.1 {
+            self.row.slowest_callback = (self.name, self.current_ns);
+        }
+        self.phase = phase;
+        self.name = name;
+        self.current_ns = 0;
+    }
+
+    fn present(&mut self, start: Instant, end: Instant) {
+        self.advance(start);
+        // A later present moves the legacy cadence row's intended-wait origin.
+        // Every non-present span through this point now precedes that wait.
+        for (before, since) in self
+            .row
+            .before_last_present
+            .iter_mut()
+            .zip(self.since_present)
+        {
+            *before += since;
+        }
+        self.since_present = [0; 7];
+        self.row.after_deadline = [0; 7];
+        self.cursor = end;
+    }
+
+    fn finish(mut self, at: Instant) -> CallbackRow {
+        self.boundary(at, CallbackPhase::AboutToWait, "next_pump");
+        self.row
+    }
+}
+
+fn render_callback_report(rows: &[(usize, CallbackRow)]) -> String {
+    use std::fmt::Write as _;
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("[wall-callback] sequence: idx");
+    for prefix in ["before_last_present", "after_wait_deadline"] {
+        for name in CALLBACK_PHASES {
+            write!(out, ",{prefix}_{name}_ns").unwrap();
+        }
+    }
+    out.push_str(
+        ",slowest_callback,slowest_callback_nonpresent_ns,longest_gap_ended_by,longest_gap_ns\n",
+    );
+    for (index, row) in rows {
+        write!(out, "[wall-callback-seq] {index}").unwrap();
+        for ns in row.before_last_present.iter().chain(&row.after_deadline) {
+            write!(out, ",{ns}").unwrap();
+        }
+        writeln!(
+            out,
+            ",{},{},{},{}",
+            row.slowest_callback.0, row.slowest_callback.1, row.longest_gap.0, row.longest_gap.1
+        )
+        .unwrap();
+    }
+    out
+}
+
+/// Cumulative raw-DPC worker completions. The worker publishes its count and
+/// both clocks under one lock at batch completion, so these move together and
+/// any two reads of the same series difference exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerTotals {
+    pub batches: u64,
+    pub wall_ns: u64,
+    pub cpu_ns: u64,
+    pub cpu_missing: u64,
+}
+
+impl WorkerTotals {
+    fn of(p: &PhaseSnapshot) -> Self {
+        Self {
+            batches: p.render_batches,
+            wall_ns: p.render_batch_worker_ns,
+            cpu_ns: p.render_batch_worker_cpu_ns,
+            cpu_missing: p.render_batch_worker_cpu_missing,
+        }
+    }
+
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            batches: self.batches.saturating_sub(earlier.batches),
+            wall_ns: self.wall_ns.saturating_sub(earlier.wall_ns),
+            cpu_ns: self.cpu_ns.saturating_sub(earlier.cpu_ns),
+            cpu_missing: self.cpu_missing.saturating_sub(earlier.cpu_missing),
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            batches: self.batches + other.batches,
+            wall_ns: self.wall_ns + other.wall_ns,
+            cpu_ns: self.cpu_ns + other.cpu_ns,
+            cpu_missing: self.cpu_missing + other.cpu_missing,
+        }
+    }
+}
+
+/// Whole-window worker accounting from cumulative reads at every pump entry
+/// and exit. The window opens at the first sampled pump's entry and closes at
+/// the report read. Every completion falls in exactly one of: before the
+/// window (warmup and startup), inside a sampled pump, between two sampled
+/// pumps (presentation, callbacks and the planned wait), or after the last
+/// sampled pump's exit. Their sum must equal the closing cumulative read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WorkerWindow {
+    last_exit: WorkerTotals,
+    entry: WorkerTotals,
+    opened: Option<WorkerTotals>,
+    sampled: u64,
+    in_pumps: WorkerTotals,
+    between_pumps: WorkerTotals,
+}
+
+impl WorkerWindow {
+    /// Returns the completions since the previous pump's exit.
+    fn pump_entry(&mut self, at: WorkerTotals) -> WorkerTotals {
+        self.entry = at;
+        at.since(self.last_exit)
+    }
+
+    fn pump_exit(&mut self, at: WorkerTotals, sampled: bool) {
+        if sampled {
+            match self.opened {
+                None => self.opened = Some(self.entry),
+                Some(_) => {
+                    self.between_pumps = self.between_pumps.plus(self.entry.since(self.last_exit))
+                }
+            }
+            self.in_pumps = self.in_pumps.plus(at.since(self.entry));
+            self.sampled += 1;
+        }
+        self.last_exit = at;
+    }
+
+    fn close(&self, at: WorkerTotals) -> Option<WorkerWindowReport> {
+        let opened = self.opened?;
+        let trailing = at.since(self.last_exit);
+        let window = self.in_pumps.plus(self.between_pumps).plus(trailing);
+        Some(WorkerWindowReport {
+            sampled: self.sampled,
+            pre_window: opened,
+            in_pumps: self.in_pumps,
+            between_pumps: self.between_pumps,
+            trailing,
+            window,
+            closing: at,
+            closes: opened.plus(window) == at,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerWindowReport {
+    sampled: u64,
+    pre_window: WorkerTotals,
+    in_pumps: WorkerTotals,
+    between_pumps: WorkerTotals,
+    trailing: WorkerTotals,
+    window: WorkerTotals,
+    closing: WorkerTotals,
+    closes: bool,
+}
+
+fn render_worker_window_report(report: Option<WorkerWindowReport>) -> String {
+    use std::fmt::Write as _;
+    let Some(r) = report else {
+        return String::new();
+    };
+    if r.closing.batches == 0 && r.window.batches == 0 && r.pre_window.batches == 0 {
+        return String::new();
+    }
+    let mut out = String::from(
+        "[raw-dpc] Whole-window worker completions from cumulative reads at every pump entry and exit.\n\
+         [raw-dpc] in_pumps is the per-pump sequence total; between_pumps and trailing were never inside a pump.\n\
+         [raw-dpc] A batch still running at the closing read is not counted.\n\
+         [raw-dpc] window: scope,intervals,completed_batches,worker_wall_ns,worker_cpu_ns,worker_cpu_missing_batches\n",
+    );
+    let between = r.sampled.saturating_sub(1);
+    for (scope, intervals, t) in [
+        ("pre_window", 1, r.pre_window),
+        ("in_pumps", r.sampled, r.in_pumps),
+        ("between_pumps", between, r.between_pumps),
+        ("trailing", 1, r.trailing),
+        ("window", r.sampled + between + 1, r.window),
+        ("closing_cumulative", 1, r.closing),
+    ] {
+        writeln!(
+            out,
+            "[raw-dpc-window] {scope},{intervals},{},{},{},{}",
+            t.batches, t.wall_ns, t.cpu_ns, t.cpu_missing
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "[raw-dpc] window closure: pre_window + window {} closing_cumulative",
+        if r.closes { "==" } else { "!= (VIOLATION)" }
+    )
+    .unwrap();
+    out
+}
+
 /// The raw running totals, read once at each pump boundary.
 #[derive(Clone, Copy, Debug, Default)]
 struct Totals {
@@ -258,6 +553,8 @@ struct PhaseSnapshot {
     render_join_later_graphics_and_dmem_dependency_waits: u64,
     render_join_wait_max_ns: u64,
     render_batch_worker_ns: u64,
+    render_batch_worker_cpu_ns: u64,
+    render_batch_worker_cpu_missing: u64,
     render_batches: u64,
     audio_lle_ns: u64,
     audio_lle_calls: u64,
@@ -315,6 +612,8 @@ impl Totals {
                     .render_join_later_graphics_and_dmem_dependency_waits,
                 render_join_wait_max_ns: p.render_join_wait_max_ns,
                 render_batch_worker_ns: p.render_batch_worker_ns,
+                render_batch_worker_cpu_ns: p.render_batch_worker_cpu_ns,
+                render_batch_worker_cpu_missing: p.render_batch_worker_cpu_missing,
                 render_batches: p.render_batches,
                 audio_lle_ns: p.audio_lle_ns,
                 audio_lle_calls: p.audio_lle_calls,
@@ -431,7 +730,15 @@ impl Totals {
             render_batch_worker_ns: a
                 .render_batch_worker_ns
                 .saturating_sub(b.render_batch_worker_ns),
+            render_batch_worker_cpu_ns: a
+                .render_batch_worker_cpu_ns
+                .saturating_sub(b.render_batch_worker_cpu_ns),
+            render_batch_worker_cpu_missing: a
+                .render_batch_worker_cpu_missing
+                .saturating_sub(b.render_batch_worker_cpu_missing),
             render_batches: a.render_batches.saturating_sub(b.render_batches),
+            // Set by the collector, which owns the inter-pump read.
+            prior_interval: WorkerTotals::default(),
             audio_lle_ns: a.audio_lle_ns.saturating_sub(b.audio_lle_ns),
             audio_lle_calls: a.audio_lle_calls.saturating_sub(b.audio_lle_calls),
             vi_present_ns: a.vi_present_ns.saturating_sub(b.vi_present_ns),
@@ -485,9 +792,7 @@ impl Totals {
             task_cpu_rdp_front_half_ns: a.gfx_lle_rdp_ns.saturating_sub(b.gfx_lle_rdp_ns),
             abi_phase_armed: (session_after.submissions > 0 || session_before.submissions > 0)
                 && (self.task_batch.is_some() || before.task_batch.is_some()),
-            session_plan_ns: session_after
-                .plan_ns
-                .saturating_sub(session_before.plan_ns),
+            session_plan_ns: session_after.plan_ns.saturating_sub(session_before.plan_ns),
             session_finalize_ns: session_after
                 .finalize_ns
                 .saturating_sub(session_before.finalize_ns),
@@ -678,6 +983,119 @@ fn add_executor_yield_totals(
     }
 }
 
+/// `raw_before_ns <= raw(instant) <= raw_after_ns`, where `instant` lies
+/// `since_origin_ns` after the census `wall_origin`. The offset is unsigned
+/// because the origin is `min(first pump start, its deadline)` and every read
+/// happens at or after that pump start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClockBracket {
+    raw_before_ns: u64,
+    since_origin_ns: u64,
+    raw_after_ns: u64,
+}
+
+impl ClockBracket {
+    #[cfg(target_os = "macos")]
+    fn read(origin: Instant) -> Option<Self> {
+        let raw_before_ns = monotonic_raw_ns();
+        let instant = Instant::now();
+        let raw_after_ns = monotonic_raw_ns();
+        let since_origin_ns = instant
+            .checked_duration_since(origin)
+            .expect("census wall_origin is never after a later Instant read")
+            .as_nanos() as u64;
+        Some(Self {
+            raw_before_ns,
+            since_origin_ns,
+            raw_after_ns,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn read(_origin: Instant) -> Option<Self> {
+        None
+    }
+
+    /// Inclusive CLOCK_MONOTONIC_RAW bounds on the instant of `wall_origin`.
+    fn origin_raw_ns(&self) -> (u64, u64) {
+        let at = |raw: u64| {
+            raw.checked_sub(self.since_origin_ns)
+                .expect("census origin precedes CLOCK_MONOTONIC_RAW zero")
+        };
+        (at(self.raw_before_ns), at(self.raw_after_ns))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn monotonic_raw_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // The caller owns writable timespec storage and the kernel retains no pointer.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) };
+    assert_eq!(
+        rc,
+        0,
+        "pump census CLOCK_MONOTONIC_RAW failed: {}",
+        std::io::Error::last_os_error()
+    );
+    u64::try_from(ts.tv_sec)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .and_then(|s| s.checked_add(u64::try_from(ts.tv_nsec).ok()?))
+        .expect("CLOCK_MONOTONIC_RAW does not fit u64 nanoseconds")
+}
+
+/// A census time `t` ns after `wall_origin` maps to CLOCK_MONOTONIC_RAW
+/// `[origin_raw_lo_ns + t, origin_raw_hi_ns + t]` while `rate_check` is
+/// `consistent`. `DIVERGED` means the two clocks did not advance together
+/// between the reads (for example across system sleep), so no single offset
+/// holds for the whole run.
+fn render_clock_anchor(
+    pid: u32,
+    opening: Option<ClockBracket>,
+    closing: Option<ClockBracket>,
+) -> String {
+    let Some(open) = opening else {
+        return if cfg!(target_os = "macos") {
+            String::new()
+        } else {
+            "[pump-census-clock] NOT EMITTED: the CLOCK_MONOTONIC_RAW origin anchor is Darwin-only\n"
+                .to_owned()
+        };
+    };
+    let (lo, hi) = open.origin_raw_ns();
+    let mut line = format!(
+        "[pump-census-clock] schema=fn64.pump-census-clock.v1 pid={pid} clock=CLOCK_MONOTONIC_RAW \
+         origin=wall_origin raw_before_ns={} instant_since_origin_ns={} raw_after_ns={} \
+         origin_raw_lo_ns={lo} origin_raw_hi_ns={hi} bracket_ns={}",
+        open.raw_before_ns,
+        open.since_origin_ns,
+        open.raw_after_ns,
+        hi - lo,
+    );
+    match closing {
+        Some(close) => {
+            let (close_lo, close_hi) = close.origin_raw_ns();
+            let drift_lo = i128::from(close_lo) - i128::from(hi);
+            let drift_hi = i128::from(close_hi) - i128::from(lo);
+            let verdict = if drift_lo <= 0 && 0 <= drift_hi {
+                "consistent"
+            } else {
+                "DIVERGED"
+            };
+            line.push_str(&format!(
+                " close_raw_before_ns={} close_instant_since_origin_ns={} close_raw_after_ns={} \
+                 origin_drift_ns=[{drift_lo},{drift_hi}] rate_check={verdict}\n",
+                close.raw_before_ns, close.since_origin_ns, close.raw_after_ns,
+            ));
+        }
+        None => line.push_str(" rate_check=NOT_MEASURED\n"),
+    }
+    line
+}
+
 /// The collector. Owned by `Shell`; not a global, because the shell has
 /// exactly one pump loop and a thread-local would hide that.
 pub struct PumpCensus {
@@ -686,13 +1104,18 @@ pub struct PumpCensus {
     before: Totals,
     samples: Vec<PumpSample>,
     wall_origin: Option<Instant>,
+    clock_anchor: Option<ClockBracket>,
     pending_wall: Option<PendingWallCadence>,
     wall_samples: Vec<WallCadenceSample>,
+    callback_interval: Option<CallbackInterval>,
+    callback_rows: Vec<(usize, CallbackRow)>,
     swap_wall_samples: Vec<(usize, u64)>,
     present_dependencies: Vec<(usize, PresentDependencyReceipt)>,
     last_swap_started: Option<Instant>,
     executor_yield: Option<ExecutorYieldPumpSplit>,
     executor_yield_checked: bool,
+    worker_window: WorkerWindow,
+    prior_interval: WorkerTotals,
     reported: bool,
 }
 
@@ -704,19 +1127,30 @@ impl PumpCensus {
             before: Totals::default(),
             samples: Vec::new(),
             wall_origin: None,
+            clock_anchor: None,
             pending_wall: None,
             wall_samples: Vec::new(),
+            callback_interval: None,
+            callback_rows: Vec::new(),
             swap_wall_samples: Vec::new(),
             present_dependencies: Vec::new(),
             last_swap_started: None,
             executor_yield: None,
             executor_yield_checked: false,
+            worker_window: WorkerWindow::default(),
+            prior_interval: WorkerTotals::default(),
             reported: false,
         }
     }
 
     pub fn armed(&self) -> bool {
         self.armed
+    }
+
+    /// The instant every census `*_ms`/`*_ns` offset is measured from, once
+    /// the first armed pump has fixed it.
+    pub fn wall_origin(&self) -> Option<Instant> {
+        self.wall_origin
     }
 
     /// Read the running totals immediately before a pump. Cheap enough to be
@@ -726,8 +1160,11 @@ impl PumpCensus {
             return;
         }
         self.finish_wall_interval(started);
-        self.wall_origin
-            .get_or_insert(started.min(scheduled_deadline));
+        if self.wall_origin.is_none() {
+            let origin = started.min(scheduled_deadline);
+            self.wall_origin = Some(origin);
+            self.clock_anchor = ClockBracket::read(origin);
+        }
         if self.samples.capacity() == 0 {
             // One allocation for the whole run, taken on the first armed pump
             // rather than at construction so an unarmed shell allocates
@@ -739,6 +1176,9 @@ impl PumpCensus {
             self.present_dependencies.reserve(cap);
         }
         self.before = Totals::read();
+        self.prior_interval = self
+            .worker_window
+            .pump_entry(WorkerTotals::of(&self.before.phase));
         if !self.executor_yield_checked {
             self.executor_yield_checked = true;
             if fn64_abi::executor_yield_census_armed() {
@@ -776,10 +1216,13 @@ impl PumpCensus {
         let sample_index = if self.seen <= warmup() {
             None
         } else {
-            self.samples
-                .push(after.delta(&self.before, wall.as_nanos() as u64, steps, swapped));
+            let mut sample = after.delta(&self.before, wall.as_nanos() as u64, steps, swapped);
+            sample.prior_interval = self.prior_interval;
+            self.samples.push(sample);
             Some(self.samples.len() - 1)
         };
+        self.worker_window
+            .pump_exit(WorkerTotals::of(&after.phase), sample_index.is_some());
         let swap_to_swap_ns = (sample_index.is_some() && swapped)
             .then(|| {
                 self.last_swap_started
@@ -799,6 +1242,9 @@ impl PumpCensus {
             self.last_swap_started = None;
         }
         debug_assert!(self.pending_wall.is_none());
+        if sample_index.is_some_and(|index| index < sequence_len()) {
+            self.callback_interval = Some(CallbackInterval::new(started + wall, next_deadline));
+        }
         self.pending_wall = Some(PendingWallCadence {
             sample_index,
             pump_start: started,
@@ -840,8 +1286,21 @@ impl PumpCensus {
         if started < pending.pump_start {
             return;
         }
+        if let Some(interval) = &mut self.callback_interval {
+            interval.present(started, started + wall);
+        }
         pending.present_ns = pending.present_ns.saturating_add(wall.as_nanos() as u64);
         pending.present_ended = Some(started + wall);
+    }
+
+    pub fn callback_boundary(&mut self, phase: CallbackPhase, name: &'static str) {
+        if let Some(interval) = &mut self.callback_interval {
+            interval.boundary(Instant::now(), phase, name);
+        }
+    }
+
+    pub fn measuring_callbacks(&self) -> bool {
+        self.callback_interval.is_some()
     }
 
     fn finish_wall_interval(&mut self, next_started: Instant) {
@@ -851,6 +1310,9 @@ impl PumpCensus {
         let Some(pump_index) = pending.sample_index else {
             return;
         };
+        if let Some(interval) = self.callback_interval.take() {
+            self.callback_rows.push((pump_index, interval.finish(next_started)));
+        }
         let origin = self
             .wall_origin
             .expect("armed wall cadence must retain its first pump origin");
@@ -914,7 +1376,23 @@ impl PumpCensus {
             return;
         }
         self.reported = true;
+        let closing_anchor = self.wall_origin.and_then(ClockBracket::read);
+        print!(
+            "{}",
+            render_clock_anchor(std::process::id(), self.clock_anchor, closing_anchor)
+        );
         print!("{}", render_report(&self.samples, renderer, sequence_len()));
+        let closing = fn64_abi::phase_timing();
+        print!(
+            "{}",
+            render_worker_window_report(self.worker_window.close(WorkerTotals {
+                batches: closing.render_batches,
+                wall_ns: closing.render_batch_worker_ns,
+                cpu_ns: closing.render_batch_worker_cpu_ns,
+                cpu_missing: closing.render_batch_worker_cpu_missing,
+            }))
+        );
+        print!("{}", render_callback_report(&self.callback_rows));
         print!(
             "{}",
             render_wall_report(&self.wall_samples, &self.swap_wall_samples, sequence_len())
@@ -1422,6 +1900,12 @@ const ROWS: &[Row] = &[
         parent: Some("gfx_lle_rdp_ns"),
         gate: "FN64_PHASE_TIMING",
         get: |s| s.render_batch_worker_ns,
+    },
+    Row {
+        name: "render_batch_worker_cpu_ns",
+        parent: Some("render_batch_worker_ns"),
+        gate: "FN64_PHASE_TIMING",
+        get: |s| s.render_batch_worker_cpu_ns,
     },
     Row {
         name: "audio_lle_ns",
@@ -2285,6 +2769,39 @@ pub fn render_report(samples: &[PumpSample], renderer: &str, sequence: usize) ->
                 s.task_batch_tasks,
             ));
         }
+        if samples.iter().any(|s| {
+            s.render_join_waits > 0 || s.render_batches > 0 || s.prior_interval.batches > 0
+        }) {
+            out.push_str(
+                "[raw-dpc] Worker wall time is recorded at batch completion and can overlap guest execution.\n\
+                 [raw-dpc] sequence: idx,non_vi_join_waits,non_vi_join_ns,max_non_vi_join_ns,\
+                 later_graphics_waits,later_graphics_ns,dmem_dependency_waits,dmem_dependency_ns,\
+                 later_graphics_and_dmem_waits,later_graphics_and_dmem_ns,completed_batches,worker_wall_ns,worker_cpu_ns,worker_cpu_missing_batches,\
+                 prior_interval_batches,prior_interval_worker_wall_ns,prior_interval_worker_cpu_ns,prior_interval_worker_cpu_missing_batches\n",
+            );
+            for (i, s) in samples.iter().take(sequence).enumerate() {
+                out.push_str(&format!(
+                    "[raw-dpc-seq] {i},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    s.render_join_waits,
+                    s.render_join_wait_ns,
+                    s.render_join_wait_max_ns,
+                    s.render_join_later_graphics_waits,
+                    s.render_join_wait_later_graphics_ns,
+                    s.render_join_dmem_dependency_waits,
+                    s.render_join_wait_dmem_dependency_ns,
+                    s.render_join_later_graphics_and_dmem_dependency_waits,
+                    s.render_join_wait_later_graphics_and_dmem_dependency_ns,
+                    s.render_batches,
+                    s.render_batch_worker_ns,
+                    s.render_batch_worker_cpu_ns,
+                    s.render_batch_worker_cpu_missing,
+                    s.prior_interval.batches,
+                    s.prior_interval.wall_ns,
+                    s.prior_interval.cpu_ns,
+                    s.prior_interval.cpu_missing,
+                ));
+            }
+        }
     }
     out.push_str("[pump-census] ================================================\n");
     out
@@ -2523,6 +3040,131 @@ fn hex_sha256(digest: [u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn field<'a>(line: &'a str, key: &str) -> &'a str {
+        let prefix = format!("{key}=");
+        line.split_whitespace()
+            .find_map(|token| token.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("{key} missing from {line}"))
+    }
+
+    #[test]
+    fn clock_anchor_places_origin_by_subtracting_the_instant_offset() {
+        let open = ClockBracket {
+            raw_before_ns: 10_000,
+            since_origin_ns: 3_000,
+            raw_after_ns: 10_040,
+        };
+        let close = ClockBracket {
+            raw_before_ns: 90_010,
+            since_origin_ns: 83_000,
+            raw_after_ns: 90_030,
+        };
+        let line = render_clock_anchor(7, Some(open), Some(close));
+        assert_eq!(line.matches('\n').count(), 1, "{line}");
+        assert_eq!(field(&line, "pid"), "7");
+        assert_eq!(field(&line, "clock"), "CLOCK_MONOTONIC_RAW");
+        assert_eq!(field(&line, "origin_raw_lo_ns"), "7000");
+        assert_eq!(field(&line, "origin_raw_hi_ns"), "7040");
+        assert_eq!(field(&line, "bracket_ns"), "40");
+        assert_eq!(field(&line, "origin_drift_ns"), "[-30,30]");
+        assert_eq!(field(&line, "rate_check"), "consistent");
+    }
+
+    #[test]
+    fn clock_anchor_refuses_a_single_offset_when_the_clocks_diverge() {
+        let open = ClockBracket {
+            raw_before_ns: 10_000,
+            since_origin_ns: 0,
+            raw_after_ns: 10_010,
+        };
+        let slept = ClockBracket {
+            raw_before_ns: 2_010_000,
+            since_origin_ns: 1_000_000,
+            raw_after_ns: 2_010_010,
+        };
+        let line = render_clock_anchor(7, Some(open), Some(slept));
+        assert_eq!(field(&line, "origin_drift_ns"), "[999990,1000010]");
+        assert_eq!(field(&line, "rate_check"), "DIVERGED");
+        let unclosed = render_clock_anchor(7, Some(open), None);
+        assert_eq!(field(&unclosed, "rate_check"), "NOT_MEASURED");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_clock_anchor_brackets_instant_and_passes_its_rate_check() {
+        let origin = Instant::now();
+        let open = ClockBracket::read(origin).expect("Darwin reads the anchor");
+        std::thread::sleep(Duration::from_millis(20));
+        let close = ClockBracket::read(origin).expect("Darwin reads the anchor");
+        assert!(open.raw_before_ns <= open.raw_after_ns);
+        assert!(close.since_origin_ns >= open.since_origin_ns + 20_000_000);
+        let line = render_clock_anchor(std::process::id(), Some(open), Some(close));
+        assert_eq!(field(&line, "rate_check"), "consistent", "{line}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn armed_census_fixes_the_clock_anchor_with_the_wall_origin() {
+        let mut census = PumpCensus::new();
+        census.armed = true;
+        let started = Instant::now();
+        census.before_pump(started, started + Duration::from_millis(1));
+        assert_eq!(census.wall_origin, Some(started));
+        let anchor = census.clock_anchor.expect("first armed pump reads the anchor");
+        census.before_pump(Instant::now(), Instant::now());
+        assert_eq!(census.clock_anchor, Some(anchor), "the anchor is read once");
+    }
+
+    #[test]
+    fn callback_cadence_joins_multiple_presents_to_the_same_interval() {
+        use CallbackPhase::*;
+        let start = Instant::now();
+        let at = |n| start + Duration::from_nanos(n);
+        let mut clock = CallbackInterval::new(at(0), at(11));
+        clock.boundary(at(2), AwaitWake, "returned");
+        clock.boundary(at(3), Dispatch, "new_events");
+        clock.boundary(at(5), Redraw, "redraw");
+        clock.present(at(6), at(7));
+        clock.boundary(at(8), Dispatch, "returned");
+        clock.boundary(at(9), AboutToWait, "about_to_wait");
+        clock.present(at(10), at(11));
+        clock.boundary(at(13), AwaitWake, "returned");
+        clock.boundary(at(16), Dispatch, "new_events");
+        clock.boundary(at(17), AboutToWait, "about_to_wait");
+        let row = clock.finish(at(18));
+        assert_eq!(row.before_last_present, [2, 1, 2, 0, 0, 1, 3]);
+        assert_eq!(row.after_deadline, [0, 3, 0, 0, 0, 3, 1]);
+        // 18 ns outside the pump less two 1 ns presents and zero intended wait.
+        assert_eq!(
+            row.before_last_present
+                .iter()
+                .chain(&row.after_deadline)
+                .sum::<u64>(),
+            16
+        );
+        assert_eq!(row.slowest_callback, ("about_to_wait", 3));
+        assert_eq!(row.longest_gap, ("new_events", 3));
+        assert!(render_callback_report(&[(4782, row)]).contains("[wall-callback-seq] 4782,"));
+    }
+
+    #[test]
+    fn callback_cadence_excludes_the_planned_wait_without_a_present() {
+        use CallbackPhase::*;
+        let start = Instant::now();
+        let at = |n| start + Duration::from_nanos(n);
+        let mut clock = CallbackInterval::new(at(0), at(10));
+        clock.boundary(at(2), AwaitWake, "returned");
+        clock.boundary(at(12), Dispatch, "new_events");
+        clock.boundary(at(12), Window, "resize");
+        clock.boundary(at(13), Dispatch, "returned");
+        clock.boundary(at(13), AboutToWait, "about_to_wait");
+        let row = clock.finish(at(14));
+        assert_eq!(row.before_last_present, [0; 7]);
+        assert_eq!(row.after_deadline, [0, 1, 0, 1, 0, 2, 0]);
+        assert_eq!(row.longest_gap, ("new_events", 10));
+        assert_eq!(row.slowest_callback, ("pump_tail", 2));
+    }
 
     #[test]
     fn executor_yield_census_reports_actual_gate_state_and_overflow() {
@@ -2992,6 +3634,117 @@ mod tests {
     }
 
     #[test]
+    fn raw_dpc_sequence_reports_observed_clocks_at_their_pump_index() {
+        let idle = sample(1.0);
+        let busy = PumpSample {
+            render_join_waits: 6,
+            render_join_wait_ns: 370,
+            render_join_wait_max_ns: 160,
+            render_join_later_graphics_waits: 1,
+            render_join_wait_later_graphics_ns: 160,
+            render_join_dmem_dependency_waits: 2,
+            render_join_wait_dmem_dependency_ns: 80,
+            render_join_later_graphics_and_dmem_dependency_waits: 3,
+            render_join_wait_later_graphics_and_dmem_dependency_ns: 130,
+            render_batches: 4,
+            render_batch_worker_ns: 900,
+            render_batch_worker_cpu_ns: 320,
+            render_batch_worker_cpu_missing: 1,
+            prior_interval: WorkerTotals {
+                batches: 2,
+                wall_ns: 50,
+                cpu_ns: 40,
+                cpu_missing: 0,
+            },
+            ..idle
+        };
+        let samples = [idle, busy, idle, busy];
+        let report = render_report(&samples, "test", 3);
+        let rows: Vec<_> = report
+            .lines()
+            .filter_map(|line| line.strip_prefix("[raw-dpc-seq] "))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+                "1,6,370,160,1,160,2,80,3,130,4,900,320,1,2,50,40,0",
+                "2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+            ]
+        );
+        assert!(!render_report(&[idle], "test", 1).contains("[raw-dpc"));
+        assert!(!render_report(&samples, "test", 0).contains("[raw-dpc"));
+        let between_only = PumpSample {
+            prior_interval: WorkerTotals {
+                batches: 1,
+                ..WorkerTotals::default()
+            },
+            ..idle
+        };
+        assert!(render_report(&[idle, between_only], "test", 2).contains("[raw-dpc-seq] 1,"));
+    }
+
+    #[test]
+    fn worker_window_counts_completions_inside_and_outside_pumps_exactly_once() {
+        let at = |batches: u64| WorkerTotals {
+            batches,
+            wall_ns: batches * 10,
+            cpu_ns: batches * 7,
+            cpu_missing: batches / 4,
+        };
+        let mut window = WorkerWindow::default();
+        // Warmup pump: 1 completes before it, 1 inside; both precede the window.
+        assert_eq!(window.pump_entry(at(1)).batches, 1);
+        window.pump_exit(at(2), false);
+        // Sampled pump 0: 2 complete during warmup's tail, 1 inside.
+        assert_eq!(window.pump_entry(at(4)).batches, 2);
+        window.pump_exit(at(5), true);
+        // Sampled pump 1: 3 complete between pumps, none inside.
+        assert_eq!(window.pump_entry(at(8)).batches, 3);
+        window.pump_exit(at(8), true);
+        // Sampled pump 2: none between, 2 inside.
+        assert_eq!(window.pump_entry(at(8)), WorkerTotals::default());
+        window.pump_exit(at(10), true);
+        // 2 complete after the last exit, before the report.
+        let report = window.close(at(12)).expect("sampled pumps open the window");
+        assert_eq!(report.sampled, 3);
+        assert_eq!(report.pre_window, at(4));
+        assert_eq!(report.in_pumps.batches, 3);
+        assert_eq!(report.between_pumps.batches, 3);
+        assert_eq!(report.trailing.batches, 2);
+        assert_eq!(report.window.batches, 8);
+        assert_eq!(report.window.wall_ns, 80);
+        assert_eq!(report.window.cpu_ns, 56);
+        assert_eq!(report.window.cpu_missing, 2);
+        assert!(report.closes);
+        let text = render_worker_window_report(Some(report));
+        for line in [
+            "[raw-dpc-window] pre_window,1,4,40,28,1",
+            "[raw-dpc-window] in_pumps,3,3,30,21,0",
+            "[raw-dpc-window] between_pumps,2,3,30,21,1",
+            "[raw-dpc-window] trailing,1,2,20,14,1",
+            "[raw-dpc-window] window,6,8,80,56,2",
+            "[raw-dpc-window] closing_cumulative,1,12,120,84,3",
+            "[raw-dpc] window closure: pre_window + window == closing_cumulative",
+        ] {
+            assert!(
+                text.lines().any(|l| l == line),
+                "missing {line:?} in\n{text}"
+            );
+        }
+        assert_eq!(WorkerWindow::default().close(at(3)), None);
+        // A closing read below the last exit is a counter regression, not idle.
+        assert!(
+            render_worker_window_report(window.close(WorkerTotals::default()))
+                .contains("!= (VIOLATION)")
+        );
+        let mut idle = WorkerWindow::default();
+        idle.pump_entry(WorkerTotals::default());
+        idle.pump_exit(WorkerTotals::default(), true);
+        assert!(render_worker_window_report(idle.close(WorkerTotals::default())).is_empty());
+    }
+
+    #[test]
     fn completion_ordinals_delta_independently_of_gfx_admissions() {
         let before = Totals {
             gfx_tasks: 40,
@@ -3104,6 +3857,8 @@ mod tests {
                 render_join_dmem_dependency_waits: 1,
                 render_join_wait_max_ns: 60,
                 render_batch_worker_ns: 500,
+                render_batch_worker_cpu_ns: 200,
+                render_batch_worker_cpu_missing: 1,
                 render_batches: 3,
                 ..Default::default()
             },
@@ -3121,6 +3876,8 @@ mod tests {
                 render_join_later_graphics_and_dmem_dependency_waits: 1,
                 render_join_wait_max_ns: 100,
                 render_batch_worker_ns: 1_100,
+                render_batch_worker_cpu_ns: 650,
+                render_batch_worker_cpu_missing: 2,
                 render_batches: 5,
                 ..Default::default()
             },
@@ -3138,6 +3895,8 @@ mod tests {
         );
         assert_eq!(sample.render_join_wait_max_ns, 100);
         assert_eq!(sample.render_batch_worker_ns, 600);
+        assert_eq!(sample.render_batch_worker_cpu_ns, 450);
+        assert_eq!(sample.render_batch_worker_cpu_missing, 1);
         assert_eq!(sample.render_batches, 2);
         let row = ROWS
             .iter()

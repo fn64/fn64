@@ -194,7 +194,16 @@ pub fn load_config(
     config_path: impl AsRef<Path>,
     rom_path_override: Option<PathBuf>,
 ) -> Result<RecompConfig, LoadError> {
-    let config_path = config_path.as_ref();
+    load_config_with_symbols(config_path.as_ref(), rom_path_override, None)
+}
+
+/// Load an explicit symbol snapshot when the emitter has already captured the
+/// config and its referenced bytes. The ordinary loader resolves the TOML path.
+pub fn load_config_with_symbols(
+    config_path: &Path,
+    rom_path_override: Option<PathBuf>,
+    symbols_override: Option<&Path>,
+) -> Result<RecompConfig, LoadError> {
     let config_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
 
     let config_text = std::fs::read_to_string(config_path).map_err(|e| LoadError::Io {
@@ -207,7 +216,7 @@ pub fn load_config(
     })?;
 
     let symbols_path = resolve_relative(config_dir, &doc.input.symbols_file_path);
-    let sections = load_symbols(&symbols_path)?;
+    let sections = load_symbols(symbols_override.unwrap_or(&symbols_path))?;
 
     let rom_file_path = match rom_path_override {
         Some(p) => p,
@@ -343,6 +352,27 @@ mod tests {
         ));
         std::fs::create_dir(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn captured_symbols_replace_the_config_path_and_preserve_the_logical_rom() {
+        let dir = tmpdir();
+        let config = write(
+            &dir,
+            "config.toml",
+            "[input]\nentrypoint=0\nrom_file_path='unused'\nsymbols_file_path='absent.toml'",
+        );
+        let symbols = write(
+            &dir,
+            "symbols.toml",
+            "[[section]]\nname='captured'\nrom=0\nvram=0\nsize=4",
+        );
+        let rom = PathBuf::from("original/./guest.z64");
+        let cfg = load_config_with_symbols(&config, Some(rom.clone()), Some(&symbols)).unwrap();
+        assert_eq!(cfg.sections[0].name, "captured");
+        assert_eq!(cfg.rom_file_path.as_os_str(), rom.as_os_str());
+        assert!(load_config(&config, None).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

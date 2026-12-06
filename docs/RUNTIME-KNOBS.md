@@ -2,7 +2,7 @@
 <!-- Classification source of truth: docs/knobs.toml -->
 # Runtime knob registry
 
-281 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+288 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -48,12 +48,14 @@
 | fn64-abi | `FN64_MPROTECT_BARRIER_STATS` | `crates/fn64-abi/src/frame_census/mod.rs` | 5 | unknown | diagnostic | Enables mprotect-barrier statistics counting. |
 | fn64-abi | `FN64_MPROTECT_BARRIER_SYSCALLS` | `crates/fn64-abi/src/write_barrier.rs` | 1 | unknown | diagnostic | Counts mprotect-barrier syscalls for measurement, guarding against unverified-inference regressions. |
 | fn64-abi | `FN64_MPROTECT_CENSUS` | `crates/fn64-abi/src/recompiled/snapshots.rs` | 2 | runtime | diagnostic | Census of mprotect-barrier snapshot activity. |
-| fn64-abi | `FN64_PHASE_TIMING` | `crates/fn64-abi/src/counter_tree.rs` | 41 | runtime | diagnostic | Top-level phase-timing instrumentation gate. |
+| fn64-abi | `FN64_PHASE_TIMING` | `crates/fn64-abi/src/counter_tree.rs` | 43 | runtime | diagnostic | Top-level phase-timing instrumentation gate. |
 | fn64-abi | `FN64_PROFILE` | `crates/fn64-abi/src/frame_census/mod.rs` | 21 | runtime | diagnostic | Top-level profiling report gate; documented at length in frame_census.rs. |
 | fn64-abi | `FN64_PROFILE_BASELINE_MS` | `crates/fn64-abi/src/frame_census/mod.rs` | 1 | runtime | diagnostic | Baseline milliseconds input to the FN64_PROFILE report. |
 | fn64-abi | `FN64_PROFILE_CONTROL` | `crates/fn64-abi/src/frame_census/mod.rs` | 1 | unknown | diagnostic | Control-arm label for an FN64_PROFILE A/B report. |
 | fn64-abi | `FN64_PROFILE_CONTROL_MS` | `crates/fn64-abi/src/frame_census/mod.rs` | 1 | unknown | diagnostic | Control-arm milliseconds input to an FN64_PROFILE A/B report. |
 | fn64-abi | `FN64_PROFILE_EXCEPTIONS` | `crates/fn64-abi/src/recompiled/execution.rs` | 1 | runtime | diagnostic | Profiling exceptions/exclusion list for the execution report. |
+| fn64-abi | `FN64_RAW_DPC_SLOW_BATCH_SKIP_MS` | `crates/fn64-abi/src/task_dispatch/slow_batch_probe.rs` | 4 | runtime | diagnostic | Delay slow raw renderer batch capture by this many milliseconds from probe arming (default 0). Only batches starting at or after the reported raw-clock not_before_ns can consume the 128 records. |
+| fn64-abi | `FN64_RAW_DPC_SLOW_BATCH_US` | `crates/fn64-abi/src/task_dispatch/slow_batch_probe.rs` | 4 | runtime | diagnostic | With phase timing enabled on macOS, report the first 128 raw renderer batches at or above this positive microsecond threshold, with kernel thread ID, raw clock interval and thread CPU time. |
 | fn64-abi | `FN64_RAW_DPC_STREAM_DUMP_COUNT` | `crates/fn64-abi/src/task_dispatch/rsp_commit/diagnostics.rs` | 1 | unknown | diagnostic | How many raw-DPC stream entries the dump captures. |
 | fn64-abi | `FN64_RAW_DPC_STREAM_DUMP_DIR` | `crates/fn64-abi/src/task_dispatch/rsp_commit/diagnostics.rs` | 2 | runtime | diagnostic | Output directory for the raw-DPC stream dump. |
 | fn64-abi | `FN64_RAW_DPC_STREAM_DUMP_RDRAM` | `crates/fn64-abi/src/task_dispatch/rsp_commit/diagnostics.rs` | 1 | unknown | diagnostic | Includes rdram context in the raw-DPC stream dump. |
@@ -135,6 +137,7 @@
 | fn64-cpu-runtime-codegen | `FN64_ROM` | `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs` | 11 | runtime | user | recompile_rom CLI: input ROM path; a normal invocation sets this. |
 | fn64-discover | `FN64_BLOCK_PACK_ROM_SHA256` | `crates/fn64-discover/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: content hash of the source ROM, consumed by discovery gate binaries. |
 | fn64-discover | `FN64_BLOCK_PROGRAM_SOURCE_SCHEMA` | `crates/fn64-discover/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: schema version of the emitted block program, consumed by discovery gate binaries. |
+| fn64-discover | `FN64_CARGO_ARTIFACTS` | `crates/fn64-discover/src/commands/gate_rom_recompile/cargo_artifacts.rs` | 4 | runtime | test-only | Generic ROM recompile gate: Cargo JSON message file from the build of the active fn64-discover binary; resolves the runtime and dependency artifacts for generated rustc invocations. |
 | fn64-discover | `FN64_CLOSURE_AUDIT_DIR` | `crates/fn64-discover/src/commands/gate_closure.rs` | 2 | unknown | test-only | Output directory for the discovery closure audit, read only by gate binaries. |
 | fn64-discover | `FN64_DELTA_VOTE_FULL_SWEEP` | `crates/fn64-discover/src/commands/gate_delta_vote.rs` | 2 | runtime | test-only | Forces a full sweep in delta-vote adjudication; a discovery-corpus gate control. |
 | fn64-discover | `FN64_DISCOVER_ADJUDICATED_ENTRIES` | `crates/fn64-discover/src/commands/gate_decomp_functions.rs` | 3 | unknown | test-only | Discovery gate input: path to adjudicated-entries data. |
@@ -230,13 +233,14 @@
 | fn64-render-wgpu | `FN64_DRAW_CENSUS` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 2 | runtime | diagnostic | Census of draw-call submission. |
 | fn64-render-wgpu | `FN64_EXACT_FRAGMENT_PROGRAMS` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 2 | runtime | diagnostic | A/B control selecting exact vs. approximate fragment programs, for parity measurement. |
 | fn64-render-wgpu | `FN64_FUSED_SPARSE_CHECKPOINT` | `crates/fn64-render-wgpu/src/production/color.rs` | 2 | runtime | diagnostic | Defaults-on kill switch for the fused sparse-checkpoint path (env_default_one); an internal mechanism control. |
+| fn64-render-wgpu | `FN64_GEOMETRY_TRACE` | `crates/fn64-render-wgpu/src/production/presentation_geometry/trace.rs` | 9 | runtime | diagnostic | Path for an opt-in per-field tsv of 2x/4x presentation-geometry events (submit, pending replacement, worker service, ready replacement, take, shell selection), joined on the VI tick. Unset: one OnceLock read per probe. Read by fn64-render-wgpu presentation_geometry/trace.rs. |
 | fn64-render-wgpu | `FN64_GPU_TRIANGLE_DRAW` | `crates/fn64-render-wgpu/src/knobs.rs` | 5 | unknown | diagnostic | A/B control routing triangle draw through the GPU path for measurement. Since task 2.2b a field of fn64-render-wgpu's WgpuKnobs (default off, forced on under cfg(test)), supplied by the host at WgpuBackend::try_new_with_knobs rather than read from the environment by the backend. This variable still works: fn64-shell's Knobs::resolve reads it (fn64.toml [wgpu] key > this variable > default) with the same exactly-0-or-1 parsing the deleted env_exact_one helper had. |
 | fn64-render-wgpu | `FN64_GROUPED_VI_DITHER` | `crates/fn64-render-wgpu/src/vi_scanout.rs` | 2 | runtime | diagnostic | A/B control for the grouped VI-dither implementation. |
 | fn64-render-wgpu | `FN64_INCREMENTAL_TEXTURE_PLANES` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 2 | runtime | diagnostic | A/B control for incremental texture-plane upload. |
 | fn64-render-wgpu | `FN64_MOVE_COLOR_ACCUMULATOR` | `crates/fn64-render-wgpu/src/production/color.rs` | 3 | runtime | diagnostic | Defaults-on A/B control for the moved color-accumulator implementation; strict 0/1 with a panic on any other value. |
 | fn64-render-wgpu | `FN64_OWN_COLOR_COMMAND_INPUT` | `crates/fn64-render-wgpu/src/production/color.rs` | 2 | runtime | diagnostic | A/B control for the own-color command-input path. |
 | fn64-render-wgpu | `FN64_PARALLEL_RASTER` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 4 | runtime | diagnostic | A/B control enabling parallel CPU rasterization. |
-| fn64-render-wgpu | `FN64_PARALLEL_VI_DITHER` | `crates/fn64-render-wgpu/src/vi_scanout.rs` | 2 | runtime | diagnostic | A/B control for parallel VI-dither. |
+| fn64-render-wgpu | `FN64_PARALLEL_VI_DITHER` | `crates/fn64-render-wgpu/src/vi_scanout.rs` | 4 | runtime | diagnostic | A/B control for parallel VI-dither. |
 | fn64-render-wgpu | `FN64_PREPARED_TRIANGLE_COMBINER` | `crates/fn64-render-wgpu/src/targets/raw_triangle.rs` | 2 | runtime | diagnostic | A/B control for the prepared-triangle combiner path. |
 | fn64-render-wgpu | `FN64_RAW_DPC_EXEC_CENSUS` | `crates/fn64-render-wgpu/src/production/census.rs` | 2 | runtime | diagnostic | Census of raw-DPC execution events. |
 | fn64-render-wgpu | `FN64_RAW_DPC_PLAN_CENSUS` | `crates/fn64-render-wgpu/src/production/census.rs` | 2 | runtime | diagnostic | Census of raw-DPC planning events. |
@@ -247,6 +251,7 @@
 | fn64-render-wgpu | `FN64_REVALIDATE_SEALED_TMEM` | `crates/fn64-render-wgpu/src/tmem/physical.rs` | 3 | runtime | diagnostic | A/B control re-validating sealed TMEM state after a write. |
 | fn64-render-wgpu | `FN64_TASK_COMPUTE_CENSUS` | `crates/fn64-render-wgpu/src/production/census.rs` | 1 | runtime | diagnostic | Census of task-compute dispatch. |
 | fn64-render-wgpu | `FN64_TASK_COMPUTE_TAIL_CENSUS` | `crates/fn64-render-wgpu/src/production/census.rs` | 1 | runtime | diagnostic | Census of task-compute tail/completion events. |
+| fn64-render-wgpu | `FN64_TASK_CPU_MEMBER_TRACE_MS` | `crates/fn64-render-wgpu/src/production/census.rs` | 2 | runtime | diagnostic | Positive integer milliseconds. For the first 256 tasks whose summed CPU member time reaches the threshold, prints the longest physical member, its task and queue ordinals, fallback reason, submission digest, and observed draw states. Ties select the first member. Times are elapsed worker time. |
 | fn64-render-wgpu | `FN64_TASK_CPU_PHASE_CENSUS` | `crates/fn64-render-wgpu/src/production/census.rs` | 3 | runtime | diagnostic | Census of CPU-side task phase transitions. |
 | fn64-render-wgpu | `FN64_TEXRECT_RANK_ONE_SPECIALIZATION` | `crates/fn64-render-wgpu/src/targets/texrect/shading.rs` | 1 | runtime | diagnostic | Defaults-on kill switch for the rank-1 CI4/RGBA16 texrect specialization. |
 | fn64-render-wgpu | `FN64_TEXRECT_TIMING_CENSUS` | `crates/fn64-render-wgpu/src/targets/texrect/execute.rs` | 1 | runtime | diagnostic | Timing census for texrect draws. |
@@ -257,8 +262,9 @@
 | fn64-render-wgpu | `FN64_WGPU_SOFTWARE_ADAPTER` | `crates/fn64-render-wgpu/src/device/adapter_selection.rs` | 5 | runtime | user | Forces wgpu's software (Lavapipe/warp) adapter; a developer/CI setting to run without a real GPU, but user-facing in the sense of controlling which adapter is used. |
 | fn64-runtime | `FN64_DEBUG_SEND` | `crates/fn64-runtime/src/diagnostics.rs` | 2 | runtime | diagnostic | fn64-runtime debug logging of MMIO/queue sends. |
 | fn64-runtime | `FN64_EXECUTOR_YIELD_CENSUS` | `crates/fn64-runtime/src/executor_census.rs` | 2 | unknown | diagnostic | Census of executor yield points. |
-| fn64-shell | `FN64_APP_TITLE` | `crates/fn64-shell/src/app_identity.rs` | 2 | build-time | build-time | Sets the shell window title, read only via option_env!() -- baked into the WINDOW_TITLE const at compile time, never a runtime knob despite the 'a normal launch can override it' framing this note previously carried. |
+| fn64-shell | `FN64_APP_TITLE` | `crates/fn64-shell/src/app_identity.rs` | 1 | build-time | build-time | Build-time display title override for the linked game window, generated icon and app bundle. Without an override, the shell reads the title from the validated ROM. |
 | fn64-shell | `FN64_AUDIO_PRIORITY` | `crates/fn64-shell/src/cli.rs` | 5 | unknown | user | Enables audio-priority scheduling in the shell; a player/porter-facing runtime setting. |
+| fn64-shell | `FN64_AUDIO_UNDERRUN_SEQ` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 4 | unknown | diagnostic | Census-aligned host audio underrun rows (requires FN64_PUMP_CENSUS=1); keeps the ordinary enhanced presentation path. |
 | fn64-shell | `FN64_AV_SYNC_CUE_ID` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Names one AV-sync cue for correlation with a capture. |
 | fn64-shell | `FN64_AV_SYNC_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 1 | unknown | diagnostic | Dumps frames around an AV-sync cue. |
 | fn64-shell | `FN64_AV_SYNC_VIDEO_HASH` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Expected video-frame hash for AV-sync verification. |
@@ -273,13 +279,13 @@
 | fn64-shell | `FN64_FRAME_TRIP` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Named frame-trip capture toggle, paired with FN64_FRAME_TRIP_FRAMES. |
 | fn64-shell | `FN64_FRAME_TRIP_FRAMES` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Frame count/range for the frame-trip capture. |
 | fn64-shell | `FN64_HUD` | `crates/fn64-shell/src/cli.rs` | 10 | unknown | user | Toggles the on-screen HUD overlay; a normal player-facing display setting. |
-| fn64-shell | `FN64_INPUT_PROBE` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Probes controller input delivery. |
+| fn64-shell | `FN64_INPUT_PROBE` | `crates/fn64-shell/src/cli.rs` | 5 | unknown | diagnostic | Probes controller input delivery. |
 | fn64-shell | `FN64_NO_AUDIO` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | user | Disables audio output; a normal player-facing runtime setting. |
 | fn64-shell | `FN64_OVERSCAN` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | user | Controls display overscan/safe-area cropping; a normal player-facing display setting. |
-| fn64-shell | `FN64_PRESENTATION_TRACE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Enables presentation-timing trace output. |
+| fn64-shell | `FN64_PRESENTATION_TRACE` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 3 | unknown | diagnostic | Enables presentation-timing trace output. |
 | fn64-shell | `FN64_PRESENTATION_TRACE_ID` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Filters the presentation trace to one identifier. |
 | fn64-shell | `FN64_PRESENT_CACHE` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | A/B control for the present-frame cache. |
-| fn64-shell | `FN64_PUMP_CENSUS` | `crates/fn64-shell/src/cli.rs` | 7 | unknown | diagnostic | Census of the shell's frame-pump loop. |
+| fn64-shell | `FN64_PUMP_CENSUS` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 9 | unknown | diagnostic | Census of the shell's frame-pump loop. |
 | fn64-shell | `FN64_PUMP_CENSUS_PUMPS` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Pump-count breakdown for the pump census. |
 | fn64-shell | `FN64_PUMP_CENSUS_SEQUENCE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Per-sequence breakdown for the pump census. |
 | fn64-shell | `FN64_PUMP_CENSUS_WARMUP` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Warmup pump count before the pump census starts counting. |
@@ -287,3 +293,4 @@
 | fn64-shell | `FN64_SCREENSHOT_DIR` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | user | Output directory for shell screenshots; a normal player-facing setting. |
 | fn64-shell | `FN64_SHELL_BUILD_ROM` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the ROM path baked into a shell binary at compile time; set by a packager building a fixed-ROM shell, never read at runtime. |
 | fn64-shell | `FN64_SHELL_GAME_SOURCE` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the game-source label baked into a shell binary at compile time; set by a packager building a fixed-game shell, never read at runtime. |
+| fn64-shell | `FN64_WM2000_CAPTURE_DIR` | `crates/fn64-shell/src/main.rs` | 1 | runtime | diagnostic | Capture the original NWXE ROM's scripted match fields offscreen with in-memory saves. scripts/capture-wm2000-widescreen.py drives and checks the paired runs. |

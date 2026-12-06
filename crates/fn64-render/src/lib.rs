@@ -38,12 +38,14 @@ pub mod backend;
 mod geometry_task_inspection;
 mod microcode;
 mod microcode_identity;
+mod presentation_geometry;
 mod raw_dpc_batch;
 mod rdp_completion;
 mod render_ir;
 mod settings;
 pub mod vi_public_filters;
 mod vi_source;
+pub use presentation_geometry::{PresentationGeometry, PresentationGeometryUnavailable};
 mod visual_differential;
 
 use std::{
@@ -741,7 +743,8 @@ pub struct PresentedPostViField {
     presentation: ViPresentation,
     width: u32,
     height: u32,
-    rgba8: Vec<u8>,
+    rgba8: Arc<Vec<u8>>,
+    geometry: Result<PresentationGeometry, PresentationGeometryUnavailable>,
 }
 
 impl PresentedPostViField {
@@ -797,8 +800,60 @@ impl PresentedPostViField {
             presentation,
             width,
             height,
-            rgba8,
+            rgba8: Arc::new(rgba8),
+            geometry: Err(PresentationGeometryUnavailable::NotRequested),
         })
+    }
+
+    /// Share the immutable native pixels and their exact retrace with a host worker.
+    pub fn share_native_field(&self) -> Self {
+        Self {
+            presentation: self.presentation,
+            width: self.width,
+            height: self.height,
+            rgba8: Arc::clone(&self.rgba8),
+            geometry: Err(PresentationGeometryUnavailable::NotRequested),
+        }
+    }
+
+    /// Native storage identity distinguishes even two byte-identical successive VI fields.
+    pub fn same_native_field(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.rgba8, &other.rgba8)
+    }
+
+    pub fn presentation_geometry(
+        &self,
+    ) -> Result<&PresentationGeometry, PresentationGeometryUnavailable> {
+        self.geometry.as_ref().map_err(|reason| *reason)
+    }
+
+    pub fn set_presentation_geometry(
+        &mut self,
+        geometry: Result<PresentationGeometry, PresentationGeometryUnavailable>,
+    ) {
+        self.geometry = geometry.and_then(|image| {
+            if self
+                .presentation
+                .scanout
+                .registers()
+                .is_some_and(|regs| regs.origin() == image.origin())
+                && self.width.checked_mul(image.scale()) == Some(image.width())
+                && self.height.checked_mul(image.scale()) == Some(image.height())
+            {
+                Ok(image)
+            } else {
+                fn64_runtime::record_unsupported_event(
+                    fn64_runtime::UnsupportedSubsystem::Render,
+                    "render.presentation-geometry.field-mismatch",
+                    format!("VI origin={:?} native={}x{} geometry origin={:#x} extent={}x{} scale={}",
+                        self.presentation.scanout.registers().map(|r| r.origin()),
+                        self.width, self.height, image.origin(), image.width(), image.height(), image.scale()),
+                    None,
+                    fn64_runtime::UnsupportedDisposition::ReturnedError,
+                );
+                Err(PresentationGeometryUnavailable::UnsupportedScanout)
+            }
+        });
     }
 
     pub const fn presentation(&self) -> ViPresentation {
@@ -817,9 +872,14 @@ impl PresentedPostViField {
         &self.rgba8
     }
 
-    /// Consume the receipt and transfer its pixel allocation without a copy.
+    /// Consume the native pixels, transferring the allocation when the caller is its sole owner.
     pub fn into_parts(self) -> (ViPresentation, u32, u32, Vec<u8>) {
-        (self.presentation, self.width, self.height, self.rgba8)
+        (
+            self.presentation,
+            self.width,
+            self.height,
+            Arc::unwrap_or_clone(self.rgba8),
+        )
     }
 }
 
@@ -1743,7 +1803,6 @@ impl fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
-
 /// One post-commit, non-RDP 16-bit write at a canonical physical RDRAM
 /// halfword. Construction rejects sparse KSEG/MMIO offsets and unaligned
 /// addresses so a backend never has to reinterpret guest virtual addresses.
@@ -2006,7 +2065,10 @@ mod tests {
             .unwrap_err();
         match err {
             RenderError::UnsupportedUcode { ucode_addr } => {
-                assert_eq!(ucode_addr, fn64_runtime::RdramAddr::from_offset(0x8000_1234))
+                assert_eq!(
+                    ucode_addr,
+                    fn64_runtime::RdramAddr::from_offset(0x8000_1234)
+                )
             }
             other => panic!("expected UnsupportedUcode, got {other:?}"),
         }
@@ -2371,7 +2433,35 @@ mod tests {
         assert!(PresentedPostViField::rgba8888(presentation, 3, 2, vec![0; 20]).is_err());
 
         let pixels = (0_u8..24).collect::<Vec<_>>();
-        let field = PresentedPostViField::rgba8888(presentation, 3, 2, pixels.clone()).unwrap();
+        let mut field = PresentedPostViField::rgba8888(presentation, 3, 2, pixels.clone()).unwrap();
+        fn64_runtime::arm_unsupported_events(None).unwrap();
+        for (origin, width, height) in [(0x1004, 6, 4), (0x1000, 4, 6)] {
+            let image = PresentationGeometry::rgba8888(
+                origin,
+                2,
+                width,
+                height,
+                vec![1; (width * height * 4) as usize],
+            )
+            .unwrap();
+            field.set_presentation_geometry(Ok(image));
+            assert_eq!(
+                field.presentation_geometry(),
+                Err(PresentationGeometryUnavailable::UnsupportedScanout)
+            );
+        }
+        field.set_presentation_geometry(Ok(PresentationGeometry::rgba8888(
+            0x1000,
+            2,
+            6,
+            4,
+            vec![1; 96],
+        )
+        .unwrap()));
+        let mismatches = fn64_runtime::copy_unsupported_events();
+        assert_eq!(mismatches.len(), 2);
+        assert!(mismatches.iter().all(|event| event.operation == "render.presentation-geometry.field-mismatch"));
+        assert_eq!(field.presentation_geometry().unwrap().scale(), 2);
         assert_eq!(field.presentation(), presentation);
         assert_eq!((field.width(), field.height()), (3, 2));
         assert_eq!(field.rgba8(), pixels);

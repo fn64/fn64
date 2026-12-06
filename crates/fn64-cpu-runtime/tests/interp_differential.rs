@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 mod support;
-use support::dev_interpreter_rlib;
+use support::current_dev_interpreter_link_spec;
 
 use fn64_cpu_runtime::BankId;
 use fn64_cpu_runtime_codegen::{emit_bank_runner, BankInput};
@@ -1639,19 +1639,11 @@ fn main() {{
     let binary_path = out_dir.join("fn64_interp_differential_gate");
     std::fs::write(&source_path, source).expect("write differential harness source");
 
-    let deps = std::env::current_exe()
-        .expect("current integration-test executable")
-        .parent()
-        .expect("target deps directory")
-        .to_path_buf();
-    let rlib = dev_interpreter_rlib(&deps);
-    let compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
-        .arg("--edition=2021")
-        .arg(&source_path)
-        .arg("--extern")
-        .arg(format!("fn64_cpu_runtime={}", rlib.display()))
-        .arg("-L")
-        .arg(format!("dependency={}", deps.display()))
+    let link = current_dev_interpreter_link_spec();
+    let mut compile_cmd = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
+    compile_cmd.arg("--edition=2021").arg(&source_path);
+    link.apply_to_rustc(&mut compile_cmd);
+    let compile = compile_cmd
         .arg("-o")
         .arg(&binary_path)
         .output()

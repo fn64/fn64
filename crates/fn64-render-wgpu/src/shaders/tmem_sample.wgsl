@@ -656,34 +656,22 @@ fn address_texture_cell_wgsl(
 // `u32` RGBA8888, to match this fragment shader's own `CombinerInputs`
 // convention (`tex_val0`/`tex_val1` are `vec4<f32>`).
 fn filter_three_nearest_wgsl(
-    c00: vec4<f32>,
-    c10: vec4<f32>,
-    c01: vec4<f32>,
-    c11: vec4<f32>,
-    sf: u32,
-    tf: u32,
+    base: vec4<f32>,
+    upper_right: vec4<f32>,
+    lower_left: vec4<f32>,
+    weight_ur: i32,
+    weight_ll: i32,
 ) -> vec4<f32> {
-    let sf_i = i32(sf);
-    let tf_i = i32(tf);
-    let c00_255 = c00 * 255.0;
-    let c10_255 = c10 * 255.0;
-    let c01_255 = c01 * 255.0;
-    let c11_255 = c11 * 255.0;
+    let base_255 = base * 255.0;
+    let ur_255 = upper_right * 255.0;
+    let ll_255 = lower_left * 255.0;
 
     var out = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     for (var channel = 0u; channel < 4u; channel = channel + 1u) {
-        let a = i32(c00_255[channel]);
-        let b = i32(c10_255[channel]);
-        let c = i32(c01_255[channel]);
-        let d = i32(c11_255[channel]);
-        var value: i32;
-        if sf_i + tf_i <= TEXEL_FRACTION_SCALE {
-            value = a * TEXEL_FRACTION_SCALE + sf_i * (b - a) + tf_i * (c - a);
-        } else {
-            value = d * TEXEL_FRACTION_SCALE
-                + (TEXEL_FRACTION_SCALE - sf_i) * (c - d)
-                + (TEXEL_FRACTION_SCALE - tf_i) * (b - d);
-        }
+        let a = i32(base_255[channel]);
+        let b = i32(ur_255[channel]);
+        let c = i32(ll_255[channel]);
+        let value = a * TEXEL_FRACTION_SCALE + weight_ur * (b - a) + weight_ll * (c - a);
         let rounded = clamp((value + TEXEL_FRACTION_HALF_SCALE) / TEXEL_FRACTION_SCALE, 0i, 255i);
         out[channel] = f32(rounded) / 255.0;
     }
@@ -733,21 +721,26 @@ fn sample_committed_rgba16_three_nearest(
         return result;
     }
 
-    var ok_ul = false;
-    var ok_ll = false;
+    let sf = i32(cell.sf);
+    let tf = i32(cell.tf);
+    let lower = sf + tf <= TEXEL_FRACTION_SCALE;
+    var ok_base = false;
     var ok_ur = false;
-    var ok_lr = false;
-    let c_ul = tmem_sample_texel(tile, cell.s0, cell.t0, &ok_ul);
-    let c_ll = tmem_sample_texel(tile, cell.s0, cell.t1, &ok_ll);
-    let c_ur = tmem_sample_texel(tile, cell.s1, cell.t0, &ok_ur);
-    let c_lr = tmem_sample_texel(tile, cell.s1, cell.t1, &ok_lr);
-    if !ok_ul || !ok_ll || !ok_ur || !ok_lr {
+    var ok_ll = false;
+    let base = tmem_sample_texel(tile, select(cell.s1, cell.s0, lower), select(cell.t1, cell.t0, lower), &ok_base);
+    let upper_right = tmem_sample_texel(tile, cell.s1, cell.t0, &ok_ur);
+    let lower_left = tmem_sample_texel(tile, cell.s0, cell.t1, &ok_ll);
+    if !ok_base || !ok_ur || !ok_ll {
         result.status = TMEM_SAMPLE_STATUS_INVALID_BYTE;
         return result;
     }
 
+    // Across the diagonal the base moves from (0,0) to (1,1): the
+    // upper-right weight becomes 1-t and the lower-left weight becomes 1-s.
+    let weight_ur = select(TEXEL_FRACTION_SCALE - tf, sf, lower);
+    let weight_ll = select(TEXEL_FRACTION_SCALE - sf, tf, lower);
     result.status = TMEM_SAMPLE_STATUS_OK;
-    result.color = filter_three_nearest_wgsl(c_ul, c_ur, c_ll, c_lr, cell.sf, cell.tf);
+    result.color = filter_three_nearest_wgsl(base, upper_right, lower_left, weight_ur, weight_ll);
     return result;
 }
 

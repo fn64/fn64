@@ -234,6 +234,13 @@
       "trigger": "recompiler.cpu.unsupported-instruction"
     },
     {
+      "operation": "render.presentation-geometry.field-mismatch",
+      "subsystem": "render",
+      "disposition": "returned_error",
+      "path": "crates/fn64-render/src/lib.rs",
+      "trigger": "VI origin={:?} native={}x{}"
+    },
+    {
       "operation": "render.raw-rdp.default-backend",
       "subsystem": "render",
       "disposition": "returned_error",

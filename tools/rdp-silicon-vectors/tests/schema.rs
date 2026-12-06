@@ -3573,6 +3573,67 @@ fn cli_analyzes_complete_blender_precision_matrix_with_stable_hash() {
 }
 
 #[test]
+fn cli_rdp_timing_default_gate_needs_ten_hardware_runs() {
+    let directory = std::env::temp_dir().join(format!(
+        "fn64-rdp-timing-series-{}-{}",
+        std::process::id(),
+        digest(b"cli RDP completion timing default series")
+    ));
+    fs::create_dir_all(&directory).unwrap();
+    let write = |name: &str, value: &Value| {
+        let path = directory.join(name);
+        fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        path
+    };
+    let hardware = (0..10)
+        .map(|run| {
+            write(
+                &format!("run-{run:02}.json"),
+                &hardware_rdp_completion_timing_fixture(run),
+            )
+        })
+        .collect::<Vec<_>>();
+    let software = write("software.json", &rdp_completion_timing_fixture());
+    let binary = env!("CARGO_BIN_EXE_fn64-rdp-silicon-vectors");
+    let analyze = |paths: &[std::path::PathBuf]| {
+        Command::new(binary)
+            .arg("analyze-rdp-timing")
+            .arg("completion-cost-v1")
+            .args(paths)
+            .output()
+            .unwrap()
+    };
+
+    let short = analyze(&hardware[..9]);
+    assert!(!short.status.success());
+    assert!(
+        String::from_utf8_lossy(&short.stderr).contains("requires at least 10 runs; received 9")
+    );
+
+    let mut mixed = hardware[..9].to_vec();
+    mixed.push(software.clone());
+    let mixed = analyze(&mixed);
+    assert!(!mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("requires hardware"));
+
+    let mut reversed = hardware.clone();
+    reversed.reverse();
+    let forward = analyze(&hardware);
+    let backward = analyze(&reversed);
+    assert!(
+        forward.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forward.stderr)
+    );
+    assert_eq!(forward.stdout, backward.stdout);
+    let analysis: Value = serde_json::from_slice(&forward.stdout).unwrap();
+    assert_eq!(analysis["run_count"], 10);
+    assert_eq!(analysis["observations"][0]["clock_gclks_min"], 125);
+    assert_eq!(analysis["observations"][0]["clock_gclks_max"], 134);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn cli_analyzes_rdp_completion_timing_deterministically() {
     let path = std::env::temp_dir().join(format!(
         "fn64-rdp-completion-timing-{}-{}.json",

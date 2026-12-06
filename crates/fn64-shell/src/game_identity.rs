@@ -1,0 +1,341 @@
+//! Player-facing identity for one canonical N64 cartridge. The runtime and the
+//! app-bundle exporter use the same title, content digest, and RGBA raster.
+
+use egui::epaint::text::{Fonts, TextOptions};
+use egui::{Color32, FontDefinitions, FontId};
+use sha2::{Digest, Sha256};
+
+pub struct GameIdentity {
+    title: String,
+    bundle_name: String,
+    digest: [u8; 32],
+    id: String,
+}
+
+impl GameIdentity {
+    #[cfg(test)]
+    fn from_rom(rom: &[u8]) -> Result<Self, &'static str> {
+        Self::from_rom_with_title(rom, None)
+    }
+
+    pub fn from_rom_with_title(rom: &[u8], configured: Option<&str>) -> Result<Self, &'static str> {
+        if rom.len() < 0x40 || !rom.len().is_multiple_of(4) || rom[..4] != [0x80, 0x37, 0x12, 0x40]
+        {
+            return Err("expected a word-aligned, big-endian N64 ROM with a complete header");
+        }
+        let hash = Sha256::digest(rom);
+        let id = format!("{hash:x}");
+        // Same 20-byte header field as fn64-discover's normalized RomHeader.name.
+        let header = String::from_utf8_lossy(&rom[0x20..0x34]);
+        let clean = |value: &str| {
+            value
+                .split(|c: char| c.is_control() || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let title = configured
+            .map(clean)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| clean(&header));
+        let fallback = || format!("N64 Game {}", &id[..8]);
+        let title = if title.is_empty() { fallback() } else { title };
+        // Limit the component by encoded bytes so there is room for ".app" on
+        // filesystems with 255-byte component limits; never cut a character.
+        let mut bundle_name = String::new();
+        for c in title.chars() {
+            let c = if c.is_alphanumeric() || matches!(c, '-' | '_' | '\'') {
+                c
+            } else {
+                ' '
+            };
+            if c == ' ' && (bundle_name.is_empty() || bundle_name.ends_with(' ')) {
+                continue;
+            }
+            if bundle_name.len() + c.len_utf8() > 200 {
+                break;
+            }
+            bundle_name.push(c);
+        }
+        let bundle_name = bundle_name.trim_end().to_owned();
+        Ok(Self {
+            title,
+            bundle_name: if bundle_name.is_empty() {
+                fallback()
+            } else {
+                bundle_name
+            },
+            digest: hash.into(),
+            id,
+        })
+    }
+
+    pub fn display_title(&self) -> &str {
+        &self.title
+    }
+    pub fn bundle_name(&self) -> &str {
+        &self.bundle_name
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn monogram(&self) -> String {
+        let mut words = self
+            .title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty());
+        let Some(first) = words.next() else {
+            return self.id[..2].to_ascii_uppercase();
+        };
+        let mut letters = first.chars();
+        let a = letters.next().expect("nonempty word");
+        let b = words
+            .next()
+            .and_then(|word| word.chars().next())
+            .or_else(|| letters.next());
+        std::iter::once(a)
+            .chain(b)
+            .flat_map(char::to_uppercase)
+            .take(2)
+            .collect()
+    }
+
+    /// Square, top-left-origin straight-alpha RGBA8888. Rasterize the same
+    /// bundled egui font at every size, independent of host fonts or display DPI.
+    pub fn icon_rgba(&self, size: u32) -> Vec<u8> {
+        assert!(size > 0, "an app icon must have a nonzero size");
+        let short = self.monogram();
+        // Annual titles retain their edition on the cartridge label at Dock sizes.
+        let (caption, mark) = self
+            .title
+            .rsplit_once(' ')
+            .filter(|(_, year)| year.len() == 4 && year.bytes().all(|c| c.is_ascii_digit()))
+            .unwrap_or((&self.title, &short));
+        let caption: String = caption
+            .chars()
+            .flat_map(char::to_uppercase)
+            .take(32)
+            .collect();
+        let caption = Lettering::new(&caption, FontId::proportional(72.0), 766, 90, 277);
+        let letters = Lettering::new(mark, FontId::proportional(180.0), 750, 314, 535);
+        let mut rgba = Vec::with_capacity(size as usize * size as usize * 4);
+        for y in 0..size {
+            for x in 0..size {
+                let mut color = [0u32; 3];
+                let mut covered = 0;
+                for sy in [1, 3] {
+                    for sx in [1, 3] {
+                        let u = ((4 * x + sx) * 1024 / (4 * size)) as i32;
+                        let v = ((4 * y + sy) * 1024 / (4 * size)) as i32;
+                        // A cartridge shell, inset from the OS icon's square.
+                        let dx = (u - u.clamp(190, 834)).abs();
+                        let dy = (v - v.clamp(199, 825)).abs();
+                        if dx * dx + dy * dy > 158 * 158 {
+                            continue;
+                        }
+                        let pixel = self.cartridge_pixel(u, v, &letters, &caption);
+                        for (sum, channel) in color.iter_mut().zip(pixel) {
+                            *sum += u32::from(channel);
+                        }
+                        covered += 1;
+                    }
+                }
+                rgba.extend(color.map(|sum| (sum / covered.max(1)) as u8));
+                rgba.push((covered * 255 / 4) as u8);
+            }
+        }
+        rgba
+    }
+
+    fn cartridge_pixel(&self, x: i32, y: i32, letters: &Lettering, caption: &Lettering) -> [u8; 3] {
+        // Each colorway pairs a light-reflecting shell with a dark lower lip.
+        const COLORS: [([u8; 3], [u8; 3]); 8] = [
+            ([30, 125, 135], [7, 49, 65]),
+            ([109, 81, 156], [42, 34, 79]),
+            ([186, 85, 54], [90, 39, 44]),
+            ([60, 115, 169], [25, 48, 93]),
+            ([144, 74, 126], [68, 36, 70]),
+            ([88, 126, 79], [30, 57, 50]),
+            ([178, 113, 48], [79, 53, 40]),
+            ([85, 99, 124], [37, 48, 67]),
+        ];
+        let (light, dark) = COLORS[usize::from(self.digest[0]) % COLORS.len()];
+        let mut base = mix(light, dark, ((x + y * 2) * 255 / 3072) as u8);
+        if (147..168).contains(&y) && (161..863).contains(&x) {
+            base = mix(base, [242, 231, 205], 152);
+        }
+        if (738..750).contains(&y) && (112..912).contains(&x) {
+            base = mix(base, dark, 182);
+        }
+        // The original fn64 three-pin port mark is the small maker's stamp.
+        const PORT: &[u8] = include_bytes!("../assets/fn64-app-icon.rgba");
+        if (392..632).contains(&x) && (741..981).contains(&y) {
+            let px = ((x - 392) * 256 / 240) as usize;
+            let py = ((y - 741) * 256 / 240) as usize;
+            let ink = PORT[(py * 256 + px) * 4].saturating_sub(12);
+            base = mix(base, [240, 231, 209], ink);
+        }
+        mix(
+            base,
+            [255, 249, 233],
+            letters.alpha_at(x, y).max(caption.alpha_at(x, y)),
+        )
+    }
+}
+
+fn mix(a: [u8; 3], b: [u8; 3], weight: u8) -> [u8; 3] {
+    let t = u32::from(weight);
+    std::array::from_fn(|i| ((u32::from(a[i]) * (255 - t) + u32::from(b[i]) * t + 127) / 255) as u8)
+}
+
+struct Lettering {
+    width: i32,
+    height: i32,
+    alpha: Vec<u8>,
+    scale: i32,
+    center_y: i32,
+}
+
+impl Lettering {
+    fn new(text: &str, font: FontId, max_width: i32, max_height: i32, center_y: i32) -> Self {
+        let options = TextOptions {
+            font_hinting: false,
+            ..Default::default()
+        };
+        let mut fonts = Fonts::new(options, FontDefinitions::default());
+        let line =
+            fonts
+                .with_pixels_per_point(1.0)
+                .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+        let glyphs = &line.rows[0].glyphs;
+        let atlas = fonts.texture_atlas().image();
+        let glyph_bounds = |glyph: &egui::epaint::text::Glyph| {
+            let uv = glyph.uv_rect;
+            let origin = glyph.pos + uv.offset;
+            (
+                origin.x.round() as i32,
+                origin.y.round() as i32,
+                i32::from(uv.max[0] - uv.min[0]),
+                i32::from(uv.max[1] - uv.min[1]),
+            )
+        };
+        let x0 = glyphs.iter().map(|g| glyph_bounds(g).0).min().unwrap();
+        let y0 = glyphs.iter().map(|g| glyph_bounds(g).1).min().unwrap();
+        let width = glyphs
+            .iter()
+            .map(|g| {
+                let (x, _, w, _) = glyph_bounds(g);
+                x + w - x0
+            })
+            .max()
+            .unwrap()
+            .max(1);
+        let height = glyphs
+            .iter()
+            .map(|g| {
+                let (_, y, _, h) = glyph_bounds(g);
+                y + h - y0
+            })
+            .max()
+            .unwrap()
+            .max(1);
+        let mut alpha = vec![0; (width * height) as usize];
+        for g in glyphs {
+            let (x, y, w, h) = glyph_bounds(g);
+            for row in 0..h {
+                for col in 0..w {
+                    let src = (
+                        usize::from(g.uv_rect.min[0]) + col as usize,
+                        usize::from(g.uv_rect.min[1]) + row as usize,
+                    );
+                    let dst = ((y - y0 + row) * width + x - x0 + col) as usize;
+                    alpha[dst] = alpha[dst].max(atlas[src].a());
+                }
+            }
+        }
+        // 8-bit fixed-point scale from glyph pixels into the 1024-unit tile.
+        let scale = (max_width * 256 / width).min(max_height * 256 / height);
+        Self {
+            width,
+            height,
+            alpha,
+            scale,
+            center_y,
+        }
+    }
+
+    fn alpha_at(&self, x: i32, y: i32) -> u8 {
+        let w = self.width * self.scale / 256;
+        let h = self.height * self.scale / 256;
+        let dx = x - (1024 - w) / 2;
+        let dy = y - (self.center_y - h / 2);
+        if !(0..w).contains(&dx) || !(0..h).contains(&dy) {
+            return 0;
+        }
+        self.alpha[(dy * 256 / self.scale * self.width + dx * 256 / self.scale) as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_rom(name: &[u8]) -> Vec<u8> {
+        let mut rom = vec![0; 128];
+        rom[..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[0x20..0x34].fill(b' ');
+        rom[0x20..0x20 + name.len()].copy_from_slice(name);
+        rom
+    }
+
+    #[test]
+    fn normalized_header_and_override_share_one_content_identity() {
+        let rom = synthetic_rom(b"CLOUD CIRCUIT\0");
+        let header = GameIdentity::from_rom(&rom).unwrap();
+        assert_eq!(header.display_title(), "CLOUD CIRCUIT");
+        assert_eq!(header.monogram(), "CC");
+        let custom = GameIdentity::from_rom_with_title(&rom, Some("  Silver: Race/Day  ")).unwrap();
+        assert_eq!(custom.display_title(), "Silver: Race/Day");
+        assert_eq!(custom.bundle_name(), "Silver Race Day");
+        assert_eq!(custom.monogram(), "SR");
+        assert_eq!(header.id(), custom.id());
+        assert_eq!(header.id(), format!("{:x}", Sha256::digest(&rom)));
+        let mut modified = rom;
+        modified[99] ^= 1;
+        assert_ne!(header.id(), GameIdentity::from_rom(&modified).unwrap().id());
+    }
+
+    #[test]
+    fn rejects_noncanonical_roms_and_keeps_path_components_safe() {
+        let rom = synthetic_rom(b"........");
+        for magic in [[0x37, 0x80, 0x40, 0x12], [0x40, 0x12, 0x37, 0x80], [0; 4]] {
+            let mut swapped = rom.clone();
+            swapped[..4].copy_from_slice(&magic);
+            assert!(GameIdentity::from_rom(&swapped).is_err());
+        }
+        assert!(GameIdentity::from_rom(&rom[..63]).is_err());
+        assert!(GameIdentity::from_rom(&rom[..65]).is_err());
+        let safe = GameIdentity::from_rom_with_title(&rom, Some("../ : /")).unwrap();
+        assert_eq!(safe.bundle_name(), format!("N64 Game {}", &safe.id()[..8]));
+        let long = GameIdentity::from_rom_with_title(&rom, Some(&"満".repeat(110))).unwrap();
+        assert!(long.bundle_name().len() <= 200);
+        assert!(long.bundle_name().chars().all(|c| c == '満'));
+    }
+
+    #[test]
+    fn shared_icon_is_repeatable_transparent_and_title_specific() {
+        let rom = synthetic_rom(b"CLOUD CIRCUIT");
+        let game = GameIdentity::from_rom(&rom).unwrap();
+        let same = GameIdentity::from_rom(&rom).unwrap();
+        let renamed = GameIdentity::from_rom_with_title(&rom, Some("Orbit")).unwrap();
+        for size in [16, 128] {
+            let rgba = game.icon_rgba(size);
+            assert_eq!(rgba, same.icon_rgba(size));
+            assert_ne!(rgba, renamed.icon_rgba(size));
+            assert_eq!(rgba.len(), (size * size * 4) as usize);
+            assert_eq!(&rgba[..4], &[0; 4]);
+            assert!(rgba.chunks_exact(4).any(|p| p[3] == 255 && p[0] > 220));
+        }
+    }
+}

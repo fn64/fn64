@@ -7,9 +7,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
+import zlib
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -446,12 +450,18 @@ class ShellBuildFailureTests(unittest.TestCase):
         cargo = stub_dir / "cargo"
         cargo.write_text(
             "#!/bin/sh\n"
+            'if [ "$RECOMP_RS_HOST_LOOKUP" = "$EXPECTED_HOST_LOOKUP" ] && '
+            '[ "$RECOMP_RS_VIDEO_PROFILE" = "$FN64/crates/fn64-shell/profiles/wm2000_nwxe.rs" ]; then\n'
+            "  echo 'shell received both WM2000 build inputs'\n"
+            "fi\n"
             "echo 'error[E0433]: failed to resolve: use of undeclared crate `thiserror`' >&2\n"
             "exit 101\n"
         )
         cargo.chmod(0o755)
 
         run_env = env.copy()
+        run_env["EXPECTED_HOST_LOOKUP"] = env["RECOMP_RS_HOST_LOOKUP"]
+        run_env["RECOMP_RS_VIDEO_PROFILE"] = str(root / "unrelated inherited profile.rs")
         run_env["PATH"] = f"{stub_dir}:{run_env['PATH']}"
         run_env["FN64_SKIP_EMIT"] = "1"
         return subprocess.run(
@@ -462,6 +472,11 @@ class ShellBuildFailureTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def test_shell_build_binds_wm2000_video_profile_and_preserves_host_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self.run_with_failing_shell_build(Path(temporary))
+        self.assertIn("shell received both WM2000 build inputs", result.stdout, result.stderr)
 
     def test_reaches_the_shell_build(self) -> None:
         """Guard the guard: prove the run got PAST emit to the shell build.
@@ -532,6 +547,217 @@ class RsLaneManifestMirrorTests(unittest.TestCase):
         self.assertEqual(
             result.returncode, 0, result.stdout + result.stderr
         )
+
+
+class MacAppPackageTests(unittest.TestCase):
+    @staticmethod
+    def build_fixture_shell_and_icon(root: Path, shell: Path) -> Path:
+        # A native child observes the bundle identity *after* the launcher's exec.
+        fixture = root / "fixture.m"
+        fixture.write_text(r'''#import <Foundation/Foundation.h>
+int main(int argc, const char **argv) { @autoreleasepool {
+    NSArray *args = NSProcessInfo.processInfo.arguments;
+    NSUInteger export = [args indexOfObject:@"--export-app-identity"];
+    if (export != NSNotFound) {
+        NSString *dir = args[export + 1];
+        NSDictionary *identity = @{@"display_title": @"Ring & Ropes", @"bundle_name": @"Ring Ropes",
+            @"id": [@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0]};
+        NSData *json = [NSJSONSerialization dataWithJSONObject:identity options:0 error:NULL];
+        NSData *png = [NSData dataWithContentsOfFile:@(getenv("TEST_ICON"))];
+        return !([json writeToFile:[dir stringByAppendingPathComponent:@"identity.json"] atomically:YES] &&
+                 [png writeToFile:[dir stringByAppendingPathComponent:@"icon.png"] atomically:YES]);
+    }
+    const char *parallel = getenv("FN64_PARALLEL_RASTER");
+    NSDictionary *report = @{@"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"",
+        @"argv": args, @"rom": @(getenv("ROM")), @"dd": @(getenv("FN64_ABSENT_N64DD")),
+        @"parallel_raster": parallel ? @(parallel) : NSNull.null};
+    NSData *json = [NSJSONSerialization dataWithJSONObject:report options:0 error:NULL];
+    fwrite(json.bytes, 1, json.length, stdout);
+    return 0;
+} }
+''', encoding="utf-8")
+        shell.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["cc", "-fobjc-arc", "-framework", "Foundation", fixture, "-o", shell], check=True)
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", zlib.crc32(kind + data)))
+        icon = root / "fixture.png"
+        icon.write_bytes(b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress((b"\0" + b"\xaa\xbb\xcc\xff" * 1024) * 1024))
+            + chunk(b"IEND", b""))
+        return icon
+
+    def test_packaging_help_does_not_require_game_inputs(self) -> None:
+        help_output = subprocess.check_output([LAUNCHER, "--package-app", "--help"], text=True)
+        self.assertIn("--package-app OUTPUT_DIRECTORY", help_output)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS app tooling")
+    def test_packaged_game_identity_icon_and_forwarding_survive_relocation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            env, paths = install_synthetic_emit(root)
+            rs = Path(env["FN64"]) / "crates/fn64-shell/rs"
+            rs.mkdir(parents=True)
+            (rs / "recompiled").symlink_to(paths["emit"], target_is_directory=True)
+            shell = Path(env["CARGO_TARGET_DIR"]) / "release/fn64"
+            icon = self.build_fixture_shell_and_icon(root, shell)
+            env.update({
+                "FN64_SKIP_EMIT": "1", "FN64_SKIP_SHELL_BUILD": "1", "TEST_ICON": str(icon),
+                "FN64_EXPECT_SHELL_SHA256": hashlib.sha256(shell.read_bytes()).hexdigest(),
+            })
+            subprocess.run([LAUNCHER, "--record-emit-receipt"], cwd=root, env=env, check=True,
+                           capture_output=True)
+            command = [LAUNCHER, "--package-app", "Apps with spaces"]
+            result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            bundle = root / "Apps with spaces/Ring Ropes.app"
+            self.assertEqual(Path(result.stdout.splitlines()[-1]), bundle.resolve())
+            again = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+            self.assertNotEqual(again.returncode, 0)
+            self.assertIn("destination already exists", again.stderr)
+            destination = root / "Relocated app.app"
+            bundle.rename(destination)
+            shell.unlink()
+            paths["rom"].unlink()
+            Path(env["FN64_BOOT_CONTEXT"]).unlink()
+            contents = destination / "Contents"
+            metadata = plistlib.loads((contents / "Info.plist").read_bytes())
+            self.assertEqual(metadata["CFBundleDisplayName"], "Ring & Ropes")
+            self.assertEqual(metadata["CFBundleName"], "Ring & Ropes")
+            app_id = "org.fn64.game." + "a" * 64
+            self.assertEqual(metadata["CFBundleIdentifier"], app_id)
+            self.assertEqual(metadata["FN64RawRaster"], "inline")
+            output_icons = root / "check.iconset"
+            subprocess.run(["iconutil", "-c", "iconset", contents / "Resources" / metadata["CFBundleIconFile"],
+                            "-o", output_icons], check=True)
+            self.assertEqual(len(list(output_icons.glob("*.png"))), 10)
+            # iconutil may re-encode PNG bytes. Normalize both through the same decoder.
+            for source, target in [(icon, root / "original.bmp"),
+                                   (output_icons / "icon_512x512@2x.png", root / "bundle.bmp")]:
+                subprocess.run(["sips", "-s", "format", "bmp", source, "--out", target],
+                               check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual((root / "original.bmp").read_bytes(), (root / "bundle.bmp").read_bytes())
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", destination], check=True)
+            app_exe = contents / "MacOS" / metadata["CFBundleExecutable"]
+            launch_env = {k: v for k, v in os.environ.items()
+                          if k not in ("ROM", "FN64_RENDER", "FN64_BOOT_CONTEXT", "FN64_PARALLEL_RASTER")}
+            default = json.loads(subprocess.check_output([app_exe], env=launch_env, cwd="/"))
+            self.assertIn("--settings", default["argv"])
+            self.assertEqual(default["parallel_raster"], "0")
+            override_env = {**launch_env, "FN64_PARALLEL_RASTER": "1"}
+            overridden = json.loads(subprocess.check_output([app_exe], env=override_env, cwd="/"))
+            self.assertEqual(overridden["parallel_raster"], "1")
+            game = json.loads(subprocess.check_output([app_exe, "--settings", "--screenshot-dir",
+                                                       "two words"], env=launch_env, cwd="/"))
+            self.assertEqual(game["bundle"], app_id)
+            self.assertEqual(game["dd"], "1")
+            self.assertEqual(game["parallel_raster"], "0")
+            rom = Path(game["rom"])
+            self.assertEqual(rom.name, paths["rom"].name)
+            self.assertEqual(rom.read_bytes(), b"synthetic-rom-v1\n")
+            args = game["argv"][1:]
+            self.assertEqual(args[:3], ["--render", "wgpu", "--boot-context"])
+            self.assertEqual(Path(args[3]).read_text(), "{}\n")
+            self.assertEqual(args[4:], ["--settings", "--screenshot-dir", "two words"])
+            custom = ["--render=reference", "--boot-context", "/a path", "--hud"]
+            game = json.loads(subprocess.check_output([app_exe, *custom], env=launch_env))
+            self.assertEqual(game["argv"][1:], custom)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS app tooling")
+    def test_package_macos_game_raw_raster_option_and_overrides(self) -> None:
+        packager = ROOT / "scripts/package-macos-game.py"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shell = root / "bin/fn64"
+            icon = self.build_fixture_shell_and_icon(root, shell)
+            rom = root / "game.z64"
+            rom.write_bytes(b"synthetic-rom-v1\n")
+            boot_context = root / "boot-context.json"
+            boot_context.write_text("{}\n", encoding="utf-8")
+            pack_env = {**os.environ, "TEST_ICON": str(icon)}
+            launch_env = {k: v for k, v in os.environ.items()
+                          if k not in ("ROM", "FN64_RENDER", "FN64_BOOT_CONTEXT", "FN64_PARALLEL_RASTER")}
+
+            def package_into(subdir: str, *extra: str) -> Path:
+                out_dir = root / subdir
+                result = subprocess.run(
+                    [
+                        sys.executable, str(packager),
+                        "--shell", str(shell),
+                        "--expect-shell-sha256", hashlib.sha256(shell.read_bytes()).hexdigest(),
+                        "--rom", str(rom),
+                        "--boot-context", str(boot_context),
+                        "--output-dir", str(out_dir),
+                        *extra,
+                    ],
+                    env=pack_env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                bundle = Path(result.stdout.splitlines()[-1])
+                subprocess.run(["codesign", "--verify", "--deep", "--strict", bundle], check=True)
+                return bundle
+
+            # Default packaging omits FN64RawRaster so other titles keep the renderer default.
+            default_app = package_into("default")
+            default_plist = plistlib.loads((default_app / "Contents/Info.plist").read_bytes())
+            self.assertNotIn("FN64RawRaster", default_plist)
+            default_exe = default_app / "Contents/MacOS/Launch"
+            self.assertIsNone(json.loads(subprocess.check_output([default_exe], env=launch_env))["parallel_raster"])
+            self.assertEqual(
+                json.loads(subprocess.check_output([default_exe], env={**launch_env, "FN64_PARALLEL_RASTER": "0"}))["parallel_raster"],
+                "0",
+            )
+
+            # Inline per-bundle mode defaults to FN64_PARALLEL_RASTER=0 and preserves explicit overrides.
+            inline_app = package_into("inline", "--raw-raster", "inline")
+            inline_plist = plistlib.loads((inline_app / "Contents/Info.plist").read_bytes())
+            self.assertEqual(inline_plist["FN64RawRaster"], "inline")
+            inline_exe = inline_app / "Contents/MacOS/Launch"
+            self.assertEqual(json.loads(subprocess.check_output([inline_exe], env=launch_env))["parallel_raster"], "0")
+            self.assertEqual(
+                json.loads(subprocess.check_output([inline_exe], env={**launch_env, "FN64_PARALLEL_RASTER": "1"}))["parallel_raster"],
+                "1",
+            )
+            self.assertEqual(
+                json.loads(subprocess.check_output([inline_exe], env={**launch_env, "FN64_PARALLEL_RASTER": "0"}))["parallel_raster"],
+                "0",
+            )
+
+            # Parallel per-bundle mode defaults to FN64_PARALLEL_RASTER=1 and preserves explicit overrides.
+            parallel_app = package_into("parallel", "--raw-raster", "parallel")
+            parallel_plist = plistlib.loads((parallel_app / "Contents/Info.plist").read_bytes())
+            self.assertEqual(parallel_plist["FN64RawRaster"], "parallel")
+            parallel_exe = parallel_app / "Contents/MacOS/Launch"
+            self.assertEqual(json.loads(subprocess.check_output([parallel_exe], env=launch_env))["parallel_raster"], "1")
+            self.assertEqual(
+                json.loads(subprocess.check_output([parallel_exe], env={**launch_env, "FN64_PARALLEL_RASTER": "0"}))["parallel_raster"],
+                "0",
+            )
+
+            # Invalid CLI value fails loudly.
+            bad_cli = subprocess.run(
+                [
+                    sys.executable, str(packager),
+                    "--shell", str(shell), "--rom", str(rom), "--boot-context", str(boot_context),
+                    "--raw-raster", "bogus", "--output-dir", str(root / "bad-cli"),
+                ],
+                env=pack_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad_cli.returncode, 0)
+
+            # Malformed FN64RawRaster in Info.plist fails loudly rather than silently ignoring it.
+            for bad_value in ("bogus", "", True, 0):
+                plist_path = inline_app / "Contents/Info.plist"
+                plist_data = plistlib.loads(plist_path.read_bytes())
+                plist_data["FN64RawRaster"] = bad_value
+                with plist_path.open("wb") as stream:
+                    plistlib.dump(plist_data, stream)
+                bad_launch = subprocess.run([inline_exe], env=launch_env, capture_output=True, text=True)
+                self.assertNotEqual(bad_launch.returncode, 0, f"expected failure for FN64RawRaster={bad_value!r}")
+                self.assertIn("invalid FN64RawRaster", bad_launch.stderr)
 
 
 if __name__ == "__main__":

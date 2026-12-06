@@ -52,7 +52,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 mod support;
-use support::dev_interpreter_rlib;
+use support::{current_dev_interpreter_link_spec, dev_interpreter_link_spec_for_exe};
 
 use fn64_cpu_runtime::{
     decode, fpu, round_ties_even_f32, round_ties_even_f64, Instruction, Rdram, RecompContext,
@@ -78,19 +78,11 @@ fn main() {{
     let binary_path = out_dir.join(format!("fn64_fpu_whole_{process}_{key}"));
     std::fs::write(&source_path, source).expect("write whole-function comparison source");
 
-    let deps = std::env::current_exe()
-        .expect("current integration-test executable")
-        .parent()
-        .expect("target deps directory")
-        .to_path_buf();
-    let rlib = dev_interpreter_rlib(&deps);
-    let compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
-        .arg("--edition=2021")
-        .arg(&source_path)
-        .arg("--extern")
-        .arg(format!("fn64_cpu_runtime={}", rlib.display()))
-        .arg("-L")
-        .arg(format!("dependency={}", deps.display()))
+    let link = current_dev_interpreter_link_spec();
+    let mut compile_cmd = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
+    compile_cmd.arg("--edition=2021").arg(&source_path);
+    link.apply_to_rustc(&mut compile_cmd);
+    let compile = compile_cmd
         .arg("-o")
         .arg(&binary_path)
         .output()
@@ -1798,4 +1790,88 @@ fn denormal_predicates() {
     assert!(fpu::is_denormal_d(0x0000_0000_0000_0001));
     assert!(!fpu::is_denormal_d(0), "zero is not a denormal");
     assert!(!fpu::is_denormal_d(f64::MIN_POSITIVE.to_bits()));
+}
+
+#[test]
+fn dev_interpreter_artifact_discovery_handles_build_dir_and_flat_layouts_with_aot_present() {
+    let live = current_dev_interpreter_link_spec();
+    assert!(
+        live.rlib.is_file(),
+        "live rlib must exist: {}",
+        live.rlib.display()
+    );
+    assert!(
+        !live.dependency_dirs.is_empty(),
+        "live link spec must expose dependency search dirs"
+    );
+
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("fn64_support_discovery_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create temp discovery root");
+
+    // Compile a real rlib that leaks the dev-interpreter marker bytes without
+    // exporting `run_bank`, matching how an aot-runtime rlib behaves.
+    let fake_aot_src = root.join("fake_aot.rs");
+    let fake_aot_rlib = root.join("libfn64_cpu_runtime-ffffffffffffffff.rlib");
+    std::fs::write(
+        &fake_aot_src,
+        "pub static LEAKED_MARKER: &[u8] = b\"fn64-cpu-runtime:dev-interpreter:artifact\";\n",
+    )
+    .expect("write fake aot source");
+    let compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+        .arg("--edition=2021")
+        .arg("--crate-type=rlib")
+        .arg("--crate-name=fn64_cpu_runtime")
+        .arg(&fake_aot_src)
+        .arg("-o")
+        .arg(&fake_aot_rlib)
+        .output()
+        .expect("compile fake aot rlib");
+    assert!(
+        compile.status.success(),
+        "fake aot rlib failed to compile: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    // 1. Per-unit Cargo build-dir layout: `build/<pkg>/<hash>/out/`.
+    let build_root = root.join("build");
+    let test_out = build_root.join("fn64-cpu-runtime/1111111111111111/out");
+    let dev_out = build_root.join("fn64-cpu-runtime/2222222222222222/out");
+    let aot_out = build_root.join("fn64-cpu-runtime/zzzzzzzzzzzzzzzz/out");
+    let dep_out = build_root.join("rustc-apfloat/3333333333333333/out");
+    for dir in [&test_out, &dev_out, &aot_out, &dep_out] {
+        std::fs::create_dir_all(dir).expect("create build-layout dir");
+    }
+    let build_exe = test_out.join("fpu_oracle-1111111111111111");
+    std::fs::write(&build_exe, b"").expect("write dummy test exe");
+    let build_dev_rlib = dev_out.join("libfn64_cpu_runtime-2222222222222222.rlib");
+    let build_aot_rlib = aot_out.join("libfn64_cpu_runtime-ffffffffffffffff.rlib");
+    let build_dep_rlib = dep_out.join("librustc_apfloat-3333333333333333.rlib");
+    std::fs::copy(&live.rlib, &build_dev_rlib).expect("copy dev rlib into build layout");
+    std::fs::copy(&fake_aot_rlib, &build_aot_rlib).expect("copy fake aot rlib into build layout");
+    std::fs::copy(&fake_aot_rlib, &build_dep_rlib).expect("copy fake dep rlib into build layout");
+
+    let build_spec = dev_interpreter_link_spec_for_exe(&build_exe);
+    assert_eq!(build_spec.rlib, build_dev_rlib);
+    assert!(
+        build_spec.dependency_dirs.contains(&dep_out),
+        "build-dir discovery must include transitive dependency out dir"
+    );
+
+    // 2. Legacy flat `deps/` layout.
+    let flat_deps = root.join("deps");
+    std::fs::create_dir_all(&flat_deps).expect("create flat deps dir");
+    let flat_exe = flat_deps.join("fpu_oracle-1111111111111111");
+    std::fs::write(&flat_exe, b"").expect("write dummy flat test exe");
+    let flat_dev_rlib = flat_deps.join("libfn64_cpu_runtime-2222222222222222.rlib");
+    let flat_aot_rlib = flat_deps.join("libfn64_cpu_runtime-ffffffffffffffff.rlib");
+    std::fs::copy(&live.rlib, &flat_dev_rlib).expect("copy dev rlib into flat deps");
+    std::fs::copy(&fake_aot_rlib, &flat_aot_rlib).expect("copy fake aot rlib into flat deps");
+
+    let flat_spec = dev_interpreter_link_spec_for_exe(&flat_exe);
+    assert_eq!(flat_spec.rlib, flat_dev_rlib);
+    assert_eq!(flat_spec.dependency_dirs, vec![flat_deps]);
+
+    let _ = std::fs::remove_dir_all(&root);
 }

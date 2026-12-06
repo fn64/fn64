@@ -372,6 +372,96 @@ pub(crate) fn try_mul_s_rn_finite(a: u32, b: u32) -> Option<(u32, Flags)> {
     ))
 }
 
+#[inline]
+const fn finite_normal_or_zero_d(bits: u64) -> bool {
+    let magnitude = bits & 0x7fff_ffff_ffff_ffff;
+    let exponent = magnitude >> 52;
+    magnitude == 0 || (exponent != 0 && exponent != 0x7ff)
+}
+
+/// Exact RN fast-path for finite-normal/zero `ADD.D` inputs.
+///
+/// Uses Dekker's `FastTwoSum` (`|x| >= |y|`) to decide `inexact` without
+/// `rustc_apfloat`. Exponents below biased 56 fall back so any nonzero
+/// rounding residual stays >= 8 * MIN_NORMAL and cannot underflow.
+#[inline]
+pub(crate) fn try_add_d_rn_finite(a: u64, b: u64) -> Option<(u64, Flags)> {
+    if !finite_normal_or_zero_d(a) || !finite_normal_or_zero_d(b) {
+        return None;
+    }
+    let rounded = f64::from_bits(a) + f64::from_bits(b);
+    let bits = rounded.to_bits();
+    if !finite_normal_or_zero_d(bits) {
+        return None;
+    }
+    let mag_a = a & 0x7fff_ffff_ffff_ffff;
+    let mag_b = b & 0x7fff_ffff_ffff_ffff;
+    if mag_a == 0 || mag_b == 0 {
+        return Some((bits, Flags::NONE));
+    }
+    if bits & 0x7fff_ffff_ffff_ffff == 0 {
+        return ((a ^ b) == 0x8000_0000_0000_0000).then_some((bits, Flags::NONE));
+    }
+    let (x_bits, y_bits, exp_x, exp_y) = if mag_a >= mag_b {
+        (a, b, mag_a >> 52, mag_b >> 52)
+    } else {
+        (b, a, mag_b >> 52, mag_a >> 52)
+    };
+    let inexact = if exp_x - exp_y > 54 {
+        true
+    } else {
+        if exp_y < 56 {
+            return None;
+        }
+        let x = f64::from_bits(x_bits);
+        let y = f64::from_bits(y_bits);
+        (y - (rounded - x)) != 0.0
+    };
+    Some((
+        bits,
+        Flags {
+            inexact,
+            ..Flags::NONE
+        },
+    ))
+}
+
+/// Exact RN fast-path for finite-normal/zero `SUB.D` inputs.
+#[inline]
+pub(crate) fn try_sub_d_rn_finite(a: u64, b: u64) -> Option<(u64, Flags)> {
+    try_add_d_rn_finite(a, b ^ 0x8000_0000_0000_0000)
+}
+
+/// Exact RN fast-path for finite-normal/zero `MUL.D` inputs.
+///
+/// Uses IEEE-754 fused multiply-add (`a * b - rounded`) to decide `inexact`.
+/// Nonzero products with biased exponent below 108 fall back so any nonzero
+/// residual stays >= 4 * MIN_NORMAL and cannot underflow.
+#[inline]
+pub(crate) fn try_mul_d_rn_finite(a: u64, b: u64) -> Option<(u64, Flags)> {
+    if !finite_normal_or_zero_d(a) || !finite_normal_or_zero_d(b) {
+        return None;
+    }
+    let operand_a = f64::from_bits(a);
+    let operand_b = f64::from_bits(b);
+    let rounded = operand_a * operand_b;
+    let bits = rounded.to_bits();
+    if a & 0x7fff_ffff_ffff_ffff == 0 || b & 0x7fff_ffff_ffff_ffff == 0 {
+        return Some((bits, Flags::NONE));
+    }
+    let exp_p = (bits >> 52) & 0x7ff;
+    if exp_p < 108 || exp_p == 0x7ff {
+        return None;
+    }
+    Some((
+        bits,
+        Flags {
+            inexact: operand_a.mul_add(operand_b, -rounded) != 0.0,
+            ..Flags::NONE
+        },
+    ))
+}
+
 #[cfg(feature = "cop1-fast-receipt")]
 static EXPERIMENTAL_FAST_SEEN: AtomicU8 = AtomicU8::new(0);
 #[cfg(feature = "cop1-fast-receipt")]
@@ -1164,6 +1254,208 @@ mod tests {
         assert!(
             oracle >= fast.saturating_mul(8),
             "RN finite helper must be >=8x faster: fast={fast}ns oracle={oracle}ns"
+        );
+    }
+
+    fn next_normal_d(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        let hi = *seed;
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        let lo = *seed;
+        let sign = hi & 0x8000_0000_0000_0000;
+        let exponent = (((hi >> 32) % 2046) + 1) << 52;
+        let mantissa = lo & 0x000f_ffff_ffff_ffff;
+        sign | exponent | mantissa
+    }
+
+    fn assert_fast_double_matches_oracle(a: u64, b: u64) -> usize {
+        let cases = [
+            (try_add_d_rn_finite(a, b), add_d(a, b, 0), "add_d"),
+            (try_sub_d_rn_finite(a, b), sub_d(a, b, 0), "sub_d"),
+            (try_mul_d_rn_finite(a, b), mul_d(a, b, 0), "mul_d"),
+        ];
+        let mut admitted = 0;
+        for (fast, oracle, name) in cases {
+            if let Some(fast) = fast {
+                assert_eq!(fast, oracle, "{name} diverged for {a:016x},{b:016x}");
+                admitted += 1;
+            }
+        }
+        admitted
+    }
+
+    #[test]
+    fn rn_finite_fast_double_helpers_match_boundary_classes() {
+        let mut values = vec![
+            0u64,
+            0x8000_0000_0000_0000,
+            0x0010_0000_0000_0000,
+            0x8010_0000_0000_0000,
+        ];
+        for exponent in [
+            1u64, 2, 54, 55, 56, 57, 106, 107, 108, 109, 968, 1022, 1023, 1024, 1077, 1078, 1079,
+            2045, 2046,
+        ] {
+            for mantissa in [
+                0u64,
+                1,
+                0x0007_ffff_ffff_ffff,
+                0x0008_0000_0000_0000,
+                0x000f_ffff_ffff_fffe,
+                0x000f_ffff_ffff_ffff,
+            ] {
+                values.push((exponent << 52) | mantissa);
+                values.push(0x8000_0000_0000_0000 | (exponent << 52) | mantissa);
+            }
+        }
+        values.extend([
+            0x0000_0000_0000_0001,
+            0x000f_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0000,
+            0xfff0_0000_0000_0000,
+            0x7ff8_0000_0000_0000,
+            0x7ff4_0000_0000_0000,
+        ]);
+        let mut admitted = 0;
+        for &a in &values {
+            for &b in &values {
+                admitted += assert_fast_double_matches_oracle(a, b);
+            }
+        }
+        assert!(
+            admitted > 50_000,
+            "double boundary sweep admitted too little work: {admitted}"
+        );
+    }
+
+    #[test]
+    fn rn_finite_fast_double_helpers_match_random_and_close_exponent_pairs() {
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut admitted = 0usize;
+        for i in 0..50_000u64 {
+            let a = next_normal_d(&mut seed);
+            let mut b = next_normal_d(&mut seed);
+            if i % 2 == 0 {
+                // Force close exponent differences (0..=60) so FastTwoSum and
+                // exact/inexact boundary transitions are heavily exercised.
+                let exp_a = (a >> 52) & 0x7ff;
+                let delta = i % 61;
+                let exp_b = exp_a.saturating_sub(delta).clamp(1, 2046);
+                b = (b & 0x800f_ffff_ffff_ffff) | (exp_b << 52);
+            }
+            admitted += assert_fast_double_matches_oracle(a, b);
+        }
+        assert!(
+            admitted > 100_000,
+            "double differential admitted only {admitted} operations"
+        );
+    }
+
+    #[test]
+    #[ignore = "three-million-pair exact double differential; run in release"]
+    fn rn_finite_fast_double_helpers_match_three_million_deterministic_pairs() {
+        let mut seed = 0x6a09_e667_f3bc_c908u64;
+        let mut admitted = 0usize;
+        for i in 0..1_000_000u64 {
+            let a = next_normal_d(&mut seed);
+            let mut b = next_normal_d(&mut seed);
+            if i % 3 == 0 {
+                let exp_a = (a >> 52) & 0x7ff;
+                let exp_b = exp_a.saturating_sub(i % 60).clamp(1, 2046);
+                b = (b & 0x800f_ffff_ffff_ffff) | (exp_b << 52);
+            }
+            admitted += assert_fast_double_matches_oracle(a, b);
+        }
+        assert!(
+            admitted > 2_000_000,
+            "random double differential admitted only {admitted} operations"
+        );
+    }
+
+    #[test]
+    #[ignore = "release-only performance kill gate"]
+    fn release_rn_finite_fast_double_helpers_are_eight_times_faster_than_softfloat() {
+        assert!(
+            !cfg!(debug_assertions),
+            "run this microbench with --release"
+        );
+        let mut seed = 0xbb67_ae85_84ca_a73bu64;
+        let pairs: Vec<_> = (0..4096)
+            .map(|_| {
+                let a = next_normal_d(&mut seed);
+                let b = next_normal_d(&mut seed);
+                let a = (a & 0x800f_ffff_ffff_ffff) | ((((a >> 52) & 63) + 992) << 52);
+                let b = (b & 0x800f_ffff_ffff_ffff) | ((((b >> 52) & 63) + 992) << 52);
+                (a, b)
+            })
+            .collect();
+
+        let mut fast_samples = Vec::new();
+        let mut oracle_samples = Vec::new();
+        for pair in 0..11 {
+            let run_fast = || {
+                let started = std::time::Instant::now();
+                for &(a, b) in &pairs {
+                    std::hint::black_box(try_add_d_rn_finite(
+                        std::hint::black_box(a),
+                        std::hint::black_box(b),
+                    ));
+                    std::hint::black_box(try_sub_d_rn_finite(
+                        std::hint::black_box(a),
+                        std::hint::black_box(b),
+                    ));
+                    std::hint::black_box(try_mul_d_rn_finite(
+                        std::hint::black_box(a),
+                        std::hint::black_box(b),
+                    ));
+                }
+                started.elapsed().as_nanos() as u64
+            };
+            let run_oracle = || {
+                let started = std::time::Instant::now();
+                for &(a, b) in &pairs {
+                    std::hint::black_box(add_d(
+                        std::hint::black_box(a),
+                        std::hint::black_box(b),
+                        0,
+                    ));
+                    std::hint::black_box(sub_d(
+                        std::hint::black_box(a),
+                        std::hint::black_box(b),
+                        0,
+                    ));
+                    std::hint::black_box(mul_d(
+                        std::hint::black_box(a),
+                        std::hint::black_box(b),
+                        0,
+                    ));
+                }
+                started.elapsed().as_nanos() as u64
+            };
+            if pair % 2 == 0 {
+                fast_samples.push(run_fast());
+                oracle_samples.push(run_oracle());
+            } else {
+                oracle_samples.push(run_oracle());
+                fast_samples.push(run_fast());
+            }
+        }
+        fast_samples.sort_unstable();
+        oracle_samples.sort_unstable();
+        let fast = fast_samples[fast_samples.len() / 2];
+        let oracle = oracle_samples[oracle_samples.len() / 2];
+        println!(
+            "[cop1-rn-fast-double] operations={} fast_ns={fast} oracle_ns={oracle} speedup={:.2}x",
+            pairs.len() * 3,
+            oracle as f64 / fast as f64
+        );
+        assert!(
+            oracle >= fast.saturating_mul(8),
+            "RN finite double helper must be >=8x faster: fast={fast}ns oracle={oracle}ns"
         );
     }
 

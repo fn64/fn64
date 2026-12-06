@@ -2,6 +2,783 @@
 
 Status: active architecture pivot, 2026-08-23.
 
+## December 5, 2026 WM2000 task replay
+
+The 240-batch Studio guest-timing replay also permits a matched comparison
+of task-compute settings during boot and the intro. Both runs reproduced
+the same 240 guest interrupts and 240 submitted framebuffer hashes. The
+recorded batches contained 4,740 members. The backend census attributed
+all 4,740 to CPU in both runs, including the one requesting task compute.
+The largest group (2,641) was rejected for program bits
+`fc5196a3/112cfe7f/0008acef/00504240`. A separate 1,069 required unavailable
+prior coverage with other-mode low `005041c8`. These are different program
+states. The zero count applies to guest raster only, not enhanced 4× GPU
+geometry. See `worker-state/join-replay/raster-comparison.json` and the
+same-input publication experiment in `WM2000-TIMING-PERFORMANCE-CLOSURE.md`.
+
+Batch 108 supplies a bounded retail fixture for the larger group. Its 24
+captured command members (792–815) and 8 MiB RDRAM snapshot come from the
+same admission. They reproduce the live command digest and the logical
+payloads of all 1,396 declared guest reads, including their command moments.
+All 100 triangles use the target program. This fixture needs three-nearest
+filtering over an IA8 tile with an RGBA16 palette. The current compute
+triangle shader point-samples. Keeping untouched pixels' hidden coverage
+across publication is a separate requirement. Batch 108 sets the target,
+fills its entire visible extent and loads the palette and sampled texture
+region before the draws. For the trailing 60 textured rectangles, the current
+wgpu executor derives memory coverage from resident RGBA16 color. Their
+visible output can be compared across CPU and GPU trials. The same snapshot
+cannot certify the physical hidden plane for later partial-coverage triangles.
+
+On Metal, the shared three-nearest sampler used to reject a valid texture
+sample when the unused diagonal corner was absent. It now fetches only the
+selected three texels. The hardware-backed regression removes each of four
+texels individually in each triangle half and at the diagonal, comparing
+all successful colors to the prepared CPU sampler and checking errors for
+every missing selected texel. This corrects the shared sampler without
+admitting a new compute program. See
+`worker-state/join-replay/batch108-audit/{facts,read-results}.json`.
+
+The patched signed game reproduced both 240-batch histories' guest events
+and submitted framebuffer hashes. The live 4× heartbeat at read 244 showed
+two different hashes on repeat launches of the original binary, so that
+heartbeat cannot identify a field for pixel comparison on its own. For two
+frozen 4× fields (164 and 170 submissions), original and patched replays
+matched byte-for-byte on the output image, guest RAM, ordered writes and
+visual transcript. The renderer library suite with `host-gpu-tests` passed
+1,771 tests (11 ignored). The sparse-corner regression passed ten separate
+Metal runs. No frame-rate improvement has been measured for this change.
+See `worker-state/three-nearest-game/field-replay/results.json`.
+
+In a private Metal replay of batch 108, admitting its exact full-coverage
+program with three-nearest sampling moved 21 of 24 members to GPU compute.
+The final 8 MiB RDRAM image and all 2,649 ordered writes matched the CPU
+baseline byte-for-byte. With capture disabled, six fresh processes per
+setting each ran two warmups and twelve measured repetitions. The median
+of process medians for the entire task fell from 13.434 to 12.239 ms.
+Execution fell from 11.172 to 8.482 ms, while publication rose from
+0.404 to 1.864 ms. These timings cover this task with color-only GPU
+publication. They exclude hidden-coverage readback and live game pacing.
+See `worker-state/three-nearest-game/compute-clean/results.json`.
+
+The color-only candidate lost coverage information at all 21 compute
+checkpoints. A second diagnostic shader exported the destination sample
+count only when a pixel was actually written, including writes that left
+the color unchanged. Its per-member write masks agreed at every pixel with
+an independent integer evaluation of the 100 captured triangles' eight
+sample positions. Comparing consecutive CPU checkpoints found 64 cells
+where the CPU published a count of eight despite no triangle sample at
+that pixel. Each cell had unknown prior coverage and lay in a declared
+write range. Replaying the CPU's visible-bit reconstruction for unknown
+cells within those ranges reproduced its full coverage plane at all 21
+checkpoints. Across the checkpoints 86,115 CPU coverage changes left the
+RGBA16 bytes unchanged. An RGB diff cannot identify these writes.
+
+For a preservation check, the diagnostic build seeded the first published
+color target with counts 5, 6 and 7 (38,400 cells each), all consistent
+with its visible RGBA16 bit. The recorded command streams stayed identical.
+Merging the measured GPU write deltas onto that seed reproduced every
+cell of every CPU checkpoint across all 21 compute members. After the
+last triangle, 9,631 unsampled cells retained their original non-full
+counts. Guest writes and final RDRAM matched the unseeded retail replay.
+The original capture lacks the hidden RDRAM bits needed to establish
+physical counts for the 64 unsampled cells.
+See `worker-state/three-nearest-game/coverage-proof/{result,edge-comparison,ranges}.json`
+and `worker-state/three-nearest-game/coverage-seeded/result.json`.
+
+A private backend then carried the GPU coverage results through its
+actual publication path, including the CPU's existing treatment of
+unknown cells in declared ranges. With both captured and synthetic
+starting coverage, ten fresh GPU processes per input reproduced all 24
+CPU color and coverage checkpoints, the ordered guest writes, the final
+RDRAM and the visual snapshot responses. A separate timing build removed
+all per-checkpoint file captures and the synthetic seed. Its sparse path
+matched the captured-input write journal, RDRAM and visual responses in
+ten further processes.
+
+The same timing binary exercised all six permutations of three settings,
+with two warmups and twelve measurements per fresh process. The entries
+below are medians of process medians, in milliseconds. Sparse publication
+uses the backend's existing exact journal ranges for the color and
+coverage writes of each generation.
+
+| Batch 108 on M5 Max | Execution | Publication | Complete task |
+| --- | ---: | ---: | ---: |
+| CPU | 11.734 | 0.557 | 14.387 |
+| GPU, entire target per checkpoint | 9.925 | 2.757 | 14.948 |
+| GPU, journal ranges per checkpoint | 10.312 | 0.557 | 12.926 |
+
+The median process p95 for the complete task was 14.793 ms on CPU,
+15.904 ms with full GPU publication and 13.996 ms with sparse GPU
+publication. These are single-task replay times on the Studio. The
+production program admission and the early-DMA setting remain unchanged.
+See `worker-state/three-nearest-game/coverage-timing/{results,flake-check}.json`
+and `worker-state/three-nearest-game/coverage-sparse/correctness.json`.
+
+The signed experimental app passed the 240-batch boot/intro replay with
+compute disabled. Enabling the candidate exposed a second bug beyond the
+frozen fixture. In three launches the first rejected replay record was
+batch 197 at guest cycle 688,011,940. The 53 command streams matched,
+while the digest of the captured guest reads differed. A frozen replay
+of batch 196 on the same input isolated two writes of the same incorrect
+byte among 4,160 ordered writes. At pixel (172, 154), CPU RGBA16
+`0401` became `0441` on Metal. All coverage checkpoints matched.
+The differing byte also appeared in the next live RDRAM capture at
+`0x3ebed9`.
+
+At the affected triangle the interpolated texture planes were
+`S=115728032, T=164113792, W=1074461696`. CPU and Metal selected raw
+texture coordinates (3529, 5005) and (3529, 5004), yielding green texels
+139 and 141. The exact scaled T quotient is 5004.999951395196, inside
+the binary32 rounding interval for 5005. The previous shader subtracted
+one from an integer GPU result whenever the exact quotient was below it.
+Removing just that adjustment in a diagnostic build reproduced all 4,160
+writes and the full postimage. This isolates the cause for this pixel.
+See `worker-state/coverage-live/frontier.json`.
+
+The shared compute shader now determines whether the exact ratio falls
+below the midpoint between the candidate integer and the preceding
+binary32 value. A direct Metal regression reproduced 5004 before this
+change and matched the Rust CPU conversion for 745 different signed input
+pairs afterward. The test passed in ten fresh processes. The host-GPU
+renderer suite passed 1,772 tests with 11 ignored. With this correction,
+the experimental GPU backend reproduced the CPU journals, postimages,
+reported color and coverage checkpoints in both frozen tasks (108 and
+196). See `worker-state/coverage-corrected/frozen/{frozen108,frozen196}.json`.
+
+Repeating the three-setting batch 108 measurement after the coordinate
+correction gave 14.519 ms CPU, 13.602 ms full-target GPU publication, and
+11.523 ms sparse GPU publication. These are complete raw-task medians
+with enhanced presentation disabled. See
+`worker-state/three-nearest-game/coverage-timing-corrected/results.json`.
+
+The corrected signed Studio app matched all 720 guest events for each of
+the two recorded histories, including every one of the first 240 submitted
+framebuffer hashes per history. In both runs the compute census attributed
+2,641 of 4,740 raw members to Metal and 2,099 to CPU. A 4,300-pump visible
+4× run continued into the match and passed the existing playback gate.
+It reached controller read 1,574, averaged 59.812 host pumps and 30.445
+distinct enhanced fields per second, and recorded zero audio underruns or
+dropped slots. Its longest pump interval was 51.719 ms. The first 240
+batches had their recorded host-poll outcomes enforced. The rest of the
+match used ordinary worker polling. The admission and sparse GPU
+publication were enabled only in this diagnostic app.
+See `worker-state/coverage-corrected/game-results.json`.
+
+The same-binary CPU match control also passed, reached read 1,574 and
+recorded zero audio underruns. Its longest pump interval was 53.995 ms
+and it delivered 30.158 distinct enhanced fields per second. One pair
+does not establish a change in the frequency of long stalls. The match
+gate also missed a loss of enhancement earlier in the intro. At controller
+read 244 in the same recorded history, the CPU run had 75 eligible fields
+and 70 enhanced fields. The compute run had zero of either. A frozen
+presentation comparison applied the same captured VI configuration to
+batch 196 in both modes. Native post-VI bytes matched. CPU guest raster
+delivered the 2560×948 image and compute returned no enhanced image.
+The native reference for this diagnostic field was generated by the
+CPU replay. See `worker-state/coverage-corrected/playback-pair.json`
+and `worker-state/coverage-corrected/field-probe/before.json`.
+
+Deferred compute completion now hands the presentation stage its ordered
+triangles and per-draw texture memory when enhanced geometry is requested.
+The diagnostic draw queue skips these already-rasterized members. A
+two-member regression loads texture memory in the first member and draws
+from it in the second, before publication. Both draw into disjoint screen
+regions. Its 2× pixels and guest output match the CPU path, and the
+compute path issues no duplicate diagnostic draw. The batch keeps its
+prepared presentation inputs local until its last fallible check succeeds.
+A second regression forces a late diagnostic failure after compute and
+CPU draws and verifies that neither geometry nor color publication is left
+pending. Both tests passed ten fresh processes. The final renderer library
+suite passed 1,774 tests (11 ignored).
+
+Repeating the frozen batch 196 comparison with that fix restored the
+2560×948 image. The field comparison receipt records matching RGBA8
+digests for the CPU and GPU paths. Native output also matched.
+The same presentation configuration on batch 108
+remained ineligible for enhanced output in both paths. See
+`worker-state/coverage-display/field-results.json`.
+
+On the final private build the first 240 guest interrupts and submitted
+framebuffers matched both recorded histories. At controller read 244 the
+GPU playback had submitted 112 enhanced 4× fields in each history. All
+three 4,300-pump windows reached the match, but all three failed at least
+one existing playback budget.
+
+| Final signed build on Studio | Longest pump interval | Maximum start debt | Missing audio at 48 kHz stereo |
+| --- | ---: | ---: | ---: |
+| CPU control | 54.90 ms | 86.95 ms | 18.65 ms |
+| GPU | 115.91 ms | 1,828.90 ms | 1,756.06 ms |
+| GPU repeat | 74.68 ms | 149.70 ms | 81.65 ms |
+
+The longest interval in the first GPU run included 108.37 ms waiting on
+the DMEM dependency and 0.25 ms presenting. The worker occupied 118.43 ms
+wall time and accumulated 2.90 ms on its own thread CPU clock. The GPU
+repeat's longest interval included a 44.34 ms DMEM wait and a worker
+completion of 96.99 ms wall and 4.44 ms thread CPU. The first GPU run
+also overlapped other host activity, including a separate Xcode build.
+These observations identify where the game thread waited. They
+cannot apportion all remaining worker time among device waits, other
+threads and host scheduling. The experimental program stays out of the
+default runtime.
+See `worker-state/coverage-final/{match-comparison,longest-joins}.json`.
+
+The local Rust runtime captured 133 consecutive render submissions from a
+match, ending at FullSync. The preceding 20 submissions initialized renderer
+state. Of the measured submissions, 95 carried 722 triangles using
+`fc15fe2b/fffff3f9/0008acff/0f0a7008`. On an Apple M5 Max, 12 fresh CPU
+processes produced the same guest output. Median execution took 6.504 ms and
+the complete replayed task took 9.739 ms, excluding process setup and priming.
+Turning on task compute sent zero of those 133 submissions to Metal.
+
+An earlier 19-submission task exposed an error in the opt-in replacement
+for `fc5196a3/112cfe7f/0008acef/005041c8`. Metal handled 12 submissions.
+The two paths issued writes in the same order to the same addresses and
+lengths. Payloads differed in 1,391 of the 8,508 writes including priming,
+and the final 8 MiB RDRAM images differed in 4,163 bytes. In packet 735,
+pixel (0, 18) differed in the coverage bit and pixel (97, 23) differed in
+RGB. This mode uses image read, coverage wrap and color-on-coverage.
+The CPU uses the resident physical sample count to decide whether to update
+RGB. The color-only GPU checkpoint lacks two of those three coverage bits.
+
+The replacement now refuses modes that need the prior coverage count and
+keeps that count when a CPU draw follows a declined replacement request.
+The 19-submission task then ran entirely on the CPU. For each fixture, ten
+fresh CPU runs and ten fresh compute-enabled runs matched the original CPU
+write transcript, final memory image and visual observation file. All 133
+match submissions yielded exact color and coverage snapshots. The earlier
+19-submission task reported incomplete coverage in both configurations.
+An independent Metal strip test distinguished two covered samples from four
+under the match program's opaque texture input. A general accelerated
+replacement still needs correct filtering and a way to carry physical
+coverage between draws.
+
+The match combiner selects texel RGB multiplied by interpolated shade alpha
+and passes through texel alpha. Its Rust specialization retained the existing
+sampler, blend and coverage operations. All 65,536 channel and shade-alpha
+pairs matched the generic evaluator. In 32 interleaved blocks of fresh
+processes the before/after median task execution times were 6.478/6.374 ms.
+The corresponding whole-task medians were 9.598/9.616 ms. This fixture
+establishes byte equivalence and leaves the effect on whole-task time within
+the observed variation.
+
+The rebuilt native game completed a 7,400-pump controller replay with 3,682
+drawn-frame intervals. Frame work had a 20.79 ms p95. The wall-clock interval
+between swaps had a 34.05 ms p95, 50.16 ms p99 and 750.30 ms maximum.
+Thirteen of fourteen pump intervals longer than 100 ms spent more than half
+their time inside presentation. The longest pump interval spent 4.96 ms in
+game work and 593.36 ms in presentation. The final audio heartbeat reported
+428,990 underrun sample slots and zero late callbacks. Of 58 comparable
+sampled swap hashes, 57 matched the earlier visually inspected match run.
+Swap 1200 matched the earlier timed run, whose hash at that point also
+differed from the visually inspected run. Fresh code generation into a
+different directory produced 65 identical Rust files, an identical Cargo
+manifest and an identical gap report.
+
+A private 4,200-pump follow-up timed field preparation, texture upload,
+surface acquisition, command encoding, submission and presentation. The
+Apple M5 Max Metal adapter presented 2,574 times including prewarm and
+returned `Occluded` on 1,686 acquisitions. All 34 sampled swap hashes
+matched the same window of the previous run. The longest presentation in
+the follow-up took 12.87 ms. The earlier window had eight presentations over
+100 ms. A later visible-window run isolated that stall.
+
+### Visible-window pacing and audio
+
+The Metal drawable acquisition in a 4,600-pump run took 1,002.53 ms.
+The subsequent queue submission took 0.038 ms. The stall was at pump 20,
+before the usual 60-pump warmup. The shell now acquires one drawable at a
+time on a worker. A busy surface can miss a host presentation while the
+guest continues running. AppKit visibility and resize events stay on the
+main thread. The shell records a submitted field only after queuing it.
+Consecutive identical cropped VI images can reuse that submission.
+
+In a controlled one-second drawable hold on the same WM2000 input route,
+the blocking build advanced zero guest fields and zero AI buffers. With
+worker acquisition, fields advanced from 122 to 184 and AI buffers from
+112 to 170 during the hold. A separate resize, hide and reveal run with
+Apple's Main Thread Checker enabled completed without a checker report.
+
+Two 7,400-pump match runs kept the real window visible and sampled Cocoa
+visibility every second. Times below measure intervals between guest
+fields. Audio counts are cumulative empty output sample slots at the last
+heartbeat. At 48 kHz stereo, 96 slots are one millisecond of output.
+
+| Run | p95 | p99 | Longest | Gaps over 100 ms | Longest shell presentation | Empty audio slots |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Visible match | 17.64 ms | 18.23 ms | 71.19 ms | 0 | 2.27 ms | 1,986 |
+| Visible match with phase timing | 17.66 ms | 22.10 ms | 119.27 ms | 1 | 1.17 ms | 6,264 |
+
+The first run submitted 3,454 fields and suppressed 3,743 identical
+post-VI images. Nine presentations found the surface busy. Both runs still
+had audio gaps. In the phase-timed run, the longest guest-side join
+lasted 109.57 ms. The guest waited for the previous graphics task to
+release shared RSP state. Preserving the ordering of that task and its
+published writes is part of the correctness gate for further optimization.
+The earlier 428,990-slot result came from a different window run.
+The private `2026-12-05-pacing` directory retains the controller route
+receipts, stage timings, visibility samples and field series.
+
+`tools/summarize_wm2000_pump_census.py` reports guest-field intervals and
+game-swap intervals separately. In the first run above, two of the 3,654
+swap intervals exceeded 100 ms (184.20 and 279.26 ms). The last observed
+audio heartbeat was at swap 3,638. It reported 1,986 underrun sample slots
+and zero dropped sample slots, equivalent to 20.69 ms of empty stereo
+output in total. The report retains the observation point and distinguishes
+missing audio telemetry from a measured zero.
+
+The packaged game also ran the route through its public
+`--controller-replay` option. The port consumed inputs at completed Joybus
+reads. An F2 capture showed two wrestlers in the ring, health bars and a
+running 01:01 clock. This heavily instrumented run included concurrent
+development work. It isolated an expensive completed task at pump 2459:
+the pump took 475.94 ms, the graphics worker spent 471.98 ms in execution
+and CPU fallback members accounted for 471.92 ms. The existing hot-member
+selector attributed zero time at that pump. The 7,400-pump run had 20
+intervals over 100 ms and its longest shell presentation took 1.17 ms.
+Use uninstrumented visible runs for the normal-play pacing gate.
+
+A separate 3,300-pump native run recorded the slowest CPU member of each
+completed graphics task whose CPU members took at least 35 ms combined.
+Of 31 such tasks, 29 named the same draw state
+(`fc15fe2b fffff3f9 0008acff 0f0a7008`). The most expensive had
+128.164 ms of CPU-member work, including 60.977 ms in a five-triangle
+member. The private `2026-12-05-pacing/retail-cpu-members-3300` run
+retains its submission hash and timings for targeted replay.
+
+The 29-member real task exercised a specialized CPU blender. Across 48
+paired release replays, median CPU execution fell from 7.895 to 6.642 ms and
+whole-task time from 10.017 to 8.799 ms. Ten replays preserved the ordered
+guest writes, resident coverage and full RDRAM image. See
+`acff-cpu-profile-8mtokud4/final-bench.json` in the private task evidence.
+
+The stereo resampler now computes each filter coefficient once for both
+channels. A twelve-second recording from each native binary produced identical
+guest PCM and identical host PCM (1,152,000 output sample slots). Replaying the
+recording in ten counterbalanced release pairs reduced median resampling time
+from 249.53 to 126.20 ms. The recordings and timings are in
+`2026-12-05-pacing/audio-sinc-ab`. Device startup accounts for the first
+callback's requested sample slots separately from its playback reserve.
+Later starvation remains visible in the underrun counter.
+
+For these checks, use a fresh `raw_dpc_replay` process per lane with
+`FN64_RAW_DPC_REPLAY_TASK_BATCH=1`, `FN64_RAW_DPC_REPLAY_WARMUP=0` and
+`FN64_RAW_DPC_REPLAY_REPEAT=1`. Point `FN64_RAW_DPC_REPLAY_WRITES`,
+`FN64_RAW_DPC_REPLAY_POSTIMAGE` and `FN64_RAW_DPC_REPLAY_VISUAL` at
+separate private output files. Compare the ordered guest writes, final RDRAM
+and the per-publication device-color and physical-coverage observations.
+Check the reported compute member count before attributing results to the GPU.
+A visual observation can return an explicit reason exact coverage was unavailable.
+Each lane reads the same frozen RDRAM image. Proving the original live
+texture inputs also requires comparing each deferred read against its RSP
+DMA epoch.
+
+The public libultraship renderer guide describes submitting the display list,
+doing CPU work such as audio, then waiting for vertical sync. This suggests
+measuring those three intervals separately in fn64. The raster experiments
+above use fn64's own Rust CPU oracle, existing shaders and private captures.
+[libultraship frame loop](https://github.com/Kenix3/libultraship/blob/759b13401cd6903daa67a00a753066f791622e78/docs/FAST-RENDERER.md)
+
+### Display resolution and black-box comparison
+
+WM2000's match target is 480×240. fn64's cropped VI capture is 639×237,
+which the shell fits to a 4:3 viewport. At a 1280×960 presentation size the
+default nearest-neighbor sampler gives each source row about four display
+rows. The Video tab's Sharp/Smooth choice controls that last sampling step.
+A Metal readback of two black and white texels at four output pixels measured
+red-channel values of `[0,0,255,255]` and `[0,137,225,255]` respectively.
+
+Mupen64Plus 2.6.0 with the Rice OpenGL plugin ran the same ROM on the M5 Max.
+Both runtimes reached the same static copyright screen and a Steve Austin vs
+Steve Austin match at 00:16. The emulator capture is its 640×480 window.
+The different input timelines placed the match cameras at different distances.
+The static screen is the repeatable comparison for text and placement.
+The private `2026-12-05-video-settings/emulator/comparison.json` records
+the ROM identity, renderer settings, input routes and image digests.
+
+The wide-camera unshadowed mat had median gray 144 in fn64 and 148 in
+Rice, with black margins at zero in both. On the entrance platform the
+direction reversed: a left-hand patch averaged RGB (178,179,170) in fn64
+and was uniformly (142,146,126) in Rice. Neither capture is calibrated
+original-console output. Keep the default combiner, lighting and VI gamma
+under game control. Compare a fixed pose and camera with known VI settings
+on original hardware before changing the native brightness baseline. An
+enhanced render should preserve interior material colors when it increases
+the spatial sampling density. Nintendo documents the game's control over
+gamma and the risk of applying the correction twice.
+[Nintendo Programming Manual, Video Interface](https://jrra.zone/n64/doc/pro-man/pro30/30-01.htm)
+
+The Rust raw-DPC replay also renders contiguous raw triangles on a shared Metal
+attachment. For the frozen WrestleMania 2000 capture, packets 72,896–72,898
+primed the RDP and TMEM and filled the native target black. Packets
+72,899–73,048 then drew 1,154 triangles over the same 480×240 color image at
+`0x38f800`. They used draw order for occlusion. This window contains no
+texture rectangles, fills, target changes or depth-enabled draws. The standalone
+replay takes `--geometry-span <1|2|4> <new.ppm>`, with
+`FN64_RAW_DPC_REPLAY_WIDTH=480`, `FN64_RAW_DPC_REPLAY_HEIGHT=240`,
+`FN64_RAW_DPC_REPLAY_PACKET=152` and `FN64_RAW_DPC_REPLAY_WINDOW=150`.
+It seeds the color attachment from the guest image after prefix publication.
+
+The perspective vertex decoder emitted whole texels while the Metal fragment
+sampler consumed S10.5 coordinates. Correcting that conversion restored the
+crowd, wrestler clothing, apron lettering and shadows. Against the same native
+endpoint, 1× mean absolute RGB error fell from 35.81 to 5.87 on a 0–255
+scale. Exact RGB matches rose from 6,495 to 55,667 of 115,200 pixels.
+At 1920×960, 61,523 guest pixel footprints contained varying color inside
+their 4×4 samples. Two separate 4× processes produced identical RGB output.
+All three scales matched the frozen native 758,599-byte ordered-write
+transcript and final RDRAM. The private receipt records both SHA-256 digests.
+The replay uses one frozen image for all deferred reads.
+Private native and enhanced comparisons are in
+`2026-12-05-wm2000-task/geometry-span-wuog8pyv/geometry-verification.json`
+under the verified-runs directory. The next four packets (73,049–73,052)
+apply a white fade with 60 fill rectangles and change 229,920 of the target’s
+230,400 bytes before the game binds its other framebuffer.
+
+A later offscreen run of the linked fn64 game captured a complete match field.
+Packets 111,219–111,382 bound the 480×240 RGBA16 image at `0x3c7c00`.
+Three tasks ended at packets 111,247, 111,376 and 111,382. The first task
+cleared the target in 60 strips and drew 113 triangles. The second drew
+1,047 triangles. The last drew five CI8 clock rectangles and eight triangles,
+changing 3,806 RGB pixels within guest coordinates (47, 202)–(428, 223).
+The GPU diagnostic rendered all 1,160 arena triangles on a 1920×960 target.
+It rejected the first clock rectangle at packet 111,379, byte offset 448.
+
+The native replay matched all 230,400 bytes of live guest color after the
+first task and again after the last. Pump 3552 scanned that target from
+`VI_ORIGIN=0x3c7fc0` and delivered a 640×237 post-VI field showing both
+wrestlers, both health bars and 00:06. Replaying packets individually and
+through the task-batch API produced identical ordered writes (9,487 records).
+Live and replay visual checkpoints reported unknown hidden coverage at 161
+members and no published target at the other three. The native image and
+comparison receipt are retained in
+`2026-12-05-wm2000-task/hud-field-offscreen/hud-field-verification.json`.
+The subsequent `--geometry-span` replay retained command-local TMEM and
+submitted all 1,178 triangles, including both halves of each clock rectangle
+and the eight later HUD triangles, to one ordered GPU field. Its 480×240,
+960×480 and 1920×960 images each matched the same-scale individual-packet
+render byte for byte. Every scale retained the frozen native ordered writes
+and all live guest target bytes. At 480×240, white clock pixels overlapped
+the native clock at 238 of 249 pixels in the union, and each green health
+bar overlapped at 124 of 160. The whole-field mean absolute RGB difference
+was 10.02 on a 0–255 scale. The production post-VI API separately replayed the three original task
+publications and selected the same VI origin using the captured registers
+and retrace cycle. All 606,720 native field bytes matched the live recording;
+the enhanced fields measured 1280×474 and 2560×948. The private comparison
+and receipts are under `hud-field-offscreen/replays/third-hud-IgiC1S`.
+
+The initial post-VI compositor kept every native pixel's mean within 0.5
+per channel. That preserved the original staircase on high-contrast edges:
+in the 00:02 widescreen field (read 1260, swap 1326), the outer ring rope
+deviated from a straight line by 0.354 native pixels RMS at Native, 0.464
+at 2× and 0.507 at 4×, measured at red minus green = 24.
+
+The enhanced compositor now uses GPU sample positions at boundaries where
+the local native colors match the rendered materials or a VI-filtered blend
+of them. Each such output sample uses an observed neighboring native RGB
+color and the source pixel's alpha. Elsewhere the original mean-preserving
+rule applies. The fixed-pose grader fits the outer rope at three chroma
+thresholds and checks its centerline stays within one native pixel. The
+2× and 4× checks require at least 20% and 35% lower edge deviation,
+respectively, at all three thresholds. Fresh packaged-game captures measured
+0.252 native pixels RMS at 2× and 0.168 at 4× at threshold 24. Both retained
+the native post-VI and RDRAM hashes for the original and widescreen cameras.
+The captures and grader results are in `installed-native/edge-pair-2x`
+and `installed-native/edge-pair-4x`.
+
+The first window implementation waited for GPU readback during the guest
+retrace. A fresh process returned the captured field in 94.42 ms at 2× and
+101.05 ms at 4×. Moving this work onto a separate worker reduced that same
+call to 1.44–1.47 ms. The worker can replace a pending field and delivers
+each result with its exact immutable native pixels. The player accepts a
+completed field only within two retraces of its current input and resets the
+buffer when the camera or resolution changes. Diagnostic capture waits for
+one particular field. The archived native and enhanced images are
+byte-identical across the two execution paths. These isolated timings
+measure latency at the guest boundary. The live window gate separately
+checks enhancement delivery, host cadence and audio.
+
+In the WM2000 player, F3 opens the in-game HUD. Select Native, 2× or 4×
+under 3D resolution. Select Original 4:3 to disable the widened camera, or
+Widescreen 16:9 to restore it. With the HUD open, an unbound F4 cycles the
+available resolutions. The readout shows the selected scale alongside the
+current image dimensions and active camera. Menus can show Native while
+2× is selected. Video settings also offers these controls before play and
+saves the HUD visibility preference.
+
+### Animation interpolation experiment
+
+Private capture `hud-field-offscreen/third` contains successive 640×237
+fields at guest swaps 1441 and 1442. Their post-VI images differ at 921
+pixels. Comparing the two begin-of-pump memory snapshots matched 53
+draws by a unique vertex-load and display-list key, exact vertex bytes,
+and the expanded triangle command stream. Eleven draws moved, covering 334
+referenced vertices. A deterministic offline wireframe places one
+21-vertex mesh halfway between its measured clip-space endpoints. The
+checker rejects a skipped delivered field.
+
+Pumps 3552 and 3553 expose the alignment hazard directly. The two complete
+post-VI images have identical SHA-256 digests, while 26 of 55 matched
+draws have moving vertices in the corresponding RAM snapshots. A change
+in RAM alone cannot authorize visible motion. A repeated VI scanout can
+also be the ordinary gap between two 30 fps poses: with confirmed
+bracketing poses, that gap is exactly where interpolation belongs.
+Stationary authored poses and repeated scans of a single source frame
+require separate evidence.
+
+Task descriptors and root lists changed during the measured pumps.
+Begin-of-pump memory alone cannot prove which geometry a particular RSP
+task consumed. A second capture armed at task execution recorded the DMA
+bytes and matched the independent DPC submission bytes for two tasks
+(129/129 and 130/130 packets). Following the color target into the VI
+origin bound the tracked mesh to generations 1629 and 1631. Generation
+1630 repeated the first image exactly. All six native VI images also
+reproduced from the recorded registers and physical memory. The tracked
+mesh has 28 source triangles at both endpoints but emits 17 and 15 RDP
+triangles. Matching draw packets by ordinal would lose that distinction.
+Camera cuts, topology changes and ambiguous mesh identities require
+native fallback. Guest timing and samples, endpoint pixels, overlay
+stability and distinct on-time intermediate submissions are separate
+checks. The installed HUD build has no motion interpolation setting.
+Private measurements and the wireframe are in `2026-12-05-boot33/motion/`.
+
+The selected motion policy buffers up to one source pose and samples at
+the display timestamp. The renderer settings already distinguish original,
+display and manual refresh rates. A private offline check interpolated the
+same 21 vertices across the recorded 3,134,084 CPU cycles (33.430 ms)
+at 60000/1001, 60, 90, 120, 144 and 240 Hz, and at four irregular refresh
+times. Each result stayed between the same endpoints in time. Both endpoint
+projections and both complete sets of sample hashes reproduced exactly.
+These are computed poses; sustainable refresh requires timed live submissions
+at the requested resolution. For the later execution-time capture, run
+`python3 tools/check_wm2000_motion_sampling.py CLIP_PAIR --hz 60000/1001 60 120 144 240`.
+It keeps a shared display-clock epoch across intervals, accepts irregular
+refresh times via `--at-cycle`, and checks the source mesh before sampling
+homogeneous coordinates. Two runs produced identical projected vertex
+digests for the authenticated mesh. The capture is `motion/live/clip-pair.json`
+and its sample receipt is `motion/refresh/authenticated-1.json`.
+A repeat using the same display-clock origin also covered 90 and 165 Hz.
+Across this particular source interval, 120 Hz yielded four distinct interior
+projected poses, 165 Hz yielded six and 240 Hz yielded eight. Both complete
+receipts were byte-identical (`worker-state/refresh-repeat-{1,2}.json`).
+
+Re-executing the two captured RSP tasks reproduced their complete original
+graphics command streams (182,160 and 182,000 bytes). Substituting only the
+tracked mesh's 64-byte transform in the first task reproduced the second
+mesh's 15 triangle packets exactly. Sampling that transform at quarter,
+half and three-quarter times emitted 17, 17 and 16 triangles. A sample one
+144 Hz tick after the first pose also produced distinct triangle bytes.
+The microcode recomputed clipping and culling on each run. At native size,
+the 144 Hz tick, quarter and half poses shared a coverage mask one subsample
+away from the first endpoint. At three quarters, 24 subsamples changed.
+Two executions produced identical `results.json` and `coverage.json` in
+`motion/live/intermediate/{experiment,lead-repeat}/`.
+This covers one moving mesh. Scene-wide identity, occlusion and live
+presentation pacing still need separate checks.
+
+To qualify Match display on a 120 Hz screen, replay the same match with
+original motion and enhanced motion. Compare the guest event sequence,
+native endpoint images and audio samples. Count distinct intermediate images
+that reached presentation on time during moving shots and record their actual
+display timestamps. At fixed 120 Hz each display interval is 8.33 ms.
+Evaluate stalls, consecutive missed intervals, and audio loss across the
+whole match. Repeat those checks for each render scale advertised as smooth.
+
+### Enhanced playback validation
+
+A visible 2× run exposed a gap in the replay gate. The player submitted 739
+enhanced images during startup, then submitted zero more between controller
+reads 1281 and 1565. In wide matches WM2000 can put all 60 framebuffer clear
+strips and the first world triangle in one packet. The planner preserves the
+target during a fill. Treating those reads as texture feedback rejected the
+complete packet. The fixed renderer recognizes the pre-draw clear and keeps
+the packet intact. Genuine target reads through TMEM remain excluded. The
+real 170-packet field at read 1306 matched all 701,335 bytes of ordered
+writes, the entire 8 MiB RDRAM postimage and all native VI pixels at both
+enhanced densities. Artificially splitting the packet changed seven native
+coverage bits. See `late-geometry-ow0uk13g` in the private task evidence.
+
+On a separately retained 1,178-draw match field, batching immutable uploads
+and reusing their bind groups reduced the warmed geometry raster and readback
+median from 49.47 to 9.21 ms at 2× and from 53.38 to 12.87 ms at 4× over
+eleven calls per scale. The before/after color, depth and sample-status
+buffers were byte-identical. The timing receipts are in
+`hud-field-offscreen/geometry-perf/timing-comparison.json`.
+
+Three separate visible app launches each ran the 4,300-pump retail match
+schedule with the same signed runtime and zero audio loss as the gate budget.
+Final callbacks reported zero empty or dropped sample slots in all three
+runs. The window checker also requires the requested density on successful
+submissions, distinct field identities, changing submitted pixels and
+continuous match visibility.
+
+| Resolution | Guest fields/s | Longest host field interval | Distinct enhanced fields submitted during measured match |
+| --- | ---: | ---: | ---: |
+| Native | 59.80 | 64.07 ms | — |
+| 2× | 59.80 | 63.63 ms | 1,415 |
+| 4× | 59.81 | 58.21 ms | 885 |
+
+The run starts at boot and includes the transition into the fight. Guest
+swaps run at their own cadence. All three modes produced 13 different
+submitted crop hashes at 13 match heartbeats. One earlier 4× run had a
+2.13 ms audio shortage near swap 1208. A prior trace at the corresponding
+scene found a 67.38 ms interval between host PCM submissions. The final
+receipt and camera, visibility and audio counters are in
+`2026-12-05-widescreen/installed-native/native-quality-release-playback/verified.json`.
+
+A 7,400-field 4× run with that runtime caught a second audio shortage, all
+456 sample slots (4.75 ms) between swaps 300 and 360. The clean and failing
+4× runs started this interval with 3,576 stereo frames buffered and delivered
+the same 111 guest audio buffers. Host scheduling debt peaked at 13.34 ms in
+the clean run and 59.02 ms in the failing one. The device consumed one more
+512-frame callback in the failing interval. Its final counters showed no
+contention or dropped samples. The private log and grade are in
+`installed-native/installed-quality-long-4x`.
+
+The startup reserve now covers 75 ms after the first callback, bounded by
+ring capacity. At 48 kHz the extra nominal reserve is 720 stereo frames.
+A regression exercises seven consecutive 512-frame device requests across
+a producer delay. The old reserve left 1,376 sample slots empty in that
+test. Playback starts one callback (10.67 ms) later on the archived device
+schedule. The local `verify` gate includes this longer 4× run and rejects
+a shortened recording or any missing or dropped sample slot.
+
+With that reserve, separate visible launches completed 4,300, 4,300 and
+7,400 fields at Native, 2× and 4×. Each measured 59.81–59.82 host fields/s
+and zero missing or dropped audio slots. The longest host intervals were
+61.05, 61.17 and 58.63 ms. In the measured fight, 2× delivered 1,414
+distinct enhanced fields (57.43/s), and 4× delivered 2,416 (31.62/s).
+The local rate budgets of 48/s and 28/s leave room below the observed
+throughput on this Mac. Each counts a distinct successful submission;
+re-presenting a held field cannot raise the count. In the earlier 4× log,
+substituting total submits for unique fields inflated the result from 36.00
+to 59.75/s. The grader rejected it because distinct submissions exceeded
+the number of newly selected fields. The final report is
+`installed-native/native-quality-runway-playback/verified-with-field-rates.json`.
+A second 7,400-field 4× run from the installed app measured 59.82 host
+fields/s and 33.26 distinct enhanced fields/s, with a 60.44 ms longest
+interval and zero missing or dropped slots across 11,589 device callbacks.
+See `installed-native/installed-75ms-long-4x/verified.json`.
+
+## 2026-12-05 WM2000 camera and HUD at 16:9
+
+The measured NWXE revision builds a float perspective matrix at guest
+address `0x8005aa40`. The private comparison receipt below records the
+cartridge SHA-256. The generated function at `0x80030b40` divides the vertical field-of-view
+factor by the aspect argument at `0x80030bd8` and writes the horizontal
+factor at `0x80030bfc`. Two resident camera callers load 4:3 at ROM offsets
+`0xe21c` and `0xe438`. A third caller takes an aspect argument. A probe
+executed the original linked Rust function with RDRAM from packets 740
+and 72970. At 4:3 all sixteen words matched the matrix in both snapshots.
+At 16:9 only the horizontal factor changed, from 2.5319574 to 1.8989682.
+The vertical factor was 3.3759434 in all four executions.
+
+Two private ROM copies exercised the geometry on Mupen64Plus 2.6.0 with
+Rice. Both booted from reset with matched cartridge profiles, empty SRAM
+and the same input schedule. At frame 6630 the clock read 00:16. Changing
+the two resident camera constants preserved the wrestlers' proportions
+and revealed barriers, crowd and signage to either side. Against the
+640×480 original, the centered 4:3 portion of the 960×540 image had mean
+absolute RGB error 2.962/255 over the upper 396 reference rows. A
+full-width stretch comparison gave 38.492/255 over the same rows.
+
+The second copy also widened the logical horizontal bounds from 0..480
+to −80..560 at seventeen verified orthographic calls to `0x800308c0`.
+Fifteen callers copied the original left bound into the bottom bound and
+needed that bottom value retained at zero. The left health meter measured
+41×8 pixels at 640×480, 62×9 with the camera change alone, and 46×9 with
+the orthographic change. Its final width and height match the 1.125×
+increase in display height. The upper 960×460 pixels and the central
+180×50 timer region were byte-identical between the two wide runs. The
+timer follows a separate draw path. The legal
+screen at frame 30 and roster at frame 360 also matched across the two
+wide runs. This establishes the camera and meter on one match camera.
+Additional camera angles, independent object culling, menus and end-to-end
+fn64 presentation still need their own comparisons.
+
+The native capture at pump 3603 identifies that separate timer path. The
+guest function at `0x800e91e4` formats five glyphs and calls the sprite
+builder at `0x8000ef44`. Their screen X positions are 204, 219, 232, 245
+and 260. Each glyph covers a 16×16 rectangle beginning at Y=208. Replaying
+the original generated builder on real match RAM gave the same command
+layout for all ten digits and the colon. The title profile checks that the
+submitted GBI list calls all five glyph lists, scales each rectangle around
+the screen center, and adjusts its texture step to retain the full glyph.
+The first trial placed two glyphs at X=224.25 and 243.75. The task
+renderer could not declare their framebuffer writes and stopped at the
+second rectangle. Rounding the left edges to the nearest guest pixel gave
+X positions 213, 224, 234, 244 and 255, each with a 12-pixel width. With
+that change the same 164 captured RDP packets replayed to completion.
+The native and adjusted postimages differed in 1,501 bytes, all inside the
+clock on the displayed framebuffer.
+On the captured task a switch back to native restored all 8 MiB of guest
+RAM exactly. A subsequent world task using the same RAM did not qualify
+as a HUD submission.
+
+The native meter correction operates on four packed matrices that the HUD
+task submits immediately after the clock. Each projection has a native
+horizontal scale of 273/65536 and a translation of −1. The widened scale
+is 204/65536 and its translation is −0.75. In the captured task all four
+matrices retained the same vertical and depth components. The next world
+task restored their original bytes. The constructor-only experiment had
+left the meters at their stretched widths in the displayed match field.
+On the linked shell's matched controller read 1260 and swap 1326, the
+854×480 wide field placed the two green meters at X=208–247 and 596–635,
+and the clock at X=386–471. All three passed the centered 4:3 HUD geometry
+check. The four-matrix signature covers the observed two-wrestler HUD.
+
+The private evidence is under `~/.local/share/fn64/verified-runs/`.
+`2026-12-05-widescreen/projection/` holds the original-function probe,
+orthographic call sites, matched captures and `horizontal-ortho-metrics.json`.
+`2026-12-05-video-settings/emulator/rice-wide.436hTk6r/` holds the
+original-camera controls, comparison images and `measurements.json`.
+
+### Native recompiled match camera
+
+Two runs of the linked Rust game reached controller read 1282, swap 1382
+and a match clock of 00:04. Both submitted 131 direct model vertex loads
+with identical payloads. Of all sixteen floats in the perspective matrix,
+only its horizontal scale changed, by a factor of 0.75. At equal display
+height the foreground wrestler's skin occupied rows 235–364 in both images.
+Centering the original 640-pixel picture in an 854-pixel-wide canvas puts
+its edges at 107 and 746. The wide image shows a pink sign at x=50–83 and
+red-clothed spectators at x=754–849. Both lie outside the original picture.
+
+The optional profile identifies the exact retail image by its full digest.
+It intercepts two measured camera callers, invokes the original recompiled
+projection builder, and preserves the caller's aspect argument. It recognizes
+the five clock texture rectangles in the submitted match display list. The
+title-specific HUD hook adjusts their positions and texture sampling and
+centers the health meters. On native fn64, changing an earlier orthographic
+constructor left the meters 54 and 57 pixels wide, against 41 and 43 in
+the centered original. The submitted HUD list loads four packed matrices
+after the clock calls. The correction adjusts X scale and translation on
+those four matrices, then restores the original values before a subsequent
+task can reuse them. The host associates the selected projection with
+the requested framebuffer and selects the presentation shape from the actual
+VI field's origin and retrace time. A queued swap can name a different
+framebuffer while the VI still shows its predecessor. The default camera
+uses the original framing. The private native-camera experiment retains
+the matched input, vertex identities, raw VI fields and captures.
+
+The public capture command in the README boots the same native executable
+twice with private in-memory cartridge saves. Its full check requires
+matching executable, boot, ROM and controller schedule digests, with the
+same controller read, swap, framebuffer bank and submitted model geometry.
+It checks the original and wide projection, additional visible scenery,
+both health meters and the clock at equal display height. A local rerun
+of the pixel checks takes less than a second with retained field data.
+The ROM-free tests include intentionally stretched, cropped, padded,
+mirrored and tiled pictures, and a correct world with a distorted HUD.
+The installed app repeated this checkpoint at controller read 1,260 and
+swap 1,326. Against the earlier full pair, the original and wide cameras
+each produced byte-identical 227,520-byte guest rasters and 606,720-byte
+post-VI fields. The local `--baseline` check took 0.14 seconds against
+the saved evidence. The capture retained roughly 2 MiB. A visible-window
+run switched from wide to original to wide during a match. F2 saved
+1706×960, 1280×960 and 1706×960 images in that order. The grading
+covers the measured one-on-one camera and HUD.
+
 ## 2026-08-29 ACFF task-row-bin disproof
 
 Fresh full-intro PGO telemetry attributes the red/flame interval's audible
@@ -592,12 +1369,39 @@ maximum gap, while the ring reached zero and underrun sample slots climbed to
 146,792. The remaining failure is still producer starvation under synchronous
 render execution; the local ownership win merely narrows it.
 
+## Local retail-ROM check (2026-12-04)
+
+On an Apple M5 Max, the rs shell with wgpu booted WM2000 with an
+identity-checked boot context. A private shell harness replayed the
+`entrance-to-match.schedule` inputs by controller-read ordinal. A visual run
+reached an in-ring match and observed opposing stick directions and an A press.
+The separate timing run collected 4,800 pumps after 60 warmup pumps, with
+image dumping off and task-compute counters on. It completed 2,324 drawn-frame
+intervals. Host work was 18.02 ms median, 32.31 ms p95 and 57.70 ms p99;
+112 intervals exceeded the 33.33 ms budget. Swap-to-swap wall time was
+33.41 ms median and 60.42 ms p99.
+
+At the last periodic counter report (5,670 tasks), all 256,825 task members
+ran on the CPU. The same executable, with task compute enabled for a separate
+440-pump run, reported 36 compute segments covering 424 of the first 3,596
+members. The sampled guest framebuffer hashes matched the default route at
+swaps 60, 120 and 180. These samples cover the early route only. They do not
+establish a speedup or whole-match pixel parity.
+
+The compute color shader now latches texture and shade attributes at the RDP
+scanline origin. The Metal differential pins the independently derived
+RGBA16 value `0xbc8f` at pixel 34 of its full-coverage fixture. The general
+blend shader also applies the RT64 RGB numerator wrap before division.
+All 30 `required_host_` tests passed with the `host-gpu-tests` feature.
+Fractional perspective boundaries and blend selectors with zero-valued alpha
+remain outside the two corrected fixtures' claims.
+
 ## Task-transport closure and live gate (2026-08-24)
 
 The production task path now batches every coalesced raw-DPC member under one
 transaction. The task-scoped compute replacement was enabled by default for
 this measurement, but is now an explicit `FN64_RAW_DPC_TASK_COMPUTE=1`
-diagnostic: its continuous attribute evaluator bypasses the RDP's masked
+diagnostic: its continuous attribute evaluator bypassed the RDP's masked
 scanline latch and reproduced the WM2000 intro-transition stripe regression.
 `FN64_RAW_DPC_TASK_BATCH=0` retains the task-batch same-binary control. Two
 host-side mechanisms closed the remaining transport gap without weakening

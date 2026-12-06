@@ -69,6 +69,10 @@ note = "Per-task audio dispatch logging."
 class = "diagnostic"
 note = "Enables audio-ucode phase timing instrumentation."
 
+[FN64_AUDIO_UNDERRUN_SEQ]
+class = "diagnostic"
+note = "Census-aligned host audio underrun rows (requires FN64_PUMP_CENSUS=1); keeps the ordinary enhanced presentation path."
+
 [FN64_BACKEDGE]
 class = "diagnostic"
 note = "Generated-C loop back-edge checkpoint instrumentation flag consumed by build_support.rs / fn64_mmio_proxy.h; internal mechanism control, not a player setting."
@@ -224,6 +228,14 @@ note = "Control-arm milliseconds input to an FN64_PROFILE A/B report."
 [FN64_PROFILE_EXCEPTIONS]
 class = "diagnostic"
 note = "Profiling exceptions/exclusion list for the execution report."
+
+[FN64_RAW_DPC_SLOW_BATCH_SKIP_MS]
+class = "diagnostic"
+note = "Delay slow raw renderer batch capture by this many milliseconds from probe arming (default 0). Only batches starting at or after the reported raw-clock not_before_ns can consume the 128 records."
+
+[FN64_RAW_DPC_SLOW_BATCH_US]
+class = "diagnostic"
+note = "With phase timing enabled on macOS, report the first 128 raw renderer batches at or above this positive microsecond threshold, with kernel thread ID, raw clock interval and thread CPU time."
 
 [FN64_RAW_DPC_STREAM_DUMP_COUNT]
 class = "diagnostic"
@@ -761,6 +773,10 @@ note = "gate_rom_rebuild: output path for the rebuilt ROM."
 class = "test-only"
 note = "gate_rom_rebuild: output path for the rebuild report."
 
+[FN64_CARGO_ARTIFACTS]
+class = "test-only"
+note = "Generic ROM recompile gate: Cargo JSON message file from the build of the active fn64-discover binary; resolves the runtime and dependency artifacts for generated rustc invocations."
+
 [FN64_RECOMPILE_REPORT]
 class = "test-only"
 note = "Recompile gate: output path for the recompilation report."
@@ -788,6 +804,10 @@ note = "render-conformance parity runner: generator mode, emits the synthetic co
 [FN64_ONLY]
 class = "test-only"
 note = "render-conformance parity runner: filters the corpus to a named case/prefix."
+
+[FN64_WM2000_CAPTURE_DIR]
+class = "diagnostic"
+note = "Capture the original NWXE ROM's scripted match fields offscreen with in-memory saves. scripts/capture-wm2000-widescreen.py drives and checks the paired runs."
 
 [FN64_WM2000_PACKET_ENTRY]
 class = "test-only"
@@ -929,6 +949,10 @@ note = "A/B control selecting exact vs. approximate fragment programs, for parit
 class = "diagnostic"
 note = "Defaults-on kill switch for the fused sparse-checkpoint path (env_default_one); an internal mechanism control."
 
+[FN64_GEOMETRY_TRACE]
+class = "diagnostic"
+note = "Path for an opt-in per-field tsv of 2x/4x presentation-geometry events (submit, pending replacement, worker service, ready replacement, take, shell selection), joined on the VI tick. Unset: one OnceLock read per probe. Read by fn64-render-wgpu presentation_geometry/trace.rs."
+
 [FN64_GPU_TRIANGLE_DRAW]
 class = "diagnostic"
 note = "A/B control routing triangle draw through the GPU path for measurement. Since task 2.2b a field of fn64-render-wgpu's WgpuKnobs (default off, forced on under cfg(test)), supplied by the host at WgpuBackend::try_new_with_knobs rather than read from the environment by the backend. This variable still works: fn64-shell's Knobs::resolve reads it (fn64.toml [wgpu] key > this variable > default) with the same exactly-0-or-1 parsing the deleted env_exact_one helper had."
@@ -997,6 +1021,10 @@ note = "Census of task-compute dispatch."
 class = "diagnostic"
 note = "Census of task-compute tail/completion events."
 
+[FN64_TASK_CPU_MEMBER_TRACE_MS]
+class = "diagnostic"
+note = "Positive integer milliseconds. For the first 256 tasks whose summed CPU member time reaches the threshold, prints the longest physical member, its task and queue ordinals, fallback reason, submission digest, and observed draw states. Ties select the first member. Times are elapsed worker time."
+
 [FN64_TASK_CPU_PHASE_CENSUS]
 class = "diagnostic"
 note = "Census of CPU-side task phase transitions."
@@ -1039,7 +1067,7 @@ note = "Census of executor yield points."
 
 [FN64_APP_TITLE]
 class = "build-time"
-note = "Sets the shell window title, read only via option_env!() -- baked into the WINDOW_TITLE const at compile time, never a runtime knob despite the 'a normal launch can override it' framing this note previously carried."
+note = "Build-time display title override for the linked game window, generated icon and app bundle. Without an override, the shell reads the title from the validated ROM."
 
 [FN64_AUDIO_PRIORITY]
 class = "user"

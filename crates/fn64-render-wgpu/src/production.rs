@@ -89,7 +89,12 @@ mod color;
 mod convert;
 mod execute;
 mod plan;
+mod presentation_geometry;
 mod state;
+
+pub use presentation_geometry::{
+    GeometryTraceSelect, PresentationGeometryControl, PresentationGeometryScale,
+};
 
 use census::{
     raw_dpc_execute_census, raw_dpc_plan_census, task_compute_census, task_cpu_phase_census,
@@ -149,14 +154,14 @@ use execute::{
 pub use color::TaskComputeAdmissionRefusal;
 use color::{
     claimed_rectangle_from_accesses, compute_column_bounds_enabled,
-    logical_bytes_from_captured_rdram, ordered_depth_free_acff_triangle_member, prefix_before,
+    logical_bytes_from_captured_rdram, ordered_depth_free_acff_triangle_member,
     shared_copyback_payloads_enabled, stage_color_commands, ComputeRasterReplacementPlan,
     TexrectTmemSource,
 };
 #[cfg(test)]
 use color::{
-    color_command_input, compute_raster_replacement_admitted, task_cpu_phase_hot_program,
-    task_cpu_phase_shape,
+    color_command_input, compute_raster_replacement_admitted, prefix_before,
+    task_cpu_phase_hot_program, task_cpu_phase_shape,
 };
 use convert::{durable_neutral_tiles, image_format, pixel_size, project_pending_tmem_per_triangle};
 

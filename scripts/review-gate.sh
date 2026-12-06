@@ -6,8 +6,9 @@
 # "obviously" could not affect it -- which is exactly when a silent
 # regression lands. One command, one verdict.
 #
-# Usage: scripts/review-gate.sh [--quick]
+# Usage: scripts/review-gate.sh [--fast | --quick | --playback]
 #   --quick skips the ROM gate runs (minutes), keeping tests + firewall.
+#   --playback runs only the local ROM-free capture, grading and pacing tests.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 [ -f .claude/local.env ] && source .claude/local.env
@@ -25,6 +26,31 @@ esac
 status=0
 fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; status=1; }
 pass() { printf '  \033[32mok\033[0m   %s\n' "$1"; }
+
+echo "== native playback regression tools"
+for suite in scripts/test-capture-wm2000-widescreen.py \
+             scripts/test-check-wm2000-widescreen.py \
+             scripts/test-check-wm2000-playback.py \
+             scripts/test-compare-wm2000-boot.py \
+             tools/test_summarize_wm2000_pump_census.py \
+             tools/test_summarize_wm2000_worker_state.py \
+             tools/test_summarize_xctrace_display_frames.py \
+             tools/test_check_wm2000_motion_sampling.py; do
+    if python3 "$suite" -q; then
+        pass "$suite"
+    else
+        fail "$suite"
+    fi
+done
+if [ "${1:-}" = "--playback" ]; then
+    exit "$status"
+fi
+
+if python3 scripts/test-native-emit.py -q; then
+    pass "whole-ROM emission cache"
+else
+    fail "whole-ROM emission cache"
+fi
 
 echo "== fn64-discover tests"
 # nextest colorizes its summary, so strip escapes before matching -- the

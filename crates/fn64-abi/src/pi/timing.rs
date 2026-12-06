@@ -171,6 +171,10 @@ pub(crate) fn read_raw_mmio_word(vaddr: u64) -> Option<u32> {
 }
 
 pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
+    let offset = RdramAddr::from_gpr(vaddr).offset();
+    if offset < fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32 {
+        return false;
+    }
     if crate::boot_probe_enabled() {
         let low = vaddr as u32;
         if (VI_MMIO_BASE..VI_MMIO_END).contains(&low) {
@@ -196,7 +200,6 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
     if write_live_device_mmio(vaddr, value) {
         return true;
     }
-    let offset = RdramAddr::from_gpr(vaddr).offset();
     if !fn64_runtime::is_mmio_offset(offset) {
         return false;
     }

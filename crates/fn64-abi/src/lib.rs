@@ -88,9 +88,9 @@ use fn64_audio::AudioBackend;
 // The backend seam is three traits plus their blanket composition. `FullBackend`
 // is what this crate stores and dispatches through; the other three are named by
 // submodules and test backends that reach them via `use super::*`.
+pub use fn64_render::{ActiveRenderGraphicsApi, RenderBackendEvidence, UcodeId};
 #[allow(unused_imports)]
 use fn64_render::{FullBackend, RawDpcBackend, RenderBackend, SettingsSink};
-pub use fn64_render::{ActiveRenderGraphicsApi, RenderBackendEvidence, UcodeId};
 use fn64_runtime::{
     Cycles, DeviceFabric, DeviceFault, DeviceNotification, DmaDirection, Executor, ExternalEvent,
     FixedPiTiming, InMemoryRom, Mesg, MmioAddr, OsTaskHeader, PiDma, PiDmaError, PiDmaRequest,
@@ -2596,10 +2596,10 @@ mod host;
 mod mesgqueue;
 mod pfs;
 mod pi;
-mod rdram_view;
 /// `FN64_PROFILE=1`: one gate that arms every constituent channel and emits one
 /// authoritative report. Composes the existing gates; does not replace them.
 pub mod profile;
+mod rdram_view;
 mod save;
 mod session_phase_census;
 mod si;

@@ -150,23 +150,6 @@ fn i64_mul_i32_u32(a: i32, b: u32) -> I64 {
     return magnitude;
 }
 
-fn i64_mul_i32_wide(value: I64, factor: i32) -> I64 {
-    let value_negative = value.hi < 0;
-    let factor_negative = factor < 0;
-    var magnitude_value = value;
-    if value_negative {
-        magnitude_value = i64_neg(value);
-    }
-    let magnitude_factor = select(u32(factor), ~u32(factor) + 1u, factor_negative);
-    let low_product = unsigned_mul_32(magnitude_value.lo, magnitude_factor);
-    let high = u32(magnitude_value.hi) * magnitude_factor + u32(low_product.hi);
-    let magnitude = I64(low_product.lo, bitcast<i32>(high));
-    if value_negative != factor_negative {
-        return i64_neg(magnitude);
-    }
-    return magnitude;
-}
-
 // `b = b.hi * 2^32 + b.lo`. Splitting on that identity keeps every
 // intermediate in two words while preserving floor division for negatives.
 fn i64_mul_i32_i64_floor_q16(a: i32, b: I64) -> I64 {
@@ -181,21 +164,41 @@ fn evaluate_plane(plane: AttributePlane, delta_y_eighth: i32, delta_x_q16: I64) 
     return i64_add(i64_add(i64_from_i32(plane.base), edge_term), x_term);
 }
 
-fn i64_to_f32(value: I64) -> f32 {
-    if value.hi < 0 {
-        let magnitude = i64_neg(value);
-        return -(f32(u32(magnitude.hi)) * 4294967296.0 + f32(magnitude.lo));
-    }
-    return f32(u32(value.hi)) * 4294967296.0 + f32(value.lo);
+// raw_dpc::triangle_span::AttributeSpanRow, from paraLLEl-RDP span setup.
+struct ColorSpan {
+    y_delta: i32,
+    x_delta: i32,
+    x_fraction: i32,
+    do_offset: bool,
 }
 
-fn shade_channel(value: I64) -> f32 {
-    // `execute_raw_triangle` converts its Q16.16 shade plane with
-    // `div_euclid(65536)` before clamping to an RGBA8 channel. Preserve
-    // that integer boundary instead of leaking the fractional plane bits
-    // into the float combiner.
-    let whole = bitcast<i32>(i64_floor_div_65536(value).lo);
-    return f32(clamp(whole, 0, 255)) / 255.0;
+fn color_span(triangle: TriangleEdges, x: u32, y: u32) -> ColorSpan {
+    let y_delta = i32(y) - (triangle.yh >> 2u);
+    let slope = triangle.dxhdy >> 3u;
+    let do_offset = (triangle.left_major != 0u) == (triangle.dxhdy < 0);
+    let xh_half = (triangle.xh >> 1u) + y_delta * (slope << 2u)
+        + select(0, 3 * slope, do_offset);
+    return ColorSpan(y_delta, i32(x) - (xh_half >> 15u), (xh_half >> 7u) & 255, do_offset);
+}
+
+fn span_value(span: ColorSpan, plane: AttributePlane) -> i32 {
+    let de_high = plane.de & ~511;
+    let dy_high = plane.dy & ~511;
+    let correction = select(0, de_high - (de_high >> 2u) - dy_high + (dy_high >> 2u), span.do_offset);
+    let row_base = (plane.base + plane.de * span.y_delta) & ~511;
+    let latched = (row_base + correction - span.x_fraction * ((plane.dx >> 8u) & ~1)) & ~1023;
+    return latched + (plane.dx & ~31) * span.x_delta;
+}
+
+fn shade_channel(span: ColorSpan, plane: AttributePlane, first_bit: u32) -> f32 {
+    let y_offset = i32(first_bit >> 1u);
+    let x_offset = i32((first_bit & 1u) << 1u) + (y_offset & 1);
+    let sum = ((span_value(span, plane) >> 14u) << 2u)
+        + x_offset * (plane.dx >> 14u) + y_offset * (plane.dy >> 14u);
+    let snapped_i16 = (sum << 16u) >> 16u;
+    let biased = (snapped_i16 >> 4u) - 128;
+    let signed_nine = (biased << 23u) >> 23u;
+    return f32(clamp(signed_nine + 128, 0, 255)) / 255.0;
 }
 
 fn i64_less(a: I64, b: I64) -> bool {
@@ -241,16 +244,22 @@ fn sample_is_covered(line: SampleLine, sample_x: I64) -> bool {
     return i64_greater_equal(sample_x, line.left) && i64_less(sample_x, line.right);
 }
 
-fn evaluate_coverage_sample(triangle: TriangleEdges, x: u32, y: u32) -> CoverageSample {
+struct CoveredSamples {
+    count: u32,
+    first_bit: u32,
+    delta_y_eighth: i32,
+    delta_x_q16: I64,
+}
+
+fn find_covered_samples(triangle: TriangleEdges, x: u32, y: u32) -> CoveredSamples {
     let sample_y_offsets = array<i32, 4>(1, 3, 5, 7);
     let high_origin_eighth = (triangle.yh & ~3) * 2;
     let yh_eighth = triangle.yh * 2;
     let yl_eighth = triangle.yl * 2;
     var count = 0u;
-    var found_sample = false;
+    var first_bit = 0u;
     var first_delta_y_eighth = 0;
     var first_delta_x_q16 = I64(0u, 0);
-    var plane_values: array<I64, 7>;
     for (var row = 0u; row < 4u; row += 1u) {
         let offset_y = sample_y_offsets[row];
         let sample_y_eighth = i32(y) * 8 + offset_y;
@@ -261,8 +270,8 @@ fn evaluate_coverage_sample(triangle: TriangleEdges, x: u32, y: u32) -> Coverage
         let line = sample_line(triangle, sample_y_eighth);
         let sample_x0 = pixel_sample_x(x, columns.x);
         if sample_is_covered(line, sample_x0) {
-            if !found_sample {
-                found_sample = true;
+            if count == 0u {
+                first_bit = 2u * row;
                 first_delta_y_eighth = sample_y_eighth - high_origin_eighth;
                 first_delta_x_q16 = i64_sub(sample_x0, line.major);
             }
@@ -270,22 +279,28 @@ fn evaluate_coverage_sample(triangle: TriangleEdges, x: u32, y: u32) -> Coverage
         }
         let sample_x1 = pixel_sample_x(x, columns.y);
         if sample_is_covered(line, sample_x1) {
-            if !found_sample {
-                found_sample = true;
+            if count == 0u {
+                first_bit = 2u * row + 1u;
                 first_delta_y_eighth = sample_y_eighth - high_origin_eighth;
                 first_delta_x_q16 = i64_sub(sample_x1, line.major);
             }
             count += 1u;
         }
     }
-    if found_sample {
+    return CoveredSamples(count, first_bit, first_delta_y_eighth, first_delta_x_q16);
+}
+
+fn evaluate_coverage_sample(triangle: TriangleEdges, x: u32, y: u32) -> CoverageSample {
+    let covered = find_covered_samples(triangle, x, y);
+    var plane_values: array<I64, 7>;
+    if covered.count != 0u {
         for (var plane = 0u; plane < 7u; plane += 1u) {
             plane_values[plane] = evaluate_plane(
-                triangle.planes[plane], first_delta_y_eighth, first_delta_x_q16
+                triangle.planes[plane], covered.delta_y_eighth, covered.delta_x_q16
             );
         }
     }
-    return CoverageSample(count, first_delta_y_eighth, first_delta_x_q16, plane_values);
+    return CoverageSample(covered.count, covered.delta_y_eighth, covered.delta_x_q16, plane_values);
 }
 
 @compute @workgroup_size(64)
@@ -450,43 +465,35 @@ fn blend_fog_program(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
     return blend_framebuffer_alpha_program(src_bytes, dst);
 }
 
-fn perspective_coordinate(numerator: I64, denominator: I64) -> i32 {
-    let numerator_f32 = i64_to_f32(numerator);
-    let denominator_f32 = i64_to_f32(denominator);
-    let ratio = materialize_f32(numerator_f32 / denominator_f32);
-    let raw = materialize_f32(ratio * 32768.0);
-    if raw != raw {
+fn perspective_coordinate(numerator: i32, denominator: i32) -> i32 {
+    if numerator == 0 {
+        return 0; // Includes 0/0, which the CPU maps to zero.
+    }
+    let negative = (numerator < 0) != (denominator < 0);
+    // The CPU converts both signed plane values to f32 before dividing.
+    // Their rounded magnitudes fit u32 even when i32::MAX rounds to 2^31.
+    let n = u32(abs(f32(numerator)));
+    let d = u32(abs(f32(denominator)));
+    if n >= d {
+        return select(32767, -32768, negative); // Also handles nonzero / 0.
+    }
+
+    // An approximate division locates the nearest integer boundary. Decide
+    // which side survives f32 rounding and truncation using exact integers.
+    let k = u32(round((f32(n) / f32(d)) * 32768.0));
+    if k == 0u {
         return 0;
     }
-    var coordinate = i32(clamp(raw, -32768.0, 32767.0));
-    // Metal may round the division/scale pair exactly onto an integer texel
-    // boundary where Rust's separately rounded f32 operations remain one
-    // ULP below it. Only arbitrate that exact-boundary case, using the same
-    // already-rounded f32 operands as the CPU before cross multiplication.
-    if raw == f32(coordinate)
-        && abs(numerator_f32) <= 2147483520.0
-        && abs(denominator_f32) <= 2147483520.0
-        && denominator_f32 != 0.0
-    {
-        let rounded_numerator = i32(numerator_f32);
-        let rounded_denominator = i32(denominator_f32);
-        let scaled = i64_mul_i32(rounded_numerator, 32768);
-        let boundary = i64_mul_i32_wide(i64_from_i32(rounded_denominator), coordinate);
-        let rational_is_below = select(
-            i64_less(boundary, scaled),
-            i64_less(scaled, boundary),
-            rounded_denominator > 0,
-        );
-        if coordinate > 0 && rational_is_below {
-            coordinate -= 1;
-        } else if coordinate < 0
-            && !rational_is_below
-            && (i64_less(boundary, scaled) || i64_less(scaled, boundary))
-        {
-            coordinate += 1;
-        }
-    }
-    return coordinate;
+    let scaled = I64(n << 15u, i32(n >> 17u));
+    let deficit = i64_sub(unsigned_mul_32(k, d), scaled);
+    // The f32 below k has spacing 2^(ceil(log2(k)) - 24), including at
+    // powers of two. Its midpoint with k rounds to k (even significand).
+    // Subtract one only when k*d - n*32768 exceeds d times that half-spacing.
+    let ceil_log2 = 32u - countLeadingZeros(k - 1u);
+    let half_spacing_times_d = d >> (25u - ceil_log2);
+    let below_midpoint = i64_less(I64(half_spacing_times_d, 0), deficit);
+    let magnitude = i32(k - u32(below_midpoint));
+    return select(min(magnitude, 32767), -magnitude, negative);
 }
 
 struct ColorPixelResult {
@@ -510,12 +517,14 @@ fn execute_hot_color_pixel(
             triangle_index = color_work_triangle_indices[triangle_index];
         }
         let triangle = triangles[triangle_index];
-        let raster = evaluate_coverage_sample(triangle, x, y);
-        if raster.coverage == 0u {
+        let covered = find_covered_samples(triangle, x, y);
+        if covered.count == 0u {
             continue;
         }
-        let raw_s = perspective_coordinate(raster.plane_values[4], raster.plane_values[6]);
-        let raw_t = perspective_coordinate(raster.plane_values[5], raster.plane_values[6]);
+        let span = color_span(triangle, x, y);
+        let w = span_value(span, triangle.planes[6]);
+        let raw_s = perspective_coordinate(span_value(span, triangle.planes[4]), w);
+        let raw_t = perspective_coordinate(span_value(span, triangle.planes[5]), w);
         tmem_state_index = triangle.tmem_state_index;
         let texel = sample_committed_rgba16_point_bound(raw_s, raw_t);
         if texel.status != TMEM_SAMPLE_STATUS_OK {
@@ -529,10 +538,10 @@ fn execute_hot_color_pixel(
         inputs.tex_val1 = texel.color;
         inputs.prim_color = packed_rgba8(triangle.prim_rgba8);
         inputs.shade_color = vec4<f32>(
-            shade_channel(raster.plane_values[0]),
-            shade_channel(raster.plane_values[1]),
-            shade_channel(raster.plane_values[2]),
-            shade_channel(raster.plane_values[3]),
+            shade_channel(span, triangle.planes[0], covered.first_bit),
+            shade_channel(span, triangle.planes[1], covered.first_bit),
+            shade_channel(span, triangle.planes[2], covered.first_bit),
+            shade_channel(span, triangle.planes[3], covered.first_bit),
         );
         inputs.env_color = packed_rgba8(triangle.env_rgba8);
         inputs.key_center = vec3<f32>(0.0);

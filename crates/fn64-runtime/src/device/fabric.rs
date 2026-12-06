@@ -909,6 +909,11 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
 
     /// Complete the command-fetch DMA once a raw-DPC worker owns immutable
     /// inputs. The terminal commit still owns END_VALID and CMD_BUSY.
+    ///
+    /// Command DMA advances CURRENT to END as it ingests the range (*RSP
+    /// Programmer's Guide*, "RDP command buffer operation", p. 100), so a
+    /// finished fetch publishes CURRENT == END. Leaving CURRENT at START would
+    /// expose DMA idle with nothing ingested.
     pub fn complete_dpc_dma_after_worker_handoff(&mut self, token: u64) -> Result<(), DeviceFault> {
         let pending = self
             .pending_dpc
@@ -921,6 +926,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             });
         }
         pending.dma_completed_early = true;
+        self.dpc.current = pending.submission.end;
         self.dpc.status &= !DPC_STATUS_DMA_BUSY;
         Ok(())
     }

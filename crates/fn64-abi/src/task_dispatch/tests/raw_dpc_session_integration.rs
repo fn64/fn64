@@ -6244,3 +6244,4 @@ fn a_trimmed_wm2000_packet_fails_the_census_identity_control() {
 }
 
 mod audio_priority_join;
+mod xbus_fetch_fence;

@@ -99,11 +99,11 @@ struct Demo {
     presenter: Option<Presenter>,
     frame_presenter: Option<crate::zoom_fill::FramePresenter>,
     overlay: Overlay,
+    settings_only: bool,
     /// The settings the overlay edits. Real `InputConfig`, so the demo
     /// exercises the production settings UI rather than a mock panel.
     config: InputConfig,
-    /// Throwaway video settings: exercise the live checkbox without touching
-    /// the user's video.toml.
+    /// Standalone settings load the saved preferences. Demo preferences are transient.
     video: crate::video_config::VideoConfig,
     /// The overlay's rebind UI reads live pad state; empty without a
     /// controller, which is a valid state rather than a special demo case.
@@ -125,7 +125,11 @@ impl ApplicationHandler for Demo {
         // window geometry so a layout problem seen here is a real one there.
         let size = LogicalSize::new((FB_WIDTH * 2) as f64, (FB_HEIGHT * 2) as f64);
         let attrs = Window::default_attributes()
-            .with_title("fn64 -- UI demo (no game linked)")
+            .with_title(if self.settings_only {
+                "fn64 Settings"
+            } else {
+                "fn64 -- UI demo (no game linked)"
+            })
             .with_window_icon(Some(crate::app_identity::window_icon()))
             .with_inner_size(size)
             .with_min_inner_size(LogicalSize::new(FB_WIDTH as f64, FB_HEIGHT as f64));
@@ -160,7 +164,7 @@ impl ApplicationHandler for Demo {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if let Some(window) = self.window.as_ref() {
             self.overlay
-                .on_window_event(&event, window.scale_factor() as f32);
+                .on_window_event(&event, window.scale_factor() as f32, false);
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -182,6 +186,18 @@ impl ApplicationHandler for Demo {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
+                if self.settings_only && self.overlay.open {
+                    let tab = match code {
+                        KeyCode::F1 => Some(crate::overlay::Tab::Input),
+                        KeyCode::F2 => Some(crate::overlay::Tab::Video),
+                        KeyCode::F3 => Some(crate::overlay::Tab::Audio),
+                        _ => None,
+                    };
+                    if let Some(tab) = tab {
+                        self.overlay.select_tab(tab);
+                        return;
+                    }
+                }
                 if code == KeyCode::F1 {
                     self.overlay.toggle();
                     println!(
@@ -234,19 +250,15 @@ impl ApplicationHandler for Demo {
                     )
                 });
                 let render_result = if self.overlay.open {
-                    let window = self.window.as_ref().expect("window exists with a presenter");
-                    let size = window.inner_size();
-                    // Throwaway, non-persisting: the demo must not write the
-                    // user's real video.toml (same reason its InputConfig has
-                    // persist=false). The value lives on Demo so zoom-fill
-                    // remains selected after the overlay closes.
-                    let mut video = &mut self.video;
+                    let window = self
+                        .window
+                        .as_ref()
+                        .expect("window exists with a presenter");
                     self.overlay.render_over(
                         self.presenter.as_mut().expect("checked above"),
-                        (size.width.max(1), size.height.max(1)),
-                        window.scale_factor() as f32,
+                        window,
                         &mut self.config,
-                        &mut video,
+                        &mut self.video,
                         &self.gamepads,
                         // The demo drives a synthetic field with no render
                         // backend and no pump, so it has no stack to report
@@ -255,23 +267,29 @@ impl ApplicationHandler for Demo {
                         frame_presenter,
                     )
                 } else {
-                    let window = self.window.as_ref().expect("window exists with a presenter");
+                    let window = self
+                        .window
+                        .as_ref()
+                        .expect("window exists with a presenter");
                     let size = window.inner_size();
                     frame_presenter.render(
                         self.presenter.as_mut().expect("checked above"),
                         (size.width.max(1), size.height.max(1)),
-                        self.video.zoom_fill,
+                        &self.video,
                     )
                 };
-                if let Err(e) = render_result {
-                    eprintln!("[fn64-demo] render error: {e}");
-                    event_loop.exit();
-                    return;
-                }
+                let outcome = match render_result {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        eprintln!("[fn64-demo] render error: {error}");
+                        event_loop.exit();
+                        return;
+                    }
+                };
                 self.frame += 1;
                 // Periodic proof-of-life: a window that opens but never
                 // presents is the exact failure this demo exists to catch.
-                if self.frame == 1 || self.frame.is_multiple_of(60) {
+                if outcome.submitted() && (self.frame == 1 || self.frame.is_multiple_of(60)) {
                     println!("[fn64-demo] presented frame {}", self.frame);
                 }
                 if let Some(max) = self.max_frames {
@@ -289,7 +307,11 @@ impl ApplicationHandler for Demo {
     /// `about_to_wait`). Re-requesting from inside `RedrawRequested` alone
     /// never starts: nothing asks for the FIRST frame, so the window opens and
     /// stays blank.
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.settings_only && !self.overlay.open {
+            event_loop.exit();
+            return;
+        }
         // gilrs only advances its state when its queue is drained, so the
         // overlay's pad-rebind capture needs this even with no pad attached.
         self.gamepads.poll();
@@ -317,8 +339,14 @@ pub fn run(knobs: &crate::cli::Knobs) {
     let max_frames = knobs.diagnostics.demo_frames;
     let zoom_fill = knobs.diagnostics.demo_zoom_fill;
 
-    println!("[fn64-demo] content-free UI demo: synthetic framebuffer, no ROM, no recompilation.");
-    println!("[fn64-demo] F1 = settings overlay, Escape = close it, window close = quit.");
+    if knobs.settings {
+        println!("[fn64-shell] settings editor");
+    } else {
+        println!(
+            "[fn64-demo] content-free UI demo: synthetic framebuffer, no ROM, no recompilation."
+        );
+        println!("[fn64-demo] F1 = settings overlay, Escape = close it, window close = quit.");
+    }
     if let Some(n) = max_frames {
         println!("[fn64-demo] will exit after {n} frames (FN64_DEMO_FRAMES)");
     }
@@ -339,20 +367,33 @@ pub fn run(knobs: &crate::cli::Knobs) {
         window: None,
         presenter: None,
         frame_presenter: None,
-        overlay: Overlay::new(),
-        // Default rather than `InputConfig::load()` so the demo does not READ
-        // the user's bindings, and `persist: false` so it cannot WRITE them:
-        // the overlay calls `config.save()` whenever a widget marks the config
-        // dirty (dragging the deadzone slider does), which would otherwise
-        // serialize these shipped defaults over a real `input.toml`.
-        config: InputConfig {
-            persist: false,
-            ..InputConfig::default()
+        settings_only: knobs.settings,
+        overlay: {
+            let mut overlay = Overlay::new();
+            if knobs.settings {
+                overlay.open = true;
+                overlay.select_tab(crate::overlay::Tab::Video);
+            }
+            overlay
         },
-        video: crate::video_config::VideoConfig {
-            zoom_fill,
-            persist: false,
-            ..crate::video_config::VideoConfig::default()
+        config: if knobs.settings {
+            InputConfig::load()
+        } else {
+            InputConfig {
+                persist: false,
+                ..InputConfig::default()
+            }
+        },
+        video: if knobs.settings {
+            let mut video = crate::video_config::VideoConfig::load(None);
+            video.hud_override = knobs.video.hud;
+            video
+        } else {
+            crate::video_config::VideoConfig {
+                zoom_fill,
+                persist: false,
+                ..crate::video_config::VideoConfig::default()
+            }
         },
         gamepads: Gamepads::new(),
         rdram: vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE],

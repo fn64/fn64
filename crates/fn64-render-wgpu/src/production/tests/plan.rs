@@ -4,6 +4,345 @@
 
 use super::*;
 
+#[test]
+fn geometry_admits_a_complete_clear_before_the_first_draw_but_refuses_texture_feedback() {
+    let (mut backend, session) = WgpuBackend::try_new().unwrap();
+    backend
+        .rdp_state
+        .set_color_target_height(FILL_TARGET_HEIGHT);
+    let last_x = FILL_TARGET_WIDTH - 1;
+    let last_y = FILL_TARGET_HEIGHT - 1;
+    let clear = [
+        set_color_image_rgba16(),
+        fill_cycle_other_mode(0),
+        set_fill_color(0x07c1003e),
+        fill_rectangle(0, 0, last_x, 3),
+    ]
+    .concat();
+    let admits = |words: Vec<u32>| {
+        let (_, _, _, geometry) = plan_raw_dpc_inner(
+            &backend.coordinator,
+            &backend.rdp_state,
+            session.plan_request(capture(words)),
+            Some((1, FILL_TARGET_HEIGHT)),
+            #[cfg(feature = "host-gpu-tests")]
+            None,
+        )
+        .unwrap();
+        geometry.unwrap().draws()
+    };
+    let complete = [clear.clone(), fill_rectangle(0, 4, last_x, last_y).to_vec()].concat();
+    let draw = flat_triangle_packet_words();
+    assert!(admits([complete.clone(), draw.clone()].concat()));
+    assert!(!admits(
+        [
+            clear.clone(),
+            fill_rectangle(0, 5, last_x, last_y).to_vec(),
+            draw.clone()
+        ]
+        .concat()
+    ));
+    assert!(!admits(
+        [
+            clear,
+            set_fill_color(0xffffffff).to_vec(),
+            fill_rectangle(0, 4, last_x, last_y).to_vec(),
+            draw.clone()
+        ]
+        .concat()
+    ));
+    assert!(!admits(
+        [
+            complete.clone(),
+            draw.clone(),
+            fill_cycle_other_mode(0).to_vec(),
+            fill_rectangle(0, 0, last_x, last_y).to_vec()
+        ]
+        .concat()
+    ));
+    for (source, expected) in [(0x200, true), (FILL_TARGET_ADDRESS, false)] {
+        let texture = [
+            set_texture_image(0, 2, 8, source),
+            set_tile(7, 2, 0),
+            load_sync(),
+            [word(LOAD_BLOCK, 0), 7 << 24 | 3 << 12 | 0x0800],
+        ]
+        .concat();
+        assert_eq!(
+            admits([complete.clone(), texture, draw.clone()].concat()),
+            expected
+        );
+    }
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn required_host_geometry_replay_samples_guest_edges_and_shade_at_each_resolution() {
+    let gradient = crate::rdp_harness::Tri::flat()
+        .left_major()
+        .rows(0..8)
+        .ym_row(0)
+        .edges(0.0, 8.0)
+        .slopes(0.0, -1.0)
+        .shade(
+            [0, 0, 64 << 16, 255 << 16],
+            [16 << 16, 0, 0, 0],
+            [0, 16 << 16, 0, 0],
+            [0, 16 << 16, 0, 0],
+        );
+    let (lo, hi) = crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_SHADE);
+    let mut words = Vec::new();
+    let target = [word(SET_COLOR_IMAGE, (2 << 19) | 7), FILL_TARGET_ADDRESS];
+    words.extend(target);
+    words.extend(set_other_mode(0, 0));
+    words.extend(set_combine(lo, hi));
+    words.extend(gradient.words());
+
+    let mut native_writes = None;
+    for scale in [1, 2, 4] {
+        let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+        backend
+            .create_inner(&test_render_config())
+            .expect("required host GPU");
+        if scale == 1 {
+            let adapter = backend.triangle_pipeline_for_test().adapter_info();
+            eprintln!(
+                "geometry replay adapter={} backend={:?}",
+                adapter.name, adapter.backend
+            );
+        }
+        let seed = [
+            fill_cycle_other_mode(0),
+            target,
+            set_fill_color(0),
+            fill_rectangle(0, 0, 7, 7),
+        ]
+        .concat();
+        publish_one_fill(&mut backend, &mut session, seed);
+        backend.enable_geometry_replay(scale).unwrap();
+        let planned = plan_with_no_reads(&mut backend, &session, words.clone());
+        let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+        let submission = bound.submission();
+        let _prepared = backend.execute_raw_dpc(bound).unwrap();
+        let writes = (
+            backend.staged_guest_render_target_writes(submission),
+            backend.committed_guest_render_target_bytes(submission),
+        );
+        assert!(!writes.1.is_empty());
+        if let Some(native) = &native_writes {
+            assert_eq!(&writes, native);
+        } else {
+            native_writes = Some(writes);
+        }
+        let output = backend.last_triangle_draw().unwrap();
+        let side = 8 * scale;
+        assert_eq!((output.extent.width, output.extent.height), (side, side));
+        for y in 0..side {
+            for x in 0..side {
+                let i = ((y * side + x) * 4) as usize;
+                let rgba = &output.color_rgba8[i..i + 4];
+                // The half-open hypotenuse is x+y=8 in guest space.
+                if x + y + 1 < side {
+                    let red = (16 * x + 8) / scale;
+                    let green = (16 * y + 8) / scale;
+                    assert_eq!(
+                        rgba,
+                        [red as u8, green as u8, 64, 255],
+                        "{scale}x sample ({x},{y})"
+                    );
+                } else if x + y + 1 > side {
+                    assert_eq!(rgba, [0, 0, 0, 0], "{scale}x outside ({x},{y})");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn required_host_geometry_span_preserves_seed_and_prior_packet_and_refuses_rebinds() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.create_inner(&test_render_config()).unwrap();
+    let target = [word(SET_COLOR_IMAGE, (2 << 19) | 7), FILL_TARGET_ADDRESS];
+    publish_one_fill(
+        &mut backend,
+        &mut session,
+        [
+            fill_cycle_other_mode(0),
+            target,
+            set_fill_color(0x07c107c1),
+            fill_rectangle(0, 0, 7, 7),
+        ]
+        .concat(),
+    );
+    let mut memory = vec![0; LAYOUT_BYTES as usize];
+    let seed = [0x07, 0xc1].repeat(64);
+    fn64_runtime::RdramViewMut::from_storage(&mut memory).write_logical_bytes(
+        fn64_runtime::RdramAddr::from_offset(FILL_TARGET_ADDRESS),
+        &seed,
+    );
+    backend
+        .enable_geometry_span(2, fn64_runtime::RdramView::from_storage(&memory))
+        .unwrap();
+    for (x, color) in [(0.0, 0xff0000ff), (4.0, 0x0000ffff)] {
+        let (lo, hi) = crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+        let mut words = [
+            set_other_mode(0, 0),
+            set_combine(lo, hi),
+            set_prim_color(0, 0, color),
+        ]
+        .concat();
+        words.extend(
+            crate::rdp_harness::Tri::flat()
+                .left_major()
+                .rows(0..4)
+                .ym_row(0)
+                .edges(x, x + 4.0)
+                .slopes(0.0, -1.0)
+                .words(),
+        );
+        publish_one_fill(&mut backend, &mut session, words);
+    }
+    let out = backend.last_triangle_draw().unwrap();
+    let pixel = |x: usize, y: usize| &out.color_rgba8[(y * 16 + x) * 4..(y * 16 + x + 1) * 4];
+    assert_eq!(pixel(1, 1), [255, 0, 0, 255]);
+    assert_eq!(pixel(9, 1), [0, 0, 255, 255]);
+    assert_eq!(pixel(15, 15), [0, 255, 0, 255]);
+    assert_eq!(backend.geometry_span_draws(), 2);
+    // The final binding returns to the original target; checking only the
+    // terminal state would silently admit the mid-packet switch.
+    for (words, reason) in [
+        (
+            vec![target[0], FILL_TARGET_ADDRESS + 128, target[0], target[1]],
+            "color target rebind",
+        ),
+        (
+            [fill_cycle_other_mode(0), fill_rectangle(0, 0, 7, 7)].concat(),
+            "fill or clear",
+        ),
+        (
+            vec![word(0x3e, 0), FILL_TARGET_ADDRESS + 128],
+            "depth image binding",
+        ),
+    ] {
+        let err = backend
+            .plan_raw_dpc(session.plan_request(capture(words)))
+            .err()
+            .expect("must refuse unsupported changes");
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn required_host_geometry_span_raw_triangle_uvs_select_the_same_texel_as_native_planes() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.create_inner(&test_render_config()).unwrap();
+    load_and_publish_fixture_texture(&mut backend, &mut session);
+    let target = [word(SET_COLOR_IMAGE, (2 << 19) | 7), FILL_TARGET_ADDRESS];
+    publish_one_fill(
+        &mut backend,
+        &mut session,
+        [
+            fill_cycle_other_mode(0),
+            target,
+            set_fill_color(0),
+            fill_rectangle(0, 0, 7, 7),
+        ]
+        .concat(),
+    );
+    let memory = vec![0; LAYOUT_BYTES as usize];
+    backend
+        .enable_geometry_span(1, fn64_runtime::RdramView::from_storage(&memory))
+        .unwrap();
+    let expected = cpu_oracle_sample(backend.physical_tmem(), 32, 0);
+    assert_eq!(expected, [0, 255, 0, 255]);
+    // Both wire inputs express S=1 texel, T=0. Passing the decoded
+    // vertex straight to the S10.5 sampler selects the first (red) texel.
+    for (mode, s) in [(1 << 19, 1 << 10), (0, 32 << 16)] {
+        let (lo, hi) = crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_TEXEL0);
+        let mut words = [
+            crate::wire_words::set_other_mode_bits(0, mode, 0),
+            set_combine(lo, hi),
+        ]
+        .concat();
+        words.extend(
+            crate::rdp_harness::Tri::flat()
+                .left_major()
+                .rows(0..8)
+                .ym_row(0)
+                .edges(0.0, 8.0)
+                .slopes(0.0, -1.0)
+                .texture_planes([s, 0, 1 << 20, 0], [0; 4], [0; 4], [0; 4])
+                .words(),
+        );
+        publish_one_fill(&mut backend, &mut session, words);
+        assert_eq!(
+            &backend.last_triangle_draw().unwrap().color_rgba8[36..40],
+            &expected
+        );
+    }
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn required_host_geometry_span_samples_rectangle_in_texels_and_at_point_filter() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.create_inner(&test_render_config()).unwrap();
+    load_and_publish_fixture_texture(&mut backend, &mut session);
+    publish_one_fill(
+        &mut backend,
+        &mut session,
+        [
+            fill_cycle_other_mode(0),
+            [word(SET_COLOR_IMAGE, (2 << 19) | 7), FILL_TARGET_ADDRESS],
+            set_fill_color(0),
+            fill_rectangle(0, 0, 7, 7),
+        ]
+        .concat(),
+    );
+    let memory = vec![0; LAYOUT_BYTES as usize];
+    let (lo, hi) = crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_TEXEL0);
+    let mut rectangle = texrect_words(TEXRECT, 0);
+    // Begin at S=0.75 texel and advance half a texel per guest pixel. The first
+    // native pixel must stay red; sampling at its center crosses into green.
+    rectangle[2] = 24 << 16;
+    rectangle[3] = 512 << 16;
+    let words = [set_other_mode(0, 0), set_combine(lo, hi)].concat();
+    for scale in [1, 2, 4] {
+        backend
+            .enable_geometry_span(scale, fn64_runtime::RdramView::from_storage(&memory))
+            .unwrap();
+        let mut packet = words.clone();
+        packet.extend(rectangle);
+        publish_one_fill(&mut backend, &mut session, packet);
+        let output = backend.last_triangle_draw().unwrap();
+        let pixel = |x: u32| {
+            let offset = ((3 * scale * output.extent.width + x) * 4) as usize;
+            &output.color_rgba8[offset..offset + 4]
+        };
+        assert_eq!(pixel(2 * scale), [255, 0, 0, 255]);
+        assert_eq!(pixel(3 * scale), [0, 255, 0, 255]);
+        if scale > 1 {
+            assert_eq!(pixel(2 * scale + scale / 2), [0, 255, 0, 255]);
+        }
+        assert_eq!(pixel(scale), [0, 0, 0, 255]);
+    }
+    let mut unsupported = [
+        crate::wire_words::set_other_mode_bits(0, 2 << 12, 0),
+        set_combine(lo, hi),
+    ]
+    .concat();
+    unsupported.extend(rectangle);
+    let error = backend
+        .plan_raw_dpc(session.plan_request(capture(unsupported)))
+        .err()
+        .unwrap();
+    assert!(error
+        .to_string()
+        .contains("texture rectangle requires one-cycle point sampling"));
+}
+
 /// End-to-end: plan -> execute -> commit zero guest writes -> seal ->
 /// publish, driven entirely through `WgpuBackend`'s `RenderBackend`
 /// methods (`plan_raw_dpc`/`execute_raw_dpc`/`publish_raw_dpc`) plus the
@@ -61,9 +400,7 @@ fn mixed_load_and_triangle_plan_uses_the_real_successor_route_not_preserving() {
     match backend.create_inner(&test_render_config()) {
         Ok(()) => {}
         Err(WgpuCreateError::NoAdapter(no_adapter)) => {
-            panic!(
-                "required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}"
-            );
+            panic!("required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}");
         }
         Err(other) => panic!("create() failed for an unexpected reason: {other}"),
     }
@@ -112,9 +449,7 @@ fn triangle_only_plan_completes_via_preserving_physical_and_never_flips_the_slot
     match backend.create_inner(&test_render_config()) {
         Ok(()) => {}
         Err(WgpuCreateError::NoAdapter(no_adapter)) => {
-            panic!(
-                "required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}"
-            );
+            panic!("required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}");
         }
         Err(other) => panic!("create() failed for an unexpected reason: {other}"),
     }
@@ -167,9 +502,7 @@ fn wgpu_backend_draws_a_real_admitted_triangle_matching_the_combiner_oracle() {
     match backend.create_inner(&test_render_config()) {
         Ok(()) => {}
         Err(WgpuCreateError::NoAdapter(no_adapter)) => {
-            panic!(
-                "required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}"
-            );
+            panic!("required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}");
         }
         Err(other) => panic!("create() failed for an unexpected reason: {other}"),
     }
@@ -233,9 +566,9 @@ fn wgpu_backend_draws_a_real_admitted_triangle_matching_the_combiner_oracle() {
         .execute_raw_dpc(bound)
         .expect("the fixture stays inside the admitted state+triangle subset");
 
-    let output = backend.last_triangle_draw().expect(
-        "a successful triangle-bearing execute_raw_dpc must populate last_triangle_draw",
-    );
+    let output = backend
+        .last_triangle_draw()
+        .expect("a successful triangle-bearing execute_raw_dpc must populate last_triangle_draw");
 
     // Known-covered pixel, flat shade -> every covered pixel has the
     // same combiner output, no barycentric interpolation needed.
@@ -272,8 +605,7 @@ fn wgpu_backend_draws_a_real_admitted_triangle_matching_the_combiner_oracle() {
             prim_color_wire,
         ),
     );
-    let (expected_color, _alpha_compare) =
-        crate::combiner::run_one_cycle(combine_params, inputs);
+    let (expected_color, _alpha_compare) = crate::combiner::run_one_cycle(combine_params, inputs);
     let expected_u8 = expected_color.map(|component| (component * 255.0).round() as u8);
 
     let pixel_index = (output.extent.width + 1) as usize * 4;
@@ -323,9 +655,7 @@ fn wgpu_backend_draws_a_real_texture_rectangle_at_its_own_wire_position() {
     match backend.create_inner(&test_render_config()) {
         Ok(()) => {}
         Err(WgpuCreateError::NoAdapter(no_adapter)) => {
-            panic!(
-                "required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}"
-            );
+            panic!("required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}");
         }
         Err(other) => panic!("create() failed for an unexpected reason: {other}"),
     }
@@ -424,9 +754,7 @@ fn wgpu_backend_draws_a_real_texture_rectangle_flip_at_the_same_wire_position() 
     match backend.create_inner(&test_render_config()) {
         Ok(()) => {}
         Err(WgpuCreateError::NoAdapter(no_adapter)) => {
-            panic!(
-                "required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}"
-            );
+            panic!("required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}");
         }
         Err(other) => panic!("create() failed for an unexpected reason: {other}"),
     }
@@ -678,9 +1006,7 @@ fn required_host_textured_triangle_wgsl_sampling_matches_the_cpu_tmem_oracle() {
     match backend.create_inner(&test_render_config()) {
         Ok(()) => {}
         Err(WgpuCreateError::NoAdapter(no_adapter)) => {
-            panic!(
-                "required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}"
-            );
+            panic!("required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}");
         }
         Err(other) => panic!("create() failed for an unexpected reason: {other}"),
     }
@@ -839,7 +1165,7 @@ fn required_host_textured_triangle_wgsl_sampling_matches_the_cpu_tmem_oracle() {
     let output = renderer
         .submit_admitted_triangle(
             vertices,
-            OtherMode::from_wire(0, 0),
+            OtherMode::from_wire(2 << 12, 0),
             combine_params,
             raster_params,
             TriangleTargetExtent {
@@ -928,9 +1254,7 @@ fn required_host_negative_uv_floors_toward_negative_infinity_not_truncation() {
     match backend.create_inner(&test_render_config()) {
         Ok(()) => {}
         Err(WgpuCreateError::NoAdapter(no_adapter)) => {
-            panic!(
-                "required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}"
-            );
+            panic!("required host GPU evidence unavailable: typed no-adapter for {no_adapter:?}");
         }
         Err(other) => panic!("create() failed for an unexpected reason: {other}"),
     }
@@ -1049,7 +1373,7 @@ fn required_host_negative_uv_floors_toward_negative_infinity_not_truncation() {
     let output = renderer
         .submit_admitted_triangle(
             vertices,
-            OtherMode::from_wire(0, 0),
+            OtherMode::from_wire(2 << 12, 0),
             combine_params,
             raster_params,
             TriangleTargetExtent {
@@ -1740,8 +2064,7 @@ fn plan_raw_dpc_carries_durable_rdp_state_across_submissions() {
         .expect("second submission plans cleanly against the carried-forward state");
     let epoch_after_second = backend.rdp_state().tmem().tile(tile).last_load_epoch();
     assert!(
-        epoch_after_second.map(|epoch| epoch.get())
-            > epoch_after_first.map(|epoch| epoch.get()),
+        epoch_after_second.map(|epoch| epoch.get()) > epoch_after_first.map(|epoch| epoch.get()),
         "a second submission's load epoch ({epoch_after_second:?}) must strictly advance \
          past the first submission's ({epoch_after_first:?}) -- if durable state had reset \
          to default between submissions, both would report the same first epoch"
@@ -1851,8 +2174,7 @@ fn plan_raw_dpc_plans_a_texrect_against_a_color_image_an_earlier_submission_stag
     let render_target_writes = against_durable
         .iter()
         .filter(|access| {
-            access.purpose() == AccessPurpose::RenderTarget
-                && access.mode() == AccessMode::Write
+            access.purpose() == AccessPurpose::RenderTarget && access.mode() == AccessMode::Write
         })
         .count();
     assert_eq!(
@@ -2422,9 +2744,7 @@ fn draw_admitted_triangles_rejects_a_blend_cycle_that_reads_the_framebuffer() {
     };
     let error = backend
         .draw_admitted_triangles(vec![Ok(triangle)], None, true)
-        .expect_err(
-            "a framebuffer-alpha-dependent blend cycle must be rejected before submission",
-        );
+        .expect_err("a framebuffer-alpha-dependent blend cycle must be rejected before submission");
     assert!(
         matches!(
             error,

@@ -1,23 +1,7 @@
-//! F2 screenshot capture: write the game's current RGBA8888 frame to a PNG.
-//!
-//! The pieces that decide *where* a file lands and *what it is called* are
-//! pure functions here so they are unit-testable without a window; the shell's
-//! `window_event` handler only supplies the frame and reports the outcome.
-//! `main.rs`'s `present()` already unpacks the VI framebuffer into its `rgba`
-//! scratch buffer immediately before blitting, so a capture is a copy of that
-//! buffer -- no readback, no extra conversion, no second PNG encoder (this
-//! module calls `fn64_render_reference::png_dump::encode_rgba8`).
-//!
-//! ## What the image contains
-//!
-//! The **game frame only**, never the settings overlay. That is a property of
-//! where the bytes come from rather than a filter applied afterwards:
-//! `present()` fills `rgba` from rdram, copies it into the presentation
-//! surface's staging buffer (`crate::present::Presenter::frame_mut`), and
-//! only then does `Overlay::render_over` draw egui onto the GPU surface. The
-//! overlay never touches `rgba`, so capturing it cannot pick up UI chrome.
-//! That is also the behavior a player wants -- a screenshot of the game, not
-//! of the menu they happened to leave open.
+//! Player F2 screenshots encode the game viewport at the window's physical pixel scale.
+//! The frame presenter renders the staged VI pixels through its current display filter to
+//! an offscreen target. Egui and the surrounding display bars are outside that viewport.
+//! Diagnostic frame dumps call [`capture`] directly with the original VI sample array.
 //!
 //! ## Where the files land
 //!
@@ -52,6 +36,12 @@ pub enum CaptureError {
          render its first VI swap)"
     )]
     NoFrameYet,
+    #[error("the game has no visible viewport to capture")]
+    NoViewport,
+    #[error("game screenshot readback does not support surface format {0:?}")]
+    UnsupportedFormat(wgpu::TextureFormat),
+    #[error("game screenshot readback failed: {0}")]
+    Readback(String),
     /// The buffer length disagrees with the dimensions it claims. A bug, not
     /// an environment problem, but still not worth killing a session over.
     #[error(

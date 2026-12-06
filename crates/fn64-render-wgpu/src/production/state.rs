@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 /// The ten durable RDP draw registers the plan walk seeds from durable state
 /// and then tracks, in stream order, as the packet's own state commands
@@ -230,6 +231,7 @@ pub(super) enum PlannedTaskExecution {
 pub(super) struct PlannedRawDpcTaskMember {
     pub(super) carry_in: RawDpcCarryIn,
     pub(super) execution: PlannedTaskExecution,
+    geometry: Option<super::presentation_geometry::MemberPlan>,
 }
 
 /// One pending value binds every member's carry-in state to its planning
@@ -283,9 +285,11 @@ pub struct WgpuBackend {
     pub(super) triangle_target_extent: Option<TriangleTargetExtent>,
     /// The most recent successful triangle draw's GPU-observed output.
     /// Replaced only when every triangle in a draw call succeeds; a
-    /// failed draw leaves the prior value untouched. Never an accumulated
-    /// history, never a persistent framebuffer.
+    /// failed draw leaves the prior value untouched. An explicit offline
+    /// geometry span includes earlier packets on the same attachment.
     pub(super) triangle_draw_output: Option<TriangleDrawOutput>,
+    #[cfg(feature = "host-gpu-tests")]
+    collected_geometry_span: Option<Vec<crate::targets::TriangleFixture>>,
     /// Every launch-time probe/diagnostic boolean this backend holds,
     /// resolved ONCE at construction from the host's [`crate::WgpuKnobs`].
     ///
@@ -365,6 +369,7 @@ pub struct WgpuBackend {
     pub(super) presented_field_delivery: PresentedFieldDelivery,
     pub(super) presented_source_field: Option<fn64_render::PresentedSourceField>,
     pub(super) presented_post_vi_field: Option<fn64_render::PresentedPostViField>,
+    pub(super) geometry: super::presentation_geometry::LiveGeometry,
 }
 
 /// One completed game-derived hottest-state compute differential. The time
@@ -937,6 +942,8 @@ impl WgpuBackend {
                 triangle_pipeline: None,
                 triangle_target_extent: None,
                 triangle_draw_output: None,
+                #[cfg(feature = "host-gpu-tests")]
+                collected_geometry_span: None,
                 probes: ProbePolicy::from_knobs(knobs),
                 compute_raster_checkpoint_probe: None,
                 compute_raster_probe_receipt: None,
@@ -952,6 +959,7 @@ impl WgpuBackend {
                 presented_field_delivery: PresentedFieldDelivery::ConcreteDiagnostic,
                 presented_source_field: None,
                 presented_post_vi_field: None,
+                geometry: Default::default(),
             },
             session,
         ))
@@ -966,6 +974,11 @@ impl WgpuBackend {
     /// backend ("finalize it as retrievable").
     pub fn presented_field(&self) -> Option<&crate::PresentedField> {
         self.presented_field.as_ref()
+    }
+
+    /// A control handle can outlive the trait-object handoff at shell startup.
+    pub fn presentation_geometry_control(&self) -> super::PresentationGeometryControl {
+        self.geometry.control()
     }
 
     /// Select move-only shell-compatible source-field delivery. Direct
@@ -1217,10 +1230,170 @@ impl WgpuBackend {
     /// output (§1e), or `None` if no triangle-bearing `execute_raw_dpc`
     /// call has succeeded yet. Exposed for diagnostics and tests, mirroring
     /// `physical_tmem()`/`rdp_state()`'s own diagnostic-accessor
-    /// convention on this struct -- never an accumulated history, never a
-    /// persistent framebuffer.
+    /// convention on this struct. An explicit offline geometry span reads back
+    /// the shared attachment after each successful triangle-bearing packet.
     pub fn last_triangle_draw(&self) -> Option<&TriangleDrawOutput> {
         self.triangle_draw_output.as_ref()
+    }
+
+    /// Enable the RGBA8 geometry diagnostic on a fresh attachment at the
+    /// requested density. Guest memory, the native raster and VI retain
+    /// the resolution configured by `create`.
+    #[cfg(feature = "host-gpu-tests")]
+    pub fn enable_geometry_replay(&mut self, scale: u32) -> Result<(), RenderError> {
+        let guest = self.configured_target_extent.ok_or(RenderError::NotReady(
+            "create the renderer before enabling geometry replay",
+        ))?;
+        let attachment = self
+            .triangle_target_extent
+            .as_mut()
+            .ok_or(RenderError::NotReady(
+                "geometry replay requires a GPU triangle pipeline",
+            ))?;
+        let extent_error = || RenderError::Backend {
+            backend: "render-wgpu/geometry-replay",
+            reason: format!(
+                "unsupported diagnostic target {}x{} at {scale}x",
+                guest.width, guest.height
+            ),
+        };
+        if !matches!(scale, 1 | 2 | 4) || guest.width == 0 || guest.height == 0 {
+            return Err(extent_error());
+        }
+        let extent = TriangleTargetExtent {
+            width: guest.width.checked_mul(scale).ok_or_else(extent_error)?,
+            height: guest.height.checked_mul(scale).ok_or_else(extent_error)?,
+        };
+        if !self
+            .triangle_pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.supports_geometry_replay_extent(extent))
+        {
+            return Err(extent_error());
+        }
+        self.triangle_pipeline
+            .as_mut()
+            .unwrap()
+            .reset_geometry_span();
+        self.collected_geometry_span = None;
+        *attachment = extent;
+        self.triangle_draw_output = None;
+        self.probes.gpu_triangle_draw_enabled = true;
+        self.probes.project_gpu_tmem = true;
+        Ok(())
+    }
+
+    /// Replay consecutive raw-triangle packets over the published guest color
+    /// image immediately preceding the first packet. Prefix pixels are replicated
+    /// once; the window's triangles are rasterized at attachment resolution.
+    #[cfg(feature = "host-gpu-tests")]
+    pub fn enable_geometry_span(
+        &mut self,
+        scale: u32,
+        memory: fn64_runtime::RdramView<'_>,
+    ) -> Result<(), RenderError> {
+        let guest = self.configured_target_extent.ok_or(RenderError::NotReady(
+            "geometry span requires a configured guest extent",
+        ))?;
+        let image = self.rdp_state.color_image().ok_or(RenderError::NotReady(
+            "geometry span requires a color target established by its prefix",
+        ))?;
+        if image.width() != guest.width {
+            return Err(RenderError::NotReady(
+                "geometry span width differs from the guest color image",
+            ));
+        }
+        let key = ColorTargetKey::try_from_color_image(image, guest.height).map_err(|e| {
+            RenderError::Backend {
+                backend: "render-wgpu/geometry-replay",
+                reason: e.to_string(),
+            }
+        })?;
+        if key.range().end() as usize > memory.len() {
+            return Err(RenderError::NotReady(
+                "geometry span color seed exceeds supplied RDRAM",
+            ));
+        }
+        self.enable_geometry_replay(scale)?;
+        let extent = self
+            .triangle_target_extent
+            .expect("checked by enable_geometry_replay");
+        let mut bytes = vec![0; key.range().len() as usize];
+        memory.copy_logical_bytes(
+            fn64_runtime::RdramAddr::from_offset(key.address().get()),
+            &mut bytes,
+        );
+        let mut seed = Vec::with_capacity((extent.width as usize) * (extent.height as usize) * 4);
+        let bpp = key.format().bytes_per_pixel() as usize;
+        for row in bytes.chunks_exact(guest.width as usize * bpp) {
+            let row_start = seed.len();
+            for pixel in row.chunks_exact(bpp) {
+                let color = match key.format() {
+                    ColorTargetFormat::Rgba16 => {
+                        fn64_render::presented_rgba5551_to_rgba8888(u16::from_be_bytes([
+                            pixel[0], pixel[1],
+                        ]))
+                    }
+                    ColorTargetFormat::Rgba32 => [pixel[0], pixel[1], pixel[2], pixel[3]],
+                };
+                for _ in 0..scale {
+                    seed.extend_from_slice(&color);
+                }
+            }
+            let row_end = seed.len();
+            for _ in 1..scale {
+                seed.extend_from_within(row_start..row_end);
+            }
+        }
+        self.triangle_pipeline
+            .as_mut()
+            .unwrap()
+            .begin_geometry_span(key, extent, &seed);
+        Ok(())
+    }
+
+    /// Retain the resolved draws and command-local TMEM from each published
+    /// packet and submit once, just as a complete field is rendered.
+    #[cfg(feature = "host-gpu-tests")]
+    pub fn enable_batched_geometry_span(
+        &mut self,
+        scale: u32,
+        memory: fn64_runtime::RdramView<'_>,
+    ) -> Result<(), RenderError> {
+        self.enable_geometry_span(scale, memory)?;
+        self.collected_geometry_span = Some(Vec::new());
+        Ok(())
+    }
+
+    #[cfg(feature = "host-gpu-tests")]
+    pub fn finish_batched_geometry_span(&mut self) -> Result<(), RenderError> {
+        let fixtures = self
+            .collected_geometry_span
+            .take()
+            .expect("batched geometry span must be enabled");
+        if fixtures.is_empty() {
+            return Err(RenderError::NotReady("geometry span contains no draws"));
+        }
+        self.triangle_draw_output = Some(
+            Self::submit_geometry_checked(
+                self.triangle_pipeline
+                    .as_mut()
+                    .expect("enabled geometry span"),
+                &fixtures,
+            )
+            .map_err(|error| RenderError::Backend {
+                backend: "render-wgpu/geometry-span",
+                reason: error.to_string(),
+            })?,
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "host-gpu-tests")]
+    pub fn geometry_span_draws(&self) -> usize {
+        self.triangle_pipeline
+            .as_ref()
+            .map_or(0, |p| p.geometry_span_draws())
     }
 
     /// Test-only escape hatch into the real `TrianglePipelineRenderer` this
@@ -1248,7 +1421,7 @@ impl WgpuBackend {
     /// `admitted_triangle_fixture`, the same conversion
     /// `submit_admitted_triangle` uses for its own single-fixture path),
     /// using the identity `TriangleRasterParams` derived once from the
-    /// stored `triangle_target_extent` (never recomputed per triangle,
+    /// configured guest extent (never recomputed per triangle,
     /// never defaulted) plus each draw's own viewport-derived
     /// `screen_scale`/`screen_offset`. The whole batch then submits through
     /// exactly one `TrianglePipelineRenderer::submit_triangles(&fixtures)`
@@ -1334,6 +1507,133 @@ impl WgpuBackend {
             Some(projections) => projections,
             None => vec![project_committed_tmem(self.coordinator.physical()); triangles.len()],
         });
+        let extents = self
+            .configured_target_extent
+            .zip(self.triangle_target_extent);
+        let fixtures = Self::collect_geometry_fixtures(
+            triangles,
+            per_triangle,
+            extents.filter(|_| self.probes.gpu_triangle_draw_enabled),
+        )?;
+        if !self.probes.gpu_triangle_draw_enabled {
+            return Ok(());
+        }
+        if fixtures.is_empty() {
+            self.triangle_pipeline
+                .as_ref()
+                .ok_or(WgpuRawDpcExecutionError::TriangleDrawBeforeCreate)?;
+            return Ok(());
+        }
+
+        #[cfg(feature = "host-gpu-tests")]
+        if let Some(span) = &mut self.collected_geometry_span {
+            span.extend(fixtures);
+            return Ok(());
+        }
+
+        // **Everything above this line is admission validation and always runs.**
+        //
+        // An earlier version of this gate sat at the CALL SITE and skipped
+        // this whole function on the play path. That was wrong: this is not
+        // a pure output-populating draw, it is a fallible validation
+        // boundary. Skipping it returned `Ok(())` for packets that should
+        // have been refused -- `TriangleDrawBeforeCreate`,
+        // `TmemProjectionCountMismatch`, `MissingTriangleDrawState`,
+        // `BlendRequiresFramebuffer` above all
+        // stopped firing. Found by an independent audit, which also showed
+        // `TriangleDrawBeforeCreate` is narrower: it belongs to the optional
+        // GPU diagnostic draw and is checked only when that draw is enabled.
+        //
+        // Only the GPU submission below is skipped. Its output belongs to
+        // diagnostics, including offline geometry spans. VI reads guest pixels.
+        let pipeline = self
+            .triangle_pipeline
+            .as_mut()
+            .ok_or(WgpuRawDpcExecutionError::TriangleDrawBeforeCreate)?;
+        self.triangle_draw_output = Some(Self::submit_geometry_checked(pipeline, &fixtures)?);
+        Ok(())
+    }
+
+    pub(super) fn submit_geometry_checked(
+        pipeline: &mut TrianglePipelineRenderer,
+        fixtures: &[crate::targets::TriangleFixture],
+    ) -> Result<TriangleDrawOutput, WgpuRawDpcExecutionError> {
+        let in_flight = pipeline
+            .submit_triangles(fixtures)
+            .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
+        let output = in_flight
+            .complete()
+            .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
+        Self::check_geometry_status(fixtures, &output.tmem_sample_status)?;
+        Ok(output)
+    }
+
+    pub(super) fn submit_presentation_geometry_checked(
+        pipeline: &mut TrianglePipelineRenderer,
+        fixtures: &[crate::targets::TriangleFixture],
+    ) -> Result<Vec<u8>, WgpuRawDpcExecutionError> {
+        let (color, status) = pipeline
+            .draw_presentation_color_and_status(fixtures)
+            .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
+        Self::check_geometry_status(fixtures, &status)?;
+        Ok(color)
+    }
+
+    fn check_geometry_status(
+        fixtures: &[crate::targets::TriangleFixture],
+        sample_status: &[u32],
+    ) -> Result<(), WgpuRawDpcExecutionError> {
+        // Observable shader failure status (card audit repair): propagate
+        // any fragment's non-OK `tmem_sample.wgsl` status to a named Rust
+        // execution error -- never silently accepted as though the batch's
+        // texture sampling succeeded everywhere.
+        if let Some(&status) = sample_status
+            .iter()
+            .find(|&&status| status != TMEM_SAMPLE_STATUS_OK)
+        {
+            // **Measure the tile, do not infer it.** The status attachment
+            // is per-pixel over the whole batch, so a status code alone
+            // names no triangle. Attribution is exact for the format
+            // refusal specifically: `tmem_sample.wgsl` raises
+            // `TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT` from a pure predicate
+            // over `TileBindingParams` alone, before any addressing runs,
+            // so re-evaluating that same predicate over this batch's own
+            // fixtures identifies exactly the fixtures that could have
+            // written it. For the other statuses (which depend on the
+            // fragment's UVs, not only its tile) the first bound fixture is
+            // reported instead, and the triangle index is the only field
+            // that is then approximate.
+            let culprit = fixtures
+                .iter()
+                .position(|fixture| {
+                    fixture.tile_binding.bound != 0
+                        && !fixture.tile_binding.is_supported_direct_format()
+                })
+                .or_else(|| {
+                    fixtures
+                        .iter()
+                        .position(|fixture| fixture.tile_binding.bound != 0)
+                })
+                .unwrap_or(0);
+            let tile = fixtures[culprit].tile_binding;
+            return Err(WgpuRawDpcExecutionError::TmemSampleFailed {
+                status,
+                triangle_index: culprit,
+                tile_format: tile.format,
+                tile_pixel_size: tile.pixel_size,
+                tile_lut_mode: tile.lut_mode,
+            });
+        }
+        Ok(())
+    }
+
+    /// Each projection is the physical TMEM snapshot at that draw's command position.
+    /// With no extents, perform renderer-independent admission without constructing GPU resources.
+    pub(super) fn collect_geometry_fixtures(
+        triangles: Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
+        per_triangle: Option<Vec<TmemGpuProjection>>,
+        extents: Option<(TriangleTargetExtent, TriangleTargetExtent)>,
+    ) -> Result<Vec<crate::targets::TriangleFixture>, WgpuRawDpcExecutionError> {
         // A list shorter than the draw would leave a triangle with no
         // image, and the only images available to substitute are the two
         // this whole change exists to withhold: another triangle's, or the
@@ -1407,12 +1707,9 @@ impl WgpuBackend {
             // `RenderBackend::create` for them when that draw is disabled
             // would reject the authoritative CPU raster path in adapterless
             // ABI consumers.
-            if !self.probes.gpu_triangle_draw_enabled {
+            let Some((guest, extent)) = extents else {
                 continue;
-            }
-            let extent = self
-                .triangle_target_extent
-                .ok_or(WgpuRawDpcExecutionError::TriangleDrawBeforeCreate)?;
+            };
             // Per-triangle, not loop-invariant: a `TextureRectangle`-sourced
             // draw's `screen_scale`/`screen_offset` come from its own
             // `viewport` override (RT64's `convertViewportRect`,
@@ -1426,8 +1723,8 @@ impl WgpuBackend {
                     let top = viewport.top as f32;
                     let right = viewport.right as f32;
                     let bottom = viewport.bottom as f32;
-                    let width = extent.width as f32;
-                    let height = extent.height as f32;
+                    let width = guest.width as f32;
+                    let height = guest.height as f32;
                     (
                         [(right - left) / width, (bottom - top) / height],
                         [
@@ -1438,13 +1735,24 @@ impl WgpuBackend {
                 }
             };
             let raster_params = TriangleRasterParams {
-                resolution: [extent.width as f32, extent.height as f32],
+                resolution: [guest.width as f32, guest.height as f32],
                 screen_scale,
                 screen_offset,
             };
             if let Some(per_triangle) = &per_triangle {
+                let mut vertices = draw.vertices;
+                // Rectangle vertices are in texels. Raw triangle vertices use
+                // (S/W)*1024 for perspective, or the s15.16 affine plane /16.
+                // Both TMEM samplers consume signed S10.5 coordinates.
+                let to_s10_5 = match draw.source {
+                    TriangleSource::RawTriangle if !draw.other_mode.texture_perspective() => 16.0,
+                    TriangleSource::RawTriangle | TriangleSource::TextureRectangle => 32.0,
+                };
+                for vertex in &mut vertices {
+                    vertex.texcoord = vertex.texcoord.map(|coord| coord * to_s10_5);
+                }
                 fixtures.push(admitted_triangle_fixture(
-                    draw.vertices,
+                    vertices,
                     draw.other_mode,
                     draw.combine_params,
                     raster_params,
@@ -1460,87 +1768,7 @@ impl WgpuBackend {
             }
         }
 
-        if !self.probes.gpu_triangle_draw_enabled {
-            return Ok(());
-        }
-        if fixtures.is_empty() {
-            self.triangle_pipeline
-                .as_ref()
-                .ok_or(WgpuRawDpcExecutionError::TriangleDrawBeforeCreate)?;
-            return Ok(());
-        }
-
-        // **Everything above this line is admission validation and always runs.**
-        //
-        // An earlier version of this gate sat at the CALL SITE and skipped
-        // this whole function on the play path. That was wrong: this is not
-        // a pure output-populating draw, it is a fallible validation
-        // boundary. Skipping it returned `Ok(())` for packets that should
-        // have been refused -- `TriangleDrawBeforeCreate`,
-        // `TmemProjectionCountMismatch`, `MissingTriangleDrawState`,
-        // `BlendRequiresFramebuffer` above all
-        // stopped firing. Found by an independent audit, which also showed
-        // `TriangleDrawBeforeCreate` is narrower: it belongs to the optional
-        // GPU diagnostic draw and is checked only when that draw is enabled.
-        //
-        // Only the GPU submission below is skipped, and only its *output* is
-        // diagnostic: `triangle_draw_output` is "never an accumulated
-        // history, never a persistent framebuffer" and `present` refuses to
-        // scan it out. Guest pixels come from the CPU rasterizer.
-        let pipeline = self
-            .triangle_pipeline
-            .as_mut()
-            .ok_or(WgpuRawDpcExecutionError::TriangleDrawBeforeCreate)?;
-        let in_flight = pipeline
-            .submit_triangles(&fixtures)
-            .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
-        let output = in_flight
-            .complete()
-            .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
-        // Observable shader failure status (card audit repair): propagate
-        // any fragment's non-OK `tmem_sample.wgsl` status to a named Rust
-        // execution error -- never silently accepted as though the batch's
-        // texture sampling succeeded everywhere.
-        if let Some(&status) = output
-            .tmem_sample_status
-            .iter()
-            .find(|&&status| status != TMEM_SAMPLE_STATUS_OK)
-        {
-            // **Measure the tile, do not infer it.** The status attachment
-            // is per-pixel over the whole batch, so a status code alone
-            // names no triangle. Attribution is exact for the format
-            // refusal specifically: `tmem_sample.wgsl` raises
-            // `TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT` from a pure predicate
-            // over `TileBindingParams` alone, before any addressing runs,
-            // so re-evaluating that same predicate over this batch's own
-            // fixtures identifies exactly the fixtures that could have
-            // written it. For the other statuses (which depend on the
-            // fragment's UVs, not only its tile) the first bound fixture is
-            // reported instead, and the triangle index is the only field
-            // that is then approximate.
-            let culprit = fixtures
-                .iter()
-                .position(|fixture| {
-                    fixture.tile_binding.bound != 0
-                        && !fixture.tile_binding.is_supported_direct_format()
-                })
-                .or_else(|| {
-                    fixtures
-                        .iter()
-                        .position(|fixture| fixture.tile_binding.bound != 0)
-                })
-                .unwrap_or(0);
-            let tile = fixtures[culprit].tile_binding;
-            return Err(WgpuRawDpcExecutionError::TmemSampleFailed {
-                status,
-                triangle_index: culprit,
-                tile_format: tile.format,
-                tile_pixel_size: tile.pixel_size,
-                tile_lut_mode: tile.lut_mode,
-            });
-        }
-        self.triangle_draw_output = Some(output);
-        Ok(())
+        Ok(fixtures)
     }
 }
 
@@ -1738,12 +1966,18 @@ impl RenderBackend for WgpuBackend {
             }
             PresentedFieldDelivery::PostVi => {
                 let field = crate::vi_scanout::scan_out_guest_rdram(vi, &memory)?;
-                let post_vi = fn64_render::PresentedPostViField::rgba8888(
+                let mut post_vi = fn64_render::PresentedPostViField::rgba8888(
                     field.presentation,
                     field.width,
                     field.height,
                     field.rgba8,
                 )?;
+                if self.geometry.sync().is_some() {
+                    let status =
+                        self.geometry
+                            .offer_field(&post_vi, &memory, self.color_targets.as_ref());
+                    post_vi.set_presentation_geometry(Err(status));
+                }
                 self.presented_post_vi_field = Some(post_vi);
                 self.presented_field = None;
             }
@@ -1831,6 +2065,13 @@ impl RenderBackend for WgpuBackend {
     /// These are host-side extent fields; a resize writes no memory the
     /// guest can observe.
     fn resize(&mut self, w: u32, h: u32) {
+        #[cfg(feature = "host-gpu-tests")]
+        assert!(
+            self.triangle_pipeline
+                .as_ref()
+                .is_none_or(|p| p.geometry_span_key().is_none()),
+            "cannot resize a diagnostic geometry span across its captured target"
+        );
         let extent = TriangleTargetExtent {
             width: w,
             height: h,
@@ -1882,13 +2123,26 @@ impl RawDpcBackend for WgpuBackend {
         &mut self,
         request: RawDpcPlanRequest,
     ) -> Result<PlannedRawDpcSubmission, RenderError> {
-        let (planned, delta, _) = plan_raw_dpc_inner(&self.coordinator, &self.rdp_state, request)
-            .map_err(|reason| RenderError::Backend {
+        let requested = self.geometry.sync();
+        let (planned, delta, _, geometry) = plan_raw_dpc_inner(
+            &self.coordinator,
+            &self.rdp_state,
+            request,
+            requested
+                .zip(self.configured_target_extent)
+                .map(|((stamp, _), e)| (stamp, e.height)),
+            #[cfg(feature = "host-gpu-tests")]
+            self.triangle_pipeline
+                .as_ref()
+                .and_then(|p| p.geometry_span_key()),
+        )
+        .map_err(|reason| RenderError::Backend {
             backend: "render-wgpu/raw-dpc-plan",
             reason,
         })?;
         // This single capture is intentionally adjacent to and before the
         // fold: splitting it by register recreates mixed-time carry-in.
+        self.geometry.single = geometry;
         self.raw_dpc_carry_in_before_last_plan = Some(RawDpcCarryIn::capture(&self.rdp_state));
         self.rdp_state.apply(&delta);
         Ok(planned)
@@ -1898,6 +2152,16 @@ impl RawDpcBackend for WgpuBackend {
         &mut self,
         requests: Vec<RawDpcPlanRequest>,
     ) -> Result<Vec<PlannedRawDpcSubmission>, RenderError> {
+        #[cfg(feature = "host-gpu-tests")]
+        if self
+            .triangle_pipeline
+            .as_ref()
+            .is_some_and(|p| p.geometry_span_key().is_some())
+        {
+            return Err(RenderError::NotReady(
+                "geometry spans require individual packet publication",
+            ));
+        }
         if requests.is_empty() {
             return Err(RenderError::Backend {
                 backend: "render-wgpu/raw-dpc-task-batch-plan",
@@ -1908,22 +2172,31 @@ impl RawDpcBackend for WgpuBackend {
             self.pending_raw_dpc_task_batch.is_none(),
             "a prior raw-DPC task batch was planned but not executed"
         );
+        let requested = self.geometry.sync();
         let mut next_state = self.rdp_state.fork_for_decode();
         let mut planned = Vec::with_capacity(requests.len());
         let mut members = VecDeque::with_capacity(requests.len());
         for request in requests {
             let carry_in = RawDpcCarryIn::capture(&next_state);
-            let (member, delta, execution) =
-                plan_raw_dpc_inner(&self.coordinator, &next_state, request).map_err(|reason| {
-                    RenderError::Backend {
-                        backend: "render-wgpu/raw-dpc-task-batch-plan",
-                        reason,
-                    }
-                })?;
+            let (member, delta, execution, geometry) = plan_raw_dpc_inner(
+                &self.coordinator,
+                &next_state,
+                request,
+                requested
+                    .zip(self.configured_target_extent)
+                    .map(|((stamp, _), e)| (stamp, e.height)),
+                #[cfg(feature = "host-gpu-tests")]
+                None,
+            )
+            .map_err(|reason| RenderError::Backend {
+                backend: "render-wgpu/raw-dpc-task-batch-plan",
+                reason,
+            })?;
             next_state.apply(&delta);
             members.push_back(PlannedRawDpcTaskMember {
                 carry_in,
                 execution,
+                geometry,
             });
             planned.push(member);
         }
@@ -1936,6 +2209,8 @@ impl RawDpcBackend for WgpuBackend {
         &mut self,
         bound: BoundSubmittedRawDpc,
     ) -> Result<BackendPreparedRawDpc, RenderError> {
+        let geometry = self.geometry.single.take();
+        let project_geometry = geometry.is_some_and(|plan| plan.draws());
         let replacement_pipeline = if self.probes.compute_raster_replace_enabled {
             self.triangle_pipeline.as_deref_mut()
         } else {
@@ -1949,7 +2224,7 @@ impl RawDpcBackend for WgpuBackend {
                     .unwrap_or_else(|| RawDpcCarryIn::capture(&self.rdp_state)),
                 &mut self.color_targets,
                 self.configured_target_extent,
-                self.probes.project_gpu_tmem,
+                self.probes.project_gpu_tmem || project_geometry,
                 self.probes.compute_raster_probe_enabled,
                 self.probes.compute_raster_replace_enabled,
                 replacement_pipeline,
@@ -1959,6 +2234,21 @@ impl RawDpcBackend for WgpuBackend {
             )
             .map_err(RenderError::from)?;
 
+        if geometry.is_some() {
+            let fallback = (project_geometry && draw_tmem.is_none()).then(|| {
+                vec![project_committed_tmem(self.coordinator.physical()); triangles.len()]
+            });
+            let member = self.geometry.prepare(
+                geometry,
+                prepared.submission(),
+                Cow::Borrowed(&triangles),
+                draw_tmem
+                    .as_deref()
+                    .map(Cow::Borrowed)
+                    .or_else(|| fallback.map(Cow::Owned)),
+            );
+            self.geometry.accept(member);
+        }
         self.compute_raster_probe_receipt = None;
         self.compute_raster_replace_receipt = replacement_receipt;
         if let Some(checkpoint) = self.compute_raster_checkpoint_probe.as_mut() {
@@ -2172,11 +2462,21 @@ impl RawDpcBackend for WgpuBackend {
             });
         let mut pending_publications = VecDeque::new();
         let mut deferred_draws = Vec::with_capacity(bounds.len());
+        let mut prepared_geometry = Vec::new();
         let mut prepared = Vec::with_capacity(bounds.len());
         let mut guest_read_pool = TaskGuestReadCapturePool::default();
         let mut ordered_cpu_color_batch = OrderedCpuColorBatch::new();
         let mut task_cpu_phase_census =
             task_cpu_phase_census::Task::begin(bounds.len(), task_cpu_phase_started);
+        let mut slow_task = super::census::SlowCpuTaskTrace::begin(bounds[0].ordinal());
+        let geometry_plans: Option<HashMap<_, _>> = self.geometry.sync().map(|_| {
+            bounds
+                .iter()
+                .zip(&planned_batch.members)
+                .filter_map(|(bound, member)| Some((bound.submission(), member.geometry?)))
+                .collect()
+        });
+        let geometry_for = |submission| geometry_plans.as_ref()?.get(&submission).copied();
         let mut compute_members = 0usize;
         let mut cpu_members = 0usize;
         {
@@ -2223,6 +2523,8 @@ impl RawDpcBackend for WgpuBackend {
                                 _ => None,
                             })
                             .unwrap_or_else(|| batch.physical());
+                        let project_geometry =
+                            geometry_for(bound.submission()).is_some_and(|plan| plan.draws());
                         let disposition = admit_task_compute_member(
                             &batch,
                             Some(physical),
@@ -2230,7 +2532,7 @@ impl RawDpcBackend for WgpuBackend {
                             carry_in,
                             &mut private_color_targets,
                             self.configured_target_extent,
-                            self.probes.project_gpu_tmem,
+                            project_geometry,
                             &mut color_batch,
                             &mut guest_read_pool,
                         )
@@ -2323,8 +2625,18 @@ impl RawDpcBackend for WgpuBackend {
                         .map_err(RenderError::from)?;
                     }
                     for completed in completed_segment {
+                        let submission = completed.prepared.submission();
+                        if let Some((triangles, tmem)) = completed.presentation_draws {
+                            prepared_geometry.extend(self.geometry.prepare(
+                                geometry_for(submission),
+                                submission,
+                                Cow::Owned(triangles),
+                                Some(Cow::Owned(tmem)),
+                            ));
+                        }
                         pending_publications.push_back(completed.pending);
-                        deferred_draws.push((completed.triangles, completed.draw_tmem));
+                        // The compute checkpoint already rasterized this member.
+                        deferred_draws.push(None);
                         prepared.push(completed.prepared);
                     }
                 } else {
@@ -2338,18 +2650,21 @@ impl RawDpcBackend for WgpuBackend {
                         }
                         TaskMemberDispatch::Cpu(reason) => reason,
                     };
-                    let cpu_started = task_compute_census::cpu_started();
+                    let ordinal = bound.ordinal();
+                    let cpu_started = task_compute_census::cpu_started(slow_task.is_some());
                     let ordered_cpu_batch = self
                         .probes
                         .task_cpu_color_batch_enabled
                         .then_some(&mut ordered_cpu_color_batch);
-                    let (member, triangles, pending, draw_tmem, _, _) = execute_raw_dpc_inner(
+                    let geometry = geometry_for(bound.submission());
+                    let project_geometry = geometry.is_some_and(|plan| plan.draws());
+                    let (member, triangles, pending, mut draw_tmem, _, _) = execute_raw_dpc_inner(
                         &mut batch,
                         bound,
                         carry_in,
                         &mut private_color_targets,
                         self.configured_target_extent,
-                        self.probes.project_gpu_tmem,
+                        self.probes.project_gpu_tmem || project_geometry,
                         false,
                         false,
                         None,
@@ -2358,10 +2673,40 @@ impl RawDpcBackend for WgpuBackend {
                         task_cpu_phase_census.as_mut(),
                     )
                     .map_err(RenderError::from)?;
+                    if geometry.is_some() {
+                        let tmem = if self.probes.project_gpu_tmem {
+                            draw_tmem.as_deref().map(Cow::Borrowed)
+                        } else {
+                            draw_tmem.take().map(Cow::Owned)
+                        };
+                        let tmem = tmem.or_else(|| {
+                            project_geometry.then(|| {
+                                Cow::Owned(vec![
+                                    project_committed_tmem(batch.physical());
+                                    triangles.len()
+                                ])
+                            })
+                        });
+                        prepared_geometry.extend(self.geometry.prepare(
+                            geometry,
+                            member.submission(),
+                            Cow::Borrowed(&triangles),
+                            tmem,
+                        ));
+                    }
                     let cpu_phase_attributed = pending
                         .as_ref()
                         .is_some_and(|pending| pending.cpu_phase_attributed);
                     let cpu_elapsed = task_compute_census::record_cpu(reason, cpu_started);
+                    if let Some(trace) = &mut slow_task {
+                        trace.record(
+                            prepared.len(),
+                            ordinal,
+                            reason,
+                            &carry_in,
+                            cpu_elapsed.expect("slow-member trace enables the member clock"),
+                        );
+                    }
                     if let Some(task) = task_cpu_phase_census.as_mut() {
                         task.record_member_total(cpu_phase_attributed, cpu_elapsed);
                     }
@@ -2397,13 +2742,23 @@ impl RawDpcBackend for WgpuBackend {
                             "an ordered CPU color member must produce publication authority"
                         );
                     }
-                    deferred_draws.push((triangles, draw_tmem));
+                    deferred_draws.push(Some((triangles, draw_tmem)));
                     prepared.push(member);
                 }
             }
             batch.finish();
         }
         debug_assert_eq!(compute_members + cpu_members, prepared.len());
+        if let Some(trace) = slow_task {
+            trace.report(prepared.len(), cpu_members, |index| {
+                (
+                    prepared[index].submission(),
+                    deferred_draws[index]
+                        .as_ref()
+                        .map_or(&[], |(draws, _)| draws.as_slice()),
+                )
+            });
+        }
         task_compute_census::record_task(prepared.len(), cpu_members);
 
         if self.color_targets.is_none() {
@@ -2415,12 +2770,13 @@ impl RawDpcBackend for WgpuBackend {
                 );
             }
         }
-        for (triangles, draw_tmem) in deferred_draws {
+        for (triangles, draw_tmem) in deferred_draws.into_iter().flatten() {
             if !triangles.is_empty() {
                 self.draw_admitted_triangles(triangles, draw_tmem, self.probes.project_gpu_tmem)
                     .map_err(RenderError::from)?;
             }
         }
+        self.geometry.accept(prepared_geometry);
         self.task_batch_pending_fill_publications = pending_publications;
         self.task_cpu_phase_census = task_cpu_phase_census;
         self.last_task_batch_execution_mechanism = Some(
@@ -2670,12 +3026,22 @@ impl RawDpcBackend for WgpuBackend {
                     );
                 }
             }
+            if self.geometry.requested().is_some() {
+                let resident = registry
+                    .residents()
+                    .iter()
+                    .find(|r| r.key() == target_key)
+                    .expect("just published this color target");
+                self.geometry
+                    .publish(submission, resident, &pending.guest_writes);
+            }
             if exact_physical_coverage {
                 PublishedVisualTargetMarker::Exact(target_key)
             } else {
                 PublishedVisualTargetMarker::ComputeCoverageUnavailable
             }
         } else {
+            self.geometry.finish_unpublished(submission);
             PublishedVisualTargetMarker::NoColorTarget
         };
         self.last_published_visual_target = Some((submission, visual_marker));

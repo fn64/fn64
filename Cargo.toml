@@ -50,3 +50,6 @@ debug = 1
 # every binary. On macOS this is the difference between each of those 46
 # binaries carrying its own copy and them referencing one.
 split-debuginfo = "unpacked"
+
+[patch.crates-io]
+wgpu-hal = { path = "vendor/wgpu-hal-30.0.0" }

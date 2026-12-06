@@ -595,11 +595,8 @@ impl SectionRegistry {
     /// addresses in callback tables. Static/resident addresses return `None`
     /// so a host-first lookup cannot recurse on an unchanged address.
     pub fn canonical_vram(&self, vram: u32) -> Option<u32> {
-        for &idx in &self.loaded {
+        for (&idx, &load_base) in &self.load_vram {
             let section = &self.sections[idx];
-            let Some(load_base) = self.load_vram.get(&idx).copied() else {
-                continue;
-            };
             if load_base != section.ram_addr && section.contains_at(load_base, vram) {
                 return Some(section.ram_addr.wrapping_add(vram - load_base));
             }
@@ -766,6 +763,21 @@ mod tests {
         reg.set_section_loaded(idx);
         assert_eq!(reg.resolve(0x8000_0400), 0xdead);
         assert_eq!(reg.resolve(0x8000_0400), 0xdead); // cached path
+    }
+
+    #[test]
+    fn static_reload_retires_the_heap_alias() {
+        let mut reg = SectionRegistry::new();
+        let linked = 0x8080_0000;
+        let heap = 0x8030_0000;
+        let idx = reg.register_section(section(linked, 0x100, vec![]));
+        reg.set_section_loaded_at(idx, heap);
+        assert_eq!(reg.canonical_vram(heap + 4), Some(linked + 4));
+
+        reg.set_section_loaded(idx);
+        assert_eq!(reg.canonical_vram(heap + 4), None);
+        reg.set_section_loaded_at(idx, linked);
+        assert_eq!(reg.canonical_vram(linked + 4), None);
     }
 
     /// Address-keyed overlay load: a DMA from a section's exact ROM start to

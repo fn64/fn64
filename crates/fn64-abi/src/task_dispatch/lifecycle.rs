@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "slow_batch_probe.rs"]
+mod slow_batch_probe;
+
 /// Queue publication owner for the synthetic raw-DPC render-IR integration
 /// path. Production DPC scheduling still uses [`LiveDpcTransaction`].
 #[cfg(test)]
@@ -205,7 +208,7 @@ enum ThreadedRenderWorkerCommand {
         backend: SendRenderBackend,
         bounds: Vec<fn64_render::BoundSubmittedRawDpc>,
         observe_worker: bool,
-        phase_timing_armed: bool,
+        phase_totals: Option<std::sync::Arc<std::sync::Mutex<WorkerPhaseTotals>>>,
     },
     Shutdown,
 }
@@ -233,19 +236,29 @@ impl ThreadedRenderBackend {
         let worker = std::thread::Builder::new()
             .name("fn64-rdp".to_string())
             .spawn(move || {
+                let slow_probe = std::cell::OnceCell::new();
+                let mut slow_rows = 0;
+                let mut measured_ordinal = 0;
                 while let Ok(command) = command_rx.recv() {
                     match command {
                         ThreadedRenderWorkerCommand::Execute {
                             mut backend,
                             bounds,
                             observe_worker,
-                            phase_timing_armed,
+                            phase_totals,
                         } => {
-                            let batch_started = phase_timing_armed.then(std::time::Instant::now);
-                            let worker_started_at = observe_worker.then(std::time::Instant::now);
-                            let worker_cpu_started_at = observe_worker
+                            let probe = if phase_totals.is_some() && slow_rows < slow_batch_probe::LIMIT {
+                                slow_probe.get_or_init(slow_batch_probe::Probe::configured).as_ref()
+                            } else {
+                                None
+                            };
+                            let members = bounds.len();
+                            let measure = observe_worker || phase_totals.is_some();
+                            let worker_started_at = measure.then(std::time::Instant::now);
+                            let worker_cpu_started_at = measure
                                 .then(crate::render_observation::thread_cpu_time)
                                 .flatten();
+                            let raw_start = probe.map(|_| slow_batch_probe::raw_ns());
                             let result = crate::session_phase_census::timed(
                                 crate::session_phase_census::Phase::Execute,
                                 || backend.execute_raw_dpc_task_batch(bounds),
@@ -253,6 +266,7 @@ impl ThreadedRenderBackend {
                             let mechanism = result.as_ref().ok().and_then(|_| {
                                 backend.take_raw_dpc_task_batch_execution_mechanism()
                             });
+                            let raw_bounds = raw_start.map(|start| (start, slow_batch_probe::raw_ns()));
                             let worker_span = worker_started_at.map(|started_at| {
                                 let cpu_time = worker_cpu_started_at.and_then(|started| {
                                     crate::render_observation::thread_cpu_time()
@@ -264,12 +278,10 @@ impl ThreadedRenderBackend {
                                     cpu_time,
                                 }
                             });
-                            if let Some(started) = batch_started {
-                                RENDER_BATCH_WORKER_NS.fetch_add(
-                                    started.elapsed().as_nanos() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                RENDER_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let (Some(totals), Some(span)) = (phase_totals, worker_span) {
+                                // The pump can sample concurrently with worker completion. Publish one
+                                // complete span so a batch's count and clocks always land together.
+                                totals.lock().unwrap().record(span);
                             }
                             worker_completion_ready
                                 .store(true, std::sync::atomic::Ordering::Release);
@@ -278,13 +290,22 @@ impl ThreadedRenderBackend {
                                     backend,
                                     ThreadedRawDpcBatchExecution {
                                         result,
-                                        worker_span,
+                                        worker_span: worker_span.filter(|_| observe_worker),
                                         mechanism,
                                     },
                                 ))
                                 .is_err()
                             {
                                 return;
+                            }
+                            // Never hold back this batch's completion to format or write a row.
+                            if let (Some(probe), Some((start, finish))) = (probe, raw_bounds) {
+                                measured_ordinal += 1;
+                                if let Some(wall) = probe.wall_ns_if_slow(start, finish) {
+                                    let cpu = worker_span.and_then(|s| s.cpu_time);
+                                    probe.report(measured_ordinal, members, start, finish, wall, cpu);
+                                    slow_rows += 1;
+                                }
                             }
                         }
                         ThreadedRenderWorkerCommand::Shutdown => return,
@@ -334,14 +355,15 @@ impl ThreadedRenderBackend {
         self.in_flight = true;
         // `PHASE_TIMING` is thread-local, so carry the emulation thread's
         // cached arming state into the persistent worker.
-        let phase_timing_armed = PHASE_TIMING.with(Cell::get);
+        let phase_totals = PHASE_TIMING.with(Cell::get)
+            .then(|| WORKER_PHASE_TOTALS.with(std::sync::Arc::clone));
         if self
             .command_tx
             .send(ThreadedRenderWorkerCommand::Execute {
                 backend,
                 bounds,
                 observe_worker,
-                phase_timing_armed,
+                phase_totals,
             })
             .is_err()
         {
@@ -858,10 +880,31 @@ thread_local! {
     pub(crate) static AUDIO_LLE_RSP_NS: Cell<u64> = const { Cell::new(0) };
 }
 
-// This `fn64-rdp` worker wall time overlaps emulation-thread time. It is
-// measured for the census but deliberately excluded from counter-tree closure.
-static RENDER_BATCH_WORKER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static RENDER_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[derive(Clone, Copy, Default)]
+struct WorkerPhaseTotals {
+    wall_ns: u64,
+    cpu_ns: u64,
+    missing_cpu_batches: u64,
+    batches: u64,
+}
+
+impl WorkerPhaseTotals {
+    fn record(&mut self, span: crate::render_observation::RenderWorkerSpan) {
+        self.wall_ns += span.finished_at.duration_since(span.started_at).as_nanos() as u64;
+        if let Some(cpu) = span.cpu_time {
+            self.cpu_ns += cpu.as_nanos() as u64;
+        } else {
+            self.missing_cpu_batches += 1;
+        }
+        self.batches += 1;
+    }
+}
+
+thread_local! {
+    // Each emulation thread shares its own cumulative receipt with its worker.
+    static WORKER_PHASE_TOTALS: std::sync::Arc<std::sync::Mutex<WorkerPhaseTotals>> =
+        Default::default();
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HleRenderContinuationPhase {
@@ -1151,8 +1194,7 @@ pub(crate) fn try_advance_async_lle_render_task(cause: crate::RenderBatchJoinCau
 /// than a `OnceLock<u64>` so the setter is callable from a host that has
 /// already started other threads -- which the shell has, since its audio
 /// stream is playing by the time it resolves this.
-static INSTALLED_BUDGET_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static INSTALLED_BUDGET_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Install the audio-priority VI join budget from a host's resolved
 /// configuration, in milliseconds.
@@ -1187,12 +1229,12 @@ pub fn set_audio_priority_join_budget_ms(ms: u64) {
 /// happened to be exported into the process.
 fn audio_priority_join_budget() -> std::time::Duration {
     static BUDGET_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let ms = *BUDGET_MS.get_or_init(
-        || match INSTALLED_BUDGET_MS.load(std::sync::atomic::Ordering::Relaxed) {
+    let ms = *BUDGET_MS.get_or_init(|| {
+        match INSTALLED_BUDGET_MS.load(std::sync::atomic::Ordering::Relaxed) {
             0 => 3,
             installed => installed,
-        },
-    );
+        }
+    });
     std::time::Duration::from_millis(ms)
 }
 
@@ -1490,6 +1532,10 @@ pub struct PhaseTiming {
     /// Wall time on the worker thread; it overlaps pump wall time and is not
     /// part of the phase-counter closure tree.
     pub render_batch_worker_ns: u64,
+    /// Scheduled host-thread CPU time for batches with both CPU clock readings.
+    pub render_batch_worker_cpu_ns: u64,
+    /// Completed batches whose CPU span could not be measured.
+    pub render_batch_worker_cpu_missing: u64,
     pub render_batches: u64,
     pub audio_dispatch_ns: u64,
     pub audio_dispatch_calls: u64,
@@ -1603,6 +1649,11 @@ pub struct PhaseTiming {
 }
 
 pub fn phase_timing() -> PhaseTiming {
+    let worker = if PHASE_TIMING.with(Cell::get) {
+        WORKER_PHASE_TOTALS.with(|totals| *totals.lock().unwrap())
+    } else {
+        WorkerPhaseTotals::default()
+    };
     PhaseTiming {
         executor_ns: EXECUTOR_NS.with(Cell::get),
         executor_calls: EXECUTOR_CALLS.with(Cell::get),
@@ -1623,8 +1674,10 @@ pub fn phase_timing() -> PhaseTiming {
         render_join_later_graphics_and_dmem_dependency_waits:
             RENDER_JOIN_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_WAITS.with(Cell::get),
         render_join_wait_max_ns: RENDER_JOIN_WAIT_MAX_NS.with(|max| max.replace(0)),
-        render_batch_worker_ns: RENDER_BATCH_WORKER_NS.load(std::sync::atomic::Ordering::Relaxed),
-        render_batches: RENDER_BATCHES.load(std::sync::atomic::Ordering::Relaxed),
+        render_batch_worker_ns: worker.wall_ns,
+        render_batch_worker_cpu_ns: worker.cpu_ns,
+        render_batch_worker_cpu_missing: worker.missing_cpu_batches,
+        render_batches: worker.batches,
         audio_dispatch_ns: AUDIO_DISPATCH_NS.with(Cell::get),
         audio_dispatch_calls: AUDIO_DISPATCH_CALLS.with(Cell::get),
         vi_present_ns: VI_PRESENT_NS.with(Cell::get),
@@ -3256,6 +3309,24 @@ mod threaded_render_backend_tests {
     use super::*;
     use std::sync::{Arc, Barrier, Mutex};
 
+    #[test]
+    fn worker_phase_totals_distinguish_unavailable_cpu_from_zero_cpu() {
+        use std::time::{Duration, Instant};
+        let mut totals = WorkerPhaseTotals::default();
+        let start = Instant::now();
+        for (wall, cpu) in [(15, Some(3)), (12, None), (9, Some(0))] {
+            totals.record(crate::render_observation::RenderWorkerSpan {
+                started_at: start,
+                finished_at: start + Duration::from_nanos(wall),
+                cpu_time: cpu.map(Duration::from_nanos),
+            });
+        }
+        assert_eq!(totals.wall_ns, 36);
+        assert_eq!(totals.cpu_ns, 3);
+        assert_eq!(totals.batches, 3);
+        assert_eq!(totals.missing_cpu_batches, 1);
+    }
+
     struct DeferredWriteBackend {
         entered: Arc<Barrier>,
         release: Arc<Barrier>,
@@ -3371,6 +3442,47 @@ mod threaded_render_backend_tests {
         assert_eq!(events[0].0, "execute");
         assert_ne!(events[0].1, emulation_thread);
         assert_eq!(events[1], ("write", emulation_thread));
+    }
+
+    #[test]
+    fn worker_phase_publishes_one_complete_batch_with_or_without_presentation_trace() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let mut backend = ThreadedRenderBackend::new(Box::new(DeferredWriteBackend {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            events: Default::default(),
+        }));
+        let was_enabled = PHASE_TIMING.with(|enabled| enabled.replace(true));
+        for observe in [false, true] {
+            let before = phase_timing();
+            backend.start_raw_dpc_task_batch(Vec::new(), observe);
+            entered.wait();
+            let running = phase_timing();
+            release.wait();
+            let finished = backend.poll_raw_dpc_task_batch(true).unwrap();
+            let after = phase_timing();
+            assert_eq!(running.render_batches, before.render_batches);
+            assert_eq!(running.render_batch_worker_ns, before.render_batch_worker_ns);
+            assert_eq!(running.render_batch_worker_cpu_ns, before.render_batch_worker_cpu_ns);
+            assert_eq!(running.render_batch_worker_cpu_missing, before.render_batch_worker_cpu_missing);
+            assert_eq!(after.render_batches - before.render_batches, 1);
+            let wall = after.render_batch_worker_ns - before.render_batch_worker_ns;
+            let cpu = after.render_batch_worker_cpu_ns - before.render_batch_worker_cpu_ns;
+            let missing = after.render_batch_worker_cpu_missing - before.render_batch_worker_cpu_missing;
+            assert!(wall > 0);
+            assert!(missing <= 1);
+            if missing == 1 {
+                assert_eq!(cpu, 0);
+            }
+            assert_eq!(finished.worker_span.is_some(), observe);
+            if let Some(span) = finished.worker_span {
+                assert_eq!(wall, span.finished_at.duration_since(span.started_at).as_nanos() as u64);
+                assert_eq!(missing, u64::from(span.cpu_time.is_none()));
+                assert_eq!(cpu, span.cpu_time.unwrap_or_default().as_nanos() as u64);
+            }
+        }
+        PHASE_TIMING.with(|enabled| enabled.set(was_enabled));
     }
 
     #[test]

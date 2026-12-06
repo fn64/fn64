@@ -75,6 +75,9 @@ toml = "0.8"
 dirs = "5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# CLOCK_MONOTONIC_RAW for the pump census origin anchor (src/pump_census.rs);
+# already in the lock graph through fn64-abi, and in the rs-lane manifest.
+libc = "0.2"
 # winit has no macOS window-icon operation; AppKit owns the process-wide Dock
 # icon. These are the same objc2 versions/features winit 0.30 already builds.
 objc2 = "0.5.2"

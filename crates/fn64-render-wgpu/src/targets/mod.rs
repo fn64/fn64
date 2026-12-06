@@ -35,9 +35,11 @@ pub(crate) use compute_batch::{
     ComputeRasterAdmissionRefusal, ComputeRasterBatch, ComputeRasterBatchBuilder,
     ComputeRasterDrawAdmission, ComputeRasterProgramKey,
 };
-#[cfg(all(test, feature = "host-gpu-tests"))]
+#[cfg(test)]
 pub(crate) use compute_batch::{
-    HOT_COMBINE_HIGH, HOT_COMBINE_LOW, HOT_OTHER_MODE_HIGH, HOT_OTHER_MODE_LOW,
+    FULL_COVERAGE_COMBINE_HIGH, FULL_COVERAGE_COMBINE_LOW, FULL_COVERAGE_OTHER_MODE_HIGH,
+    FULL_COVERAGE_OTHER_MODE_LOW, HOT_COMBINE_HIGH, HOT_COMBINE_LOW, HOT_OTHER_MODE_HIGH,
+    HOT_OTHER_MODE_LOW,
 };
 pub use fill::{
     decode_fill_cycle_pixel, execute_combined_fill_rectangle, execute_fill_rectangle,
@@ -608,21 +610,18 @@ impl CompletedColorTargetWrite {
         range: PhysicalRange,
         rectangle: TargetRectangle,
         device_bytes: DeviceColorBytes,
+        coverage: Option<ColorCoverageState>,
     ) -> Self {
+        let coverage = coverage.unwrap_or_else(|| ColorCoverageState::unknown(key.extent()));
+        assert_eq!(coverage.len(), key.extent().pixels() as usize);
         Self {
             key,
             generation,
             range,
             rectangle,
             device_bytes,
-            coverage: ColorCoverageState::unknown(key.extent()),
+            coverage,
         }
-    }
-
-    pub(crate) fn with_coverage(mut self, coverage: ColorCoverageState) -> Self {
-        assert_eq!(coverage.len(), self.key.extent().pixels() as usize);
-        self.coverage = coverage;
-        self
     }
 
     pub const fn key(&self) -> ColorTargetKey {
@@ -821,80 +820,34 @@ impl InitializedCandidateColorTarget {
         &self,
         writes: &[CompletedWrite],
     ) -> Result<SparseInitializedColorCheckpoint, TargetError> {
-        let key = self.key();
-        let base = key.address().get();
-        let target_end = key.range().end();
-        let mut patches = Vec::with_capacity(writes.len());
-        for write in writes {
-            let ResourceRegion::Rdram { range, .. } = write.access().region() else {
-                return Err(TargetError::SparseCheckpointNonRdramWrite {
-                    operation: write.access().operation().get(),
-                });
-            };
-            if range.start().get() < base || range.end() > target_end {
-                return Err(TargetError::SparseCheckpointRangeOutsideTarget { key, range });
-            }
-            let start = (range.start().get() - base) as usize;
-            let end = start + range.len() as usize;
-            let bytes: Arc<[u8]> = self
-                .device_bytes
-                .device_bytes()
-                .get(start..end)
-                .expect("range containment proves sparse checkpoint slice bounds")
-                .into();
-            let coverage = self
-                .coverage
-                .patch_for_byte_range(key, start, range.len() as usize);
-            let rebound = CompletedWrite::try_from_bytes(write.access(), &bytes)
-                .map_err(TargetError::Address)?;
-            if rebound != *write {
-                return Err(TargetError::SparseCheckpointDigestMismatch {
-                    operation: write.access().operation().get(),
-                });
-            }
-            patches.push(SparseColorPatch {
-                write: *write,
-                bytes,
-                coverage,
-            });
-        }
-        let hidden = HiddenCoveragePublication::try_from_fragments(
-            key,
-            patches.iter().map(|patch| {
-                let ResourceRegion::Rdram { range, .. } = patch.write.access().region() else {
-                    unreachable!("sparse checkpoint construction accepts only RDRAM writes")
-                };
-                (
-                    (range.start().get() - base) as usize,
-                    patch.bytes.as_ref(),
-                    patch.coverage.as_ref(),
-                )
-            }),
-        )?;
-        Ok(SparseInitializedColorCheckpoint {
-            key,
-            generation: self.generation(),
-            predecessor: self.candidate.predecessor,
-            proof: self.proof,
-            patches: patches.into_boxed_slice(),
-            hidden,
-        })
+        self.capture_sparse_checkpoint(writes.iter().map(|write| (write.access(), Some(*write))))
     }
 
     /// Materializes one journal's exact payloads, write commitments, visible
-    /// coverage, and hidden-coverage publication from the final accumulator
-    /// in one pass. The returned checkpoint and writes share the same derived
+    /// coverage, and hidden-coverage publication from the final accumulator.
+    /// The returned checkpoint and writes share the same derived
     /// facts; no caller needs to hash the full-target slices before copying
     /// and hashing those slices again for sparse publication.
     pub(crate) fn sparse_checkpoint_from_accesses(
         &self,
         accesses: &[ResourceAccess],
     ) -> Result<(SparseInitializedColorCheckpoint, Vec<CompletedWrite>), TargetError> {
+        let checkpoint =
+            self.capture_sparse_checkpoint(accesses.iter().map(|access| (*access, None)))?;
+        let writes = checkpoint.patches.iter().map(|patch| patch.write).collect();
+        Ok((checkpoint, writes))
+    }
+
+    fn capture_sparse_checkpoint(
+        &self,
+        accesses: impl ExactSizeIterator<Item = (ResourceAccess, Option<CompletedWrite>)>,
+    ) -> Result<SparseInitializedColorCheckpoint, TargetError> {
         let key = self.key();
         let base = key.address().get();
         let target_end = key.range().end();
         let mut patches = Vec::with_capacity(accesses.len());
-        for access in accesses.iter().copied() {
+        let mut cell_count = 0;
+        for (access, expected) in accesses {
             let ResourceRegion::Rdram { range, .. } = access.region() else {
                 return Err(TargetError::SparseCheckpointNonRdramWrite {
                     operation: access.operation().get(),
@@ -905,48 +858,38 @@ impl InitializedCandidateColorTarget {
             }
             let start = (range.start().get() - base) as usize;
             let end = start + range.len() as usize;
-            let bytes: Arc<[u8]> = self
-                .device_bytes
-                .device_bytes()
-                .get(start..end)
-                .expect("range containment proves sparse checkpoint slice bounds")
-                .into();
-            let coverage = self
-                .coverage
-                .patch_for_byte_range(key, start, range.len() as usize);
+            let bytes: Arc<[u8]> = self.device_bytes.device_bytes()[start..end].into();
+            let cells = self.coverage.cells_for_byte_range(key, start, bytes.len());
             let write =
                 CompletedWrite::try_from_bytes(access, &bytes).map_err(TargetError::Address)?;
-            patches.push(SparseColorPatch {
-                write,
-                bytes,
-                coverage,
-            });
+            if expected.is_some_and(|expected| write != expected) {
+                return Err(TargetError::SparseCheckpointDigestMismatch {
+                    operation: access.operation().get(),
+                });
+            }
+            cell_count += cells.len();
+            patches.push(SparseColorPatch { write, bytes });
         }
+        let mut coverage = Vec::with_capacity(cell_count);
         let hidden = HiddenCoveragePublication::try_from_fragments(
             key,
             patches.iter().map(|patch| {
-                let ResourceRegion::Rdram { range, .. } = patch.write.access().region() else {
-                    unreachable!("sparse checkpoint construction accepts only RDRAM writes")
-                };
-                (
-                    (range.start().get() - base) as usize,
-                    patch.bytes.as_ref(),
-                    patch.coverage.as_ref(),
-                )
+                let start = sparse_byte_offset(patch.write, base);
+                let bytes = patch.bytes.as_ref();
+                let cells = self.coverage.cells_for_byte_range(key, start, bytes.len());
+                coverage.extend_from_slice(cells);
+                (start, bytes, cells)
             }),
         )?;
-        let writes = patches.iter().map(|patch| patch.write).collect();
-        Ok((
-            SparseInitializedColorCheckpoint {
-                key,
-                generation: self.generation(),
-                predecessor: self.candidate.predecessor,
-                proof: self.proof,
-                patches: patches.into_boxed_slice(),
-                hidden,
-            },
-            writes,
-        ))
+        Ok(SparseInitializedColorCheckpoint {
+            key,
+            generation: self.generation(),
+            predecessor: self.candidate.predecessor,
+            proof: self.proof,
+            patches: patches.into_boxed_slice(),
+            coverage: coverage.into_boxed_slice(),
+            hidden,
+        })
     }
 
     pub(crate) fn into_task_accumulator(self) -> (Vec<u8>, ColorCoverageState) {
@@ -961,7 +904,13 @@ impl InitializedCandidateColorTarget {
 struct SparseColorPatch {
     write: CompletedWrite,
     bytes: Arc<[u8]>,
-    coverage: Box<[u8]>,
+}
+
+fn sparse_byte_offset(write: CompletedWrite, base: u32) -> usize {
+    let ResourceRegion::Rdram { range, .. } = write.access().region() else {
+        unreachable!("sparse checkpoint construction accepts only RDRAM writes")
+    };
+    (range.start().get() - base) as usize
 }
 
 /// Journal-bound publication authority for one task-private color
@@ -974,6 +923,7 @@ pub(crate) struct SparseInitializedColorCheckpoint {
     predecessor: Option<TargetGeneration>,
     proof: InitializedRegionProof,
     patches: Box<[SparseColorPatch]>,
+    coverage: Box<[u8]>,
     hidden: HiddenCoveragePublication,
 }
 
@@ -1019,11 +969,8 @@ impl SparseInitializedColorCheckpoint {
         let target_width = key.extent().width();
         let mut derived_rectangle: Option<TargetRectangle> = None;
         let mut writes = Vec::with_capacity(expected.len());
-        let mut patches = Vec::with_capacity(expected.len());
-        for (position, (executed, expected)) in executed
-            .into_iter()
-            .zip(expected.iter().copied())
-            .enumerate()
+        for (position, (executed, expected)) in
+            executed.iter().zip(expected.iter().copied()).enumerate()
         {
             if executed.access != expected {
                 return Err(TargetError::SparseCheckpointAccessMismatch {
@@ -1068,11 +1015,6 @@ impl SparseInitializedColorCheckpoint {
             let write = CompletedWrite::try_from_bytes(expected, &executed.bytes)
                 .map_err(TargetError::Address)?;
             writes.push(write);
-            patches.push(SparseColorPatch {
-                write,
-                bytes: executed.bytes.into(),
-                coverage: executed.coverage.into_boxed_slice(),
-            });
         }
         let derived_rectangle = derived_rectangle.expect("nonempty expected writes derive a row");
         if rectangle != derived_rectangle {
@@ -1081,35 +1023,46 @@ impl SparseInitializedColorCheckpoint {
                 actual: rectangle,
             });
         }
+        let proof = InitializedRegionProof {
+            range: key.range(),
+            rows: rectangle.height(),
+            covered: rectangle,
+            generation: candidate.generation(),
+        };
+        let mut cell_count = 0;
         let hidden = HiddenCoveragePublication::try_from_fragments(
             key,
-            patches.iter().map(|patch| {
-                let ResourceRegion::Rdram { range, .. } = patch.write.access().region() else {
-                    unreachable!("validated row-bin checkpoints contain only RDRAM writes")
-                };
+            executed.iter().zip(&writes).map(|(row, &write)| {
+                cell_count += row.coverage.len();
                 (
-                    (range.start().get() - base) as usize,
-                    patch.bytes.as_ref(),
-                    patch.coverage.as_ref(),
+                    sparse_byte_offset(write, base),
+                    row.bytes.as_slice(),
+                    row.coverage.as_slice(),
                 )
             }),
         )?;
-        Ok((
-            Self {
-                key,
-                generation: candidate.generation(),
-                predecessor: candidate.predecessor(),
-                proof: InitializedRegionProof {
-                    range: key.range(),
-                    rows: rectangle.height(),
-                    covered: rectangle,
-                    generation: candidate.generation(),
-                },
-                patches: patches.into_boxed_slice(),
-                hidden,
-            },
-            writes,
-        ))
+        let mut coverage = Vec::with_capacity(cell_count);
+        let patches = executed
+            .into_iter()
+            .zip(&writes)
+            .map(|(row, &write)| {
+                coverage.extend_from_slice(&row.coverage);
+                SparseColorPatch {
+                    write,
+                    bytes: row.bytes.into(),
+                }
+            })
+            .collect();
+        let checkpoint = Self {
+            key,
+            generation: candidate.generation(),
+            predecessor: candidate.predecessor(),
+            proof,
+            patches,
+            coverage: coverage.into_boxed_slice(),
+            hidden,
+        };
+        Ok((checkpoint, writes))
     }
 
     pub(crate) fn payloads(&self) -> impl ExactSizeIterator<Item = &[u8]> {
@@ -1749,25 +1702,21 @@ impl ColorTargetRegistry {
             None => vec![0; key.range().len() as usize],
         };
         let mut coverage = match index {
-            Some(index) => core::mem::replace(
-                &mut self.residents[index].coverage,
-                ColorCoverageState::unknown(key.extent()),
-            ),
+            Some(index) => self.residents[index].coverage.take_plane(),
             None => ColorCoverageState::unknown(key.extent()),
         };
         let base = key.address().get();
+        let bpp = key.format().bytes_per_pixel() as usize;
+        let mut cells = checkpoint.coverage.as_ref();
         for patch in &checkpoint.patches {
-            let ResourceRegion::Rdram { range, .. } = patch.write.access().region() else {
-                unreachable!("sparse checkpoint construction accepts only RDRAM writes")
-            };
-            let start = (range.start().get() - base) as usize;
+            let start = sparse_byte_offset(patch.write, base);
             let end = start + patch.bytes.len();
             bytes[start..end].copy_from_slice(&patch.bytes);
-            coverage.copy_patch(
-                start / key.format().bytes_per_pixel() as usize,
-                &patch.coverage,
-            );
+            let (patch_cells, remaining) = cells.split_at(patch.bytes.len() / bpp);
+            coverage.copy_patch(start / bpp, patch_cells);
+            cells = remaining;
         }
+        debug_assert!(cells.is_empty());
         checkpoint
             .hidden
             .apply_ref(Arc::make_mut(&mut self.hidden_coverage));
@@ -1870,15 +1819,9 @@ pub enum TargetError {
         size: PixelSize,
     },
     #[error("color-target extent is empty: {width}x{height}")]
-    ZeroExtent {
-        width: u32,
-        height: u32,
-    },
+    ZeroExtent { width: u32, height: u32 },
     #[error("color-target pixel count overflows u32: {width}x{height}")]
-    ExtentOverflow {
-        width: u32,
-        height: u32,
-    },
+    ExtentOverflow { width: u32, height: u32 },
     #[error(
         "color-target byte length overflows u32: {}x{} {format:?}",
         extent.width, extent.height
@@ -1888,10 +1831,7 @@ pub enum TargetError {
         format: ColorTargetFormat,
     },
     #[error("color-target range overflows u32: start={start:#010x} bytes={byte_len:#x}")]
-    TargetAddressOverflow {
-        start: u32,
-        byte_len: u32,
-    },
+    TargetAddressOverflow { start: u32, byte_len: u32 },
     #[error("color-target rectangle is empty: origin=({x},{y}) extent={width}x{height}")]
     ZeroRectangle {
         x: u32,
@@ -1899,9 +1839,7 @@ pub enum TargetError {
         width: u32,
         height: u32,
     },
-    #[error(
-        "color-target rectangle {axis} coordinate overflows: origin={origin} length={length}"
-    )]
+    #[error("color-target rectangle {axis} coordinate overflows: origin={origin} length={length}")]
     RectangleCoordinateOverflow {
         axis: &'static str,
         origin: u32,
@@ -2017,9 +1955,7 @@ pub enum TargetError {
         actual_predecessor: Option<TargetGeneration>,
     },
     #[error("sparse color checkpoint operation {operation} does not name RDRAM")]
-    SparseCheckpointNonRdramWrite {
-        operation: u32,
-    },
+    SparseCheckpointNonRdramWrite { operation: u32 },
     #[error("sparse color checkpoint range {range:?} lies outside target {key:?}")]
     SparseCheckpointRangeOutsideTarget {
         key: ColorTargetKey,
@@ -2028,32 +1964,23 @@ pub enum TargetError {
     #[error(
         "sparse color checkpoint payload digest differs from completed write operation {operation}"
     )]
-    SparseCheckpointDigestMismatch {
-        operation: u32,
-    },
+    SparseCheckpointDigestMismatch { operation: u32 },
     #[error("sparse row-bin checkpoint has no journal writes")]
     SparseCheckpointEmpty,
     #[error("sparse color checkpoint has {actual} patches; expected {expected} journal writes")]
-    SparseCheckpointPatchCountMismatch {
-        expected: usize,
-        actual: usize,
-    },
+    SparseCheckpointPatchCountMismatch { expected: usize, actual: usize },
     #[error("sparse color checkpoint patch {position} names {actual:?}; expected {expected:?}")]
     SparseCheckpointAccessMismatch {
         position: usize,
         expected: fn64_render_ir::ResourceAccess,
         actual: fn64_render_ir::ResourceAccess,
     },
-    #[error(
-        "sparse row-bin checkpoint range {range:?} is not one aligned row inside {key:?}"
-    )]
+    #[error("sparse row-bin checkpoint range {range:?} is not one aligned row inside {key:?}")]
     SparseCheckpointAccessNotRow {
         key: ColorTargetKey,
         range: PhysicalRange,
     },
-    #[error(
-        "sparse row-bin checkpoint claims {actual:?}; journal rows derive {expected:?}"
-    )]
+    #[error("sparse row-bin checkpoint claims {actual:?}; journal rows derive {expected:?}")]
     SparseCheckpointClaimedRectangleMismatch {
         expected: TargetRectangle,
         actual: TargetRectangle,
@@ -2100,13 +2027,8 @@ pub enum TargetError {
     #[error(
         "device color buffer length overflows usize: pixels={pixels} bytes_per_pixel={bytes_per_pixel}"
     )]
-    PixelBufferLengthOverflow {
-        pixels: usize,
-        bytes_per_pixel: u32,
-    },
-    #[error(
-        "device color pixel count for {key:?} is {actual}; exact target requires {expected}"
-    )]
+    PixelBufferLengthOverflow { pixels: usize, bytes_per_pixel: u32 },
+    #[error("device color pixel count for {key:?} is {actual}; exact target requires {expected}")]
     PixelCountMismatch {
         key: ColorTargetKey,
         expected: usize,
@@ -2188,6 +2110,7 @@ mod sparse_checkpoint_tests {
                 key.range(),
                 rectangle,
                 device_bytes,
+                None,
             ))
             .unwrap()
     }
@@ -2259,23 +2182,113 @@ mod sparse_checkpoint_tests {
         let device =
             DeviceColorBytes::new_for_fill(key, generation, key.format(), bytes.clone()).unwrap();
         let initialized = candidate
-            .admit_completed_initialization(
-                CompletedColorTargetWrite::new_for_fill(
-                    key,
-                    generation,
-                    key.range(),
-                    TargetRectangle::try_new(0, 0, key.extent().width(), key.extent().height())
-                        .unwrap(),
-                    device,
-                )
-                .with_coverage(coverage.clone()),
-            )
+            .admit_completed_initialization(CompletedColorTargetWrite::new_for_fill(
+                key,
+                generation,
+                key.range(),
+                TargetRectangle::try_new(0, 0, key.extent().width(), key.extent().height()).unwrap(),
+                device,
+                Some(coverage.clone()),
+            ))
             .unwrap();
         let writes = [write(key, 9, key.address().get(), &bytes)];
         let checkpoint = initialized.sparse_checkpoint(&writes).unwrap();
         let resident = registry.commit_sparse_checkpoint(checkpoint).unwrap();
         assert_eq!(resident.coverage(), &coverage);
         assert_eq!(registry.project_coverage(key, &bytes), coverage);
+    }
+
+    #[test]
+    fn sparse_coverage_uses_one_cell_per_rgba32_pixel_across_unequal_fragments() {
+        let (layout, rgba16) = fixture();
+        let key =
+            ColorTargetKey::try_new(rgba16.address(), rgba16.extent(), ColorTargetFormat::Rgba32)
+                .unwrap();
+        let mut registry = ColorTargetRegistry::try_new(layout, 2).unwrap();
+        let candidate = registry.begin_candidate(key).unwrap();
+        let base = key.address().get();
+        let pair = [1, 2, 3, 0x20, 4, 5, 6, 0x60];
+        let single = [7, 8, 9, 0xe0];
+        let accesses = [
+            write(key, 4, base + 4, &pair).access(),
+            write(key, 5, base + 24, &single).access(),
+        ];
+        let (checkpoint, _) = SparseInitializedColorCheckpoint::from_row_bin_execution(
+            &candidate,
+            TargetRectangle::try_new(1, 0, 6, 1).unwrap(),
+            vec![
+                row_bin_patch(accesses[0], &pair, &[2, 4]),
+                row_bin_patch(accesses[1], &single, &[8]),
+            ],
+            &accesses,
+        )
+        .unwrap();
+        let resident = registry.commit_sparse_checkpoint(checkpoint).unwrap();
+        assert_eq!(
+            resident.coverage.cells(),
+            [0, 2, 4, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(resident.coverage.unknown_cells(), 13);
+        assert_eq!(&resident.device_bytes().device_bytes()[24..28], &single);
+    }
+
+    #[test]
+    fn sparse_coverage_snapshot_preserves_overlapping_separated_and_unknown_cells() {
+        let (layout, key) = fixture();
+        let mut registry = ColorTargetRegistry::try_new(layout, 2).unwrap();
+        let full = vec![0u8; key.range().len() as usize];
+        let mut initialized = initialized_with(
+            &registry,
+            key,
+            full,
+            TargetRectangle::try_new(0, 0, 8, 2).unwrap(),
+        );
+        let cells = [2, 0, 4, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0];
+        for (index, count) in cells.iter().copied().enumerate() {
+            if count != 0 {
+                initialized
+                    .coverage
+                    .set_exact(index, crate::Coverage::new(count));
+            }
+        }
+        let base = key.address().get();
+        let writes = [
+            write(key, 3, base, &[0; 6]),
+            write(key, 1, base + 18, &[0; 4]),
+            write(key, 5, base + 2, &[0; 6]),
+        ];
+        let accesses = writes.map(|write| write.access());
+        let snapshot = initialized.sparse_checkpoint(&writes).unwrap();
+        let (from_accesses, commitments) = initialized
+            .sparse_checkpoint_from_accesses(&accesses)
+            .unwrap();
+        assert_eq!(commitments, writes);
+        assert_eq!(from_accesses, snapshot);
+        assert_eq!(snapshot.coverage.as_ref(), [2, 0, 4, 3, 0, 0, 4, 1]);
+        initialized.coverage.set_exact(1, crate::Coverage::new(3));
+        let resident = registry.commit_sparse_checkpoint(snapshot).unwrap();
+        assert_eq!(resident.coverage.cells(), cells);
+        assert_eq!(resident.coverage.unknown_cells(), 12);
+
+        let candidate = registry.begin_candidate(key).unwrap();
+        let (successor, _) = SparseInitializedColorCheckpoint::from_row_bin_execution(
+            &candidate,
+            TargetRectangle::try_new(0, 0, 4, 2).unwrap(),
+            vec![
+                row_bin_patch(accesses[0], &[0; 6], &[3, 4, 1]),
+                row_bin_patch(accesses[1], &[0; 4], &[0, 2]),
+                row_bin_patch(accesses[2], &[0; 6], &[0, 2, 4]),
+            ],
+            &accesses,
+        )
+        .unwrap();
+        assert_eq!(successor.coverage.as_ref(), [3, 4, 1, 0, 2, 0, 2, 4]);
+        let resident = registry.commit_sparse_checkpoint(successor).unwrap();
+        assert_eq!(
+            resident.coverage.cells(),
+            [3, 0, 2, 4, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(resident.coverage.unknown_cells(), 12);
     }
 
     #[test]

@@ -10,6 +10,7 @@ typedef struct { unsigned port; unsigned long long first, end; unsigned short bu
 static phase_t phases[256]; static unsigned count; static unsigned long long reads[4];
 
 static void load_schedule(void) {
+    count = 0;
     const char *path = getenv("FN64_INPUT_SCHEDULE");
     if (!path) return;
     FILE *f = fopen(path, "rb"); if (!f) return;
@@ -34,7 +35,13 @@ EXPORT m64p_error CALL PluginGetVersion(m64p_plugin_type *type, int *version, in
     if (type) *type = M64PLUGIN_INPUT; if (version) *version = 0x00010000; if (api) *api = 0x00020101;
     if (name) *name = "fn64 deterministic input"; if (caps) *caps = 0; return M64ERR_SUCCESS;
 }
-EXPORT void CALL InitiateControllers(CONTROL_INFO info) { (void)info; memset(reads, 0, sizeof reads); }
+EXPORT void CALL InitiateControllers(CONTROL_INFO info) {
+    memset(reads, 0, sizeof reads);
+    for (unsigned port = 0; port < 4; ++port) {
+        info.Controls[port] = (CONTROL){ .Type = CONT_TYPE_STANDARD, .Plugin = PLUGIN_NONE };
+    }
+    for (unsigned i = 0; i < count; ++i) info.Controls[phases[i].port].Present = 1;
+}
 EXPORT void CALL GetKeys(int control, BUTTONS *keys) {
     if (!keys || control < 0 || control >= 4) return;
     memset(keys, 0, sizeof *keys);
@@ -42,7 +49,25 @@ EXPORT void CALL GetKeys(int control, BUTTONS *keys) {
     for (unsigned i = 0; i < count; i++) {
         if (phases[i].port != (unsigned)control || ordinal < phases[i].first || ordinal >= phases[i].end) continue;
         unsigned short b = phases[i].buttons;
-        keys->Value = b; keys->X_AXIS = phases[i].x; keys->Y_AXIS = phases[i].y; return;
+        /* The schedule encodes libultra's OSContPad.button wire mask. Mupen's
+         * named bitfields are the public ABI across host byte orders. */
+        keys->A_BUTTON = (b & 0x8000) != 0;
+        keys->B_BUTTON = (b & 0x4000) != 0;
+        keys->Z_TRIG = (b & 0x2000) != 0;
+        keys->START_BUTTON = (b & 0x1000) != 0;
+        keys->U_DPAD = (b & 0x0800) != 0;
+        keys->D_DPAD = (b & 0x0400) != 0;
+        keys->L_DPAD = (b & 0x0200) != 0;
+        keys->R_DPAD = (b & 0x0100) != 0;
+        keys->L_TRIG = (b & 0x0020) != 0;
+        keys->R_TRIG = (b & 0x0010) != 0;
+        keys->U_CBUTTON = (b & 0x0008) != 0;
+        keys->D_CBUTTON = (b & 0x0004) != 0;
+        keys->L_CBUTTON = (b & 0x0002) != 0;
+        keys->R_CBUTTON = (b & 0x0001) != 0;
+        keys->X_AXIS = phases[i].x;
+        keys->Y_AXIS = phases[i].y;
+        return;
     }
 }
 EXPORT void CALL ControllerCommand(int control, unsigned char *command) { (void)control; (void)command; }

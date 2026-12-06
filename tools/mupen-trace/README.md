@@ -313,14 +313,26 @@ Build `fn64_input_plugin.c` as a separate input-plugin dylib and set
 `FN64_INPUT_PLUGIN` to its absolute path. Set `FN64_INPUT_SCHEDULE` to a file
 whose first non-comment line is `fn64.controller-input-schedule.v1`, followed
 by rows of `port first_read end_read buttons_hex stick_x stick_y`. `GetKeys`
-advances each port's read ordinal independently; a row applies only to its
-declared port and uncovered reads are neutral. A macOS build using the public
+advances each port's read ordinal independently. Ports appearing in a row
+connect as standard controllers without an accessory. Other ports stay
+disconnected. Uncovered reads on a connected port are neutral. Buttons use
+the libultra `OSContPad.button` masks, and both stick axes are signed bytes.
+A macOS build using the public
 Mupen headers is:
 
 ```sh
 cc -fPIC -shared -O2 -Wall -Wextra -Werror \
   -I<path-to-mupen64plus-core>/src/api \
   -o <scratch>/fn64_input_plugin.dylib fn64_input_plugin.c
+```
+
+The public-ABI regression exercises each button, both axes, independent
+port reads and disconnected slots.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -I<public-mupen-include-dir> \
+  test-fn64-input-plugin.c fn64_input_plugin.c -o <scratch>/test-fn64-input
+<scratch>/test-fn64-input
 ```
 
 The plugin is original fn64 tooling and may be extracted into a separate

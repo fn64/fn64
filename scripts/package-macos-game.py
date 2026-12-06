@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Assemble a relocatable private macOS app from one linked fn64 game."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+RAW_RASTER_MODES = ("default", "inline", "parallel")
+
+
+def make_icns(png: Path, output: Path, work: Path) -> None:
+    with png.open("rb") as source:
+        header = source.read(24)
+    if header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" or struct.unpack(">II", header[16:]) != (1024, 1024):
+        raise ValueError("the linked game must export a 1024 × 1024 PNG icon")
+    iconset = work / "Game.iconset"
+    iconset.mkdir()
+    images = {1024: png}
+    for points in (16, 32, 128, 256, 512):
+        for scale in (1, 2):
+            pixels = points * scale
+            suffix = "" if scale == 1 else "@2x"
+            image = iconset / f"icon_{points}x{points}{suffix}.png"
+            if pixels in images:
+                shutil.copyfile(images[pixels], image)
+            else:
+                subprocess.run(
+                    ["sips", "-z", str(pixels), str(pixels), png, "--out", image],
+                    stdout=subprocess.DEVNULL, check=True,
+                )
+                images[pixels] = image
+    subprocess.run(["iconutil", "-c", "icns", iconset, "-o", output], check=True)
+
+
+def build_app(args: argparse.Namespace) -> Path:
+    if args.raw_raster not in RAW_RASTER_MODES:
+        raise ValueError(f"unsupported raw raster mode: {args.raw_raster!r}")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.output_dir, prefix=".fn64-package-") as temp:
+        work = Path(temp).resolve()
+        bundle = work / "Game.app"
+        executables = bundle / "Contents/MacOS"
+        resources = bundle / "Contents/Resources"
+        executables.mkdir(parents=True)
+        (resources / "rom").mkdir(parents=True)
+        bundle.chmod(0o700)
+        runtime = executables / "GameRuntime"
+        shutil.copy2(args.shell, runtime)
+        if args.expect_shell_sha256:
+            with runtime.open("rb") as linked:
+                digest = hashlib.file_digest(linked, "sha256").hexdigest()
+            if digest != args.expect_shell_sha256:
+                raise ValueError("copied game binary differs from selected shell digest")
+        rom = resources / "rom" / args.rom.name
+        shutil.copyfile(args.rom, rom)
+        shutil.copyfile(args.boot_context, resources / "boot-context.json")
+        export = work / "identity"
+        export.mkdir()
+        subprocess.run([runtime, "--rom", rom, "--export-app-identity", export], check=True)
+        identity = json.loads((export / "identity.json").read_text(encoding="utf-8"))
+        name = identity["bundle_name"]
+        title = identity["display_title"]
+        game_id = identity["id"]
+        if not isinstance(name, str) or not name or name.startswith(".") or "/" in name or ":" in name:
+            raise ValueError("linked game exported an invalid bundle filename")
+        if not isinstance(title, str) or not title or not re.fullmatch(r"[0-9a-f]{64}", game_id):
+            raise ValueError("linked game exported an invalid display title or game ID")
+        output = args.output_dir / f"{name}.app"
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(f"destination already exists: {output}")
+        make_icns(export / "icon.png", resources / "Game.icns", work)
+        # Build the tiny entry point for the same architectures as the linked game.
+        archs = subprocess.check_output(["lipo", "-archs", runtime], text=True).split()
+        architectures = [arg for arch in archs for arg in ("-arch", arch)]
+        subprocess.run([
+            "cc", *architectures, "-mmacosx-version-min=11.0", "-Os", "-fobjc-arc",
+            "-framework", "Foundation", Path(__file__).with_name("macos-game-launcher.m"),
+            "-o", executables / "Launch",
+        ], check=True)
+        info_plist = {
+            "CFBundleDisplayName": title,
+            "CFBundleExecutable": "Launch",
+            "CFBundleIconFile": "Game.icns",
+            "CFBundleIdentifier": f"org.fn64.game.{game_id}",
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleName": title,
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "FN64ROMFile": rom.name,
+            "FN64Renderer": args.render,
+            "LSApplicationCategoryType": "public.app-category.games",
+            "NSHighResolutionCapable": True,
+        }
+        if args.raw_raster != "default":
+            info_plist["FN64RawRaster"] = args.raw_raster
+        with (bundle / "Contents/Info.plist").open("wb") as plist:
+            plistlib.dump(info_plist, plist)
+        # A native helper lives alongside the entry point. Sign it before sealing the bundle.
+        if subprocess.run(["codesign", "--verify", runtime], stderr=subprocess.DEVNULL).returncode:
+            subprocess.run(["codesign", "--sign", "-", runtime], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", bundle], check=True)
+        bundle.rename(output)
+        return output
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shell", type=Path, required=True, help="linked macOS fn64 executable")
+    parser.add_argument("--expect-shell-sha256", help="verify the staged executable before export")
+    parser.add_argument("--rom", type=Path, required=True)
+    parser.add_argument("--boot-context", type=Path, required=True)
+    parser.add_argument("--render", default="wgpu", choices=("wgpu", "reference", "rt64"))
+    parser.add_argument(
+        "--raw-raster",
+        default="default",
+        choices=RAW_RASTER_MODES,
+        help="per-bundle raw CPU raster mode for ordinary launches (default preserves renderer default)",
+    )
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        parser.exit(1, "macOS with the Xcode command line tools is required to build the app\n")
+    try:
+        print(build_app(args).resolve())
+    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"package-macos-game: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

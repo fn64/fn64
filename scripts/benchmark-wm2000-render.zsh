@@ -27,17 +27,14 @@ usage() {
 }
 
 check_contention_guard() {
-    # Refuse a run when another cargo/rustc build or an fn64/merciless GPU
-    # process is active: either would skew swap-to-swap timing. Matched by
-    # exact basename (no `pgrep -f`: it self-matches the invoking shell) so
-    # e.g. `fn64-not-this` or `cargo-nextest` do not false-positive.
-    #
-    # This guard runs before the script launches its own $binary_path, so any
-    # `fn64` process it sees here is necessarily a foreign, already-running
-    # process -- never the run this invocation is about to start.
     typeset -a offenders
     typeset offender_lines
-    offender_lines=$(ps -Ao pid=,comm= | awk '$2 ~ /(^|\/)(cargo|rustc|fn64|merciless-game|merciless-extract|recompile_rom)$/ { print }')
+    # The command column can contain spaces. Strip only the leading PID.
+    offender_lines=$(ps -Ao pid=,comm= | awk '{
+        command = $0
+        sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", command)
+        if (command ~ /(^|\/)(cargo|rustc|clippy-driver|fn64|merciless-game|merciless-extract|recompile_rom)$/) print
+    }')
     offenders=("${(@f)offender_lines}")
     [[ -n $offender_lines ]] || offenders=()
     typeset -i heavy_processes=${#offenders}

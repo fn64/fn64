@@ -1,0 +1,841 @@
+//! Publication and scanout identity for the optional host-resolution image.
+
+mod detail;
+mod trace;
+mod worker;
+
+pub use trace::SelectRow as GeometryTraceSelect;
+
+use super::WgpuBackend;
+use crate::targets::ResidentColorTarget;
+use crate::{
+    ColorTargetKey, MissingTriangleDrawState, RawDpcCommandKind as Cmd, RdpState,
+    RetrievedTriangleDraw, TmemGpuProjection, TriangleTargetExtent,
+};
+use fn64_render::PresentationGeometryUnavailable as Refusal;
+use fn64_render_ir::{CompletedWrite, ResourceRegion, SubmissionIdentity};
+use std::{borrow::Cow, collections::HashMap};
+
+use std::sync::{atomic::Ordering, Arc, OnceLock};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PresentationGeometryScale {
+    X2 = 1,
+    X4 = 2,
+}
+
+impl PresentationGeometryScale {
+    pub const fn factor(self) -> u32 {
+        match self {
+            Self::X2 => 2,
+            Self::X4 => 4,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PresentationGeometryControl(Arc<worker::Shared>);
+
+impl std::fmt::Debug for PresentationGeometryControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresentationGeometryControl")
+            .field("stamp", &self.0.stamp.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl PresentationGeometryControl {
+    /// Take a complete image together with the native VI field that produced it.
+    pub fn take_completed(&self) -> Option<fn64_render::PresentedPostViField> {
+        self.0.take()
+    }
+
+    /// Opt-in `FN64_GEOMETRY_TRACE` row for one shell playback selection.
+    pub fn trace_select(row: GeometryTraceSelect) {
+        trace::record_select(row)
+    }
+
+    pub fn trace_armed() -> bool {
+        trace::armed()
+    }
+
+    /// Drain the opt-in trace. The shell calls this after its final counters.
+    pub fn trace_flush() {
+        trace::flush()
+    }
+
+    /// Bounded diagnostic wait for one exact native field. Player presentation uses take_completed.
+    pub fn wait_for_field(
+        &self,
+        field: &fn64_render::PresentedPostViField,
+        timeout: std::time::Duration,
+    ) -> Result<fn64_render::PresentedPostViField, Refusal> {
+        self.0.wait_for(field, timeout)
+    }
+
+    /// Changing density invalidates every seed and draw accumulated at the old density.
+    pub fn set_scale(&self, scale: Option<PresentationGeometryScale>) {
+        let code = scale.map_or(0, |value| value as u64);
+        let mut current = self.0.stamp.load(Ordering::Acquire);
+        while current & 3 != code {
+            let next = (current & !3).wrapping_add(4) | code;
+            match self.0.stamp.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LiveGeometry {
+    control: OnceLock<PresentationGeometryControl>,
+    stamp: Option<u64>,
+    pub(super) single: Option<MemberPlan>,
+    pending: HashMap<SubmissionIdentity, PreparedGeometry>,
+    banks: Vec<PublishedBank>,
+    last_refusal: Refusal,
+    worker_started: bool,
+    previous_eligible: bool,
+}
+
+impl LiveGeometry {
+    pub(super) fn control(&self) -> PresentationGeometryControl {
+        self.control.get_or_init(Default::default).clone()
+    }
+    pub(super) fn requested(&self) -> Option<(u64, PresentationGeometryScale)> {
+        let stamp = self.control.get()?.0.stamp.load(Ordering::Acquire);
+        let scale = match stamp & 3 {
+            1 => PresentationGeometryScale::X2,
+            2 => PresentationGeometryScale::X4,
+            _ => return None,
+        };
+        Some((stamp, scale))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MemberPlan {
+    stamp: u64,
+    kind: MemberKind,
+}
+
+#[derive(Clone, Copy)]
+enum MemberKind {
+    Fill(ColorTargetKey),
+    Draw(ColorTargetKey, bool, Option<crate::FillColor>),
+    Other,
+}
+
+impl MemberPlan {
+    pub(super) fn from_decode(
+        decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
+        state: &RdpState,
+        stamp: u64,
+        height: u32,
+    ) -> Self {
+        let mut image = state.color_image();
+        let mut target = None;
+        let mut fill = false;
+        let mut draw = false;
+        let mut world = false;
+        for cmd in decoded.commands() {
+            match cmd.kind() {
+                Cmd::SetColorImage(next) => {
+                    image = Some(next);
+                    continue;
+                }
+                Cmd::FillRectangle(_) => fill = true,
+                Cmd::RawTriangle(_) => {
+                    draw = true;
+                    world = true
+                }
+                Cmd::TextureRectangle(_) => draw = true,
+                _ => continue,
+            }
+            let key =
+                image.and_then(|image| ColorTargetKey::try_from_color_image(image, height).ok());
+            if key.is_none() || target.is_some() && target != key {
+                return Self {
+                    stamp,
+                    kind: MemberKind::Other,
+                };
+            }
+            target = key;
+        }
+        let kind = match (target, fill, draw) {
+            (Some(key), true, false) => MemberKind::Fill(key),
+            (Some(key), false, true)
+                if super::plan::validate_geometry_span_packet(decoded, state, key).is_ok() =>
+            {
+                MemberKind::Draw(key, world, None)
+            }
+            (Some(key), true, true) => match preceding_clear(decoded, state, key) {
+                Some((value, index))
+                    if super::plan::validate_geometry_after_clear(
+                        decoded,
+                        state,
+                        key,
+                        Some(index),
+                    )
+                    .is_ok() =>
+                {
+                    MemberKind::Draw(key, world, Some(value))
+                }
+                _ => MemberKind::Other,
+            },
+            _ => MemberKind::Other,
+        };
+        Self { stamp, kind }
+    }
+    pub(super) fn draws(self) -> bool {
+        matches!(self.kind, MemberKind::Draw(..))
+    }
+}
+
+// A packet boundary can fall immediately after the clear or after its first world
+// draw. The seed belongs before that draw in both cases, even when it blends.
+fn preceding_clear(
+    decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
+    state: &RdpState,
+    key: ColorTargetKey,
+) -> Option<(crate::FillColor, usize)> {
+    if key.format() != crate::ColorTargetFormat::Rgba16 {
+        return None;
+    }
+    let mut mode = state.other_mode();
+    let mut fill_color = state.fill_color();
+    let mut value = None;
+    let mut next_y = 0;
+    for (index, command) in decoded.commands().iter().enumerate() {
+        match command.kind() {
+            Cmd::SetOtherMode(m) => mode = Some(m),
+            Cmd::SetFillColor(color) => fill_color = Some(color),
+            Cmd::FillRectangle(rect) => {
+                let color = fill_color?;
+                if mode?.cycle_type() != crate::CycleType::Fill
+                    || value.is_some_and(|prior| prior != color)
+                {
+                    return None;
+                }
+                let rect = crate::resolve_fill_pixel_rectangle(
+                    rect.upper_left_x(),
+                    rect.upper_left_y(),
+                    rect.lower_right_x(),
+                    rect.lower_right_y(),
+                )
+                .ok()?;
+                if rect.x0() != 0
+                    || rect.width() != key.extent().width()
+                    || rect.y0() != next_y
+                    || rect.y1() >= key.extent().height()
+                {
+                    return None;
+                }
+                value = Some(color);
+                next_y = rect.y1() + 1;
+            }
+            Cmd::RawTriangle(_) | Cmd::TextureRectangle(_) => {
+                return (next_y == key.extent().height()).then_some((value?, index))
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn rgba16_clear_seed(key: ColorTargetKey, color: crate::FillColor) -> Vec<u8> {
+    let word = color.value().to_be_bytes();
+    let row = (0..key.extent().width())
+        .flat_map(|x| {
+            if x % 2 == 0 {
+                [word[0], word[1]]
+            } else {
+                [word[2], word[3]]
+            }
+        })
+        .collect::<Vec<_>>();
+    row.repeat(key.extent().height() as usize)
+}
+
+pub(super) struct PreparedMember(SubmissionIdentity, PreparedGeometry);
+
+enum PreparedGeometry {
+    Fill(ColorTargetKey),
+    Draw(
+        ColorTargetKey,
+        bool,
+        Option<crate::FillColor>,
+        Arc<DrawInputs>,
+    ),
+}
+
+struct PublishedBank {
+    key: ColorTargetKey,
+    generation: u64,
+    seed: Arc<Vec<u8>>,
+    draws: Arc<Vec<Arc<DrawInputs>>>,
+    count: usize,
+    has_world: bool,
+}
+
+struct DrawInputs {
+    triangles: Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
+    tmem: Vec<TmemGpuProjection>,
+}
+
+struct PublishedGeometry {
+    key: ColorTargetKey,
+    generation: u64,
+    scale: PresentationGeometryScale,
+    seed: Arc<Vec<u8>>,
+    draws: Arc<Vec<Arc<DrawInputs>>>,
+}
+
+const MAX_FIXTURES: usize = 2048;
+const MAX_RASTER_PIXELS: u64 = 2048 * 1024;
+
+fn extents(
+    key: ColorTargetKey,
+    scale: PresentationGeometryScale,
+) -> Option<(TriangleTargetExtent, TriangleTargetExtent)> {
+    let guest = TriangleTargetExtent {
+        width: key.extent().width(),
+        height: key.extent().height(),
+    };
+    let factor = scale.factor();
+    let high = TriangleTargetExtent {
+        width: guest.width.checked_mul(factor)?,
+        height: guest.height.checked_mul(factor)?,
+    };
+    (u64::from(high.width) * u64::from(high.height) <= MAX_RASTER_PIXELS).then_some((guest, high))
+}
+
+fn complete_fill(key: ColorTargetKey, writes: &[CompletedWrite]) -> bool {
+    let mut ranges = Vec::with_capacity(writes.len());
+    for write in writes {
+        let ResourceRegion::Rdram {
+            resource: fn64_render_ir::RdramResource::ColorFramebuffer,
+            range,
+        } = write.access().region()
+        else {
+            return false;
+        };
+        if range.start().get() < key.address().get()
+            || range.end() > key.range().end()
+            || range.len() != write.byte_count()
+        {
+            return false;
+        }
+        ranges.push((range.start().get(), range.end()));
+    }
+    ranges.sort_unstable();
+    let mut cursor = key.address().get();
+    for (start, end) in ranges {
+        if start > cursor {
+            return false;
+        }
+        cursor = cursor.max(end);
+    }
+    cursor == key.range().end()
+}
+
+impl LiveGeometry {
+    pub(super) fn sync(&mut self) -> Option<(u64, PresentationGeometryScale)> {
+        let request = self.requested();
+        let stamp = request.map(|(stamp, _)| stamp);
+        if self.stamp != stamp {
+            self.single = None;
+            self.pending.clear();
+            self.banks.clear();
+            self.last_refusal = Refusal::AwaitingPublishedTarget;
+            self.stamp = stamp;
+        }
+        request
+    }
+
+    pub(super) fn prepare<'a>(
+        &self,
+        plan: Option<MemberPlan>,
+        submission: SubmissionIdentity,
+        triangles: Cow<'a, [Result<RetrievedTriangleDraw, MissingTriangleDrawState>]>,
+        tmem: Option<Cow<'a, [TmemGpuProjection]>>,
+    ) -> Option<PreparedMember> {
+        let plan = plan?;
+        let (stamp, scale) = self.requested()?;
+        if plan.stamp != stamp {
+            return None;
+        }
+        let op = match plan.kind {
+            MemberKind::Fill(key) if extents(key, scale).is_some() => PreparedGeometry::Fill(key),
+            MemberKind::Draw(key, world, clear)
+                if !triangles.is_empty() && triangles.len() <= MAX_FIXTURES =>
+            {
+                extents(key, scale)?;
+                PreparedGeometry::Draw(
+                    key,
+                    world,
+                    clear,
+                    Arc::new(DrawInputs {
+                        triangles: triangles.into_owned(),
+                        tmem: tmem?.into_owned(),
+                    }),
+                )
+            }
+            _ => return None,
+        };
+        Some(PreparedMember(submission, op))
+    }
+
+    pub(super) fn accept(&mut self, members: impl IntoIterator<Item = PreparedMember>) {
+        self.pending
+            .extend(members.into_iter().map(|PreparedMember(id, op)| (id, op)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        submission: SubmissionIdentity,
+        resident: &ResidentColorTarget,
+        writes: &[CompletedWrite],
+    ) {
+        if self.sync().is_none() {
+            return;
+        }
+        let key = resident.key();
+        let generation = resident.generation().get();
+        // An overlapping rebind invalidates the old bank even when it has a different width or format.
+        self.banks.retain(|bank| {
+            bank.key == key
+                || bank.key.range().end() <= key.address().get()
+                || key.range().end() <= bank.key.address().get()
+        });
+        let op = self.pending.remove(&submission);
+        let mut seed_draw = None;
+        let seed = match &op {
+            Some(PreparedGeometry::Fill(planned))
+                if *planned == key && complete_fill(key, writes) =>
+            {
+                Some(resident.device_bytes().device_bytes().to_vec())
+            }
+            Some(PreparedGeometry::Draw(planned, world, Some(clear), inputs))
+                if *planned == key && complete_fill(key, writes) =>
+            {
+                seed_draw = Some((*world, Arc::clone(inputs)));
+                Some(rgba16_clear_seed(key, *clear))
+            }
+            _ => None,
+        };
+        if let Some(seed) = seed {
+            self.banks.retain(|bank| bank.key != key);
+            if self.banks.len() == super::state::COLOR_TARGET_REGISTRY_CAPACITY {
+                self.banks.remove(0);
+            }
+            let (has_world, draws, count) = match seed_draw {
+                Some((world, inputs)) => {
+                    let count = inputs.triangles.len();
+                    (world, vec![inputs], count)
+                }
+                None => (false, Vec::new(), 0),
+            };
+            self.banks.push(PublishedBank {
+                key,
+                generation,
+                seed: Arc::new(seed),
+                draws: Arc::new(draws),
+                count,
+                has_world,
+            });
+            return;
+        }
+        match op {
+            Some(PreparedGeometry::Draw(planned, world, None, inputs)) if planned == key => {
+                if let Some(bank) = self.banks.iter_mut().find(|bank| {
+                    bank.key == key
+                        && bank.generation.checked_add(1) == Some(generation)
+                        && bank.count + inputs.triangles.len() <= MAX_FIXTURES
+                }) {
+                    bank.generation = generation;
+                    bank.count += inputs.triangles.len();
+                    Arc::make_mut(&mut bank.draws).push(inputs);
+                    bank.has_world |= world;
+                    return;
+                }
+                self.reject(key);
+            }
+            _ => self.reject(key),
+        }
+    }
+    fn reject(&mut self, key: ColorTargetKey) {
+        self.banks.retain(|bank| bank.key != key);
+        self.last_refusal = Refusal::UnsupportedTask;
+    }
+    pub(super) fn finish_unpublished(&mut self, submission: SubmissionIdentity) {
+        if let Some(op) = self.pending.remove(&submission) {
+            let key = match op {
+                PreparedGeometry::Fill(key) | PreparedGeometry::Draw(key, ..) => key,
+            };
+            self.reject(key);
+        }
+    }
+}
+
+fn expand_seed(bank: &PublishedGeometry, scale: u32) -> Vec<u8> {
+    let key = bank.key;
+    let bpp = key.format().bytes_per_pixel() as usize;
+    let mut seed = Vec::with_capacity(key.extent().pixels() as usize * (scale as usize).pow(2) * 4);
+    for row in bank.seed.chunks_exact(key.extent().width() as usize * bpp) {
+        let start = seed.len();
+        for px in row.chunks_exact(bpp) {
+            let color = match key.format() {
+                crate::ColorTargetFormat::Rgba16 => {
+                    fn64_render::presented_rgba5551_to_rgba8888(u16::from_be_bytes([px[0], px[1]]))
+                }
+                crate::ColorTargetFormat::Rgba32 => [px[0], px[1], px[2], px[3]],
+            };
+            for _ in 0..scale {
+                seed.extend_from_slice(&color)
+            }
+        }
+        let end = seed.len();
+        for _ in 1..scale {
+            seed.extend_from_within(start..end)
+        }
+    }
+    seed
+}
+
+fn published_bytes_match(
+    resident: &ResidentColorTarget,
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+) -> bool {
+    physical_bytes_match(
+        resident.key(),
+        resident.device_bytes().device_bytes(),
+        memory,
+    )
+}
+
+fn physical_bytes_match(
+    key: ColorTargetKey,
+    bytes: &[u8],
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+) -> bool {
+    if key.range().end() as usize > memory.len() || key.range().len() as usize != bytes.len() {
+        return false;
+    }
+    let start = key.address().get();
+    if start.is_multiple_of(4) && bytes.len().is_multiple_of(4) {
+        bytes.chunks_exact(4).enumerate().all(|(i, b)| {
+            memory.read_u32(fn64_runtime::RdramAddr::from_offset(start + i as u32 * 4))
+                == u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    } else {
+        bytes.iter().enumerate().all(|(i, b)| {
+            memory.read_u8(fn64_runtime::RdramAddr::from_offset(start + i as u32)) == *b
+        })
+    }
+}
+
+impl LiveGeometry {
+    fn prepare_field(
+        &mut self,
+        field: &fn64_render::PresentedPostViField,
+        memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        registry: Option<&crate::ColorTargetRegistry>,
+    ) -> Result<worker::Job, Refusal> {
+        let (stamp, scale) = self.sync().ok_or(Refusal::NotRequested)?;
+        let vi = field.presentation();
+        let regs = vi.scanout.registers().ok_or(Refusal::UnsupportedScanout)?;
+        if vi.blanked || vi.fade.is_some() || vi.repeat_line || regs.resample().field.interlaced() {
+            return Err(Refusal::UnsupportedScanout);
+        }
+        let bank = self
+            .banks
+            .iter_mut()
+            .find(|bank| {
+                bank.key.address().get() <= regs.origin()
+                    && regs.origin() < bank.key.range().end()
+                    && bank.key.extent().width() == regs.width()
+            })
+            .ok_or(self.last_refusal)?;
+        if !detail::supports(field, bank.key, scale.factor()) {
+            return Err(Refusal::UnsupportedScanout);
+        }
+        if !bank.has_world {
+            return Err(Refusal::AwaitingPublishedTarget);
+        }
+        let resident = registry
+            .and_then(|r| {
+                r.residents().iter().find(|target| {
+                    target.key() == bank.key && target.generation().get() == bank.generation
+                })
+            })
+            .ok_or(Refusal::AwaitingPublishedTarget)?;
+        if !published_bytes_match(resident, memory) {
+            return Err(Refusal::GuestFramebufferChanged);
+        }
+        let geometry = PublishedGeometry {
+            key: bank.key,
+            generation: bank.generation,
+            scale,
+            seed: Arc::clone(&bank.seed),
+            draws: Arc::clone(&bank.draws),
+        };
+        // Settings can change on the host while the retrace verifies guest bytes.
+        let epoch = self.control().0.epoch();
+        if epoch.scale != stamp {
+            return Err(Refusal::SettingChanged);
+        }
+        Ok(worker::Job {
+            epoch,
+            native: field.share_native_field(),
+            geometry,
+        })
+    }
+
+    pub(super) fn offer_field(
+        &mut self,
+        field: &fn64_render::PresentedPostViField,
+        memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        registry: Option<&crate::ColorTargetRegistry>,
+    ) -> Refusal {
+        let job = match self.prepare_field(field, memory, registry) {
+            Ok(job) => job,
+            Err(reason) => {
+                trace::record(
+                    trace::Kind::OfferRefused,
+                    field.presentation().noise_seed,
+                    reason as u64,
+                    trace::NONE,
+                );
+                if self.previous_eligible {
+                    self.control().0.invalidate_scene();
+                    self.previous_eligible = false;
+                }
+                return reason;
+            }
+        };
+        let control = self.control();
+        self.previous_eligible = true;
+        if let Err(reason) = control.0.submit(job) {
+            return reason;
+        }
+        if !self.worker_started {
+            if let Err(reason) = control.0.start(worker_renderer()) {
+                control.0.close();
+                return reason;
+            }
+            self.worker_started = true;
+        }
+        Refusal::Pending
+    }
+}
+
+impl Drop for LiveGeometry {
+    fn drop(&mut self) {
+        if let Some(control) = self.control.get() {
+            control.0.close()
+        }
+    }
+}
+
+fn open_worker_pipeline() -> Result<Box<crate::TrianglePipelineRenderer>, Refusal> {
+    let request = crate::UninitializedTrianglePipeline::new(crate::HeadlessBackend::default());
+    match pollster::block_on(request.request()) {
+        Ok(crate::TrianglePipelineDeviceOutcome::Ready(pipeline)) => Ok(pipeline),
+        _ => Err(Refusal::GpuRenderFailed),
+    }
+}
+
+struct CachedRaster {
+    stamp: u64,
+    key: ColorTargetKey,
+    generation: u64,
+    draws: Arc<Vec<Arc<DrawInputs>>>,
+    pixels: Vec<u8>,
+}
+
+fn worker_renderer() -> impl FnMut(worker::Job) -> fn64_render::PresentedPostViField {
+    let mut pipe: Option<Result<Box<crate::TrianglePipelineRenderer>, Refusal>> = None;
+    let mut cached: Option<CachedRaster> = None;
+    move |job| {
+        let worker::Job {
+            epoch,
+            mut native,
+            geometry,
+        } = job;
+        let image = (|| {
+            let pipeline = pipe
+                .get_or_insert_with(open_worker_pipeline)
+                .as_mut()
+                .map_err(|err| *err)?;
+            let (_, extent) =
+                extents(geometry.key, geometry.scale).ok_or(Refusal::UnsupportedScanout)?;
+            if pipeline.geometry_span_key().is_some()
+                || !pipeline.supports_geometry_replay_extent(extent)
+            {
+                return Err(Refusal::GpuRenderFailed);
+            }
+            let reuse = cached.as_ref().is_some_and(|cached| {
+                cached.stamp == epoch.scale
+                    && cached.key == geometry.key
+                    && cached.generation == geometry.generation
+                    && Arc::ptr_eq(&cached.draws, &geometry.draws)
+            });
+            if reuse {
+                trace::record(trace::Kind::Raster, native.presentation().noise_seed, 0, 1);
+            } else {
+                let mut fixtures = Vec::new();
+                let extents = extents(geometry.key, geometry.scale);
+                for member in geometry.draws.iter() {
+                    fixtures.extend(
+                        WgpuBackend::collect_geometry_fixtures(
+                            member.triangles.clone(),
+                            Some(member.tmem.clone()),
+                            extents,
+                        )
+                        .map_err(|_| Refusal::UnsupportedTask)?,
+                    );
+                }
+                pipeline.begin_geometry_span(
+                    geometry.key,
+                    extent,
+                    &expand_seed(&geometry, geometry.scale.factor()),
+                );
+                let raster_started = trace::armed().then(std::time::Instant::now);
+                let result = WgpuBackend::submit_presentation_geometry_checked(pipeline, &fixtures);
+                pipeline.reset_geometry_span();
+                if let Some(started) = raster_started {
+                    trace::record(
+                        trace::Kind::Raster,
+                        native.presentation().noise_seed,
+                        started.elapsed().as_nanos() as u64,
+                        0,
+                    );
+                }
+                let pixels = result.map_err(|_| Refusal::GpuRenderFailed)?;
+                cached = Some(CachedRaster {
+                    stamp: epoch.scale,
+                    key: geometry.key,
+                    generation: geometry.generation,
+                    draws: Arc::clone(&geometry.draws),
+                    pixels,
+                });
+            }
+            detail::compose(
+                &native,
+                geometry.key,
+                geometry.scale.factor(),
+                &cached.as_ref().unwrap().pixels,
+            )
+        })();
+        native.set_presentation_geometry(image);
+        native
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn toggling_back_invalidates_the_previous_field() {
+        let state = LiveGeometry::default();
+        let a = state.control();
+        let b = a.clone();
+        a.set_scale(Some(PresentationGeometryScale::X2));
+        let first = state.requested().unwrap();
+        b.set_scale(Some(PresentationGeometryScale::X2));
+        assert_eq!(state.requested(), Some(first));
+        a.set_scale(None);
+        assert_eq!(state.requested(), None);
+        b.set_scale(Some(PresentationGeometryScale::X2));
+        assert_ne!(state.requested().unwrap().0, first.0);
+    }
+
+    #[test]
+    fn a_mixed_packet_uses_the_packed_pre_draw_clear_at_each_column() {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x1000).unwrap();
+        let key = ColorTargetKey::try_new(
+            layout.address(0x100).unwrap(),
+            crate::ColorTargetExtent::try_new(3, 2).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let seed = rgba16_clear_seed(key, crate::FillColor::from_wire(0x07c1003e));
+        assert_eq!(seed, [0x07, 0xc1, 0x00, 0x3e, 0x07, 0xc1].repeat(2));
+    }
+
+    #[test]
+    fn only_exact_committed_color_coverage_starts_a_new_bank() {
+        use fn64_render_ir::{
+            AccessMode, AccessPurpose, OperationId, PhysicalMemoryLayout, RdramResource,
+            ResourceAccess,
+        };
+        let layout = PhysicalMemoryLayout::try_new(0x1000).unwrap();
+        let key = ColorTargetKey::try_new(
+            layout.address(0x100).unwrap(),
+            crate::ColorTargetExtent::try_new(4, 2).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let write = |start, end| {
+            let access = ResourceAccess::try_new(
+                OperationId::new(0),
+                AccessMode::Write,
+                AccessPurpose::RenderTarget,
+                ResourceRegion::Rdram {
+                    resource: RdramResource::ColorFramebuffer,
+                    range: layout.range(start, end).unwrap(),
+                },
+            )
+            .unwrap();
+            CompletedWrite::try_from_bytes(access, &vec![0; (end - start) as usize]).unwrap()
+        };
+        assert!(complete_fill(
+            key,
+            &[write(0x108, 0x110), write(0x100, 0x108)]
+        ));
+        assert!(!complete_fill(
+            key,
+            &[write(0x100, 0x106), write(0x108, 0x110)]
+        ));
+        assert!(!complete_fill(key, &[write(0x102, 0x112)]));
+    }
+    #[test]
+    fn current_vi_memory_must_equal_all_published_target_bytes() {
+        let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x800000).unwrap();
+        let key = ColorTargetKey::try_new(
+            layout.address(0x100).unwrap(),
+            crate::ColorTargetExtent::try_new(2, 2).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let bytes = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let mut storage = vec![0; layout.bytes() as usize];
+        for (i, &byte) in bytes.iter().enumerate() {
+            storage[(0x100 + i) ^ 3] = byte;
+        }
+        assert!(physical_bytes_match(
+            key,
+            &bytes,
+            &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
+        ));
+        storage[0x107 ^ 3] ^= 1;
+        assert!(!physical_bytes_match(
+            key,
+            &bytes,
+            &fn64_runtime::PhysicalRdramRead::from_storage(&storage)
+        ));
+    }
+}

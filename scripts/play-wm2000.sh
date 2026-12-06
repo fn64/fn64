@@ -5,6 +5,8 @@
 # therefore NO `--features rt64`.
 #
 #   ./scripts/play-wm2000.sh
+#   ./scripts/play-wm2000.sh --camera widescreen
+#   ./scripts/play-wm2000.sh --package-app ~/Applications
 #
 # That is the whole command. Everything below is defaults you can override:
 #
@@ -18,9 +20,8 @@
 # Anything else you pass reaches the shell binary verbatim, AFTER the flags
 # this script sets, so it wins. `./scripts/play-wm2000.sh --hud` starts with
 # the HUD up; `--print-config` prints exactly what this launch resolves to and
-# exits; `--help` lists every flag the shell takes. (The four
-# `--print-artifact-paths` / `--check-*` / `--record-*` subcommands below are
-# handled by this script itself and never reach the binary.)
+# exits; `--help` lists every flag the shell takes. `--package-app`,
+# `--print-artifact-paths`, `--check-*` and `--record-*` are launcher commands.
 #
 # In the window: F1 settings (incl. gamepad rebinding) - F2 screenshot PNG -
 # F3 stack/fps HUD - F11 fullscreen - Esc exit. A gamepad is picked up by
@@ -50,6 +51,19 @@
 set -euo pipefail
 
 INVOCATION_DIR=${PWD:A}
+SCRIPT_DIR=${0:A:h}
+PACKAGE_DIR=
+if [[ "${1:-}" == --package-app ]]; then
+  if [[ "${2:-}" == --help ]]; then
+    print 'Usage: scripts/play-wm2000.sh --package-app OUTPUT_DIRECTORY'
+    print 'Build a private macOS game.app containing the linked game, ROM, boot context and game icon.'
+    print 'Open the resulting .app in Finder, or run open -n "/path/to/Game.app" --args --settings.'
+    exit 0
+  fi
+  (( $# == 2 )) && [[ -n "$2" ]] || { print -u2 'Usage: scripts/play-wm2000.sh --package-app OUTPUT_DIRECTORY'; exit 2; }
+  PACKAGE_DIR=${2:a}
+  shift 2
+fi
 
 # This repo, resolved to a REAL path (see trap 1 -- a symlinked invocation
 # would otherwise write a non-matching string into the emitted manifest).
@@ -58,6 +72,7 @@ AKI=${AKI:-$HOME/Code/aki-recomp}
 SCRATCH=${SCRATCH:-/private/tmp/fn64-play-scratch}
 EMIT=$SCRATCH/emit1
 ROM=${ROM:-$AKI/games/NWXE/wm2000.z64}
+ROM=${ROM:a}
 RECOMP_CONFIG=$AKI/games/NWXE/wm2000.toml
 # The rs lane binds host functions BY ADDRESS, so this table is per-title
 # game-profile data. There is deliberately no default in build.rs: another
@@ -70,8 +85,9 @@ HOST_LOOKUP=${RECOMP_RS_HOST_LOOKUP:-$HOME/Code/recomps/wm2000/packages/wm2000-b
 # explicitly as a flag now, which is also what makes it visible in `--help`.
 CAPTURES=${FN64_CAPTURES_DIR:-$HOME/Code/aki-recomp/captures}
 BOOT_CONTEXT=${FN64_BOOT_CONTEXT:-$CAPTURES/wm2000-boot-context.json}
+BOOT_CONTEXT=${BOOT_CONTEXT:a}
 RENDER=${FN64_RENDER:-wgpu}
-APP_TITLE=${FN64_APP_TITLE:-WrestleMania 2000 [built with fn64]}
+APP_TITLE=${FN64_APP_TITLE:-WrestleMania 2000}
 
 # Cargo accepts an ambient target override, so the binary selected for launch
 # must be derived from the same resolved directory passed to the build. A
@@ -95,7 +111,7 @@ SHELL_BIN=$SHELL_TARGET_DIR/release/fn64
 EMIT_RECEIPT=$EMIT/.fn64-private-emit-receipt.v1.json
 
 sha256_file() {
-  shasum -a 256 "$1" | awk '{print $1}'
+  shasum -a 256 < "$1" | awk '{print $1}'
 }
 
 verify_reused_shell() {
@@ -508,6 +524,7 @@ if [[ -z "${FN64_SKIP_SHELL_BUILD:-}" ]]; then
   FN64_APP_TITLE="$APP_TITLE" \
   ROM="$ROM" \
   RECOMP_RS_HOST_LOOKUP="$HOST_LOOKUP" \
+  RECOMP_RS_VIDEO_PROFILE="$FN64/crates/fn64-shell/profiles/wm2000_nwxe.rs" \
     cargo build --release --offline || {
     shell_build_status=$?
     echo "[play-wm2000] FATAL: the rs-lane shell build FAILED (cargo exit $shell_build_status)." >&2
@@ -536,6 +553,13 @@ FINAL_SHELL_SHA256=$(sha256_file "$SHELL_BIN")
   echo "[play-wm2000] FATAL: selected shell changed before launch: expected $SHELL_SHA256, measured $FINAL_SHELL_SHA256" >&2
   exit 1
 }
+if [[ -n "$PACKAGE_DIR" ]]; then
+  exec python3 "$SCRIPT_DIR/package-macos-game.py" \
+    --shell "$SHELL_BIN" --expect-shell-sha256 "$SHELL_SHA256" \
+    --rom "$ROM" --boot-context "$BOOT_CONTEXT" --render "$RENDER" \
+    --raw-raster inline \
+    --output-dir "$PACKAGE_DIR"
+fi
 # The renderer and the boot context are FLAGS now (`fn64 --help` lists every
 # one). FN64_ABSENT_N64DD stays an environment variable: it is a diagnostic
 # read by fn64-abi, which task 2.2b moves onto Knobs along with the rest of

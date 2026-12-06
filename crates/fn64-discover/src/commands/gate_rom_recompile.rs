@@ -19,8 +19,13 @@
 //!
 //! Environment:
 //! * `FN64_DISCOVER_ROM` — the ROM to certify (required).
+//! * `FN64_CARGO_ARTIFACTS` — JSON messages from the Cargo build of this binary.
 //! * `FN64_RECOMPILE_REPORT` — optional content-free JSON receipt path.
 
+mod cargo_artifacts;
+
+use fn64_cpu_runtime::execution::BankId;
+use fn64_cpu_runtime_codegen::{emit_dense_bank_shard_runner_function, DenseBankShardInput};
 use fn64_discover::banks::{BankNamePattern, BOOT_BANK};
 use fn64_discover::block_pack::{
     emit_validated_block_pack_v2, materialize_block_pack, BlockPackV1, MaterializedPackedBank,
@@ -53,13 +58,11 @@ use fn64_discover::{
     required_env_path, run_discovery_with_recovered_overlay_regions, DiscoveryStrategy, Fact,
     FactDb, RecoveredOverlayInput, RomAddressSpace,
 };
-use fn64_cpu_runtime::execution::BankId;
-use fn64_cpu_runtime_codegen::{emit_dense_bank_shard_runner_function, DenseBankShardInput};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 const MAX_ROM_BYTES: u64 = 128 * 1024 * 1024;
@@ -139,7 +142,8 @@ pub fn run(_args: Vec<std::ffi::OsString>) -> Result<(), crate::CommandError> {
 }
 
 fn run_impl() -> Result<(), String> {
-    let rom_path = required_env_path("FN64_DISCOVER_ROM", "a .z64 ROM to recompile").map_err(|error| error.to_string())?;
+    let rom_path = required_env_path("FN64_DISCOVER_ROM", "a .z64 ROM to recompile")
+        .map_err(|error| error.to_string())?;
     let metadata =
         std::fs::metadata(&rom_path).map_err(|error| format!("reading ROM metadata: {error}"))?;
     if metadata.len() > MAX_ROM_BYTES {
@@ -148,6 +152,7 @@ fn run_impl() -> Result<(), String> {
             metadata.len()
         ));
     }
+    let runtime_link_args = cargo_artifacts::runtime_link_args()?;
     let rom_bytes = std::fs::read(&rom_path).map_err(|error| format!("reading ROM: {error}"))?;
     let discovery = fn64_discover::run_discovery_auto(&rom_bytes)
         .map_err(|error| format!("automatic discovery rejected the ROM: {error:?}"))?;
@@ -333,7 +338,7 @@ fn run_impl() -> Result<(), String> {
             .join("\n")
             .as_bytes(),
     );
-    let harness_report = compile_and_run_harness(&bank_shards, &materialized)?;
+    let harness_report = compile_and_run_harness(&bank_shards, &materialized, &runtime_link_args)?;
     println!(
         "generated runners: banks={} sha256={runner_sha256} rustc_compiles=true harness_runs=true",
         materialized.len(),
@@ -462,9 +467,7 @@ fn compose_catalog_bound_overlay_snapshots(
     let resident = physical
         .iter()
         .find(|bank| bank.bank == BOOT_BANK)
-        .ok_or_else(|| {
-            "recovered-overlay composition requires a resident boot bank".to_string()
-        })?;
+        .ok_or_else(|| "recovered-overlay composition requires a resident boot bank".to_string())?;
     // The boot bank's whole physical extent is trusted as one flat text
     // region (no data/bss split), matching what this gate's single-bank path
     // already assumed for every non-overlay ROM -- the IPL3 boot copy is a
@@ -795,7 +798,10 @@ fn plan_bank_shards_with_bound(
     bank_index: usize,
     max_shard_words: usize,
 ) -> Result<Vec<BankShard>, String> {
-    assert!(max_shard_words > 0, "shard bound must admit at least one word");
+    assert!(
+        max_shard_words > 0,
+        "shard bound must admit at least one word"
+    );
     let bank_id = BankId::new(bank.bank_id);
     let artifact_start = bank
         .blocks
@@ -829,9 +835,9 @@ fn plan_bank_shards_with_bound(
         .blocks
         .iter()
         .filter_map(|block| {
-            let end_va = block.start_va.checked_add(
-                u32::try_from(block.words.len()).ok()?.checked_mul(4)?,
-            )?;
+            let end_va = block
+                .start_va
+                .checked_add(u32::try_from(block.words.len()).ok()?.checked_mul(4)?)?;
             Some((end_va, *block.words.first()?))
         })
         .collect();
@@ -851,15 +857,11 @@ fn plan_bank_shards_with_bound(
             // the two are contiguous -- a gap between blocks is not an
             // architectural successor, so a non-adjacent block never lends
             // its word.
-            let delay_lookahead = block
-                .words
-                .get(offset + shard_len)
-                .copied()
-                .or_else(|| {
-                    let shard_end = shard_start
-                        .checked_add(u32::try_from(shard_len).ok()?.checked_mul(4)?)?;
-                    next_block_first_word.get(&shard_end).copied()
-                });
+            let delay_lookahead = block.words.get(offset + shard_len).copied().or_else(|| {
+                let shard_end =
+                    shard_start.checked_add(u32::try_from(shard_len).ok()?.checked_mul(4)?)?;
+                next_block_first_word.get(&shard_end).copied()
+            });
             let shard_index = shards.len();
             let name = format!("run_rom_bank_{bank_index}_shard_{shard_index}");
             let source = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
@@ -1113,18 +1115,8 @@ fn render_driver_source(
 fn compile_and_run_harness(
     bank_shards: &[Vec<BankShard>],
     banks: &[MaterializedPackedBank],
+    runtime_link_args: &[std::ffi::OsString],
 ) -> Result<String, String> {
-    let executable_dir = std::env::current_exe()
-        .map_err(|error| format!("finding gate executable: {error}"))?
-        .parent()
-        .ok_or("gate executable has no parent directory")?
-        .to_path_buf();
-    let deps = if executable_dir.ends_with("deps") {
-        executable_dir
-    } else {
-        executable_dir.join("deps")
-    };
-    let rlib = current_recomp_rlib(&deps)?;
     let temp = std::env::temp_dir().join(format!("fn64-rom-recompile-{}", std::process::id()));
     std::fs::create_dir_all(&temp)
         .map_err(|error| format!("creating generated-runner temp directory: {error}"))?;
@@ -1154,17 +1146,14 @@ fn compile_and_run_harness(
         // runners and CodeBank constructors are self-contained); shards
         // never call into one another, so only the driver links them all.
         let shard_rlib_path = temp.join(format!("libshard_{unit_index}.rlib"));
-        let mut command = Command::new("rustc");
+        let mut command = generated_rustc(&temp);
         command
             .arg("--edition=2021")
             .arg("-O")
             .arg("--crate-type=rlib")
             .arg("--crate-name")
             .arg(format!("shard_{unit_index}"))
-            .arg("--extern")
-            .arg(format!("fn64_cpu_runtime={}", rlib.display()))
-            .arg("-L")
-            .arg(&deps)
+            .args(runtime_link_args)
             .arg("-o")
             .arg(&shard_rlib_path)
             .arg(&shard_source_path);
@@ -1190,23 +1179,17 @@ fn compile_and_run_harness(
     std::fs::write(&driver_source_path, &driver_source)
         .map_err(|error| format!("writing generated runner source: {error}"))?;
     let binary = temp.join("generated_runner");
-    let mut command = Command::new("rustc");
+    let mut command = generated_rustc(&temp);
     command
         .arg("--edition=2021")
         .arg("-O")
-        .arg("--extern")
-        .arg(format!("fn64_cpu_runtime={}", rlib.display()));
+        .args(runtime_link_args);
     for (unit_index, shard_rlib_path) in shard_rlibs.iter().enumerate() {
         command
             .arg("--extern")
             .arg(format!("shard_{unit_index}={}", shard_rlib_path.display()));
     }
-    command
-        .arg("-L")
-        .arg(&deps)
-        .arg("-o")
-        .arg(&binary)
-        .arg(&driver_source_path);
+    command.arg("-o").arg(&binary).arg(&driver_source_path);
     let output = command
         .output()
         .map_err(|error| format!("invoking rustc on the generated runner: {error}"))?;
@@ -1237,39 +1220,13 @@ fn compile_and_run_harness(
     Ok(String::from_utf8_lossy(&run.stdout).trim().to_owned())
 }
 
-fn current_recomp_rlib(deps: &Path) -> Result<PathBuf, String> {
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    let entries =
-        std::fs::read_dir(deps).map_err(|error| format!("reading {}: {error}", deps.display()))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        // "libfn64_cpu_runtime" alone also matches
-        // "libfn64_cpu_runtime_codegen-*.rlib" (a sibling crate in the same
-        // deps directory); require the hyphen that starts the hash suffix
-        // so the codegen crate's rlib is never mistaken for the runtime
-        // crate's, which -- because both can share a build-batch mtime --
-        // was a nondeterministic wrong-crate pick depending on directory
-        // iteration order.
-        if !name.starts_with("libfn64_cpu_runtime-") || !name.ends_with(".rlib") {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .map_err(|error| format!("reading rlib metadata: {error}"))?;
-        if newest
-            .as_ref()
-            .is_none_or(|(current, _)| modified > *current)
-        {
-            newest = Some((modified, path));
-        }
-    }
-    newest
-        .map(|(_, path)| path)
-        .ok_or_else(|| format!("no libfn64_cpu_runtime rlib in {}", deps.display()))
+fn generated_rustc(source_dir: &Path) -> Command {
+    // Rust panic locations and rlib metadata would otherwise embed the per-run directory.
+    let mut remap = source_dir.as_os_str().to_owned();
+    remap.push("=/fn64-generated");
+    let mut command = Command::new("rustc");
+    command.arg("--remap-path-prefix").arg(remap);
+    command
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1280,6 +1237,32 @@ fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use fn64_discover::block_pack::MaterializedPackedBlock;
+
+    #[test]
+    fn generated_library_bytes_are_independent_of_temporary_directory() {
+        let root = std::env::temp_dir().join(format!("fn64-rlib-repro-{}", std::process::id()));
+        let compile = |name: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("probe.rs");
+            let library = dir.join("libprobe.rlib");
+            std::fs::write(&source, "pub fn location() -> &'static str { file!() }").unwrap();
+            let result = generated_rustc(&dir)
+                .args(["--crate-type=rlib", "--crate-name", "probe", "-O", "-o"])
+                .arg(&library)
+                .arg(source)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            sha256_hex(&std::fs::read(library).unwrap())
+        };
+        assert_eq!(compile("first"), compile("second"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// One block of `words` MIPS words at `start_va`. The final word is a
     /// `jr $ra`, so a split whose boundary lands just before it must supply
@@ -1334,7 +1317,9 @@ mod tests {
         let names: std::collections::BTreeSet<String> =
             shards.iter().map(BankShard::fn_name).collect();
         assert_eq!(names.len(), shards.len());
-        assert!(names.iter().all(|name| name.starts_with("run_rom_bank_3_shard_")));
+        assert!(names
+            .iter()
+            .all(|name| name.starts_with("run_rom_bank_3_shard_")));
     }
 
     /// A bank with no blocks is a caller error, not a silent empty plan.

@@ -26,6 +26,10 @@
 //! lane profile-aware while preserving bare N64Recomp configs that have no
 //! companion profile.
 //!
+//! `--input-snapshot DIR` reads the cache's captured `config.toml`,
+//! `symbols.toml`, `rom.bin`, and optional `profile.toml`. The original
+//! `--rom` spelling is retained in the generated report.
+//!
 //! The config and ROM live OUT-OF-TREE (game-derived content); this binary
 //! only ever reads their paths from args/env, never vendoring them.
 
@@ -37,15 +41,15 @@ use std::path::PathBuf;
 
 use fn64_cpu_runtime::{decode, Instruction};
 use fn64_cpu_runtime_codegen::swallowed_entries::{
-    apply_gap_adoptions, apply_repairs, cross_check_region, CodeRegion, CrossCheck,
-    DumpFunction,
+    apply_gap_adoptions, apply_repairs, cross_check_region, CodeRegion, CrossCheck, DumpFunction,
 };
 use fn64_cpu_runtime_codegen::{
     emit_function_resolved, emit_lookup_dispatcher,
     module::{audit_undispatchable_call_targets, SymbolTable, UndispatchableCallTarget},
     FuncInput, ModuleFunc,
 };
-use fn64_recomp::{load_config, Function, InstructionPatch, RecompConfig, Section};
+use fn64_recomp::load::load_config_with_symbols;
+use fn64_recomp::{Function, InstructionPatch, RecompConfig, Section};
 
 fn main() -> std::process::ExitCode {
     let args = match Args::parse() {
@@ -56,18 +60,23 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    let cfg = match load_config(&args.config, Some(args.rom.clone())) {
+    let inputs = args.inputs();
+    let cfg = match load_config_with_symbols(
+        &inputs.config,
+        Some(args.rom.clone()),
+        inputs.symbols.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("failed to load config {}: {e}", args.config.display());
+            eprintln!("failed to load config {}: {e}", inputs.config.display());
             return std::process::ExitCode::from(2);
         }
     };
 
-    let rom = match std::fs::read(&cfg.rom_file_path) {
+    let rom = match std::fs::read(&inputs.rom) {
         Ok(b) => b,
         Err(e) => {
-            eprintln!("failed to read ROM {}: {e}", cfg.rom_file_path.display());
+            eprintln!("failed to read ROM {}: {e}", inputs.rom.display());
             return std::process::ExitCode::from(2);
         }
     };
@@ -82,8 +91,7 @@ fn main() -> std::process::ExitCode {
         rom.len()
     );
 
-    let profile = resolve_profile_path(&args.config, args.profile, |path| path.is_file());
-    let force_recompile = match profile.as_deref() {
+    let force_recompile = match inputs.profile.as_deref() {
         Some(path) => match load_force_recompile(path) {
             Ok(names) => {
                 eprintln!(
@@ -149,7 +157,7 @@ fn main() -> std::process::ExitCode {
 }
 
 const USAGE: &str = "usage: recompile_rom --config <oot.toml> --rom <oot.z64> [--out <dir>] \
-                     [--profile <profile.toml>]\n\
+                     [--profile <profile.toml>] [--input-snapshot <dir>]\n\
                      env fallbacks: FN64_CONFIG, FN64_ROM, FN64_OUT, RECOMP_RS_PROFILE; \
                      otherwise loads sibling profile.toml when present";
 
@@ -157,6 +165,14 @@ struct Args {
     config: PathBuf,
     rom: PathBuf,
     out: PathBuf,
+    profile: Option<PathBuf>,
+    input_snapshot: Option<PathBuf>,
+}
+
+struct InputFiles {
+    config: PathBuf,
+    symbols: Option<PathBuf>,
+    rom: PathBuf,
     profile: Option<PathBuf>,
 }
 
@@ -175,6 +191,30 @@ fn reject_legacy_env() {
 }
 
 impl Args {
+    fn inputs(&self) -> InputFiles {
+        let (config, symbols, rom, profile) = match &self.input_snapshot {
+            Some(dir) => (
+                dir.join("config.toml"),
+                Some(dir.join("symbols.toml")),
+                dir.join("rom.bin"),
+                None,
+            ),
+            None => (
+                self.config.clone(),
+                None,
+                self.rom.clone(),
+                self.profile.clone(),
+            ),
+        };
+        let profile = resolve_profile_path(&config, profile, |path| path.is_file());
+        InputFiles {
+            config,
+            symbols,
+            rom,
+            profile,
+        }
+    }
+
     fn parse() -> Result<Self, String> {
         reject_legacy_env();
 
@@ -183,6 +223,7 @@ impl Args {
         let mut out = std::env::var("FN64_OUT").ok().map(PathBuf::from);
         let mut profile = std::env::var("RECOMP_RS_PROFILE").ok().map(PathBuf::from);
 
+        let mut input_snapshot = None;
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
             match arg.as_str() {
@@ -190,6 +231,9 @@ impl Args {
                 "--rom" => rom = Some(PathBuf::from(next(&mut it, "--rom")?)),
                 "--out" => out = Some(PathBuf::from(next(&mut it, "--out")?)),
                 "--profile" => profile = Some(PathBuf::from(next(&mut it, "--profile")?)),
+                "--input-snapshot" => {
+                    input_snapshot = Some(PathBuf::from(next(&mut it, "--input-snapshot")?))
+                }
                 "-h" | "--help" => return Err("help".to_string()),
                 other => return Err(format!("unknown argument {other:?}")),
             }
@@ -199,6 +243,7 @@ impl Args {
             rom: rom.ok_or("--rom (or FN64_ROM) is required")?,
             out: out.unwrap_or_else(|| PathBuf::from("recomp-out")),
             profile,
+            input_snapshot,
         })
     }
 }
@@ -1847,7 +1892,10 @@ mod tests {
         let (applied, adopted) = repair_symbol_dump(&mut cfg, &check);
 
         assert_eq!(applied, 1);
-        assert_eq!(adopted, 0, "this fixture is the swallowed class, not uncovered");
+        assert_eq!(
+            adopted, 0,
+            "this fixture is the swallowed class, not uncovered"
+        );
         // By hand: head shrinks to 0x80000000..0x80000010, tail covers
         // 0x80000010..0x8000001C. The two must tile the original range exactly.
         let shape: Vec<(u32, u32)> = cfg.sections[0]

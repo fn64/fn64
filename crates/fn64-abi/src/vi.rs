@@ -384,6 +384,21 @@ pub fn take_presented_post_vi_field() -> Option<PresentedPostViFieldDelivery> {
         .with(|pending| pending.borrow_mut().take())
 }
 
+/// Inspect the latest backend field before deciding whether to request a
+/// redraw. A later OS expose still owns the right to take this delivery.
+/// The callback must not consume or replace either pending delivery.
+pub fn inspect_pending_vi_fields<R>(
+    inspect: impl FnOnce(
+        Option<&PresentedPostViFieldDelivery>,
+        Option<&PresentedSourceFieldDelivery>,
+    ) -> R,
+) -> R {
+    crate::task_dispatch::PENDING_PRESENTED_POST_VI_FIELD.with_borrow(|post_vi| {
+        crate::task_dispatch::PENDING_PRESENTED_SOURCE_FIELD
+            .with_borrow(|source| inspect(post_vi.as_ref(), source.as_ref()))
+    })
+}
+
 /// The framebuffer line width in pixels (VI_WIDTH, latched from the ROM's
 /// `OSViMode.common.width`), or `None` before the first `osViSetMode`. A
 /// windowed presenter must use this as the framebuffer read stride rather
@@ -869,7 +884,15 @@ mod tests {
         let retrace_at = fn64_runtime::EmulatedInstant::new(41);
         crate::task_dispatch::present_render_backend(presentation, retrace_at);
 
+        let observed = inspect_pending_vi_fields(|post_vi, source| {
+            assert!(matches!(
+                source,
+                Some(PresentedSourceFieldDelivery::Unsupported { .. })
+            ));
+            post_vi.expect("available to the pump").generation()
+        });
         let delivery = take_presented_post_vi_field().expect("one retrace retains one delivery");
+        assert_eq!(delivery.generation(), observed);
         assert_eq!(delivery.retrace_at(), retrace_at);
         assert_eq!(delivery.stage(), PresentedViFieldStage::PostVi);
         let PresentedPostViFieldDelivery::Ready {

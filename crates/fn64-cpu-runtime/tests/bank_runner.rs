@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 mod support;
-use support::dev_interpreter_rlib;
+use support::current_dev_interpreter_link_spec;
 
 use fn64_cpu_runtime::{BankId, BankWordKind};
 use fn64_cpu_runtime_codegen::{
@@ -134,19 +134,11 @@ fn main() {{
     let binary_path = out_dir.join(format!("fn64_bank_runner_{process}_{key}"));
     std::fs::write(&source_path, source).expect("write isolated bank-runner source");
 
-    let deps = std::env::current_exe()
-        .expect("current integration-test executable")
-        .parent()
-        .expect("target deps directory")
-        .to_path_buf();
-    let rlib = dev_interpreter_rlib(&deps);
-    let compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
-        .arg("--edition=2021")
-        .arg(&source_path)
-        .arg("--extern")
-        .arg(format!("fn64_cpu_runtime={}", rlib.display()))
-        .arg("-L")
-        .arg(format!("dependency={}", deps.display()))
+    let link = current_dev_interpreter_link_spec();
+    let mut compile_cmd = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()));
+    compile_cmd.arg("--edition=2021").arg(&source_path);
+    link.apply_to_rustc(&mut compile_cmd);
+    let compile = compile_cmd
         .arg("-o")
         .arg(&binary_path)
         .output()
@@ -875,7 +867,6 @@ fn emitted_reserved_words_compile_and_raise_precise_ri() {
 
 #[path = "bank_runner/arbitrary_pc_gate.rs"]
 mod arbitrary_pc_gate;
-
 
 #[test]
 fn in_bank_jalr_keeps_host_first_call_resolution() {

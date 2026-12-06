@@ -44,9 +44,9 @@
 
 pub mod characterize;
 pub mod compact_abi;
-mod diag_env;
 pub mod compact_dsp_abi;
 pub mod compact_memory_abi;
+mod diag_env;
 pub mod hle;
 // The former ucode-phase commit candidate compared a reduced visible-state
 // projection and accepted an independently supplied LLE result. Keep its
@@ -262,7 +262,11 @@ impl AudioBufferProbe {
 
     fn next_sequence(&self) -> u64 {
         let sequence = self.0.next_sequence.fetch_add(1, Ordering::Relaxed);
-        assert_ne!(sequence, u64::MAX, "audio buffer observation sequence overflow");
+        assert_ne!(
+            sequence,
+            u64::MAX,
+            "audio buffer observation sequence overflow"
+        );
         sequence
     }
 
@@ -331,7 +335,6 @@ impl AudioBufferProbe {
             }
         }
     }
-
 }
 
 const UNDERRUN_OBSERVATION_CAPACITY: usize = 64;
@@ -834,10 +837,7 @@ impl OutputRing {
         }
     }
 
-    fn consume_spans(
-        &mut self,
-        mut samples: usize,
-    ) -> OutputLandmarks {
+    fn consume_spans(&mut self, mut samples: usize) -> OutputLandmarks {
         let mut consumed_total = 0;
         let mut crossed = OutputLandmarks::default();
         while samples > 0 {
@@ -883,10 +883,7 @@ impl OutputRing {
         output.len() - delivered
     }
 
-    fn drain_into_f32(
-        &mut self,
-        output: &mut [f32],
-    ) -> (usize, OutputLandmarks) {
+    fn drain_into_f32(&mut self, output: &mut [f32]) -> (usize, OutputLandmarks) {
         let delivered = output.len().min(self.samples.len());
         {
             let (front, back) = self.samples.as_slices();
@@ -987,7 +984,10 @@ struct RealtimeOutputConsumer {
 fn realtime_output_transport(
     sample_cap: usize,
 ) -> (RealtimeOutputProducer, RealtimeOutputConsumer) {
-    assert!(sample_cap != 0, "realtime output ring capacity must be nonzero");
+    assert!(
+        sample_cap != 0,
+        "realtime output ring capacity must be nonzero"
+    );
     let shared = Arc::new(RealtimeOutputShared {
         samples: ArrayQueue::new(sample_cap),
         retired_through: AtomicU64::new(0),
@@ -1032,8 +1032,7 @@ impl RealtimeOutputProducer {
             return GuestDmaByteCount::ZERO;
         };
         let remaining = span.end_sequence - retired.max(span.start_sequence);
-        let bytes = u64::from(span.guest_bytes_total.get())
-            .saturating_mul(remaining)
+        let bytes = u64::from(span.guest_bytes_total.get()).saturating_mul(remaining)
             / span.output_samples_total as u64;
         GuestDmaByteCount::new(u32::try_from(bytes).unwrap_or(u32::MAX) & !3)
     }
@@ -1174,26 +1173,43 @@ impl AudioSyncProbeProducer {
     fn from_env() -> Option<Self> {
         crate::diag_env::diag_env("FN64_AV_SYNC_PROBE")?;
         let threshold = crate::diag_env::diag_env("FN64_AV_SYNC_THRESHOLD")
-            .map(|value| value.parse::<i16>().expect("FN64_AV_SYNC_THRESHOLD must be i16"))
+            .map(|value| {
+                value
+                    .parse::<i16>()
+                    .expect("FN64_AV_SYNC_THRESHOLD must be i16")
+            })
             .unwrap_or(512)
             .max(1);
         let quiet_ms = crate::diag_env::diag_env("FN64_AV_SYNC_QUIET_MS")
-            .map(|value| value.parse::<u64>().expect("FN64_AV_SYNC_QUIET_MS must be u64"))
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .expect("FN64_AV_SYNC_QUIET_MS must be u64")
+            })
             .unwrap_or(750);
-        Some(Self { threshold, quiet_ms, quiet_frames: 0, selected: false })
+        Some(Self {
+            threshold,
+            quiet_ms,
+            quiet_frames: 0,
+            selected: false,
+        })
     }
 
-    fn inspect(
-        &mut self,
-        pcm: GuestPcm16<'_>,
-        rate: GuestSampleRateHz,
-    ) -> Option<usize> {
+    fn inspect(&mut self, pcm: GuestPcm16<'_>, rate: GuestSampleRateHz) -> Option<usize> {
         if self.selected {
             return None;
         }
-        let required = u64::from(rate.get()).saturating_mul(self.quiet_ms).div_ceil(1_000);
-        for (frame_offset, frame) in pcm.samples().chunks_exact(pcm.channels().as_usize()).enumerate() {
-            let loud = frame.iter().any(|sample| sample.unsigned_abs() >= self.threshold as u16);
+        let required = u64::from(rate.get())
+            .saturating_mul(self.quiet_ms)
+            .div_ceil(1_000);
+        for (frame_offset, frame) in pcm
+            .samples()
+            .chunks_exact(pcm.channels().as_usize())
+            .enumerate()
+        {
+            let loud = frame
+                .iter()
+                .any(|sample| sample.unsigned_abs() >= self.threshold as u16);
             if loud {
                 if self.quiet_frames >= required {
                     self.selected = true;
@@ -1342,11 +1358,7 @@ impl AudioPresentationShared {
             .checked_add(1)
             .expect("AI DMA start cycle cannot be encoded for host presentation");
         slot.start_cycle_plus_one.store(encoded, Ordering::Release);
-        if slot
-            .predicted_playback_ns_plus_one
-            .load(Ordering::Acquire)
-            != 0
-        {
+        if slot.predicted_playback_ns_plus_one.load(Ordering::Acquire) != 0 {
             self.latest_complete_dma_id
                 .store(start.id.get(), Ordering::Release);
         }
@@ -1406,9 +1418,7 @@ impl AudioPresentationShared {
             };
         }
         let start = slot.start_cycle_plus_one.load(Ordering::Acquire);
-        let playback = slot
-            .predicted_playback_ns_plus_one
-            .load(Ordering::Acquire);
+        let playback = slot.predicted_playback_ns_plus_one.load(Ordering::Acquire);
         if start == 0
             || playback == 0
             || generation != self.continuity_generation.load(Ordering::Acquire)
@@ -1490,6 +1500,17 @@ struct HostPcmDeliveryGate {
 }
 
 impl HostPcmDeliveryGate {
+    fn warmup_floor_slots(
+        rate: HostSampleRateHz,
+        channels: ChannelCount,
+        capacity: usize,
+    ) -> usize {
+        // A measured 67.38 ms producer gap crossed seven 512-frame device pulls
+        // at 48 kHz. Those pulls require 74.67 ms of PCM after the first drain.
+        const WARMUP_FLOOR_MS: usize = 75;
+        (rate.get() as usize * WARMUP_FLOOR_MS / 1000 * channels.as_usize()).min(capacity / 2)
+    }
+
     fn activate(&self) {
         self.state
             .compare_exchange(
@@ -1511,15 +1532,21 @@ impl HostPcmDeliveryGate {
         }
     }
 
-    /// True once playback may proceed: either already primed, or the ring has now reached the
-    /// warmup `floor_slots` of runway (which latches primed permanently). `floor_slots == 0`
-    /// disables warmup (primes immediately). Called only from the realtime callback.
-    fn ready_to_play(&self, ring_sample_slots: usize, floor_slots: usize) -> bool {
+    /// Preserve the warmup runway after the first device pull. A large device callback
+    /// can consume the entire ring, so priming must always be reachable at capacity.
+    fn ready_to_play(
+        &self,
+        ring_sample_slots: usize,
+        floor_slots: usize,
+        callback_slots: usize,
+        capacity: usize,
+    ) -> bool {
         if self.primed.load(Ordering::Acquire) {
             return true;
         }
-        if ring_sample_slots >= floor_slots {
-            // First time the floor is reached — latch and play from here on.
+        if floor_slots == 0
+            || ring_sample_slots >= floor_slots.saturating_add(callback_slots).min(capacity)
+        {
             self.primed.store(true, Ordering::Release);
             return true;
         }
@@ -1936,9 +1963,8 @@ impl PcmStreamDump {
 
 fn output_stream_dump_arm_on_nonzero() -> bool {
     static ARM_ON_NONZERO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ARM_ON_NONZERO.get_or_init(|| {
-        crate::diag_env::diag_env_present("FN64_DUMP_AUDIO_STREAM_ARM_ON_NONZERO")
-    })
+    *ARM_ON_NONZERO
+        .get_or_init(|| crate::diag_env::diag_env_present("FN64_DUMP_AUDIO_STREAM_ARM_ON_NONZERO"))
 }
 
 /// Stateful band-limited resampler over interleaved `i16` frames. It keeps
@@ -2056,6 +2082,11 @@ impl BandlimitedResampler {
 
         let step_numerator = u128::from(in_period.video_clock_hz());
         let mut crossed = OutputLandmarks::default();
+        let mut surround_sums = if channel_slots > 2 {
+            vec![0.0; channel_slots]
+        } else {
+            Vec::new()
+        };
         while self.phase_numerator
             + u128::try_from(Self::RADIUS).expect("positive resampler radius")
                 * self.phase_denominator
@@ -2073,8 +2104,10 @@ impl BandlimitedResampler {
                     .expect("front was observed");
                 crossed.record(kind, id, out.len());
             }
-            for ch in 0..channel_slots {
-                out.push(self.sample_at(phase, ch));
+            match channel_slots {
+                1 => self.append_frame(phase, &mut [0.0], out),
+                2 => self.append_frame(phase, &mut [0.0; 2], out),
+                _ => self.append_frame(phase, &mut surround_sums, out),
             }
             self.phase_numerator += step_numerator;
         }
@@ -2129,14 +2162,12 @@ impl BandlimitedResampler {
         usize::try_from(output_frames.saturating_mul(channels as u128)).unwrap_or(usize::MAX)
     }
 
-    fn sample_at(&self, pos: f64, channel: usize) -> i16 {
-        let channels = self
-            .channels
-            .expect("resampler samples require a configured channel count")
-            .as_usize();
+    #[inline]
+    fn append_frame(&self, pos: f64, sums: &mut [f64], out: &mut Vec<i16>) {
+        let channels = sums.len();
         let frame_count = self.frames.len() / channels;
         let center = pos.floor() as isize;
-        let mut sum = 0.0;
+        sums.fill(0.0);
         let mut weight_sum = 0.0;
         for index in center - Self::RADIUS + 1..=center + Self::RADIUS {
             let distance = pos - index as f64;
@@ -2144,14 +2175,20 @@ impl BandlimitedResampler {
                 continue;
             };
             let clamped = index.clamp(0, frame_count.saturating_sub(1) as isize) as usize;
-            let sample = self.frames[clamped * channels + channel] as f64;
-            sum += sample * weight;
+            let start = clamped * channels;
+            for (sum, sample) in sums.iter_mut().zip(&self.frames[start..start + channels]) {
+                *sum += f64::from(*sample) * weight;
+            }
             weight_sum += weight;
         }
-        if weight_sum != 0.0 {
-            sum /= weight_sum;
+        for &sum in sums.iter() {
+            let normalized = if weight_sum != 0.0 {
+                sum / weight_sum
+            } else {
+                sum
+            };
+            out.push(normalized.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
         }
-        sum.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16
     }
 
     fn windowed_sinc(distance: f64) -> Option<f64> {
@@ -2269,15 +2306,8 @@ impl AudioBackend for CpalBackend {
             // its callback. `OutputRing::push_dma` evicts before appending, so
             // neither sample nor DMA-span storage grows on either thread.
             let ring_capacity = (rate_hz.get() as usize / 4).max(1) * cfg.channels.as_usize();
-            // Warmup floor: hold playback until the ring first accumulates this much runway, so the
-            // callback does not underrun from the very first pull (before the producer builds any
-            // buffer). WARMUP_FLOOR_MS of runway — well below the 250 ms cap, leaving headroom for
-            // the catch-up over-production case (mechanism C) so priming never sits near the ceiling.
-            const WARMUP_FLOOR_MS: usize = 60;
             let warmup_floor_slots =
-                (rate_hz.get() as usize * WARMUP_FLOOR_MS / 1000) * cfg.channels.as_usize();
-            // Never let the floor reach the cap (would deadlock priming); clamp to half capacity.
-            let warmup_floor_slots = warmup_floor_slots.min(ring_capacity / 2);
+                HostPcmDeliveryGate::warmup_floor_slots(rate_hz, cfg.channels, ring_capacity);
             let (ring, mut callback_ring) = realtime_output_transport(ring_capacity);
             let pcm_delivery_gate = Arc::clone(&self.pcm_delivery_gate);
             let callback_count = Arc::clone(&self.callback_count);
@@ -2308,9 +2338,12 @@ impl AudioBackend for CpalBackend {
                         // Warmup floor: even once the first DMA has activated the gate, hold playback
                         // (output silence) until the ring has FIRST built the warmup runway. This
                         // removes the startup underrun without masking any later dip — it latches once.
-                        if !pcm_delivery_gate
-                            .ready_to_play(callback_ring.ring_sample_slots(), warmup_floor_slots)
-                        {
+                        if !pcm_delivery_gate.ready_to_play(
+                            callback_ring.ring_sample_slots(),
+                            warmup_floor_slots,
+                            data.len(),
+                            ring_capacity,
+                        ) {
                             data.fill(0.0);
                             return;
                         }
@@ -2425,8 +2458,7 @@ impl AudioBackend for CpalBackend {
         // floods the ring and the callback's zero-fill renders that as
         // loud static.
         let requested_host_rate = HostSampleRateHz::new(cfg.sample_rate_hz.get());
-        let (stream, ring, stream_rate_hz) =
-            match build(requested_host_rate) {
+        let (stream, ring, stream_rate_hz) = match build(requested_host_rate) {
             Ok((stream, ring)) => (stream, ring, requested_host_rate),
             Err(requested_err) => {
                 let default_cfg =
@@ -2514,7 +2546,9 @@ impl AudioBackend for CpalBackend {
             self.sync_probe_shared
                 .guest_frame_offset
                 .store(frame_offset as u64, Ordering::Relaxed);
-            self.sync_probe_shared.dma_id.store(id.get(), Ordering::Release);
+            self.sync_probe_shared
+                .dma_id
+                .store(id.get(), Ordering::Release);
         }
         let output_landmarks = self.resampler.process_tagged(
             pcm,
@@ -2634,15 +2668,13 @@ impl AudioBackend for CpalBackend {
                 .sync_probe_shared
                 .guest_frame_offset
                 .load(Ordering::Relaxed),
-            dma_started_at: (start_cycle != 0)
-                .then(|| fn64_runtime::Cycles::new(start_cycle - 1)),
+            dma_started_at: (start_cycle != 0).then(|| fn64_runtime::Cycles::new(start_cycle - 1)),
             start_dacrate: (start_cycle != 0).then(|| {
                 u32::try_from(self.sync_probe_shared.start_dacrate.load(Ordering::Relaxed))
                     .unwrap_or(u32::MAX)
             }),
-            predicted_playback_at: (playback_ns != 0).then(|| {
-                self.sync_probe_epoch + std::time::Duration::from_nanos(playback_ns - 1)
-            }),
+            predicted_playback_at: (playback_ns != 0)
+                .then(|| self.sync_probe_epoch + std::time::Duration::from_nanos(playback_ns - 1)),
             continuity_generation: (playback_ns != 0).then_some(continuity_generation),
             dropped_before_playback: self.sync_probe_shared.dropped.load(Ordering::Acquire) != 0,
             retimed_after_start: self.sync_probe_shared.retimed.load(Ordering::Acquire) != 0,
@@ -2657,8 +2689,7 @@ impl AudioBackend for CpalBackend {
         let mut landmark = self.stream_start?;
         let encoded_callback_ns = self.first_callback_ns_plus_one.load(Ordering::Acquire);
         landmark.first_callback_at = (encoded_callback_ns != 0).then(|| {
-            self.sync_probe_epoch
-                + std::time::Duration::from_nanos(encoded_callback_ns - 1)
+            self.sync_probe_epoch + std::time::Duration::from_nanos(encoded_callback_ns - 1)
         });
         Some(landmark)
     }
@@ -2734,7 +2765,9 @@ impl AudioBackend for CpalBackend {
     }
 
     fn drain_buffer_observations(&self, output: &mut Vec<AudioBufferObservation>) -> u64 {
-        self.buffer_probe.as_ref().map_or(0, |probe| probe.drain(output))
+        self.buffer_probe
+            .as_ref()
+            .map_or(0, |probe| probe.drain(output))
     }
 
     fn buffer_probe(&self) -> Option<AudioBufferProbe> {
@@ -3039,7 +3072,8 @@ mod tests {
         shared.record_start(dma_start(second, 200));
         shared.record_playback(second, 901);
         assert_eq!(
-            shared.latest(epoch)
+            shared
+                .latest(epoch)
                 .expect("new marker restores the mapping")
                 .continuity_generation,
             2
@@ -3259,8 +3293,7 @@ mod tests {
         let total_frames = 28_805 * 2; // 2 seconds
         let mut input = Vec::with_capacity(total_frames * 2);
         for n in 0..total_frames {
-            let s = (amplitude
-                * (2.0 * std::f64::consts::PI * freq * n as f64 / 28_805.0).sin())
+            let s = (amplitude * (2.0 * std::f64::consts::PI * freq * n as f64 / 28_805.0).sin())
                 as i16;
             input.push(s); // L
             input.push(s); // R
@@ -3276,7 +3309,10 @@ mod tests {
                 &mut output,
             );
         }
-        assert!(output.len() > 48_000, "resampler produced too little output");
+        assert!(
+            output.len() > 48_000,
+            "resampler produced too little output"
+        );
         // Scan the left channel for crackle: adjacent deltas far above the sine's bound.
         let left: Vec<i16> = output.iter().step_by(2).copied().collect();
         let sine_delta_bound = 2_100i32; // A*2*pi*1000/48000 at A=16000
@@ -3383,6 +3419,39 @@ mod tests {
         assert!(!out.is_empty());
         for frame in out.chunks_exact(2) {
             assert_eq!(frame, [1000, -2000]);
+        }
+    }
+
+    #[test]
+    fn multichannel_resampling_matches_each_independent_mono_stream() {
+        for channels in [ChannelCount::STEREO, ChannelCount::new(6)] {
+            let lanes = channels.as_usize();
+            let input: Vec<_> = (0..743 * lanes)
+                .map(|i| (i as u32).wrapping_mul(2_654_435_761) as i16)
+                .collect();
+            let mut converted = Vec::new();
+            BandlimitedResampler::new().process(
+                GuestPcm16::new(&input, channels),
+                guest_rate(28_805),
+                host_rate(48_000),
+                &mut converted,
+            );
+            for lane in 0..lanes {
+                let mono: Vec<_> = input.iter().skip(lane).step_by(lanes).copied().collect();
+                let mut expected = Vec::new();
+                BandlimitedResampler::new().process(
+                    GuestPcm16::new(&mono, ChannelCount::MONO),
+                    guest_rate(28_805),
+                    host_rate(48_000),
+                    &mut expected,
+                );
+                assert!(converted
+                    .iter()
+                    .skip(lane)
+                    .step_by(lanes)
+                    .copied()
+                    .eq(expected));
+            }
         }
     }
 
@@ -3511,34 +3580,20 @@ mod tests {
         );
         assert_eq!(
             output,
-            [
-                3.0 / 32768.0,
-                4.0 / 32768.0,
-                5.0 / 32768.0,
-                6.0 / 32768.0,
-            ]
+            [3.0 / 32768.0, 4.0 / 32768.0, 5.0 / 32768.0, 6.0 / 32768.0,]
         );
     }
 
     #[test]
     fn producer_callback_race_cannot_become_contention_silence() {
         for _ in 0..64 {
-            let (mut producer_ring, mut callback_ring) =
-                realtime_output_transport(32_768);
-            producer_ring.push_dma(
-                &[1; 16_384],
-                dma_bytes(32_768),
-                OutputLandmarks::default(),
-            );
+            let (mut producer_ring, mut callback_ring) = realtime_output_transport(32_768);
+            producer_ring.push_dma(&[1; 16_384], dma_bytes(32_768), OutputLandmarks::default());
             let barrier = Arc::new(std::sync::Barrier::new(3));
             let producer_barrier = Arc::clone(&barrier);
             let producer = std::thread::spawn(move || {
                 producer_barrier.wait();
-                producer_ring.push_dma(
-                    &[2; 8_192],
-                    dma_bytes(16_384),
-                    OutputLandmarks::default(),
-                )
+                producer_ring.push_dma(&[2; 8_192], dma_bytes(16_384), OutputLandmarks::default())
             });
             let callback_barrier = Arc::clone(&barrier);
             let callback = std::thread::spawn(move || {
@@ -3617,8 +3672,7 @@ mod tests {
             } else {
                 let len = usize::try_from((state >> 16) % 19 + 1).unwrap();
                 let mut expected = vec![99.0; len];
-                let (expected_underrun, expected_landmarks) =
-                    oracle.drain_into_f32(&mut expected);
+                let (expected_underrun, expected_landmarks) = oracle.drain_into_f32(&mut expected);
                 let mut actual = vec![99.0; len];
                 let actual_outcome = consumer.drain_into_f32(&mut actual);
                 assert_eq!(actual, expected);
@@ -3637,20 +3691,13 @@ mod tests {
     fn concurrent_delivery_and_overflow_conserve_every_sample_once() {
         for _ in 0..64 {
             let (mut producer, mut consumer) = realtime_output_transport(1_024);
-            producer.push_dma(
-                &[1; 1_024],
-                dma_bytes(2_048),
-                OutputLandmarks::default(),
-            );
+            producer.push_dma(&[1; 1_024], dma_bytes(2_048), OutputLandmarks::default());
             let barrier = Arc::new(std::sync::Barrier::new(3));
             let producer_barrier = Arc::clone(&barrier);
             let producing = std::thread::spawn(move || {
                 producer_barrier.wait();
-                let dropped = producer.push_dma(
-                    &[2; 1_024],
-                    dma_bytes(2_048),
-                    OutputLandmarks::default(),
-                );
+                let dropped =
+                    producer.push_dma(&[2; 1_024], dma_bytes(2_048), OutputLandmarks::default());
                 (producer, dropped.dropped_sample_slots)
             });
             let consumer_barrier = Arc::clone(&barrier);
@@ -3670,7 +3717,9 @@ mod tests {
             let outcome = consumer.drain_into_f32(&mut tail);
             assert_eq!(outcome.delivered_sample_slots, retained);
             assert_eq!(outcome.underrun_sample_slots, 0);
-            assert!(tail.iter().all(|&sample| sample == 1.0 / 32768.0 || sample == 2.0 / 32768.0));
+            assert!(tail
+                .iter()
+                .all(|&sample| sample == 1.0 / 32768.0 || sample == 2.0 / 32768.0));
         }
     }
 
@@ -3819,10 +3868,7 @@ mod tests {
         let callback = std::thread::spawn(move || {
             callback_barrier.wait();
             for index in 0..100 {
-                callback_probe.record_callback_geometry(
-                    std::time::Instant::now(),
-                    512 + index % 2,
-                );
+                callback_probe.record_callback_geometry(std::time::Instant::now(), 512 + index % 2);
             }
         });
         barrier.wait();
@@ -3930,14 +3976,10 @@ mod tests {
             let publisher_probe = probe.clone();
             let publisher_release = Arc::clone(&release);
             publishers.push(std::thread::spawn(move || {
-                let callback_at = callback_base
-                    + std::time::Duration::from_nanos((PUBLISHERS - index) as u64);
+                let callback_at =
+                    callback_base + std::time::Duration::from_nanos((PUBLISHERS - index) as u64);
                 publisher_release.wait();
-                publisher_probe.record_underrun(
-                    callback_at,
-                    empty,
-                    HostExecutionPhase::Waiting,
-                );
+                publisher_probe.record_underrun(callback_at, empty, HostExecutionPhase::Waiting);
             }));
         }
         release.wait();
@@ -4007,10 +4049,7 @@ mod tests {
         assert_eq!(observations[0].sequence, 1);
         assert_eq!(observations[0].phase, HostExecutionPhase::ViScanout);
         assert_eq!(observations[1].sequence, 2);
-        assert_eq!(
-            observations[1].phase,
-            HostExecutionPhase::WindowPresent
-        );
+        assert_eq!(observations[1].phase, HostExecutionPhase::WindowPresent);
         assert!(observations
             .iter()
             .all(|entry| entry.reason == AudioUnderrunReason::RingEmpty));
@@ -4116,21 +4155,49 @@ mod tests {
         let gate = HostPcmDeliveryGate::default();
         let floor = 100;
         // Below the floor: not ready (callback outputs silence, does not drain).
-        assert!(!gate.ready_to_play(0, floor));
-        assert!(!gate.ready_to_play(99, floor));
-        // Reaching the floor primes and returns ready.
-        assert!(gate.ready_to_play(100, floor));
-        // Once primed, it stays ready even when the ring dips far below the floor (no re-gating /
-        // stutter): a later dip is handled by the underrun fade, not by re-arming the warmup hold.
-        assert!(gate.ready_to_play(1, floor));
-        assert!(gate.ready_to_play(0, floor));
+        assert!(!gate.ready_to_play(0, floor, 32, 512));
+        assert!(!gate.ready_to_play(100, floor, 32, 512));
+        assert!(!gate.ready_to_play(131, floor, 32, 512));
+        assert!(gate.ready_to_play(132, floor, 32, 512));
+        assert!(gate.ready_to_play(0, floor, 32, 512));
+    }
+
+    #[test]
+    fn warmup_can_start_even_if_the_first_callback_requests_the_entire_ring() {
+        let gate = HostPcmDeliveryGate::default();
+        assert!(!gate.ready_to_play(511, 100, 512, 512));
+        assert!(gate.ready_to_play(512, 100, 512, 512));
+    }
+
+    #[test]
+    fn primed_stereo_output_covers_seven_device_pulls_between_pcm_submissions() {
+        let rate = HostSampleRateHz::new(48_000);
+        let channels = ChannelCount::STEREO;
+        let capacity = rate.get() as usize / 4 * channels.as_usize();
+        let (mut producer, mut consumer) = realtime_output_transport(capacity);
+        let gate = HostPcmDeliveryGate::default();
+        let floor = HostPcmDeliveryGate::warmup_floor_slots(rate, channels, capacity);
+        let mut callback = [0.0; 1024];
+        // One millisecond per push exercises the earliest permitted start.
+        while !gate.ready_to_play(
+            consumer.ring_sample_slots(),
+            floor,
+            callback.len(),
+            capacity,
+        ) {
+            producer.push_dma(&[127; 96], dma_bytes(192), OutputLandmarks::default());
+        }
+        let mut pull = || consumer.drain_into_f32(&mut callback).underrun_sample_slots;
+        assert_eq!(pull(), 0);
+        // The 67.38 ms gap ending at WM2000 DMA 2354 spanned seven 512-frame device pulls.
+        let missing: usize = (0..7).map(|_| pull()).sum();
+        assert_eq!(missing, 0);
     }
 
     #[test]
     fn warmup_floor_zero_primes_immediately() {
         let gate = HostPcmDeliveryGate::default();
-        // floor 0 disables warmup — ready on the first pull even with an empty ring.
-        assert!(gate.ready_to_play(0, 0));
+        assert!(gate.ready_to_play(0, 0, 32, 512));
     }
 
     #[test]

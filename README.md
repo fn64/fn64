@@ -138,7 +138,113 @@ execution, audio production, RDRAM publication, and device/VI ordering remain
 on the single emulation thread.
 Keyboard works out of the box; a gamepad is picked up by hotplug, before or
 after launch. In the window: **F1** settings (including gamepad rebinding),
-**F2** screenshot, **F3** stack/fps HUD, **F11** fullscreen, **Esc** exit.
+**F2** saves the game viewport at its displayed pixel size, camera aspect and
+filter, without the settings overlay, HUD from F3 or surrounding black bars.
+The game's own HUD stays in the picture. **F3** shows stack/fps, **F11**
+toggles fullscreen and **Esc** exits. `--frame-dump` archives the raw VI
+samples for renderer comparisons.
+
+Run `./scripts/play-wm2000.sh --settings` to open the Video tab before
+the first game field. Choose **Play** to start. During play, press **F1** and
+select **Video** to change the same settings. **Display filter** controls how
+the GPU scales the final game image to the window. **Sharp** preserves pixel
+edges and **Smooth** blends adjacent pixels. The selection is saved for the
+next launch. **3D resolution** controls how densely the GPU draws supported
+geometry. Choose **Native**, **2×**, or **4×** for NWXE. Menus and fields that
+cannot be reconstructed use the game's own VI image. A single launch accepts
+`--render-scale 1x|2x|4x`. The same values work for `render-scale` under
+`[video]` in `fn64.toml`.
+
+On the supported NWXE cartridge revision, choose **Widescreen** in Video
+settings to widen the native fn64 match camera to 16:9. Choose **Original**
+before playing or from **F1** during a match for the game's 4:3 view.
+For a single launch, pass `--camera widescreen` or `--camera original`.
+To set the camera in `fn64.toml`, add `camera = "widescreen"` or
+`camera = "original"` under `[video]`. The command-line choice takes
+precedence over that file.
+
+To record and check both cameras from the installed game, run
+`python3 scripts/capture-wm2000-widescreen.py --app "$HOME/Applications/WrestleMania 2000.app" --out /path/to/new-private-output`.
+For a standalone linked executable, use `--shell /path/to/fn64 --rom /path/to/original.z64 --boot-context /path/to/boot-context.json` in place of `--app`.
+The command runs both cameras on the same controller schedule. To compare a later
+build at the recorded pose, add `--baseline /path/to/earlier/pair.json`. Both
+modes must reach that controller read, swap, VI origin, camera state and
+submitted vertex data. The comparison requires byte-identical guest and
+post-VI pixels for both cameras. To recheck
+the saved evidence without launching the game, run
+`python3 scripts/check-wm2000-widescreen.py /path/to/pair.json` and keep the
+original ROM and schedule accessible at their recorded paths. The input
+receipts retain the executable and boot-context digests for each run. The check
+matches the input, swap and submitted model vertices, verifies the projection
+and newly visible arena edges, then compares both health meters and the clock
+at equal display height. The full check passes only when the scene and all three
+HUD elements pass. Add `--render-scale 2x` or `--render-scale 4x` to record
+and recheck genuine GPU detail at the selected density. The grader checks a
+tagged enhanced field against its native pixels and reports whether both
+cameras captured the same pose. At the verified 00:02 widescreen pose it
+also measures straightness and placement of the diagonal ring rope. Use `--camera-only` for a camera-only result.
+Run `scripts/review-gate.sh --playback` for the fast ROM-free capture,
+grading and pacing tests. The regular local review gate also runs them.
+
+To check a candidate on macOS, run the installed game through the same
+widescreen match at Native, 2× and 4×. Allow about 4½ minutes and keep
+the game visible. The run protects player saves and settings.
+
+```sh
+python3 scripts/check-wm2000-playback.py verify \
+    --app "$HOME/Applications/WrestleMania 2000.app" \
+    --out "$HOME/wm2000-playback-$(date +%Y%m%d-%H%M%S)"
+```
+
+The command verifies one runtime hash, stops at the first failing scale, and saves
+`verified.json` with the log and launch receipt for each measured window.
+Native and 2× each run for 4,300 guest fields, 4× for 7,400. The local
+budgets require at least 58 fields/s, a maximum 100 ms host field interval
+and zero missing or dropped audio slots. The local 2× and 4× gates also
+require 48 and 28 distinct enhanced fields per second during the fight,
+respectively. Repeated surface submissions do not raise this rate. Use
+`record` and `check` separately to investigate one scale or regrade an
+existing run. For a short diagnostic capture, pass e.g. `--pumps 600` to
+`record`. Match grading requires at least 4,300 pumps and the match
+checkpoint. Use `--min-pumps` on `check` to require a longer run.
+The report brackets every increase in missing or dropped audio
+slots between observed guest swaps, including losses after the last heartbeat.
+The check grades wall-clock pump cadence and final audio loss, reports guest
+swap spacing separately, and requires the requested enhanced density to reach
+the surface throughout the match. At every scale the window must stay visible
+from the first match heartbeat at or after controller read 1260 through the
+final read. Its occlusion counter detects visibility changes between heartbeats.
+Optional AppKit samples also detect a fully covered window and report boot
+occlusion separately. The paired camera and HUD check above verifies the pixels.
+
+On macOS, build a private Finder app with the same linked game and controls:
+
+```sh
+./scripts/play-wm2000.sh --package-app "$HOME/Applications"
+open "$HOME/Applications/WrestleMania 2000.app"
+```
+
+The app includes your ROM, its boot context and the linked runtime. You can
+move it to another folder. Finder and the Dock use the game's generated icon
+and title. The ROM keeps its filename so the app opens the same saves as the
+terminal launcher. Double-click the app to open Video settings, then choose
+**Play**. During a match, **F1** reopens settings. The WM2000 packaging recipe
+sets the bundle's `FN64RawRaster` metadata to `inline` (applying
+`FN64_PARALLEL_RASTER=0` on ordinary launches while preserving an explicit
+runtime `FN64_PARALLEL_RASTER` override); generic `scripts/package-macos-game.py`
+packaging omits `FN64RawRaster` unless `--raw-raster` is passed so other titles
+keep the renderer default. Building the bundle requires
+the macOS command line tools and an output directory without an existing app
+of that name. Keep the resulting game bundle outside version control.
+
+For a repeatable playthrough, pass `--controller-replay /path/to/route.schedule`
+to the launcher or the bundled executable. The shell reads the
+`fn64.controller-input-schedule.v1` file once, then samples it for each
+successful controller read on each port. The log records input changes and
+final read counts. Older replay harnesses updated input between guest steps
+and could miss a button edge when two reads occurred in one step. Compare a
+known in-game scene and clock when replaying an archived route. With
+`--settings`, choose **Play** to begin the route.
 
 It needs the ROM, the title's rs-lane host lookup table, and an
 identity-checked IPL3 boot context, none of which ship here; the script names

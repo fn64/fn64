@@ -103,3 +103,6 @@ objc2-foundation = { version = "0.2.2", features = ["NSGeometry"] }
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
+
+[patch.crates-io]
+wgpu-hal = { path = "../../../vendor/wgpu-hal-30.0.0" }

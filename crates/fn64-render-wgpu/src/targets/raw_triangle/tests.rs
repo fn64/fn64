@@ -17,6 +17,8 @@ use crate::raw_dpc::RawTriangle;
 use crate::{Color4, CombineParams, PrimColor};
 
 mod row_command_bins;
+mod env_texel_lerp;
+mod shade_alpha;
 mod stepping_differential;
 
 const RDRAM_BYTES: u32 = 8 * 1024 * 1024;
@@ -285,8 +287,7 @@ fn owned_and_borrowed_resident_inputs_produce_identical_triangle_bytes() {
     }
     // Non-vacuity: the oracle cannot be satisfied by "nothing drawn".
     assert_ne!(
-        borrowed,
-        resident,
+        borrowed, resident,
         "the ownership differential must actually write pixels"
     );
     assert_eq!(covered_pixels, 12, "the box triangle covers 4x3 pixels");
@@ -1510,6 +1511,198 @@ fn full_coverage_specialization_admission_is_closed_over_every_required_predicat
     ));
 }
 
+const OPAQUE_STRIP_RESIDENT_COUNTS: [u8; 4] = [2, 3, 1, 4];
+const SHADE_ALPHA_COMBINE: CombineParams = CombineParams::from_wire(0xfc15_fe2b, 0xffff_f3f9);
+const SHADE_ALPHA_MODE: OtherMode = OtherMode::from_wire(0x0008_acff, 0x0f0a_7008);
+
+fn opaque_textured_strip(width: f64) -> RawTriangle {
+    let words = crate::rdp_harness::Tri::flat()
+        .left_major()
+        .edges(2.0, 2.0 + width)
+        .rows(0..1)
+        .shade([255 << 16; 4], [0; 4], [0; 4], [0; 4])
+        .texture_planes([0, 0, 1 << 20, 0], [0; 4], [0; 4], [0; 4])
+        .words();
+    let bytes = words
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect::<Vec<_>>();
+    RawTriangle::decode(0x0e, &bytes).unwrap()
+}
+
+fn opaque_shade_alpha_strips() -> [(RawTriangle, CompletedColorTargetWrite); 2] {
+    let key = key_at(4, 1);
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    let mut tmem = BenchTmem::new();
+    tmem.bytes.fill(0xff);
+
+    let mut resident_coverage = ColorCoverageState::unknown(key.extent());
+    for (pixel, count) in OPAQUE_STRIP_RESIDENT_COUNTS.into_iter().enumerate() {
+        resident_coverage.set_exact(pixel, crate::Coverage::new(count));
+    }
+
+    [0.25, 0.5].map(|width| {
+        let triangle = opaque_textured_strip(width);
+        let draw = execute_raw_triangle_with_coverage(
+            &candidate,
+            SHADE_ALPHA_MODE,
+            &triangle,
+            TexrectShading::new(
+                SHADE_ALPHA_COMBINE,
+                Color4::from_wire(0),
+                PrimColor::from_wire(0, 0),
+            ),
+            TexrectBlendRegisters::default(),
+            vec![0; 8],
+            &declared_accesses(key, &triangle, None),
+            Some(RawTriangleTexture {
+                tile: bench_tile_binding(),
+                tmem: &tmem,
+                lut_mode: SHADE_ALPHA_MODE.texture_lut_mode(),
+            }),
+            None,
+            resident_coverage.clone(),
+        )
+        .unwrap();
+        (triangle, draw)
+    })
+}
+
+#[test]
+fn shade_alpha_tlut_program_requires_coverage_beyond_rgba16() {
+    use crate::targets::{ComputeRasterAdmissionRefusal, ComputeRasterProgramKey};
+
+    let key = key_at(4, 1);
+    let combine = SHADE_ALPHA_COMBINE;
+    let mode = SHADE_ALPHA_MODE;
+    assert_eq!(
+        ComputeRasterProgramKey::try_admit(key, combine, mode, true),
+        Err(ComputeRasterAdmissionRefusal::ProgramBits([
+            combine.low(),
+            combine.high(),
+            mode.high(),
+            mode.low(),
+        ]))
+    );
+
+    // A quarter-pixel strip covers the two samples at x+1/8. A half-pixel
+    // strip adds the two at x+3/8. Both store white with visible coverage 0.
+    for ((_, draw), count) in opaque_shade_alpha_strips().into_iter().zip([2, 4]) {
+        assert_eq!(
+            draw.device_bytes().device_bytes(),
+            &[0, 0, 0, 0, 0xff, 0xfe, 0, 0]
+        );
+        assert_eq!(draw.coverage().cells(), &[2, 3, count, 4]);
+    }
+}
+
+#[test]
+fn framebuffer_wrap_color_requires_the_resident_hidden_coverage_count() {
+    use crate::targets::{ComputeRasterAdmissionRefusal, ComputeRasterProgramKey};
+
+    let combine = CombineParams::from_wire(0xfc51_96a3, 0x112c_fe7f);
+    let mode = OtherMode::from_wire(0x0008_acef, 0x0050_41c8);
+    let key = key_at(4, 1);
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    let mut tmem = BenchTmem::new();
+    tmem.bytes.fill(0xff);
+    let triangle = opaque_textured_strip(0.75);
+    let declared = declared_accesses(key, &triangle, None);
+
+    // The left three quarter-pixel columns cover six samples. Both resident
+    // counts encode visible bit zero. Only the sum 6 + 4 carries past eight.
+    for (memory_count, stored_count) in [(1, 7), (4, 2)] {
+        let mut coverage = ColorCoverageState::unknown(key.extent());
+        coverage.set_exact(2, crate::Coverage::new(memory_count));
+        let draw = execute_raw_triangle_with_coverage(
+            &candidate,
+            mode,
+            &triangle,
+            TexrectShading::new(
+                combine,
+                Color4::from_wire(u32::MAX),
+                PrimColor::from_wire(0, u32::MAX),
+            ),
+            TexrectBlendRegisters::default(),
+            vec![0; 8],
+            &declared,
+            Some(RawTriangleTexture {
+                tile: bench_tile_binding(),
+                tmem: &tmem,
+                lut_mode: mode.texture_lut_mode(),
+            }),
+            None,
+            coverage,
+        )
+        .unwrap();
+        assert_eq!(
+            draw.coverage().exact(2),
+            Some(crate::Coverage::new(stored_count))
+        );
+        assert_eq!(
+            draw.device_bytes().device_bytes()[5] & 1,
+            u8::from(stored_count > 4)
+        );
+    }
+
+    let probe_key = ComputeRasterProgramKey::try_admit(key, combine, mode, true).unwrap();
+    assert_eq!(
+        probe_key.require_color_only_replacement(),
+        Err(ComputeRasterAdmissionRefusal::PriorCoverageUnavailable([
+            combine.low(),
+            combine.high(),
+            mode.high(),
+            mode.low(),
+        ]))
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn required_host_opaque_shade_alpha_strip_coverage_matches_cpu() {
+    let request = crate::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative);
+    let mut renderer = match pollster::block_on(request.request()).unwrap() {
+        crate::TrianglePipelineDeviceOutcome::Ready(renderer) => renderer,
+        crate::TrianglePipelineDeviceOutcome::NoAdapter(reason) => {
+            panic!("required host GPU evidence unavailable: {reason:?}")
+        }
+    };
+    let adapter = renderer.adapter_info();
+    eprintln!(
+        "strip coverage probe on {} ({:?})",
+        adapter.name, adapter.backend
+    );
+    let strips = opaque_shade_alpha_strips();
+    let triangles = strips
+        .each_ref()
+        .map(|(raw, _)| crate::ComputeCoverageTriangle::from_raw(*raw));
+    let counts = renderer
+        .compute_triangle_coverage(
+            crate::TriangleTargetExtent {
+                width: 4,
+                height: 1,
+            },
+            &triangles,
+        )
+        .unwrap();
+    assert_eq!(counts, [0, 0, 2, 0, 0, 0, 4, 0]);
+
+    // Opaque texels leave coverage unchanged under CVG_X_ALPHA, and this
+    // mode stores that count directly. Uncovered pixels retain their seed.
+    for ((_, draw), strip_counts) in strips.iter().zip(counts.chunks_exact(4)) {
+        for (pixel, &geometric) in strip_counts.iter().enumerate() {
+            let expected = if geometric == 0 {
+                u32::from(OPAQUE_STRIP_RESIDENT_COUNTS[pixel])
+            } else {
+                geometric
+            };
+            assert_eq!(u32::from(draw.coverage().cells()[pixel]), expected);
+        }
+    }
+}
+
 #[test]
 fn full_coverage_combiner_matches_generic_over_alpha_and_channel_boundaries() {
     let combine = CombineParams::from_wire(0xfc30_9661, 0x552e_ff7f);
@@ -1754,7 +1947,7 @@ fn coverage_fog_specialization_matches_generic_bytes_for_both_exact_modes() {
     // computes the expected pixel from the latched registers alone.
     //
     // **The loop above was measured VACUOUS, and this block is what found
-    // it.** `write_coverage_fog_rgba16_with_coverage` derives the fragment
+    // it.** `write_alpha_weighted_rgba16_with_coverage` derives the fragment
     // coverage as `Coverage::FULL.times_alpha(combined[3])` and returns
     // WITHOUT writing when that is zero. This program's combined alpha is
     // `texel_alpha * prim_alpha`, and the texel alpha comes from bit 0 of
@@ -1855,7 +2048,10 @@ fn coverage_fog_specialization_matches_generic_bytes_for_both_exact_modes() {
             }
         }
         // Non-vacuity: the oracle cannot be satisfied by "nothing drawn".
-        assert_ne!(bytes, resident, "the differential must actually write pixels");
+        assert_ne!(
+            bytes, resident,
+            "the differential must actually write pixels"
+        );
         assert_eq!(covered, 60 * 48, "the covered rectangle is 60x48 pixels");
     }
 }
@@ -2114,7 +2310,7 @@ fn coverage_fog_exact_coverage_terminal_matches_generic_domain() {
                     let resident = ((resident_word & !1) | u16::from((memory.stored() >> 2) & 1))
                         .to_be_bytes();
                     let mut specialized = resident;
-                    let specialized_coverage = write_coverage_fog_rgba16_with_coverage(
+                    let specialized_coverage = write_alpha_weighted_rgba16_with_coverage(
                         &mut specialized,
                         combined,
                         primitive,
@@ -2533,7 +2729,10 @@ fn fog_noise_specialization_matches_generic_full_frame_ten_times() {
     // Non-vacuity: the resident's bit 0 is clear and the expected word's is
     // set, so a draw that wrote nothing fails the loop above; these state it
     // directly and pin the changed-pixel floor.
-    assert_ne!(bytes, resident, "the differential must actually write pixels");
+    assert_ne!(
+        bytes, resident,
+        "the differential must actually write pixels"
+    );
     assert_eq!(covered, 60 * 48, "the covered rectangle is 60x48 pixels");
 }
 
@@ -2786,6 +2985,11 @@ fn required_host_hot_compute_color_matches_ordered_cpu_bytes_ten_times() {
         .device_bytes()
         .device_bytes()
         .to_vec();
+    // At (2, 1) the row latch clears both texture offsets. Texel (0, 0)
+    // indexes IA16 palette entry 11 (195, 232). Combined RGB (158, 195, 79)
+    // blended over RGB5 (26, 14, 6) with weight 115/255 packs to 0xbc8f.
+    let offset = (width as usize + 2) * 2;
+    assert_eq!(&full_coverage_expected[offset..offset + 2], &[0xbc, 0x8f]);
     let full_coverage_program = crate::targets::ComputeRasterProgramKey::try_admit_program(
         CombineParams::from_wire(0xfc30_9661, 0x552e_ff7f),
         full_coverage_mode,
@@ -3445,7 +3649,11 @@ fn depth_free_and_depth_present_paths_agree_on_a_depth_disabled_draw() {
     // The left edge pixel one column outside the triangle, and the row one
     // past its last, must be untouched.
     assert_eq!(at(1, 0), [0x5A, 0x5A], "column 1 is outside the triangle");
-    assert_eq!(at(122, 0), [0x5A, 0x5A], "column 122 is outside the triangle");
+    assert_eq!(
+        at(122, 0),
+        [0x5A, 0x5A],
+        "column 122 is outside the triangle"
+    );
     assert_eq!(at(2, 90), [0x5A, 0x5A], "row 90 is past the triangle");
 
     // Non-vacuity: exactly the 120x90 covered rectangle changed, so the

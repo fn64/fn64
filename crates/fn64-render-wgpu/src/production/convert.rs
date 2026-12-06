@@ -653,11 +653,9 @@ pub(super) fn texrect_scissor_or_full_target(
 /// only the seventh load's texels and the raster draws the seventh sprite
 /// seven times.
 ///
-/// The position rule is `prefix_before`, **called here rather than
-/// reimplemented**, so the CPU texel reader and the GPU raster cannot
-/// disagree about which load a given command observed. Both arms match the
-/// CPU side exactly: a prefix when a load precedes the triangle, durable
-/// committed state when none does.
+/// The position rule is shared with `prefix_before`. Both the CPU texel
+/// reader and GPU raster select a prefix when a load precedes the triangle
+/// and durable committed state when none does.
 ///
 /// A texture rectangle's two triangles carry the same
 /// `plan.triangle_commands` entry, so both halves of one rectangle project
@@ -665,7 +663,9 @@ pub(super) fn texrect_scissor_or_full_target(
 ///
 /// ## Cost
 ///
-/// Bounded by the triangle count, and `submit_triangles` already creates a
+/// Consecutive triangles observing the same load prefix share one address
+/// walk. Each output slot still carries its own projection, and
+/// `submit_triangles` already creates a
 /// TMEM bytes buffer and validity buffer **per fixture**
 /// (`triangle_pipeline.rs`'s per-fixture `create_buffer`/`write_buffer`
 /// pair), so this changed *what* each fixture uploads, not how much. No
@@ -721,21 +721,22 @@ pub(super) fn project_pending_tmem_per_triangle(
     pending: &crate::tmem::PendingTmemTransaction,
     committed: &PhysicalTmemState,
 ) -> Result<Vec<TmemGpuProjection>, WgpuRawDpcExecutionError> {
-    triangle_commands
+    let mut sources = triangle_commands
         .iter()
-        .map(
-            |&command_index| match prefix_before(prefixes, command_index) {
-                Some(prefix) => project_proposed_image(&pending.prefix_image(prefix)?),
-                // No load precedes this triangle in its own packet, so durable
-                // committed state is what TMEM holds at its position -- the
-                // same answer, from the same fact, that `stage_color_commands`
-                // gives a texrect in the same position. Not a fallback for a
-                // missing image: the absence of a preceding load IS the stream
-                // fact that makes committed correct.
-                None => Ok(project_committed_tmem(committed)),
-            },
-        )
-        .collect()
+        .map(|&command| super::color::prefix_index_before(prefixes, command))
+        .peekable();
+    let mut projections = Vec::with_capacity(triangle_commands.len());
+    while let Some(source) = sources.next() {
+        let projection = match source {
+            Some(index) => project_proposed_image(&pending.prefix_image(&prefixes[index].1)?)?,
+            None => project_committed_tmem(committed),
+        };
+        projections.push(projection);
+        while sources.next_if_eq(&source).is_some() {
+            projections.push(projection);
+        }
+    }
+    Ok(projections)
 }
 
 /// **The committed/pending identity crossing, both directions, at one

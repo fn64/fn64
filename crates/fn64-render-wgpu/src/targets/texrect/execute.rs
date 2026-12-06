@@ -308,6 +308,7 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + ?Sized>(
         key.range(),
         claimed,
         device_bytes,
+        None,
     );
     if let Some(timing) = timing {
         timing.finish(u64::from(drawn.width()) * u64::from(drawn.height()));

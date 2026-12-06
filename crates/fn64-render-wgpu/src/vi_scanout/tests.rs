@@ -2463,7 +2463,21 @@ fn restored_row_stream_is_byte_identical_across_the_exhaustive_small_matrix() {
                             );
                             assert_eq!(
                                 candidate, current,
-                                "source={width}x{height} output={output_width}x{output_height} \
+                                "inline row_stream source={width}x{height} output={output_width}x{output_height} \
+                                 x=({x_offset},{x_step}) y=({y_offset},{y_step})"
+                            );
+                            let parallel_candidate =
+                                resample_bilinear_restored_row_stream_with_parallel(
+                                    &plane,
+                                    x_axis,
+                                    y_axis,
+                                    output_width,
+                                    output_height,
+                                    true,
+                                );
+                            assert_eq!(
+                                parallel_candidate, current,
+                                "parallel row_stream source={width}x{height} output={output_width}x{output_height} \
                                  x=({x_offset},{x_step}) y=({y_offset},{y_step})"
                             );
                             cases += 1;
@@ -2474,6 +2488,17 @@ fn restored_row_stream_is_byte_identical_across_the_exhaustive_small_matrix() {
         }
     }
     assert_eq!(cases, 14_400);
+}
+
+#[test]
+fn parallel_vi_dither_selector_defaults_inline_and_traps_invalid_values() {
+    assert!(!parse_parallel_vi_dither_selector(None));
+    assert!(!parse_parallel_vi_dither_selector(Some("0".to_string())));
+    assert!(parse_parallel_vi_dither_selector(Some("1".to_string())));
+    let panic = std::panic::catch_unwind(|| {
+        let _ = parse_parallel_vi_dither_selector(Some("yes".to_string()));
+    });
+    assert!(panic.is_err());
 }
 
 /// Opt-in release microbenchmark. Run with:
@@ -2534,5 +2559,41 @@ fn restored_row_stream_release_alternating_microbenchmark() {
     eprintln!(
         "VI restored+resampled 480x240 -> 320x237: current={current:?} \
          row_stream={candidate:?} candidate/current={ratio:.3}"
+    );
+
+    let x_wm = ViScaleAxis::from_register(u32::from(ViScaleAxis::ONE));
+    let mut par_wm = Vec::new();
+    let mut inline_wm = Vec::new();
+    for round in 0..40 {
+        let run_par = || {
+            let started = Instant::now();
+            let output = resample_bilinear_restored_row_stream_with_parallel(
+                &plane, x_wm, y_axis, 479, 237, true,
+            );
+            black_box(output);
+            started.elapsed()
+        };
+        let run_inline = || {
+            let started = Instant::now();
+            let output = resample_bilinear_restored_row_stream_with_parallel(
+                &plane, x_wm, y_axis, 479, 237, false,
+            );
+            black_box(output);
+            started.elapsed()
+        };
+        if round % 2 == 0 {
+            par_wm.push(run_par());
+            inline_wm.push(run_inline());
+        } else {
+            inline_wm.push(run_inline());
+            par_wm.push(run_par());
+        }
+    }
+    let par_med = median(&mut par_wm);
+    let inline_med = median(&mut inline_wm);
+    eprintln!(
+        "VI row_stream 480x240 -> 479x237: scanout_pool={par_med:?} inline={inline_med:?} \
+         inline/pool={:.3}",
+        inline_med.as_secs_f64() / par_med.as_secs_f64()
     );
 }

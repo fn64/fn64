@@ -551,11 +551,14 @@ pub(super) fn plan_raw_dpc_inner(
     coordinator: &RawDpcCoordinator<PhysicalTmemState>,
     durable_state: &RdpState,
     request: RawDpcPlanRequest,
+    geometry_height: Option<(u64, u32)>,
+    #[cfg(feature = "host-gpu-tests")] geometry_target: Option<ColorTargetKey>,
 ) -> Result<
     (
         PlannedRawDpcSubmission,
         crate::RdpStateDelta,
         PlannedTaskExecution,
+        Option<super::presentation_geometry::MemberPlan>,
     ),
     String,
 > {
@@ -585,6 +588,18 @@ pub(super) fn plan_raw_dpc_inner(
         crate::raw_dpc::decode_raw_dpc_for_planning(ticket, durable_state)
     })
     .map_err(|error| format!("raw-DPC plan decode failed: {error}"))?;
+    #[cfg(feature = "host-gpu-tests")]
+    if let Some(target) = geometry_target {
+        validate_geometry_span_packet(&decoded, durable_state, target)?;
+    }
+    let geometry = geometry_height.map(|(stamp, height)| {
+        super::presentation_geometry::MemberPlan::from_decode(
+            &decoded,
+            durable_state,
+            stamp,
+            height,
+        )
+    });
     let accesses = decoded.resource_plan().accesses().to_vec();
     let declared = accesses
         .iter()
@@ -613,7 +628,141 @@ pub(super) fn plan_raw_dpc_inner(
             .finish(journal)
             .map_err(|error| format!("raw-DPC plan seal failed: {error}"))
     })?;
-    Ok((planned, delta, execution))
+    Ok((planned, delta, execution, geometry))
+}
+
+/// A replay window has one color/depth attachment pair. Check every binding in
+/// command order, including ones the packet switches away from before its end.
+pub(super) fn validate_geometry_span_packet(
+    decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
+    state: &RdpState,
+    target: ColorTargetKey,
+) -> Result<(), String> {
+    validate_geometry_after_clear(decoded, state, target, None)
+}
+
+pub(super) fn validate_geometry_after_clear(
+    decoded: &crate::raw_dpc::PlanningDecodedRawDpc,
+    state: &RdpState,
+    target: ColorTargetKey,
+    first_draw: Option<usize>,
+) -> Result<(), String> {
+    use crate::RawDpcCommandKind as Cmd;
+    let guest = target.extent();
+    let mut mode = state.other_mode();
+    let full_scissor = |mode, x, y, right, bottom| {
+        mode == 0 && x == 0 && y == 0 && right >= guest.width() * 4 && bottom >= guest.height() * 4
+    };
+    let mut unclipped = state.scissor().is_none_or(|s| {
+        full_scissor(
+            s.mode(),
+            u32::from(s.upper_left_x()),
+            u32::from(s.upper_left_y()),
+            u32::from(s.lower_right_x()),
+            u32::from(s.lower_right_y()),
+        )
+    });
+    let mut clear_seed_reads = Vec::new();
+    for (index, command) in decoded.commands().iter().enumerate() {
+        let unsupported = match command.kind() {
+            Cmd::SetColorImage(image)
+                if ColorTargetKey::try_from_color_image(image, guest.height()).ok()
+                    != Some(target) =>
+            {
+                Some("color target rebind")
+            }
+            Cmd::SetZImage(_) => Some("depth image binding"),
+            Cmd::FillRectangle(_) if unclipped && first_draw.is_some_and(|first| index < first) => {
+                // Partial strips declare a framebuffer preservation read through
+                // the deferred TMEM-read journal. Only the decoder-bound seed of
+                // a strip in the proven complete clear is exempt from feedback.
+                if let Some(access) = decoded
+                    .resource_plan()
+                    .bind_fill_seed(index as u32)
+                    .map_err(|e| format!("geometry clear strip has no seed binding: {e}"))?
+                {
+                    clear_seed_reads.push(access as usize);
+                }
+                None
+            }
+            Cmd::FillRectangle(_) => Some("fill or clear inside window"),
+            Cmd::SetScissor(s) => {
+                unclipped = full_scissor(
+                    s.mode,
+                    s.ulx as u32,
+                    s.uly as u32,
+                    s.lrx as u32,
+                    s.lry as u32,
+                );
+                None
+            }
+            Cmd::SetOtherMode(m) => {
+                mode = Some(m);
+                None
+            }
+            Cmd::TextureRectangle(_) | Cmd::RawTriangle(_) if !unclipped => {
+                Some("partial, fractional, or field scissor")
+            }
+            Cmd::RawTriangle(_)
+                if !mode.is_some_and(|m| {
+                    m.cycle_type() == CycleType::OneCycle
+                        && matches!(
+                            m.texture_filter(),
+                            crate::state::TextureFilter::Point
+                                | crate::state::TextureFilter::Bilinear
+                        )
+                }) =>
+            {
+                Some("triangle requires one-cycle point or three-nearest sampling")
+            }
+            Cmd::TextureRectangle(_)
+                if !mode.is_some_and(|m| {
+                    m.cycle_type() == crate::state::CycleType::OneCycle
+                        && m.texture_filter() == crate::state::TextureFilter::Point
+                }) =>
+            {
+                Some("texture rectangle requires one-cycle point sampling")
+            }
+            Cmd::TextureRectangle(rect)
+                if rect.flip()
+                    || rect.dsdx() < 0
+                    || rect.dtdy() < 0
+                    || [rect.ulx(), rect.uly(), rect.lrx(), rect.lry()]
+                        .iter()
+                        .any(|v| v % 4 != 0) =>
+            {
+                Some("flipped, reversed, or fractional texture rectangle")
+            }
+            Cmd::TextureRectangle(_) | Cmd::RawTriangle(_)
+                if mode.is_some_and(|m| m.depth_compare_enabled() || m.depth_update_enabled()) =>
+            {
+                Some("draw requires an unseeded guest depth image")
+            }
+            _ => None,
+        };
+        if let Some(reason) = unsupported {
+            return Err(format!(
+                "geometry span cannot represent {reason} at {:?}",
+                command.location()
+            ));
+        }
+    }
+    for (index, access) in decoded.resource_plan().accesses().iter().enumerate() {
+        if access.purpose() == fn64_render_ir::AccessPurpose::TmemLoadSource
+            && clear_seed_reads.binary_search(&index).is_err()
+        {
+            if let ResourceRegion::Rdram { range, .. } = access.region() {
+                if range.start().get() < target.range().end()
+                    && target.address().get() < range.end()
+                {
+                    return Err(
+                        "geometry span cannot sample its own color target through TMEM".into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn classify_task_execution(
@@ -654,7 +803,9 @@ pub(super) fn classify_task_execution(
                     combine,
                     other_mode,
                     triangle.flags().textured(),
-                ) {
+                )
+                .and_then(ComputeRasterProgramKey::require_color_only_replacement)
+                {
                     return PlannedTaskExecution::Cpu(PlannedTaskCpuReason::DefinitelyCpu(
                         reason.into(),
                     ));

@@ -2,9 +2,9 @@
 //!
 //! The command stream and RDRAM image are runtime inputs and must remain
 //! outside git. The replay drives the same public plan -> execute -> guest
-//! commit -> publish lifecycle as the ABI production route. Each iteration
-//! starts from the same RDRAM bytes, and every committed payload must remain
-//! byte-identical across the run.
+//! commit -> publish lifecycle as the ABI production route. Deferred reads in every
+//! packet use the supplied RDRAM image. Renderer/TMEM state and the writeback
+//! image persist across the prefix, benchmark packets, and repeated iterations.
 //!
 //! Usage:
 //! `cargo run --release -p fn64-render-wgpu --features host-gpu-tests \
@@ -16,13 +16,47 @@
 //! and cannot be combined with `FN64_RAW_DPC_REPLAY_COMBINE_WINDOW=1`.
 //! `FN64_RAW_DPC_REPLAY_POSTIMAGE=<path>` writes the final guest RDRAM image
 //! for an offline cross-backend comparison; game bytes remain outside git.
+//! `FN64_RAW_DPC_TASK_COMPUTE=1` selects compute for eligible task batches.
+//! `FN64_RAW_DPC_REPLAY_WRITES=<new private file>` records all ordered writes
+//! including the prefix: after the ASCII schema line each record is submission
+//! sequence (u64 LE), physical address and payload length (both u32 LE), then
+//! logical payload bytes. Run once with warmup=0 and repeat=1 per fresh process;
+//! timings are suppressed with this option. Compare transcripts and postimages
+//! with `cmp`. The postimage covers guest RDRAM; VI scanout is outside this replay.
+//! `FN64_RAW_DPC_REPLAY_VISUAL=<new private file>` records each benchmark task
+//! member's post-publication target observation (task-batch only, same one-pass
+//! settings). After the schema line each tab-separated row contains sequence
+//! and either `refused` plus reason, or `exact` plus address, width, height,
+//! format, SHA-256 of device color bytes, SHA-256 of physical coverage bytes,
+//! and eight pixel counts in coverage order 1 through 8.
+//!
+//! Append `--geometry <1|2|4> <new.ppm>` to render the selected packet's
+//! triangles on a transparent-cleared RGBA8 attachment and export the RGB
+//! channels. The window is one packet, after any prefix needed to establish
+//! RDP and TMEM state. Set `FN64_RAW_DPC_REPLAY_WIDTH` and `HEIGHT` (same
+//! prefix) to its guest target dimensions. The output is pre-VI and contains
+//! only the selected packet's geometry. Guest memory stays at native resolution.
+//! `--geometry-span <1|2|4> <new.ppm>` preserves the published prefix's
+//! pre-VI color image and renders the window in one ordered GPU submission.
+//! It supports raw triangles and integral, forward, one-cycle point-sampled
+//! texture rectangles on one target with full scissor and no guest-depth
+//! operations, fills, or target feedback.
+
+//! `--present-field <2|4> <vi.txt> <native-postvi.rgba> <new.ppm>` runs the
+//! captured FullSync-delimited tasks through the player backend, then presents
+//! an active field using its exact VI retrace cycle and register state.
+//! The text file contains the decimal retrace cycle followed by all 14
+//! decimal VI register words in hardware order (whitespace-separated).
+//! The native RGBA readback must match the supplied live field byte for byte.
 
 use std::{
     collections::HashMap,
+    io::{BufWriter, Write},
     path::Path,
     time::{Duration, Instant},
 };
 
+use fn64_render::RawDpcBackend;
 use fn64_render::{
     count_raw_rdp_full_sync_sites, ir_effect_content_digest, OwnedRawDpcCapture,
     OwnedRawDpcSubmission, RawDpcAbiSession, RenderBackend, RenderConfig,
@@ -31,17 +65,18 @@ use fn64_render_ir::{
     CapturedGuestRead, CapturedGuestReadPayload, DeferredGuestReadCapture, DpInterruptState,
     FullSyncBoundary, PhysicalMemoryLayout, PhysicalRange, ResourceRegion, TemporalBoundary,
 };
-use fn64_render_wgpu::WgpuBackend;
+use fn64_render_wgpu::{WgpuBackend, WgpuKnobs};
 use fn64_runtime::{
     rom::{InMemoryRom, PiDma},
     Cycles, DeviceFabric, DpcSubmissionSource, FixedPiTiming, RdramAddr, RdramView, RdramViewMut,
     TvType,
 };
 use sha2::{Digest, Sha256};
-use fn64_render::{RawDpcBackend};
 
 #[derive(Clone, Copy, Default)]
 struct Timings {
+    task_cpu_members: usize,
+    task_compute_members: usize,
     plan: Duration,
     reads: Duration,
     finalize: Duration,
@@ -66,6 +101,8 @@ struct Timings {
 
 impl Timings {
     fn add(&mut self, other: Self) {
+        self.task_cpu_members += other.task_cpu_members;
+        self.task_compute_members += other.task_compute_members;
         self.plan += other.plan;
         self.reads += other.reads;
         self.finalize += other.finalize;
@@ -89,6 +126,123 @@ impl Timings {
     }
 }
 
+struct FieldReplay {
+    scale: fn64_render_wgpu::PresentationGeometryScale,
+    presentation: fn64_render::ViPresentation,
+    native_path: String,
+    output_path: String,
+}
+
+impl FieldReplay {
+    fn parse(args: &mut impl Iterator<Item = String>) -> Self {
+        use fn64_render_wgpu::PresentationGeometryScale::{X2, X4};
+        let scale = match args.next().as_deref() {
+            Some("2") => X2,
+            Some("4") => X4,
+            _ => panic!("--present-field requires scale 2 or 4"),
+        };
+        let text = std::fs::read_to_string(args.next().expect("missing VI capture file"))
+            .expect("read VI capture file");
+        let mut values = text.split_whitespace();
+        let noise_seed = values
+            .next()
+            .expect("missing retrace cycle")
+            .parse()
+            .expect("decimal retrace cycle");
+        let words = std::array::from_fn(|_| {
+            values
+                .next()
+                .expect("missing VI register")
+                .parse()
+                .expect("decimal VI register")
+        });
+        assert!(
+            values.next().is_none(),
+            "VI receipt has extra register words"
+        );
+        let native_path = args.next().expect("missing captured native RGBA field");
+        let output_path = args.next().expect("missing enhanced field output PPM");
+        assert!(args.next().is_none(), "unexpected field replay arguments");
+        Self {
+            scale,
+            presentation: fn64_render::ViPresentation {
+                noise_seed,
+                scanout: fn64_render::ViScanoutState::Registers(
+                    fn64_render::ViScanoutRegisters::from_words(words),
+                ),
+                ..Default::default()
+            },
+            native_path,
+            output_path,
+        }
+    }
+
+    fn present(&self, backend: &mut WgpuBackend, postimage: &[u8]) {
+        let vi_started = Instant::now();
+        backend
+            .present(fn64_render::PresentRequest::live(
+                self.presentation,
+                fn64_runtime::PhysicalRdramRead::from_storage(postimage),
+            ))
+            .expect("present captured register field");
+        println!("post_vi_present_us={}", vi_started.elapsed().as_micros());
+        let fn64_render::PresentedPostViFieldAvailability::Ready(field) =
+            backend.take_presented_post_vi_field()
+        else {
+            panic!("post-VI delivery unavailable")
+        };
+        let expected = std::fs::read(&self.native_path).expect("read captured native RGBA field");
+        let native_sha = Sha256::digest(field.rgba8());
+        println!(
+            "post_vi_native={}x{} rgba8_sha256={native_sha:x}",
+            field.width(),
+            field.height()
+        );
+        assert!(
+            field.rgba8() == expected,
+            "native post-VI field differs from captured RGBA (expected SHA-256 {:x})",
+            Sha256::digest(&expected)
+        );
+        let wait_started = Instant::now();
+        let field = backend
+            .presentation_geometry_control()
+            .wait_for_field(&field, std::time::Duration::from_secs(30))
+            .expect("wait for captured native field");
+        println!(
+            "post_vi_diagnostic_wait_us={}",
+            wait_started.elapsed().as_micros()
+        );
+        let output = field
+            .presentation_geometry()
+            .expect("live geometry field refused");
+        assert_eq!(output.scale(), self.scale.factor());
+        println!(
+            "post_vi_geometry={}x{} scale={} origin={:#x} rgba8_sha256={:x}",
+            output.width(),
+            output.height(),
+            output.scale(),
+            output.origin(),
+            Sha256::digest(output.rgba8())
+        );
+        write_rgba_ppm(
+            &self.output_path,
+            output.width(),
+            output.height(),
+            output.rgba8(),
+        );
+    }
+}
+
+fn write_rgba_ppm(path: &str, width: u32, height: u32, rgba: &[u8]) {
+    let mut file =
+        BufWriter::new(std::fs::File::create_new(path).expect("create new geometry output"));
+    writeln!(file, "P6\n{width} {height}\n255").unwrap();
+    for pixel in rgba.chunks_exact(4) {
+        file.write_all(&pixel[..3]).unwrap();
+    }
+    file.flush().expect("finish geometry output");
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let stream_path = args
@@ -97,10 +251,29 @@ fn main() {
     let rdram_path = args
         .next()
         .expect("usage: raw_dpc_replay <stream.bin> <rdram-image.bin>");
-    assert!(
-        args.next().is_none(),
-        "unexpected third positional argument"
-    );
+    let mode = args.next();
+    let field = (mode.as_deref() == Some("--present-field")).then(|| FieldReplay::parse(&mut args));
+    let geometry = mode.filter(|_| field.is_none()).map(|flag| {
+        assert!(
+            matches!(flag.as_str(), "--geometry" | "--geometry-span"),
+            "expected --geometry or --geometry-span <1|2|4> <new.ppm>"
+        );
+        let scale = args
+            .next()
+            .expect("missing geometry scale")
+            .parse::<u32>()
+            .expect("geometry scale must be 1, 2, or 4");
+        assert!(
+            matches!(scale, 1 | 2 | 4),
+            "geometry scale must be 1, 2, or 4"
+        );
+        let path = args.next().expect("missing geometry output path");
+        assert!(
+            args.next().is_none(),
+            "unexpected arguments after geometry output path"
+        );
+        (scale, path, flag == "--geometry-span")
+    });
 
     let mut streams = load_streams(Path::new(&stream_path));
     let terminal_index = env_u32(
@@ -113,7 +286,12 @@ fn main() {
         streams.len()
     );
     streams.truncate(terminal_index + 1);
-    let window = env_u32("FN64_RAW_DPC_REPLAY_WINDOW", 1) as usize;
+    let default_window = if field.is_some() {
+        streams.len() as u32
+    } else {
+        1
+    };
+    let window = env_u32("FN64_RAW_DPC_REPLAY_WINDOW", default_window) as usize;
     assert!(window > 0, "FN64_RAW_DPC_REPLAY_WINDOW must be nonzero");
     assert!(
         window <= streams.len(),
@@ -124,7 +302,7 @@ fn main() {
     let selected_window_packets = window;
     let combine_window =
         std::env::var_os("FN64_RAW_DPC_REPLAY_COMBINE_WINDOW").is_some_and(|value| value == "1");
-    let task_batch_window = env_binary_flag("FN64_RAW_DPC_REPLAY_TASK_BATCH");
+    let task_batch_window = field.is_some() || env_binary_flag("FN64_RAW_DPC_REPLAY_TASK_BATCH");
     assert!(
         !combine_window || !task_batch_window,
         "a replay window cannot be both concatenated and task-batched"
@@ -196,8 +374,28 @@ fn main() {
     }
     let width = env_u32("FN64_RAW_DPC_REPLAY_WIDTH", 320);
     let height = env_u32("FN64_RAW_DPC_REPLAY_HEIGHT", 240);
-    let warmup = env_u32("FN64_RAW_DPC_REPLAY_WARMUP", 10);
-    let repeat = env_u32("FN64_RAW_DPC_REPLAY_REPEAT", 100);
+    let warmup = env_u32(
+        "FN64_RAW_DPC_REPLAY_WARMUP",
+        if geometry.is_some() || field.is_some() {
+            0
+        } else {
+            10
+        },
+    );
+    let repeat = env_u32(
+        "FN64_RAW_DPC_REPLAY_REPEAT",
+        if geometry.is_some() || field.is_some() {
+            1
+        } else {
+            100
+        },
+    );
+    if let Some((_, _, span)) = &geometry {
+        assert!(
+            (*span || window == 1) && !task_batch_window && !combine_window && warmup == 0 && repeat == 1,
+            "geometry requires a single pass over individual packets; use --geometry-span for a window"
+        );
+    }
     let detail = std::env::var_os("FN64_RAW_DPC_REPLAY_DETAIL").is_some();
     let compute_probe_requested =
         std::env::var_os("FN64_COMPUTE_RASTER_PROBE").is_some_and(|value| value == "1");
@@ -229,7 +427,44 @@ fn main() {
         "replacement A/B requires an even repeat and must not be combined with fixed replacement"
     );
 
-    let (mut backend, mut session) = WgpuBackend::try_new().expect("construct wgpu backend");
+    let mut transcript = std::env::var_os("FN64_RAW_DPC_REPLAY_WRITES").map(|path| {
+        assert!(
+            warmup == 0 && repeat == 1,
+            "write tracing requires WARMUP=0 and REPEAT=1"
+        );
+        let file = std::fs::File::create_new(&path)
+            .unwrap_or_else(|err| panic!("creating private guest write trace {path:?}: {err}"));
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(b"fn64.raw-dpc-guest-writes.v1\n")
+            .expect("write trace schema");
+        writer
+    });
+    let mut visual = std::env::var_os("FN64_RAW_DPC_REPLAY_VISUAL").map(|path| {
+        assert!(
+            task_batch_window && warmup == 0 && repeat == 1,
+            "visual tracing requires TASK_BATCH=1, WARMUP=0 and REPEAT=1"
+        );
+        let file = std::fs::File::create_new(&path)
+            .unwrap_or_else(|err| panic!("creating private visual trace {path:?}: {err}"));
+        let mut writer = BufWriter::new(file);
+        writeln!(writer, "fn64.raw-dpc-replay-visual.v1").expect("write visual trace schema");
+        writer
+    });
+    let task_compute = env_binary_flag("FN64_RAW_DPC_TASK_COMPUTE");
+    assert!(
+        !task_compute || task_batch_window,
+        "task compute requires a task-batch replay window"
+    );
+    let knobs = WgpuKnobs {
+        raw_dpc_task_compute: task_compute,
+        raw_dpc_task_cpu_color_batch: std::env::var_os("FN64_RAW_DPC_TASK_CPU_COLOR_BATCH")
+            .is_none()
+            || env_binary_flag("FN64_RAW_DPC_TASK_CPU_COLOR_BATCH"),
+        ..Default::default()
+    };
+    let (mut backend, mut session) =
+        WgpuBackend::try_new_with_knobs(&knobs).expect("construct wgpu backend");
     backend
         .create(&RenderConfig {
             width,
@@ -239,6 +474,19 @@ fn main() {
         .expect("create wgpu backend");
     backend.set_compute_raster_probe_enabled(false);
     backend.set_compute_raster_replace_enabled(false);
+
+    if let Some(field) = &field {
+        assert!(
+            warmup == 0 && repeat == 1 && benchmark_start == 0,
+            "field replay needs one pass over complete submitted tasks"
+        );
+        backend
+            .enable_presented_post_vi_field_delivery()
+            .expect("enable player field delivery");
+        backend
+            .presentation_geometry_control()
+            .set_scale(Some(field.scale));
+    }
 
     let mut postimage = pristine.clone();
     for (index, stream) in prefix.iter().enumerate() {
@@ -255,6 +503,7 @@ fn main() {
             0,
             prefix_end,
             u64::try_from(index).expect("prefix index exceeds u64") + 1,
+            &mut transcript,
         );
     }
     if !prefix.is_empty() {
@@ -266,6 +515,14 @@ fn main() {
     backend.set_compute_raster_probe_enabled(compute_probe_requested);
     backend.set_compute_raster_chain_probe_enabled(compute_chain_probe_requested);
     backend.set_compute_raster_replace_enabled(compute_replace_requested);
+    if let Some((scale, _, span)) = &geometry {
+        if *span {
+            backend.enable_batched_geometry_span(*scale, RdramView::from_storage(&postimage))
+        } else {
+            backend.enable_geometry_replay(*scale)
+        }
+        .expect("configure diagnostic geometry target");
+    }
 
     let mut samples = Vec::with_capacity(repeat as usize);
     let mut cpu_samples = Vec::with_capacity((repeat / 2) as usize);
@@ -308,6 +565,8 @@ fn main() {
                     layout_bytes,
                     start,
                     group_sequence,
+                    &mut transcript,
+                    &mut visual,
                 );
                 timings.add(batch_timings);
                 committed_bytes.extend_from_slice(&batch_bytes);
@@ -345,6 +604,7 @@ fn main() {
                     packet_start,
                     packet_end,
                     sequence,
+                    &mut transcript,
                 );
                 timings.add(packet_timings);
                 committed_bytes.extend_from_slice(&packet_bytes);
@@ -416,6 +676,61 @@ fn main() {
         std::fs::write(&path, &postimage)
             .unwrap_or_else(|error| panic!("writing replay postimage {path:?}: {error}"));
         println!("wrote final replay postimage to {path:?}");
+    }
+    println!(
+        "task_cpu_members={} task_compute_members={} across_repeats={}",
+        samples.iter().map(|s| s.task_cpu_members).sum::<usize>(),
+        samples
+            .iter()
+            .map(|s| s.task_compute_members)
+            .sum::<usize>(),
+        repeat
+    );
+    let with_diagnostics =
+        transcript.is_some() || visual.is_some() || geometry.is_some() || field.is_some();
+    if let Some((scale, path, span)) = geometry {
+        if span {
+            backend
+                .finish_batched_geometry_span()
+                .expect("render ordered geometry field");
+            println!("geometry_submissions=1 geometry_span_packets={selected_window_packets} geometry_span_draws={} seed=published-prefix-rdram", backend.geometry_span_draws());
+        }
+        let output = backend
+            .last_triangle_draw()
+            .expect("selected packet has no diagnostic triangle draw");
+        let image = backend
+            .rdp_state()
+            .color_image()
+            .expect("selected packet lacks a guest color image");
+        assert_eq!(
+            image.width(),
+            width,
+            "replay WIDTH must match the selected guest color target"
+        );
+        write_rgba_ppm(
+            &path,
+            output.extent.width,
+            output.extent.height,
+            &output.color_rgba8,
+        );
+        println!("packet_geometry_scale={scale} source={width}x{height} attachment={}x{} pre_vi=true rgba8_sha256={:x}",
+            output.extent.width, output.extent.height, Sha256::digest(&output.color_rgba8));
+    }
+    if let Some(field) = field {
+        field.present(&mut backend, &postimage);
+    }
+    if let Some(mut writer) = visual {
+        writer.flush().expect("finish replay visual trace");
+    }
+    if let Some(mut writer) = transcript {
+        writer.flush().expect("finish guest write trace");
+    }
+    if with_diagnostics {
+        println!("compute_replace_submissions={} draws={} target_pixels={} across_repeats={} diagnostic_replay=true",
+            samples.iter().map(|s| s.compute_replace_submissions).sum::<u32>(),
+            samples.iter().map(|s| s.compute_replace_draws).sum::<u32>(),
+            samples.iter().map(|s| s.compute_replace_pixels).sum::<u32>(), repeat);
+        return;
     }
     report("plan", &samples, |sample| sample.plan);
     report("guest_reads", &samples, |sample| sample.reads);
@@ -522,6 +837,7 @@ fn replay_once(
     start: u32,
     end: u32,
     sequence: u64,
+    transcript: &mut Option<BufWriter<std::fs::File>>,
 ) -> (Timings, u64, Vec<u8>) {
     let total_started = Instant::now();
     let capture = capture(words, stream, source, layout_bytes, start, end, sequence);
@@ -585,6 +901,9 @@ fn replay_once(
         let ResourceRegion::Rdram { range, .. } = write.access().region() else {
             panic!("guest render-target write does not name RDRAM");
         };
+        if let Some(writer) = transcript {
+            trace_write(writer, sequence, range.start().get(), payload);
+        }
         RdramViewMut::from_storage(postimage)
             .write_logical_bytes(RdramAddr::from_offset(range.start().get()), payload);
         for &byte in payload.iter() {
@@ -619,6 +938,8 @@ fn replay_once(
 
     (
         Timings {
+            task_cpu_members: 0,
+            task_compute_members: 0,
             plan,
             reads,
             finalize,
@@ -679,6 +1000,8 @@ fn replay_task_batch_once(
     layout_bytes: u32,
     terminal_start: u32,
     first_sequence: u64,
+    transcript: &mut Option<BufWriter<std::fs::File>>,
+    visual: &mut Option<BufWriter<std::fs::File>>,
 ) -> (Timings, u64, Vec<u8>) {
     let total_started = Instant::now();
     let captures = streams
@@ -811,6 +1134,11 @@ fn replay_task_batch_once(
             let ResourceRegion::Rdram { range, .. } = write.access().region() else {
                 panic!("guest render-target write does not name RDRAM");
             };
+            if let Some(writer) = transcript {
+                let sequence =
+                    first_sequence + u64::try_from(index).expect("task-batch member exceeds u64");
+                trace_write(writer, sequence, range.start().get(), payload);
+            }
             RdramViewMut::from_storage(postimage)
                 .write_logical_bytes(RdramAddr::from_offset(range.start().get()), payload);
             for &byte in payload.iter() {
@@ -842,11 +1170,44 @@ fn replay_task_batch_once(
             .seal_publication(committed, ready)
             .expect("seal replay task-batch publication");
         backend.publish_raw_dpc(capsule);
+        if let Some(writer) = visual {
+            let sequence =
+                first_sequence + u64::try_from(index).expect("task-batch member exceeds u64");
+            let observation = backend.take_raw_dpc_visual_target_snapshot(submission);
+            match observation {
+                Err(reason) => writeln!(writer, "{sequence}\trefused\t{reason:?}"),
+                Ok(target) => {
+                    assert_eq!(target.submission(), submission);
+                    let mut counts = [0_u64; 8];
+                    for code in target.coverage() {
+                        counts[usize::from(*code) - 1] += 1;
+                    }
+                    write!(
+                        writer,
+                        "{sequence}\texact\t{:#010x}\t{}\t{}\t{:?}\t{:x}\t{:x}",
+                        target.target_address(),
+                        target.target_width(),
+                        target.target_height(),
+                        target.target_format(),
+                        Sha256::digest(target.target_device_bytes()),
+                        Sha256::digest(target.coverage())
+                    )
+                    .expect("write visual target identity");
+                    for count in counts {
+                        write!(writer, "\t{count}").expect("write visual coverage count");
+                    }
+                    writeln!(writer)
+                }
+            }
+            .expect("write visual target observation");
+        }
         publish += started.elapsed();
     }
 
     (
         Timings {
+            task_cpu_members: execution_mechanism.cpu_members,
+            task_compute_members: execution_mechanism.compute_members,
             plan,
             reads,
             finalize,
@@ -895,6 +1256,16 @@ fn replay_task_batch_once(
         digest,
         committed_bytes,
     )
+}
+
+fn trace_write(writer: &mut impl Write, sequence: u64, address: u32, payload: &[u8]) {
+    let size = u32::try_from(payload.len()).expect("RDRAM write exceeds u32");
+    writer
+        .write_all(&sequence.to_le_bytes())
+        .and_then(|_| writer.write_all(&address.to_le_bytes()))
+        .and_then(|_| writer.write_all(&size.to_le_bytes()))
+        .and_then(|_| writer.write_all(payload))
+        .expect("write guest render-target trace");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

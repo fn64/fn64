@@ -24,7 +24,7 @@
 //
 // Observable shader failure status (card audit repair: "observable shader
 // failure status"). `fs_main` writes a second color attachment
-// (`@location(1)`, `R32Uint`) carrying `tmem_sample.wgsl`'s own
+// (`@location(1)`, `Rgba8Unorm`) carrying `tmem_sample.wgsl`'s own
 // `TMEM_SAMPLE_STATUS_*` code for this fragment, alongside the ordinary
 // RGBA8 color attachment -- the only channel a fragment shader has to report
 // a per-pixel typed failure back to the CPU. `production.rs`'s draw path
@@ -58,7 +58,7 @@ struct FragmentCombineParams {
     low: u32,
     high: u32,
     texture_referenced: u32,
-    reserved_zero: u32,
+    sampling_flags: u32,
 }
 
 @group(0) @binding(1)
@@ -194,7 +194,7 @@ var<storage, read> framebuffer_color_snapshot: array<u32>;
 
 struct FragmentOutput {
     @location(0) color: vec4<f32>,
-    @location(1) tmem_sample_status: u32,
+    @location(1) tmem_sample_status: vec4<f32>,
 }
 
 @fragment
@@ -216,10 +216,26 @@ fn fs_main(
     // for any negative interpolated value.
     var sample: TmemSampleResult;
     if fragment_combine_params.texture_referenced != 0u {
-        sample = sample_committed_rgba16_three_nearest_bound(i32(floor(uv.x)), i32(floor(uv.y)));
+        var coord = uv;
+        // Texrect endpoints refer to the leading pixel corner (TexrectDraw::coordinates_at).
+        // Offset by a half *attachment* pixel so this also traverses new samples at 2x/4x.
+        if (fragment_combine_params.sampling_flags & 2u) != 0u {
+            coord -= 0.5 * (dpdx(uv) + dpdy(uv));
+        }
+        let raw = vec2<i32>(floor(coord));
+        if (fragment_combine_params.sampling_flags & 1u) != 0u {
+            sample = sample_committed_rgba16_point_bound(raw.x, raw.y);
+        } else {
+            sample = sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
+        }
     } else {
         sample.status = TMEM_SAMPLE_STATUS_OK;
         sample.color = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+
+    if sample.status != TMEM_SAMPLE_STATUS_OK {
+        // Report the invalid read before its undefined alpha could discard the fragment.
+        return FragmentOutput(vec4<f32>(0.0), vec4<f32>(f32(sample.status) / 255.0, 0.0, 0.0, 0.0));
     }
 
     var inputs: CombinerInputs;
@@ -355,6 +371,6 @@ fn fs_main(
         );
     }
 
-    output.tmem_sample_status = sample.status;
+    output.tmem_sample_status = vec4<f32>(0.0);
     return output;
 }

@@ -219,6 +219,11 @@ pub const TREE: &[Node] = &[
         Some("gfx_lle_rdp_ns"),
         "FN64_PHASE_TIMING",
     ),
+    measured_non_closure(
+        "render_batch_worker_cpu_ns",
+        Some("render_batch_worker_ns"),
+        "FN64_PHASE_TIMING",
+    ),
     // ---- the staging copy, nested under the RDP seam that performs it.
     //      `dispatch_captured_raw_rdp` stages a whole-RDRAM image per call;
     //      these three name where that time goes. Declared as children of the

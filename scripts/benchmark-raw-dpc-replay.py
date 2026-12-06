@@ -131,11 +131,11 @@ def quiet_machine(max_load_one: float) -> dict[str, float]:
     heavy = [
         line
         for line in process.stdout.splitlines()
-        if Path(line.strip()).name in {"cargo", "rustc"}
+        if Path(line.lstrip()).name in {"cargo", "rustc", "clippy-driver"}
     ]
     if heavy:
         raise MeasurementError(
-            f"quiet-machine preflight found {len(heavy)} cargo/rustc process(es)"
+            f"quiet-machine preflight found {len(heavy)} cargo/rustc/clippy-driver process(es)"
         )
     load_one = os.getloadavg()[0]
     if load_one > max_load_one:
@@ -172,6 +172,23 @@ def canonical_receipt(document: dict[str, object]) -> dict[str, object]:
     result = dict(document)
     result["receipt_sha256"] = hashlib.sha256(encoded).hexdigest()
     return result
+
+
+def candidate_compute_members(output: str, identity: dict[str, str]) -> int:
+    receipts = re.findall(
+        r"^task_cpu_members=(\d+) task_compute_members=(\d+) across_repeats=(\d+)$",
+        output, re.MULTILINE,
+    )
+    if not receipts:
+        raise MeasurementError("missing task execution receipt from candidate replay")
+    if len(receipts) != 1:
+        raise MeasurementError("candidate replay reported multiple task execution receipts")
+    cpu, gpu, repeats = map(int, receipts[0])
+    if repeats != 1 or cpu + gpu != int(identity["replay_packets"]):
+        raise MeasurementError("candidate task execution receipt does not cover the measured window")
+    if gpu == 0:
+        raise MeasurementError("candidate executed no task compute in the measured window")
+    return gpu
 
 
 def write_summary(output_dir: Path, document: dict[str, object]) -> None:
@@ -223,6 +240,10 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--warmup", type=int, default=10)
     result.add_argument("--regression-guardrail-ms", type=float, default=1.0)
     result.add_argument("--task-batch", action="store_true")
+    result.add_argument(
+        "--require-candidate-task-compute", action="store_true",
+        help="require each candidate process to dispatch at least one measured task member to compute",
+    )
     result.add_argument("--control-env", action="append", default=[])
     result.add_argument("--candidate-env", action="append", default=[])
     result.add_argument("--max-load-one", type=float, default=3.0)
@@ -232,6 +253,8 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = parser().parse_args()
+    if args.require_candidate_task_compute and not args.task_batch:
+        raise MeasurementError("--require-candidate-task-compute requires --task-batch")
     if args.packet < 0 or args.window <= 0 or args.warmup < 0:
         raise MeasurementError("packet/window/warmup values are out of range")
     if (
@@ -309,6 +332,9 @@ def main() -> int:
         if process.returncode:
             raise MeasurementError(f"{lane} replay exited {process.returncode}; inspect private leg log")
         identity, metrics = parse_output(process.stdout)
+        mechanism = {}
+        if lane == "candidate" and args.require_candidate_task_compute:
+            mechanism["task_compute_members"] = candidate_compute_members(process.stdout, identity)
         if expected_identity is None:
             expected_identity = identity
         elif identity != expected_identity:
@@ -347,6 +373,7 @@ def main() -> int:
                 "lane": lane,
                 "wall_seconds": round(elapsed, 6),
                 "metrics": {name: metrics[name] for name in ("execute", "total")},
+                **mechanism,
             }
         )
 
@@ -415,6 +442,7 @@ def config_summary(args: argparse.Namespace) -> dict[str, object]:
         "packet": args.packet,
         "window": args.window,
         "task_batch": args.task_batch,
+        "require_candidate_task_compute": args.require_candidate_task_compute,
         "warmup": args.warmup,
         "repeat": 1,
         "regression_guardrail_ms": args.regression_guardrail_ms,

@@ -16,7 +16,7 @@ fn rspboot_waits_only_for_a_busy_dmem_dpc_source() {
 }
 
 #[test]
-fn early_dma_idle_gate_changes_only_the_handed_off_dmem_fetch_bit() {
+fn early_dma_idle_gate_changes_only_the_handed_off_dmem_fetch_completion() {
     const GATE: &str = "FN64_EXPERIMENT_EARLY_DMA_IDLE";
     unsafe { std::env::remove_var(GATE) };
     let off_submission = with_host(|host| {
@@ -31,6 +31,7 @@ fn early_dma_idle_gate_changes_only_the_handed_off_dmem_fetch_bit() {
         assert_ne!(status & fn64_runtime::DPC_STATUS_DMA_BUSY, 0);
         assert_ne!(status & fn64_runtime::DPC_STATUS_CMD_BUSY, 0);
         assert_ne!(status & fn64_runtime::DPC_STATUS_END_VALID, 0);
+        assert_eq!(host.device_fabric.snapshot().dpc_current, 0x100);
         assert!(rspboot_waits_for_live_dmem_dpc(status));
         host.device_fabric
             .commit_dpc_submission(off_submission.token)
@@ -50,6 +51,7 @@ fn early_dma_idle_gate_changes_only_the_handed_off_dmem_fetch_bit() {
         assert_eq!(status & fn64_runtime::DPC_STATUS_DMA_BUSY, 0);
         assert_ne!(status & fn64_runtime::DPC_STATUS_CMD_BUSY, 0);
         assert_ne!(status & fn64_runtime::DPC_STATUS_END_VALID, 0);
+        assert_eq!(host.device_fabric.snapshot().dpc_current, 0x108);
         assert!(!rspboot_waits_for_live_dmem_dpc(status));
         host.device_fabric
             .prepare_dpc_commit(on_submission.token)

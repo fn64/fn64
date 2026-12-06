@@ -51,17 +51,18 @@ The implemented composition order is STATUS-selected per-sample coverage AA or
 full-coverage RGBA16 restoration, divot, STATUS-selected vertical resampling,
 horizontal resampling, gamma, then gamma dither.
 
-The wgpu scanout takes one immutable pre-restoration source snapshot and assigns
-distinct output rows to Rayon workers. Rows therefore share no mutable bytes;
-every neighbor read still comes from the same immutable snapshot, so scheduling
-cannot feed a restored output back into another pixel. Setting
-`FN64_PARALLEL_VI_DITHER=0` restores the scalar row walk as a measurement
-control; absent or `1` selects the byte-identical parallel path, and every other
-value traps rather than silently selecting a policy. A direct scalar/parallel
-test covers borders, interior pixels, and mixed restoration eligibility. The
-separately measured row-stream form is the production default and only runs
-when the parallel, grouped, and typed selectors are all enabled; setting any
-older selector to `0` therefore retains its documented control path.
+The wgpu scanout takes one immutable pre-restoration source snapshot and
+restores each required row inline on the calling thread by default. Because
+every neighbor read comes from the same immutable snapshot, scheduling cannot
+feed a restored output back into another pixel. Setting
+`FN64_PARALLEL_VI_DITHER=1` opts into the byte-identical dedicated Rayon worker
+pool as a measurement control; absent or `0` selects the inline path (avoiding
+parking the UI-priority main thread on Default-QoS background workers under host
+contention), and every other value traps rather than silently selecting a
+policy. A direct scalar/parallel test covers borders, interior pixels, and mixed
+restoration eligibility. The separately measured row-stream form is the
+production default whenever the grouped and typed selectors are enabled; setting
+either of those older selectors to `0` retains its documented control path.
 `FN64_VI_ROW_STREAM=0` explicitly selects the whole-plane same-binary control,
 an absent selector or `1` selects the exact row stream, and every other value
 traps. Three fresh current-source controls versus three row-stream candidates

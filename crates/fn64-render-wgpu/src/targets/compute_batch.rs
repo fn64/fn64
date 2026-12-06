@@ -96,6 +96,25 @@ impl ComputeRasterProgramKey {
         })
     }
 
+    /// RGBA16 exposes only one of the three stored coverage bits. A replacement
+    /// with no coverage plane cannot resolve wrap, accumulation, or an AA blend
+    /// decision that depends on the prior count.
+    pub(crate) fn require_color_only_replacement(
+        self,
+    ) -> Result<Self, ComputeRasterAdmissionRefusal> {
+        let mode = OtherMode::from_wire(self.other_mode_high, self.other_mode_low);
+        if mode.image_read_enabled()
+            && (mode.clear_on_coverage()
+                || mode.coverage_destination() != crate::state::CoverageDestination::Full
+                || (mode.antialias_enabled() && !mode.force_blend()))
+        {
+            return Err(ComputeRasterAdmissionRefusal::PriorCoverageUnavailable(
+                self.words(),
+            ));
+        }
+        Ok(self)
+    }
+
     pub(crate) const fn words(self) -> [u32; 4] {
         [
             self.combine_low,
@@ -132,6 +151,7 @@ pub(crate) enum ComputeRasterAdmissionRefusal {
     Depth,
     CycleType([u32; 4]),
     ProgramBits([u32; 4]),
+    PriorCoverageUnavailable([u32; 4]),
     EmptyAccesses,
     AccessMode,
     AccessPurpose,

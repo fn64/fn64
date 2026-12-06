@@ -41,6 +41,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ROM");
     println!("cargo:rerun-if-env-changed=FN64_RECOMP");
     println!("cargo:rerun-if-env-changed=RECOMP_RS_HOST_LOOKUP");
+    println!("cargo:rerun-if-env-changed=RECOMP_RS_VIDEO_PROFILE");
+    println!("cargo:rustc-check-cfg=cfg(fn64_widescreen_profile)");
     println!("cargo:rerun-if-env-changed=FN64_APP_TITLE");
     emit_app_title();
     // Declared so a clean `#[cfg(fn64_game_linked)]` doesn't warn as an
@@ -101,6 +103,27 @@ fn main() {
         // of a module, which does not parse. `concat!(env!("OUT_DIR"), ..)` in
         // a `#[path]` is a literal, so the copy is what makes this work.
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("Cargo must provide OUT_DIR"));
+        if let Some(source) = env::var_os("RECOMP_RS_VIDEO_PROFILE") {
+            let path = PathBuf::from(source)
+                .canonicalize()
+                .expect("resolve RECOMP_RS_VIDEO_PROFILE");
+            assert!(
+                path.is_file(),
+                "video profile must be a Rust module: {}",
+                path.display()
+            );
+            println!("cargo:rerun-if-changed={}", path.display());
+            let children = path.with_extension("");
+            if children.is_dir() {
+                println!("cargo:rerun-if-changed={}", children.display());
+            }
+            std::fs::write(
+                out_dir.join("video_profile_module.rs"),
+                format!("#[path = {path:?}] mod widescreen_profile;"),
+            )
+            .expect("stage video profile path");
+            println!("cargo:rustc-cfg=fn64_widescreen_profile");
+        }
         let staged = out_dir.join("host_lookup.rs");
         let table = std::fs::read_to_string(&host_lookup).unwrap_or_else(|error| {
             panic!(

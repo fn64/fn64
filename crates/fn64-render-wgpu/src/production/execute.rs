@@ -1458,8 +1458,14 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
         task_guest_read_pool,
     )
     .map_err(|failure| failure.error)?;
+    let exact_physical_coverage = staged.compute_replacement_receipt.is_none();
     let (prepared, triangles, pending, draw_tmem, probes, receipt, view_ns, complete_ns) =
-        complete_staged_raw_dpc_member(coordinator, staged, task_cpu_phase_census.is_some(), true)?;
+        complete_staged_raw_dpc_member(
+            coordinator,
+            staged,
+            task_cpu_phase_census.is_some(),
+            exact_physical_coverage,
+        )?;
     let attributed = pending
         .as_ref()
         .is_some_and(|pending| pending.cpu_phase_attributed);
@@ -1472,8 +1478,10 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
 pub(super) struct CompletedDeferredSegmentMember {
     pub(super) prepared: BackendPreparedRawDpc,
     pub(super) pending: PendingFillPublication,
-    pub(super) triangles: Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
-    pub(super) draw_tmem: Option<Vec<TmemGpuProjection>>,
+    pub(super) presentation_draws: Option<(
+        Vec<Result<RetrievedTriangleDraw, MissingTriangleDrawState>>,
+        Vec<TmemGpuProjection>,
+    )>,
 }
 
 /// Move-only redemption of exactly one device image per requested packet
@@ -1675,6 +1683,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
             key.range(),
             color.plan.claimed,
             device_bytes,
+            None,
         );
         let guest_writes =
             fill_completed_writes(key, completed.device_bytes(), &color.plan.declared)?;
@@ -1716,19 +1725,14 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                 },
             )
         };
-        let (prepared, _triangles, pending, _draw_tmem, _, _, _, _) =
+        let (prepared, triangles, pending, draw_tmem, _, _, _, _) =
             complete_staged_raw_dpc_member(coordinator, member, false, false)?;
         let pending = pending.expect("a deferred color completion produces a publication token");
         assert_eq!(pending.submission, submission);
         completed_members.push(CompletedDeferredSegmentMember {
             prepared,
             pending,
-            // The compute checkpoint is this packet's authoritative color
-            // execution. Re-submitting the same triangles through the
-            // diagnostic attachment path would add one wait per packet and
-            // cannot affect guest RDRAM or VI presentation.
-            triangles: Vec::new(),
-            draw_tmem: None,
+            presentation_draws: draw_tmem.map(|tmem| (triangles, tmem)),
         });
     }
     outputs.finish();
@@ -2502,6 +2506,14 @@ pub(super) fn stage_fills_and_report(
             .deferred_compute
             .take()
             .expect("planning-only color staging retains its compute plan");
+        // A load-free member sees its segment predecessor's physical TMEM.
+        // Capture it before later members can advance the task batch.
+        if collector.project_gpu_tmem {
+            collector.draw_tmem = Some(vec![
+                project_committed_tmem(collector.physical);
+                collector.plan.triangles.len()
+            ]);
+        }
         return Ok(StagedOutcome::DeferredGuestWritesOnly(
             BackendEffectReport::defer(packet),
             color,

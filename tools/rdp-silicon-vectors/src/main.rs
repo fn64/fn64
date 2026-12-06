@@ -25,7 +25,7 @@ const HELP: &str = "Usage:\n\
   fn64-rdp-silicon-vectors analyze-average-filter-tie SWEEP_ID BUNDLE.json\n\
   fn64-rdp-silicon-vectors analyze-texture-lod-boundary SWEEP_ID BUNDLE.json\n\
   fn64-rdp-silicon-vectors analyze-blender-precision SWEEP_ID BUNDLE.json\n\
-  fn64-rdp-silicon-vectors analyze-rdp-timing EXPERIMENT_ID BUNDLE.json\n\
+  fn64-rdp-silicon-vectors analyze-rdp-timing EXPERIMENT_ID [--min-runs N] BUNDLE.json...\n\
   fn64-rdp-silicon-vectors [consensus] [--min-runs N] BUNDLE.json...\n\
 Validate accepts any producer kind and prints each canonical bundle digest.\n\
 RGB-dither analysis requires 256 input codes over a 4x4 tile in both cycles.\n\

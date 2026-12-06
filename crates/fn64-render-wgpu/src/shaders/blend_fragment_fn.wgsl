@@ -123,6 +123,16 @@ fn blend_b_fragment_fn(selector: u32, a: f32) -> f32 {
     return 0.0;
 }
 
+// RT64 rt64_blender.h:385-438 (f0728a2520d5) wraps the normalized RGB
+// numerator before division when the factors are not complementary.
+fn blend_general_divide_fn(p: vec3<f32>, a: f32, m: vec3<f32>, b: f32, b_selector: u32) -> vec3<f32> {
+    var numerator = (p / 255.0) * a + (m / 255.0) * b;
+    if (b_selector != BLEND_B_ONE_MINUS_A) {
+        numerator = numerator % vec3<f32>(1.0 + 8.0 / 255.0);
+    }
+    return (numerator / max(a + b, 1.0 / 255.0)) * 255.0;
+}
+
 // One blend cycle's admitted-subset evaluation: literal re-expression of
 // `blend_fragment`'s per-cycle body (`blend.rs:398-461`) restricted to the
 // non-`Framebuffer`/non-`FramebufferAlpha` arms (the general A/B divide and
@@ -170,8 +180,7 @@ fn blend_one_cycle_fn(
     if (b == 0.0) {
         return p;
     }
-    let divisor = a + b;
-    return clamp((p * a + m * b) / divisor, vec3<f32>(0.0), vec3<f32>(255.0));
+    return blend_general_divide_fn(p, a, m, b, b_selector);
 }
 
 // Full admitted-subset composite over every active cycle: literal
@@ -334,8 +343,7 @@ fn blend_one_memory_cycle_fn(
     } else if (b == 0.0) {
         blender_rgb = p;
     } else {
-        let divisor = a + b;
-        blender_rgb = clamp((p * a + m * b) / divisor, vec3<f32>(0.0), vec3<f32>(255.0));
+        blender_rgb = blend_general_divide_fn(p, a, m, b, b_selector);
     }
     return vec4<f32>(blender_rgb, 1.0);
 }

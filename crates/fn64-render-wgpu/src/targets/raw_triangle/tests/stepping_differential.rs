@@ -49,11 +49,9 @@
 //!   generated cases must write, so a drifting strategy fails loudly.
 //! - `the_exact_arm_is_observable_where_the_loop_reads_it` -- the override
 //!   must be visible through the accessor the loop actually reads.
-//! - `the_two_arms_agree_across_the_parallel_threshold` -- **the only
-//!   coverage of the `&& !exact_stepping` rayon guard in `raster_triangle`.**
-//!   The generated property runs on a 32x24 target, far below
-//!   `MIN_PARALLEL_PIXELS`, so without this test the row-parallel dispatch
-//!   path and the new guard that suppresses it would be entirely untested.
+//! - `the_two_arms_agree_across_the_parallel_threshold` compares textured
+//!   color writes above the parallel threshold. `partial_band_matches_scalar_exact_coverage`
+//!   checks both color and coverage on a nonzero row origin and short final band.
 //! - `stepping_equals_exact_evaluation_over_a_run` and
 //!   `..._over_generated_planes` -- the direct Q16.16 walk equivalence, three
 //!   orders of magnitude more sensitive than the byte differential (below).
@@ -543,8 +541,7 @@ fn the_exact_arm_is_observable_where_the_loop_reads_it() {
 /// change the image.
 ///
 /// The generated property above runs on a 32x24 target, well under the
-/// parallel threshold, so without this the parallel dispatch would be
-/// untested by this file entirely.
+/// parallel threshold.
 #[test]
 fn the_two_arms_agree_across_the_parallel_threshold() {
     let triangle = bench_textured_triangle(300.0, 220);
@@ -610,6 +607,83 @@ fn the_two_arms_agree_across_the_parallel_threshold() {
             incremental[byte],
             exact[byte]
         );
+    }
+}
+
+#[test]
+fn partial_band_matches_scalar_exact_coverage() {
+    let (width, height) = (256, 25);
+    let key = key_at(width, height);
+    let triangle = triangle(
+        true,
+        22 << 2,
+        22 << 2,
+        3 << 2,
+        242 << 16,
+        -(1 << 16),
+        2 << 16,
+        0,
+        242 << 16,
+        -(1 << 16),
+    );
+    let rows = triangle_span::covered_rows(&triangle, width, height);
+    assert_eq!(rows.len(), 19);
+    assert!(rows[0].x1 > rows[18].x1);
+    assert!(rows
+        .iter()
+        .enumerate()
+        .all(|(i, row)| row.y == 3 + i as u32));
+    assert!(rows.iter().map(|row| row.x1 - row.x0).sum::<u32>() >= 4096);
+
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    let declared = declared_accesses(key, &triangle, None);
+    let mut coverage = ColorCoverageState::unknown(key.extent());
+    let mut initial = Vec::new();
+    for pixel in 0..width * height {
+        let count = 1 + ((pixel + pixel / width) % 4) as u8;
+        coverage.set_exact(pixel as usize, crate::Coverage::new(count));
+        initial.extend_from_slice(&((pixel as u16) << 1).to_be_bytes());
+    }
+    let render = |stepping| {
+        with_stepping(stepping, || {
+            execute_raw_triangle_with_coverage(
+                &candidate,
+                one_cycle_other_mode(),
+                &triangle,
+                flat_shading(),
+                TexrectBlendRegisters::default(),
+                &initial,
+                &declared,
+                NO_TEXTURE,
+                None,
+                coverage.clone(),
+            )
+            .unwrap()
+        })
+    };
+    let scalar = render(Stepping::Exact);
+    let banded = render(Stepping::Incremental);
+    assert_eq!(banded.device_bytes(), scalar.device_bytes());
+    assert_eq!(banded.coverage(), scalar.coverage());
+
+    let color = banded.device_bytes().device_bytes();
+    let cells = banded.coverage().cells();
+    for pixel in 0..width * height {
+        let i = pixel as usize;
+        let bytes = 2 * i..2 * i + 2;
+        let samples = triangle_span::pixel_coverage(
+            &triangle,
+            (pixel % width) as i32,
+            (pixel / width) as i32,
+        );
+        if samples == 8 {
+            assert_ne!(color[bytes.clone()], initial[bytes]);
+            assert_ne!(cells[i], coverage.cells()[i]);
+        } else if samples == 0 {
+            assert_eq!(color[bytes.clone()], initial[bytes]);
+            assert_eq!(cells[i], coverage.cells()[i]);
+        }
     }
 }
 

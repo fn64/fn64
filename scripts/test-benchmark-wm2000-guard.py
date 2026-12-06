@@ -3,8 +3,7 @@
 
 Stubs `ps` on PATH and runs the script's `--check-contention` dry-run entry
 point (no ROM, no built shell needed) to prove the guard refuses runs when a
-cargo/rustc build or an fn64/merciless GPU process is active, matched by
-basename only.
+Rust build or an fn64/merciless GPU process is active.
 
 Stdlib-only, no network, expected to run in well under 5 seconds.
 """
@@ -104,6 +103,20 @@ class BenchmarkContentionGuardTest(unittest.TestCase):
             "enough to benchmark",
             result.stdout,
         )
+
+    def test_compilers_and_games_under_paths_with_spaces(self):
+        result = _run_with_stub_ps(
+            "910 /Rust Tools/bin/clippy-driver\\n911 /Game Builds/fn64\\n"
+            "912 /opt/cargo tools/bin/helper\\n913 /bin/clippy-driver-old\\n"
+            "914 /Other Game.app/Contents/MacOS/GameRuntime\\n"
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("refusing a contended run: 2 heavy", result.stderr)
+        self.assertIn("910 /Rust Tools/bin/clippy-driver", result.stderr)
+        self.assertIn("911 /Game Builds/fn64", result.stderr)
+        self.assertNotIn("912 ", result.stderr)
+        self.assertNotIn("913 ", result.stderr)
+        self.assertNotIn("914 ", result.stderr)
 
 
 if __name__ == "__main__":

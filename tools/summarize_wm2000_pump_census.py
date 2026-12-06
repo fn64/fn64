@@ -20,6 +20,13 @@ WALL_CADENCE_PREFIX = "[wall-cadence-seq] "
 WALL_SWAP_PREFIX = "[wall-swap-seq] "
 PRESENT_DEPENDENCY_PREFIX = "[present-dependency-seq] "
 RENDERER_RE = re.compile(r"^\[pump-census\] RENDERER: (\S+)$", re.MULTILINE)
+STEREO_OUTPUT_RE = re.compile(
+    r"^\[fn64-shell\] audio output wired[^\n]* -> stream (\d+) Hz stereo\)$", re.MULTILINE
+)
+HEARTBEAT_AUDIO_RE = re.compile(
+    r"^\[fn64-shell\] present heartbeat: VI swap #(\d+) [^\n]*?; audio: "
+    r"([^\n]*?)(?:; present_cache:|$)", re.MULTILINE
+)
 BUDGET_MS = 1000.0 / 30.0
 
 
@@ -480,6 +487,95 @@ def distribution(values: list[float]) -> dict[str, float]:
     }
 
 
+def wall_gaps_over_100_ms(
+    rows: list[tuple[int, float]], index_label: str
+) -> dict[str, object]:
+    if not rows:
+        return {"observed_intervals": 0, "count": None, "gaps": None}
+    gaps = [
+        {index_label: index, "duration_ms": duration}
+        for index, duration in rows
+        if duration > 100.0
+    ]
+    return {"observed_intervals": len(rows), "count": len(gaps), "gaps": gaps}
+
+
+def swap_gap_schedule(swaps: list[tuple[int, float]], swapped_pumps: list[int],
+                      cadence: list[WallCadence]) -> list[dict] | None:
+    if not swaps:
+        return None
+    previous = dict(zip(swapped_pumps[1:], swapped_pumps))
+    clock = {row.index: row for row in cadence}
+    result = []
+    for end, wall_ms in swaps:
+        if wall_ms <= 100:
+            continue
+        if end not in previous:
+            raise ValueError("wall swap gap has no preceding measured swap")
+        start = previous[end]
+        rows = [clock.get(i) for i in range(start, end + 1)]
+        scheduled = None
+        if all(row is not None for row in rows) and not any(row.reanchored for row in rows[:-1]):
+            scheduled = clock[end].scheduled_deadline_ms - clock[start].scheduled_deadline_ms
+        result.append({"from_pump": start, "to_pump": end, "elapsed_pumps": end - start,
+                       "wall_ms": wall_ms, "scheduled_ms": scheduled,
+                       "excess_ms": None if scheduled is None else wall_ms - scheduled})
+    return result
+
+
+def summarize_audio(text: str) -> dict[str, object]:
+    wired = STEREO_OUTPUT_RE.search(text)
+    backend = "unknown"
+    if wired:
+        backend = "active"
+    elif "[fn64-shell] --no-audio -- audio output disabled" in text:
+        backend = "disabled"
+    elif "[fn64-shell] audio output unavailable (" in text:
+        backend = "unavailable"
+    stream_hz = int(wired.group(1)) if wired else None
+    last = None
+    for heartbeat in HEARTBEAT_AUDIO_RE.finditer(text):
+        last = heartbeat
+    observation = None
+    if last:
+        audio = last.group(2)
+        counts = {key: int(value) for key, value in re.findall(r"\b(\w+)=(\d+)\b", audio)}
+        rates = re.search(r"guest/stream_hz=Some\(\(\d+, (\d+)\)\)", audio)
+        callbacks = counts.get("callbacks")
+        if backend == "unknown" and (rates or callbacks):
+            backend = "active"
+        if rates:
+            stream_hz = int(rates.group(1))
+        # The shell prints zero callback counters when there is no backend.
+        underrun = counts.get("underrun_sample_slots") if backend == "active" else None
+        dropped = counts.get("dropped_sample_slots") if backend == "active" else None
+        samples = counts.get("samples")
+        nonzero = counts.get("nonzero")
+        signal = "unknown"
+        if samples == 0:
+            signal = "no_samples"
+        elif samples is not None and nonzero is not None:
+            signal = "nonzero" if nonzero else "silent"
+        observation = {
+            "vi_swap": int(last.group(1)),
+            "guest_samples": samples,
+            "nonzero_guest_samples": nonzero,
+            "guest_signal": signal,
+            "callbacks": callbacks if backend == "active" else None,
+            "underrun_sample_slots": underrun,
+            "dropped_sample_slots": dropped,
+            "underrun_equivalent_ms": (
+                1000 * underrun / (2 * stream_hz) if underrun is not None and stream_hz else None
+            ),
+        }
+    return {
+        "backend": backend,
+        "stream_hz": stream_hz,
+        "channels": 2 if backend == "active" else None,
+        "last_observed_heartbeat": observation,
+    }
+
+
 def summarize(text: str) -> dict[str, object]:
     renderer_match = RENDERER_RE.search(text)
     if renderer_match is None:
@@ -585,11 +681,19 @@ def summarize(text: str) -> dict[str, object]:
     over_means = population_means(over)
 
     result = {
-        "schema": "fn64.wm2000-swap-latency.v6",
+        "schema": "fn64.wm2000-swap-latency.v7",
         "renderer": renderer,
         "pumps": len(pumps),
         "swaps": len(swap_indices),
         "drawn_frames": len(drawn_ms),
+        "audio_output": summarize_audio(text),
+        "wall_gaps_over_100_ms": {
+            "pump_start": wall_gaps_over_100_ms(
+                [(sample.index, sample.interval_ms) for sample in wall_cadence], "starting_pump"
+            ),
+            "vi_swap": wall_gaps_over_100_ms(wall_swaps, "ending_pump"),
+        },
+        "vi_swap_gap_schedule": swap_gap_schedule(wall_swaps, swap_indices, wall_cadence),
         "swap_gap_histogram": {str(gap): gap_counts[gap] for gap in sorted(gap_counts)},
         "gap_two_fraction": gap_counts[2] / len(gaps),
         "budget_ms": BUDGET_MS,

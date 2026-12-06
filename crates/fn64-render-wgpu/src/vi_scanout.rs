@@ -708,7 +708,6 @@ pub(crate) fn scan_out_guest_rdram(
     let filters = vi.scanout.filters();
     let mut plane = SourcePlane::load(geometry, memory);
     let row_stream = vi_row_stream_enabled()
-        && parallel_vi_dither_enabled()
         && grouped_vi_dither_enabled()
         && typed_vi_dither_enabled()
         && filters.dither_filter
@@ -720,7 +719,14 @@ pub(crate) fn scan_out_guest_rdram(
         plane.restore_dither();
     }
     let mut rgba8 = if row_stream {
-        resample_bilinear_restored_row_stream(&plane, x, y, output_width, output_height)
+        resample_bilinear_restored_row_stream_with_parallel(
+            &plane,
+            x,
+            y,
+            output_width,
+            output_height,
+            parallel_vi_dither_enabled(),
+        )
     } else if filters.antialias_mode.resampling_enabled() {
         resample_bilinear(&plane, x, y, output_width, output_height)
     } else {
@@ -748,7 +754,9 @@ pub(crate) fn scan_out_guest_rdram(
 /// implementation preserves.
 fn vi_row_stream_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_vi_row_stream_selector(crate::diag_env::diag_env("FN64_VI_ROW_STREAM")))
+    *ENABLED.get_or_init(|| {
+        parse_vi_row_stream_selector(crate::diag_env::diag_env("FN64_VI_ROW_STREAM"))
+    })
 }
 
 /// Takes `Option` rather than `Result` since task 2.2b: the crate's single
@@ -968,15 +976,7 @@ impl SourcePlane {
                     .par_chunks_mut(row_bytes)
                     .enumerate()
                     .for_each(|(y, row)| {
-                        restore_dither_row(
-                            row,
-                            y,
-                            width,
-                            height,
-                            &original,
-                            coverage,
-                            grouped_rgb,
-                        );
+                        restore_dither_row(row, y, width, height, &original, coverage, grouped_rgb);
                     });
             });
         } else {
@@ -999,14 +999,14 @@ impl SourcePlane {
     }
 }
 
-/// Dedicated worker pool for VI scanout row parallelism.
+/// Dedicated opt-in worker pool for VI scanout row parallelism (`FN64_PARALLEL_VI_DITHER=1`).
 ///
-/// Scanout runs on the pump's critical path at every VI edge. On the GLOBAL
-/// rayon pool its row work queues behind the CPU rasterizer's row bins on
-/// the same workers -- a priority inversion measured at ~60% of scanout wall
-/// time during heavy scenes (147 of 148 sampled resample stacks parked in
-/// the pool latch). Three workers cover a 640-wide field's row work with
-/// headroom; scanout is memory-bound well before 3x.
+/// Scanout runs on the pump's UI-priority main thread at every VI edge.
+/// `ThreadPool::install` from outside the pool parks the main thread waiting on
+/// Default-QoS workers, which stalled `vi_present_ns` for up to 43.61–47.13 ms
+/// under live non-build host contention. The default path therefore restores
+/// rows inline on the calling thread; this pool stays available as an explicit
+/// `FN64_PARALLEL_VI_DITHER=1` A/B control.
 fn scanout_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -1020,22 +1020,30 @@ fn scanout_pool() -> &'static rayon::ThreadPool {
 
 fn parallel_vi_dither_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match crate::diag_env::diag_env("FN64_PARALLEL_VI_DITHER") {
+    *ENABLED.get_or_init(|| {
+        parse_parallel_vi_dither_selector(crate::diag_env::diag_env("FN64_PARALLEL_VI_DITHER"))
+    })
+}
+
+fn parse_parallel_vi_dither_selector(value: Option<String>) -> bool {
+    match value {
         Some(value) if value == "0" => false,
         Some(value) if value == "1" => true,
         Some(value) => panic!("FN64_PARALLEL_VI_DITHER must be exactly 0 or 1, got {value:?}"),
-        None => true,
-    })
+        None => false,
+    }
 }
 
 fn grouped_vi_dither_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| match crate::diag_env::diag_env("FN64_GROUPED_VI_DITHER") {
-        Some(value) if value == "0" => false,
-        Some(value) if value == "1" => true,
-        Some(value) => panic!("FN64_GROUPED_VI_DITHER must be exactly 0 or 1, got {value:?}"),
-        None => true,
-    })
+    *ENABLED.get_or_init(
+        || match crate::diag_env::diag_env("FN64_GROUPED_VI_DITHER") {
+            Some(value) if value == "0" => false,
+            Some(value) if value == "1" => true,
+            Some(value) => panic!("FN64_GROUPED_VI_DITHER must be exactly 0 or 1, got {value:?}"),
+            None => true,
+        },
+    )
 }
 
 fn typed_vi_dither_enabled() -> bool {
@@ -1112,6 +1120,51 @@ fn restore_dither_row(
     }
 }
 
+#[inline]
+fn rgb5_at(row: &[u8], x: usize) -> Rgba16Rgb5 {
+    let off = x * 4;
+    Rgba16Rgb5::from_expanded_rgba8([row[off], row[off + 1], row[off + 2]])
+}
+
+fn restore_dither_pixel_boundary(
+    row: &mut [u8],
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    original: &[u8],
+    coverage: &[u8],
+) {
+    let pixel = y * width + x;
+    if coverage[pixel] != 8 {
+        return;
+    }
+    let center_offset = pixel * 4;
+    let center = Rgba16Rgb5::from_expanded_rgba8([
+        original[center_offset],
+        original[center_offset + 1],
+        original[center_offset + 2],
+    ]);
+    let mut neighbors = [Rgba16Rgb5::from_expanded_rgba8([0; 3]); 8];
+    let mut count = 0;
+    for neighbor_y in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+        for neighbor_x in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+            if neighbor_x == x && neighbor_y == y {
+                continue;
+            }
+            let offset = (neighbor_y * width + neighbor_x) * 4;
+            neighbors[count] = Rgba16Rgb5::from_expanded_rgba8([
+                original[offset],
+                original[offset + 1],
+                original[offset + 2],
+            ]);
+            count += 1;
+        }
+    }
+    let restored = restore_rgba16_rgb5_bounded_v1(center, &neighbors, count);
+    row[x * 4..x * 4 + 3].copy_from_slice(&restored);
+}
+
 fn restore_dither_row_typed(
     row: &mut [u8],
     y: usize,
@@ -1120,36 +1173,44 @@ fn restore_dither_row_typed(
     original: &[u8],
     coverage: &[u8],
 ) {
-    for x in 0..width {
-        let pixel = y * width + x;
-        if coverage[pixel] != 8 {
+    if width == 0 {
+        return;
+    }
+    if y == 0 || y + 1 >= height || width < 3 {
+        for x in 0..width {
+            restore_dither_pixel_boundary(row, x, y, width, height, original, coverage);
+        }
+        return;
+    }
+    let row_bytes = width * 4;
+    let prev_row = &original[(y - 1) * row_bytes..y * row_bytes];
+    let curr_row = &original[y * row_bytes..(y + 1) * row_bytes];
+    let next_row = &original[(y + 1) * row_bytes..(y + 2) * row_bytes];
+    let cov_row = &coverage[y * width..(y + 1) * width];
+
+    restore_dither_pixel_boundary(row, 0, y, width, height, original, coverage);
+    for x in 1..width - 1 {
+        if cov_row[x] != 8 {
             continue;
         }
-        let center_offset = pixel * 4;
-        let center = Rgba16Rgb5::from_expanded_rgba8([
-            original[center_offset],
-            original[center_offset + 1],
-            original[center_offset + 2],
-        ]);
-        let mut neighbors = [Rgba16Rgb5::from_expanded_rgba8([0; 3]); 8];
-        let mut count = 0;
-        for neighbor_y in y.saturating_sub(1)..=(y + 1).min(height - 1) {
-            for neighbor_x in x.saturating_sub(1)..=(x + 1).min(width - 1) {
-                if neighbor_x == x && neighbor_y == y {
-                    continue;
-                }
-                let offset = (neighbor_y * width + neighbor_x) * 4;
-                neighbors[count] = Rgba16Rgb5::from_expanded_rgba8([
-                    original[offset],
-                    original[offset + 1],
-                    original[offset + 2],
-                ]);
-                count += 1;
-            }
-        }
-        let restored = restore_rgba16_rgb5_bounded_v1(center, &neighbors, count);
-        row[x * 4..x * 4 + 3].copy_from_slice(&restored);
+        let center = rgb5_at(curr_row, x);
+        let neighbors = [
+            rgb5_at(prev_row, x - 1),
+            rgb5_at(prev_row, x),
+            rgb5_at(prev_row, x + 1),
+            rgb5_at(curr_row, x - 1),
+            rgb5_at(curr_row, x + 1),
+            rgb5_at(next_row, x - 1),
+            rgb5_at(next_row, x),
+            rgb5_at(next_row, x + 1),
+        ];
+        let restored = restore_rgba16_rgb5_bounded_v1(center, &neighbors, 8);
+        let off = x * 4;
+        row[off] = restored[0];
+        row[off + 1] = restored[1];
+        row[off + 2] = restored[2];
     }
+    restore_dither_pixel_boundary(row, width - 1, y, width, height, original, coverage);
 }
 
 /// One axis position resolved to a lower/upper source pair plus the U0.10
@@ -1284,12 +1345,31 @@ fn resample_bilinear(
 /// pass. This preserves the current pass order and integer rounding while
 /// avoiding both restoration of unsampled rows and the output-height by
 /// source-width intermediate.
+#[cfg(test)]
 fn resample_bilinear_restored_row_stream(
     plane: &SourcePlane,
     x_axis: ViScaleAxis,
     y_axis: ViScaleAxis,
     output_width: u32,
     output_height: u32,
+) -> Vec<u8> {
+    resample_bilinear_restored_row_stream_with_parallel(
+        plane,
+        x_axis,
+        y_axis,
+        output_width,
+        output_height,
+        false,
+    )
+}
+
+fn resample_bilinear_restored_row_stream_with_parallel(
+    plane: &SourcePlane,
+    x_axis: ViScaleAxis,
+    y_axis: ViScaleAxis,
+    output_width: u32,
+    output_height: u32,
+    parallel: bool,
 ) -> Vec<u8> {
     let width = output_width as usize;
     let height = output_height as usize;
@@ -1307,28 +1387,41 @@ fn resample_bilinear_restored_row_stream(
     required_rows.dedup();
     let row_bytes = plane.width * 4;
     let mut restored_rows = vec![0u8; required_rows.len() * row_bytes];
-    scanout_pool().install(|| {
-        restored_rows
-            .par_chunks_mut(row_bytes)
-            .zip(required_rows.par_iter().copied())
-            .for_each(|(row, source_y)| {
-                row.copy_from_slice(
-                    &plane.rgba8[source_y * row_bytes..(source_y + 1) * row_bytes],
-                );
-                restore_dither_row_typed(
-                    row,
-                    source_y,
-                    plane.width,
-                    plane.height,
-                    &plane.rgba8,
-                    &plane.coverage,
-                );
-            });
-    });
+    if parallel {
+        scanout_pool().install(|| {
+            restored_rows
+                .par_chunks_mut(row_bytes)
+                .zip(required_rows.par_iter().copied())
+                .for_each(|(row, source_y)| {
+                    row.copy_from_slice(&plane.rgba8[source_y * row_bytes..(source_y + 1) * row_bytes]);
+                    restore_dither_row_typed(
+                        row,
+                        source_y,
+                        plane.width,
+                        plane.height,
+                        &plane.rgba8,
+                        &plane.coverage,
+                    );
+                });
+        });
+    } else {
+        for (row, &source_y) in restored_rows.chunks_mut(row_bytes).zip(&required_rows) {
+            row.copy_from_slice(&plane.rgba8[source_y * row_bytes..(source_y + 1) * row_bytes]);
+            restore_dither_row_typed(
+                row,
+                source_y,
+                plane.width,
+                plane.height,
+                &plane.rgba8,
+                &plane.coverage,
+            );
+        }
+    }
     let mut vertical = vec![0u8; plane.width * 4];
-    let mut rgba8 = Vec::with_capacity(width * height * 4);
+    let mut rgba8 = vec![0u8; width * height * 4];
+    let x_all_exact = x_samples.iter().all(|sample| sample.fraction_u0_10 == 0);
 
-    for y_sample in y_samples {
+    for (y_sample, out_row) in y_samples.iter().zip(rgba8.chunks_exact_mut(width * 4)) {
         let lower_index = required_rows
             .binary_search(&y_sample.lower)
             .expect("requested lower VI row was restored");
@@ -1338,23 +1431,41 @@ fn resample_bilinear_restored_row_stream(
         let lower = &restored_rows[lower_index * row_bytes..(lower_index + 1) * row_bytes];
         let upper = &restored_rows[upper_index * row_bytes..(upper_index + 1) * row_bytes];
 
-        if lower_index == upper_index {
-            vertical.copy_from_slice(lower);
+        let source_row: &[u8] = if lower_index == upper_index || y_sample.fraction_u0_10 == 0 {
+            lower
         } else {
-            for ((destination, &lower), &upper) in vertical.iter_mut().zip(lower).zip(upper) {
-                *destination = interpolate_u2_10(lower, upper, y_sample.fraction_u0_10);
+            let upper_weight = u32::from(y_sample.fraction_u0_10);
+            let lower_weight = u32::from(ViScaleAxis::ONE) - upper_weight;
+            for ((destination, &lo), &hi) in vertical.iter_mut().zip(lower).zip(upper) {
+                *destination = ((u32::from(lo) * lower_weight
+                    + u32::from(hi) * upper_weight
+                    + u32::from(ViScaleAxis::ONE / 2))
+                    >> ViScaleAxis::FRACTION_BITS) as u8;
             }
-        }
+            &vertical
+        };
 
-        for sample in &x_samples {
-            let lower = sample.lower * 4;
-            let upper = sample.upper * 4;
-            for channel in 0..4 {
-                rgba8.push(interpolate_u2_10(
-                    vertical[lower + channel],
-                    vertical[upper + channel],
-                    sample.fraction_u0_10,
-                ));
+        if x_all_exact {
+            for (dst, sample) in out_row.chunks_exact_mut(4).zip(&x_samples) {
+                let lower = sample.lower * 4;
+                dst.copy_from_slice(&source_row[lower..lower + 4]);
+            }
+        } else {
+            for (dst, sample) in out_row.chunks_exact_mut(4).zip(&x_samples) {
+                let lower = sample.lower * 4;
+                if sample.fraction_u0_10 == 0 {
+                    dst.copy_from_slice(&source_row[lower..lower + 4]);
+                } else {
+                    let upper = sample.upper * 4;
+                    let upper_weight = u32::from(sample.fraction_u0_10);
+                    let lower_weight = u32::from(ViScaleAxis::ONE) - upper_weight;
+                    for channel in 0..4 {
+                        dst[channel] = ((u32::from(source_row[lower + channel]) * lower_weight
+                            + u32::from(source_row[upper + channel]) * upper_weight
+                            + u32::from(ViScaleAxis::ONE / 2))
+                            >> ViScaleAxis::FRACTION_BITS) as u8;
+                    }
+                }
             }
         }
     }

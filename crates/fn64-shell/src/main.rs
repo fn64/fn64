@@ -66,12 +66,11 @@
 // game linked) the binary's `main` never touches them, so `dead_code` would
 // fire on every item -- allow it here rather than littering per-item
 // attributes; the tests + game module are the real users.
-/// Content-free UI demo: the real presentation path driven by a synthetic
-/// RDRAM field, so a checkout with no game content can still open the window.
-#[cfg(not(fn64_game_linked))]
-mod demo;
 #[allow(dead_code)]
 mod app_identity;
+#[allow(dead_code)]
+#[cfg(any(fn64_game_linked, test))]
+mod audio_underrun_seq;
 /// Audio/video sync arithmetic: an audio cue's place on the emulated cycle
 /// timeline, and the signed millisecond phase between two wall instants.
 #[allow(dead_code)]
@@ -81,12 +80,30 @@ mod av_sync;
 /// this crate that reads the process environment.
 #[allow(dead_code)]
 mod cli;
+#[cfg(any(fn64_game_linked, test))]
+mod controller_replay;
+/// Content-free UI demo: the real presentation path driven by a synthetic
+/// RDRAM field, so a checkout with no game content can still open the window.
+#[cfg(not(fn64_game_linked))]
+mod demo;
 #[allow(dead_code)]
 mod device_timing_trace;
 #[allow(dead_code)]
 mod frame_trip;
 #[allow(dead_code)]
 mod framebuffer;
+mod game_identity;
+#[cfg(any(fn64_game_linked, test))]
+mod geometry_playback;
+#[allow(dead_code)]
+mod widescreen;
+#[cfg(fn64_widescreen_profile)]
+include!(concat!(env!("OUT_DIR"), "/video_profile_module.rs"));
+
+#[cfg(fn64_widescreen_profile)]
+fn game_profile_lookup(vram: u32) -> Option<fn64_cpu_runtime::RecompFunc> {
+    widescreen_profile::lookup(vram).or_else(|| host_lookup::recompiled_or_host_lookup(vram))
+}
 #[allow(dead_code)]
 mod gamepad;
 #[allow(dead_code)]
@@ -133,6 +150,30 @@ mod video_config;
 #[allow(dead_code)]
 mod zoom_fill;
 
+fn launch_knobs() -> Option<cli::Knobs> {
+    let knobs = cli::Knobs::from_process();
+    if let Some(output) = &knobs.export_app_identity {
+        let Some(rom) = &knobs.rom else {
+            eprintln!("[fn64-shell] --export-app-identity requires a ROM; supply --rom <path>");
+            std::process::exit(2);
+        };
+        if let Err(error) = app_identity::export(rom, output) {
+            eprintln!(
+                "[fn64-shell] could not export {} identity to {}: {error}",
+                rom.display(),
+                output.display()
+            );
+            std::process::exit(1);
+        }
+        return None;
+    }
+    if knobs.print_config {
+        print!("{}", knobs.to_toml());
+        return None;
+    }
+    Some(knobs)
+}
+
 #[cfg(not(fn64_game_linked))]
 fn main() {
     // Content-free build: no game symbols were linked (RECOMPILED_DIR was
@@ -146,15 +187,20 @@ fn main() {
     // and `--help` must answer without a stack line in front of them, and the
     // banner itself now reads the resolved renderer rather than the raw
     // environment.
-    let knobs = cli::Knobs::from_process();
-    if knobs.print_config {
-        print!("{}", knobs.to_toml());
+    let Some(knobs) = launch_knobs() else {
         return;
-    }
+    };
     // Unconditional, and FIRST: a content-free build is itself a stack fact
     // worth naming, and the demo path opens a window with no game behind it.
     println!("{}", stack::banner(&knobs, None));
-    if knobs.demo {
+    if knobs.controller_replay.is_some() {
+        eprintln!(
+            "[fn64-shell] --controller-replay requires a linked game; {}",
+            intake::contract_notice()
+        );
+        std::process::exit(2);
+    }
+    if knobs.demo || knobs.settings {
         demo::run(&knobs);
         return;
     }
@@ -167,11 +213,9 @@ fn main() {
     // The one resolution of the one configuration surface. Everything below
     // takes the `Knobs` it returns; nothing else in this crate reads the
     // process environment (see cli.rs).
-    let knobs = cli::Knobs::from_process();
-    if knobs.print_config {
-        print!("{}", knobs.to_toml());
+    let Some(knobs) = launch_knobs() else {
         return;
-    }
+    };
     // Before the ROM loads and before any backend is constructed: the two
     // facts that are already fixed (lane, linked game) are printed here so
     // even a run that dies during boot leaves its cell in the log.
@@ -216,10 +260,12 @@ mod host_lookup {
 /// build never references an unresolved `recomp_entrypoint`.
 #[cfg(fn64_game_linked)]
 mod game {
+    mod wm2000_capture;
     use crate::framebuffer::{self, FB_BYTES, FB_HEIGHT, FB_WIDTH};
     use crate::gamepad::Gamepads;
     use crate::input_map::{InputConfig, PadState};
     use crate::overlay::{Capture, Overlay};
+    use crate::pump_census::CallbackPhase;
     use crate::timing::{
         subfield_device_deadline, vi_field_wall_duration, DrainDecision, RetraceDrain,
         RetraceOutcome, TimingWindow, VideoSyncLandmark, VideoSyncProbe,
@@ -284,6 +330,8 @@ mod game {
 
     /// Boot the game and hold everything the window loop touches every frame.
     struct Shell {
+        identity: crate::game_identity::GameIdentity,
+        controller_replay: Option<crate::controller_replay::InstalledReplay>,
         rdram: Vec<u8>,
         pad: PadState,
         /// User bindings + deadzone, loaded from ~/.config/fn64/input.toml
@@ -310,6 +358,12 @@ mod game {
         /// FB_WIDTH and is resized to the game's real VI_WIDTH once a mode is
         /// latched, so the full framebuffer line is presented (not cropped).
         fb_width: usize,
+        staged_render_scale: u32,
+        geometry_playback: crate::geometry_playback::GeometryPlayback,
+        geometry_submitted: [u64; 2],
+        distinct_geometry_submitted: [u64; 2],
+        staged_geometry_field: Option<fn64_render::PresentedPostViField>,
+        last_geometry_submission: Option<(u32, fn64_render::PresentedPostViField)>,
         /// Current presentation-surface / scratch height in lines. Starts at
         /// FB_HEIGHT and is resized to the game's own VI active output height
         /// once V_START is latched, so the window shows exactly the
@@ -320,6 +374,8 @@ mod game {
         /// the surface borrows the window and the self-referential lifetime
         /// can't live in one struct.
         window: Option<Arc<Window>>,
+        surface_occluded: bool,
+        occlusion_epoch: u64,
         presenter: Option<Presenter>,
         /// Cached blit which keeps original 4:3 display geometry separate
         /// from the VI field's sampling dimensions. Zoom-fill reuses the same
@@ -341,7 +397,7 @@ mod game {
         /// Settled tripwire verdict, acted on in `about_to_wait`.
         frame_trip_verdict: Option<crate::frame_trip::Verdict>,
         /// Exit code to propagate once the event loop has returned.
-        frame_trip_exit_code: Option<i32>,
+        exit_code: Option<i32>,
         /// `--frame-dump <dir>`: write each tripwire frame as a PNG.
         frame_dump_dir: Option<std::path::PathBuf>,
         /// `--screenshot-dir <dir>`: where F2 lands. Resolved ONCE at boot
@@ -384,12 +440,13 @@ mod game {
         /// Optional host-only audio/video correlation trace. Host timestamps
         /// remain separate from deterministic device evidence.
         presentation_trace: crate::presentation_trace::PresentationTraceSink,
+        /// Optional census-aligned underrun rows that, unlike the presentation
+        /// trace, leave the ordinary presentation path selected.
+        audio_underrun_seq: crate::audio_underrun_seq::AudioUnderrunSeq,
         /// Reused destination for the ABI's bounded renderer observation drain.
         render_observation_scratch: Vec<fn64_abi::RenderBatchObservation>,
-        render_dp_completion_observation_scratch:
-            Vec<fn64_abi::RenderBatchDpCompletionObservation>,
-        render_dp_incomplete_observation_scratch:
-            Vec<fn64_abi::RenderBatchDpIncompleteObservation>,
+        render_dp_completion_observation_scratch: Vec<fn64_abi::RenderBatchDpCompletionObservation>,
+        render_dp_incomplete_observation_scratch: Vec<fn64_abi::RenderBatchDpIncompleteObservation>,
         guest_task_observation_scratch: Vec<fn64_abi::GuestTaskObservation>,
         vi_scanout_observation_scratch: Vec<fn64_abi::ViScanoutObservation>,
         audio_underrun_observation_scratch: Vec<fn64_audio::AudioUnderrunObservation>,
@@ -415,17 +472,24 @@ mod game {
     const STEPS_PER_PUMP: u64 = 200_000;
 
     impl Shell {
-        fn boot(knobs: &crate::cli::Knobs) -> Self {
+        fn boot(knobs: &crate::cli::Knobs, capture: bool) -> Self {
             // Before the first pump: `pump_census::enabled()` is consulted
             // from paths with no `Knobs` in scope, so its settings are
             // installed once here rather than threaded through the loop.
             crate::pump_census::install(&knobs.diagnostics.sinks);
             let device_timing_trace =
-                crate::device_timing_trace::DeviceTimingTraceSink::from_knobs(&knobs.diagnostics.sinks)
-                    .unwrap_or_else(|error| panic!("fn64-shell device timing trace: {error}"));
-            let presentation_trace = crate::presentation_trace::PresentationTraceSink::from_knobs(&knobs.diagnostics.sinks)
-                .unwrap_or_else(|error| panic!("fn64-shell presentation trace: {error}"));
+                crate::device_timing_trace::DeviceTimingTraceSink::from_knobs(
+                    &knobs.diagnostics.sinks,
+                )
+                .unwrap_or_else(|error| panic!("fn64-shell device timing trace: {error}"));
+            let presentation_trace = crate::presentation_trace::PresentationTraceSink::from_knobs(
+                &knobs.diagnostics.sinks,
+            )
+            .unwrap_or_else(|error| panic!("fn64-shell presentation trace: {error}"));
             fn64_abi::set_render_batch_observation_enabled(presentation_trace.is_enabled());
+            let audio_underrun_seq =
+                crate::audio_underrun_seq::AudioUnderrunSeq::from_knobs(&knobs.diagnostics.sinks)
+                    .unwrap_or_else(|error| panic!("fn64-shell audio underrun seq: {error}"));
             // Fully resolved in cli.rs: `--rom`, then `fn64.toml`, then
             // `FN64_ROM`, then the historic bare `ROM`.
             let rom_path = knobs.rom.clone().unwrap_or_else(|| {
@@ -439,6 +503,36 @@ mod game {
                 panic!("fn64-shell: failed to read ROM {}: {e}", rom_path.display())
             });
             println!("[fn64-shell] ROM size: {} bytes", rom_bytes.len());
+            let identity = crate::app_identity::linked_identity(&rom_bytes).unwrap_or_else(|e| {
+                panic!(
+                    "fn64-shell: invalid game identity for {}: {e}",
+                    rom_path.display()
+                )
+            });
+            let mut video = crate::video_config::VideoConfig::load(knobs.video.overscan);
+            video.hud_override = knobs.video.hud;
+            video.resolution_override = knobs
+                .video
+                .render_scale
+                .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
+            crate::widescreen::initialize(identity.id());
+            if let Some(id) = crate::widescreen::profile_id() {
+                let camera = knobs
+                    .video
+                    .camera
+                    .or_else(|| video.game_cameras.get(id).copied())
+                    .unwrap_or_default();
+                crate::widescreen::request(camera);
+                println!(
+                    "[fn64-shell] linked camera profile: {camera:?} ({})",
+                    identity.display_title()
+                );
+            } else if knobs.video.camera == Some(crate::video_config::CameraAspect::Widescreen) {
+                panic!(
+                    "fn64-shell: this linked game has no widescreen camera profile for ROM {}",
+                    identity.id()
+                );
+            }
             let tv_type = fn64_boot_harness::TvType::Ntsc;
             let mut rdram = fn64_boot_harness::new_rdram(tv_type);
             fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
@@ -461,7 +555,13 @@ mod game {
             // wires the real `FileSaveStorage`, falling back to the same
             // in-memory store oot-boot uses if the save file can't be opened
             // (e.g. a read-only filesystem) rather than aborting boot.
-            fn64_abi::set_save(save_storage_for_rom(&rom_path));
+            if capture {
+                fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+                    fn64_runtime::SaveType::SramBanked,
+                )));
+            } else {
+                fn64_abi::set_save(save_storage_for_rom(&rom_path));
+            }
 
             #[cfg(not(fn64_cpu_runtime))]
             {
@@ -605,6 +705,11 @@ mod game {
                                 tv_type,
                             )) {
                                 Ok(()) => {
+                                    if crate::widescreen::profile_id().is_some() {
+                                        video.geometry_control =
+                                            Some(backend.presentation_geometry_control());
+                                        video.apply_resolution();
+                                    }
                                     raw_dpc_session = Some(session);
                                     (
                                         RenderBackendRegistration::Threaded(Box::new(backend)),
@@ -659,6 +764,14 @@ mod game {
                         "reference",
                     )
                 };
+            if knobs
+                .video
+                .render_scale
+                .is_some_and(|scale| scale.factor() > 1)
+                && video.geometry_control.is_none()
+            {
+                panic!("fn64-shell: the selected renderer and ROM have no higher-resolution geometry profile");
+            }
             match render_backend {
                 RenderBackendRegistration::Local(backend) => {
                     fn64_abi::set_render_backend(backend, rdram.len())
@@ -689,6 +802,7 @@ mod game {
                 knobs.audio.enabled,
                 rdram.len(),
                 presentation_trace.is_enabled(),
+                audio_underrun_seq.is_enabled(),
             );
 
             configure_audio_tasks();
@@ -739,12 +853,27 @@ mod game {
                 }
             );
 
+            let controller_replay = knobs.controller_replay.as_deref().map(|path| {
+                crate::controller_replay::install(path).unwrap_or_else(|error| {
+                    eprintln!(
+                        "[fn64-shell] cannot replay controller schedule {}: {error}",
+                        path.display()
+                    );
+                    std::process::exit(2)
+                })
+            });
             println!("[fn64-shell] booting thread 0 (recomp_entrypoint)...");
             #[cfg(fn64_cpu_runtime)]
             {
-                fn64_cpu_runtime::set_host_lookup(Some(
-                    crate::host_lookup::recompiled_or_host_lookup,
-                ));
+                let resolver: fn64_cpu_runtime::HostLookup =
+                    crate::host_lookup::recompiled_or_host_lookup;
+                #[cfg(fn64_widescreen_profile)]
+                let resolver = if crate::widescreen::profile_id().is_some() {
+                    crate::game_profile_lookup
+                } else {
+                    resolver
+                };
+                fn64_cpu_runtime::set_host_lookup(Some(resolver));
                 // Overlay banks share a VRAM window, so the emitted
                 // dispatcher cannot resolve a collided vram from its table
                 // alone. This is the seam it asks; the registry behind it is
@@ -792,16 +921,20 @@ mod game {
             );
 
             Shell {
+                controller_replay,
+                identity,
                 rdram,
                 pad: PadState::new(),
                 config: InputConfig::load(),
-                video: crate::video_config::VideoConfig::load(knobs.video.overscan),
+                video,
                 gamepads: Gamepads::new(),
                 overlay: {
                     let mut overlay = Overlay::new();
-                    // `--hud` brings the HUD up with the window, so a scripted
-                    // or headless run does not have to synthesize an F3.
-                    overlay.hud = knobs.video.hud;
+                    if knobs.settings {
+                        overlay.before_game = true;
+                        overlay.open = true;
+                        overlay.select_tab(crate::overlay::Tab::Video);
+                    }
                     overlay
                 },
                 last_swap_count: 0,
@@ -809,8 +942,16 @@ mod game {
                 present_cache: framebuffer::PresentCache::default(),
                 present_cache_mode,
                 fb_width: FB_WIDTH,
+                staged_render_scale: 1,
+                geometry_playback: Default::default(),
+                geometry_submitted: [0; 2],
+                distinct_geometry_submitted: [0; 2],
+                staged_geometry_field: None,
+                last_geometry_submission: None,
                 fb_height: FB_HEIGHT,
                 window: None,
+                surface_occluded: false,
+                occlusion_epoch: 0,
                 presenter: None,
                 frame_presenter: None,
                 rgba_holds_a_frame: false,
@@ -819,7 +960,7 @@ mod game {
                 last_heartbeat_swap: 0,
                 frame_trip: crate::frame_trip::FrameTrip::from_knobs(&knobs.diagnostics.sinks),
                 frame_trip_verdict: None,
-                frame_trip_exit_code: None,
+                exit_code: None,
                 frame_dump_dir: knobs.diagnostics.frame_dump.clone(),
                 screenshot_dir: crate::screenshot::resolve_dir(
                     knobs
@@ -852,6 +993,7 @@ mod game {
                 exit_path: "platform-loop-exiting",
                 device_timing_trace,
                 presentation_trace,
+                audio_underrun_seq,
                 render_observation_scratch: Vec::new(),
                 render_dp_completion_observation_scratch: Vec::new(),
                 render_dp_incomplete_observation_scratch: Vec::new(),
@@ -882,8 +1024,8 @@ mod game {
             // this pump may have serviced sub-field device deadlines since the
             // preceding edge, and adding a field to that later time would drift
             // the independent VI schedule.
-            let tick = fn64_abi::next_vi_deadline()
-                .expect("typed television standard must keep VI armed");
+            let tick =
+                fn64_abi::next_vi_deadline().expect("typed television standard must keep VI armed");
             {
                 let _phase =
                     fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::DeviceAdvance);
@@ -903,11 +1045,9 @@ mod game {
                     let current = fn64_abi::sim_time();
                     let next_vi = fn64_abi::next_vi_deadline()
                         .expect("typed television standard must keep VI armed");
-                    if let Some(deadline) = subfield_device_deadline(
-                        current,
-                        fn64_abi::next_device_deadline(),
-                        next_vi,
-                    ) {
+                    if let Some(deadline) =
+                        subfield_device_deadline(current, fn64_abi::next_device_deadline(), next_vi)
+                    {
                         let _phase = fn64_abi::host_execution_phase(
                             fn64_audio::HostExecutionPhase::DeviceAdvance,
                         );
@@ -1006,9 +1146,7 @@ mod game {
 
         fn drain_terminal_audio_trace(&mut self, probes: fn64_abi::TerminalAudioProbes) {
             let dropped = probes.host_execution.map_or(0, |probe| {
-                probe.drain_underrun_observations(
-                    &mut self.audio_underrun_observation_scratch,
-                )
+                probe.drain_underrun_observations(&mut self.audio_underrun_observation_scratch)
             });
             self.record_audio_underrun_drain(dropped);
             let dropped = probes.buffer.map_or(0, |probe| {
@@ -1018,6 +1156,8 @@ mod game {
         }
 
         fn record_audio_underrun_drain(&mut self, dropped: u64) {
+            self.audio_underrun_seq
+                .record(&self.audio_underrun_observation_scratch, dropped);
             self.presentation_trace
                 .record_audio_underruns(self.audio_underrun_observation_scratch.drain(..));
             self.presentation_trace.record_audio_underrun_loss(dropped);
@@ -1063,10 +1203,7 @@ mod game {
                 return None;
             }
             let probe_started = std::time::Instant::now();
-            let policy = framebuffer::PresentPolicy::new(
-                self.video.overscan,
-                self.video.zoom_fill,
-            );
+            let policy = framebuffer::PresentPolicy::from_video(&self.video);
             self.present_cache.synchronize_policy(policy);
             // The precedence ladder lives in `present_policy` (pure, tested);
             // this side keeps the register reads and the cache recording. The
@@ -1075,24 +1212,25 @@ mod game {
             // frame dump, or a missing presenter already settles the answer --
             // this runs once per pump, on the frame path.
             let shell_facts = crate::present_policy::CacheabilityFacts {
-                overlay_active: self.overlay.active(),
+                overlay_active: self.overlay.active(&self.video),
                 frame_trip_armed: self.frame_trip.is_some(),
                 frame_dump_armed: self.frame_dump_dir.is_some(),
                 presenter_available: self.presenter.is_some(),
             };
             let mut fb_offset = None;
-            let uncacheable = crate::present_policy::shell_state_reason(shell_facts).or_else(|| {
-                // VI_ORIGIN, falling back to the swap pointer.
-                fb_offset = fn64_abi::scanout_vi_framebuffer()
-                    .or_else(fn64_abi::current_vi_framebuffer)
-                    .map(|offset| offset as usize);
-                crate::present_policy::framebuffer_reason(
-                    crate::present_policy::FramebufferFacts {
-                        framebuffer_offset: fb_offset,
-                        rdram_len: self.rdram.len(),
-                    },
-                )
-            });
+            let uncacheable =
+                crate::present_policy::shell_state_reason(shell_facts).or_else(|| {
+                    // VI_ORIGIN, falling back to the swap pointer.
+                    fb_offset = fn64_abi::scanout_vi_framebuffer()
+                        .or_else(fn64_abi::current_vi_framebuffer)
+                        .map(|offset| offset as usize);
+                    crate::present_policy::framebuffer_reason(
+                        crate::present_policy::FramebufferFacts {
+                            framebuffer_offset: fb_offset,
+                            rdram_len: self.rdram.len(),
+                        },
+                    )
+                });
             let receipt = if let Some(reason) = uncacheable {
                 self.present_cache.record_uncacheable_request(
                     self.present_cache_mode,
@@ -1108,10 +1246,9 @@ mod game {
                     src_stride,
                     self.video.overscan as usize,
                 );
-                let target_height = fn64_abi::vi_output_height()
-                    .map_or(FB_HEIGHT, |height| {
-                        crate::present_policy::presented_height(height as usize)
-                    });
+                let target_height = fn64_abi::vi_output_height().map_or(FB_HEIGHT, |height| {
+                    crate::present_policy::presented_height(height as usize)
+                });
                 self.present_cache.probe(
                     self.present_cache_mode,
                     policy,
@@ -1128,20 +1265,148 @@ mod game {
             ))
         }
 
+        fn geometry_heartbeat(&self, phase: &str, game_surface: bool) {
+            let playback = &self.geometry_playback;
+            let read = self
+                .controller_replay
+                .as_ref()
+                .map_or(0, |r| r.reads(fn64_runtime::ControllerPort::ALL[0]));
+            let stage_hash = if game_surface && self.pump_census.armed() {
+                use sha2::Digest as _;
+                self.presenter
+                    .as_ref()
+                    .map(|presenter| format!("{:x}", sha2::Sha256::digest(presenter.frame())))
+            } else {
+                None
+            };
+            println!(
+                "[fn64-geometry-playback] phase={phase} read={read} eligible={} enhanced={} native={} held={} submitted_2x={} submitted_4x={} last_native={:?} visible={} occlusion_epoch={} distinct_2x={} distinct_4x={} stage_scale={} stage_sha256={}",
+                playback.eligible, playback.enhanced, playback.native, playback.held,
+                self.geometry_submitted[0], self.geometry_submitted[1], playback.last_native_reason,
+                u8::from(self.window.is_some() && !self.surface_occluded), self.occlusion_epoch,
+                self.distinct_geometry_submitted[0], self.distinct_geometry_submitted[1],
+                self.staged_render_scale, stage_hash.as_deref().unwrap_or("unmeasured"),
+            );
+        }
+
+        fn needs_every_presentation(&self) -> bool {
+            self.frame_trip.is_some()
+                || self.frame_dump_dir.is_some()
+                || self.video_sync_probe.is_some()
+                || self.av_sync_frame_dump_dir.is_some()
+                || self.presentation_trace.is_enabled()
+                || self.device_timing_trace.is_enabled()
+        }
+
+        fn fail_presentation(
+            &mut self,
+            event_loop: &ActiveEventLoop,
+            path: &'static str,
+            error: crate::present::PresentError,
+        ) {
+            eprintln!("[fn64-shell] {path}: {error}");
+            self.exit_code = Some(1);
+            self.exit_path = path;
+            event_loop.exit();
+        }
+
+        fn start_game_surface(&mut self, event_loop: &ActiveEventLoop) {
+            if self.overlay.before_game || self.surface_occluded || self.needs_every_presentation()
+            {
+                return;
+            }
+            if let Some(presenter) = &mut self.presenter {
+                if let Err(error) = presenter.enable_nonblocking_acquisition() {
+                    self.fail_presentation(event_loop, "presentation-worker-failed", error);
+                }
+            }
+        }
+
+        fn pump_redraw_decision(
+            &mut self,
+        ) -> (Option<framebuffer::PresentDependencyReceipt>, bool) {
+            let mode = self.present_cache_mode;
+            if !mode.samples_dependencies() {
+                return (None, false);
+            }
+            let ordinary = !self.overlay.active(&self.video) && !self.needs_every_presentation();
+            let policy = framebuffer::PresentPolicy::from_video(&self.video);
+            self.present_cache.synchronize_policy(policy);
+            let backend_match = fn64_abi::inspect_pending_vi_fields(|post_vi, source| {
+                // A raw-RDRAM match cannot authorize skipping a backend output
+                // (e.g. VI gamma dither can change with every retrace).
+                if matches!(
+                    source,
+                    Some(fn64_abi::PresentedSourceFieldDelivery::Ready { .. })
+                ) {
+                    return Some(false);
+                }
+                if let Some(fn64_abi::PresentedPostViFieldDelivery::Ready {
+                    field,
+                    retrace_at,
+                    ..
+                }) = post_vi
+                {
+                    if self.video.game_resolution().factor() > 1 || self.staged_render_scale != 1 {
+                        return Some(false);
+                    }
+                    let origin = field.presentation().scanout.registers().map(|r| r.origin());
+                    if crate::widescreen::field_aspect(origin, *retrace_at)
+                        != self.video.field_camera
+                    {
+                        return Some(false);
+                    }
+                    return Some(
+                        ordinary
+                            && self
+                                .presenter
+                                .as_ref()
+                                .is_some_and(|p| p.supports_worker_presentation())
+                            && self.present_cache.compare_post_vi(
+                                field,
+                                policy,
+                                (self.fb_width, self.fb_height),
+                                &self.rgba,
+                                mode,
+                            ),
+                    );
+                }
+                if post_vi.is_none() && source.is_none() {
+                    return Some(false);
+                }
+                None
+            });
+            // The census keeps its raw framebuffer identity series for A/B
+            // comparisons. Ordinary backend presentation needs no RDRAM walk.
+            let mut receipt = if self.pump_census.armed() || backend_match.is_none() {
+                self.probe_pump_present_dependency()
+            } else {
+                None
+            };
+            let exact_hit =
+                ordinary && backend_match.unwrap_or_else(|| receipt.is_some_and(|r| r.exact_hit));
+            let suppress = mode.suppresses_redraw(exact_hit);
+            if let Some(r) = receipt.as_mut() {
+                r.exact_hit = exact_hit;
+                r.suppress_redraw = suppress;
+            }
+            (receipt, suppress)
+        }
+
         /// Blit the current VI framebuffer (rdram) into the presentation surface and
         /// present. Reports blank/uniform frames honestly.
-        fn present(&mut self) {
+        fn present(&mut self, event_loop: &ActiveEventLoop) {
             let present_started = std::time::Instant::now();
             let _host_phase =
                 fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::WindowPresent);
+            let native_diagnostic = self.needs_every_presentation();
             let Some(presenter) = self.presenter.as_mut() else {
                 return;
             };
             let post_vi_delivery = fn64_abi::take_presented_post_vi_field();
             let source_delivery = fn64_abi::take_presented_source_field();
-            let reuse_owned_rgba = post_vi_delivery.is_none()
-                && source_delivery.is_none()
-                && self.rgba_holds_a_frame;
+            let reuse_owned_rgba =
+                post_vi_delivery.is_none() && source_delivery.is_none() && self.rgba_holds_a_frame;
             if post_vi_delivery.is_none() && source_delivery.is_none() && !reuse_owned_rgba {
                 return;
             }
@@ -1162,11 +1427,7 @@ mod game {
                 }
                 self.last_presented_post_vi_generation = Some(generation);
                 if let fn64_abi::PresentedPostViFieldDelivery::Ready { field, .. } = delivery {
-                    presentation_identity = Some((
-                        stage,
-                        generation.get(),
-                        retrace_at,
-                    ));
+                    presentation_identity = Some((stage, generation.get(), retrace_at));
                     presented_post_vi = Some(field);
                 }
             }
@@ -1188,13 +1449,16 @@ mod game {
                         presented_post_vi.is_none(),
                         "one retrace returned both source and post-VI host fields"
                     );
-                    presentation_identity = Some((
-                        stage,
-                        generation.get(),
-                        retrace_at,
-                    ));
+                    presentation_identity = Some((stage, generation.get(), retrace_at));
                     presented_source = Some(field);
                 }
+            }
+            if let Some((_, _, retrace)) = presentation_identity {
+                let origin = presented_post_vi
+                    .as_ref()
+                    .and_then(|field| field.presentation().scanout.registers().map(|r| r.origin()))
+                    .or_else(|| presented_source.as_ref().map(|field| field.origin()));
+                self.video.field_camera = crate::widescreen::field_aspect(origin, retrace);
             }
             let blank;
             let dependency;
@@ -1210,12 +1474,9 @@ mod game {
                         presentation.scanout.filters().pixel_type,
                         fn64_render::ViPixelType::Blank
                     );
-                let target_width = crate::present_policy::presented_width(
-                    src_width,
-                    self.video.overscan as usize,
-                );
+                let target_width =
+                    crate::present_policy::presented_width(src_width, self.video.overscan as usize);
                 if target_width != self.fb_width || target_height != self.fb_height {
-                    presenter.resize_buffer(target_width as u32, target_height as u32);
                     self.fb_width = target_width;
                     self.fb_height = target_height;
                     self.rgba = vec![0u8; target_width * target_height * 4];
@@ -1242,7 +1503,6 @@ mod game {
                     self.video.overscan as usize,
                 );
                 if target_width != self.fb_width || target_height != self.fb_height {
-                    presenter.resize_buffer(target_width as u32, target_height as u32);
                     self.fb_width = target_width;
                     self.fb_height = target_height;
                     self.rgba = vec![0u8; target_width * target_height * 4];
@@ -1259,105 +1519,109 @@ mod game {
                 blank = framebuffer::is_uniform(&self.rgba);
                 dependency = None;
             } else {
-            // VI_ORIGIN, not the `osViSwapBuffer` bookkeeping pointer.
-            // `scanout_vi_framebuffer`'s own doc names this distinction: the
-            // two agree for a game that swaps through libultra, but only
-            // VI_ORIGIN is defined for a game that programs the register
-            // directly. Measured on WM2000 they differ by exactly one
-            // 480-pixel row (`0x38f800` vs `0x38fbc0`, and `0x3c7c00` vs
-            // `0x3c7fc0`; the two G_SETCIMG bases are 480*240*2 apart, so
-            // they are the real buffer bases and VI_ORIGIN is one row into
-            // each). Reading the bookkeeping pointer therefore shifts the
-            // whole image up one line and pulls a row of never-rendered
-            // memory in at the bottom. Fall back to the swap pointer only
-            // when VI_ORIGIN has not been programmed at all.
-            let fb_offset = match fn64_abi::scanout_vi_framebuffer()
-                .or_else(fn64_abi::current_vi_framebuffer)
-            {
-                Some(o) => o as usize,
-                None => return,
-            };
-            // The `^ 2` halfword decode in rgba5551_to_rgba8888 assumes a
-            // word-aligned framebuffer base (every real VI fb is). Loud, not
-            // silent, if that ever breaks.
-            if fb_offset % 4 != 0 {
-                eprintln!(
-                    "[fn64-shell] VI framebuffer at {fb_offset:#x} is not word-aligned -- \
-                     skipping present (decode assumption violated)"
+                // VI_ORIGIN, not the `osViSwapBuffer` bookkeeping pointer.
+                // `scanout_vi_framebuffer`'s own doc names this distinction: the
+                // two agree for a game that swaps through libultra, but only
+                // VI_ORIGIN is defined for a game that programs the register
+                // directly. Measured on WM2000 they differ by exactly one
+                // 480-pixel row (`0x38f800` vs `0x38fbc0`, and `0x3c7c00` vs
+                // `0x3c7fc0`; the two G_SETCIMG bases are 480*240*2 apart, so
+                // they are the real buffer bases and VI_ORIGIN is one row into
+                // each). Reading the bookkeeping pointer therefore shifts the
+                // whole image up one line and pulls a row of never-rendered
+                // memory in at the bottom. Fall back to the swap pointer only
+                // when VI_ORIGIN has not been programmed at all.
+                let fb_offset = match fn64_abi::scanout_vi_framebuffer()
+                    .or_else(fn64_abi::current_vi_framebuffer)
+                {
+                    Some(o) => o as usize,
+                    None => return,
+                };
+                self.video.field_camera = crate::widescreen::field_aspect(
+                    Some(fb_offset as u32),
+                    fn64_abi::emulated_now(),
                 );
-                return;
-            }
-            // The guest's own active output rectangle, from V_START. Rows
-            // past it were never rendered into, so presenting a fixed 240
-            // shows stale RDRAM along the bottom -- WM2000 programs 237.
-            let target_height = fn64_abi::vi_output_height()
-                .map_or(FB_HEIGHT, |h| {
+                // The `^ 2` halfword decode in rgba5551_to_rgba8888 assumes a
+                // word-aligned framebuffer base (every real VI fb is). Loud, not
+                // silent, if that ever breaks.
+                if fb_offset % 4 != 0 {
+                    eprintln!(
+                        "[fn64-shell] VI framebuffer at {fb_offset:#x} is not word-aligned -- \
+                     skipping present (decode assumption violated)"
+                    );
+                    return;
+                }
+                // The guest's own active output rectangle, from V_START. Rows
+                // past it were never rendered into, so presenting a fixed 240
+                // shows stale RDRAM along the bottom -- WM2000 programs 237.
+                let target_height = fn64_abi::vi_output_height().map_or(FB_HEIGHT, |h| {
                     crate::present_policy::presented_height(h as usize)
                 });
-            let end = fb_offset + FB_BYTES;
-            let region: &[u8] = if end <= self.rdram.len() {
-                &self.rdram[fb_offset..end]
-            } else if fb_offset < self.rdram.len() {
-                &self.rdram[fb_offset..]
-            } else {
-                return;
-            };
+                let end = fb_offset + FB_BYTES;
+                let region: &[u8] = if end <= self.rdram.len() {
+                    &self.rdram[fb_offset..end]
+                } else if fb_offset < self.rdram.len() {
+                    &self.rdram[fb_offset..]
+                } else {
+                    return;
+                };
 
-            let vi_blanked = fn64_abi::vi_blanked();
-            blank = vi_blanked || framebuffer::is_uniform(region);
-            // Real framebuffer line stride (VI_WIDTH); default to the presented
-            // width before the first osViSetMode. Prevents non-320-wide modes
-            // from presenting sheared/offset.
-            let src_stride = fn64_abi::vi_width().map_or(FB_WIDTH, |w| w as usize);
-            // Crop the overscan columns the player configured (Video tab /
-            // FN64_OVERSCAN). This is a display POLICY, not a geometry-derived
-            // width: WM2000's rightmost column IS genuinely scanned by the VI,
-            // it just holds stale RDRAM the guest never fills, which a real TV
-            // hides behind overscan. `overscan=0` presents the raw full
-            // scanout; the default (1) drops exactly that uncovered column.
-            // Guest RDRAM and the line stride are untouched -- only fewer
-            // columns are read into the surface. Never crop below 1 column.
-            // Kept as its own binding because the resize log below reports the
-            // CLAMPED column count, not the raw setting.
-            let overscan = (self.video.overscan as usize).min(src_stride.saturating_sub(1));
-            // Size the surface + scratch to the presented width. Resize only on
-            // change -- the presenter's buffer resize reallocates GPU storage.
-            // wgpu caps texture dimensions; `presented_width` clamps defensively.
-            let target_width =
-                crate::present_policy::presented_width(src_stride, self.video.overscan as usize);
-            if target_width != self.fb_width || target_height != self.fb_height {
-                presenter.resize_buffer(target_width as u32, target_height as u32);
-                self.fb_width = target_width;
-                self.fb_height = target_height;
-                self.rgba = vec![0u8; target_width * target_height * 4];
-                println!(
-                    "[fn64-shell] resized present surface to {target_width}x{target_height} \
+                let vi_blanked = fn64_abi::vi_blanked();
+                blank = vi_blanked || framebuffer::is_uniform(region);
+                // Real framebuffer line stride (VI_WIDTH); default to the presented
+                // width before the first osViSetMode. Prevents non-320-wide modes
+                // from presenting sheared/offset.
+                let src_stride = fn64_abi::vi_width().map_or(FB_WIDTH, |w| w as usize);
+                // Crop the overscan columns the player configured (Video tab /
+                // FN64_OVERSCAN). This is a display POLICY, not a geometry-derived
+                // width: WM2000's rightmost column IS genuinely scanned by the VI,
+                // it just holds stale RDRAM the guest never fills, which a real TV
+                // hides behind overscan. `overscan=0` presents the raw full
+                // scanout; the default (1) drops exactly that uncovered column.
+                // Guest RDRAM and the line stride are untouched -- only fewer
+                // columns are read into the surface. Never crop below 1 column.
+                // Kept as its own binding because the resize log below reports the
+                // CLAMPED column count, not the raw setting.
+                let overscan = (self.video.overscan as usize).min(src_stride.saturating_sub(1));
+                // Size the surface + scratch to the presented width. Resize only on
+                // change -- the presenter's buffer resize reallocates GPU storage.
+                // wgpu caps texture dimensions; `presented_width` clamps defensively.
+                let target_width = crate::present_policy::presented_width(
+                    src_stride,
+                    self.video.overscan as usize,
+                );
+                if target_width != self.fb_width || target_height != self.fb_height {
+                    self.fb_width = target_width;
+                    self.fb_height = target_height;
+                    self.rgba = vec![0u8; target_width * target_height * 4];
+                    println!(
+                        "[fn64-shell] resized present surface to {target_width}x{target_height} \
                      (stride {src_stride} minus {overscan} overscan col(s) x active output \
                      lines); window shows the scanned-out rectangle less cropped overscan."
-                );
-            }
-            dependency = self.present_cache_mode.samples_dependencies().then(|| {
-                framebuffer::PresentDependency::capture(
-                    &self.rdram,
-                    fb_offset,
-                    src_stride,
-                    self.fb_width,
-                    self.fb_height,
-                    vi_blanked,
-                )
-            });
-            if vi_blanked {
-                framebuffer::fill_opaque_black(&mut self.rgba);
-            } else {
-                framebuffer::rgba5551_to_rgba8888(
-                    fn64_runtime::RdramView::from_storage(&self.rdram),
-                    fn64_runtime::RdramAddr::from_offset(fb_offset as u32),
-                    src_stride,
-                    self.fb_width,
-                    self.fb_height,
-                    &mut self.rgba,
-                );
-            }
+                    );
+                }
+                dependency = self.present_cache_mode.samples_dependencies().then(|| {
+                    framebuffer::PresentDependency::capture(
+                        &self.rdram,
+                        fb_offset,
+                        src_stride,
+                        self.fb_width,
+                        self.fb_height,
+                        vi_blanked,
+                    )
+                });
+                if vi_blanked {
+                    framebuffer::fill_opaque_black(&mut self.rgba);
+                } else {
+                    framebuffer::rgba5551_to_rgba8888(
+                        fn64_runtime::RdramView::from_storage(&self.rdram),
+                        fn64_runtime::RdramAddr::from_offset(fb_offset as u32),
+                        src_stride,
+                        self.fb_width,
+                        self.fb_height,
+                        &mut self.rgba,
+                    );
+                }
             }
             // `rgba` now holds a real frame, so F2 may encode it. Set here and
             // not after `render()`: the bytes are what a screenshot wants, and
@@ -1406,31 +1670,124 @@ mod game {
                     }
                 }
             }
-            presenter.frame_mut().copy_from_slice(&self.rgba);
+            let requested = self.video.game_resolution().factor();
+            use crate::geometry_playback::FrameChoice;
+            let selection = if requested > 1
+                && !native_diagnostic
+                && (presented_post_vi.is_some() || reuse_owned_rgba)
+            {
+                let completed = self
+                    .video
+                    .geometry_control
+                    .as_ref()
+                    .and_then(|c| c.take_completed());
+                self.geometry_playback.select(
+                    presented_post_vi.as_ref(),
+                    completed,
+                    requested,
+                    self.video.overscan,
+                    self.video.field_camera,
+                    fn64_abi::vi_field_interval().unwrap_or(0),
+                )
+            } else {
+                self.geometry_playback.reset();
+                FrameChoice::Current
+            };
+            match selection {
+                FrameChoice::Buffered(field) => {
+                    if let Ok(image) = field.presentation_geometry() {
+                        let width = self.fb_width as u32 * image.scale();
+                        presenter.resize_buffer(width, image.height());
+                        let stride = image.width() as usize * 4;
+                        for (src, dst) in image
+                            .rgba8()
+                            .chunks_exact(stride)
+                            .zip(presenter.frame_mut().chunks_exact_mut(width as usize * 4))
+                        {
+                            dst.copy_from_slice(&src[..dst.len()]);
+                        }
+                        if self.staged_render_scale != requested
+                            && self.geometry_submitted[usize::from(requested == 4)] == 0
+                        {
+                            println!(
+                                "[fn64-shell] presenting {requested}x GPU geometry at {width}x{}",
+                                image.height()
+                            );
+                        }
+                        self.staged_render_scale = requested;
+                        self.staged_geometry_field = Some(field.share_native_field());
+                    } else {
+                        presenter.resize_buffer(self.fb_width as u32, self.fb_height as u32);
+                        framebuffer::copy_presented_post_vi_field(
+                            &field,
+                            self.fb_width,
+                            self.fb_height,
+                            presenter.frame_mut(),
+                        );
+                        self.staged_render_scale = 1;
+                        self.staged_geometry_field = None;
+                    }
+                }
+                FrameChoice::Current if !reuse_owned_rgba || self.staged_render_scale != 1 => {
+                    presenter.resize_buffer(self.fb_width as u32, self.fb_height as u32);
+                    presenter.frame_mut().copy_from_slice(&self.rgba);
+                    self.staged_render_scale = 1;
+                    self.staged_geometry_field = None;
+                }
+                FrameChoice::Hold | FrameChoice::Current => {}
+            }
             // End the `as_mut` borrow: the overlay path re-borrows the
             // presenter/window fields alongside `&mut self.config`.
             let overlay_open_before = self.overlay.open;
-            let video_policy_before = framebuffer::PresentPolicy::new(
-                self.video.overscan,
-                self.video.zoom_fill,
-            );
+            let video_policy_before = framebuffer::PresentPolicy::from_video(&self.video);
             let frame_presenter = self.frame_presenter.get_or_insert_with(|| {
                 crate::zoom_fill::FramePresenter::new(
                     self.presenter.as_ref().expect("checked above"),
                 )
             });
-            let render_result = if self.overlay.active() {
-                let window = self.window.as_ref().expect("window exists with a presenter");
-                let size = window.inner_size();
+            let render_result = if self.surface_occluded {
+                // Frame trips and dumps observe the staged VI bytes above even
+                // when the platform cannot queue a visible surface image.
+                Ok(crate::present::PresentOutcome::Skipped)
+            } else if self.overlay.active(&self.video) {
+                let window = self
+                    .window
+                    .as_ref()
+                    .expect("window exists with a presenter");
                 // Built only when the HUD is actually up: with F3 off this
                 // whole branch is one `bool` test, so the readout cannot
                 // perturb the timings it exists to report.
-                let hud = self.overlay.hud.then(|| {
+                let hud = self.video.hud_visible().then(|| {
                     let live = self
                         .hud_timing
                         .sample(std::time::Instant::now())
                         .map(|sample| sample.line());
+                    let texture = self.presenter.as_ref().expect("checked above").texture();
+                    let profile = crate::widescreen::profile_id();
+                    let camera_setting = profile.map(|_| {
+                        if crate::widescreen::enabled() {
+                            crate::video_config::CameraAspect::Widescreen
+                        } else {
+                            crate::video_config::CameraAspect::Original
+                        }
+                    });
                     crate::overlay::HudReadout {
+                        profile,
+                        geometry_supported: self.video.geometry_control.is_some(),
+                        scale_shortcut: crate::overlay::scale_shortcut_unbound(&self.config),
+                        geometry: crate::overlay::geometry_readout(
+                            self.video
+                                .geometry_control
+                                .as_ref()
+                                .map(|_| self.video.game_resolution()),
+                            self.staged_render_scale,
+                            texture.width(),
+                            texture.height(),
+                        ),
+                        camera: crate::overlay::camera_readout(
+                            self.video.field_camera,
+                            camera_setting,
+                        ),
                         identity: crate::stack::hud_identity(self.active_renderer),
                         live,
                         alarm: self.active_renderer == "reference-fallback",
@@ -1438,8 +1795,7 @@ mod game {
                 });
                 self.overlay.render_over(
                     self.presenter.as_mut().expect("checked above"),
-                    (size.width.max(1), size.height.max(1)),
-                    window.scale_factor() as f32,
+                    window,
                     &mut self.config,
                     &mut self.video,
                     &self.gamepads,
@@ -1447,20 +1803,33 @@ mod game {
                     frame_presenter,
                 )
             } else {
-                let window = self.window.as_ref().expect("window exists with a presenter");
+                let window = self
+                    .window
+                    .as_ref()
+                    .expect("window exists with a presenter");
                 let size = window.inner_size();
                 frame_presenter.render(
                     self.presenter.as_mut().expect("checked above"),
                     (size.width.max(1), size.height.max(1)),
-                    self.video.zoom_fill,
+                    &self.video,
                 )
             };
-            if let Err(e) = render_result {
+            if !render_result
+                .as_ref()
+                .is_ok_and(|outcome| outcome.submitted())
+            {
                 if self.present_cache_mode.samples_dependencies() {
-                    self.present_cache.record_failure();
+                    if render_result.is_err() {
+                        self.present_cache.record_failure();
+                    } else {
+                        self.present_cache.record_skipped();
+                    }
                 }
                 let failed_at = std::time::Instant::now();
                 drop(_host_phase);
+                self.present_times.record(failed_at - present_started);
+                self.pump_census
+                    .record_present(present_started, failed_at - present_started);
                 self.drain_vi_scanout_trace();
                 self.presentation_trace.record_window_present_span(
                     presentation_identity,
@@ -1469,10 +1838,34 @@ mod game {
                     false,
                 );
                 self.drain_audio_underrun_trace();
-                eprintln!("[fn64-shell] presentation failed: {e}");
+                if let Err(error) = render_result {
+                    self.fail_presentation(event_loop, "game-presentation-failed", error);
+                }
                 return;
             }
             let presented_at = std::time::Instant::now();
+            if self.staged_render_scale > 1
+                && !overlay_open_before
+                && !self.overlay.active(&self.video)
+            {
+                let index = usize::from(self.staged_render_scale == 4);
+                self.geometry_submitted[index] += 1;
+                let staged = self
+                    .staged_geometry_field
+                    .as_ref()
+                    .expect("enhanced submission has a native field");
+                if self
+                    .last_geometry_submission
+                    .as_ref()
+                    .is_none_or(|(scale, field)| {
+                        *scale != self.staged_render_scale || !field.same_native_field(staged)
+                    })
+                {
+                    self.distinct_geometry_submitted[index] += 1;
+                    self.last_geometry_submission =
+                        Some((self.staged_render_scale, staged.share_native_field()));
+                }
+            }
             // The trace drains below need `&mut self`, so end the lazy hash's
             // borrow of `self.rgba` first. Preserve the ordinary-path contract:
             // only materialize the serial FNV pass when a later consumer in
@@ -1546,7 +1939,23 @@ mod game {
                     self.video_sync_landmark = Some(landmark);
                 }
             }
-            if let Some(dependency) = dependency {
+            if (requested > 1 && !native_diagnostic)
+                || matches!(
+                    render_result,
+                    Ok(crate::present::PresentOutcome::PresentedBeforeReconfigure)
+                )
+            {
+                if self.present_cache_mode.samples_dependencies() {
+                    self.present_cache.record_uncacheable_submission();
+                }
+            } else if presented_post_vi.is_some()
+                && !overlay_open_before
+                && !self.overlay.active(&self.video)
+                && self.present_cache_mode.samples_dependencies()
+            {
+                self.present_cache
+                    .record_post_vi_submission(video_policy_before);
+            } else if let Some(dependency) = dependency {
                 self.present_cache.record_success(dependency);
                 // The overlay's Done button and Video controls mutate their
                 // state during this submission. That submission still
@@ -1555,10 +1964,7 @@ mod game {
                 if overlay_open_before != self.overlay.open {
                     self.present_cache.invalidate();
                 }
-                let video_policy_after = framebuffer::PresentPolicy::new(
-                    self.video.overscan,
-                    self.video.zoom_fill,
-                );
+                let video_policy_after = framebuffer::PresentPolicy::from_video(&self.video);
                 self.present_cache.synchronize_policy(video_policy_before);
                 self.present_cache.synchronize_policy(video_policy_after);
             }
@@ -1592,8 +1998,12 @@ mod game {
                 // advancing frames (VI swaps climbing), not stuck on swap #1.
                 let swaps = fn64_abi::vi_swap_count();
                 if swaps >= self.last_heartbeat_swap + 60 {
-                    let rgba_hash = exact_rgba_hash
-                        .expect("presentation heartbeat requires RGBA identity");
+                    self.geometry_heartbeat(
+                        "heartbeat",
+                        !overlay_open_before && !self.overlay.active(&self.video),
+                    );
+                    let rgba_hash =
+                        exact_rgba_hash.expect("presentation heartbeat requires RGBA identity");
                     let state = if blank { "uniform" } else { "non-uniform" };
                     // Audio counters in the same line: shows at a glance
                     // whether the game is producing PCM (ai_buffers/nonzero)
@@ -1750,39 +2160,49 @@ mod game {
             }
         }
 
-        /// F2: write the frame currently in `rgba` to a PNG.
-        ///
-        /// Every outcome is reported -- the written path on success, the
-        /// concrete reason on failure -- because a screenshot key that
-        /// sometimes does nothing visible is the silent no-op `AGENTS.md`
-        /// forbids. Nothing here can end the session: the fallible work is
-        /// behind `screenshot::capture`'s `Result`, which is logged and
-        /// dropped, so a full disk or a read-only directory costs the player
-        /// a screenshot and not their progress.
+        /// Save the game viewport with the physical size and filter used in this window.
         fn save_screenshot(&mut self) {
-            let dir = self.screenshot_dir.clone();
+            use crate::screenshot::CaptureError;
+            let dir = &self.screenshot_dir;
             let file = crate::screenshot::file_name(
                 crate::screenshot::now_unix_millis(),
                 self.screenshotter.next_seq(),
             );
-            match crate::screenshot::capture(
-                &dir,
-                &file,
-                self.fb_width,
-                self.fb_height,
-                &self.rgba,
-                self.rgba_holds_a_frame,
-            ) {
-                Ok(path) => {
-                    // Absolute where we can get it: a player who launched from
-                    // a shortcut has no idea what the working directory is.
+            let result = (|| {
+                if !self.rgba_holds_a_frame {
+                    return Err(CaptureError::NoFrameYet);
+                }
+                let size = self
+                    .window
+                    .as_ref()
+                    .ok_or(CaptureError::NoViewport)?
+                    .inner_size();
+                let presenter = self.presenter.as_ref().ok_or(CaptureError::NoViewport)?;
+                let renderer = self
+                    .frame_presenter
+                    .get_or_insert_with(|| crate::zoom_fill::FramePresenter::new(presenter));
+                let shot = renderer.screenshot(
+                    presenter,
+                    (size.width, size.height),
+                    &self.video,
+                    presenter.frame(),
+                )?;
+                let path = crate::screenshot::capture(
+                    dir,
+                    &file,
+                    shot.width as usize,
+                    shot.height as usize,
+                    &shot.rgba,
+                    true,
+                )?;
+                Ok((path, shot.width, shot.height))
+            })();
+            match result {
+                Ok((path, width, height)) => {
                     let shown = std::fs::canonicalize(&path).unwrap_or(path);
                     println!(
-                        "[fn64-shell] screenshot saved: {} ({}x{}, game frame only -- \
-                         the settings overlay is not captured)",
-                        shown.display(),
-                        self.fb_width,
-                        self.fb_height
+                        "[fn64-shell] screenshot saved: {} ({width}x{height}, game viewport, {}x geometry, {:?} camera)",
+                        shown.display(), self.staged_render_scale, self.video.field_camera
                     );
                 }
                 Err(e) => {
@@ -1796,15 +2216,91 @@ mod game {
         }
     }
 
+    fn initially_occluded(window: &Window) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::AppKit(appkit) = handle.as_raw() {
+                    // Winit's AppKit handle borrows this live NSView. resumed()
+                    // runs on the main thread, where NSWindow state is valid.
+                    let view = unsafe { appkit.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+                    if let Some(window) = view.window() {
+                        return !window
+                            .occlusionState()
+                            .contains(objc2_app_kit::NSWindowOcclusionState::Visible);
+                    }
+                }
+            }
+        }
+        window.is_visible() == Some(false) || window.is_minimized() == Some(true)
+    }
+
     impl ApplicationHandler for Shell {
+        fn new_events(&mut self, _: &ActiveEventLoop, _: winit::event::StartCause) {
+            self.pump_census
+                .callback_boundary(CallbackPhase::Dispatch, "new_events");
+        }
+
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            self.pump_census
+                .callback_boundary(CallbackPhase::Lifecycle, "resumed");
+            self.handle_resumed(event_loop);
+            self.pump_census
+                .callback_boundary(CallbackPhase::Dispatch, "returned");
+        }
+
+        fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+            if self.pump_census.measuring_callbacks() {
+                let (phase, name) = match &event {
+                    WindowEvent::RedrawRequested => (CallbackPhase::Redraw, "redraw"),
+                    WindowEvent::Resized(_) => (CallbackPhase::Window, "resize"),
+                    WindowEvent::ScaleFactorChanged { .. } => {
+                        (CallbackPhase::Window, "scale_factor")
+                    }
+                    WindowEvent::Occluded(_) => (CallbackPhase::Window, "occlusion"),
+                    WindowEvent::Focused(_) => (CallbackPhase::Window, "focus"),
+                    WindowEvent::KeyboardInput { .. } => (CallbackPhase::Window, "keyboard"),
+                    WindowEvent::CursorMoved { .. } => (CallbackPhase::Window, "cursor"),
+                    WindowEvent::MouseInput { .. } => (CallbackPhase::Window, "mouse"),
+                    _ => (CallbackPhase::Window, "other_window"),
+                };
+                self.pump_census.callback_boundary(phase, name);
+            }
+            self.handle_window_event(event_loop, id, event);
+            self.pump_census
+                .callback_boundary(CallbackPhase::Dispatch, "returned");
+        }
+
+        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            self.pump_census
+                .callback_boundary(CallbackPhase::AboutToWait, "about_to_wait");
+            self.handle_about_to_wait(event_loop);
+            self.pump_census
+                .callback_boundary(CallbackPhase::AwaitWake, "returned");
+        }
+
+        fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+            self.handle_exiting(event_loop);
+        }
+    }
+
+    impl Shell {
+        fn handle_resumed(&mut self, event_loop: &ActiveEventLoop) {
             if self.window.is_some() {
                 return;
             }
-            let size = LogicalSize::new((FB_WIDTH * 2) as f64, (FB_HEIGHT * 2) as f64);
+            let height = (FB_HEIGHT * 2) as f64;
+            let width = if crate::widescreen::enabled() {
+                height * 16.0 / 9.0
+            } else {
+                (FB_WIDTH * 2) as f64
+            };
+            let size = LogicalSize::new(width, height);
+            let icon = self.identity.icon_rgba(crate::app_identity::ICON_SIZE);
             let attrs = Window::default_attributes()
-                .with_title(crate::app_identity::WINDOW_TITLE)
-                .with_window_icon(Some(crate::app_identity::window_icon()))
+                .with_title(self.identity.display_title())
+                .with_window_icon(Some(crate::app_identity::window_icon_from_rgba(&icon)))
                 .with_inner_size(size)
                 .with_min_inner_size(LogicalSize::new(FB_WIDTH as f64, FB_HEIGHT as f64));
             let window = match event_loop.create_window(attrs) {
@@ -1816,13 +2312,15 @@ mod game {
                     return;
                 }
             };
-            crate::app_identity::install_platform_application_icon();
+            crate::app_identity::install_platform_icon_from_rgba(&icon);
+            self.surface_occluded = initially_occluded(&window);
             let win_size = window.inner_size();
             // `Arc<Window>` is `'static + HasWindowHandle`, so the surface
             // is `Surface<'static>` and can be stored alongside the window in
             // `Shell` without a self-referential borrow.
             match Presenter::new(Arc::clone(&window), FB_WIDTH as u32, FB_HEIGHT as u32) {
                 Ok(mut px) => {
+                    px.set_occluded(self.surface_occluded);
                     self.overlay.prepare(&px);
                     // Compile and submit the exact ordinary presentation path
                     // before the emulated/host wall epoch can be established.
@@ -1833,45 +2331,66 @@ mod game {
                     // submission makes host setup precede guest time instead.
                     framebuffer::fill_opaque_black(px.frame_mut());
                     let mut frame_presenter = crate::zoom_fill::FramePresenter::new(&px);
-                    if let Err(error) = frame_presenter.render(
-                        &mut px,
-                        (win_size.width.max(1), win_size.height.max(1)),
-                        self.video.zoom_fill,
-                    ) {
-                        eprintln!(
-                            "[fn64-shell] failed to prewarm the frame presentation path: {error}"
-                        );
-                        self.exit_path = "presentation-prewarm-failed";
-                        event_loop.exit();
-                        return;
+                    let warm = if self.surface_occluded {
+                        Ok(crate::present::PresentOutcome::Skipped)
+                    } else {
+                        frame_presenter.render(
+                            &mut px,
+                            (win_size.width.max(1), win_size.height.max(1)),
+                            &self.video,
+                        )
+                    };
+                    match warm {
+                        Ok(crate::present::PresentOutcome::Presented | crate::present::PresentOutcome::PresentedBeforeReconfigure) => println!(
+                            "[fn64-shell] window opened and presentation path prewarmed ({}x{})",
+                            win_size.width, win_size.height
+                        ),
+                        Ok(crate::present::PresentOutcome::Skipped) => println!(
+                            "[fn64-shell] window opened; no surface image available for prewarm ({}x{})",
+                            win_size.width, win_size.height
+                        ),
+                        Err(error) => {
+                            self.fail_presentation(event_loop, "presentation-prewarm-failed", error);
+                            return;
+                        }
                     }
                     self.presenter = Some(px);
                     self.frame_presenter = Some(frame_presenter);
+                    if self.overlay.before_game && !self.surface_occluded {
+                        window.request_redraw();
+                    }
                     self.window = Some(window);
-                    println!(
-                        "[fn64-shell] window opened and presentation path prewarmed ({}x{})",
-                        win_size.width, win_size.height
-                    );
+                    self.start_game_surface(event_loop);
                 }
                 Err(e) => {
-                    eprintln!("[fn64-shell] failed to create the presentation surface: {e}");
-                    self.exit_path = "presenter-create-failed";
-                    event_loop.exit();
+                    self.fail_presentation(event_loop, "presenter-create-failed", e);
                 }
             }
         }
 
-        fn window_event(
+        fn handle_window_event(
             &mut self,
             event_loop: &ActiveEventLoop,
             _id: WindowId,
             event: WindowEvent,
         ) {
+            if event_loop.exiting() {
+                return;
+            }
             // The overlay consumes mouse events (the game has no mouse
             // input); a no-op while closed.
             if let Some(window) = self.window.as_ref() {
-                self.overlay
-                    .on_window_event(&event, window.scale_factor() as f32);
+                self.overlay.on_window_event(
+                    &event,
+                    window.scale_factor() as f32,
+                    self.video.hud_visible(),
+                );
+                if self.overlay.before_game
+                    && !self.surface_occluded
+                    && !matches!(event, WindowEvent::RedrawRequested)
+                {
+                    window.request_redraw();
+                }
             }
             match event {
                 WindowEvent::CloseRequested => {
@@ -1880,7 +2399,7 @@ mod game {
                     // benchmark window sitting under whatever else is on the
                     // desktop must not have its sample size decided by a
                     // stray click or a window manager.
-                    if self.pump_census.armed() {
+                    if self.pump_census.armed() && !self.overlay.before_game {
                         println!(
                             "[fn64-shell] close request IGNORED: FN64_PUMP_CENSUS is armed and \
                              this run ends at its pump budget"
@@ -1904,6 +2423,22 @@ mod game {
                     // traffic, but the cached surface belongs to the old
                     // scale until a successful new submission proves it.
                     self.invalidate_present_cache();
+                }
+                WindowEvent::Occluded(occluded) => {
+                    if self.surface_occluded != occluded {
+                        self.occlusion_epoch += 1;
+                    }
+                    self.surface_occluded = occluded;
+                    if let Some(presenter) = &mut self.presenter {
+                        presenter.set_occluded(occluded);
+                    }
+                    self.invalidate_present_cache();
+                    if !occluded {
+                        self.start_game_surface(event_loop);
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     if event.repeat {
@@ -1938,16 +2473,44 @@ mod game {
                             return;
                         }
                         if code == KeyCode::F3 && pressed {
-                            self.overlay.toggle_hud();
+                            self.video.set_hud(!self.video.hud_visible());
+                            self.video.save();
                             self.invalidate_present_cache();
                             // Named in the log too: a player who hits F3 by
                             // accident should learn what it is, and a log
                             // reader gets the stack line either way.
                             println!(
                                 "[fn64-shell] stack/fps HUD {} (F3)",
-                                if self.overlay.hud { "on" } else { "off" }
+                                if self.video.hud_visible() {
+                                    "on"
+                                } else {
+                                    "off"
+                                }
                             );
                             return;
+                        }
+                        if code == KeyCode::F4
+                            && !self.overlay.open
+                            && self.video.hud_visible()
+                            && self.video.geometry_control.is_some()
+                            && crate::overlay::scale_shortcut_unbound(&self.config)
+                        {
+                            if let Some(id) = crate::widescreen::profile_id() {
+                                if pressed {
+                                    use crate::video_config::RenderResolution::{
+                                        Double, Native, Quadruple,
+                                    };
+                                    let next = match self.video.game_resolution() {
+                                        Native => Double,
+                                        Double => Quadruple,
+                                        Quadruple => Native,
+                                    };
+                                    self.video.set_game_resolution(id, next);
+                                    self.video.save();
+                                    self.invalidate_present_cache();
+                                }
+                                return;
+                            }
                         }
                         if code == KeyCode::F1 && pressed {
                             self.overlay.toggle();
@@ -2024,19 +2587,44 @@ mod game {
                         }
                     }
                 }
+                WindowEvent::RedrawRequested if self.surface_occluded => {}
+                WindowEvent::RedrawRequested if self.overlay.before_game && self.overlay.open => {
+                    if let (Some(window), Some(presenter), Some(frame)) =
+                        (&self.window, &mut self.presenter, &mut self.frame_presenter)
+                    {
+                        if let Err(error) = self.overlay.render_over(
+                            presenter,
+                            window,
+                            &mut self.config,
+                            &mut self.video,
+                            &self.gamepads,
+                            None,
+                            frame,
+                        ) {
+                            self.fail_presentation(
+                                event_loop,
+                                "settings-presentation-failed",
+                                error,
+                            );
+                        }
+                    }
+                }
                 WindowEvent::RedrawRequested => {
                     // OS expose/redraw requests bypass the pump-side cache
                     // gate. Invalidate first so even an early/failed attempt
                     // makes the next pump retry; a successful submission
                     // installs fresh authority in the new generation.
                     self.invalidate_present_cache();
-                    self.present();
+                    self.present(event_loop);
                 }
                 _ => {}
             }
         }
 
-        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            if event_loop.exiting() {
+                return;
+            }
             // Frame-hash tripwire verdict, settled in `present`. Acted on
             // here because this is ordinary Rust: see the note at the
             // recording site for why exiting from `present` cannot work.
@@ -2078,7 +2666,7 @@ mod game {
                 // function that cannot unwind" (observed, exit 134, after the
                 // message had already printed). Winit's own exit returns
                 // through the loop, and `run_app` then propagates this code.
-                self.frame_trip_exit_code = Some(code);
+                self.exit_code = Some(code);
                 self.exit_path = "frame-trip-verdict";
                 event_loop.exit();
                 return;
@@ -2093,6 +2681,26 @@ mod game {
                 if let Some(button) = pad_press {
                     self.overlay.apply_pad_capture(&mut self.config, button);
                 }
+            }
+
+            if self.overlay.before_game {
+                if self.overlay.open {
+                    if pad_press.is_some() && !self.surface_occluded {
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        std::time::Instant::now() + std::time::Duration::from_millis(32),
+                    ));
+                    return;
+                }
+                self.overlay.before_game = false;
+                self.start_game_surface(event_loop);
+                if event_loop.exiting() {
+                    return;
+                }
+                event_loop.set_control_flow(ControlFlow::Poll);
             }
 
             // Real-time pacing WITHOUT blocking the event thread: pump one
@@ -2160,8 +2768,7 @@ mod game {
                 // adds no clock to the hot loop (perf-method rule 17 -- a
                 // predicted instrumentation cost was once wrong by 56x, so
                 // the instrument that adds no timer is the one to prefer).
-                self.pump_census
-                    .before_pump(now_t, scheduled_deadline);
+                self.pump_census.before_pump(now_t, scheduled_deadline);
                 let outcome = self.pump_one_frame();
                 // Scanout production is independent of redraw submission.
                 // Drain every pump so default cache suppression cannot retain
@@ -2177,9 +2784,7 @@ mod game {
                 // must include the bounded window's final pump. It is outside
                 // `pump_wall`, so Observe/Suppress comparison does not charge
                 // the diagnostic byte traversal to emulated work.
-                let present_dependency = self.probe_pump_present_dependency();
-                let suppress_pump_redraw = present_dependency
-                    .is_some_and(|receipt| receipt.suppress_redraw);
+                let (present_dependency, suppress_pump_redraw) = self.pump_redraw_decision();
                 let following_vi = fn64_abi::next_vi_instant()
                     .expect("completed VI pump must schedule its following edge");
                 let following_deadline = wall_clock.deadline(following_vi);
@@ -2210,7 +2815,6 @@ mod game {
                     // Bounded run: a windowed benchmark that needs a human to
                     // close the window cannot be repeated identically, and
                     // "any timing claim needs repeated runs" is the bar.
-                    self.pump_census.report_once(self.active_renderer);
                     // The DPC copy census reports from an `atexit` hook that
                     // this bounded-run exit path does not reach, so it armed
                     // and printed nothing. Ask it directly.
@@ -2339,8 +2943,7 @@ mod game {
                              video_minus_audio_guest_cycles={guest_phase_cycles:?} \
                              audio_dropped={} audio_retimed={} \
                              (positive means the selected video cue follows the audio cue)",
-                            audio.dropped_before_playback,
-                            audio.retimed_after_start,
+                            audio.dropped_before_playback, audio.retimed_after_start,
                         );
                         self.presentation_trace.record_av_cue_pair(
                             audio,
@@ -2350,7 +2953,14 @@ mod game {
                         self.reported_av_sync_pair = true;
                     }
                 }
-                if !suppress_pump_redraw {
+                if self.surface_occluded {
+                    // Hidden windows can stop receiving RedrawRequested.
+                    // CPU-side diagnostics still consume each completed field.
+                    if self.needs_every_presentation() {
+                        self.invalidate_present_cache();
+                        self.present(event_loop);
+                    }
+                } else if !suppress_pump_redraw {
                     if let Some(w) = self.window.as_ref() {
                         w.request_redraw();
                     }
@@ -2364,19 +2974,28 @@ mod game {
             ));
         }
 
-        fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        fn handle_exiting(&mut self, _event_loop: &ActiveEventLoop) {
             // On macOS `applicationWillTerminate:` reaches this irreversible
             // callback while `run_app` is still on the stack. Waiting for
             // `run_app` to return lets Apple TLS teardown drop the executor
             // first, force-unwinding guest coroutines across extern-C frames.
-            self.pump_census.report_once(self.active_renderer);
             fn64_abi::dpc_copy_census::report_now();
             prepare_clean_exit(self, self.exit_path);
         }
     }
 
     pub fn run(knobs: &crate::cli::Knobs) {
-        let mut shell = Shell::boot(knobs);
+        let capture = std::env::var_os("FN64_WM2000_CAPTURE_DIR").map(std::path::PathBuf::from);
+        let mut shell = Shell::boot(knobs, capture.is_some());
+        if let Some(directory) = capture {
+            let result = wm2000_capture::run(&mut shell, &directory);
+            prepare_clean_exit(&mut shell, "wm2000-field-capture");
+            if let Err(error) = result {
+                eprintln!("[fn64-shell] WM2000 field capture failed: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
 
         // Headless input-seam self-test: `--input-probe <KEY>` (e.g.
         // `--input-probe Enter`) drives ONE press through the exact
@@ -2402,20 +3021,20 @@ mod game {
         if let Err(e) = event_loop.run_app(&mut shell) {
             eprintln!("[fn64-shell] event loop error: {e}");
         }
-        // Idempotent: the bounded-run path already printed if it fired, and a
-        // report printed twice reads as two runs.
-        shell.pump_census.report_once(shell.active_renderer);
         // Reprinted on exit: after twenty minutes of heartbeat lines the
         // startup banner is far off the top of the scrollback, and the log a
         // user actually copies is its tail.
-        println!("{}", crate::stack::banner(knobs, Some(shell.active_renderer)));
-        println!("[fn64-shell] exited cleanly.");
-        // Tripwire runs are gates, so their verdict must reach the shell as
-        // an exit status. Taken after `prepare_clean_exit` so the teardown
-        // this path exists to perform still happens on a FAIL.
-        let trip_code = shell.frame_trip_exit_code;
-        prepare_clean_exit(&mut shell, "run-app-return");
-        if let Some(code) = trip_code {
+        println!(
+            "{}",
+            crate::stack::banner(knobs, Some(shell.active_renderer))
+        );
+        let exit_code = shell.exit_code;
+        let exit_path = shell.exit_path;
+        prepare_clean_exit(&mut shell, exit_path);
+        if exit_code.unwrap_or(0) == 0 {
+            println!("[fn64-shell] exited cleanly.");
+        }
+        if let Some(code) = exit_code {
             std::process::exit(code);
         }
     }
@@ -2432,7 +3051,29 @@ mod game {
             return;
         }
         use std::io::Write as _;
+        shell.geometry_heartbeat("final", false);
+        fn64_render_wgpu::PresentationGeometryControl::trace_flush();
+        shell
+            .audio_underrun_seq
+            .mark_final_cut(std::time::Instant::now());
+        if let (Some(health), Some((_, stream_hz))) =
+            (fn64_abi::audio_stream_health(), fn64_abi::audio_rates())
+        {
+            println!("[fn64-audio-playback] phase=final swap={} callbacks={} underrun_sample_slots={} dropped_sample_slots={} stream_hz={stream_hz}",
+                fn64_abi::vi_swap_count(), health.callbacks, health.underrun_sample_slots.get(), health.dropped_sample_slots.get());
+        }
+        // Stop the measurement at the last guest field. Formatting a long census can
+        // outlast the device's remaining audio and introduce a teardown-only underrun.
+        shell.pump_census.report_once(shell.active_renderer);
+        drop(shell.controller_replay.take());
         let stats = shell.present_cache.stats();
+        println!(
+            "[fn64-post-vi-cache] checks={} exact_matches={} suppressed={} surface_skips={}",
+            stats.post_vi_checks,
+            stats.post_vi_matches,
+            stats.post_vi_suppressed,
+            stats.skipped_presents
+        );
         println!(
             "[fn64-present-cache] phase=final path={path} mode={} requests={} hits={} misses={} \
              successful_presents={} failed_presents={} invalidations={} \
@@ -2467,6 +3108,12 @@ mod game {
         shell.drain_vi_scanout_trace();
         let terminal_audio_probe = fn64_abi::stop_audio_backend_for_process_exit();
         shell.drain_terminal_audio_trace(terminal_audio_probe);
+        if let Some(report) = shell
+            .audio_underrun_seq
+            .report_once(shell.pump_census.wall_origin())
+        {
+            print!("{report}");
+        }
         shell
             .presentation_trace
             .record_guest_tasks(process_exit_guest_tasks);
@@ -2535,7 +3182,12 @@ mod game {
     /// failure (no device, headless CI) is logged, not fatal -- the game
     /// still runs and presents; only sound is unavailable. The negotiated
     /// host rate is telemetry; VI remains paced by the wall-time retrace.
-    fn wire_audio(enabled: bool, rdram_len: usize, host_trace_enabled: bool) {
+    fn wire_audio(
+        enabled: bool,
+        rdram_len: usize,
+        host_trace_enabled: bool,
+        underrun_seq_enabled: bool,
+    ) {
         if !enabled {
             println!("[fn64-shell] --no-audio -- audio output disabled");
             return;
@@ -2552,8 +3204,10 @@ mod game {
         // producer further).
         const N64_BOOT_AI_RATE_HZ: u32 = 32_000;
         let mut backend = CpalBackend::new();
-        if host_trace_enabled {
+        if host_trace_enabled || underrun_seq_enabled {
             backend.install_host_execution_probe(fn64_audio::HostExecutionProbe::new());
+        }
+        if host_trace_enabled {
             backend.install_buffer_probe(fn64_audio::AudioBufferProbe::new());
         }
         match backend

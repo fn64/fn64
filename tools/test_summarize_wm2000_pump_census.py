@@ -264,6 +264,81 @@ class PumpCensusSummaryTests(unittest.TestCase):
             cadence["distributions_ms"]["wake_overshoot_ms"]["max"], 338.0
         )
 
+    def test_gaps_use_measured_clock_direction_and_strict_threshold(self) -> None:
+        base = "\n".join(("[pump-census] RENDERER: wgpu", *(row(i, 333, True) for i in range(4))))
+        gaps = MODULE.summarize(base)["wall_gaps_over_100_ms"]
+        self.assertIsNone(gaps["pump_start"]["count"])
+        self.assertIsNone(gaps["vi_swap"]["gaps"])
+        text = "\n".join((base, cadence_row(0, interval_ms=100), cadence_row(1, interval_ms=101),
+                          "[wall-swap-seq] 1,98", "[wall-swap-seq] 2,101"))
+        gaps = MODULE.summarize(text)["wall_gaps_over_100_ms"]
+        incomplete = MODULE.summarize(text)["vi_swap_gap_schedule"]
+        self.assertIsNone(incomplete[0]["scheduled_ms"])
+        complete = MODULE.summarize(text + "\n" + cadence_row(2, interval_ms=16))["vi_swap_gap_schedule"]
+        self.assertEqual(complete, [{"from_pump": 1, "to_pump": 2, "elapsed_pumps": 1,
+                                     "wall_ms": 101, "scheduled_ms": 16, "excess_ms": 85}])
+        self.assertEqual(gaps["pump_start"], {
+            "observed_intervals": 2, "count": 1, "gaps": [{"starting_pump": 1, "duration_ms": 101}]
+        })
+        self.assertEqual(gaps["vi_swap"], {
+            "observed_intervals": 2, "count": 1, "gaps": [{"ending_pump": 2, "duration_ms": 101}]
+        })
+        gaps = MODULE.summarize(base + "\n[wall-swap-seq] 1,100")["wall_gaps_over_100_ms"]
+        self.assertEqual(gaps["vi_swap"], {"observed_intervals": 1, "count": 0, "gaps": []})
+
+    def test_last_audio_heartbeat_counters_are_cumulative_stereo_slots(self) -> None:
+        boot = ("[fn64-shell] audio output wired and host stream preactivated "
+                "(cpal, guest 32000 Hz -> stream 48000 Hz stereo)")
+        def heartbeat(swap, samples, nonzero, underrun, dropped):
+            return (f"[fn64-shell] present heartbeat: VI swap #{swap} (state); audio: "
+                    f"samples={samples} nonzero={nonzero} callbacks=5 underrun_sample_slots={underrun} "
+                    f"(+0 window; contention=0 +0 window) dropped_sample_slots={dropped} "
+                    "guest/stream_hz=Some((28805, 48000)); present_cache: mode=suppress")
+
+        first = heartbeat(5, 6000, 0, 0, 0)
+        silent = MODULE.summarize_audio(boot + "\n" + first)["last_observed_heartbeat"]
+        self.assertEqual(silent["guest_signal"], "silent")
+        self.assertEqual(silent["underrun_equivalent_ms"], 0)
+        last = heartbeat(10, 10500, 381, 1986, 12000)
+        result = MODULE.summarize_audio("\n".join((boot, first, last)))
+        self.assertEqual(result["stream_hz"], 48000)
+        self.assertEqual(result["channels"], 2)
+        self.assertEqual(result["last_observed_heartbeat"], {
+            "vi_swap": 10, "guest_samples": 10500, "nonzero_guest_samples": 381,
+            "guest_signal": "nonzero", "callbacks": 5, "underrun_sample_slots": 1986,
+            "dropped_sample_slots": 12000, "underrun_equivalent_ms": 20.6875,
+        })
+        slower = MODULE.summarize_audio(last.replace("48000", "24000"))
+        self.assertEqual(slower["last_observed_heartbeat"]["underrun_equivalent_ms"], 41.375)
+
+    def test_missing_audio_and_silent_backend_do_not_manufacture_zero_underruns(self) -> None:
+        heartbeat = ("[fn64-shell] present heartbeat: VI swap #60 (state); audio: "
+                     "samples=0 nonzero=0 callbacks=0 underrun_sample_slots=0 "
+                     "dropped_sample_slots=0 guest/stream_hz=None")
+        for boot, status in (
+            ("", "unknown"),
+            ("[fn64-shell] --no-audio -- audio output disabled", "disabled"),
+            ("[fn64-shell] audio output unavailable (no device) -- continuing SILENT", "unavailable"),
+        ):
+            with self.subTest(status=status):
+                self.assertIsNone(MODULE.summarize_audio(boot)["last_observed_heartbeat"])
+                result = MODULE.summarize_audio(boot + "\n" + heartbeat)
+                self.assertEqual(result["backend"], status)
+                last = result["last_observed_heartbeat"]
+                self.assertEqual(last["guest_signal"], "no_samples")
+                self.assertIsNone(last["callbacks"])
+                self.assertIsNone(last["dropped_sample_slots"])
+                self.assertIsNone(last["underrun_sample_slots"])
+                self.assertIsNone(last["underrun_equivalent_ms"])
+                self.assertIsNone(result["stream_hz"])
+        partial = MODULE.summarize_audio(
+            "[fn64-shell] present heartbeat: VI swap #61 (state); audio: callbacks=42"
+        )
+        self.assertEqual(partial["last_observed_heartbeat"]["callbacks"], 42)
+        self.assertEqual(partial["last_observed_heartbeat"]["guest_signal"], "unknown")
+        self.assertIsNone(partial["last_observed_heartbeat"]["underrun_sample_slots"])
+        self.assertIsNone(partial["last_observed_heartbeat"]["underrun_equivalent_ms"])
+
     def test_wall_cadence_index_without_a_pump_is_rejected(self) -> None:
         text = "\n".join(
             [

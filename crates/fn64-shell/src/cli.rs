@@ -39,6 +39,7 @@
 
 use std::path::PathBuf;
 
+use crate::video_config::{CameraAspect, RenderResolution};
 use clap::Parser;
 
 /// The one thing in this crate allowed to read the process environment.
@@ -174,6 +175,14 @@ pub struct Cli {
     #[arg(long, value_name = "PIXELS")]
     pub overscan: Option<u32>,
 
+    /// Select the original or widescreen game camera for this session.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub camera: Option<CameraAspect>,
+
+    /// Geometry raster resolution for supported scenes in the linked game.
+    #[arg(long, value_enum, value_name = "SCALE")]
+    pub render_scale: Option<RenderResolution>,
+
     /// Where F2 screenshots land. (`FN64_SCREENSHOT_DIR`)
     #[arg(long, value_name = "DIR")]
     pub screenshot_dir: Option<PathBuf>,
@@ -187,6 +196,10 @@ pub struct Cli {
     /// whose section 2 is an overlay bank keep 2. (`FN64_RESIDENT_SECTIONS`)
     #[arg(long, value_name = "COUNT")]
     pub resident_sections: Option<usize>,
+
+    /// Open Video settings before gameplay. A content-free build opens the settings editor.
+    #[arg(long, conflicts_with = "demo")]
+    pub settings: bool,
 
     /// Content-free UI demo: the real presentation path driven by a synthetic
     /// RDRAM field. No ROM, no recompilation.
@@ -211,6 +224,10 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub frame_dump: Option<PathBuf>,
 
+    /// Drive game input from a controller schedule indexed by successful reads on each port.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["demo", "input_probe", "print_config", "export_app_identity"])]
+    pub controller_replay: Option<PathBuf>,
+
     /// Headless input-seam self-test: drive ONE press of this key through the
     /// real PadState path, assert the game-facing state is non-neutral, and
     /// exit. Proves keyboard -> controller wiring without a keyboard.
@@ -227,6 +244,10 @@ pub struct Cli {
     /// output as `fn64.toml` to make this run's settings the default.
     #[arg(long)]
     pub print_config: bool,
+
+    /// Export the cartridge's application metadata and 1024px icon, then exit.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["demo", "settings", "print_config"])]
+    pub export_app_identity: Option<PathBuf>,
 }
 
 /// The on-disk `fn64.toml`. Every field is optional: an absent field falls
@@ -275,6 +296,10 @@ pub struct FileVideo {
     pub hud: Option<bool>,
     #[serde(default)]
     pub overscan: Option<u32>,
+    #[serde(default)]
+    pub camera: Option<CameraAspect>,
+    #[serde(default)]
+    pub render_scale: Option<RenderResolution>,
     #[serde(default)]
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -352,10 +377,13 @@ pub struct Knobs {
     pub video: VideoKnobs,
     pub boot: BootKnobs,
     pub diagnostics: DiagnosticKnobs,
+    pub settings: bool,
     /// Content-free UI demo instead of a game boot.
     pub demo: bool,
     /// Print the resolved configuration as TOML and exit.
     pub print_config: bool,
+    pub controller_replay: Option<PathBuf>,
+    pub export_app_identity: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,10 +415,13 @@ pub struct AudioKnobs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoKnobs {
-    /// HUD is already up when the window opens.
-    pub hud: bool,
+    /// Session override for the HUD visibility saved in video.toml.
+    pub hud: Option<bool>,
     /// Session-only overscan override; `None` keeps the persisted video config.
     pub overscan: Option<u32>,
+    /// A session override for the saved game camera choice.
+    pub camera: Option<CameraAspect>,
+    pub render_scale: Option<RenderResolution>,
     /// `None` means `screenshot::resolve_dir`'s own default.
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -443,6 +474,7 @@ pub struct SinkKnobs {
     pub pump_census_pumps: Option<String>,
     pub pump_census_sequence: Option<String>,
     pub pump_census_warmup: Option<String>,
+    pub audio_underrun_seq: Option<String>,
 }
 
 /// OoT NTSC 1.0's aligned `__CartRomHandle`. Titles that differ (WM2000/NWXE's
@@ -487,8 +519,10 @@ impl Default for Knobs {
                 priority_join_budget_ms: None,
             },
             video: VideoKnobs {
-                hud: false,
+                hud: None,
                 overscan: None,
+                camera: None,
+                render_scale: None,
                 screenshot_dir: None,
             },
             boot: BootKnobs {
@@ -503,8 +537,11 @@ impl Default for Knobs {
                 input_probe: None,
                 sinks: SinkKnobs::default(),
             },
+            settings: false,
             demo: false,
             print_config: false,
+            controller_replay: None,
+            export_app_identity: None,
         }
     }
 }
@@ -586,9 +623,7 @@ impl Knobs {
                 recomp.as_str(),
                 claimed.as_str(),
             );
-        } else if let Some(inherited) =
-            env_str("FN64_RECOMP").and_then(|v| RecompLane::parse(&v))
-        {
+        } else if let Some(inherited) = env_str("FN64_RECOMP").and_then(|v| RecompLane::parse(&v)) {
             // An INHERITED value is ambient state, not a claim. `FN64_RECOMP`
             // is exported by documented workflows (docs/FAST-LOOP.md) and by
             // the build itself, so a shell launched from that same session
@@ -646,12 +681,11 @@ impl Knobs {
             .or(default.audio.priority_join_budget_ms);
 
         let hud = if cli.hud {
-            true
+            Some(true)
         } else {
             file.video
                 .hud
                 .or_else(|| env_str("FN64_HUD").map(|v| truthy(&v)))
-                .unwrap_or(default.video.hud)
         };
 
         let overscan = cli
@@ -686,9 +720,9 @@ impl Knobs {
             .or(file.boot.resident_sections)
             .or_else(|| {
                 env_str("FN64_RESIDENT_SECTIONS").map(|raw| {
-                    raw.trim()
-                        .parse()
-                        .unwrap_or_else(|_| panic!("resident-sections must be a count, got {raw:?}"))
+                    raw.trim().parse().unwrap_or_else(|_| {
+                        panic!("resident-sections must be a count, got {raw:?}")
+                    })
                 })
             })
             .unwrap_or(default.boot.resident_sections);
@@ -732,11 +766,15 @@ impl Knobs {
                 .unwrap_or(default.diagnostics.demo_zoom_fill)
         };
 
-        let input_probe = cli
-            .input_probe
-            .or(file.diagnostics.input_probe)
-            .or_else(|| env_str("FN64_INPUT_PROBE"))
-            .or(default.diagnostics.input_probe);
+        let input_probe = if cli.controller_replay.is_some() {
+            // A requested playthrough takes precedence over a saved headless input probe.
+            None
+        } else {
+            cli.input_probe
+                .or(file.diagnostics.input_probe)
+                .or_else(|| env_str("FN64_INPUT_PROBE"))
+                .or(default.diagnostics.input_probe)
+        };
 
         // The trace/census sinks. No flags and no `fn64.toml` keys: these are
         // set by gate harnesses and capture scripts that already spell them as
@@ -762,6 +800,7 @@ impl Knobs {
             pump_census_pumps: env("FN64_PUMP_CENSUS_PUMPS"),
             pump_census_sequence: env("FN64_PUMP_CENSUS_SEQUENCE"),
             pump_census_warmup: env("FN64_PUMP_CENSUS_WARMUP"),
+            audio_underrun_seq: env("FN64_AUDIO_UNDERRUN_SEQ"),
         };
 
         // `fn64-render-wgpu`'s seven probe knobs. No flags -- they are all
@@ -838,6 +877,8 @@ impl Knobs {
             video: VideoKnobs {
                 hud,
                 overscan,
+                camera: cli.camera.or(file.video.camera),
+                render_scale: cli.render_scale.or(file.video.render_scale),
                 screenshot_dir,
             },
             boot: BootKnobs {
@@ -852,8 +893,11 @@ impl Knobs {
                 input_probe,
                 sinks,
             },
+            settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,
+            controller_replay: cli.controller_replay,
+            export_app_identity: cli.export_app_identity,
         }
     }
 
@@ -908,10 +952,23 @@ impl Knobs {
         }
 
         out.push_str("\n[video]\n");
-        out.push_str(&format!("hud = {}\n", self.video.hud));
+        match self.video.hud {
+            Some(hud) => out.push_str(&format!("hud = {hud}\n")),
+            None => out.push_str("# hud = false   (unset: use the saved HUD preference)\n"),
+        }
         match self.video.overscan {
             Some(px) => out.push_str(&format!("overscan = {px}\n")),
             None => out.push_str("# overscan = 0   (unset: the persisted video config wins)\n"),
+        }
+        match self.video.camera {
+            Some(camera) => {
+                let camera = toml::Value::try_from(camera).expect("serialize camera mode");
+                out.push_str(&format!("camera = {camera}\n"));
+            }
+            None => out.push_str("# camera = \"original\"   (unset: use the saved camera)\n"),
+        }
+        if let Some(scale) = self.video.render_scale {
+            out.push_str(&format!("render-scale = \"{}x\"\n", scale.factor()));
         }
         out.push_str(&path_line("screenshot-dir", &self.video.screenshot_dir));
 
@@ -975,7 +1032,10 @@ pub fn load_file_config(
 ) -> Option<FileConfig> {
     if let Some(path) = explicit {
         let text = std::fs::read_to_string(path).unwrap_or_else(|error| {
-            panic!("fn64: --config {} could not be read: {error}", path.display())
+            panic!(
+                "fn64: --config {} could not be read: {error}",
+                path.display()
+            )
         });
         let config = toml::from_str(&text).unwrap_or_else(|error| {
             panic!("fn64: --config {} is malformed: {error}", path.display())
@@ -1015,6 +1075,40 @@ pub fn load_file_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_is_explicit_and_can_start_after_game_settings() {
+        let resolve = |cli| Knobs::resolve(cli, None, |_| None);
+        assert!(resolve(Cli::parse_from(["fn64"]))
+            .controller_replay
+            .is_none());
+        let knobs = resolve(Cli::parse_from([
+            "fn64",
+            "--settings",
+            "--controller-replay",
+            "match.schedule",
+        ]));
+        assert_eq!(
+            knobs.controller_replay.as_deref(),
+            Some(std::path::Path::new("match.schedule"))
+        );
+        let knobs = Knobs::resolve(
+            Cli::parse_from(["fn64", "--controller-replay=match.schedule"]),
+            None,
+            |key| (key == "FN64_INPUT_PROBE").then(|| "KeyA".to_owned()),
+        );
+        assert!(knobs.diagnostics.input_probe.is_none());
+        for flag in [
+            "--demo",
+            "--print-config",
+            "--export-app-identity=out",
+            "--input-probe=KeyA",
+        ] {
+            assert!(
+                Cli::try_parse_from(["fn64", flag, "--controller-replay=match.schedule"]).is_err()
+            );
+        }
+    }
 
     /// The precedence contract in one test: a flag beats an environment
     /// variable, and the same environment variable beats the default.
@@ -1076,7 +1170,8 @@ mod tests {
         assert_eq!(knobs.recomp, COMPILED_RECOMP_LANE);
         assert!(knobs.audio.enabled);
         assert!(knobs.audio.priority);
-        assert!(!knobs.video.hud);
+        assert_eq!(knobs.video.hud, None);
+        assert_eq!(knobs.video.camera, None);
         assert_eq!(knobs.boot.cart_handle_vram, DEFAULT_CART_HANDLE_VRAM);
         assert_eq!(knobs.boot.resident_sections, DEFAULT_RESIDENT_SECTIONS);
     }
@@ -1095,7 +1190,10 @@ mod tests {
             // An EMPTY value is filtered out by `env_str` and so falls through
             // to the default, which is also `true` -- the same outcome the old
             // `.map(|value| value != "0")` produced.
-            assert_eq!(knobs.audio.priority, expected, "FN64_AUDIO_PRIORITY={value:?}");
+            assert_eq!(
+                knobs.audio.priority, expected,
+                "FN64_AUDIO_PRIORITY={value:?}"
+            );
         }
 
         // FN64_HUD: 1/true/on, and nothing else (stack.rs:144).
@@ -1109,7 +1207,7 @@ mod tests {
             let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), None, |name| {
                 (name == "FN64_HUD").then(|| value.to_string())
             });
-            assert_eq!(knobs.video.hud, expected, "FN64_HUD={value:?}");
+            assert_eq!(knobs.video.hud, Some(expected), "FN64_HUD={value:?}");
         }
 
         // FN64_NO_AUDIO: PRESENCE disables, whatever the value (main.rs:2527).
@@ -1123,10 +1221,12 @@ mod tests {
     /// setting ON. Absent means "defer to the file, then the environment".
     #[test]
     fn bare_flags_turn_a_setting_on_and_absence_defers() {
-        let knobs = Knobs::resolve(Cli::parse_from(["fn64", "--hud", "--no-audio"]), None, |_| {
-            None
-        });
-        assert!(knobs.video.hud);
+        let knobs = Knobs::resolve(
+            Cli::parse_from(["fn64", "--hud", "--no-audio"]),
+            None,
+            |_| None,
+        );
+        assert_eq!(knobs.video.hud, Some(true));
         assert!(!knobs.audio.enabled);
 
         // Absent, with the file asking for the HUD: the file wins.
@@ -1141,7 +1241,24 @@ mod tests {
             }),
             |_| None,
         );
-        assert!(knobs.video.hud);
+        assert_eq!(knobs.video.hud, Some(true));
+    }
+
+    #[test]
+    fn camera_flag_overrides_video_table_and_both_require_a_known_mode() {
+        let resolve = |args: &[&str]| {
+            let file = toml::from_str("[video]\ncamera = 'widescreen'").unwrap();
+            Knobs::resolve(Cli::parse_from(args), Some(file), |_| None)
+                .video
+                .camera
+        };
+        assert_eq!(resolve(&["fn64"]), Some(CameraAspect::Widescreen));
+        assert_eq!(
+            resolve(&["fn64", "--camera", "original"]),
+            Some(CameraAspect::Original)
+        );
+        assert!(Cli::try_parse_from(["fn64", "--camera", "stretch"]).is_err());
+        assert!(toml::from_str::<FileConfig>("[video]\ncamera = 'stretch'").is_err());
     }
 
     /// The cart handle is hex with an optional `0x`, and it is the one knob
@@ -1175,6 +1292,10 @@ mod tests {
                 "--hud",
                 "--overscan",
                 "8",
+                "--camera",
+                "widescreen",
+                "--render-scale",
+                "4x",
                 "--resident-sections",
                 "2",
                 "--cart-handle-vram",
@@ -1186,8 +1307,9 @@ mod tests {
             |_| None,
         );
         let text = original.to_toml();
-        let parsed: FileConfig = toml::from_str(&text)
-            .unwrap_or_else(|error| panic!("--print-config emitted unparseable TOML: {error}\n{text}"));
+        let parsed: FileConfig = toml::from_str(&text).unwrap_or_else(|error| {
+            panic!("--print-config emitted unparseable TOML: {error}\n{text}")
+        });
         let round_tripped = Knobs::resolve(Cli::parse_from(["fn64"]), Some(parsed), |_| None);
         assert_eq!(round_tripped, original);
     }
@@ -1210,10 +1332,12 @@ mod tests {
             "--no-audio",
             "--hud",
             "--overscan",
+            "--camera",
             "--screenshot-dir",
             "--cart-handle-vram",
             "--resident-sections",
             "--demo",
+            "--settings",
             "--demo-frames",
             "--demo-zoom-fill",
             "--present-cache",
@@ -1358,8 +1482,14 @@ mod tests {
     #[test]
     fn the_shard_root_config_is_searched_before_the_global_one() {
         let paths = config_search_paths(Some(std::path::Path::new("/shard")));
-        assert_eq!(paths.first().unwrap(), std::path::Path::new("/shard/fn64.toml"));
-        assert!(paths.len() > 1, "the global config directory is still searched");
+        assert_eq!(
+            paths.first().unwrap(),
+            std::path::Path::new("/shard/fn64.toml")
+        );
+        assert!(
+            paths.len() > 1,
+            "the global config directory is still searched"
+        );
     }
 
     /// A malformed config is FATAL whether it was named by `--config` or found
@@ -1446,17 +1576,13 @@ mod tests {
         assert!(wgpu_knobs_with("FN64_GPU_TRIANGLE_DRAW", "1").gpu_triangle_draw);
 
         assert!(!d.diagnostic_tmem_projection);
-        assert!(
-            wgpu_knobs_with("FN64_DIAGNOSTIC_TMEM_PROJECTION", "1").diagnostic_tmem_projection
-        );
+        assert!(wgpu_knobs_with("FN64_DIAGNOSTIC_TMEM_PROJECTION", "1").diagnostic_tmem_projection);
 
         assert!(!d.compute_raster_probe);
         assert!(wgpu_knobs_with("FN64_COMPUTE_RASTER_PROBE", "1").compute_raster_probe);
 
         assert!(!d.compute_raster_chain_probe);
-        assert!(
-            wgpu_knobs_with("FN64_COMPUTE_RASTER_CHAIN_PROBE", "1").compute_raster_chain_probe
-        );
+        assert!(wgpu_knobs_with("FN64_COMPUTE_RASTER_CHAIN_PROBE", "1").compute_raster_chain_probe);
 
         assert!(!d.compute_raster_replace);
         assert!(wgpu_knobs_with("FN64_COMPUTE_RASTER_REPLACE", "1").compute_raster_replace);

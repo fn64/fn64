@@ -562,6 +562,32 @@ Still open from D1.5: resident `code`/`n64dd` destination discovery.
 
 ## Phase U — general N64 execution closure
 
+### One library for recompiles and original ROMs (proposed)
+
+Import an original cartridge image once and key the library entry to its
+normalized ROM digest. Play opens a verified installed native recompile for
+that exact revision when available, otherwise the clean-room Rust emulator
+when that revision is supported. When both engines work, the player can
+choose a preferred mode for the game. Show the available modes and explain
+any unsupported launch. Desktop and Apple TV are intended clients.
+
+Share controller bindings, display preferences and ordinary cartridge save
+bytes between engines. Use the cartridge's save type and revision identity,
+and serialize writers so an older session cannot overwrite newer progress.
+Keep emulator and recompile save states scoped to their originating engine.
+
+- [ ] Boot two different ROMs with the same unmodified emulator executable.
+  Record its digest, both ROM digests and evidence of play. Launch each ROM
+  without a title-specific build or boot-context file.
+- [ ] Start and save a WM2000 season in the native recompile, open that save
+  in emulator mode, play and save a match, then reopen the recompile and
+  verify the updated result in the season. Retain before/after save digests
+  and game-visible evidence locally.
+- [ ] Verify import, mode selection, controller navigation and save persistence
+  on Apple TV against the same ROM revisions.
+
+### Execution prerequisites
+
 `UNIVERSAL-RUNTIME-PLAN.md` is the load-bearing capability matrix and staged
 gate. Discovery and exact decomp remain valuable, but execution may not depend
 on recovering historical function boundaries. The universal destination is a

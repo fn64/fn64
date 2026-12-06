@@ -209,6 +209,7 @@ fn covering_triangle_fixture() -> TriangleFixture {
         coverage_times_alpha: false,
         alpha_coverage_select: false,
         is_rect: false,
+        point_sampling: false,
     }
 }
 
@@ -768,10 +769,31 @@ fn raster_params_byte_layout_is_32_bytes_and_pads_two_trailing_reserved_f32() {
     assert_eq!(&bytes[24..32], &[0u8; 8]);
 }
 
+#[test]
+fn framebuffer_snapshot_bounds_follow_scaled_guest_pixels_and_keep_projective_crossings() {
+    let mut fixture = covering_triangle_fixture();
+    fixture.extent = TriangleTargetExtent {
+        width: 512,
+        height: 240,
+    };
+    fixture.raster_params.resolution = [256.0, 120.0];
+    for (vertex, [x, y]) in
+        fixture
+            .vertices
+            .iter_mut()
+            .zip([[66.0, 25.0], [74.0, 25.0], [66.0, 32.0]])
+    {
+        vertex.position = [x, y, 0.5, 1.0];
+    }
+    assert_eq!(framebuffer_snapshot_bounds(&fixture), [128, 49, 21, 16]);
+    fixture.vertices[0].position[3] = -1.0;
+    assert_eq!(framebuffer_snapshot_bounds(&fixture), [0, 0, 512, 240]);
+}
+
 /// Byte-offset proof for `FragmentCombineParams`
 /// (`shaders/triangle_pipeline_fragment.wgsl`'s uniform struct): low/high at
 /// 0..8 (the raw `SetCombine` wire split), `texture_referenced` at 8..12
-/// (SHADE-only-triangle repair), bytes 12..16 (`reserved_zero`) always zero.
+/// (SHADE-only-triangle repair), bytes 12..16 select point filtering and rectangle origin.
 /// Uses the SHADE-passthrough fixture (no texture reference expected) and
 /// the real-textured-differential fixture shape (texture reference
 /// expected) so this test also pins the serialized value, not just its
@@ -779,7 +801,7 @@ fn raster_params_byte_layout_is_32_bytes_and_pads_two_trailing_reserved_f32() {
 #[test]
 fn fragment_combine_params_byte_layout_is_16_bytes_with_low_high_and_texture_referenced_flag() {
     let shade_only = shade_passthrough_combine_params();
-    let shade_only_bytes = fragment_combine_params_bytes(shade_only);
+    let shade_only_bytes = fragment_combine_params_bytes(shade_only, false, false);
     assert_eq!(shade_only_bytes.len(), COMBINE_PARAMS_BYTES as usize);
     assert_eq!(&shade_only_bytes[0..4], &shade_only.low().to_le_bytes());
     assert_eq!(&shade_only_bytes[4..8], &shade_only.high().to_le_bytes());
@@ -792,11 +814,11 @@ fn fragment_combine_params_byte_layout_is_16_bytes_with_low_high_and_texture_ref
     // matching `shade_passthrough_combine_params`'s own doc), so
     // `texture_referenced` must serialize as 1.
     let textured = CombineParams::from_wire(0, 1 << 6);
-    let textured_bytes = fragment_combine_params_bytes(textured);
+    let textured_bytes = fragment_combine_params_bytes(textured, true, true);
     assert_eq!(&textured_bytes[0..4], &textured.low().to_le_bytes());
     assert_eq!(&textured_bytes[4..8], &textured.high().to_le_bytes());
     assert_eq!(&textured_bytes[8..12], &1u32.to_le_bytes());
-    assert_eq!(&textured_bytes[12..16], &[0u8; 4]);
+    assert_eq!(&textured_bytes[12..16], &3u32.to_le_bytes());
 }
 
 /// Byte-offset proof for `FragmentAlphaCompareParams` (alpha-compare
@@ -1236,6 +1258,7 @@ fn admitted_triangle_fixture_assembly_never_panics_and_needs_no_device() {
         coverage_times_alpha: false,
         alpha_coverage_select: false,
         is_rect: false,
+        point_sampling: false,
     };
     assert_eq!(fixture.vertices[0].position, [0.0, 0.0, 0.5, 1.0]);
     assert_eq!(fixture.vertices[1].uv, [1.0, 0.0]);
@@ -1421,7 +1444,7 @@ mod tlut_fixture {
         write_entry(&mut bytes, SIXTEEN_BIT_INDEX, SIXTEEN_BIT_ENTRY);
         write_entry(&mut bytes, SIXTEEN_BIT_LOW_BYTE, SIXTEEN_BIT_LOW_DECOY);
         // The 2x2 tile's three OTHER corners at 16 bits, so the
-        // three-nearest filter's four reads all hit valid bytes. Column 1
+        // every selected filter corner has valid bytes. Column 1
         // of row 0 is bytes 2..4; row 1 (odd) is exchanged, so its two
         // texels live at `8 ^ 4 = 12`..16. Each is given
         // `SIXTEEN_BIT_INDEX` as its own high byte, which makes all four
@@ -2063,6 +2086,210 @@ mod host_gpu_tests {
                 "required host GPU evidence unavailable: typed no-adapter for {:?}",
                 no_adapter.requested()
             ),
+        }
+    }
+
+    #[test]
+    fn required_host_three_nearest_validates_only_its_selected_tmem_corners() {
+        use crate::TextureCellCorner::{LowerLeft, LowerRight, UpperLeft, UpperRight};
+
+        let mut renderer = tlut_renderer();
+        eprintln!(
+            "three-nearest TMEM test on {:?}: {}",
+            renderer.adapter_info().backend,
+            renderer.adapter_info().name
+        );
+        let tile = tlut_fixture::descriptor_sixteen_bit();
+        let size = tlut_fixture::size();
+        let sampler = crate::PreparedTextureSampler::try_new(
+            tile,
+            size,
+            crate::TextureLutMode::Disabled,
+            crate::TextureFilter::Bilinear,
+        )
+        .unwrap();
+        // In a two-texel RGBA16 row with eight-byte stride, odd-row XOR4
+        // places the two bottom texels at physical byte offsets 12 and 14.
+        let corners = [
+            (UpperLeft, 0u16, 0xf801u16),
+            (UpperRight, 2, 0x07c1),
+            (LowerLeft, 12, 0x003f),
+            (LowerRight, 14, 0xffff),
+        ];
+        for (s, t, unused) in [
+            (8, 12, LowerRight),
+            (24, 20, UpperLeft),
+            (8, 24, LowerRight),
+        ] {
+            let request = crate::PointSampleRequest::new(
+                crate::PointSampleCoordinates::new(
+                    crate::TextureCoordinateS10_5::from_raw(s),
+                    crate::TextureCoordinateS10_5::from_raw(t),
+                ),
+                crate::TmemFirstRowParity::Even,
+            );
+            for (missing, _, _) in corners {
+                let mut bytes = std::collections::BTreeMap::new();
+                for (corner, address, color) in corners {
+                    if corner != missing {
+                        let [high, low] = color.to_be_bytes();
+                        bytes.insert(address, high);
+                        bytes.insert(address + 1, low);
+                    }
+                }
+                let source = tlut_fixture::FixtureTmem { bytes };
+                let cpu = sampler.bind(&source).sample(request);
+                let mut fixture = covering_triangle_fixture();
+                fixture.tmem = crate::project_tmem(&source);
+                fixture.tile_binding = TileBindingParams::bound(tile, size);
+                fixture.combine_params = texel0_passthrough_combine_params();
+                for vertex in &mut fixture.vertices {
+                    vertex.uv = [f32::from(s), f32::from(t)];
+                }
+                let output = renderer
+                    .submit_triangle(fixture)
+                    .unwrap()
+                    .complete()
+                    .unwrap();
+                let status = output.tmem_sample_status[pixel_index(1, 1)];
+                if missing == unused {
+                    let expected = cpu.expect("CPU must ignore the unused corner");
+                    assert_eq!(
+                        status, TMEM_SAMPLE_STATUS_OK,
+                        "s={s} t={t} missing={missing:?}"
+                    );
+                    assert_eq!(rgba8_at(&output, 1, 1), expected);
+                } else {
+                    assert!(matches!(
+                        cpu,
+                        Err(crate::TextureSampleError::Cell(crate::TextureCellSampleError::Read {
+                            corner, ..
+                        })) if corner == missing
+                    ));
+                    assert_eq!(
+                        status, TMEM_SAMPLE_STATUS_INVALID_BYTE,
+                        "s={s} t={t} missing={missing:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn required_host_perspective_coordinates_match_cpu_at_integer_boundaries() {
+        use wgpu::util::DeviceExt;
+
+        let mut cases = vec![
+            (164_113_792, 1_074_461_696), // WM2000 T at (172, 154)
+            (115_728_032, 1_074_461_696), // S at the same pixel
+            // For k=5005 the lower midpoint is 5005 - 1/4096.
+            // 2^27*n - (5005*4096 - 1)*w is +4 and -7, respectively.
+            (2_274_773, 14_893_060),
+            (1_144_267, 7_491_577),
+            (5005, 32768),
+            (0, 0),
+            (1, 0),
+            (-1, 0),
+            (0, i32::MIN),
+            (i32::MAX, 1),
+            (i32::MIN, 1),
+            (i32::MIN, i32::MAX),
+        ];
+        // Probe neighboring representable numerators on both sides of the
+        // integer. At powers of two the spacing on the lower side halves.
+        for boundary in [1, 2, 3, 31, 32, 33, 2047, 2048, 2049, 5005, 32767, 32768] {
+            for w in [32_768_i64, 16_777_215, 984_365_440, 1_074_461_696, 1 << 31] {
+                let center = (boundary * w / 32768) as f32;
+                for offset in -3..=3 {
+                    let n = f32::from_bits(center.to_bits().wrapping_add_signed(offset)) as i64;
+                    for sign_n in [-1, 1] {
+                        for sign_w in [-1, 1] {
+                            if let (Ok(n), Ok(w)) =
+                                (i32::try_from(n * sign_n), i32::try_from(w * sign_w))
+                            {
+                                cases.push((n, w));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        cases.sort_unstable();
+        cases.dedup();
+
+        let renderer = tlut_renderer();
+        let device = &renderer.device;
+        let mut source = crate::shader_manifest::compute_triangle_color_wgsl();
+        source.push_str(
+            r#"
+            struct CoordinateCase { n: i32, w: i32, result: i32 }
+            @group(0) @binding(12) var<storage, read_write> coordinates: array<CoordinateCase>;
+            @compute @workgroup_size(64)
+            fn check_coordinates(@builtin(global_invocation_id) id: vec3<u32>) {
+                if id.x < arrayLength(&coordinates) {
+                    let v = coordinates[id.x];
+                    coordinates[id.x].result = perspective_coordinate(v.n, v.w);
+                }
+            }
+            "#,
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("perspective coordinate differential"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("check_coordinates"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let bytes: Vec<_> = cases
+            .iter()
+            .flat_map(|&(n, w)| [n, w, i32::MAX].into_iter().flat_map(i32::to_le_bytes))
+            .collect();
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: buffer.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 12,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups((cases.len() as u32).div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&buffer, 0, &readback, 0, buffer.size());
+        renderer.queue.submit([encoder.finish()]);
+        let output = map_and_read(device, &readback).unwrap();
+        for (&(n, w), row) in cases.iter().zip(output.chunks_exact(12)) {
+            let expected = crate::raw_dpc::triangle_span::texture_coordinates_s10_5(
+                [i64::from(n), 0, i64::from(w)],
+                true,
+            )
+            .0;
+            assert_eq!(
+                i32::from_le_bytes(row[8..12].try_into().unwrap()),
+                i32::from(expected),
+                "numerator={n}, denominator={w}"
+            );
         }
     }
 
@@ -3351,6 +3578,271 @@ mod host_gpu_tests {
                 "depth at ({x},{y}) = {observed_depth}, expected ~0.5 (farther draw must not have written)"
             );
         }
+    }
+
+    #[test]
+    fn required_host_fixture_pages_keep_distinct_draws_when_growing_and_reusing_buffers() {
+        fn corner(x: f32, color: [f32; 4]) -> TriangleFixture {
+            let mut fixture = covering_triangle_fixture();
+            for vertex in &mut fixture.vertices {
+                vertex.position[0] = x + 0.5 * vertex.position[0];
+                vertex.position[1] *= 0.5;
+                vertex.color = color;
+            }
+            fixture
+        }
+
+        let mut renderer = tlut_renderer();
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let initial = renderer
+            .submit_triangle(corner(0.0, red))
+            .unwrap()
+            .complete()
+            .unwrap();
+        assert_eq!(rgba8_at(&initial, 1, 1), [255, 0, 0, 255]);
+
+        let mut fixtures = vec![corner(16.0, red); DRAWS_PER_PAGE + 1];
+        for (left, right, left_rgb, right_rgb) in [
+            (green, blue, [0, 255, 0, 255], [0, 0, 255, 255]),
+            (blue, red, [0, 0, 255, 255], [255, 0, 0, 255]),
+        ] {
+            fixtures[0] = corner(0.0, left);
+            fixtures[DRAWS_PER_PAGE] = corner(4.0, right);
+            let output = renderer
+                .submit_triangles(&fixtures)
+                .unwrap()
+                .complete()
+                .unwrap();
+            assert_eq!(rgba8_at(&output, 1, 1), left_rgb);
+            assert_eq!(rgba8_at(&output, 5, 1), right_rgb);
+            assert_eq!(rgba8_at(&output, 7, 7), [0; 4]);
+        }
+    }
+
+    /// Pool entries persist across fields while slot bind groups are cached,
+    /// so a stale binding would draw an earlier field's TMEM. A renderer kept
+    /// across fields must match a fresh renderer for each field byte for byte.
+    /// The sequence grows the pool and pages, shifts images between slots,
+    /// and outlives the entry lifetime so recycled indices are rebound.
+    #[test]
+    fn required_host_shared_tmem_entries_match_a_fresh_renderer_across_fields() {
+        let tile = tlut_fixture::descriptor_sixteen_bit();
+        let size = tlut_fixture::size();
+        let sampler = crate::PreparedTextureSampler::try_new(
+            tile,
+            size,
+            crate::TextureLutMode::Disabled,
+            crate::TextureFilter::Bilinear,
+        )
+        .unwrap();
+        let request = crate::PointSampleRequest::new(
+            crate::PointSampleCoordinates::new(
+                crate::TextureCoordinateS10_5::from_raw(8),
+                crate::TextureCoordinateS10_5::from_raw(12),
+            ),
+            crate::TmemFirstRowParity::Even,
+        );
+        let source = |color: u16| {
+            let [high, low] = color.to_be_bytes();
+            let bytes = [0u16, 2, 12, 14]
+                .into_iter()
+                .flat_map(|at| [(at, high), (at + 1, low)])
+                .collect();
+            tlut_fixture::FixtureTmem { bytes }
+        };
+        let color_of = |image: u16| ((image + 1) << 6) | 0x3f;
+        let draw = |cell: usize, image: u16| {
+            let (x, y) = ((cell % 4) as f32 * 2.0, (cell / 4) as f32 * 2.0);
+            let mut fixture = covering_triangle_fixture();
+            fixture.tmem = crate::project_tmem(&source(color_of(image)));
+            fixture.tile_binding = TileBindingParams::bound(tile, size);
+            fixture.combine_params = texel0_passthrough_combine_params();
+            fixture.depth_compare_enabled = false;
+            for (vertex, (dx, dy)) in
+                fixture
+                    .vertices
+                    .iter_mut()
+                    .zip([(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)])
+            {
+                vertex.position[0] = x + dx;
+                vertex.position[1] = y + dy;
+                vertex.uv = [8.0, 12.0];
+            }
+            fixture
+        };
+
+        let lifetime = TMEM_ENTRY_LIFETIME_FIELDS as usize;
+        let mut fields: Vec<Vec<(usize, u16)>> = Vec::new();
+        fields.push(
+            (0..DRAWS_PER_PAGE + 2)
+                .map(|i| (i % 16, (i % 3) as u16))
+                .collect(),
+        );
+        fields.push(
+            (0..3 * DRAWS_PER_PAGE)
+                .map(|i| (i % 16, (i % (DRAWS_PER_PAGE + 17)) as u16))
+                .collect(),
+        );
+        for field in 0..lifetime + 4 {
+            let base = if field < 2 { 0 } else { 40 + field as u16 };
+            fields.push(
+                (0..DRAWS_PER_PAGE + field)
+                    .map(|i| ((i + field) % 16, base + ((i / 5 + field) % 6) as u16))
+                    .collect(),
+            );
+        }
+        fields.push(
+            (0..3 * DRAWS_PER_PAGE)
+                .map(|i| (i % 16, 100 + (i % 60) as u16))
+                .collect(),
+        );
+
+        // Slot 1 caches entry 1 and then goes unused while entry 1 is evicted.
+        // The last field recycles entry 1 for a new image in slot 1 and grows
+        // the pool but not the page, so the stale group's key matches while
+        // its buffer is the old one.
+        let mut recycled_under_growth = vec![vec![(0, 0), (1, 1), (2, 1), (3, 0)]];
+        recycled_under_growth.extend(std::iter::repeat_n(vec![(0, 0)], lifetime + 1));
+        recycled_under_growth.push(vec![(0, 0), (1, 2), (2, 3)]);
+
+        for fields in [fields, recycled_under_growth] {
+            let mut persistent = tlut_renderer();
+            for (number, field) in fields.iter().enumerate() {
+                let fixtures: Vec<_> = field
+                    .iter()
+                    .map(|&(cell, image)| draw(cell, image))
+                    .collect();
+                let kept = persistent
+                    .submit_triangles(&fixtures)
+                    .unwrap()
+                    .complete()
+                    .unwrap();
+                let fresh = tlut_renderer()
+                    .submit_triangles(&fixtures)
+                    .unwrap()
+                    .complete()
+                    .unwrap();
+                assert_eq!(kept.color_rgba8, fresh.color_rgba8, "field {number}");
+                assert_eq!(
+                    kept.tmem_sample_status, fresh.tmem_sample_status,
+                    "field {number}"
+                );
+                for cell in 0..16 {
+                    let Some(&(_, image)) = field.iter().rev().find(|(c, _)| *c == cell) else {
+                        continue;
+                    };
+                    let (x, y) = ((cell % 4) as u32 * 2, (cell / 4) as u32 * 2);
+                    let expected = sampler
+                        .bind(&source(color_of(image)))
+                        .sample(request)
+                        .unwrap();
+                    assert_eq!(
+                        rgba8_at(&kept, x, y),
+                        expected,
+                        "field {number} cell {cell}"
+                    );
+                    assert_eq!(
+                        kept.tmem_sample_status[pixel_index(x, y)],
+                        TMEM_SAMPLE_STATUS_OK
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn required_host_field_readback_retains_a_sampling_error_under_a_later_opaque_draw() {
+        let mut renderer = tlut_renderer();
+        let mut invalid = covering_triangle_fixture();
+        invalid.combine_params = texel0_passthrough_combine_params();
+        invalid.alpha_compare_mode = crate::state::AlphaCompare::Threshold;
+        invalid.blend_color = Color4::from_wire(255);
+        let opaque = uniform_yellow_at(0.25);
+        let output = renderer
+            .submit_triangles(&[invalid, opaque])
+            .unwrap()
+            .complete()
+            .unwrap();
+        assert_eq!(rgba8_at(&output, 1, 1), [255, 255, 0, 255]);
+        assert_eq!(
+            output.tmem_sample_status[9],
+            crate::TMEM_SAMPLE_STATUS_NO_TILE_BINDING
+        );
+    }
+
+    #[test]
+    fn required_host_presentation_readback_matches_full_depth_tested_color_and_status() {
+        let mut renderer = tlut_renderer();
+        let near = covering_triangle_fixture();
+        let far = uniform_yellow_at(0.75);
+        let mut invalid = near;
+        invalid.combine_params = texel0_passthrough_combine_params();
+        invalid.tile_binding.bound = 1;
+        invalid.tile_binding.format = 7;
+        invalid.tile_binding.lut_mode = 0;
+        invalid.depth_compare_enabled = false;
+        for (last, expected_status) in [
+            (far, TMEM_SAMPLE_STATUS_OK),
+            (invalid, TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT),
+        ] {
+            let fixtures = [near, last];
+            let full = renderer
+                .submit_triangles(&fixtures)
+                .unwrap()
+                .complete()
+                .unwrap();
+            let (color, status) = renderer
+                .draw_presentation_color_and_status(&fixtures)
+                .unwrap();
+            assert_eq!(color, full.color_rgba8);
+            assert_eq!(status, full.tmem_sample_status);
+            assert_eq!(status[9], expected_status);
+            if expected_status == TMEM_SAMPLE_STATUS_OK {
+                assert_close_rgba8(rgba8_at(&full, 1, 1), expected_interpolated_rgba8(1, 1), 2);
+                assert_eq!(depth_at(&full, 1, 1), 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn required_host_geometry_span_retains_hardware_depth_across_separate_submissions() {
+        let TrianglePipelineDeviceOutcome::Ready(mut renderer) =
+            block_on(UninitializedTrianglePipeline::new(HeadlessBackend::AnyNative).request())
+                .unwrap()
+        else {
+            panic!("host GPU required")
+        };
+        let key = crate::ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(0x2000).unwrap(),
+            crate::ColorTargetExtent::try_new(8, 8).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let seed = [22, 44, 88, 255].repeat(64);
+        renderer.begin_geometry_span(key, EXTENT, &seed);
+        let first = renderer
+            .submit_triangle(covering_triangle_fixture())
+            .unwrap()
+            .complete()
+            .unwrap();
+        let second = renderer
+            .submit_triangle(uniform_yellow_at(0.75))
+            .unwrap()
+            .complete()
+            .unwrap();
+        assert_eq!(rgba8_at(&second, 7, 7), [22, 44, 88, 255]);
+        assert_eq!(rgba8_at(&first, 1, 1), rgba8_at(&second, 1, 1));
+        assert_ne!(rgba8_at(&second, 1, 1), [255, 255, 0, 255]);
+        assert_eq!(depth_at(&second, 1, 1), 0.5);
+        let near = renderer
+            .submit_triangle(uniform_yellow_at(0.25))
+            .unwrap()
+            .complete()
+            .unwrap();
+        assert_eq!(rgba8_at(&near, 1, 1), [255, 255, 0, 255]);
+        assert_eq!(depth_at(&near, 1, 1), 0.25);
     }
 
     /// Pass-case companion (port card §6: "at least one pass case"): a

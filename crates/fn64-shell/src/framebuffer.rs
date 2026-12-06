@@ -57,6 +57,9 @@ enum PresentPixels {
 pub struct PresentPolicy {
     overscan: u32,
     zoom_fill: bool,
+    display_filter: crate::video_config::DisplayFilter,
+    frame_shape: crate::video_config::FrameShape,
+    resolution: crate::video_config::RenderResolution,
 }
 
 /// Why one pump cannot form the same exact framebuffer dependency that a
@@ -176,6 +179,23 @@ impl PresentPolicy {
         Self {
             overscan,
             zoom_fill,
+            display_filter: crate::video_config::DisplayFilter::Sharp,
+            resolution: crate::video_config::RenderResolution::Native,
+            frame_shape: if zoom_fill {
+                crate::video_config::FrameShape::Stretch
+            } else {
+                crate::video_config::FrameShape::Original
+            },
+        }
+    }
+
+    pub fn from_video(video: &crate::video_config::VideoConfig) -> Self {
+        Self {
+            overscan: video.overscan,
+            zoom_fill: video.zoom_fill,
+            display_filter: video.display_filter,
+            frame_shape: video.frame_shape(),
+            resolution: video.game_resolution(),
         }
     }
 
@@ -239,6 +259,10 @@ pub struct PresentCacheStats {
     pub dependency_samples: u64,
     pub dependency_bytes: u64,
     pub logical_digest: u64,
+    pub skipped_presents: u64,
+    pub post_vi_checks: u64,
+    pub post_vi_matches: u64,
+    pub post_vi_suppressed: u64,
 }
 
 #[derive(Debug)]
@@ -258,6 +282,9 @@ pub struct PresentCache {
     generation: u64,
     policy: Option<PresentPolicy>,
     last: Option<CachedPresent>,
+    /// The shell's current cropped RGBA is the plain field actually queued
+    /// on this surface. Every redraw invalidates this before rewriting RGBA.
+    post_vi_submitted: bool,
     stats: PresentCacheStats,
 }
 
@@ -270,6 +297,7 @@ impl PresentCache {
     }
 
     pub fn invalidate(&mut self) {
+        self.post_vi_submitted = false;
         self.generation = self
             .generation
             .checked_add(1)
@@ -358,6 +386,7 @@ impl PresentCache {
     }
 
     pub fn record_success(&mut self, dependency: PresentDependency) {
+        self.post_vi_submitted = false;
         self.stats.successful_presents = self.stats.successful_presents.saturating_add(1);
         self.last = Some(CachedPresent {
             generation: self.generation,
@@ -368,6 +397,50 @@ impl PresentCache {
     pub fn record_failure(&mut self) {
         self.stats.failed_presents = self.stats.failed_presents.saturating_add(1);
         self.invalidate();
+    }
+
+    pub fn record_skipped(&mut self) {
+        self.stats.skipped_presents += 1;
+        self.invalidate();
+    }
+
+    /// The surface consumed an image other than the current cropped native RGBA.
+    pub fn record_uncacheable_submission(&mut self) {
+        self.stats.successful_presents += 1;
+        self.invalidate();
+    }
+
+    pub fn record_post_vi_submission(&mut self, policy: PresentPolicy) {
+        self.synchronize_policy(policy);
+        self.last = None;
+        self.post_vi_submitted = true;
+        self.stats.successful_presents += 1;
+    }
+
+    pub fn compare_post_vi(
+        &mut self,
+        field: &fn64_render::PresentedPostViField,
+        policy: PresentPolicy,
+        size: (usize, usize),
+        submitted_rgba: &[u8],
+        mode: PresentCacheMode,
+    ) -> bool {
+        self.stats.post_vi_checks += 1;
+        let stride = field.width() as usize;
+        let width = crate::present_policy::presented_width(stride, policy.overscan() as usize);
+        let height = field.height() as usize;
+        let matches = self.post_vi_submitted
+            && self.policy == Some(policy)
+            && size == (width, height)
+            && submitted_rgba.len() == width * height * 4
+            && field
+                .rgba8()
+                .chunks_exact(stride * 4)
+                .zip(submitted_rgba.chunks_exact(width * 4))
+                .all(|(source, last)| &source[..last.len()] == last);
+        self.stats.post_vi_matches += u64::from(matches);
+        self.stats.post_vi_suppressed += u64::from(mode.suppresses_redraw(matches));
+        matches
     }
 
     pub fn stats(&self) -> PresentCacheStats {
@@ -762,19 +835,67 @@ mod tests {
             ),
             ..Default::default()
         };
-        let field = fn64_render::PresentedPostViField::rgba8888(
-            presentation,
-            3,
-            2,
-            (0_u8..24).collect(),
-        )
-        .unwrap();
+        let field =
+            fn64_render::PresentedPostViField::rgba8888(presentation, 3, 2, (0_u8..24).collect())
+                .unwrap();
         let mut cropped = vec![0; 2 * 2 * 4];
         copy_presented_post_vi_field(&field, 2, 2, &mut cropped);
         assert_eq!(
             cropped,
             [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19]
         );
+    }
+
+    #[test]
+    fn post_vi_reuse_requires_an_actual_submit_and_equal_visible_output() {
+        let mut words = [0_u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+        words[0] = 2;
+        words[2] = 3;
+        words[9] = 3;
+        words[10] = 4;
+        let presentation = fn64_render::ViPresentation {
+            scanout: fn64_render::ViScanoutState::Registers(
+                fn64_render::ViScanoutRegisters::from_words(words),
+            ),
+            ..Default::default()
+        };
+        let field = |pixels| {
+            fn64_render::PresentedPostViField::rgba8888(presentation, 3, 2, pixels).unwrap()
+        };
+        let original: Vec<u8> = (0..24).collect();
+        let mut rgba = vec![0; 16];
+        copy_presented_post_vi_field(&field(original.clone()), 2, 2, &mut rgba);
+        let mut cache = PresentCache::default();
+        let policy = PresentPolicy::new(1, false);
+        let same = |cache: &mut PresentCache, field: &fn64_render::PresentedPostViField| {
+            cache.compare_post_vi(field, policy, (2, 2), &rgba, PresentCacheMode::Suppress)
+        };
+        assert!(!same(&mut cache, &field(original.clone())));
+        cache.record_post_vi_submission(policy);
+        assert!(same(&mut cache, &field(original.clone())));
+        let mut crop_only = original.clone();
+        crop_only[20] ^= 1;
+        assert!(same(&mut cache, &field(crop_only)));
+        let mut changed_visible = original.clone();
+        changed_visible[12] ^= 1;
+        assert!(!same(&mut cache, &field(changed_visible)));
+        assert!(!cache.compare_post_vi(
+            &field(original.clone()),
+            policy,
+            (1, 4),
+            &rgba,
+            PresentCacheMode::Suppress
+        ));
+        cache.record_skipped();
+        assert!(!same(&mut cache, &field(original.clone())));
+        cache.record_post_vi_submission(policy);
+        let submitted = cache.stats.successful_presents;
+        cache.record_uncacheable_submission();
+        assert_eq!(cache.stats.successful_presents, submitted + 1);
+        assert!(!same(&mut cache, &field(original.clone())));
+        cache.record_post_vi_submission(policy);
+        cache.synchronize_policy(PresentPolicy::new(1, true));
+        assert!(!same(&mut cache, &field(original)));
     }
 
     #[test]
@@ -1050,6 +1171,19 @@ mod tests {
 
         install_test_present(&mut cache, &rdram);
         cache.synchronize_policy(PresentPolicy::new(2, true));
+        assert!(!cache.is_current(&rdram, 0, 8, 8, 2, false));
+    }
+
+    #[test]
+    fn changing_display_filter_redraws_the_same_guest_field() {
+        let rdram = vec![0x5a; 64];
+        let mut cache = PresentCache::default();
+        let mut video = crate::video_config::VideoConfig::default();
+        cache.synchronize_policy(PresentPolicy::from_video(&video));
+        install_test_present(&mut cache, &rdram);
+        assert!(cache.is_current(&rdram, 0, 8, 8, 2, false));
+        video.display_filter = crate::video_config::DisplayFilter::Smooth;
+        cache.synchronize_policy(PresentPolicy::from_video(&video));
         assert!(!cache.is_current(&rdram, 0, 8, 8, 2, false));
     }
 

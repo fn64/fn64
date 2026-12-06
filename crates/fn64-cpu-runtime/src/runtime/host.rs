@@ -24,26 +24,61 @@ pub const RDRAM_VBASE: u64 = 0xFFFF_FFFF_8000_0000;
 /// by the guest is invisible to `FN64_WATCH_WRITE` -- which is how a run was
 /// read as "only two writes touch this address" when a guest store was in
 /// fact zeroing it. Same env var, so one setting covers both seams.
-pub(super) fn watch_guest_store(physical: u32, len: u32, value: u64, kind: &str) {
-    use std::sync::OnceLock;
-    static WATCH: OnceLock<Option<u32>> = OnceLock::new();
-    let watch = *WATCH.get_or_init(|| {
-        std::env::var("FN64_WATCH_WRITE").ok().and_then(|value| {
-            let value = value.trim().trim_start_matches("0x");
-            u32::from_str_radix(value, 16).ok()
-        })
-    });
-    let Some(watch) = watch else { return };
-    if physical <= watch && watch < physical.saturating_add(len) {
-        eprintln!(
-            "[watch-guest] {kind} [{physical:#010x},+{len:#x}) covers {watch:#010x} value={value:#x}"
-        );
-        if std::env::var_os("FN64_WATCH_WRITE_BACKTRACE").is_some() {
-            let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-            for line in backtrace.lines() {
-                eprintln!("[watch-guest-bt {kind}@{physical:#010x}] {line}");
-            }
+#[cold]
+#[inline(never)]
+fn watch_guest_store_hit(physical: u32, len: u32, value: u64, kind: &str, watch: u32) {
+    eprintln!(
+        "[watch-guest] {kind} [{physical:#010x},+{len:#x}) covers {watch:#010x} value={value:#x}"
+    );
+    if std::env::var_os("FN64_WATCH_WRITE_BACKTRACE").is_some() {
+        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+        for line in backtrace.lines() {
+            eprintln!("[watch-guest-bt {kind}@{physical:#010x}] {line}");
         }
+    }
+}
+
+const WATCH_UNINIT: u64 = 0;
+const WATCH_DISABLED: u64 = 1;
+const WATCH_ACTIVE_BIT: u64 = 1 << 32;
+
+static WATCH_FAST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(WATCH_UNINIT);
+
+#[cold]
+#[inline(never)]
+fn watch_guest_store_slow(state: u64, physical: u32, len: u32, value: u64, kind: &str) {
+    let resolved = if state == WATCH_UNINIT {
+        use std::sync::OnceLock;
+        static WATCH: OnceLock<Option<u32>> = OnceLock::new();
+        let watch = *WATCH.get_or_init(|| {
+            std::env::var("FN64_WATCH_WRITE").ok().and_then(|value| {
+                let value = value.trim().trim_start_matches("0x");
+                u32::from_str_radix(value, 16).ok()
+            })
+        });
+        let encoded = match watch {
+            Some(addr) => WATCH_ACTIVE_BIT | u64::from(addr),
+            None => WATCH_DISABLED,
+        };
+        WATCH_FAST.store(encoded, std::sync::atomic::Ordering::Relaxed);
+        encoded
+    } else {
+        state
+    };
+    if (resolved & WATCH_ACTIVE_BIT) != 0 {
+        let watch = resolved as u32;
+        if physical <= watch && watch < physical.saturating_add(len) {
+            watch_guest_store_hit(physical, len, value, kind, watch);
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn watch_guest_store(physical: u32, len: u32, value: u64, kind: &str) {
+    let state = WATCH_FAST.load(std::sync::atomic::Ordering::Relaxed);
+    if state != WATCH_DISABLED {
+        watch_guest_store_slow(state, physical, len, value, kind);
     }
 }
 
@@ -261,6 +296,66 @@ pub const FUNCTION_ENTRY_OBSERVATION_SCHEMA: FunctionEntryObservationSchema =
 /// instruction executes.
 pub type FunctionEntryObserver = fn(TranslatedFunctionIdentity);
 
+struct GuestWriteState {
+    write_observer: Option<WriteObserver>,
+    boundary_observer: Option<GuestWriteBoundaryObserver>,
+    session: u32,
+    epoch: u32,
+    page_epochs: Box<[u32; RDRAM_LEN / 4096]>,
+}
+
+impl GuestWriteState {
+    fn new() -> Self {
+        Self {
+            write_observer: None,
+            boundary_observer: None,
+            session: 0,
+            epoch: 0,
+            page_epochs: vec![0u32; RDRAM_LEN / 4096]
+                .into_boxed_slice()
+                .try_into()
+                .expect("RDRAM page epoch table length"),
+        }
+    }
+
+    #[inline]
+    fn mark_single_page(&mut self, offset: u32) {
+        let next = self
+            .epoch
+            .checked_add(1)
+            .expect("guest-write epoch overflow");
+        self.epoch = next;
+        let page = (offset as usize) >> 12;
+        if let Some(slot) = self.page_epochs.get_mut(page) {
+            *slot = next;
+        }
+    }
+
+    #[inline]
+    fn mark_pages(&mut self, offset: u32, len: u32) {
+        let next = self
+            .epoch
+            .checked_add(1)
+            .expect("guest-write epoch overflow");
+        self.epoch = next;
+        let start = (offset as usize) >> 12;
+        let end = (offset as usize)
+            .saturating_add(len as usize)
+            .saturating_sub(1)
+            >> 12;
+        if start == end {
+            if let Some(slot) = self.page_epochs.get_mut(start) {
+                *slot = next;
+            }
+        } else {
+            let last = end.min(self.page_epochs.len() - 1);
+            for slot in &mut self.page_epochs[start..=last] {
+                *slot = next;
+            }
+        }
+    }
+}
+
 thread_local! {
     /// Recompiled execution is single-threaded by design (`docs/DESIGN.md` section
     /// 2), so the override belongs to the executing host thread. A
@@ -281,16 +376,9 @@ thread_local! {
     static MMIO_WRITE: std::cell::Cell<Option<MmioWrite>> = const {
         std::cell::Cell::new(None)
     };
-    static WRITE_OBSERVER: std::cell::Cell<Option<WriteObserver>> = const {
-        std::cell::Cell::new(None)
-    };
     static READ_OBSERVER: std::cell::Cell<Option<ReadObserver>> = const {
         std::cell::Cell::new(None)
     };
-    static GUEST_WRITE_BOUNDARY_OBSERVER:
-        std::cell::Cell<Option<GuestWriteBoundaryObserver>> = const {
-            std::cell::Cell::new(None)
-        };
     static EXECUTABLE_WRITE_BOUNDARY: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
@@ -300,10 +388,8 @@ thread_local! {
     static FUNCTION_ENTRY_OBSERVER: std::cell::Cell<Option<FunctionEntryObserver>> = const {
         std::cell::Cell::new(None)
     };
-    static GUEST_WRITE_SESSION: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static GUEST_WRITE_EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static GUEST_WRITE_PAGE_EPOCHS: std::cell::RefCell<Vec<u32>> =
-        std::cell::RefCell::new(vec![0; RDRAM_LEN / 4096]);
+    static GUEST_WRITE_STATE: std::cell::RefCell<GuestWriteState> =
+        std::cell::RefCell::new(GuestWriteState::new());
 }
 
 /// Install (or clear) the current thread's host-function resolver, returning
@@ -411,7 +497,7 @@ pub fn set_mmio_hooks(
 }
 
 pub fn set_write_observer(observer: Option<WriteObserver>) -> Option<WriteObserver> {
-    WRITE_OBSERVER.with(|slot| slot.replace(observer))
+    GUEST_WRITE_STATE.with(|state| std::mem::replace(&mut state.borrow_mut().write_observer, observer))
 }
 
 /// Install (or clear) the current thread's checked arbitrary-PC data-load
@@ -428,41 +514,16 @@ pub fn set_guest_write_boundary_observer(
     observer: Option<GuestWriteBoundaryObserver>,
 ) -> Option<GuestWriteBoundaryObserver> {
     EXECUTABLE_WRITE_BOUNDARY.with(|pending| pending.set(false));
-    GUEST_WRITE_SESSION.with(|session| {
-        let next = session
-            .get()
+    GUEST_WRITE_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.session = state
+            .session
             .checked_add(1)
             .expect("guest-write session overflow");
-        session.set(next);
-    });
-    GUEST_WRITE_EPOCH.with(|epoch| epoch.set(0));
-    GUEST_WRITE_PAGE_EPOCHS.with(|epochs| epochs.borrow_mut().fill(0));
-    GUEST_WRITE_BOUNDARY_OBSERVER.with(|slot| slot.replace(observer))
-}
-
-fn mark_guest_write_pages(offset: u32, len: u32) {
-    if len == 0 {
-        return;
-    }
-    let start = offset as usize / 4096;
-    let end = (offset as usize)
-        .saturating_add(len as usize)
-        .saturating_sub(1)
-        / 4096;
-    let epoch = GUEST_WRITE_EPOCH.with(|epoch| {
-        let next = epoch
-            .get()
-            .checked_add(1)
-            .expect("guest-write epoch overflow");
-        epoch.set(next);
-        next
-    });
-    GUEST_WRITE_PAGE_EPOCHS.with(|epochs| {
-        let mut epochs = epochs.borrow_mut();
-        for page in start..=end.min(epochs.len().saturating_sub(1)) {
-            epochs[page] = epoch;
-        }
-    });
+        state.epoch = 0;
+        state.page_epochs.fill(0);
+        std::mem::replace(&mut state.boundary_observer, observer)
+    })
 }
 
 /// Session-qualified last-write token for a physical RDRAM range. A caller
@@ -475,13 +536,19 @@ pub fn guest_write_token(offset: u32, len: u32) -> u64 {
         .and_then(|end| end.checked_sub(1))
         .expect("guest-write token range overflow")
         / 4096;
-    let page_epoch = GUEST_WRITE_PAGE_EPOCHS.with(|epochs| {
-        let epochs = epochs.borrow();
-        assert!(end < epochs.len(), "guest-write token range exceeds RDRAM");
-        epochs[start..=end].iter().copied().max().unwrap_or(0)
-    });
-    let session = GUEST_WRITE_SESSION.with(std::cell::Cell::get);
-    (u64::from(session) << 32) | u64::from(page_epoch)
+    GUEST_WRITE_STATE.with(|state| {
+        let state = state.borrow();
+        assert!(
+            end < state.page_epochs.len(),
+            "guest-write token range exceeds RDRAM"
+        );
+        let page_epoch = state.page_epochs[start..=end]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        (u64::from(state.session) << 32) | u64::from(page_epoch)
+    })
 }
 
 /// Consume one post-store executable invalidation request.
@@ -549,26 +616,74 @@ pub fn trap_unsupported(context: impl Into<String>) -> ! {
     panic!("{context}")
 }
 
+#[inline]
+fn dispatch_write_observers(
+    write_observer: Option<WriteObserver>,
+    boundary_observer: Option<GuestWriteBoundaryObserver>,
+    event: GuestWriteEvent,
+) {
+    if let Some(observer) = write_observer {
+        observer(event);
+    }
+    if let Some(observer) = boundary_observer {
+        if observer(event) == GuestWriteBoundary::ExecutableChanged {
+            // Closes the exact interleaving `generation-A store commits -> A
+            // executes a later translated instruction -> host retires A`.
+            // The runner consumes this only after the current instruction, or
+            // after the complete branch/delay pair when the store is its slot.
+            EXECUTABLE_WRITE_BOUNDARY.with(|pending| pending.set(true));
+        }
+    }
+}
+
+/// Fast post-commit path for an aligned 1/2/4/8-byte CPU store inside physical
+/// RDRAM (`offset < RDRAM_LEN`), which cannot span two 4 KiB pages.
+#[inline]
+fn notify_cpu_instruction_store_aligned(offset: u32, len: u32) {
+    let (write_observer, boundary_observer) = GUEST_WRITE_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.mark_single_page(offset);
+        (state.write_observer, state.boundary_observer)
+    });
+    if write_observer.is_some() || boundary_observer.is_some() {
+        dispatch_write_observers(
+            write_observer,
+            boundary_observer,
+            GuestWriteEvent::Range {
+                channel: WriterChannel::CpuInstructionStore,
+                physical_offset: offset,
+                len,
+            },
+        );
+    }
+}
+
 /// Common post-commit implementation. It stays private so external producers
 /// must choose one of the exact channel-specific gateways below.
+#[inline]
 fn notify_attributed_guest_write(channel: WriterChannel, offset: u32, len: u32) {
     if len != 0 {
-        mark_guest_write_pages(offset, len);
-        let event = GuestWriteEvent::Range {
-            channel,
-            physical_offset: offset,
-            len,
-        };
-        WRITE_OBSERVER.with(|slot| {
-            if let Some(observer) = slot.get() {
-                observer(event);
-            }
+        let (write_observer, boundary_observer) = GUEST_WRITE_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.mark_pages(offset, len);
+            (state.write_observer, state.boundary_observer)
         });
-        request_guest_write_boundary(event);
+        if write_observer.is_some() || boundary_observer.is_some() {
+            dispatch_write_observers(
+                write_observer,
+                boundary_observer,
+                GuestWriteEvent::Range {
+                    channel,
+                    physical_offset: offset,
+                    len,
+                },
+            );
+        }
     }
 }
 
 /// Report a generated-C or other externally adapted CPU instruction store.
+#[inline]
 pub fn notify_cpu_instruction_store(offset: u32, len: u32) {
     notify_attributed_guest_write(WriterChannel::CpuInstructionStore, offset, len);
 }
@@ -602,35 +717,24 @@ pub fn notify_bootstrap_or_import_write(offset: u32, len: u32) {
 }
 
 /// Notify one aligned CPU halfword store after the visible bytes commit.
-fn notify_cpu_instruction_store16(logical_offset: u32, value: u16) {
-    mark_guest_write_pages(logical_offset, 2);
-    let event = GuestWriteEvent::NonRdpWrite16 {
-        channel: WriterChannel::CpuInstructionStore,
-        logical_offset,
-        value,
-    };
-    WRITE_OBSERVER.with(|slot| {
-        if let Some(observer) = slot.get() {
-            observer(event);
-        }
-    });
-    request_guest_write_boundary(event);
-}
-
 #[inline]
-fn request_guest_write_boundary(event: GuestWriteEvent) {
-    GUEST_WRITE_BOUNDARY_OBSERVER.with(|slot| {
-        if slot
-            .get()
-            .is_some_and(|observer| observer(event) == GuestWriteBoundary::ExecutableChanged)
-        {
-            // Closes the exact interleaving `generation-A store commits -> A
-            // executes a later translated instruction -> host retires A`.
-            // The runner consumes this only after the current instruction, or
-            // after the complete branch/delay pair when the store is its slot.
-            EXECUTABLE_WRITE_BOUNDARY.with(|pending| pending.set(true));
-        }
+fn notify_cpu_instruction_store16(logical_offset: u32, value: u16) {
+    let (write_observer, boundary_observer) = GUEST_WRITE_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.mark_single_page(logical_offset);
+        (state.write_observer, state.boundary_observer)
     });
+    if write_observer.is_some() || boundary_observer.is_some() {
+        dispatch_write_observers(
+            write_observer,
+            boundary_observer,
+            GuestWriteEvent::NonRdpWrite16 {
+                channel: WriterChannel::CpuInstructionStore,
+                logical_offset,
+                value,
+            },
+        );
+    }
 }
 
 /// Yield the active emulated thread at an unconditional branch-to-self.
@@ -802,6 +906,13 @@ impl<'a> Rdram<'a> {
 
     #[inline]
     fn write_mmio_word(vaddr: u64, value: u32) -> bool {
+        // Canonical KSEG0/KSEG1 RDRAM (`physical < RDRAM_LEN`) is never an MMIO
+        // register; fast-rejecting it avoids a TLS lookup and indirect MMIO hook
+        // call on every guest store while preserving both KSEG0 and KSEG1 PIF RAM
+        // (`0x1FC0_07C0..0x1FC0_0800`) and all RCP device windows.
+        if Self::physical_rdram_offset(vaddr).is_some() {
+            return false;
+        }
         MMIO_WRITE.with(|slot| slot.get().is_some_and(|write| write(vaddr, value)))
     }
 
@@ -910,17 +1021,9 @@ impl<'a> Rdram<'a> {
 
     // --- Aligned loads ---
 
-    /// Load a sign-extended word. Returns the `i32` the caller sign-extends
-    /// into a GPR.
-    ///
-    /// Perf: read the 4 bytes as ONE slice range (`self.mem[p..p+4]`) rather
-    /// than four `self.mem[p+i]` indexes. The range form does a SINGLE bounds
-    /// check and lets the compiler emit one aligned 32-bit load; the byte-at-
-    /// a-time form did 4 bounds checks + a byte-assemble in the hot loop
-    /// (millions of accesses in collision init). Same value, safe indexing,
-    /// still `#![forbid(unsafe_code)]`.
-    #[inline]
-    pub fn load_w(&self, vaddr: u64) -> i32 {
+    #[cold]
+    #[inline(never)]
+    fn load_w_slow(&self, vaddr: u64) -> i32 {
         assert_eq!(vaddr & 3, 0, "unaligned LW at {vaddr:#018x}");
         if let Some(value) = Self::read_mmio_word(vaddr) {
             return value as i32;
@@ -928,9 +1031,28 @@ impl<'a> Rdram<'a> {
         self.load_backed_word(vaddr)
     }
 
-    /// Load a sign-extended halfword (byte offset XOR 2).
-    #[inline]
-    pub fn load_h(&self, vaddr: u64) -> i16 {
+    /// Load a sign-extended word. Returns the `i32` the caller sign-extends
+    /// into a GPR.
+    ///
+    /// Perf: fast-path sign-extended KSEG0 physical RDRAM (`RDRAM_VBASE..+RDRAM_LEN`),
+    /// which is disjoint from all MMIO windows (`0xA000_0000..0xC000_0000` and PIF),
+    /// and outline all non-KSEG0/MMIO/fault paths as cold so callers inline the
+    /// common load without spilling registers.
+    #[inline(always)]
+    pub fn load_w(&self, vaddr: u64) -> i32 {
+        let off = vaddr.wrapping_sub(RDRAM_VBASE);
+        if (off & 3) == 0 && off < RDRAM_LEN as u64 {
+            let p = off as usize;
+            if let Some(bytes) = self.mem.get(p..p + 4) {
+                return i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            }
+        }
+        self.load_w_slow(vaddr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_h_slow(&self, vaddr: u64) -> i16 {
         assert_eq!(vaddr & 1, 0, "unaligned LH at {vaddr:#018x}");
         if let Some(value) = Self::read_mmio_lane(vaddr, 2) {
             return value as i16;
@@ -939,15 +1061,28 @@ impl<'a> Rdram<'a> {
         i16::from_ne_bytes(self.mem[p..p + 2].try_into().unwrap())
     }
 
+    /// Load a sign-extended halfword (byte offset XOR 2).
+    #[inline(always)]
+    pub fn load_h(&self, vaddr: u64) -> i16 {
+        let off = vaddr.wrapping_sub(RDRAM_VBASE);
+        if (off & 1) == 0 && off < RDRAM_LEN as u64 {
+            let p = (off as usize) ^ 2;
+            if let Some(bytes) = self.mem.get(p..p + 2) {
+                return i16::from_ne_bytes([bytes[0], bytes[1]]);
+            }
+        }
+        self.load_h_slow(vaddr)
+    }
+
     /// Load a zero-extended halfword (byte offset XOR 2).
-    #[inline]
+    #[inline(always)]
     pub fn load_hu(&self, vaddr: u64) -> u16 {
         self.load_h(vaddr) as u16
     }
 
-    /// Load a sign-extended byte (byte offset XOR 3).
-    #[inline]
-    pub fn load_b(&self, vaddr: u64) -> i8 {
+    #[cold]
+    #[inline(never)]
+    fn load_b_slow(&self, vaddr: u64) -> i8 {
         if let Some(value) = Self::read_mmio_lane(vaddr, 1) {
             return value as i8;
         }
@@ -955,14 +1090,40 @@ impl<'a> Rdram<'a> {
         self.mem[p] as i8
     }
 
-    /// Load a zero-extended byte (byte offset XOR 3).
-    #[inline]
-    pub fn load_bu(&self, vaddr: u64) -> u8 {
+    /// Load a sign-extended byte (byte offset XOR 3).
+    #[inline(always)]
+    pub fn load_b(&self, vaddr: u64) -> i8 {
+        let off = vaddr.wrapping_sub(RDRAM_VBASE);
+        if off < RDRAM_LEN as u64 {
+            let p = (off as usize) ^ 3;
+            if let Some(&byte) = self.mem.get(p) {
+                return byte as i8;
+            }
+        }
+        self.load_b_slow(vaddr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn load_bu_slow(&self, vaddr: u64) -> u8 {
         if let Some(value) = Self::read_mmio_lane(vaddr, 1) {
             return value as u8;
         }
         let p = Self::backing_offset(vaddr) ^ 3;
         self.mem[p]
+    }
+
+    /// Load a zero-extended byte (byte offset XOR 3).
+    #[inline(always)]
+    pub fn load_bu(&self, vaddr: u64) -> u8 {
+        let off = vaddr.wrapping_sub(RDRAM_VBASE);
+        if off < RDRAM_LEN as u64 {
+            let p = (off as usize) ^ 3;
+            if let Some(&byte) = self.mem.get(p) {
+                return byte;
+            }
+        }
+        self.load_bu_slow(vaddr)
     }
 
     /// Read one explicitly admitted physical RDRAM byte without reconstructing
@@ -999,9 +1160,9 @@ impl<'a> Rdram<'a> {
 
     // --- Aligned stores ---
 
-    /// Store the low word of `val`.
-    #[inline]
-    pub fn store_w(&mut self, vaddr: u64, val: u32) {
+    #[cold]
+    #[inline(never)]
+    fn store_w_slow(&mut self, vaddr: u64, val: u32) {
         assert_eq!(vaddr & 3, 0, "unaligned SW at {vaddr:#018x}");
         if Self::write_mmio_word(vaddr, val) {
             return;
@@ -1009,9 +1170,25 @@ impl<'a> Rdram<'a> {
         self.store_backed_word(vaddr, val);
     }
 
-    /// Store the low halfword of `val` (byte offset XOR 2).
+    /// Store the low word of `val`.
     #[inline]
-    pub fn store_h(&mut self, vaddr: u64, val: u16) {
+    pub fn store_w(&mut self, vaddr: u64, val: u32) {
+        let off = vaddr.wrapping_sub(RDRAM_VBASE);
+        if (off & 3) == 0 && off < RDRAM_LEN as u64 {
+            let p = off as usize;
+            if let Some(dst) = self.mem.get_mut(p..p + 4) {
+                dst.copy_from_slice(&val.to_ne_bytes());
+                watch_guest_store(off as u32, 4, u64::from(val), "store_backed_word");
+                notify_cpu_instruction_store_aligned(off as u32, 4);
+                return;
+            }
+        }
+        self.store_w_slow(vaddr, val);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn store_h_slow(&mut self, vaddr: u64, val: u16) {
         assert_eq!(vaddr & 1, 0, "unaligned SH at {vaddr:#018x}");
         if Self::write_mmio_lane(vaddr, 2, u32::from(val)) {
             return;
@@ -1024,9 +1201,25 @@ impl<'a> Rdram<'a> {
         }
     }
 
-    /// Store the low byte of `val` (byte offset XOR 3).
+    /// Store the low halfword of `val` (byte offset XOR 2).
     #[inline]
-    pub fn store_b(&mut self, vaddr: u64, val: u8) {
+    pub fn store_h(&mut self, vaddr: u64, val: u16) {
+        let off = vaddr.wrapping_sub(RDRAM_VBASE);
+        if (off & 1) == 0 && off < RDRAM_LEN as u64 {
+            let p = (off as usize) ^ 2;
+            if let Some(dst) = self.mem.get_mut(p..p + 2) {
+                dst.copy_from_slice(&val.to_ne_bytes());
+                watch_guest_store(off as u32, 2, u64::from(val), "store_h");
+                notify_cpu_instruction_store16(off as u32, val);
+                return;
+            }
+        }
+        self.store_h_slow(vaddr, val);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn store_b_slow(&mut self, vaddr: u64, val: u8) {
         if Self::write_mmio_lane(vaddr, 1, u32::from(val)) {
             return;
         }
@@ -1034,8 +1227,24 @@ impl<'a> Rdram<'a> {
         self.mem[p] = val;
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
             watch_guest_store(offset, 1, u64::from(val), "store_b");
-            notify_cpu_instruction_store(offset, 1);
+            notify_cpu_instruction_store_aligned(offset, 1);
         }
+    }
+
+    /// Store the low byte of `val` (byte offset XOR 3).
+    #[inline]
+    pub fn store_b(&mut self, vaddr: u64, val: u8) {
+        let off = vaddr.wrapping_sub(RDRAM_VBASE);
+        if off < RDRAM_LEN as u64 {
+            let p = (off as usize) ^ 3;
+            if let Some(dst) = self.mem.get_mut(p) {
+                *dst = val;
+                watch_guest_store(off as u32, 1, u64::from(val), "store_b");
+                notify_cpu_instruction_store_aligned(off as u32, 1);
+                return;
+            }
+        }
+        self.store_b_slow(vaddr, val);
     }
 
     // --- Unaligned word loads/stores (LWL/LWR/SWL/SWR) ---
@@ -1113,10 +1322,9 @@ impl<'a> Rdram<'a> {
     // (`load_w`/`store_w`) with no sub-word swizzle. Logically, the high guest
     // word remains at `vaddr+0` and the low guest word at `vaddr+4`.
 
-    /// Load a 64-bit doubleword: `(hi_word << 32) | lo_word` where `hi_word` is
-    /// at `vaddr+0` and `lo_word` at `vaddr+4`.
-    #[inline]
-    pub fn load_d(&self, vaddr: u64) -> u64 {
+    #[cold]
+    #[inline(never)]
+    fn load_d_slow(&self, vaddr: u64) -> u64 {
         Self::reject_unsupported_mmio_width(vaddr, 8, false);
         assert_eq!(vaddr & 7, 0, "unaligned LD at {vaddr:#018x}");
         let hi = self.load_w(vaddr) as u32 as u64;
@@ -1124,10 +1332,25 @@ impl<'a> Rdram<'a> {
         (hi << 32) | lo
     }
 
-    /// Store a 64-bit doubleword: the high word to `vaddr+0`, the low word to
-    /// `vaddr+4`, followed by one post-commit eight-byte write range.
-    #[inline]
-    pub fn store_d(&mut self, vaddr: u64, val: u64) {
+    /// Load a 64-bit doubleword: `(hi_word << 32) | lo_word` where `hi_word` is
+    /// at `vaddr+0` and `lo_word` at `vaddr+4`.
+    #[inline(always)]
+    pub fn load_d(&self, vaddr: u64) -> u64 {
+        let off = vaddr.wrapping_sub(RDRAM_VBASE);
+        if (off & 7) == 0 && off < RDRAM_LEN as u64 {
+            let p = off as usize;
+            if let Some(bytes) = self.mem.get(p..p + 8) {
+                let hi = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+                let lo = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as u64;
+                return (hi << 32) | lo;
+            }
+        }
+        self.load_d_slow(vaddr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn store_d_slow(&mut self, vaddr: u64, val: u64) {
         Self::reject_unsupported_mmio_width(vaddr, 8, true);
         assert_eq!(vaddr & 7, 0, "unaligned SD at {vaddr:#018x}");
         if let Some(offset) = Self::physical_rdram_offset(vaddr) {
@@ -1138,11 +1361,29 @@ impl<'a> Rdram<'a> {
             self.mem[low..low + 4].copy_from_slice(&(val as u32).to_ne_bytes());
             self.mem[high..high + 4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
             watch_guest_store(offset, 8, val, "store_d");
-            notify_cpu_instruction_store(offset, 8);
+            notify_cpu_instruction_store_aligned(offset, 8);
         } else {
             self.store_w(vaddr.wrapping_add(4), val as u32);
             self.store_w(vaddr, (val >> 32) as u32);
         }
+    }
+
+    /// Store a 64-bit doubleword: the high word to `vaddr+0`, the low word to
+    /// `vaddr+4`, followed by one post-commit eight-byte write range.
+    #[inline]
+    pub fn store_d(&mut self, vaddr: u64, val: u64) {
+        let off = vaddr.wrapping_sub(RDRAM_VBASE);
+        if (off & 7) == 0 && off < RDRAM_LEN as u64 {
+            let p = off as usize;
+            if let Some(dst) = self.mem.get_mut(p..p + 8) {
+                dst[4..8].copy_from_slice(&(val as u32).to_ne_bytes());
+                dst[0..4].copy_from_slice(&((val >> 32) as u32).to_ne_bytes());
+                watch_guest_store(off as u32, 8, val, "store_d");
+                notify_cpu_instruction_store_aligned(off as u32, 8);
+                return;
+            }
+        }
+        self.store_d_slow(vaddr, val);
     }
 
     // --- Unaligned doubleword loads/stores (LDL/LDR/SDL/SDR) ---

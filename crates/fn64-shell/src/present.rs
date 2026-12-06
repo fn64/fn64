@@ -5,10 +5,8 @@
 //! pinned wgpu 0.19 while `fn64-render-wgpu` builds on wgpu 30 -- so the
 //! workspace compiled two wgpu, two naga, and two `objc2` trees, and the old
 //! tree dragged in `block 0.1.6`, which rustc flags as future-incompatible.
-//! Nothing here is new capability: the fullscreen triangle, the 4:3 viewport
-//! math, and the nearest sampler all already lived in `zoom_fill.rs`, which
-//! reached through `pixels` for the device and the texture. This module owns
-//! those objects directly instead.
+//! This module owns the device and texture. The fullscreen triangle, 4:3
+//! viewport and player-selected display filter live in `zoom_fill.rs`.
 //!
 //! **The upload path is deliberately the same shape `pixels` used**: the
 //! caller writes tightly-packed RGBA8888 into a CPU-side staging buffer
@@ -39,6 +37,13 @@
 //! [`select_surface_format`] is that search, kept as a named function so it
 //! can be tested without a GPU.
 
+mod acquisition;
+
+enum SurfaceAccess {
+    Blocking(std::sync::Arc<wgpu::Surface<'static>>),
+    Nonblocking(acquisition::Acquisition<wgpu::CurrentSurfaceTexture>),
+}
+
 /// Why a presentation could not be formed or submitted. Presentation is a
 /// loud failure path in this shell: `main.rs` prints the reason and, for
 /// setup, exits rather than running a window that shows nothing.
@@ -53,17 +58,32 @@ pub enum PresentError {
     Surface(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentOutcome {
+    Presented,
+    PresentedBeforeReconfigure,
+    Skipped,
+}
+
+impl PresentOutcome {
+    pub(crate) fn submitted(self) -> bool {
+        self != Self::Skipped
+    }
+}
+
 /// The window's presentation resources.
 ///
 /// Field order matters for drop: wgpu requires the surface to be dropped
 /// before the device it was created from, and Rust drops struct fields in
 /// declaration order.
 pub struct Presenter {
-    surface: wgpu::Surface<'static>,
+    surface: SurfaceAccess,
+    backend: wgpu::Backend,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_format: wgpu::TextureFormat,
     surface_size: (u32, u32),
+    occluded: bool,
     /// The staging texture the guest field is uploaded into. Its extent is
     /// the VI field's sample dimensions, NOT the window's.
     texture: wgpu::Texture,
@@ -71,10 +91,6 @@ pub struct Presenter {
     /// CPU-side tightly-packed RGBA8888 of the pending field. Owned here so
     /// `frame_mut`/`render` keep the previous presenter's call shape.
     frame: Vec<u8>,
-    /// Set when the swapchain reported Suboptimal. Acted on AFTER the frame
-    /// is presented: reconfiguring while a texture from the old
-    /// configuration is still outstanding is what this defers.
-    needs_reconfigure: bool,
 }
 
 /// Choose the swapchain format, preferring an sRGB one.
@@ -149,6 +165,35 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_drawables_skip_the_upload_and_reconfigure_only_when_needed() {
+        use wgpu::CurrentSurfaceTexture::{Lost, Occluded, Outdated, Timeout, Validation};
+
+        for (acquisition, should_configure, error) in [
+            (Occluded, false, None),
+            (Timeout, false, None),
+            (Lost, false, Some("surface lost; recreation required")),
+            (Outdated, true, None),
+            (Validation, false, Some("validation")),
+        ] {
+            let mut configured = false;
+            let result = super::render_acquired(
+                acquisition,
+                || configured = true,
+                |_| panic!("an unavailable drawable must never stage a field or submit a draw"),
+            );
+            assert_eq!(configured, should_configure);
+            if let Some(expected) = error {
+                assert!(matches!(
+                    result,
+                    Err(super::PresentError::Surface(actual)) if actual == expected
+                ));
+            } else {
+                assert_eq!(result.unwrap(), super::PresentOutcome::Skipped);
+            }
+        }
+    }
+
+    #[test]
     fn an_empty_capability_list_selects_nothing() {
         assert_eq!(select_surface_format(&[]), None);
     }
@@ -212,15 +257,16 @@ impl Presenter {
         let (width, height) = (width.max(1), height.max(1));
         let texture = Self::make_texture(&device, width, height);
         let mut presenter = Self {
-            surface,
+            surface: SurfaceAccess::Blocking(std::sync::Arc::new(surface)),
+            backend: adapter.get_info().backend,
             device,
             queue,
             surface_format,
             surface_size: (surface_width, surface_height),
+            occluded: false,
             texture,
             texture_size: (width, height),
             frame: vec![0u8; (width as usize) * (height as usize) * 4],
-            needs_reconfigure: false,
         };
         presenter.configure_surface();
         Ok(presenter)
@@ -243,21 +289,63 @@ impl Presenter {
         })
     }
 
+    fn surface_config(&self) -> wgpu::SurfaceConfiguration {
+        wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: self.surface_format,
+            width: self.surface_size.0,
+            height: self.surface_size.1,
+            present_mode: wgpu::PresentMode::Fifo,
+            color_space: wgpu::SurfaceColorSpace::Srgb,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        }
+    }
+
     fn configure_surface(&mut self) {
-        self.surface.configure(
-            &self.device,
-            &wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                format: self.surface_format,
-                width: self.surface_size.0,
-                height: self.surface_size.1,
-                present_mode: wgpu::PresentMode::Fifo,
-                color_space: wgpu::SurfaceColorSpace::Srgb,
-                desired_maximum_frame_latency: 2,
-                alpha_mode: wgpu::CompositeAlphaMode::Auto,
-                view_formats: vec![],
-            },
-        );
+        match &self.surface {
+            SurfaceAccess::Blocking(surface) => {
+                surface.configure(&self.device, &self.surface_config());
+            }
+            SurfaceAccess::Nonblocking(worker) => worker.reconfigure(self.surface_size),
+        }
+    }
+
+    pub(crate) fn enable_nonblocking_acquisition(&mut self) -> Result<(), PresentError> {
+        if !self.supports_worker_presentation() {
+            return Ok(());
+        }
+        let SurfaceAccess::Blocking(surface) = &self.surface else {
+            return Ok(());
+        };
+        let surface = std::sync::Arc::clone(surface);
+        let device = self.device.clone();
+        let mut config = self.surface_config();
+        let mut generation = 0;
+        let worker =
+            acquisition::Acquisition::new(self.surface_size, self.occluded, move |request| {
+                if generation != request.generation {
+                    (config.width, config.height) = request.size;
+                    surface.configure(&device, &config);
+                    generation = request.generation;
+                }
+                surface.get_current_texture()
+            })?;
+        worker.prefetch();
+        self.surface = SurfaceAccess::Nonblocking(worker);
+        Ok(())
+    }
+
+    pub(crate) fn supports_worker_presentation(&self) -> bool {
+        cfg!(target_os = "macos") && self.backend == wgpu::Backend::Metal
+    }
+
+    pub(crate) fn set_occluded(&mut self, occluded: bool) {
+        self.occluded = occluded;
+        if let SurfaceAccess::Nonblocking(worker) = &self.surface {
+            worker.set_occluded(occluded);
+        }
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -279,6 +367,10 @@ impl Presenter {
     }
 
     /// The CPU-side RGBA8888 staging buffer for the next presented field.
+    pub fn frame(&self) -> &[u8] {
+        &self.frame
+    }
+
     pub fn frame_mut(&mut self) -> &mut [u8] {
         &mut self.frame
     }
@@ -306,88 +398,104 @@ impl Presenter {
         self.configure_surface();
     }
 
-    /// Upload the staging buffer, run `encode` against the acquired
-    /// swapchain view, submit, and present.
-    ///
-    /// The upload happens unconditionally, before `encode`: this is one
-    /// texture upload per presented field, the contract the module doc
-    /// states. `encode` sees a texture already holding this field's bytes.
-    pub fn render_with<F>(&mut self, encode: F) -> Result<(), PresentError>
+    /// Stage field bytes only once a drawable can consume the upload. wgpu
+    /// holds queue writes until the next submit, even when the window is hidden.
+    pub(crate) fn render_with<F>(&mut self, encode: F) -> Result<PresentOutcome, PresentError>
     where
         F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, &wgpu::Device, &wgpu::Queue),
     {
-        let (width, height) = self.texture_size;
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
+        if self.occluded {
+            return Ok(PresentOutcome::Skipped);
+        }
+        let acquisition = match &self.surface {
+            SurfaceAccess::Blocking(surface) => surface.get_current_texture(),
+            SurfaceAccess::Nonblocking(worker) => match worker.take_or_request()? {
+                Some(frame) => frame,
+                None => return Ok(PresentOutcome::Skipped),
             },
-            &self.frame,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture) => texture,
-            // Suboptimal still hands out a usable texture. Reconfiguring is
-            // recommended for performance, so do it, and present this frame
-            // rather than dropping it -- a dropped frame here would be a
-            // silent hole in the tripwire's sequence.
-            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
-                self.needs_reconfigure = true;
-                texture
-            }
-            // Lost, Outdated, Timeout, and Occluded are the ordinary
-            // consequences of a resize, a display change, or the window
-            // being hidden -- not shell failures. Reconfigure where that is
-            // the documented remedy and let the next redraw present.
-            // Reporting these as errors would make every monitor change and
-            // every minimize print a scary line.
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.configure_surface();
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
-            // A validation error is a real defect in this module, not a
-            // transient window state: report it rather than swallowing it.
-            wgpu::CurrentSurfaceTexture::Validation => {
-                return Err(PresentError::Surface("validation"));
-            }
         };
-        let view = surface_texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("fn64 presentation encoder"),
-            });
-        encode(&mut encoder, &view, &self.device, &self.queue);
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(surface_texture);
-        if std::mem::take(&mut self.needs_reconfigure) {
+        let mut reconfigure = false;
+        let outcome = render_acquired(
+            acquisition,
+            || reconfigure = true,
+            |surface_texture| {
+                let (width, height) = self.texture_size;
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &self.frame,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = surface_texture
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("fn64 presentation encoder"),
+                        });
+                encode(&mut encoder, &view, &self.device, &self.queue);
+                self.queue.submit(std::iter::once(encoder.finish()));
+                self.queue.present(surface_texture);
+            },
+        )?;
+        if reconfigure {
             self.configure_surface();
         }
-        Ok(())
+        if outcome.submitted() {
+            if let SurfaceAccess::Nonblocking(worker) = &self.surface {
+                worker.prefetch();
+            }
+        }
+        Ok(outcome)
     }
+}
+
+fn render_acquired(
+    acquisition: wgpu::CurrentSurfaceTexture,
+    configure: impl FnOnce(),
+    draw: impl FnOnce(wgpu::SurfaceTexture),
+) -> Result<PresentOutcome, PresentError> {
+    match acquisition {
+        wgpu::CurrentSurfaceTexture::Success(texture) => draw(texture),
+        wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
+            // Release the old drawable before reconfiguring its surface.
+            draw(texture);
+            configure();
+            return Ok(PresentOutcome::PresentedBeforeReconfigure);
+        }
+        wgpu::CurrentSurfaceTexture::Outdated => {
+            configure();
+            return Ok(PresentOutcome::Skipped);
+        }
+        wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+            return Ok(PresentOutcome::Skipped);
+        }
+        wgpu::CurrentSurfaceTexture::Validation => return Err(PresentError::Surface("validation")),
+        wgpu::CurrentSurfaceTexture::Lost => {
+            return Err(PresentError::Surface("surface lost; recreation required"));
+        }
+    }
+    Ok(PresentOutcome::Presented)
 }
 
 /// Minimal executor for wgpu's futures, which complete without ever yielding
 /// to a reactor on the native backends this shell builds for. Avoids taking
 /// `pollster` as a dependency for three `poll` calls.
-fn pollster_block_on<F: std::future::Future>(mut future: F) -> F::Output {
+pub(super) fn pollster_block_on<F: std::future::Future>(mut future: F) -> F::Output {
     use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
     const VTABLE: RawWakerVTable = RawWakerVTable::new(

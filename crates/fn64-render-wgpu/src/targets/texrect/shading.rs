@@ -520,6 +520,14 @@ impl TexrectShading {
         self.combine
     }
 
+    pub(in crate::targets) const fn env_color_rgba8(self) -> [u8; 4] {
+        self.env_color.rgba8()
+    }
+
+    pub(in crate::targets) const fn prim_color_rgba8(self) -> [u8; 4] {
+        self.prim_color.color().rgba8()
+    }
+
     /// The per-rectangle half of [`CombinerInputs`], with `tex_val0` still
     /// zeroed -- the sampling loop overwrites it per texel.
     ///

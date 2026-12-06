@@ -88,6 +88,7 @@ impl Rgba16Rgb5 {
 /// fixed array bounds neighborhood storage to eight entries (and slicing
 /// still traps loudly if its count disagrees), while [`Rgba16Rgb5`]'s private
 /// representation proves every component is below 32.
+#[inline]
 pub fn restore_rgba16_rgb5_bounded_v1(
     center: Rgba16Rgb5,
     neighbors: &[Rgba16Rgb5; 8],
@@ -99,11 +100,9 @@ pub fn restore_rgba16_rgb5_bounded_v1(
     for neighbor in &neighbors[..neighbor_count] {
         let neighbor = neighbor.components();
         for channel in 0..3 {
-            restored[channel] += match neighbor[channel].cmp(&center[channel]) {
-                core::cmp::Ordering::Less => -1,
-                core::cmp::Ordering::Equal => 0,
-                core::cmp::Ordering::Greater => 1,
-            };
+            let n = neighbor[channel];
+            let c = center[channel];
+            restored[channel] += i16::from(n > c) - i16::from(n < c);
         }
     }
     // Five-bit inputs and at most eight comparisons bound every component

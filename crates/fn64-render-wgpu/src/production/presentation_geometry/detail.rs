@@ -1,0 +1,503 @@
+//! Carry geometry detail into the delivered VI field while preserving its material colors.
+
+use crate::{ColorTargetFormat, ColorTargetKey};
+use fn64_render::{
+    PresentationGeometry, PresentationGeometryUnavailable, PresentedPostViField, ViAaMode,
+    ViPixelType, ViScaleAxis, ViScanoutField,
+};
+use rayon::prelude::*;
+
+struct Mapping {
+    x: Axis,
+    y: Axis,
+    origin: u32,
+    width: u32,
+    height: u32,
+    bytes: usize,
+    stride: usize,
+}
+
+pub(super) fn supports(field: &PresentedPostViField, key: ColorTargetKey, scale: u32) -> bool {
+    mapping(field, key, scale).is_ok()
+}
+
+fn mapping(
+    field: &PresentedPostViField,
+    key: ColorTargetKey,
+    scale: u32,
+) -> Result<Mapping, PresentationGeometryUnavailable> {
+    use PresentationGeometryUnavailable::UnsupportedScanout;
+    let presentation = field.presentation();
+    let regs = presentation.scanout.registers().ok_or(UnsupportedScanout)?;
+    let filter = regs.filters();
+    let axes = regs.resample();
+    let extent = key.extent();
+    let (width, height) = (field.width(), field.height());
+    if !matches!(scale, 2 | 4)
+        || presentation.blanked
+        || presentation.fade.is_some()
+        || presentation.repeat_line
+        || width == 0
+        || height == 0
+        || filter.pixel_type != ViPixelType::Rgba16
+        || key.format() != ColorTargetFormat::Rgba16
+        || filter.antialias_mode != ViAaMode::ResampleOnly
+        || filter.gamma
+        || filter.gamma_dither
+        || filter.divot
+        || axes.field != ViScanoutField::Progressive
+        || regs.width() != extent.width()
+    {
+        return Err(UnsupportedScanout);
+    }
+    let stride = extent.width();
+    let bytes_offset = regs
+        .origin()
+        .checked_sub(key.address().get())
+        .ok_or(UnsupportedScanout)?;
+    if bytes_offset % (stride * 2) != 0 {
+        return Err(UnsupportedScanout);
+    }
+    let source_y = bytes_offset / (stride * 2);
+    let geometry_width = stride.checked_mul(scale).ok_or(UnsupportedScanout)?;
+    let geometry_height = extent
+        .height()
+        .checked_mul(scale)
+        .ok_or(UnsupportedScanout)?;
+    let bytes = (geometry_width as usize)
+        .checked_mul(geometry_height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or(UnsupportedScanout)?;
+    let x = Axis::new(width, stride, 0, scale, axes.x).ok_or(UnsupportedScanout)?;
+    let y =
+        Axis::new(height, extent.height(), source_y, scale, axes.y).ok_or(UnsupportedScanout)?;
+    Ok(Mapping {
+        x,
+        y,
+        origin: regs.origin(),
+        width: width * scale,
+        height: height * scale,
+        bytes,
+        stride: geometry_width as usize,
+    })
+}
+
+pub(super) fn compose(
+    field: &PresentedPostViField,
+    key: ColorTargetKey,
+    scale: u32,
+    geometry_rgba8: &[u8],
+) -> Result<PresentationGeometry, PresentationGeometryUnavailable> {
+    use PresentationGeometryUnavailable::UnsupportedScanout;
+    let map = mapping(field, key, scale)?;
+    if map.bytes != geometry_rgba8.len() {
+        return Err(UnsupportedScanout);
+    }
+    let x = map.x.samples();
+    let y = map.y.samples();
+    let out = match scale {
+        2 => raster::<2>(field.rgba8(), geometry_rgba8, map.stride, &x, &y),
+        4 => raster::<4>(field.rgba8(), geometry_rgba8, map.stride, &x, &y),
+        _ => unreachable!(),
+    };
+    PresentationGeometry::rgba8888(map.origin, scale, map.width, map.height, out)
+        .map_err(|_| UnsupportedScanout)
+}
+
+struct Axis {
+    count: u32,
+    origin: i64,
+    scale: i64,
+    limit: i64,
+    offset: i64,
+    step: i64,
+}
+impl Axis {
+    fn new(output: u32, source: u32, origin: u32, scale: u32, axis: ViScaleAxis) -> Option<Self> {
+        let step = i64::from(axis.step_u2_10());
+        let offset = i64::from(axis.offset_u2_10());
+        if step == 0 || output == 0 || origin >= source {
+            return None;
+        }
+        // VI integer positions name source pixel centers. A scaled guest pixel
+        // has sample centers at (i + 1/2)/scale along each axis.
+        let count = output.checked_mul(scale)?;
+        let available = i64::from(source - origin);
+        if offset + i64::from(output - 1) * step >= available * 1024 {
+            return None;
+        }
+        let s = i64::from(scale);
+        let limit = available * s - 1;
+        let origin = i64::from(origin) * s;
+        Some(Self {
+            count,
+            origin,
+            scale: s,
+            limit,
+            offset,
+            step,
+        })
+    }
+    fn samples(&self) -> Vec<usize> {
+        let Self {
+            count,
+            origin,
+            scale: s,
+            limit,
+            offset,
+            step,
+        } = *self;
+        (0..count)
+            .map(|i| {
+                let position = 2 * s * offset + s * 1024 + (2 * i64::from(i) + 1 - s) * step;
+                (origin + position.div_euclid(2048).clamp(0, limit)) as usize
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+fn axis_samples(
+    output: u32,
+    source: u32,
+    origin: u32,
+    scale: u32,
+    axis: ViScaleAxis,
+) -> Option<Vec<usize>> {
+    Axis::new(output, source, origin, scale, axis).map(|a| a.samples())
+}
+
+// Two RGBA5551 code steps allow the GPU raster and native VI resampler
+// to round the same material differently. Stronger disagreements keep the VI color.
+const MATERIAL_TOLERANCE: u8 = 16;
+// At a VI-filtered boundary even the closest native tap can already
+// contain part of the other material.
+const FILTERED_MATERIAL_TOLERANCE: u8 = 2 * MATERIAL_TOLERANCE;
+const MIN_EDGE_CONTRAST: u8 = FILTERED_MATERIAL_TOLERANCE + 1;
+
+#[inline]
+fn rgb_distance(a: [u8; 4], b: [u8; 4]) -> u8 {
+    a[0].abs_diff(b[0])
+        .max(a[1].abs_diff(b[1]))
+        .max(a[2].abs_diff(b[2]))
+}
+
+fn matches_material_mix(base: [u8; 4], left: [u8; 4], right: [u8; 4], axis: usize) -> bool {
+    let span = i32::from(right[axis]) - i32::from(left[axis]);
+    if span <= 0 {
+        return false;
+    }
+    let t = (i32::from(base[axis]) - i32::from(left[axis])).clamp(0, span);
+    (0..3).all(|c| {
+        let interp = (span - t) * i32::from(left[c]) + t * i32::from(right[c]);
+        (span * i32::from(base[c]) - interp).abs() <= span * i32::from(MATERIAL_TOLERANCE)
+    })
+}
+
+fn material_samples<const S: usize>(
+    samples: &[[[u8; 4]; S]; S],
+    native: &[[u8; 4]],
+    base: [u8; 4],
+) -> Option<[[[u8; 4]; S]; S]> {
+    let mut mapped = *samples;
+    for row in &mut mapped {
+        for pixel in row {
+            let mut best = base;
+            let mut distance = rgb_distance(*pixel, base);
+            for &candidate in native {
+                if distance == 0 {
+                    break;
+                }
+                let d = rgb_distance(*pixel, candidate);
+                if d < distance {
+                    best = candidate;
+                    distance = d;
+                }
+            }
+            if distance > FILTERED_MATERIAL_TOLERANCE {
+                return None;
+            }
+            *pixel = [best[0], best[1], best[2], base[3]];
+        }
+    }
+    Some(mapped)
+}
+
+fn raster<const S: usize>(
+    native: &[u8],
+    geometry: &[u8],
+    stride: usize,
+    xs: &[usize],
+    ys: &[usize],
+) -> Vec<u8> {
+    let w = xs.len() / S;
+    let h = ys.len() / S;
+    let row_bytes = xs.len() * 4;
+    let mut out = vec![0; row_bytes * ys.len()];
+    out.par_chunks_mut(row_bytes * S)
+        .enumerate()
+        .for_each(|(y, out)| {
+            let previous = y.saturating_sub(1) * w * 4;
+            let current = y * w * 4;
+            let next = (y + 1).min(h - 1) * w * 4;
+            for x in 0..w {
+                let pos = current + 4 * x;
+                let base: [u8; 4] = native[pos..pos + 4].try_into().unwrap();
+                let mut low = base;
+                let mut high = base;
+                let mut palette = [[0u8; 4]; 9];
+                let mut used = 0;
+                for row in [previous, current, next] {
+                    for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                        let at = row + 4 * nx;
+                        palette[used] = native[at..at + 4].try_into().unwrap();
+                        used += 1;
+                        for c in 0..3 {
+                            low[c] = low[c].min(native[at + c]);
+                            high[c] = high[c].max(native[at + c]);
+                        }
+                    }
+                }
+                let out_x = x * S * 4;
+                if low[..3] == high[..3] {
+                    for dy in 0..S {
+                        for pix in out[dy * row_bytes + out_x..dy * row_bytes + out_x + 4 * S]
+                            .chunks_exact_mut(4)
+                        {
+                            pix.copy_from_slice(&base);
+                        }
+                    }
+                    continue;
+                }
+                let mut samples = [[[0u8; 4]; S]; S];
+                let mut sum = [0i32; 3];
+                let mut lo = [255u8; 3];
+                let mut hi = [0u8; 3];
+                for dy in 0..S {
+                    let row = ys[y * S + dy] * stride;
+                    for dx in 0..S {
+                        let at = (row + xs[x * S + dx]) * 4;
+                        let pixel: [u8; 4] = geometry[at..at + 4].try_into().unwrap();
+                        samples[dy][dx] = pixel;
+                        for c in 0..3 {
+                            sum[c] += i32::from(pixel[c]);
+                            lo[c] = lo[c].min(pixel[c]);
+                            hi[c] = hi[c].max(pixel[c]);
+                        }
+                    }
+                }
+                if rgb_distance(high, low) >= MIN_EDGE_CONTRAST {
+                    // The VI can blend the two materials at a silhouette into a
+                    // color absent from every GPU sample. Match that color against
+                    // their RGB segment to recover the edge's actual coverage.
+                    let guide_agrees = samples
+                        .iter()
+                        .flatten()
+                        .any(|&p| rgb_distance(p, base) <= MATERIAL_TOLERANCE)
+                        || {
+                            let axis = (0..3).max_by_key(|&c| high[c] - low[c]).unwrap();
+                            let mut left = samples[0][0];
+                            let mut right = left;
+                            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                                let row = ys[ny * S + S / 2] * stride;
+                                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                                    let at = (row + xs[nx * S + S / 2]) * 4;
+                                    let p: [u8; 4] = geometry[at..at + 4].try_into().unwrap();
+                                    if p[axis] < left[axis] {
+                                        left = p;
+                                    }
+                                    if p[axis] > right[axis] {
+                                        right = p;
+                                    }
+                                }
+                            }
+                            matches_material_mix(base, left, right, axis)
+                        };
+                    if guide_agrees {
+                        if let Some(mapped) = material_samples(&samples, &palette[..used], base) {
+                            for (dy, row) in mapped.iter().enumerate() {
+                                let start = dy * row_bytes + out_x;
+                                for (pix, color) in
+                                    out[start..start + S * 4].chunks_exact_mut(4).zip(row)
+                                {
+                                    pix.copy_from_slice(color);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // Scale both signs together. This keeps the mean at the VI value
+                // and prevents ringing beyond its native 3x3 color neighborhood.
+                let count = (S * S) as i32;
+                let mut gain = [256; 3];
+                for c in 0..3 {
+                    let below = sum[c] - i32::from(lo[c]) * count;
+                    let above = i32::from(hi[c]) * count - sum[c];
+                    let room_lo = i32::from(base[c] - low[c]) * count;
+                    let room_hi = i32::from(high[c] - base[c]) * count;
+                    if below > room_lo {
+                        gain[c] = 256 * room_lo / below;
+                    }
+                    if above > room_hi {
+                        gain[c] = gain[c].min(256 * room_hi / above);
+                    }
+                }
+                for (dy, samples) in samples.iter().enumerate() {
+                    let mut at = dy * row_bytes + out_x;
+                    for sample in samples {
+                        for c in 0..3 {
+                            let value = (i32::from(sample[c]) * count - sum[c]) * gain[c];
+                            let rounded = (value + count * 128).div_euclid(count * 256);
+                            out[at + c] = (i32::from(base[c]) + rounded) as u8;
+                        }
+                        out[at + 3] = base[3];
+                        at += 4;
+                    }
+                }
+            }
+        });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fn64_render::{ViPresentation, ViScanoutRegisters, ViScanoutState};
+
+    #[test]
+    fn detail_axes_preserve_pixel_centers_origin_and_phase() {
+        let axis = ViScaleAxis::from_register(0x400);
+        assert_eq!(axis_samples(3, 4, 1, 2, axis).unwrap(), [2, 3, 4, 5, 6, 7]);
+        let offset = ViScaleAxis::from_register(0x0200_0400);
+        assert_eq!(axis_samples(2, 4, 1, 2, offset).unwrap(), [3, 4, 5, 6]);
+        let vi_x = ViScaleAxis::from_register(0x300);
+        assert_eq!(
+            axis_samples(2, 4, 0, 4, vi_x).unwrap(),
+            [0, 1, 2, 3, 3, 4, 5, 6]
+        );
+        assert!(axis_samples(4, 4, 1, 4, axis).is_none());
+    }
+
+    fn field(status: u32, origin: u32) -> PresentedPostViField {
+        let mut words = [0; 14];
+        words[0] = status;
+        words[1] = origin;
+        words[2] = 3;
+        words[9] = (12 << 16) | 15;
+        words[10] = (20 << 16) | 22;
+        words[12] = 1024;
+        words[13] = 1024;
+        let presentation = ViPresentation {
+            blanked: false,
+            fade: None,
+            repeat_line: false,
+            noise_seed: 0,
+            scanout: ViScanoutState::Registers(ViScanoutRegisters::from_words(words)),
+        };
+        PresentedPostViField::rgba8888(
+            presentation,
+            3,
+            1,
+            vec![50, 50, 50, 255, 100, 50, 100, 193, 130, 50, 170, 255],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn detail_resolves_diagonal_material_boundary_at_both_densities() {
+        fn verify<const S: usize>() {
+            let width = 3;
+            let n = width * S;
+            let pixel = |lit| {
+                if lit {
+                    [225, 194, 161, 255]
+                } else {
+                    [24, 32, 41, 255]
+                }
+            };
+            let native: Vec<_> = (0..width * width)
+                .flat_map(|i| pixel(i % width >= i / width))
+                .collect();
+            let expected: Vec<_> = (0..n * n).flat_map(|i| pixel(i % n >= i / n)).collect();
+            let axis: Vec<_> = (0..n).collect();
+            let out = raster::<S>(&native, &expected, n, &axis, &axis);
+            assert_eq!(out, expected);
+            let mut softened = native;
+            for i in 0..width {
+                let at = 4 * (i * width + i);
+                softened[at..at + 4].copy_from_slice(&[124, 113, 101, 255]);
+            }
+            assert_eq!(raster::<S>(&softened, &expected, n, &axis, &axis), expected);
+        }
+        verify::<2>();
+        verify::<4>();
+    }
+
+    #[test]
+    fn detail_uses_geometry_direction_and_keeps_material_color_within_native_neighbors() {
+        let key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalMemoryLayout::try_new(8192)
+                .unwrap()
+                .address(4096)
+                .unwrap(),
+            crate::ColorTargetExtent::try_new(3, 2).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let field_at_row_one = field(0x13202, 4096 + 6);
+        for scale in [2, 4] {
+            let stride = 3 * scale as usize;
+            let mut geometry = vec![255; stride * 2 * scale as usize * 4];
+            for y in scale as usize..2 * scale as usize {
+                for x in 0..stride {
+                    let value = if x % (scale as usize) < scale as usize / 2 {
+                        0
+                    } else {
+                        255
+                    };
+                    let i = (y * stride + x) * 4;
+                    geometry[i..i + 4].copy_from_slice(&[value, 255 - value, 255 - value, 0]);
+                }
+            }
+            let image = compose(&field_at_row_one, key, scale, &geometry).unwrap();
+            assert_eq!(
+                (image.width(), image.height(), image.origin()),
+                (3 * scale, scale, 4102)
+            );
+            let pixels = image.rgba8();
+            let mut sum = [0i32; 3];
+            for y in 0..scale as usize {
+                for x in 0..scale as usize {
+                    let i = 4 * (y * stride + scale as usize + x);
+                    let [r, g, b, a]: [u8; 4] = pixels[i..i + 4].try_into().unwrap();
+                    assert!((50..=130).contains(&r) && (50..=170).contains(&b));
+                    assert_eq!((g, a), (50, 193));
+                    if x < scale as usize / 2 {
+                        assert!(r < 100 && b > 100);
+                    } else {
+                        assert!(r > 100 && b < 100);
+                    }
+                    for (total, channel) in sum.iter_mut().zip([r, g, b]) {
+                        *total += i32::from(channel);
+                    }
+                }
+            }
+            for (sum, base) in sum.into_iter().zip([100, 50, 100]) {
+                assert!((sum - base * (scale * scale) as i32).abs() <= (scale * scale / 2) as i32);
+            }
+            assert_eq!(
+                compose(&field(0x13202, 4098), key, scale, &geometry),
+                Err(PresentationGeometryUnavailable::UnsupportedScanout)
+            );
+            assert_eq!(
+                compose(&field(0x1320a, 4102), key, scale, &geometry),
+                Err(PresentationGeometryUnavailable::UnsupportedScanout)
+            );
+            assert_eq!(
+                compose(&field_at_row_one, key, scale, &geometry[1..]),
+                Err(PresentationGeometryUnavailable::UnsupportedScanout)
+            );
+        }
+    }
+}

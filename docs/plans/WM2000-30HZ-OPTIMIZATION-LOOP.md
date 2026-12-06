@@ -100,7 +100,7 @@ scripts/benchmark-wm2000-render.zsh --rom /path/to/wm2000.z64 \
 ```
 
 The runner defaults to warmup 300 / measurement 800, refuses to start while a
-cargo, rustc, fn64, merciless-game, merciless-extract, or recompile_rom
+cargo, rustc, clippy-driver, fn64, merciless-game, merciless-extract, or recompile_rom
 process is active (`--check-contention` runs just that guard, without a ROM
 or a built shell), forces the `wgpu` renderer, bounds each run, and writes
 mode-0700 logs plus JSON receipts outside the repository. It does not
@@ -812,7 +812,7 @@ processes. `--mode bar` runs the same 6+6 plus four closure schedule without an
 early decision. This is a renderer-performance gate only; it does not reduce
 the separate 20-or-more-run bar for concurrency or race fixes. Every process
 uses ten warmups and one measured iteration by default. The harness refuses
-concurrent `cargo` or `rustc`, bounds one-minute load, hashes both binaries and
+concurrent `cargo`, `rustc` or `clippy-driver`, bounds one-minute load, hashes both binaries and
 the private inputs, removes inherited `FN64_*` variables before installing
 explicit lane selectors, and traps on the first cross-process committed or
 postimage identity mismatch. Its `summary.json` contains hashes,
@@ -847,6 +847,13 @@ summary. Separate control and candidate binaries require no lane environment
 settings. A scout is triage, not certification. A completed promotion retains
 six timing observations per lane and ten independent candidate identity
 closures; its four closure-only legs are excluded from the timing comparison.
+
+For a GPU task-replacement benchmark, pass `--require-candidate-task-compute`
+alongside `--task-batch` and `--candidate-env FN64_RAW_DPC_TASK_COMPUTE=1`.
+The harness checks the measured execution receipt in each candidate process
+and stops at the first all-CPU candidate. Its per-run count permits mixed
+CPU/GPU tasks. For captures that modify persistent render state, pass
+`--warmup 0` so each fresh process measures the first execution of the task.
 
 The 1,300-packet prefix cannot yet be replaced by a file checkpoint. It is the
 only existing operation that jointly reconstructs the ABI session's queue,

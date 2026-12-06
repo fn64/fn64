@@ -18,27 +18,21 @@ fn completed_cpu_accumulator(
 ) -> crate::InitializedCandidateColorTarget {
     let key = candidate.key();
     let generation = candidate.generation();
-    let rectangle = crate::targets::TargetRectangle::try_new(
-        0,
-        0,
-        key.extent().width(),
-        key.extent().height(),
-    )
-    .unwrap();
+    let rectangle =
+        crate::targets::TargetRectangle::try_new(0, 0, key.extent().width(), key.extent().height())
+            .unwrap();
     let device =
         crate::targets::DeviceColorBytes::new_for_fill(key, generation, key.format(), bytes)
             .unwrap();
     candidate
-        .admit_completed_initialization(
-            crate::targets::CompletedColorTargetWrite::new_for_fill(
-                key,
-                generation,
-                key.range(),
-                rectangle,
-                device,
-            )
-            .with_coverage(coverage),
-        )
+        .admit_completed_initialization(crate::targets::CompletedColorTargetWrite::new_for_fill(
+            key,
+            generation,
+            key.range(),
+            rectangle,
+            device,
+            Some(coverage),
+        ))
         .unwrap()
 }
 
@@ -519,8 +513,7 @@ fn captured_binding_fixture() -> (DeferredGuestRead, Vec<ResourceAccess>, Vec<u8
 }
 
 fn admitted_fabric(
-) -> fn64_runtime::DeviceFabric<fn64_runtime::rom::InMemoryRom, fn64_runtime::FixedPiTiming>
-{
+) -> fn64_runtime::DeviceFabric<fn64_runtime::rom::InMemoryRom, fn64_runtime::FixedPiTiming> {
     let mut fabric = fn64_runtime::DeviceFabric::new(
         fn64_runtime::rom::PiDma::new(fn64_runtime::rom::InMemoryRom::new(Vec::new())),
         fn64_runtime::FixedPiTiming(fn64_runtime::Cycles::new(0)),
@@ -614,10 +607,7 @@ fn load_and_publish_fixture_texture(backend: &mut WgpuBackend, session: &mut Raw
 }
 
 #[cfg(feature = "host-gpu-tests")]
-fn load_and_publish_full_tmem_fixture(
-    backend: &mut WgpuBackend,
-    session: &mut RawDpcAbiSession,
-) {
+fn load_and_publish_full_tmem_fixture(backend: &mut WgpuBackend, session: &mut RawDpcAbiSession) {
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 32;
     const LINE_WORDS: u32 = WIDTH * 2 / 8;
@@ -967,9 +957,7 @@ fn fixture_set_env_color(value: u32) -> RdpStateCommand {
         raw_words: Box::new([0]),
         color: fn64_render::NeutralColor4 { value },
         before: None,
-        after: fn64_render::RdpStateIdentity::of_env_color(fn64_render::NeutralColor4 {
-            value,
-        }),
+        after: fn64_render::RdpStateIdentity::of_env_color(fn64_render::NeutralColor4 { value }),
     }
 }
 
@@ -994,9 +982,7 @@ fn fixture_set_fog_color(value: u32) -> RdpStateCommand {
         raw_words: Box::new([0]),
         color: fn64_render::NeutralColor4 { value },
         before: None,
-        after: fn64_render::RdpStateIdentity::of_fog_color(fn64_render::NeutralColor4 {
-            value,
-        }),
+        after: fn64_render::RdpStateIdentity::of_fog_color(fn64_render::NeutralColor4 { value }),
     }
 }
 
@@ -1404,8 +1390,7 @@ fn declared_render_target_writes(words: Vec<u32>) -> Vec<(u32, u32)> {
     accesses
         .iter()
         .filter(|access| {
-            access.mode() == AccessMode::Write
-                && access.purpose() == AccessPurpose::RenderTarget
+            access.mode() == AccessMode::Write && access.purpose() == AccessPurpose::RenderTarget
         })
         .map(|access| match access.region() {
             fn64_render_ir::ResourceRegion::Rdram { range, .. } => {
@@ -1579,8 +1564,7 @@ fn declared_render_target_ranges(words: Vec<u32>) -> Vec<(u32, u32)> {
     accesses
         .iter()
         .filter(|access| {
-            access.mode() == AccessMode::Write
-                && access.purpose() == AccessPurpose::RenderTarget
+            access.mode() == AccessMode::Write && access.purpose() == AccessPurpose::RenderTarget
         })
         .filter_map(|access| match access.region() {
             fn64_render_ir::ResourceRegion::Rdram { range, .. } => {
@@ -1744,8 +1728,7 @@ fn fill_tmem_and_texrect_words() -> Vec<u32> {
 fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
-    let (planned, source_bytes) =
-        plan_with_deterministic_reads(&mut backend, &mut session, words);
+    let (planned, source_bytes) = plan_with_deterministic_reads(&mut backend, &mut session, words);
     let read_capture = guest_read_capture(&planned, &source_bytes);
     let bound = session.finalize_and_submit(planned, read_capture).unwrap();
 
@@ -1960,8 +1943,7 @@ const TRIANGLE_PRIM_RGBA16: u16 = 0x87D1;
 ///   high = (B << 24) | (D << 6) | (aA << 21) | (aB << 3) | (aC << 18)
 ///          | aD
 fn flat_triangle_packet_words() -> Vec<u32> {
-    let (low, high) =
-        crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+    let (low, high) = crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
     let mut words = Vec::new();
     words.extend(set_other_mode(0, 0));
     words.extend(set_combine(low, high));
@@ -2023,17 +2005,16 @@ fn textured_triangle_packet_words(
     words
 }
 
-#[cfg(feature = "host-gpu-tests")]
-fn hot_textured_triangle_packet_words() -> Vec<u32> {
+fn full_coverage_triangle_packet_words() -> Vec<u32> {
     use crate::targets::{
-        HOT_COMBINE_HIGH, HOT_COMBINE_LOW, HOT_OTHER_MODE_HIGH, HOT_OTHER_MODE_LOW,
+        FULL_COVERAGE_COMBINE_HIGH, FULL_COVERAGE_COMBINE_LOW, FULL_COVERAGE_OTHER_MODE_HIGH,
+        FULL_COVERAGE_OTHER_MODE_LOW,
     };
-
     textured_triangle_packet_words(
-        HOT_COMBINE_LOW,
-        HOT_COMBINE_HIGH,
-        HOT_OTHER_MODE_HIGH,
-        HOT_OTHER_MODE_LOW,
+        FULL_COVERAGE_COMBINE_LOW,
+        FULL_COVERAGE_COMBINE_HIGH,
+        FULL_COVERAGE_OTHER_MODE_HIGH,
+        FULL_COVERAGE_OTHER_MODE_LOW,
     )
 }
 
@@ -2278,13 +2259,7 @@ fn sprite_strip_words(pairs: usize) -> Vec<u32> {
 /// `texrect_words_at` with the unit S/T step
 /// `texrect_words_in_target_stepping` uses, so the texrect walks one
 /// texel per pixel instead of holding texel (0,0).
-fn texrect_words_in_target_stepping_at(
-    tile: u32,
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-) -> [u32; 4] {
+fn texrect_words_in_target_stepping_at(tile: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> [u32; 4] {
     let mut words = texrect_words_at(tile, x0, y0, x1, y1);
     words[3] = (0x0400u32 << 16) | 0x0400;
     words
@@ -2668,8 +2643,7 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
 fn plan_of(words: Vec<u32>) -> PlanCollector {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
-    let (planned, source_bytes) =
-        plan_with_deterministic_reads(&mut backend, &mut session, words);
+    let (planned, source_bytes) = plan_with_deterministic_reads(&mut backend, &mut session, words);
     let read_capture = guest_read_capture(&planned, &source_bytes);
     let bound = session.finalize_and_submit(planned, read_capture).unwrap();
 

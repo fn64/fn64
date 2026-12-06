@@ -660,12 +660,9 @@ impl ColorCoverageState {
         }
     }
 
-    /// Transfers the exact plane into one color command, leaving a
-    /// deliberately unusable placeholder until that command's completion is
-    /// threaded back into the ordered accumulator. A failed command aborts
-    /// the task, so there is no rollback path which may observe the empty
-    /// state.
-    pub(crate) fn take_for_command(&mut self) -> Self {
+    /// Moves the plane out of its exclusive owner. The owner must restore it
+    /// before exposing the target or discard the incomplete task.
+    pub(crate) fn take_plane(&mut self) -> Self {
         core::mem::replace(
             self,
             Self {
@@ -839,17 +836,17 @@ impl ColorCoverageState {
         }
     }
 
-    pub(super) fn patch_for_byte_range(
+    pub(super) fn cells_for_byte_range(
         &self,
         key: ColorTargetKey,
         byte_start: usize,
         byte_len: usize,
-    ) -> Box<[u8]> {
+    ) -> &[u8] {
         let bpp = key.format().bytes_per_pixel() as usize;
         assert!(byte_start.is_multiple_of(bpp));
         assert!(byte_len.is_multiple_of(bpp));
         let start = byte_start / bpp;
         let end = start + byte_len / bpp;
-        self.cells[start..end].to_vec().into_boxed_slice()
+        &self.cells[start..end]
     }
 }

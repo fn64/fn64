@@ -140,7 +140,13 @@ struct GatedRawDpcBackend {
     /// can wait for the work itself without consuming the worker's
     /// completion (which would bypass the join under test).
     finished: std::sync::mpsc::SyncSender<()>,
+    /// Physical TMEM bytes `0..PUBLISHED_TMEM_LEN` after each publication,
+    /// so a sibling test can compare render output across a threaded join.
+    published_tmem: std::sync::Arc<std::sync::Mutex<Vec<Vec<Option<u8>>>>>,
 }
+
+/// TMEM prefix recorded by [`GatedRawDpcBackend::publish_raw_dpc`].
+pub(super) const PUBLISHED_TMEM_LEN: u16 = 128;
 
 impl fn64_render::RenderBackend for GatedRawDpcBackend {
     fn create(&mut self, cfg: &fn64_render::RenderConfig) -> Result<(), fn64_render::RenderError> {
@@ -307,17 +313,25 @@ impl fn64_render::RawDpcBackend for GatedRawDpcBackend {
         &mut self,
         publication: fn64_render::ReadyRawDpcCommitCapsule<'_>,
     ) -> fn64_render::CommittedRawDpcOutcome {
-        self.inner.publish_raw_dpc(publication)
+        let outcome = self.inner.publish_raw_dpc(publication);
+        let physical = self.inner.physical_tmem();
+        self.published_tmem.lock().unwrap().push(
+            (0..PUBLISHED_TMEM_LEN)
+                .map(|address| physical.valid_byte(address))
+                .collect(),
+        );
+        outcome
     }
 }
 
 impl fn64_render::SettingsSink for GatedRawDpcBackend {}
 
 /// Handles the test keeps on a registered [`GatedRawDpcBackend`].
-struct GateHandles {
-    entered: std::sync::mpsc::Receiver<()>,
-    release: std::sync::mpsc::SyncSender<()>,
-    finished: std::sync::mpsc::Receiver<()>,
+pub(super) struct GateHandles {
+    pub(super) entered: std::sync::mpsc::Receiver<()>,
+    pub(super) release: std::sync::mpsc::SyncSender<()>,
+    pub(super) finished: std::sync::mpsc::Receiver<()>,
+    pub(super) published_tmem: std::sync::Arc<std::sync::Mutex<Vec<Vec<Option<u8>>>>>,
 }
 
 /// Register a real `WgpuBackend`, wrapped so its raw-DPC execution can be
@@ -325,7 +339,7 @@ struct GateHandles {
 /// `poll_raw_dpc_task_batch_bounded` does anything (the `Local` arm returns
 /// `None` unconditionally, which is a fact the tests below depend on and is
 /// why neither uses `set_render_backend`).
-fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
+pub(super) fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
     let (mut inner, session) =
         fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
     let _ = inner.create(&fn64_render::RenderConfig {
@@ -343,12 +357,14 @@ fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
     let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+    let published_tmem = std::sync::Arc::default();
     set_threaded_render_backend(
         Box::new(GatedRawDpcBackend {
             inner,
             entered: entered_tx,
             release: release_rx,
             finished: finished_tx,
+            published_tmem: std::sync::Arc::clone(&published_tmem),
         }),
         rdram_len,
     );
@@ -357,6 +373,7 @@ fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
         entered: entered_rx,
         release: release_tx,
         finished: finished_rx,
+        published_tmem,
     }
 }
 
@@ -384,7 +401,7 @@ fn teardown_audio_priority() {
 ///
 /// Returns once the worker has confirmed it is inside
 /// `execute_raw_dpc_task_batch`, so the caller is not racing the handoff.
-fn start_gated_batch(rdram: &mut [u8], gate: &GateHandles) {
+pub(super) fn start_gated_batch(rdram: &mut [u8], gate: &GateHandles) {
     const DPC_START: u32 = 0x100;
     const DPC_START_2: u32 = 0x200;
     // The proven two-run fixture. It must be TMEM-load bearing: the
@@ -790,7 +807,7 @@ fn a_vi_edge_whose_renderer_replied_in_budget_joins_with_no_skip_and_presents_th
 /// test's claim honest: it asserts "a reply that arrives inside the budget
 /// is joined", which is exactly the contract, rather than asserting a
 /// particular wall-clock speed.
-fn wait_for_batch_body(gate: &GateHandles) {
+pub(super) fn wait_for_batch_body(gate: &GateHandles) {
     gate.finished
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("the released raw-DPC worker never finished its batch body");

@@ -261,8 +261,13 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                     | fn64_runtime::PortState::StandardControllerControllerPak
                     | fn64_runtime::PortState::StandardControllerRumblePak
                     | fn64_runtime::PortState::StandardControllerTransferPak => {
-                        pif_ram[rx_off..next]
-                            .copy_from_slice(&executor.pif().read_data_response(port));
+                        let response = CONTROLLER_READ_SOURCE.with_borrow_mut(|source| match source {
+                            Some(read) => read(fn64_runtime::ControllerPort::try_from(port)
+                                .expect("standard controller must occupy a physical port"))
+                                .read_data_response(),
+                            None => executor.pif().read_data_response(port),
+                        });
+                        pif_ram[rx_off..next].copy_from_slice(&response);
                         observations.record_controller(
                             now,
                             port,
@@ -748,6 +753,68 @@ pub unsafe extern "C" fn __osSiRawStartDma_recomp(rdram: *mut u8, ctx: *mut Reco
         Err(DeviceFault::SiBusy) => u64::MAX,
         Err(error) => panic!("__osSiRawStartDma_recomp: {error}"),
     };
+}
+
+type ControllerReadSource = Box<dyn FnMut(fn64_runtime::ControllerPort) -> fn64_runtime::ContInput>;
+
+thread_local! {
+    static CONTROLLER_READ_SOURCE: std::cell::RefCell<Option<ControllerReadSource>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Overrides input only at successful standard-controller Joybus reads. Queries,
+/// absent ports and accessories keep their hardware semantics. The callback runs
+/// inside device execution and must not call back into the ABI.
+#[must_use = "dropping this guard restores live input and the original port configuration"]
+pub struct ControllerReadOverride {
+    attached: [bool; 4],
+    // Both the device and its input source belong to the installing thread.
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl ControllerReadOverride {
+    pub fn install(
+        driven: [bool; 4],
+        read: impl FnMut(fn64_runtime::ControllerPort) -> fn64_runtime::ContInput + 'static,
+    ) -> Self {
+        CONTROLLER_READ_SOURCE.with_borrow_mut(|source| {
+            assert!(
+                source.is_none(),
+                "a controller read override is already active"
+            );
+            *source = Some(Box::new(read));
+        });
+        let attached = with_executor(|executor| {
+            std::array::from_fn(|port| {
+                let attach = driven[port]
+                    && executor.pif().port_state(port) == fn64_runtime::PortState::Absent;
+                if attach {
+                    executor.set_controller_port_state(
+                        port,
+                        fn64_runtime::PortState::StandardControllerNoPak,
+                    );
+                }
+                attach
+            })
+        });
+        Self {
+            attached,
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ControllerReadOverride {
+    fn drop(&mut self) {
+        CONTROLLER_READ_SOURCE.with_borrow_mut(|source| source.take());
+        with_executor(|executor| {
+            for (port, attached) in self.attached.iter().enumerate() {
+                if *attached {
+                    executor.set_controller_port_state(port, fn64_runtime::PortState::Absent);
+                }
+            }
+        });
+    }
 }
 
 /// Host-facing input seam: feed controller `port`'s live button/stick state
@@ -1472,3 +1539,71 @@ pub unsafe extern "C" fn osMotorStop_recomp(rdram: *mut u8, ctx: *mut RecompCont
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn read_override_samples_each_completed_poll_and_restores_live_controllers() {
+    use fn64_runtime::{ContInput, PortState};
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    load_rom(vec![0; 0x100]);
+    set_controller_port_state(2, PortState::StandardControllerRumblePak);
+    set_controller_state(0, 0x4000, 5, 6);
+    let poll = || {
+        let mut packet = controller_pif_command(ControllerPollKind::Read, 4);
+        let events = crate::pi::with_pi_dma("scripted poll", |pi_dma| {
+            execute_controller_pif(Cycles::new(11), &mut packet, pi_dma)
+        });
+        let ports: Vec<_> = events
+            .controller_operations
+            .into_iter()
+            .map(|e| {
+                assert_eq!(
+                    e.device,
+                    fn64_runtime::ControllerOperationDevice::StandardController
+                );
+                assert_eq!(e.operation, fn64_runtime::ControllerOperationKind::Read);
+                e.port
+            })
+            .collect();
+        (packet, ports)
+    };
+    let mut ordinal = [0; 4];
+    let guard = ControllerReadOverride::install([true, true, true, false], move |port| {
+        let n = &mut ordinal[port.index()];
+        let input = if *n == 1 {
+            ContInput {
+                button: 0x8000,
+                stick_x: -7,
+                stick_y: 8,
+            }
+        } else {
+            ContInput::default()
+        };
+        *n += 1;
+        input
+    });
+    let mut query = controller_pif_command(ControllerPollKind::Query, 4);
+    let queried = crate::pi::with_pi_dma("scripted query", |pi_dma| {
+        execute_controller_pif(Cycles::new(11), &mut query, pi_dma)
+    });
+    assert!(queried.controller_operations.is_empty());
+    // All three transactions complete at one guest instant, without a host
+    // step to apply the press or release between successful SI reads.
+    for expected in [[0; 4], [0x80, 0, 249, 8], [0; 4]] {
+        let (packet, ports) = poll();
+        assert_eq!(ports, [0, 1, 2]);
+        for offset in [3, 10, 17] {
+            assert_eq!(&packet[offset..offset + 4], &expected);
+        }
+    }
+    set_controller_state(0, 0x2000, -5, 3);
+    drop(guard);
+    let (packet, ports) = poll();
+    assert_eq!(ports, [0, 2]);
+    assert_eq!(&packet[3..7], &[0x20, 0, 251, 3]);
+    assert_eq!(
+        with_executor(|e| e.pif().port_state(2)),
+        PortState::StandardControllerRumblePak
+    );
+}

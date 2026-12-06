@@ -1,0 +1,466 @@
+//! Each draw owns disjoint, device-aligned vertex and parameter ranges in a
+//! page. A page is uploaded once before its draws are encoded.
+//!
+//! TMEM bytes and validity words (bindings 2 and 3) live in a shared pool
+//! instead. Draws whose `TmemGpuProjection`s are exactly equal bind the same
+//! pool entry. The upload encoding is a bijection of the projection, so equal
+//! projections mean equal uploaded bytes. Hashes only choose a bucket. Every
+//! hit is confirmed by full equality, so a collision can never alias two
+//! images. New and recycled slots are written before draw submission on the
+//! same queue. Other slots retain their bytes across submissions.
+//!
+//! Entry indices persist across fields, so a recurring image keeps its pool
+//! offset and the slot's cached bind group stays valid. An entry that goes
+//! unused for `TMEM_ENTRY_LIFETIME_FIELDS` consecutive fields is evicted and
+//! its index recycled. Allocated pages retain their high-water capacity.
+//! Fixed-size GPU pages keep existing bindings valid as the pool grows.
+
+use std::collections::HashMap;
+
+use super::*;
+
+pub(super) const DRAWS_PER_PAGE: usize = 128;
+pub(super) const TMEM_ENTRY_LIFETIME_FIELDS: u64 = 8;
+const TMEM: usize = 2;
+const VALIDITY: usize = 3;
+const VERTICES: usize = 9;
+const VERTEX_BYTES: usize = core::mem::size_of::<RasterVertex>();
+const SIZES: [u64; 10] = [
+    RASTER_PARAMS_BYTES,
+    COMBINE_PARAMS_BYTES,
+    TMEM_BYTES_BUFFER_SIZE,
+    TMEM_VALIDITY_BUFFER_SIZE,
+    TILE_BINDING_PARAMS_BYTES,
+    ALPHA_COMPARE_PARAMS_BYTES,
+    COVERAGE_PARAMS_BYTES,
+    MATERIAL_PARAMS_BYTES,
+    BLEND_PARAMS_BYTES,
+    (3 * VERTEX_BYTES) as u64,
+];
+const PAGE_REGIONS: [usize; 8] = [0, 1, 4, 5, 6, 7, 8, VERTICES];
+
+pub(super) struct FixtureLayout {
+    offsets: [u64; 10],
+    stride: u64,
+    pool_validity: u64,
+    pool_stride: u64,
+}
+
+impl FixtureLayout {
+    pub(super) fn new(limits: &wgpu::Limits) -> Self {
+        let alignment = limits
+            .min_uniform_buffer_offset_alignment
+            .max(limits.min_storage_buffer_offset_alignment) as u64;
+        let mut stride = 0;
+        let mut offsets = [0; 10];
+        for region in PAGE_REGIONS {
+            offsets[region] = stride;
+            stride += SIZES[region].next_multiple_of(alignment);
+        }
+        let pool_validity = SIZES[TMEM].next_multiple_of(alignment);
+        Self {
+            offsets,
+            stride,
+            pool_validity,
+            pool_stride: pool_validity + SIZES[VALIDITY].next_multiple_of(alignment),
+        }
+    }
+
+    fn encode(&self, dest: &mut [u8], f: &TriangleFixture, row_stride_words: u32) {
+        let mut put = |index: usize, bytes: &[u8]| {
+            debug_assert_eq!(bytes.len() as u64, SIZES[index]);
+            let at = self.offsets[index] as usize;
+            dest[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        put(0, &raster_params_bytes(f.raster_params, f.is_rect));
+        put(
+            1,
+            &fragment_combine_params_bytes(f.combine_params, f.point_sampling, f.is_rect),
+        );
+        put(4, &f.tile_binding.to_bytes());
+        put(
+            5,
+            &fragment_alpha_compare_params_bytes(f.alpha_compare_mode, f.blend_color),
+        );
+        put(
+            6,
+            &fragment_coverage_params_bytes(
+                f.coverage_destination,
+                f.image_read_enabled,
+                f.force_blend,
+                f.antialias_enabled,
+                f.coverage_times_alpha,
+                f.alpha_coverage_select,
+            ),
+        );
+        put(
+            7,
+            &fragment_material_params_bytes(f.env_color, f.prim_color),
+        );
+        put(
+            8,
+            &fragment_blend_params_bytes(f.blend_params, row_stride_words),
+        );
+        let start = self.offsets[VERTICES] as usize;
+        for (out, vertex) in dest[start..start + SIZES[VERTICES] as usize]
+            .chunks_exact_mut(VERTEX_BYTES)
+            .zip(f.vertices)
+        {
+            out.copy_from_slice(&vertex.to_bytes());
+        }
+    }
+
+    fn encode_tmem(&self, dest: &mut [u8], tmem: &TmemGpuProjection) {
+        dest.fill(0);
+        dest[..tmem.bytes.len()].copy_from_slice(&tmem.bytes);
+        let validity = &mut dest[self.pool_validity as usize..][..SIZES[VALIDITY] as usize];
+        for (out, word) in validity.chunks_exact_mut(4).zip(tmem.validity_words) {
+            out.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
+struct PoolEntry {
+    image: Box<TmemGpuProjection>,
+    hash: u64,
+    last_field: u64,
+    live: bool,
+}
+
+pub(super) struct TmemPool {
+    entries: Vec<PoolEntry>,
+    buckets: HashMap<u64, Vec<u32>>,
+    free: Vec<u32>,
+    mirror: Vec<u8>,
+    field: u64,
+    hash: fn(&TmemGpuProjection) -> u64,
+    buffers: Vec<wgpu::Buffer>,
+    dirty_pages: std::collections::BTreeMap<usize, std::ops::Range<usize>>,
+}
+
+fn content_hash(image: &TmemGpuProjection) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = 0u64;
+    for chunk in image.bytes.chunks_exact(8) {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    for pair in image.validity_words.chunks_exact(2) {
+        let word = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    h
+}
+
+impl TmemPool {
+    fn with_hash(hash: fn(&TmemGpuProjection) -> u64) -> Self {
+        Self {
+            entries: Vec::new(),
+            buckets: HashMap::new(),
+            free: Vec::new(),
+            mirror: Vec::new(),
+            field: 0,
+            hash,
+            buffers: Vec::new(),
+            dirty_pages: Default::default(),
+        }
+    }
+
+    fn begin_field(&mut self) {
+        self.field += 1;
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if entry.live && entry.last_field + TMEM_ENTRY_LIFETIME_FIELDS < self.field {
+                entry.live = false;
+                let bucket = self.buckets.get_mut(&entry.hash).unwrap();
+                bucket.retain(|&i| i as usize != index);
+                if bucket.is_empty() {
+                    self.buckets.remove(&entry.hash);
+                }
+                self.free.push(index as u32);
+            }
+        }
+    }
+
+    fn intern(&mut self, layout: &FixtureLayout, image: &TmemGpuProjection) -> u32 {
+        let hash = (self.hash)(image);
+        let bucket = self.buckets.entry(hash).or_default();
+        if let Some(&index) = bucket
+            .iter()
+            .find(|&&i| *self.entries[i as usize].image == *image)
+        {
+            self.entries[index as usize].last_field = self.field;
+            return index;
+        }
+        let entry = PoolEntry {
+            image: Box::new(*image),
+            hash,
+            last_field: self.field,
+            live: true,
+        };
+        let stride = layout.pool_stride as usize;
+        let index = match self.free.pop() {
+            Some(index) => {
+                self.entries[index as usize] = entry;
+                index
+            }
+            None => {
+                self.entries.push(entry);
+                self.mirror.resize(self.entries.len() * stride, 0);
+                (self.entries.len() - 1) as u32
+            }
+        };
+        bucket.push(index);
+        let at = index as usize * stride;
+        layout.encode_tmem(&mut self.mirror[at..at + stride], image);
+        let page = index as usize / DRAWS_PER_PAGE;
+        let slot = index as usize % DRAWS_PER_PAGE;
+        let range = self.dirty_pages.entry(page).or_insert(slot..slot + 1);
+        range.start = range.start.min(slot);
+        range.end = range.end.max(slot + 1);
+        index
+    }
+
+    fn flush(&mut self, layout: &FixtureLayout, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let stride = layout.pool_stride as usize;
+        while self.buffers.len() < self.entries.len().div_ceil(DRAWS_PER_PAGE) {
+            self.buffers
+                .push(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fn64-triangle-tmem-pool-page"),
+                    size: layout.pool_stride * DRAWS_PER_PAGE as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+        }
+        for (page, slots) in std::mem::take(&mut self.dirty_pages) {
+            let base = page * DRAWS_PER_PAGE * stride;
+            let bytes = slots.start * stride..slots.end * stride;
+            queue.write_buffer(
+                &self.buffers[page],
+                bytes.start as u64,
+                &self.mirror[base + bytes.start..base + bytes.end],
+            );
+        }
+    }
+}
+
+struct FixturePage {
+    buffer: wgpu::Buffer,
+    entries: Box<[u32]>,
+    nonreading_groups: Box<[Option<(u32, wgpu::BindGroup)>]>,
+}
+
+pub(super) struct FixtureUpload {
+    pages: Vec<FixturePage>,
+    pool: TmemPool,
+    scratch: Vec<u8>,
+}
+
+impl FixtureUpload {
+    pub(super) fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            pool: TmemPool::with_hash(content_hash),
+            scratch: Vec::new(),
+        }
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        layout: &FixtureLayout,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        fixtures: &[TriangleFixture],
+        row_stride_words: u32,
+    ) {
+        self.pool.begin_field();
+        let mut previous: Option<(&TmemGpuProjection, u32)> = None;
+        for (i, draws) in fixtures.chunks(DRAWS_PER_PAGE).enumerate() {
+            if self
+                .pages
+                .get(i)
+                .is_none_or(|p| p.nonreading_groups.len() < draws.len())
+            {
+                let capacity = draws.len().next_power_of_two();
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fn64-triangle-fixture-page"),
+                    size: layout.stride * capacity as u64,
+                    usage: wgpu::BufferUsages::VERTEX
+                        | wgpu::BufferUsages::UNIFORM
+                        | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let page = FixturePage {
+                    buffer,
+                    entries: vec![0; capacity].into_boxed_slice(),
+                    nonreading_groups: vec![None; capacity].into_boxed_slice(),
+                };
+                if i == self.pages.len() {
+                    self.pages.push(page);
+                } else {
+                    self.pages[i] = page;
+                }
+            }
+            let page = &mut self.pages[i];
+            let stride = layout.stride as usize;
+            self.scratch.resize(draws.len() * stride, 0);
+            for (slot, (bytes, fixture)) in
+                self.scratch.chunks_exact_mut(stride).zip(draws).enumerate()
+            {
+                layout.encode(bytes, fixture, row_stride_words);
+                let entry = match previous {
+                    Some((image, entry)) if *image == fixture.tmem => entry,
+                    _ => self.pool.intern(layout, &fixture.tmem),
+                };
+                previous = Some((&fixture.tmem, entry));
+                page.entries[slot] = entry;
+            }
+            queue.write_buffer(&page.buffer, 0, &self.scratch);
+        }
+        self.pool.flush(layout, device, queue);
+    }
+
+    pub(super) fn bind_group(
+        &mut self,
+        index: usize,
+        layout: &FixtureLayout,
+        device: &wgpu::Device,
+        group_layout: &wgpu::BindGroupLayout,
+        dummy_framebuffer: &wgpu::Buffer,
+        snapshot: Option<&wgpu::Buffer>,
+    ) -> wgpu::BindGroup {
+        let page = &mut self.pages[index / DRAWS_PER_PAGE];
+        let slot = index % DRAWS_PER_PAGE;
+        let entry = page.entries[slot];
+        let pool = &self.pool.buffers[entry as usize / DRAWS_PER_PAGE];
+        let pool_slot = (entry as usize % DRAWS_PER_PAGE) as u64;
+        let page_buffer = &page.buffer;
+        let build = |framebuffer: &wgpu::Buffer| {
+            let entries = std::array::from_fn::<_, 10, _>(|binding| {
+                let (buffer, offset) = match binding {
+                    9 => {
+                        return wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: framebuffer.as_entire_binding(),
+                        };
+                    }
+                    TMEM => (pool, layout.pool_stride * pool_slot),
+                    VALIDITY => (pool, layout.pool_stride * pool_slot + layout.pool_validity),
+                    _ => (
+                        page_buffer,
+                        layout.stride * slot as u64 + layout.offsets[binding],
+                    ),
+                };
+                wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer,
+                        offset,
+                        size: wgpu::BufferSize::new(SIZES[binding]),
+                    }),
+                }
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fn64-triangle-pipeline-bind-group"),
+                layout: group_layout,
+                entries: &entries,
+            })
+        };
+
+        // Only the permanent dummy framebuffer binding survives the submission.
+        // A destination-reading draw binds this field's ordered snapshot.
+        if let Some(framebuffer) = snapshot {
+            return build(framebuffer);
+        }
+        match &page.nonreading_groups[slot] {
+            Some((cached, group)) if *cached == entry => group.clone(),
+            _ => {
+                let group = build(dummy_framebuffer);
+                page.nonreading_groups[slot] = Some((entry, group.clone()));
+                group
+            }
+        }
+    }
+
+    pub(super) fn vertices(&self, layout: &FixtureLayout, index: usize) -> wgpu::BufferSlice<'_> {
+        let page = &self.pages[index / DRAWS_PER_PAGE];
+        let at = layout.stride * (index % DRAWS_PER_PAGE) as u64 + layout.offsets[VERTICES];
+        page.buffer.slice(at..at + SIZES[VERTICES])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> FixtureLayout {
+        FixtureLayout::new(&wgpu::Limits::default())
+    }
+
+    fn image(seed: u8) -> TmemGpuProjection {
+        let mut image = TmemGpuProjection {
+            bytes: [0; fn64_render_ir::TMEM_BYTES as usize],
+            validity_words: [0; crate::TMEM_VALIDITY_WORDS],
+        };
+        image.bytes[4095] = seed;
+        image.validity_words[127] = 1 << 31;
+        image
+    }
+
+    fn mirror_entry<'a>(pool: &'a TmemPool, layout: &FixtureLayout, index: u32) -> &'a [u8] {
+        let stride = layout.pool_stride as usize;
+        &pool.mirror[index as usize * stride..][..stride]
+    }
+
+    #[test]
+    fn pool_entry_bytes_are_the_per_draw_upload_payload() {
+        let layout = layout();
+        let mut pool = TmemPool::with_hash(content_hash);
+        pool.begin_field();
+        let mut source = image(7);
+        source.validity_words[3] = 0x8040_2010;
+        let index = pool.intern(&layout, &source);
+        let entry = mirror_entry(&pool, &layout, index);
+        assert_eq!(&entry[..4096], source.byte_words_bytes().as_slice());
+        let validity = &entry[layout.pool_validity as usize..][..512];
+        assert_eq!(validity, source.validity_words_bytes().as_slice());
+    }
+
+    #[test]
+    fn colliding_hashes_never_share_an_entry() {
+        let layout = layout();
+        let mut pool = TmemPool::with_hash(|_| 0);
+        pool.begin_field();
+        let a = pool.intern(&layout, &image(1));
+        let b = pool.intern(&layout, &image(2));
+        assert_ne!(a, b);
+        assert_eq!(pool.intern(&layout, &image(1)), a);
+        assert_eq!(pool.intern(&layout, &image(2)), b);
+        assert_ne!(
+            mirror_entry(&pool, &layout, a),
+            mirror_entry(&pool, &layout, b)
+        );
+    }
+
+    #[test]
+    fn recurring_images_keep_their_entry_until_the_lifetime_expires() {
+        let layout = layout();
+        let mut pool = TmemPool::with_hash(|_| 0);
+        pool.begin_field();
+        let kept = pool.intern(&layout, &image(1));
+        let dropped = pool.intern(&layout, &image(2));
+        for _ in 0..TMEM_ENTRY_LIFETIME_FIELDS {
+            pool.begin_field();
+            assert_eq!(pool.intern(&layout, &image(1)), kept);
+        }
+        pool.begin_field();
+        assert_eq!(pool.free, [dropped]);
+        let recycled = pool.intern(&layout, &image(3));
+        assert_eq!(recycled, dropped);
+        assert_eq!(pool.intern(&layout, &image(1)), kept);
+        assert_eq!(pool.entries.len(), 2);
+        assert_eq!(&mirror_entry(&pool, &layout, recycled)[4095], &3);
+        let returning = pool.intern(&layout, &image(2));
+        assert_eq!(returning, 2);
+        assert_eq!(pool.buckets[&0].len(), 3);
+    }
+}
