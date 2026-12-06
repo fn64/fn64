@@ -237,7 +237,6 @@ struct PendingWallCadence {
     start_debt_ns: u64,
     reanchored: bool,
     present_ns: u64,
-    present_ended: Option<Instant>,
 }
 
 /// Host-side wall time between two pumps, excluding the recorded present spans.
@@ -265,6 +264,9 @@ const CALLBACK_PHASES: [&str; 7] = [
 
 #[derive(Default)]
 struct CallbackRow {
+    /// Always zero since presentation moved to the window thread: no
+    /// `fn64-emu` span precedes a present on this thread. Kept so the
+    /// `[wall-callback]` columns stay stable for existing parsers.
     before_last_present: [u64; 7],
     after_deadline: [u64; 7],
     slowest_callback: (&'static str, u64),
@@ -277,7 +279,6 @@ struct CallbackInterval {
     phase: CallbackPhase,
     name: &'static str,
     current_ns: u64,
-    since_present: [u64; 7],
     row: CallbackRow,
 }
 
@@ -289,7 +290,6 @@ impl CallbackInterval {
             phase: CallbackPhase::PumpTail,
             name: "pump_tail",
             current_ns: 0,
-            since_present: [0; 7],
             row: CallbackRow::default(),
         }
     }
@@ -301,7 +301,6 @@ impl CallbackInterval {
             .as_nanos() as u64;
         let bucket = self.phase as usize;
         self.current_ns += elapsed;
-        self.since_present[bucket] += elapsed;
         self.row.after_deadline[bucket] += late;
         self.cursor = at;
     }
@@ -321,23 +320,6 @@ impl CallbackInterval {
         self.phase = phase;
         self.name = name;
         self.current_ns = 0;
-    }
-
-    fn present(&mut self, start: Instant, end: Instant) {
-        self.advance(start);
-        // A later present moves the legacy cadence row's intended-wait origin.
-        // Every non-present span through this point now precedes that wait.
-        for (before, since) in self
-            .row
-            .before_last_present
-            .iter_mut()
-            .zip(self.since_present)
-        {
-            *before += since;
-        }
-        self.since_present = [0; 7];
-        self.row.after_deadline = [0; 7];
-        self.cursor = end;
     }
 
     fn finish(mut self, at: Instant) -> CallbackRow {
@@ -1272,7 +1254,6 @@ impl PumpCensus {
                 .as_nanos() as u64,
             reanchored,
             present_ns: 0,
-            present_ended: None,
         });
         let limit = pump_limit();
         if let (Some(split), Some(totals)) = (&mut self.executor_yield, executor_yield_after) {
@@ -1288,24 +1269,44 @@ impl PumpCensus {
         limit > 0 && self.samples.len() >= limit
     }
 
-    /// Join a redraw callback to the pump that requested it. The caller uses
-    /// the same start/end clock reads already required by the heartbeat's
-    /// presentation timing, so arming this census adds no clock reads here.
-    pub fn record_present(&mut self, started: Instant, wall: Duration) {
+    /// The sampled pump whose interval is open: the one that prepared any
+    /// frame published now. A frame carries it so its window present is
+    /// attributed to that pump however late its report arrives.
+    pub fn present_origin(&self) -> Option<usize> {
+        self.pending_wall.and_then(|pending| pending.sample_index)
+    }
+
+    /// Attribute a window-thread present to the pump that prepared its frame.
+    ///
+    /// The present ran on the window thread, concurrently with `fn64-emu`,
+    /// and its report reaches this thread at an arbitrary later point --
+    /// possibly after `origin`'s interval closed, and with timestamps older
+    /// than this thread's callback cursor. It therefore never feeds the
+    /// callback cursor or the interval's wait arithmetic; it only adds window
+    /// time to `origin`'s `prior_present_ns`.
+    pub fn record_window_present(&mut self, origin: Option<usize>, wall: Duration) {
         if !self.armed {
             return;
         }
-        let Some(pending) = self.pending_wall.as_mut() else {
+        let Some(origin) = origin else {
             return;
         };
-        if started < pending.pump_start {
+        let ns = wall.as_nanos() as u64;
+        if let Some(pending) = self
+            .pending_wall
+            .as_mut()
+            .filter(|pending| pending.sample_index == Some(origin))
+        {
+            pending.present_ns = pending.present_ns.saturating_add(ns);
             return;
         }
-        if let Some(interval) = &mut self.callback_interval {
-            interval.present(started, started + wall);
+        if let Ok(position) = self
+            .wall_samples
+            .binary_search_by_key(&origin, |sample| sample.pump_index)
+        {
+            let sample = &mut self.wall_samples[position];
+            sample.prior_present_ns = sample.prior_present_ns.saturating_add(ns);
         }
-        pending.present_ns = pending.present_ns.saturating_add(wall.as_nanos() as u64);
-        pending.present_ended = Some(started + wall);
     }
 
     pub fn callback_boundary(&mut self, phase: CallbackPhase, name: &'static str) {
@@ -1331,9 +1332,8 @@ impl PumpCensus {
         let origin = self
             .wall_origin
             .expect("armed wall cadence must retain its first pump origin");
-        let ready = pending
-            .present_ended
-            .map_or(pending.pump_end, |ended| ended.max(pending.pump_end));
+        // Presents run on the window thread and never delay this one.
+        let ready = pending.pump_end;
         let intended_wait = pending
             .next_deadline
             .checked_duration_since(ready)
@@ -1349,7 +1349,6 @@ impl PumpCensus {
                     .duration_since(pending.pump_start)
                     .as_nanos() as u64,
             )
-            .saturating_sub(pending.present_ns)
             .saturating_sub(intended_wait.as_nanos() as u64);
         self.wall_samples.push(WallCadenceSample {
             pump_index,
@@ -3137,36 +3136,50 @@ mod tests {
         assert_eq!(census.clock_anchor, Some(anchor), "the anchor is read once");
     }
 
+    /// Forced interleaving: pump N publishes a frame, the window starts
+    /// presenting it during pump N's interval, and the report reaches
+    /// `fn64-emu` only during pump N+1, after its callback cursor moved past
+    /// the present's start. The present is attributed to pump N, and pump
+    /// N+1's callback row is unchanged by the stale timestamps.
     #[test]
-    fn callback_cadence_joins_multiple_presents_to_the_same_interval() {
-        use CallbackPhase::*;
-        let start = Instant::now();
-        let at = |n| start + Duration::from_nanos(n);
-        let mut clock = CallbackInterval::new(at(0), at(11));
-        clock.boundary(at(2), AwaitWake, "returned");
-        clock.boundary(at(3), Dispatch, "new_events");
-        clock.boundary(at(5), Redraw, "redraw");
-        clock.present(at(6), at(7));
-        clock.boundary(at(8), Dispatch, "returned");
-        clock.boundary(at(9), AboutToWait, "about_to_wait");
-        clock.present(at(10), at(11));
-        clock.boundary(at(13), AwaitWake, "returned");
-        clock.boundary(at(16), Dispatch, "new_events");
-        clock.boundary(at(17), AboutToWait, "about_to_wait");
-        let row = clock.finish(at(18));
-        assert_eq!(row.before_last_present, [2, 1, 2, 0, 0, 1, 3]);
-        assert_eq!(row.after_deadline, [0, 3, 0, 0, 0, 3, 1]);
-        // 18 ns outside the pump less two 1 ns presents and zero intended wait.
+    fn async_present_reported_in_the_next_pump_attributes_to_its_origin() {
+        let mut census = PumpCensus::new();
+        census.armed = true;
+        let ms = Duration::from_millis;
+        let mut started = Instant::now();
+        let pump = |census: &mut PumpCensus, started: Instant, wall: Duration| {
+            census.before_pump(started, started);
+            let _ = census.after_pump(wall, 1, true, started, started, started + ms(16), false, None);
+        };
+        for _ in 0..warmup() {
+            pump(&mut census, started, ms(1));
+            started += ms(17);
+        }
+        let pump_n = started;
+        pump(&mut census, pump_n, ms(4));
+        let origin_n = census.present_origin();
+        assert_eq!(origin_n, Some(0));
+        census.callback_boundary(CallbackPhase::AwaitWake, "emu_wait");
+        let pump_n1 = pump_n + ms(17);
+        pump(&mut census, pump_n1, ms(4));
+        census.callback_boundary(CallbackPhase::AwaitWake, "emu_wait");
+        census.callback_boundary(CallbackPhase::Dispatch, "emu_wake");
+        let cursor_before = census.callback_interval.as_ref().map(|i| i.cursor);
+        // Started at pump N + 6 ms, reported during pump N+1's interval.
+        census.record_window_present(origin_n, ms(9));
         assert_eq!(
-            row.before_last_present
-                .iter()
-                .chain(&row.after_deadline)
-                .sum::<u64>(),
-            16
+            census.callback_interval.as_ref().map(|i| i.cursor),
+            cursor_before,
+            "an async present never moves fn64-emu's callback cursor"
         );
-        assert_eq!(row.slowest_callback, ("about_to_wait", 3));
-        assert_eq!(row.longest_gap, ("new_events", 3));
-        assert!(render_callback_report(&[(4782, row)]).contains("[wall-callback-seq] 4782,"));
+        let pump_n2 = pump_n1 + ms(17);
+        pump(&mut census, pump_n2, ms(4));
+        assert_eq!(census.wall_samples.len(), 2);
+        let (n, n1) = (census.wall_samples[0], census.wall_samples[1]);
+        assert_eq!((n.pump_index, n.prior_present_ns), (0, 9_000_000));
+        assert_eq!((n1.pump_index, n1.prior_present_ns), (1, 0));
+        assert_eq!(n.intended_wait_ns, 12_000_000);
+        assert_eq!(n.outside_residual_ns, 1_000_000);
     }
 
     #[test]
@@ -3427,10 +3440,9 @@ mod tests {
             false,
             None,
         );
-        census.record_present(
-            started + Duration::from_millis(10),
-            Duration::from_millis(1),
-        );
+        let origin = census.present_origin();
+        assert_eq!(origin, Some(0));
+        census.record_window_present(origin, Duration::from_millis(1));
         let second = started + Duration::from_millis(17);
         census.before_pump(second, second);
         let _ = census.after_pump(
@@ -3468,7 +3480,7 @@ mod tests {
         assert_eq!(first.interval_ns, 17_000_000);
         assert_eq!(first.prior_pump_ns, 10_000_000);
         assert_eq!(first.prior_present_ns, 1_000_000);
-        assert_eq!(first.intended_wait_ns, 5_000_000);
+        assert_eq!(first.intended_wait_ns, 6_000_000, "window presents never delay the pump");
         assert_eq!(first.wake_overshoot_ns, 1_000_000);
         assert_eq!(first.outside_residual_ns, 1_000_000);
 

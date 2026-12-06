@@ -1,0 +1,897 @@
+//! The AppKit/winit main thread's half of a game session: the window, the
+//! presenter, the overlay, and keyboard/gamepad input. It never touches
+//! `fn64-abi` (every ABI owner is thread-local to `fn64-emu`); it presents
+//! what [`super::protocol::FramePayload`] carries and reports each attempt.
+
+use super::protocol::{
+    video_key, EmuCommand, ExitReport, FramePayload, PresentReport, PresentResult, ReadyInfo,
+    Stage, UiState, VideoKey,
+};
+use crate::emulation_session::{EmulationSession, SessionEvent};
+use crate::framebuffer::{self, FB_HEIGHT, FB_WIDTH};
+use crate::gamepad::Gamepads;
+use crate::input_map::{InputConfig, PadState};
+use crate::overlay::{Capture, Overlay};
+use crate::present::Presenter;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+pub(super) type EmuSession = EmulationSession<ReadyInfo, FramePayload, EmuCommand, ExitReport>;
+
+/// Gamepad state only advances when gilrs is drained, and gilrs is not a
+/// winit event source, so the idle window wakes at this cadence to poll it.
+const GAMEPAD_POLL: Duration = Duration::from_millis(8);
+
+pub(super) struct WindowApp {
+    session: Option<EmuSession>,
+    joined: Option<std::thread::Result<ExitReport>>,
+    title: String,
+    icon_rgba: Vec<u8>,
+    active_renderer: &'static str,
+    census_armed: bool,
+    needs_every_presentation: bool,
+    pad: PadState,
+    config: InputConfig,
+    video: crate::video_config::VideoConfig,
+    gamepads: Gamepads,
+    overlay: Overlay,
+    window: Option<Arc<Window>>,
+    surface_occluded: bool,
+    occlusion_epoch: u64,
+    presenter: Option<Presenter>,
+    frame_presenter: Option<crate::zoom_fill::FramePresenter>,
+    screenshotter: crate::screenshot::Screenshotter,
+    screenshot_dir: std::path::PathBuf,
+    /// Taken from the mailbox, not yet presented.
+    pending: Option<FramePayload>,
+    staged_seq: Option<u64>,
+    staged_render_scale: u32,
+    staged_heartbeat_due: bool,
+    hud_line: Option<String>,
+    started: bool,
+    sent_ui: Option<UiState>,
+    sent_video: VideoKey,
+    exit_path: &'static str,
+    exit_code: Option<i32>,
+    shutdown_sent: bool,
+}
+
+impl WindowApp {
+    pub(super) fn new(session: EmuSession, ready: ReadyInfo, settings: bool) -> Self {
+        let sent_video = video_key(&ready.video);
+        let mut overlay = Overlay::new();
+        if settings {
+            overlay.before_game = true;
+            overlay.open = true;
+            overlay.select_tab(crate::overlay::Tab::Video);
+        }
+        Self {
+            session: Some(session),
+            joined: None,
+            title: ready.title,
+            icon_rgba: ready.icon_rgba,
+            active_renderer: ready.active_renderer,
+            census_armed: ready.census_armed,
+            needs_every_presentation: ready.needs_every_presentation,
+            pad: PadState::new(),
+            config: InputConfig::load(),
+            video: ready.video,
+            gamepads: Gamepads::new(),
+            overlay,
+            window: None,
+            surface_occluded: false,
+            occlusion_epoch: 0,
+            presenter: None,
+            frame_presenter: None,
+            screenshotter: crate::screenshot::Screenshotter::new(),
+            screenshot_dir: ready.screenshot_dir,
+            pending: None,
+            staged_seq: None,
+            staged_render_scale: 1,
+            staged_heartbeat_due: false,
+            hud_line: None,
+            started: false,
+            sent_ui: None,
+            sent_video,
+            exit_path: "platform-loop-exiting",
+            exit_code: None,
+            shutdown_sent: false,
+        }
+    }
+
+    pub(super) fn active_renderer(&self) -> &'static str {
+        self.active_renderer
+    }
+
+    fn send(&self, command: EmuCommand) {
+        if let Some(session) = &self.session {
+            // A refused send means `fn64-emu` already ended; its Exited wake
+            // is (or was) queued and the loop exits through it.
+            let _ = session.send(command);
+        }
+    }
+
+    /// Ask `fn64-emu` to tear down and leave the event loop. Idempotent.
+    fn shutdown(&mut self, event_loop: &ActiveEventLoop, path: &'static str, code: Option<i32>) {
+        if code.is_some() {
+            self.exit_code = code;
+        }
+        if !self.shutdown_sent {
+            self.shutdown_sent = true;
+            self.exit_path = path;
+            self.send(EmuCommand::Shutdown {
+                path,
+                exit_code: code,
+            });
+        }
+        event_loop.exit();
+    }
+
+    fn fail_presentation(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        path: &'static str,
+        error: crate::present::PresentError,
+    ) {
+        eprintln!("[fn64-shell] {path}: {error}");
+        self.shutdown(event_loop, path, Some(1));
+    }
+
+    /// Shut `fn64-emu` down (if still running) and join it, keeping its
+    /// outcome -- a panic included -- for [`Self::finish`]. Safe inside a
+    /// native callback: it never unwinds. The emulation thread runs its ABI
+    /// teardown before its TLS drops, even when it panicked; this only waits.
+    fn join_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            if !self.shutdown_sent {
+                self.shutdown_sent = true;
+                let _ = session.send(EmuCommand::Shutdown {
+                    path: self.exit_path,
+                    exit_code: self.exit_code,
+                });
+            }
+            self.joined = Some(session.join());
+        }
+    }
+
+    /// [`Self::join_session`], then surface the outcome. Called from ordinary
+    /// Rust after the event loop returned, where an emulation-thread panic
+    /// may resume unwinding.
+    pub(super) fn finish(&mut self) -> Option<ExitReport> {
+        self.join_session();
+        match self.joined.take()? {
+            Ok(report) => Some(report),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    pub(super) fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+
+    fn merged_input(&self) -> (u16, i8, i8) {
+        if self.overlay.open {
+            return (0, 0, 0);
+        }
+        let (kb_buttons, kb_x, kb_y) = self.pad.resolve();
+        let (gp_buttons, gp_x, gp_y) = self.gamepads.resolve(&self.config);
+        let (sx, sy) = if gp_x != 0 || gp_y != 0 {
+            (gp_x, gp_y)
+        } else {
+            (kb_x, kb_y)
+        };
+        (kb_buttons | gp_buttons, sx, sy)
+    }
+
+    /// Publish everything `fn64-emu` reads from this side after a handler
+    /// may have changed it: the pad level, the UI state, the video settings.
+    fn sync(&mut self) {
+        if let Some(session) = &self.session {
+            session.pad().store(self.merged_input());
+        }
+        let ui = UiState {
+            overlay_active: self.overlay.active(&self.video),
+            surface_occluded: self.surface_occluded,
+            window_open: self.window.is_some(),
+            occlusion_epoch: self.occlusion_epoch,
+        };
+        if self.sent_ui != Some(ui) {
+            self.sent_ui = Some(ui);
+            self.send(EmuCommand::Ui(ui));
+        }
+        let key = video_key(&self.video);
+        if key != self.sent_video {
+            self.sent_video = key;
+            self.send(EmuCommand::Video(Box::new(self.video.clone())));
+        }
+    }
+
+    fn invalidate_present_cache(&self) {
+        self.send(EmuCommand::InvalidatePresentCache);
+    }
+
+    fn start_game_surface(&mut self, event_loop: &ActiveEventLoop) {
+        if self.overlay.before_game || self.surface_occluded || self.needs_every_presentation {
+            return;
+        }
+        if let Some(presenter) = &mut self.presenter {
+            if let Err(error) = presenter.enable_nonblocking_acquisition() {
+                self.fail_presentation(event_loop, "presentation-worker-failed", error);
+            }
+        }
+    }
+
+    /// Guest/host wall time begins only after the window, presenter and
+    /// prewarmed presentation path exist and the pre-game settings closed.
+    fn begin_game(&mut self, event_loop: &ActiveEventLoop) {
+        if self.started || self.overlay.before_game || self.presenter.is_none() {
+            return;
+        }
+        self.started = true;
+        self.sync();
+        let worker_presentation = self
+            .presenter
+            .as_ref()
+            .is_some_and(Presenter::supports_worker_presentation);
+        self.send(EmuCommand::Start {
+            worker_presentation,
+        });
+        self.start_game_surface(event_loop);
+    }
+
+    fn take_frame(&mut self) {
+        if let Some(frame) = self.session.as_ref().and_then(EmuSession::take_frame) {
+            self.pending = Some(match self.pending.take() {
+                Some(older) if matches!(frame.stage, Stage::Keep) => FramePayload {
+                    stage: older.stage,
+                    ..frame
+                },
+                _ => frame,
+            });
+        }
+    }
+
+    fn stage(presenter: &mut Presenter, stage: Stage) {
+        match stage {
+            Stage::Native {
+                rgba,
+                width,
+                height,
+            } => {
+                presenter.resize_buffer(width, height);
+                presenter.frame_mut().copy_from_slice(&rgba);
+            }
+            Stage::Geometry { field, width } => {
+                let image = field
+                    .presentation_geometry()
+                    .expect("fn64-emu stages only available geometry images");
+                // A field composed on the presenter's device is copied texture
+                // to texture; any other is staged from host bytes.
+                let on_device = image
+                    .resident_image()
+                    .is_some_and(|resident| presenter.stage_geometry(resident, width, image.height()));
+                if !on_device {
+                    presenter.resize_buffer(width, image.height());
+                    let stride = image.width() as usize * 4;
+                    for (src, dst) in image
+                        .rgba8()
+                        .chunks_exact(stride)
+                        .zip(presenter.frame_mut().chunks_exact_mut(width as usize * 4))
+                    {
+                        dst.copy_from_slice(&src[..dst.len()]);
+                    }
+                }
+            }
+            Stage::NativeField {
+                field,
+                width,
+                height,
+            } => {
+                presenter.resize_buffer(width, height);
+                framebuffer::copy_presented_post_vi_field(
+                    &field,
+                    width as usize,
+                    height as usize,
+                    presenter.frame_mut(),
+                );
+            }
+            Stage::Keep => {}
+        }
+    }
+
+    /// Stage the newest frame (if any) and submit; report the attempt.
+    fn present(&mut self, event_loop: &ActiveEventLoop) {
+        let started = Instant::now();
+        let Some(presenter) = self.presenter.as_mut() else {
+            return;
+        };
+        let fresh = self.pending.take();
+        let mut record = None;
+        if let Some(frame) = fresh {
+            record = Some(frame.record);
+            Self::stage(presenter, frame.stage);
+            self.staged_seq = Some(frame.seq);
+            self.video.field_camera = frame.field_camera;
+            self.staged_render_scale = frame.staged_render_scale;
+            self.staged_heartbeat_due = frame.heartbeat_due;
+            self.hud_line = frame.hud_line;
+        } else {
+            self.staged_heartbeat_due = false;
+        }
+        let Some(seq) = self.staged_seq else {
+            return;
+        };
+        let overlay_open_before = self.overlay.open;
+        let frame_presenter = self.frame_presenter.get_or_insert_with(|| {
+            crate::zoom_fill::FramePresenter::new(self.presenter.as_ref().expect("checked above"))
+        });
+        let render_result = if self.surface_occluded {
+            Ok(crate::present::PresentOutcome::Skipped)
+        } else if self.overlay.active(&self.video) {
+            let window = self
+                .window
+                .as_ref()
+                .expect("window exists with a presenter");
+            // Built only when the HUD is actually up, so the readout cannot
+            // perturb the timings it reports.
+            let hud = self.video.hud_visible().then(|| {
+                let texture = self.presenter.as_ref().expect("checked above").texture();
+                let profile = crate::widescreen::profile_id();
+                let camera_setting = profile.map(|_| {
+                    if crate::widescreen::enabled() {
+                        crate::video_config::CameraAspect::Widescreen
+                    } else {
+                        crate::video_config::CameraAspect::Original
+                    }
+                });
+                crate::overlay::HudReadout {
+                    profile,
+                    geometry_supported: self.video.geometry_control.is_some(),
+                    scale_shortcut: crate::overlay::scale_shortcut_unbound(&self.config),
+                    geometry: crate::overlay::geometry_readout(
+                        self.video
+                            .geometry_control
+                            .as_ref()
+                            .map(|_| self.video.game_resolution()),
+                        self.staged_render_scale,
+                        texture.width(),
+                        texture.height(),
+                    ),
+                    camera: crate::overlay::camera_readout(self.video.field_camera, camera_setting),
+                    identity: crate::stack::hud_identity(self.active_renderer),
+                    live: self.hud_line.clone(),
+                    alarm: self.active_renderer == "reference-fallback",
+                }
+            });
+            self.overlay.render_over(
+                self.presenter.as_mut().expect("checked above"),
+                window,
+                &mut self.config,
+                &mut self.video,
+                &self.gamepads,
+                hud.as_ref(),
+                frame_presenter,
+            )
+        } else {
+            let window = self
+                .window
+                .as_ref()
+                .expect("window exists with a presenter");
+            let size = window.inner_size();
+            frame_presenter.render(
+                self.presenter.as_mut().expect("checked above"),
+                (size.width.max(1), size.height.max(1)),
+                &self.video,
+            )
+        };
+        let ended = Instant::now();
+        let result = match &render_result {
+            Ok(outcome) if outcome.submitted() => PresentResult::Submitted {
+                before_reconfigure: matches!(
+                    outcome,
+                    crate::present::PresentOutcome::PresentedBeforeReconfigure
+                ),
+            },
+            Ok(_) => PresentResult::Skipped,
+            Err(_) => PresentResult::Failed,
+        };
+        let overlay_active_after = self.overlay.active(&self.video);
+        let game_surface = !overlay_open_before && !overlay_active_after;
+        let stage_sha256 = (self.staged_heartbeat_due
+            && self.census_armed
+            && game_surface
+            && matches!(result, PresentResult::Submitted { .. }))
+        .then(|| {
+            use sha2::Digest as _;
+            let staged = self
+                .presenter
+                .as_ref()
+                .expect("checked above")
+                .staged_rgba8()
+                .unwrap_or_else(|error| panic!("stage_sha256 readback failed: {error}"));
+            format!("{:x}", sha2::Sha256::digest(&*staged))
+        });
+        self.send(EmuCommand::Presented(PresentReport {
+            seq,
+            record,
+            started,
+            ended,
+            result,
+            overlay_open_before,
+            overlay_open_after: self.overlay.open,
+            overlay_active_after,
+            stage_sha256,
+        }));
+        if let Err(error) = render_result {
+            self.fail_presentation(event_loop, "game-presentation-failed", error);
+        }
+    }
+
+    /// Save the game viewport with the physical size and filter used in this window.
+    fn save_screenshot(&mut self) {
+        use crate::screenshot::CaptureError;
+        let dir = &self.screenshot_dir;
+        let file = crate::screenshot::file_name(
+            crate::screenshot::now_unix_millis(),
+            self.screenshotter.next_seq(),
+        );
+        let result = (|| {
+            if self.staged_seq.is_none() {
+                return Err(CaptureError::NoFrameYet);
+            }
+            let size = self
+                .window
+                .as_ref()
+                .ok_or(CaptureError::NoViewport)?
+                .inner_size();
+            let presenter = self.presenter.as_mut().ok_or(CaptureError::NoViewport)?;
+            presenter.flush_staged_copy();
+            let presenter = &*presenter;
+            let host = if presenter.staged_on_host() {
+                Some(presenter.staged_rgba8().map_err(CaptureError::Readback)?)
+            } else {
+                None
+            };
+            let renderer = self
+                .frame_presenter
+                .get_or_insert_with(|| crate::zoom_fill::FramePresenter::new(presenter));
+            let shot = renderer.screenshot(
+                presenter,
+                (size.width, size.height),
+                &self.video,
+                host.as_deref(),
+            )?;
+            let path = crate::screenshot::capture(
+                dir,
+                &file,
+                shot.width as usize,
+                shot.height as usize,
+                &shot.rgba,
+                true,
+            )?;
+            Ok((path, shot.width, shot.height))
+        })();
+        match result {
+            Ok((path, width, height)) => {
+                let shown = std::fs::canonicalize(&path).unwrap_or(path);
+                println!(
+                    "[fn64-shell] screenshot saved: {} ({width}x{height}, game viewport, {}x geometry, {:?} camera)",
+                    shown.display(), self.staged_render_scale, self.video.field_camera
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[fn64-shell] screenshot FAILED: {e} (target directory {}; override it \
+                     with --screenshot-dir <dir>)",
+                    dir.display()
+                );
+            }
+        }
+    }
+
+    fn handle_resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let height = (FB_HEIGHT * 2) as f64;
+        let width = if crate::widescreen::enabled() {
+            height * 16.0 / 9.0
+        } else {
+            (FB_WIDTH * 2) as f64
+        };
+        let attrs = Window::default_attributes()
+            .with_title(self.title.clone())
+            .with_window_icon(Some(crate::app_identity::window_icon_from_rgba(
+                &self.icon_rgba,
+            )))
+            .with_inner_size(LogicalSize::new(width, height))
+            .with_min_inner_size(LogicalSize::new(FB_WIDTH as f64, FB_HEIGHT as f64));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("[fn64-shell] failed to create window: {e}");
+                self.shutdown(event_loop, "window-create-failed", None);
+                return;
+            }
+        };
+        crate::app_identity::install_platform_icon_from_rgba(&self.icon_rgba);
+        self.surface_occluded = initially_occluded(&window);
+        let win_size = window.inner_size();
+        match Presenter::new(Arc::clone(&window), FB_WIDTH as u32, FB_HEIGHT as u32) {
+            Ok(mut px) => {
+                px.set_occluded(self.surface_occluded);
+                if let (Some(control), Some((device, queue, info))) =
+                    (self.video.geometry_control.as_ref(), px.geometry_device())
+                {
+                    if !control.attach_shared_device(device, queue, info) {
+                        println!(
+                            "[fn64-shell] presentation geometry opened its own device first; \
+                             enhanced fields will be read back"
+                        );
+                    }
+                }
+                self.overlay.prepare(&px);
+                // Compile and submit the ordinary presentation path before
+                // the emulated/host wall epoch can be established: a
+                // content-neutral black submission makes host setup precede
+                // guest time (the first real field once paid 113 ms of debt).
+                framebuffer::fill_opaque_black(px.frame_mut());
+                let mut frame_presenter = crate::zoom_fill::FramePresenter::new(&px);
+                let warm = if self.surface_occluded {
+                    Ok(crate::present::PresentOutcome::Skipped)
+                } else {
+                    frame_presenter.render(
+                        &mut px,
+                        (win_size.width.max(1), win_size.height.max(1)),
+                        &self.video,
+                    )
+                };
+                match warm {
+                    Ok(
+                        crate::present::PresentOutcome::Presented
+                        | crate::present::PresentOutcome::PresentedBeforeReconfigure,
+                    ) => println!(
+                        "[fn64-shell] window opened and presentation path prewarmed ({}x{})",
+                        win_size.width, win_size.height
+                    ),
+                    Ok(crate::present::PresentOutcome::Skipped) => println!(
+                        "[fn64-shell] window opened; no surface image available for prewarm ({}x{})",
+                        win_size.width, win_size.height
+                    ),
+                    Err(error) => {
+                        self.fail_presentation(event_loop, "presentation-prewarm-failed", error);
+                        return;
+                    }
+                }
+                self.presenter = Some(px);
+                self.frame_presenter = Some(frame_presenter);
+                if self.overlay.before_game && !self.surface_occluded {
+                    window.request_redraw();
+                }
+                self.window = Some(window);
+                self.begin_game(event_loop);
+            }
+            Err(e) => {
+                self.fail_presentation(event_loop, "presenter-create-failed", e);
+            }
+        }
+    }
+
+    fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        if event_loop.exiting() {
+            return;
+        }
+        if let Some(window) = self.window.as_ref() {
+            self.overlay.on_window_event(
+                &event,
+                window.scale_factor() as f32,
+                self.video.hud_visible(),
+            );
+            if self.overlay.before_game
+                && !self.surface_occluded
+                && !matches!(event, WindowEvent::RedrawRequested)
+            {
+                window.request_redraw();
+            }
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                // While the census is armed the run ends at its pump budget
+                // and nowhere else.
+                if self.census_armed && !self.overlay.before_game {
+                    println!(
+                        "[fn64-shell] close request IGNORED: FN64_PUMP_CENSUS is armed and \
+                         this run ends at its pump budget"
+                    );
+                    return;
+                }
+                println!("[fn64-shell] window close requested -- exiting");
+                self.shutdown(event_loop, "window-close", None);
+            }
+            WindowEvent::Resized(new_size) => {
+                self.invalidate_present_cache();
+                if let Some(px) = self.presenter.as_mut() {
+                    px.resize_surface(new_size.width.max(1), new_size.height.max(1));
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.invalidate_present_cache();
+            }
+            WindowEvent::Occluded(occluded) => {
+                if self.surface_occluded != occluded {
+                    self.occlusion_epoch += 1;
+                }
+                self.surface_occluded = occluded;
+                if let Some(presenter) = &mut self.presenter {
+                    presenter.set_occluded(occluded);
+                }
+                self.invalidate_present_cache();
+                if !occluded {
+                    self.start_game_surface(event_loop);
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.repeat {
+                    return;
+                }
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    self.handle_key(event_loop, code, event.state == ElementState::Pressed);
+                }
+            }
+            WindowEvent::RedrawRequested if self.surface_occluded => {}
+            WindowEvent::RedrawRequested if self.overlay.before_game && self.overlay.open => {
+                if let (Some(window), Some(presenter), Some(frame)) =
+                    (&self.window, &mut self.presenter, &mut self.frame_presenter)
+                {
+                    if let Err(error) = self.overlay.render_over(
+                        presenter,
+                        window,
+                        &mut self.config,
+                        &mut self.video,
+                        &self.gamepads,
+                        None,
+                        frame,
+                    ) {
+                        self.fail_presentation(event_loop, "settings-presentation-failed", error);
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                // OS expose/redraw requests bypass the pump-side cache gate.
+                self.invalidate_present_cache();
+                self.present(event_loop);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, pressed: bool) {
+        // While the settings panel is OPEN, F1/F2/F3 select its tabs.
+        if self.overlay.open && pressed {
+            let tab = match code {
+                KeyCode::F1 => Some(crate::overlay::Tab::Input),
+                KeyCode::F2 => Some(crate::overlay::Tab::Video),
+                KeyCode::F3 => Some(crate::overlay::Tab::Audio),
+                _ => None,
+            };
+            if let Some(tab) = tab {
+                self.overlay.select_tab(tab);
+                return;
+            }
+        }
+        // Shell chords, never game input, checked ahead of `pad.apply`.
+        if code == KeyCode::F2 && pressed {
+            self.save_screenshot();
+            return;
+        }
+        if code == KeyCode::F3 && pressed {
+            self.video.set_hud(!self.video.hud_visible());
+            self.video.save();
+            self.invalidate_present_cache();
+            println!(
+                "[fn64-shell] stack/fps HUD {} (F3)",
+                if self.video.hud_visible() { "on" } else { "off" }
+            );
+            return;
+        }
+        if code == KeyCode::F4
+            && !self.overlay.open
+            && self.video.hud_visible()
+            && self.video.geometry_control.is_some()
+            && crate::overlay::scale_shortcut_unbound(&self.config)
+        {
+            if let Some(id) = crate::widescreen::profile_id() {
+                if pressed {
+                    use crate::video_config::RenderResolution::{Double, Native, Quadruple};
+                    let next = match self.video.game_resolution() {
+                        Native => Double,
+                        Double => Quadruple,
+                        Quadruple => Native,
+                    };
+                    self.video.set_game_resolution(id, next);
+                    self.video.save();
+                    self.invalidate_present_cache();
+                }
+                return;
+            }
+        }
+        if code == KeyCode::F1 && pressed {
+            self.overlay.toggle();
+            self.invalidate_present_cache();
+            if self.overlay.open {
+                // Keys held at open would otherwise stay latched into the game.
+                self.pad.clear();
+            }
+            return;
+        }
+        if code == KeyCode::F11 && pressed {
+            if let Some(window) = self.window.as_ref() {
+                let next = match window.fullscreen() {
+                    Some(_) => None,
+                    None => Some(winit::window::Fullscreen::Borderless(None)),
+                };
+                window.set_fullscreen(next);
+            }
+            self.invalidate_present_cache();
+            return;
+        }
+        if self.overlay.open {
+            if !pressed {
+                return;
+            }
+            if code == KeyCode::Escape {
+                if self.overlay.capture.is_some() {
+                    self.overlay.capture = None;
+                } else {
+                    self.overlay.toggle();
+                    self.invalidate_present_cache();
+                }
+                return;
+            }
+            self.overlay.apply_key_capture(&mut self.config, code);
+            return;
+        }
+        if code == KeyCode::Escape && pressed {
+            // A bounded census run must end at its pump budget and nowhere
+            // else: a keystroke typed at a terminal once truncated four runs
+            // of a measurement matrix into plausible short logs.
+            if self.census_armed {
+                println!(
+                    "[fn64-shell] Esc IGNORED: FN64_PUMP_CENSUS is armed and \
+                     this run ends at its pump budget"
+                );
+                return;
+            }
+            println!("[fn64-shell] Esc pressed -- exiting");
+            self.shutdown(event_loop, "escape-key", None);
+            return;
+        }
+        if self.pad.apply(&self.config, code, pressed) {
+            let (b, sx, sy) = self.pad.resolve();
+            println!(
+                "[fn64-shell] input: key {code:?} {} -> pad buttons={b:#06x} stick=({sx},{sy})",
+                if pressed { "down" } else { "up" }
+            );
+        }
+    }
+
+    fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if event_loop.exiting() {
+            return;
+        }
+        self.gamepads.poll();
+        let pad_press = self.gamepads.take_pressed();
+        if matches!(self.overlay.capture, Some(Capture::Pad(_))) {
+            if let Some(button) = pad_press {
+                self.overlay.apply_pad_capture(&mut self.config, button);
+            }
+        }
+        if self.overlay.before_game {
+            if self.overlay.open {
+                if pad_press.is_some() && !self.surface_occluded {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(32),
+                ));
+                return;
+            }
+            self.overlay.before_game = false;
+            self.begin_game(event_loop);
+            if event_loop.exiting() {
+                return;
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GAMEPAD_POLL));
+    }
+
+    fn handle_session_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
+        match event {
+            SessionEvent::Ready => {}
+            SessionEvent::FrameReady => {
+                self.take_frame();
+                if self.pending.is_none() {
+                    return;
+                }
+                if self.surface_occluded {
+                    // Hidden windows can stop receiving RedrawRequested; the
+                    // CPU-side diagnostics that need every field already ran
+                    // on fn64-emu, but each still owes a (skipped) report.
+                    if self.needs_every_presentation {
+                        self.invalidate_present_cache();
+                        self.present(event_loop);
+                    }
+                } else if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            SessionEvent::Exited => {
+                // fn64-emu ended on its own (bounded run, frame trip, failure);
+                // its teardown already ran. Join after the loop returns.
+                self.shutdown_sent = true;
+                event_loop.exit();
+            }
+        }
+    }
+}
+
+fn initially_occluded(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = window.window_handle() {
+            if let RawWindowHandle::AppKit(appkit) = handle.as_raw() {
+                // Winit's AppKit handle borrows this live NSView. resumed()
+                // runs on the main thread, where NSWindow state is valid.
+                let view = unsafe { appkit.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+                if let Some(window) = view.window() {
+                    return !window
+                        .occlusionState()
+                        .contains(objc2_app_kit::NSWindowOcclusionState::Visible);
+                }
+            }
+        }
+    }
+    window.is_visible() == Some(false) || window.is_minimized() == Some(true)
+}
+
+impl ApplicationHandler<SessionEvent> for WindowApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.handle_resumed(event_loop);
+        self.sync();
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
+        self.handle_session_event(event_loop, event);
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.handle_window_event(event_loop, event);
+        self.sync();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.handle_about_to_wait(event_loop);
+        self.sync();
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // On macOS `applicationWillTerminate:` reaches this irreversible
+        // callback while `run_app` is still on the stack. Join fn64-emu here so
+        // its ABI teardown completes before process teardown can begin. Its
+        // panic, if any, is kept for `finish`: unwinding from here would cross
+        // AppKit frames.
+        self.join_session();
+    }
+}

@@ -57,8 +57,8 @@ every neighbor read comes from the same immutable snapshot, scheduling cannot
 feed a restored output back into another pixel. Setting
 `FN64_PARALLEL_VI_DITHER=1` opts into the byte-identical dedicated Rayon worker
 pool as a measurement control; absent or `0` selects the inline path (avoiding
-parking the UI-priority main thread on Default-QoS background workers under host
-contention), and every other value traps rather than silently selecting a
+parking the User-Initiated `fn64-emu` emulation thread on Default-QoS background
+workers under host contention), and every other value traps rather than silently selecting a
 policy. A direct scalar/parallel test covers borders, interior pixels, and mixed
 restoration eligibility. The separately measured row-stream form is the
 production default whenever the grouped and typed selectors are enabled; setting

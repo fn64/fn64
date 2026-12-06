@@ -3,8 +3,9 @@
 //! milliseconds.
 //!
 //! Both computations appeared twice each, inline and verbatim, in `main.rs`'s
-//! `about_to_wait` -- once for the audio landmark report and once for the
-//! audio/video pair report. Duplicated float arithmetic is exactly what
+//! former `about_to_wait` (now `report_av_sync_landmarks` on `fn64-emu`) --
+//! once for the audio landmark report and once for the audio/video pair
+//! report. Duplicated float arithmetic is exactly what
 //! drifts, and neither copy was reachable by a test. Both are pure functions
 //! of their inputs (no clock, no environment), so they move here.
 //!

@@ -273,6 +273,15 @@ struct CachedPresent {
 
 /// Exact presentation reuse authority plus its experiment accounting.
 ///
+/// The identity a prepared frame carries to its asynchronous success report:
+/// its sequence among prepared frames and the cache generation it was
+/// prepared in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedPresent {
+    pub seq: u64,
+    pub generation: u64,
+}
+
 /// A generation closes the class of stale-window bugs where framebuffer bytes
 /// remain unchanged while composition, display policy, or surface state
 /// changes. Only a successful submission installs an authority in the current
@@ -282,9 +291,11 @@ pub struct PresentCache {
     generation: u64,
     policy: Option<PresentPolicy>,
     last: Option<CachedPresent>,
-    /// The shell's current cropped RGBA is the plain field actually queued
-    /// on this surface. Every redraw invalidates this before rewriting RGBA.
-    post_vi_submitted: bool,
+    /// The prepared frame (by sequence) whose cropped RGBA is the plain field
+    /// actually queued on this surface. Keyed rather than a flag because
+    /// presentation is asynchronous: the shell may already hold a newer
+    /// frame's RGBA when an older frame's success is reported.
+    post_vi_submitted: Option<u64>,
     stats: PresentCacheStats,
 }
 
@@ -296,8 +307,14 @@ impl PresentCache {
         }
     }
 
+    /// Bumped by every invalidation. A prepared frame records it so a success
+    /// reported after an invalidation cannot install authority across it.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn invalidate(&mut self) {
-        self.post_vi_submitted = false;
+        self.post_vi_submitted = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -386,7 +403,7 @@ impl PresentCache {
     }
 
     pub fn record_success(&mut self, dependency: PresentDependency) {
-        self.post_vi_submitted = false;
+        self.post_vi_submitted = None;
         self.stats.successful_presents = self.stats.successful_presents.saturating_add(1);
         self.last = Some(CachedPresent {
             generation: self.generation,
@@ -410,10 +427,57 @@ impl PresentCache {
         self.invalidate();
     }
 
-    pub fn record_post_vi_submission(&mut self, policy: PresentPolicy) {
+    pub fn record_post_vi_submission(&mut self, policy: PresentPolicy, frame_seq: u64) {
         self.synchronize_policy(policy);
         self.last = None;
-        self.post_vi_submitted = true;
+        self.post_vi_submitted = Some(frame_seq);
+        self.stats.successful_presents += 1;
+    }
+
+    /// Whether a reported success may install authority: only for the newest
+    /// prepared frame (whose bytes the shell still holds) and only within the
+    /// generation it was prepared in.
+    fn reported_frame_is_current(&self, prepared: PreparedPresent, newest_seq: u64) -> bool {
+        prepared.seq == newest_seq && prepared.generation == self.generation
+    }
+
+    /// [`Self::record_post_vi_submission`] for a success reported after
+    /// `newest_seq` may already have replaced the prepared frame.
+    pub fn record_reported_post_vi_submission(
+        &mut self,
+        policy: PresentPolicy,
+        prepared: PreparedPresent,
+        newest_seq: u64,
+    ) {
+        if self.reported_frame_is_current(prepared, newest_seq) {
+            self.record_post_vi_submission(policy, prepared.seq);
+        } else {
+            self.record_superseded_submission();
+        }
+    }
+
+    /// [`Self::record_success`] for a success reported after `newest_seq` may
+    /// already have replaced the prepared frame.
+    pub fn record_reported_success(
+        &mut self,
+        dependency: PresentDependency,
+        prepared: PreparedPresent,
+        newest_seq: u64,
+    ) {
+        if self.reported_frame_is_current(prepared, newest_seq) {
+            self.record_success(dependency);
+        } else {
+            self.record_superseded_submission();
+        }
+    }
+
+    /// A frame older than the shell's newest prepared one (or prepared before
+    /// the latest invalidation) reached the surface. The surface now shows it,
+    /// so every earlier authority is void, but it grants none itself and the
+    /// generation the newer frame was prepared in stays current.
+    pub fn record_superseded_submission(&mut self) {
+        self.last = None;
+        self.post_vi_submitted = None;
         self.stats.successful_presents += 1;
     }
 
@@ -423,13 +487,14 @@ impl PresentCache {
         policy: PresentPolicy,
         size: (usize, usize),
         submitted_rgba: &[u8],
+        submitted_rgba_seq: u64,
         mode: PresentCacheMode,
     ) -> bool {
         self.stats.post_vi_checks += 1;
         let stride = field.width() as usize;
         let width = crate::present_policy::presented_width(stride, policy.overscan() as usize);
         let height = field.height() as usize;
-        let matches = self.post_vi_submitted
+        let matches = self.post_vi_submitted == Some(submitted_rgba_seq)
             && self.policy == Some(policy)
             && size == (width, height)
             && submitted_rgba.len() == width * height * 4
@@ -868,10 +933,10 @@ mod tests {
         let mut cache = PresentCache::default();
         let policy = PresentPolicy::new(1, false);
         let same = |cache: &mut PresentCache, field: &fn64_render::PresentedPostViField| {
-            cache.compare_post_vi(field, policy, (2, 2), &rgba, PresentCacheMode::Suppress)
+            cache.compare_post_vi(field, policy, (2, 2), &rgba, 1, PresentCacheMode::Suppress)
         };
         assert!(!same(&mut cache, &field(original.clone())));
-        cache.record_post_vi_submission(policy);
+        cache.record_post_vi_submission(policy, 1);
         assert!(same(&mut cache, &field(original.clone())));
         let mut crop_only = original.clone();
         crop_only[20] ^= 1;
@@ -884,18 +949,81 @@ mod tests {
             policy,
             (1, 4),
             &rgba,
+            1,
             PresentCacheMode::Suppress
         ));
         cache.record_skipped();
         assert!(!same(&mut cache, &field(original.clone())));
-        cache.record_post_vi_submission(policy);
+        cache.record_post_vi_submission(policy, 1);
         let submitted = cache.stats.successful_presents;
         cache.record_uncacheable_submission();
         assert_eq!(cache.stats.successful_presents, submitted + 1);
         assert!(!same(&mut cache, &field(original.clone())));
-        cache.record_post_vi_submission(policy);
+        cache.record_post_vi_submission(policy, 1);
         cache.synchronize_policy(PresentPolicy::new(1, true));
         assert!(!same(&mut cache, &field(original)));
+    }
+
+    /// Forced interleaving: frame A is submitted, frame B is prepared (the
+    /// shell's RGBA now holds B), and only then does A's success arrive. A's
+    /// report must not make B look submitted; B's own report does.
+    #[test]
+    fn delayed_post_vi_report_cannot_authorize_a_newer_prepared_frame() {
+        let mut words = [0_u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+        words[0] = 2;
+        words[2] = 3;
+        words[9] = 3;
+        words[10] = 4;
+        let presentation = fn64_render::ViPresentation {
+            scanout: fn64_render::ViScanoutState::Registers(
+                fn64_render::ViScanoutRegisters::from_words(words),
+            ),
+            ..Default::default()
+        };
+        let field = |pixels| {
+            fn64_render::PresentedPostViField::rgba8888(presentation, 3, 2, pixels).unwrap()
+        };
+        let policy = PresentPolicy::new(1, false);
+        let mut cache = PresentCache::default();
+        cache.synchronize_policy(policy);
+        let frame_a = field((0..24).collect());
+        let frame_b = field((100..124).collect());
+        let a = PreparedPresent { seq: 1, generation: cache.generation() };
+        let b = PreparedPresent { seq: 2, generation: cache.generation() };
+        let mut rgba = vec![0; 16];
+        copy_presented_post_vi_field(&frame_b, 2, 2, &mut rgba);
+        let b_again = |cache: &mut PresentCache| {
+            cache.compare_post_vi(&frame_b, policy, (2, 2), &rgba, b.seq, PresentCacheMode::Suppress)
+        };
+
+        cache.record_reported_post_vi_submission(policy, a, b.seq);
+        assert!(!b_again(&mut cache), "A's report must not suppress B, which never presented");
+        assert_eq!(cache.stats.successful_presents, 1, "A still counts as presented");
+        assert!(!cache.compare_post_vi(
+            &frame_a, policy, (2, 2), &rgba, a.seq, PresentCacheMode::Suppress
+        ));
+
+        cache.record_reported_post_vi_submission(policy, b, b.seq);
+        assert!(b_again(&mut cache), "B's own report grants authority over B");
+
+        // A report crossing an invalidation grants nothing either.
+        cache.invalidate();
+        cache.record_reported_post_vi_submission(policy, b, b.seq);
+        assert!(!b_again(&mut cache));
+    }
+
+    #[test]
+    fn delayed_dependency_report_cannot_install_a_superseded_frame() {
+        let rdram = vec![0x11; 64];
+        let mut cache = PresentCache::default();
+        cache.synchronize_policy(PresentPolicy::new(0, false));
+        let dependency = || PresentDependency::capture(&rdram, 0, 8, 8, 2, false);
+        let a = PreparedPresent { seq: 1, generation: cache.generation() };
+        cache.record_reported_success(dependency(), a, 2);
+        assert!(!cache.is_current(&rdram, 0, 8, 8, 2, false));
+        let b = PreparedPresent { seq: 2, generation: cache.generation() };
+        cache.record_reported_success(dependency(), b, 2);
+        assert!(cache.is_current(&rdram, 0, 8, 8, 2, false));
     }
 
     #[test]

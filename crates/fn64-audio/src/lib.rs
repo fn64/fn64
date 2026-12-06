@@ -1659,6 +1659,141 @@ impl HostStreamStartGate {
     }
 }
 
+/// Minimum spacing between attempts to rebind a lost host output stream, so
+/// an unplugged device with no replacement cannot spin-hammer CoreAudio.
+pub const DEVICE_RECOVERY_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Host output device-loss recovery, owned by [`CpalBackend`] and polled only
+/// on the emulation thread. The cpal error callback merely raises the flag of
+/// the stream that failed; recreation never runs inside that callback.
+#[derive(Debug)]
+struct DeviceLossRecovery {
+    last_config: Option<AudioConfig>,
+    /// Belongs to exactly one created stream. Interleaving closed: a retiring
+    /// stream's error callback can fire after its replacement was created;
+    /// because every successful `create` installs a fresh `Arc`, that late
+    /// store lands on a flag nothing polls and cannot re-trigger recovery.
+    stream_error_flag: Arc<AtomicBool>,
+    last_reconnect_attempt: Option<std::time::Instant>,
+    cooldown: std::time::Duration,
+}
+
+impl DeviceLossRecovery {
+    fn new(cooldown: std::time::Duration) -> Self {
+        Self {
+            last_config: None,
+            stream_error_flag: Arc::new(AtomicBool::new(false)),
+            last_reconnect_attempt: None,
+            cooldown,
+        }
+    }
+
+    /// Bind recovery to a stream `create` has just installed.
+    fn install_stream(&mut self, config: AudioConfig, stream_error_flag: Arc<AtomicBool>) {
+        self.last_config = Some(config);
+        self.stream_error_flag = stream_error_flag;
+    }
+
+    fn stream_error_armed(&self) -> bool {
+        self.stream_error_flag.load(Ordering::Acquire)
+    }
+
+    /// The configuration to recreate with, when the current stream has failed
+    /// and the cooldown since the previous attempt has elapsed. Records the
+    /// attempt. A failed attempt leaves the flag armed, so the next due poll
+    /// retries; a successful one replaces the flag via [`Self::install_stream`].
+    fn begin_attempt(&mut self, now: std::time::Instant) -> Option<AudioConfig> {
+        if !self.stream_error_armed() {
+            return None;
+        }
+        let config = self.last_config?;
+        if self
+            .last_reconnect_attempt
+            .is_some_and(|previous| now.saturating_duration_since(previous) < self.cooldown)
+        {
+            return None;
+        }
+        self.last_reconnect_attempt = Some(now);
+        Some(config)
+    }
+
+    /// A failed attempt restarts the cooldown from when it finished, so a slow
+    /// failing device open cannot be retried back to back.
+    fn attempt_failed(&mut self, finished_at: std::time::Instant) {
+        self.last_reconnect_attempt = Some(
+            self.last_reconnect_attempt
+                .map_or(finished_at, |started| started.max(finished_at)),
+        );
+    }
+}
+
+/// The live host output stream. Tests substitute a scripted stream so the
+/// recovery protocol runs without an output device.
+enum HostStream {
+    Cpal(Stream),
+    #[cfg(test)]
+    Scripted(ScriptedHostStream),
+}
+
+impl HostStream {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Self::Cpal(stream) => stream.play().map_err(|error| error.to_string()),
+            #[cfg(test)]
+            Self::Scripted(stream) => stream.play(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+struct ScriptedHostStream {
+    fail_play: bool,
+    plays: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl ScriptedHostStream {
+    fn play(&self) -> Result<(), String> {
+        self.plays.fetch_add(1, Ordering::Relaxed);
+        if self.fail_play {
+            Err("scripted play failure".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+type ScriptedStreamFactory = Box<
+    dyn FnMut(&AudioConfig) -> Result<(ScriptedHostStream, HostSampleRateHz), AudioError> + Send,
+>;
+
+/// Callback-shared state a new stream must own exclusively: a retiring
+/// stream may still hold its predecessors until the replacement is committed.
+struct HostStreamWiring {
+    pcm_delivery_gate: Arc<HostPcmDeliveryGate>,
+    first_callback_ns_plus_one: Arc<AtomicU64>,
+}
+
+impl HostStreamWiring {
+    fn fresh() -> Self {
+        Self {
+            pcm_delivery_gate: Arc::new(HostPcmDeliveryGate::default()),
+            first_callback_ns_plus_one: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+/// A stream that exists but is not yet the backend's: building one changes no
+/// backend state, so a failed build or play leaves the current stream intact.
+struct BuiltHostStream {
+    stream: HostStream,
+    ring: RealtimeOutputProducer,
+    stream_rate_hz: HostSampleRateHz,
+    error_flag: Arc<AtomicBool>,
+}
+
 /// A real `AudioBackend` backed by a live `cpal` output stream. Consumes
 /// interleaved i16 PCM (see `AudioBackend::queue_samples`) into a shared
 /// ring buffer; cpal's own audio callback (running on its own realtime
@@ -1668,7 +1803,7 @@ impl HostStreamStartGate {
 pub struct CpalBackend {
     ring: RealtimeOutputProducer,
     channels: ChannelCount,
-    stream: Option<Stream>,
+    stream: Option<HostStream>,
     host_stream_played_at: Option<std::time::Instant>,
     pcm_delivery_gate: Arc<HostPcmDeliveryGate>,
     stream_start_gate: HostStreamStartGate,
@@ -1715,6 +1850,9 @@ pub struct CpalBackend {
     pending_queue_dma_id: Option<fn64_runtime::AiDmaId>,
     host_execution_probe: Option<HostExecutionProbe>,
     buffer_probe: Option<AudioBufferProbe>,
+    device_recovery: DeviceLossRecovery,
+    #[cfg(test)]
+    scripted_streams: Option<ScriptedStreamFactory>,
 }
 
 impl Default for CpalBackend {
@@ -1757,7 +1895,78 @@ impl CpalBackend {
             pending_queue_dma_id: None,
             host_execution_probe: None,
             buffer_probe: None,
+            device_recovery: DeviceLossRecovery::new(DEVICE_RECOVERY_COOLDOWN),
+            #[cfg(test)]
+            scripted_streams: None,
         }
+    }
+
+    /// Rebind a failed host stream to the current default output device once
+    /// its cooldown allows. Runs on the emulation thread from the delivery
+    /// entry points, never from the cpal error callback.
+    fn poll_device_recovery(&mut self) {
+        self.poll_device_recovery_at(std::time::Instant::now());
+    }
+
+    fn poll_device_recovery_at(&mut self, now: std::time::Instant) {
+        let Some(config) = self.device_recovery.begin_attempt(now) else {
+            return;
+        };
+        match self.recover_stream(&config) {
+            Ok(()) => eprintln!(
+                "fn64-audio: host output stream RECOVERED on the current default device \
+                 ({} Hz stream; queued host audio was lost with the old device)",
+                self.stream_rate_hz.map_or(0, HostSampleRateHz::get)
+            ),
+            Err(error) => {
+                self.device_recovery
+                    .attempt_failed(std::time::Instant::now().max(now));
+                eprintln!(
+                    "fn64-audio: host output stream recovery FAILED ({error}); retrying after {} ms",
+                    self.device_recovery.cooldown.as_millis()
+                );
+            }
+        }
+    }
+
+    /// Replace the failed stream. Nothing is committed until the replacement
+    /// exists and, if its predecessor had been started, plays; on failure the
+    /// dead stream and its armed error flag stay installed so the next due
+    /// poll retries.
+    ///
+    /// Guest-facing ledgers survive: the presentation ledger and the
+    /// stream-start gate still hold admissions for DMAs queued on the dead
+    /// stream (in the AI FIFO or not yet promoted), whose later starts must
+    /// find them; the exact guest DAC period is live `osAiSetFrequency` state,
+    /// not a property of the host device.
+    fn recover_stream(&mut self, cfg: &AudioConfig) -> Result<(), AudioError> {
+        let wiring = HostStreamWiring::fresh();
+        let built = self.build_host_stream(cfg, &wiring)?;
+        let was_played = self.host_stream_played_at.is_some();
+        if was_played {
+            built.stream.play().map_err(|error| AudioError::Backend {
+                backend: "cpal",
+                reason: format!("stream.play failed after device recovery: {error}"),
+            })?;
+        }
+        self.pcm_delivery_gate = wiring.pcm_delivery_gate;
+        self.first_callback_ns_plus_one = wiring.first_callback_ns_plus_one;
+        self.ring = built.ring;
+        self.stream_rate_hz = Some(built.stream_rate_hz);
+        self.resampler = BandlimitedResampler::new();
+        self.stream = Some(built.stream);
+        self.device_recovery.install_stream(*cfg, built.error_flag);
+        // After the retiring stream dropped (cpal stops its callbacks on
+        // drop): anchors measured on the lost device must not share the live
+        // continuity generation.
+        self.presentation_shared.invalidate();
+        if was_played {
+            self.host_stream_played_at = Some(std::time::Instant::now());
+        }
+        if matches!(self.stream_start_gate.state, HostStreamStartState::Playing(_)) {
+            self.pcm_delivery_gate.activate();
+        }
+        Ok(())
     }
 
     /// Attach host-only callback attribution before [`AudioBackend::create`].
@@ -2273,23 +2482,29 @@ fn linear_resample_for_quality_test(
     out
 }
 
-impl AudioBackend for CpalBackend {
-    fn create(&mut self, cfg: &AudioConfig) -> Result<(), AudioError> {
-        self.sync_probe = AudioSyncProbeProducer::from_env();
-        self.sync_probe_shared = Arc::new(AudioSyncProbeShared::default());
-        self.sync_probe_epoch = std::time::Instant::now();
-        self.presentation_shared = Arc::new(AudioPresentationShared::new());
-        self.host_stream_played_at = None;
-        // A retiring stream may still own its callback Arc until replacement
-        // at the end of create. Its gate must not be able to observe the new
-        // stream's first-DMA activation.
-        self.pcm_delivery_gate = Arc::new(HostPcmDeliveryGate::default());
-        self.stream_start_gate = HostStreamStartGate::default();
-        self.stream_start = None;
-        // A prior stream may still own its callback Arc until replacement at
-        // the end of create. A new allocation prevents that retiring callback
-        // from publishing itself as the recreated stream's first callback.
-        self.first_callback_ns_plus_one = Arc::new(AtomicU64::new(0));
+impl CpalBackend {
+    /// Open an output stream for `cfg` on the current default device, wired
+    /// to the backend's shared ledgers and to `wiring`. Changes no backend
+    /// state; the caller commits the result.
+    fn build_host_stream(
+        &mut self,
+        cfg: &AudioConfig,
+        wiring: &HostStreamWiring,
+    ) -> Result<BuiltHostStream, AudioError> {
+        let stream_error_flag = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        if let Some(factory) = self.scripted_streams.as_mut() {
+            let (stream, stream_rate_hz) = factory(cfg)?;
+            let ring_capacity =
+                (stream_rate_hz.get() as usize / 4).max(1) * cfg.channels.as_usize();
+            let (ring, _callback_ring) = realtime_output_transport(ring_capacity);
+            return Ok(BuiltHostStream {
+                stream: HostStream::Scripted(stream),
+                ring,
+                stream_rate_hz,
+                error_flag: stream_error_flag,
+            });
+        }
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or(AudioError::Backend {
             backend: "cpal",
@@ -2309,7 +2524,7 @@ impl AudioBackend for CpalBackend {
             let warmup_floor_slots =
                 HostPcmDeliveryGate::warmup_floor_slots(rate_hz, cfg.channels, ring_capacity);
             let (ring, mut callback_ring) = realtime_output_transport(ring_capacity);
-            let pcm_delivery_gate = Arc::clone(&self.pcm_delivery_gate);
+            let pcm_delivery_gate = Arc::clone(&wiring.pcm_delivery_gate);
             let callback_count = Arc::clone(&self.callback_count);
             let requested_sample_slots = Arc::clone(&self.requested_sample_slots);
             let underrun_sample_slots = Arc::clone(&self.underrun_sample_slots);
@@ -2318,9 +2533,10 @@ impl AudioBackend for CpalBackend {
             let max_callback_gap_us = Arc::clone(&self.max_callback_gap_us);
             let sync_probe_shared = Arc::clone(&self.sync_probe_shared);
             let sync_probe_epoch = self.sync_probe_epoch;
-            let first_callback_ns_plus_one = Arc::clone(&self.first_callback_ns_plus_one);
+            let first_callback_ns_plus_one = Arc::clone(&wiring.first_callback_ns_plus_one);
             let presentation_shared = Arc::clone(&self.presentation_shared);
             let error_presentation_shared = Arc::clone(&self.presentation_shared);
+            let error_flag = Arc::clone(&stream_error_flag);
             let host_execution_probe = self.host_execution_probe.clone();
             let buffer_probe = self.buffer_probe.clone();
             let mut last_pull = None;
@@ -2438,12 +2654,15 @@ impl AudioBackend for CpalBackend {
                             .fetch_add(outcome.contention_sample_slots as u64, Ordering::Relaxed);
                     },
                     move |err| {
-                        // cpal stream error callback: no runtime state to
-                        // report it into (matches `RenderError`'s stance that
-                        // a backend failure is surfaced for a caller to poll,
-                        // not force-propagated); logged so it isn't silent.
+                        // Surfaced for the emulation thread to poll (matches
+                        // `RenderError`'s stance), never acted on here:
+                        // recreating a stream inside its own error callback
+                        // would re-enter the host audio API.
                         error_presentation_shared.invalidate();
-                        eprintln!("fn64-audio: cpal stream error: {err}");
+                        error_flag.store(true, Ordering::Release);
+                        eprintln!(
+                            "fn64-audio: cpal stream error: {err} (device-loss recovery armed)"
+                        );
                     },
                     None,
                 )
@@ -2491,19 +2710,18 @@ impl AudioBackend for CpalBackend {
             }
         };
 
-        self.ring = ring;
-        self.channels = cfg.channels;
-        self.stream_rate_hz = Some(stream_rate_hz);
-        self.guest_rate_hz = Some(cfg.sample_rate_hz);
-        self.guest_sample_period = Some(AiSamplePeriod::new(cfg.sample_rate_hz.get(), 1));
-        self.resampler = BandlimitedResampler::new();
-        self.output_dump = None;
-        self.output_dump_checked = false;
-        self.stream = Some(stream);
-        Ok(())
+        Ok(BuiltHostStream {
+            stream: HostStream::Cpal(stream),
+            ring,
+            stream_rate_hz,
+            error_flag: stream_error_flag,
+        })
     }
 
-    fn queue_samples(&mut self, pcm: GuestPcm16<'_>) -> Result<(), AudioError> {
+
+    /// Deliver guest PCM after recovery was polled and any DMA admission was
+    /// recorded against the stream that will carry it.
+    fn queue_admitted_samples(&mut self, pcm: GuestPcm16<'_>) -> Result<(), AudioError> {
         let dma_id = self.pending_queue_dma_id.take();
         if self.stream.is_none() {
             return Err(AudioError::NotReady("create() not called"));
@@ -2613,18 +2831,58 @@ impl AudioBackend for CpalBackend {
             .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
         self.redeem_stream_start(start_authorization)
     }
+}
+
+impl AudioBackend for CpalBackend {
+    fn create(&mut self, cfg: &AudioConfig) -> Result<(), AudioError> {
+        self.sync_probe = AudioSyncProbeProducer::from_env();
+        self.sync_probe_shared = Arc::new(AudioSyncProbeShared::default());
+        self.sync_probe_epoch = std::time::Instant::now();
+        self.presentation_shared = Arc::new(AudioPresentationShared::new());
+        self.host_stream_played_at = None;
+        self.stream_start_gate = HostStreamStartGate::default();
+        self.stream_start = None;
+        // A retiring stream may still own its callback Arcs until replacement
+        // at the end of create: its gate must not observe the new stream's
+        // first-DMA activation, nor its callback publish itself as the new
+        // stream's first callback.
+        let wiring = HostStreamWiring::fresh();
+        self.pcm_delivery_gate = Arc::clone(&wiring.pcm_delivery_gate);
+        self.first_callback_ns_plus_one = Arc::clone(&wiring.first_callback_ns_plus_one);
+        let built = self.build_host_stream(cfg, &wiring)?;
+        self.ring = built.ring;
+        self.channels = cfg.channels;
+        self.stream_rate_hz = Some(built.stream_rate_hz);
+        self.guest_rate_hz = Some(cfg.sample_rate_hz);
+        self.guest_sample_period = Some(AiSamplePeriod::new(cfg.sample_rate_hz.get(), 1));
+        self.resampler = BandlimitedResampler::new();
+        self.output_dump = None;
+        self.output_dump_checked = false;
+        self.stream = Some(built.stream);
+        self.device_recovery.install_stream(*cfg, built.error_flag);
+        Ok(())
+    }
+
+    fn queue_samples(&mut self, pcm: GuestPcm16<'_>) -> Result<(), AudioError> {
+        self.poll_device_recovery();
+        self.queue_admitted_samples(pcm)
+    }
 
     fn queue_dma(
         &mut self,
         id: fn64_runtime::AiDmaId,
         pcm: GuestPcm16<'_>,
     ) -> Result<(), AudioError> {
+        // Before admission, so this DMA's admission and its PCM both belong
+        // to the stream that will play it.
+        self.poll_device_recovery();
         self.presentation_shared.queue(id);
         assert!(self.pending_queue_dma_id.replace(id).is_none());
-        self.queue_samples(pcm)
+        self.queue_admitted_samples(pcm)
     }
 
     fn notify_dma_started(&mut self, start: fn64_runtime::AiDmaStart) -> Result<(), AudioError> {
+        self.poll_device_recovery();
         let start_authorization = self.stream_start_gate.notify_dma_started(start);
         self.presentation_shared.record_start(start);
         if self.sync_probe_shared.dma_id.load(Ordering::Acquire) == start.id.get() {
@@ -4356,5 +4614,205 @@ mod tests {
             sinc_image < linear_image * 0.2,
             "bandlimited image {sinc_image} should be much lower than linear image {linear_image}"
         );
+    }
+
+    mod device_loss_recovery {
+        use super::*;
+        use std::time::{Duration, Instant};
+
+        const COOLDOWN: Duration = Duration::from_millis(250);
+
+        fn installed(at_config: AudioConfig) -> (DeviceLossRecovery, Arc<AtomicBool>) {
+            let mut recovery = DeviceLossRecovery::new(COOLDOWN);
+            let flag = Arc::new(AtomicBool::new(false));
+            recovery.install_stream(at_config, Arc::clone(&flag));
+            (recovery, flag)
+        }
+
+        #[test]
+        fn error_triggers_rate_limited_recovery_and_success_disarms() {
+            let config = AudioConfig::new(32_000, 2);
+            let (mut recovery, flag) = installed(config);
+            let t0 = Instant::now();
+            assert_eq!(recovery.begin_attempt(t0), None, "a healthy stream never recovers");
+            flag.store(true, Ordering::Release);
+            assert_eq!(recovery.begin_attempt(t0), Some(config));
+            let recreated = Arc::new(AtomicBool::new(false));
+            recovery.install_stream(config, Arc::clone(&recreated));
+            assert!(!recovery.stream_error_armed());
+            assert_eq!(recovery.begin_attempt(t0 + COOLDOWN), None);
+            // The recreated stream fails immediately: the previous attempt still
+            // rate-limits the next one.
+            recreated.store(true, Ordering::Release);
+            assert_eq!(recovery.begin_attempt(t0 + COOLDOWN / 2), None);
+            assert_eq!(recovery.begin_attempt(t0 + COOLDOWN), Some(config));
+        }
+
+        #[test]
+        fn failed_recovery_stays_armed_and_retries_only_after_cooldown() {
+            let config = AudioConfig::new(32_000, 2);
+            let (mut recovery, flag) = installed(config);
+            let t0 = Instant::now();
+            flag.store(true, Ordering::Release);
+            assert_eq!(recovery.begin_attempt(t0), Some(config));
+            // `create` failed: nothing was installed, so the same flag stays armed.
+            assert!(recovery.stream_error_armed());
+            for step in [1u32, 100, 249] {
+                assert_eq!(
+                    recovery.begin_attempt(t0 + Duration::from_millis(u64::from(step))),
+                    None,
+                    "attempt at +{step} ms must wait for the cooldown"
+                );
+            }
+            assert_eq!(recovery.begin_attempt(t0 + COOLDOWN), Some(config));
+            assert_eq!(recovery.begin_attempt(t0 + COOLDOWN), None);
+            assert_eq!(recovery.begin_attempt(t0 + COOLDOWN * 2), Some(config));
+        }
+
+        #[test]
+        fn retiring_stream_error_cannot_trigger_recovery_of_its_replacement() {
+            let config = AudioConfig::new(48_000, 2);
+            let (mut recovery, retiring) = installed(config);
+            let t0 = Instant::now();
+            retiring.store(true, Ordering::Release);
+            assert_eq!(recovery.begin_attempt(t0), Some(config));
+            let replacement = Arc::new(AtomicBool::new(false));
+            recovery.install_stream(config, Arc::clone(&replacement));
+            // Forced interleaving: the retiring stream's error callback fires
+            // again after its replacement was installed.
+            let late = std::thread::spawn({
+                let retiring = Arc::clone(&retiring);
+                move || retiring.store(true, Ordering::Release)
+            });
+            late.join().unwrap();
+            for later in [COOLDOWN, COOLDOWN * 4, COOLDOWN * 40] {
+                assert_eq!(recovery.begin_attempt(t0 + later), None);
+            }
+            assert!(!replacement.load(Ordering::Acquire));
+        }
+
+        struct Scripted {
+            builds: Arc<AtomicU64>,
+            plays: Arc<AtomicU64>,
+            fail_next_play: Arc<AtomicBool>,
+        }
+
+        fn scripted_backend() -> (CpalBackend, Scripted) {
+            let script = Scripted {
+                builds: Arc::default(),
+                plays: Arc::default(),
+                fail_next_play: Arc::default(),
+            };
+            let mut backend = CpalBackend::new();
+            backend.scripted_streams = Some(Box::new({
+                let builds = Arc::clone(&script.builds);
+                let plays = Arc::clone(&script.plays);
+                let fail_next_play = Arc::clone(&script.fail_next_play);
+                move |_config| {
+                    builds.fetch_add(1, Ordering::Relaxed);
+                    Ok((
+                        ScriptedHostStream {
+                            fail_play: fail_next_play.swap(false, Ordering::Relaxed),
+                            plays: Arc::clone(&plays),
+                        },
+                        host_rate(48_000),
+                    ))
+                }
+            }));
+            backend.create(&AudioConfig::new(32_000, 2)).unwrap();
+            backend.preactivate_host_stream().unwrap();
+            (backend, script)
+        }
+
+        fn fail_current_stream(backend: &CpalBackend) {
+            backend
+                .device_recovery
+                .stream_error_flag
+                .store(true, Ordering::Release);
+        }
+
+        fn id(raw: u64) -> fn64_runtime::AiDmaId {
+            fn64_runtime::AiDmaId::new(raw)
+        }
+
+        const PCM: [i16; 64] = [7; 64];
+
+        #[test]
+        fn recovery_at_queue_dma_keeps_that_dma_startable() {
+            let (mut backend, script) = scripted_backend();
+            backend.queue_dma(id(1), stereo(&PCM)).unwrap();
+            backend.notify_dma_started(dma_start(id(1), 10)).unwrap();
+            fail_current_stream(&backend);
+            backend.queue_dma(id(2), stereo(&PCM)).unwrap();
+            assert_eq!(script.builds.load(Ordering::Relaxed), 2, "queue_dma recovered");
+            assert!(!backend.device_recovery.stream_error_armed());
+            backend.notify_dma_started(dma_start(id(2), 20)).unwrap();
+            assert!(backend.pcm_delivery_gate.is_active(), "a playing stream keeps delivering");
+        }
+
+        #[test]
+        fn recovery_at_fifo_promotion_keeps_queued_admissions() {
+            let (mut backend, script) = scripted_backend();
+            backend.queue_dma(id(1), stereo(&PCM)).unwrap();
+            backend.queue_dma(id(2), stereo(&PCM)).unwrap();
+            backend.notify_dma_started(dma_start(id(1), 10)).unwrap();
+            fail_current_stream(&backend);
+            backend.notify_dma_started(dma_start(id(2), 20)).unwrap();
+            assert_eq!(script.builds.load(Ordering::Relaxed), 2, "promotion recovered");
+
+            // Before the first start: the gate's queued payload survives too.
+            let (mut backend, script) = scripted_backend();
+            backend.queue_dma(id(1), stereo(&PCM)).unwrap();
+            fail_current_stream(&backend);
+            backend.notify_dma_started(dma_start(id(1), 10)).unwrap();
+            assert_eq!(script.builds.load(Ordering::Relaxed), 2);
+            assert_eq!(backend.stream_start_landmark().unwrap().dma_id, id(1));
+            assert!(backend.pcm_delivery_gate.is_active());
+        }
+
+        #[test]
+        fn failed_replacement_play_keeps_recovery_armed_until_a_retry_succeeds() {
+            let (mut backend, script) = scripted_backend();
+            backend.queue_dma(id(1), stereo(&PCM)).unwrap();
+            backend.notify_dma_started(dma_start(id(1), 10)).unwrap();
+            let original_flag = Arc::clone(&backend.device_recovery.stream_error_flag);
+            fail_current_stream(&backend);
+            script.fail_next_play.store(true, Ordering::Relaxed);
+            let plays_before = script.plays.load(Ordering::Relaxed);
+            let t0 = Instant::now();
+            backend.poll_device_recovery_at(t0);
+            assert_eq!(script.builds.load(Ordering::Relaxed), 2);
+            assert_eq!(script.plays.load(Ordering::Relaxed), plays_before + 1);
+            assert!(backend.device_recovery.stream_error_armed(), "failure stays armed");
+            assert!(Arc::ptr_eq(&original_flag, &backend.device_recovery.stream_error_flag));
+            backend.poll_device_recovery_at(t0 + COOLDOWN / 2);
+            assert_eq!(script.builds.load(Ordering::Relaxed), 2, "cooldown holds the retry");
+            backend.poll_device_recovery_at(Instant::now() + COOLDOWN);
+            assert_eq!(script.builds.load(Ordering::Relaxed), 3, "retried after cooldown");
+            assert!(!backend.device_recovery.stream_error_armed());
+            assert!(!Arc::ptr_eq(&original_flag, &backend.device_recovery.stream_error_flag));
+            backend.queue_dma(id(2), stereo(&PCM)).unwrap();
+            backend.notify_dma_started(dma_start(id(2), 20)).unwrap();
+        }
+
+        #[test]
+        fn live_dac_period_survives_recovery() {
+            let (mut backend, script) = scripted_backend();
+            let live = AiSamplePeriod::new(48_681_812, 1_520);
+            backend.set_sample_period(live);
+            let live_rate = backend.guest_rate_hz;
+            fail_current_stream(&backend);
+            backend.poll_device_recovery_at(Instant::now());
+            assert_eq!(script.builds.load(Ordering::Relaxed), 2);
+            assert_eq!(backend.guest_sample_period, Some(live));
+            assert_eq!(backend.guest_rate_hz, live_rate);
+        }
+
+        #[test]
+        fn recovery_without_a_created_stream_is_inert() {
+            let mut recovery = DeviceLossRecovery::new(COOLDOWN);
+            recovery.stream_error_flag.store(true, Ordering::Release);
+            assert_eq!(recovery.begin_attempt(Instant::now()), None);
+        }
     }
 }

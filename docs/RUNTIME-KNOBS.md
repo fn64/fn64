@@ -274,13 +274,13 @@
 | fn64-shell | `FN64_DEVICE_TIMING_TRACE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Enables device-timing trace output. |
 | fn64-shell | `FN64_DEVICE_TIMING_TRACE_ID` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Filters the device-timing trace to one identifier. |
 | fn64-shell | `FN64_DEVICE_TRACE_SCOPE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Scopes the device-timing trace to a named subsystem. |
-| fn64-shell | `FN64_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Dumps rendered frames to disk. |
+| fn64-shell | `FN64_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Dumps rendered frames to disk. |
 | fn64-shell | `FN64_FRAME_TRIP` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Named frame-trip capture toggle, paired with FN64_FRAME_TRIP_FRAMES. |
 | fn64-shell | `FN64_FRAME_TRIP_FRAMES` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Frame count/range for the frame-trip capture. |
 | fn64-shell | `FN64_HUD` | `crates/fn64-shell/src/cli.rs` | 10 | unknown | user | Toggles the on-screen HUD overlay; a normal player-facing display setting. |
-| fn64-shell | `FN64_INPUT_PROBE` | `crates/fn64-shell/src/cli.rs` | 5 | unknown | diagnostic | Probes controller input delivery. |
+| fn64-shell | `FN64_INPUT_PROBE` | `crates/fn64-shell/src/cli.rs` | 7 | unknown | diagnostic | Probes controller input delivery. |
 | fn64-shell | `FN64_NO_AUDIO` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | user | Disables audio output; a normal player-facing runtime setting. |
-| fn64-shell | `FN64_OVERSCAN` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | user | Controls display overscan/safe-area cropping; a normal player-facing display setting. |
+| fn64-shell | `FN64_OVERSCAN` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | user | Controls display overscan/safe-area cropping; a normal player-facing display setting. |
 | fn64-shell | `FN64_PRESENTATION_TRACE` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 3 | unknown | diagnostic | Enables presentation-timing trace output. |
 | fn64-shell | `FN64_PRESENTATION_TRACE_ID` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Filters the presentation trace to one identifier. |
 | fn64-shell | `FN64_PRESENT_CACHE` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | A/B control for the present-frame cache. |
@@ -292,4 +292,4 @@
 | fn64-shell | `FN64_SCREENSHOT_DIR` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | user | Output directory for shell screenshots; a normal player-facing setting. |
 | fn64-shell | `FN64_SHELL_BUILD_ROM` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the ROM path baked into a shell binary at compile time; set by a packager building a fixed-ROM shell, never read at runtime. |
 | fn64-shell | `FN64_SHELL_GAME_SOURCE` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the game-source label baked into a shell binary at compile time; set by a packager building a fixed-game shell, never read at runtime. |
-| fn64-shell | `FN64_WM2000_CAPTURE_DIR` | `crates/fn64-shell/src/main.rs` | 1 | runtime | diagnostic | Capture the original NWXE ROM's scripted match fields offscreen with in-memory saves. scripts/capture-wm2000-widescreen.py drives and checks the paired runs. |
+| fn64-shell | `FN64_WM2000_CAPTURE_DIR` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | diagnostic | Capture the original NWXE ROM's scripted match fields offscreen with in-memory saves. scripts/capture-wm2000-widescreen.py drives and checks the paired runs. |

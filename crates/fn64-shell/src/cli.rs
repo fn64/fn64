@@ -34,8 +34,9 @@
 //! serialize every case into one test and restore the old value by hand to
 //! stay sound). With the lookup injected, the precedence tests below assert
 //! the real resolution order while touching nothing outside their own stack
-//! frame. `main` passes [`process_env`], which is the only site in this crate
-//! permitted to read the environment.
+//! frame. `main` passes [`process_env`] (and [`process_env_os`] for paths that
+//! need not be UTF-8), the only sites in this crate permitted to read the
+//! environment.
 
 use std::path::PathBuf;
 
@@ -48,6 +49,35 @@ use clap::Parser;
 /// is what keeps that true as the crate grows.
 pub fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
+}
+
+/// [`process_env`] without the UTF-8 requirement, for path-valued variables.
+pub fn process_env_os(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}
+
+/// Two headless/alternate launch modes resolved at once. Clap rejects the
+/// flag spellings; this catches the same pairs when either side came from
+/// `fn64.toml` or an `FN64_*` variable, which would otherwise be settled by
+/// whichever mode the entrypoint happens to check first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchConflict {
+    CaptureWithDemo,
+    CaptureWithInputProbe,
+}
+
+impl std::fmt::Display for LaunchConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let other = match self {
+            Self::CaptureWithDemo => "--demo",
+            Self::CaptureWithInputProbe => "--input-probe (FN64_INPUT_PROBE / input-probe)",
+        };
+        write!(
+            f,
+            "--wm2000-capture-dir (FN64_WM2000_CAPTURE_DIR / wm2000-capture-dir) cannot be \
+             combined with {other}; each selects a different launch mode"
+        )
+    }
 }
 
 /// Which recompiler lane executes guest CPU code.
@@ -235,6 +265,12 @@ pub struct Cli {
     #[arg(long, value_name = "KEY")]
     pub input_probe: Option<String>,
 
+    /// Capture the linked NWXE ROM's scripted match fields offscreen into this
+    /// directory with in-memory saves, then exit (no window).
+    /// (`FN64_WM2000_CAPTURE_DIR`)
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["demo", "input_probe"])]
+    pub wm2000_capture_dir: Option<PathBuf>,
+
     /// Read settings from this `fn64.toml` instead of searching the shard root
     /// and the platform config directory.
     #[arg(long, value_name = "PATH")]
@@ -326,6 +362,8 @@ pub struct FileDiagnostics {
     pub demo_zoom_fill: Option<bool>,
     #[serde(default)]
     pub input_probe: Option<String>,
+    #[serde(default)]
+    pub wm2000_capture_dir: Option<PathBuf>,
 }
 
 /// The `[wgpu]` table: `fn64-render-wgpu`'s seven launch-time probe knobs.
@@ -442,6 +480,9 @@ pub struct DiagnosticKnobs {
     pub demo_zoom_fill: bool,
     /// The key the headless input-seam self-test presses, if any.
     pub input_probe: Option<String>,
+    /// Offscreen WM2000 field-capture directory; selects the headless capture
+    /// entrypoint instead of the window.
+    pub wm2000_capture_dir: Option<PathBuf>,
     /// Raw values for the five trace/census sinks, which own their own
     /// validation (an absolute-path rule, a "this requires that" rule, a
     /// bounded parse). They are carried as strings rather than parsed here
@@ -534,6 +575,7 @@ impl Default for Knobs {
                 demo_frames: None,
                 demo_zoom_fill: false,
                 input_probe: None,
+                wm2000_capture_dir: None,
                 sinks: SinkKnobs::default(),
             },
             settings: false,
@@ -562,6 +604,19 @@ impl Knobs {
         cli: Cli,
         file: Option<FileConfig>,
         env: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        Self::resolve_with_os_env(cli, file, &env, |name| {
+            env(name).map(std::ffi::OsString::from)
+        })
+    }
+
+    /// [`Self::resolve`] with a separate lookup for path-valued variables, so
+    /// a non-UTF-8 path survives. `main` passes [`process_env_os`].
+    pub fn resolve_with_os_env(
+        cli: Cli,
+        file: Option<FileConfig>,
+        env: impl Fn(&str) -> Option<String>,
+        env_os: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Self {
         let file = file.unwrap_or_default();
         let default = Knobs::default();
@@ -775,6 +830,16 @@ impl Knobs {
                 .or(default.diagnostics.input_probe)
         };
 
+        let wm2000_capture_dir = cli
+            .wm2000_capture_dir
+            .or(file.diagnostics.wm2000_capture_dir)
+            .or_else(|| {
+                env_os("FN64_WM2000_CAPTURE_DIR")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or(default.diagnostics.wm2000_capture_dir);
+
         // The trace/census sinks. No flags and no `fn64.toml` keys: these are
         // set by gate harnesses and capture scripts that already spell them as
         // environment variables, and inventing sixteen flags nobody asked for
@@ -890,6 +955,7 @@ impl Knobs {
                 demo_frames,
                 demo_zoom_fill,
                 input_probe,
+                wm2000_capture_dir,
                 sinks,
             },
             settings: cli.settings,
@@ -915,7 +981,22 @@ impl Knobs {
             .clone()
             .or_else(|| process_env("FN64_SHARD_ROOT").map(PathBuf::from));
         let file = load_file_config(cli.config.as_deref(), shard_root_hint.as_deref());
-        Knobs::resolve(cli, file, process_env)
+        Knobs::resolve_with_os_env(cli, file, process_env, process_env_os)
+    }
+
+    /// Reject alternate launch modes that resolved together from any mix of
+    /// flag, `fn64.toml` and environment.
+    pub fn check_launch_mode(&self) -> Result<(), LaunchConflict> {
+        if self.diagnostics.wm2000_capture_dir.is_none() {
+            return Ok(());
+        }
+        if self.demo {
+            return Err(LaunchConflict::CaptureWithDemo);
+        }
+        if self.diagnostics.input_probe.is_some() {
+            return Err(LaunchConflict::CaptureWithInputProbe);
+        }
+        Ok(())
     }
 
     /// The resolved configuration as a `fn64.toml` a user can save verbatim.
@@ -1001,6 +1082,10 @@ impl Knobs {
             Some(key) => out.push_str(&format!("input-probe = {key:?}\n")),
             None => out.push_str("# input-probe = \"Enter\"   (unset)\n"),
         }
+        out.push_str(&path_line(
+            "wm2000-capture-dir",
+            &self.diagnostics.wm2000_capture_dir,
+        ));
         out
     }
 }
@@ -1109,6 +1194,120 @@ mod tests {
                 Cli::try_parse_from(["fn64", flag, "--controller-replay=match.schedule"]).is_err()
             );
         }
+    }
+
+    #[test]
+    fn wm2000_capture_dir_resolves_flag_then_file_then_env() {
+        let env = |key: &str| (key == "FN64_WM2000_CAPTURE_DIR").then(|| "/env/dir".to_owned());
+        let file = || {
+            Some(FileConfig {
+                diagnostics: FileDiagnostics {
+                    wm2000_capture_dir: Some(PathBuf::from("/file/dir")),
+                    ..FileDiagnostics::default()
+                },
+                ..FileConfig::default()
+            })
+        };
+        let flag = || Cli::parse_from(["fn64", "--wm2000-capture-dir", "/flag/dir"]);
+        let bare = || Cli::parse_from(["fn64"]);
+        let dir = |knobs: Knobs| knobs.diagnostics.wm2000_capture_dir;
+        assert_eq!(dir(Knobs::resolve(flag(), file(), env)), Some("/flag/dir".into()));
+        assert_eq!(dir(Knobs::resolve(bare(), file(), env)), Some("/file/dir".into()));
+        assert_eq!(dir(Knobs::resolve(bare(), None, env)), Some("/env/dir".into()));
+        assert_eq!(dir(Knobs::resolve(bare(), None, |_| None)), None);
+        assert_eq!(
+            dir(Knobs::resolve(bare(), None, |key| {
+                (key == "FN64_WM2000_CAPTURE_DIR").then(String::new)
+            })),
+            None,
+            "an empty compatibility variable is unset"
+        );
+        let file_text = "[diagnostics]\nwm2000-capture-dir = \"/toml/dir\"\n";
+        let parsed: FileConfig = toml::from_str(file_text).expect("fn64.toml key parses");
+        assert_eq!(
+            dir(Knobs::resolve(bare(), Some(parsed), |_| None)),
+            Some("/toml/dir".into())
+        );
+        assert!(Knobs::resolve(flag(), None, |_| None)
+            .to_toml()
+            .contains("wm2000-capture-dir = \"/flag/dir\""));
+        // The capture drives the scripted route, so it composes with a replay.
+        assert!(Cli::try_parse_from([
+            "fn64",
+            "--wm2000-capture-dir=/x",
+            "--controller-replay=match.schedule"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["fn64", "--wm2000-capture-dir=/x", "--input-probe=KeyA"]).is_err());
+    }
+
+    #[test]
+    fn launch_mode_conflicts_are_enforced_on_resolved_sources() {
+        let capture_file = || {
+            Some(FileConfig {
+                diagnostics: FileDiagnostics {
+                    wm2000_capture_dir: Some(PathBuf::from("/file/dir")),
+                    ..FileDiagnostics::default()
+                },
+                ..FileConfig::default()
+            })
+        };
+        let capture_env =
+            |key: &str| (key == "FN64_WM2000_CAPTURE_DIR").then(|| "/env/dir".to_owned());
+        let probe = || Cli::parse_from(["fn64", "--input-probe", "KeyA"]);
+        let demo = || Cli::parse_from(["fn64", "--demo"]);
+        let bare = || Cli::parse_from(["fn64"]);
+        let check = |knobs: Knobs| knobs.check_launch_mode();
+
+        assert_eq!(
+            check(Knobs::resolve(probe(), capture_file(), |_| None)),
+            Err(LaunchConflict::CaptureWithInputProbe),
+            "a fn64.toml capture dir must not silently override --input-probe"
+        );
+        assert_eq!(
+            check(Knobs::resolve(probe(), None, capture_env)),
+            Err(LaunchConflict::CaptureWithInputProbe)
+        );
+        let probe_env = |key: &str| match key {
+            "FN64_INPUT_PROBE" => Some("KeyA".to_owned()),
+            _ => capture_env(key),
+        };
+        assert_eq!(
+            check(Knobs::resolve(bare(), None, probe_env)),
+            Err(LaunchConflict::CaptureWithInputProbe)
+        );
+        assert_eq!(
+            check(Knobs::resolve(demo(), None, capture_env)),
+            Err(LaunchConflict::CaptureWithDemo)
+        );
+        assert_eq!(check(Knobs::resolve(bare(), capture_file(), capture_env)), Ok(()));
+        assert_eq!(check(Knobs::resolve(probe(), None, |_| None)), Ok(()));
+        assert_eq!(check(Knobs::resolve(demo(), None, |_| None)), Ok(()));
+        // A replay drops the input probe, so a capture composes with it.
+        let replay = Cli::parse_from(["fn64", "--controller-replay", "match.schedule"]);
+        assert_eq!(check(Knobs::resolve(replay, None, probe_env)), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wm2000_capture_dir_env_keeps_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let raw = std::ffi::OsString::from_vec(b"/captures/\xffmatch".to_vec());
+        let expected = PathBuf::from(raw.clone());
+        let knobs = Knobs::resolve_with_os_env(
+            Cli::parse_from(["fn64"]),
+            None,
+            |_| None,
+            |key| (key == "FN64_WM2000_CAPTURE_DIR").then(|| raw.clone()),
+        );
+        assert_eq!(knobs.diagnostics.wm2000_capture_dir, Some(expected));
+        let empty = Knobs::resolve_with_os_env(
+            Cli::parse_from(["fn64"]),
+            None,
+            |_| None,
+            |key| (key == "FN64_WM2000_CAPTURE_DIR").then(std::ffi::OsString::new),
+        );
+        assert_eq!(empty.diagnostics.wm2000_capture_dir, None);
     }
 
     /// The precedence contract in one test: a flag beats an environment

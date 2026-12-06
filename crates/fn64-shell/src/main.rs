@@ -11,8 +11,9 @@
 //!    not become a square-pixel aspect ratio. A live
 //!    `osViBlack` request or VI pixel type zero presents opaque black without
 //!    reading the framebuffer, matching the renderer scanout path.
-//! 2. **Feeds live keyboard input** to the game: each frame the current
-//!    `PadState` (see `input_map.rs`) is pushed through
+//! 2. **Feeds live keyboard input** to the game: the window publishes the
+//!    current `PadState` (see `input_map.rs`) as a latest-value pad level,
+//!    which every guest step pushes through
 //!    `fn64_abi::set_controller_state(0, ..)` so the game's next
 //!    `osContGetReadData` sees it.
 //! 3. **Wires audio output**: registers `fn64_audio::CpalBackend` via
@@ -42,6 +43,17 @@
 //! at exit, and F3 puts the same identity on screen with a live framerate.
 //! Paste that block into any symptom report; without it the report has no
 //! cell.
+//!
+//! ## Threads
+//!
+//! Guest boot, the 60 Hz VI-deadline pump and the ABI teardown run on one
+//! dedicated `fn64-emu` thread (`emulation_session.rs`), because every
+//! `fn64-abi` owner is thread-local. The AppKit/winit main thread owns the
+//! window, presenter, overlay and input (`game/window.rs`) and only presents
+//! what the emulation thread publishes, so a stalled main thread (live
+//! resize, menu tracking, a Space switch) never stalls the guest or its
+//! audio. The headless `--input-probe` and `--wm2000-capture-dir` modes stay
+//! single-threaded and open no event loop.
 //!
 //! ## Game intake (same contract as oot-boot)
 //!
@@ -88,6 +100,11 @@ mod controller_replay;
 mod demo;
 #[allow(dead_code)]
 mod device_timing_trace;
+/// The dedicated `fn64-emu` thread: boot, pacing and ABI teardown off the
+/// AppKit main thread, behind an explicit session value.
+#[allow(dead_code)]
+#[cfg(any(fn64_game_linked, test))]
+mod emulation_session;
 #[allow(dead_code)]
 mod frame_trip;
 #[allow(dead_code)]
@@ -170,6 +187,10 @@ fn launch_knobs() -> Option<cli::Knobs> {
     if knobs.print_config {
         print!("{}", knobs.to_toml());
         return None;
+    }
+    if let Err(conflict) = knobs.check_launch_mode() {
+        eprintln!("[fn64-shell] {conflict}");
+        std::process::exit(2);
     }
     Some(knobs)
 }
@@ -254,34 +275,178 @@ mod host_lookup {
     include!(concat!(env!("OUT_DIR"), "/host_lookup.rs"));
 }
 
+/// Presentation heartbeats, decoupled from when their frames are presented.
+/// Pure so that both build lanes test it; only the linked `game` uses it.
+#[cfg_attr(not(fn64_game_linked), allow(dead_code))]
+mod heartbeat {
+    /// Guest state sampled when a heartbeat-carrying frame is prepared. The
+    /// heartbeat prints when that frame's present is reported, possibly after
+    /// later fields ran; it reports this checkpoint, never live state, so its
+    /// image, swap, controller read, geometry and audio counters all describe
+    /// the same instant.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct GuestCheckpoint {
+        pub swap: u64,
+        pub geometry: GeometryCheckpoint,
+        pub audio: AudioCheckpoint,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct GeometryCheckpoint {
+        pub read: u64,
+        pub eligible: u64,
+        pub enhanced: u64,
+        pub native: u64,
+        pub held: u64,
+        pub last_native_reason: Option<fn64_render::PresentationGeometryUnavailable>,
+        pub stage_scale: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct AudioCheckpoint {
+        pub output: fn64_abi::AudioOutputStats,
+        pub health: Option<fn64_audio::AudioStreamHealth>,
+        pub rates: Option<(u32, u32)>,
+        pub ring_frames: Option<u32>,
+        pub ai_status: (u64, u64),
+        pub ai_length: (u64, u32),
+        pub retrace_hz: Option<f64>,
+        pub vi_join_skips: u64,
+        pub rdp_deadline: (u64, u64),
+    }
+
+    /// One presentation heartbeat per 60 guest swaps. Due-ness is decided at
+    /// preparation (to sample a checkpoint) and settled at report, against
+    /// the checkpoints actually printed.
+    #[derive(Debug, Default)]
+    pub(crate) struct HeartbeatCadence {
+        last_swap: u64,
+    }
+
+    impl HeartbeatCadence {
+        const SWAPS: u64 = 60;
+
+        pub fn due(&self, swap: u64) -> bool {
+            swap >= self.last_swap + Self::SWAPS
+        }
+
+        /// The checkpoint a reported frame prints, if it still opens a new
+        /// heartbeat window once earlier reports have been settled.
+        pub fn take(&mut self, checkpoint: Option<GuestCheckpoint>) -> Option<GuestCheckpoint> {
+            let checkpoint = checkpoint.filter(|checkpoint| self.due(checkpoint.swap))?;
+            self.last_swap = checkpoint.swap;
+            Some(checkpoint)
+        }
+    }
+
+    /// Submitted/distinct counters are the window's account up to the
+    /// reported frame; everything guest-side comes from `geometry`.
+    pub(crate) fn geometry_heartbeat_line(
+        phase: &str,
+        geometry: &GeometryCheckpoint,
+        submitted: [u64; 2],
+        distinct: [u64; 2],
+        visible: bool,
+        occlusion_epoch: u64,
+        stage_hash: Option<&str>,
+    ) -> String {
+        format!(
+            "[fn64-geometry-playback] phase={phase} read={} eligible={} enhanced={} native={} held={} submitted_2x={} submitted_4x={} last_native={:?} visible={} occlusion_epoch={occlusion_epoch} distinct_2x={} distinct_4x={} stage_scale={} stage_sha256={}",
+            geometry.read, geometry.eligible, geometry.enhanced, geometry.native, geometry.held,
+            submitted[0], submitted[1], geometry.last_native_reason, u8::from(visible),
+            distinct[0], distinct[1], geometry.stage_scale, stage_hash.unwrap_or("unmeasured"),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn checkpoint(swap: u64, read: u64, callbacks: u64) -> GuestCheckpoint {
+            GuestCheckpoint {
+                swap,
+                geometry: GeometryCheckpoint {
+                    read,
+                    eligible: read,
+                    enhanced: read / 2,
+                    stage_scale: 2,
+                    ..GeometryCheckpoint::default()
+                },
+                audio: AudioCheckpoint {
+                    health: Some(fn64_audio::AudioStreamHealth {
+                        callbacks,
+                        ..Default::default()
+                    }),
+                    ..AudioCheckpoint::default()
+                },
+            }
+        }
+
+        /// Forced interleaving: frame A (swap 60, read 10) is prepared and
+        /// submitted; frame B (swap 120, read 20) is prepared before A's
+        /// report arrives. A's heartbeat must pair A's image with A's own
+        /// checkpoint, never the newer live state B was prepared from, and a
+        /// frame prepared due before an intervening heartbeat settles must
+        /// not print a second heartbeat inside the same 60-swap window.
+        #[test]
+        fn delayed_reports_pair_each_heartbeat_with_its_own_checkpoint() {
+            let mut cadence = HeartbeatCadence::default();
+            assert!(cadence.due(60));
+            let a = checkpoint(60, 10, 100);
+            assert!(cadence.due(120), "B is prepared before A's report settles");
+            let b = checkpoint(120, 20, 200);
+            let c = checkpoint(130, 21, 210);
+
+            let printed_a = cadence.take(Some(a)).expect("A opens a heartbeat window");
+            assert_eq!(printed_a, a);
+            let line = geometry_heartbeat_line(
+                "heartbeat", &printed_a.geometry, [1, 0], [1, 0], true, 0, None,
+            );
+            assert!(line.contains(" read=10 eligible=10 enhanced=5 "), "{line}");
+            assert_eq!(printed_a.audio.health.map(|h| h.callbacks), Some(100));
+
+            assert_eq!(cadence.take(Some(b)), Some(b));
+            assert_eq!(cadence.take(Some(c)), None, "within B's window");
+            assert_eq!(cadence.take(None), None, "an undue frame never prints");
+            assert!(cadence.due(180));
+        }
+    }
+}
+
 /// Everything that requires the linked game symbols lives here, gated on the
 /// `fn64_game_linked` cfg `build.rs` sets only when it compiled the
 /// RecompiledFuncs. Keeping it in one `cfg`'d module means the content-free
 /// build never references an unresolved `recomp_entrypoint`.
 #[cfg(fn64_game_linked)]
 mod game {
+    mod protocol;
+    mod window;
     mod wm2000_capture;
+    use crate::emulation_session::{
+        run_paced, EmulationEndpoint, Flow, PacedEmulator, PadLatch, Schedule, SessionEvent,
+        TeardownGuard, TerminalTeardown, Waker,
+    };
     use crate::framebuffer::{self, FB_BYTES, FB_HEIGHT, FB_WIDTH};
-    use crate::gamepad::Gamepads;
     use crate::input_map::{InputConfig, PadState};
-    use crate::overlay::{Capture, Overlay};
     use crate::pump_census::CallbackPhase;
+    use protocol::{
+        EmuCommand, ExitReport, FramePayload, PresentReport, PresentResult, ReadyInfo, Stage, UiState,
+    };
+    use window::{EmuSession, WindowApp};
     use crate::timing::{
         subfield_device_deadline, vi_field_wall_duration, DrainDecision, RetraceDrain,
         RetraceOutcome, TimingWindow, VideoSyncLandmark, VideoSyncProbe,
     };
     use std::sync::Arc;
+    use crate::heartbeat::{
+        geometry_heartbeat_line, AudioCheckpoint, GeometryCheckpoint, GuestCheckpoint,
+        HeartbeatCadence,
+    };
 
     #[cfg(fn64_cpu_runtime)]
     use crate::recompiled;
 
-    use crate::present::Presenter;
-    use winit::application::ApplicationHandler;
-    use winit::dpi::LogicalSize;
-    use winit::event::{ElementState, WindowEvent};
-    use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-    use winit::keyboard::{KeyCode, PhysicalKey};
-    use winit::window::{Window, WindowId};
+    use winit::event_loop::{ControlFlow, EventLoop};
 
     // `env_path` lived here: a helper that panicked with "required environment
     // variable <NAME> not set" and named no way to supply it. Both its callers
@@ -328,20 +493,28 @@ mod game {
         }
     }
 
-    /// Boot the game and hold everything the window loop touches every frame.
+    /// Everything the guest side of a session owns: the booted game, guest
+    /// RDRAM, pacing, and every diagnostic sink. Lives on `fn64-emu` (or on
+    /// the calling thread for the headless entrypoints); the window side is
+    /// [`window::WindowApp`].
     struct Shell {
         identity: crate::game_identity::GameIdentity,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
         rdram: Vec<u8>,
-        pad: PadState,
-        /// User bindings + deadzone, loaded from ~/.config/fn64/input.toml
-        /// and edited live by the settings overlay.
-        config: InputConfig,
-        /// Display settings (overscan crop, zoom-fill), loaded from
-        /// ~/.config/fn64/video.toml and edited live by the Video tab.
+        /// The controller level the window last published.
+        pad_latch: PadLatch,
+        /// Display settings: the window's copy is authoritative (and edited
+        /// live by the Video tab); this one follows it, except `field_camera`,
+        /// which this side derives per field.
         video: crate::video_config::VideoConfig,
-        gamepads: Gamepads,
-        overlay: Overlay,
+        /// Window state relevant to presentation decisions.
+        ui: UiState,
+        /// The window opened and prewarmed; pacing may begin.
+        started: bool,
+        worker_presentation: bool,
+        frame_seq: u64,
+        /// The most recent fresh presentation, for OS-driven re-presents.
+        last_presented: Option<PreparedRecord>,
         last_swap_count: u64,
         /// Scratch RGBA8888 buffer the VI framebuffer unpacks into before
         /// blitting to the presentation surface -- reused per frame,
@@ -369,41 +542,29 @@ mod game {
         /// once V_START is latched, so the window shows exactly the
         /// scanned-out rectangle and never rows the game did not render.
         fb_height: usize,
-        /// `Arc<Window>` (not a bare `Window`) so the surface the
-        /// `Presenter` holds can own a `'static` window handle -- otherwise
-        /// the surface borrows the window and the self-referential lifetime
-        /// can't live in one struct.
-        window: Option<Arc<Window>>,
-        surface_occluded: bool,
-        occlusion_epoch: u64,
-        presenter: Option<Presenter>,
-        /// Cached blit which keeps original 4:3 display geometry separate
-        /// from the VI field's sampling dimensions. Zoom-fill reuses the same
-        /// presenter with a full-surface viewport.
-        frame_presenter: Option<crate::zoom_fill::FramePresenter>,
-        /// True once `present()` has unpacked a VI framebuffer into `rgba`.
+        /// True once `prepare_frame()` has unpacked a VI framebuffer into `rgba`.
         /// Distinct from `reported_first_frame` (a logging latch): a capture
         /// needs to know the buffer holds a real frame, because a freshly
         /// allocated `rgba` is all-zero and would encode as a plausible but
         /// fabricated black PNG.
         rgba_holds_a_frame: bool,
-        /// Hands out the never-reused suffix that keeps two captures in the
-        /// same millisecond from overwriting each other.
+        /// Hands out the never-reused frame-dump suffix.
         screenshotter: crate::screenshot::Screenshotter,
         reported_first_frame: bool,
-        last_heartbeat_swap: u64,
+        heartbeat_cadence: HeartbeatCadence,
+        /// The newest prepared frame whose fresh presentation was reported.
+        last_reported_seq: u64,
+        /// The pump ended the run; the window still owes reports for frames
+        /// already published.
+        drain_reports_on_exit: bool,
         /// Frame-hash tripwire (`FN64_FRAME_TRIP`), `None` when off.
         frame_trip: Option<crate::frame_trip::FrameTrip>,
-        /// Settled tripwire verdict, acted on in `about_to_wait`.
+        /// Settled tripwire verdict, acted on right after the pump that settled it.
         frame_trip_verdict: Option<crate::frame_trip::Verdict>,
         /// Exit code to propagate once the event loop has returned.
         exit_code: Option<i32>,
         /// `--frame-dump <dir>`: write each tripwire frame as a PNG.
         frame_dump_dir: Option<std::path::PathBuf>,
-        /// `--screenshot-dir <dir>`: where F2 lands. Resolved ONCE at boot
-        /// rather than re-read per keypress, so a session cannot start writing
-        /// somewhere else half way through.
-        screenshot_dir: std::path::PathBuf,
         last_presented_source_generation: Option<fn64_abi::PresentedSourceFieldGeneration>,
         last_presented_post_vi_generation: Option<fn64_abi::PresentedPostViFieldGeneration>,
         /// Immutable emulated-cycle/host-wall epoch, established only after
@@ -466,13 +627,87 @@ mod game {
         hud_timing: crate::stack::HudTiming,
     }
 
+    /// `fn64-emu`'s record of one prepared field: what a successful
+    /// presentation of it must attribute, sealed at preparation because only
+    /// this thread holds the bytes and the ABI state they came from.
+    pub(super) struct PreparedRecord {
+        seq: u64,
+        presentation_identity: Option<(
+            fn64_abi::PresentedViFieldStage,
+            u64,
+            fn64_runtime::EmulatedInstant,
+        )>,
+        swap_count: u64,
+        width: usize,
+        height: usize,
+        blank: bool,
+        exact_rgba_hash: Option<u64>,
+        dependency: Option<framebuffer::PresentDependency>,
+        presented_post_vi: bool,
+        staged_render_scale: u32,
+        staged_geometry_field: Option<fn64_render::PresentedPostViField>,
+        requested: u32,
+        native_diagnostic: bool,
+        /// Sampled only for a heartbeat-carrying frame.
+        checkpoint: Option<GuestCheckpoint>,
+        policy_before: framebuffer::PresentPolicy,
+        present_cache_generation: u64,
+        /// The census pump that prepared this frame.
+        census_origin: Option<usize>,
+    }
+
+    impl AudioCheckpoint {
+        fn sample() -> Self {
+            Self {
+                output: fn64_abi::audio_output_stats(),
+                health: fn64_abi::audio_stream_health(),
+                rates: fn64_abi::audio_rates(),
+                ring_frames: fn64_abi::audio_frames_remaining(),
+                ai_status: fn64_abi::ai_status_stats(),
+                ai_length: fn64_abi::ai_length_stats(),
+                retrace_hz: fn64_abi::retrace_cadence().map(|(_, _, hz)| hz),
+                vi_join_skips: fn64_abi::audio_priority_vi_join_skips(),
+                rdp_deadline: fn64_abi::rdp_deadline_stall_stats(),
+            }
+        }
+    }
+
+    impl PreparedRecord {
+        /// The same staged content re-submitted by an OS redraw: no new
+        /// field identity, dependency, or heartbeat.
+        fn repeat(&self) -> Self {
+            Self {
+                seq: self.seq,
+                presentation_identity: None,
+                swap_count: self.swap_count,
+                width: self.width,
+                height: self.height,
+                blank: self.blank,
+                exact_rgba_hash: None,
+                dependency: None,
+                presented_post_vi: false,
+                staged_render_scale: self.staged_render_scale,
+                staged_geometry_field: self
+                    .staged_geometry_field
+                    .as_ref()
+                    .map(fn64_render::PresentedPostViField::share_native_field),
+                requested: self.requested,
+                native_diagnostic: self.native_diagnostic,
+                checkpoint: None,
+                policy_before: self.policy_before,
+                present_cache_generation: self.present_cache_generation,
+                census_origin: None,
+            }
+        }
+    }
+
     /// How many executor steps to run per window pump before yielding back to
     /// winit, so input/close stay responsive even while the game grinds. One
     /// VI frame is well under this; the cap only bounds a pathological spin.
     const STEPS_PER_PUMP: u64 = 200_000;
 
     impl Shell {
-        fn boot(knobs: &crate::cli::Knobs, capture: bool) -> Self {
+        fn boot(knobs: &crate::cli::Knobs, capture: bool, pad_latch: PadLatch) -> Self {
             // Before the first pump: `pump_census::enabled()` is consulted
             // from paths with no `Knobs` in scope, so its settings are
             // installed once here rather than threaded through the loop.
@@ -897,19 +1132,13 @@ mod game {
                 controller_replay,
                 identity,
                 rdram,
-                pad: PadState::new(),
-                config: InputConfig::load(),
+                pad_latch,
                 video,
-                gamepads: Gamepads::new(),
-                overlay: {
-                    let mut overlay = Overlay::new();
-                    if knobs.settings {
-                        overlay.before_game = true;
-                        overlay.open = true;
-                        overlay.select_tab(crate::overlay::Tab::Video);
-                    }
-                    overlay
-                },
+                ui: UiState::default(),
+                started: false,
+                worker_presentation: false,
+                frame_seq: 0,
+                last_presented: None,
                 last_swap_count: 0,
                 rgba: vec![0u8; FB_WIDTH * FB_HEIGHT * 4],
                 present_cache: framebuffer::PresentCache::default(),
@@ -922,26 +1151,16 @@ mod game {
                 staged_geometry_field: None,
                 last_geometry_submission: None,
                 fb_height: FB_HEIGHT,
-                window: None,
-                surface_occluded: false,
-                occlusion_epoch: 0,
-                presenter: None,
-                frame_presenter: None,
                 rgba_holds_a_frame: false,
                 screenshotter: crate::screenshot::Screenshotter::new(),
                 reported_first_frame: false,
-                last_heartbeat_swap: 0,
+                heartbeat_cadence: HeartbeatCadence::default(),
+                last_reported_seq: 0,
+                drain_reports_on_exit: false,
                 frame_trip: crate::frame_trip::FrameTrip::from_knobs(&knobs.diagnostics.sinks),
                 frame_trip_verdict: None,
                 exit_code: None,
                 frame_dump_dir: knobs.diagnostics.frame_dump.clone(),
-                screenshot_dir: crate::screenshot::resolve_dir(
-                    knobs
-                        .video
-                        .screenshot_dir
-                        .as_ref()
-                        .and_then(|path| path.to_str()),
-                ),
                 last_presented_source_generation: None,
                 last_presented_post_vi_generation: None,
                 emulated_wall_clock: None,
@@ -988,7 +1207,7 @@ mod game {
 
             // Advance the guest clock to the exact armed retrace FIRST,
             // unconditionally, because the caller only enters here when the
-            // 16.67 ms wall deadline is due (`about_to_wait`'s FRAME). One
+            // 16.67 ms wall deadline is due (`emu_pump`'s schedule). One
             // pump == one field == one retrace, whatever happens below.
             //
             // Doing it at the TOP is load-bearing: retrace must not depend on
@@ -1042,9 +1261,9 @@ mod game {
                     drain.steps() < STEPS_PER_PUMP,
                     "fn64-shell: non-idle guest work exceeded {STEPS_PER_PUMP} scheduling steps in one retrace pump"
                 );
-                // Feed live input before the game polls the controller this
-                // step. Cheap; keeps the pad current within the frame.
-                let (buttons, sx, sy) = self.merged_input();
+                // Feed the window's latest controller level before the game
+                // polls the controller this step.
+                let (buttons, sx, sy) = self.pad_latch.load();
                 fn64_abi::set_controller_state(0, buttons, sx, sy);
 
                 let stepped = {
@@ -1080,24 +1299,6 @@ mod game {
             // and drop-oldest skipped playback = the static; the same
             // over-delivery advanced game logic too fast = the over-speed.
             drain.finish(fn64_abi::vi_swap_count())
-        }
-
-        /// Keyboard + gamepad, merged into the game-facing pad state.
-        /// Buttons OR together; the gamepad stick wins over keyboard while
-        /// deflected (a real stick beats binary keys). Neutral while the
-        /// settings overlay is open, so remapping never leaks into gameplay.
-        fn merged_input(&self) -> (u16, i8, i8) {
-            if self.overlay.open {
-                return (0, 0, 0);
-            }
-            let (kb_buttons, kb_x, kb_y) = self.pad.resolve();
-            let (gp_buttons, gp_x, gp_y) = self.gamepads.resolve(&self.config);
-            let (sx, sy) = if gp_x != 0 || gp_y != 0 {
-                (gp_x, gp_y)
-            } else {
-                (kb_x, kb_y)
-            };
-            (kb_buttons | gp_buttons, sx, sy)
         }
 
         fn invalidate_present_cache(&mut self) {
@@ -1185,10 +1386,10 @@ mod game {
             // frame dump, or a missing presenter already settles the answer --
             // this runs once per pump, on the frame path.
             let shell_facts = crate::present_policy::CacheabilityFacts {
-                overlay_active: self.overlay.active(&self.video),
+                overlay_active: self.ui.overlay_active,
                 frame_trip_armed: self.frame_trip.is_some(),
                 frame_dump_armed: self.frame_dump_dir.is_some(),
-                presenter_available: self.presenter.is_some(),
+                presenter_available: self.started,
             };
             let mut fb_offset = None;
             let uncacheable =
@@ -1238,30 +1439,42 @@ mod game {
             ))
         }
 
-        fn geometry_heartbeat(&self, phase: &str, game_surface: bool) {
+        fn geometry_checkpoint(&self) -> GeometryCheckpoint {
             let playback = &self.geometry_playback;
-            let read = self
-                .controller_replay
-                .as_ref()
-                .map_or(0, |r| r.reads(fn64_runtime::ControllerPort::ALL[0]));
-            let stage_hash = if game_surface && self.pump_census.armed() {
-                use sha2::Digest as _;
-                self.presenter.as_ref().map(|presenter| {
-                    let staged = presenter
-                        .staged_rgba8()
-                        .unwrap_or_else(|error| panic!("stage_sha256 readback failed: {error}"));
-                    format!("{:x}", sha2::Sha256::digest(&*staged))
-                })
-            } else {
-                None
-            };
+            GeometryCheckpoint {
+                read: self
+                    .controller_replay
+                    .as_ref()
+                    .map_or(0, |r| r.reads(fn64_runtime::ControllerPort::ALL[0])),
+                eligible: playback.eligible,
+                enhanced: playback.enhanced,
+                native: playback.native,
+                held: playback.held,
+                last_native_reason: playback.last_native_reason,
+                stage_scale: self.staged_render_scale,
+            }
+        }
+
+        fn geometry_heartbeat(
+            &self,
+            phase: &str,
+            geometry: &GeometryCheckpoint,
+            game_surface: bool,
+            stage_sha256: Option<&str>,
+        ) {
+            // Read back by the window from the staged image it submitted.
+            let stage_hash = stage_sha256.filter(|_| game_surface && self.pump_census.armed());
             println!(
-                "[fn64-geometry-playback] phase={phase} read={read} eligible={} enhanced={} native={} held={} submitted_2x={} submitted_4x={} last_native={:?} visible={} occlusion_epoch={} distinct_2x={} distinct_4x={} stage_scale={} stage_sha256={}",
-                playback.eligible, playback.enhanced, playback.native, playback.held,
-                self.geometry_submitted[0], self.geometry_submitted[1], playback.last_native_reason,
-                u8::from(self.window.is_some() && !self.surface_occluded), self.occlusion_epoch,
-                self.distinct_geometry_submitted[0], self.distinct_geometry_submitted[1],
-                self.staged_render_scale, stage_hash.as_deref().unwrap_or("unmeasured"),
+                "{}",
+                geometry_heartbeat_line(
+                    phase,
+                    geometry,
+                    self.geometry_submitted,
+                    self.distinct_geometry_submitted,
+                    self.ui.window_open && !self.ui.surface_occluded,
+                    self.ui.occlusion_epoch,
+                    stage_hash,
+                )
             );
         }
 
@@ -1274,30 +1487,6 @@ mod game {
                 || self.device_timing_trace.is_enabled()
         }
 
-        fn fail_presentation(
-            &mut self,
-            event_loop: &ActiveEventLoop,
-            path: &'static str,
-            error: crate::present::PresentError,
-        ) {
-            eprintln!("[fn64-shell] {path}: {error}");
-            self.exit_code = Some(1);
-            self.exit_path = path;
-            event_loop.exit();
-        }
-
-        fn start_game_surface(&mut self, event_loop: &ActiveEventLoop) {
-            if self.overlay.before_game || self.surface_occluded || self.needs_every_presentation()
-            {
-                return;
-            }
-            if let Some(presenter) = &mut self.presenter {
-                if let Err(error) = presenter.enable_nonblocking_acquisition() {
-                    self.fail_presentation(event_loop, "presentation-worker-failed", error);
-                }
-            }
-        }
-
         fn pump_redraw_decision(
             &mut self,
         ) -> (Option<framebuffer::PresentDependencyReceipt>, bool) {
@@ -1305,7 +1494,7 @@ mod game {
             if !mode.samples_dependencies() {
                 return (None, false);
             }
-            let ordinary = !self.overlay.active(&self.video) && !self.needs_every_presentation();
+            let ordinary = !self.ui.overlay_active && !self.needs_every_presentation();
             let policy = framebuffer::PresentPolicy::from_video(&self.video);
             self.present_cache.synchronize_policy(policy);
             let backend_match = fn64_abi::inspect_pending_vi_fields(|post_vi, source| {
@@ -1334,15 +1523,13 @@ mod game {
                     }
                     return Some(
                         ordinary
-                            && self
-                                .presenter
-                                .as_ref()
-                                .is_some_and(|p| p.supports_worker_presentation())
+                            && self.worker_presentation
                             && self.present_cache.compare_post_vi(
                                 field,
                                 policy,
                                 (self.fb_width, self.fb_height),
                                 &self.rgba,
+                                self.frame_seq,
                                 mode,
                             ),
                     );
@@ -1369,23 +1556,21 @@ mod game {
             (receipt, suppress)
         }
 
-        /// Blit the current VI framebuffer (rdram) into the presentation surface and
-        /// present. Reports blank/uniform frames honestly.
-        fn present(&mut self, event_loop: &ActiveEventLoop) {
-            let present_started = std::time::Instant::now();
-            let _host_phase =
-                fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::WindowPresent);
+        /// Consume the ABI's newest presented field (or the owned frame) and
+        /// prepare it for the window: the guest-side half of presentation.
+        /// Runs on `fn64-emu`, so frame dumps, the frame tripwire and geometry
+        /// selection observe every published field even while the window
+        /// thread is stalled.
+        fn prepare_frame(&mut self) -> Option<FramePayload> {
             let native_diagnostic = self.needs_every_presentation();
-            let Some(presenter) = self.presenter.as_mut() else {
-                return;
-            };
             let post_vi_delivery = fn64_abi::take_presented_post_vi_field();
             let source_delivery = fn64_abi::take_presented_source_field();
             let reuse_owned_rgba =
                 post_vi_delivery.is_none() && source_delivery.is_none() && self.rgba_holds_a_frame;
             if post_vi_delivery.is_none() && source_delivery.is_none() && !reuse_owned_rgba {
-                return;
+                return None;
             }
+            let policy_before = framebuffer::PresentPolicy::from_video(&self.video);
             let mut presented_post_vi = None;
             let mut presented_source = None;
             let mut presentation_identity = None;
@@ -1443,7 +1628,7 @@ mod game {
                 let src_width = field.width() as usize;
                 let target_height = field.height() as usize;
                 if src_width == 0 || target_height == 0 {
-                    return;
+                    return None;
                 }
                 let vi_blanked = presentation.blanked
                     || matches!(
@@ -1495,41 +1680,30 @@ mod game {
                 blank = framebuffer::is_uniform(&self.rgba);
                 dependency = None;
             } else {
-                // VI_ORIGIN, not the `osViSwapBuffer` bookkeeping pointer.
-                // `scanout_vi_framebuffer`'s own doc names this distinction: the
-                // two agree for a game that swaps through libultra, but only
-                // VI_ORIGIN is defined for a game that programs the register
-                // directly. Measured on WM2000 they differ by exactly one
-                // 480-pixel row (`0x38f800` vs `0x38fbc0`, and `0x3c7c00` vs
-                // `0x3c7fc0`; the two G_SETCIMG bases are 480*240*2 apart, so
-                // they are the real buffer bases and VI_ORIGIN is one row into
-                // each). Reading the bookkeeping pointer therefore shifts the
-                // whole image up one line and pulls a row of never-rendered
-                // memory in at the bottom. Fall back to the swap pointer only
-                // when VI_ORIGIN has not been programmed at all.
+                // VI_ORIGIN, not the `osViSwapBuffer` bookkeeping pointer:
+                // measured on WM2000 the two differ by one 480-pixel row, and
+                // only VI_ORIGIN is defined for a game that programs the
+                // register directly. Fall back to the swap pointer only when
+                // VI_ORIGIN has not been programmed at all.
                 let fb_offset = match fn64_abi::scanout_vi_framebuffer()
                     .or_else(fn64_abi::current_vi_framebuffer)
                 {
                     Some(o) => o as usize,
-                    None => return,
+                    None => return None,
                 };
                 self.video.field_camera = crate::widescreen::field_aspect(
                     Some(fb_offset as u32),
                     fn64_abi::emulated_now(),
                 );
-                // The `^ 2` halfword decode in rgba5551_to_rgba8888 assumes a
-                // word-aligned framebuffer base (every real VI fb is). Loud, not
-                // silent, if that ever breaks.
+                // The `^ 2` halfword decode assumes a word-aligned base.
                 if fb_offset % 4 != 0 {
                     eprintln!(
                         "[fn64-shell] VI framebuffer at {fb_offset:#x} is not word-aligned -- \
-                     skipping present (decode assumption violated)"
+                         skipping present (decode assumption violated)"
                     );
-                    return;
+                    return None;
                 }
-                // The guest's own active output rectangle, from V_START. Rows
-                // past it were never rendered into, so presenting a fixed 240
-                // shows stale RDRAM along the bottom -- WM2000 programs 237.
+                // The guest's own active output rectangle, from V_START.
                 let target_height = fn64_abi::vi_output_height().map_or(FB_HEIGHT, |h| {
                     crate::present_policy::presented_height(h as usize)
                 });
@@ -1539,29 +1713,14 @@ mod game {
                 } else if fb_offset < self.rdram.len() {
                     &self.rdram[fb_offset..]
                 } else {
-                    return;
+                    return None;
                 };
-
                 let vi_blanked = fn64_abi::vi_blanked();
                 blank = vi_blanked || framebuffer::is_uniform(region);
-                // Real framebuffer line stride (VI_WIDTH); default to the presented
-                // width before the first osViSetMode. Prevents non-320-wide modes
-                // from presenting sheared/offset.
                 let src_stride = fn64_abi::vi_width().map_or(FB_WIDTH, |w| w as usize);
-                // Crop the overscan columns the player configured (Video tab /
-                // FN64_OVERSCAN). This is a display POLICY, not a geometry-derived
-                // width: WM2000's rightmost column IS genuinely scanned by the VI,
-                // it just holds stale RDRAM the guest never fills, which a real TV
-                // hides behind overscan. `overscan=0` presents the raw full
-                // scanout; the default (1) drops exactly that uncovered column.
-                // Guest RDRAM and the line stride are untouched -- only fewer
-                // columns are read into the surface. Never crop below 1 column.
-                // Kept as its own binding because the resize log below reports the
-                // CLAMPED column count, not the raw setting.
+                // Overscan is a display POLICY (see video_config.rs); the
+                // resize log reports the CLAMPED column count.
                 let overscan = (self.video.overscan as usize).min(src_stride.saturating_sub(1));
-                // Size the surface + scratch to the presented width. Resize only on
-                // change -- the presenter's buffer resize reallocates GPU storage.
-                // wgpu caps texture dimensions; `presented_width` clamps defensively.
                 let target_width = crate::present_policy::presented_width(
                     src_stride,
                     self.video.overscan as usize,
@@ -1599,31 +1758,12 @@ mod game {
                     );
                 }
             }
-            // `rgba` now holds a real frame, so F2 may encode it. Set here and
-            // not after `render()`: the bytes are what a screenshot wants, and
-            // a failed present does not make them fabricated.
             self.rgba_holds_a_frame = true;
             let mut rgba_hash = framebuffer::PresentedRgbaHash::new(&self.rgba);
-
-            // Frame-hash tripwire. When armed it demands the exact identity
-            // from the per-presentation authority; when off it adds only one
-            // `Option` test and ordinary fields do not pay for its FNV pass.
-            //
-            // The verdict is RECORDED here and acted on in `about_to_wait`.
-            // Exiting from `present` was tried and panics with "panic in a
-            // function that cannot unwind": present runs inside winit's
-            // extern "C" redraw callback, where `process::exit`'s teardown
-            // cannot unwind. `about_to_wait` is ordinary Rust, and is where
-            // the pump census already terminates bounded runs safely.
-            // `FN64_FRAME_DUMP=<dir>` writes every presented frame as a PNG.
-            // Diagnostic sibling of the tripwire: the tripwire says WHICH
-            // frame changed, this says what it looks like. Same recording
-            // point, so the two always agree about frame numbering.
+            // `--frame-dump <dir>` writes every prepared frame as a PNG at the
+            // same recording point as the tripwire, so the two always agree
+            // about frame numbering.
             if let Some(dir) = self.frame_dump_dir.as_ref() {
-                // Share Screenshotter's move-only session sequence with F2.
-                // Frame dumps may be armed without a frame tripwire; deriving
-                // this suffix from FrameTrip made every such capture `0000`
-                // and silently overwrote repeated-content chronology.
                 let file = self
                     .screenshotter
                     .next_frame_dump_file_name(rgba_hash.exact());
@@ -1669,26 +1809,10 @@ mod game {
                 self.geometry_playback.reset();
                 FrameChoice::Current
             };
-            match selection {
+            let stage = match selection {
                 FrameChoice::Buffered(field) => {
                     if let Ok(image) = field.presentation_geometry() {
                         let width = self.fb_width as u32 * image.scale();
-                        // A field composed on the presenter's device is copied
-                        // texture to texture; any other is staged from host bytes.
-                        let on_device = image.resident_image().is_some_and(|resident| {
-                            presenter.stage_geometry(resident, width, image.height())
-                        });
-                        if !on_device {
-                            presenter.resize_buffer(width, image.height());
-                            let stride = image.width() as usize * 4;
-                            for (src, dst) in image
-                                .rgba8()
-                                .chunks_exact(stride)
-                                .zip(presenter.frame_mut().chunks_exact_mut(width as usize * 4))
-                            {
-                                dst.copy_from_slice(&src[..dst.len()]);
-                            }
-                        }
                         if self.staged_render_scale != requested
                             && self.geometry_submitted[usize::from(requested == 4)] == 0
                         {
@@ -1699,162 +1823,34 @@ mod game {
                         }
                         self.staged_render_scale = requested;
                         self.staged_geometry_field = Some(field.share_native_field());
+                        Stage::Geometry { field, width }
                     } else {
-                        presenter.resize_buffer(self.fb_width as u32, self.fb_height as u32);
-                        framebuffer::copy_presented_post_vi_field(
-                            &field,
-                            self.fb_width,
-                            self.fb_height,
-                            presenter.frame_mut(),
-                        );
                         self.staged_render_scale = 1;
                         self.staged_geometry_field = None;
+                        Stage::NativeField {
+                            field,
+                            width: self.fb_width as u32,
+                            height: self.fb_height as u32,
+                        }
                     }
                 }
                 FrameChoice::Current if !reuse_owned_rgba || self.staged_render_scale != 1 => {
-                    presenter.resize_buffer(self.fb_width as u32, self.fb_height as u32);
-                    presenter.frame_mut().copy_from_slice(&self.rgba);
                     self.staged_render_scale = 1;
                     self.staged_geometry_field = None;
-                }
-                FrameChoice::Hold | FrameChoice::Current => {}
-            }
-            // End the `as_mut` borrow: the overlay path re-borrows the
-            // presenter/window fields alongside `&mut self.config`.
-            let overlay_open_before = self.overlay.open;
-            let video_policy_before = framebuffer::PresentPolicy::from_video(&self.video);
-            let frame_presenter = self.frame_presenter.get_or_insert_with(|| {
-                crate::zoom_fill::FramePresenter::new(
-                    self.presenter.as_ref().expect("checked above"),
-                )
-            });
-            let render_result = if self.surface_occluded {
-                // Frame trips and dumps observe the staged VI bytes above even
-                // when the platform cannot queue a visible surface image.
-                Ok(crate::present::PresentOutcome::Skipped)
-            } else if self.overlay.active(&self.video) {
-                let window = self
-                    .window
-                    .as_ref()
-                    .expect("window exists with a presenter");
-                // Built only when the HUD is actually up: with F3 off this
-                // whole branch is one `bool` test, so the readout cannot
-                // perturb the timings it exists to report.
-                let hud = self.video.hud_visible().then(|| {
-                    let live = self
-                        .hud_timing
-                        .sample(std::time::Instant::now())
-                        .map(|sample| sample.line());
-                    let texture = self.presenter.as_ref().expect("checked above").texture();
-                    let profile = crate::widescreen::profile_id();
-                    let camera_setting = profile.map(|_| {
-                        if crate::widescreen::enabled() {
-                            crate::video_config::CameraAspect::Widescreen
-                        } else {
-                            crate::video_config::CameraAspect::Original
-                        }
-                    });
-                    crate::overlay::HudReadout {
-                        profile,
-                        geometry_supported: self.video.geometry_control.is_some(),
-                        scale_shortcut: crate::overlay::scale_shortcut_unbound(&self.config),
-                        geometry: crate::overlay::geometry_readout(
-                            self.video
-                                .geometry_control
-                                .as_ref()
-                                .map(|_| self.video.game_resolution()),
-                            self.staged_render_scale,
-                            texture.width(),
-                            texture.height(),
-                        ),
-                        camera: crate::overlay::camera_readout(
-                            self.video.field_camera,
-                            camera_setting,
-                        ),
-                        identity: crate::stack::hud_identity(self.active_renderer),
-                        live,
-                        alarm: self.active_renderer == "reference-fallback",
+                    Stage::Native {
+                        rgba: self.rgba.clone(),
+                        width: self.fb_width as u32,
+                        height: self.fb_height as u32,
                     }
-                });
-                self.overlay.render_over(
-                    self.presenter.as_mut().expect("checked above"),
-                    window,
-                    &mut self.config,
-                    &mut self.video,
-                    &self.gamepads,
-                    hud.as_ref(),
-                    frame_presenter,
-                )
-            } else {
-                let window = self
-                    .window
-                    .as_ref()
-                    .expect("window exists with a presenter");
-                let size = window.inner_size();
-                frame_presenter.render(
-                    self.presenter.as_mut().expect("checked above"),
-                    (size.width.max(1), size.height.max(1)),
-                    &self.video,
-                )
+                }
+                FrameChoice::Hold | FrameChoice::Current => Stage::Keep,
             };
-            if !render_result
-                .as_ref()
-                .is_ok_and(|outcome| outcome.submitted())
-            {
-                if self.present_cache_mode.samples_dependencies() {
-                    if render_result.is_err() {
-                        self.present_cache.record_failure();
-                    } else {
-                        self.present_cache.record_skipped();
-                    }
-                }
-                let failed_at = std::time::Instant::now();
-                drop(_host_phase);
-                self.present_times.record(failed_at - present_started);
-                self.pump_census
-                    .record_present(present_started, failed_at - present_started);
-                self.drain_vi_scanout_trace();
-                self.presentation_trace.record_window_present_span(
-                    presentation_identity,
-                    present_started,
-                    failed_at,
-                    false,
-                );
-                self.drain_audio_underrun_trace();
-                if let Err(error) = render_result {
-                    self.fail_presentation(event_loop, "game-presentation-failed", error);
-                }
-                return;
-            }
-            let presented_at = std::time::Instant::now();
-            if self.staged_render_scale > 1
-                && !overlay_open_before
-                && !self.overlay.active(&self.video)
-            {
-                let index = usize::from(self.staged_render_scale == 4);
-                self.geometry_submitted[index] += 1;
-                let staged = self
-                    .staged_geometry_field
-                    .as_ref()
-                    .expect("enhanced submission has a native field");
-                if self
-                    .last_geometry_submission
-                    .as_ref()
-                    .is_none_or(|(scale, field)| {
-                        *scale != self.staged_render_scale || !field.same_native_field(staged)
-                    })
-                {
-                    self.distinct_geometry_submitted[index] += 1;
-                    self.last_geometry_submission =
-                        Some((self.staged_render_scale, staged.share_native_field()));
-                }
-            }
-            // The trace drains below need `&mut self`, so end the lazy hash's
-            // borrow of `self.rgba` first. Preserve the ordinary-path contract:
-            // only materialize the serial FNV pass when a later consumer in
-            // this presentation will actually use it.
-            let swaps = fn64_abi::vi_swap_count();
-            let future_hash_required = (presentation_identity.is_some()
+            // The identity consumers of a successful submission, decided now:
+            // the window reports success later, and only this thread holds
+            // the bytes. Ordinary fields still skip the serial FNV pass.
+            let swap_count = fn64_abi::vi_swap_count();
+            let heartbeat_due = self.reported_first_frame && self.heartbeat_cadence.due(swap_count);
+            let hash_required = (presentation_identity.is_some()
                 && self.presentation_trace.is_enabled())
                 || (presentation_identity.is_some()
                     && self
@@ -1862,15 +1858,143 @@ mod game {
                         .as_ref()
                         .is_some_and(|probe| probe.needs_hash()))
                 || (!self.reported_first_frame && !blank)
-                || (self.reported_first_frame && swaps >= self.last_heartbeat_swap + 60);
-            let exact_rgba_hash = future_hash_required.then(|| rgba_hash.exact());
+                || heartbeat_due;
+            let exact_rgba_hash = hash_required.then(|| rgba_hash.exact());
             drop(rgba_hash);
-            drop(_host_phase);
+            self.frame_seq += 1;
+            let seq = self.frame_seq;
+            let hud_line = self.video.hud_visible().then(|| {
+                self.hud_timing
+                    .sample(std::time::Instant::now())
+                    .map(|sample| sample.line())
+            });
+            let record = PreparedRecord {
+                seq,
+                presentation_identity,
+                swap_count,
+                width: self.fb_width,
+                height: self.fb_height,
+                blank,
+                exact_rgba_hash,
+                dependency,
+                presented_post_vi: presented_post_vi.is_some(),
+                staged_render_scale: self.staged_render_scale,
+                staged_geometry_field: self
+                    .staged_geometry_field
+                    .as_ref()
+                    .map(fn64_render::PresentedPostViField::share_native_field),
+                requested,
+                native_diagnostic,
+                checkpoint: heartbeat_due.then(|| GuestCheckpoint {
+                    swap: swap_count,
+                    geometry: self.geometry_checkpoint(),
+                    audio: AudioCheckpoint::sample(),
+                }),
+                policy_before,
+                present_cache_generation: self.present_cache.generation(),
+                census_origin: self.pump_census.present_origin(),
+            };
+            Some(FramePayload {
+                seq,
+                stage,
+                field_camera: self.video.field_camera,
+                staged_render_scale: self.staged_render_scale,
+                hud_line: hud_line.flatten(),
+                heartbeat_due,
+                record,
+            })
+        }
+
+        fn publish_frame(&mut self, endpoint: &Endpoint) {
+            let Some(payload) = self.prepare_frame() else {
+                return;
+            };
+            endpoint.publish_frame_merging(payload, |older, mut newer| {
+                // A Keep frame means "what the presenter already holds"; when
+                // the window never took the frame it depended on, carry that
+                // frame's stage forward instead.
+                if matches!(newer.stage, Stage::Keep) {
+                    newer.stage = older.stage;
+                }
+                newer
+            });
+        }
+
+        /// The window's account of one attempt: the host-side half of what
+        /// `present` used to do inline, joined to the record of the field the
+        /// attempt showed.
+        fn on_present_report(&mut self, report: PresentReport) {
+            let record = match report.record {
+                Some(record) => {
+                    assert_eq!(record.seq, report.seq, "present report names another frame");
+                    self.last_presented = Some(record.repeat());
+                    self.last_reported_seq = self.last_reported_seq.max(record.seq);
+                    record
+                }
+                None => match &self.last_presented {
+                    Some(record) if record.seq == report.seq => record.repeat(),
+                    _ => panic!(
+                        "window re-presented frame {} without a fresh presentation of it",
+                        report.seq
+                    ),
+                },
+            };
+            let present_wall = report.ended.saturating_duration_since(report.started);
+            // An OS redraw of already staged content has no preparing pump;
+            // it counts toward the interval it was reported in.
+            let census_origin = record
+                .census_origin
+                .or_else(|| self.pump_census.present_origin());
+            let before_reconfigure = match report.result {
+                PresentResult::Submitted { before_reconfigure } => before_reconfigure,
+                PresentResult::Skipped | PresentResult::Failed => {
+                    if self.present_cache_mode.samples_dependencies() {
+                        if report.result == PresentResult::Failed {
+                            self.present_cache.record_failure();
+                        } else {
+                            self.present_cache.record_skipped();
+                        }
+                    }
+                    self.present_times.record(present_wall);
+                    self.pump_census
+                        .record_window_present(census_origin, present_wall);
+                    self.drain_vi_scanout_trace();
+                    self.presentation_trace.record_window_present_span(
+                        record.presentation_identity,
+                        report.started,
+                        report.ended,
+                        false,
+                    );
+                    self.drain_audio_underrun_trace();
+                    return;
+                }
+            };
+            let presented_at = report.ended;
+            let game_surface = !report.overlay_open_before && !report.overlay_active_after;
+            if record.staged_render_scale > 1 && game_surface {
+                let index = usize::from(record.staged_render_scale == 4);
+                self.geometry_submitted[index] += 1;
+                let staged = record
+                    .staged_geometry_field
+                    .as_ref()
+                    .expect("enhanced submission has a native field");
+                if self
+                    .last_geometry_submission
+                    .as_ref()
+                    .is_none_or(|(scale, field)| {
+                        *scale != record.staged_render_scale || !field.same_native_field(staged)
+                    })
+                {
+                    self.distinct_geometry_submitted[index] += 1;
+                    self.last_geometry_submission =
+                        Some((record.staged_render_scale, staged.share_native_field()));
+                }
+            }
             self.drain_render_trace();
             self.drain_vi_scanout_trace();
             self.presentation_trace.record_window_present_span(
-                presentation_identity,
-                present_started,
+                record.presentation_identity,
+                report.started,
                 presented_at,
                 true,
             );
@@ -1879,29 +2003,34 @@ mod game {
                 .observe_audio(fn64_abi::audio_presentation_state(), presented_at);
             self.presentation_trace
                 .observe_audio_stream_start(fn64_abi::audio_stream_start_landmark());
-            if let Some((stage, presentation_generation, retrace_at)) = presentation_identity {
+            if let Some((stage, presentation_generation, retrace_at)) = record.presentation_identity
+            {
                 if self.presentation_trace.is_enabled() {
                     self.presentation_trace.record_vi_present(
                         stage,
                         presentation_generation,
                         retrace_at,
-                        fn64_abi::vi_swap_count(),
-                        exact_rgba_hash.expect("enabled presentation trace requires RGBA identity"),
-                        self.fb_width,
-                        self.fb_height,
+                        record.swap_count,
+                        record
+                            .exact_rgba_hash
+                            .expect("enabled presentation trace requires RGBA identity"),
+                        record.width,
+                        record.height,
                         presented_at,
                     );
                 }
             }
             if let (Some(probe), Some((stage, presentation_generation, retrace_at))) =
-                (self.video_sync_probe.as_mut(), presentation_identity)
+                (self.video_sync_probe.as_mut(), record.presentation_identity)
             {
                 let landmark = probe.needs_hash().then(|| {
                     probe.observe_successful_present(
-                        exact_rgba_hash.expect("armed video-sync probe requires RGBA identity"),
+                        record
+                            .exact_rgba_hash
+                            .expect("armed video-sync probe requires RGBA identity"),
                         stage,
                         presentation_generation,
-                        fn64_abi::vi_swap_count(),
+                        record.swap_count,
                         retrace_at,
                         presented_at,
                     )
@@ -1922,51 +2051,50 @@ mod game {
                     self.video_sync_landmark = Some(landmark);
                 }
             }
-            if (requested > 1 && !native_diagnostic)
-                || matches!(
-                    render_result,
-                    Ok(crate::present::PresentOutcome::PresentedBeforeReconfigure)
-                )
-            {
+            let prepared = framebuffer::PreparedPresent {
+                seq: record.seq,
+                generation: record.present_cache_generation,
+            };
+            if (record.requested > 1 && !record.native_diagnostic) || before_reconfigure {
                 if self.present_cache_mode.samples_dependencies() {
                     self.present_cache.record_uncacheable_submission();
                 }
-            } else if presented_post_vi.is_some()
-                && !overlay_open_before
-                && !self.overlay.active(&self.video)
+            } else if record.presented_post_vi
+                && game_surface
                 && self.present_cache_mode.samples_dependencies()
             {
+                self.present_cache.record_reported_post_vi_submission(
+                    record.policy_before,
+                    prepared,
+                    self.frame_seq,
+                );
+            } else if let Some(dependency) = record.dependency {
                 self.present_cache
-                    .record_post_vi_submission(video_policy_before);
-            } else if let Some(dependency) = dependency {
-                self.present_cache.record_success(dependency);
-                // The overlay's Done button and Video controls mutate their
-                // state during this submission. That submission still
-                // contains the old composition, so install it first and then
-                // invalidate the generation consumed by the next pump.
-                if overlay_open_before != self.overlay.open {
+                    .record_reported_success(dependency, prepared, self.frame_seq);
+                // An overlay toggle during this submission still showed the
+                // old composition: install it first, then invalidate the
+                // generation the next pump consumes.
+                if report.overlay_open_before != report.overlay_open_after {
                     self.present_cache.invalidate();
                 }
-                let video_policy_after = framebuffer::PresentPolicy::from_video(&self.video);
-                self.present_cache.synchronize_policy(video_policy_before);
-                self.present_cache.synchronize_policy(video_policy_after);
+                self.present_cache.synchronize_policy(record.policy_before);
+                self.present_cache
+                    .synchronize_policy(framebuffer::PresentPolicy::from_video(&self.video));
             }
-            let present_wall = present_started.elapsed();
             self.present_times.record(present_wall);
             self.pump_census
-                .record_present(present_started, present_wall);
+                .record_window_present(census_origin, present_wall);
 
             if !self.reported_first_frame {
-                let swaps = fn64_abi::vi_swap_count();
-                if blank {
+                let swaps = record.swap_count;
+                if record.blank {
                     println!(
                         "[fn64-shell] presenting VI framebuffer (swap #{swaps}) -- currently \
                          BLANK/uniform (game hasn't rendered visible geometry yet; the projection \
                          path may still be landing). Window + present path are live."
                     );
-                } else {
-                    let rgba_hash = exact_rgba_hash
-                        .expect("first non-uniform presentation requires RGBA identity");
+                    self.reported_first_frame = true;
+                } else if let Some(rgba_hash) = record.exact_rgba_hash {
                     println!(
                         "[fn64-shell] presenting VI framebuffer (swap #{swaps}) -- non-uniform, \
                          rgba_hash={rgba_hash:016x} (hash is a comparison key, not a correctness \
@@ -1974,1087 +2102,699 @@ mod game {
                         fn64_abi::vi_width()
                             .map_or_else(|| format!("unset->{FB_WIDTH}"), |w| w.to_string())
                     );
+                    self.reported_first_frame = true;
                 }
-                self.reported_first_frame = true;
-            } else {
-                // Periodic heartbeat so the log honestly shows the game is
-                // advancing frames (VI swaps climbing), not stuck on swap #1.
-                let swaps = fn64_abi::vi_swap_count();
-                if swaps >= self.last_heartbeat_swap + 60 {
-                    self.geometry_heartbeat(
-                        "heartbeat",
-                        !overlay_open_before && !self.overlay.active(&self.video),
-                    );
-                    let rgba_hash =
-                        exact_rgba_hash.expect("presentation heartbeat requires RGBA identity");
-                    let state = if blank { "uniform" } else { "non-uniform" };
-                    // Audio counters in the same line: shows at a glance
-                    // whether the game is producing PCM (ai_buffers/nonzero)
-                    // and whether it reaches the backend (backend_buffers).
-                    let audio = fn64_abi::audio_output_stats();
-                    // R5 probe 3 on the same line as ring_frames, deliberately:
-                    // this pairing IS the experiment. The shell paces its pump
-                    // from the live VI field interval below, so retrace_hz
-                    // materially above that mode's rate means the guest's VI
-                    // ticker outruns the pump -- which
-                    // would explain BOTH symptoms at once (audio produces per
-                    // retrace -> ring pegs at its cap -> static; game logic
-                    // advances per retrace -> over-speed). At ~60 Hz with a
-                    // pegged ring, probe 3 is REFUTED and the cause is
-                    // downstream in the producer.
-                    let cadence = match fn64_abi::retrace_cadence() {
-                        Some((_, _, hz)) => format!("{hz:.1}"),
-                        None => "n/a".to_string(),
-                    };
-                    let interval = self
-                        .frame_intervals
-                        .take_stats()
-                        .expect("heartbeat must follow at least one pump interval");
-                    let pump = self
-                        .pump_times
-                        .take_stats()
-                        .expect("heartbeat must follow at least one pump");
-                    let present = self
-                        .present_times
-                        .take_stats()
-                        .expect("heartbeat must follow at least one present");
-                    let window_hz = 1000.0 / interval.median_ms;
-                    // Choppy and slow are different failures and the median
-                    // cannot tell them apart. `over_budget` is the fraction
-                    // of pumps whose OWN COST breached the deadline -- not the
-                    // fraction of frame intervals, which was the original
-                    // shape and was an artifact: the interval median sits
-                    // exactly on FRAME, so it fired as a coin flip on
-                    // microsecond scheduler jitter (measured 50.4% against a
-                    // real pump-cost breach rate of 0.1%, and it read 50.4 vs
-                    // 56.3 on two lanes whose pump costs differed 3x). p99/max
-                    // are computed by `TimingStats` and were being discarded.
-                    let over_budget = self.pumps_over_budget;
-                    let over_budget_pct = if interval.samples > 0 {
-                        100.0 * over_budget as f64 / interval.samples as f64
-                    } else {
-                        0.0
-                    };
-                    self.pumps_over_budget = 0;
-                    let average_steps =
-                        self.pump_steps_total as f64 / self.pump_step_samples.max(1) as f64;
-                    let audio_health = fn64_abi::audio_stream_health();
-                    let audio_rates = fn64_abi::audio_rates();
-                    let (
-                        audio_callbacks,
-                        audio_underrun_sample_slots,
-                        window_underrun_sample_slots,
-                        audio_contention_sample_slots,
-                        window_contention_sample_slots,
-                        audio_dropped_sample_slots,
-                        audio_late_callbacks,
-                        window_late_callbacks,
-                        max_callback_gap_us,
-                    ) = audio_health
-                        .map(|health| {
-                            (
-                                health.callbacks,
-                                health.underrun_sample_slots.get(),
-                                health
-                                    .underrun_sample_slots
-                                    .get()
-                                    .saturating_sub(self.last_audio_underrun_sample_slots),
-                                health.contention_sample_slots.get(),
-                                health
-                                    .contention_sample_slots
-                                    .get()
-                                    .saturating_sub(self.last_audio_contention_sample_slots),
-                                health.dropped_sample_slots.get(),
-                                health.late_callbacks,
-                                health
-                                    .late_callbacks
-                                    .saturating_sub(self.last_audio_late_callbacks),
-                                health.max_callback_gap_us,
-                            )
-                        })
-                        .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, 0));
-                    let audio_non_contention_silence_slots =
-                        audio_underrun_sample_slots.saturating_sub(audio_contention_sample_slots);
-                    let (ai_status_reads, ai_busy_returns) = fn64_abi::ai_status_stats();
-                    let (ai_length_reads, ai_length_last) = fn64_abi::ai_length_stats();
-                    let present_cache = self.present_cache.stats();
-                    let vi_join_skips = fn64_abi::audio_priority_vi_join_skips();
-                    let (rdp_deadline_waits, rdp_deadline_ns) =
-                        fn64_abi::rdp_deadline_stall_stats();
-                    println!(
-                        "[fn64-shell] present heartbeat: VI swap #{swaps} ({state}, \
-                         rgba_hash={rgba_hash:016x}; visual correctness not inferred); \
-                         retrace_hz={cadence} cumulative, window_hz={window_hz:.1}; \
-                         timing_ms median/p95/p99/max: interval={:.2}/{:.2}/{:.2}/{:.2} \
-                         pump={:.2}/{:.2}/{:.2}/{:.2} present={:.2}/{:.2}/{:.2}/{:.2} (n={}); \
-                         over_budget={over_budget}/{} ({over_budget_pct:.1}% of pumps > 16.67ms); \
-                         pump_steps avg/max={average_steps:.1}/{}; audio: \
-                         ai_buffers={} samples={} nonzero={} backend_buffers={} ring_frames={:?} \
-                         callbacks={audio_callbacks} underrun_sample_slots={audio_underrun_sample_slots} \
-                         (+{window_underrun_sample_slots} window; non_contention={audio_non_contention_silence_slots} \
-                         contention={audio_contention_sample_slots} +{window_contention_sample_slots} window) \
-                         dropped_sample_slots={audio_dropped_sample_slots} \
-                         late_callbacks={audio_late_callbacks} \
-                         (+{window_late_callbacks} window) max_callback_gap_us={max_callback_gap_us} \
-                         ai_status_reads/busy={ai_status_reads}/{ai_busy_returns} \
-                         ai_length_reads/last={ai_length_reads}/{ai_length_last} \
-                         vi_join_skips={vi_join_skips} \
-                         rdp_deadline_waits={rdp_deadline_waits} rdp_deadline_ns={rdp_deadline_ns} \
-                         guest/stream_hz={audio_rates:?}; present_cache: mode={} \
-                         requests={} hits={} misses={} successful_presents={} failed_presents={} \
-                         invalidations={} dependency_samples={} dependency_bytes={} \
-                         logical_digest={:016x}",
-                        interval.median_ms,
-                        interval.p95_ms,
-                        interval.p99_ms,
-                        interval.max_ms,
-                        pump.median_ms,
-                        pump.p95_ms,
-                        pump.p99_ms,
-                        pump.max_ms,
-                        present.median_ms,
-                        present.p95_ms,
-                        present.p99_ms,
-                        present.max_ms,
-                        interval.samples,
-                        interval.samples,
-                        self.pump_steps_max,
-                        audio.ai_buffers,
-                        audio.samples,
-                        audio.nonzero_samples,
-                        audio.backend_buffers,
-                        fn64_abi::audio_frames_remaining(),
-                        self.present_cache_mode.name(),
-                        present_cache.requests,
-                        present_cache.hits,
-                        present_cache.misses,
-                        present_cache.successful_presents,
-                        present_cache.failed_presents,
-                        present_cache.invalidations,
-                        present_cache.dependency_samples,
-                        present_cache.dependency_bytes,
-                        present_cache.logical_digest,
-                    );
-                    self.last_heartbeat_swap = swaps;
-                    self.pump_steps_total = 0;
-                    self.pump_steps_max = 0;
-                    self.pump_step_samples = 0;
-                    self.last_audio_underrun_sample_slots = audio_underrun_sample_slots;
-                    self.last_audio_contention_sample_slots = audio_contention_sample_slots;
-                    self.last_audio_late_callbacks = audio_late_callbacks;
-                }
+            } else if let Some(checkpoint) = self.heartbeat_cadence.take(record.checkpoint) {
+                self.geometry_heartbeat(
+                    "heartbeat",
+                    &checkpoint.geometry,
+                    game_surface,
+                    report.stage_sha256.as_deref(),
+                );
+                let rgba_hash = record
+                    .exact_rgba_hash
+                    .expect("presentation heartbeat requires RGBA identity");
+                self.print_present_heartbeat(&checkpoint, record.blank, rgba_hash);
             }
         }
 
-        /// Save the game viewport with the physical size and filter used in this window.
-        fn save_screenshot(&mut self) {
-            use crate::screenshot::CaptureError;
-            let dir = &self.screenshot_dir;
-            let file = crate::screenshot::file_name(
-                crate::screenshot::now_unix_millis(),
-                self.screenshotter.next_seq(),
+        fn print_present_heartbeat(&mut self, checkpoint: &GuestCheckpoint, blank: bool, rgba_hash: u64) {
+            let swaps = checkpoint.swap;
+            let state = if blank { "uniform" } else { "non-uniform" };
+            // Audio counters in the same line: shows at a glance whether the
+            // game is producing PCM (ai_buffers/nonzero) and whether it
+            // reaches the backend (backend_buffers).
+            let audio = checkpoint.audio.output;
+            // R5 probe 3 on the same line as ring_frames, deliberately: this
+            // pairing IS the experiment (retrace_hz above the mode's rate
+            // would explain both pegged-ring static and over-speed).
+            let cadence = match checkpoint.audio.retrace_hz {
+                Some(hz) => format!("{hz:.1}"),
+                None => "n/a".to_string(),
+            };
+            let interval = self
+                .frame_intervals
+                .take_stats()
+                .expect("heartbeat must follow at least one pump interval");
+            let pump = self
+                .pump_times
+                .take_stats()
+                .expect("heartbeat must follow at least one pump");
+            let present = self
+                .present_times
+                .take_stats()
+                .expect("heartbeat must follow at least one present");
+            let window_hz = 1000.0 / interval.median_ms;
+            // `over_budget` is the fraction of pumps whose OWN COST breached
+            // the deadline -- not of frame intervals, whose median sits on
+            // FRAME and made the old count a coin flip on scheduler jitter.
+            let over_budget = self.pumps_over_budget;
+            let over_budget_pct = if interval.samples > 0 {
+                100.0 * over_budget as f64 / interval.samples as f64
+            } else {
+                0.0
+            };
+            self.pumps_over_budget = 0;
+            let average_steps = self.pump_steps_total as f64 / self.pump_step_samples.max(1) as f64;
+            let audio_health = checkpoint.audio.health;
+            let audio_rates = checkpoint.audio.rates;
+            let (
+                audio_callbacks,
+                audio_underrun_sample_slots,
+                window_underrun_sample_slots,
+                audio_contention_sample_slots,
+                window_contention_sample_slots,
+                audio_dropped_sample_slots,
+                audio_late_callbacks,
+                window_late_callbacks,
+                max_callback_gap_us,
+            ) = audio_health
+                .map(|health| {
+                    (
+                        health.callbacks,
+                        health.underrun_sample_slots.get(),
+                        health
+                            .underrun_sample_slots
+                            .get()
+                            .saturating_sub(self.last_audio_underrun_sample_slots),
+                        health.contention_sample_slots.get(),
+                        health
+                            .contention_sample_slots
+                            .get()
+                            .saturating_sub(self.last_audio_contention_sample_slots),
+                        health.dropped_sample_slots.get(),
+                        health.late_callbacks,
+                        health
+                            .late_callbacks
+                            .saturating_sub(self.last_audio_late_callbacks),
+                        health.max_callback_gap_us,
+                    )
+                })
+                .unwrap_or((0, 0, 0, 0, 0, 0, 0, 0, 0));
+            let audio_non_contention_silence_slots =
+                audio_underrun_sample_slots.saturating_sub(audio_contention_sample_slots);
+            let (ai_status_reads, ai_busy_returns) = checkpoint.audio.ai_status;
+            let (ai_length_reads, ai_length_last) = checkpoint.audio.ai_length;
+            let present_cache = self.present_cache.stats();
+            let vi_join_skips = checkpoint.audio.vi_join_skips;
+            let (rdp_deadline_waits, rdp_deadline_ns) = checkpoint.audio.rdp_deadline;
+            println!(
+                "[fn64-shell] present heartbeat: VI swap #{swaps} ({state}, \
+                 rgba_hash={rgba_hash:016x}; visual correctness not inferred); \
+                 retrace_hz={cadence} cumulative, window_hz={window_hz:.1}; \
+                 timing_ms median/p95/p99/max: interval={:.2}/{:.2}/{:.2}/{:.2} \
+                 pump={:.2}/{:.2}/{:.2}/{:.2} present={:.2}/{:.2}/{:.2}/{:.2} (n={}); \
+                 over_budget={over_budget}/{} ({over_budget_pct:.1}% of pumps > 16.67ms); \
+                 pump_steps avg/max={average_steps:.1}/{}; audio: \
+                 ai_buffers={} samples={} nonzero={} backend_buffers={} ring_frames={:?} \
+                 callbacks={audio_callbacks} underrun_sample_slots={audio_underrun_sample_slots} \
+                 (+{window_underrun_sample_slots} window; non_contention={audio_non_contention_silence_slots} \
+                 contention={audio_contention_sample_slots} +{window_contention_sample_slots} window) \
+                 dropped_sample_slots={audio_dropped_sample_slots} \
+                 late_callbacks={audio_late_callbacks} \
+                 (+{window_late_callbacks} window) max_callback_gap_us={max_callback_gap_us} \
+                 ai_status_reads/busy={ai_status_reads}/{ai_busy_returns} \
+                 ai_length_reads/last={ai_length_reads}/{ai_length_last} \
+                 vi_join_skips={vi_join_skips} \
+                 rdp_deadline_waits={rdp_deadline_waits} rdp_deadline_ns={rdp_deadline_ns} \
+                 guest/stream_hz={audio_rates:?}; present_cache: mode={} \
+                 requests={} hits={} misses={} successful_presents={} failed_presents={} \
+                 invalidations={} dependency_samples={} dependency_bytes={} \
+                 logical_digest={:016x}",
+                interval.median_ms,
+                interval.p95_ms,
+                interval.p99_ms,
+                interval.max_ms,
+                pump.median_ms,
+                pump.p95_ms,
+                pump.p99_ms,
+                pump.max_ms,
+                present.median_ms,
+                present.p95_ms,
+                present.p99_ms,
+                present.max_ms,
+                interval.samples,
+                interval.samples,
+                self.pump_steps_max,
+                audio.ai_buffers,
+                audio.samples,
+                audio.nonzero_samples,
+                audio.backend_buffers,
+                checkpoint.audio.ring_frames,
+                self.present_cache_mode.name(),
+                present_cache.requests,
+                present_cache.hits,
+                present_cache.misses,
+                present_cache.successful_presents,
+                present_cache.failed_presents,
+                present_cache.invalidations,
+                present_cache.dependency_samples,
+                present_cache.dependency_bytes,
+                present_cache.logical_digest,
             );
-            let result = (|| {
-                if !self.rgba_holds_a_frame {
-                    return Err(CaptureError::NoFrameYet);
-                }
-                let size = self
-                    .window
-                    .as_ref()
-                    .ok_or(CaptureError::NoViewport)?
-                    .inner_size();
-                let presenter = self.presenter.as_mut().ok_or(CaptureError::NoViewport)?;
-                presenter.flush_staged_copy();
-                let presenter = &*presenter;
-                let host = if presenter.staged_on_host() {
-                    Some(presenter.staged_rgba8().map_err(CaptureError::Readback)?)
-                } else {
-                    None
-                };
-                let renderer = self
-                    .frame_presenter
-                    .get_or_insert_with(|| crate::zoom_fill::FramePresenter::new(presenter));
-                let shot = renderer.screenshot(
-                    presenter,
-                    (size.width, size.height),
-                    &self.video,
-                    host.as_deref(),
-                )?;
-                let path = crate::screenshot::capture(
-                    dir,
-                    &file,
-                    shot.width as usize,
-                    shot.height as usize,
-                    &shot.rgba,
-                    true,
-                )?;
-                Ok((path, shot.width, shot.height))
-            })();
-            match result {
-                Ok((path, width, height)) => {
-                    let shown = std::fs::canonicalize(&path).unwrap_or(path);
-                    println!(
-                        "[fn64-shell] screenshot saved: {} ({width}x{height}, game viewport, {}x geometry, {:?} camera)",
-                        shown.display(), self.staged_render_scale, self.video.field_camera
-                    );
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[fn64-shell] screenshot FAILED: {e} (target directory {}; override it \
-                         with --screenshot-dir <dir>)",
-                        dir.display()
-                    );
-                }
-            }
-        }
-    }
-
-    fn initially_occluded(window: &Window) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(handle) = window.window_handle() {
-                if let RawWindowHandle::AppKit(appkit) = handle.as_raw() {
-                    // Winit's AppKit handle borrows this live NSView. resumed()
-                    // runs on the main thread, where NSWindow state is valid.
-                    let view = unsafe { appkit.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
-                    if let Some(window) = view.window() {
-                        return !window
-                            .occlusionState()
-                            .contains(objc2_app_kit::NSWindowOcclusionState::Visible);
-                    }
-                }
-            }
-        }
-        window.is_visible() == Some(false) || window.is_minimized() == Some(true)
-    }
-
-    impl ApplicationHandler for Shell {
-        fn new_events(&mut self, _: &ActiveEventLoop, _: winit::event::StartCause) {
-            self.pump_census
-                .callback_boundary(CallbackPhase::Dispatch, "new_events");
+            self.pump_steps_total = 0;
+            self.pump_steps_max = 0;
+            self.pump_step_samples = 0;
+            self.last_audio_underrun_sample_slots = audio_underrun_sample_slots;
+            self.last_audio_contention_sample_slots = audio_contention_sample_slots;
+            self.last_audio_late_callbacks = audio_late_callbacks;
         }
 
-        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            self.pump_census
-                .callback_boundary(CallbackPhase::Lifecycle, "resumed");
-            self.handle_resumed(event_loop);
-            self.pump_census
-                .callback_boundary(CallbackPhase::Dispatch, "returned");
-        }
-
-        fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-            if self.pump_census.measuring_callbacks() {
-                let (phase, name) = match &event {
-                    WindowEvent::RedrawRequested => (CallbackPhase::Redraw, "redraw"),
-                    WindowEvent::Resized(_) => (CallbackPhase::Window, "resize"),
-                    WindowEvent::ScaleFactorChanged { .. } => {
-                        (CallbackPhase::Window, "scale_factor")
-                    }
-                    WindowEvent::Occluded(_) => (CallbackPhase::Window, "occlusion"),
-                    WindowEvent::Focused(_) => (CallbackPhase::Window, "focus"),
-                    WindowEvent::KeyboardInput { .. } => (CallbackPhase::Window, "keyboard"),
-                    WindowEvent::CursorMoved { .. } => (CallbackPhase::Window, "cursor"),
-                    WindowEvent::MouseInput { .. } => (CallbackPhase::Window, "mouse"),
-                    _ => (CallbackPhase::Window, "other_window"),
-                };
-                self.pump_census.callback_boundary(phase, name);
-            }
-            self.handle_window_event(event_loop, id, event);
-            self.pump_census
-                .callback_boundary(CallbackPhase::Dispatch, "returned");
-        }
-
-        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-            self.pump_census
-                .callback_boundary(CallbackPhase::AboutToWait, "about_to_wait");
-            self.handle_about_to_wait(event_loop);
-            self.pump_census
-                .callback_boundary(CallbackPhase::AwaitWake, "returned");
-        }
-
-        fn exiting(&mut self, event_loop: &ActiveEventLoop) {
-            self.handle_exiting(event_loop);
-        }
-    }
-
-    impl Shell {
-        fn handle_resumed(&mut self, event_loop: &ActiveEventLoop) {
-            if self.window.is_some() {
-                return;
-            }
-            let height = (FB_HEIGHT * 2) as f64;
-            let width = if crate::widescreen::enabled() {
-                height * 16.0 / 9.0
-            } else {
-                (FB_WIDTH * 2) as f64
+        /// Act on a settled frame-tripwire verdict. On `fn64-emu` this is
+        /// ordinary Rust: the old extern "C" redraw-callback hazard is gone,
+        /// but the run still ends through the one teardown path.
+        fn settle_frame_trip(&mut self) -> Flow {
+            let Some(verdict) = self.frame_trip_verdict.take() else {
+                return Flow::Continue;
             };
-            let size = LogicalSize::new(width, height);
-            let icon = self.identity.icon_rgba(crate::app_identity::ICON_SIZE);
-            let attrs = Window::default_attributes()
-                .with_title(self.identity.display_title())
-                .with_window_icon(Some(crate::app_identity::window_icon_from_rgba(&icon)))
-                .with_inner_size(size)
-                .with_min_inner_size(LogicalSize::new(FB_WIDTH as f64, FB_HEIGHT as f64));
-            let window = match event_loop.create_window(attrs) {
-                Ok(w) => Arc::new(w),
-                Err(e) => {
-                    eprintln!("[fn64-shell] failed to create window: {e}");
-                    self.exit_path = "window-create-failed";
-                    event_loop.exit();
-                    return;
+            use crate::frame_trip::Verdict;
+            use crate::trip_report::{self, Stream};
+            let path = self
+                .frame_trip
+                .as_ref()
+                .map(|t| t.path().display().to_string())
+                .unwrap_or_default();
+            let report = match verdict {
+                Verdict::Recorded(n) => {
+                    let write_error = self
+                        .frame_trip
+                        .as_ref()
+                        .expect("verdict implies trip")
+                        .write()
+                        .err()
+                        .map(|e| e.to_string());
+                    trip_report::report_recorded(n, &path, write_error.as_deref())
                 }
+                settled => trip_report::report(&settled, &path),
             };
-            crate::app_identity::install_platform_icon_from_rgba(&icon);
-            self.surface_occluded = initially_occluded(&window);
-            let win_size = window.inner_size();
-            // `Arc<Window>` is `'static + HasWindowHandle`, so the surface
-            // is `Surface<'static>` and can be stored alongside the window in
-            // `Shell` without a self-referential borrow.
-            match Presenter::new(Arc::clone(&window), FB_WIDTH as u32, FB_HEIGHT as u32) {
-                Ok(mut px) => {
-                    px.set_occluded(self.surface_occluded);
-                    if let (Some(control), Some((device, queue, info))) =
-                        (self.video.geometry_control.as_ref(), px.geometry_device())
-                    {
-                        if !control.attach_shared_device(device, queue, info) {
-                            println!(
-                                "[fn64-shell] presentation geometry opened its own device first; \
-                                 enhanced fields will be read back"
-                            );
-                        }
-                    }
-                    self.overlay.prepare(&px);
-                    // Compile and submit the exact ordinary presentation path
-                    // before the emulated/host wall epoch can be established.
-                    // The first real field previously paid this one-time host
-                    // cost after its deadline was armed; the immutable clock
-                    // then correctly repaid 113 ms of debt by advancing a
-                    // burst of overdue VI fields. A content-neutral black
-                    // submission makes host setup precede guest time instead.
-                    framebuffer::fill_opaque_black(px.frame_mut());
-                    let mut frame_presenter = crate::zoom_fill::FramePresenter::new(&px);
-                    let warm = if self.surface_occluded {
-                        Ok(crate::present::PresentOutcome::Skipped)
-                    } else {
-                        frame_presenter.render(
-                            &mut px,
-                            (win_size.width.max(1), win_size.height.max(1)),
-                            &self.video,
-                        )
-                    };
-                    match warm {
-                        Ok(crate::present::PresentOutcome::Presented | crate::present::PresentOutcome::PresentedBeforeReconfigure) => println!(
-                            "[fn64-shell] window opened and presentation path prewarmed ({}x{})",
-                            win_size.width, win_size.height
-                        ),
-                        Ok(crate::present::PresentOutcome::Skipped) => println!(
-                            "[fn64-shell] window opened; no surface image available for prewarm ({}x{})",
-                            win_size.width, win_size.height
-                        ),
-                        Err(error) => {
-                            self.fail_presentation(event_loop, "presentation-prewarm-failed", error);
-                            return;
-                        }
-                    }
-                    self.presenter = Some(px);
-                    self.frame_presenter = Some(frame_presenter);
-                    if self.overlay.before_game && !self.surface_occluded {
-                        window.request_redraw();
-                    }
-                    self.window = Some(window);
-                    self.start_game_surface(event_loop);
-                }
-                Err(e) => {
-                    self.fail_presentation(event_loop, "presenter-create-failed", e);
-                }
+            match report.stream {
+                Stream::Stdout => println!("{}", report.message),
+                Stream::Stderr => eprintln!("{}", report.message),
             }
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            self.exit_code = Some(report.code);
+            self.exit_path = "frame-trip-verdict";
+            Flow::Exit
         }
 
-        fn handle_window_event(
-            &mut self,
-            event_loop: &ActiveEventLoop,
-            _id: WindowId,
-            event: WindowEvent,
-        ) {
-            if event_loop.exiting() {
-                return;
-            }
-            // The overlay consumes mouse events (the game has no mouse
-            // input); a no-op while closed.
-            if let Some(window) = self.window.as_ref() {
-                self.overlay.on_window_event(
-                    &event,
-                    window.scale_factor() as f32,
-                    self.video.hud_visible(),
+        /// Pre-VI boot work: before the first VI mode there is no
+        /// hardware-derived wall deadline, so continue guest/device boot
+        /// without inventing a nominal field.
+        fn boot_step(&mut self) {
+            let stepped = {
+                let _phase =
+                    fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::GuestStep);
+                fn64_abi::run_one_step()
+            };
+            if !stepped {
+                let current = fn64_abi::sim_time();
+                let next = fn64_abi::next_device_deadline().unwrap_or_else(|| {
+                    panic!(
+                        "guest and devices quiesced at cycle {current} before VI H_SYNC/V_SYNC were programmed"
+                    )
+                });
+                assert!(
+                    next >= current,
+                    "pre-VI device deadline regressed from {current} to {next}"
                 );
-                if self.overlay.before_game
-                    && !self.surface_occluded
-                    && !matches!(event, WindowEvent::RedrawRequested)
-                {
-                    window.request_redraw();
-                }
-            }
-            match event {
-                WindowEvent::CloseRequested => {
-                    // Same rule as Esc below: while the census is armed the
-                    // run ends at its pump budget and nowhere else. A
-                    // benchmark window sitting under whatever else is on the
-                    // desktop must not have its sample size decided by a
-                    // stray click or a window manager.
-                    if self.pump_census.armed() && !self.overlay.before_game {
-                        println!(
-                            "[fn64-shell] close request IGNORED: FN64_PUMP_CENSUS is armed and \
-                             this run ends at its pump budget"
-                        );
-                        return;
-                    }
-                    println!("[fn64-shell] window close requested -- exiting");
-                    self.exit_path = "window-close";
-                    event_loop.exit();
-                }
-                WindowEvent::Resized(new_size) => {
-                    self.invalidate_present_cache();
-                    if let Some(px) = self.presenter.as_mut() {
-                        // The frame presenter derives the centered original
-                        // 4:3 viewport independently of the VI sample extent.
-                        px.resize_surface(new_size.width.max(1), new_size.height.max(1));
-                    }
-                }
-                WindowEvent::ScaleFactorChanged { .. } => {
-                    // Winit follows this with the platform's redraw/resize
-                    // traffic, but the cached surface belongs to the old
-                    // scale until a successful new submission proves it.
-                    self.invalidate_present_cache();
-                }
-                WindowEvent::Occluded(occluded) => {
-                    if self.surface_occluded != occluded {
-                        self.occlusion_epoch += 1;
-                    }
-                    self.surface_occluded = occluded;
-                    if let Some(presenter) = &mut self.presenter {
-                        presenter.set_occluded(occluded);
-                    }
-                    self.invalidate_present_cache();
-                    if !occluded {
-                        self.start_game_surface(event_loop);
-                        if let Some(window) = &self.window {
-                            window.request_redraw();
-                        }
-                    }
-                }
-                WindowEvent::KeyboardInput { event, .. } => {
-                    if event.repeat {
-                        return;
-                    }
-                    if let PhysicalKey::Code(code) = event.physical_key {
-                        let pressed = event.state == ElementState::Pressed;
-                        // While the settings panel is OPEN, F1/F2/F3 select
-                        // the Input/Video/Audio tabs (the panel shows the
-                        // affordance). They keep their global meanings only
-                        // when the panel is closed, below. Esc / the Done
-                        // button close the panel.
-                        if self.overlay.open && pressed {
-                            let tab = match code {
-                                KeyCode::F1 => Some(crate::overlay::Tab::Input),
-                                KeyCode::F2 => Some(crate::overlay::Tab::Video),
-                                KeyCode::F3 => Some(crate::overlay::Tab::Audio),
-                                _ => None,
-                            };
-                            if let Some(tab) = tab {
-                                self.overlay.select_tab(tab);
-                                return;
-                            }
-                        }
-                        // Shell chords, never game input: F1 settings,
-                        // F2 screenshot, F11 fullscreen. Checked ahead of
-                        // `pad.apply` like the others, so a chord stays a
-                        // chord even if a user's input.toml binds the same
-                        // key to a controller button.
-                        if code == KeyCode::F2 && pressed {
-                            self.save_screenshot();
-                            return;
-                        }
-                        if code == KeyCode::F3 && pressed {
-                            self.video.set_hud(!self.video.hud_visible());
-                            self.video.save();
-                            self.invalidate_present_cache();
-                            // Named in the log too: a player who hits F3 by
-                            // accident should learn what it is, and a log
-                            // reader gets the stack line either way.
-                            println!(
-                                "[fn64-shell] stack/fps HUD {} (F3)",
-                                if self.video.hud_visible() {
-                                    "on"
-                                } else {
-                                    "off"
-                                }
-                            );
-                            return;
-                        }
-                        if code == KeyCode::F4
-                            && !self.overlay.open
-                            && self.video.hud_visible()
-                            && self.video.geometry_control.is_some()
-                            && crate::overlay::scale_shortcut_unbound(&self.config)
-                        {
-                            if let Some(id) = crate::widescreen::profile_id() {
-                                if pressed {
-                                    use crate::video_config::RenderResolution::{
-                                        Double, Native, Quadruple,
-                                    };
-                                    let next = match self.video.game_resolution() {
-                                        Native => Double,
-                                        Double => Quadruple,
-                                        Quadruple => Native,
-                                    };
-                                    self.video.set_game_resolution(id, next);
-                                    self.video.save();
-                                    self.invalidate_present_cache();
-                                }
-                                return;
-                            }
-                        }
-                        if code == KeyCode::F1 && pressed {
-                            self.overlay.toggle();
-                            self.invalidate_present_cache();
-                            if self.overlay.open {
-                                // Keys held at open would otherwise stay
-                                // latched into the game across the overlay.
-                                self.pad.clear();
-                            }
-                            return;
-                        }
-                        if code == KeyCode::F11 && pressed {
-                            if let Some(window) = self.window.as_ref() {
-                                let next = match window.fullscreen() {
-                                    Some(_) => None,
-                                    None => Some(winit::window::Fullscreen::Borderless(None)),
-                                };
-                                window.set_fullscreen(next);
-                            }
-                            self.invalidate_present_cache();
-                            return;
-                        }
-                        if self.overlay.open {
-                            if !pressed {
-                                return;
-                            }
-                            if code == KeyCode::Escape {
-                                // Armed capture? Cancel it. Otherwise close.
-                                if self.overlay.capture.is_some() {
-                                    self.overlay.capture = None;
-                                } else {
-                                    self.overlay.toggle();
-                                    self.invalidate_present_cache();
-                                }
-                                return;
-                            }
-                            self.overlay.apply_key_capture(&mut self.config, code);
-                            return;
-                        }
-                        if code == KeyCode::Escape && pressed {
-                            // A bounded census run must end at its pump
-                            // budget and nowhere else. These runs open a real
-                            // window that takes focus, so a keystroke typed at
-                            // a terminal lands in the game -- which truncated
-                            // four runs of a measurement matrix into short
-                            // logs that still parsed, still exited 0, and
-                            // still printed a plausible report. Ignoring Esc
-                            // while the census is armed makes the run's length
-                            // a property of the experiment rather than of what
-                            // was typed nearby.
-                            if self.pump_census.armed() {
-                                println!(
-                                    "[fn64-shell] Esc IGNORED: FN64_PUMP_CENSUS is armed and \
-                                     this run ends at its pump budget"
-                                );
-                                return;
-                            }
-                            println!("[fn64-shell] Esc pressed -- exiting");
-                            self.exit_path = "escape-key";
-                            event_loop.exit();
-                            return;
-                        }
-                        if self.pad.apply(&self.config, code, pressed) {
-                            // Log every real change so the keyboard->controller
-                            // path is observable in the run log (the state
-                            // pushed here is what set_controller_state feeds the
-                            // game each pump). Only on change -- not per repeat.
-                            let (b, sx, sy) = self.pad.resolve();
-                            println!(
-                                "[fn64-shell] input: key {code:?} {} -> pad buttons={b:#06x} \
-                                 stick=({sx},{sy})",
-                                if pressed { "down" } else { "up" }
-                            );
-                        }
-                    }
-                }
-                WindowEvent::RedrawRequested if self.surface_occluded => {}
-                WindowEvent::RedrawRequested if self.overlay.before_game && self.overlay.open => {
-                    if let (Some(window), Some(presenter), Some(frame)) =
-                        (&self.window, &mut self.presenter, &mut self.frame_presenter)
-                    {
-                        if let Err(error) = self.overlay.render_over(
-                            presenter,
-                            window,
-                            &mut self.config,
-                            &mut self.video,
-                            &self.gamepads,
-                            None,
-                            frame,
-                        ) {
-                            self.fail_presentation(
-                                event_loop,
-                                "settings-presentation-failed",
-                                error,
-                            );
-                        }
-                    }
-                }
-                WindowEvent::RedrawRequested => {
-                    // OS expose/redraw requests bypass the pump-side cache
-                    // gate. Invalidate first so even an early/failed attempt
-                    // makes the next pump retry; a successful submission
-                    // installs fresh authority in the new generation.
-                    self.invalidate_present_cache();
-                    self.present(event_loop);
-                }
-                _ => {}
+                let _phase =
+                    fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::DeviceAdvance);
+                fn64_abi::advance_virtual_time(next);
             }
         }
 
-        fn handle_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-            if event_loop.exiting() {
-                return;
+        /// One real-time VI pump: advance the guest one field when its
+        /// hardware-derived wall deadline is due, then publish the field.
+        fn emu_pump(&mut self, endpoint: &Endpoint) -> Flow {
+            if fn64_abi::vi_field_interval().is_none() {
+                self.boot_step();
+                return Flow::Continue;
             }
-            // Frame-hash tripwire verdict, settled in `present`. Acted on
-            // here because this is ordinary Rust: see the note at the
-            // recording site for why exiting from `present` cannot work.
-            if let Some(verdict) = self.frame_trip_verdict.take() {
-                use crate::frame_trip::Verdict;
-                use crate::trip_report::{self, Stream};
-                let path = self
-                    .frame_trip
-                    .as_ref()
-                    .map(|t| t.path().display().to_string())
-                    .unwrap_or_default();
-                // The write is the only I/O the verdict itself implies, and
-                // it belongs to this side: `trip_report` decides the line and
-                // the status from its outcome, and is unit-tested on both.
-                let report = match verdict {
-                    Verdict::Recorded(n) => {
-                        let write_error = self
-                            .frame_trip
-                            .as_ref()
-                            .expect("verdict implies trip")
-                            .write()
-                            .err()
-                            .map(|e| e.to_string());
-                        trip_report::report_recorded(n, &path, write_error.as_deref())
-                    }
-                    settled => trip_report::report(&settled, &path),
-                };
-                let code = report.code;
-                match report.stream {
-                    Stream::Stdout => println!("{}", report.message),
-                    Stream::Stderr => eprintln!("{}", report.message),
-                }
-                use std::io::Write as _;
-                let _ = std::io::stdout().flush();
-                let _ = std::io::stderr().flush();
-                // `event_loop.exit()`, not `process::exit`: on macOS BOTH
-                // `present` and `about_to_wait` run inside winit's extern "C"
-                // callbacks, where process teardown aborts with "panic in a
-                // function that cannot unwind" (observed, exit 134, after the
-                // message had already printed). Winit's own exit returns
-                // through the loop, and `run_app` then propagates this code.
-                self.exit_code = Some(code);
-                self.exit_path = "frame-trip-verdict";
-                event_loop.exit();
-                return;
-            }
-            // Gamepad events every tick (gilrs state only advances when its
-            // queue is drained). Presses are consumed by an armed overlay
-            // capture and discarded otherwise, so arming a capture never
-            // binds a stale press from seconds ago.
-            self.gamepads.poll();
-            let pad_press = self.gamepads.take_pressed();
-            if matches!(self.overlay.capture, Some(Capture::Pad(_))) {
-                if let Some(button) = pad_press {
-                    self.overlay.apply_pad_capture(&mut self.config, button);
-                }
-            }
-
-            if self.overlay.before_game {
-                if self.overlay.open {
-                    if pad_press.is_some() && !self.surface_occluded {
-                        if let Some(window) = &self.window {
-                            window.request_redraw();
-                        }
-                    }
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(
-                        std::time::Instant::now() + std::time::Duration::from_millis(32),
-                    ));
-                    return;
-                }
-                self.overlay.before_game = false;
-                self.start_game_surface(event_loop);
-                if event_loop.exiting() {
-                    return;
-                }
-                event_loop.set_control_flow(ControlFlow::Poll);
-            }
-
-            // Real-time pacing WITHOUT blocking the event thread: pump one
-            // game field when its hardware-derived wall deadline is due, then
-            // hand the loop a WaitUntil so input/close events keep flowing while
-            // we wait. VI H_SYNC/V_SYNC and AI DACRATE both derive from the
-            // IPL-selected television clock; using the fabric's live field
-            // interval here preserves that shared hardware authority without
-            // making the host audio callback a guest-visible pacing source.
-            // Heartbeat DMA/ring/underrun counters expose both boundaries.
             let now_t = std::time::Instant::now();
-            let Some(_) = fn64_abi::vi_field_interval() else {
-                // Before the first VI mode there is no hardware-derived wall
-                // deadline. Continue guest/device boot without inventing a
-                // nominal field. If both owners quiesce in that state, the
-                // graphical shell has no clock it can honestly pace from.
-                let stepped = {
-                    let _phase =
-                        fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::GuestStep);
-                    fn64_abi::run_one_step()
-                };
-                if !stepped {
-                    let current = fn64_abi::sim_time();
-                    let next = fn64_abi::next_device_deadline().unwrap_or_else(|| {
-                        panic!(
-                            "guest and devices quiesced at cycle {current} before VI H_SYNC/V_SYNC were programmed"
-                        )
-                    });
-                    assert!(
-                        next >= current,
-                        "pre-VI device deadline regressed from {current} to {next}"
-                    );
-                    let _phase = fn64_abi::host_execution_phase(
-                        fn64_audio::HostExecutionPhase::DeviceAdvance,
-                    );
-                    fn64_abi::advance_virtual_time(next);
-                }
-                event_loop.set_control_flow(ControlFlow::Poll);
-                return;
-            };
-            let current = fn64_abi::emulated_now();
-            let next_vi = fn64_abi::next_vi_instant()
-                .expect("programmed VI interval must own a pending edge");
-            let wall_clock = *self
+            let wall_clock = self
                 .emulated_wall_clock
-                .get_or_insert_with(|| crate::timing::EmulatedWallClock::new(current, now_t));
-            let scheduled_deadline = wall_clock.deadline(next_vi);
+                .expect("schedule establishes the wall epoch before a paced pump");
+            let scheduled_deadline = wall_clock.deadline(
+                fn64_abi::next_vi_instant().expect("programmed VI interval must own a pending edge"),
+            );
+            if now_t < scheduled_deadline {
+                return Flow::Continue;
+            }
+            // Held rather than recorded here: the HUD pairs each pump's COST
+            // with the interval that preceded it.
+            let mut hud_interval = None;
+            if let Some(previous) = self.last_pump_started.replace(now_t) {
+                let elapsed = now_t.duration_since(previous);
+                self.frame_intervals.record(elapsed);
+                hud_interval = Some(elapsed);
+            }
+            self.pump_census.before_pump(now_t, scheduled_deadline);
+            let outcome = self.pump_one_frame();
+            // Scanout production is independent of presentation: drain every
+            // pump so suppression cannot retain unbounded observations.
+            self.drain_vi_scanout_trace();
+            self.drain_audio_underrun_trace();
+            let pump_wall = now_t.elapsed();
+            let following_field = vi_field_wall_duration(
+                fn64_abi::vi_field_interval().expect("typed television standard must keep VI armed"),
+            );
+            // Outside `pump_wall`, so the diagnostic byte traversal is not
+            // charged to emulated work; includes the bounded window's final pump.
+            let (present_dependency, suppress_pump_redraw) = self.pump_redraw_decision();
+            let following_deadline = wall_clock.deadline(
+                fn64_abi::next_vi_instant()
+                    .expect("completed VI pump must schedule its following edge"),
+            );
+            // Pump cost, not frame interval: a breach here is a real missed
+            // deadline (see `print_present_heartbeat`).
+            if pump_wall > following_field {
+                self.pumps_over_budget += 1;
+            }
+            self.pump_times.record(pump_wall);
+            if let Some(interval) = hud_interval {
+                self.hud_timing.record(interval, pump_wall);
+            }
+            if self.pump_census.after_pump(
+                pump_wall,
+                outcome.steps,
+                outcome.swapped,
+                now_t,
+                scheduled_deadline,
+                following_deadline,
+                false,
+                present_dependency,
+            ) {
+                // Bounded run. The DPC copy census reports from an `atexit`
+                // hook this path does not reach; ask it directly. The run ends
+                // through the one teardown path, on this thread, before its
+                // TLS (and the executor's guest coroutines) can drop.
+                fn64_abi::dpc_copy_census::report_now();
+                self.exit_path = "pump-census-window-complete";
+                self.drain_reports_on_exit = true;
+                return Flow::Exit;
+            }
+            self.pump_steps_total = self.pump_steps_total.saturating_add(outcome.steps);
+            self.pump_steps_max = self.pump_steps_max.max(outcome.steps);
+            self.pump_step_samples += 1;
+            if outcome.swapped {
+                self.last_swap_count = fn64_abi::vi_swap_count();
+            }
+            self.report_av_sync_landmarks();
+            if self.ui.surface_occluded {
+                // Hidden windows can stop receiving RedrawRequested. CPU-side
+                // diagnostics still consume each completed field.
+                if self.needs_every_presentation() {
+                    self.publish_frame(endpoint);
+                }
+            } else if !suppress_pump_redraw {
+                self.publish_frame(endpoint);
+            }
+            self.settle_frame_trip()
+        }
 
-            if now_t >= scheduled_deadline {
-                // Held rather than recorded here: the HUD pairs each pump's
-                // COST with the interval that preceded it, and the cost is
-                // only known below. Keeping the pair together is what lets
-                // the HUD report the two as separate quantities instead of
-                // conflating them -- the exact conflation that produced the
-                // 57.3%-over-budget artifact.
-                let mut hud_interval = None;
-                if let Some(previous) = self.last_pump_started.replace(now_t) {
-                    let elapsed = now_t.duration_since(previous);
-                    self.frame_intervals.record(elapsed);
-                    hud_interval = Some(elapsed);
-                }
-                // Bracket the pump, not its internals: the phase counters
-                // `pump_census` reads are running totals `run_one_step`
-                // already maintains, so differencing them across the pump
-                // adds no clock to the hot loop (perf-method rule 17 -- a
-                // predicted instrumentation cost was once wrong by 56x, so
-                // the instrument that adds no timer is the one to prefer).
-                self.pump_census.before_pump(now_t, scheduled_deadline);
-                let outcome = self.pump_one_frame();
-                // Scanout production is independent of redraw submission.
-                // Drain every pump so default cache suppression cannot retain
-                // unbounded observations or make an unsubmitted field vanish.
-                self.drain_vi_scanout_trace();
-                self.drain_audio_underrun_trace();
-                let pump_wall = now_t.elapsed();
-                let following_field = vi_field_wall_duration(
-                    fn64_abi::vi_field_interval()
-                        .expect("typed television standard must keep VI armed"),
-                );
-                // The dependency census belongs to this completed pump and
-                // must include the bounded window's final pump. It is outside
-                // `pump_wall`, so Observe/Suppress comparison does not charge
-                // the diagnostic byte traversal to emulated work.
-                let (present_dependency, suppress_pump_redraw) = self.pump_redraw_decision();
-                let following_vi = fn64_abi::next_vi_instant()
-                    .expect("completed VI pump must schedule its following edge");
-                let following_deadline = wall_clock.deadline(following_vi);
-                // **Pump cost, not frame interval.** The interval median sits
-                // exactly on FRAME, so counting interval breaches is a coin
-                // flip on microsecond scheduler jitter -- measured at 50.4%
-                // on a lane whose real pump-cost breach rate was 0.1%
-                // (9 of 6000), and it could not tell two lanes apart whose
-                // pump costs differed 3x. Pump cost is the work the shell
-                // actually did, so a breach here is a real missed deadline.
-                if pump_wall > following_field {
-                    self.pumps_over_budget += 1;
-                }
-                self.pump_times.record(pump_wall);
-                if let Some(interval) = hud_interval {
-                    self.hud_timing.record(interval, pump_wall);
-                }
-                if self.pump_census.after_pump(
-                    pump_wall,
-                    outcome.steps,
-                    outcome.swapped,
-                    now_t,
-                    scheduled_deadline,
-                    following_deadline,
-                    false,
-                    present_dependency,
-                ) {
-                    // Bounded run: a windowed benchmark that needs a human to
-                    // close the window cannot be repeated identically, and
-                    // "any timing claim needs repeated runs" is the bar.
-                    // The DPC copy census reports from an `atexit` hook that
-                    // this bounded-run exit path does not reach, so it armed
-                    // and printed nothing. Ask it directly.
-                    fn64_abi::dpc_copy_census::report_now();
-                    // Terminate from HERE rather than by unwinding to
-                    // `run_app`'s return. The ordinary exit path was observed
-                    // to print "exited cleanly" and then hang with the
-                    // process alive and its CPU time frozen -- a benchmark
-                    // driver that waits on such a process waits forever, and
-                    // killing it mid-matrix is how a run gets truncated into
-                    // a plausible short log. Everything this census measures
-                    // is already flushed above; the guest coroutines a normal
-                    // teardown exists to seal are not observed after it.
-                    //
-                    // `prepare_clean_exit` FIRST, though. `process::exit`
-                    // still runs thread-local destructors, and dropping the
-                    // `Executor` force-unwinds the guest coroutines through
-                    // `extern "C"` recomp frames -- which aborts with "panic
-                    // in a function that cannot unwind". Observed: the census
-                    // printed its whole report and then exited 134, turning a
-                    // good measurement into a failed run. `prepare_clean_exit`
-                    // detaches the coroutines so that drop has nothing to
-                    // unwind.
-                    prepare_clean_exit(self, "pump-census-window-complete");
-                    use std::io::Write as _;
-                    let _ = std::io::stdout().flush();
-                    let _ = std::io::stderr().flush();
-                    std::process::exit(0);
-                }
-                self.pump_steps_total = self.pump_steps_total.saturating_add(outcome.steps);
-                self.pump_steps_max = self.pump_steps_max.max(outcome.steps);
-                self.pump_step_samples += 1;
-                if outcome.swapped {
-                    self.last_swap_count = fn64_abi::vi_swap_count();
-                }
-                if !self.reported_audio_sync_landmark {
-                    if let Some(landmark) = fn64_abi::audio_sync_landmark() {
-                        if landmark.predicted_playback_at.is_some()
-                            || landmark.dropped_before_playback
-                        {
-                            // From "now" TO the predicted instant, so a
-                            // positive value means the DAC instant is still
-                            // ahead; negative means it already passed, which
-                            // is what the operator line says below.
-                            let playback_delta_ms = landmark.predicted_playback_at.map(|at| {
-                                crate::av_sync::signed_delta_ms(std::time::Instant::now(), at)
-                            });
-                            let landmark_cycle = crate::av_sync::landmark_cycle(
-                                landmark.dma_started_at.map(fn64_runtime::Cycles::get),
-                                landmark.start_dacrate,
-                                landmark.retimed_after_start,
-                                landmark.guest_frame_offset,
-                                fn64_runtime::CPU_CLOCK_HZ,
-                                fn64_abi::vi_clock_hz(),
-                            );
-                            eprintln!(
-                                "[fn64-av-sync] landmark dma={} guest_frame={} \
-                                 dma_start={:?} landmark_cycle={landmark_cycle:?} \
-                                 playback_from_report_ms={playback_delta_ms:?} dropped={} \
-                                 retimed={} (negative playback delta means the predicted DAC \
-                                 instant already passed)",
-                                landmark.dma_id.get(),
-                                landmark.guest_frame_offset,
-                                landmark.dma_started_at.map(fn64_runtime::Cycles::get),
-                                landmark.dropped_before_playback,
-                                landmark.retimed_after_start,
-                            );
-                            self.presentation_trace.record_audio_cue(
-                                landmark,
-                                fn64_abi::audio_presentation_state(),
-                                std::time::Instant::now(),
-                            );
-                            if let Some(dir) = self.av_sync_frame_dump_dir.as_ref() {
-                                if let Err(error) = std::fs::create_dir_all(dir) {
-                                    eprintln!(
-                                        "[fn64-av-sync] failed to create frame dump directory \
-                                         {dir:?}: {error}"
-                                    );
-                                } else {
-                                    let file = "audio-landmark-latest-cached-present.png";
-                                    match crate::screenshot::capture(
-                                        dir,
-                                        file,
-                                        self.fb_width,
-                                        self.fb_height,
-                                        &self.rgba,
-                                        self.rgba_holds_a_frame,
-                                    ) {
-                                        Ok(path) => eprintln!(
-                                            "[fn64-av-sync] captured latest cached presentation at \
-                                             {path:?}"
-                                        ),
-                                        Err(error) => eprintln!(
-                                            "[fn64-av-sync] cached-frame capture failed: {error}"
-                                        ),
-                                    }
-                                }
-                            }
-                            self.reported_audio_sync_landmark = true;
-                            self.audio_sync_landmark = Some(landmark);
-                        }
-                    }
-                }
-                if !self.reported_av_sync_pair {
-                    if let (Some(audio), Some(video)) =
-                        (self.audio_sync_landmark, self.video_sync_landmark)
+        fn report_av_sync_landmarks(&mut self) {
+            if !self.reported_audio_sync_landmark {
+                if let Some(landmark) = fn64_abi::audio_sync_landmark() {
+                    if landmark.predicted_playback_at.is_some() || landmark.dropped_before_playback
                     {
-                        let audio_cycle = crate::av_sync::landmark_cycle(
-                            audio.dma_started_at.map(fn64_runtime::Cycles::get),
-                            audio.start_dacrate,
-                            audio.retimed_after_start,
-                            audio.guest_frame_offset,
+                        // From "now" TO the predicted instant: positive means
+                        // the DAC instant is still ahead.
+                        let playback_delta_ms = landmark.predicted_playback_at.map(|at| {
+                            crate::av_sync::signed_delta_ms(std::time::Instant::now(), at)
+                        });
+                        let landmark_cycle = crate::av_sync::landmark_cycle(
+                            landmark.dma_started_at.map(fn64_runtime::Cycles::get),
+                            landmark.start_dacrate,
+                            landmark.retimed_after_start,
+                            landmark.guest_frame_offset,
                             fn64_runtime::CPU_CLOCK_HZ,
                             fn64_abi::vi_clock_hz(),
                         );
-                        // From the audio cue TO the video cue, so positive
-                        // means the video cue follows the audio cue -- the
-                        // convention the operator line below states.
-                        let host_phase_ms = audio.predicted_playback_at.map(|audio_wall| {
-                            crate::av_sync::signed_delta_ms(audio_wall, video.presented_at)
-                        });
-                        let guest_phase_cycles =
-                            audio_cycle.map(|cycle| video.retrace_at.get() as f64 - cycle);
                         eprintln!(
-                            "[fn64-av-sync] pair video_minus_audio_host_ms={host_phase_ms:?} \
-                             video_minus_audio_guest_cycles={guest_phase_cycles:?} \
-                             audio_dropped={} audio_retimed={} \
-                             (positive means the selected video cue follows the audio cue)",
-                            audio.dropped_before_playback, audio.retimed_after_start,
+                            "[fn64-av-sync] landmark dma={} guest_frame={} \
+                             dma_start={:?} landmark_cycle={landmark_cycle:?} \
+                             playback_from_report_ms={playback_delta_ms:?} dropped={} \
+                             retimed={} (negative playback delta means the predicted DAC \
+                             instant already passed)",
+                            landmark.dma_id.get(),
+                            landmark.guest_frame_offset,
+                            landmark.dma_started_at.map(fn64_runtime::Cycles::get),
+                            landmark.dropped_before_playback,
+                            landmark.retimed_after_start,
                         );
-                        self.presentation_trace.record_av_cue_pair(
-                            audio,
-                            video,
+                        self.presentation_trace.record_audio_cue(
+                            landmark,
                             fn64_abi::audio_presentation_state(),
+                            std::time::Instant::now(),
                         );
-                        self.reported_av_sync_pair = true;
-                    }
-                }
-                if self.surface_occluded {
-                    // Hidden windows can stop receiving RedrawRequested.
-                    // CPU-side diagnostics still consume each completed field.
-                    if self.needs_every_presentation() {
-                        self.invalidate_present_cache();
-                        self.present(event_loop);
-                    }
-                } else if !suppress_pump_redraw {
-                    if let Some(w) = self.window.as_ref() {
-                        w.request_redraw();
+                        if let Some(dir) = self.av_sync_frame_dump_dir.as_ref() {
+                            if let Err(error) = std::fs::create_dir_all(dir) {
+                                eprintln!(
+                                    "[fn64-av-sync] failed to create frame dump directory \
+                                     {dir:?}: {error}"
+                                );
+                            } else {
+                                let file = "audio-landmark-latest-cached-present.png";
+                                match crate::screenshot::capture(
+                                    dir,
+                                    file,
+                                    self.fb_width,
+                                    self.fb_height,
+                                    &self.rgba,
+                                    self.rgba_holds_a_frame,
+                                ) {
+                                    Ok(path) => eprintln!(
+                                        "[fn64-av-sync] captured latest cached presentation at \
+                                         {path:?}"
+                                    ),
+                                    Err(error) => eprintln!(
+                                        "[fn64-av-sync] cached-frame capture failed: {error}"
+                                    ),
+                                }
+                            }
+                        }
+                        self.reported_audio_sync_landmark = true;
+                        self.audio_sync_landmark = Some(landmark);
                     }
                 }
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                wall_clock.deadline(
-                    fn64_abi::next_vi_instant()
-                        .expect("programmed VI must retain its next interrupt edge"),
-                ),
-            ));
+            if !self.reported_av_sync_pair {
+                if let (Some(audio), Some(video)) = (self.audio_sync_landmark, self.video_sync_landmark)
+                {
+                    let audio_cycle = crate::av_sync::landmark_cycle(
+                        audio.dma_started_at.map(fn64_runtime::Cycles::get),
+                        audio.start_dacrate,
+                        audio.retimed_after_start,
+                        audio.guest_frame_offset,
+                        fn64_runtime::CPU_CLOCK_HZ,
+                        fn64_abi::vi_clock_hz(),
+                    );
+                    // From the audio cue TO the video cue: positive means the
+                    // video cue follows the audio cue.
+                    let host_phase_ms = audio.predicted_playback_at.map(|audio_wall| {
+                        crate::av_sync::signed_delta_ms(audio_wall, video.presented_at)
+                    });
+                    let guest_phase_cycles =
+                        audio_cycle.map(|cycle| video.retrace_at.get() as f64 - cycle);
+                    eprintln!(
+                        "[fn64-av-sync] pair video_minus_audio_host_ms={host_phase_ms:?} \
+                         video_minus_audio_guest_cycles={guest_phase_cycles:?} \
+                         audio_dropped={} audio_retimed={} \
+                         (positive means the selected video cue follows the audio cue)",
+                        audio.dropped_before_playback, audio.retimed_after_start,
+                    );
+                    self.presentation_trace.record_av_cue_pair(
+                        audio,
+                        video,
+                        fn64_abi::audio_presentation_state(),
+                    );
+                    self.reported_av_sync_pair = true;
+                }
+            }
         }
 
-        fn handle_exiting(&mut self, _event_loop: &ActiveEventLoop) {
-            // On macOS `applicationWillTerminate:` reaches this irreversible
-            // callback while `run_app` is still on the stack. Waiting for
-            // `run_app` to return lets Apple TLS teardown drop the executor
-            // first, force-unwinding guest coroutines across extern-C frames.
-            fn64_abi::dpc_copy_census::report_now();
-            prepare_clean_exit(self, self.exit_path);
+        fn ready_info(&self, knobs: &crate::cli::Knobs) -> ReadyInfo {
+            ReadyInfo {
+                title: self.identity.display_title().to_owned(),
+                icon_rgba: self.identity.icon_rgba(crate::app_identity::ICON_SIZE),
+                video: self.video.clone(),
+                active_renderer: self.active_renderer,
+                screenshot_dir: crate::screenshot::resolve_dir(
+                    knobs
+                        .video
+                        .screenshot_dir
+                        .as_ref()
+                        .and_then(|path| path.to_str()),
+                ),
+                census_armed: self.pump_census.armed(),
+                needs_every_presentation: self.needs_every_presentation(),
+            }
+        }
+    }
+
+    type Endpoint = EmulationEndpoint<ReadyInfo, FramePayload, EmuCommand>;
+
+    impl PacedEmulator<ReadyInfo, FramePayload, EmuCommand> for Shell {
+        fn schedule(&mut self) -> Schedule {
+            if !self.started {
+                return Schedule::Idle;
+            }
+            if fn64_abi::vi_field_interval().is_none() {
+                return Schedule::Now;
+            }
+            let current = fn64_abi::emulated_now();
+            let next_vi =
+                fn64_abi::next_vi_instant().expect("programmed VI interval must own a pending edge");
+            // The immutable emulated/host wall epoch, fixed at the first
+            // programmed field after `Start` -- i.e. after the window's
+            // presentation path was prewarmed.
+            let wall_clock = *self
+                .emulated_wall_clock
+                .get_or_insert_with(|| crate::timing::EmulatedWallClock::new(current, std::time::Instant::now()));
+            Schedule::At(wall_clock.deadline(next_vi))
+        }
+
+        fn pump(&mut self, endpoint: &Endpoint) -> Flow {
+            self.emu_pump(endpoint)
+        }
+
+        fn command(&mut self, _endpoint: &Endpoint, command: EmuCommand) -> Flow {
+            match command {
+                EmuCommand::Start {
+                    worker_presentation,
+                } => {
+                    self.started = true;
+                    self.worker_presentation = worker_presentation;
+                }
+                EmuCommand::Ui(ui) => self.ui = ui,
+                EmuCommand::Video(video) => {
+                    // The window owns the settings; this thread owns the
+                    // per-field camera derived from guest state.
+                    let field_camera = self.video.field_camera;
+                    self.video = *video;
+                    self.video.field_camera = field_camera;
+                }
+                EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),
+                EmuCommand::Presented(report) => self.on_present_report(report),
+                EmuCommand::Shutdown { path, exit_code } => {
+                    self.exit_path = path;
+                    if exit_code.is_some() {
+                        self.exit_code = exit_code;
+                    }
+                    return Flow::Exit;
+                }
+            }
+            Flow::Continue
+        }
+
+        fn disconnected(&mut self) {
+            self.exit_path = "window-session-dropped";
+        }
+
+        fn before_wait(&mut self) {
+            self.pump_census
+                .callback_boundary(CallbackPhase::AwaitWake, "emu_wait");
+        }
+
+        fn after_wait(&mut self) {
+            self.pump_census
+                .callback_boundary(CallbackPhase::Dispatch, "emu_wake");
+        }
+    }
+
+    /// The ABI's non-fallible process-exit steps, owed by whichever thread
+    /// booted it: stop the audio backend (its realtime callback), then cancel
+    /// live DPC retirement, join the renderer workers, and detach guest
+    /// coroutines before that thread's TLS could force-unwind them.
+    struct LiveAbiTeardown;
+
+    impl TerminalTeardown for LiveAbiTeardown {
+        type Stopped = fn64_abi::TerminalAudioProbes;
+        type Sealed = fn64_runtime::ProcessExitSummary;
+
+        fn stop(&mut self) -> Self::Stopped {
+            fn64_abi::stop_audio_backend_for_process_exit()
+        }
+
+        fn seal(&mut self) -> Self::Sealed {
+            fn64_abi::prepare_process_exit()
+        }
+
+        fn sealed_on_drop(&mut self, exit: Self::Sealed) {
+            eprintln!(
+                "[fn64-exit-diagnostic] path=unwind threads={} detached={} left_un_detached={}",
+                exit.threads,
+                exit.detached_coroutines,
+                exit.threads - exit.detached_coroutines,
+            );
+        }
+    }
+
+    type AbiTeardown = TeardownGuard<LiveAbiTeardown>;
+
+    /// A booted shell that is never dropped. `boot_thread0` was promised that
+    /// guest RDRAM outlives every coroutine and renderer worker that may still
+    /// name it, i.e. lives to process exit. Holding the shell this way keeps
+    /// that promise on every exit path, including an unwind, where the
+    /// [`AbiTeardown`] declared after it drops first and the shell not at all.
+    type BootedShell = std::mem::ManuallyDrop<Shell>;
+
+    /// Upper bound on waiting, after the pump ends the run, for the window's
+    /// report of the newest frame already published.
+    const FINAL_REPORT_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
+
+    impl Shell {
+        /// The pump ended the run while the window may still be presenting
+        /// (or about to report) the newest published frame. Settle that
+        /// report before the final summaries so the last heartbeat and the
+        /// present counters cover it; a stalled or occluded window costs at
+        /// most [`FINAL_REPORT_DRAIN`].
+        fn drain_final_reports(&mut self, endpoint: &Endpoint) {
+            if !self.drain_reports_on_exit {
+                return;
+            }
+            let target = self.frame_seq;
+            let end = endpoint.drain_until(
+                std::time::Instant::now() + FINAL_REPORT_DRAIN,
+                self.last_reported_seq >= target,
+                |command| match command {
+                    EmuCommand::Presented(report) => {
+                        self.on_present_report(report);
+                        self.last_reported_seq >= target
+                    }
+                    EmuCommand::Shutdown { exit_code, .. } => {
+                        if exit_code.is_some() && self.exit_code.is_none() {
+                            self.exit_code = exit_code;
+                        }
+                        true
+                    }
+                    EmuCommand::Ui(ui) => {
+                        self.ui = ui;
+                        false
+                    }
+                    EmuCommand::Start { .. }
+                    | EmuCommand::Video(_)
+                    | EmuCommand::InvalidatePresentCache => false,
+                },
+            );
+            if end != crate::emulation_session::DrainEnd::Satisfied {
+                println!(
+                    "[fn64-shell] final present drain ended {end:?}: last reported frame {} of {target}",
+                    self.last_reported_seq
+                );
+            }
+        }
+    }
+
+    /// The whole life of `fn64-emu`: boot every thread-local ABI owner, hand
+    /// the window what it needs, pace the guest, and tear the ABI down on this
+    /// same thread before its TLS drops -- by the guard when anything after
+    /// boot panics.
+    fn emulation_thread(knobs: crate::cli::Knobs, mut endpoint: Endpoint) -> ExitReport {
+        let mut shell = BootedShell::new(Shell::boot(&knobs, false, endpoint.pad()));
+        let mut abi = AbiTeardown::arm(LiveAbiTeardown);
+        let ready = shell.ready_info(&knobs);
+        // The only place the chords are announced to a player who never opens
+        // a source file (see `intake::hotkey_hint`).
+        println!("{}", crate::intake::hotkey_hint(&ready.screenshot_dir));
+        endpoint.announce_ready(ready);
+        run_paced(&mut *shell, &endpoint);
+        shell.drain_final_reports(&endpoint);
+        let path = shell.exit_path;
+        prepare_clean_exit(&mut shell, path, &mut abi);
+        ExitReport {
+            exit_code: shell.exit_code,
         }
     }
 
     pub fn run(knobs: &crate::cli::Knobs) {
-        let capture = std::env::var_os("FN64_WM2000_CAPTURE_DIR").map(std::path::PathBuf::from);
-        let mut shell = Shell::boot(knobs, capture.is_some());
-        if let Some(directory) = capture {
+        // Headless entrypoints stay single-threaded on the calling thread and
+        // never build an event loop: there is no window to keep responsive.
+        if let Some(directory) = knobs.diagnostics.wm2000_capture_dir.clone() {
+            let mut shell = BootedShell::new(Shell::boot(knobs, true, PadLatch::default()));
+            let mut abi = AbiTeardown::arm(LiveAbiTeardown);
             let result = wm2000_capture::run(&mut shell, &directory);
-            prepare_clean_exit(&mut shell, "wm2000-field-capture");
+            prepare_clean_exit(&mut shell, "wm2000-field-capture", &mut abi);
             if let Err(error) = result {
                 eprintln!("[fn64-shell] WM2000 field capture failed: {error}");
                 std::process::exit(1);
             }
             return;
         }
-
-        // Headless input-seam self-test: `--input-probe <KEY>` (e.g.
-        // `--input-probe Enter`) drives ONE press through the exact
-        // PadState + set_controller_state path a real keypress uses, before
-        // the window loop, and asserts the game-facing state is non-neutral.
-        // Lets a headless runner (no physical keyboard) prove keyboard ->
-        // controller wiring reaches fn64_abi, then exits.
+        // Headless input-seam self-test: `--input-probe <KEY>` drives ONE
+        // press through the exact PadState -> pad level -> controller path a
+        // real keypress uses and asserts the game-facing state is non-neutral.
         if let Some(key) = knobs.diagnostics.input_probe.as_deref() {
+            let mut shell = BootedShell::new(Shell::boot(knobs, false, PadLatch::default()));
+            let mut abi = AbiTeardown::arm(LiveAbiTeardown);
             input_probe(&mut shell, key);
-            prepare_clean_exit(&mut shell, "input-probe");
+            prepare_clean_exit(&mut shell, "input-probe", &mut abi);
             return;
         }
 
-        // The only place the chords are announced to a player who never opens
-        // a source file (see `intake::hotkey_hint` for why F2 is advertised
-        // from here rather than from the overlay's shared hint line).
-        println!("{}", crate::intake::hotkey_hint(&shell.screenshot_dir));
-
-        let event_loop = EventLoop::new().expect("fn64-shell: failed to build winit event loop");
-        // Poll (not Wait): the game runs continuously, we're not idle-waiting
-        // on OS events.
+        let event_loop = EventLoop::<SessionEvent>::with_user_event()
+            .build()
+            .expect("fn64-shell: failed to build winit event loop");
+        let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+        let waker: Waker = Arc::new(move |event| {
+            // A closed loop has nobody left to wake.
+            let _ = proxy
+                .lock()
+                .expect("event-loop proxy poisoned")
+                .send_event(event);
+        });
+        let emu_knobs = knobs.clone();
+        let session = EmuSession::spawn(waker, move |endpoint| emulation_thread(emu_knobs, endpoint))
+            .unwrap_or_else(|error| panic!("fn64-shell: cannot spawn the fn64-emu thread: {error}"));
+        let Some(ready) = session.wait_ready() else {
+            // Boot ended before the window could open; surface its panic.
+            match session.join() {
+                Ok(report) => std::process::exit(report.exit_code.unwrap_or(1)),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        };
+        let mut app = WindowApp::new(session, ready, knobs.settings);
         event_loop.set_control_flow(ControlFlow::Poll);
-        if let Err(e) = event_loop.run_app(&mut shell) {
+        if let Err(e) = event_loop.run_app(&mut app) {
             eprintln!("[fn64-shell] event loop error: {e}");
         }
-        // Reprinted on exit: after twenty minutes of heartbeat lines the
-        // startup banner is far off the top of the scrollback, and the log a
-        // user actually copies is its tail.
-        println!(
-            "{}",
-            crate::stack::banner(knobs, Some(shell.active_renderer))
-        );
-        let exit_code = shell.exit_code;
-        let exit_path = shell.exit_path;
-        prepare_clean_exit(&mut shell, exit_path);
-        if exit_code.unwrap_or(0) == 0 {
+        let report = app.finish();
+        // Reprinted on exit: the log a user copies is its tail.
+        println!("{}", crate::stack::banner(knobs, Some(app.active_renderer())));
+        let exit_code = app
+            .exit_code()
+            .or_else(|| report.as_ref().and_then(|report| report.exit_code))
+            .unwrap_or(0);
+        if exit_code == 0 {
             println!("[fn64-shell] exited cleanly.");
         }
-        if let Some(code) = exit_code {
-            std::process::exit(code);
-        }
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // Explicit, from ordinary Rust after the loop returned: fn64-emu is
+        // joined and its teardown complete, so nothing is left to unwind.
+        std::process::exit(exit_code);
     }
 
-    /// Seal guest coroutine ownership before normal process teardown.
+    /// Final reporting, then the ABI's terminal teardown.
     ///
     /// The one global `fn64_abi` executor holds a booted game's `GameThread`s,
     /// each wrapping a guest stack woven through linked generated code and
     /// non-unwind ABI frames. The terminal ABI operation detaches only the
     /// unfinished stacks that cannot be force-unwound, then ordinary Rust/TLS
     /// teardown remains available to window, audio, and renderer owners.
-    fn prepare_clean_exit(shell: &mut Shell, path: &'static str) {
+    ///
+    /// Reporting here may panic (a trace that cannot be written is a loud
+    /// failure); `abi` then completes the teardown while the panic unwinds.
+    fn prepare_clean_exit(shell: &mut Shell, path: &'static str, abi: &mut AbiTeardown) {
         if shell.process_exit_prepared {
             return;
         }
         use std::io::Write as _;
-        shell.geometry_heartbeat("final", false);
+        let final_geometry = shell.geometry_checkpoint();
+        shell.geometry_heartbeat("final", &final_geometry, false, None);
         fn64_render_wgpu::PresentationGeometryControl::trace_flush();
         shell
             .audio_underrun_seq
@@ -3109,7 +2849,7 @@ mod game {
             fn64_abi::take_process_exit_render_batch_incomplete_observation();
         shell.drain_render_trace();
         shell.drain_vi_scanout_trace();
-        let terminal_audio_probe = fn64_abi::stop_audio_backend_for_process_exit();
+        let terminal_audio_probe = abi.stop();
         shell.drain_terminal_audio_trace(terminal_audio_probe);
         if let Some(report) = shell
             .audio_underrun_seq
@@ -3135,7 +2875,7 @@ mod game {
                 receipt.records, receipt.bytes, receipt.sha256
             );
         }
-        let exit = fn64_abi::prepare_process_exit();
+        let exit = abi.seal();
         let left_un_detached = exit.threads - exit.detached_coroutines;
         println!(
             "[fn64-exit-diagnostic] path={path} threads={} detached={} left_un_detached={left_un_detached}",
@@ -3157,9 +2897,12 @@ mod game {
             return;
         };
         println!("[fn64-shell] INPUT PROBE: simulating key-down {code:?}");
-        let changed = shell.pad.apply(&shell.config, code, true);
-        let (buttons, sx, sy) = shell.pad.resolve();
-        // This is the exact call the live window loop makes each pump.
+        let mut pad = PadState::new();
+        let changed = pad.apply(&InputConfig::load(), code, true);
+        let (buttons, sx, sy) = pad.resolve();
+        // The window publishes this level after every input event; each
+        // pump step feeds it to the controller.
+        shell.pad_latch.store((buttons, sx, sy));
         fn64_abi::set_controller_state(0, buttons, sx, sy);
         println!(
             "[fn64-shell] INPUT PROBE: pad changed={changed}, pushed to fn64_abi port 0: \

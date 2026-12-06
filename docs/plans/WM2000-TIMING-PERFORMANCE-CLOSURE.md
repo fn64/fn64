@@ -1,11 +1,58 @@
 # WM2000 timing and performance closure
 
-Status: active execution plan, updated 2026-12-05. This document is the authoritative
+Status: active execution plan, updated 2026-12-06. This document is the authoritative
 resume point for the current WM2000 timing/performance closure. Historical
 measurements and implementation narratives remain in
 `WM2000-30HZ-OPTIMIZATION-LOOP.md`, `WM2000-COMPUTE-RASTER.md`, and
 `perf-method.md`; when they disagree with this document's current frontier,
 re-measure rather than carrying a quoted number forward.
+
+## December 6 shell emulation thread and audio device recovery
+
+The windowed shell now runs the guest on a dedicated `fn64-emu` thread at
+`QOS_CLASS_USER_INITIATED`. Boot, the VI-deadline pump, and the `fn64-abi`
+teardown all run there, so every thread-local owner lives and dies on one
+thread. The AppKit/winit main thread owns the window, presenter, overlay and
+input. `crates/fn64-shell/src/emulation_session.rs` holds the handle: a
+ready barrier, a latest-value pad latch, a bounded command channel, and a
+latest-wins frame mailbox whose wakeups are coalesced. `fn64-emu` prepares
+each field (ABI delivery, frame dump, frame trip, geometry selection). The
+window stages and renders it, then returns a present report that carries the
+field's record back for present-cache accounting and heartbeats. Headless
+capture and `--input-probe` stay single-threaded. `FN64_WM2000_CAPTURE_DIR`
+now resolves through the shell knobs: `--wm2000-capture-dir`, then
+`fn64.toml`, then the environment.
+
+`fn64-audio` now recovers from a lost cpal output device. The stream error
+callback only raises a flag owned by that stream. The emulation thread polls
+it on the next sample queue or DMA start and recreates the stream from the
+last good config, at most once per 250 ms. A failed attempt stays armed. A
+playing stream's start gate carries over, so a DMA queued before the loss
+still starts.
+
+Evidence (receipts under `/Volumes/External/artifacts/fn64/perf-structural/phase3/`,
+locked console, window occluded): the 4,300-pump 4× record matches Phase 2
+on `logical_digest=cd4687d3c5189a6a`, 1,521 controller reads, final swap
+1980, zero underrun and dropped sample slots, and exits through
+`pump-census-window-complete` with "exited cleanly." Forced-interleaving
+tests cover pumping through a stalled consumer, teardown ordering before TLS
+drop, panic propagation, rate-limited recovery, retry after a failed
+attempt, and a retired stream's late error. They passed 10 of 10 consecutive
+runs.
+
+Nonclaims: no visible-window run. Both phases recorded zero successful
+presents on the locked console, so frame pacing, present latency and
+presentation under main-thread stalls are unmeasured on screen. The
+`recv_timeout` pacing precision against the VI deadline is unmeasured.
+Present-cache hits and misses are now booked when the window reports back,
+not inside the pump. An OS redraw re-presents staged content instead of
+taking a pending ABI delivery. Heartbeat swap numbers are sampled when the
+field is prepared. Census callback boundaries now measure emulation waits,
+and the WindowPresent host-phase attribution is gone. Device recovery drops
+the old ring and its queued audio and resets the sync probe. AI_LEN's
+remaining-byte count restarts with the new ring, which the guest can see
+after a device loss. No device-loss recovery has been exercised on real
+hardware.
 
 ## December 6 Studio mandatory render waits
 

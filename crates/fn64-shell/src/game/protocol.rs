@@ -1,0 +1,132 @@
+//! Values that cross between `fn64-emu` and the window thread. None of them
+//! borrows guest RDRAM or any `fn64-abi` thread-local owner.
+
+use crate::video_config::{CameraAspect, VideoConfig};
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Boot results the window needs before it can open.
+pub(super) struct ReadyInfo {
+    pub title: String,
+    pub icon_rgba: Vec<u8>,
+    pub video: VideoConfig,
+    pub active_renderer: &'static str,
+    pub screenshot_dir: PathBuf,
+    pub census_armed: bool,
+    /// Every completed field must be observed (frame trip/dump, traces), so
+    /// redraw suppression and nonblocking acquisition stay off.
+    pub needs_every_presentation: bool,
+}
+
+/// What the window must stage into its presenter before rendering.
+pub(super) enum Stage {
+    /// Tightly packed RGBA8888 at the presented extent.
+    Native {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    /// An enhanced field whose geometry image is `Ok`; staged at `width` x
+    /// the image height, texture-to-texture when it is resident on the
+    /// presenter's device.
+    Geometry {
+        field: fn64_render::PresentedPostViField,
+        width: u32,
+    },
+    /// A buffered native post-VI field (enhanced image unavailable).
+    NativeField {
+        field: fn64_render::PresentedPostViField,
+        width: u32,
+        height: u32,
+    },
+    /// Keep whatever the presenter already holds.
+    Keep,
+}
+
+/// One prepared field. Latest wins: an unconsumed frame is replaced.
+pub(super) struct FramePayload {
+    pub seq: u64,
+    pub stage: Stage,
+    pub field_camera: CameraAspect,
+    pub staged_render_scale: u32,
+    /// The F3 HUD's live timing line, sampled on `fn64-emu`.
+    pub hud_line: Option<String>,
+    /// This field carries the next presentation heartbeat; the window reads
+    /// back its staged image when the census asks for the stage hash.
+    pub heartbeat_due: bool,
+    /// `fn64-emu`'s own account of this field, opaque to the window and
+    /// returned in the [`PresentReport`] of its first presentation. A
+    /// superseded frame drops its record with it.
+    pub record: super::PreparedRecord,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PresentResult {
+    Submitted { before_reconfigure: bool },
+    Skipped,
+    Failed,
+}
+
+/// The window's account of one presentation attempt.
+pub(super) struct PresentReport {
+    /// The payload this present showed, with its record on the first
+    /// presentation; `None` for an OS redraw that re-submitted already staged
+    /// content.
+    pub seq: u64,
+    pub record: Option<super::PreparedRecord>,
+    pub started: Instant,
+    pub ended: Instant,
+    pub result: PresentResult,
+    pub overlay_open_before: bool,
+    pub overlay_open_after: bool,
+    pub overlay_active_after: bool,
+    pub stage_sha256: Option<String>,
+}
+
+/// Window state that changes the emulation side's presentation decisions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct UiState {
+    pub overlay_active: bool,
+    pub surface_occluded: bool,
+    pub window_open: bool,
+    pub occlusion_epoch: u64,
+}
+
+pub(super) enum EmuCommand {
+    /// The window and presenter exist and the presentation path is warm:
+    /// guest/host wall time may begin.
+    Start { worker_presentation: bool },
+    Ui(UiState),
+    Video(Box<VideoConfig>),
+    InvalidatePresentCache,
+    Presented(PresentReport),
+    Shutdown {
+        path: &'static str,
+        exit_code: Option<i32>,
+    },
+}
+
+/// Handed back after `fn64-emu` finished its ABI teardown.
+pub(super) struct ExitReport {
+    pub exit_code: Option<i32>,
+}
+
+/// The window-owned settings of [`VideoConfig`] the emulation side reads.
+/// `field_camera` is excluded: `fn64-emu` derives it per field.
+pub(super) type VideoKey = (
+    u32,
+    bool,
+    crate::video_config::DisplayFilter,
+    bool,
+    crate::video_config::RenderResolution,
+);
+
+pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
+    (
+        video.overscan,
+        video.zoom_fill,
+        video.display_filter,
+        video.hud_visible(),
+        video.game_resolution(),
+    )
+}
