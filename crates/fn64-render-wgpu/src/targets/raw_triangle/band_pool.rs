@@ -18,10 +18,15 @@
 
 use std::any::Any;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 pub(super) const BAND_THREADS: usize = 4;
+// Brief spin (~30-60 us on Apple Silicon) before kernel-parking workers on
+// `worker_cv`. Back-to-back giant triangles within one RDP frame arrive tens
+// of microseconds apart; avoiding a kernel sleep/wakeup per triangle cuts
+// intro frame tail while still parking cleanly at 0% CPU between frames.
+const WORKER_SPIN_ITERS: u32 = 2_000;
 
 /// Runs `work` over every band, claiming them in order on the calling thread
 /// and on up to [`BAND_THREADS`] helpers. Returns once every claimed band has
@@ -117,6 +122,9 @@ struct QueueState {
 }
 
 struct BandPool {
+    // Mirrors `state.generation` while `state.active.is_some()` (0 when idle)
+    // so spinning workers avoid locking the mutex between triangles.
+    published_gen: AtomicU64,
     state: Mutex<QueueState>,
     worker_cv: Condvar,
     done_cv: Condvar,
@@ -125,6 +133,7 @@ struct BandPool {
 impl BandPool {
     fn new_leaked() -> &'static Self {
         let pool: &'static BandPool = Box::leak(Box::new(BandPool {
+            published_gen: AtomicU64::new(0),
             state: Mutex::new(QueueState {
                 generation: 0,
                 owner_busy: false,
@@ -184,24 +193,34 @@ impl BandPool {
 
     fn worker_loop(&self) {
         let mut last_generation = 0u64;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let job = loop {
-                if let Some(active) = state.active.as_mut() {
-                    if active.generation != last_generation && active.remaining_helpers > 0 {
-                        active.remaining_helpers -= 1;
-                        last_generation = active.generation;
-                        let job = *active;
-                        state.in_flight += 1;
-                        break job;
-                    }
+            // Brief lock-free spin for back-to-back triangles in the same frame.
+            for _ in 0..WORKER_SPIN_ITERS {
+                let gen = self.published_gen.load(Ordering::Acquire);
+                if gen != 0 && gen != last_generation {
+                    break;
                 }
-                state = self
-                    .worker_cv
-                    .wait(state)
-                    .unwrap_or_else(|e| e.into_inner());
+                std::hint::spin_loop();
+            }
+
+            let job = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(active) = state.active.as_mut() {
+                        if active.generation != last_generation && active.remaining_helpers > 0 {
+                            active.remaining_helpers -= 1;
+                            last_generation = active.generation;
+                            let job = *active;
+                            state.in_flight += 1;
+                            break job;
+                        }
+                    }
+                    state = self
+                        .worker_cv
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
             };
-            drop(state);
 
             // SAFETY: `state.in_flight` was incremented while `job` was active,
             // so `RetireGuard::drop` guarantees the caller's stack frame and
@@ -209,7 +228,7 @@ impl BandPool {
             #[allow(unsafe_code)]
             let panicked = catch_unwind(AssertUnwindSafe(|| unsafe { (*job.run)() })).err();
 
-            state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(payload) = panicked {
                 state.helper_panic.get_or_insert(payload);
             }
@@ -241,6 +260,7 @@ impl BandPool {
                     remaining_helpers: helpers,
                     run: erased,
                 });
+                self.published_gen.store(state.generation, Ordering::Release);
                 self.worker_cv.notify_all();
                 true
             }
@@ -254,6 +274,7 @@ impl BandPool {
         struct RetireGuard<'a>(&'a BandPool);
         impl Drop for RetireGuard<'_> {
             fn drop(&mut self) {
+                self.0.published_gen.store(0, Ordering::Release);
                 let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 // Retire unclaimed helper requests immediately so sleeping
                 // helpers never block a completed draw.
