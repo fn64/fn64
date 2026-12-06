@@ -244,10 +244,48 @@ fn matches_material_mix(base: [u8; 4], left: [u8; 4], right: [u8; 4], axis: usiz
     })
 }
 
+/// A multisample resolve can leave the VI color only as a blend of two
+/// distinct samples within the block.
+#[cfg(test)]
+fn on_sample_segment<const S: usize>(samples: &[[[u8; 4]; S]; S], base: [u8; 4]) -> bool {
+    let flat: Vec<[u8; 4]> = samples.iter().flatten().copied().collect();
+    flat.iter().enumerate().any(|(i, &a)| {
+        flat[i + 1..].iter().any(|&b| {
+            a[..3] != b[..3] && rgb_distance(base, segment_mix(base, a, b)) <= MATERIAL_TOLERANCE
+        })
+    })
+}
+
+/// The color on segment `a`..`b` nearest `pixel`, with `t` quantized to 1/256.
+///
+/// Each channel stays within `a[c]..=b[c]`. `a` and `b` must differ in RGB.
+/// Every product fits `i32`: a squared RGB span is at most `3 * 255^2`.
+#[cfg(test)]
+fn segment_mix(pixel: [u8; 4], a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    let mut denom = 0;
+    let mut dot = 0;
+    for c in 0..3 {
+        let edge = i32::from(b[c]) - i32::from(a[c]);
+        denom += edge * edge;
+        dot += (i32::from(pixel[c]) - i32::from(a[c])) * edge;
+    }
+    let t = (dot.clamp(0, denom) * 256 + denom / 2) / denom;
+    let mut mix = a;
+    for c in 0..3 {
+        let edge = i32::from(b[c]) - i32::from(a[c]);
+        mix[c] = (i32::from(a[c]) + ((edge * t + 128) >> 8)) as u8;
+    }
+    mix
+}
+
+/// Map each geometry sample to the nearest native neighbor color or blend of
+/// two neighbors, so a multisampled silhouette keeps its partial coverage.
+/// `palette` holds the distinct RGB colors of the native 3x3 neighborhood in
+/// scan order; ties keep the earliest candidate in base, single, pair order.
 #[cfg(test)]
 fn material_samples<const S: usize>(
     samples: &[[[u8; 4]; S]; S],
-    native: &[[u8; 4]],
+    palette: &[[u8; 4]],
     base: [u8; 4],
 ) -> Option<[[[u8; 4]; S]; S]> {
     let mut mapped = *samples;
@@ -255,7 +293,7 @@ fn material_samples<const S: usize>(
         for pixel in row {
             let mut best = base;
             let mut distance = rgb_distance(*pixel, base);
-            for &candidate in native {
+            for &candidate in palette {
                 if distance == 0 {
                     break;
                 }
@@ -263,6 +301,19 @@ fn material_samples<const S: usize>(
                 if d < distance {
                     best = candidate;
                     distance = d;
+                }
+            }
+            'pairs: for (i, &a) in palette.iter().enumerate() {
+                for &b in &palette[i + 1..] {
+                    if distance == 0 {
+                        break 'pairs;
+                    }
+                    let mix = segment_mix(*pixel, a, b);
+                    let d = rgb_distance(*pixel, mix);
+                    if d < distance {
+                        best = mix;
+                        distance = d;
+                    }
                 }
             }
             if distance > FILTERED_MATERIAL_TOLERANCE {
@@ -302,8 +353,11 @@ fn raster<const S: usize>(
                 for row in [previous, current, next] {
                     for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
                         let at = row + 4 * nx;
-                        palette[used] = native[at..at + 4].try_into().unwrap();
-                        used += 1;
+                        let color: [u8; 4] = native[at..at + 4].try_into().unwrap();
+                        if !palette[..used].iter().any(|p| p[..3] == color[..3]) {
+                            palette[used] = color;
+                            used += 1;
+                        }
                         for c in 0..3 {
                             low[c] = low[c].min(native[at + c]);
                             high[c] = high[c].max(native[at + c]);
@@ -364,7 +418,8 @@ fn raster<const S: usize>(
                                 }
                             }
                             matches_material_mix(base, left, right, axis)
-                        };
+                        }
+                        || on_sample_segment(&samples, base);
                     if guide_agrees {
                         if let Some(mapped) = material_samples(&samples, &palette[..used], base) {
                             for (dy, row) in mapped.iter().enumerate() {
@@ -484,6 +539,192 @@ mod tests {
         }
         verify::<2>();
         verify::<4>();
+    }
+
+    fn blend(a: [u8; 4], b: [u8; 4], covered: u32, of: u32) -> [u8; 4] {
+        let mix = |x: u8, y: u8| {
+            ((u32::from(x) * (of - covered) + u32::from(y) * covered + of / 2) / of) as u8
+        };
+        [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), 0]
+    }
+
+    /// A multisample resolve leaves a partially covered sample between two
+    /// materials. The compose keeps that coverage instead of snapping it.
+    #[test]
+    fn detail_keeps_partial_coverage_of_a_multisampled_edge() {
+        const DARK: [u8; 4] = [24, 32, 41, 255];
+        const LIT: [u8; 4] = [225, 194, 161, 255];
+        const S: usize = 4;
+        let native: Vec<u8> = (0..9)
+            .flat_map(|i| if i % 3 == 0 { DARK } else { LIT })
+            .collect();
+        let n = 3 * S;
+        let half = blend(DARK, LIT, 1, 2);
+        let geometry: Vec<u8> = (0..n * n)
+            .flat_map(|i| match i % n {
+                x if x < S => DARK,
+                x if x == S => half,
+                _ => LIT,
+            })
+            .collect();
+        let axis: Vec<_> = (0..n).collect();
+        let out = raster::<S>(&native, &geometry, n, &axis, &axis);
+        for y in 0..n {
+            let at = 4 * (y * n + S);
+            let pixel: [u8; 4] = out[at..at + 4].try_into().unwrap();
+            assert!(rgb_distance(pixel, half) <= 1, "row {y}: {pixel:?}");
+            assert!(rgb_distance(pixel, DARK) > FILTERED_MATERIAL_TOLERANCE);
+            assert!(rgb_distance(pixel, LIT) > FILTERED_MATERIAL_TOLERANCE);
+            assert_eq!(pixel[3], 255);
+            let next: [u8; 4] = out[at + 4..at + 8].try_into().unwrap();
+            assert_eq!(next, LIT);
+        }
+    }
+
+    /// The VI color is a blend of two samples inside the block while every
+    /// neighbor center the axis guide reads shows only one material.
+    #[test]
+    fn detail_guide_accepts_a_vi_blend_of_two_block_samples() {
+        const A: [u8; 4] = [24, 32, 41, 255];
+        const B: [u8; 4] = [225, 194, 161, 255];
+        const S: usize = 4;
+        let m = blend(A, B, 1, 2);
+        let native: Vec<u8> = (0..9)
+            .flat_map(|i| match i % 3 {
+                0 => A,
+                1 => [m[0], m[1], m[2], 255],
+                _ => B,
+            })
+            .collect();
+        let n = 3 * S;
+        let geometry: Vec<u8> = (0..n * n)
+            .flat_map(|i| if i % n == 2 * S - 1 { B } else { A })
+            .collect();
+        let axis: Vec<_> = (0..n).collect();
+        let out = raster::<S>(&native, &geometry, n, &axis, &axis);
+        for y in 0..n {
+            for x in S..2 * S {
+                let at = 4 * (y * n + x);
+                let expected = if x == 2 * S - 1 { B } else { A };
+                assert_eq!(out[at..at + 4], expected, "({x}, {y})");
+            }
+        }
+    }
+
+    /// Every output channel of an edge block lies within its native 3x3
+    /// neighborhood's range, and its alpha is the native alpha.
+    #[test]
+    fn detail_blended_edges_stay_within_native_neighborhood() {
+        const MATERIALS: [[u8; 4]; 4] = [
+            [24, 32, 41, 200],
+            [225, 194, 161, 200],
+            [200, 40, 60, 200],
+            [30, 180, 90, 200],
+        ];
+        fn verify<const S: usize>() {
+            let (w, h) = (9, 7);
+            let material = |x: usize, y: usize| MATERIALS[(x / 2 + y / 3 * 3 + x * y) % 4];
+            let native: Vec<u8> = (0..w * h).flat_map(|i| material(i % w, i / w)).collect();
+            let (gw, gh) = (w * S, h * S);
+            let geometry: Vec<u8> = (0..gw * gh)
+                .flat_map(|i| {
+                    let (x, y) = (i % gw, i / gw);
+                    let here = material(x / S, y / S);
+                    let right = material((x / S + 1).min(w - 1), y / S);
+                    let covered = ((x % S) * 4 + (y * 7 + x) % 3) as u32;
+                    blend(here, right, covered.min(4 * S as u32), 4 * S as u32)
+                })
+                .collect();
+            let xs: Vec<_> = (0..gw).collect();
+            let ys: Vec<_> = (0..gh).collect();
+            let out = raster::<S>(&native, &geometry, gw, &xs, &ys);
+            let mut blended = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    let mut low = [255u8; 3];
+                    let mut high = [0u8; 3];
+                    for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                        for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                            let m = material(nx, ny);
+                            for c in 0..3 {
+                                low[c] = low[c].min(m[c]);
+                                high[c] = high[c].max(m[c]);
+                            }
+                        }
+                    }
+                    for dy in 0..S {
+                        for dx in 0..S {
+                            let at = 4 * ((y * S + dy) * gw + x * S + dx);
+                            let pixel = &out[at..at + 4];
+                            for c in 0..3 {
+                                assert!(
+                                    (low[c]..=high[c]).contains(&pixel[c]),
+                                    "{S}x block ({x}, {y}) sample ({dx}, {dy}): {pixel:?}"
+                                );
+                            }
+                            assert_eq!(pixel[3], 200);
+                            let p: [u8; 4] = pixel.try_into().unwrap();
+                            if MATERIALS.iter().all(|&m| rgb_distance(p, m) != 0) {
+                                blended += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(blended > 0, "{S}x produced no blended edge sample");
+        }
+        verify::<2>();
+        verify::<4>();
+    }
+
+    #[test]
+    fn detail_flat_neighborhoods_copy_the_native_pixel() {
+        fn verify<const S: usize>() {
+            let (w, h) = (6, 5);
+            let native: Vec<u8> = (0..w * h)
+                .flat_map(|i| {
+                    if i % w < 3 {
+                        [90, 140, 200, 77]
+                    } else {
+                        [10, 20, 30, 99]
+                    }
+                })
+                .collect();
+            let (gw, gh) = (w * S, h * S);
+            let geometry: Vec<u8> = (0..gw * gh * 4).map(|i| (i * 37 % 251) as u8).collect();
+            let xs: Vec<_> = (0..gw).collect();
+            let ys: Vec<_> = (0..gh).collect();
+            let out = raster::<S>(&native, &geometry, gw, &xs, &ys);
+            for y in 0..gh {
+                for x in (0..S).chain(5 * S..6 * S) {
+                    let at = 4 * (y * gw + x);
+                    let expected = if x < S {
+                        [90, 140, 200, 77]
+                    } else {
+                        [10, 20, 30, 99]
+                    };
+                    assert_eq!(out[at..at + 4], expected, "{S}x ({x}, {y})");
+                }
+            }
+        }
+        verify::<2>();
+        verify::<4>();
+    }
+
+    #[test]
+    fn detail_segment_mix_stays_between_its_endpoints() {
+        let a = [0, 255, 17, 9];
+        let b = [255, 0, 18, 1];
+        assert_eq!(segment_mix(a, a, b), a);
+        assert_eq!(segment_mix(b, a, b)[..3], b[..3]);
+        assert_eq!(segment_mix([0, 0, 0, 0], a, b)[..3], [128, 128, 18]);
+        assert_eq!(segment_mix([255, 255, 255, 0], a, b)[..3], [128, 128, 18]);
+        for p in (0..=255u8).step_by(5) {
+            let mix = segment_mix([p, p / 2, 255 - p, 0], a, b);
+            for c in 0..3 {
+                assert!((a[c].min(b[c])..=a[c].max(b[c])).contains(&mix[c]));
+            }
+        }
     }
 
     #[test]

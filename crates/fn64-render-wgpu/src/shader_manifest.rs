@@ -117,6 +117,9 @@ pub const PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT: &str = "compose_detail";
 pub const PRESENTATION_STATUS_REDUCE_WGSL: &str =
     include_str!("shaders/presentation_status_reduce.wgsl");
 pub const PRESENTATION_STATUS_REDUCE_ENTRY_POINT: &str = "reduce_status";
+/// Copies a presentation span's single-sample seed into each sample of its
+/// multisampled color attachment before the first draw.
+pub const PRESENTATION_MSAA_SEED_WGSL: &str = include_str!("shaders/presentation_msaa_seed.wgsl");
 
 /// Exact compute-raster module assembly. Compute-owned resources live in
 /// bind group 1. The compute-only TMEM variant retains the proven sampler

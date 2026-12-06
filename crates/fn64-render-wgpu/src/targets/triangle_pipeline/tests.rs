@@ -3874,17 +3874,39 @@ mod host_gpu_tests {
                 .unwrap();
             renderer.reset_geometry_span();
             assert!(appended);
+            // Multisampling shades every partially covered pixel too, so the
+            // first failure can only move earlier, with the same status.
             let first = full
                 .tmem_sample_status
                 .iter()
-                .position(|&status| status != TMEM_SAMPLE_STATUS_OK)
-                .map(|pixel| super::PresentationStatusFailure {
-                    pixel,
-                    status: full.tmem_sample_status[pixel],
-                });
-            assert_eq!(raster.first_failure, first);
+                .position(|&status| status != TMEM_SAMPLE_STATUS_OK);
             assert_eq!(first.is_some(), expected_status != TMEM_SAMPLE_STATUS_OK);
-            assert_eq!(read_texture_rgba8(&renderer, &raster.color), full.color_rgba8);
+            match (raster.first_failure, first) {
+                (None, None) => {}
+                (Some(failure), Some(pixel)) => {
+                    assert!(failure.pixel <= pixel, "{failure:?} after pixel {pixel}");
+                    assert_eq!(failure.status, expected_status);
+                }
+                (resident, full) => panic!("resident {resident:?}, full first failure {full:?}"),
+            }
+            // Pixels the full path covers keep its exact color; only edge
+            // pixels it leaves at the seed gain partial multisample coverage.
+            let resident = read_texture_rgba8(&renderer, &raster.color);
+            let mut partial = 0;
+            for (pixel, (r, f)) in resident
+                .chunks_exact(4)
+                .zip(full.color_rgba8.chunks_exact(4))
+                .enumerate()
+            {
+                if r != f {
+                    assert_eq!(f, [0; 4], "covered pixel {pixel} changed");
+                    assert!((1..255).contains(&r[3]), "edge pixel {pixel}: {r:?}");
+                    partial += 1;
+                }
+            }
+            if expected_status == TMEM_SAMPLE_STATUS_OK {
+                assert_eq!(partial, EXTENT.width as usize, "one partial pixel per row");
+            }
             if expected_status == TMEM_SAMPLE_STATUS_OK {
                 assert_close_rgba8(rgba8_at(&full, 1, 1), expected_interpolated_rgba8(1, 1), 2);
                 assert_eq!(depth_at(&full, 1, 1), 0.5);

@@ -556,6 +556,7 @@ mod tests {
             },
         ]
         .into_iter()
+        .chain([msaa_edges(false), msaa_edges(true)])
         .chain((0..4).map(|seed| {
             let mut rng = Rng(0x5eed_0000 + seed);
             let palette = (0..6)
@@ -584,6 +585,68 @@ mod tests {
             }),
         )
         .collect()
+    }
+
+    /// A multisample resolve: every geometry pixel blends two or three
+    /// materials by a coverage fraction in 1/4 steps, the native field is the
+    /// majority material, and `softened` adds VI blends along the edges.
+    fn msaa_edges(softened: bool) -> Scene {
+        let (width, height) = (27, 19);
+        let material = |x: u32, y: u32| {
+            let m = if 2 * x + 3 >= 3 * y { 0 } else { 1 };
+            if x + y > 30 {
+                m + 2
+            } else {
+                m
+            }
+        };
+        let mix = |colors: &[([u8; 3], u32)]| {
+            let total: u32 = colors.iter().map(|&(_, w)| w).sum();
+            let c = |i: usize| {
+                let sum: u32 = colors.iter().map(|&(rgb, w)| u32::from(rgb[i]) * w).sum();
+                ((sum + total / 2) / total) as u8
+            };
+            [c(0), c(1), c(2)]
+        };
+        let native = image(width, height, |x, y| {
+            let here = MATERIALS[material(x, y)];
+            let rgb = if softened && material(x + 1, y) != material(x, y) {
+                mix(&[(here, 1), (MATERIALS[material(x + 1, y)], 1)])
+            } else {
+                here
+            };
+            opaque(rgb, (3 * x + y) as u8)
+        });
+        Scene {
+            name: if softened {
+                "softened msaa edges"
+            } else {
+                "msaa edges"
+            },
+            native: (width, height),
+            target: (width, height),
+            origin_row: 0,
+            x_scale: 1024,
+            y_scale: 1024,
+            native_rgba8: native,
+            geometry: Box::new(move |s| {
+                image(width * s, height * s, move |x, y| {
+                    let mut weights = [0u32; 5];
+                    for (ox, oy) in [(1, 3), (3, 1), (5, 7), (7, 5)] {
+                        let fx = 8 * x + ox;
+                        let fy = 8 * y + oy;
+                        let m = if 2 * fx + 3 * 8 * s >= 3 * fy { 0 } else { 1 };
+                        let m = if fx + fy > 30 * 8 * s { m + 2 } else { m };
+                        weights[m] += 1;
+                    }
+                    let colors: Vec<_> = (0..5)
+                        .filter(|&m| weights[m] != 0)
+                        .map(|m| (MATERIALS[m], weights[m]))
+                        .collect();
+                    opaque(mix(&colors), 0)
+                })
+            }),
+        }
     }
 
     const LEVELS: [u8; 8] = [0, 17, 33, 34, 50, 66, 67, 100];
@@ -786,6 +849,14 @@ mod tests {
                     );
                 }
                 assert_eq!(cpu.rgba8().len(), gpu.len());
+                if scene.name.contains("msaa") {
+                    let blended = cpu
+                        .rgba8()
+                        .chunks_exact(4)
+                        .filter(|p| MATERIALS.iter().all(|m| p[..3] != m[..]))
+                        .count();
+                    assert!(blended > 0, "{} at {scale}x kept no coverage", scene.name);
+                }
             }
         }
     }

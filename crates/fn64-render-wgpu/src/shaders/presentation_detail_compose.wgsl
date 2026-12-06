@@ -78,6 +78,17 @@ fn matches_material_mix(base: vec4<i32>, left: vec4<i32>, right: vec4<i32>, axis
     return true;
 }
 
+// Rust `segment_mix`: the color on segment a..b nearest `pixel`, t in 1/256
+// steps. Every operand is non-negative where `/` truncates, and `>>` on i32 is
+// arithmetic, so both round exactly as the CPU reference does.
+fn segment_mix(pixel: vec4<i32>, a: vec4<i32>, b: vec4<i32>) -> vec4<i32> {
+    let edge = b.xyz - a.xyz;
+    let denom = dot(edge, edge);
+    let along = dot(pixel.xyz - a.xyz, edge);
+    let t = (clamp(along, 0, denom) * 256 + denom / 2) / denom;
+    return vec4<i32>(a.xyz + ((edge * t + vec3<i32>(128)) >> vec3<u32>(8u)), a.w);
+}
+
 @compute @workgroup_size(8, 8)
 fn compose_detail(@builtin(global_invocation_id) id: vec3<u32>) {
     let w = params.width;
@@ -102,8 +113,17 @@ fn compose_detail(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var r = 0u; r < 3u; r++) {
         for (var nx = x0; nx <= x1; nx++) {
             let p = native_at(nx, rows[r]);
-            palette[used] = p;
-            used += 1u;
+            // The CPU keeps each distinct RGB once, in scan order.
+            var seen = false;
+            for (var j = 0u; j < used; j++) {
+                if all(palette[j].xyz == p.xyz) {
+                    seen = true;
+                }
+            }
+            if !seen {
+                palette[used] = p;
+                used += 1u;
+            }
             low = vec4<i32>(min(low.xyz, p.xyz), low.w);
             high = vec4<i32>(max(high.xyz, p.xyz), high.w);
         }
@@ -169,6 +189,17 @@ fn compose_detail(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             guide_agrees = matches_material_mix(base, left, right, axis);
         }
+        // Rust `on_sample_segment`.
+        for (var i = 0u; i < n && !guide_agrees; i++) {
+            for (var j = i + 1u; j < n && !guide_agrees; j++) {
+                let a = samples[i];
+                let b = samples[j];
+                if any(a.xyz != b.xyz)
+                    && rgb_distance(base, segment_mix(base, a, b)) <= MATERIAL_TOLERANCE {
+                    guide_agrees = true;
+                }
+            }
+        }
         if guide_agrees {
             var mapped: array<vec4<i32>, 16>;
             var within = true;
@@ -185,6 +216,16 @@ fn compose_detail(@builtin(global_invocation_id) id: vec3<u32>) {
                     if d < distance {
                         best = candidate;
                         distance = d;
+                    }
+                }
+                for (var a = 0u; a < used && distance != 0; a++) {
+                    for (var b = a + 1u; b < used && distance != 0; b++) {
+                        let mix = segment_mix(pixel, palette[a], palette[b]);
+                        let d = rgb_distance(pixel, mix);
+                        if d < distance {
+                            best = mix;
+                            distance = d;
+                        }
                     }
                 }
                 if distance > FILTERED_MATERIAL_TOLERANCE {
