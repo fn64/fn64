@@ -17,9 +17,9 @@
 #                            ./scripts/play-wm2000.sh # reuse one exact shell
 #   SCRATCH=/tmp/mine     ./scripts/play-wm2000.sh   # your own scratch root
 #
-# Anything else you pass reaches the shell binary verbatim, AFTER the flags
-# this script sets, so it wins. `./scripts/play-wm2000.sh --hud` starts with
-# the HUD up; `--print-config` prints exactly what this launch resolves to and
+# Other arguments reach the shell binary verbatim. Explicit renderer and boot
+# context flags replace the corresponding defaults. `./scripts/play-wm2000.sh
+# --hud` starts with the HUD up; `--print-config` prints what this launch resolves to and
 # exits; `--help` lists every flag the shell takes. `--package-app`,
 # `--print-artifact-paths`, `--check-*` and `--record-*` are launcher commands.
 #
@@ -88,6 +88,15 @@ BOOT_CONTEXT=${FN64_BOOT_CONTEXT:-$CAPTURES/wm2000-boot-context.json}
 BOOT_CONTEXT=${BOOT_CONTEXT:a}
 RENDER=${FN64_RENDER:-wgpu}
 APP_TITLE=${FN64_APP_TITLE:-WrestleMania 2000}
+FORWARDED_RENDER=0
+FORWARDED_BOOT_CONTEXT=0
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --render|--render=*) FORWARDED_RENDER=1 ;;
+    --boot-context|--boot-context=*) FORWARDED_BOOT_CONTEXT=1 ;;
+  esac
+done
 
 # Cargo accepts an ambient target override, so the binary selected for launch
 # must be derived from the same resolved directory passed to the build. A
@@ -465,7 +474,11 @@ if [[ "${1:-}" == --record-emit-receipt || "${1:-}" == --check-emit-reuse ]]; th
   exit 0
 fi
 
-for f in "$ROM" "$HOST_LOOKUP" "$BOOT_CONTEXT"; do
+REQUIRED_INPUTS=("$ROM" "$HOST_LOOKUP")
+if (( ! FORWARDED_BOOT_CONTEXT )); then
+  REQUIRED_INPUTS+=("$BOOT_CONTEXT")
+fi
+for f in "${REQUIRED_INPUTS[@]}"; do
   [[ -f "$f" ]] || { echo "[play-wm2000] FATAL: missing $f" >&2; exit 1; }
 done
 
@@ -563,11 +576,17 @@ fi
 # The renderer and the boot context are FLAGS now (`fn64 --help` lists every
 # one). FN64_ABSENT_N64DD stays an environment variable: it is a diagnostic
 # read by fn64-abi, which task 2.2b moves onto Knobs along with the rest of
-# the library crates. `"$@"` comes last so a caller's own flag overrides these.
+# the library crates.
+LAUNCH_DEFAULTS=()
+if (( ! FORWARDED_RENDER )); then
+  LAUNCH_DEFAULTS+=(--render "$RENDER")
+fi
+if (( ! FORWARDED_BOOT_CONTEXT )); then
+  LAUNCH_DEFAULTS+=(--boot-context "$BOOT_CONTEXT")
+fi
 exec env \
   ROM="$ROM" \
   FN64_ABSENT_N64DD=1 \
   "$SHELL_BIN" \
-    --render "$RENDER" \
-    --boot-context "$BOOT_CONTEXT" \
+    "${LAUNCH_DEFAULTS[@]}" \
     "$@"

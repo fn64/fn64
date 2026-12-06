@@ -31,7 +31,6 @@ path = "../src/main.rs"
 cc = "1"
 
 [dependencies]
-libc = "0.2"
 winit = { version = "0.30", features = ["serde"] }
 # Must match the workspace manifest's pin exactly -- see its comment: this is
 # the presentation surface, and a second wgpu tree here would reintroduce
@@ -93,6 +92,7 @@ fn64-audio = { path = "../../fn64-audio" }
 game-recompiled = { path = "recompiled", package = "oot-recompiled" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 # winit has no macOS window-icon operation; AppKit owns the process-wide Dock
 # icon. These are the same objc2 versions/features winit 0.30 already builds.
 objc2 = "0.5.2"

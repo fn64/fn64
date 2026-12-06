@@ -965,8 +965,8 @@ impl TrianglePipelineRenderer {
     /// textures can be sampled by that owner's other pipelines without a
     /// host round trip. The device must meet [`Self::shared_device_requirements`].
     ///
-    /// Uncaptured errors on a shared device poison this renderer and then
-    /// panic, which is wgpu's default for the owner's own work.
+    /// Uncaptured errors on the shared device are recorded by the renderer
+    /// and logged for the device owner.
     pub fn from_shared_device(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -987,7 +987,7 @@ impl TrianglePipelineRenderer {
         let uncaptured = Arc::clone(&errors);
         device.on_uncaptured_error(Arc::new(move |error| {
             uncaptured.record(error.to_string());
-            panic!("wgpu uncaptured error on the shared presentation device: {error}");
+            eprintln!("wgpu uncaptured error on the shared presentation device: {error}");
         }));
         Self::assemble(None, adapter_info, device, queue, errors)
     }

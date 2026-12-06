@@ -66,6 +66,25 @@ def install_synthetic_shell(target: Path, contents: bytes = b"synthetic shell\n"
     return shell, hashlib.sha256(contents).hexdigest()
 
 
+SYNTHETIC_BOOT_CONTEXT = (
+    json.dumps(
+        {
+            "schema": "fn64.boot-context.v1",
+            "producer": "test-play-wm2000-artifact-paths",
+            "normalized_rom_sha256": "0" * 64,
+            "cic": {"ipl3_sha256": "1" * 64},
+            "region": {"destination_code": 0x45, "tv_standard": "ntsc"},
+            "entry_pc": 0x8000_0400,
+            "gprs": [0] * 32,
+            "hi": 0,
+            "lo": 0,
+            "cp0": {"registers": [0] * 32},
+        }
+    )
+    + "\n"
+)
+
+
 def install_prerequisite_inputs(root: Path, env: dict[str, str]) -> None:
     """Point the launcher's three pre-build input checks at placeholder files.
 
@@ -83,7 +102,7 @@ def install_prerequisite_inputs(root: Path, env: dict[str, str]) -> None:
     boot_context = inputs / "wm2000-boot-context.json"
     rom.write_bytes(b"placeholder-rom-v1\n")
     host_lookup.write_bytes(b"// placeholder host_lookup.rs\n")
-    boot_context.write_bytes(b"{}\n")
+    boot_context.write_bytes(SYNTHETIC_BOOT_CONTEXT.encode("utf-8"))
     env.update(
         {
             "ROM": str(rom),
@@ -658,7 +677,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
             self.assertEqual(rom.read_bytes(), b"synthetic-rom-v1\n")
             args = game["argv"][1:]
             self.assertEqual(args[:3], ["--render", "wgpu", "--boot-context"])
-            self.assertEqual(Path(args[3]).read_text(), "{}\n")
+            self.assertEqual(Path(args[3]).read_text(), SYNTHETIC_BOOT_CONTEXT)
             self.assertEqual(args[4:], ["--settings", "--screenshot-dir", "two words"])
             custom = ["--render=reference", "--boot-context", "/a path", "--hud"]
             game = json.loads(subprocess.check_output([app_exe, *custom], env=launch_env))
@@ -674,7 +693,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
             rom = root / "game.z64"
             rom.write_bytes(b"synthetic-rom-v1\n")
             boot_context = root / "boot-context.json"
-            boot_context.write_text("{}\n", encoding="utf-8")
+            boot_context.write_text(SYNTHETIC_BOOT_CONTEXT, encoding="utf-8")
             pack_env = {**os.environ, "TEST_ICON": str(icon)}
             launch_env = {k: v for k, v in os.environ.items()
                           if k not in ("ROM", "FN64_RENDER", "FN64_BOOT_CONTEXT", "FN64_PARALLEL_RASTER")}

@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ spec.loader.exec_module(gate)
 HASH = "de" * 32
 
 
-def fixture(scale="2x", pumps=4300, start_debt=None):
+def fixture(scale="2x", pumps=4300, start_debt=None, route="match"):
     def beat(swap, count):
         return (f"[fn64-shell] present heartbeat: VI swap #{swap} (non-uniform, rgba_hash={swap:016x}); audio: "
                 f"samples={count * 2} nonzero={count} callbacks={count} underrun_sample_slots=96 "
@@ -23,6 +24,8 @@ def fixture(scale="2x", pumps=4300, start_debt=None):
                 f"successful_presents={count}")
 
     def geometry(phase, read, n):
+        if route == "intro":
+            return f"[fn64-geometry-playback] phase={phase} visible=1 occlusion_epoch=2"
         a, b = (n if scale == mode else 0 for mode in ("2x", "4x"))
         crop = hashlib.sha256(f"fixture-crop-{read}".encode()).hexdigest() if phase == "heartbeat" else "unmeasured"
         return (f"[fn64-geometry-playback] phase={phase} read={read} eligible=200 enhanced={a + b} "
@@ -35,18 +38,23 @@ def fixture(scale="2x", pumps=4300, start_debt=None):
             "[fn64-shell] linked camera profile: Widescreen (WrestleMania 2000)",
             "[fn64-shell] presentation surface format: Bgra8UnormSrgb (srgb=true) from 4 offered",
             "[fn64-shell] audio output wired and host stream preactivated (cpal, guest 32000 Hz -> stream 48000 Hz stereo)",
-            f"[fn64-route] schedule=/route sha256={gate.digest(gate.ROUTE)} phases=39",
-            "[pump-census] RENDERER: wgpu", geometry("heartbeat", 1270, 2),
-            beat(len(swaps)-65, 50), "[fn64-route] consumed port=0 read=1500 buttons=0x0000",
-            geometry("heartbeat", 1510, 6), beat(len(swaps)-5, 75),
-            "[fn64-route] final reads=[1515, 0, 0, 0] nonneutral_reads=[160, 0, 0, 0]",
+            "[pump-census] RENDERER: wgpu"]
+    if route == "match":
+        rows.append(f"[fn64-route] schedule=/route sha256={gate.digest(gate.ROUTE)} phases=39")
+    rows += [geometry("heartbeat", 1270, 2), beat(len(swaps)-65, 50)]
+    if route == "match":
+        rows.append("[fn64-route] consumed port=0 read=1500 buttons=0x0000")
+    rows += [geometry("heartbeat", 1510, 6), beat(len(swaps)-5, 75)]
+    if route == "match":
+        rows.append("[fn64-route] final reads=[1515, 0, 0, 0] nonneutral_reads=[160, 0, 0, 0]")
+    rows += [
             geometry("final", 1515, 9),
             f"[fn64-audio-playback] phase=final swap={len(swaps)} callbacks=80 underrun_sample_slots=96 "
             "dropped_sample_slots=0 stream_hz=48000",
             f"[fn64-present-cache] phase=final path=pump-census-window-complete mode=suppress requests={pumps} "
             "successful_presents=80 failed_presents=0",
             "[fn64-exit-diagnostic] path=pump-census-window-complete threads=8"]
-    if scale != "1x":
+    if scale != "1x" and route == "match":
         rows.append(f"[fn64-shell] presenting {scale} GPU geometry at {639*int(scale[0])}x{237*int(scale[0])}")
     rows += [f"[pump-seq] {i},3,1,{int(i % 2 == 0)},1,0,0,0,0,0,0,0,0,0,0" for i in range(pumps)]
     debt = [0 if start_debt is None else start_debt(i) for i in range(pumps)]
@@ -221,6 +229,90 @@ class Playback(unittest.TestCase):
         self.rejects(self.text.replace("phase=final swap=2150", "phase=final swap=2145"), "final guest swap")
         self.rejects(self.text.replace("callbacks=75 underrun_sample_slots=96", "callbacks=75 underrun_sample_slots=0"),
                      "audio loss counters moved backwards")
+
+    def test_final_audio_covers_all_swapped_pumps_and_can_count_extra_swaps(self):
+        log = self.text.replace("phase=final swap=2150", "phase=final swap=2152")
+        log = log.replace("VI swap #2145", "VI swap #2151")
+        result = self.grade(self.save(log))
+        self.assertTrue(result["passed"], result)
+        window, = result["windows"]
+        self.assertEqual(window["audio_final"]["swap"], window["guest_swaps"] + 2)
+        self.rejects(self.text.replace("phase=final swap=2150", "phase=final swap=2149"), "final guest swap")
+
+    def test_match_heartbeat_read_wins_when_the_route_marker_arrives_early(self):
+        marker = "[fn64-route] consumed port=0 read=1500 buttons=0x0000\n"
+        early = "[fn64-geometry-playback] phase=heartbeat read=1270"
+        delayed = self.text.replace(marker, "").replace(early, marker + early)
+        result = self.grade(self.save(delayed))
+        self.assertTrue(result["passed"], result)
+        stamped = delayed.replace("; audio: samples=100", " read=1499; audio: samples=100")
+        result = self.grade(self.save(stamped))
+        self.assertTrue(result["passed"], result)
+        self.rejects(stamped.replace("read=1499;", "read=1500;"), "no nonuniform heartbeat spanning")
+
+    def test_intro_checks_visibility_motion_and_all_playback_budgets_without_the_schedule(self):
+        route_argv = ["/WM.app/Contents/MacOS/Launch", "--render-scale", "2x"]
+        log = fixture(pumps=5400, route="intro")
+
+        def grade(text=log, argv=route_argv, **budgets):
+            directory = self.save(text, argv=argv, requested_pumps=5400, finished_ns=100_000_000_001)
+            return gate.check([directory], HASH, ("2x",), **{
+                "min_hz": 62.5, "max_gap": 16, "max_empty": 1, "max_drop": 0,
+                "route": "intro", **budgets,
+            })
+
+        with patch.object(gate, "ROUTE", self.out / "missing-schedule"):
+            result = grade()
+            self.assertTrue(result["passed"], result)
+            self.assertEqual(result["budgets"]["min_pumps"], 5400)
+            self.assertEqual(result["budgets"]["max_start_debt_ms"], 100)
+            self.assertEqual(result["windows"][0]["visibility"]["native_intro_samples"], 3)
+            self.assertIsNone(result["windows"][0]["controller_reads"])
+            argv = ["playback", "check", str(self.out / "2x"), "--route", "intro", "--runtime-sha256", HASH,
+                    "--scales", "2x", "--min-pump-hz", "62.5", "--max-pump-gap-ms", "16", "--max-underrun-ms", "1"]
+            with patch.object(gate.sys, "argv", argv), redirect_stdout(StringIO()) as output:
+                self.assertEqual(gate.main(), 0)
+            self.assertEqual(json.loads(output.getvalue())["route"], "intro")
+            for budgets, reason in (
+                ({"min_hz": 63}, "host pump cadence"),
+                ({"max_gap": 15}, "host pump cadence"),
+                ({"max_empty": 0.99}, "audio loss"),
+            ):
+                with self.subTest(budgets=budgets):
+                    self.assertIn(reason, " ".join(grade(**budgets)["windows"][0]["errors"]))
+            frozen = re.sub(r"rgba_hash=[0-9a-f]{16}", "rgba_hash=" + "a" * 16, log)
+            debt = fixture(pumps=5400, route="intro", start_debt=lambda i: 4 if i == 1 else 0)
+            for text, reason, budgets in (
+                (frozen, "uniform or frozen", {}),
+                (log.replace("visible=1", "visible=0", 1), "reported hidden", {}),
+                (log.replace("dropped_sample_slots=0 stream_hz", "dropped_sample_slots=1 stream_hz"), "audio loss", {}),
+                (debt, "start debt 4.0 ms at pump 1 exceeds 3 ms", {"max_start_debt_ms": 3}),
+            ):
+                with self.subTest(reason=reason):
+                    self.assertIn(reason, " ".join(grade(text, **budgets)["windows"][0]["errors"]))
+            replay = grade(argv=[*route_argv, "--controller-replay=/route"])
+            self.assertIn("includes a controller replay", " ".join(replay["windows"][0]["errors"]))
+
+    def test_record_intro_defaults_to_5400_pumps_and_forwards_no_replay(self):
+        app = self.out / "WM.app"
+        launcher = app / "Contents/MacOS/Launch"
+        launcher.parent.mkdir(parents=True)
+        launcher.touch(mode=0o700)
+        launcher.with_name("GameRuntime").write_bytes(b"content-free fixture")
+        for pumps, flags in ((5400, []), (600, ["--pumps", "600"])):
+            with self.subTest(pumps=pumps):
+                out = self.out / f"intro-{pumps}"
+                argv = ["playback", "record", "--app", str(app), "--out", str(out), "--scale", "2x",
+                        "--route", "intro", *flags]
+                with patch.object(gate.sys, "argv", argv), patch.object(
+                    gate.subprocess, "run", return_value=SimpleNamespace(returncode=0)
+                ) as launch, redirect_stdout(StringIO()):
+                    self.assertEqual(gate.main(), 0)
+                self.assertNotIn("--controller-replay", launch.call_args.args[0])
+                self.assertEqual(launch.call_args.kwargs["env"]["FN64_PUMP_CENSUS_PUMPS"], str(pumps))
+                receipt = json.loads((out / "window.json").read_text())
+                self.assertEqual(receipt["argv"], [str(launcher.resolve()), "--render-scale", "2x"])
+                self.assertEqual(receipt["requested_pumps"], pumps)
 
     def test_local_matrix_records_one_binary_and_stops_on_failure(self):
         app = self.out / "WM.app"

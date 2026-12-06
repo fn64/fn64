@@ -16,6 +16,49 @@ import tempfile
 RAW_RASTER_MODES = ("default", "inline", "parallel")
 
 
+def read_boot_context(path: Path) -> bytes:
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("duplicate object key")
+        return value
+
+    def fields(value, *names):
+        return isinstance(value, dict) and value.keys() == set(names)
+
+    def unsigned(value, bits):
+        return type(value) is int and 0 <= value < 1 << bits
+
+    def registers(value):
+        return isinstance(value, list) and len(value) == 32 and all(unsigned(reg, 64) for reg in value)
+
+    def sha256(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+
+    payload = path.read_bytes()
+    try:
+        context = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object)
+    except ValueError as error:
+        raise ValueError(f"invalid boot-context JSON in {path}: {error}") from error
+
+    if not (
+        fields(context, "schema", "producer", "normalized_rom_sha256", "cic", "region",
+               "entry_pc", "gprs", "hi", "lo", "cp0")
+        and context["schema"] == "fn64.boot-context.v1"
+        and isinstance(context["producer"], str) and context["producer"].strip()
+        and sha256(context["normalized_rom_sha256"])
+        and fields(context["cic"], "ipl3_sha256") and sha256(context["cic"]["ipl3_sha256"])
+        and fields(context["region"], "destination_code", "tv_standard")
+        and unsigned(context["region"]["destination_code"], 8)
+        and context["region"]["tv_standard"] in ("ntsc", "pal", "mpal")
+        and unsigned(context["entry_pc"], 32)
+        and registers(context["gprs"]) and unsigned(context["hi"], 64) and unsigned(context["lo"], 64)
+        and fields(context["cp0"], "registers") and registers(context["cp0"]["registers"])
+    ):
+        raise ValueError(f"invalid fn64.boot-context.v1 fields in {path}")
+    return payload
+
+
 def make_icns(png: Path, output: Path, work: Path) -> None:
     with png.open("rb") as source:
         header = source.read(24)
@@ -43,6 +86,7 @@ def make_icns(png: Path, output: Path, work: Path) -> None:
 def build_app(args: argparse.Namespace) -> Path:
     if args.raw_raster not in RAW_RASTER_MODES:
         raise ValueError(f"unsupported raw raster mode: {args.raw_raster!r}")
+    boot_context = read_boot_context(args.boot_context)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output_dir, prefix=".fn64-package-") as temp:
         work = Path(temp).resolve()
@@ -61,7 +105,7 @@ def build_app(args: argparse.Namespace) -> Path:
                 raise ValueError("copied game binary differs from selected shell digest")
         rom = resources / "rom" / args.rom.name
         shutil.copyfile(args.rom, rom)
-        shutil.copyfile(args.boot_context, resources / "boot-context.json")
+        (resources / "boot-context.json").write_bytes(boot_context)
         export = work / "identity"
         export.mkdir()
         subprocess.run([runtime, "--rom", rom, "--export-app-identity", export], check=True)

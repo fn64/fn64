@@ -1,9 +1,38 @@
 use std::sync::{Arc, Condvar, Mutex};
 
-use super::PresentError;
+use super::{pollster_block_on, PresentError};
 
 #[cfg(target_os = "macos")]
 const _: () = assert!(wgpu::hal::metal::WORKER_ACQUIRE_SKIPS_APPKIT);
+
+pub(super) fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) -> bool {
+    // Geometry can submit while configure waits for the shared device to
+    // go idle. A validation failure leaves this request pending.
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(device, config);
+    if let Some(error) = pollster_block_on(scope.pop()) {
+        eprintln!("[fn64-shell] surface reconfigure deferred: {error}");
+        return false;
+    }
+    true
+}
+
+pub(super) fn acquire_surface(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+) -> wgpu::CurrentSurfaceTexture {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let texture = surface.get_current_texture();
+    if let Some(error) = pollster_block_on(scope.pop()) {
+        eprintln!("[fn64-shell] surface acquisition deferred: {error}");
+        return wgpu::CurrentSurfaceTexture::Timeout;
+    }
+    texture
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SurfaceRequest {

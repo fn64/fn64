@@ -369,15 +369,17 @@ impl WindowApp {
                     alarm: self.active_renderer == "reference-fallback",
                 }
             });
-            self.overlay.render_over(
-                self.presenter.as_mut().expect("checked above"),
-                window,
-                &mut self.config,
-                &mut self.video,
-                &self.gamepads,
-                hud.as_ref(),
-                frame_presenter,
-            )
+            self.video.edit_settings(|video| {
+                self.overlay.render_over(
+                    self.presenter.as_mut().expect("checked above"),
+                    window,
+                    &mut self.config,
+                    video,
+                    &self.gamepads,
+                    hud.as_ref(),
+                    frame_presenter,
+                )
+            })
         } else {
             let window = self
                 .window
@@ -403,20 +405,27 @@ impl WindowApp {
         };
         let overlay_active_after = self.overlay.active(&self.video);
         let game_surface = !overlay_open_before && !overlay_active_after;
-        let stage_sha256 = (self.staged_heartbeat_due
+        let stage_sha256 = if self.staged_heartbeat_due
             && self.census_armed
             && game_surface
-            && matches!(result, PresentResult::Submitted { .. }))
-        .then(|| {
+            && matches!(result, PresentResult::Submitted { .. })
+        {
             use sha2::Digest as _;
-            let staged = self
+            match self
                 .presenter
                 .as_ref()
                 .expect("checked above")
                 .staged_rgba8()
-                .unwrap_or_else(|error| panic!("stage_sha256 readback failed: {error}"));
-            format!("{:x}", sha2::Sha256::digest(&*staged))
-        });
+            {
+                Ok(staged) => Some(format!("{:x}", sha2::Sha256::digest(&*staged))),
+                Err(error) => {
+                    eprintln!("[fn64-shell] stage_sha256 readback failed: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         self.send(EmuCommand::Presented(PresentReport {
             seq,
             record,
@@ -652,15 +661,17 @@ impl WindowApp {
                 if let (Some(window), Some(presenter), Some(frame)) =
                     (&self.window, &mut self.presenter, &mut self.frame_presenter)
                 {
-                    if let Err(error) = self.overlay.render_over(
-                        presenter,
-                        window,
-                        &mut self.config,
-                        &mut self.video,
-                        &self.gamepads,
-                        None,
-                        frame,
-                    ) {
+                    if let Err(error) = self.video.edit_settings(|video| {
+                        self.overlay.render_over(
+                            presenter,
+                            window,
+                            &mut self.config,
+                            video,
+                            &self.gamepads,
+                            None,
+                            frame,
+                        )
+                    }) {
                         self.fail_presentation(event_loop, "settings-presentation-failed", error);
                     }
                 }

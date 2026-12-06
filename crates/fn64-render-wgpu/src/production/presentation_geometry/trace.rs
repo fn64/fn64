@@ -73,7 +73,7 @@ const CAPACITY: usize = 1 << 15;
 fn recorder() -> Option<&'static Recorder> {
     static RECORDER: OnceLock<Option<&'static Recorder>> = OnceLock::new();
     *RECORDER.get_or_init(|| {
-        let path = std::env::var("FN64_GEOMETRY_TRACE").ok()?;
+        let path = crate::diag_env::diag_env("FN64_GEOMETRY_TRACE")?;
         let mut file = std::fs::File::create(&path)
             .unwrap_or_else(|error| panic!("FN64_GEOMETRY_TRACE={path}: cannot create: {error}"));
         writeln!(file, "t_ns\tthread\tkind\ttick\tv0\tv1\tv2\tv3\tv4\tv5\tv6")
@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn unarmed_trace_is_inert() {
         // The test harness never sets FN64_GEOMETRY_TRACE.
-        if std::env::var_os("FN64_GEOMETRY_TRACE").is_none() {
+        if !crate::diag_env::diag_env_present("FN64_GEOMETRY_TRACE") {
             assert!(!armed());
             record(Kind::Submit, 1, NONE, NONE);
             flush();

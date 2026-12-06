@@ -55,7 +55,10 @@
 mod acquisition;
 
 enum SurfaceAccess {
-    Blocking(std::sync::Arc<wgpu::Surface<'static>>),
+    Blocking {
+        surface: std::sync::Arc<wgpu::Surface<'static>>,
+        needs_reconfigure: bool,
+    },
     Nonblocking(acquisition::Acquisition<wgpu::CurrentSurfaceTexture>),
 }
 
@@ -304,7 +307,10 @@ impl Presenter {
         let (width, height) = (width.max(1), height.max(1));
         let texture = Self::make_texture(&device, width, height);
         let mut presenter = Self {
-            surface: SurfaceAccess::Blocking(std::sync::Arc::new(surface)),
+            surface: SurfaceAccess::Blocking {
+                surface: std::sync::Arc::new(surface),
+                needs_reconfigure: true,
+            },
             backend: adapter.get_info().backend,
             adapter_info: adapter.get_info(),
             geometry_device,
@@ -356,16 +362,14 @@ impl Presenter {
     }
 
     fn configure_surface(&mut self) {
-        match &self.surface {
-            SurfaceAccess::Blocking(surface) => {
-                // `Surface::configure` waits for the shared device to go idle;
-                // capture transient validation errors here instead of tripping
-                // the shared device's panicking uncaptured-error trap.
-                let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                surface.configure(&self.device, &self.surface_config());
-                if let Some(err) = pollster_block_on(scope.pop()) {
-                    eprintln!("[fn64-shell] surface reconfigure deferred: {err}");
-                }
+        let config = self.surface_config();
+        match &mut self.surface {
+            SurfaceAccess::Blocking {
+                surface,
+                needs_reconfigure,
+            } => {
+                *needs_reconfigure =
+                    !acquisition::configure_surface(surface, &self.device, &config);
             }
             SurfaceAccess::Nonblocking(worker) => worker.reconfigure(self.surface_size),
         }
@@ -375,31 +379,27 @@ impl Presenter {
         if !self.supports_worker_presentation() {
             return Ok(());
         }
-        let SurfaceAccess::Blocking(surface) = &self.surface else {
+        let SurfaceAccess::Blocking {
+            surface,
+            needs_reconfigure,
+        } = &self.surface
+        else {
             return Ok(());
         };
         let surface = std::sync::Arc::clone(surface);
         let device = self.device.clone();
         let mut config = self.surface_config();
-        let mut generation = 0;
+        let mut generation = (!*needs_reconfigure).then_some(0);
         let worker =
             acquisition::Acquisition::new(self.surface_size, self.occluded, move |request| {
-                if generation != request.generation {
+                if generation != Some(request.generation) {
                     (config.width, config.height) = request.size;
-                    // On the shared Metal device, concurrent 4x geometry submits
-                    // can make `Surface::configure`'s internal idle-wait time out
-                    // under heavy CPU/GPU contention. Scope the validation error
-                    // so we retry on the next acquire instead of aborting the
-                    // acquisition worker via `on_uncaptured_error`.
-                    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                    surface.configure(&device, &config);
-                    if let Some(err) = pollster_block_on(scope.pop()) {
-                        eprintln!("[fn64-shell] surface reconfigure retryable error: {err}");
+                    if !acquisition::configure_surface(&surface, &device, &config) {
                         return wgpu::CurrentSurfaceTexture::Timeout;
                     }
-                    generation = request.generation;
+                    generation = Some(request.generation);
                 }
-                surface.get_current_texture()
+                acquisition::acquire_surface(&surface, &device)
             })?;
         worker.prefetch();
         self.surface = SurfaceAccess::Nonblocking(worker);
@@ -576,8 +576,23 @@ impl Presenter {
         if self.occluded {
             return Ok(PresentOutcome::Skipped);
         }
+        if matches!(
+            &self.surface,
+            SurfaceAccess::Blocking {
+                needs_reconfigure: true,
+                ..
+            }
+        ) {
+            self.configure_surface();
+        }
         let acquisition = match &self.surface {
-            SurfaceAccess::Blocking(surface) => surface.get_current_texture(),
+            SurfaceAccess::Blocking {
+                needs_reconfigure: true,
+                ..
+            } => wgpu::CurrentSurfaceTexture::Timeout,
+            SurfaceAccess::Blocking { surface, .. } => {
+                acquisition::acquire_surface(surface, &self.device)
+            }
             SurfaceAccess::Nonblocking(worker) => match worker.take_or_request()? {
                 Some(frame) => frame,
                 None => return Ok(PresentOutcome::Skipped),
@@ -647,6 +662,7 @@ fn read_texture_rgba8(
     width: u32,
     height: u32,
 ) -> Result<Vec<u8>, String> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let row = width as usize * 4;
     let pitch = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -681,6 +697,9 @@ fn read_texture_rgba8(
         .map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.try_send(result);
         });
+    if let Some(error) = pollster_block_on(scope.pop()) {
+        return Err(format!("staged field readback validation: {error}"));
+    }
     let timeout = std::time::Duration::from_secs(10);
     device
         .poll(wgpu::PollType::Wait {

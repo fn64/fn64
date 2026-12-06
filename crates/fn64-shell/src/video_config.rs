@@ -15,6 +15,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -99,6 +103,9 @@ pub struct VideoConfig {
     /// uncovered overscan isn't displayed. Display-time only: guest RDRAM and
     /// the framebuffer stride are untouched, kept columns stay byte-identical.
     pub overscan: u32,
+    /// The saved value while `overscan` holds a session override.
+    #[serde(skip)]
+    pub saved_overscan: Option<u32>,
     /// When true, stretch the game to fill the whole window (no letterbox
     /// matte), sacrificing the original display aspect. When false (default),
     /// the game is centered at the N64's original 4:3 aspect with a matte.
@@ -131,6 +138,7 @@ impl Default for VideoConfig {
     fn default() -> Self {
         VideoConfig {
             overscan: DEFAULT_OVERSCAN,
+            saved_overscan: None,
             zoom_fill: false,
             display_filter: DisplayFilter::Sharp,
             hud: false,
@@ -181,6 +189,21 @@ impl VideoConfig {
         }
     }
 
+    /// Let the settings UI edit the persisted crop. An explicit crop edit
+    /// takes effect in this session just like an explicit resolution edit.
+    pub(crate) fn edit_settings<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(saved) = self.saved_overscan.take() else {
+            return edit(self);
+        };
+        let effective = std::mem::replace(&mut self.overscan, saved);
+        let result = edit(self);
+        if self.overscan == saved {
+            self.overscan = effective;
+            self.saved_overscan = Some(saved);
+        }
+        result
+    }
+
     pub fn frame_shape(&self) -> FrameShape {
         if self.field_camera == CameraAspect::Widescreen {
             FrameShape::Widescreen
@@ -200,29 +223,33 @@ impl VideoConfig {
     /// configuration supplied one. Never fatal: a missing file is first-run,
     /// and a malformed one is logged and replaced by defaults in memory.
     pub fn load(overscan_override: Option<u32>) -> Self {
-        let mut config = Self::path()
-            .and_then(|path| std::fs::read_to_string(&path).ok().map(|t| (path, t)))
-            .map(|(path, text)| match toml::from_str::<VideoConfig>(&text) {
-                Ok(config) => {
-                    println!("[fn64-shell] video config loaded from {}", path.display());
-                    config
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[fn64-shell] video config {} is malformed ({e}) -- using defaults",
-                        path.display()
-                    );
-                    Self::default()
-                }
-            })
-            .unwrap_or_default();
-        // The resolved override wins for this session (gates/captures force a
-        // value) but is not persisted back.
+        let mut config = Self::path().map_or_else(Self::default, |path| Self::load_from(&path));
         if let Some(px) = overscan_override {
             println!("[fn64-shell] overscan={px} overrides the saved value for this session");
-            config.overscan = px;
+            config.saved_overscan = Some(std::mem::replace(&mut config.overscan, px));
         }
         config
+    }
+
+    fn load_from(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => match toml::from_str::<Self>(&text) {
+                Ok(config) => {
+                    println!("[fn64-shell] video config loaded from {}", path.display());
+                    return config;
+                }
+                Err(error) => eprintln!(
+                    "[fn64-shell] video config {} is malformed ({error}) -- using defaults",
+                    path.display()
+                ),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "[fn64-shell] failed to read video config {}: {error} -- using defaults",
+                path.display()
+            ),
+        }
+        Self::default()
     }
 
     /// Persist to disk. Failures are logged, never fatal.
@@ -236,16 +263,52 @@ impl VideoConfig {
             );
             return;
         };
-        let text = toml::to_string_pretty(self).expect("VideoConfig serializes to TOML");
-        let result = std::fs::create_dir_all(path.parent().expect("config path has a parent"))
-            .and_then(|()| std::fs::write(&path, text));
-        if let Err(e) = result {
+        if let Err(e) = write_atomic(&path, &self.saved_toml()) {
             eprintln!(
                 "[fn64-shell] failed to save video config {}: {e}",
                 path.display()
             );
         }
     }
+
+    fn saved_toml(&self) -> String {
+        let snapshot;
+        let saved = match self.saved_overscan {
+            Some(overscan) => {
+                snapshot = Self {
+                    overscan,
+                    ..self.clone()
+                };
+                &snapshot
+            }
+            None => self,
+        };
+        toml::to_string_pretty(saved).expect("VideoConfig serializes to TOML")
+    }
+}
+
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fs::create_dir_all(path.parent().expect("config path has a parent"))?;
+    let (temp, mut file) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".video.toml.{}.{serial}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -273,6 +336,7 @@ mod tests {
     fn roundtrips_through_toml() {
         let c = VideoConfig {
             overscan: 4,
+            saved_overscan: None,
             zoom_fill: true,
             display_filter: DisplayFilter::Smooth,
             hud: true,
@@ -293,6 +357,32 @@ mod tests {
         assert_eq!(back.display_filter, DisplayFilter::Smooth);
         assert_eq!(back.game_cameras, c.game_cameras);
         assert_eq!(back.game_resolutions, c.game_resolutions);
+    }
+
+    #[test]
+    fn video_saves_keep_session_overrides_out_of_the_file() {
+        let mut video = VideoConfig {
+            overscan: 0,
+            saved_overscan: Some(4),
+            resolution_override: Some(RenderResolution::Quadruple),
+            ..VideoConfig::default()
+        };
+        let assert_saved = |video: &VideoConfig, crop| {
+            let saved: VideoConfig = toml::from_str(&video.saved_toml()).unwrap();
+            assert_eq!(saved.overscan, crop);
+            assert_eq!(saved.resolution_override, None);
+            assert_eq!(saved.display_filter, DisplayFilter::Smooth);
+        };
+        video.edit_settings(|settings| {
+            assert_eq!(settings.overscan, 4);
+            settings.display_filter = DisplayFilter::Smooth;
+            assert_saved(settings, 4);
+        });
+        assert_eq!(video.overscan, 0);
+        assert_saved(&video, 4);
+        video.edit_settings(|settings| settings.overscan = 2);
+        assert_eq!(video.overscan, 2);
+        assert_saved(&video, 2);
     }
 
     #[test]
