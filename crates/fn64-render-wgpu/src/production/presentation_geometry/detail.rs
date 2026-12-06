@@ -1,5 +1,10 @@
-//! Carry geometry detail into the delivered VI field while preserving its material colors.
+//! Map the host-resolution raster onto the delivered VI field.
+//!
+//! [`PresentationComposeMode::Direct`] bilinearly resamples the raster along
+//! the exact VI scanout mapping; [`PresentationComposeMode::NativeMean`]
+//! keeps each native pixel's mean and 3x3 material palette.
 
+use super::PresentationComposeMode;
 use crate::{ColorTargetFormat, ColorTargetKey};
 #[cfg(test)]
 use fn64_render::PresentationGeometry;
@@ -18,14 +23,20 @@ struct Mapping {
     stride: usize,
 }
 
-pub(super) fn supports(field: &PresentedPostViField, key: ColorTargetKey, scale: u32) -> bool {
-    mapping(field, key, scale).is_ok()
+pub(super) fn supports(
+    field: &PresentedPostViField,
+    key: ColorTargetKey,
+    scale: u32,
+    mode: PresentationComposeMode,
+) -> bool {
+    mapping(field, key, scale, mode).is_ok()
 }
 
 fn mapping(
     field: &PresentedPostViField,
     key: ColorTargetKey,
     scale: u32,
+    mode: PresentationComposeMode,
 ) -> Result<Mapping, PresentationGeometryUnavailable> {
     use PresentationGeometryUnavailable::UnsupportedScanout;
     let presentation = field.presentation();
@@ -34,7 +45,7 @@ fn mapping(
     let axes = regs.resample();
     let extent = key.extent();
     let (width, height) = (field.width(), field.height());
-    if !matches!(scale, 2 | 4)
+    if !mode.supports(scale)
         || presentation.blanked
         || presentation.fade.is_some()
         || presentation.repeat_line
@@ -82,7 +93,12 @@ fn mapping(
 }
 
 /// The exact sampling inputs of one compose, narrowed for device upload.
+///
+/// `NativeMean` holds one nearest geometry index per output sample. `Direct`
+/// holds two words per output sample: `lo | hi << 16`, then the weight of
+/// `hi` in 1/2048 steps.
 pub(super) struct ComposeTables {
+    pub mode: PresentationComposeMode,
     pub xs: Vec<u32>,
     pub ys: Vec<u32>,
     pub origin: u32,
@@ -97,19 +113,34 @@ pub(super) fn tables(
     field: &PresentedPostViField,
     key: ColorTargetKey,
     scale: u32,
+    mode: PresentationComposeMode,
 ) -> Result<ComposeTables, PresentationGeometryUnavailable> {
     use PresentationGeometryUnavailable::UnsupportedScanout;
-    let map = mapping(field, key, scale)?;
+    let map = mapping(field, key, scale, mode)?;
     let narrow = |samples: Vec<usize>| {
         samples
             .into_iter()
             .map(|sample| u32::try_from(sample).map_err(|_| UnsupportedScanout))
             .collect::<Result<Vec<_>, _>>()
     };
+    let pack = |taps: Vec<Tap>| {
+        let mut words = Vec::with_capacity(taps.len() * 2);
+        for tap in taps {
+            let lo = u16::try_from(tap.lo).map_err(|_| UnsupportedScanout)?;
+            let hi = u16::try_from(tap.hi).map_err(|_| UnsupportedScanout)?;
+            words.extend([u32::from(lo) | u32::from(hi) << 16, tap.weight]);
+        }
+        Ok(words)
+    };
+    let (xs, ys) = match mode {
+        PresentationComposeMode::NativeMean => (narrow(map.x.samples())?, narrow(map.y.samples())?),
+        PresentationComposeMode::Direct => (pack(map.x.taps())?, pack(map.y.taps())?),
+    };
     let geometry_width = u32::try_from(map.stride).map_err(|_| UnsupportedScanout)?;
     Ok(ComposeTables {
-        xs: narrow(map.x.samples())?,
-        ys: narrow(map.y.samples())?,
+        mode,
+        xs,
+        ys,
         origin: map.origin,
         native_width: field.width(),
         native_height: field.height(),
@@ -128,7 +159,7 @@ pub(super) fn compose(
     geometry_rgba8: &[u8],
 ) -> Result<PresentationGeometry, PresentationGeometryUnavailable> {
     use PresentationGeometryUnavailable::UnsupportedScanout;
-    let map = mapping(field, key, scale)?;
+    let map = mapping(field, key, scale, PresentationComposeMode::NativeMean)?;
     if map.bytes != geometry_rgba8.len() {
         return Err(UnsupportedScanout);
     }
@@ -147,6 +178,87 @@ pub(super) fn compose(
         out,
     )
     .map_err(|_| UnsupportedScanout)
+}
+
+/// CPU reference for `presentation_direct_compose.wgsl`.
+#[cfg(test)]
+pub(super) fn compose_direct(
+    field: &PresentedPostViField,
+    key: ColorTargetKey,
+    scale: u32,
+    geometry_rgba8: &[u8],
+) -> Result<PresentationGeometry, PresentationGeometryUnavailable> {
+    use PresentationGeometryUnavailable::UnsupportedScanout;
+    let map = mapping(field, key, scale, PresentationComposeMode::Direct)?;
+    if map.bytes != geometry_rgba8.len() {
+        return Err(UnsupportedScanout);
+    }
+    let out = direct_raster(
+        field.rgba8(),
+        field.width() as usize,
+        scale as usize,
+        geometry_rgba8,
+        map.stride,
+        &map.x.taps(),
+        &map.y.taps(),
+    );
+    PresentationGeometry::rgba8888(
+        map.origin,
+        scale,
+        field.width() * scale,
+        field.height() * scale,
+        out,
+    )
+    .map_err(|_| UnsupportedScanout)
+}
+
+/// Two geometry texels and the weight of `hi` in 1/2048 steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tap {
+    lo: usize,
+    hi: usize,
+    weight: u32,
+}
+
+#[cfg(test)]
+const TAP_ONE: u32 = 2048;
+
+/// Each output channel is the integer bilinear blend of four geometry texels,
+/// rounded half up. The weights multiply to at most 2^22, so every sum fits
+/// a `u32` exactly as in the shader. Alpha is the native pixel's.
+#[cfg(test)]
+fn direct_raster(
+    native: &[u8],
+    native_width: usize,
+    scale: usize,
+    geometry: &[u8],
+    stride: usize,
+    xs: &[Tap],
+    ys: &[Tap],
+) -> Vec<u8> {
+    let row_bytes = xs.len() * 4;
+    let mut out = vec![0; row_bytes * ys.len()];
+    out.par_chunks_mut(row_bytes)
+        .zip(ys)
+        .enumerate()
+        .for_each(|(y, (out, ty))| {
+            let native_row = (y / scale) * native_width;
+            for (x, tx) in xs.iter().enumerate() {
+                let texel = |gx: usize, gy: usize, c: usize| {
+                    u32::from(geometry[(gy * stride + gx) * 4 + c])
+                };
+                let (wx, wy) = (tx.weight, ty.weight);
+                for c in 0..3 {
+                    let sum = texel(tx.lo, ty.lo, c) * (TAP_ONE - wx) * (TAP_ONE - wy)
+                        + texel(tx.hi, ty.lo, c) * wx * (TAP_ONE - wy)
+                        + texel(tx.lo, ty.hi, c) * (TAP_ONE - wx) * wy
+                        + texel(tx.hi, ty.hi, c) * wx * wy;
+                    out[x * 4 + c] = ((sum + (1 << 21)) >> 22) as u8;
+                }
+                out[x * 4 + 3] = native[(native_row + x / scale) * 4 + 3];
+            }
+        });
+    out
 }
 
 struct Axis {
@@ -183,6 +295,32 @@ impl Axis {
             step,
         })
     }
+    /// The bilinear pair around each output sample's continuous geometry
+    /// position. `samples` floors that position; texel centers sit half a
+    /// texel later, so a 1:1 axis lands exactly on one texel with weight 0.
+    fn taps(&self) -> Vec<Tap> {
+        let Self {
+            count,
+            origin,
+            scale: s,
+            limit,
+            offset,
+            step,
+        } = *self;
+        (0..count)
+            .map(|i| {
+                let position = 2 * s * offset + s * 1024 + (2 * i64::from(i) + 1 - s) * step;
+                let centered = position - 1024;
+                let texel = centered.div_euclid(2048);
+                Tap {
+                    lo: (origin + texel.clamp(0, limit)) as usize,
+                    hi: (origin + (texel + 1).clamp(0, limit)) as usize,
+                    weight: centered.rem_euclid(2048) as u32,
+                }
+            })
+            .collect()
+    }
+
     fn samples(&self) -> Vec<usize> {
         let Self {
             count,
@@ -471,6 +609,102 @@ fn raster<const S: usize>(
 mod tests {
     use super::*;
     use fn64_render::{ViPresentation, ViScanoutRegisters, ViScanoutState};
+
+    fn tap(lo: usize, hi: usize, weight: u32) -> Tap {
+        Tap { lo, hi, weight }
+    }
+
+    #[test]
+    fn direct_taps_are_exact_on_unit_axes_and_bilinear_on_vi_stretch() {
+        let unit = ViScaleAxis::from_register(0x400);
+        let taps = Axis::new(3, 4, 1, 2, unit).unwrap().taps();
+        assert_eq!(
+            taps.iter().map(|t| (t.lo, t.weight)).collect::<Vec<_>>(),
+            [(2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)]
+        );
+        // WM2000's 480 -> 640 stretch: step 0.75 at 4x puts output sample i
+        // at texel position 0.75 * i + 0.375.
+        let vi_x = ViScaleAxis::from_register(0x300);
+        let taps = Axis::new(2, 4, 0, 4, vi_x).unwrap().taps();
+        assert_eq!(
+            taps,
+            [
+                tap(0, 1, 768),
+                tap(1, 2, 256),
+                tap(1, 2, 1792),
+                tap(2, 3, 1280),
+                tap(3, 4, 768),
+                tap(4, 5, 256),
+                tap(4, 5, 1792),
+                tap(5, 6, 1280),
+            ]
+        );
+        // Step 1.5 with no offset reaches before the first texel; both taps clamp.
+        let wide = ViScaleAxis::from_register(0x600);
+        let first = Axis::new(2, 4, 0, 4, wide).unwrap().taps()[0];
+        assert_eq!((first.lo, first.hi), (0, 0));
+        // Every Direct density, including 8x, maps; NativeMean refuses 8x.
+        for scale in [2, 4, 8] {
+            assert!(PresentationComposeMode::Direct.supports(scale));
+        }
+        assert!(!PresentationComposeMode::NativeMean.supports(8));
+    }
+
+    #[test]
+    fn direct_compose_copies_unit_axes_and_blends_stretched_axes() {
+        let key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalMemoryLayout::try_new(8192)
+                .unwrap()
+                .address(4096)
+                .unwrap(),
+            crate::ColorTargetExtent::try_new(3, 2).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        let native = field(0x13202, 4096 + 6);
+        for scale in [2u32, 4, 8] {
+            let stride = 3 * scale as usize;
+            let rows = 2 * scale as usize;
+            let geometry: Vec<u8> = (0..stride * rows)
+                .flat_map(|i| [(i * 7) as u8, (i * 13) as u8, (i % stride * 9) as u8, 0])
+                .collect();
+            let image = compose_direct(&native, key, scale, &geometry).unwrap();
+            assert_eq!(
+                (image.width(), image.height(), image.origin()),
+                (3 * scale, scale, 4102)
+            );
+            let out = image.rgba8();
+            for y in 0..scale as usize {
+                for x in 0..stride {
+                    let at = 4 * (y * stride + x);
+                    let source = 4 * ((scale as usize + y) * stride + x);
+                    assert_eq!(
+                        out[at..at + 3],
+                        geometry[source..source + 3],
+                        "{scale}x ({x}, {y})"
+                    );
+                    assert_eq!(out[at + 3], [255, 193, 255][x / scale as usize]);
+                }
+            }
+            assert_eq!(
+                compose_direct(&native, key, scale, &geometry[1..]),
+                Err(PresentationGeometryUnavailable::UnsupportedScanout)
+            );
+            if scale == 8 {
+                assert_eq!(
+                    compose(&native, key, scale, &geometry),
+                    Err(PresentationGeometryUnavailable::UnsupportedScanout),
+                    "NativeMean refuses 8x explicitly"
+                );
+            }
+        }
+        // A half-texel weight averages two texels, rounding half up.
+        let xs = [tap(0, 1, 1024)];
+        let ys = [tap(0, 0, 0)];
+        let geometry = [10, 0, 255, 9, 11, 255, 0, 9];
+        let out = direct_raster(&[1, 2, 3, 77], 1, 1, &geometry, 2, &xs, &ys);
+        assert_eq!(out, [11, 128, 128, 77]);
+    }
 
     #[test]
     fn detail_axes_preserve_pixel_centers_origin_and_phase() {

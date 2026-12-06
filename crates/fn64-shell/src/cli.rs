@@ -40,7 +40,7 @@
 
 use std::path::PathBuf;
 
-use crate::video_config::{CameraAspect, RenderResolution};
+use crate::video_config::{CameraAspect, RenderResolution, UpscaleStyle};
 use clap::Parser;
 
 /// The one thing in this crate allowed to read the process environment.
@@ -213,6 +213,12 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "SCALE")]
     pub render_scale: Option<RenderResolution>,
 
+    /// How the higher-resolution raster is presented for this session:
+    /// `crisp-hd` shows it directly, `native-match` keeps each native pixel's
+    /// average color (2x and 4x only).
+    #[arg(long, value_enum, value_name = "STYLE")]
+    pub upscale_style: Option<UpscaleStyle>,
+
     /// Where F2 screenshots land. (`FN64_SCREENSHOT_DIR`)
     #[arg(long, value_name = "DIR")]
     pub screenshot_dir: Option<PathBuf>,
@@ -337,6 +343,8 @@ pub struct FileVideo {
     #[serde(default)]
     pub render_scale: Option<RenderResolution>,
     #[serde(default)]
+    pub upscale_style: Option<UpscaleStyle>,
+    #[serde(default)]
     pub screenshot_dir: Option<PathBuf>,
 }
 
@@ -459,6 +467,8 @@ pub struct VideoKnobs {
     /// A session override for the saved game camera choice.
     pub camera: Option<CameraAspect>,
     pub render_scale: Option<RenderResolution>,
+    /// A session override for the saved upscale style.
+    pub upscale_style: Option<UpscaleStyle>,
     /// `None` means `screenshot::resolve_dir`'s own default.
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -563,6 +573,7 @@ impl Default for Knobs {
                 overscan: None,
                 camera: None,
                 render_scale: None,
+                upscale_style: None,
                 screenshot_dir: None,
             },
             boot: BootKnobs {
@@ -943,6 +954,7 @@ impl Knobs {
                 overscan,
                 camera: cli.camera.or(file.video.camera),
                 render_scale: cli.render_scale.or(file.video.render_scale),
+                upscale_style: cli.upscale_style.or(file.video.upscale_style),
                 screenshot_dir,
             },
             boot: BootKnobs {
@@ -1051,6 +1063,10 @@ impl Knobs {
         }
         if let Some(scale) = self.video.render_scale {
             out.push_str(&format!("render-scale = \"{}x\"\n", scale.factor()));
+        }
+        if let Some(style) = self.video.upscale_style {
+            let style = toml::Value::try_from(style).expect("serialize upscale style");
+            out.push_str(&format!("upscale-style = {style}\n"));
         }
         out.push_str(&path_line("screenshot-dir", &self.video.screenshot_dir));
 
@@ -1495,7 +1511,9 @@ mod tests {
                 "--camera",
                 "widescreen",
                 "--render-scale",
-                "4x",
+                "8x",
+                "--upscale-style",
+                "native-match",
                 "--resident-sections",
                 "2",
                 "--cart-handle-vram",
@@ -1533,6 +1551,8 @@ mod tests {
             "--hud",
             "--overscan",
             "--camera",
+            "--render-scale",
+            "--upscale-style",
             "--screenshot-dir",
             "--cart-handle-vram",
             "--resident-sections",

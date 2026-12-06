@@ -25,6 +25,7 @@ use std::sync::{atomic::Ordering, Arc};
 pub enum PresentationGeometryScale {
     X2 = 1,
     X4 = 2,
+    X8 = 3,
 }
 
 impl PresentationGeometryScale {
@@ -32,9 +33,39 @@ impl PresentationGeometryScale {
         match self {
             Self::X2 => 2,
             Self::X4 => 4,
+            Self::X8 => 8,
         }
     }
 }
+
+/// How the host-resolution raster becomes the delivered image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PresentationComposeMode {
+    /// Resample the multisampled raster along the exact VI scanout mapping.
+    #[default]
+    Direct = 0,
+    /// Keep each native VI pixel's mean and its 3x3 material palette
+    /// (`presentation_detail_compose.wgsl`). Supports 2x and 4x only.
+    NativeMean = 1,
+}
+
+impl PresentationComposeMode {
+    pub(super) const fn supports(self, scale: u32) -> bool {
+        match self {
+            Self::Direct => matches!(scale, 2 | 4 | 8),
+            Self::NativeMean => matches!(scale, 2 | 4),
+        }
+    }
+}
+
+// Stamp layout: bits 0..2 scale code (0 = off), bit 2 compose mode, and a
+// generation counter above. Any setting change bumps the generation, so a
+// value that toggles away and back never equals a stamp captured before.
+const STAMP_SCALE_MASK: u64 = 0b011;
+const STAMP_MODE_SHIFT: u32 = 2;
+const STAMP_SETTINGS_MASK: u64 = 0b111;
+const STAMP_GENERATION: u64 = STAMP_SETTINGS_MASK + 1;
 
 #[derive(Clone, Default)]
 pub struct PresentationGeometryControl(Arc<worker::Shared>);
@@ -115,10 +146,28 @@ impl PresentationGeometryControl {
 
     /// Changing density invalidates every seed and draw accumulated at the old density.
     pub fn set_scale(&self, scale: Option<PresentationGeometryScale>) {
-        let code = scale.map_or(0, |value| value as u64);
+        self.update_settings(STAMP_SCALE_MASK, scale.map_or(0, |value| value as u64));
+    }
+
+    /// A mode change invalidates exactly as a density change does, so no
+    /// image composed under the previous mode is delivered after it.
+    pub fn set_compose_mode(&self, mode: PresentationComposeMode) {
+        self.update_settings(
+            STAMP_SETTINGS_MASK & !STAMP_SCALE_MASK,
+            (mode as u64) << STAMP_MODE_SHIFT,
+        );
+    }
+
+    pub fn compose_mode(&self) -> PresentationComposeMode {
+        stamp_mode(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    fn update_settings(&self, mask: u64, code: u64) {
         let mut current = self.0.stamp.load(Ordering::Acquire);
-        while current & 3 != code {
-            let next = (current & !3).wrapping_add(4) | code;
+        while current & mask != code {
+            let next = (current & !STAMP_SETTINGS_MASK).wrapping_add(STAMP_GENERATION)
+                | (current & STAMP_SETTINGS_MASK & !mask)
+                | code;
             match self.0.stamp.compare_exchange_weak(
                 current,
                 next,
@@ -129,6 +178,14 @@ impl PresentationGeometryControl {
                 Err(actual) => current = actual,
             }
         }
+    }
+}
+
+fn stamp_mode(stamp: u64) -> PresentationComposeMode {
+    if (stamp >> STAMP_MODE_SHIFT) & 1 == 1 {
+        PresentationComposeMode::NativeMean
+    } else {
+        PresentationComposeMode::Direct
     }
 }
 
@@ -176,9 +233,10 @@ fn requested_scale(
     control: &PresentationGeometryControl,
 ) -> Option<(u64, PresentationGeometryScale)> {
     let stamp = control.0.stamp.load(Ordering::Acquire);
-    let scale = match stamp & 3 {
+    let scale = match stamp & STAMP_SCALE_MASK {
         1 => PresentationGeometryScale::X2,
         2 => PresentationGeometryScale::X4,
+        3 => PresentationGeometryScale::X8,
         _ => return None,
     };
     Some((stamp, scale))
@@ -381,12 +439,16 @@ struct PublishedGeometry {
     key: ColorTargetKey,
     generation: u64,
     scale: PresentationGeometryScale,
+    mode: PresentationComposeMode,
     seed: Arc<Vec<u8>>,
     draws: Arc<Vec<Arc<DrawInputs>>>,
 }
 
 const MAX_FIXTURES: usize = 2048;
-const MAX_RASTER_PIXELS: u64 = 2048 * 1024;
+/// 8x of a 480x240 target is 3840x1920. The presentation status reduce
+/// packs a pixel index below 2^24, which this bound keeps clear.
+const MAX_RASTER_PIXELS: u64 = 4096 * 2048;
+const _: () = assert!(MAX_RASTER_PIXELS < 1 << 24);
 
 fn extents(
     key: ColorTargetKey,
@@ -696,7 +758,8 @@ impl CommittedGeometry {
                     && bank.key.extent().width() == regs.width()
             })
             .ok_or(self.last_refusal)?;
-        if !detail::supports(field, bank.key, scale.factor()) {
+        let mode = stamp_mode(stamp);
+        if !detail::supports(field, bank.key, scale.factor(), mode) {
             return Err(Refusal::UnsupportedScanout);
         }
         if !bank.has_world {
@@ -712,6 +775,7 @@ impl CommittedGeometry {
             key: bank.key,
             generation: bank.generation,
             scale,
+            mode,
             seed: Arc::clone(&bank.seed),
             draws: Arc::clone(&bank.draws),
         };
@@ -799,7 +863,9 @@ fn open_worker_pipeline(
     {
         return crate::TrianglePipelineRenderer::from_shared_device(device, queue, adapter_info)
             .map_err(|error| {
-                eprintln!("[fn64-render-wgpu] presentation geometry on the shared device failed: {error}");
+                eprintln!(
+                    "[fn64-render-wgpu] presentation geometry on the shared device failed: {error}"
+                );
                 Refusal::GpuRenderFailed
             });
     }
@@ -845,7 +911,7 @@ fn worker_renderer(
                 return Err(Refusal::GpuRenderFailed);
             }
             let scale = geometry.scale.factor();
-            let tables = detail::tables(&native, geometry.key, scale)?;
+            let tables = detail::tables(&native, geometry.key, scale, geometry.mode)?;
             if (tables.geometry_width, tables.geometry_height) != (extent.width, extent.height) {
                 return Err(Refusal::UnsupportedScanout);
             }
@@ -944,6 +1010,41 @@ mod tests {
         assert_eq!(state.requested(), None);
         b.set_scale(Some(PresentationGeometryScale::X2));
         assert_ne!(state.requested().unwrap().0, first.0);
+    }
+
+    #[test]
+    fn compose_mode_and_scale_share_one_stamp_without_collisions() {
+        use PresentationComposeMode::{Direct, NativeMean};
+        use PresentationGeometryScale::{X2, X4, X8};
+        let state = LiveGeometry::default();
+        let control = state.control();
+        assert_eq!(control.compose_mode(), Direct);
+        let mut seen = std::collections::HashSet::new();
+        for scale in [X2, X4, X8] {
+            control.set_scale(Some(scale));
+            for mode in [Direct, NativeMean, Direct] {
+                control.set_compose_mode(mode);
+                let (stamp, requested) = state.requested().unwrap();
+                assert_eq!((requested, control.compose_mode()), (scale, mode));
+                assert!(seen.insert(stamp), "stamp {stamp:#x} repeated");
+            }
+        }
+        let before = state.requested().unwrap().0;
+        control.set_compose_mode(Direct);
+        control.set_scale(Some(X8));
+        assert_eq!(
+            state.requested().unwrap().0,
+            before,
+            "no-op settings keep the stamp"
+        );
+        control.set_compose_mode(NativeMean);
+        control.set_scale(None);
+        assert_eq!(state.requested(), None);
+        assert_eq!(
+            control.compose_mode(),
+            NativeMean,
+            "the mode outlives disabling"
+        );
     }
 
     /// The concurrent presenter and the idle `present` run one committed

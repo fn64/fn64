@@ -1139,6 +1139,17 @@ gain and matching pixels. The legacy RT64 game adapter also copies a full
 physical RDRAM image to and from scratch in `rsp_commit/scheduled.rs`;
 the 600-pump boot check is a compatibility result only.
 
+Since 2026-12-06 the enhanced path's default compose is
+`PresentationComposeMode::Direct` (`presentation_direct_compose.wgsl`): it
+bilinearly resamples the 4× MSAA raster along the exact VI scanout taps
+instead of holding each native pixel's mean, and it also serves 8×. The
+native-mean compose above remains as `NativeMean` (2× and 4× only). Direct
+shows the raster as it is, including its known difference from the guest
+image: textured draws whose transparent texels the 1× guest image skips
+are opaque black in the raster (WM2000 HUD panels and crowd sprites, about
+4.2–4.7% of guest pixels on frozen fields f164/f170). Evidence lives in
+`/Volumes/External/artifacts/fn64/perf-structural/crisp-4x-hd/NOTES.md`.
+
 ### Reproduce and grade
 
 - `python3 scripts/compare-wm2000-boot.py --baseline OLD.app --candidate NEW.app --out NEW_DIRECTORY`

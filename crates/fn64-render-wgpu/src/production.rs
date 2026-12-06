@@ -93,7 +93,8 @@ mod presentation_geometry;
 mod state;
 
 pub use presentation_geometry::{
-    GeometryTraceSelect, GpuComposedImage, PresentationGeometryControl, PresentationGeometryScale,
+    GeometryTraceSelect, GpuComposedImage, PresentationComposeMode, PresentationGeometryControl,
+    PresentationGeometryScale,
 };
 
 use census::{

@@ -1,10 +1,13 @@
-//! Device-resident detail compose: `presentation_detail_compose.wgsl` over a
-//! resident geometry raster, into a small pool of output textures that a
-//! presenter on the same device samples without a host round trip.
+//! Device-resident compose: `presentation_direct_compose.wgsl` or
+//! `presentation_detail_compose.wgsl` over a resident geometry raster, into a
+//! small pool of output textures that a presenter on the same device samples
+//! without a host round trip.
 
 use super::detail::ComposeTables;
+use super::PresentationComposeMode;
 use crate::shader_manifest::{
     PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT, PRESENTATION_DETAIL_COMPOSE_WGSL,
+    PRESENTATION_DIRECT_COMPOSE_ENTRY_POINT, PRESENTATION_DIRECT_COMPOSE_WGSL,
 };
 use fn64_render::{RenderError, ResidentPresentationImage};
 use std::sync::Arc;
@@ -140,7 +143,9 @@ impl StorageBuffer {
 /// One prepared dispatch; encode it against the geometry raster it was sized for.
 pub(super) struct PreparedCompose {
     bind_inputs: [wgpu::Buffer; 4],
-    native: (u32, u32),
+    mode: PresentationComposeMode,
+    /// Invocation grid: one per native pixel or one per output texel.
+    dispatch: (u32, u32),
     geometry: (u32, u32),
     pub output: Arc<GpuComposedImage>,
 }
@@ -148,7 +153,8 @@ pub(super) struct PreparedCompose {
 pub(super) struct GpuComposer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
+    native_mean: wgpu::ComputePipeline,
+    direct: wgpu::ComputePipeline,
     params: wgpu::Buffer,
     native: StorageBuffer,
     xs: StorageBuffer,
@@ -158,18 +164,30 @@ pub(super) struct GpuComposer {
 
 impl GpuComposer {
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("fn64-presentation-detail-compose"),
-            source: wgpu::ShaderSource::Wgsl(PRESENTATION_DETAIL_COMPOSE_WGSL.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("fn64-presentation-detail-compose"),
-            layout: None,
-            module: &module,
-            entry_point: Some(PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
+        let pipeline = |label, source: &str, entry_point| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                module: &module,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
+        let native_mean = pipeline(
+            "fn64-presentation-detail-compose",
+            PRESENTATION_DETAIL_COMPOSE_WGSL,
+            PRESENTATION_DETAIL_COMPOSE_ENTRY_POINT,
+        );
+        let direct = pipeline(
+            "fn64-presentation-direct-compose",
+            PRESENTATION_DIRECT_COMPOSE_WGSL,
+            PRESENTATION_DIRECT_COMPOSE_ENTRY_POINT,
+        );
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fn64-presentation-detail-compose-params"),
             size: 16,
@@ -179,7 +197,8 @@ impl GpuComposer {
         Self {
             device: device.clone(),
             queue: queue.clone(),
-            pipeline,
+            native_mean,
+            direct,
             params,
             native: StorageBuffer::new("fn64-presentation-detail-compose-native"),
             xs: StorageBuffer::new("fn64-presentation-detail-compose-axis-x"),
@@ -240,8 +259,18 @@ impl GpuComposer {
             tables.native_width as usize * tables.native_height as usize * 4,
             "native field bytes must match its extent"
         );
-        assert_eq!(tables.xs.len(), (tables.native_width * scale) as usize);
-        assert_eq!(tables.ys.len(), (tables.native_height * scale) as usize);
+        let words = match tables.mode {
+            PresentationComposeMode::NativeMean => 1,
+            PresentationComposeMode::Direct => 2,
+        };
+        assert_eq!(
+            tables.xs.len(),
+            (tables.native_width * scale * words) as usize
+        );
+        assert_eq!(
+            tables.ys.len(),
+            (tables.native_height * scale * words) as usize
+        );
         let params: Vec<u8> = [tables.native_width, tables.native_height, scale, 0]
             .iter()
             .flat_map(|word| word.to_le_bytes())
@@ -257,9 +286,16 @@ impl GpuComposer {
         let xs = self.xs.write(&self.device, &self.queue, &words(&tables.xs));
         let ys = self.ys.write(&self.device, &self.queue, &words(&tables.ys));
         let output = self.acquire(tables.native_width * scale, tables.native_height * scale);
+        let dispatch = match tables.mode {
+            PresentationComposeMode::NativeMean => (tables.native_width, tables.native_height),
+            PresentationComposeMode::Direct => {
+                (tables.native_width * scale, tables.native_height * scale)
+            }
+        };
         PreparedCompose {
             bind_inputs: [self.params.clone(), native, xs, ys],
-            native: (tables.native_width, tables.native_height),
+            mode: tables.mode,
+            dispatch,
             geometry: (tables.geometry_width, tables.geometry_height),
             output,
         }
@@ -279,6 +315,10 @@ impl GpuComposer {
             "compose geometry raster extent"
         );
         let [params, native, xs, ys] = &prepared.bind_inputs;
+        let pipeline = match prepared.mode {
+            PresentationComposeMode::NativeMean => &self.native_mean,
+            PresentationComposeMode::Direct => &self.direct,
+        };
         let geometry_view = geometry.create_view(&wgpu::TextureViewDescriptor::default());
         let output_view = prepared
             .output
@@ -286,7 +326,7 @@ impl GpuComposer {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("fn64-presentation-detail-compose"),
-            layout: &self.pipeline.get_bind_group_layout(0),
+            layout: &pipeline.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -318,11 +358,11 @@ impl GpuComposer {
             label: Some("fn64-presentation-detail-compose"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.dispatch_workgroups(
-            prepared.native.0.div_ceil(8),
-            prepared.native.1.div_ceil(8),
+            prepared.dispatch.0.div_ceil(8),
+            prepared.dispatch.1.div_ceil(8),
             1,
         );
     }
@@ -751,7 +791,8 @@ mod tests {
         let (field, key) = field(&scene);
         let scale = 4;
         let geometry = (scene.geometry)(scale);
-        let tables = detail::tables(&field, key, scale).unwrap();
+        let tables =
+            detail::tables(&field, key, scale, PresentationComposeMode::NativeMean).unwrap();
         let raster = geometry_texture(
             &device,
             &queue,
@@ -815,7 +856,9 @@ mod tests {
                 let geometry = (scene.geometry)(scale);
                 let cpu = detail::compose(&field, key, scale, &geometry)
                     .unwrap_or_else(|refusal| panic!("{}: {refusal:?}", scene.name));
-                let tables = detail::tables(&field, key, scale).unwrap();
+                let tables =
+                    detail::tables(&field, key, scale, PresentationComposeMode::NativeMean)
+                        .unwrap();
                 let raster = geometry_texture(
                     &device,
                     &queue,
@@ -849,7 +892,7 @@ mod tests {
                     );
                 }
                 assert_eq!(cpu.rgba8().len(), gpu.len());
-                if scene.name.contains("msaa") {
+                if scene.name.contains("msaa") && scale != 8 {
                     let blended = cpu
                         .rgba8()
                         .chunks_exact(4)
@@ -859,5 +902,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Direct compose at every density, over every scene: the GPU output
+    /// equals `detail::compose_direct` byte for byte, including the
+    /// clamped-border, origin-offset and VI-phase scene's bilinear axes.
+    #[test]
+    fn required_host_gpu_direct_compose_matches_cpu_byte_for_byte() {
+        let (device, queue) = device();
+        let mut composer = GpuComposer::new(&device, &queue);
+        let mut blended = 0usize;
+        for scene in scenes() {
+            let (field, key) = field(&scene);
+            for scale in [2, 4, 8] {
+                let geometry = (scene.geometry)(scale);
+                let cpu = detail::compose_direct(&field, key, scale, &geometry)
+                    .unwrap_or_else(|refusal| panic!("{}: {refusal:?}", scene.name));
+                let tables =
+                    detail::tables(&field, key, scale, PresentationComposeMode::Direct).unwrap();
+                let raster = geometry_texture(
+                    &device,
+                    &queue,
+                    tables.geometry_width,
+                    tables.geometry_height,
+                    &geometry,
+                );
+                let prepared = composer.prepare(field.rgba8(), &tables, scale);
+                composer.submit(&raster, &prepared);
+                let gpu = prepared.output.read_rgba8().unwrap();
+                assert_eq!(
+                    (cpu.width(), cpu.height(), cpu.origin()),
+                    (
+                        prepared.output.texture().width(),
+                        prepared.output.texture().height(),
+                        tables.origin
+                    ),
+                    "{} at {scale}x",
+                    scene.name
+                );
+                if let Some(at) = cpu.rgba8().iter().zip(&gpu).position(|(a, b)| a != b) {
+                    let pixel = at / 4;
+                    let width = cpu.width() as usize;
+                    panic!(
+                        "{} direct at {scale}x: first mismatch at ({}, {}): cpu {:?} gpu {:?}",
+                        scene.name,
+                        pixel % width,
+                        pixel / width,
+                        &cpu.rgba8()[pixel * 4..pixel * 4 + 4],
+                        &gpu[pixel * 4..pixel * 4 + 4],
+                    );
+                }
+                assert_eq!(cpu.rgba8().len(), gpu.len());
+                if tables.xs.chunks_exact(2).any(|tap| tap[1] != 0) {
+                    blended += 1;
+                }
+            }
+        }
+        assert!(blended > 0, "no scene exercised a fractional VI tap");
+    }
+
+    #[test]
+    fn native_mean_tables_refuse_8x() {
+        let scene = scenes().into_iter().find(|s| s.name == "gradient").unwrap();
+        let (field, key) = field(&scene);
+        assert_eq!(
+            detail::tables(&field, key, 8, PresentationComposeMode::NativeMean).err(),
+            Some(fn64_render::PresentationGeometryUnavailable::UnsupportedScanout)
+        );
+        assert!(detail::tables(&field, key, 8, PresentationComposeMode::Direct).is_ok());
     }
 }

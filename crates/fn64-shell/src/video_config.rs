@@ -77,6 +77,9 @@ pub enum RenderResolution {
     #[serde(rename = "4x")]
     #[value(name = "4x")]
     Quadruple,
+    #[serde(rename = "8x")]
+    #[value(name = "8x")]
+    Octuple,
 }
 
 impl RenderResolution {
@@ -85,6 +88,28 @@ impl RenderResolution {
             Self::Native => 1,
             Self::Double => 2,
             Self::Quadruple => 4,
+            Self::Octuple => 8,
+        }
+    }
+}
+
+/// How a higher-resolution geometry raster becomes the presented image.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpscaleStyle {
+    /// Present the multisampled raster itself, resampled along the VI scanout.
+    #[default]
+    CrispHd,
+    /// Keep each native pixel's average color and neighborhood palette.
+    /// Available at 2x and 4x; 8x shows the native image under this style.
+    NativeMatch,
+}
+
+impl UpscaleStyle {
+    pub fn compose_mode(self) -> fn64_render_wgpu::PresentationComposeMode {
+        match self {
+            Self::CrispHd => fn64_render_wgpu::PresentationComposeMode::Direct,
+            Self::NativeMatch => fn64_render_wgpu::PresentationComposeMode::NativeMean,
         }
     }
 }
@@ -118,10 +143,14 @@ pub struct VideoConfig {
     pub game_cameras: BTreeMap<String, CameraAspect>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub game_resolutions: BTreeMap<String, RenderResolution>,
+    pub upscale_style: UpscaleStyle,
     #[serde(skip)]
     pub geometry_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
     #[serde(skip)]
     pub resolution_override: Option<RenderResolution>,
+    /// Session override for `upscale_style`; never saved.
+    #[serde(skip)]
+    pub upscale_style_override: Option<UpscaleStyle>,
     #[serde(skip)]
     pub field_camera: CameraAspect,
     /// When false, [`VideoConfig::save`] is a no-op -- a property of this
@@ -145,8 +174,10 @@ impl Default for VideoConfig {
             hud_override: None,
             game_cameras: BTreeMap::new(),
             game_resolutions: BTreeMap::new(),
+            upscale_style: UpscaleStyle::CrispHd,
             geometry_control: None,
             resolution_override: None,
+            upscale_style_override: None,
             field_camera: CameraAspect::Original,
             persist: true,
         }
@@ -178,13 +209,27 @@ impl VideoConfig {
         self.apply_resolution();
     }
 
+    pub fn effective_upscale_style(&self) -> UpscaleStyle {
+        self.upscale_style_override.unwrap_or(self.upscale_style)
+    }
+
+    /// An explicit settings edit replaces the session override, as a
+    /// resolution edit does.
+    pub fn set_upscale_style(&mut self, style: UpscaleStyle) {
+        self.upscale_style_override = None;
+        self.upscale_style = style;
+        self.apply_resolution();
+    }
+
     pub fn apply_resolution(&self) {
         if let Some(control) = &self.geometry_control {
             use fn64_render_wgpu::PresentationGeometryScale;
+            control.set_compose_mode(self.effective_upscale_style().compose_mode());
             control.set_scale(match self.game_resolution() {
                 RenderResolution::Native => None,
                 RenderResolution::Double => Some(PresentationGeometryScale::X2),
                 RenderResolution::Quadruple => Some(PresentationGeometryScale::X4),
+                RenderResolution::Octuple => Some(PresentationGeometryScale::X8),
             });
         }
     }
@@ -343,9 +388,11 @@ mod tests {
             hud_override: Some(false),
             field_camera: CameraAspect::Original,
             game_cameras: BTreeMap::from([("test-game".into(), CameraAspect::Widescreen)]),
-            game_resolutions: BTreeMap::from([("test-game".into(), RenderResolution::Double)]),
+            game_resolutions: BTreeMap::from([("test-game".into(), RenderResolution::Octuple)]),
+            upscale_style: UpscaleStyle::NativeMatch,
             geometry_control: None,
             resolution_override: None,
+            upscale_style_override: None,
             persist: true,
         };
         let text = toml::to_string_pretty(&c).expect("serializes");
@@ -357,6 +404,38 @@ mod tests {
         assert_eq!(back.display_filter, DisplayFilter::Smooth);
         assert_eq!(back.game_cameras, c.game_cameras);
         assert_eq!(back.game_resolutions, c.game_resolutions);
+        assert_eq!(back.upscale_style, UpscaleStyle::NativeMatch);
+        assert!(text.contains("upscale_style = \"native-match\""), "{text}");
+        assert!(text.contains("\"8x\""), "{text}");
+    }
+
+    #[test]
+    fn upscale_style_defaults_to_crisp_hd_and_session_overrides_stay_unsaved() {
+        assert_eq!(VideoConfig::default().upscale_style, UpscaleStyle::CrispHd);
+        assert_eq!(
+            UpscaleStyle::CrispHd.compose_mode(),
+            fn64_render_wgpu::PresentationComposeMode::Direct
+        );
+        let control = fn64_render_wgpu::PresentationGeometryControl::default();
+        let mut video = VideoConfig {
+            upscale_style_override: Some(UpscaleStyle::NativeMatch),
+            geometry_control: Some(control.clone()),
+            ..VideoConfig::default()
+        };
+        video.apply_resolution();
+        assert_eq!(
+            control.compose_mode(),
+            fn64_render_wgpu::PresentationComposeMode::NativeMean
+        );
+        let saved: VideoConfig = toml::from_str(&video.saved_toml()).unwrap();
+        assert_eq!(saved.upscale_style, UpscaleStyle::CrispHd);
+        assert_eq!(saved.upscale_style_override, None);
+        video.set_upscale_style(UpscaleStyle::CrispHd);
+        assert_eq!(video.effective_upscale_style(), UpscaleStyle::CrispHd);
+        assert_eq!(
+            control.compose_mode(),
+            fn64_render_wgpu::PresentationComposeMode::Direct
+        );
     }
 
     #[test]
@@ -392,5 +471,6 @@ mod tests {
         assert_eq!(back.overscan, 2);
         assert!(!back.zoom_fill); // #[serde(default)] filled it
         assert_eq!(back.display_filter, DisplayFilter::Sharp);
+        assert_eq!(back.upscale_style, UpscaleStyle::CrispHd);
     }
 }

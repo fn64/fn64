@@ -8,6 +8,15 @@
 //! player explicitly enables zoom-to-fill. GPU objects are retained across
 //! frames; only a [`Presenter`] buffer resize, which replaces the sampled
 //! texture, rebuilds the two display-filter bind groups.
+//!
+//! Each axis is filtered on its own. A minified axis (a 4x or 8x field in a
+//! smaller window) integrates the exact source footprint of the destination
+//! pixel, a box filter, under either display filter; texture sampling with a
+//! single tap would alias there. A magnified axis uses nearest texels for
+//! [`DisplayFilter::Sharp`] and bilinear weights for
+//! [`DisplayFilter::Smooth`]. Every tap is a `textureLoad` of the
+//! `Rgba8UnormSrgb` field, so all weighting happens in linear light and does
+//! not depend on a GPU's sampler precision.
 
 use crate::present::{PresentError, PresentOutcome, Presenter};
 use crate::video_config::{DisplayFilter, VideoConfig};
@@ -36,14 +45,113 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     return output;
 }
 
+struct PresentParams {
+    viewport: vec2<u32>,
+    // 0 = Sharp, 1 = Smooth; only magnified axes read it.
+    smooth_filter: u32,
+    _pad: u32,
+}
+
 @group(0) @binding(0) var frame: texture_2d<f32>;
-@group(0) @binding(1) var frame_sampler: sampler;
+@group(0) @binding(1) var<uniform> params: PresentParams;
+
+const BOX: u32 = 0u;
+const BILINEAR: u32 = 1u;
+const NEAREST: u32 = 2u;
+const BOX_STRATIFIED: u32 = 3u;
+// Exact analytic box integration covers every practical scale (up to 16x
+// minification, e.g. 8x 5112x1896 down to 320x118). Pathological tiny
+// viewports (e.g. a 1x1 minimized surface) fall back to 16 stratified taps
+// per axis so one fragment never issues millions of loads.
+const MAX_BOX_TAPS: i32 = 16;
+
+struct Axis {
+    kind: u32,
+    first: i32,
+    count: i32,
+    // BOX / BOX_STRATIFIED: footprint [lo, hi) in source texels.
+    // BILINEAR: weight of the second tap.
+    lo: f32,
+    hi: f32,
+}
+
+fn make_axis(index: f32, source: i32, destination: f32) -> Axis {
+    let ratio = f32(source) / destination;
+    if ratio > 1.0 {
+        let lo = index * ratio;
+        let hi = (index + 1.0) * ratio;
+        let first = i32(floor(lo));
+        let count = i32(ceil(hi)) - first;
+        if count <= MAX_BOX_TAPS {
+            return Axis(BOX, first, count, lo, hi);
+        }
+        return Axis(BOX_STRATIFIED, first, MAX_BOX_TAPS, lo, hi);
+    }
+    let center = (index + 0.5) * ratio;
+    if params.smooth_filter == 1u {
+        let t = center - 0.5;
+        let first = i32(floor(t));
+        return Axis(BILINEAR, first, 2, t - floor(t), 0.0);
+    }
+    return Axis(NEAREST, i32(floor(center)), 1, 0.0, 0.0);
+}
+
+fn axis_texel(axis: Axis, k: i32, limit: i32) -> i32 {
+    if axis.kind == BOX_STRATIFIED {
+        let u = axis.lo + (f32(k) + 0.5) * (axis.hi - axis.lo) / f32(axis.count);
+        return clamp(i32(floor(u)), 0, limit - 1);
+    }
+    return clamp(axis.first + k, 0, limit - 1);
+}
+
+fn axis_weight(axis: Axis, k: i32) -> f32 {
+    switch axis.kind {
+        case 0u: {
+            let i = f32(axis.first + k);
+            return max(0.0, min(i + 1.0, axis.hi) - max(i, axis.lo)) / (axis.hi - axis.lo);
+        }
+        case 1u: {
+            return select(1.0 - axis.lo, axis.lo, k == 1);
+        }
+        case 3u: {
+            return 1.0 / f32(axis.count);
+        }
+        default: {
+            return 1.0;
+        }
+    }
+}
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(frame, frame_sampler, input.uv);
+    let size = vec2<i32>(textureDimensions(frame));
+    let destination = vec2<f32>(max(params.viewport, vec2<u32>(1u)));
+    // Interpolated at the pixel center, uv * destination is index + 1/2.
+    let index = floor(input.uv * destination);
+    let x = make_axis(index.x, size.x, destination.x);
+    let y = make_axis(index.y, size.y, destination.y);
+    var color = vec4<f32>(0.0);
+    for (var j = 0; j < y.count; j++) {
+        let wy = axis_weight(y, j);
+        let ty = axis_texel(y, j, size.y);
+        for (var i = 0; i < x.count; i++) {
+            let tx = axis_texel(x, i, size.x);
+            color += textureLoad(frame, vec2<i32>(tx, ty), 0) * (axis_weight(x, i) * wy);
+        }
+    }
+    return color;
 }
 "#;
+
+const PARAMS_BYTES: u64 = 16;
+
+fn params_bytes(viewport: PresentationViewport, filter: DisplayFilter) -> [u8; 16] {
+    let mut bytes = [0; 16];
+    bytes[0..4].copy_from_slice(&viewport.width.to_le_bytes());
+    bytes[4..8].copy_from_slice(&viewport.height.to_le_bytes());
+    bytes[8..12].copy_from_slice(&u32::from(filter == DisplayFilter::Smooth).to_le_bytes());
+    bytes
+}
 
 #[cfg(test)]
 mod tests {
@@ -111,7 +219,8 @@ mod tests {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
         let view = output.create_view(&Default::default());
-        let mut renderer = super::FramePresenter::from_texture(&device, &source, surface_format);
+        let mut renderer =
+            super::FramePresenter::from_texture(&device, &queue, &source, surface_format);
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 3 * 256,
@@ -178,6 +287,143 @@ mod tests {
             "{:?}",
             reds(1)
         );
+    }
+
+    /// Render `source_rgba` (an `Rgba8UnormSrgb` field) into a `width` x
+    /// `height` viewport and return the output's RGBA bytes.
+    fn render_field(
+        source: (u32, u32, &[u8]),
+        target: (u32, u32),
+        filter: crate::video_config::DisplayFilter,
+    ) -> Vec<u8> {
+        use crate::present::pollster_block_on;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster_block_on(instance.request_adapter(&Default::default()))
+            .expect("host graphics adapter");
+        let (device, queue) = pollster_block_on(adapter.request_device(&Default::default()))
+            .expect("host graphics device");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let texture = |(width, height), usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let (sw, sh, rgba) = source;
+        let field = texture(
+            (sw, sh),
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        queue.write_texture(
+            field.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 4),
+                rows_per_image: Some(sh),
+            },
+            field.size(),
+        );
+        let output = texture(
+            target,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let mut renderer = super::FramePresenter::from_texture(&device, &queue, &field, format);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256 * u64::from(target.1),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.encode(
+            &mut encoder,
+            &output.create_view(&Default::default()),
+            presentation_viewport(target, FrameShape::Stretch),
+            filter,
+        );
+        encoder.copy_texture_to_buffer(
+            output.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(target.1),
+                },
+            },
+            output.size(),
+        );
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+        let timeout = std::time::Duration::from_secs(10);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(timeout),
+            })
+            .unwrap();
+        rx.recv_timeout(timeout).unwrap().unwrap();
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        data.chunks_exact(256)
+            .flat_map(|row| row[..target.0 as usize * 4].to_vec())
+            .collect()
+    }
+
+    /// A minified axis integrates the destination pixel's source footprint
+    /// in linear light under both filters; point sampling would alias the
+    /// one-texel pattern to solid black or white.
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn minified_axes_box_filter_one_texel_patterns_in_linear_light() {
+        use crate::video_config::DisplayFilter::{Sharp, Smooth};
+        let pixel = |on: bool| {
+            if on {
+                [255, 255, 255, 255]
+            } else {
+                [0, 0, 0, 255]
+            }
+        };
+        let checker: Vec<u8> = (0..64)
+            .flat_map(|i| pixel((i % 8 + i / 8) % 2 == 1))
+            .collect();
+        let stripes: Vec<u8> = (0..8).flat_map(|i| pixel(i % 2 == 1)).collect();
+        // Linear 1/2 is sRGB 187.5. Over 8 -> 3 texels the footprints hold
+        // 3/8, 1/2 and 5/8 white: sRGB 164.8, 187.5 and 207.2.
+        let near = |value: u8, expected: f32| (f32::from(value) - expected).abs() <= 2.0;
+        for filter in [Sharp, Smooth] {
+            let gray = render_field((8, 8, &checker), (2, 2), filter);
+            for pixel in gray.chunks_exact(4) {
+                assert!(
+                    pixel[..3].iter().all(|&v| near(v, 187.5)),
+                    "{filter:?} {gray:?}"
+                );
+                assert_eq!(pixel[3], 255);
+            }
+            // The source row is magnified 1 -> 2 at the same time.
+            let thirds = render_field((8, 1, &stripes), (3, 2), filter);
+            for row in thirds.chunks_exact(12) {
+                for (pixel, expected) in row.chunks_exact(4).zip([164.8, 187.5, 207.2]) {
+                    assert!(
+                        pixel[..3].iter().all(|&v| near(v, expected)),
+                        "{filter:?} {thirds:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -254,7 +500,8 @@ mod tests {
             wgpu::TextureFormat::Bgra8UnormSrgb,
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ] {
-            let mut renderer = super::FramePresenter::from_texture(&device, &source, format);
+            let mut renderer =
+                super::FramePresenter::from_texture(&device, &queue, &source, format);
             for (camera, width) in [(CameraAspect::Original, 24), (CameraAspect::Widescreen, 32)] {
                 let mut video = VideoConfig {
                     field_camera: camera,
@@ -377,7 +624,12 @@ pub fn presentation_viewport(
 pub struct FramePresenter {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    samplers: [wgpu::Sampler; 2],
+    queue: wgpu::Queue,
+    /// One parameter buffer per display filter, so a Sharp and a Smooth
+    /// encode can share one submission. Each holds the viewport it was last
+    /// written with; encodes of one filter with different viewports must not
+    /// share a submission, since queue writes land before it.
+    params: [(wgpu::Buffer, Option<PresentationViewport>); 2],
     bind_groups: [wgpu::BindGroup; 2],
     texture_extent: wgpu::Extent3d,
     surface_format: wgpu::TextureFormat,
@@ -393,6 +645,7 @@ impl FramePresenter {
     pub fn new(presenter: &Presenter) -> Self {
         Self::from_texture(
             presenter.device(),
+            presenter.queue(),
             presenter.texture(),
             presenter.surface_texture_format(),
         )
@@ -400,6 +653,7 @@ impl FramePresenter {
 
     fn from_texture(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         texture: &wgpu::Texture,
         surface_format: wgpu::TextureFormat,
     ) -> Self {
@@ -423,22 +677,30 @@ impl FramePresenter {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(PARAMS_BYTES),
+                    },
                     count: None,
                 },
             ],
         });
-        let samplers = [wgpu::FilterMode::Nearest, wgpu::FilterMode::Linear].map(|filter| {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("fn64 frame presentation sampler"),
-                address_mode_u: wgpu::AddressMode::ClampToEdge,
-                address_mode_v: wgpu::AddressMode::ClampToEdge,
-                address_mode_w: wgpu::AddressMode::ClampToEdge,
-                mag_filter: filter,
-                min_filter: filter,
-                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-                ..Default::default()
-            })
+        let params = [DisplayFilter::Sharp, DisplayFilter::Smooth].map(|filter| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("fn64 frame presentation parameters"),
+                size: PARAMS_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let unset = PresentationViewport {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            };
+            queue.write_buffer(&buffer, 0, &params_bytes(unset, filter));
+            (buffer, None)
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fn64 frame presentation pipeline layout"),
@@ -471,13 +733,14 @@ impl FramePresenter {
             cache: None,
         });
         let texture_extent = texture.size();
-        let bind_groups = samplers
+        let bind_groups = params
             .each_ref()
-            .map(|sampler| Self::make_bind_group(device, &bind_group_layout, sampler, texture));
+            .map(|(buffer, _)| Self::make_bind_group(device, &bind_group_layout, buffer, texture));
         Self {
             pipeline,
             bind_group_layout,
-            samplers,
+            queue: queue.clone(),
+            params,
             bind_groups,
             texture_extent,
             surface_format,
@@ -487,7 +750,7 @@ impl FramePresenter {
     fn make_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
+        params: &wgpu::Buffer,
         texture: &wgpu::Texture,
     ) -> wgpu::BindGroup {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -501,7 +764,7 @@ impl FramePresenter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
+                    resource: params.as_entire_binding(),
                 },
             ],
         })
@@ -510,11 +773,11 @@ impl FramePresenter {
     fn refresh_texture(&mut self, presenter: &Presenter) {
         let texture_extent = presenter.texture().size();
         if texture_extent != self.texture_extent {
-            self.bind_groups = self.samplers.each_ref().map(|sampler| {
+            self.bind_groups = self.params.each_ref().map(|(buffer, _)| {
                 Self::make_bind_group(
                     presenter.device(),
                     &self.bind_group_layout,
-                    sampler,
+                    buffer,
                     presenter.texture(),
                 )
             });
@@ -529,6 +792,13 @@ impl FramePresenter {
         viewport: PresentationViewport,
         filter: DisplayFilter,
     ) {
+        let slot = usize::from(filter == DisplayFilter::Smooth);
+        let (buffer, written) = &mut self.params[slot];
+        if *written != Some(viewport) {
+            self.queue
+                .write_buffer(buffer, 0, &params_bytes(viewport, filter));
+            *written = Some(viewport);
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("fn64 frame presentation pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -546,15 +816,7 @@ impl FramePresenter {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        let [sharp, smooth] = &self.bind_groups;
-        pass.set_bind_group(
-            0,
-            match filter {
-                DisplayFilter::Sharp => sharp,
-                DisplayFilter::Smooth => smooth,
-            },
-            &[],
-        );
+        pass.set_bind_group(0, &self.bind_groups[slot], &[]);
         pass.set_viewport(
             viewport.x as f32,
             viewport.y as f32,

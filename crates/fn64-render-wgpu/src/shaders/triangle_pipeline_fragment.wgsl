@@ -270,7 +270,15 @@ fn fs_main(
         0u,
         0u,
     );
-    if (!alpha_compare_passed) {
+    // Zero fragment coverage (`CVG_X_ALPHA` multiplying full pixel coverage
+    // to 0) discards the fragment before color/depth write, matching N64 RDP
+    // hardware and fn64's CPU rasterizers (`targets/texrect/fragment.rs`,
+    // `targets/raw_triangle.rs`). Without this discard, cutout sprites such
+    // as HUD bars and crowd billboards write opaque black on transparent
+    // texels when `alpha_compare` is disabled.
+    let zero_cvg_discard = fragment_coverage_params.coverage_times_alpha != 0u
+        && coverage_times_alpha_value(COVERAGE_FULL, alpha_u32) == 0u;
+    if (!alpha_compare_passed || zero_cvg_discard) {
         discard;
     }
 

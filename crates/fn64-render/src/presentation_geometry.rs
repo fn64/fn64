@@ -44,7 +44,7 @@ fn validate(scale: u32, width: u32, height: u32) -> Result<usize, RenderError> {
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4));
     match bytes {
-        Some(bytes) if matches!(scale, 2 | 4) && width != 0 && height != 0 => Ok(bytes),
+        Some(bytes) if matches!(scale, 2 | 4 | 8) && width != 0 && height != 0 => Ok(bytes),
         _ => Err(RenderError::Backend {
             backend: "presentation-geometry",
             reason: "invalid density, extents or RGBA byte count".into(),

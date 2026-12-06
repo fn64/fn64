@@ -4380,6 +4380,62 @@ mod host_gpu_tests {
         }
     }
 
+    #[test]
+    fn required_host_coverage_times_alpha_zero_discards_fragment() {
+        let requested =
+            block_on(UninitializedTrianglePipeline::new(HeadlessBackend::AnyNative).request())
+                .unwrap();
+        let mut renderer = match requested {
+            TrianglePipelineDeviceOutcome::Ready(renderer) => renderer,
+            TrianglePipelineDeviceOutcome::NoAdapter(no_adapter) => panic!(
+                "required host GPU evidence unavailable: typed no-adapter for {:?}",
+                no_adapter.requested()
+            ),
+        };
+
+        // Background opaque red draw, followed by an opaque-colored triangle
+        // whose alpha is 0 with `coverage_times_alpha = true` (`CVG_X_ALPHA`)
+        // and `alpha_compare = None`: zero pixel coverage must discard the
+        // foreground fragment and preserve the red background.
+        let mut background = covering_triangle_fixture();
+        for vertex in &mut background.vertices {
+            vertex.color = [1.0, 0.0, 0.0, 1.0];
+        }
+        let mut cutout_zero = covering_triangle_fixture();
+        for vertex in &mut cutout_zero.vertices {
+            vertex.position[2] = 0.25;
+            vertex.color = [0.0, 0.0, 0.0, 0.0];
+        }
+        cutout_zero.coverage_times_alpha = true;
+
+        let output = renderer
+            .submit_triangles(&[background.clone(), cutout_zero])
+            .unwrap()
+            .complete()
+            .unwrap();
+        for (x, y) in [(0, 0), (1, 1), (4, 1)] {
+            assert_close_rgba8(rgba8_at(&output, x, y), [255, 0, 0, 255], 2);
+        }
+
+        // Control: the same `coverage_times_alpha = true` draw with opaque
+        // alpha (1.0) must NOT discard and must overwrite the red background.
+        let mut cutout_opaque = covering_triangle_fixture();
+        for vertex in &mut cutout_opaque.vertices {
+            vertex.position[2] = 0.25;
+            vertex.color = [0.0, 1.0, 0.0, 1.0];
+        }
+        cutout_opaque.coverage_times_alpha = true;
+
+        let opaque_output = renderer
+            .submit_triangles(&[background, cutout_opaque])
+            .unwrap()
+            .complete()
+            .unwrap();
+        for (x, y) in [(0, 0), (1, 1), (4, 1)] {
+            assert_close_rgba8(rgba8_at(&opaque_output, x, y), [0, 255, 0, 255], 2);
+        }
+    }
+
     /// Production blend wiring slice 1, card §3f: the second still-missing
     /// evidence fixture -- a real physical-Metal triangle draw whose
     /// resolved blend cycle is a genuine non-`Framebuffer` general divide

@@ -747,17 +747,47 @@ fn resolution_selector(
     video_dirty: &mut bool,
     label: &str,
 ) {
-    use crate::video_config::RenderResolution::{Double, Native, Quadruple};
+    use crate::video_config::RenderResolution::{Double, Native, Octuple, Quadruple};
+    use crate::video_config::UpscaleStyle::{CrispHd, NativeMatch};
     ui.horizontal(|ui| {
         ui.label(label);
         let mut resolution = video.game_resolution();
-        for (scale, name) in [(Native, "Native"), (Double, "2×"), (Quadruple, "4×")] {
+        for (scale, name) in [
+            (Native, "Native"),
+            (Double, "2×"),
+            (Quadruple, "4×"),
+            (Octuple, "8×"),
+        ] {
             if ui.selectable_value(&mut resolution, scale, name).changed() {
                 video.set_game_resolution(id, scale);
                 *video_dirty = true;
             }
         }
     });
+    ui.horizontal(|ui| {
+        ui.label("Upscale style");
+        let mut style = video.effective_upscale_style();
+        for (value, name) in [(CrispHd, "Crisp HD"), (NativeMatch, "Native Match")] {
+            if ui.selectable_value(&mut style, value, name).changed() {
+                video.set_upscale_style(value);
+                *video_dirty = true;
+            }
+        }
+    });
+    if let Some(note) = upscale_style_note(video.game_resolution(), video.effective_upscale_style())
+    {
+        ui.label(RichText::new(note).color(MUTED).small());
+    }
+}
+
+/// Why the selected combination presents differently than its name suggests.
+pub fn upscale_style_note(
+    resolution: crate::video_config::RenderResolution,
+    style: crate::video_config::UpscaleStyle,
+) -> Option<&'static str> {
+    use crate::video_config::{RenderResolution::Octuple, UpscaleStyle::NativeMatch};
+    (resolution == Octuple && style == NativeMatch)
+        .then_some("Native Match supports 2× and 4×. At 8× the game shows its native image.")
 }
 
 fn draw_video_tab(ui: &mut egui::Ui, video: &mut VideoConfig, video_dirty: &mut bool) {
@@ -1117,6 +1147,19 @@ mod tests {
         assert_eq!(video.game_resolutions.get("test-game"), Some(&Double));
         assert_eq!(video.game_cameras.get("test-game"), Some(&Widescreen));
         crate::widescreen::request(crate::video_config::CameraAspect::Original);
+    }
+
+    #[test]
+    fn eight_x_native_match_explains_its_refusal() {
+        use crate::video_config::RenderResolution::{Octuple, Quadruple};
+        use crate::video_config::UpscaleStyle::{CrispHd, NativeMatch};
+        assert!(upscale_style_note(Octuple, NativeMatch).is_some());
+        assert_eq!(upscale_style_note(Octuple, CrispHd), None);
+        assert_eq!(upscale_style_note(Quadruple, NativeMatch), None);
+        assert_eq!(
+            geometry_readout(Some(Octuple), 8, 3832, 1896),
+            "8× active · 3832×1896 · 8× selected"
+        );
     }
 
     #[test]

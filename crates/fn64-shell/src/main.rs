@@ -341,20 +341,30 @@ mod heartbeat {
 
     /// Submitted/distinct counters are the window's account up to the
     /// reported frame; everything guest-side comes from `geometry`.
+    pub(crate) fn geometry_scale_slot(scale: u32) -> usize {
+        match scale {
+            2 => 0,
+            4 => 1,
+            8 => 2,
+            other => panic!("unexpected presentation geometry scale {other}"),
+        }
+    }
+
     pub(crate) fn geometry_heartbeat_line(
         phase: &str,
         geometry: &GeometryCheckpoint,
-        submitted: [u64; 2],
-        distinct: [u64; 2],
+        submitted: [u64; 3],
+        distinct: [u64; 3],
         visible: bool,
         occlusion_epoch: u64,
         stage_hash: Option<&str>,
     ) -> String {
         format!(
-            "[fn64-geometry-playback] phase={phase} read={} eligible={} enhanced={} native={} held={} submitted_2x={} submitted_4x={} last_native={:?} visible={} occlusion_epoch={occlusion_epoch} distinct_2x={} distinct_4x={} stage_scale={} stage_sha256={}",
+            "[fn64-geometry-playback] phase={phase} read={} eligible={} enhanced={} native={} held={} submitted_2x={} submitted_4x={} last_native={:?} visible={} occlusion_epoch={occlusion_epoch} distinct_2x={} distinct_4x={} stage_scale={} stage_sha256={} submitted_8x={} distinct_8x={}",
             geometry.read, geometry.eligible, geometry.enhanced, geometry.native, geometry.held,
             submitted[0], submitted[1], geometry.last_native_reason, u8::from(visible),
             distinct[0], distinct[1], geometry.stage_scale, stage_hash.unwrap_or("unmeasured"),
+            submitted[2], distinct[2],
         )
     }
 
@@ -400,9 +410,10 @@ mod heartbeat {
             let printed_a = cadence.take(Some(a)).expect("A opens a heartbeat window");
             assert_eq!(printed_a, a);
             let line = geometry_heartbeat_line(
-                "heartbeat", &printed_a.geometry, [1, 0], [1, 0], true, 0, None,
+                "heartbeat", &printed_a.geometry, [1, 0, 2], [1, 0, 2], true, 0, None,
             );
             assert!(line.contains(" read=10 eligible=10 enhanced=5 "), "{line}");
+            assert!(line.contains(" submitted_8x=2 distinct_8x=2"), "{line}");
             assert_eq!(printed_a.audio.health.map(|h| h.callbacks), Some(100));
 
             assert_eq!(cadence.take(Some(b)), Some(b));
@@ -439,7 +450,8 @@ mod game {
     };
     use std::sync::Arc;
     use crate::heartbeat::{
-        geometry_heartbeat_line, AudioCheckpoint, GeometryCheckpoint, GuestCheckpoint,
+        geometry_heartbeat_line, geometry_scale_slot, AudioCheckpoint, GeometryCheckpoint,
+        GuestCheckpoint,
         HeartbeatCadence,
     };
 
@@ -533,8 +545,8 @@ mod game {
         fb_width: usize,
         staged_render_scale: u32,
         geometry_playback: crate::geometry_playback::GeometryPlayback,
-        geometry_submitted: [u64; 2],
-        distinct_geometry_submitted: [u64; 2],
+        geometry_submitted: [u64; 3],
+        distinct_geometry_submitted: [u64; 3],
         staged_geometry_field: Option<fn64_render::PresentedPostViField>,
         last_geometry_submission: Option<(u32, fn64_render::PresentedPostViField)>,
         /// Current presentation-surface / scratch height in lines. Starts at
@@ -750,6 +762,7 @@ mod game {
                 .video
                 .render_scale
                 .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
+            video.upscale_style_override = knobs.video.upscale_style;
             crate::widescreen::initialize(identity.id());
             if let Some(id) = crate::widescreen::profile_id() {
                 let camera = knobs
@@ -1146,8 +1159,8 @@ mod game {
                 fb_width: FB_WIDTH,
                 staged_render_scale: 1,
                 geometry_playback: Default::default(),
-                geometry_submitted: [0; 2],
-                distinct_geometry_submitted: [0; 2],
+                geometry_submitted: [0; 3],
+                distinct_geometry_submitted: [0; 3],
                 staged_geometry_field: None,
                 last_geometry_submission: None,
                 fb_height: FB_HEIGHT,
@@ -1814,7 +1827,7 @@ mod game {
                     if let Ok(image) = field.presentation_geometry() {
                         let width = self.fb_width as u32 * image.scale();
                         if self.staged_render_scale != requested
-                            && self.geometry_submitted[usize::from(requested == 4)] == 0
+                            && self.geometry_submitted[geometry_scale_slot(requested)] == 0
                         {
                             println!(
                                 "[fn64-shell] presenting {requested}x GPU geometry at {width}x{}",
@@ -1972,7 +1985,7 @@ mod game {
             let presented_at = report.ended;
             let game_surface = !report.overlay_open_before && !report.overlay_active_after;
             if record.staged_render_scale > 1 && game_surface {
-                let index = usize::from(record.staged_render_scale == 4);
+                let index = geometry_scale_slot(record.staged_render_scale);
                 self.geometry_submitted[index] += 1;
                 let staged = record
                     .staged_geometry_field

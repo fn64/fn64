@@ -26,11 +26,12 @@ def fixture(scale="2x", pumps=4300, start_debt=None, route="match"):
     def geometry(phase, read, n):
         if route == "intro":
             return f"[fn64-geometry-playback] phase={phase} visible=1 occlusion_epoch=2"
-        a, b = (n if scale == mode else 0 for mode in ("2x", "4x"))
+        a, b, c = (n if scale == mode else 0 for mode in ("2x", "4x", "8x"))
         crop = hashlib.sha256(f"fixture-crop-{read}".encode()).hexdigest() if phase == "heartbeat" else "unmeasured"
-        return (f"[fn64-geometry-playback] phase={phase} read={read} eligible=200 enhanced={a + b} "
+        return (f"[fn64-geometry-playback] phase={phase} read={read} eligible=200 enhanced={a + b + c} "
                 f"native=20 held=3 submitted_2x={a} submitted_4x={b} distinct_2x={a} distinct_4x={b} "
-                f"visible=1 occlusion_epoch=2 stage_scale={scale[0]} stage_sha256={crop}")
+                f"visible=1 occlusion_epoch=2 stage_scale={scale[0]} stage_sha256={crop} "
+                f"submitted_8x={c} distinct_8x={c}")
 
     swaps = list(range(0, pumps, 2))
     rows = ["[fn64-shell] loading ROM from /WM.app/Contents/Resources/rom/game.z64",
@@ -311,7 +312,10 @@ class Playback(unittest.TestCase):
                 self.assertNotIn("--controller-replay", launch.call_args.args[0])
                 self.assertEqual(launch.call_args.kwargs["env"]["FN64_PUMP_CENSUS_PUMPS"], str(pumps))
                 receipt = json.loads((out / "window.json").read_text())
-                self.assertEqual(receipt["argv"], [str(launcher.resolve()), "--render-scale", "2x"])
+                self.assertEqual(
+                    receipt["argv"],
+                    [str(launcher.resolve()), "--render-scale", "2x", "--upscale-style", "crisp-hd"],
+                )
                 self.assertEqual(receipt["requested_pumps"], pumps)
 
     def test_local_matrix_records_one_binary_and_stops_on_failure(self):

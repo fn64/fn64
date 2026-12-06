@@ -295,6 +295,7 @@ mod tests {
                 .unwrap(),
                 generation: 1,
                 scale: PresentationGeometryScale::X2,
+                mode: super::super::PresentationComposeMode::Direct,
                 seed: Default::default(),
                 draws: Default::default(),
             },

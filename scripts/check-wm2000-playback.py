@@ -17,7 +17,10 @@ sys.path.insert(0, str(ROOT / "tools"))
 import summarize_wm2000_pump_census as census
 
 ROUTE = ROOT / "docs/tools/wm2000-controller-match.schedule"
-SCALES = ("1x", "2x", "4x")
+SCALES = ("1x", "2x", "4x", "8x")
+VERIFY_SCALES = ("1x", "2x", "4x")
+ENHANCED_SCALES = ("2x", "4x", "8x")
+UPSCALE_STYLES = ("crisp-hd", "native-match")
 MIN_PUMPS = 4300
 INTRO_PUMPS = 5400
 ROUTE_PUMPS = {"match": MIN_PUMPS, "intro": INTRO_PUMPS}
@@ -104,6 +107,9 @@ def record(args):
     else:
         env.pop("FN64_INPUT_PROBE", None)
     argv.extend(["--render-scale", args.scale])
+    style = getattr(args, "upscale_style", "crisp-hd")
+    if style is not None:
+        argv.extend(["--upscale-style", style])
     # sandbox-exec is a system executable. Hand the caller's diagnostic loader
     # variables back to the app after SIP has filtered the system process.
     protected = Path.home() / "Library/Application Support/fn64"
@@ -279,7 +285,7 @@ def submitted_match_crops(geometry, scale, errors):
             continue
         densities = re.findall(r"\bstage_scale=(\S+)", row)
         hashes = re.findall(r"\bstage_sha256=(\S+)", row)
-        if (len(densities) != 1 or densities[0] not in ("1", "2", "4")
+        if (len(densities) != 1 or densities[0] not in ("1", "2", "4", "8")
                 or len(hashes) != 1 or not re.fullmatch(r"[0-9a-f]{64}", hashes[0])):
             invalid += 1
             continue
@@ -616,8 +622,10 @@ def window_metrics(text, scale, errors, diagnostic_modes=None, route="match"):
         require(False, "missing exact final host audio counters")
     geometry = [row for row in rows if row.startswith("[fn64-geometry-playback] ")]
     geo = [integers(row) for row in geometry]
-    keys = ("read", "eligible", "enhanced", "native", "held", "submitted_2x", "submitted_4x")
-    distinct_keys = ("distinct_2x", "distinct_4x")
+    has_8x = bool(geo) and all("submitted_8x" in g and "distinct_8x" in g for g in geo)
+    active_enhanced = ENHANCED_SCALES if (has_8x or scale == "8x") else ("2x", "4x")
+    keys = ("read", "eligible", "enhanced", "native", "held", *(f"submitted_{s}" for s in active_enhanced))
+    distinct_keys = tuple(f"distinct_{s}" for s in active_enhanced)
     has_distinct = bool(geo) and all(k in g for g in geo for k in distinct_keys)
     if is_match:
         require(has_distinct, "missing per-density distinct enhanced field submission counters")
@@ -632,8 +640,8 @@ def window_metrics(text, scale, errors, diagnostic_modes=None, route="match"):
     checkpoint_delta = None
     distinct_enhanced_hz = None
     stage_extents = sorted(set(re.findall(
-        r"^\[fn64-shell\] presenting ([24]x) GPU geometry at (\d+)x(\d+)$", text, re.M)))
-    if is_match and scale in ("2x", "4x"):
+        r"^\[fn64-shell\] presenting ([248]x) GPU geometry at (\d+)x(\d+)$", text, re.M)))
+    if is_match and scale in ENHANCED_SCALES:
         require(any(s == scale and int(w) > 0 and int(h) > 0
                     and not int(w) % int(s[0]) and not int(h) % int(s[0]) for s, w, h in stage_extents),
                 "no staged geometry extent for requested density")
@@ -649,25 +657,25 @@ def window_metrics(text, scale, errors, diagnostic_modes=None, route="match"):
         require(all(g["enhanced"] <= g["eligible"] for g in geo),
                 "enhanced field selections exceed eligible fields")
         if has_distinct:
-            totals = [g["distinct_2x"] + g["distinct_4x"] for g in geo]
+            totals = [sum(g["distinct_" + s] for s in active_enhanced) for g in geo]
             require(all(n <= g["enhanced"] for n, g in zip(totals, geo)),
                     "distinct submissions exceed enhanced selections")
             require(all(after - before <= b["enhanced"] - a["enhanced"] + 1
                         for before, after, a, b in zip(totals, totals[1:], geo, geo[1:])),
                     "distinct submissions exceed new selections plus the staged field")
-            require(all(g["distinct_" + s] <= g["submitted_" + s] for g in geo for s in ("2x", "4x")),
+            require(all(g["distinct_" + s] <= g["submitted_" + s] for g in geo for s in active_enhanced),
                     "distinct fields exceed successful surface submissions")
             require(all(b["distinct_" + s] - a["distinct_" + s] <= b["submitted_" + s] - a["submitted_" + s]
-                        for a, b in zip(geo, geo[1:]) for s in ("2x", "4x")),
+                        for a, b in zip(geo, geo[1:]) for s in active_enhanced),
                     "distinct fields exceed successful surface submissions in a heartbeat interval")
         require(final["read"] == reads, "geometry and controller checkpoints disagree")
-        require(final["submitted_2x"] + final["submitted_4x"] <= successful,
+        require(sum(final["submitted_" + s] for s in active_enhanced) <= successful,
                 "geometry submissions exceed successful host submissions")
         match = [g for g in geo[:-1] if g["read"] >= MATCH_START]
         if scale in SCALES:
-            require(all(final["submitted_" + s] == 0 for s in ("2x", "4x") if s != scale),
+            require(all(final["submitted_" + s] == 0 for s in active_enhanced if s != scale),
                     "surface submitted an unexpected render density")
-        if scale in ("2x", "4x"):
+        if scale in ENHANCED_SCALES:
             require(bool(match), "missing geometry heartbeat in the match")
             if match:
                 match_delta = {k: final[k] - match[0][k] for k in keys}
@@ -823,7 +831,7 @@ def verify(app, out):
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     directories = []
     budgets = (58, 100, 0, 0)
-    for scale in SCALES:
+    for scale in VERIFY_SCALES:
         directory = out / scale
         pumps = 7400 if scale == "4x" else MIN_PUMPS
         record(argparse.Namespace(app=app, out=directory, scale=scale, pumps=pumps, timeout=300))
@@ -833,7 +841,7 @@ def verify(app, out):
         if not result["passed"]:
             break
     else:
-        result = check(directories, runtime_hash, SCALES, *budgets, MIN_PUMPS, LOCAL_MIN_ENHANCED_HZ,
+        result = check(directories, runtime_hash, VERIFY_SCALES, *budgets, MIN_PUMPS, LOCAL_MIN_ENHANCED_HZ,
                        max_start_debt_ms=LOCAL_MAX_START_DEBT_MS)
     receipt = out / "verified.json"
     receipt.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
@@ -851,6 +859,7 @@ def main():
     run.add_argument("--app", type=Path, required=True)
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--scale", choices=SCALES, required=True)
+    run.add_argument("--upscale-style", choices=UPSCALE_STYLES, default="crisp-hd")
     run.add_argument("--route", choices=ROUTE_PUMPS, default="match")
     run.add_argument("--pumps", type=int,
                      help=f"capture length (default {MIN_PUMPS} for match, {INTRO_PUMPS} for intro)")

@@ -514,7 +514,7 @@ pub use native_contract::{
 };
 pub use production::{
     task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationGeometryControl,
-    PresentationGeometryScale,
+    PresentationComposeMode, PresentationGeometryScale,
     TaskCpuPhaseRunningTotals, WgpuBackend,
     WgpuBackendConstructionError, WgpuRawDpcExecutionError,
 };

@@ -42,9 +42,11 @@
 //! texture rectangles on one target with full scissor and no guest-depth
 //! operations, fills, or target feedback.
 
-//! `--present-field <2|4> <vi.txt> <native-postvi.rgba> <new.ppm>` runs the
-//! captured FullSync-delimited tasks through the player backend, then presents
-//! an active field using its exact VI retrace cycle and register state.
+//! `--present-field <2|4|8> <vi.txt> <native-postvi.rgba> <new.ppm>
+//! [direct|native-mean]` runs the captured FullSync-delimited tasks through
+//! the player backend, then presents an active field using its exact VI
+//! retrace cycle and register state. The optional last word selects the
+//! compose mode (default `direct`); `native-mean` refuses 8x.
 //! The text file contains the decimal retrace cycle followed by all 14
 //! decimal VI register words in hardware order (whitespace-separated).
 //! The native RGBA readback must match the supplied live field byte for byte.
@@ -132,6 +134,7 @@ impl Timings {
 
 struct FieldReplay {
     scale: fn64_render_wgpu::PresentationGeometryScale,
+    mode: fn64_render_wgpu::PresentationComposeMode,
     presentation: fn64_render::ViPresentation,
     native_path: String,
     output_path: String,
@@ -139,11 +142,13 @@ struct FieldReplay {
 
 impl FieldReplay {
     fn parse(args: &mut impl Iterator<Item = String>) -> Self {
-        use fn64_render_wgpu::PresentationGeometryScale::{X2, X4};
+        use fn64_render_wgpu::PresentationComposeMode::{Direct, NativeMean};
+        use fn64_render_wgpu::PresentationGeometryScale::{X2, X4, X8};
         let scale = match args.next().as_deref() {
             Some("2") => X2,
             Some("4") => X4,
-            _ => panic!("--present-field requires scale 2 or 4"),
+            Some("8") => X8,
+            _ => panic!("--present-field requires scale 2, 4 or 8"),
         };
         let text = std::fs::read_to_string(args.next().expect("missing VI capture file"))
             .expect("read VI capture file");
@@ -166,9 +171,15 @@ impl FieldReplay {
         );
         let native_path = args.next().expect("missing captured native RGBA field");
         let output_path = args.next().expect("missing enhanced field output PPM");
+        let mode = match args.next().as_deref() {
+            None | Some("direct") => Direct,
+            Some("native-mean") => NativeMean,
+            Some(other) => panic!("compose mode must be direct or native-mean, not {other}"),
+        };
         assert!(args.next().is_none(), "unexpected field replay arguments");
         Self {
             scale,
+            mode,
             presentation: fn64_render::ViPresentation {
                 noise_seed,
                 scanout: fn64_render::ViScanoutState::Registers(
@@ -559,9 +570,10 @@ fn main() {
         backend
             .enable_presented_post_vi_field_delivery()
             .expect("enable player field delivery");
-        backend
-            .presentation_geometry_control()
-            .set_scale(Some(field.scale));
+        let control = backend.presentation_geometry_control();
+        control.set_compose_mode(field.mode);
+        control.set_scale(Some(field.scale));
+        println!("post_vi_compose_mode={:?}", field.mode);
     }
 
     let mut postimage = pristine.clone();

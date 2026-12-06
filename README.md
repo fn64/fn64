@@ -148,12 +148,17 @@ Run `./scripts/play-wm2000.sh --settings` to open the Video tab before
 the first game field. Choose **Play** to start. During play, press **F1** and
 select **Video** to change the same settings. **Display filter** controls how
 the GPU scales the final game image to the window. **Sharp** preserves pixel
-edges and **Smooth** blends adjacent pixels. The selection is saved for the
+edges and **Smooth** blends adjacent pixels when the image is enlarged. When
+the image is larger than the window, both filters average every source pixel
+that a window pixel covers. The selection is saved for the
 next launch. **3D resolution** controls how densely the GPU draws supported
-geometry. Choose **Native**, **2×**, or **4×** for NWXE. Menus and fields that
+geometry. Choose **Native**, **2×**, **4×**, or **8×** for NWXE. Menus and fields that
 cannot be reconstructed use the game's own VI image. A single launch accepts
-`--render-scale 1x|2x|4x`. The same values work for `render-scale` under
-`[video]` in `fn64.toml`.
+`--render-scale 1x|2x|4x|8x`. The same values work for `render-scale` under
+`[video]` in `fn64.toml`. **Upscale style** chooses how that image is shown.
+**Crisp HD** (the default) shows the GPU image directly. **Native Match** keeps
+each original pixel's average color, at 2× and 4× only. A single launch accepts
+`--upscale-style crisp-hd|native-match`, or `upscale-style` under `[video]`.
 
 On the supported NWXE cartridge revision, choose **Widescreen** in Video
 settings to widen the native fn64 match camera to 16:9. Choose **Original**
