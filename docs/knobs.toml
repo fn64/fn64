@@ -1067,7 +1067,7 @@ note = "Build-time display title override for the linked game window, generated 
 
 [FN64_AUDIO_PRIORITY]
 class = "user"
-note = "Retained for command-line and fn64.toml compatibility only; selects nothing. A VI edge before a raw-DPC retirement deadline always re-presents the previous field (fn64-abi task_dispatch module doc)."
+note = "Retained for command-line and fn64.toml compatibility only; selects nothing. A VI edge before a raw-DPC retirement deadline never joins the renderer; it scans out committed RDRAM through the backend's concurrent presenter, or keeps the previous field when the backend has none (fn64-abi task_dispatch module doc)."
 
 [FN64_AV_SYNC_CUE_ID]
 class = "diagnostic"

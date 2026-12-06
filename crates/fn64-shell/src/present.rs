@@ -358,7 +358,14 @@ impl Presenter {
     fn configure_surface(&mut self) {
         match &self.surface {
             SurfaceAccess::Blocking(surface) => {
+                // `Surface::configure` waits for the shared device to go idle;
+                // capture transient validation errors here instead of tripping
+                // the shared device's panicking uncaptured-error trap.
+                let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
                 surface.configure(&self.device, &self.surface_config());
+                if let Some(err) = pollster_block_on(scope.pop()) {
+                    eprintln!("[fn64-shell] surface reconfigure deferred: {err}");
+                }
             }
             SurfaceAccess::Nonblocking(worker) => worker.reconfigure(self.surface_size),
         }
@@ -379,7 +386,17 @@ impl Presenter {
             acquisition::Acquisition::new(self.surface_size, self.occluded, move |request| {
                 if generation != request.generation {
                     (config.width, config.height) = request.size;
+                    // On the shared Metal device, concurrent 4x geometry submits
+                    // can make `Surface::configure`'s internal idle-wait time out
+                    // under heavy CPU/GPU contention. Scope the validation error
+                    // so we retry on the next acquire instead of aborting the
+                    // acquisition worker via `on_uncaptured_error`.
+                    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                     surface.configure(&device, &config);
+                    if let Some(err) = pollster_block_on(scope.pop()) {
+                        eprintln!("[fn64-shell] surface reconfigure retryable error: {err}");
+                        return wgpu::CurrentSurfaceTexture::Timeout;
+                    }
                     generation = request.generation;
                 }
                 surface.get_current_texture()

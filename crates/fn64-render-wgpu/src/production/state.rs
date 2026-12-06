@@ -1,6 +1,9 @@
 use super::*;
 use std::borrow::Cow;
 
+mod committed_vi;
+use committed_vi::{CommittedVi, ScannedField, WgpuConcurrentViPresenter};
+
 /// The ten durable RDP draw registers the plan walk seeds from durable state
 /// and then tracks, in stream order, as the packet's own state commands
 /// arrive.
@@ -364,12 +367,15 @@ pub struct WgpuBackend {
     /// black frame the VI never scanned out. A *successful* present always
     /// replaces it, so this is never an accumulated history.
     pub(super) presented_field: Option<crate::PresentedField>,
-    /// Selects one explicit stage owner. The source and post-VI receipts are
-    /// different types and cannot both claim one presentation boundary.
-    pub(super) presented_field_delivery: PresentedFieldDelivery,
     pub(super) presented_source_field: Option<fn64_render::PresentedSourceField>,
     pub(super) presented_post_vi_field: Option<fn64_render::PresentedPostViField>,
+    /// Preparation half of presentation geometry; travels with the backend.
     pub(super) geometry: super::presentation_geometry::LiveGeometry,
+    /// Delivery selection (one explicit stage owner: source and post-VI
+    /// receipts are different types and cannot both claim one presentation
+    /// boundary) plus published geometry, shared with
+    /// [`RenderBackend::concurrent_vi_presenter`]. See `committed_vi`.
+    committed_vi: CommittedVi,
 }
 
 /// One completed game-derived hottest-state compute differential. The time
@@ -933,6 +939,7 @@ impl WgpuBackend {
             fn64_render::new_raw_dpc_roles().map_err(WgpuBackendConstructionError::RawDpcRoles)?;
         let initial = PhysicalTmemState::try_new()
             .map_err(WgpuBackendConstructionError::PhysicalTmemState)?;
+        let geometry = super::presentation_geometry::LiveGeometry::default();
         Ok((
             Self {
                 coordinator: authority.into_coordinator(initial),
@@ -956,10 +963,10 @@ impl WgpuBackend {
                 pending_fill_publication: None,
                 task_batch_pending_fill_publications: VecDeque::new(),
                 presented_field: None,
-                presented_field_delivery: PresentedFieldDelivery::ConcreteDiagnostic,
                 presented_source_field: None,
                 presented_post_vi_field: None,
-                geometry: Default::default(),
+                committed_vi: CommittedVi::new(geometry.committed()),
+                geometry,
             },
             session,
         ))
@@ -985,7 +992,9 @@ impl WgpuBackend {
     /// backend users retain the filtered `presented_field` behavior unless
     /// they explicitly commit to consuming this source receipt.
     pub fn enable_presented_source_field_delivery(&mut self) {
-        self.presented_field_delivery = PresentedFieldDelivery::Source;
+        self.committed_vi
+            .lock()
+            .select_delivery(PresentedFieldDelivery::Source);
         self.presented_source_field = None;
         self.presented_post_vi_field = None;
         self.presented_field = None;
@@ -1912,7 +1921,9 @@ impl RenderBackend for WgpuBackend {
     }
 
     fn enable_presented_post_vi_field_delivery(&mut self) -> Result<(), RenderError> {
-        self.presented_field_delivery = PresentedFieldDelivery::PostVi;
+        self.committed_vi
+            .lock()
+            .select_delivery(PresentedFieldDelivery::PostVi);
         self.presented_source_field = None;
         self.presented_post_vi_field = None;
         self.presented_field = None;
@@ -1958,51 +1969,25 @@ impl RenderBackend for WgpuBackend {
     /// `presented_field`'s own doc for why discarding it would fabricate a
     /// frame.
     fn present(&mut self, request: fn64_render::PresentRequest<'_>) -> Result<(), RenderError> {
-        let (vi, memory) = request.into_parts();
-        let memory = match memory {
-            fn64_render::PresentMemory::Physical(memory) => memory,
-            fn64_render::PresentMemory::BackendResidentCompatibility => {
-                return Err(RenderError::Backend {
-                    backend: "render-wgpu",
-                    reason: "PresentMemory::BackendResidentCompatibility is not supported: \
-                             WgpuBackend retains no resident scanout image. Its color targets \
-                             are published into guest RDRAM and its triangle_draw_output is one \
-                             submission's readback, not a VI-sampled framebuffer. Use \
-                             PresentRequest::live or PresentRequest::physical_compatibility, \
-                             which supply the physical memory this backend scans out."
-                        .to_string(),
-                })
-            }
-        };
-        match self.presented_field_delivery {
-            PresentedFieldDelivery::Source => {
-                self.presented_source_field =
-                    crate::vi_scanout::scan_out_rgba5551_source_field(vi, &memory)?;
+        let scanned = self.committed_vi.lock().scan_out(request)?;
+        match scanned {
+            ScannedField::Source(field) => {
+                self.presented_source_field = field;
                 self.presented_field = None;
             }
-            PresentedFieldDelivery::PostVi => {
-                let field = crate::vi_scanout::scan_out_guest_rdram(vi, &memory)?;
-                let mut post_vi = fn64_render::PresentedPostViField::rgba8888(
-                    field.presentation,
-                    field.width,
-                    field.height,
-                    field.rgba8,
-                )?;
-                if self.geometry.sync().is_some() {
-                    let status =
-                        self.geometry
-                            .offer_field(&post_vi, &memory, self.color_targets.as_ref());
-                    post_vi.set_presentation_geometry(Err(status));
-                }
-                self.presented_post_vi_field = Some(post_vi);
+            ScannedField::PostVi(field) => {
+                self.presented_post_vi_field = Some(field);
                 self.presented_field = None;
             }
-            PresentedFieldDelivery::ConcreteDiagnostic => {
-                let field = crate::vi_scanout::scan_out_guest_rdram(vi, &memory)?;
-                self.presented_field = Some(field);
-            }
+            ScannedField::Concrete(field) => self.presented_field = Some(field),
         }
         Ok(())
+    }
+
+    fn concurrent_vi_presenter(&self) -> Option<Arc<dyn fn64_render::ConcurrentViPresenter>> {
+        Some(Arc::new(WgpuConcurrentViPresenter(
+            self.committed_vi.clone(),
+        )))
     }
 
     fn take_presented_source_field(&mut self) -> fn64_render::PresentedSourceFieldAvailability {
@@ -3042,22 +3027,36 @@ impl RawDpcBackend for WgpuBackend {
                     );
                 }
             }
+            let mut committed = self.committed_vi.lock();
             if self.geometry.requested().is_some() {
                 let resident = registry
                     .residents()
                     .iter()
                     .find(|r| r.key() == target_key)
                     .expect("just published this color target");
-                self.geometry
-                    .publish(submission, resident, &pending.guest_writes);
+                committed.geometry.publish(
+                    &mut self.geometry,
+                    submission,
+                    resident,
+                    &pending.guest_writes,
+                );
             }
+            committed.geometry.set_residents(
+                registry
+                    .residents()
+                    .iter()
+                    .map(|r| (r.key(), r.generation().get())),
+            );
             if exact_physical_coverage {
                 PublishedVisualTargetMarker::Exact(target_key)
             } else {
                 PublishedVisualTargetMarker::ComputeCoverageUnavailable
             }
         } else {
-            self.geometry.finish_unpublished(submission);
+            self.committed_vi
+                .lock()
+                .geometry
+                .finish_unpublished(&mut self.geometry, submission);
             PublishedVisualTargetMarker::NoColorTarget
         };
         self.last_published_visual_target = Some((submission, visual_marker));

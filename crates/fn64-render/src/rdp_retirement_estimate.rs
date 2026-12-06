@@ -88,16 +88,19 @@ impl RawDpcWorkloadInputs {
 pub enum RdpRetirementPolicyId {
     /// First compatibility policy (`RdpCostModel::COMPATIBILITY_V1`).
     CompatibilityV1,
+    /// Triangle retune (`RdpCostModel::COMPATIBILITY_V2`).
+    CompatibilityV2,
 }
 
 impl RdpRetirementPolicyId {
     /// Active default policy used by the runtime.
-    pub const DEFAULT: Self = Self::CompatibilityV1;
+    pub const DEFAULT: Self = Self::CompatibilityV2;
 
     /// Stable wire/receipt identifier for handshake and replay headers.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CompatibilityV1 => "fn64.rdp-retirement.compatibility.v1",
+            Self::CompatibilityV2 => "fn64.rdp-retirement.compatibility.v2",
         }
     }
 
@@ -105,6 +108,7 @@ impl RdpRetirementPolicyId {
     pub const fn model(self) -> &'static RdpCostModel {
         match self {
             Self::CompatibilityV1 => &RdpCostModel::COMPATIBILITY_V1,
+            Self::CompatibilityV2 => &RdpCostModel::COMPATIBILITY_V2,
         }
     }
 }
@@ -148,6 +152,17 @@ impl RdpCostModel {
         color_write_bytes_per_clock: 4,
         cpu_clocks_per_rdp_clock_num: 3,
         cpu_clocks_per_rdp_clock_den: 2,
+    };
+
+    /// V1 with `per_triangle` lowered from 10,000 to 5,000 RDP clocks
+    /// (7,500 CPU clocks, ~80 us). Keeps smaller (<200-triangle) batches inside
+    /// a single VI field while letting heavy 3D combat batches cross the VI edge
+    /// to overlap the inter-pump sleep under contention; paired with concurrent
+    /// VI presentation so committed front buffers are never skipped. Still
+    /// policy, not silicon timing. Frozen: a retune is a new constant.
+    pub const COMPATIBILITY_V2: Self = Self {
+        per_triangle: 5_000,
+        ..Self::COMPATIBILITY_V1
     };
 }
 
@@ -237,6 +252,61 @@ mod tests {
             RdpCpuCycles::new(17_915),
             "ceil(11943 * 3 / 2)"
         );
+    }
+
+    #[test]
+    fn v2_differs_from_v1_only_in_triangle_cost() {
+        let inputs = fixture();
+        // V1's 11,943 RDP clocks less 5,000 for the one triangle.
+        assert_eq!(
+            estimate_rdp_retirement_cycles(&RdpCostModel::COMPATIBILITY_V2, &inputs),
+            RdpCpuCycles::new(10_415),
+            "ceil(6943 * 3 / 2)"
+        );
+        assert_eq!(
+            RdpCostModel {
+                per_triangle: RdpCostModel::COMPATIBILITY_V1.per_triangle,
+                ..RdpCostModel::COMPATIBILITY_V2
+            },
+            RdpCostModel::COMPATIBILITY_V1
+        );
+    }
+
+    #[test]
+    fn default_policy_is_v2_and_ids_are_distinct() {
+        assert_eq!(
+            RdpRetirementPolicyId::DEFAULT,
+            RdpRetirementPolicyId::CompatibilityV2
+        );
+        assert_eq!(
+            RdpRetirementPolicyId::DEFAULT.model(),
+            &RdpCostModel::COMPATIBILITY_V2
+        );
+        assert_eq!(
+            RdpRetirementPolicyId::CompatibilityV1.model(),
+            &RdpCostModel::COMPATIBILITY_V1
+        );
+        assert_ne!(
+            RdpRetirementPolicyId::CompatibilityV1.as_str(),
+            RdpRetirementPolicyId::CompatibilityV2.as_str()
+        );
+    }
+
+    /// A 150-triangle batch stays well inside one 60 Hz VI field
+    /// (1,562,500 CPU clocks at 93.75 MHz) under V2 while V1 saturates it.
+    #[test]
+    fn v2_keeps_a_150_triangle_batch_inside_one_vi_field() {
+        let mut words = Vec::new();
+        for _ in 0..150 {
+            words.push(0x0800_0000);
+            words.extend(std::iter::repeat_n(0, 7));
+        }
+        let inputs = RawDpcWorkloadInputs::new(structural(&words), 0, 0);
+        let field = 93_750_000u64 / 60;
+        let v1 = estimate_rdp_retirement_cycles(&RdpCostModel::COMPATIBILITY_V1, &inputs);
+        let v2 = estimate_rdp_retirement_cycles(&RdpCostModel::COMPATIBILITY_V2, &inputs);
+        assert!(v1.get() > field, "{v1:?}");
+        assert!(v2.get() < field * 8 / 10, "{v2:?}");
     }
 
     #[test]

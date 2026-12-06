@@ -15,18 +15,23 @@
 //!    an RSP boot -- audio included -- never waits on graphics; a fence still
 //!    set at `osSpTaskStartGo_recomp` is a loud trap. The fabric schedules a
 //!    `DpcRetire` event at `now + clamp(estimate, sp + 1, vi_field)`, where
-//!    the estimate is `fn64_render::RdpCostModel::COMPATIBILITY_V1`
-//!    (compatibility policy, not silicon timing), and returns a move-only
+//!    the estimate is `fn64_render::RdpRetirementPolicyId::DEFAULT`
+//!    (currently `RdpCostModel::COMPATIBILITY_V2`; compatibility policy, not
+//!    silicon timing), and returns a move-only
 //!    `DpcRetirementTicket`.
 //! 2. The batch is joined (blocking) and its ticket redeemed only when
 //!    that deadline is the next scheduler boundary (`RdpDeadline`), or when a
 //!    later graphics task starts (`LaterGraphics`, which first pulls the
 //!    retirement in to `now + 1`). Reaching the deadline unredeemed is a
 //!    `DeviceFault::DpcRetirementUnjoined` trap.
-//! 3. A VI edge before the deadline does not join: `present_render_backend`
-//!    returns early, RDRAM still holds the previous completed frame, and the
-//!    host keeps the field it already owns ([`audio_priority_vi_join_skips`]
-//!    counts these retraces).
+//! 3. A VI edge before the deadline does not join. RDRAM holds every
+//!    completed field, including the front buffer a double-buffered guest
+//!    just swapped to, so `present_render_backend` scans it out through the
+//!    backend's `ConcurrentViPresenter`, whose committed state only
+//!    publication and presentation on this thread change
+//!    ([`concurrent_vi_presentations`] counts these retraces). A backend
+//!    without one keeps the host's previous field
+//!    ([`audio_priority_vi_join_skips`]).
 //!
 //! There is no wall-clock budget anywhere on this path. The forced
 //! interleavings live in `tests::raw_dpc_session_integration::{xbus_fetch_fence,

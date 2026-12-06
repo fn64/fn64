@@ -521,15 +521,6 @@ pub(crate) fn present_render_backend(
         retrace_at.get(),
         "live VI presentation noise seed must match its exact retrace edge"
     );
-    // A raw-DPC batch before its retirement deadline still owns the backend,
-    // and none of its effects are guest-visible yet: RDRAM holds the previous
-    // completed frame. This retrace therefore presents that field (the window
-    // keeps its last texture) rather than joining early, which would let host
-    // renderer speed choose guest-visible timing.
-    if crate::task_dispatch::async_lle_render_pending() {
-        crate::task_dispatch::note_vi_join_skip();
-        return;
-    }
     let started = PHASE_TIMING.with(Cell::get).then(std::time::Instant::now);
     let observation_started = crate::render_observation::vi_scanout_started();
     let (rdram, allocation_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
@@ -538,16 +529,24 @@ pub(crate) fn present_render_backend(
     // allocation live, while the higher-ranked capability prevents a backend
     // from retaining it beyond the call. No competing Rust slice is created:
     // typed recompiled execution may retain its dormant checked RDRAM borrow.
-    let (source_availability, post_vi_availability) = unsafe {
+    let presented = unsafe {
         fn64_runtime::with_physical_rdram_read(rdram, allocation_len, |memory| {
-            with_render_backend("present_render_backend", |backend| {
-                backend.present(fn64_render::PresentRequest::live(vi, memory))?;
-                Ok((
-                    backend.take_presented_source_field(),
-                    backend.take_presented_post_vi_field(),
-                ))
-            })
+            if crate::task_dispatch::async_lle_render_pending() {
+                present_while_raw_dpc_pending(fn64_render::PresentRequest::live(vi, memory))
+            } else {
+                Some(with_render_backend("present_render_backend", |backend| {
+                    backend.present(fn64_render::PresentRequest::live(vi, memory))?;
+                    Ok((
+                        backend.take_presented_source_field(),
+                        backend.take_presented_post_vi_field(),
+                    ))
+                }))
+            }
         })
+    };
+    let Some((source_availability, post_vi_availability)) = presented else {
+        crate::task_dispatch::note_vi_join_skip();
+        return;
     };
     assert!(
         !matches!(
@@ -667,6 +666,43 @@ pub(crate) fn present_render_backend(
         VI_PRESENT_IN_EXECUTOR_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     } else {
         VI_PRESENT_OUTSIDE_EXECUTOR_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+}
+
+/// A raw-DPC batch before its retirement deadline owns the backend, and none
+/// of its effects are guest-visible yet: RDRAM holds every field the guest
+/// has completed, including the front buffer it just swapped to. Joining here
+/// would let host renderer speed choose guest-visible timing, so this
+/// retrace scans out committed state through the backend's concurrent
+/// presenter instead, without touching the worker. `None` (no presenter, or
+/// its delivery stage declined) keeps the host's previous field.
+fn present_while_raw_dpc_pending(
+    request: fn64_render::PresentRequest<'_>,
+) -> Option<(
+    fn64_render::PresentedSourceFieldAvailability,
+    fn64_render::PresentedPostViFieldAvailability,
+)> {
+    const CONTEXT: &str = "present_render_backend (concurrent VI presenter)";
+    let result = RENDER_BACKEND.with(|cell| {
+        let registered = cell.borrow();
+        let presenter = registered
+            .as_ref()
+            .unwrap_or_else(|| panic!("{CONTEXT}: no render backend registered"))
+            .concurrent_vi_presenter()?;
+        Some(presenter.present_concurrent(request))
+    })?;
+    match result {
+        Ok(fn64_render::ConcurrentViPresentation::Presented { source, post_vi }) => {
+            RENDER_LAST_ERROR.with(|last| last.replace(None));
+            crate::task_dispatch::note_concurrent_vi_presentation();
+            Some((source, post_vi))
+        }
+        Ok(fn64_render::ConcurrentViPresentation::Declined) => None,
+        Err(error) => {
+            let reason = error.to_string();
+            RENDER_LAST_ERROR.with(|last| last.replace(Some(reason.clone())));
+            panic!("{CONTEXT}: {reason}");
+        }
     }
 }
 

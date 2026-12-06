@@ -18,7 +18,7 @@ use fn64_render::PresentationGeometryUnavailable as Refusal;
 use fn64_render_ir::{CompletedWrite, ResourceRegion, SubmissionIdentity};
 use std::{borrow::Cow, collections::HashMap};
 
-use std::sync::{atomic::Ordering, Arc, OnceLock};
+use std::sync::{atomic::Ordering, Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -146,30 +146,62 @@ pub(super) struct DeviceSlot {
     offered: Option<SharedDevice>,
 }
 
+/// Preparation state: member plans and prepared draws not yet published.
+/// It travels with the backend onto the raw-DPC worker and is never read
+/// by VI presentation.
 #[derive(Default)]
 pub(super) struct LiveGeometry {
-    control: OnceLock<PresentationGeometryControl>,
+    control: PresentationGeometryControl,
     stamp: Option<u64>,
     pub(super) single: Option<MemberPlan>,
     pending: HashMap<SubmissionIdentity, PreparedGeometry>,
+}
+
+/// Published state that VI presentation offers from. Only publication and
+/// presentation on the emulation thread touch it, so a retrace sees the same
+/// banks whether or not a raw-DPC batch is executing.
+pub(super) struct CommittedGeometry {
+    control: PresentationGeometryControl,
+    stamp: Option<u64>,
     banks: Vec<PublishedBank>,
+    /// `(key, generation)` of every resident in the backend's color-target
+    /// registry as of the latest publication.
+    residents: Vec<(ColorTargetKey, u64)>,
     last_refusal: Refusal,
     worker_started: bool,
     previous_eligible: bool,
 }
 
+fn requested_scale(
+    control: &PresentationGeometryControl,
+) -> Option<(u64, PresentationGeometryScale)> {
+    let stamp = control.0.stamp.load(Ordering::Acquire);
+    let scale = match stamp & 3 {
+        1 => PresentationGeometryScale::X2,
+        2 => PresentationGeometryScale::X4,
+        _ => return None,
+    };
+    Some((stamp, scale))
+}
+
 impl LiveGeometry {
     pub(super) fn control(&self) -> PresentationGeometryControl {
-        self.control.get_or_init(Default::default).clone()
+        self.control.clone()
     }
     pub(super) fn requested(&self) -> Option<(u64, PresentationGeometryScale)> {
-        let stamp = self.control.get()?.0.stamp.load(Ordering::Acquire);
-        let scale = match stamp & 3 {
-            1 => PresentationGeometryScale::X2,
-            2 => PresentationGeometryScale::X4,
-            _ => return None,
-        };
-        Some((stamp, scale))
+        requested_scale(&self.control)
+    }
+    /// The committed half bound to this preparation's control.
+    pub(super) fn committed(&self) -> CommittedGeometry {
+        CommittedGeometry {
+            control: self.control.clone(),
+            stamp: None,
+            banks: Vec::new(),
+            residents: Vec::new(),
+            last_refusal: Refusal::default(),
+            worker_started: false,
+            previous_eligible: false,
+        }
     }
 }
 
@@ -332,6 +364,8 @@ enum PreparedGeometry {
 struct PublishedBank {
     key: ColorTargetKey,
     generation: u64,
+    /// The registry resident's bytes at `generation`.
+    resident: Arc<Vec<u8>>,
     seed: Arc<Vec<u8>>,
     draws: Arc<Vec<Arc<DrawInputs>>>,
     count: usize,
@@ -406,8 +440,6 @@ impl LiveGeometry {
         if self.stamp != stamp {
             self.single = None;
             self.pending.clear();
-            self.banks.clear();
-            self.last_refusal = Refusal::AwaitingPublishedTarget;
             self.stamp = stamp;
         }
         request
@@ -455,14 +487,43 @@ impl LiveGeometry {
     pub(super) fn pending_count(&self) -> usize {
         self.pending.len()
     }
+}
 
+impl CommittedGeometry {
+    fn sync(&mut self) -> Option<(u64, PresentationGeometryScale)> {
+        let request = requested_scale(&self.control);
+        let stamp = request.map(|(stamp, _)| stamp);
+        if self.stamp != stamp {
+            self.banks.clear();
+            self.last_refusal = Refusal::AwaitingPublishedTarget;
+            self.stamp = stamp;
+        }
+        request
+    }
+
+    fn control(&self) -> PresentationGeometryControl {
+        self.control.clone()
+    }
+
+    /// Mirror the registry's residents after a publication.
+    pub(super) fn set_residents(
+        &mut self,
+        residents: impl IntoIterator<Item = (ColorTargetKey, u64)>,
+    ) {
+        self.residents.clear();
+        self.residents.extend(residents);
+    }
+
+    /// Move `submission`'s prepared member out of `preparation` and fold it
+    /// into the published banks.
     pub(super) fn publish(
         &mut self,
+        preparation: &mut LiveGeometry,
         submission: SubmissionIdentity,
         resident: &ResidentColorTarget,
         writes: &[CompletedWrite],
     ) {
-        if self.sync().is_none() {
+        if preparation.sync().is_none() || self.sync().is_none() {
             return;
         }
         let key = resident.key();
@@ -473,23 +534,25 @@ impl LiveGeometry {
                 || bank.key.range().end() <= key.address().get()
                 || key.range().end() <= bank.key.address().get()
         });
-        let op = self.pending.remove(&submission);
+        let op = preparation.pending.remove(&submission);
         let mut seed_draw = None;
+        let resident_bytes = || Arc::new(resident.device_bytes().device_bytes().to_vec());
         let seed = match &op {
             Some(PreparedGeometry::Fill(planned))
                 if *planned == key && complete_fill(key, writes) =>
             {
-                Some(resident.device_bytes().device_bytes().to_vec())
+                let bytes = resident_bytes();
+                Some((Arc::clone(&bytes), bytes))
             }
             Some(PreparedGeometry::Draw(planned, world, Some(clear), inputs))
                 if *planned == key && complete_fill(key, writes) =>
             {
                 seed_draw = Some((*world, Arc::clone(inputs)));
-                Some(rgba16_clear_seed(key, *clear))
+                Some((Arc::new(rgba16_clear_seed(key, *clear)), resident_bytes()))
             }
             _ => None,
         };
-        if let Some(seed) = seed {
+        if let Some((seed, resident)) = seed {
             self.banks.retain(|bank| bank.key != key);
             if self.banks.len() == super::state::COLOR_TARGET_REGISTRY_CAPACITY {
                 self.banks.remove(0);
@@ -504,7 +567,8 @@ impl LiveGeometry {
             self.banks.push(PublishedBank {
                 key,
                 generation,
-                seed: Arc::new(seed),
+                resident,
+                seed,
                 draws: Arc::new(draws),
                 count,
                 has_world,
@@ -519,6 +583,7 @@ impl LiveGeometry {
                         && bank.count + inputs.triangles.len() <= MAX_FIXTURES
                 }) {
                     bank.generation = generation;
+                    bank.resident = resident_bytes();
                     bank.count += inputs.triangles.len();
                     Arc::make_mut(&mut bank.draws).push(inputs);
                     bank.has_world |= world;
@@ -533,8 +598,12 @@ impl LiveGeometry {
         self.banks.retain(|bank| bank.key != key);
         self.last_refusal = Refusal::UnsupportedTask;
     }
-    pub(super) fn finish_unpublished(&mut self, submission: SubmissionIdentity) {
-        if let Some(op) = self.pending.remove(&submission) {
+    pub(super) fn finish_unpublished(
+        &mut self,
+        preparation: &mut LiveGeometry,
+        submission: SubmissionIdentity,
+    ) {
+        if let Some(op) = preparation.pending.remove(&submission) {
             let key = match op {
                 PreparedGeometry::Fill(key) | PreparedGeometry::Draw(key, ..) => key,
             };
@@ -585,17 +654,6 @@ fn expand_seed(bank: &PublishedGeometry, scale: u32) -> Vec<u8> {
     seed
 }
 
-fn published_bytes_match(
-    resident: &ResidentColorTarget,
-    memory: &fn64_runtime::PhysicalRdramRead<'_>,
-) -> bool {
-    physical_bytes_match(
-        resident.key(),
-        resident.device_bytes().device_bytes(),
-        memory,
-    )
-}
-
 fn physical_bytes_match(
     key: ColorTargetKey,
     bytes: &[u8],
@@ -617,12 +675,11 @@ fn physical_bytes_match(
     }
 }
 
-impl LiveGeometry {
+impl CommittedGeometry {
     fn prepare_field(
         &mut self,
         field: &fn64_render::PresentedPostViField,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
-        registry: Option<&crate::ColorTargetRegistry>,
     ) -> Result<worker::Job, Refusal> {
         let (stamp, scale) = self.sync().ok_or(Refusal::NotRequested)?;
         let vi = field.presentation();
@@ -645,14 +702,10 @@ impl LiveGeometry {
         if !bank.has_world {
             return Err(Refusal::AwaitingPublishedTarget);
         }
-        let resident = registry
-            .and_then(|r| {
-                r.residents().iter().find(|target| {
-                    target.key() == bank.key && target.generation().get() == bank.generation
-                })
-            })
-            .ok_or(Refusal::AwaitingPublishedTarget)?;
-        if !published_bytes_match(resident, memory) {
+        if !self.residents.contains(&(bank.key, bank.generation)) {
+            return Err(Refusal::AwaitingPublishedTarget);
+        }
+        if !physical_bytes_match(bank.key, &bank.resident, memory) {
             return Err(Refusal::GuestFramebufferChanged);
         }
         let geometry = PublishedGeometry {
@@ -674,13 +727,22 @@ impl LiveGeometry {
         })
     }
 
+    /// Offer one post-VI field; `None` when no scale is requested.
     pub(super) fn offer_field(
         &mut self,
         field: &fn64_render::PresentedPostViField,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
-        registry: Option<&crate::ColorTargetRegistry>,
+    ) -> Option<Refusal> {
+        self.sync()?;
+        Some(self.offer_synced_field(field, memory))
+    }
+
+    fn offer_synced_field(
+        &mut self,
+        field: &fn64_render::PresentedPostViField,
+        memory: &fn64_runtime::PhysicalRdramRead<'_>,
     ) -> Refusal {
-        let job = match self.prepare_field(field, memory, registry) {
+        let job = match self.prepare_field(field, memory) {
             Ok(job) => job,
             Err(reason) => {
                 trace::record(
@@ -714,9 +776,7 @@ impl LiveGeometry {
 
 impl Drop for LiveGeometry {
     fn drop(&mut self) {
-        if let Some(control) = self.control.get() {
-            control.0.close()
-        }
+        self.control.0.close()
     }
 }
 
@@ -884,6 +944,75 @@ mod tests {
         assert_eq!(state.requested(), None);
         b.set_scale(Some(PresentationGeometryScale::X2));
         assert_ne!(state.requested().unwrap().0, first.0);
+    }
+
+    /// The concurrent presenter and the idle `present` run one committed
+    /// scanout: same pixels and the same geometry refusal for one request,
+    /// with a scale requested and with none.
+    #[test]
+    fn concurrent_and_idle_presentation_share_committed_geometry() {
+        use fn64_render::{
+            ConcurrentViPresentation, PresentRequest, PresentedPostViFieldAvailability,
+            RenderBackend,
+        };
+        let (mut backend, _session) = WgpuBackend::try_new().unwrap();
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        let presenter = backend
+            .concurrent_vi_presenter()
+            .expect("wgpu provides one");
+        let control = backend.presentation_geometry_control();
+        let (origin, width, height) = (0x2000u32, 8u32, 4u32);
+        let mut storage = vec![0u8; 0x80_0000];
+        for i in 0..(width * height * 2) as usize {
+            storage[(origin as usize + i) ^ 3] = (i as u8).wrapping_mul(29).wrapping_add(3);
+        }
+        let mut words = [0u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+        words[0] = 2 | (3 << 8);
+        words[1] = origin;
+        words[2] = width;
+        words[9] = width;
+        words[10] = height * 2;
+        words[12] = u32::from(fn64_render::ViScaleAxis::ONE);
+        words[13] = u32::from(fn64_render::ViScaleAxis::ONE);
+        let vi = fn64_render::ViPresentation {
+            blanked: false,
+            fade: None,
+            repeat_line: false,
+            scanout: fn64_render::ViScanoutState::Registers(
+                fn64_render::ViScanoutRegisters::from_words(words),
+            ),
+            noise_seed: 7,
+        };
+        let request =
+            || PresentRequest::live(vi, fn64_runtime::PhysicalRdramRead::from_storage(&storage));
+        for scale in [None, Some(PresentationGeometryScale::X4)] {
+            control.set_scale(scale);
+            backend.present(request()).unwrap();
+            let PresentedPostViFieldAvailability::Ready(idle) =
+                backend.take_presented_post_vi_field()
+            else {
+                panic!("idle present delivers a post-VI field")
+            };
+            let ConcurrentViPresentation::Presented {
+                post_vi: PresentedPostViFieldAvailability::Ready(concurrent),
+                ..
+            } = presenter.present_concurrent(request()).unwrap()
+            else {
+                panic!("concurrent present delivers a post-VI field")
+            };
+            assert_eq!(concurrent.rgba8(), idle.rgba8());
+            assert_eq!(concurrent.presentation(), idle.presentation());
+            assert_eq!(
+                concurrent.presentation_geometry().err(),
+                idle.presentation_geometry().err()
+            );
+            if scale.is_some() {
+                assert_eq!(
+                    idle.presentation_geometry().err(),
+                    Some(Refusal::AwaitingPublishedTarget)
+                );
+            }
+        }
     }
 
     #[test]

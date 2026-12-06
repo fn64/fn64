@@ -57,7 +57,10 @@ use std::{
     sync::Arc,
 };
 
-pub use backend::{FullBackend, RawDpcBackend, RenderBackend, SettingsSink};
+pub use backend::{
+    ConcurrentViPresentation, ConcurrentViPresenter, FullBackend, RawDpcBackend, RenderBackend,
+    SettingsSink,
+};
 pub use fn64_render_ir as ir;
 pub use geometry_task_inspection::{
     inspect_geometry_task, GeometryTaskInspection, GeometryTaskInspectionPolicy,

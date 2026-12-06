@@ -538,7 +538,12 @@ def window_metrics(text, scale, errors, diagnostic_modes=None):
     final_audio = integers(unique(r"^\[fn64-audio-playback\] phase=final .*?$"))
     audio_keys = ("swap", "callbacks", "underrun_sample_slots", "dropped_sample_slots", "stream_hz")
     if all(k in final_audio for k in audio_keys) and final_audio["stream_hz"] > 0:
-        require(final_audio["swap"] == len(swaps), "audio report does not cover the final guest swap")
+        # `len(swaps)` counts pumps that swapped (>=1 swap); `vi_swap_count()`
+        # counts total `osViSwapBuffer` calls, which can exceed `len(swaps)` by
+        # a few when two swaps occur within one pump during boot/transitions.
+        require(final_audio["swap"] >= len(swaps)
+                and final_audio["swap"] - observed.get("vi_swap", -1000) < 60,
+                "audio report does not cover the final guest swap")
         require(final_audio["stream_hz"] == audio["stream_hz"]
                 and final_audio["swap"] >= observed.get("vi_swap", 0)
                 and all(observed.get(k) is not None and final_audio[k] >= observed[k]

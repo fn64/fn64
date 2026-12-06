@@ -185,6 +185,19 @@ pub trait RenderBackend {
         PresentedPostViFieldAvailability::Unsupported
     }
 
+    /// A presenter that scans out committed fields while this backend is
+    /// owned by an outstanding raw-DPC worker. `None` (the default) means a
+    /// retrace that finds the backend busy keeps the previous field.
+    ///
+    /// A provider must serve exactly the committed state [`Self::present`]
+    /// serves, and share its implementation: committed state changes only
+    /// through publication and presentation on the emulation thread, never
+    /// during raw-DPC execution, so host worker speed cannot reach what a
+    /// retrace presents.
+    fn concurrent_vi_presenter(&self) -> Option<std::sync::Arc<dyn ConcurrentViPresenter>> {
+        None
+    }
+
     /// Return the most recent completed renderer image for fixed-cycle
     /// release evidence. Ordinary rendering does not require this opt-in
     /// capability; asking a backend that cannot prove a typed capture is a
@@ -267,6 +280,29 @@ pub trait RenderBackend {
     /// callers are expected to consult this before dispatch too, but
     /// `process_task` is the enforced boundary, not this advisory list.
     fn supported_ucodes(&self) -> &[UcodeId];
+}
+
+/// Result of one [`ConcurrentViPresenter::present_concurrent`] retrace.
+pub enum ConcurrentViPresentation {
+    /// The committed field was scanned out. Exactly as after an idle
+    /// [`RenderBackend::present`], at most one stage is `Ready`.
+    Presented {
+        source: PresentedSourceFieldAvailability,
+        post_vi: PresentedPostViFieldAvailability,
+    },
+    /// The selected delivery stage retains its field on the backend itself,
+    /// which the worker owns, so this retrace keeps the previous field.
+    Declined,
+}
+
+/// VI scanout of committed state, callable while the backend that created it
+/// executes a raw-DPC batch on another thread. See
+/// [`RenderBackend::concurrent_vi_presenter`] for the provider contract.
+pub trait ConcurrentViPresenter: Send + Sync {
+    fn present_concurrent(
+        &self,
+        request: PresentRequest<'_>,
+    ) -> Result<ConcurrentViPresentation, RenderError>;
 }
 
 /// The complete backend surface: everything a registered renderer must

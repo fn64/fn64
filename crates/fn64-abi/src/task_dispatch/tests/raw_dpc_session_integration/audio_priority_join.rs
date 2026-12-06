@@ -58,6 +58,9 @@ struct GatedRawDpcBackend {
     /// Physical TMEM bytes `0..PUBLISHED_TMEM_LEN` after each publication,
     /// so a sibling test can compare render output across a threaded join.
     published_tmem: std::sync::Arc<std::sync::Mutex<Vec<Vec<Option<u8>>>>>,
+    /// Forward the real backend's concurrent VI presenter. Off by default so
+    /// the older tests keep exercising the no-presenter path.
+    forward_concurrent_vi: bool,
 }
 
 /// TMEM prefix recorded by [`GatedRawDpcBackend::publish_raw_dpc`].
@@ -109,6 +112,14 @@ impl fn64_render::RenderBackend for GatedRawDpcBackend {
 
     fn take_presented_post_vi_field(&mut self) -> fn64_render::PresentedPostViFieldAvailability {
         self.inner.take_presented_post_vi_field()
+    }
+
+    fn concurrent_vi_presenter(
+        &self,
+    ) -> Option<std::sync::Arc<dyn fn64_render::ConcurrentViPresenter>> {
+        self.forward_concurrent_vi
+            .then(|| self.inner.concurrent_vi_presenter())
+            .flatten()
     }
 
     fn resize(&mut self, w: u32, h: u32) {
@@ -255,6 +266,21 @@ pub(super) struct GateHandles {
 /// schedules no retirement), which is why none of these tests uses
 /// `set_render_backend`.
 pub(super) fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
+    register_gated_threaded_backend_with(rdram_len, GatedDelivery::Source, false)
+}
+
+/// Which presented stage a gated registration selects.
+#[derive(Clone, Copy, Debug)]
+enum GatedDelivery {
+    Source,
+    PostVi,
+}
+
+fn register_gated_threaded_backend_with(
+    rdram_len: usize,
+    delivery: GatedDelivery,
+    forward_concurrent_vi: bool,
+) -> GateHandles {
     let (mut inner, session) =
         fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
     let _ = inner.create(&fn64_render::RenderConfig {
@@ -268,7 +294,12 @@ pub(super) fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
     // Ready/Unsupported branch) but there would be no pixels to digest, and
     // "the previous field is re-presented" would be an assertion about a
     // counter instead of about an image.
-    inner.enable_presented_source_field_delivery();
+    match delivery {
+        GatedDelivery::Source => inner.enable_presented_source_field_delivery(),
+        GatedDelivery::PostVi => inner
+            .enable_presented_post_vi_field_delivery()
+            .expect("WgpuBackend provides post-VI delivery"),
+    }
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
     let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
@@ -280,6 +311,7 @@ pub(super) fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
             release: release_rx,
             finished: finished_tx,
             published_tmem: std::sync::Arc::clone(&published_tmem),
+            forward_concurrent_vi,
         }),
         rdram_len,
     );
@@ -502,7 +534,11 @@ const VI_INTERVAL: u64 = 60_000;
 
 /// **A real VI edge before the retirement deadline re-presents the previous
 /// field without joining, while the worker provably cannot reply.** Then the
-/// batch retires exactly at its deadline, on the guest clock.
+/// batch retires exactly at its deadline, on the guest clock. This is the
+/// fallback for a backend without a concurrent VI presenter (the gated
+/// wrapper withholds the real one here); see
+/// `vi_edge_presents_committed_front_buffer_while_worker_is_blocked` for the
+/// presenter path.
 #[test]
 fn a_vi_edge_before_the_retirement_deadline_presents_the_previous_field_without_joining() {
     crate::load_rom(Vec::new());
@@ -571,6 +607,217 @@ fn a_vi_edge_before_the_retirement_deadline_presents_the_previous_field_without_
         "the field around the skipped retrace is byte-identical"
     );
     teardown_gated();
+}
+
+/// The front buffer a double-buffered guest swapped VI_ORIGIN to while its
+/// next frame renders elsewhere. Far from the fill target and the texture
+/// source, and written by the guest CPU, so it is committed RDRAM.
+const FRONT_BUFFER_ADDR: u32 = 0x10_0000;
+
+fn write_front_buffer(rdram: &mut [u8]) -> Vec<u8> {
+    let pattern: Vec<u8> = (0..FILL_TARGET_BYTES)
+        .map(|offset| (offset as u8).wrapping_mul(13).wrapping_add(0x21))
+        .collect();
+    fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
+        fn64_runtime::RdramAddr::from_offset(FRONT_BUFFER_ADDR),
+        &pattern,
+    );
+    pattern
+}
+
+/// Latch the replicate-AA scanout of `origin` into the device's live VI
+/// registers through the guest's own MMIO writes, so the next retrace
+/// presents it. The sync/interrupt registers stay untouched: they would
+/// reschedule the armed VI edge.
+fn program_live_vi(origin: u32) {
+    let presentation = ntsc_replicate_presentation(
+        origin,
+        FILL_TARGET_WIDTH,
+        FILL_TARGET_WIDTH,
+        FILL_TARGET_HEIGHT,
+    );
+    let words = presentation
+        .scanout
+        .registers()
+        .expect("replicate presentation carries live registers")
+        .words();
+    for index in [0usize, 1, 2, 9, 10, 12, 13] {
+        let addr = fn64_runtime::MmioAddr::new(0xA440_0000 + 4 * index as u32);
+        let effect = with_host(|host| host.device_fabric.write_mmio(addr, words[index]))
+            .expect("a VI scanout register write is accepted");
+        drop(effect);
+    }
+}
+
+/// One retrace's delivered pixels and identity, for either stage.
+struct Delivered {
+    generation: u64,
+    origin: u32,
+    presentation: fn64_render::ViPresentation,
+    rgba: Vec<u8>,
+}
+
+fn take_delivered(delivery: GatedDelivery) -> Option<Delivered> {
+    match delivery {
+        GatedDelivery::Source => {
+            assert!(
+                crate::take_presented_post_vi_field().is_none_or(|d| matches!(
+                    d,
+                    crate::vi::PresentedPostViFieldDelivery::Unsupported { .. }
+                )),
+                "source delivery mints no ready post-VI field"
+            );
+            let delivered = crate::take_presented_source_field()?;
+            let generation = delivered.generation().get();
+            let crate::vi::PresentedSourceFieldDelivery::Ready { field, .. } = delivered else {
+                panic!("source delivery must be ready")
+            };
+            Some(Delivered {
+                generation,
+                origin: field.origin(),
+                presentation: field.presentation(),
+                rgba: field.rgba8().to_vec(),
+            })
+        }
+        GatedDelivery::PostVi => {
+            assert!(
+                crate::take_presented_source_field().is_none_or(|d| matches!(
+                    d,
+                    crate::vi::PresentedSourceFieldDelivery::Unsupported { .. }
+                )),
+                "post-VI delivery mints no ready source field"
+            );
+            let delivered = crate::take_presented_post_vi_field()?;
+            let generation = delivered.generation().get();
+            let crate::vi::PresentedPostViFieldDelivery::Ready { field, .. } = delivered else {
+                panic!("post-VI delivery must be ready")
+            };
+            let presentation = field.presentation();
+            Some(Delivered {
+                generation,
+                origin: presentation
+                    .scanout
+                    .registers()
+                    .expect("live presentation retains registers")
+                    .origin(),
+                presentation,
+                rgba: field.rgba8().to_vec(),
+            })
+        }
+    }
+}
+
+fn present_idle(presentation: fn64_render::ViPresentation, delivery: GatedDelivery) -> Delivered {
+    assert!(!crate::task_dispatch::async_lle_render_pending());
+    crate::task_dispatch::present_render_backend(
+        presentation,
+        fn64_runtime::EmulatedInstant::new(presentation.noise_seed),
+    );
+    take_delivered(delivery).expect("an idle retrace delivers a field")
+}
+
+/// **A VI edge while a back-buffer batch is blocked on `fn64-rdp` scans out
+/// the committed front buffer.** The worker is held inside
+/// `execute_raw_dpc_task_batch` for the whole retrace, so the field cannot
+/// have come from joining it; the retrace neither waits on nor releases it.
+/// After the batch retires, an idle retrace of the same presentation is
+/// byte-identical, because both paths run the same committed scanout.
+fn vi_edge_presents_committed_front_buffer_while_worker_is_blocked(delivery: GatedDelivery) {
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend_with(rdram.len(), delivery, true);
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    poison_fill_target(&mut rdram);
+    let previous = present_idle(
+        ntsc_replicate_presentation(
+            FILL_TARGET_ADDR,
+            FILL_TARGET_WIDTH,
+            FILL_TARGET_WIDTH,
+            FILL_TARGET_HEIGHT,
+        ),
+        delivery,
+    );
+    assert_eq!(previous.origin, FILL_TARGET_ADDR);
+
+    let front = write_front_buffer(&mut rdram);
+    program_live_vi(FRONT_BUFFER_ADDR);
+    let armed_at = device_now();
+    crate::vi::arm_vi_retrace(VI_INTERVAL);
+    let vi_edge = with_host(|host| host.device_fabric.next_deadline())
+        .expect("an armed VI schedules its first edge")
+        .get();
+    let concurrent_before = crate::concurrent_vi_presentations();
+    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    assert_eq!(parked.handoff_at, armed_at);
+    assert!(vi_edge < parked.deadline);
+
+    let forbidden = forbid_blocking_join("concurrent VI presentation");
+    let advance = crate::advance_virtual_time(vi_edge);
+    forbidden.disarm();
+    assert_eq!(advance.vi_retrace_ticks(), 1, "the VI edge really fired");
+    assert!(crate::task_dispatch::async_lle_render_pending());
+    assert!(
+        matches!(
+            gate.finished.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "the worker is still blocked before its batch body: the retrace neither joined nor \
+         released it"
+    );
+    // Both counters are process-wide and sibling tests run in parallel, so
+    // the thread-local delivery below is the evidence that this retrace
+    // presented rather than skipped; the counter is only monotone here.
+    assert!(crate::concurrent_vi_presentations() > concurrent_before);
+    assert!(crate::last_render_error().is_none());
+    let concurrent = take_delivered(delivery)
+        .expect("the retrace delivers the committed front buffer instead of skipping");
+    assert!(concurrent.generation > previous.generation);
+    assert_eq!(concurrent.origin, FRONT_BUFFER_ADDR);
+    assert_eq!(concurrent.presentation.noise_seed, vi_edge);
+    assert_eq!(
+        concurrent.rgba.len(),
+        (FILL_TARGET_WIDTH * FILL_TARGET_HEIGHT * 4) as usize
+    );
+    assert_ne!(concurrent.rgba, previous.rgba);
+    if let GatedDelivery::Source = delivery {
+        let expected: Vec<u8> = front
+            .chunks_exact(2)
+            .flat_map(|px| {
+                fn64_render::presented_rgba5551_to_rgba8888(u16::from_be_bytes([px[0], px[1]]))
+            })
+            .collect();
+        assert_eq!(concurrent.rgba, expected, "the front buffer's own pixels");
+    }
+
+    gate.release
+        .send(())
+        .expect("releasing the gated raw-DPC worker");
+    wait_for_batch_body(&gate);
+    let advance = crate::advance_virtual_time(parked.deadline);
+    assert_eq!(advance.vi_retrace_ticks(), 0);
+    assert!(!crate::task_dispatch::async_lle_render_pending());
+    assert!(dp_pending(), "DP retires exactly at the workload deadline");
+
+    let idle = present_idle(concurrent.presentation, delivery);
+    assert_eq!(idle.origin, FRONT_BUFFER_ADDR);
+    assert_eq!(
+        idle.rgba, concurrent.rgba,
+        "idle and concurrent retraces of one presentation are byte-identical"
+    );
+    teardown_gated();
+}
+
+#[test]
+fn a_vi_edge_during_a_blocked_batch_presents_the_committed_front_buffer_source_field() {
+    vi_edge_presents_committed_front_buffer_while_worker_is_blocked(GatedDelivery::Source);
+}
+
+#[test]
+fn a_vi_edge_during_a_blocked_batch_presents_the_committed_front_buffer_post_vi_field() {
+    vi_edge_presents_committed_front_buffer_while_worker_is_blocked(GatedDelivery::PostVi);
 }
 
 /// `sw $rt, offset($0)`.

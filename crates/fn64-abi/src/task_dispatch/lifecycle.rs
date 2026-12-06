@@ -222,6 +222,9 @@ pub(crate) struct ThreadedRenderBackend {
     in_flight: bool,
     deferred_non_rdp_writes: Vec<fn64_render::NonRdpWrite16>,
     deferred_write_disposition: fn64_render::NonRdpWrite16Disposition,
+    /// Captured once at registration. Delivery selection made later lives in
+    /// the presenter's shared committed state, so it needs no refresh.
+    concurrent_vi_presenter: Option<std::sync::Arc<dyn fn64_render::ConcurrentViPresenter>>,
 }
 
 impl ThreadedRenderBackend {
@@ -229,6 +232,7 @@ impl ThreadedRenderBackend {
         let deferred_write_disposition = backend
             .deferred_non_rdp_write16_disposition()
             .expect("a threaded renderer must declare deferred non-RDP write behavior");
+        let concurrent_vi_presenter = backend.concurrent_vi_presenter();
         let (command_tx, command_rx) = std::sync::mpsc::sync_channel(1);
         let (completion_tx, completion_rx) = std::sync::mpsc::sync_channel(1);
         let completion_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -324,6 +328,7 @@ impl ThreadedRenderBackend {
             in_flight: false,
             deferred_non_rdp_writes: Vec::new(),
             deferred_write_disposition,
+            concurrent_vi_presenter,
         }
     }
 
@@ -352,7 +357,9 @@ impl ThreadedRenderBackend {
         // Exact interleaving: one command owns the backend until its matching
         // completion is received. The emulation thread may only queue ordered
         // non-RDP writes meanwhile; it cannot submit a successor, publish, or
-        // present through that backend. Reusing the host thread changes no
+        // present through that backend. A retrace meanwhile presents only
+        // through the backend's separate concurrent presenter, whose state the
+        // worker never touches. Reusing the host thread changes no
         // guest/device ordering and cannot let batch N+1 overtake batch N.
         self.in_flight = true;
         // `PHASE_TIMING` is thread-local, so carry the emulation thread's
@@ -604,6 +611,17 @@ impl RegisteredRenderBackend {
         match self {
             Self::Local(backend) => backend.observe_non_rdp_write16(write),
             Self::Threaded(backend) => backend.observe_non_rdp_write16(write),
+        }
+    }
+
+    /// The presenter that scans out committed fields while a raw-DPC worker
+    /// owns the backend. A local backend never has a worker.
+    pub(crate) fn concurrent_vi_presenter(
+        &self,
+    ) -> Option<&dyn fn64_render::ConcurrentViPresenter> {
+        match self {
+            Self::Local(_) => None,
+            Self::Threaded(backend) => backend.concurrent_vi_presenter.as_deref(),
         }
     }
 
@@ -1315,8 +1333,9 @@ pub fn rdp_deadline_stall_stats() -> (u64, u64) {
     )
 }
 
-/// VI retraces that re-presented the previous field because a raw-DPC batch
-/// was still before its retirement deadline. Monotonic diagnostic counter.
+/// VI retraces that kept the previous field because a raw-DPC batch was still
+/// before its retirement deadline and the backend offered no concurrent
+/// presenter (or declined its delivery stage). Monotonic diagnostic counter.
 static VI_JOIN_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Name retained for heartbeat/parser compatibility; counts retraces that
@@ -1327,6 +1346,19 @@ pub fn audio_priority_vi_join_skips() -> u64 {
 
 pub(crate) fn note_vi_join_skip() {
     VI_JOIN_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// VI retraces that scanned out committed RDRAM through the backend's
+/// concurrent presenter while a raw-DPC batch was before its retirement
+/// deadline. Monotonic diagnostic counter.
+static VI_CONCURRENT_PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn concurrent_vi_presentations() -> u64 {
+    VI_CONCURRENT_PRESENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn note_concurrent_vi_presentation() {
+    VI_CONCURRENT_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Task 6.2 Step 1: classify the join about to happen, without disturbing it.
