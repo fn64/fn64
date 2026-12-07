@@ -63,7 +63,7 @@ supply a real memory coverage value (node 2, out of scope) -- must be
 rejected before GPU submission, not silently substituted
 ```
 
-`crates/fn64-render-wgpu/src/targets/triangle_pipeline.rs:282`.
+[Coverage refusal at `746b917f`](https://github.com/fn64/fn64/blob/746b917fa7d84cb6106ae010700068c28cf04867/crates/fn64-render-wgpu/src/targets/triangle_pipeline.rs#L280-L284).
 
 Three facts locate that refusal precisely.
 

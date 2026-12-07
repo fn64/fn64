@@ -198,7 +198,7 @@ adopt them.
 #### Landed and directly useful
 
 - **A prewarmed pipeline at construction.**
-  `crates/fn64-render-wgpu/src/targets/triangle_pipeline.rs:699-1016`:
+  In the [pipeline at `5706021a`](https://github.com/fn64/fn64/blob/5706021a395cf085fd0766ed05f8ec6362879d17/crates/fn64-render-wgpu/src/targets/triangle_pipeline.rs#L699-L1016),
   `UninitializedTrianglePipeline::request()` creates the shader modules
   (`:749,754`), ten fixed buffers (`:759-813`), the bind-group layout (`:819`),
   a prewarm bind group (`:954`, labelled `fn64-triangle-pipeline-prewarm-bind-group`),

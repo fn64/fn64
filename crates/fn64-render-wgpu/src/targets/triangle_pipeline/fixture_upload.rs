@@ -17,7 +17,17 @@
 
 use std::collections::HashMap;
 
-use super::*;
+use super::device::GpuDevice;
+use super::params::{
+    fragment_alpha_compare_params_bytes, fragment_blend_params_bytes,
+    fragment_combine_params_bytes, fragment_coverage_params_bytes, fragment_material_params_bytes,
+    raster_params_bytes, ALPHA_COMPARE_PARAMS_BYTES, BLEND_PARAMS_BYTES, COMBINE_PARAMS_BYTES,
+    COVERAGE_PARAMS_BYTES, MATERIAL_PARAMS_BYTES, RASTER_PARAMS_BYTES, TMEM_BYTES_BUFFER_SIZE,
+    TMEM_VALIDITY_BUFFER_SIZE,
+};
+use super::presentation::rect_presentation_uv_bounds;
+use super::{RasterVertex, TriangleFixture};
+use crate::tmem::{TmemGpuProjection, TILE_BINDING_PARAMS_BYTES};
 
 pub(super) const DRAWS_PER_PAGE: usize = 128;
 pub(super) const TMEM_ENTRY_LIFETIME_FIELDS: u64 = 8;
@@ -294,12 +304,13 @@ impl FixtureUpload {
     pub(super) fn upload(
         &mut self,
         layout: &FixtureLayout,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        gpu: &GpuDevice,
         fixtures: &[TriangleFixture],
         row_stride_words: u32,
         allow_sprite_filter: bool,
     ) {
+        let device = &gpu.device;
+        let queue = &gpu.queue;
         self.pool.begin_field();
         let mut previous: Option<(&TmemGpuProjection, u32)> = None;
         for (i, draws) in fixtures.chunks(DRAWS_PER_PAGE).enumerate() {

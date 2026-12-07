@@ -278,7 +278,7 @@ Two corrections to the standing summary, both in the port's favor:
    admitted by expansion into two triangles (`TriangleSource::TextureRectangle`,
    `crates/fn64-render/src/render_ir/production/commands.rs:332`). Depth testing is real
    fixed-function GPU state, four pipeline variants selected per draw from
-   `OtherMode` (`crates/fn64-render-wgpu/src/targets/triangle_pipeline.rs:38-46`).
+   `OtherMode`. [Triangle pipeline at `25556ecc`](https://github.com/fn64/fn64/blob/25556eccab2852d82449c0f47a779dce30ef8ab6/crates/fn64-render-wgpu/src/targets/triangle_pipeline.rs#L38-L46).
 2. The capability enum value `TransactionalTmemFillFullSyncSiteOnly`
    (`production.rs:1316`) therefore *understates* the decoder. The enum is a
    coarse label, not the admitted set.

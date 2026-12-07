@@ -1,8 +1,30 @@
-use super::*;
+use super::compute::{
+    for_each_compute_dispatch_word, reconstruct_compute_color_checkpoints,
+    validate_compute_color_checkpoints,
+};
+use super::device::DEPTH_STENCIL_VARIANTS;
+use super::params::{
+    bytemuck_f32x4, fragment_alpha_compare_params_bytes, fragment_blend_params_bytes,
+    fragment_combine_params_bytes, fragment_coverage_params_bytes, fragment_material_params_bytes,
+    raster_params_bytes, validate_triangle_extent, ALPHA_COMPARE_PARAMS_BYTES, COMBINE_PARAMS_BYTES,
+    COVERAGE_PARAMS_BYTES, MATERIAL_PARAMS_BYTES, RASTER_PARAMS_BYTES,
+};
+use super::presentation::RectPresentationBounds;
+use super::submit::{framebuffer_snapshot_bounds, split_fixture_runs};
+#[cfg(feature = "host-gpu-tests")]
+use super::GeometrySpanSeed;
+use super::{
+    depth_pipeline_index, fixed_fixture_other_mode, ComputeCoverageTriangle,
+    ComputeHotColorDispatch, RasterVertex, ResolvedFragmentBlendParams, TriangleFixture,
+    TrianglePipelineError, TriangleRasterParams, TriangleTargetExtent,
+};
 use crate::combiner::{run_one_cycle, CombinerInputs};
 use crate::depth_strict_less::{
     strict_less_depth_test, StrictLessDepthOutcome, StrictLessDepthSample,
 };
+use crate::state::{Color4, PrimColor};
+use crate::tmem::{TileBindingParams, TmemGpuProjection};
+use crate::CombineParams;
 
 // Fixed fixture (port card §3/§6): one triangle covering a known pixel
 // subset of an 8x8 target. Vertices are chosen in RDP screen-pixel space
@@ -2030,7 +2052,17 @@ fn an_enabled_tlut_tile_in_the_high_half_wraps_on_both_lanes() {
 
 #[cfg(feature = "host-gpu-tests")]
 mod host_gpu_tests {
+    use super::super::fixture_upload::{DRAWS_PER_PAGE, TMEM_ENTRY_LIFETIME_FIELDS};
+    use super::super::presentation::rect_presentation_uv_bounds;
+    use super::super::readback::{map_and_read, strip_row_padding};
+    use super::super::{
+        ComputeRasterSample, TriangleDrawOutput, TrianglePipelineDeviceOutcome,
+        TrianglePipelineRenderer, UninitializedTrianglePipeline, TMEM_SAMPLE_STATUS_INVALID_BYTE,
+        TMEM_SAMPLE_STATUS_OK, TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT,
+    };
     use super::*;
+    use crate::state::OtherMode;
+    use crate::HeadlessBackend;
     use std::future::Future;
     use std::pin::pin;
     use std::sync::Arc;
@@ -2246,7 +2278,7 @@ mod host_gpu_tests {
         cases.dedup();
 
         let renderer = tlut_renderer();
-        let device = &renderer.device;
+        let device = renderer.device();
         let mut source = crate::shader_manifest::compute_triangle_color_wgsl();
         source.push_str(
             r#"
@@ -2304,7 +2336,7 @@ mod host_gpu_tests {
             pass.dispatch_workgroups((cases.len() as u32).div_ceil(64), 1, 1);
         }
         encoder.copy_buffer_to_buffer(&buffer, 0, &readback, 0, buffer.size());
-        renderer.queue.submit([encoder.finish()]);
+        renderer.queue().submit([encoder.finish()]);
         let output = map_and_read(device, &readback).unwrap();
         for (&(n, w), row) in cases.iter().zip(output.chunks_exact(12)) {
             let expected = crate::raw_dpc::triangle_span::texture_coordinates_s10_5(
@@ -2450,7 +2482,7 @@ mod host_gpu_tests {
             .map(ComputeCoverageTriangle::from_raw)
             .collect();
         for triangle in &mut device_triangles {
-            triangle.planes = oracle_planes.map(ComputeAttributePlane::from);
+            triangle.set_test_attribute_planes(oracle_planes);
         }
         let mut expected = Vec::new();
         for triangle in &raw {
@@ -5603,7 +5635,7 @@ mod host_gpu_tests {
             let native_out = renderer
                 .submit_triangle(overflow_1x)
                 .unwrap()
-                .read_attachments()
+                .complete()
                 .unwrap();
             let native_px = &native_out.color_rgba8[(1 * 8 + 1) * 4..(1 * 8 + 2) * 4];
             assert!(

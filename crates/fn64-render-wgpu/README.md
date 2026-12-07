@@ -2,7 +2,7 @@
 
 `fn64-render-wgpu` implements the Rust raw-DPC renderer, with CPU raster
 execution and admitted task-scoped compute batches. The diagnostic GPU
-triangle pipeline lives in [`targets/triangle_pipeline.rs`](src/targets/triangle_pipeline.rs).
+triangle pipeline lives in [`targets/triangle_pipeline/`](src/targets/triangle_pipeline/mod.rs).
 Production VI scanout lives in [`vi_scanout.rs`](src/vi_scanout.rs). These paths
 superseded the retired M3 synthetic device, native fill, and VI fixtures.
 Host-GPU tests run under `--features host-gpu-tests` (for example via
@@ -814,7 +814,7 @@ should extend this fixture to cover `Clamp`/`Wrap` with a real GPU-sourced
 `memory` value at that time; until then, treat `Clamp`/`Wrap` as
 "implemented but GPU-unvalidated," not "missing."
 
-**Nonclaims.** This slice does not touch `targets/triangle_pipeline.rs`,
+**Nonclaims.** This slice does not touch `targets/triangle_pipeline/`,
 `shaders/triangle_pipeline_{fragment,vertex}.wgsl`, or `production.rs` — no
 triangle drawn through the real production pipeline has its coverage
 computed or written by this slice, and no bind-group/uniform layout for the
@@ -1827,7 +1827,7 @@ harness ran 10 consecutive times from a clean process each time on this
 crate's certified M2.2 Metal adapter (`Apple M5 Pro`), all passing, with no
 `NoAdapter` fallback observed.
 
-**Nonclaims.** This slice does not touch `targets/triangle_pipeline.rs`,
+**Nonclaims.** This slice does not touch `targets/triangle_pipeline/`,
 `shaders/triangle_pipeline_{fragment,vertex}.wgsl`, or `production.rs` — no
 triangle drawn through the real production pipeline is alpha-compare-gated
 by this slice, and no bind-group/uniform layout for `threshold_alpha`,
@@ -1905,7 +1905,7 @@ byte to a larger type; a same-width parallel bitmap instead mirrors this
 crate's own CPU-side `valid: Box<[bool; TMEM_LEN]>` shadow array one-for-one
 at 1/32 the size a per-byte `u32` flag array would cost.
 
-**Bind-group extension** (`targets/triangle_pipeline.rs`): bindings 2/3
+**Bind-group extension** (`targets/triangle_pipeline/device.rs`): bindings 2/3
 (read-only storage buffers, `tmem_bytes: array<u32, 1024>`/
 `tmem_validity_words: array<u32, 128>`, matching the former standalone
 decode/filter fixtures' storage-buffer
@@ -2115,7 +2115,7 @@ treating C as an unconditional reference the same as A/B/D would report
 exact bug.
 
 **Wiring.** The predicate is host-serialized into the 48-byte
-`FragmentCombineParams` uniform (`targets/triangle_pipeline.rs`'s
+`FragmentCombineParams` uniform (`targets/triangle_pipeline/params.rs`'s
 `fragment_combine_params_bytes`, no new binding): bytes 0..8 unchanged
 (`low`/`high`, the raw `SetCombine` wire split), bytes 8..12 the
 predicate's result as a `u32` (`texture_referenced`), bytes 12..16
@@ -2275,7 +2275,7 @@ combiner's own alpha unmodified, exactly as before this slice.
 
 **Loud rejection, not silent substitution.** `CoverageDestination::Save`
 always, and `Clamp`/`Wrap` whenever `image_read_enabled` is set, panic in
-`targets/triangle_pipeline.rs`'s `fragment_coverage_params_bytes` before GPU
+`targets/triangle_pipeline/params.rs`'s `fragment_coverage_params_bytes` before GPU
 submission — this pipeline has no framebuffer-read mechanism to supply the
 real `memory: Coverage` value those paths need, so a value can never be
 honestly synthesized. This is the pipeline's own submission-boundary
@@ -2407,7 +2407,7 @@ each triangle's position in the sealed plan. `MissingTriangleDrawState`
 names the triangle index and the missing register when the walk has neither
 an in-packet write nor a durable value for `OtherMode` or `CombineParams`.
 
-**`targets/triangle_pipeline.rs`** gains `TrianglePipelineRenderer::
+**`targets/triangle_pipeline/submit.rs`** gains `TrianglePipelineRenderer::
 submit_admitted_triangle` — a thin function accepting real retrieved
 vertices/`OtherMode`/`CombineParams` plus caller-supplied
 `raster_params`/`extent` and forwarding into the existing `submit_triangle`
@@ -2471,7 +2471,7 @@ mirroring `env_color`/`prim_color`'s existing unconditional
 command-time-snapshot pattern exactly — no second register-tracking shape
 invented.
 
-**Typed host-side parameter object.** `targets/triangle_pipeline.rs` adds
+**Typed host-side parameter object.** `targets/triangle_pipeline/params.rs` adds
 `ResolvedFragmentBlendParams` (cycle count, both cycles' four selectors as
 `crate::blend`'s own closed enums, `blend_color`/`fog_color`) and
 `fragment_blend_params_bytes`, an 80-byte fixed serialization matching the
