@@ -198,7 +198,10 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     while cursor < pif_ram.len() {
         let tx_size = pif_ram[cursor];
         match tx_size {
-            0x00 => {
+            // `0x00` and `0x80` (skip bit with zero TX length) skip this
+            // Joybus channel without consuming an RX length byte (n64brew
+            // PIF-NUS Joybus frame format).
+            0x00 | 0x80 => {
                 port += 1;
                 cursor += 1;
                 continue;
@@ -219,6 +222,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
             cursor + 2 < pif_ram.len(),
             "SI PIF command header at {cursor:#x} exceeds 64-byte PIF RAM"
         );
+        let raw_tx = tx_size;
         let tx_size = tx_size & 0x3F;
         let rx_size = pif_ram[cursor + 1] & 0x3F;
         pif_ram[cursor + 1] = rx_size;
@@ -227,7 +231,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
         let next = rx_off + rx_size as usize;
         assert!(
             next <= pif_ram.len(),
-            "SI PIF command at {cursor:#x} overruns PIF RAM: tx={tx_size} rx={rx_size}"
+            "SI PIF command at {cursor:#x} overruns PIF RAM: raw_tx={raw_tx:#04x} tx={tx_size} rx={rx_size} pif_ram={pif_ram:02x?}"
         );
         match command {
             0x00 | 0xFF if port < EEPROM_CHANNEL => {
@@ -659,7 +663,7 @@ pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut Reco
 /// protocol (`osContStartQuery`'s `0x01,0x03` 3-byte-tx-then-3-byte-rx
 /// status-query shape, `osContStartReadData`'s 1-byte-tx/4-byte-rx
 /// read-data shape). This function walks channels 0-3 in that documented
-/// format when the DRAM-to-PIF DMA reaches its deadline. `0x00`, `0xFD`,
+/// format when the DRAM-to-PIF DMA reaches its deadline. `0x00`/`0x80`, `0xFD`,
 /// `0xFE`, and `0xFF` retain their documented skip, reset, format-end, and
 /// dummy meanings. Controller query/read responses come from `PifModel`;
 /// unsupported command bytes trap with channel context.

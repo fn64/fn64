@@ -1861,3 +1861,31 @@ fn an_attributed_event_stays_pending_until_something_drains_it() {
         "a committed declaration leaves nothing pending"
     );
 }
+
+#[test]
+fn start_timed_pi_dma_drains_attributed_executable_writes_immediately() {
+    let mut rdram = vec![0u8; 0x200];
+    crate::load_rom(vec![0xAB; 0x200]);
+    PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|events| events.borrow_mut().clear());
+    let previous = fn64_cpu_runtime::set_write_observer(Some(record_executable_and_renderer_write));
+    let dma_result = crate::pi::start_timed_pi_dma(
+        rdram.as_mut_ptr(),
+        rdram.len(),
+        fn64_runtime::PiDmaRequest {
+            direction: fn64_runtime::DmaDirection::ToRdram,
+            dram_addr: fn64_runtime::RdramAddr::from_offset(0x40),
+            device: fn64_runtime::PiDeviceAddress::RomOffset(0),
+            len: 0x20,
+        },
+        None,
+        0,
+        "timed PI DMA immediate executable write drain test",
+    );
+    fn64_cpu_runtime::set_write_observer(previous);
+    dma_result.expect("timed PI DMA should succeed");
+    assert_eq!(
+        PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|events| events.borrow().len()),
+        0,
+        "start_timed_pi_dma must drain attributed executable writes before returning"
+    );
+}

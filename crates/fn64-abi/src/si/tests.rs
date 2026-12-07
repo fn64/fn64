@@ -1893,3 +1893,37 @@ fn controller_dma_completion_raises_the_shared_mi_si_source() {
         fn64_runtime::RecvMesgOutcome::Delivered(0)
     );
 }
+
+#[test]
+fn pif_skip_byte_0x80_advances_channel_without_consuming_rx_length() {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    load_rom(vec![0; 0x100]);
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerRumblePak);
+    set_controller_port_state(2, fn64_runtime::PortState::StandardControllerNoPak);
+
+    // Case 1: 0x80 immediately before 0xFE (World Tour Rumble Pak probe shape).
+    let mut packet = [0u8; 64];
+    packet[0] = 0xFF;
+    packet[1] = 0x01;
+    packet[2] = 0x03;
+    packet[3] = 0x00;
+    packet[7] = 0x80;
+    packet[8] = 0xFE;
+    crate::pi::with_pi_dma("pif 0x80 trailing skip test", |pi_dma| {
+        execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+    });
+    assert_eq!(&packet[4..7], &[0x05, 0x00, 0x01]);
+
+    // Case 2: 0x80 mid-frame advances port without consuming the next byte as rx_size.
+    let mut packet2 = [0u8; 64];
+    packet2[0] = 0x80; // skip port 0
+    packet2[1] = 0x80; // skip port 1
+    packet2[2] = 0x01; // query port 2
+    packet2[3] = 0x03;
+    packet2[4] = 0x00;
+    packet2[8] = 0xFE;
+    crate::pi::with_pi_dma("pif 0x80 mid-frame skip test", |pi_dma| {
+        execute_controller_pif(Cycles::ZERO, &mut packet2, pi_dma)
+    });
+    assert_eq!(&packet2[5..8], &[0x05, 0x00, 0x00]);
+}

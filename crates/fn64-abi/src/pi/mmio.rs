@@ -667,6 +667,10 @@ pub(crate) fn start_timed_pi_dma(
         host.pending_pi_completions.push_back(pending);
         Ok(())
     });
+    #[cfg(feature = "recomp-rs")]
+    if result.is_ok() {
+        crate::recompiled::process_live_executable_writes_from_host();
+    }
     if matches!(result, Err(DeviceFault::PiBusy)) {
         // Charge outside the HostState borrow so the checkpoint may advance
         // virtual time and commit the in-flight transfer before the retry.
