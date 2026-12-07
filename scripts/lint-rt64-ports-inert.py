@@ -20,7 +20,7 @@ which turns inertness into a structural property: that crate depends on
 `fn64-render-wgpu`, and `fn64-render-wgpu` does not depend on it, so a port
 there cannot reach a production draw path even if it is `pub`.
 
-So this lint now checks the two things that can still break that:
+This lint checks three workspace invariants.
 
 1.  **The arrow does not reverse.** No crate in the workspace outside the
     characterization crate itself may depend on `fn64-rt64-characterization`.
@@ -33,6 +33,9 @@ So this lint now checks the two things that can still break that:
     A port module reintroduced there is reachable from a default build by
     construction, which is the same violation in the other direction.
 
+3.  **Explicit workspace checks cover the portfolio.** The characterization
+    crate is a workspace member and the sole exclusion from default members.
+
 Wiring one ON PURPOSE: move the module into `fn64-render-wgpu`, call it
 explicitly (see `raw_dpc`'s use of `rt64_gbi_rdp_decode::decode_set_scissor`)
 rather than re-exporting the portfolio, and record it in DELIBERATELY_WIRED
@@ -41,8 +44,10 @@ with the reason.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -85,6 +90,25 @@ def main() -> int:
         print(
             f"rt64 inert lint: {PORTFOLIO_DIR} not found -- the characterization "
             "portfolio is where the ports live; if it moved, update this lint",
+            file=sys.stderr,
+        )
+        return 1
+
+    metadata = json.loads(
+        subprocess.check_output(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"], cwd=ROOT
+        )
+    )
+    portfolio_id = next(
+        (package["id"] for package in metadata["packages"] if package["name"] == PORTFOLIO),
+        None,
+    )
+    members = set(metadata["workspace_members"])
+    default_members = set(metadata["workspace_default_members"])
+    if portfolio_id not in members or default_members != members - {portfolio_id}:
+        print(
+            f"Cargo.toml: `{PORTFOLIO}` must be the sole workspace member "
+            "excluded from default-members",
             file=sys.stderr,
         )
         return 1

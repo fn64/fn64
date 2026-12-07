@@ -151,7 +151,7 @@ enum PendingWriteViolation {
 /// wrong name degrades a diagnostic rather than the identity itself.
 fn next_writer_trace_epoch_id(counter: &'static AtomicU64, channel: &'static str) -> u64 {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |epoch_id| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |epoch_id| {
             epoch_id.checked_add(1)
         })
         .unwrap_or_else(|_| panic!("{channel} writer trace epoch identity overflow"))

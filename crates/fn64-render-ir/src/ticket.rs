@@ -38,7 +38,7 @@ pub struct TicketAuthoritySet {
 impl TicketAuthoritySet {
     pub fn try_new() -> Result<Self, ValidationError> {
         let authority = NEXT_AUTHORITY_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| ValidationError::TicketAuthorityExhausted)?;

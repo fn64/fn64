@@ -181,7 +181,11 @@ def check_refs() -> None:
 # --- 2. every workspace member appears in README's crate table ---------------
 def check_readme_crates() -> None:
     manifest = (ROOT / "Cargo.toml").read_text()
-    members = re.findall(r"fn64-[\w-]+", manifest.split("members = [")[1].split("]")[0])
+    members_block = re.search(r"^members = \[([^]]*)\]", manifest, re.MULTILINE)
+    if members_block is None:
+        fail("Cargo.toml", "workspace members list not found")
+        return
+    members = re.findall(r"fn64-[\w-]+", members_block[1])
     readme = (ROOT / "README.md").read_text()
     for crate in members:
         if crate not in readme:

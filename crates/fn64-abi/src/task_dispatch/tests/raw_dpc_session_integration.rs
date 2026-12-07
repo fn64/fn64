@@ -3436,28 +3436,15 @@ fn a_rejected_guest_commit_leaves_guest_rdram_untouched() {
 // shell then runs the real guest loop. That loop reaches
 // `RenderBackend::present` on EVERY VI retrace, through exactly one call
 // site (`crate::pi::timing`'s retrace drain -> `present_render_backend`),
-// with no backend-capability check in between. The two tests below measure
-// that seam directly rather than reasoning about it: the first proves the
-// raw-DPC half a shell arm exists to reach really is reachable once both
-// halves are registered, and the second proves the SAME registration is
-// killed by the very next VI field.
+// with no backend-capability check in between.
 //
-// **This block's conclusion changed, and the change is recorded here rather
-// than by editing the old sentence away.** It previously read: "Together
-// they are the evidence for why no `FN64_RENDER=wgpu` arm ships: it would be
-// selectable and immediately fatal." That was true while
-// `WgpuBackend::present` was a named "presentation is out of scope"
-// rejection. It now scans guest RDRAM out through `fn64-render-wgpu`'s
-// `vi_scanout`, so the second test asserts survival rather than death (see
-// `a_registered_wgpu_backend_survives_the_first_vi_present`, which records
-// the supersession).
-//
-// What is still NOT claimed: that a shell arm is *complete*. The scanout
-// implements AA mode 3 (replicate) over RGBA16/RGBA32 and refuses every
-// other VI filter by name, so a title programming silhouette AA, divot,
-// gamma, or bilinear resampling still reaches a loud trap --
-// `an_unimplemented_vi_filter_still_panics_the_production_retrace_path`
-// measures exactly that, and it is the honest boundary of the claim.
+// This block's conclusion changed as VI filter coverage landed, and the
+// change is recorded here rather than by editing the old history away:
+// these tests exercise the registered raw-DPC session, successful
+// guest-RDRAM scanout on the first retrace, and the named trap for an
+// unimplemented VI filter combination (RGBA32 dither restoration). What is
+// still NOT claimed: that a shell arm is *complete* (fade, repeat-line,
+// reserved pixel types, and RGBA32 dither restoration still refuse loudly).
 // ---------------------------------------------------------------------
 
 /// The exact two-call registration a shell arm would perform -- backend
@@ -3525,9 +3512,8 @@ fn shell_shaped_registration_reaches_the_raw_dpc_session_seam() {
 /// under a new name asserting the new behavior. This paragraph is the record
 /// of the supersession; the old test is not silently edited.
 ///
-/// Nothing about the guard changed: `with_render_backend` still panics on
-/// any backend error (that contract is load-bearing and was deliberately not
-/// weakened). What changed is that the backend no longer produces one.
+/// `with_render_backend` still panics on backend errors. This programmed
+/// field now presents successfully.
 ///
 /// This drives the **production** caller, not `present()` directly -- the
 /// panic was in the caller, so the caller is what has to be exercised.
@@ -3568,10 +3554,8 @@ fn a_registered_wgpu_backend_survives_the_first_vi_present() {
 /// from the real register file: RGBA16 (`pixel type 2`), AA mode 3
 /// (replicate), progressive, unit scale on both axes.
 ///
-/// AA mode 3 is chosen deliberately and is not a convenience: it is the one
-/// mode `crate::vi_scanout` implements, and every other mode is refused *by
-/// name*. A fixture programming AA mode 0 would be testing the refusal, not
-/// the scanout.
+/// Mode 3 replicates source pixels with the programmed unit scales, so the
+/// copyback fixtures can check their exact stored pixel values.
 fn ntsc_replicate_presentation(
     origin: u32,
     width: u32,
@@ -3930,16 +3914,16 @@ fn a_backend_resident_present_is_refused_by_name_not_generically() {
     );
 }
 
-/// A VI filter `WgpuBackend` does not implement still panics the production
-/// path -- and that is correct, not a regression.
+/// The production retrace records and traps on dither restoration over
+/// RGBA32. The reference renderer also restricts restoration to RGBA16.
 ///
-/// `with_render_backend`'s panic-on-error contract is load-bearing and was
-/// deliberately NOT weakened to make presentation pass. This test is the
-/// proof that the guard is intact: a programmed filter the scanout cannot
-/// produce is a loud trap naming the filter, exactly as AGENTS.md's
-/// loud-trap rule requires, rather than a silently unfiltered field.
+/// Supersedes `an_unimplemented_vi_filter_still_panics_the_production_retrace_path`,
+/// which asserted the AA mode 0 "coverage silhouette antialiasing" refusal
+/// before commit `1e91f5b0` implemented AA modes 0/1, divot, and gamma.
+/// Fade, repeat-line, reserved pixel types, and RGBA32 dither restoration
+/// still refuse loudly, so a shell arm is still not claimed complete.
 #[test]
-fn an_unimplemented_vi_filter_still_panics_the_production_retrace_path() {
+fn an_unimplemented_vi_filter_combination_still_panics_the_production_retrace_path() {
     crate::load_rom(Vec::new());
     let rdram = rdram_with_texture_source();
     let (backend, session) =
@@ -3952,14 +3936,14 @@ fn an_unimplemented_vi_filter_still_panics_the_production_retrace_path() {
         host.runtime_rdram_len = rdram.len();
     });
 
-    // The same fixture, with AA mode 0 (coverage silhouette AA) programmed
-    // instead of mode 3.
+    // STATUS bit 16 enables restoration of the dither in five-bit color
+    // channels. Pixel type 3 selects RGBA32, which has eight-bit channels.
     let mut presentation = ntsc_replicate_presentation(0, 320, 320, 240);
     let fn64_render::ViScanoutState::Registers(registers) = presentation.scanout else {
         unreachable!("the fixture builds a live register image");
     };
     let mut words = registers.words();
-    words[0] &= !(3 << 8);
+    words[0] = (words[0] & !3) | 3 | (1 << 16);
     presentation.scanout =
         fn64_render::ViScanoutState::Registers(fn64_render::ViScanoutRegisters::from_words(words));
 
@@ -3971,12 +3955,13 @@ fn an_unimplemented_vi_filter_still_panics_the_production_retrace_path() {
     }));
     assert!(
         outcome.is_err(),
-        "an unimplemented VI filter must be a loud trap, not a silently unfiltered field"
+        "the production retrace must panic on RGBA32 dither restoration"
     );
     let reason = crate::last_render_error().expect("the failed present must be recorded");
     assert!(
-        reason.contains("coverage silhouette antialiasing"),
-        "the trap must name the filter it could not produce, got: {reason}"
+        reason.contains("VI STATUS bit 16 selects the dither-restoration filter")
+            && reason.contains("RGBA32 source"),
+        "the trap must name the filter and unsupported pixel format, got: {reason}"
     );
     assert!(
         !reason.contains("out of scope"),

@@ -23,6 +23,32 @@ members = [
     "crates/fn64-timing-trace",
     "crates/fn64-discover",
 ]
+# Exclude the inert RT64 characterization portfolio from bare `cargo` commands
+# so everyday dev loops skip compiling ~146k LOC of characterization tests;
+# CI and explicit `--workspace` / `-p fn64-rt64-characterization` checks still
+# include it.
+default-members = [
+    "crates/fn64-runtime",
+    "crates/fn64-abi",
+    "crates/fn64-boot-harness",
+    "crates/fn64-rom-intake",
+    "crates/fn64-ui",
+    "crates/fn64-shell",
+    "crates/fn64-render-ir",
+    "crates/fn64-render-conformance",
+    "crates/fn64-render",
+    "crates/fn64-render-reference",
+    "crates/fn64-render-rt64",
+    "crates/fn64-render-wgpu",
+    "crates/fn64-certification",
+    "crates/fn64-audio",
+    "crates/fn64-recomp",
+    "crates/fn64-cpu-runtime",
+    "crates/fn64-cpu-runtime-codegen",
+    "crates/fn64-diff",
+    "crates/fn64-timing-trace",
+    "crates/fn64-discover",
+]
 
 [workspace.package]
 version = "0.0.0"

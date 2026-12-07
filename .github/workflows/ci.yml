@@ -65,6 +65,7 @@ jobs:
       #
       # Tests themselves take ~8s; the cost is compiling 86 test binaries, so
       # the levers are the cache above and the job-wide profile vars.
+      # --workspace includes fn64-rt64-characterization in the test gate.
       - run: cargo nextest run --workspace
 
   lint:
@@ -89,6 +90,7 @@ jobs:
       # per the task-1.2 brief's own >~50-findings fallback, this job is
       # rustc warnings only (-A clippy::all) until those are triaged and
       # clippy groups are enabled one PR at a time.
+      # --workspace includes fn64-rt64-characterization in the lint gate.
       - run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::all
       # 5.3b: feature-gated consumers must build under CI's clippy flags. These
       # three modes were green under `cargo check` but red under `-D warnings`
@@ -115,6 +117,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.x"
+      - uses: dtolnay/rust-toolchain@stable
       # lint-docs.py shells out to `rg`, which isn't on the runner image.
       - run: sudo apt-get update && sudo apt-get install -y ripgrep zsh
       - run: python3 scripts/lint-docs.py
@@ -151,7 +154,7 @@ jobs:
       - run: python3 scripts/lint-source-pins.py
       # Task 4.6's invariant: the RT64 characterization crate is a one-way
       # leaf (nothing depends on it), so no literal port can reach a rendered
-      # frame. The final review found the lint passing but unwired.
+      # frame. Cargo metadata also verifies its workspace selection.
       - run: python3 scripts/lint-rt64-ports-inert.py
       # play-wm2000.sh's artifact-path and failure-propagation tests (#184).
       - run: python3 scripts/test-play-wm2000-artifact-paths.py

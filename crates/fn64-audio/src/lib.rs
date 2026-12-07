@@ -1383,7 +1383,7 @@ impl AudioPresentationShared {
 
     fn invalidate(&self) {
         self.continuity_generation
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
                 generation.checked_add(1)
             })
             .expect("audio presentation continuity generation exhausted");

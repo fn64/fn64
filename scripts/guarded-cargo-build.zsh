@@ -40,6 +40,8 @@ case "$mode" in
         cargo_operation=check
         if [[ -n "$package" ]]; then
             scope=(-p "$package")
+        elif [[ "$manifest" == "$repo_root"/Cargo.toml ]]; then
+            scope=(--workspace)
         else
             scope=()
         fi
@@ -60,7 +62,11 @@ case "$mode" in
             exit 2
         fi
         cargo_operation=build
-        scope=()
+        if [[ "$manifest" == "$repo_root"/Cargo.toml ]]; then
+            scope=(--workspace)
+        else
+            scope=()
+        fi
         ;;
     *)
         print -u2 -- "guarded cargo build: mode must be check, build, or full"
