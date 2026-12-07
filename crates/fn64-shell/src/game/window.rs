@@ -61,6 +61,7 @@ pub(super) struct WindowApp {
     exit_path: &'static str,
     exit_code: Option<i32>,
     shutdown_sent: bool,
+    restart_requested: bool,
 }
 
 impl WindowApp {
@@ -104,6 +105,7 @@ impl WindowApp {
             exit_path: "platform-loop-exiting",
             exit_code: None,
             shutdown_sent: false,
+            restart_requested: false,
         }
     }
 
@@ -175,6 +177,10 @@ impl WindowApp {
 
     pub(super) fn exit_code(&self) -> Option<i32> {
         self.exit_code
+    }
+
+    pub(super) fn restart_requested(&self) -> bool {
+        self.restart_requested
     }
 
     fn merged_input(&self) -> (u16, i8, i8) {
@@ -371,7 +377,7 @@ impl WindowApp {
                     alarm: self.active_renderer == "reference-fallback",
                 }
             });
-            self.overlay.render_over(
+            let res = self.overlay.render_over(
                 self.presenter.as_mut().expect("checked above"),
                 window,
                 &mut self.config,
@@ -380,7 +386,12 @@ impl WindowApp {
                 hud.as_ref(),
                 self.title_settings.as_mut(),
                 frame_presenter,
-            )
+            );
+            if self.overlay.take_restart_requested() {
+                self.restart_requested = true;
+                self.shutdown(event_loop, "user-restart-now", Some(0));
+            }
+            res
         } else {
             let window = self
                 .window
@@ -673,6 +684,9 @@ impl WindowApp {
                         frame,
                     ) {
                         self.fail_presentation(event_loop, "settings-presentation-failed", error);
+                    } else if self.overlay.take_restart_requested() {
+                        self.restart_requested = true;
+                        self.shutdown(event_loop, "user-restart-now", Some(0));
                     }
                 }
             }

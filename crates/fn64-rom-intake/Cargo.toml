@@ -1,0 +1,20 @@
+[package]
+name = "fn64-rom-intake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room N64 ROM normalization, safe archive extraction (.zip/.gz), Shift-JIS+NFKC header decoding, and canonical ROM cache intake."
+
+[dependencies]
+crc32fast = "1"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+fn64-boot-harness = { path = "../fn64-boot-harness", default-features = false }
+sha2 = "0.10"
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

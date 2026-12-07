@@ -1,0 +1,154 @@
+//! Clean process relaunch (`execv` on Unix, spawn + exit on Windows) for the
+//! pre-boot ROM Linker and `requires_restart` settings.
+//!
+//! Because `fn64-abi` and guest RDRAM are process-lifetime invariants once
+//! `boot_thread0` runs, switching to a newly linked ROM or applying a boot-time
+//! setting always flushes durable state and replaces the process image cleanly
+//! instead of tearing down and re-entering guest coroutines in place.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::Path;
+
+/// Construct the argv list for relaunching the current executable.
+///
+/// When `rom_override` is `Some(path)`, any existing `--rom <val>` or
+/// `--rom=<val>` argument in `current_args` is stripped and replaced with
+/// `--rom <path>`, while preserving all other flags (`--profile-dir`,
+/// `--render`, `--boot-context`, `--settings`, etc.).
+pub fn build_relaunch_argv(current_args: &[OsString], rom_override: Option<&Path>) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(current_args.len() + 2);
+    if let Some(first) = current_args.first() {
+        out.push(first.clone());
+    }
+    let mut i = 1;
+    while i < current_args.len() {
+        let arg = &current_args[i];
+        if rom_override.is_some() {
+            if arg == "--rom" {
+                // Skip both `--rom` and its value if present.
+                i += if i + 1 < current_args.len() { 2 } else { 1 };
+                continue;
+            }
+            if let Some(s) = arg.to_str() {
+                if s.starts_with("--rom=") {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    if let Some(rom) = rom_override {
+        out.push(OsString::from("--rom"));
+        out.push(rom.as_os_str().to_os_string());
+    }
+    out
+}
+
+/// Replace the current process image with a fresh invocation of the current
+/// executable (optionally supplying `--rom <path>`).
+///
+/// Only returns on failure (on Unix `execv` replaces the process image in
+/// place; on Windows the spawned child takes over and this process exits 0).
+pub fn relaunch_process(rom_override: Option<&Path>) -> io::Error {
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
+    let current_args: Vec<OsString> = std::env::args_os().collect();
+    let mut argv = build_relaunch_argv(&current_args, rom_override);
+    if argv.is_empty() {
+        argv.push(exe.as_os_str().to_os_string());
+    } else {
+        argv[0] = exe.as_os_str().to_os_string();
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let exe_c = match CString::new(exe.as_os_str().as_bytes()) {
+            Ok(c) => c,
+            Err(_) => {
+                return io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "executable path contains interior NUL byte",
+                );
+            }
+        };
+        let mut c_args = Vec::with_capacity(argv.len());
+        for arg in &argv {
+            match CString::new(arg.as_os_str().as_bytes()) {
+                Ok(c) => c_args.push(c),
+                Err(_) => {
+                    return io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "relaunch argument contains interior NUL byte",
+                    );
+                }
+            }
+        }
+        let mut ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        unsafe {
+            libc::execv(exe_c.as_ptr(), ptrs.as_ptr());
+        }
+        io::Error::last_os_error()
+    }
+
+    #[cfg(not(unix))]
+    {
+        match std::process::Command::new(&exe).args(&argv[1..]).spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(err) => err,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn build_relaunch_argv_replaces_existing_rom_and_preserves_other_flags() {
+        let base = os(&[
+            "/app/fn64",
+            "--profile-dir",
+            "/tmp/p1",
+            "--rom",
+            "/old/cart.v64",
+            "--render=wgpu",
+        ]);
+        let next = build_relaunch_argv(&base, Some(Path::new("/tmp/p1/roms/abc.z64")));
+        assert_eq!(
+            next,
+            os(&[
+                "/app/fn64",
+                "--profile-dir",
+                "/tmp/p1",
+                "--render=wgpu",
+                "--rom",
+                "/tmp/p1/roms/abc.z64",
+            ])
+        );
+
+        let eq_form = os(&["/app/fn64", "--rom=/old/cart.z64", "--settings"]);
+        assert_eq!(
+            build_relaunch_argv(&eq_form, Some(Path::new("/cache/abc.z64"))),
+            os(&["/app/fn64", "--settings", "--rom", "/cache/abc.z64"])
+        );
+
+        // `None` preserves argv verbatim (used for RestartNow).
+        assert_eq!(build_relaunch_argv(&base, None), base);
+    }
+}

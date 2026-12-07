@@ -155,6 +155,10 @@ mod pump_census;
 mod save_file;
 #[allow(dead_code)]
 mod screenshot;
+#[allow(dead_code)]
+mod relaunch;
+#[allow(dead_code)]
+mod rom_linker;
 /// What this build is running on: the recompiler lane, the renderer, and
 /// whether a game is linked. Printed unconditionally at startup and exit.
 #[allow(dead_code)]
@@ -176,14 +180,20 @@ mod zoom_fill;
 fn launch_knobs() -> Option<cli::Knobs> {
     let knobs = cli::Knobs::from_process();
     if let Some(output) = &knobs.export_app_identity {
-        let Some(rom) = &knobs.rom else {
-            eprintln!("[fn64-shell] --export-app-identity requires a ROM; supply --rom <path>");
+        let export_res = if let Some(rom) = &knobs.rom {
+            app_identity::export(rom, output)
+        } else if let Some(manifest) = title::LINKED_TITLE_MANIFEST.as_ref() {
+            app_identity::export_from_manifest(manifest, output)
+        } else {
+            eprintln!(
+                "[fn64-shell] --export-app-identity requires a ROM on unlinked builds; \
+                 supply --rom <path>"
+            );
             std::process::exit(2);
         };
-        if let Err(error) = app_identity::export(rom, output) {
+        if let Err(error) = export_res {
             eprintln!(
-                "[fn64-shell] could not export {} identity to {}: {error}",
-                rom.display(),
+                "[fn64-shell] could not export app identity to {}: {error}",
                 output.display()
             );
             std::process::exit(1);
@@ -776,10 +786,15 @@ mod game {
                 )
             });
             println!("[fn64-shell] loading ROM from {}", rom_path.display());
-            let rom_bytes = std::fs::read(&rom_path).unwrap_or_else(|e| {
-                panic!("fn64-shell: failed to read ROM {}: {e}", rom_path.display())
+            let ingested = fn64_rom_intake::ingest_rom_file(&rom_path).unwrap_or_else(|e| {
+                panic!("fn64-shell: failed to ingest ROM {}: {e}", rom_path.display())
             });
-            println!("[fn64-shell] ROM size: {} bytes", rom_bytes.len());
+            let rom_bytes = ingested.bytes;
+            println!(
+                "[fn64-shell] ROM size: {} bytes (source order: {})",
+                rom_bytes.len(),
+                ingested.source_order
+            );
             let identity = crate::app_identity::linked_identity(&rom_bytes).unwrap_or_else(|e| {
                 panic!(
                     "fn64-shell: invalid game identity for {}: {e}",
@@ -2849,6 +2864,27 @@ mod game {
         }
     }
 
+    fn run_linker_or_exit(
+        manifest: &'static fn64_boot_harness::TitleManifest,
+        roms_dir: &std::path::Path,
+    ) -> ! {
+        match crate::rom_linker::run_preboot_linker(manifest, roms_dir) {
+            crate::rom_linker::LinkerOutcome::Linked(cached_path) => {
+                let err = crate::relaunch::relaunch_process(Some(&cached_path));
+                eprintln!(
+                    "[fn64-shell] FATAL: ROM linked at {} but relaunch failed: {err}",
+                    cached_path.display()
+                );
+                std::process::exit(1);
+            }
+            crate::rom_linker::LinkerOutcome::Quit => std::process::exit(0),
+            crate::rom_linker::LinkerOutcome::Failed(msg) => {
+                eprintln!("[fn64-shell] FATAL: {msg}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     pub fn run(knobs: &crate::cli::Knobs) {
         // Headless entrypoints stay single-threaded on the calling thread and
         // never build an event loop: there is no window to keep responsive.
@@ -2875,6 +2911,35 @@ mod game {
             return;
         }
 
+        let mut effective_knobs = knobs.clone();
+        // When no explicit ROM is supplied (ROM-less launch), prefer a
+        // verified cached copy in `<roms_dir>/<sha256>.z64` or open the
+        // pre-boot ROM Linker strictly before `EmuSession::spawn` / `Shell::boot`.
+        // Headless entrypoints above (`--wm2000-capture-dir`, `--input-probe`)
+        // deliberately require an explicit `--rom`.
+        if effective_knobs.rom.is_none() {
+            if let Some(manifest) = crate::title::LINKED_TITLE_MANIFEST.as_ref() {
+                let profile_paths = effective_knobs.profile_paths();
+                match fn64_rom_intake::find_verified_cached_rom(profile_paths.roms_dir(), manifest)
+                {
+                    Ok(Some(cached)) => {
+                        println!(
+                            "[fn64-shell] using verified cached ROM {}",
+                            cached.display()
+                        );
+                        effective_knobs.rom = Some(cached);
+                    }
+                    Ok(None) => run_linker_or_exit(manifest, profile_paths.roms_dir()),
+                    Err(err) => {
+                        eprintln!(
+                            "[fn64-shell] cached ROM integrity check failed ({err}); opening ROM linker"
+                        );
+                        run_linker_or_exit(manifest, profile_paths.roms_dir());
+                    }
+                }
+            }
+        }
+
         let event_loop = EventLoop::<SessionEvent>::with_user_event()
             .build()
             .expect("fn64-shell: failed to build winit event loop");
@@ -2886,7 +2951,7 @@ mod game {
                 .expect("event-loop proxy poisoned")
                 .send_event(event);
         });
-        let emu_knobs = knobs.clone();
+        let emu_knobs = effective_knobs.clone();
         let session = EmuSession::spawn(waker, move |endpoint| emulation_thread(emu_knobs, endpoint))
             .unwrap_or_else(|error| panic!("fn64-shell: cannot spawn the fn64-emu thread: {error}"));
         let Some(ready) = session.wait_ready() else {
@@ -2896,18 +2961,26 @@ mod game {
                 Err(panic) => std::panic::resume_unwind(panic),
             }
         };
-        let mut app = WindowApp::new(session, ready, knobs.settings);
+        let mut app = WindowApp::new(session, ready, effective_knobs.settings);
         event_loop.set_control_flow(ControlFlow::Poll);
         if let Err(e) = event_loop.run_app(&mut app) {
             eprintln!("[fn64-shell] event loop error: {e}");
         }
         let report = app.finish();
         // Reprinted on exit: the log a user copies is its tail.
-        println!("{}", crate::stack::banner(knobs, Some(app.active_renderer())));
+        println!(
+            "{}",
+            crate::stack::banner(&effective_knobs, Some(app.active_renderer()))
+        );
         let exit_code = app
             .exit_code()
             .or_else(|| report.as_ref().and_then(|report| report.exit_code))
             .unwrap_or(0);
+        if app.restart_requested() && exit_code == 0 {
+            let err = crate::relaunch::relaunch_process(effective_knobs.rom.as_deref());
+            eprintln!("[fn64-shell] FATAL: clean restart failed: {err}");
+            std::process::exit(1);
+        }
         if exit_code == 0 {
             println!("[fn64-shell] exited cleanly.");
         }

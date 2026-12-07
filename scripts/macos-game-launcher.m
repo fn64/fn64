@@ -19,12 +19,15 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         NSBundle *bundle = NSBundle.mainBundle;
         NSString *romName = [bundle objectForInfoDictionaryKey:@"FN64ROMFile"];
+        BOOL isRomless = [[bundle objectForInfoDictionaryKey:@"FN64Romless"] boolValue];
         NSString *renderer = [bundle objectForInfoDictionaryKey:@"FN64Renderer"];
         id rawRaster = [bundle objectForInfoDictionaryKey:@"FN64RawRaster"];
         NSString *game = [bundle pathForAuxiliaryExecutable:@"GameRuntime"];
         NSString *context = [bundle pathForResource:@"boot-context" ofType:@"json"];
-        NSString *rom = [bundle pathForResource:romName ofType:nil inDirectory:@"rom"];
-        if (!game || !context || !rom || !renderer.length) {
+        NSString *rom = (!isRomless && romName.length)
+            ? [bundle pathForResource:romName ofType:nil inDirectory:@"rom"]
+            : nil;
+        if (!game || !context || !renderer.length || (!isRomless && !rom)) {
             fputs("fn64: missing game, ROM, boot context or renderer in the app bundle\n", stderr);
             return 1;
         }
@@ -39,8 +42,8 @@ int main(int argc, char **argv) {
                 return 1;
             }
         }
-        // overwrite=0 keeps an explicit runtime FN64_PARALLEL_RASTER override intact.
-        if (setenv("ROM", rom.fileSystemRepresentation, 0) ||
+        // overwrite=0 keeps an explicit runtime ROM / FN64_PARALLEL_RASTER override intact.
+        if ((rom && setenv("ROM", rom.fileSystemRepresentation, 0)) ||
             setenv("FN64_ABSENT_N64DD", "1", 1) ||
             (parallelRaster && setenv("FN64_PARALLEL_RASTER", parallelRaster, 0))) {
             perror("fn64: prepare game environment");

@@ -12,13 +12,13 @@ use crate::model::{
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
 // The N64's own hardware palette carries the accents; everything else stays quiet.
-const SMOKE: Color32 = Color32::from_rgb(0x14, 0x14, 0x17);
-const INK: Color32 = Color32::from_rgb(0xE8, 0xE6, 0xE1);
-const A_BLUE: Color32 = Color32::from_rgb(0x2E, 0x64, 0xFE);
-const B_GREEN: Color32 = Color32::from_rgb(0x00, 0xA6, 0x51);
-const START_RED: Color32 = Color32::from_rgb(0xE6, 0x00, 0x12);
-const C_YELLOW: Color32 = Color32::from_rgb(0xF5, 0xB3, 0x01);
-const MUTED: Color32 = Color32::from_rgb(0x8A, 0x88, 0x83);
+pub(crate) const SMOKE: Color32 = Color32::from_rgb(0x14, 0x14, 0x17);
+pub(crate) const INK: Color32 = Color32::from_rgb(0xE8, 0xE6, 0xE1);
+pub(crate) const A_BLUE: Color32 = Color32::from_rgb(0x2E, 0x64, 0xFE);
+pub(crate) const B_GREEN: Color32 = Color32::from_rgb(0x00, 0xA6, 0x51);
+pub(crate) const START_RED: Color32 = Color32::from_rgb(0xE6, 0x00, 0x12);
+pub(crate) const C_YELLOW: Color32 = Color32::from_rgb(0xF5, 0xB3, 0x01);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(0x8A, 0x88, 0x83);
 
 /// Output of one host-neutral UI frame (`Overlay::run_frame`).
 ///
@@ -44,6 +44,33 @@ pub struct PreparedOverlayPaint {
     primitives: Vec<egui::ClippedPrimitive>,
     screen: egui_wgpu::ScreenDescriptor,
     textures_to_free: Vec<egui::TextureId>,
+}
+
+#[cfg(feature = "wgpu-renderer")]
+impl PreparedOverlayPaint {
+    pub(crate) fn new(
+        primitives: Vec<egui::ClippedPrimitive>,
+        screen: egui_wgpu::ScreenDescriptor,
+        textures_to_free: Vec<egui::TextureId>,
+    ) -> Self {
+        Self {
+            primitives,
+            screen,
+            textures_to_free,
+        }
+    }
+
+    pub(crate) fn primitives(&self) -> &[egui::ClippedPrimitive] {
+        &self.primitives
+    }
+
+    pub(crate) fn screen(&self) -> &egui_wgpu::ScreenDescriptor {
+        &self.screen
+    }
+
+    pub(crate) fn take_textures_to_free(&mut self) -> Vec<egui::TextureId> {
+        std::mem::take(&mut self.textures_to_free)
+    }
 }
 
 #[cfg(feature = "wgpu-renderer")]
@@ -83,39 +110,43 @@ impl Default for Overlay {
     }
 }
 
+pub(crate) fn apply_n64_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = SMOKE;
+    visuals.window_fill = SMOKE;
+    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x2A, 0x2F));
+    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.override_text_color = Some(INK);
+    ctx.set_visuals(visuals);
+    ctx.all_styles_mut(|style| {
+        use egui::{FontFamily, FontId, TextStyle};
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(13.0, FontFamily::Proportional),
+        );
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(16.0, FontFamily::Proportional));
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(16.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(15.5, FontFamily::Monospace),
+        );
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(22.0, FontFamily::Proportional),
+        );
+        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    });
+}
+
 impl Overlay {
     pub fn new() -> Self {
         let ctx = egui::Context::default();
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = SMOKE;
-        visuals.window_fill = SMOKE;
-        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x2A, 0x2F));
-        visuals.window_corner_radius = CornerRadius::same(6);
-        visuals.override_text_color = Some(INK);
-        ctx.set_visuals(visuals);
-        ctx.all_styles_mut(|style| {
-            use egui::{FontFamily, FontId, TextStyle};
-            style.text_styles.insert(
-                TextStyle::Small,
-                FontId::new(13.0, FontFamily::Proportional),
-            );
-            style
-                .text_styles
-                .insert(TextStyle::Body, FontId::new(16.0, FontFamily::Proportional));
-            style.text_styles.insert(
-                TextStyle::Button,
-                FontId::new(16.0, FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                TextStyle::Monospace,
-                FontId::new(15.5, FontFamily::Monospace),
-            );
-            style.text_styles.insert(
-                TextStyle::Heading,
-                FontId::new(22.0, FontFamily::Proportional),
-            );
-            style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        });
+        apply_n64_theme(&ctx);
         Self {
             open: false,
             before_game: false,
@@ -282,6 +313,7 @@ impl Overlay {
                     &snapshot.input,
                     &snapshot.video,
                     snapshot.title_settings,
+                    snapshot.restart_pending,
                     &mut tab,
                     &mut capture,
                     &mut reset_armed,
@@ -505,6 +537,7 @@ fn draw_ui(
     input: &InputSnapshot<'_>,
     video: &VideoSnapshot<'_>,
     title_settings: &[crate::settings::TitleSettingEntry<'_>],
+    restart_pending: bool,
     tab: &mut Tab,
     capture: &mut Option<Capture>,
     reset_armed: &mut bool,
@@ -583,6 +616,26 @@ fn draw_ui(
             }
 
             ui.add_space(6.0);
+            if restart_pending {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(0x2A, 0x18, 0x1A))
+                    .stroke(Stroke::new(1.0, START_RED))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Restart required for pending setting changes.")
+                                    .color(INK)
+                                    .small(),
+                            );
+                            if ui.button(RichText::new("Restart now").strong()).clicked() {
+                                commands.push(UiCommand::RestartNow);
+                            }
+                        });
+                    });
+                ui.add_space(4.0);
+            }
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let action = if before_game { "Play" } else { "Done" };
@@ -1210,6 +1263,7 @@ mod tests {
             },
             hud: Some(&readout),
             title_settings: &[],
+            restart_pending: false,
         };
         let mut first = overlay.run_frame((640, 480), 1.0, &snapshot);
         first.full_output.textures_delta.clear();
@@ -1264,6 +1318,7 @@ mod tests {
                     video: *video,
                     hud: None,
                     title_settings: &[],
+                    restart_pending: false,
                 };
                 let mut frame = overlay.run_frame((640, 480), 1.0, &snapshot);
                 frame.full_output.textures_delta.clear();
@@ -1417,5 +1472,28 @@ mod tests {
                 value: SettingValue::Bool(true),
             }]
         );
+    }
+
+    #[test]
+    fn restart_pending_banner_emits_restart_now_command() {
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        overlay.select_tab(Tab::Video);
+        let snapshot = UiSnapshot {
+            restart_pending: true,
+            ..UiSnapshot::default()
+        };
+        let mut first = overlay.run_frame((640, 640), 1.0, &snapshot);
+        first.full_output.textures_delta.clear();
+        let mut layout = overlay.run_frame((640, 640), 1.0, &snapshot);
+        layout.full_output.textures_delta.clear();
+
+        let btn = label_center(&layout.full_output, "Restart now").expect("Restart now button");
+        for ev in click(btn) {
+            overlay.push_event(ev);
+        }
+        let mut after = overlay.run_frame((640, 640), 1.0, &snapshot);
+        after.full_output.textures_delta.clear();
+        assert_eq!(after.commands, vec![UiCommand::RestartNow]);
     }
 }

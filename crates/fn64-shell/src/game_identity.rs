@@ -23,23 +23,38 @@ impl GameIdentity {
         {
             return Err("expected a word-aligned, big-endian N64 ROM with a complete header");
         }
-        let hash = Sha256::digest(rom);
-        let id = format!("{hash:x}");
-        // Same 20-byte header field as fn64-discover's normalized RomHeader.name.
-        let header = String::from_utf8_lossy(&rom[0x20..0x34]);
-        let clean = |value: &str| {
-            value
-                .split(|c: char| c.is_control() || c.is_whitespace())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        let title = configured
-            .map(clean)
+        let digest = Sha256::digest(rom);
+        let id = format!("{digest:x}");
+        let hash: [u8; 32] = digest.into();
+        // Decode the 20-byte N64 cartridge header using Shift-JIS + NFKC so
+        // Japanese half-width katakana and fullwidth Latin titles render cleanly.
+        let header = fn64_rom_intake::decode_n64_header_title(&rom[0x20..0x34]);
+        let title_source = configured
+            .map(clean_title)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| clean(&header));
+            .unwrap_or(header);
+        Ok(Self::from_parts(&title_source, hash, id))
+    }
+
+    /// Construct player-facing identity purely from a compiled `TitleManifest`'s
+    /// baked title and normalized ROM SHA-256 — zero ROM bytes required.
+    pub fn from_manifest_title_and_sha(title: &str, sha256_hex: &str) -> Result<Self, &'static str> {
+        if !fn64_boot_harness::is_valid_sha256_hex(sha256_hex) {
+            return Err("expected 64 lowercase hex digits for normalized ROM SHA-256");
+        }
+        let mut digest = [0u8; 32];
+        for (i, slot) in digest.iter_mut().enumerate() {
+            let pair = &sha256_hex[i * 2..i * 2 + 2];
+            *slot = u8::from_str_radix(pair, 16)
+                .map_err(|_| "invalid hex byte in normalized ROM SHA-256")?;
+        }
+        Ok(Self::from_parts(title, digest, sha256_hex.to_owned()))
+    }
+
+    fn from_parts(raw_title: &str, digest: [u8; 32], id: String) -> Self {
+        let cleaned = clean_title(raw_title);
         let fallback = || format!("N64 Game {}", &id[..8]);
-        let title = if title.is_empty() { fallback() } else { title };
+        let title = if cleaned.is_empty() { fallback() } else { cleaned };
         // Limit the component by encoded bytes so there is room for ".app" on
         // filesystems with 255-byte component limits; never cut a character.
         let mut bundle_name = String::new();
@@ -58,16 +73,16 @@ impl GameIdentity {
             bundle_name.push(c);
         }
         let bundle_name = bundle_name.trim_end().to_owned();
-        Ok(Self {
+        Self {
             title,
             bundle_name: if bundle_name.is_empty() {
                 fallback()
             } else {
                 bundle_name
             },
-            digest: hash.into(),
+            digest,
             id,
-        })
+        }
     }
 
     pub fn display_title(&self) -> &str {
@@ -182,6 +197,14 @@ impl GameIdentity {
             letters.alpha_at(x, y).max(caption.alpha_at(x, y)),
         )
     }
+}
+
+fn clean_title(value: &str) -> String {
+    value
+        .split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn mix(a: [u8; 3], b: [u8; 3], weight: u8) -> [u8; 3] {
@@ -337,5 +360,18 @@ mod tests {
             assert_eq!(&rgba[..4], &[0; 4]);
             assert!(rgba.chunks_exact(4).any(|p| p[3] == 255 && p[0] > 220));
         }
+    }
+
+    #[test]
+    fn manifest_identity_matches_rom_identity_without_rom_bytes() {
+        let rom = synthetic_rom(b"IGNORED");
+        let from_rom = GameIdentity::from_rom_with_title(&rom, Some("Baked Title 2000")).unwrap();
+        let from_manifest =
+            GameIdentity::from_manifest_title_and_sha("Baked Title 2000", from_rom.id()).unwrap();
+        assert_eq!(from_manifest.display_title(), from_rom.display_title());
+        assert_eq!(from_manifest.bundle_name(), from_rom.bundle_name());
+        assert_eq!(from_manifest.id(), from_rom.id());
+        assert_eq!(from_manifest.icon_rgba(64), from_rom.icon_rgba(64));
+        assert!(GameIdentity::from_manifest_title_and_sha("Bad", "not-a-sha").is_err());
     }
 }

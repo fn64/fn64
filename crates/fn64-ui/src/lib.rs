@@ -19,6 +19,7 @@
 
 pub mod model;
 pub mod overlay;
+pub mod rom_linker;
 pub mod settings;
 #[cfg(feature = "winit")]
 pub mod winit_input;
@@ -30,6 +31,7 @@ pub use model::{
     VideoSnapshot,
 };
 pub use overlay::{Overlay, UiFrame};
+pub use rom_linker::{RomLinker, RomLinkerCommand, RomLinkerFrame, RomLinkerSnapshot};
 pub use settings::{
     simulation_settings_digest, SettingDecl, SettingDefault, SettingKind, SettingScope,
     SettingStore, SettingValidationError, SettingValue, TitleSettingEntry,

@@ -280,6 +280,9 @@ pub struct UiSnapshot<'a> {
     pub hud: Option<&'a HudReadout>,
     /// Declarative title-owned settings rendered generically in the Video tab.
     pub title_settings: &'a [crate::settings::TitleSettingEntry<'a>],
+    /// True when a `requires_restart` setting has been modified and a clean
+    /// process relaunch is pending.
+    pub restart_pending: bool,
 }
 
 /// Typed player-initiated commands returned by [`crate::Overlay::run_frame`].
@@ -315,6 +318,8 @@ pub enum UiCommand {
         key: String,
         value: crate::settings::SettingValue,
     },
+    /// Flush state cleanly and relaunch the process (for `requires_restart` settings).
+    RestartNow,
     CloseOverlay,
 }
 

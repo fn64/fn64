@@ -12,10 +12,13 @@ pub fn linked_identity(rom: &[u8]) -> Result<GameIdentity, &'static str> {
     GameIdentity::from_rom_with_title(rom, option_env!("FN64_APP_TITLE"))
 }
 
-pub fn export(rom_path: &Path, output: &Path) -> io::Result<()> {
-    let bytes = std::fs::read(rom_path)?;
-    let game =
-        linked_identity(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+pub fn linked_identity_from_manifest(
+    manifest: &fn64_boot_harness::TitleManifest,
+) -> Result<GameIdentity, &'static str> {
+    GameIdentity::from_manifest_title_and_sha(manifest.title, manifest.normalized_rom_sha256)
+}
+
+fn write_exported_identity(game: &GameIdentity, output: &Path) -> io::Result<()> {
     let metadata = serde_json::json!({
         "display_title": game.display_title(),
         "bundle_name": game.bundle_name(),
@@ -29,6 +32,26 @@ pub fn export(rom_path: &Path, output: &Path) -> io::Result<()> {
         &game.icon_rgba(1024),
     )?;
     std::fs::write(output.join("identity.json"), format!("{metadata:#}\n"))
+}
+
+pub fn export(rom_path: &Path, output: &Path) -> io::Result<()> {
+    let normalized = fn64_rom_intake::ingest_rom_file(rom_path)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let game = linked_identity(&normalized.bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_exported_identity(&game, output)
+}
+
+/// Export app identity (`identity.json` + 1024×1024 `icon.png`) directly from
+/// the compiled-in [`fn64_boot_harness::TitleManifest`] with ZERO ROM bytes
+/// on disk or in the build.
+pub fn export_from_manifest(
+    manifest: &fn64_boot_harness::TitleManifest,
+    output: &Path,
+) -> io::Result<()> {
+    let game = linked_identity_from_manifest(manifest)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_exported_identity(&game, output)
 }
 
 /// Construct the content-free shell's titlebar/taskbar icon.
@@ -134,5 +157,35 @@ mod tests {
     fn embedded_icon_is_complete_rgba_and_constructible() {
         assert_eq!(ICON_RGBA.len(), ICON_SIZE as usize * ICON_SIZE as usize * 4);
         let _ = window_icon();
+    }
+
+    #[test]
+    fn exporter_from_manifest_requires_no_rom_file() {
+        const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        static INPUTS: [fn64_boot_harness::AcceptedRomInput; 1] =
+            [fn64_boot_harness::AcceptedRomInput {
+                normalized_sha256: SHA,
+                transform: fn64_boot_harness::RomTransform::Identity,
+            }];
+        let manifest = fn64_boot_harness::TitleManifest {
+            title: "ROM-less Export Test",
+            normalized_rom_sha256: SHA,
+            boot_context_sha256: None,
+            video_profile_id: None,
+            save_chip: fn64_boot_harness::CartridgeSaveChip::SramBanked,
+            cart_handle_vram: None,
+            resident_sections: None,
+            tv_standard: fn64_boot_harness::TvType::Ntsc,
+            port_count: 4,
+            accepted_inputs: &INPUTS,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("manifest-art");
+        export_from_manifest(&manifest, &output).unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output.join("identity.json")).unwrap()).unwrap();
+        assert_eq!(metadata["display_title"], "ROM-less Export Test");
+        assert_eq!(metadata["id"], SHA);
+        assert!(output.join("icon.png").is_file());
     }
 }

@@ -21,7 +21,7 @@ pub use fn64_ui::{Capture, HudReadout, Tab};
 /// Shell-side wrapper around [`fn64_ui::Overlay`], keeping one source of truth
 /// for overlay state while providing shell-specific `render_over` and capture
 /// helpers.
-pub struct Overlay(fn64_ui::Overlay);
+pub struct Overlay(fn64_ui::Overlay, bool);
 
 impl Default for Overlay {
     fn default() -> Self {
@@ -45,7 +45,12 @@ impl DerefMut for Overlay {
 
 impl Overlay {
     pub fn new() -> Self {
-        Self(fn64_ui::Overlay::new())
+        Self(fn64_ui::Overlay::new(), false)
+    }
+
+    /// True if the player clicked "Restart now" on the pending-restart banner.
+    pub fn take_restart_requested(&mut self) -> bool {
+        std::mem::replace(&mut self.1, false)
     }
 
     /// Create the egui GPU pipeline while the window is still being set up.
@@ -118,6 +123,9 @@ impl Overlay {
         let scale_factor = window.scale_factor() as f32;
 
         let active_pad_name = gamepads.active_name();
+        let restart_pending = title_settings
+            .as_deref()
+            .is_some_and(crate::title::TitleSettingsState::restart_pending);
         let title_entries = title_settings
             .as_deref()
             .map(crate::title::TitleSettingsState::entries)
@@ -129,10 +137,13 @@ impl Overlay {
             gamepads.raw_stick(),
             hud,
             &title_entries,
+            restart_pending,
         );
         let frame = self.0.run_frame((width, height), scale_factor, &snapshot);
         drop(title_entries);
-        apply_commands(&frame.commands, config, video, title_settings);
+        if apply_commands(&frame.commands, config, video, title_settings) {
+            self.1 = true;
+        }
 
         if frame.needs_immediate_repaint {
             window.request_redraw();
@@ -217,6 +228,7 @@ fn build_snapshot<'a>(
     raw_stick: (f32, f32),
     hud: Option<&'a HudReadout>,
     title_settings: &'a [fn64_ui::TitleSettingEntry<'a>],
+    restart_pending: bool,
 ) -> fn64_ui::UiSnapshot<'a> {
     let key_stick_labels = std::array::from_fn(|i| {
         let dir = stick_dir_from_ui(fn64_ui::StickDir::ALL[i]);
@@ -255,18 +267,21 @@ fn build_snapshot<'a>(
         },
         hud,
         title_settings,
+        restart_pending,
     }
 }
 
 /// Apply typed [`fn64_ui::UiCommand`]s onto shell state and persist changed configs.
+/// Returns `true` if [`fn64_ui::UiCommand::RestartNow`] was requested.
 pub fn apply_commands(
     commands: &[fn64_ui::UiCommand],
     config: &mut InputConfig,
     video: &mut VideoConfig,
     mut title_settings: Option<&mut crate::title::TitleSettingsState>,
-) {
+) -> bool {
     let mut input_dirty = false;
     let mut video_dirty = false;
+    let mut restart_requested = false;
 
     for command in commands {
         match command {
@@ -345,6 +360,9 @@ pub fn apply_commands(
                     video_dirty = true;
                 }
             }
+            fn64_ui::UiCommand::RestartNow => {
+                restart_requested = true;
+            }
             fn64_ui::UiCommand::CloseOverlay => {
                 // `fn64_ui::Overlay::run_frame` already updated `self.open = false`.
             }
@@ -357,6 +375,7 @@ pub fn apply_commands(
     if video_dirty {
         video.save();
     }
+    restart_requested
 }
 
 fn n64_button_from_ui(button: fn64_ui::N64Button) -> N64Button {

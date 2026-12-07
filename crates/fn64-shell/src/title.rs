@@ -161,6 +161,7 @@ pub fn load_validated_title_settings(
 pub struct TitleSettingsState {
     plugin: Box<dyn TitlePlugin>,
     store: SettingStore,
+    boot_values: BTreeMap<String, SettingValue>,
     rom_sha256: String,
 }
 
@@ -179,11 +180,30 @@ impl TitleSettingsState {
                 SettingStore::new()
             }
         };
+        let mut boot_values = BTreeMap::new();
+        for decl in plugin.settings() {
+            if decl.requires_restart {
+                boot_values.insert(decl.key.to_owned(), store.effective(decl));
+            }
+        }
         Self {
             plugin,
             store,
+            boot_values,
             rom_sha256,
         }
+    }
+
+    /// True iff any `requires_restart` setting currently differs from its
+    /// boot-time value; reverting a setting back clears the banner cleanly.
+    pub fn restart_pending(&self) -> bool {
+        self.plugin.settings().iter().any(|decl| {
+            decl.requires_restart
+                && self
+                    .boot_values
+                    .get(decl.key)
+                    .is_some_and(|boot| boot != &self.store.effective(decl))
+        })
     }
 
     /// Apply every currently effective setting to the title plugin's hooks.

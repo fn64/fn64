@@ -29,6 +29,7 @@ fn64-runtime = { path = "../fn64-runtime" }
 fn64-timing-trace = { path = "../fn64-timing-trace" }
 fn64-abi = { path = "../fn64-abi" }
 fn64-boot-harness = { path = "../fn64-boot-harness" }
+fn64-rom-intake = { path = "../fn64-rom-intake" }
 fn64-ui = { path = "../fn64-ui" }
 fn64-render = { path = "../fn64-render" }
 fn64-render-reference = { path = "../fn64-render-reference" }
@@ -75,10 +76,12 @@ serde_json = "1"
 toml = "0.8"
 dirs = "5"
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# CLOCK_MONOTONIC_RAW for the pump census origin anchor (src/pump_census.rs);
-# already in the lock graph through fn64-abi, and in the rs-lane manifest.
+[target.'cfg(unix)'.dependencies]
+# CLOCK_MONOTONIC_RAW (pump_census.rs), renamex_np/renameat2 (save_file.rs),
+# and execv (relaunch.rs). Already in the workspace lock graph via fn64-abi.
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # winit has no macOS window-icon operation; AppKit owns the process-wide Dock
 # icon. These are the same objc2 versions/features winit 0.30 already builds.
 objc2 = "0.5.2"

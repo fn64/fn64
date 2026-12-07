@@ -104,6 +104,7 @@ One workspace, separate crates, each publishable alone:
 | `fn64-runtime` | Core: scheduler, OS message queues, timers, PI/SI/VI/AI plumbing, deterministic multiplayer-input broker, rdram model, overlays |
 | `fn64-abi` | The `extern "C"` surface recompiled code links against |
 | `fn64-boot-harness` | Shared generated-section bridge, registration callback, and RDRAM allocation for boot hosts |
+| `fn64-rom-intake` | Clean-room ROM normalization (`.z64`/`.v64`/`.n64`), bounded archive extraction (`.zip`/`.gz`), Shift-JIS + NFKC header decoding, and canonical ROM cache |
 | `fn64-ui` | Host-neutral in-game settings overlay, HUD, and typed `UiSnapshot`/`UiCommand` UI state machine (`egui` 0.36) |
 | `fn64-shell` | The executable: window, input, audio out, ROM intake |
 | `fn64-render-ir` | GPU/runtime-independent render semantics: bounded command streams, resource effects, replay records, and move-only completion ownership |

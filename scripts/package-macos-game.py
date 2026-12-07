@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble a relocatable private macOS app from one linked fn64 game."""
+"""Assemble a relocatable macOS app (private or distributable --romless) from one linked fn64 game."""
 
 import argparse
 import hashlib
@@ -94,7 +94,9 @@ def build_app(args: argparse.Namespace) -> Path:
         executables = bundle / "Contents/MacOS"
         resources = bundle / "Contents/Resources"
         executables.mkdir(parents=True)
-        (resources / "rom").mkdir(parents=True)
+        resources.mkdir(parents=True)
+        if not args.romless:
+            (resources / "rom").mkdir(parents=True)
         bundle.chmod(0o700)
         runtime = executables / "GameRuntime"
         shutil.copy2(args.shell, runtime)
@@ -103,12 +105,21 @@ def build_app(args: argparse.Namespace) -> Path:
                 digest = hashlib.file_digest(linked, "sha256").hexdigest()
             if digest != args.expect_shell_sha256:
                 raise ValueError("copied game binary differs from selected shell digest")
-        rom = resources / "rom" / args.rom.name
-        shutil.copyfile(args.rom, rom)
+        rom_name = None
         (resources / "boot-context.json").write_bytes(boot_context)
         export = work / "identity"
         export.mkdir()
-        subprocess.run([runtime, "--rom", rom, "--export-app-identity", export], check=True)
+        if args.romless:
+            if args.rom is not None:
+                raise ValueError("--romless cannot be combined with --rom")
+            subprocess.run([runtime, "--export-app-identity", export], check=True)
+        else:
+            if args.rom is None:
+                raise ValueError("--rom is required unless --romless is specified")
+            rom = resources / "rom" / args.rom.name
+            shutil.copyfile(args.rom, rom)
+            rom_name = rom.name
+            subprocess.run([runtime, "--rom", rom, "--export-app-identity", export], check=True)
         identity = json.loads((export / "identity.json").read_text(encoding="utf-8"))
         name = identity["bundle_name"]
         title = identity["display_title"]
@@ -139,11 +150,14 @@ def build_app(args: argparse.Namespace) -> Path:
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "1.0",
             "CFBundleVersion": "1",
-            "FN64ROMFile": rom.name,
             "FN64Renderer": args.render,
             "LSApplicationCategoryType": "public.app-category.games",
             "NSHighResolutionCapable": True,
         }
+        if args.romless:
+            info_plist["FN64Romless"] = True
+        else:
+            info_plist["FN64ROMFile"] = rom_name
         if args.raw_raster != "default":
             info_plist["FN64RawRaster"] = args.raw_raster
         with (bundle / "Contents/Info.plist").open("wb") as plist:
@@ -153,6 +167,12 @@ def build_app(args: argparse.Namespace) -> Path:
             subprocess.run(["codesign", "--sign", "-", runtime], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", bundle], check=True)
+        if args.audit_rom is not None:
+            audit_script = Path(__file__).with_name("clean-ip-bundle-audit.py")
+            subprocess.run(
+                [sys.executable, audit_script, "--rom", args.audit_rom, "--bundle", bundle],
+                check=True,
+            )
         bundle.rename(output)
         return output
 
@@ -161,7 +181,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shell", type=Path, required=True, help="linked macOS fn64 executable")
     parser.add_argument("--expect-shell-sha256", help="verify the staged executable before export")
-    parser.add_argument("--rom", type=Path, required=True)
+    parser.add_argument("--rom", type=Path, default=None, help="ROM to embed (private bundle only; omit with --romless)")
+    parser.add_argument(
+        "--romless",
+        action="store_true",
+        help="assemble a distributable zero-ROM-byte bundle using build-time baked identity and pre-boot ROM linking",
+    )
+    parser.add_argument(
+        "--audit-rom",
+        type=Path,
+        default=None,
+        help="run scripts/clean-ip-bundle-audit.py against this reference .z64 before publishing the bundle",
+    )
     parser.add_argument("--boot-context", type=Path, required=True)
     parser.add_argument("--render", default="wgpu", choices=("wgpu", "reference", "rt64"))
     parser.add_argument(

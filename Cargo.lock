@@ -1083,6 +1083,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fn64-rom-intake"
+version = "0.0.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "fn64-boot-harness",
+ "libc",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "fn64-rt64-characterization"
 version = "0.0.0"
 dependencies = [
@@ -1120,6 +1133,7 @@ dependencies = [
  "fn64-render-reference",
  "fn64-render-rt64",
  "fn64-render-wgpu",
+ "fn64-rom-intake",
  "fn64-runtime",
  "fn64-timing-trace",
  "fn64-ui",
