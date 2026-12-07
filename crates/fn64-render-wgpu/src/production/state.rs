@@ -2854,30 +2854,41 @@ impl RawDpcBackend for WgpuBackend {
             return Vec::new();
         };
 
-        match &pending.color {
-            PendingColorPublication::Sparse(checkpoint) => {
-                let started = task_cpu_phase_census::started(
-                    self.task_cpu_phase_census.as_ref(),
-                    pending.cpu_phase_attributed,
-                );
-                let payloads = if shared_copyback_payloads_enabled() {
-                    checkpoint.shared_payloads().collect()
-                } else {
-                    checkpoint.payloads().map(Arc::<[u8]>::from).collect()
-                };
-                task_cpu_phase_census::record_started(
-                    self.task_cpu_phase_census.as_mut(),
-                    task_cpu_phase_census::Phase::GuestPayloadMaterialization,
-                    started,
-                );
-                return payloads;
+        if pending.prior_targets.is_empty() {
+            match &pending.color {
+                PendingColorPublication::Sparse(checkpoint) => {
+                    let started = task_cpu_phase_census::started(
+                        self.task_cpu_phase_census.as_ref(),
+                        pending.cpu_phase_attributed,
+                    );
+                    let payloads = if shared_copyback_payloads_enabled() {
+                        checkpoint.shared_payloads().collect()
+                    } else {
+                        checkpoint.payloads().map(Arc::<[u8]>::from).collect()
+                    };
+                    task_cpu_phase_census::record_started(
+                        self.task_cpu_phase_census.as_mut(),
+                        task_cpu_phase_census::Phase::GuestPayloadMaterialization,
+                        started,
+                    );
+                    return payloads;
+                }
+                PendingColorPublication::Full(_) => {}
             }
-            PendingColorPublication::Full(_) => {}
         }
+        let slice_from_target = |target: &InitializedCandidateColorTarget,
+                                 range: fn64_render_ir::PhysicalRange|
+         -> Option<Arc<[u8]>> {
+            let base = target.key().address().get();
+            let start = usize::try_from(range.start().get().checked_sub(base)?).ok()?;
+            let end = start.checked_add(usize::try_from(range.len()).ok()?)?;
+            target
+                .device_bytes()
+                .device_bytes()
+                .get(start..end)
+                .map(Arc::<[u8]>::from)
+        };
         let initialized = pending.color.full();
-        let key = initialized.key();
-        let base = key.address().get();
-        let buffer = initialized.device_bytes().device_bytes();
         pending
             .guest_writes
             .iter()
@@ -2889,33 +2900,19 @@ impl RawDpcBackend for WgpuBackend {
                          fill_completed_writes rejected every other kind when it built this list"
                     );
                 };
-                // Physical -> buffer-relative, by the same checked arithmetic
-                // `convert::fill_completed_writes` uses to compute the digests
-                // for these very writes. A bare `start - base` would WRAP for a
-                // write below the target base and then index far past the
-                // buffer; `checked_sub` makes that case fail loudly here rather
-                // than silently copying some other submission's pixels into
-                // guest memory, which this method's own doc forbids.
-                let start = usize::try_from(range.start().get().checked_sub(base).expect(
-                    "every staged write's range starts at or after its own color target's \
-                     base -- fill_completed_writes rejected any other write when it built \
-                     this list",
-                ))
-                .expect("a u32 buffer offset fits in usize on every supported host");
-                let end = start
-                    .checked_add(
-                        usize::try_from(range.len())
-                            .expect("a u32 byte length fits in usize on every supported host"),
-                    )
-                    .expect("a staged write's end offset fits in usize");
-                buffer
-                    .get(start..end)
+                slice_from_target(initialized, range)
+                    .or_else(|| {
+                        pending
+                            .prior_targets
+                            .iter()
+                            .rev()
+                            .find_map(|prior| slice_from_target(prior, range))
+                    })
                     .expect(
-                        "every staged write's range lies inside its own color target's \
-                         full-extent buffer -- fill_completed_writes sliced these same \
-                         bounds to compute the digests",
+                        "every staged write's range starts at or after its own color target's \
+                         base and lies inside one of its submission's color targets -- \
+                         fill_completed_writes sliced these same bounds to compute the digests",
                     )
-                    .into()
             })
             .collect()
     }

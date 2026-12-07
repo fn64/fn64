@@ -531,7 +531,8 @@ pub(super) fn stage_color_commands(
         && schedule
             .iter()
             .all(|(_, command)| matches!(command, ColorCommandKind::RawTriangle(_)));
-    let ordered_cpu_eligible = cpu_tracks_coverage && !collector.compute_replacement_enabled;
+    let ordered_cpu_eligible =
+        cpu_tracks_coverage && !collector.compute_replacement_enabled && prior_targets.is_empty();
 
     let mut ordered_seed: Option<(Vec<u8>, ColorCoverageState)> = None;
     let (candidate, task_input) = task_cpu_phase_census::timed(

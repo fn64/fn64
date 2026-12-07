@@ -1356,16 +1356,37 @@ fn cross_backend_differential_primitive_boundary_matrix() {
             .execute_raw_dpc(bound)
             .unwrap_or_else(|e| panic!("[{name}] wgpu execute failed: {e}"));
         let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    panic!("[{name}] expected RDRAM staged write");
+                };
+                range
+            })
+            .collect();
         let committed = session
             .commit_guest_render_target_writes(prepared, staged)
             .unwrap();
+        let copyback_payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+        assert_eq!(
+            copyback_payloads.len(),
+            staged_ranges.len(),
+            "[{name}] copyback payload count must match staged write count"
+        );
+        for (range, bytes) in staged_ranges.iter().zip(copyback_payloads.iter()) {
+            let start = range.start().get() as usize;
+            let len = range.len() as usize;
+            wgpu_rdram[start..start + len].copy_from_slice(bytes);
+        }
         let mut fabric = admitted_fabric();
         let token = fabric.pending_dpc_submission().unwrap().token;
         let ready = fabric.prepare_dpc_commit(token).unwrap();
         let capsule = session.seal_publication(committed, ready).unwrap();
         let _ = wgpu_backend.publish_raw_dpc(capsule);
 
-        // 3. Assert 100% byte-for-byte parity on every watched target buffer!
+        // 3. Assert 100% byte-for-byte parity on every watched target buffer (both resident and guest RDRAM copyback)!
         let registry = wgpu_backend
             .color_targets()
             .expect("published packet must populate color target registry");
@@ -1377,10 +1398,17 @@ fn cross_backend_differential_primitive_boundary_matrix() {
                 .unwrap_or_else(|| panic!("[{name}] wgpu did not publish resident at {addr:#x}"))
                 .device_bytes()
                 .device_bytes();
+            let expected = ref_logical(addr);
             assert_eq!(
                 wgpu_bytes,
-                &ref_logical(addr)[..],
-                "[{name}] WgpuBackend diverged from ReferenceBackend at target {addr:#x}"
+                &expected[..],
+                "[{name}] WgpuBackend resident diverged from ReferenceBackend at target {addr:#x}"
+            );
+            let start = addr as usize;
+            assert_eq!(
+                &wgpu_rdram[start..start + expected.len()],
+                &expected[..],
+                "[{name}] WgpuBackend guest RDRAM copyback diverged from ReferenceBackend at target {addr:#x}"
             );
         }
     };
