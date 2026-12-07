@@ -16,7 +16,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | Tracked titles | **33** |
 | Without shipped external recomp/decomp | **26** |
 | Cold `gate-rom-recompile` pass rate (of tested) | **21/32 (66%)** |
-| Live `fn64-render-wgpu` VI/playable | **3** |
+| Live `fn64-render-wgpu` VI/playable | **4** |
 
 ### Cold Discovery Blocker Breakdown
 
@@ -39,7 +39,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NWNE` | WCW vs. nWo: World Tour | AKI / `F3DEX` | None | Pass | 3D Attract | Live VI | 106 live 640x237 VI frames on wgpu (45s clean); crosses both overlay generations into 3D ring attract demo. |
 | `NW2E` | WCW/nWo Revenge | AKI / `F3DEX2` | None | Pass | 3D Attract | Live VI | Retail USA exception-image capture pending (Starrcade v1.01 ran 132 VI frames cleanly) |
 | `NW4E` | WWF No Mercy | AKI / `F3DEX2` | None | Pass | Blocked | Untested | FlashRAM declaration lifecycle rerun pending |
-| `NTEA` | 1080 Snowboarding | Nintendo EAD / `F3DEX` | None | Pass | Untested | Untested | Passes gate-rom-recompile cold; clean first-party non-AKI boot target. |
+| `NTEA` | 1080 Snowboarding | Nintendo EAD / `F3DEX` | None | Pass | Blocked | Untested | Early Nintendo EAD libultra host-binding recognizers missing (osPiStartDma, osSetTimer, osSpTaskLoad, osSpTaskYielded) |
 | `NWRE` | Wave Race 64 | Nintendo EAD / `Fast3D` | Decomp WIP (lloyd/waverace64 (early decomp)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings: 9 unmapped ordinary RDRAM targets (0x801dd85c..0x801eb180) after resident-topology fix |
 | `CFZE` | F-Zero X | Nintendo EAD / `F3DEX2` | Decomp WIP (blazpl/fzerox (decomp WIP)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8040xxxx (Expansion Pak / 64DD high-RAM region) |
 | `NGUE` | Sin and Punishment | Treasure / `F3DEX2` | None | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x84001064 (KSEG0-aliased RSP IMEM) |
@@ -50,11 +50,11 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | Cart | Title | Engine / uCode | External Ecosystem | fn64 Discover | fn64 Boot | fn64 wgpu | Blocker / Notes |
 |---|---|---|---|---|---|---|---|
 | `NA2J` | Virtual Pro Wrestling 2: Oudou Keishou | AKI / `F3DEX2` | None | Pass | Untested | Untested | Fifth AKI title; certifies cold through gate-rom-recompile with unsupported=0. |
-| `NNSE` | Beetle Adventure Racing! | Paradigm / `F3DEX2` | None | Pass | Untested | Untested | Passes gate-rom-recompile cold with zero config! Fan favorite with zero recomp/decomp. |
+| `NNSE` | Beetle Adventure Racing! | Paradigm / `F3DEX2` | None | Pass | Logos | Live VI | fn64-render-wgpu cvg_dst = Save (2-bit hidden coverage sidecar) past Start |
 | `NTME` | Mischief Makers | Treasure / `F3DEX` | Decomp WIP (early decomp) | Pass | Untested | Untested | Passes gate-rom-recompile cold with zero config! 2D/2.5D Treasure cult classic. |
-| `NSKE` | Snowboard Kids | Racdym / Atlus / `F3DEX` | None | Pass | Untested | Untested | Passes gate-rom-recompile cold with zero config! High community demand, zero recomp. |
-| `NK2E` | Snowboard Kids 2 | Racdym / Atlus / `F3DEX2` | None | Pass | Untested | Untested | Passes gate-rom-recompile cold with zero config! Both Snowboard Kids titles certify cleanly. |
-| `NBME` | Bomberman 64 | Hudson / `F3DEX` | Decomp WIP (early decomp) | Pass | Untested | Untested | Passes gate-rom-recompile cold with zero config! Hudson engine family. |
+| `NSKE` | Snowboard Kids | Racdym / Atlus / `F3DEX` | None | Pass | Blocked | Blocked | fn64-abi SI PIF parser overrun at 0x28 (rx_byte=0xfe) during Controller Pak probe |
+| `NK2E` | Snowboard Kids 2 | Racdym / Atlus / `F3DEX2` | None | Pass | Blocked | Blocked | fn64-render-wgpu execute_texture_rectangle FORCE_BL=0 + AA_EN=1 (destination coverage count) |
+| `NBME` | Bomberman 64 | Hudson / `F3DEX` | Decomp WIP (early decomp) | Pass | Blocked | Blocked | 0 gfx tasks through 300 VI fields (early boot wait loop uninvestigated) |
 | `NBCE` | Blast Corps | Rare / `Fast3D` | Decomp WIP (early decomp) | Pass | Untested | Untested | Passes gate-rom-recompile cold with zero config! Early Rare engine, no public recomp. |
 | `NOBE` | Ogre Battle 64: Person of Lordly Caliber | Quest / `F3DEX2` | None | Fail (NoUniqueAdmittedTable) | Blocked | Untested | NoUniqueAdmittedTable { admitted: 2 } (needs overlay table tie-breaker) |
 | `NYWE` | Harvest Moon 64 | Natsume / Victor / `F3DEX` | Decomp WIP (harvest-moon-64 (active decomp)) | Timeout (90s debug) | Untested | Untested | Exceeded 90s debug-profile gate-rom-recompile timeout (needs --release rerun) |
@@ -69,7 +69,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NFUE` | Conker's Bad Fur Day | Rare / `F3DEX2` | Decomp WIP (mkst/conker (decomp WIP)) | Pass | Untested | Untested | Passes gate-rom-recompile cold with zero config! Huge demand (note custom Rare uCode at runtime). |
 | `NDOE` | Donkey Kong 64 | Rare / `F3DEX2` | Decomp WIP (dk64 decomp) | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x805fb300 (Expansion Pak high-RAM overlay) |
 | `NHVE` | Hybrid Heaven | Konami / `F3DEX2` | None | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8012xxxx-0x8013xxxx (unrecovered Konami overlays) |
-| `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Pass | Untested | Untested | Passes gate-rom-recompile cold (28 banks, 74,968 blocks, zero unsupported; exceeds 60s default sweep timeout). |
+| `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Pass | Blocked | Blocked | fn64-render-wgpu FillRectangle access outside color target extent after 43 VI frames / 7 gfx tasks |
 
 ## Ecosystem Benchmarks (External Recomp/Decomp Exists)
 
