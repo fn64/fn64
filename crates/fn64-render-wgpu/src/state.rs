@@ -79,7 +79,9 @@
 //! *consumer* wired to these accessors yet. That is future work; this slice
 //! is the shared bitfield contract those consumers will read.
 
-use fn64_render_ir::{PhysicalAddress, QueueIdentity};
+use fn64_render_ir::PhysicalAddress;
+#[cfg(test)]
+use fn64_render_ir::QueueIdentity;
 
 use crate::combiner::CombineParams;
 use crate::tmem::TmemState;
@@ -487,6 +489,7 @@ impl ZImage {
         Self { address }
     }
 
+    #[cfg(test)]
     pub const fn address(self) -> PhysicalAddress {
         self.address
     }
@@ -964,52 +967,38 @@ pub struct RdpStateDelta {
 }
 
 impl RdpStateDelta {
-    pub const fn other_mode(&self) -> Option<OtherMode> {
-        self.other_mode
-    }
-
-    pub const fn color_image(&self) -> Option<ColorImage> {
-        self.color_image
-    }
-
-    pub const fn fill_color(&self) -> Option<FillColor> {
-        self.fill_color
-    }
-
+    #[cfg(test)]
     pub const fn env_color(&self) -> Option<Color4> {
         self.env_color
     }
 
+    #[cfg(test)]
     pub const fn prim_color(&self) -> Option<PrimColor> {
         self.prim_color
     }
 
+    #[cfg(test)]
     pub const fn blend_color(&self) -> Option<Color4> {
         self.blend_color
     }
 
+    #[cfg(test)]
     pub const fn fog_color(&self) -> Option<Color4> {
         self.fog_color
     }
 
+    #[cfg(test)]
     pub const fn prim_depth(&self) -> Option<PrimDepth> {
         self.prim_depth
     }
 
+    #[cfg(test)]
     pub const fn combine(&self) -> Option<CombineParams> {
         self.combine
     }
 
-    pub const fn scissor(&self) -> Option<crate::targets::RdpScissorRect> {
-        self.scissor
-    }
-
     pub(crate) fn set_scissor(&mut self, value: crate::targets::RdpScissorRect) {
         self.scissor = Some(value);
-    }
-
-    pub const fn tmem(&self) -> Option<&TmemState> {
-        self.tmem.as_ref()
     }
 
     pub(crate) fn set_other_mode(&mut self, value: OtherMode) {
@@ -1056,6 +1045,7 @@ impl RdpStateDelta {
 /// Transaction-local state. Its distinct type makes cross-packet chaining an
 /// explicit choice and prevents decode from masquerading as durable commit.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct StagedRdpState {
     state: RdpState,
     queue: QueueIdentity,
@@ -1063,6 +1053,7 @@ pub struct StagedRdpState {
     transaction_sequence: u64,
 }
 
+#[cfg(test)]
 impl StagedRdpState {
     pub const fn other_mode(&self) -> Option<OtherMode> {
         self.state.other_mode()
@@ -1108,16 +1099,8 @@ impl StagedRdpState {
         self.state.tmem()
     }
 
-    pub const fn queue(&self) -> QueueIdentity {
-        self.queue
-    }
-
     pub const fn transaction_sequence(&self) -> u64 {
         self.transaction_sequence
-    }
-
-    pub const fn submission_ordinal(&self) -> u64 {
-        self.submission_ordinal
     }
 
     pub(crate) fn from_transaction(

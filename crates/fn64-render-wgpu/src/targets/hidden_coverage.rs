@@ -195,66 +195,6 @@ pub(crate) struct HiddenCoveragePublication {
 }
 
 impl HiddenCoveragePublication {
-    /// Revalidates a complete visible/coverage image without materializing a
-    /// second hidden-memory payload. A caller which already owns a sealed
-    /// sparse publication uses this to retain the full-image validation bar
-    /// while reusing that publication's packed operations.
-    // Not yet wired to a caller; part of the in-progress exact-coverage path
-    // (git log e1f510a8/48b94ae3).
-    #[allow(dead_code)]
-    pub(crate) fn validate_full_image(
-        key: ColorTargetKey,
-        bytes: &[u8],
-        coverage: &ColorCoverageState,
-    ) -> Result<(), TargetError> {
-        let expected_bytes = key.range().len() as usize;
-        if bytes.len() != expected_bytes {
-            return Err(TargetError::HiddenCoverageByteLengthMismatch {
-                key,
-                expected: expected_bytes,
-                actual: bytes.len(),
-            });
-        }
-        let expected_cells = key.extent().pixels() as usize;
-        if coverage.cells.len() != expected_cells {
-            return Err(TargetError::HiddenCoverageCellCountMismatch {
-                key,
-                expected: expected_cells,
-                actual: coverage.cells.len(),
-            });
-        }
-        match key.format() {
-            ColorTargetFormat::Rgba16 => {
-                for (index, (pixel, count)) in bytes
-                    .chunks_exact(2)
-                    .zip(coverage.cells.iter().copied())
-                    .enumerate()
-                {
-                    if count == 0 {
-                        continue;
-                    }
-                    if count > 8 {
-                        return Err(TargetError::HiddenCoverageCountInvalid { key, index, count });
-                    }
-                    let visible = u16::from_be_bytes([pixel[0], pixel[1]]);
-                    let expected_visible = (Coverage::new(count).stored() >> 2) & 1;
-                    let actual_visible = (visible & 1) as u8;
-                    if actual_visible != expected_visible {
-                        return Err(TargetError::HiddenCoverageVisibleBitMismatch {
-                            key,
-                            index,
-                            count,
-                            expected: expected_visible,
-                            actual: actual_visible,
-                        });
-                    }
-                }
-            }
-            ColorTargetFormat::Rgba32 => {}
-        }
-        Ok(())
-    }
-
     pub(crate) fn try_new(
         key: ColorTargetKey,
         bytes: &[u8],
@@ -394,15 +334,6 @@ impl HiddenCoveragePublication {
         })
     }
 
-    // Not yet wired to a caller; same in-progress path.
-    #[allow(dead_code)]
-    pub(crate) fn shared(&self) -> Self {
-        Self {
-            runs: Arc::clone(&self.runs),
-            payload: Arc::clone(&self.payload),
-        }
-    }
-
     pub(crate) fn apply_ref(&self, hidden: &mut RdramHiddenCoverage) {
         for run in self.runs.iter() {
             let source = &self.payload[run.payload_start..run.payload_start + run.payload_len];
@@ -432,12 +363,6 @@ pub(crate) struct RdramHiddenCoverage {
     pages: Vec<Option<Arc<[u32; Self::PAGE_SLOTS]>>>,
 }
 
-// Only `new` is called today; slot/decode/get/insert/contains/
-// record_non_rdp_write16/rgba16_coverage/project are the in-progress
-// exact-coverage read/write path (git log e1f510a8/48b94ae3), not yet wired
-// to a caller. allow(dead_code) at impl scope since it's one coherent
-// mechanism, not scattered debris.
-#[allow(dead_code)]
 impl RdramHiddenCoverage {
     const EMPTY: u32 = u32::MAX;
     // One page is 16 KiB. A task-private registry snapshot clones only the
@@ -485,6 +410,7 @@ impl RdramHiddenCoverage {
         Self::decode(page[slot % Self::PAGE_SLOTS])
     }
 
+    #[cfg(test)]
     fn insert(&mut self, address: u32, sample: HiddenSample) {
         let slot = self.slot(address).unwrap_or_else(|| {
             panic!("hidden coverage address must be an in-range halfword: {address:#010x}")
@@ -552,29 +478,9 @@ impl RdramHiddenCoverage {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn contains(&self, address: u32) -> bool {
         self.get(address).is_some()
-    }
-
-    /// Records the Programming Manual's non-RDP 16-bit write rule, including
-    /// same-value writes which a visible-byte comparison cannot detect.
-    pub(crate) fn record_non_rdp_write16(
-        &mut self,
-        address: u32,
-        visible: u16,
-        owned: bool,
-    ) -> bool {
-        if !owned || self.slot(address).is_none() {
-            return false;
-        }
-        self.insert(
-            address,
-            HiddenSample {
-                visible,
-                bits: if visible & 1 == 0 { 0 } else { 3 },
-            },
-        );
-        true
     }
 
     pub(crate) fn rgba16_coverage(&self, address: u32, visible: u16) -> Coverage {
@@ -586,6 +492,7 @@ impl RdramHiddenCoverage {
         Coverage::from_stored((((visible & 1) as u8) << 2) | hidden)
     }
 
+    #[cfg(test)]
     pub(crate) fn project(&self, key: ColorTargetKey, bytes: &[u8]) -> ColorCoverageState {
         assert_eq!(bytes.len(), key.range().len() as usize);
         let cells: Vec<u8> = match key.format() {
@@ -632,17 +539,6 @@ pub(crate) struct ColorCoverageState {
     unknown_cells: usize,
 }
 
-/// A copied subrange whose source coverage state proved every cell exact.
-/// Keeping that fact in the type lets spatial joins avoid cloning and then
-/// overwriting a full coverage plane without rescanning every count.
-// Constructed only by exact_fragment/from_exact_fragments below, neither of
-// which is wired to a caller yet (in-progress exact-coverage path, git log
-// e1f510a8/48b94ae3).
-#[allow(dead_code)]
-pub(in crate::targets) struct ExactCoverageFragment {
-    cells: Box<[u8]>,
-}
-
 impl ColorCoverageState {
     pub(crate) fn len(&self) -> usize {
         self.cells.len()
@@ -672,34 +568,18 @@ impl ColorCoverageState {
         )
     }
 
-    // exact/is_all_unknown/unknown_cells/set_exact are the in-progress
-    // exact-coverage read/write path (git log e1f510a8/48b94ae3), not yet
-    // wired to a caller.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn exact(&self, pixel: usize) -> Option<Coverage> {
         let count = *self.cells.get(pixel)?;
         (count != 0).then(|| Coverage::new(count))
     }
 
-    // dead_code: part of the in-progress exact-coverage read/write path
-    // (git log e1f510a8/48b94ae3), not yet wired to a caller; see the
-    // impl-scope note above.
-    #[allow(dead_code)]
-    pub(crate) fn is_all_unknown(&self) -> bool {
-        self.unknown_cells == self.cells.len()
-    }
-
-    // No test calls this yet; same in-progress-path uncertainty as
-    // reconcile_unknown_visible_scan_oracle below.
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) const fn unknown_cells(&self) -> usize {
         self.unknown_cells
     }
 
-    // dead_code: the write half of the same in-progress exact-coverage path;
-    // no caller yet.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn set_exact(&mut self, pixel: usize, coverage: Coverage) {
         assert!(
             coverage.count() != 0,
@@ -719,48 +599,6 @@ impl ColorCoverageState {
         &mut self.cells
     }
 
-    // Not yet wired to a caller; in-progress exact-coverage path.
-    #[allow(dead_code)]
-    pub(in crate::targets) fn exact_fragment(
-        &self,
-        range: std::ops::Range<usize>,
-    ) -> ExactCoverageFragment {
-        assert_eq!(
-            self.unknown_cells, 0,
-            "an exact coverage fragment cannot retain unknown cells"
-        );
-        ExactCoverageFragment {
-            cells: self
-                .cells
-                .get(range)
-                .expect("exact coverage fragment range must be in bounds")
-                .to_vec()
-                .into_boxed_slice(),
-        }
-    }
-
-    // Not yet wired to a caller; in-progress exact-coverage path.
-    #[allow(dead_code)]
-    pub(in crate::targets) fn from_exact_fragments<'a>(
-        extent: ColorTargetExtent,
-        fragments: impl IntoIterator<Item = &'a ExactCoverageFragment>,
-    ) -> Self {
-        let expected = extent.pixels() as usize;
-        let mut cells = Vec::with_capacity(expected);
-        for fragment in fragments {
-            cells.extend_from_slice(&fragment.cells);
-        }
-        assert_eq!(
-            cells.len(),
-            expected,
-            "exact coverage fragments must cover the complete target"
-        );
-        Self {
-            cells: cells.into_boxed_slice(),
-            unknown_cells: 0,
-        }
-    }
-
     /// Preserves the standalone executor's pre-sidecar behavior while making
     /// the uncertainty explicit. Production supplies a physical projection;
     /// only cells still unknown here are reconstructed from visible storage.
@@ -777,39 +615,6 @@ impl ColorCoverageState {
                 ColorTargetFormat::Rgba16 => {
                     let visible = bytes[index * 2 + 1] & 1;
                     if visible == 0 {
-                        1
-                    } else {
-                        8
-                    }
-                }
-                ColorTargetFormat::Rgba32 => {
-                    Coverage::from_stored(bytes[index * 4 + 3] >> 5).count()
-                }
-            };
-        }
-        self.unknown_cells = 0;
-    }
-
-    // A differential oracle for reconcile_unknown_visible above, with no
-    // test calling it yet -- looks like scaffolding for a comparison test
-    // that was never written. Flagging rather than deleting: unclear
-    // whether this is intentional (part of the in-progress exact-coverage
-    // work) or forgotten.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn reconcile_unknown_visible_scan_oracle(
-        &mut self,
-        key: ColorTargetKey,
-        bytes: &[u8],
-    ) {
-        assert_eq!(bytes.len(), key.range().len() as usize);
-        for (index, cell) in self.cells.iter_mut().enumerate() {
-            if *cell != 0 {
-                continue;
-            }
-            *cell = match key.format() {
-                ColorTargetFormat::Rgba16 => {
-                    if bytes[index * 2 + 1] & 1 == 0 {
                         1
                     } else {
                         8

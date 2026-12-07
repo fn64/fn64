@@ -39,11 +39,11 @@ pub(crate) use compute_batch::{
     FULL_COVERAGE_OTHER_MODE_LOW, HOT_COMBINE_HIGH, HOT_COMBINE_LOW, HOT_OTHER_MODE_HIGH,
     HOT_OTHER_MODE_LOW,
 };
-pub use fill::{
-    decode_fill_cycle_pixel, execute_combined_fill_rectangle, execute_fill_rectangle,
-    resolve_fill_pixel_rectangle, FillCycleBypassHazards, FillExecutionError,
-    FillPixelRectangle,
-};
+pub use fill::{resolve_fill_pixel_rectangle, FillExecutionError};
+#[cfg(test)]
+pub(crate) use fill::decode_fill_cycle_pixel;
+#[cfg(test)]
+pub(crate) use fill::execute_fill_rectangle;
 pub(crate) use fill::{execute_combined_fill_rectangle_owned, execute_fill_rectangle_owned};
 pub(crate) use hidden_coverage::{
     ColorCoverageState, HiddenCoveragePublication, RdramHiddenCoverage,
@@ -55,22 +55,22 @@ pub(crate) use raw_triangle::execute_raw_triangle_with_coverage;
 pub use raw_triangle::{execute_raw_triangle, DepthCell, RawTriangleDepth, RawTriangleTexture};
 pub(crate) use texrect::execute_texture_rectangle_owned;
 pub use texrect::{
-    execute_texture_rectangle, RdpScissorRect, TexrectAxis, TexrectBlendRegisters,
-    CombinerProgramCycles, TexrectConstantRegister, TexrectDraw, TexrectExecutionError,
-    TexrectShading,
-    TexrectTileBinding,
+    CombinerProgramCycles, RdpScissorRect, TexrectBlendRegisters, TexrectDraw,
+    TexrectExecutionError, TexrectShading, TexrectTileBinding,
 };
 pub(crate) use triangle_pipeline::{
     admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch, GeometrySpanSeed,
     ResolvedFragmentBlendParams,
 };
 pub use triangle_pipeline::{
-    fixed_fixture_other_mode, ComputeCoverageTriangle, ComputeRasterSample, InFlightTriangleDraw,
-    RasterVertex, TriangleDrawOutput, TriangleFixture, TrianglePipelineDeviceOutcome,
-    TrianglePipelineError, TrianglePipelineRenderer, TriangleRasterParams, TriangleTargetExtent,
-    UninitializedTrianglePipeline, TMEM_SAMPLE_STATUS_INVALID_BYTE,
-    TMEM_SAMPLE_STATUS_NO_TILE_BINDING, TMEM_SAMPLE_STATUS_OK, TMEM_SAMPLE_STATUS_REVERSED_EXTENT,
-    TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT,
+    ComputeCoverageTriangle, RasterVertex, TriangleDrawOutput, TriangleFixture,
+    TrianglePipelineDeviceOutcome, TrianglePipelineError, TrianglePipelineRenderer,
+    TriangleRasterParams, TriangleTargetExtent, UninitializedTrianglePipeline,
+    TMEM_SAMPLE_STATUS_OK,
+};
+#[cfg(all(test, feature = "host-gpu-tests"))]
+pub(crate) use triangle_pipeline::{
+    TMEM_SAMPLE_STATUS_INVALID_BYTE, TMEM_SAMPLE_STATUS_NO_TILE_BINDING,
 };
 
 /// Result of resolving and clipping a hardware primitive against its scissor
@@ -87,17 +87,7 @@ pub enum PrimitiveClip<T> {
 }
 
 impl<T> PrimitiveClip<T> {
-    pub const fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
-    }
-
-    pub fn into_visible(self) -> Option<T> {
-        match self {
-            Self::Visible(value) => Some(value),
-            Self::Empty => None,
-        }
-    }
-
+    #[cfg(test)]
     #[track_caller]
     pub fn expect_visible(self, message: &str) -> T {
         match self {
@@ -161,6 +151,7 @@ impl ColorTargetExtent {
 }
 
 /// Exclusive mutable view of a contiguous, exact row band of one color target.
+#[cfg(test)]
 pub(crate) struct ExactColorRowBandMut<'a> {
     key: ColorTargetKey,
     rows: std::ops::Range<u32>,
@@ -168,9 +159,8 @@ pub(crate) struct ExactColorRowBandMut<'a> {
     coverage: &'a mut [u8],
 }
 
+#[cfg(test)]
 impl<'a> ExactColorRowBandMut<'a> {
-    // Not called anywhere today (from_exact_parts covers today's callers).
-    #[allow(dead_code)]
     pub(crate) fn from_full(
         key: ColorTargetKey,
         rows: std::ops::Range<u32>,
@@ -267,7 +257,6 @@ impl ColorTargetKey {
         })
     }
 
-    #[allow(dead_code)] // Reserved for the M3.2 decoder-to-target integration seam.
     pub(crate) fn try_from_color_image(
         image: ColorImage,
         height: u32,
@@ -612,15 +601,9 @@ impl CandidateColorTarget {
 
 /// Opaque evidence that the raster owner completed every named device-byte
 /// write. Its only production constructor is private to the M3.3c raster
-/// owner and consumes exact GPU-completion authority. A row plan by itself
-/// therefore cannot publish a resident.
-///
-/// ```compile_fail
-/// use fn64_render_wgpu::{CompletedColorTargetWrite, ExactRowPlan};
-/// # fn plan() -> ExactRowPlan { unimplemented!() }
-/// let completed: CompletedColorTargetWrite = plan();
-/// # drop(completed);
-/// ```
+/// owner and consumes exact GPU-completion authority, and the type itself is
+/// not exported at the crate root. A row plan by itself therefore cannot
+/// publish a resident.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CompletedColorTargetWrite {
     key: ColorTargetKey,
@@ -654,18 +637,6 @@ impl CompletedColorTargetWrite {
             device_bytes,
             coverage,
         }
-    }
-
-    pub const fn key(&self) -> ColorTargetKey {
-        self.key
-    }
-
-    pub const fn generation(&self) -> TargetGeneration {
-        self.generation
-    }
-
-    pub const fn range(&self) -> PhysicalRange {
-        self.range
     }
 
     pub const fn rectangle(&self) -> TargetRectangle {
@@ -976,7 +947,7 @@ impl SparseInitializedColorCheckpoint {
     // Its one caller (acff_row_bins.rs) was deleted as a disproved
     // experiment (5632b779); kept per 4a99af32's "reusable unwired
     // foundations" retention decision, not as pending work.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn from_row_bin_execution(
         candidate: &CandidateColorTarget,
         rectangle: TargetRectangle,
@@ -1463,10 +1434,7 @@ impl ColorTargetRegistry {
         Arc::clone(&self.hidden_coverage)
     }
 
-    // Not called anywhere today; delegates to hidden_coverage.rs's
-    // RdramHiddenCoverage::project (see that module for its own retention
-    // status).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn project_coverage(&self, key: ColorTargetKey, bytes: &[u8]) -> ColorCoverageState {
         self.hidden_coverage.project(key, bytes)
     }

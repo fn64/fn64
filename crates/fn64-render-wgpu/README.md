@@ -10,6 +10,19 @@ Host-GPU tests run under `--features host-gpu-tests` (for example via
 where `NoAdapter` is unsupported-host evidence rather than a skipped or passing
 GPU claim.
 
+## Crate interface
+
+The shell and other hosts drive rendering through `WgpuBackend`, `WgpuKnobs`,
+and the presentation controls. The `conformance-runner` feature exposes the
+adapterless `conformance` module. The crate also exports the wire types and
+decoders shared with `fn64-rt64-characterization`. Raster, target, and TMEM
+implementation details stay inside the backend.
+
+The production `PlanCollector` snapshots draw state at each command's stream
+position, starting from durable RDP carry-in. State-ordering and sealed-plan
+tests use that collector, including the fixture that submits the captured
+draw to the host GPU.
+
 ## Characterization-only RT64 portfolio
 
 The RT64 literal-port portfolio -- 59 `rt64_*` modules plus the five unwired
@@ -33,8 +46,9 @@ Three ports deliberately stay in this crate, listed with their reasons in
   its typed result. The only port that reaches a rendered frame.
 - `rt64_blender_analysis` and `rt64_vi_registers` -- consumed by *this
   crate's own* tests (`targets/texrect.rs` and `vi_scanout` respectively).
-  They cannot move to the portfolio, because this crate depending on the
-  portfolio is exactly what would stop the portfolio being inert.
+  The blender port additionally exports `blend_cycle_count` for the
+  portfolio's blender emulation. The other blender-analysis functions
+  compile for unit tests.
 
 `rt64_vi_registers` is a `pub(crate) mod`: its ported register model is
 compiled only under `cfg(test)`, and exactly four symbols cross the crate
@@ -1907,17 +1921,12 @@ per-pixel typed failure back to the CPU; `production.rs`'s
 the new `WgpuRawDpcExecutionError::TmemSampleFailed` variant, never silently
 accepted.
 
-**Tile-binding snapshot** (`production.rs`'s `PlanCollector`, mirroring
-`raw_dpc::triangle_draw_data::TriangleDrawStateCollector`'s identical
-addition): tracks tile 0's `SetTile`/`SetTileSize` binding current at the
-walk's own stream position — tile 0 is the RDP's default bound texture tile
-for a standard triangle draw (`RdpTriangleCommand` carries no tile index of
-its own) — snapshotted onto each `RetrievedTriangleDraw` alongside the
-existing `OtherMode`/`CombineParams` walk-local tracking.
-`TileBindingParams::unbound()` (loud `bound = 0`) when no tile-0 binding was
-established at that triangle's stream position; the WGSL sampler checks
-`bound` before touching TMEM and reports
-`TMEM_SAMPLE_STATUS_NO_TILE_BINDING`, never a silent default.
+**Tile-binding snapshot.** `PlanCollector` uses the `SetTile` and
+`SetTileSize` values current at each draw's stream position. A raw triangle
+or texture rectangle names its tile in its wire words. When that tile lacks
+a complete binding, `RetrievedTriangleDraw` carries
+`TileBindingParams::unbound()` and the WGSL sampler reports
+`TMEM_SAMPLE_STATUS_NO_TILE_BINDING`.
 
 **Production-format rejection.** `TileBindingParams` carries the bound
 tile's `format`/`pixel_size` wire codes; `tmem_sample.wgsl`'s
@@ -2135,23 +2144,13 @@ per-fragment discard, reusing already-landed, already-admitted state —
 `RdpState`, already admitted into the `RdpStateCommand` stream — no new
 admission mechanism needed).
 
-**BlendColor snapshot, a fourth instance of an existing pattern.**
-`raw_dpc::triangle_draw_data::TriangleDrawStateCollector` and
-`production.rs`'s `PlanCollector` (its intentional in-crate duplicate) each
-gain a `current_blend_color: Option<Color4>` field, tracked on
-`RdpStateCommand::SetBlendColor` exactly like the existing
-`current_other_mode`/`current_combine` tracking — command-time snapshot at
-each triangle's own stream position, never a whole-plan-final value, and
-seeded from `WgpuBackend.rdp_state().blend_color()` for cross-submission
-carry-in (`PlanCollector::seeded`'s new third parameter). `RetrievedTriangleDraw`
-gains `blend_color: Option<Color4>` — `Some` only for `Threshold`-mode
-triangles (a `None`-mode triangle never reads a possibly-absent threshold).
+**BlendColor snapshot.** `PlanCollector` captures `G_SETBLENDCOLOR` at each
+triangle's stream position. It seeds that register from durable RDP state and
+applies any in-packet writes before taking the next snapshot. The register's
+power-on value is zero.
 
-**Reserved/Dither: loud retrieval-time traps, not silent coercion.** Both
-collectors' triangle-snapshot closures now match on
-`other_mode.alpha_compare()`: `Reserved` panics naming the offending
-triangle (the first real call site for `require_supported_alpha_compare`'s
-documented purpose), `Dither` panics naming the exact reason — no
+**Alpha-compare admission.** The plan walk admits `None` and `Threshold`.
+Wire encoding 2 maps to `None`. `Dither` traps because no
 fragment-callable RT64 PRNG binding exists in this pipeline, and no
 frame-count concept exists anywhere in this crate to seed one honestly
 (`random.wgsl` stays an unwired `@compute`-only characterization shim,
@@ -2341,35 +2340,11 @@ change any rendered pixel; it only builds the typed seam the WGSL half
 (serialized after Coverage Node 1, per the corrected slice plan) will read
 from.
 
-**EnvColor/PrimColor snapshot, a fifth and sixth instance of an existing
-pattern.** `raw_dpc::triangle_draw_data::TriangleDrawStateCollector` and
-`production.rs`'s `PlanCollector` each gain `current_env_color:
-Option<Color4>` and `current_prim_color: Option<PrimColor>` fields, tracked
-on `RdpStateCommand::SetEnvColor`/`SetPrimColor` exactly like the existing
-`current_other_mode`/`current_combine`/`current_blend_color` tracking —
-command-time snapshot at each triangle's own stream position, never a
-whole-plan-final value. `PlanCollector::seeded` gains two more parameters
-(`env_color: Option<Color4>`, `prim_color: Option<PrimColor>`), seeded from
-`WgpuBackend.rdp_state().env_color()`/`.prim_color()` in `execute_raw_dpc`
-exactly as `other_mode`/`combine`/`blend_color` already are — durable
-cross-submission carry-in, not a synthetic plan-stream entry. Both
-collectors are mirrored in the same slice (independent review's Correction
-B): `TriangleDrawStateCollector` has no live production caller today, but
-the module's own doc already states it deliberately duplicates
-`PlanCollector`'s behavior, and leaving one collector behind would silently
-break that stated invariant.
-
-**Unconditional, unlike `blend_color`.** `blend_color` is `Some` only for
-`AlphaCompare::Threshold` triangles, gated by a retrieval-time match on
-`other_mode.alpha_compare()`. `env_color`/`prim_color` have no such gate:
-every triangle's one-cycle/two-cycle combiner arithmetic can reference
-`ENVIRONMENT`/`PRIMITIVE` regardless of alpha-compare mode (`combiner.rs`'s
-`ColorInput`/`AlphaInput` selector tables), so `RetrievedTriangleDraw` simply
-carries whatever `current_env_color`/`current_prim_color` held at that
-triangle's own stream position — `None` when neither the plan nor the
-durable seed ever set one, never a hard-error `MissingTriangleDrawState`
-variant the way absent `OtherMode`/`CombineParams`/`Threshold`-mode
-`blend_color` are.
+**EnvColor/PrimColor snapshot.** `PlanCollector` applies
+`RdpStateCommand::SetEnvColor` and `SetPrimColor` in stream order and
+snapshots both registers onto each triangle. Durable carry-in seeds the
+registers, and both read as zero at power-on. One- and two-cycle combiners
+can select `ENVIRONMENT` and `PRIMITIVE` under any alpha-compare mode.
 
 **Wire conversion.** `RdpStateCommand::SetEnvColor { color: NeutralColor4,
 .. }` converts via the existing `Color4::from_wire(color.value)`, identical
@@ -2383,33 +2358,9 @@ that way), so shifting it back into wire bit position 8:12 and letting
 `PrimColor::from_wire`'s own `& 0x1f` mask apply is idempotent, not a
 re-derivation of new masking logic.
 
-**Characterization tests.** Both collectors gain an
-`a_and_b`/`snapshots_distinct`-shaped test proving the exact seam this slice
-exists for: `SetEnvColor(A)`/`SetPrimColor(A)` → triangle A →
-`SetEnvColor(B)`/`SetPrimColor(B)` → triangle B collects two distinct
-snapshots, with an explicit `assert_ne!` proving triangle A is not
-retroactively affected by state that arrives after it in plan order — the
-same regression shape the crate's existing `OtherMode`/`CombineParams`/
-`BlendColor` tests already guard against. `PlanCollector` additionally gains
-a durable-seed test (`plan_collector_seeded_env_and_prim_color_resolve_a_
-triangle_with_no_in_plan_state`) proving a triangle with no in-plan
-`SetEnvColor`/`SetPrimColor` of its own still resolves both fields from
-`PlanCollector::seeded`'s durable value, mirroring the existing
-`other_mode`/`combine` durable-seed test. `TriangleDrawStateCollector`
-additionally gains a no-gate test proving a triangle before any
-`SetEnvColor`/`SetPrimColor` resolves cleanly with `None`, not an error —
-the unconditional/gated distinction from `blend_color` stated above, made
-executable.
-
-**Nonclaims.** No WGSL, no `shader_manifest.rs`, no `targets/
-triangle_pipeline.rs`, no new uniform buffer or binding slot — this slice's
-own explicit non-scope, matching the independently-reviewed corrected card.
-No rendered-pixel claim: `combiner_inputs_from_fragment_registers` still has
-zero production callers after this slice: it wires the *retrieval* side and
-does not yet call into it. `TriangleDrawStateCollector`'s general
-non-production-caller status is unchanged by this slice — mirroring it here
-is about keeping its own documented invariant honest for the next reader,
-not about giving it a new caller.
+**Characterization tests.** Tests cover in-packet updates between two
+triangles, durable register values carried into a later packet, and
+power-on values before the first register write.
 
 ## 2026-08-16: RawTriangle sealed-plan admission
 
@@ -2449,19 +2400,12 @@ correctness risk.
 span 32..176 bytes depending on their shade/texture/depth coefficient flags
 — `tmem_command_raw_words`'s fixed-2-word assumption cannot be reused.
 
-**New `raw_dpc/triangle_draw_data.rs`** (sealed-plan composition into the
-pipeline's input shapes; does not itself reach `WgpuBackend`/
-`RenderBackend`): a plain `NeutralTriangleVertex` -> `RasterVertex` field
-adapter, and `TriangleDrawStateCollector`, an `ExactRawDpcPlanVisitor` (same
-shape as `production.rs`'s own `PlanCollector`) that snapshots the
-`SetOtherMode`/`SetCombine` state current at each triangle's OWN stream
-position onto that triangle — per-triangle `RetrievedTriangleDraw{vertices,
-other_mode, combine_params}`, never a single whole-plan-final value (a bug
-caught by independent review mid-implementation: the first draft collapsed
-all triangles to one shared final state, which would retroactively apply a
-later state change to an earlier draw — fixed to per-triangle snapshots with
-the loud, indexed `MissingTriangleDrawState{triangle_index}` naming exactly
-which triangle lacks state, before any decode happens against it).
+**Sealed-plan composition.** `raw_dpc/triangle_draw_data.rs` defines the
+`NeutralTriangleVertex` to `RasterVertex` adapter and the per-draw
+`RetrievedTriangleDraw` snapshot. `PlanCollector` takes the snapshot at
+each triangle's position in the sealed plan. `MissingTriangleDrawState`
+names the triangle index and the missing register when the walk has neither
+an in-packet write nor a durable value for `OtherMode` or `CombineParams`.
 
 **`targets/triangle_pipeline.rs`** gains `TrianglePipelineRenderer::
 submit_admitted_triangle` — a thin function accepting real retrieved

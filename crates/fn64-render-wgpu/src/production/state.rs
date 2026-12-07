@@ -125,8 +125,7 @@ impl RdpDrawState {
             RdpStateCommand::SetPrimDepth { depth, .. } => {
                 // Reconstruct the wire form (`z` in bits 16:31, `dz` in
                 // bits 0:15) so `PrimDepth::from_wire` re-applies the
-                // 15-bit z / 16-bit dz masks the decoder used -- the same
-                // recovery `TriangleDrawStateCollector` performs.
+                // 15-bit z / 16-bit dz masks the decoder used.
                 self.prim_depth = Some(crate::state::PrimDepth::from_wire(
                     (u32::from(depth.z) << 16) | u32::from(depth.dz),
                 ));
@@ -1171,14 +1170,7 @@ impl WgpuBackend {
 
     /// `RenderBackend::create`'s body: block once, synchronously, on
     /// `UninitializedTrianglePipeline::request()`, storing the resulting
-    /// renderer or reporting a richly-typed failure. `pub(crate)`, not
-    /// fully `pub` (unlike `WgpuRawDpcExecutionError`, which is public
-    /// because external callers reach it through
-    /// `RenderBackend::execute_raw_dpc`'s conversion path): nothing
-    /// outside this crate has a reason to call `create_inner` instead of
-    /// the trait's `create`, so there is no reason to widen this crate's
-    /// public API surface for it. It exists, distinct from `create`
-    /// itself, only so this module's own `#[cfg(test)]` code can assert
+    /// renderer or reporting a richly-typed failure. Tests call this to assert
     /// on the exact `WgpuCreateError` variant -- specifically
     /// distinguishing a genuine `NoAdapter` from any other failure --
     /// which `RenderBackend::create`'s own `Result<(), RenderError>`

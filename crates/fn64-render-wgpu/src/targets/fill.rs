@@ -308,11 +308,11 @@ impl core::fmt::Display for FillExecutionError {
             }
             Self::UnsupportedCombinedCycle { cycle_type } => write!(
                 formatter,
-                "execute_combined_fill_rectangle requires one- or two-cycle mode, got {cycle_type:?}"
+                "execute_combined_fill_rectangle_owned requires one- or two-cycle mode, got {cycle_type:?}"
             ),
             Self::MissingCombinedState { register } => write!(
                 formatter,
-                "execute_combined_fill_rectangle requires command-position {register} state"
+                "execute_combined_fill_rectangle_owned requires command-position {register} state"
             ),
             Self::CombinedPipeline(error) => write!(formatter, "combined FillRectangle: {error}"),
             Self::UnsafeFillCycleBypass { hazards } => write!(
@@ -349,39 +349,6 @@ impl From<TexrectExecutionError> for FillExecutionError {
     fn from(error: TexrectExecutionError) -> Self {
         Self::CombinedPipeline(error)
     }
-}
-
-/// Executes a one- or two-cycle `FillRectangle` through the existing
-/// combiner/blender pipeline. The rectangle primitive supplies zero shade,
-/// texel0, and texel1, matching the reference renderer and RT64's zero-color
-/// rectangle vertices. Unlike Fill cycle, the lower/right wire edges are
-/// exclusive.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_combined_fill_rectangle(
-    candidate: &CandidateColorTarget,
-    other_mode: OtherMode,
-    combine: crate::CombineParams,
-    env_color: crate::Color4,
-    prim_color: crate::PrimColor,
-    blend_color: crate::Color4,
-    fog_color: crate::Color4,
-    rectangle: crate::FillRectangle,
-    scissor: RdpScissorRect,
-    resident_bytes: Option<&[u8]>,
-) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
-    let mut owned = resident_bytes.map(<[u8]>::to_vec);
-    execute_combined_fill_rectangle_owned(
-        candidate,
-        other_mode,
-        combine,
-        env_color,
-        prim_color,
-        blend_color,
-        fog_color,
-        rectangle,
-        scissor,
-        &mut owned,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -530,6 +497,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
 /// production (non-test) caller of that decode payload; `raw_dpc::plan_fill`
 /// only ever produced a resource-journal entry for it, never executed it
 /// against a target (see module doc).
+#[cfg(test)]
 pub fn execute_fill_rectangle(
     candidate: &CandidateColorTarget,
     other_mode: OtherMode,

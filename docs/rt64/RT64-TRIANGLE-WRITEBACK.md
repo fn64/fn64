@@ -820,24 +820,19 @@ Two things this comparison must NOT be read as saying:
    and the surfaces establish; the scanline interleave is a separate defect
    one layer downstream, in scanout.
 
-## A second, latent copy of the frozen-tile bug (not fixed, recorded)
+## A second, latent copy of the frozen-tile bug (resolved by retirement)
 
 Found while fixing `PlanCollector`'s frozen raw-triangle tile index (the
 commit reading `RawTriangle::tile()` instead of hardcoding 0). A second,
 separate collector -- `TriangleDrawStateCollector` in
-`raw_dpc/triangle_draw_data.rs` -- carries the identical pattern: it still
-tracks only tile 0 for a raw triangle, and its own doc comment still claims
-the triangle "carries no tile index of its own to read," which is the same
+`raw_dpc/triangle_draw_data.rs` -- carried the identical pattern: it still
+tracked only tile 0 for a raw triangle, and its own doc comment claimed
+the triangle "carries no tile index of its own to read," which was the same
 false claim `PlanCollector`'s comment made.
 
-Left alone because it is not on the GPU execution path today --
-`production.rs` drives `PlanCollector`, not this collector, so nothing
-currently reads a wrong tile through it. But the defect is real and latent:
-if anything ever routes the GPU path through `TriangleDrawStateCollector`
-instead, it will silently bind tile 0 for every raw triangle again, the same
-failure `PlanCollector`'s fix just closed.
-
-Not a card today. Recorded so it is not rediscovered as if it were new.
+**Resolution:** `TriangleDrawStateCollector` and `retrieve_triangle_draws`
+have been retired; all 15 unit tests and both test-only callers now run on
+production's `PlanCollector` (`production/tests/triangle_draw_state.rs`).
 
 ---
 

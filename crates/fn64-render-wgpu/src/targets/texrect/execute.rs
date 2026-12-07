@@ -39,6 +39,7 @@ use super::*;
 /// Ordering is therefore load-bearing and observable: this reads `tmem`'s
 /// post-image, so a `LoadBlock` staged before this call is visible and one
 /// staged after is not.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + Sync + ?Sized>(
     candidate: &CandidateColorTarget,

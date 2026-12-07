@@ -53,14 +53,14 @@ pub(crate) const Q16_ONE: i64 = 1 << 16;
 ///
 /// **A checkerboard, not a 2x4 grid.** The X columns ALTERNATE by row:
 /// (1,5) on Y rows 1 and 5, (3,7) on Y rows 3 and 7. This is
-/// `crate::COVERAGE_SAMPLES` verbatim, which is itself
+/// `crate::coverage::COVERAGE_SAMPLES` verbatim, which is itself
 /// `fn64-render-reference::raster::coverage::COVERAGE_SAMPLES`
 /// index-for-index.
 ///
 /// Taking the columns as a constant (1,5) on every row -- which the first
 /// draft of this module did -- shifts half of every edge pixel's coverage by
 /// a quarter pixel, and shifts the attribute sample point with it.
-pub(crate) const COVERAGE_SAMPLES: [(i32, i32); 8] = crate::COVERAGE_SAMPLES;
+pub(crate) const COVERAGE_SAMPLES: [(i32, i32); 8] = crate::coverage::COVERAGE_SAMPLES;
 
 /// The four subpixel Y sample offsets, in eighths of a pixel, that the RDP
 /// evaluates per scanline. Sample centers sit on odd eighths.
@@ -476,7 +476,7 @@ pub(crate) fn shade_planes(words: &super::triangle::CoefficientWords) -> [Attrib
 // Retained per 4a99af32's "reusable unwired foundations" decision (beside
 // the ACFF disproof), not pending wiring -- part of the same
 // attribute-sampling path as AttributeSampleLine/Row below.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn attribute_plane(
     plane: AttributePlane,
     edge_delta_y_eighth: i32,
@@ -514,7 +514,7 @@ pub(crate) fn attribute_plane(
 /// pixel, advances `delta_x` by something other than `Q16_ONE`. Stepping
 /// across either is not an approximation -- it is simply wrong.
 // Same 4a99af32 retention as attribute_plane above.
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline]
 pub(crate) fn attribute_plane_step(plane: AttributePlane, value: i64) -> i64 {
     value
@@ -528,6 +528,7 @@ pub(crate) fn attribute_plane_step(plane: AttributePlane, value: i64) -> i64 {
 /// Always the H edge, regardless of which SIDE of the span it is on: `lft`
 /// decides where the major edge sits on screen, not which edge the RDP
 /// walks its attribute planes along.
+#[cfg(test)]
 pub(crate) fn major_edge_x(triangle: &RawTriangle, sample_y_eighth: i32) -> i64 {
     let high_origin_eighth = i32::from(triangle.yh() & !3) * 2;
     i64::from(triangle.xh())
@@ -547,16 +548,13 @@ pub(crate) fn major_edge_x(triangle: &RawTriangle, sample_y_eighth: i32) -> i64 
 /// RDP's own scan order -- Y rows 1,3,5,7 eighths, and on each the two X
 /// columns [`COVERAGE_SAMPLES`] gives that row -- and returns `None` when
 /// the pixel has no covered subsample at all.
-// delta_y_eighth/left_x/right_x/major_x/sample_x_eighths feed the
-// attribute-sampling path (attribute_plane above), retained per 4a99af32's
-// "reusable unwired foundations" decision; only covered_x is read today.
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 struct AttributeSampleLine {
+    #[cfg(test)]
     delta_y_eighth: i32,
-    left_x: i64,
-    right_x: i64,
+    #[cfg(test)]
     major_x: i64,
+    #[cfg(test)]
     sample_x_eighths: [i32; 2],
     covered_x: [(i32, i32); 2],
 }
@@ -579,6 +577,7 @@ impl AttributeSampleRow {
     pub(crate) fn new(triangle: &RawTriangle, y: i32) -> Self {
         let yh_eighth = i32::from(triangle.yh()) * 2;
         let yl_eighth = i32::from(triangle.yl()) * 2;
+        #[cfg(test)]
         let high_origin_eighth = i32::from(triangle.yh() & !3) * 2;
         let lines = core::array::from_fn(|index| {
             let offset_y = SAMPLE_Y_EIGHTHS[index];
@@ -596,10 +595,11 @@ impl AttributeSampleRow {
                 )
             });
             Some(AttributeSampleLine {
+                #[cfg(test)]
                 delta_y_eighth: sample_y_eighth - high_origin_eighth,
-                left_x,
-                right_x,
+                #[cfg(test)]
                 major_x: major_edge_x(triangle, sample_y_eighth),
+                #[cfg(test)]
                 sample_x_eighths,
                 covered_x,
             })
@@ -608,7 +608,7 @@ impl AttributeSampleRow {
     }
 
     // Same 4a99af32 retention as attribute_plane above.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn sample(&self, x: i32) -> Option<(i32, i64)> {
         self.coverage_and_sample(x).map(|(_, sample)| sample)
     }
@@ -648,7 +648,7 @@ impl AttributeSampleRow {
     /// covered sample used by shade interpolation. One row walk supplies
     /// both facts so exact primitive coverage does not double edge tests.
     // Same 4a99af32 retention as attribute_plane above.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn coverage_and_sample(&self, x: i32) -> Option<(CoverageMask, (i32, i64))> {
         let mask = self.coverage_mask(x)?;
         let first_bit = mask.0.trailing_zeros() as usize;

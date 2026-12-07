@@ -55,32 +55,33 @@ mod wire;
 pub(crate) use gpu_projection::TLUT_MODE_DISABLED;
 pub use gpu_projection::{
     project_committed_tmem, project_tmem, TileBindingParams, TmemGpuProjection,
-    TILE_BINDING_PARAMS_BYTES, TILE_BINDING_PARAMS_FIELDS, TMEM_BYTE_WORDS, TMEM_VALIDITY_WORDS,
-};
-pub use physical::{
-    CommittedTmemTransaction, DefinedPhysicalTmemWordBytes, GpuBoundTmemTransaction,
-    PendingTmemImage, PendingTmemTransaction, PhysicalTmemBinding, PhysicalTmemError,
-    PhysicalTmemPacketTransaction, PhysicalTmemPublicationAuthority, PhysicalTmemState,
-    PhysicalTmemStateIdentity, PhysicalTmemTransactionIdentity, StagedTmemTransaction,
+    TILE_BINDING_PARAMS_BYTES, TMEM_BYTE_WORDS, TMEM_VALIDITY_WORDS,
 };
 pub(crate) use physical::{DeferredPhysicalTmemSuccessor, TmemPrefixSnapshot};
+pub use physical::{
+    PendingTmemTransaction, PhysicalTmemError, PhysicalTmemPacketTransaction, PhysicalTmemState,
+    PhysicalTmemStateIdentity, PhysicalTmemTransactionIdentity,
+};
 #[cfg(test)]
 pub(crate) use read::proposed_identity_for_test;
+#[cfg(test)]
+pub(crate) use read::read_texel;
 pub use read::{
-    read_committed_texel, read_texel, AddressedTmemTexel, BoundPreparedTexelReader,
-    DecodedPhysicalTexel, PhysicalTexelReadError, PhysicalTmemSnapshotIdentity,
-    PreparedTexelReader, ProposedTmemImageIdentity, TmemByteSource, TmemFirstRowParity,
-    TmemSnapshotIdentity,
+    AddressedTmemTexel, BoundPreparedTexelReader, PhysicalTexelReadError, PreparedTexelReader,
+    ProposedTmemImageIdentity, TmemByteSource, TmemFirstRowParity, TmemSnapshotIdentity,
+};
+#[cfg(test)]
+pub(crate) use sample::{
+    filter_three_nearest_committed_cell, gather_committed_texture_cell, sample_committed_point,
+    sample_point,
 };
 pub use sample::{
-    address_point_texel, address_texture_cell, average_texture_cell,
-    filter_three_nearest_committed_cell, gather_committed_texture_cell, gather_texture_cell,
-    sample_committed_point, sample_point, sample_texture, AddressedTextureCell,
-    CommittedTextureCell, PointAddressError, PointSampleCoordinates, PointSampleError,
-    PointSampleRequest, PreparedTextureSampler, TextureAxis, TextureCellCorner,
-    TextureCellFractions, TextureCellSampleError, TextureCoordinateS10_5, TextureSampleError,
+    PointSampleCoordinates, PointSampleError, PointSampleRequest, PreparedTextureSampler,
+    TextureCoordinateS10_5, TextureSampleError,
 };
-pub use state::{TileState, TmemState};
+#[cfg(all(test, feature = "host-gpu-tests"))]
+pub use sample::{TextureCellCorner, TextureCellSampleError};
+pub use state::TmemState;
 pub use texel::{
     decode_direct_texel, decode_tlut_entry, resolve_indexed_texel, unpack_ci4_texel, Ci4Palette,
     Ci4PaletteError, Ci4UnpackError, DecodedTexel, DirectTexelDecodeError,

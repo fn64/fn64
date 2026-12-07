@@ -590,6 +590,7 @@ pub fn blend_fragment(
 /// values a real draw call's fragment shader would emit -- it does not read
 /// or write an actual render target, and nothing in this module submits a
 /// GPU draw call.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DualSourceBlendOutput {
     /// Primary fragment output (`@blend_src(0)`): the resolved non-framebuffer
@@ -626,6 +627,7 @@ pub struct DualSourceBlendOutput {
 /// has no error channel (this seam does not yet have a caller; a future
 /// caller wiring this to a real draw path should thread `memory` through
 /// and reject the same way [`blend_fragment`] does).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn dual_source_blend_output(
     cycle: ResolvedBlendCycle,
@@ -685,6 +687,7 @@ pub fn dual_source_blend_output(
 /// `+127` bias before the `/255` integer divide) that the fixed-function
 /// blend unit's `Src1`/`OneMinusSrc1` factors would otherwise compute in
 /// hardware.
+#[cfg(test)]
 pub fn manual_blend_composite(output: DualSourceBlendOutput, destination_rgba: [u8; 4]) -> [u8; 4] {
     let factor = (output.source1.clamp(0.0, 1.0) * 255.0).round() as u32;
     let mut result = [0u8; 4];
@@ -703,7 +706,9 @@ pub fn manual_blend_composite(output: DualSourceBlendOutput, destination_rgba: [
     result
 }
 
+#[cfg(test)]
 pub const BLEND_WGSL: &str = include_str!("shaders/blend.wgsl");
+#[cfg(test)]
 pub const BLEND_ENTRY_POINT: &str = "blend_fragment_cycle";
 
 /// Fragment-callable admitted-subset blend library (production blend wiring

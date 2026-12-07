@@ -92,6 +92,11 @@ jobs:
       # clippy groups are enabled one PR at a time.
       # --workspace includes fn64-rt64-characterization in the lint gate.
       - run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::all
+      # Check the default renderer without test or workspace feature unification,
+      # and also verify the six targeted expect(dead_code) items stay accurate
+      # under rt64-port-characterization.
+      - run: cargo clippy -p fn64-render-wgpu --lib -- -D warnings -A clippy::all
+      - run: cargo clippy -p fn64-render-wgpu --lib --features rt64-port-characterization -- -D warnings -A clippy::all
       # 5.3b: feature-gated consumers must build under CI's clippy flags. These
       # three modes were green under `cargo check` but red under `-D warnings`
       # and no job built them (found 2026-09-07). The rs shell consumes

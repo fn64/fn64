@@ -175,6 +175,7 @@ impl RawTextureRectangle {
         self.lry
     }
 
+    #[cfg(test)]
     pub const fn tile(self) -> u8 {
         self.tile
     }

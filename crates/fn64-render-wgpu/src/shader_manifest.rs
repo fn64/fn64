@@ -4,11 +4,14 @@
 /// target and bounded-readback substrate before compute-raster arithmetic is
 /// admitted. This is repository-owned transport code, not an emulation
 /// behavior claim or an RT64-derived shader component.
+#[cfg(test)]
 pub const COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL: &str =
     include_str!("shaders/compute_raster_rgba16_round_trip.wgsl");
+#[cfg(all(test, feature = "host-gpu-tests"))]
 pub const COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT: &str = "round_trip_rgba16";
 pub const COMPUTE_TRIANGLE_COVERAGE_WGSL: &str =
     include_str!("shaders/compute_triangle_coverage.wgsl");
+#[cfg(all(test, feature = "host-gpu-tests"))]
 pub const COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT: &str = "compute_triangle_coverage";
 pub const COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT: &str = "compute_triangle_hot_color";
 

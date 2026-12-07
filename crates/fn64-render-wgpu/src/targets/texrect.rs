@@ -232,6 +232,7 @@ use crate::tmem::{
 use crate::{CycleType, ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
 
 use fn64_render::RectViewportPixels;
+#[cfg(test)]
 use std::borrow::Cow;
 
 mod combine;
@@ -241,14 +242,13 @@ mod fragment;
 mod geometry;
 mod shading;
 
+pub use combine::TexrectBlendRegisters;
 pub use errors::TexrectExecutionError;
-pub use execute::execute_texture_rectangle;
+#[cfg(test)]
+pub(crate) use execute::execute_texture_rectangle;
 pub(crate) use execute::execute_texture_rectangle_owned;
 pub use geometry::{RdpScissorRect, TexrectAxis, TexrectDraw};
-pub use shading::{
-    CombinerProgramCycles, TexrectConstantRegister, TexrectShading, TexrectTileBinding,
-};
-pub use combine::TexrectBlendRegisters;
+pub use shading::{CombinerProgramCycles, TexrectShading, TexrectTileBinding};
 
 pub(in crate::targets) use combine::{
     admitted_cycle_evaluation, combine_one_texel, combine_one_texel_prepared_two_cycle,

@@ -280,7 +280,7 @@ pub const EXTENDED_MASK: u32 = 0x8000_0000;
 /// `every_command_length_fits_the_u8_return_without_truncation` pins it.
 ///
 /// This function's *triangle* branch is the same fact
-/// [`fn64_render_wgpu::triangle_word_count`] already owns from the same header;
+/// `fn64_render_wgpu`'s `triangle_word_count` already owns from the same header;
 /// this one covers the whole 256-entry domain, including the texrect and
 /// default branches that helper does not have.
 pub const fn rdp_command_word_length(command_id: u8) -> u8 {

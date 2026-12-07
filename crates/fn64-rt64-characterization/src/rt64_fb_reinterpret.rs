@@ -288,7 +288,7 @@ pub struct DitherParams {
 /// this shader's own `decodedFormat = gConstants.tlutFormat - 1` domain
 /// (`G_TT_RGBA16`/`G_TT_IA16`, both already-left-shifted `G_MDSFT_TEXTLUT`
 /// encodings) -- a different wire encoding from
-/// [`fn64_render_wgpu::TextureLutMode`]'s `SetOtherModes` field, so this module
+/// `fn64_render_wgpu`'s `TextureLutMode` `SetOtherModes` field, so this module
 /// defines its own small type rather than reusing that unrelated enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TlutDecodedFormat {

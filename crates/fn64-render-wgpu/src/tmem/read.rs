@@ -114,10 +114,12 @@ impl PhysicalTmemSnapshotIdentity {
         Self { state, generation }
     }
 
+    #[cfg(test)]
     pub const fn state(self) -> PhysicalTmemStateIdentity {
         self.state
     }
 
+    #[cfg(test)]
     pub const fn generation(self) -> u64 {
         self.generation
     }
@@ -196,6 +198,7 @@ impl TmemSnapshotIdentity {
     /// a proposal instead. Deliberately an `Option` rather than a
     /// synthesized snapshot: there is no durable snapshot to return for a
     /// proposal, and manufacturing one is the forgery this type prevents.
+    #[cfg(test)]
     pub const fn committed(self) -> Option<PhysicalTmemSnapshotIdentity> {
         match self {
             Self::Committed(snapshot) => Some(snapshot),
@@ -203,6 +206,7 @@ impl TmemSnapshotIdentity {
         }
     }
 
+    #[cfg(test)]
     pub const fn proposed(self) -> Option<ProposedTmemImageIdentity> {
         match self {
             Self::Proposed(identity) => Some(identity),
@@ -498,6 +502,7 @@ fn prepared_index_byte_address(
 }
 
 impl DecodedPhysicalTexel {
+    #[cfg(test)]
     pub const fn snapshot(self) -> TmemSnapshotIdentity {
         self.snapshot
     }
@@ -578,6 +583,7 @@ enum ReadKind {
 /// state's current generation. Enabled CI additionally requires all eight
 /// bytes of the conservative canonical quadricated TLUT subset to be valid and
 /// its four big-endian 16-bit lanes to agree.
+#[cfg(test)]
 pub fn read_committed_texel(
     state: &PhysicalTmemState,
     tile: TileDescriptor,
@@ -597,6 +603,7 @@ pub fn read_committed_texel(
 /// would be a defect no test comparing the two could distinguish from a
 /// deliberate difference, so the two cases are made incapable of
 /// disagreeing rather than checked for agreement.
+#[cfg(test)]
 pub fn read_texel<S: TmemByteSource + ?Sized>(
     state: &S,
     tile: TileDescriptor,

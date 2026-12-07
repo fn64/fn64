@@ -11,10 +11,13 @@ use core::{fmt, num::NonZeroU64};
 
 use crate::{TextureFilter, TextureLutMode};
 
+#[cfg(test)]
+use super::read_texel;
+#[cfg(test)]
+use super::{read::DecodedPhysicalTexel, PhysicalTmemState};
 use super::{
-    read_texel, AddressedTmemTexel, DecodedPhysicalTexel, PhysicalTexelReadError,
-    PhysicalTmemState, PreparedTexelReader, TileAddressMode, TileCoordinate, TileDescriptor,
-    TileSize, TmemByteSource, TmemFirstRowParity,
+    AddressedTmemTexel, PhysicalTexelReadError, PreparedTexelReader, TileAddressMode,
+    TileCoordinate, TileDescriptor, TileSize, TmemByteSource, TmemFirstRowParity,
 };
 
 const TEXEL_FRACTION_BITS: u32 = 5;
@@ -163,18 +166,21 @@ impl AddressedTextureCell {
         self.corners[corner.index()]
     }
 
+    #[cfg(test)]
     pub const fn corners(self) -> [AddressedTmemTexel; 4] {
         self.corners
     }
 }
 
 /// Four decoded corners bound to their committed physical-TMEM snapshot.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommittedTextureCell {
     addressed: AddressedTextureCell,
     texels: [DecodedPhysicalTexel; 4],
 }
 
+#[cfg(test)]
 impl CommittedTextureCell {
     pub const fn addressed(self) -> AddressedTextureCell {
         self.addressed
@@ -372,6 +378,7 @@ pub fn address_texture_cell(
 /// Addressing is completed before [`read_committed_texel`] observes physical
 /// state. The returned color retains that reader's exact state/generation
 /// snapshot identity.
+#[cfg(test)]
 pub fn sample_committed_point(
     state: &PhysicalTmemState,
     tile: TileDescriptor,
@@ -393,6 +400,7 @@ pub fn sample_committed_point(
 /// `Proposed` for a post-image -- so a caller requiring durability rejects
 /// the proposal case by name instead of being handed a fabricated durable
 /// receipt.
+#[cfg(test)]
 pub fn sample_point<S: TmemByteSource + ?Sized>(
     state: &S,
     tile: TileDescriptor,
@@ -410,6 +418,7 @@ pub fn sample_point<S: TmemByteSource + ?Sized>(
 /// three-nearest triangular interpolation, and Average uses all four cell
 /// corners. The same typed address/read path serves durable and pending TMEM
 /// images, so filter selection cannot change snapshot authority.
+#[cfg(test)]
 pub fn sample_texture<S: TmemByteSource + ?Sized>(
     state: &S,
     tile: TileDescriptor,
@@ -625,6 +634,7 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
 /// All addressing completes before the first physical read. Production
 /// three-nearest sampling uses [`PreparedTextureSampler`] instead so the
 /// unused fourth corner cannot create a false validity failure.
+#[cfg(test)]
 pub fn gather_committed_texture_cell(
     state: &PhysicalTmemState,
     tile: TileDescriptor,
@@ -636,6 +646,7 @@ pub fn gather_committed_texture_cell(
 }
 
 /// Reads all four semantic corners from any physical-TMEM image.
+#[cfg(test)]
 pub fn gather_texture_cell<S: TmemByteSource + ?Sized>(
     state: &S,
     tile: TileDescriptor,
@@ -662,6 +673,7 @@ pub fn gather_texture_cell<S: TmemByteSource + ?Sized>(
 }
 
 /// Four-corner box average selected by `TextureFilter::Average`.
+#[cfg(test)]
 pub fn average_texture_cell(cell: CommittedTextureCell) -> [u8; 4] {
     let texels = cell.texels().map(|sample| sample.texel().rgba8888());
     average_rgba_texture_cell(texels)
@@ -706,6 +718,7 @@ const TEXEL_FRACTION_HALF_SCALE: i64 = TEXEL_FRACTION_SCALE / 2;
 /// lane exactly. Public documentation does not establish the silicon filter
 /// accumulator width or its tie-break rule; this is a preserved convention,
 /// not a verified hardware fact.
+#[cfg(test)]
 pub fn filter_three_nearest_committed_cell(cell: CommittedTextureCell) -> [u8; 4] {
     let fractions = cell.addressed().fractions();
     let c00 = cell.corner(TextureCellCorner::UpperLeft).texel().rgba8888();
@@ -732,6 +745,7 @@ pub fn filter_three_nearest_committed_cell(cell: CommittedTextureCell) -> [u8; 4
 /// `0..32`. Split out so the exhaustive differential below can drive it
 /// directly against synthetic corner values, without a physical TMEM commit
 /// per case.
+#[cfg(test)]
 fn filter_three_nearest(corners: [[u8; 4]; 4], sf: i64, tf: i64) -> [u8; 4] {
     debug_assert!((0..TEXEL_FRACTION_SCALE).contains(&sf));
     debug_assert!((0..TEXEL_FRACTION_SCALE).contains(&tf));

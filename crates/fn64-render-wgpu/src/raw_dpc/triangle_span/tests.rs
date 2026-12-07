@@ -470,7 +470,7 @@ fn ceil_ratio_rounds_up_on_both_sides_of_zero() {
 ///
 /// Hand-derived. Left edge parked at x = 0.75 px (49152 in Q16.16), right
 /// edge far away. Pixel 0's eight subsamples, by
-/// `crate::COVERAGE_SAMPLES`:
+/// `crate::coverage::COVERAGE_SAMPLES`:
 ///   Y row 1 -> X columns 1/8 = 0.125, 5/8 = 0.625  -- both < 0.75, OUT
 ///   Y row 3 -> X columns 3/8 = 0.375, 7/8 = 0.875  -- 0.875 >= 0.75, IN
 ///   Y row 5 -> X columns 1/8, 5/8                  -- both OUT
@@ -504,7 +504,7 @@ fn the_x_sample_columns_alternate_by_row_and_change_whether_a_pixel_is_covered()
     // so this test cannot pass by the coverage function returning 0.
     assert_eq!(pixel_coverage(&triangle, 1, 0), 8);
 
-    // And the columns themselves, read off `crate::COVERAGE_SAMPLES`.
+    // And the columns themselves, read off `crate::coverage::COVERAGE_SAMPLES`.
     assert_eq!(sample_x_eighths(1), [1, 5]);
     assert_eq!(sample_x_eighths(3), [3, 7]);
     assert_eq!(sample_x_eighths(5), [1, 5]);

@@ -277,6 +277,7 @@ impl TlutLookup {
         self.index
     }
 
+    #[cfg(test)]
     pub const fn entry_format(self) -> ImageFormat {
         self.entry_format
     }

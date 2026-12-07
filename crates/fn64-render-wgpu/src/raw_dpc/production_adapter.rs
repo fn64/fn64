@@ -43,13 +43,15 @@ use fn64_render::{
 use fn64_render_ir::PhysicalMemoryLayout;
 
 use super::PlanningDecodedRawDpc;
+#[cfg(test)]
+use crate::DecodedRawDpc;
 use crate::raw_dpc::FillAccessSpanError;
 use crate::raw_dpc::{decode_triangle_vertices, texture_rectangle_vertices};
 use crate::state::OtherMode;
 use crate::{
-    DecodedRawDpc, ImageFormat, PixelSize, RawDpcCommandKind, RawDpcResourcePlan, TextureImage,
-    TileAddressMode, TileDescriptor, TileIndex, TileSize, TmemLoad, TmemLoadKind,
-    TmemTransferLayout, TmemTransferPhysicalWord, TmemTransferWord,
+    ImageFormat, PixelSize, RawDpcCommandKind, RawDpcResourcePlan, TextureImage, TileAddressMode,
+    TileDescriptor, TileIndex, TileSize, TmemLoad, TmemLoadKind, TmemTransferLayout,
+    TmemTransferPhysicalWord, TmemTransferWord,
 };
 
 trait DecodedPlanningView {
@@ -58,6 +60,7 @@ trait DecodedPlanningView {
     fn resource_plan(&self) -> &RawDpcResourcePlan;
 }
 
+#[cfg(test)]
 impl DecodedPlanningView for DecodedRawDpc {
     fn base_state(&self) -> &crate::RdpState {
         &self.base_state
@@ -713,6 +716,7 @@ fn full_sync_reserved_by_capture(writer: &ExactRawDpcPlanWriter, ordinal: u32) -
 /// pushed before the rejection; the caller must not call `finish` on a
 /// writer this function rejected against, since the resulting plan would
 /// silently omit the unadmitted command's semantics.
+#[cfg(test)]
 pub fn push_decoded_raw_dpc(
     writer: &mut ExactRawDpcPlanWriter,
     decoded: &DecodedRawDpc,
@@ -3535,13 +3539,7 @@ mod tests {
     /// Real two-triangle A/B wire stream, decoded, pushed, sealed, and
     /// visited exclusively through `RawDpcCoordinator::execution_view` (the
     /// same coordinator-owned route `WgpuBackend`/`production.rs` uses in
-    /// production, never bare-authority `execution_view`) with
-    /// `TriangleDrawStateCollector` as the plan visitor -- closes the gap
-    /// `push_and_visit`'s bare-authority route and
-    /// `triangle_draw_data.rs`'s hand-fed-collector test each leave open on
-    /// their own: neither combines "real wire words" + "sealed plan" +
-    /// "coordinator-routed visit" + "two triangles with an intervening
-    /// state change" in one proof.
+    /// production), with two triangles and an intervening state change.
     #[test]
     fn two_triangles_with_an_intervening_state_change_retrieve_ordered_command_time_snapshots_through_the_coordinator(
     ) {
@@ -3614,25 +3612,7 @@ mod tests {
             .finalize_and_submit(planned, reads)
             .expect("captured reads match the plan's own guest-read plan exactly");
 
-        // `execution_view` is the sealed API's sole route to plan contents
-        // once bound; never `decoded.commands()` from here on.
-        struct NoopExecutionView;
-        impl fn64_render::RawDpcExecutionView<crate::raw_dpc::TriangleDrawStateCollector>
-            for NoopExecutionView
-        {
-            fn plan_visited(
-                &mut self,
-                _plan_visitor: &mut crate::raw_dpc::TriangleDrawStateCollector,
-            ) {
-            }
-            fn captured_reads(&mut self, _reads: &[fn64_render_ir::CapturedGuestRead]) {}
-            fn submitted_packet(&mut self, _packet: &fn64_render_ir::WorkloadPacket) {}
-        }
-        let mut collector = crate::raw_dpc::TriangleDrawStateCollector::default();
-        let mut view = NoopExecutionView;
-        coordinator.execution_view(&bound, &mut collector, &mut view);
-        let retrieved = collector
-            .finish()
+        let retrieved = crate::production::collect_test_triangle_draws(&coordinator, &bound)
             .expect("plan has two triangles with real state at each one's own stream position");
         assert_eq!(retrieved.len(), 2);
 

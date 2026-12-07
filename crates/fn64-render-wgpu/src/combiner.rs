@@ -805,6 +805,7 @@ enum CyclePass {
     /// `secondCycle` (the cross-cycle-carry flag) is always `false` — no
     /// wrap ever applies, and `C_COMBINED`/`A_COMBINED` reads the
     /// zero-initialized accumulator. See module docs.
+    #[cfg(test)]
     OnlyCycleOfOneCycleMode,
     /// Two-cycle mode's first pass (`cycle = 0`): reads the cycle-0
     /// bitfield slice, no cross-cycle wrap (`secondCycleInputs` is `false`).
@@ -1014,6 +1015,7 @@ impl PreparedTwoCycleCombiner {
 /// requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CombinerCycleMode {
+    #[cfg(test)]
     OneCycle,
     TwoCycle,
 }
@@ -1050,6 +1052,7 @@ pub fn run_combiner(
     let zero_init = [0.0f32; 4];
 
     let after_first_cycle = match cycle_mode {
+        #[cfg(test)]
         CombinerCycleMode::OneCycle => run_cycle(
             params,
             inputs,
@@ -1072,6 +1075,7 @@ pub fn run_combiner(
     let alpha_compare_raw = after_first_cycle[3];
 
     let final_color = match cycle_mode {
+        #[cfg(test)]
         CombinerCycleMode::OneCycle => after_first_cycle,
         CombinerCycleMode::TwoCycle => run_cycle(
             params,

@@ -84,17 +84,6 @@ impl std::ops::Index<CommandIndex> for Vec<ScheduledRawTriangle> {
 /// `source_image`/`tile_descriptor`/`epoch` directly -- so they are counted
 /// for `command_index` continuity but not stored.
 ///
-/// The `Triangle`/`SetOtherMode`/`SetCombine` handling below deliberately
-/// duplicates `raw_dpc::triangle_draw_data::TriangleDrawStateCollector`'s
-/// exact per-command logic (the walk-local [`RdpDrawState`]'s
-/// `other_mode`/`combine`, snapshotted onto each triangle at its own stream
-/// position, never a single whole-plan-final value) rather than reusing
-/// that type directly: `RawDpcExecutionView::plan_visited` is generic over
-/// exactly one visitor type, fixed at this file's own `execute_raw_dpc_
-/// inner` call site, so there is no route to lend one sealed plan to two
-/// independent visitors in the same `execution_view` call. This is a
-/// duplication of behavior, not of trust -- if `TriangleDrawStateCollector`
-/// changes, this file's own copy must be updated to match.
 pub(super) struct PlanCollector {
     pub(super) loads: Vec<(u32, TmemLoadSemantics)>,
     pub(super) accesses: Vec<ResourceAccess>,
@@ -110,9 +99,8 @@ pub(super) struct PlanCollector {
     pub(super) draw: RdpDrawState,
     /// One entry per admitted `Triangle` command, in plan order. `draw`'s
     /// `Err` names exactly which state (`OtherMode` or `CombineParams`) was
-    /// still unset at that triangle's own stream position -- never a
-    /// silent default, matching `TriangleDrawStateCollector`'s own
-    /// documented absence handling. `neutral_tiles` is the **neutral**
+    /// still unset at that triangle's own stream position.
+    /// `neutral_tiles` is the **neutral**
     /// `SetTile`/`SetTileSize` table current at that same stream position
     /// (see [`PlannedTriangle`] for why this is folded rather than a
     /// second parallel `Vec`).
@@ -308,10 +296,6 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                 // the two paths now resolve the SAME tile for the same
                 // draw -- texrect or raw triangle alike -- instead of
                 // disagreeing whenever tile != 0.
-                // The shared implementation, not a second copy: this file
-                // and `TriangleDrawStateCollector` must resolve the same
-                // tile for the same draw, and when each carried its own
-                // copy of this arithmetic they drifted.
                 let bound_tile_index = crate::raw_dpc::bound_tile_index(*source, raw_words);
                 let tile_binding = match self
                     .draw
@@ -334,9 +318,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                         .draw
                         .combine
                         .ok_or(MissingTriangleDrawState::NoCombine { triangle_index })?;
-                    // Retrieval-time admission gate (card §4a), duplicated
-                    // from `TriangleDrawStateCollector` per this struct's
-                    // own module doc: `Dither` never reaches
+                    // Retrieval-time admission gate (card §4a): `Dither` never reaches
                     // `submit_admitted_triangle` -- a loud, named panic here,
                     // not a silent None/Threshold coercion. Wire encoding 2
                     // is not reserved. Pinned RT64's shader branches only

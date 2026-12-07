@@ -74,6 +74,7 @@ impl NoAdapter {
         Self { requested }
     }
 
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub const fn requested(self) -> HeadlessBackend {
         self.requested
     }

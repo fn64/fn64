@@ -168,3 +168,5 @@ use convert::{durable_neutral_tiles, image_format, pixel_size, project_pending_t
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::collect_test_triangle_draws;

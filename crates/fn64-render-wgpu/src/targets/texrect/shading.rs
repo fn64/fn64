@@ -350,6 +350,7 @@ impl TexrectShading {
     /// Thin alias for [`Self::validate_combiner_program`] at
     /// [`CombinerProgramCycles::OnlySecondSlice`], kept because one-cycle is
     /// the mode every existing caller and fixture names.
+    #[cfg(test)]
     pub fn validate_one_cycle(self) -> Result<Self, TexrectExecutionError> {
         self.validate_combiner_program(CombinerProgramCycles::OnlySecondSlice)
     }
@@ -388,6 +389,7 @@ impl TexrectShading {
 
     /// [`Self::validate_combiner_program`] for a raw triangle, told whether
     /// this triangle carries a shade plane and whether it carries a texture.
+    #[cfg(test)]
     pub fn validate_combiner_program_with_shade(
         self,
         cycles: CombinerProgramCycles,
@@ -579,31 +581,6 @@ impl TexrectShading {
             self.env_color,
             self.prim_color,
         )
-    }
-}
-
-/// Which constant color register a [`TexrectExecutionError::UnsetConstantRegister`]
-/// names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TexrectConstantRegister {
-    Primitive,
-    Environment,
-    /// `SetBlendColor`, read by the blender's `P`/`M = Blend` selector --
-    /// never by the combiner.
-    Blend,
-    /// `SetFogColor`, read by the blender's `P`/`M = Fog` and `A = Fog`
-    /// selectors -- never by the combiner.
-    Fog,
-}
-
-impl core::fmt::Display for TexrectConstantRegister {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Primitive => formatter.write_str("G_SETPRIMCOLOR"),
-            Self::Environment => formatter.write_str("G_SETENVCOLOR"),
-            Self::Blend => formatter.write_str("G_SETBLENDCOLOR"),
-            Self::Fog => formatter.write_str("G_SETFOGCOLOR"),
-        }
     }
 }
 

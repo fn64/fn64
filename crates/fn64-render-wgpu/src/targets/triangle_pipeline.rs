@@ -124,21 +124,23 @@ use fixture_upload::{FixtureLayout, FixtureUpload};
 #[cfg(all(test, feature = "host-gpu-tests"))]
 use fixture_upload::{DRAWS_PER_PAGE, TMEM_ENTRY_LIFETIME_FIELDS};
 
-use crate::{HeadlessBackend, NoAdapter};
 use crate::shader_manifest::{
-    triangle_pipeline_fragment_wgsl, COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT,
-    COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL, COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT,
-    COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT, PRESENTATION_MSAA_SEED_WGSL,
-    PRESENTATION_STATUS_REDUCE_ENTRY_POINT, PRESENTATION_STATUS_REDUCE_WGSL,
-    TRIANGLE_PIPELINE_FRAGMENT_ENTRY_POINT, TRIANGLE_PIPELINE_VERTEX_ENTRY_POINT,
-    TRIANGLE_PIPELINE_VERTEX_WGSL,
+    triangle_pipeline_fragment_wgsl, COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT,
+    PRESENTATION_MSAA_SEED_WGSL, PRESENTATION_STATUS_REDUCE_ENTRY_POINT,
+    PRESENTATION_STATUS_REDUCE_WGSL, TRIANGLE_PIPELINE_FRAGMENT_ENTRY_POINT,
+    TRIANGLE_PIPELINE_VERTEX_ENTRY_POINT, TRIANGLE_PIPELINE_VERTEX_WGSL,
+};
+#[cfg(all(test, feature = "host-gpu-tests"))]
+use crate::shader_manifest::{
+    COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT, COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL,
+    COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT,
 };
 use crate::state::{AlphaCompare, Color4, CoverageDestination, OtherMode, PrimColor};
 use crate::tmem::{
     TileBindingParams, TmemGpuProjection, TILE_BINDING_PARAMS_BYTES, TMEM_BYTE_WORDS,
     TMEM_VALIDITY_WORDS,
 };
-use crate::{neutral_vertex_to_raster_vertex, CombineParams};
+use crate::{neutral_vertex_to_raster_vertex, CombineParams, HeadlessBackend, NoAdapter};
 use fn64_render::NeutralTriangleVertex;
 
 const POLL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -206,9 +208,11 @@ const FRAMEBUFFER_COLOR_DUMMY_BUFFER_SIZE: u64 = 4;
 /// mirrored here so `production.rs`'s readback check does not need to
 /// reach into the WGSL source to know what a non-zero status means.
 pub const TMEM_SAMPLE_STATUS_OK: u32 = 0;
+#[cfg(all(test, feature = "host-gpu-tests"))]
 pub const TMEM_SAMPLE_STATUS_NO_TILE_BINDING: u32 = 1;
+#[cfg(all(test, feature = "host-gpu-tests"))]
 pub const TMEM_SAMPLE_STATUS_INVALID_BYTE: u32 = 2;
-pub const TMEM_SAMPLE_STATUS_REVERSED_EXTENT: u32 = 3;
+#[cfg(all(test, feature = "host-gpu-tests"))]
 pub const TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT: u32 = 4;
 /// RETIRED, and reserved so no future status reuses the code.
 ///
@@ -664,6 +668,7 @@ impl ResolvedFragmentBlendParams {
     /// their no-blend default, the same "regression-guard default every
     /// existing test reuses unmodified" convention already established for
     /// `coverage_destination: Full`/`image_read_enabled: false`.
+    #[cfg(test)]
     pub const NO_OP: Self = Self {
         cycle_count: 0,
         cycle0: crate::blend::ResolvedBlendCycle {
@@ -1103,7 +1108,7 @@ impl TrianglePipelineRenderer {
 
     fn assemble(
         instance: Option<wgpu::Instance>,
-        adapter_info: wgpu::AdapterInfo,
+        _adapter_info: wgpu::AdapterInfo,
         device: wgpu::Device,
         queue: wgpu::Queue,
         errors: Arc<BoundedErrorSink>,
@@ -1131,11 +1136,13 @@ impl TrianglePipelineRenderer {
             label: Some("fn64-triangle-pipeline-fragment"),
             source: wgpu::ShaderSource::Wgsl(fragment_source.into()),
         });
+        #[cfg(all(test, feature = "host-gpu-tests"))]
         let compute_raster_round_trip_shader =
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("fn64-compute-raster-rgba16-round-trip"),
                 source: wgpu::ShaderSource::Wgsl(COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL.into()),
             });
+        #[cfg(all(test, feature = "host-gpu-tests"))]
         let compute_raster_round_trip_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("fn64-compute-raster-rgba16-round-trip"),
@@ -1145,6 +1152,7 @@ impl TrianglePipelineRenderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
+        #[cfg(all(test, feature = "host-gpu-tests"))]
         let compute_triangle_coverage_shader =
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("fn64-compute-triangle-coverage"),
@@ -1152,6 +1160,7 @@ impl TrianglePipelineRenderer {
                     crate::shader_manifest::compute_triangle_color_wgsl().into(),
                 ),
             });
+        #[cfg(all(test, feature = "host-gpu-tests"))]
         let compute_triangle_coverage_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("fn64-compute-triangle-coverage"),
@@ -1452,32 +1461,33 @@ impl TrianglePipelineRenderer {
             ));
         }
 
-        Ok(Box::new(
-            TrianglePipelineRenderer {
-                _instance: instance,
-                adapter_info,
-                device,
-                queue,
-                pipelines,
-                bind_group_layout,
-                compute_raster_round_trip_pipeline,
-                compute_triangle_coverage_pipeline,
-                compute_triangle_color_pipeline,
-                framebuffer_color_dummy_buffer,
-                geometry_span: None,
-                retained_span_targets: None,
-                presentation_resources: None,
-                presentation_status_reduce_pipeline,
-                presentation_pipelines: None,
-                pipeline_layout,
-                fixture_upload: FixtureUpload::new(),
-                compute_hot_color_buffers: Vec::new(),
-                compute_hot_color_chain_status_readback: None,
-                compute_hot_color_plan_scratch: ComputeHotColorPlanScratch::default(),
-                compute_hot_color_resource_generations: 0,
-                errors,
-            },
-        ))
+        Ok(Box::new(TrianglePipelineRenderer {
+            _instance: instance,
+            #[cfg(all(test, feature = "host-gpu-tests"))]
+            adapter_info: _adapter_info,
+            device,
+            queue,
+            pipelines,
+            bind_group_layout,
+            #[cfg(all(test, feature = "host-gpu-tests"))]
+            compute_raster_round_trip_pipeline,
+            #[cfg(all(test, feature = "host-gpu-tests"))]
+            compute_triangle_coverage_pipeline,
+            compute_triangle_color_pipeline,
+            framebuffer_color_dummy_buffer,
+            geometry_span: None,
+            retained_span_targets: None,
+            presentation_resources: None,
+            presentation_status_reduce_pipeline,
+            presentation_pipelines: None,
+            pipeline_layout,
+            fixture_upload: FixtureUpload::new(),
+            compute_hot_color_buffers: Vec::new(),
+            compute_hot_color_chain_status_readback: None,
+            compute_hot_color_plan_scratch: ComputeHotColorPlanScratch::default(),
+            compute_hot_color_resource_generations: 0,
+            errors,
+        }))
     }
 }
 
@@ -1736,6 +1746,7 @@ pub struct TrianglePipelineRenderer {
     pipeline_layout: wgpu::PipelineLayout,
     /// `None` when the device was supplied by its owner, such as the shell's presenter.
     _instance: Option<wgpu::Instance>,
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     adapter_info: wgpu::AdapterInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1745,9 +1756,11 @@ pub struct TrianglePipelineRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     /// Precreated transport-only compute pipeline for qualifying a dynamic
     /// packed-RGBA16 target before raster arithmetic is admitted.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     compute_raster_round_trip_pipeline: wgpu::ComputePipeline,
     /// Exact integer coverage prototype. It writes one 0..=8 count per
     /// target pixel and triangle; no color or production state reaches it.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     compute_triangle_coverage_pipeline: wgpu::ComputePipeline,
     /// Complete color-producing prototype for the leading WM2000 census
     /// state. It remains outside production dispatch until byte differential
@@ -2027,6 +2040,7 @@ impl From<crate::raw_dpc::triangle_span::AttributePlane> for ComputeAttributePla
 /// Exact coverage count and first-covered-subsample attribute origin emitted
 /// by the integer compute prototype. A zero-coverage pixel has no attribute
 /// origin; nonzero coverage always carries one.
+#[cfg(all(test, feature = "host-gpu-tests"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComputeRasterSample {
     pub coverage: u32,
@@ -2377,6 +2391,7 @@ impl TrianglePipelineRenderer {
             && row_bytes * u64::from(extent.height) <= limits.max_buffer_size
     }
 
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub const fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.adapter_info
     }
@@ -2390,6 +2405,7 @@ impl TrianglePipelineRenderer {
     /// RGBA16 target and returns exactly the guest-visible bytes. The GPU
     /// buffers are word-addressed, so a final two-byte pixel is zero-padded
     /// only for device transport and truncated after readback.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub fn round_trip_compute_raster_rgba16(
         &mut self,
         extent: TriangleTargetExtent,
@@ -2512,6 +2528,7 @@ impl TrianglePipelineRenderer {
     /// one `u32` count per pixel. This is a differential substrate only: it
     /// neither reads nor writes a color target and is not on production
     /// dispatch.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub fn compute_triangle_coverage(
         &mut self,
         extent: TriangleTargetExtent,
@@ -2527,6 +2544,7 @@ impl TrianglePipelineRenderer {
     /// Evaluate coverage and the first covered subsample used as the exact
     /// attribute-plane origin. Output ordering matches
     /// [`Self::compute_triangle_coverage`].
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub fn compute_triangle_samples(
         &mut self,
         extent: TriangleTargetExtent,
@@ -2683,6 +2701,7 @@ impl TrianglePipelineRenderer {
     /// Execute the leading WM2000 census state over a packed RGBA16 target.
     /// All triangles share one immutable committed-TMEM projection and tile
     /// binding; callers must split at a TMEM identity change.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub fn compute_triangle_hot_color(
         &mut self,
         extent: TriangleTargetExtent,
@@ -3647,6 +3666,7 @@ impl TrianglePipelineRenderer {
     /// Thin single-draw wrapper over [`Self::submit_triangles`]; see that
     /// method for the multi-draw-same-target shape a real depth-reject
     /// differential needs.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub fn submit_triangle(
         &mut self,
         fixture: TriangleFixture,
@@ -3701,6 +3721,7 @@ impl TrianglePipelineRenderer {
     /// (via [`fragment_coverage_params_bytes`] in `submit_triangles`) rather
     /// than reach the GPU with a memory-coverage value this pipeline cannot
     /// honestly supply.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     #[allow(clippy::too_many_arguments)]
     pub fn submit_admitted_triangle(
         &mut self,
@@ -4824,6 +4845,7 @@ fn map_and_read_prefixes(
 /// branch, no blend-force -- matching the restriction set (§3) without
 /// invoking `blend.rs`'s runtime OtherMode dispatch for this slice (see
 /// module doc's blend-no-op note).
+#[cfg(test)]
 pub const fn fixed_fixture_other_mode() -> OtherMode {
     OtherMode::from_wire(0, 0)
 }

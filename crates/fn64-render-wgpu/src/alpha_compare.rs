@@ -44,10 +44,8 @@
 //! into the real triangle fragment path (`targets/triangle_pipeline.rs`'s
 //! `submit_admitted_triangle`, `shaders/triangle_pipeline_fragment.wgsl`'s
 //! `fs_main`, reusing `alpha_compare_fragment_fn.wgsl`'s callable verbatim),
-//! with `BlendColor` snapshotted per-triangle by
-//! `raw_dpc::triangle_draw_data::TriangleDrawStateCollector` and
-//! `production.rs`'s `PlanCollector` (this module still does not own that
-//! state itself). `Dither` remains a loud, named, unimplemented trap
+//! with `BlendColor` snapshotted per triangle by production's `PlanCollector`.
+//! `Dither` remains a loud, named, unimplemented trap
 //! (no fragment-callable RT64 PRNG binding and no frame-count concept in
 //! this pipeline). There is no `Reserved` mode: wire encoding 2 clears
 //! `alpha_compare_en` and is decoded as `None` (pinned RT64
@@ -83,11 +81,13 @@ impl AlphaCompareNoise {
 /// RGBA16, the one combination with the hard-alpha-bit special case.
 /// Deliberately not the reference's full `Texture` struct -- this module
 /// does not own texture state, per its narrow-adapter scope.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopyCycleSourceFormat {
     pub is_rgba16: bool,
 }
 
+#[cfg(test)]
 impl CopyCycleSourceFormat {
     pub const RGBA16: Self = Self { is_rgba16: true };
     pub const OTHER: Self = Self { is_rgba16: false };
@@ -132,6 +132,7 @@ pub const fn alpha_compare_value(
 /// alone, so wire encoding 2 is "no compare" here too. Copy cycle keeps its
 /// own compare path rather than sharing the fragment one; that split is
 /// fn64's own structure and is exercised by this module's tests.
+#[cfg(test)]
 pub const fn copy_alpha_compare_value(
     mode: AlphaCompareMode,
     source: CopyCycleSourceFormat,
@@ -275,11 +276,13 @@ pub const fn apply_alpha_dither(
 // and `assembled_fragment_fn_wgsl_matches_pre_split_source_bytes` tests),
 // so no downstream digest (`shader_manifest.rs`'s
 // `TRIANGLE_PIPELINE_FRAGMENT_SOURCE_SHA256`) needed rebaselining.
+#[cfg(test)]
 pub const ALPHA_COMPARE_WGSL: &str = concat!(
     include_str!("shaders/fragment/alpha_compare_header.wgsl"),
     include_str!("shaders/fragment/alpha_compare_body.wgsl"),
     include_str!("shaders/fragment/alpha_compare_tail.wgsl"),
 );
+#[cfg(test)]
 pub const ALPHA_COMPARE_ENTRY_POINT: &str = "alpha_compare_fragment";
 
 /// Fragment-callable twin of [`ALPHA_COMPARE_WGSL`]'s existing

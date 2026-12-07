@@ -261,6 +261,13 @@ pub fn decode_set_scissor(w0: u32, w1: u32) -> SetScissorDecoded {
 /// `state->rdp->setConvert` dispatch call, not here).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(test, feature = "rt64-port-characterization"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the feature compiles this unwired decoder for characterization"
+    )
+)]
 pub struct SetConvertDecoded {
     pub k0: i32,
     pub k1: i32,
@@ -271,6 +278,13 @@ pub struct SetConvertDecoded {
 }
 
 #[cfg(any(test, feature = "rt64-port-characterization"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the feature compiles this unwired decoder for characterization"
+    )
+)]
 pub fn decode_set_convert(w0: u32, w1: u32) -> SetConvertDecoded {
     SetConvertDecoded {
         k0: p0(w0, 13, 9) as i32,
@@ -287,6 +301,13 @@ pub fn decode_set_convert(w0: u32, w1: u32) -> SetConvertDecoded {
 /// command's first word carries only the opcode byte for this command).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(test, feature = "rt64-port-characterization"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the feature compiles this unwired decoder for characterization"
+    )
+)]
 pub struct SetKeyRDecoded {
     pub c_r: u32,
     pub s_r: u32,
@@ -294,6 +315,13 @@ pub struct SetKeyRDecoded {
 }
 
 #[cfg(any(test, feature = "rt64-port-characterization"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the feature compiles this unwired decoder for characterization"
+    )
+)]
 pub fn decode_set_key_r(_w0: u32, w1: u32) -> SetKeyRDecoded {
     SetKeyRDecoded {
         c_r: p1(w1, 8, 8),
@@ -309,6 +337,13 @@ pub fn decode_set_key_r(_w0: u32, w1: u32) -> SetKeyRDecoded {
 /// split across both words for a single-word-per-field opcode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(test, feature = "rt64-port-characterization"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the feature compiles this unwired decoder for characterization"
+    )
+)]
 pub struct SetKeyGbDecoded {
     pub c_g: u32,
     pub s_g: u32,
@@ -319,6 +354,13 @@ pub struct SetKeyGbDecoded {
 }
 
 #[cfg(any(test, feature = "rt64-port-characterization"))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the feature compiles this unwired decoder for characterization"
+    )
+)]
 pub fn decode_set_key_gb(w0: u32, w1: u32) -> SetKeyGbDecoded {
     SetKeyGbDecoded {
         c_g: p1(w1, 24, 8),

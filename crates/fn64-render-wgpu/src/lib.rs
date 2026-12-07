@@ -61,15 +61,15 @@
 //! one-cycle `(A-B)*C+D` arithmetic evaluating every selector either enum
 //! can hold — including KEY_CENTER/KEY_SCALE/K4/K5, NOISE,
 //! LOD_FRACTION/PRIM_LOD_FRAC, and the `*_ALPHA`/COMBINED_ALPHA cross-reads
-//! — as caller-supplied typed [`CombinerInputs`] fields, not a PRNG or
+//! — as caller-supplied typed `CombinerInputs` fields, not a PRNG or
 //! derivative computed here; and full two-cycle mode
-//! ([`run_combiner`]/[`run_two_cycle`]) with cycle-0-then-cycle-1 ordering,
+//! (`run_combiner`/`run_two_cycle`) with cycle-0-then-cycle-1 ordering,
 //! `COMBINED`/`COMBINED_ALPHA` cross-cycle reads, the `TEXEL0`/`TEXEL1`
 //! cycle-1 swap, the `twoCycle`-conditioned pre-arithmetic
 //! `wrapInputC`/`wrapInputABD` cross-cycle-carry wrap (range chosen
 //! independently per channel by that channel's own slot-C selector), and
 //! `alphaCompareValue`'s cycle-0 capture timing. An independently-derived
-//! Rust oracle ([`run_one_cycle`], [`run_combiner`]) with a matching owned
+//! Rust oracle (`run_one_cycle`, `run_combiner`) with a matching owned
 //! WGSL transcription (`shaders/color_combiner.wgsl`, Naga-validated). It
 //! adds no copy mode, shader-keying, `RdpState`/`SetCombine` wiring,
 //! draw-path integration, real NOISE/LOD generation, or native/GPU-verified
@@ -105,67 +105,12 @@
 //! target write, GPU pipeline, production dispatch, or parity/performance
 //! claim. See the crate README's "Raw RDP triangle command decode" section.
 //!
-//! Downstream callers cannot relabel logical source bytes as physical TMEM
-//! lanes; the bounded assertion constructor is crate-private:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::{StagedTmemTransaction, TmemTransferWord};
-//! # fn staged() -> StagedTmemTransaction { unimplemented!() }
-//! # fn word() -> TmemTransferWord { unimplemented!() }
-//! let staged = staged();
-//! let physical = staged.physical_word_payload(word(), [None; 8]);
-//! # drop(physical);
-//! ```
-//!
-//! A physical-lane payload cannot be reused for a second load or word:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::{DefinedPhysicalTmemWordBytes, StagedTmemTransaction};
-//! # fn staged() -> StagedTmemTransaction { unimplemented!() }
-//! # fn physical() -> DefinedPhysicalTmemWordBytes { unimplemented!() }
-//! let mut staged = staged();
-//! let physical = physical();
-//! let first = staged.stage_word(physical);
-//! let second = staged.stage_word(physical);
-//! # drop((first, second));
-//! ```
-//!
-//! Packet transactions and their pending publication owner are move-only:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::PendingTmemTransaction;
-//! # fn pending() -> PendingTmemTransaction { unimplemented!() }
-//! let pending = pending();
-//! let duplicate = pending.clone();
-//! # drop(duplicate);
-//! ```
-//!
-//! Transaction-local RDP state is likewise consumed by an explicit successor
-//! decode and cannot be reused for another packet:
-//!
-//! ```compile_fail
-//! use fn64_render_ir::SubmittedTicket;
-//! use fn64_render_wgpu::{decode_raw_dpc_after, DecodedRawDpc};
-//! # fn decoded() -> DecodedRawDpc { unimplemented!() }
-//! # fn submitted() -> SubmittedTicket { unimplemented!() }
-//! let staged = decoded().into_staged_state();
-//! let next = decode_raw_dpc_after(submitted(), staged);
-//! let stale = decode_raw_dpc_after(submitted(), staged);
-//! # drop((next, stale));
-//! ```
-//!
-//! A submitted ticket itself is also consumed by decode, so one submission
-//! cannot mint two independent staged-state results:
-//!
-//! ```compile_fail
-//! use fn64_render_ir::SubmittedTicket;
-//! use fn64_render_wgpu::{decode_raw_dpc, RdpState};
-//! # fn submitted() -> SubmittedTicket { unimplemented!() }
-//! let submitted = submitted();
-//! let first = decode_raw_dpc(submitted, &RdpState::default());
-//! let duplicate = decode_raw_dpc(submitted, &RdpState::default());
-//! # drop((first, duplicate));
-//! ```
+//! Crate privacy and move-only (non-`Clone`) ownership carry the internal TMEM
+//! and raw-DPC invariants: `StagedTmemTransaction`, `DefinedPhysicalTmemWordBytes`,
+//! `PendingTmemTransaction`, `RdpState`, and `CompletedColorTargetWrite` are
+//! crate-private rather than exported at the crate root, and `decode_raw_dpc` /
+//! `decode_raw_dpc_after` / `DecodedRawDpc` are test-only. Downstream callers
+//! cannot construct, clone, relabel, or reuse transaction-local state.
 //!
 //! Blender (port card §1, characterization-first port of
 //! `/private/tmp/rt64-blender-depth-port-card.md`) adds full one-cycle/
@@ -321,53 +266,35 @@ mod characterization_gate_tests {
     }
 }
 
-pub use alpha_compare::{
-    alpha_compare_value, apply_alpha_dither, copy_alpha_compare_value, AlphaCompareNoise,
-    CopyCycleSourceFormat, ALPHA_COMPARE_ENTRY_POINT, ALPHA_COMPARE_FRAGMENT_FN_WGSL,
-    ALPHA_COMPARE_WGSL,
-};
-pub use blend::{
-    blend_a, blend_b, blend_color, blend_fragment, dual_source_blend_output,
-    manual_blend_composite, BlendAlphaInput, BlendBInput, BlendColorInput, BlendFramebufferSample,
-    BlendImageReadError, BlendModeState, BlendedFragment, DualSourceBlendOutput,
-    ResolvedBlendCycle, BLEND_ENTRY_POINT, BLEND_WGSL,
-};
-pub use combiner::{
-    combiner_inputs_from_fragment_registers, run_combiner, run_one_cycle, run_two_cycle,
-    AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot, CombineParams, CombinerCycleMode,
-    CombinerInputs, COLOR_COMBINER_WGSL,
-};
-pub use coverage::{
-    apply_coverage_alpha, attribute_sample, coverage_result, AttributeSamplePoint, Coverage,
-    CoverageMask, CoverageModeBits, CoverageResult, CoveredAttributeSample, COVERAGE_ENTRY_POINT,
-    COVERAGE_FRAGMENT_FN_WGSL, COVERAGE_SAMPLES, COVERAGE_WGSL,
-};
-pub use depth_mode::{
-    depth_mode_decision, mode_passes, relations, DepthModeDecision, DepthRelations,
-    DEPTH_MODE_ENTRY_POINT, DEPTH_MODE_WGSL,
-};
-pub use device::{adapter_selection::NoAdapter, HeadlessBackend};
-pub use knobs::{ProbePolicy, WgpuKnobs};
+pub(crate) use blend::BlendModeState;
+pub use blend::{BlendAlphaInput, BlendBInput, BlendColorInput, ResolvedBlendCycle};
+#[cfg(test)]
+pub(crate) use combiner::{AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot};
+pub(crate) use combiner::{CombineParams, CombinerInputs};
+#[cfg(test)]
+pub(crate) use coverage::{coverage_result, CoverageModeBits};
+pub(crate) use coverage::{Coverage, CoverageMask};
+pub(crate) use device::{adapter_selection::NoAdapter, HeadlessBackend};
+pub use knobs::WgpuKnobs;
 pub use production::{
     task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationComposeMode,
     PresentationGeometryControl, PresentationGeometryScale, PresentationSpriteFilter,
-    TaskCpuPhaseRunningTotals, WgpuBackend, WgpuBackendConstructionError, WgpuRawDpcExecutionError,
+    TaskCpuPhaseRunningTotals, WgpuBackend, WgpuBackendConstructionError,
+};
+#[cfg(test)]
+pub(crate) use raw_dpc::{
+    decode_raw_dpc, texture_rectangle_vertices, DecodedRawDpc, RawDpcDecodeError,
+    RawTextureRectangle,
 };
 pub use raw_dpc::{
-    decode_raw_dpc, decode_raw_dpc_after, decode_triangle_vertices,
-    neutral_vertex_to_raster_vertex, push_decoded_raw_dpc, retrieve_triangle_draws,
-    texture_rectangle_vertices, triangle_word_count, BoundTmemTransfer, CoefficientWords,
-    DecodedRawDpc, DecodedRawDpcCommand, DepthWords, FillRectangle,
-    MissingTriangleDrawState, PushDecodedRawDpcError, RawDpcCommandKind, RawDpcCommandLocation,
-    RawDpcDecodeError, RawDpcResourcePlan, RawTextureRectangle, RawTextureRectangleError,
-    RawTriangle, RawWord, RetrievedTriangleDraw, TextureRectangleBeforeAnyOtherMode,
-    TextureRectangleVertex, TextureRectangleVertices, TmemLoadSourcePlanError,
-    TriangleBeforeAnyOtherMode, TriangleDecodeError, TriangleDrawStateCollector, TriangleFlags,
-    TriangleVertex, TriangleVertices, UnadmittedRawDpcCommand, TEXTURE_RECTANGLE_COMMAND_BYTES,
+    decode_triangle_vertices, RawTriangle, TriangleDecodeError, TriangleVertex, TriangleVertices,
+};
+pub(crate) use raw_dpc::{
+    neutral_vertex_to_raster_vertex, DecodedRawDpcCommand, FillRectangle, MissingTriangleDrawState,
+    RawDpcCommandKind, RawDpcCommandLocation, RawDpcResourcePlan, RetrievedTriangleDraw,
 };
 pub use rgb_dither::{
-    dither_pattern_index, dither_pattern_value, DitherNoiseByte, DitherThreshold,
-    DitherThresholdError,
+    dither_pattern_value, DitherNoiseByte, DitherThreshold, DitherThresholdError,
 };
 /// The ported `rt64_vi.h` two-bit STATUS `type` field values, published for
 /// `fn64-rt64-characterization`'s VI timing characterization -- the only
@@ -378,53 +305,48 @@ pub use rgb_dither::{
 pub use rt64_vi_registers::{
     VI_STATUS_TYPE_16_BIT, VI_STATUS_TYPE_32_BIT, VI_STATUS_TYPE_BLANK, VI_STATUS_TYPE_RESERVED,
 };
-pub use shader_manifest::triangle_pipeline_fragment_wgsl;
-pub use shader_manifest::{
-    TRIANGLE_PIPELINE_FRAGMENT_ENTRY_POINT, TRIANGLE_PIPELINE_FRAGMENT_WRAPPER_WGSL,
-    TRIANGLE_PIPELINE_VERTEX_ENTRY_POINT, TRIANGLE_PIPELINE_VERTEX_WGSL,
+#[cfg(test)]
+pub(crate) use state::BlenderCycle;
+pub(crate) use state::{
+    AlphaCompare, ColorImage, FillColor, PrimColor, RdpState, RdpStateDelta, TextureFilter,
+    TextureLutMode,
 };
 pub use state::{
-    AlphaCompare, AlphaDither, BlenderCycle, Color4, ColorImage, CoverageDestination, CycleType,
-    DepthMode, FillColor, ImageFormat, OtherMode, PixelSize, PrimColor, PrimDepth, PrimLod,
-    RdpState, RdpStateDelta, RgbDither, StagedRdpState, TextureFilter, TextureLutMode,
+    AlphaDither, Color4, CycleType, ImageFormat, OtherMode, PixelSize, PrimDepth, RgbDither,
 };
-pub use targets::{
-    decode_fill_cycle_pixel, execute_combined_fill_rectangle, execute_fill_rectangle,
-    execute_texture_rectangle, fixed_fixture_other_mode, resolve_fill_pixel_rectangle,
-    CandidateColorTarget, ColorTargetExtent, ColorTargetFormat, ColorTargetKey,
-    ColorTargetRegistry, CompletedColorTargetWrite, ComputeCoverageTriangle, ComputeRasterSample,
-    DeviceColorBytes, ExactRowPlan, FillCycleBypassHazards, FillExecutionError, FillPixelRectangle,
-    InFlightTriangleDraw, InitializedCandidateColorTarget, InitializedRegionProof, PrimitiveClip,
-    RasterVertex, ResidentColorTarget, Rgba8, TargetError, TargetGeneration, TargetRectangle,
-    TargetRowRange, TargetRows, TexrectAxis, TexrectConstantRegister, TexrectDraw,
-    TexrectExecutionError, TexrectShading, TexrectTileBinding, TriangleDrawOutput, TriangleFixture,
-    TrianglePipelineDeviceOutcome, TrianglePipelineError, TrianglePipelineRenderer,
-    TriangleRasterParams, TriangleTargetExtent, UninitializedTrianglePipeline,
-    TMEM_SAMPLE_STATUS_INVALID_BYTE, TMEM_SAMPLE_STATUS_NO_TILE_BINDING, TMEM_SAMPLE_STATUS_OK,
-    TMEM_SAMPLE_STATUS_REVERSED_EXTENT, TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT,
+pub use targets::TargetGeneration;
+pub(crate) use targets::{
+    resolve_fill_pixel_rectangle, ColorTargetExtent, ColorTargetFormat, ColorTargetKey,
+    ColorTargetRegistry, DeviceColorBytes, FillExecutionError, InitializedCandidateColorTarget,
+    PrimitiveClip, RasterVertex, TargetError, TriangleDrawOutput, TrianglePipelineDeviceOutcome,
+    TrianglePipelineError, TrianglePipelineRenderer, TriangleRasterParams, TriangleTargetExtent,
+    UninitializedTrianglePipeline, TMEM_SAMPLE_STATUS_OK,
 };
+#[cfg(all(test, feature = "host-gpu-tests"))]
+pub(crate) use targets::{
+    ComputeCoverageTriangle, TMEM_SAMPLE_STATUS_INVALID_BYTE, TMEM_SAMPLE_STATUS_NO_TILE_BINDING,
+};
+#[cfg(test)]
+pub(crate) use targets::{TexrectDraw, TexrectTileBinding};
 pub use tmem::{
-    address_point_texel, address_texture_cell, average_texture_cell, decode_direct_texel,
-    decode_tlut_entry, filter_three_nearest_committed_cell, gather_committed_texture_cell,
-    gather_texture_cell, project_committed_tmem, project_tmem, read_committed_texel, read_texel,
-    resolve_indexed_texel, sample_committed_point, sample_point, sample_texture, unpack_ci4_texel,
-    AddressedTextureCell, AddressedTmemTexel, Ci4Palette, Ci4PaletteError, Ci4UnpackError,
-    CommittedTextureCell, CommittedTmemTransaction, DecodedPhysicalTexel, DecodedTexel,
-    DefinedPhysicalTmemWordBytes, DirectTexelDecodeError, GpuBoundTmemTransaction,
-    IndexedTexelResolveError, PendingTmemImage, PendingTmemTransaction, PhysicalTexelReadError,
-    PhysicalTmemBinding, PhysicalTmemError, PhysicalTmemPacketTransaction,
-    PhysicalTmemPublicationAuthority, PhysicalTmemSnapshotIdentity, PhysicalTmemState,
-    PhysicalTmemStateIdentity, PhysicalTmemTransactionIdentity, PointAddressError,
-    PointSampleCoordinates, PointSampleError, PointSampleRequest, PreparedTextureSampler,
-    ProposedTmemImageIdentity, RawTexel, RawTexelError, ResolvedIndexedTexel,
-    StagedTmemTransaction, TexelColumnParity, TextureAxis, TextureCellCorner, TextureCellFractions,
-    TextureCellSampleError, TextureCoordinateS10_5, TextureImage, TextureSampleError,
-    TileAddressMode, TileBindingParams, TileCoordinate, TileDescriptor, TileIndex, TileSize,
-    TileState, TlutEntryCount, TlutEntryDecodeError, TlutLookup, TmemByteSource, TmemDxt,
-    TmemFirstRowParity, TmemGpuProjection, TmemLoad, TmemLoadContract, TmemLoadDestinationPlan,
-    TmemLoadEpoch, TmemLoadKind, TmemLoadSourceIdentity, TmemLoadSourcePlan, TmemSnapshotIdentity,
-    TmemState, TmemTransferLayout, TmemTransferPhysicalWord, TmemTransferPlan, TmemTransferWord,
-    TmemWordAddress, TILE_BINDING_PARAMS_BYTES, TILE_BINDING_PARAMS_FIELDS, TMEM_BYTE_WORDS,
-    TMEM_VALIDITY_WORDS,
+    decode_direct_texel, DecodedTexel, DirectTexelDecodeError, RawTexel, RawTexelError,
+};
+#[cfg(test)]
+pub(crate) use tmem::{
+    filter_three_nearest_committed_cell, gather_committed_texture_cell, project_committed_tmem,
+    read_texel, sample_committed_point, sample_point, AddressedTmemTexel, PhysicalTexelReadError,
+    PointSampleCoordinates, PointSampleRequest, TextureCoordinateS10_5, TileCoordinate,
+    TmemFirstRowParity, TmemWordAddress, TMEM_VALIDITY_WORDS,
+};
+pub(crate) use tmem::{
+    project_tmem, PhysicalTmemError, PhysicalTmemPacketTransaction, PhysicalTmemState,
+    TextureImage, TileAddressMode, TileDescriptor, TileIndex, TileSize, TmemByteSource,
+    TmemGpuProjection, TmemLoad, TmemLoadKind, TmemLoadSourceIdentity, TmemSnapshotIdentity,
+    TmemTransferLayout, TmemTransferPhysicalWord, TmemTransferWord,
+};
+#[cfg(all(test, feature = "host-gpu-tests"))]
+pub(crate) use tmem::{
+    PreparedTextureSampler, TextureCellCorner, TextureCellSampleError, TextureSampleError,
+    TileBindingParams,
 };
 pub use vi_scanout::PresentedField;

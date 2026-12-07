@@ -2826,11 +2826,7 @@ fn draw_admitted_triangles_admits_a_framebuffer_color_only_blend_cycle() {
 
 /// Command-time capture seam (card): `SetEnvColor(A)`/`SetPrimColor(A)`
 /// -> triangle A -> `SetEnvColor(B)`/`SetPrimColor(B)` -> triangle B
-/// must collect two distinct snapshots through `PlanCollector`,
-/// mirroring `plan_collector_snapshots_each_triangle_at_its_own_
-/// stream_position_not_the_final_value` above and
-/// `triangle_draw_data.rs`'s identical `TriangleDrawStateCollector`
-/// characterization test for the same new fields.
+/// must collect two distinct snapshots through `PlanCollector`.
 #[test]
 fn plan_collector_snapshots_distinct_env_and_prim_colors_through_a_and_b_triangles() {
     let seed_other_mode = OtherMode::from_wire(0, 0);
@@ -2998,10 +2994,7 @@ fn plan_collector_seeded_resolves_a_triangle_with_no_in_plan_state_of_its_own() 
 
 /// Two triangles separated by an intervening `SetCombine` change must
 /// collect **two different** snapshots, not one collapsed
-/// whole-plan-final value -- the exact regression this design avoids
-/// (see `production_adapter.rs`'s own `TriangleDrawStateCollector`
-/// module doc, which independent review found and fixed this same
-/// defect for). The first triangle sees the seeded value; the second
+/// whole-plan-final value. The first triangle sees the seeded value. The second
 /// sees the value after the intervening `SetCombine`.
 #[test]
 fn plan_collector_snapshots_each_triangle_at_its_own_stream_position_not_the_final_value() {

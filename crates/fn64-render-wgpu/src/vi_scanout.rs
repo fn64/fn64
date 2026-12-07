@@ -652,7 +652,7 @@ pub(crate) fn scan_out_rgba5551_source_field(
     fn64_render::PresentedSourceField::rgba5551(vi, origin, stride, height, rgba8).map(Some)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn scan_out_guest_rdram(
     vi: ViPresentation,
     memory: &fn64_runtime::PhysicalRdramRead<'_>,

@@ -9,23 +9,16 @@ mod triangle_draw_data;
 pub(crate) mod triangle_span;
 mod triangle_vertices;
 
+#[cfg(all(test, feature = "host-gpu-tests"))]
+pub(crate) use production_adapter::push_decoded_raw_dpc;
 pub(crate) use production_adapter::push_planning_decoded_raw_dpc;
-pub use production_adapter::{
-    push_decoded_raw_dpc, PushDecodedRawDpcError,
-    TextureRectangleBeforeAnyOtherMode, TriangleBeforeAnyOtherMode, UnadmittedRawDpcCommand,
-};
 pub use texture_rectangle::{
-    texture_rectangle_vertices, RawTextureRectangle, RawTextureRectangleError,
-    TextureRectangleVertex, TextureRectangleVertices, TEXTURE_RECTANGLE_COMMAND_BYTES,
+    texture_rectangle_vertices, RawTextureRectangle, TextureRectangleVertex,
 };
-pub use triangle::{
-    triangle_word_count, CoefficientWords, DepthWords, RawTriangle, RawWord, TriangleDecodeError,
-    TriangleFlags,
-};
+pub use triangle::{RawTriangle, TriangleDecodeError};
 pub use triangle_draw_data::{
-    bound_tile_index, neutral_vertex_to_raster_vertex, retrieve_triangle_draws,
-    tmem_load_tile_size,
-    MissingTriangleDrawState, RetrievedTriangleDraw, TriangleDrawStateCollector,
+    bound_tile_index, neutral_vertex_to_raster_vertex, tmem_load_tile_size,
+    MissingTriangleDrawState, RetrievedTriangleDraw,
 };
 pub use triangle_vertices::{decode_triangle_vertices, TriangleVertex, TriangleVertices};
 
@@ -40,9 +33,11 @@ use fn64_render_ir::{
 };
 
 use crate::combiner::CombineParams;
+#[cfg(test)]
+use crate::state::StagedRdpState;
 use crate::state::{
     Color4, ColorImage, CycleType, FillColor, ImageFormat, OtherMode, PixelSize, PrimColor,
-    PrimDepth, RdpState, RdpStateDelta, StagedRdpState, ZImage,
+    PrimDepth, RdpState, RdpStateDelta, ZImage,
 };
 use crate::tmem::{
     decode_tmem_command, TmemCommand, TmemLoad, TmemLoadContract, TmemLoadEpoch,
@@ -127,10 +122,12 @@ pub struct RawDpcCommandLocation {
 }
 
 impl RawDpcCommandLocation {
+    #[cfg(test)]
     pub const fn workload(self) -> WorkloadIdentity {
         self.workload
     }
 
+    #[cfg(test)]
     pub const fn stream(self) -> RawStreamIdentity {
         self.stream
     }
@@ -330,10 +327,6 @@ pub struct FillAccessSpan {
 }
 
 impl FillAccessSpan {
-    pub const fn command_index(self) -> u32 {
-        self.command_index
-    }
-
     pub const fn first_access_index(self) -> u32 {
         self.first_access_index
     }
@@ -729,6 +722,7 @@ fn transfer_record(
     })
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub struct DecodedRawDpc {
     submitted: SubmittedTicket,
@@ -764,6 +758,7 @@ impl PlanningDecodedRawDpc {
     }
 }
 
+#[cfg(test)]
 impl DecodedRawDpc {
     pub const fn submitted(&self) -> &SubmittedTicket {
         &self.submitted
@@ -798,9 +793,8 @@ impl DecodedRawDpc {
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RawDpcDecodeError {
     #[error("workload {workload} is not admitted as raw DPC")]
-    UnsupportedAdmission {
-        workload: WorkloadIdentity,
-    },
+    UnsupportedAdmission { workload: WorkloadIdentity },
+    #[cfg(test)]
     #[error("workload {workload} cannot chain staged RDP state: {reason}")]
     StagedStateMismatch {
         workload: WorkloadIdentity,
@@ -830,9 +824,8 @@ pub enum RawDpcDecodeError {
         reason: &'static str,
     },
     #[error("workload {workload} resource-plan operation IDs overflow u32")]
-    ResourcePlanOverflow {
-        workload: WorkloadIdentity,
-    },
+    ResourcePlanOverflow { workload: WorkloadIdentity },
+    #[cfg(test)]
     #[error(
         "workload {workload} resource journal differs from exact decoder plan: expected {} accesses, found {}",
         expected.len(),
@@ -853,6 +846,7 @@ impl From<ValidationError> for RawDpcDecodeError {
     }
 }
 
+#[cfg(test)]
 pub fn decode_raw_dpc(
     submitted: SubmittedTicket,
     durable_state: &RdpState,
@@ -868,6 +862,7 @@ pub(crate) fn decode_raw_dpc_for_planning(
         .map(RawDpcDecodeDerivation::into_planning)
 }
 
+#[cfg(test)]
 pub fn decode_raw_dpc_after(
     submitted: SubmittedTicket,
     staged_state: StagedRdpState,
@@ -902,15 +897,18 @@ pub fn decode_raw_dpc_after(
 }
 
 struct RawDpcDecodeDerivation {
+    #[cfg(test)]
     submitted: SubmittedTicket,
     base_state: RdpState,
     commands: Box<[DecodedRawDpcCommand]>,
     state_delta: RdpStateDelta,
+    #[cfg(test)]
     staged_state: StagedRdpState,
     resource_plan: RawDpcResourcePlan,
 }
 
 impl RawDpcDecodeDerivation {
+    #[cfg(test)]
     fn into_exact(self) -> DecodedRawDpc {
         DecodedRawDpc {
             submitted: self.submitted,
@@ -932,6 +930,7 @@ impl RawDpcDecodeDerivation {
     }
 }
 
+#[cfg(test)]
 fn decode_exact_from_state(
     submitted: SubmittedTicket,
     state: RdpState,
@@ -960,12 +959,16 @@ fn decode_derivation(
     let packet = submitted.packet();
     let workload = packet.identity();
     let WorkloadAdmission::RawDpc {
+        #[cfg(test)]
         transaction_sequence,
+        ..
     } = packet.admission()
     else {
         return Err(RawDpcDecodeError::UnsupportedAdmission { workload });
     };
+    #[cfg(test)]
     let queue = submitted.queue();
+    #[cfg(test)]
     let submission_ordinal = submitted.ordinal();
     let tmem_source_identity = TmemLoadSourceIdentity::new(
         workload,
@@ -1027,6 +1030,7 @@ fn decode_derivation(
         })
         .collect::<Vec<_>>()
         .into_boxed_slice();
+    #[cfg(test)]
     let staged_state =
         StagedRdpState::from_transaction(state, queue, submission_ordinal, transaction_sequence);
 
@@ -1039,10 +1043,12 @@ fn decode_derivation(
         fill_seeds: fill_seeds.into_boxed_slice(),
     };
     Ok(RawDpcDecodeDerivation {
+        #[cfg(test)]
         submitted,
         base_state,
         commands,
         state_delta: delta,
+        #[cfg(test)]
         staged_state,
         resource_plan,
     })

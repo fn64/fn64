@@ -279,15 +279,14 @@
 //! No GPU execution, resource binding, draw-call, or pipeline-selection
 //! integration -- these are pure CPU predicates over [`crate::OtherMode`]
 //! only, matching the ticket's "unwired CPU predicates; no parity claim".
-//! Nothing here is called from production code (`grep`-verified: this
-//! module is `mod`-declared in `lib.rs` but never `pub use`'d or referenced
-//! outside its own tests). No claim of pixel, timing, or full-ROM parity
+//! The backend's texrect tests and the characterization crate's blender
+//! emulation share `blend_cycle_count`. No claim of pixel, timing, or full-ROM parity
 //! with RT64; no claim about which real N64 titles exercise which branch.
 //! Partial coverage of the header: this module ports only the
 //! shader-*selection* analysis cluster (lines 45-175) the ticket names. It
 //! does **not** port
-//! [`EmulationRequirements`](crate::rt64_blender_emulation::EmulationRequirements)/
-//! [`checkEmulationRequirements`](crate::rt64_blender_emulation::check_emulation_requirements)
+//! `EmulationRequirements`/
+//! `checkEmulationRequirements`
 //! here (lines 178-271, a separate CPU analysis for blend *emulation
 //! strategy*, not pipeline *selection* -- out of scope per this module's
 //! ticket's named symbol list). Read that as a refusal by *this* module,
@@ -313,14 +312,15 @@
 //! the ticket lists"). Per instruction, this module ports the ticket's
 //! fuller list, not the brief's shorter one.
 
-use crate::{BlendAlphaInput, BlendBInput, BlendColorInput, ResolvedBlendCycle};
 use crate::OtherMode;
+#[cfg(test)]
+use crate::{BlendAlphaInput, BlendBInput, BlendColorInput, ResolvedBlendCycle};
 
 /// Literal port of `Blender::combineCycleCount` (header lines 45-56). `2CYCLE`
 /// -> `2`, `1CYCLE` -> `1`, everything else (`Copy` and `Fill` both) -> `0`
 /// via the header's own single `else` catch-all -- not an exhaustive match
 /// naming `Copy`/`Fill` separately.
-pub const fn combine_cycle_count(other_mode: OtherMode) -> u32 {
+pub(crate) const fn combine_cycle_count(other_mode: OtherMode) -> u32 {
     match other_mode.cycle_type() {
         crate::CycleType::TwoCycle => 2,
         crate::CycleType::OneCycle => 1,
@@ -350,6 +350,7 @@ pub const fn blend_cycle_count(other_mode: OtherMode) -> u32 {
 /// `secondCycle=true` (cycle 2) -- see "Admitted domain" for the shift-level
 /// proof these are the same decode as the header's free `decodeInputP/M/A/B`
 /// functions.
+#[cfg(test)]
 const fn cycle_selectors(other_mode: OtherMode, second_cycle: bool) -> ResolvedBlendCycle {
     if second_cycle {
         ResolvedBlendCycle::from_wire(other_mode.blender_cycle_2())
@@ -363,6 +364,7 @@ const fn cycle_selectors(other_mode: OtherMode, second_cycle: bool) -> ResolvedB
 /// (`cycles = blendCycleCount`), decoding cycle `c > 0` each iteration
 /// (`c == 0` -> first cycle, `c >= 1` -> second cycle), returning `true` on
 /// the first match rather than accumulating across the whole range.
+#[cfg(test)]
 pub fn uses_input(other_mode: OtherMode, input_a: BlendAlphaInput) -> bool {
     let cycles = blend_cycle_count(other_mode);
     for c in 0..cycles {
@@ -375,6 +377,7 @@ pub fn uses_input(other_mode: OtherMode, input_a: BlendAlphaInput) -> bool {
 
 /// Literal port of `Blender::usesCombinerAlpha` (header lines 96-98):
 /// `usesInput(otherMode, A_CC_ALPHA)`.
+#[cfg(test)]
 pub fn uses_combiner_alpha(other_mode: OtherMode) -> bool {
     uses_input(other_mode, BlendAlphaInput::Combined)
 }
@@ -384,6 +387,7 @@ pub fn uses_combiner_alpha(other_mode: OtherMode) -> bool {
 /// decoded and checked (`M`/`A`/`B` are never even read); the `M`/`B` check
 /// exists strictly inside the `all_inputs == true` branch. Do not hoist the
 /// `M`/`B` check out of that branch or OR it into the `else` arm.
+#[cfg(test)]
 pub fn uses_alpha_blend_cycle(other_mode: OtherMode, second_cycle: bool, all_inputs: bool) -> bool {
     let cycle = cycle_selectors(other_mode, second_cycle);
     if all_inputs {
@@ -405,6 +409,7 @@ pub fn uses_alpha_blend_cycle(other_mode: OtherMode, second_cycle: bool, all_inp
 /// `ccCount >= 1` guard from scratch, rather than being skipped. Uses
 /// `combineCycleCount` directly (not `blendCycleCount`), unlike every other
 /// predicate in this module.
+#[cfg(test)]
 pub fn uses_alpha_blend(other_mode: OtherMode) -> bool {
     let force_blend = other_mode.force_blend();
     let cc_count = combine_cycle_count(other_mode);
@@ -422,6 +427,7 @@ pub fn uses_alpha_blend(other_mode: OtherMode) -> bool {
 /// **any** nonzero index, not only `1` (`cycle_index == 5` behaves exactly
 /// like `cycle_index == 1`), matching the header's `(cycleIndex > 0)` cast to
 /// `bool`.
+#[cfg(test)]
 pub fn uses_standard_fog_cycle_at(other_mode: OtherMode, cycle_index: u32) -> bool {
     let cycle = cycle_selectors(other_mode, cycle_index > 0);
     cycle.p == BlendColorInput::Fog
@@ -433,6 +439,7 @@ pub fn uses_standard_fog_cycle_at(other_mode: OtherMode, cycle_index: u32) -> bo
 /// Literal port of the zero-argument `Blender::usesStandardFogCycle` overload
 /// (header lines 145-155): loops `c` in `0..blendCycleCount`, returning `true`
 /// on the first cycle whose [`uses_standard_fog_cycle_at`] matches.
+#[cfg(test)]
 pub fn uses_standard_fog_cycle(other_mode: OtherMode) -> bool {
     let cycles = blend_cycle_count(other_mode);
     for c in 0..cycles {
@@ -448,6 +455,7 @@ pub fn uses_standard_fog_cycle(other_mode: OtherMode) -> bool {
 /// are decoded and compared; `P`'s value is irrelevant to this predicate.
 /// `cycle_index > 0` selects the second cycle, matching
 /// [`uses_standard_fog_cycle_at`]'s any-nonzero-index handling.
+#[cfg(test)]
 pub fn uses_visualize_coverage_cycle_at(other_mode: OtherMode, cycle_index: u32) -> bool {
     let cycle = cycle_selectors(other_mode, cycle_index > 0);
     cycle.a == BlendAlphaInput::Zero
@@ -459,6 +467,7 @@ pub fn uses_visualize_coverage_cycle_at(other_mode: OtherMode, cycle_index: u32)
 /// overload (header lines 165-175): loops `c` in `0..blendCycleCount`,
 /// returning `true` on the first cycle whose
 /// [`uses_visualize_coverage_cycle_at`] matches.
+#[cfg(test)]
 pub fn uses_visualize_coverage_cycle(other_mode: OtherMode) -> bool {
     let cycles = blend_cycle_count(other_mode);
     for c in 0..cycles {

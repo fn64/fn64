@@ -99,9 +99,11 @@ use crate::{CombineParams, CycleType, OtherMode, TextureLutMode, TmemByteSource}
 
 pub(crate) mod band_pool;
 mod closed_programs;
+#[cfg(test)]
 mod prepared;
 mod span_programs;
 use closed_programs::{ClosedShadeReads, ShadePassthroughProgram, SourceOverProgram};
+#[cfg(test)]
 pub(crate) use prepared::PreparedRawTriangleCheckpointPatch;
 // execute_prepared_raw_triangle_row_bin_prefix/PreparedRawTriangleRaster's one
 // production caller (acff_row_bins.rs) was deleted as a disproved experiment

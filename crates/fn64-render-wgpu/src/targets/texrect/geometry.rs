@@ -290,13 +290,13 @@ pub struct ClippedTexrectExtent {
 
 impl ClippedTexrectExtent {
     /// Column offsets, relative to the rectangle's own left edge.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const fn columns(self) -> core::ops::Range<u32> {
         self.first_column..self.column_limit
     }
 
     /// Row offsets, relative to the rectangle's own top edge.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const fn rows(self) -> core::ops::Range<u32> {
         self.first_row..self.row_limit
     }

@@ -49,6 +49,7 @@ pub struct Coverage(u8);
 
 impl Coverage {
     pub const FULL: Self = Self(8);
+    #[cfg(test)]
     pub const ZERO: Self = Self(0);
 
     /// Panics if `count` exceeds eight samples -- matches the reference's
@@ -225,6 +226,7 @@ pub const COVERAGE_SAMPLES: [(i32, i32); 8] = [
 pub struct CoverageMask(pub u8);
 
 impl CoverageMask {
+    #[cfg(test)]
     pub const EMPTY: Self = Self(0);
     pub const FULL: Self = Self(0xff);
 
@@ -232,6 +234,7 @@ impl CoverageMask {
         Self(bits)
     }
 
+    #[cfg(test)]
     pub const fn contains(self, sample_index: usize) -> bool {
         assert!(sample_index < COVERAGE_SAMPLES.len());
         self.0 & (1u8 << sample_index) != 0
@@ -247,6 +250,7 @@ impl CoverageMask {
 /// One coverage point proven to lie on a partially covered primitive.
 /// Matches `fn64-render-reference::raster::coverage::CoveredAttributeSample`
 /// (`raster/coverage.rs:231-235`).
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CoveredAttributeSample {
     pub sample_index: u8,
@@ -258,12 +262,14 @@ pub struct CoveredAttributeSample {
 /// coverage-derived on-primitive correction point. Matches
 /// `fn64-render-reference::raster::coverage::AttributeSamplePoint`
 /// (`raster/coverage.rs:239-243`).
+#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AttributeSamplePoint {
     PixelCenter,
     Covered(CoveredAttributeSample),
 }
 
+#[cfg(test)]
 impl AttributeSamplePoint {
     pub const fn offsets_eighth(self) -> (i32, i32) {
         match self {
@@ -281,6 +287,7 @@ impl AttributeSamplePoint {
 /// an explicit fn64 policy choice, not a silicon fact (port card §2,
 /// partition 5) -- a future WGSL port may treat this as an open frontier
 /// rather than reproducing it.
+#[cfg(test)]
 const PARTIAL_ATTRIBUTE_PREFERENCE: [usize; 8] = [2, 5, 1, 3, 4, 6, 0, 7];
 
 /// Selects the attribute-sample point for a coverage mask. Panics on empty
@@ -288,6 +295,7 @@ const PARTIAL_ATTRIBUTE_PREFERENCE: [usize; 8] = [2, 5, 1, 3, 4, 6, 0, 7];
 /// `raster/coverage.rs:214`); full coverage (`0xff`) returns
 /// [`AttributeSamplePoint::PixelCenter`] without consulting the preference
 /// order.
+#[cfg(test)]
 pub const fn attribute_sample(mask: CoverageMask) -> AttributeSamplePoint {
     assert!(mask.0 != 0, "zero coverage has no attribute sample");
     if mask.0 == u8::MAX {
@@ -323,11 +331,13 @@ pub const fn attribute_sample(mask: CoverageMask) -> AttributeSamplePoint {
 // task report). Each former monolith file is reconstituted at compile time
 // from its own private header/tail plus the shared body via `concat!` of
 // `include_str!` literals.
+#[cfg(test)]
 pub const COVERAGE_WGSL: &str = concat!(
     include_str!("shaders/fragment/coverage_header.wgsl"),
     include_str!("shaders/fragment/coverage_body.wgsl"),
     include_str!("shaders/fragment/coverage_tail.wgsl"),
 );
+#[cfg(test)]
 pub const COVERAGE_ENTRY_POINT: &str = "evaluate_coverage";
 
 /// Fragment-callable twin of [`COVERAGE_WGSL`]'s existing `evaluate`

@@ -146,9 +146,6 @@ fn no_tmem_binding() -> (TmemGpuProjection, TileBindingParams) {
 // z = 0.5 for every vertex (a flat triangle, so depth is uniform across all
 // covered pixels regardless of wgpu's actual barycentric interpolation --
 // this sidesteps needing to hand-derive per-pixel interpolated Z).
-// False positive (dead_code): only called from mod host_gpu_tests below,
-// #[cfg(feature = "host-gpu-tests")], invisible to a default check/test run.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
 fn covering_triangle_fixture() -> TriangleFixture {
     let (tmem, tile_binding) = no_tmem_binding();
     TriangleFixture {
@@ -259,9 +256,7 @@ fn shade_passthrough_combine_params() -> CombineParams {
 /// gate and makes it call the sampler at all -- a SHADE-passthrough
 /// triangle short-circuits before sampling and could never observe a
 /// status-4 refusal.
-// False positive (dead_code): only called from mod host_gpu_tests below,
-// #[cfg(feature = "host-gpu-tests")], invisible to a default check/test run.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 fn texel0_passthrough_combine_params() -> CombineParams {
     let color_a: u32 = 0; // COMBINED
     let color_b: u32 = 0; // COMBINED -- (A - B) == 0
@@ -1313,6 +1308,7 @@ fn admitted_triangle_fixture_assembly_never_panics_and_needs_no_device() {
 /// differentiated against, so the two cannot drift apart in what they mean
 /// by "this tile".
 mod tlut_fixture {
+    #[cfg(feature = "host-gpu-tests")]
     use crate::tmem::{TmemGpuProjection, TMEM_VALIDITY_WORDS};
     use crate::{
         ImageFormat, PixelSize, TileAddressMode, TileCoordinate, TileDescriptor, TileSize,
@@ -1510,9 +1506,7 @@ mod tlut_fixture {
     /// plus validity bitmap. Built from `bytes()` rather than from a second
     /// hand-written table, so the two halves cannot describe different TMEM.
     //
-    // False positive (dead_code): only called from mod host_gpu_tests below,
-    // #[cfg(feature = "host-gpu-tests")], invisible to a default check/test run.
-    #[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+    #[cfg(feature = "host-gpu-tests")]
     pub fn projection() -> TmemGpuProjection {
         let mut projection = TmemGpuProjection {
             bytes: [0u8; fn64_render_ir::TMEM_BYTES as usize],
@@ -3034,6 +3028,7 @@ mod host_gpu_tests {
     /// `tmem::read::tests`'s two `wm2000_texrect_*` tests already name.
     /// `low_t.integer()` is `188 >> 2 == 47`, which is **ODD**.
     mod wm2000_strip_fixture {
+        #[cfg(feature = "host-gpu-tests")]
         use crate::tmem::{TmemGpuProjection, TMEM_VALIDITY_WORDS};
         use crate::{
             ImageFormat, PixelSize, TileAddressMode, TileCoordinate, TileDescriptor, TileSize,
@@ -4945,7 +4940,7 @@ mod host_gpu_tests {
 
     mod sealed_plan_end_to_end {
         use super::*;
-        use crate::raw_dpc::{push_decoded_raw_dpc, TriangleDrawStateCollector};
+        use crate::raw_dpc::push_decoded_raw_dpc;
         use crate::state::OtherMode as CrateOtherMode;
         use crate::{
             decode_raw_dpc, decode_triangle_vertices, CombineParams, RawDpcCommandKind, RdpState,
@@ -5156,10 +5151,8 @@ mod host_gpu_tests {
         /// The card's required end-to-end assertion (§7): decode a fixture
         /// capture containing `SetOtherMode`, `SetCombine`, and one
         /// `RawTriangle`; push ALL of them through `push_decoded_raw_dpc`
-        /// into one sealed plan; walk the plan via `ExactRawDpcPlanVisitor`
-        /// (through `TriangleDrawStateCollector`, the same collector
-        /// `retrieve_triangle_draws` wraps, never `decoded.commands()`
-        /// directly) for both the `State` and `Triangle` arms; fill a
+        /// into one sealed plan; walk the plan with production's
+        /// `PlanCollector` for both the `State` and `Triangle` arms; fill a
         /// vertex buffer; submit through `TrianglePipelineRenderer`; assert
         /// real-GPU fragment output at known-covered pixels matches
         /// `combiner.rs`'s `run_one_cycle` called with the real decoded
@@ -5252,20 +5245,7 @@ mod host_gpu_tests {
             let mut session = session;
             let bound = session.finalize_and_submit(planned, reads).unwrap();
 
-            // Walk the sealed plan through the real nonextracting visitor --
-            // `execution_view` is the sealed API's sole route to plan
-            // contents once bound; never `decoded.commands()` from here on.
-            struct NoopExecutionView;
-            impl fn64_render::RawDpcExecutionView<TriangleDrawStateCollector> for NoopExecutionView {
-                fn plan_visited(&mut self, _plan_visitor: &mut TriangleDrawStateCollector) {}
-                fn captured_reads(&mut self, _reads: &[fn64_render_ir::CapturedGuestRead]) {}
-                fn submitted_packet(&mut self, _packet: &fn64_render_ir::WorkloadPacket) {}
-            }
-            let mut collector = TriangleDrawStateCollector::default();
-            let mut view = NoopExecutionView;
-            coordinator.execution_view(&bound, &mut collector, &mut view);
-            let retrieved = collector
-                .finish()
+            let retrieved = crate::production::collect_test_triangle_draws(&coordinator, &bound)
                 .expect("plan has one triangle with real state at its own stream position");
             assert_eq!(retrieved.len(), 1);
             let draw = retrieved[0];

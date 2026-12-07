@@ -10,6 +10,7 @@ mod census;
 mod color;
 mod execute;
 mod plan;
+mod triangle_draw_state;
 
 fn completed_cpu_accumulator(
     candidate: crate::targets::CandidateColorTarget,
@@ -67,9 +68,7 @@ const FULL_SYNC: u8 = 0x29;
 
 const SET_OTHER_MODE: u8 = 0x2f;
 
-// False positive (dead_code): only read from shaded_covering_triangle_words,
-// which is itself only called from #[cfg(feature = "host-gpu-tests")] tests.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 const SET_COMBINE: u8 = 0x3c;
 
 const SET_ENV_COLOR: u8 = 0x3b;
@@ -190,10 +189,7 @@ fn one_load_block_words() -> Vec<u32> {
 /// rule (§1c): a plan with at least one TMEM load must always take the
 /// real successor route (`complete_execution`), never the
 /// preserving-physical route, regardless of the triangle's presence.
-// False positive (dead_code): only called from
-// #[cfg(feature = "host-gpu-tests")] tests, invisible to a default
-// check/test run.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 fn mixed_load_and_triangle_words() -> Vec<u32> {
     let mut words = one_load_block_words();
     words.extend(set_other_mode(0, 0));
@@ -214,10 +210,7 @@ fn triangle_only_words() -> Vec<u32> {
     words
 }
 
-// False positive (dead_code): only read from
-// shaded_covering_triangle_words below, itself only called from
-// #[cfg(feature = "host-gpu-tests")] tests.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 const RAW_TRIANGLE_SHADED: u8 = 0x0c;
 
 /// A shaded (0x0c), non-textured, non-Z triangle covering the whole
@@ -226,10 +219,7 @@ const RAW_TRIANGLE_SHADED: u8 = 0x0c;
 /// shaded_covering_triangle_words` exactly (see that function's own
 /// doc for the full field-by-field derivation); duplicated here, not
 /// imported, since that helper is private to its own module's tests.
-// False positive (dead_code): only called from
-// #[cfg(feature = "host-gpu-tests")] tests, invisible to a default
-// check/test run.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 fn shaded_covering_triangle_words(color_255: [u32; 4]) -> Vec<u32> {
     let mut words = vec![
         word(RAW_TRIANGLE_SHADED, 32u32),
@@ -525,9 +515,7 @@ fn admitted_fabric(
     fabric
 }
 
-// False positive (dead_code): only read from texrect_words, itself only
-// called from #[cfg(feature = "host-gpu-tests")] tests.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 const TEXRECT: u8 = 0x24;
 
 const TEXRECT_FLIP: u8 = 0x25;
@@ -545,10 +533,7 @@ const TEXRECT_FLIP: u8 = 0x25;
 /// prove the rectangle's real pixel POSITION, not to exercise a UV
 /// gradient (`required_host_textured_triangle_wgsl_sampling_matches_the_cpu_tmem_oracle`
 /// already covers gradient/interpolation correctness for a `RawTriangle`).
-// False positive (dead_code): only called from
-// #[cfg(feature = "host-gpu-tests")] tests, invisible to a default
-// check/test run.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 fn texrect_words(opcode: u8, tile: u32) -> [u32; 4] {
     let ulx: u32 = 8;
     let uly: u32 = 8;
@@ -574,10 +559,7 @@ fn texrect_words(opcode: u8, tile: u32) -> [u32; 4] {
 /// still pending within the same `execute_raw_dpc` call -- so a
 /// texture-sampling draw must be a SEPARATE, later `execute_raw_dpc`
 /// from its own load, not batched into one command stream with it.
-// False positive (dead_code): only called from
-// #[cfg(feature = "host-gpu-tests")] tests, invisible to a default
-// check/test run.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 fn load_and_publish_fixture_texture(backend: &mut WgpuBackend, session: &mut RawDpcAbiSession) {
     let mut words = Vec::new();
     words.extend(set_texture_image(0, 2, FIXTURE_SOURCE_IMAGE_WIDTH, 0x200));
@@ -829,10 +811,7 @@ fn assert_close_rgba8_channels(observed: [u8; 4], expected: [u8; 4], tolerance: 
 /// module doc) rather than a wire-decoded fixture -- this test only
 /// needs two draws with disjoint, independently-checkable pixel
 /// coverage, not a real command-stream decode.
-// False positive (dead_code): only called from
-// #[cfg(feature = "host-gpu-tests")] tests, invisible to a default
-// check/test run.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 fn half_covering_triangle(left: f32, right: f32, shade: f32) -> RetrievedTriangleDraw {
     RetrievedTriangleDraw {
         vertices: [
@@ -1082,10 +1061,7 @@ fn fixture_raw_triangle_collector() -> PlanCollector {
     })
 }
 
-// False positive (dead_code): only called from
-// #[cfg(feature = "host-gpu-tests")] tests, invisible to a default
-// check/test run.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 fn test_render_config() -> fn64_render::RenderConfig {
     fn64_render::RenderConfig {
         width: 8,
@@ -1331,10 +1307,7 @@ fn planned_submission_identity(words: Vec<u32>) -> fn64_render_ir::SubmissionIde
         .submission()
 }
 
-// False positive (dead_code): only called from
-// #[cfg(feature = "host-gpu-tests")] tests, invisible to a default
-// check/test run.
-#[cfg_attr(not(feature = "host-gpu-tests"), allow(dead_code))]
+#[cfg(feature = "host-gpu-tests")]
 fn whole_target_cpu_triangle_words() -> Vec<u32> {
     let (combine_low, combine_high) =
         crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
@@ -3127,4 +3100,31 @@ fn rsp_memory_with_imem(text: &[u8]) -> fn64_runtime::RspMemory {
         )
         .expect("the fixture microcode fits in the IMEM bank");
     memory
+}
+
+pub(crate) fn collect_test_triangle_draws<P>(
+    coordinator: &fn64_render::RawDpcCoordinator<P>,
+    bound: &BoundSubmittedRawDpc,
+) -> Result<Vec<RetrievedTriangleDraw>, MissingTriangleDrawState> {
+    struct TriangleExecutionView;
+
+    impl fn64_render::RawDpcExecutionView<PlanCollector> for TriangleExecutionView {
+        fn plan_visited(&mut self, _plan: &mut PlanCollector) {}
+        fn captured_reads(&mut self, _reads: &[CapturedGuestRead]) {}
+        fn submitted_packet(&mut self, _packet: &fn64_render_ir::WorkloadPacket) {}
+    }
+
+    let mut plan = PlanCollector::seeded(RawDpcCarryIn::default());
+    coordinator.execution_view(bound, &mut plan, &mut TriangleExecutionView);
+    triangle_draws(plan)
+}
+
+fn triangle_draws(
+    collector: PlanCollector,
+) -> Result<Vec<RetrievedTriangleDraw>, MissingTriangleDrawState> {
+    collector
+        .triangles
+        .into_iter()
+        .map(|triangle| triangle.draw)
+        .collect()
 }
