@@ -43,7 +43,7 @@ pub(crate) use compute_batch::{
 };
 pub use fill::{
     decode_fill_cycle_pixel, execute_combined_fill_rectangle, execute_fill_rectangle,
-    resolve_fill_pixel_rectangle, FillCoordinateError, FillCycleBypassHazards, FillExecutionError,
+    resolve_fill_pixel_rectangle, FillCycleBypassHazards, FillExecutionError,
     FillPixelRectangle,
 };
 pub(crate) use fill::{execute_combined_fill_rectangle_owned, execute_fill_rectangle_owned};
@@ -57,6 +57,7 @@ pub use raster::{
 };
 pub(crate) use raw_triangle::execute_raw_triangle_with_coverage;
 pub use raw_triangle::{execute_raw_triangle, DepthCell, RawTriangleDepth, RawTriangleTexture};
+pub(crate) use texrect::execute_texture_rectangle_owned;
 pub use texrect::{
     execute_texture_rectangle, RdpScissorRect, TexrectAxis, TexrectBlendRegisters,
     TexrectConstantRegister, TexrectDraw, TexrectExecutionError, TexrectShading,
@@ -74,6 +75,40 @@ pub use triangle_pipeline::{
     TMEM_SAMPLE_STATUS_NO_TILE_BINDING, TMEM_SAMPLE_STATUS_OK, TMEM_SAMPLE_STATUS_REVERSED_EXTENT,
     TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT,
 };
+
+/// Result of resolving and clipping a hardware primitive against its scissor
+/// and target extent.
+///
+/// Separating `Empty` from `Err(...)` at the type level prevents valid
+/// zero-pixel RDP commands (degenerate, reversed, or scissored-away
+/// rectangles/triangles) from being misclassified as unimplemented features
+/// or internal errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimitiveClip<T> {
+    Visible(T),
+    Empty,
+}
+
+impl<T> PrimitiveClip<T> {
+    pub const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub fn into_visible(self) -> Option<T> {
+        match self {
+            Self::Visible(value) => Some(value),
+            Self::Empty => None,
+        }
+    }
+
+    #[track_caller]
+    pub fn expect_visible(self, message: &str) -> T {
+        match self {
+            Self::Visible(value) => value,
+            Self::Empty => panic!("{message}"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorTargetFormat {

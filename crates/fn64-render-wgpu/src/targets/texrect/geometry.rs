@@ -334,25 +334,15 @@ pub(super) fn clip_texrect_extent(
     scissor: RdpScissorRect,
     extent_width: u32,
     extent_height: u32,
-    key: ColorTargetKey,
-    rectangle: TargetRectangle,
-) -> Result<ClippedTexrectExtent, TexrectExecutionError> {
-    // Screen-space intersection of three half-open spans: the rectangle's
-    // own, the scissor's, and the target's. `saturating_sub` below then
-    // rebases the survivor onto the rectangle's origin; it cannot underflow
-    // because `first` is already `>= draw.left()`.
+) -> crate::targets::PrimitiveClip<ClippedTexrectExtent> {
     let first_x = draw.left().max(scissor.first_column());
     let limit_x = draw.right().min(scissor.column_limit()).min(extent_width);
     let first_y = draw.top().max(scissor.first_row());
     let limit_y = draw.bottom().min(scissor.row_limit()).min(extent_height);
     if first_x >= limit_x || first_y >= limit_y {
-        return Err(TexrectExecutionError::ScissoredAway {
-            key,
-            rectangle,
-            scissor,
-        });
+        return crate::targets::PrimitiveClip::Empty;
     }
-    Ok(ClippedTexrectExtent {
+    crate::targets::PrimitiveClip::Visible(ClippedTexrectExtent {
         first_column: first_x - draw.left(),
         column_limit: limit_x - draw.left(),
         first_row: first_y - draw.top(),

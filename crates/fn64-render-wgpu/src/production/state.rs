@@ -751,6 +751,9 @@ pub(super) const COLOR_TARGET_REGISTRY_CAPACITY: usize = 4;
 /// same staged fact and they cannot drift.
 pub(super) struct PendingFillPublication {
     pub(super) submission: fn64_render_ir::SubmissionIdentity,
+    /// Earlier color targets published in the same packet before `color`
+    /// (e.g. a Z-buffer clear preceding the main color-buffer clear/draws).
+    pub(super) prior_targets: Vec<InitializedCandidateColorTarget>,
     pub(super) color: PendingColorPublication,
     /// Sparse publication already sealed from the same final accumulator
     /// that produced `guest_writes`. Present only while an ordered CPU member
@@ -3001,6 +3004,14 @@ impl RawDpcBackend for WgpuBackend {
                 PendingColorPublication::Sparse(checkpoint) => checkpoint.key(),
             };
             let exact_physical_coverage = pending.exact_physical_coverage;
+            for prior in pending.prior_targets {
+                registry
+                    .prepare_publication(prior)
+                    .unwrap_or_else(|error| {
+                        panic!("prior color-target publication rejected after guest commit: {error}")
+                    })
+                    .publish();
+            }
             match pending.color {
                 PendingColorPublication::Full(initialized) => {
                     registry

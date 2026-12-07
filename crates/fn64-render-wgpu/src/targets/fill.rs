@@ -132,32 +132,6 @@ fn require_safe_fill_cycle_bypass(other_mode: OtherMode) -> Result<(), FillExecu
 }
 
 /// A `FillRectangle`'s four wire coordinates could not be resolved to a
-/// whole-pixel range. See module doc "Coordinate provenance".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FillCoordinateError {
-    FractionalEdge { field: &'static str, raw: u16 },
-    ReversedRectangle { x0: u32, y0: u32, x1: u32, y1: u32 },
-}
-
-impl core::fmt::Display for FillCoordinateError {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::FractionalEdge { field, raw } => write!(
-                formatter,
-                "FillRectangle {field}={raw:#x} has a nonzero quarter-pixel fraction; \
-                 this slice only executes whole-pixel fill-cycle rectangles"
-            ),
-            Self::ReversedRectangle { x0, y0, x1, y1 } => write!(
-                formatter,
-                "FillRectangle upper-left ({x0}, {y0}) is not upper-left of \
-                 lower-right ({x1}, {y1})"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FillCoordinateError {}
-
 /// The whole-pixel, inclusive-edge rectangle a decoded `FillRectangle`
 /// resolves to. Inclusive lower/right edge matches
 /// `fn64-render-reference/src/raster/draw.rs:111` ("Fill cycle ... includes
@@ -201,97 +175,47 @@ impl FillPixelRectangle {
     }
 }
 
-fn whole_pixel(field: &'static str, raw: u16) -> Result<u32, FillCoordinateError> {
-    if raw & 0x3 != 0 {
-        return Err(FillCoordinateError::FractionalEdge { field, raw });
-    }
-    Ok(u32::from(raw) >> 2)
-}
-
-/// Resolves a decoded `FillRectangle`'s four wire coordinates to a whole-
-/// pixel, inclusive-edge rectangle. Independent re-derivation of
-/// `raw_dpc::plan_fill`'s coordinate math (`raw_dpc/mod.rs:1045-1068`) at the
-/// same wire-field granularity, not a call into it -- `plan_fill` is a
-/// private resource-journal step with its own error type.
+/// Resolves a decoded `FillRectangle`'s four 10.2 wire coordinates to a whole-
+/// pixel, inclusive-edge rectangle, returning [`super::PrimitiveClip::Empty`]
+/// when the resolved bounds are reversed (`x0 > x1` or `y0 > y1`).
+///
+/// Truncating the quarter-pixel fraction (`raw >> 2`) and returning `Empty`
+/// for reversed bounds matches `fn64-render-reference/src/raster/draw.rs`
+/// (`pixel_min` / `draw_fill_rectangle`) and N64 hardware RDP behavior.
 pub fn resolve_fill_pixel_rectangle(
     upper_left_x: u16,
     upper_left_y: u16,
     lower_right_x: u16,
     lower_right_y: u16,
-) -> Result<FillPixelRectangle, FillCoordinateError> {
-    let x0 = whole_pixel("upper_left_x", upper_left_x)?;
-    let y0 = whole_pixel("upper_left_y", upper_left_y)?;
-    let x1 = whole_pixel("lower_right_x", lower_right_x)?;
-    let y1 = whole_pixel("lower_right_y", lower_right_y)?;
+) -> super::PrimitiveClip<FillPixelRectangle> {
+    // Matches `fn64-render-reference/src/raster/draw.rs:198-205`:
+    // `ulx.ceil()` / `uly.ceil()` = `(raw + 3) >> 2`; `lrx.floor()` / `lry.floor()` = `raw >> 2`.
+    let x0 = (u32::from(upper_left_x) + 3) >> 2;
+    let y0 = (u32::from(upper_left_y) + 3) >> 2;
+    let x1 = u32::from(lower_right_x) >> 2;
+    let y1 = u32::from(lower_right_y) >> 2;
     if x0 > x1 || y0 > y1 {
-        return Err(FillCoordinateError::ReversedRectangle { x0, y0, x1, y1 });
+        return super::PrimitiveClip::Empty;
     }
-    Ok(FillPixelRectangle { x0, y0, x1, y1 })
+    super::PrimitiveClip::Visible(FillPixelRectangle { x0, y0, x1, y1 })
 }
 
-/// Clips one resolved fill rectangle against the scissor and the colour
-/// target extent, returning the surviving whole-pixel rectangle.
-///
-/// ## The scissor clips; it does not reject and it is not ignored
-///
-/// Pinned RT64 computes `scissorRect.intersection(drawRect)` and retains the
-/// result when it is non-empty (`src/hle/rt64_rdp.cpp:1214-1223`, commit
-/// `f0728a2`). Thus fn64 clips an overhanging fill to the intersection and
-/// leaves the remainder holding whatever the framebuffer already held. This
-/// is evidence for RT64's implementation, not an independently confirmed
-/// hardware rule.
-///
-/// fn64's own reference renderer computes the identical intersection at
-/// `fn64-render-reference/src/raster/draw.rs:191-208`, clamping with
-/// `.max(clip_min_x)` / `.min(clip_max_x - 1).min(self.width - 1)` and
-/// returning early only when the result is empty.
-///
-/// ## Precedence: the SCISSOR clips; the target extent still refuses
-///
-/// Deliberately not symmetric, and not the same rule
-/// [`super::clip_texrect_extent`] uses.
-///
-/// The scissor is hardware state whose whole function is to clip, so a
-/// rectangle overhanging it is ordinary content and is narrowed. The target
-/// extent is not hardware state at all -- it is this executor's own sized
-/// buffer, and `plan_fill` already refuses any `FillRectangle` whose
-/// `x1 >= image.width()` before the wire can reach here
-/// (`raw_dpc/mod.rs`). A rectangle that still overhangs the extent at this
-/// point therefore did not come from a decoded stream, and clamping it
-/// would convert a caller error into a silently smaller draw.
-///
-/// So the extent is left to [`super::CandidateColorTarget::plan_rows`],
-/// which refuses it as `TargetError::RectangleOutOfBounds`. Clamping here
-/// instead was tried and measured: it turned
-/// `out_of_bounds_rectangle_is_rejected_without_touching_the_target` from a
-/// refusal into an accepted 4x2 completion.
-///
-/// ## What this refuses
-///
-/// An empty result, as [`FillExecutionError::ScissoredAway`] -- never a
-/// silent no-op. See that variant's own doc.
+/// Clips one resolved fill rectangle against the scissor, returning
+/// [`super::PrimitiveClip::Empty`] when no pixel survives the intersection.
 fn clip_fill_rectangle(
     rectangle: FillPixelRectangle,
     scissor: RdpScissorRect,
     key: ColorTargetKey,
-) -> Result<FillPixelRectangle, FillExecutionError> {
+) -> super::PrimitiveClip<FillPixelRectangle> {
     let _ = key.extent();
-    // Half-open intersection of the rectangle's own span (inclusive `x1`,
-    // hence the `+ 1`) with the scissor's, then converted back to this
-    // module's inclusive-edge representation. The target extent is
-    // deliberately absent -- see this function's own doc.
     let first_x = rectangle.x0().max(scissor.first_column());
     let limit_x = (rectangle.x1() + 1).min(scissor.column_limit());
     let first_y = rectangle.y0().max(scissor.first_row());
     let limit_y = (rectangle.y1() + 1).min(scissor.row_limit());
     if first_x >= limit_x || first_y >= limit_y {
-        return Err(FillExecutionError::ScissoredAway {
-            key,
-            rectangle,
-            scissor,
-        });
+        return super::PrimitiveClip::Empty;
     }
-    Ok(FillPixelRectangle {
+    super::PrimitiveClip::Visible(FillPixelRectangle {
         x0: first_x,
         y0: first_y,
         x1: limit_x - 1,
@@ -359,23 +283,9 @@ pub enum FillExecutionError {
     UnsafeFillCycleBypass {
         hazards: FillCycleBypassHazards,
     },
-    Coordinate(FillCoordinateError),
     Target(TargetError),
     MissingResidentBytes {
         key: ColorTargetKey,
-    },
-    /// The rectangle survived coordinate resolution but nothing of it
-    /// survived the intersection with the scissor and the target extent.
-    ///
-    /// A loud refusal rather than a silent no-op, for the same reason
-    /// [`super::TexrectExecutionError::ScissoredAway`] is one: an empty
-    /// result is either a genuinely off-screen primitive or a reversed or
-    /// degenerate scissor, and the two are worth telling apart. Both the
-    /// rectangle and the scissor are carried so a reader can.
-    ScissoredAway {
-        key: ColorTargetKey,
-        rectangle: FillPixelRectangle,
-        scissor: RdpScissorRect,
     },
     /// A partial fill into a brand-new target arrived with no seed bytes,
     /// so the pixels it does not paint have no real value to take.
@@ -410,7 +320,6 @@ impl core::fmt::Display for FillExecutionError {
                 "FillRectangle in Fill cycle retains unsafe {hazards} state; the public fill \
                  contract requires G_RM_NOOP/G_RM_NOOP2 (a depth read can hang the RDP)"
             ),
-            Self::Coordinate(error) => write!(formatter, "{error}"),
             Self::Target(error) => write!(formatter, "{error}"),
             Self::MissingResidentBytes { key } => write!(
                 formatter,
@@ -424,26 +333,11 @@ impl core::fmt::Display for FillExecutionError {
                  bytes; its unpainted pixels would be fabricated zeros rather than the guest's \
                  own framebuffer content"
             ),
-            Self::ScissoredAway {
-                key,
-                rectangle,
-                scissor,
-            } => write!(
-                formatter,
-                "FillRectangle {rectangle:?} against target {key:?} is empty after clipping to \
-                 scissor {scissor:?} and the target extent"
-            ),
         }
     }
 }
 
 impl std::error::Error for FillExecutionError {}
-
-impl From<FillCoordinateError> for FillExecutionError {
-    fn from(error: FillCoordinateError) -> Self {
-        Self::Coordinate(error)
-    }
-}
 
 impl From<TargetError> for FillExecutionError {
     fn from(error: TargetError) -> Self {
@@ -474,7 +368,8 @@ pub fn execute_combined_fill_rectangle(
     rectangle: crate::FillRectangle,
     scissor: RdpScissorRect,
     resident_bytes: Option<&[u8]>,
-) -> Result<CompletedColorTargetWrite, FillExecutionError> {
+) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
+    let mut owned = resident_bytes.map(<[u8]>::to_vec);
     execute_combined_fill_rectangle_owned(
         candidate,
         other_mode,
@@ -485,7 +380,7 @@ pub fn execute_combined_fill_rectangle(
         fog_color,
         rectangle,
         scissor,
-        resident_bytes.map(<[u8]>::to_vec),
+        &mut owned,
     )
 }
 
@@ -500,8 +395,8 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     fog_color: crate::Color4,
     rectangle: crate::FillRectangle,
     scissor: RdpScissorRect,
-    resident_bytes: Option<Vec<u8>>,
-) -> Result<CompletedColorTargetWrite, FillExecutionError> {
+    resident_bytes: &mut Option<Vec<u8>>,
+) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
     let evaluation = match other_mode.cycle_type() {
         CycleType::OneCycle | CycleType::TwoCycle => {
             admitted_cycle_evaluation(other_mode.cycle_type())?
@@ -519,20 +414,16 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     require_blendable_mode(blend_state)?;
     let stages = TexrectFragmentStages::try_new(other_mode, blend_color)?;
 
-    let decoded = resolve_fill_pixel_rectangle(
+    let super::PrimitiveClip::Visible(decoded) = resolve_fill_pixel_rectangle(
         rectangle.upper_left_x(),
         rectangle.upper_left_y(),
         rectangle.lower_right_x(),
         rectangle.lower_right_y(),
-    )?;
+    ) else {
+        return Ok(super::PrimitiveClip::Empty);
+    };
     if decoded.x0() >= decoded.x1() || decoded.y0() >= decoded.y1() {
-        return Err(FillCoordinateError::ReversedRectangle {
-            x0: decoded.x0(),
-            y0: decoded.y0(),
-            x1: decoded.x1().saturating_sub(1),
-            y1: decoded.y1().saturating_sub(1),
-        }
-        .into());
+        return Ok(super::PrimitiveClip::Empty);
     }
     let exclusive = FillPixelRectangle {
         x0: decoded.x0(),
@@ -541,7 +432,9 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         y1: decoded.y1() - 1,
     };
     let key = candidate.key();
-    let clipped = clip_fill_rectangle(exclusive, scissor, key)?;
+    let super::PrimitiveClip::Visible(clipped) = clip_fill_rectangle(exclusive, scissor, key) else {
+        return Ok(super::PrimitiveClip::Empty);
+    };
     let claimed = TargetRectangle::try_new(
         clipped.x0(),
         clipped.y0(),
@@ -558,7 +451,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
             pixels: extent.pixels() as usize,
             bytes_per_pixel: format.bytes_per_pixel(),
         })?;
-    let mut bytes = match resident_bytes {
+    let mut bytes = match resident_bytes.take() {
         Some(existing) if existing.len() == full_len => existing,
         Some(existing) => {
             return Err(TargetError::CompletedByteLengthMismatch {
@@ -601,13 +494,15 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     }
 
     let device_bytes = DeviceColorBytes::new_for_fill(key, candidate.generation(), format, bytes)?;
-    Ok(CompletedColorTargetWrite::new_for_fill(
-        key,
-        candidate.generation(),
-        key.range(),
-        claimed,
-        device_bytes,
-        None,
+    Ok(super::PrimitiveClip::Visible(
+        CompletedColorTargetWrite::new_for_fill(
+            key,
+            candidate.generation(),
+            key.range(),
+            claimed,
+            device_bytes,
+            None,
+        ),
     ))
 }
 
@@ -642,14 +537,15 @@ pub fn execute_fill_rectangle(
     rectangle: crate::FillRectangle,
     scissor: RdpScissorRect,
     resident_bytes: Option<&[u8]>,
-) -> Result<CompletedColorTargetWrite, FillExecutionError> {
+) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
+    let mut owned = resident_bytes.map(<[u8]>::to_vec);
     execute_fill_rectangle_owned(
         candidate,
         other_mode,
         fill_color,
         rectangle,
         scissor,
-        resident_bytes.map(<[u8]>::to_vec),
+        &mut owned,
     )
 }
 
@@ -662,21 +558,25 @@ pub(crate) fn execute_fill_rectangle_owned(
     fill_color: FillColor,
     rectangle: crate::FillRectangle,
     scissor: RdpScissorRect,
-    resident_bytes: Option<Vec<u8>>,
-) -> Result<CompletedColorTargetWrite, FillExecutionError> {
+    resident_bytes: &mut Option<Vec<u8>>,
+) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
     if !matches!(other_mode.cycle_type(), CycleType::Fill) {
         return Err(FillExecutionError::NotFillCycle);
     }
     require_safe_fill_cycle_bypass(other_mode)?;
 
-    let pixel_rect = resolve_fill_pixel_rectangle(
+    let super::PrimitiveClip::Visible(pixel_rect) = resolve_fill_pixel_rectangle(
         rectangle.upper_left_x(),
         rectangle.upper_left_y(),
         rectangle.lower_right_x(),
         rectangle.lower_right_y(),
-    )?;
+    ) else {
+        return Ok(super::PrimitiveClip::Empty);
+    };
     let key = candidate.key();
-    let clipped = clip_fill_rectangle(pixel_rect, scissor, key)?;
+    let super::PrimitiveClip::Visible(clipped) = clip_fill_rectangle(pixel_rect, scissor, key) else {
+        return Ok(super::PrimitiveClip::Empty);
+    };
     let rectangle = TargetRectangle::try_new(
         clipped.x0(),
         clipped.y0(),
@@ -695,7 +595,7 @@ pub(crate) fn execute_fill_rectangle_owned(
             bytes_per_pixel: format.bytes_per_pixel(),
         })?;
 
-    let mut bytes = match resident_bytes {
+    let mut bytes = match resident_bytes.take() {
         Some(existing) => {
             if existing.len() != full_len {
                 return Err(TargetError::CompletedByteLengthMismatch {
@@ -751,13 +651,15 @@ pub(crate) fn execute_fill_rectangle_owned(
 
     let device_bytes = DeviceColorBytes::new_for_fill(key, candidate.generation(), format, bytes)?;
 
-    Ok(CompletedColorTargetWrite::new_for_fill(
-        key,
-        candidate.generation(),
-        key.range(),
-        rectangle,
-        device_bytes,
-        None,
+    Ok(super::PrimitiveClip::Visible(
+        CompletedColorTargetWrite::new_for_fill(
+            key,
+            candidate.generation(),
+            key.range(),
+            rectangle,
+            device_bytes,
+            None,
+        ),
     ))
 }
 

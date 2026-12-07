@@ -105,6 +105,11 @@ it, don't read it. Every design claim states which allowed source it came from.
   symbol name and call context. Never emit a silent no-op, a defensive
   null-guard that hides corruption, or a fallback that masks a missing
   feature. If you're tempted to guard, you haven't found the bug yet.
+  *Distinguish missing features from valid hardware no-ops:* empty, reversed,
+  or fully scissored-away RDP primitives are valid 0-pixel draws on hardware
+  and in `fn64-render-reference` (model them via `PrimitiveClip::Empty`, never
+  `Err`). Any new renderer rejection must state whether `fn64-render-reference`
+  also rejects it or explicitly mark it as a temporary lane gap.
 - **Differential evidence.** Behavior changes get diffed, and you attach the
   diff (or its absence) to your claim. Use a differential that actually runs:
   - `scripts/lane-parity.sh N` — first mechanically audits the c/rs generated

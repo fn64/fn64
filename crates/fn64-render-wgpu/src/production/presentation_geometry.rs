@@ -411,13 +411,14 @@ fn preceding_clear(
                 {
                     return None;
                 }
-                let rect = crate::resolve_fill_pixel_rectangle(
+                let crate::PrimitiveClip::Visible(rect) = crate::resolve_fill_pixel_rectangle(
                     rect.upper_left_x(),
                     rect.upper_left_y(),
                     rect.lower_right_x(),
                     rect.lower_right_y(),
-                )
-                .ok()?;
+                ) else {
+                    return None;
+                };
                 if rect.x0() != 0
                     || rect.width() != key.extent().width()
                     || rect.y0() != next_y

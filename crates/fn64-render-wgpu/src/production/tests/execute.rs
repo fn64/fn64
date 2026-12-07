@@ -1200,18 +1200,13 @@ fn plan_raw_dpc_admits_combined_fill_rectangles_and_refuses_copy_cycle() {
     );
 }
 
-/// **T-15:** `plan_fill`'s fractional-edge gate must survive the
-/// admission change. A coordinate with nonzero low two bits is a
-/// quarter-pixel edge this slice does not execute.
 #[test]
-fn plan_raw_dpc_rejects_a_fractional_edge_fill_rectangle() {
+fn plan_raw_dpc_admits_a_fractional_edge_fill_rectangle() {
     let (mut backend, session) = WgpuBackend::try_new().unwrap();
     let mut words = Vec::new();
     words.extend(fill_cycle_other_mode(0));
     words.extend(set_color_image_rgba16());
     words.extend(set_fill_color(0x213c_4d59));
-    // Same rectangle as the headline fixture, but with y1's
-    // quarter-pixel fraction set.
     words.extend([
         word(FILL_RECTANGLE, ((14u32 << 2) << 12) | (4u32 << 2) | 1),
         ((4u32 << 2) << 12) | (2u32 << 2),
@@ -1219,8 +1214,8 @@ fn plan_raw_dpc_rejects_a_fractional_edge_fill_rectangle() {
 
     let request = session.plan_request(capture(words));
     assert!(
-        backend.plan_raw_dpc(request).is_err(),
-        "a fractional edge must be rejected, never truncated to whole pixels"
+        backend.plan_raw_dpc(request).is_ok(),
+        "a fractional 10.2 fill edge is valid hardware input matching fn64-render-reference"
     );
 }
 

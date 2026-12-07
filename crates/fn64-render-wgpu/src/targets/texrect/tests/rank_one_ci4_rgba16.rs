@@ -343,6 +343,7 @@ fn full_draw(
             None,
         )
         .unwrap()
+        .expect_visible("rank-one texrect fixture must be visible")
     };
     if generic {
         with_generic_rank_one_for_test(execute)

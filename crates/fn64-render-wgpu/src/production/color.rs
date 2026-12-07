@@ -415,7 +415,7 @@ pub(super) fn stage_color_commands(
                         (*command_index, ColorCommandKind::Fill(index))
                     })
                     .chain(plan.texrect_commands.iter().enumerate().map(
-                        |(index, (_, _, _, command_index, _))| {
+                        |(index, (_, _, _, command_index, _, _))| {
                             (*command_index, ColorCommandKind::Texrect(index))
                         },
                     ))
@@ -436,13 +436,34 @@ pub(super) fn stage_color_commands(
         return Ok(None);
     }
 
-    // The candidate, and the target key, derived once from this packet's
-    // own staged `SetColorImage`. Every command in the schedule composes
-    // into the same target by construction -- `key_of_declared_render_
-    // target` cross-checks each texrect's declared accesses against this
-    // key's range, and a fill naming a different image would produce a
-    // different key here and be caught by the same check.
-    let key = color_target_key(collector, packet)?;
+    // Partition the stream-ordered schedule into contiguous runs sharing the
+    // same command-position `SetColorImage` (e.g. Z-buffer clear followed by
+    // color-buffer clear + draws). Single-target packets stay a 1-run fast path.
+    let mut runs: Vec<(ColorImage, Vec<(u32, ColorCommandKind)>)> = Vec::new();
+    for entry @ (_, kind) in schedule {
+        let image = command_color_image(&collector.plan, kind)
+            .ok_or(WgpuRawDpcExecutionError::NoStagedColorImage)?;
+        if let Some((last_image, last_run)) = runs.last_mut() {
+            if *last_image == image {
+                last_run.push(entry);
+                continue;
+            }
+        }
+        runs.push((image, vec![entry]));
+    }
+    let (final_image, schedule) = runs.pop().expect("non-empty schedule produces at least one run");
+    let mut prior_targets = Vec::new();
+    let mut prior_guest_writes = Vec::new();
+    for (run_image, run_schedule) in runs {
+        if let Some((initialized, guest_writes)) =
+            stage_prior_target_run(collector, packet, &tmem, run_image, &run_schedule)?
+        {
+            prior_targets.push(initialized);
+            prior_guest_writes.extend(guest_writes);
+        }
+    }
+
+    let key = color_target_key_for_image(collector, packet, final_image)?;
     if collector.defer_compute_replacement {
         let registry = collector
             .color_targets
@@ -742,7 +763,12 @@ pub(super) fn stage_color_commands(
             device_bytes,
             None,
         );
-        let guest_writes = fill_completed_writes(key, completed.device_bytes(), &plan.declared)?;
+        let mut guest_writes = prior_guest_writes;
+        guest_writes.extend(fill_completed_writes(
+            key,
+            completed.device_bytes(),
+            &plan.declared,
+        )?);
         let initialized = candidate.admit_completed_initialization(completed)?;
         let effects_elapsed = effects_started.elapsed();
         collector.compute_replacement_receipt = Some(ComputeRasterProbeReceipt {
@@ -755,6 +781,7 @@ pub(super) fn stage_color_commands(
             effects_elapsed,
         });
         return Ok(Some(StagedFill {
+            prior_targets,
             initialized,
             guest_writes,
             prepared_sparse_checkpoint: None,
@@ -792,34 +819,45 @@ pub(super) fn stage_color_commands(
             ColorCommandKind::Texrect(_) => raw_dpc_execute_census::Phase::ColorTexrect,
             ColorCommandKind::RawTriangle(_) => raw_dpc_execute_census::Phase::ColorTriangle,
         };
-        let (completed, accesses) = raw_dpc_execute_census::timed(
+        let outcome = raw_dpc_execute_census::timed(
             color_phase,
             || -> Result<_, WgpuRawDpcExecutionError> {
                 Ok(match *kind {
-                    ColorCommandKind::Fill(index) => execute_scheduled_fill(
-                        collector,
-                        &candidate,
-                        index,
-                        if own_command_input {
-                            accumulated.take()
+                    ColorCommandKind::Fill(index) => {
+                        let mut cloned;
+                        let input = if own_command_input {
+                            &mut accumulated
                         } else {
-                            accumulated.clone()
-                        },
-                    )?,
+                            cloned = accumulated.clone();
+                            &mut cloned
+                        };
+                        execute_scheduled_fill(collector, &candidate, index, input)?
+                    }
                     ColorCommandKind::Texrect(index) => {
-                        // **A texrect samples TMEM at its OWN stream position.**
-                        //
-                        // `stage_and_report` chose the family once, upstream, from
-                        // a fact about the wire stream (does this packet carry
-                        // loads at all). Within the pending family the position is
-                        // still per command, because TMEM is durable within a
-                        // packet: a texrect observes every load before it and no
-                        // load after it. Selecting on the command index the
-                        // decoder's own stream walk assigned -- the same index this
-                        // schedule is sorted by -- keeps that a recovery of the
-                        // stream's order rather than a policy.
-                        let resident =
-                            color_command_input(&mut accumulated, own_command_input, key)?;
+                        let mut cloned;
+                        let input = if own_command_input {
+                            if accumulated.is_none() {
+                                return Err(
+                                    crate::targets::TexrectExecutionError::MissingResidentBytes {
+                                        key,
+                                    }
+                                    .into(),
+                                );
+                            }
+                            &mut accumulated
+                        } else {
+                            cloned = Some(
+                                accumulated
+                                    .as_ref()
+                                    .ok_or(
+                                        crate::targets::TexrectExecutionError::MissingResidentBytes {
+                                            key,
+                                        },
+                                    )?
+                                    .clone(),
+                            );
+                            &mut cloned
+                        };
                         let command_index = collector.plan.texrect_commands[index].3;
                         match tmem {
                             TexrectTmemSource::Pending { pending, prefixes } => {
@@ -830,56 +868,35 @@ pub(super) fn stage_color_commands(
                                         &pending.prefix_image(prefix)?,
                                         true,
                                         index,
-                                        resident,
+                                        input,
                                         claimed,
                                     )?,
-                                    // No load precedes this texrect in its own
-                                    // packet, so what TMEM holds here is exactly
-                                    // what an earlier packet published: durable
-                                    // committed state, read through the same one
-                                    // sampler. Not a fallback for a missing image
-                                    // -- the absence of a preceding load IS the
-                                    // stream fact that makes committed correct.
                                     None => execute_scheduled_texrect(
                                         collector,
                                         &candidate,
                                         collector.physical,
                                         false,
                                         index,
-                                        resident,
+                                        input,
                                         claimed,
                                     )?,
                                 }
                             }
                             TexrectTmemSource::Committed(state) => execute_scheduled_texrect(
-                                collector, &candidate, state, false, index, resident, claimed,
+                                collector, &candidate, state, false, index, input, claimed,
                             )?,
                         }
                     }
                     ColorCommandKind::RawTriangle(index) => {
                         let index = CommandIndex::new(index);
-                        // Same resident-bytes requirement as a texrect and for the
-                        // same reason: a triangle writes a sub-region, so every
-                        // pixel outside it must come from real prior content.
                         let resident =
                             color_command_input(&mut accumulated, own_command_input, key)?;
                         let command_coverage = ordered_coverage
                             .as_mut()
                             .map(ColorCoverageState::take_plane);
-                        // **A raw triangle samples TMEM at its OWN stream position,
-                        // by the SAME rule a texrect does.**
-                        //
-                        // Not a parallel implementation: this is the identical
-                        // `prefix_before` call over the identical `prefixes` slice,
-                        // dispatched on the identical `TexrectTmemSource` the arm
-                        // above matches on. WM2000's own triangle packets carry NINE
-                        // TMEM loads each, so "which load did this draw see" is a
-                        // live question for a triangle exactly as it is for a
-                        // texrect -- and answering it with a per-packet image would
-                        // draw every triangle with the ninth load's texels.
                         let command_index =
                             collector.plan.raw_triangle_commands[index].command_index;
-                        match tmem {
+                        let drawn = match tmem {
                             TexrectTmemSource::Pending { pending, prefixes } => {
                                 match prefix_before(prefixes, command_index) {
                                     Some(prefix) => {
@@ -978,11 +995,25 @@ pub(super) fn stage_color_commands(
                                     command_coverage,
                                 )?
                             }
-                        }
+                        };
+                        crate::PrimitiveClip::Visible(drawn)
                     }
                 })
             },
         )?;
+        let crate::PrimitiveClip::Visible((completed, accesses)) = outcome else {
+            if schedule_index + 1 == schedule.len() {
+                if let Some(expected) = accumulated.as_deref() {
+                    flush_compute_probe(
+                        &mut compute_probe_builder,
+                        collector.ordinal,
+                        expected,
+                        &mut collector.compute_probes,
+                    );
+                }
+            }
+            continue;
+        };
         if schedule_index + 1 == schedule.len() {
             flush_compute_probe(
                 &mut compute_probe_builder,
@@ -993,17 +1024,6 @@ pub(super) fn stage_color_commands(
         }
         claimed = Some(union_target_rectangle(completed.rectangle(), claimed));
         declared.extend(accesses);
-        // This command's owned output becomes the next command's resident
-        // bytes. Intermediate completions have no consumer: only the last
-        // completion can be admitted and published. Moving their existing
-        // buffer therefore preserves the single owner instead of cloning a
-        // complete target and immediately dropping the original. The last
-        // command needs no next accumulator at all.
-        //
-        // Fresh Time Profiler attribution on the WM2000 rs+wgpu lane assigns
-        // 1,646/27,437 exclusive samples to the former clone in this
-        // function. `FN64_MOVE_COLOR_ACCUMULATOR=0` retains that exact clone
-        // path as the same-binary measurement control.
         if move_accumulator {
             if schedule_index + 1 == schedule.len() {
                 last_completed = Some(completed);
@@ -1033,6 +1053,36 @@ pub(super) fn stage_color_commands(
         schedule_started,
     );
 
+    if last_completed.is_none() {
+        let Some(final_claimed) = claimed else {
+            if let Some(last_prior) = prior_targets.pop() {
+                return Ok(Some(StagedFill {
+                    prior_targets,
+                    initialized: last_prior,
+                    guest_writes: prior_guest_writes,
+                    prepared_sparse_checkpoint: None,
+                    cpu_phase_attributed: false,
+                }));
+            }
+            return Ok(None);
+        };
+        let bytes = accumulated.expect("drawn command populated accumulated bytes");
+        let device_bytes = crate::DeviceColorBytes::new_for_fill(
+            key,
+            candidate.generation(),
+            key.format(),
+            bytes,
+        )?;
+        last_completed = Some(CompletedColorTargetWrite::new_for_fill(
+            key,
+            candidate.generation(),
+            key.range(),
+            final_claimed,
+            device_bytes,
+            ordered_coverage,
+        ));
+    }
+
     raw_dpc_execute_census::timed(
         raw_dpc_execute_census::Phase::ColorFinalize,
         || -> Result<_, WgpuRawDpcExecutionError> {
@@ -1054,7 +1104,7 @@ pub(super) fn stage_color_commands(
                 claimed.expect("a non-empty schedule claimed at least one rectangle"),
             );
             let initialized = candidate.admit_completed_initialization(completed)?;
-            let (guest_writes, prepared_sparse_checkpoint) = if fused_sparse_checkpoint_enabled()
+            let (final_guest_writes, prepared_sparse_checkpoint) = if fused_sparse_checkpoint_enabled()
                 && collector
                     .ordered_cpu_color_batch
                     .as_deref()
@@ -1069,7 +1119,10 @@ pub(super) fn stage_color_commands(
                     None,
                 )
             };
+            let mut guest_writes = prior_guest_writes;
+            guest_writes.extend(final_guest_writes);
             Ok(Some(StagedFill {
+                prior_targets,
                 initialized,
                 guest_writes,
                 prepared_sparse_checkpoint,
@@ -1327,30 +1380,186 @@ pub(super) fn union_target_rectangle(
 /// Builds the registry on the first admitted color-target command ever,
 /// exactly as the fill path did, and for the same reason: neither
 /// `try_new` nor `create` has a memory layout to build it from.
-pub(super) fn color_target_key(
+fn command_color_image(plan: &PlanCollector, kind: ColorCommandKind) -> Option<ColorImage> {
+    match kind {
+        ColorCommandKind::Fill(index) => {
+            let fill = &plan.fills[index].1;
+            Some(ColorImage::from_wire(
+                image_format(fill.color_image.format),
+                pixel_size(fill.color_image.size),
+                fill.color_image.width,
+                fill.color_image.address,
+            ))
+        }
+        ColorCommandKind::Texrect(index) => plan.texrect_commands[index].5,
+        ColorCommandKind::RawTriangle(index) => plan.raw_triangle_commands[index].color_image,
+    }
+}
+
+/// Executes an earlier target run in a multi-`SetColorImage` packet (e.g. a
+/// Z-buffer clear preceding the main color-buffer clear/draws).
+fn stage_prior_target_run(
     collector: &mut ExecutionCollector<'_>,
     packet: &WorkloadPacket,
-) -> Result<ColorTargetKey, WgpuRawDpcExecutionError> {
-    let image = collector
-        .plan
-        .draw
-        .color_image
-        .ok_or(WgpuRawDpcExecutionError::NoStagedColorImage)?;
-    if let Some((command_index, fill, ..)) = collector.plan.fills.first() {
-        let declared = ColorImage::from_wire(
-            image_format(fill.color_image.format),
-            pixel_size(fill.color_image.size),
-            fill.color_image.width,
-            fill.color_image.address,
-        );
-        if declared != image {
-            return Err(
-                WgpuRawDpcExecutionError::FillColorImageDisagreesWithRegister {
-                    command_index: *command_index,
-                },
+    tmem: &TexrectTmemSource<'_>,
+    image: ColorImage,
+    schedule: &[(u32, ColorCommandKind)],
+) -> Result<Option<(InitializedCandidateColorTarget, Vec<CompletedWrite>)>, WgpuRawDpcExecutionError> {
+    let key = color_target_key_for_image(collector, packet, image)?;
+    let candidate = collector
+        .color_targets
+        .as_ref()
+        .expect("color_target_key_for_image populates the registry")
+        .begin_candidate(key)?;
+    let mut accumulated: Option<Vec<u8>> = collector
+        .color_targets
+        .as_ref()
+        .expect("color_target_key_for_image populates the registry")
+        .residents()
+        .iter()
+        .find(|resident| resident.key() == key)
+        .map(|resident| resident.device_bytes().device_bytes().to_vec());
+    let mut claimed: Option<TargetRectangle> = None;
+    let mut declared: Vec<ResourceAccess> = Vec::new();
+    let mut last_completed: Option<CompletedColorTargetWrite> = None;
+
+    for (schedule_index, (_, kind)) in schedule.iter().enumerate() {
+        let outcome = match *kind {
+            ColorCommandKind::Fill(index) => {
+                execute_scheduled_fill(collector, &candidate, index, &mut accumulated)?
+            }
+            ColorCommandKind::Texrect(index) => {
+                if accumulated.is_none() {
+                    return Err(
+                        crate::targets::TexrectExecutionError::MissingResidentBytes { key }.into(),
+                    );
+                }
+                let command_index = collector.plan.texrect_commands[index].3;
+                match tmem {
+                    TexrectTmemSource::Pending { pending, prefixes } => {
+                        match prefix_before(prefixes, command_index) {
+                            Some(prefix) => execute_scheduled_texrect(
+                                collector,
+                                &candidate,
+                                &pending.prefix_image(prefix)?,
+                                true,
+                                index,
+                                &mut accumulated,
+                                claimed,
+                            )?,
+                            None => execute_scheduled_texrect(
+                                collector,
+                                &candidate,
+                                collector.physical,
+                                false,
+                                index,
+                                &mut accumulated,
+                                claimed,
+                            )?,
+                        }
+                    }
+                    TexrectTmemSource::Committed(state) => execute_scheduled_texrect(
+                        collector,
+                        &candidate,
+                        *state,
+                        false,
+                        index,
+                        &mut accumulated,
+                        claimed,
+                    )?,
+                }
+            }
+            ColorCommandKind::RawTriangle(index) => {
+                let index = CommandIndex::new(index);
+                let resident = color_command_input(&mut accumulated, true, key)?;
+                let command_index = collector.plan.raw_triangle_commands[index].command_index;
+                let drawn = match tmem {
+                    TexrectTmemSource::Pending { pending, prefixes } => {
+                        match prefix_before(prefixes, command_index) {
+                            Some(prefix) => execute_scheduled_raw_triangle(
+                                collector,
+                                &candidate,
+                                index,
+                                resident,
+                                &pending.prefix_image(prefix)?,
+                                true,
+                                None,
+                                None,
+                            )?,
+                            None => execute_scheduled_raw_triangle(
+                                collector,
+                                &candidate,
+                                index,
+                                resident,
+                                collector.physical,
+                                false,
+                                None,
+                                None,
+                            )?,
+                        }
+                    }
+                    TexrectTmemSource::Committed(state) => execute_scheduled_raw_triangle(
+                        collector, &candidate, index, resident, *state, false, None, None,
+                    )?,
+                };
+                crate::PrimitiveClip::Visible(drawn)
+            }
+        };
+        let crate::PrimitiveClip::Visible((completed, accesses)) = outcome else {
+            continue;
+        };
+        claimed = Some(union_target_rectangle(completed.rectangle(), claimed));
+        declared.extend(accesses);
+        if schedule_index + 1 == schedule.len() {
+            last_completed = Some(completed);
+        } else {
+            accumulated = Some(
+                completed
+                    .into_device_color_bytes()
+                    .into_device_bytes()
+                    .into_vec(),
             );
         }
     }
+
+    let completed = match last_completed {
+        Some(completed) => completed,
+        None => {
+            let Some(final_claimed) = claimed else {
+                return Ok(None);
+            };
+            let bytes = accumulated.expect("drawn command populated accumulated bytes");
+            let device_bytes = crate::DeviceColorBytes::new_for_fill(
+                key,
+                candidate.generation(),
+                key.format(),
+                bytes,
+            )?;
+            CompletedColorTargetWrite::new_for_fill(
+                key,
+                candidate.generation(),
+                key.range(),
+                final_claimed,
+                device_bytes,
+                None,
+            )
+        }
+    };
+    let completed = completed.with_claimed_rectangle(
+        claimed.expect("a drawn prior run claimed at least one rectangle"),
+    );
+    let initialized = candidate.admit_completed_initialization(completed)?;
+    let guest_writes = fill_completed_writes(key, initialized.device_bytes(), &declared)?;
+    Ok(Some((initialized, guest_writes)))
+}
+
+/// Derives the [`ColorTargetKey`] for one command-position `SetColorImage`
+/// and initializes the color-target registry on first use.
+pub(super) fn color_target_key_for_image(
+    collector: &mut ExecutionCollector<'_>,
+    packet: &WorkloadPacket,
+    image: ColorImage,
+) -> Result<ColorTargetKey, WgpuRawDpcExecutionError> {
     let Some(extent) = collector.configured_target_extent else {
         return Err(WgpuRawDpcExecutionError::NoColorTargetHeight);
     };

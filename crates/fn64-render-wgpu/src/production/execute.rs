@@ -160,6 +160,7 @@ pub(super) struct DeferredComputeColor {
 /// [`PendingFillPublication`] once `execute_raw_dpc_inner` knows which
 /// submission it belongs to and the coordinator has accepted the completion.
 pub(super) struct StagedFill {
+    pub(super) prior_targets: Vec<InitializedCandidateColorTarget>,
     pub(super) initialized: InitializedCandidateColorTarget,
     pub(super) guest_writes: Vec<CompletedWrite>,
     pub(super) prepared_sparse_checkpoint: Option<SparseInitializedColorCheckpoint>,
@@ -549,15 +550,6 @@ pub enum WgpuRawDpcExecutionError {
     /// half of the same key: that names a missing `RenderBackend::create`,
     /// this names a missing RDP register.
     NoStagedColorImage,
-    /// An admitted `FillRectangle`'s own `color_image` field disagrees with
-    /// the `SetColorImage` register current at its stream position. The
-    /// decoder derives write accesses from the register and the executor
-    /// composes into the key derived from it, so a disagreeing fill would
-    /// write pixels into one image while declaring them against another.
-    /// Refused by name rather than silently preferring either source.
-    FillColorImageDisagreesWithRegister {
-        command_index: u32,
-    },
     TexrectExecution(crate::targets::TexrectExecutionError),
 }
 
@@ -725,11 +717,6 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
                 "a color-target command reached execution with no SetColorImage current at its \
                  stream position, in this packet or durable from an earlier one, so there is no \
                  destination image to compose into",
-            ),
-            Self::FillColorImageDisagreesWithRegister { command_index } => write!(
-                formatter,
-                "FillRectangle command #{command_index} carries a color image that differs from \
-                 the SetColorImage register current at its own stream position"
             ),
             Self::NoColorTargetHeight => formatter.write_str(
                 "an admitted FillRectangle reached execution before any RenderBackend::create \
@@ -1357,6 +1344,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         .map_err(WgpuRawDpcExecutionError::Coordinator)?;
                     pending = Some(PendingFillPublication {
                         submission,
+                        prior_targets: staged.prior_targets,
                         color: PendingColorPublication::Full(staged.initialized),
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
@@ -1386,6 +1374,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         .map_err(WgpuRawDpcExecutionError::Coordinator)?;
                     pending = Some(PendingFillPublication {
                         submission,
+                        prior_targets: staged.prior_targets,
                         color: PendingColorPublication::Full(staged.initialized),
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
@@ -1708,6 +1697,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                 effects,
                 next_physical,
                 StagedFill {
+                    prior_targets: Vec::new(),
                     initialized,
                     guest_writes,
                     prepared_sparse_checkpoint: None,
@@ -1718,6 +1708,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
             StagedOutcome::GuestWritesOnly(
                 effects,
                 StagedFill {
+                    prior_targets: Vec::new(),
                     initialized,
                     guest_writes,
                     prepared_sparse_checkpoint: None,
@@ -2059,7 +2050,7 @@ pub(super) fn stage_and_report(
         .plan
         .texrect_commands
         .iter()
-        .filter(|(span, _, _, _, _)| span.is_some())
+        .filter(|(span, _, _, _, _, _)| span.is_some())
         .count();
     // **A flat raw triangle that declared a write is a colour-target
     // command, and routes exactly like a texrect that declared one.**

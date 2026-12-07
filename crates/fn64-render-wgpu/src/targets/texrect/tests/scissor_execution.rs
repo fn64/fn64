@@ -107,7 +107,7 @@ fn copy_cycle_other_mode() -> OtherMode {
 fn run(
     draw: TexrectDraw,
     scissor: RdpScissorRect,
-) -> Result<(Vec<Rgba8>, TargetRectangle), TexrectExecutionError> {
+) -> Result<crate::targets::PrimitiveClip<(Vec<Rgba8>, TargetRectangle)>, TexrectExecutionError> {
     run_with_input_ownership(draw, scissor, false)
 }
 
@@ -115,7 +115,7 @@ fn run_with_input_ownership(
     draw: TexrectDraw,
     scissor: RdpScissorRect,
     owned: bool,
-) -> Result<(Vec<Rgba8>, TargetRectangle), TexrectExecutionError> {
+) -> Result<crate::targets::PrimitiveClip<(Vec<Rgba8>, TargetRectangle)>, TexrectExecutionError> {
     let key = key();
     let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
@@ -140,7 +140,7 @@ fn run_with_input_ownership(
     } else {
         Cow::Borrowed(resident_bytes.as_slice())
     };
-    let completed = execute_texture_rectangle(
+    let crate::targets::PrimitiveClip::Visible(completed) = execute_texture_rectangle(
         &candidate,
         copy_cycle_other_mode(),
         draw,
@@ -156,14 +156,19 @@ fn run_with_input_ownership(
         scissor,
         input,
         None,
-    )?;
+    )? else {
+        return Ok(crate::targets::PrimitiveClip::Empty);
+    };
     let rectangle = completed.rectangle;
     let pixels = crate::targets::unpack_device_pixels(
         ColorTargetFormat::Rgba16,
         completed.device_bytes.device_bytes(),
     )
     .expect("the write's own bytes unpack");
-    Ok((pixels.into_vec(), rectangle))
+    Ok(crate::targets::PrimitiveClip::Visible((
+        pixels.into_vec(),
+        rectangle,
+    )))
 }
 
 fn full_rect_draw() -> TexrectDraw {
@@ -210,7 +215,9 @@ fn owned_and_borrowed_resident_inputs_produce_identical_texrect_bytes() {
 #[test]
 fn the_executor_writes_only_the_scissored_span() {
     let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 16, 16, 48, 48);
-    let (pixels, _) = run(full_rect_draw(), scissor).expect("a clipped rectangle draws");
+    let (pixels, _) = run(full_rect_draw(), scissor)
+        .expect("a clipped rectangle draws")
+        .expect_visible("clipped rect must be visible");
     // Inside the scissor: written.
     for (x, y) in [(4, 4), (11, 11), (8, 8), (4, 11), (11, 4)] {
         assert_ne!(
@@ -238,7 +245,9 @@ fn the_executor_writes_only_the_scissored_span() {
 #[test]
 fn the_claimed_rectangle_is_the_clipped_rectangle() {
     let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 16, 16, 48, 48);
-    let (_, rectangle) = run(full_rect_draw(), scissor).expect("a clipped rectangle draws");
+    let (_, rectangle) = run(full_rect_draw(), scissor)
+        .expect("a clipped rectangle draws")
+        .expect_visible("clipped rect must be visible");
     assert_eq!(rectangle.x(), 4);
     assert_eq!(rectangle.y(), 4);
     assert_eq!(rectangle.width(), 8);
@@ -279,7 +288,9 @@ fn a_rectangle_overhanging_the_target_is_drawn_rather_than_refused() {
     // nothing and the TARGET extent is what clips. That makes this case
     // about the overhang specifically.
     let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 64, 64);
-    let (pixels, rectangle) = run(draw, scissor).expect("an overhanging rectangle draws");
+    let (pixels, rectangle) = run(draw, scissor)
+        .expect("an overhanging rectangle draws")
+        .expect_visible("surviving quarter must be visible");
     assert_eq!((rectangle.x(), rectangle.y()), (8, 8));
     assert_eq!((rectangle.width(), rectangle.height()), (8, 8));
     assert_ne!(pixel(&pixels, 8, 8), BACKGROUND, "the surviving quarter");
@@ -287,12 +298,8 @@ fn a_rectangle_overhanging_the_target_is_drawn_rather_than_refused() {
     assert_eq!(pixel(&pixels, 7, 7), BACKGROUND, "outside the rectangle");
 }
 
-/// The kept refusal, reached through the executor rather than the clip
-/// helper: a rectangle with no surviving pixel is named, not silently
-/// reported as a successful zero-pixel write.
 #[test]
-fn a_fully_scissored_rectangle_is_refused_through_the_executor() {
-    // Scissor admits pixels 0..2; the rectangle starts at 8.
+fn a_fully_scissored_rectangle_clips_empty_through_the_executor() {
     let draw = TexrectDraw::try_from_viewport_and_texcoords(
         RectViewportPixels {
             left: 8,
@@ -305,9 +312,8 @@ fn a_fully_scissored_rectangle_is_refused_through_the_executor() {
     )
     .unwrap();
     let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 8, 8);
-    let error = run(draw, scissor).expect_err("nothing survives");
-    assert!(
-        matches!(error, TexrectExecutionError::ScissoredAway { .. }),
-        "expected ScissoredAway, got {error:?}"
+    assert_eq!(
+        run(draw, scissor).expect("scissored-away texrect is a valid 0-pixel draw"),
+        crate::targets::PrimitiveClip::Empty
     );
 }

@@ -1244,3 +1244,200 @@ fn a_triangle_taller_than_its_target_does_not_declare_rows_past_the_targets_end(
         }
     }
 }
+
+/// Cross-backend differential boundary matrix: drives identical raw-DPC wire
+/// packets through BOTH `fn64_render_reference::ReferenceBackend` and
+/// `WgpuBackend` and asserts 100% byte-for-byte RDRAM parity across:
+/// - reversed/empty `TextureRectangle` (0-pixel hardware no-op),
+/// - reversed `FillRectangle` (`x0 > x1` / `y0 > y1`),
+/// - fractional 10.2 `FillRectangle` edges,
+/// - fully scissored-away and partially scissored `FillRectangle`,
+/// - multi-`SetColorImage` packets (Z-buffer clear + color-buffer clear + draw).
+#[test]
+fn cross_backend_differential_primitive_boundary_matrix() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 16;
+    const H: u32 = 8;
+    const ZBUF_ADDR: u32 = 0x1800;
+    const CBUF_ADDR: u32 = TARGET_ADDRESS; // 0x2000
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+
+    fn set_color_image_words(addr: u32, width: u32) -> [u32; 2] {
+        [
+            (0x3fu32 << 24) | (0 << 21) | (2 << 19) | (width - 1),
+            addr,
+        ]
+    }
+    fn set_fill_color_words(color: u32) -> [u32; 2] {
+        [0x37u32 << 24, color]
+    }
+    fn fill_rect_words(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x36u32 << 24) | (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+            (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+        ]
+    }
+    fn set_scissor_words(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x2du32 << 24) | (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+            (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+        ]
+    }
+    fn reversed_texrect_words() -> [u32; 4] {
+        // ulx=40 (10px), lrx=4 (1px) -> empty/reversed
+        [
+            (0x24u32 << 24) | (4 << 12) | 4,
+            (40 << 12) | 40,
+            0,
+            0x1000_0400,
+        ]
+    }
+
+    let run_both = |name: &str, words: &[u32], texture_bytes: &[u8], watch_addrs: &[u32]| {
+        // 1. Run on ReferenceBackend (native RDRAM word-swapped storage).
+        let mut ref_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        for (i, &b) in texture_bytes.iter().enumerate() {
+            ref_rdram[(TEXTURE_ADDRESS as usize + i) ^ 3] = b;
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let end = COMMAND_START + (words.len() * 4) as u32;
+        ref_backend
+            .process_rdp_commands(&mut ref_rdram, COMMAND_START, end, CBUF_ADDR, true)
+            .unwrap_or_else(|e| panic!("[{name}] reference failed: {e}"));
+
+        // Extract logical big-endian target bytes from ReferenceBackend's XOR-3 RDRAM.
+        let ref_logical = |addr: u32| -> Vec<u8> {
+            (0..TARGET_BYTES)
+                .map(|i| ref_rdram[(addr as usize + i) ^ 3])
+                .collect()
+        };
+
+        // 2. Run on WgpuBackend through the full plan -> execute -> publish seam.
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend, W, H);
+        let mut wgpu_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
+        for (i, &b) in texture_bytes.iter().enumerate() {
+            wgpu_rdram[(TEXTURE_ADDRESS as usize + i) ^ 3] = b;
+        }
+        let request = session.plan_request(capture(words.to_vec()));
+        let planned = wgpu_backend
+            .plan_raw_dpc(request)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu plan failed: {e}"));
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let start = read.range().start().get() as usize;
+                    let len = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[start..start + len].to_vec())
+                        .unwrap()
+                })
+                .collect(),
+        );
+        let bound = session
+            .finalize_and_submit(planned, read_capture)
+            .unwrap();
+        let submission = bound.submission();
+        let prepared = wgpu_backend
+            .execute_raw_dpc(bound)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu execute failed: {e}"));
+        let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        let capsule = session.seal_publication(committed, ready).unwrap();
+        let _ = wgpu_backend.publish_raw_dpc(capsule);
+
+        // 3. Assert 100% byte-for-byte parity on every watched target buffer!
+        let registry = wgpu_backend
+            .color_targets()
+            .expect("published packet must populate color target registry");
+        for &addr in watch_addrs {
+            let wgpu_bytes = registry
+                .residents()
+                .iter()
+                .find(|r| r.key().address().get() == addr)
+                .unwrap_or_else(|| panic!("[{name}] wgpu did not publish resident at {addr:#x}"))
+                .device_bytes()
+                .device_bytes();
+            assert_eq!(
+                wgpu_bytes,
+                &ref_logical(addr)[..],
+                "[{name}] WgpuBackend diverged from ReferenceBackend at target {addr:#x}"
+            );
+        }
+    };
+
+    // Case 1: Multi-SetColorImage (Z-buffer clear + color-buffer clear)
+    {
+        let mut words = Vec::new();
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend(set_other_mode(3, 0)); // Fill cycle
+        words.extend(set_color_image_words(ZBUF_ADDR, W));
+        words.extend(set_fill_color_words(0xFFFC_FFFC));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x1085_1085));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        run_both(
+            "multi-set-color-image-zbuf-then-cbuf",
+            &words,
+            &[],
+            &[ZBUF_ADDR, CBUF_ADDR],
+        );
+    }
+
+    // Case 2: Reversed/empty TextureRectangle + reversed FillRectangle + fractional + scissored FillRectangle
+    {
+        let tex = StagedTexture {
+            tile: 0,
+            width: 4,
+            height: 1,
+            texels: vec![0xF801, 0x07C1, 0x003F, 0xFFFF],
+            after_triangles: 0,
+            low_t: 0,
+            tmem_word_address: 0,
+        };
+        let mut words = Vec::new();
+        words.extend(tex.words());
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend(set_other_mode(3, 0)); // Fill cycle
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x1085_1085));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        // Reversed fill (x0=10 > x1=2) -> valid 0-pixel draw
+        words.extend(set_fill_color_words(0xF801_F801));
+        words.extend(fill_rect_words(40, 0, 8, 12));
+        // Fractional 10.2 fill -> truncates to (1,1)..=(4,3)
+        words.extend(fill_rect_words(5, 6, 17, 15));
+        // Scissored-away fill -> valid 0-pixel draw (4-pixel-aligned scissor 0..4)
+        words.extend(set_scissor_words(0, 0, 16, 16));
+        words.extend(fill_rect_words(32, 16, 48, 24));
+        // Reversed/empty texrect -> valid 0-pixel draw
+        words.extend(set_other_mode(2, 0)); // Copy cycle
+        words.extend(reversed_texrect_words());
+        run_both(
+            "degenerate-reversed-fractional-scissored-primitives",
+            &words,
+            &tex.source_bytes(),
+            &[CBUF_ADDR],
+        );
+    }
+}

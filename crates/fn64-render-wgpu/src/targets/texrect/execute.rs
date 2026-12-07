@@ -52,7 +52,37 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + ?Sized>(
     scissor: RdpScissorRect,
     resident_bytes: impl Into<Cow<'a, [u8]>>,
     already_initialized: Option<TargetRectangle>,
-) -> Result<CompletedColorTargetWrite, TexrectExecutionError> {
+) -> Result<crate::targets::PrimitiveClip<CompletedColorTargetWrite>, TexrectExecutionError> {
+    let mut owned = Some(resident_bytes.into().into_owned());
+    execute_texture_rectangle_owned(
+        candidate,
+        other_mode,
+        draw,
+        tile,
+        tmem,
+        lut_mode,
+        shading,
+        blend_registers,
+        scissor,
+        &mut owned,
+        already_initialized,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + ?Sized>(
+    candidate: &CandidateColorTarget,
+    other_mode: OtherMode,
+    draw: TexrectDraw,
+    tile: TexrectTileBinding,
+    tmem: &S,
+    lut_mode: TextureLutMode,
+    shading: TexrectShading,
+    blend_registers: TexrectBlendRegisters,
+    scissor: RdpScissorRect,
+    resident_bytes: &mut Option<Vec<u8>>,
+    already_initialized: Option<TargetRectangle>,
+) -> Result<crate::targets::PrimitiveClip<CompletedColorTargetWrite>, TexrectExecutionError> {
     let timing = texrect_timing_census::StartedDraw::if_enabled(
         shading.combine(),
         other_mode,
@@ -62,7 +92,6 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + ?Sized>(
         draw,
         u64::from(draw.width()) * u64::from(draw.height()),
     );
-    let mut bytes = resident_bytes.into().into_owned();
     // Copy cycle blits the texel to the destination with no combiner, which
     // is what the RDP itself does in that mode. One-cycle runs the texel
     // through the color combiner once per fragment; two-cycle runs it twice
@@ -122,24 +151,19 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + ?Sized>(
         })?
         .map(|sampler| sampler.bind(tmem));
     let extent = key.extent();
-    let rectangle = TargetRectangle::try_new(draw.left(), draw.top(), draw.width(), draw.height())?;
-    // **Clipped, not refused.** Pinned RT64 intersects the scissor and draw
-    // rectangles and keeps a non-empty intersection rather than rejecting
-    // an overhanging primitive
-    // (`/Users/jer/Code/no-mercy-recompiled/third_party/rt64/src/hle/rt64_rdp.cpp:1214-1223`).
-    // A rectangle that
-    // overhangs the framebuffer is routine content, and the previous
-    // `OutsideTarget` refusal here dropped all of it. See
-    // [`clip_texrect_extent`] for the precedence between the scissor and
-    // the target extent, and for what still refuses.
-    let clipped = clip_texrect_extent(
+    let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
         draw,
         scissor,
         extent.width(),
         extent.height(),
-        key,
-        rectangle,
-    )?;
+    ) else {
+        // Valid 0-pixel hardware draw (scissored away): leave resident_bytes
+        // untouched so the caller retains ownership without cloning.
+        return Ok(crate::targets::PrimitiveClip::Empty);
+    };
+    let mut bytes = resident_bytes
+        .take()
+        .ok_or(TexrectExecutionError::MissingResidentBytes { key })?;
     // The rectangle actually written, after clipping -- narrower than
     // `rectangle` whenever the scissor or the target bit into it. This is
     // what the journal is told about, because it is what the pixel loop
@@ -313,7 +337,7 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + ?Sized>(
     if let Some(timing) = timing {
         timing.finish(u64::from(drawn.width()) * u64::from(drawn.height()));
     }
-    Ok(completed)
+    Ok(crate::targets::PrimitiveClip::Visible(completed))
 }
 
 /// The smallest rectangle containing both, or `covered` alone when there is

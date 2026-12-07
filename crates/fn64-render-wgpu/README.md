@@ -1476,9 +1476,10 @@ setup. `production_adapter.rs`'s `push_decoded_raw_dpc` now admits
 `RawDpcCommandKind::TextureRectangle` into the sealed plan: it resolves
 `texture_rectangle_vertices` against the `OtherMode` current at the
 command's own stream position (a `TextureRectangleBeforeAnyOtherMode`
-rejection if none has been established yet), rejects a degenerate/empty
-rectangle (`DegenerateTextureRectangle`) the same way `texture_rectangle_vertices`
-itself would, and splits the six returned vertices into two three-vertex
+rejection if none has been established yet), treats a degenerate/empty
+rectangle (`texture_rectangle_vertices` returning `None`, matching RT64's
+`FixedRect::isEmpty()` early return) as a valid 0-triangle hardware draw,
+and splits the six returned vertices into two three-vertex
 `RdpTriangleCommand` pushes sharing one `location`/cloned `raw_words` and one
 `TriangleSource::TextureRectangle`/`viewport: Some(vertices.viewport)` pair —
 the same `Copy` `RectViewportPixels` value on both halves, since RT64

@@ -161,9 +161,7 @@ fn rgba32_pixel_decode_matches_oracle_exhaustively_over_alpha_coverage_byte() {
 
 #[test]
 fn whole_pixel_coordinates_resolve_by_dividing_by_four() {
-    // (w1>>12)&0xfff style raw fields, already whole-pixel (low 2 bits 0):
-    // 4 raw = 1 pixel; 4*10=40 raw = 10 pixels.
-    let rect = resolve_fill_pixel_rectangle(0, 0, 40, 8).unwrap();
+    let rect = resolve_fill_pixel_rectangle(0, 0, 40, 8).expect_visible("valid rect");
     assert_eq!((rect.x0(), rect.y0(), rect.x1(), rect.y1()), (0, 0, 10, 2));
     assert_eq!(rect.width(), 11);
     assert_eq!(rect.height(), 3);
@@ -171,44 +169,29 @@ fn whole_pixel_coordinates_resolve_by_dividing_by_four() {
 
 #[test]
 fn single_pixel_rectangle_is_the_literal_edge_case() {
-    let rect = resolve_fill_pixel_rectangle(0, 0, 0, 0).unwrap();
+    let rect = resolve_fill_pixel_rectangle(0, 0, 0, 0).expect_visible("1x1 rect");
     assert_eq!(rect.width(), 1);
     assert_eq!(rect.height(), 1);
 }
 
 #[test]
-fn fractional_edge_is_rejected_loudly_not_rounded() {
-    let error = resolve_fill_pixel_rectangle(1, 0, 40, 8).unwrap_err();
-    assert!(matches!(
-        error,
-        FillCoordinateError::FractionalEdge {
-            field: "upper_left_x",
-            raw: 1
-        }
-    ));
+fn fractional_edge_rounds_matching_reference() {
+    // ulx=1 (0.25) -> ceil=1, uly=0 -> 0, lrx=40 (10.0) -> floor=10, lry=8 (2.0) -> floor=2
+    let rect = resolve_fill_pixel_rectangle(1, 0, 40, 8).expect_visible("fractional rect");
+    assert_eq!((rect.x0(), rect.y0(), rect.x1(), rect.y1()), (1, 0, 10, 2));
 }
 
 #[test]
-fn inverted_rectangle_is_rejected_loudly() {
-    // lower_right_x (4) < upper_left_x (40): x0=10 > x1=1.
-    let error = resolve_fill_pixel_rectangle(40, 0, 4, 8).unwrap_err();
-    assert!(matches!(
-        error,
-        FillCoordinateError::ReversedRectangle {
-            x0: 10,
-            y0: 0,
-            x1: 1,
-            y1: 2
-        }
-    ));
+fn inverted_rectangle_clips_empty() {
+    assert_eq!(
+        resolve_fill_pixel_rectangle(40, 0, 4, 8),
+        crate::targets::PrimitiveClip::Empty
+    );
 }
 
 #[test]
 fn zero_height_degenerate_rectangle_via_equal_y_is_one_row_inclusive() {
-    // RDP FillRectangle has no "zero-size" wire encoding for width/height
-    // directly -- ulx==lrx and uly==lry is the degenerate/minimal case, and
-    // per draw.rs's inclusive lower/right edge it is one pixel, not zero.
-    let rect = resolve_fill_pixel_rectangle(40, 40, 40, 40).unwrap();
+    let rect = resolve_fill_pixel_rectangle(40, 40, 40, 40).expect_visible("1x1 rect");
     assert_eq!(rect.width(), 1);
     assert_eq!(rect.height(), 1);
 }
@@ -304,7 +287,7 @@ fn full_extent_new_target_writes_exact_bytes() {
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
         None,
     )
-    .unwrap();
+    .unwrap().expect_visible("fill visible");
     assert_eq!(completed.rectangle().width(), 4);
     assert_eq!(completed.rectangle().height(), 2);
     let bytes = completed.device_bytes().device_bytes();
@@ -321,15 +304,17 @@ fn owned_fill_reuses_the_complete_target_allocation() {
     let candidate = registry.begin_candidate(key).unwrap();
     let resident = vec![0x5a; 16];
     let allocation = resident.as_ptr();
+    let mut resident_slot = Some(resident);
     let completed = execute_fill_rectangle_owned(
         &candidate,
         fill_cycle_other_mode(),
         FillColor::from_wire(0xF801_F801),
         rect(0, 0, 12, 4),
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
-        Some(resident),
+        &mut resident_slot,
     )
-    .unwrap();
+    .unwrap()
+    .expect_visible("fill visible");
 
     assert_eq!(completed.device_bytes().device_bytes().as_ptr(), allocation);
     assert_eq!(
@@ -353,7 +338,7 @@ fn resident_sub_rectangle_write_patches_only_the_claimed_rows_exact_bytes() {
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
         None,
     )
-    .unwrap();
+    .unwrap().expect_visible("fill visible");
     let initialized = candidate.admit_completed_initialization(seed).unwrap();
     registry.commit_initialized(initialized).unwrap();
     assert_eq!(
@@ -378,7 +363,7 @@ fn resident_sub_rectangle_write_patches_only_the_claimed_rows_exact_bytes() {
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff), // uly raw 4 -> y0=1; lry raw 4 -> y1=1 (single row)
         Some(&resident_bytes_before),
     )
-    .unwrap();
+    .unwrap().expect_visible("fill visible");
     assert_eq!(completed.rectangle().y(), 1);
     assert_eq!(completed.rectangle().height(), 1);
     let patched = completed.device_bytes().device_bytes();
@@ -418,7 +403,7 @@ fn resident_candidate_without_resident_bytes_is_rejected_not_zero_filled() {
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
         None,
     )
-    .unwrap();
+    .unwrap().expect_visible("fill visible");
     let initialized = candidate.admit_completed_initialization(seed).unwrap();
     registry.commit_initialized(initialized).unwrap();
     let resident_bytes_before = registry.residents()[0]
@@ -465,7 +450,7 @@ fn out_of_bounds_rectangle_is_rejected_without_touching_the_target() {
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
         None,
     )
-    .unwrap();
+    .unwrap().expect_visible("fill visible");
     let initialized = candidate.admit_completed_initialization(seed).unwrap();
     registry.commit_initialized(initialized).unwrap();
     let before = registry.residents()[0]
@@ -542,7 +527,7 @@ fn rgba32_target_format_stride_is_four_bytes_per_pixel() {
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
         None,
     )
-    .unwrap();
+    .unwrap().expect_visible("fill visible");
     let bytes = completed.device_bytes().device_bytes();
     assert_eq!(bytes.len(), 32); // 8 pixels * 4 bytes
     assert_eq!(&bytes[0..4], [0x10, 0x20, 0x30, 0xFF]);
@@ -611,7 +596,7 @@ fn a_seeded_partial_fill_of_a_brand_new_target_keeps_the_seed_outside_the_rectan
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
         Some(&seed),
     )
-    .unwrap();
+    .unwrap().expect_visible("fill visible");
     assert_eq!(
         completed.rectangle(),
         TargetRectangle::try_new(0, 1, 4, 1).unwrap()
@@ -677,7 +662,7 @@ fn fill_clipped_by(scissor: RdpScissorRect) -> (TargetRectangle, Vec<u8>) {
         scissor,
         Some(&seed),
     )
-    .unwrap();
+    .unwrap().expect_visible("fill visible");
     let bytes = completed.device_bytes().device_bytes().to_vec();
     (completed.rectangle(), bytes)
 }
@@ -781,7 +766,7 @@ fn a_rectangle_entirely_outside_the_scissor_refuses_rather_than_drawing_nothing(
     let key = key_at(FIXTURE_START, 4, 4, ColorTargetFormat::Rgba16);
     let candidate = registry.begin_candidate(key).unwrap();
     let seed = [0x12u8, 0x34].repeat(16);
-    let error = execute_fill_rectangle(
+    let outcome = execute_fill_rectangle(
         &candidate,
         fill_cycle_other_mode(),
         FillColor::from_wire(0xF801_F801),
@@ -789,10 +774,7 @@ fn a_rectangle_entirely_outside_the_scissor_refuses_rather_than_drawing_nothing(
         RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 4, 16),
         Some(&seed),
     )
-    .unwrap_err();
-    assert!(
-        matches!(error, FillExecutionError::ScissoredAway { .. }),
-        "expected ScissoredAway, got {error:?}"
-    );
+    .expect("scissored-away fill is a valid 0-pixel draw");
+    assert_eq!(outcome, crate::targets::PrimitiveClip::Empty);
     assert!(registry.residents().is_empty(), "nothing may be published");
 }

@@ -120,8 +120,8 @@ pub(super) fn execute_scheduled_fill(
     collector: &ExecutionCollector<'_>,
     candidate: &CandidateColorTarget,
     index: usize,
-    accumulated: Option<Vec<u8>>,
-) -> Result<(CompletedColorTargetWrite, Vec<ResourceAccess>), WgpuRawDpcExecutionError> {
+    accumulated: &mut Option<Vec<u8>>,
+) -> Result<crate::PrimitiveClip<(CompletedColorTargetWrite, Vec<ResourceAccess>)>, WgpuRawDpcExecutionError> {
     let (
         _,
         fill,
@@ -171,30 +171,35 @@ pub(super) fn execute_scheduled_fill(
     // `None`: that would resurrect the fabricated zeros this whole path
     // exists to remove, and the differential measured them as
     // `wgpu: 0x0000` against a `0xffff` key. `MissingSeedBytes` names it.
-    let seed = match (accumulated, fill_seed_access) {
-        (Some(bytes), _) => Some(bytes),
-        (None, Some(access_index)) => {
-            let access_position = usize::try_from(*access_index).map_err(|_| {
-                WgpuRawDpcExecutionError::MissingFillSeedBytes {
-                    access_index: *access_index,
-                }
+    let mut seed_buf = if accumulated.is_some() {
+        None
+    } else if let Some(access_index) = fill_seed_access {
+        let access_position = usize::try_from(*access_index).map_err(|_| {
+            WgpuRawDpcExecutionError::MissingFillSeedBytes {
+                access_index: *access_index,
+            }
+        })?;
+        let expected = collector
+            .plan
+            .accesses
+            .get(access_position)
+            .copied()
+            .ok_or(WgpuRawDpcExecutionError::MissingFillSeedBytes {
+                access_index: *access_index,
             })?;
-            let expected = collector
-                .plan
-                .accesses
-                .get(access_position)
-                .copied()
-                .ok_or(WgpuRawDpcExecutionError::MissingFillSeedBytes {
-                    access_index: *access_index,
-                })?;
-            let captured = collector.reads.bytes(*access_index, expected).ok_or(
-                WgpuRawDpcExecutionError::MissingFillSeedBytes {
-                    access_index: *access_index,
-                },
-            )?;
-            Some(logical_bytes_from_captured_rdram(captured))
-        }
-        (None, None) => None,
+        let captured = collector.reads.bytes(*access_index, expected).ok_or(
+            WgpuRawDpcExecutionError::MissingFillSeedBytes {
+                access_index: *access_index,
+            },
+        )?;
+        Some(logical_bytes_from_captured_rdram(captured))
+    } else {
+        None
+    };
+    let seed_ref = if accumulated.is_some() {
+        accumulated
+    } else {
+        &mut seed_buf
     };
 
     let rectangle = FillRectangle::from_wire_fields(
@@ -203,7 +208,7 @@ pub(super) fn execute_scheduled_fill(
         fill.lower_right_x,
         fill.lower_right_y,
     );
-    let completed = match other_mode.cycle_type() {
+    let outcome = match other_mode.cycle_type() {
         CycleType::Fill => execute_fill_rectangle_owned(
             candidate,
             other_mode,
@@ -216,7 +221,7 @@ pub(super) fn execute_scheduled_fill(
             ),
             rectangle,
             scissor,
-            seed,
+            seed_ref,
         )?,
         CycleType::OneCycle | CycleType::TwoCycle => execute_combined_fill_rectangle_owned(
             candidate,
@@ -230,7 +235,7 @@ pub(super) fn execute_scheduled_fill(
             *fill_fog_color,
             rectangle,
             scissor,
-            seed,
+            seed_ref,
         )?,
         CycleType::Copy => {
             return Err(WgpuRawDpcExecutionError::FillExecution(
@@ -240,8 +245,11 @@ pub(super) fn execute_scheduled_fill(
             ))
         }
     };
+    let crate::PrimitiveClip::Visible(completed) = outcome else {
+        return Ok(crate::PrimitiveClip::Empty);
+    };
     let accesses = fill_accesses(&collector.plan.accesses, fill)?.to_vec();
-    Ok((completed, accesses))
+    Ok(crate::PrimitiveClip::Visible((completed, accesses)))
 }
 
 pub(super) fn decode_scheduled_raw_triangle(
@@ -440,10 +448,10 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + ?Sized>(
     tmem: &S,
     expect_proposed: bool,
     index: usize,
-    resident_bytes: Cow<'_, [u8]>,
+    resident_bytes: &mut Option<Vec<u8>>,
     already_initialized: Option<TargetRectangle>,
-) -> Result<(CompletedColorTargetWrite, Vec<ResourceAccess>), WgpuRawDpcExecutionError> {
-    let (span, triangle_index, tile_index, _, flipped_axes) =
+) -> Result<crate::PrimitiveClip<(CompletedColorTargetWrite, Vec<ResourceAccess>)>, WgpuRawDpcExecutionError> {
+    let (span, triangle_index, tile_index, _, flipped_axes, _) =
         collector.plan.texrect_commands[index];
     // A texrect that declared no write must not execute: it would write
     // bytes the journal never declared, which `merged_fill_and_tmem_writes`
@@ -586,7 +594,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + ?Sized>(
     // (`include/ultra64/gbi.h:4794-4804`); `extent` is in pixels, so it is
     // scaled by four.
     let scissor = texrect_scissor_or_full_target(draw_state.scissor, candidate.key().extent());
-    let completed = crate::targets::execute_texture_rectangle(
+    let crate::PrimitiveClip::Visible(completed) = crate::targets::execute_texture_rectangle_owned(
         candidate,
         other_mode,
         draw,
@@ -598,8 +606,10 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + ?Sized>(
         scissor,
         resident_bytes,
         already_initialized,
-    )?;
-    Ok((completed, accesses))
+    )? else {
+        return Ok(crate::PrimitiveClip::Empty);
+    };
+    Ok(crate::PrimitiveClip::Visible((completed, accesses)))
 }
 
 /// The scissor one texrect is clipped against: the rect latched at its own

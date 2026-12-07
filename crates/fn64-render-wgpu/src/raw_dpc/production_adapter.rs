@@ -183,44 +183,20 @@ impl core::fmt::Display for TextureRectangleBeforeAnyOtherMode {
 
 impl std::error::Error for TextureRectangleBeforeAnyOtherMode {}
 
-/// An admitted `TextureRectangle`/`TextureRectangleFlip` command whose wire
-/// bounds are reversed or empty after copy/fill-mode rounding --
-/// `texture_rectangle_vertices` returning `None`, RT64's own exact
-/// `FixedRect::isEmpty()` early return (see that function's doc). This must
-/// surface as a loud, named rejection, never a silently-skipped command and
-/// never a vacuously-successful zero-area draw (AGENTS.md "loud traps, no
-/// silent shrugs").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DegenerateTextureRectangle {
-    pub command_index: u32,
-    pub location: crate::RawDpcCommandLocation,
-}
-
-impl core::fmt::Display for DegenerateTextureRectangle {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            formatter,
-            "raw-DPC texture-rectangle command #{} at {} is empty or reversed after copy/fill-mode \
-             rounding -- texture_rectangle_vertices returned None, matching RT64's own \
-             FixedRect::isEmpty() early return",
-            self.command_index, self.location
-        )
-    }
-}
-
-impl std::error::Error for DegenerateTextureRectangle {}
-
 /// [`push_decoded_raw_dpc`]'s complete rejection set: either an unadmitted
 /// command kind, an admitted `RawTriangle` that arrived before this plan's
-/// first `SetOtherMode`, an admitted `TextureRectangle` that arrived before
-/// this plan's first `SetOtherMode`, or an admitted `TextureRectangle` whose
-/// bounds are degenerate.
+/// first `SetOtherMode`, or an admitted `TextureRectangle` that arrived before
+/// this plan's first `SetOtherMode`.
+///
+/// Empty or reversed `TextureRectangle` commands (`texture_rectangle_vertices`
+/// returning `None`, matching RT64's `FixedRect::isEmpty()` early return and
+/// `fn64-render-reference/src/raster/draw.rs:460`) are valid 0-pixel hardware
+/// draws and emit zero triangles rather than rejecting the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PushDecodedRawDpcError {
     Unadmitted(UnadmittedRawDpcCommand),
     TriangleBeforeAnyOtherMode(TriangleBeforeAnyOtherMode),
     TextureRectangleBeforeAnyOtherMode(TextureRectangleBeforeAnyOtherMode),
-    DegenerateTextureRectangle(DegenerateTextureRectangle),
     /// An admitted `FillRectangle`'s recorded access span could not be
     /// bound back to the plan's own ordered access list -- the decoder and
     /// the resource plan disagree about what this fill writes.
@@ -257,7 +233,6 @@ impl core::fmt::Display for PushDecodedRawDpcError {
             Self::TextureRectangleBeforeAnyOtherMode(error) => {
                 core::fmt::Display::fmt(error, formatter)
             }
-            Self::DegenerateTextureRectangle(error) => core::fmt::Display::fmt(error, formatter),
             Self::FillAccessSpan(error) => core::fmt::Display::fmt(error, formatter),
             Self::TmemLoadBinding(error) => {
                 write!(formatter, "TMEM load could not be bound: ")?;
@@ -284,12 +259,6 @@ impl From<TriangleBeforeAnyOtherMode> for PushDecodedRawDpcError {
 impl From<TextureRectangleBeforeAnyOtherMode> for PushDecodedRawDpcError {
     fn from(error: TextureRectangleBeforeAnyOtherMode) -> Self {
         Self::TextureRectangleBeforeAnyOtherMode(error)
-    }
-}
-
-impl From<DegenerateTextureRectangle> for PushDecodedRawDpcError {
-    fn from(error: DegenerateTextureRectangle) -> Self {
-        Self::DegenerateTextureRectangle(error)
     }
 }
 
@@ -1120,11 +1089,9 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 };
                 let Some(vertices) = texture_rectangle_vertices(rectangle, other_mode.cycle_type())
                 else {
-                    return Err(DegenerateTextureRectangle {
-                        command_index,
-                        location: old_location,
-                    }
-                    .into());
+                    // Valid 0-pixel hardware draw (RT64 `FixedRect::isEmpty()`
+                    // early return / `fn64-render-reference/src/raster/draw.rs:460`).
+                    continue;
                 };
                 // `texture_rectangle_vertices` returns exactly six vertices
                 // forming two triangles, RT64's own two-triangle push order
@@ -1245,9 +1212,14 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 // Every admitted fill has a declared span. A missing or
                 // malformed span is therefore a decoder/resource-plan
                 // disagreement and remains a loud rejection here.
-                let (span, accesses) = resource_plan
-                    .bind_fill_rectangle(command_index)
-                    .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
+                let (span, accesses) = match resource_plan.bind_fill_rectangle(command_index) {
+                    Ok(bound) => bound,
+                    // `plan_fill` proved this fill clipped to 0 pixels (reversed
+                    // or scissored away) and declared no accesses — valid 0-pixel
+                    // hardware draw, emit nothing.
+                    Err(crate::raw_dpc::FillAccessSpanError::FillNotDeclared { .. }) => continue,
+                    Err(error) => return Err(PushDecodedRawDpcError::FillAccessSpan(error)),
+                };
                 let Some(color_image) = current_color_image else {
                     return Err(UnadmittedRawDpcCommand {
                         command_index,
@@ -1478,10 +1450,8 @@ fn push_tmem_load(
 
 #[cfg(test)]
 mod tests {
-    /// An admitted fill must bind its declared span directly. In particular,
-    /// `FillNotDeclared` must not be absorbed into a zero-write command.
     #[test]
-    fn fill_not_declared_is_not_absorbed_by_the_fill_rectangle_arm() {
+    fn fill_rectangle_arm_binds_declared_span_and_propagates_malformed_spans() {
         let source = include_str!("production_adapter.rs");
         let arm = source
             .split("RawDpcCommandKind::FillRectangle(rectangle) => {")
@@ -1489,7 +1459,7 @@ mod tests {
             .and_then(|tail| tail.split("RawDpcCommandKind::FullSync").next())
             .expect("FillRectangle adapter arm");
         assert!(arm.contains(".bind_fill_rectangle(command_index)"));
-        assert!(!arm.contains("FillNotDeclared"));
+        assert!(arm.contains("PushDecodedRawDpcError::FillAccessSpan"));
     }
 
     use fn64_render::{
@@ -4021,17 +3991,16 @@ mod tests {
     }
 
     #[test]
-    fn degenerate_texture_rectangle_is_rejected_loudly_not_a_vacuous_zero_area_draw() {
+    fn degenerate_texture_rectangle_is_valid_zero_pixel_noop() {
         let mut words = Vec::new();
         words.extend(set_other_mode(0, 0));
         words.extend(reversed_texrect_words(TEXRECT));
-        let error = push_and_expect_error(words, (0x214, 0x224));
-        let PushDecodedRawDpcError::DegenerateTextureRectangle(rejection) = error else {
-            panic!("expected DegenerateTextureRectangle, got {error:?}");
-        };
+        let (decoded, capture, journal) = decode_admitted_capture(words, (0x214, 0x224));
+        let plan = push_and_visit(&decoded, capture, journal);
         assert_eq!(
-            rejection.command_index, 1,
-            "the texrect is the second command (index 1)"
+            plan.triangles.len(),
+            0,
+            "reversed/empty texrect must emit zero triangles rather than trapping"
         );
     }
 

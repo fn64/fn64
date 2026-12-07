@@ -1581,7 +1581,7 @@ fn the_texrect_and_fill_rectangle_rules_disagree_by_a_pixel_on_every_axis() {
 
         // The fill side, through the executor a fix would route to.
         let fill = super::super::resolve_fill_pixel_rectangle(ulx, uly, lrx, lry)
-            .expect("every edge here is a whole pixel");
+            .expect_visible("every edge here is a whole pixel");
         let fill_extent = (fill.width() as i32, fill.height() as i32);
 
         assert_eq!(
@@ -1599,20 +1599,12 @@ fn the_texrect_and_fill_rectangle_rules_disagree_by_a_pixel_on_every_axis() {
     }
 }
 
-/// **The fill rule refuses a fractional edge the texrect rule silently
-/// rounds** -- the second half of why the two are not interchangeable.
 #[test]
-fn the_fill_rule_refuses_a_fractional_edge_the_texrect_rule_rounds() {
-    // `ulx = 2` is half a pixel.
-    let texrect_left = ((2i32 & !3) + 3) >> 2;
-    assert_eq!(
-        texrect_left, 0,
-        "the texrect rule rounds a half-pixel upper-left down to pixel 0"
-    );
-    assert!(
-        super::super::resolve_fill_pixel_rectangle(2, 2, 18, 18).is_err(),
-        "the fill rule refuses a fractional edge by name rather than rounding it"
-    );
+fn the_fill_rule_rounds_fractional_edges_to_match_reference() {
+    // ulx=2 (0.5) -> ceil=1, uly=2 (0.5) -> ceil=1, lrx=18 (4.5) -> floor=4, lry=18 -> floor=4
+    let rect = super::super::resolve_fill_pixel_rectangle(2, 2, 18, 18)
+        .expect_visible("fractional 10.2 fill edges round matching reference");
+    assert_eq!((rect.x0(), rect.y0(), rect.x1(), rect.y1()), (1, 1, 4, 4));
 }
 
 /// **Fill remains refused by name** -- the admission widened by exactly

@@ -1079,7 +1079,8 @@ fn decoded_fill_rectangle_executes_against_a_real_color_target() {
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
         None,
     )
-    .unwrap();
+    .unwrap()
+    .expect_visible("full-target fill must be visible");
     // RGBA32, period 1: every pixel is the fill color's RGB + expanded
     // low-5-bit alpha-coverage byte. 0x59 & 0x1f = 0x19; expand_five(0x19)
     // = (0x19<<3)|(0x19>>2) = 0xc8|0x06 = 0xce.
@@ -1152,12 +1153,6 @@ fn hostile_state_mutation_table_is_loud_and_located() {
     ];
     unsupported_image.extend([word(0, FILL_RECTANGLE, 0), 0]);
     cases.push(("unsupported image size", unsupported_image));
-    let mut fractional = state_words(0);
-    fractional.extend([word(0, FILL_RECTANGLE, 1), 0]);
-    cases.push(("fractional rectangle", fractional));
-    let mut reversed = state_words(0);
-    reversed.extend([word(0, FILL_RECTANGLE, 0), 4 << 12]);
-    cases.push(("reversed rectangle", reversed));
     let mut too_wide = state_words(0);
     too_wide.extend([word(0, FILL_RECTANGLE, 8 << 12), 0]);
     cases.push(("wide rectangle", too_wide));

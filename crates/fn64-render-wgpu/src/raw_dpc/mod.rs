@@ -13,7 +13,7 @@ mod triangle_vertices;
 
 pub(crate) use production_adapter::push_planning_decoded_raw_dpc;
 pub use production_adapter::{
-    push_decoded_raw_dpc, DegenerateTextureRectangle, PushDecodedRawDpcError,
+    push_decoded_raw_dpc, PushDecodedRawDpcError,
     TextureRectangleBeforeAnyOtherMode, TriangleBeforeAnyOtherMode, UnadmittedRawDpcCommand,
 };
 pub use texture_rectangle::{
@@ -1656,29 +1656,14 @@ fn plan_fill(
             reason: "FillRectangle supports only RGBA16 or RGBA32 color images",
         });
     }
-    if [
-        rectangle.upper_left_x,
-        rectangle.upper_left_y,
-        rectangle.lower_right_x,
-        rectangle.lower_right_y,
-    ]
-    .iter()
-    .any(|coordinate| coordinate & 0x3 != 0)
-    {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "FillRectangle coordinates must be whole pixels in the bounded slice",
-        });
-    }
-    let x0 = u32::from(rectangle.upper_left_x) >> 2;
-    let y0 = u32::from(rectangle.upper_left_y) >> 2;
+    let x0 = (u32::from(rectangle.upper_left_x) + 3) >> 2;
+    let y0 = (u32::from(rectangle.upper_left_y) + 3) >> 2;
     let encoded_x1 = u32::from(rectangle.lower_right_x) >> 2;
     let encoded_y1 = u32::from(rectangle.lower_right_y) >> 2;
     if x0 > encoded_x1 || y0 > encoded_y1 {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "FillRectangle coordinates are reversed",
-        });
+        // Reversed fill bounds draw zero pixels on hardware and in
+        // `fn64-render-reference` (`draw.rs`); declare no accesses.
+        return Ok(());
     }
     let (x1, y1) = match other_mode.cycle_type() {
         CycleType::Fill => (encoded_x1, encoded_y1),

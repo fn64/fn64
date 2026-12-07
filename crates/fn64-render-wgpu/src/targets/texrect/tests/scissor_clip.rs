@@ -1,7 +1,3 @@
-use fn64_render_ir::PhysicalMemoryLayout;
-
-use crate::targets::ColorTargetExtent;
-
 use super::geometry::{clip_texrect_extent, ClippedTexrectExtent};
 use super::*;
 
@@ -9,16 +5,6 @@ use super::*;
 /// against as its *second* bound.
 const TARGET_WIDTH: u32 = 64;
 const TARGET_HEIGHT: u32 = 64;
-
-fn key() -> ColorTargetKey {
-    let layout = PhysicalMemoryLayout::try_new(8 * 1024 * 1024).unwrap();
-    ColorTargetKey::try_new(
-        layout.address(0x400).unwrap(),
-        ColorTargetExtent::try_new(TARGET_WIDTH, TARGET_HEIGHT).unwrap(),
-        ColorTargetFormat::Rgba16,
-    )
-    .unwrap()
-}
 
 /// A texrect covering `[left, right) x [top, bottom)` with a texcoord
 /// ramp whose endpoints are distinct, so a test can tell whether the
@@ -41,22 +27,11 @@ fn draw(left: i32, top: i32, right: i32, bottom: i32, s_end: i16, t_end: i16) ->
     .unwrap()
 }
 
-fn rectangle(draw: TexrectDraw) -> TargetRectangle {
-    TargetRectangle::try_new(draw.left(), draw.top(), draw.width(), draw.height()).unwrap()
-}
-
 fn clip(
     draw: TexrectDraw,
     scissor: RdpScissorRect,
-) -> Result<ClippedTexrectExtent, TexrectExecutionError> {
-    clip_texrect_extent(
-        draw,
-        scissor,
-        TARGET_WIDTH,
-        TARGET_HEIGHT,
-        key(),
-        rectangle(draw),
-    )
+) -> crate::targets::PrimitiveClip<ClippedTexrectExtent> {
+    clip_texrect_extent(draw, scissor, TARGET_WIDTH, TARGET_HEIGHT)
 }
 
 /// A scissor genuinely TIGHTER than the colour target on every edge.
@@ -106,7 +81,7 @@ fn exact_scissor() -> RdpScissorRect {
 #[test]
 fn a_rectangle_under_a_tighter_scissor_is_clipped_to_the_scissor_not_the_target() {
     let rect = draw(0, 0, 64, 64, 64, 64);
-    let clipped = clip(rect, tight_scissor()).expect("a clipped rectangle still draws");
+    let clipped = clip(rect, tight_scissor()).expect_visible("a clipped rectangle still draws");
     assert_eq!(
         clipped.columns(),
         10..60,
@@ -129,7 +104,7 @@ fn a_rectangle_under_a_looser_scissor_is_clipped_to_the_target_extent() {
     // A rectangle overhanging the target on both axes -- exactly the
     // shape the old `OutsideTarget` refusal rejected outright.
     let rect = draw(32, 32, 96, 96, 64, 64);
-    let clipped = clip(rect, loose_scissor()).expect("an overhanging rectangle still draws");
+    let clipped = clip(rect, loose_scissor()).expect_visible("an overhanging rectangle still draws");
     // Offsets are relative to the rectangle's own origin at (32, 32):
     // screen span [32, min(96, 128, 64)) = [32, 64), so offsets 0..32.
     assert_eq!(clipped.columns(), 0..32);
@@ -143,7 +118,7 @@ fn a_rectangle_under_a_looser_scissor_is_clipped_to_the_target_extent() {
 #[test]
 fn a_rectangle_inside_both_bounds_keeps_its_whole_span() {
     let rect = draw(16, 16, 48, 48, 32, 32);
-    let clipped = clip(rect, exact_scissor()).expect("an interior rectangle draws whole");
+    let clipped = clip(rect, exact_scissor()).expect_visible("an interior rectangle draws whole");
     assert_eq!(clipped.columns(), 0..32);
     assert_eq!(clipped.rows(), 0..32);
 }
@@ -165,87 +140,42 @@ fn a_fractional_scissor_edge_rounds_up_on_both_ends() {
     let rect = draw(0, 0, 64, 64, 64, 64);
     // ulx = 41q -> ceil(41/4) = 11; lrx = 241q -> ceil(241/4) = 61.
     let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 41, 41, 241, 241);
-    let clipped = clip(rect, scissor).expect("a fractionally-scissored rectangle draws");
+    let clipped = clip(rect, scissor).expect_visible("a fractionally-scissored rectangle draws");
     assert_eq!(clipped.columns(), 11..61);
     assert_eq!(clipped.rows(), 11..61);
     // Truncating division would have produced these instead.
     assert_ne!(clipped.columns(), 10..60);
 }
 
-/// **Still refused, and this is the case kept.** A rectangle with no
-/// pixel surviving the intersection is named rather than silently
-/// written as zero pixels: it is either genuinely off-screen or the
-/// scissor is degenerate, and both are worth surfacing.
 #[test]
-fn a_rectangle_entirely_outside_the_scissor_is_refused_by_name() {
+fn a_rectangle_entirely_outside_the_scissor_clips_empty() {
     let rect = draw(0, 0, 8, 8, 8, 8);
-    // Scissor starts at pixel 10; the rectangle ends at pixel 8.
-    let error = clip(rect, tight_scissor()).expect_err("nothing survives the intersection");
-    assert!(
-        matches!(error, TexrectExecutionError::ScissoredAway { .. }),
-        "expected ScissoredAway, got {error:?}"
-    );
+    assert_eq!(clip(rect, tight_scissor()), crate::targets::PrimitiveClip::Empty);
 }
 
-/// **The refusal fires on EITHER axis alone, not only on both.**
-///
-/// The two degenerate cases above are empty on X *and* Y, so a check
-/// that consulted only one axis would pass them both -- exactly the
-/// coincident-fixture trap. These two cases are empty on one axis while
-/// the other still has a healthy span, so each one fails if its axis is
-/// dropped from the emptiness test.
 #[test]
-fn an_extent_empty_on_only_the_x_axis_is_still_refused() {
-    // X: rect 0..8 vs scissor first column 10 -> empty.
-    // Y: rect 0..64 vs scissor rows 5..50 -> 45 rows survive.
+fn an_extent_empty_on_only_the_x_axis_clips_empty() {
     let rect = draw(0, 0, 8, 64, 8, 64);
-    let error = clip(rect, tight_scissor()).expect_err("an empty X span admits nothing");
-    assert!(
-        matches!(error, TexrectExecutionError::ScissoredAway { .. }),
-        "expected ScissoredAway, got {error:?}"
-    );
+    assert_eq!(clip(rect, tight_scissor()), crate::targets::PrimitiveClip::Empty);
 }
 
 #[test]
-fn an_extent_empty_on_only_the_y_axis_is_still_refused() {
-    // Y: rect 0..4 vs scissor first row 5 -> empty.
-    // X: rect 0..64 vs scissor columns 10..60 -> 50 columns survive.
+fn an_extent_empty_on_only_the_y_axis_clips_empty() {
     let rect = draw(0, 0, 64, 4, 64, 4);
-    let error = clip(rect, tight_scissor()).expect_err("an empty Y span admits nothing");
-    assert!(
-        matches!(error, TexrectExecutionError::ScissoredAway { .. }),
-        "expected ScissoredAway, got {error:?}"
-    );
+    assert_eq!(clip(rect, tight_scissor()), crate::targets::PrimitiveClip::Empty);
 }
 
-/// A reversed scissor -- `lrx < ulx` -- is likewise refused rather than
-/// producing a backwards span. The RDP latches whatever four values
-/// arrive (`rdp_set_scissor` performs no ordering check at
-/// `rasterizer.c:2779-2784`), so the degeneracy has to be caught at
-/// clip time, which is where this catches it.
 #[test]
-fn a_reversed_scissor_is_refused_rather_than_producing_a_backwards_span() {
+fn a_reversed_scissor_clips_empty() {
     let rect = draw(0, 0, 64, 64, 64, 64);
     let reversed = RdpScissorRect::from_wire_quarter_pixels(0, 200, 200, 40, 40);
-    let error = clip(rect, reversed).expect_err("a reversed rect admits nothing");
-    assert!(
-        matches!(error, TexrectExecutionError::ScissoredAway { .. }),
-        "expected ScissoredAway, got {error:?}"
-    );
+    assert_eq!(clip(rect, reversed), crate::targets::PrimitiveClip::Empty);
 }
 
-/// A rectangle entirely past the colour target's end is refused too --
-/// the target bound is a real invariant even though the scissor is not
-/// the thing rejecting it. fn64's target is a sized buffer, and a write
-/// past it is a defect rather than content.
 #[test]
-fn a_rectangle_entirely_past_the_target_extent_is_refused_by_name() {
+fn a_rectangle_entirely_past_the_target_extent_clips_empty() {
     let rect = draw(80, 80, 96, 96, 16, 16);
-    let error = clip(rect, loose_scissor()).expect_err("nothing survives the target bound");
-    assert!(
-        matches!(error, TexrectExecutionError::ScissoredAway { .. }),
-        "expected ScissoredAway, got {error:?}"
-    );
+    assert_eq!(clip(rect, loose_scissor()), crate::targets::PrimitiveClip::Empty);
 }
 
 /// **The texture ramp must NOT slide when the rectangle is clipped.**
@@ -265,7 +195,7 @@ fn clipping_does_not_move_the_texture_coordinate_ramp() {
     // 64 pixels wide, S running 0..64 in S10.5 raw units: one raw unit
     // per pixel, so `s_at(n) == n` exactly.
     let rect = draw(0, 0, 64, 64, 64, 64);
-    let clipped = clip(rect, tight_scissor()).unwrap();
+    let clipped = clip(rect, tight_scissor()).expect_visible("clipped rect visible");
     let first = clipped.columns().start;
     assert_eq!(first, 10, "the tight scissor's own first column");
     // Sampled at the clipped offset, which is the offset from the
@@ -288,7 +218,7 @@ fn the_scissor_mode_field_round_trips_and_does_not_change_the_clip() {
     let interlaced = RdpScissorRect::from_wire_quarter_pixels(3, 40, 20, 240, 200);
     assert_eq!(plain.mode(), 0);
     assert_eq!(interlaced.mode(), 3);
-    assert_eq!(clip(rect, plain).unwrap(), clip(rect, interlaced).unwrap());
+    assert_eq!(clip(rect, plain), clip(rect, interlaced));
 }
 
 /// Each of the four coordinates reaches its own axis and end. A clip
@@ -300,7 +230,7 @@ fn each_scissor_coordinate_drives_its_own_axis_and_end() {
     let rect = draw(0, 0, 64, 64, 64, 64);
     // ulx=4q->1, uly=12q->3, lrx=180q->45, lry=100q->25. All distinct.
     let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 4, 12, 180, 100);
-    let clipped = clip(rect, scissor).expect("an asymmetric scissor still draws");
+    let clipped = clip(rect, scissor).expect_visible("an asymmetric scissor still draws");
     assert_eq!(clipped.columns(), 1..45);
     assert_eq!(clipped.rows(), 3..25);
 }

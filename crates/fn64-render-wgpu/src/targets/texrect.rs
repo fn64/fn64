@@ -243,6 +243,7 @@ mod shading;
 
 pub use errors::TexrectExecutionError;
 pub use execute::execute_texture_rectangle;
+pub(crate) use execute::execute_texture_rectangle_owned;
 pub use geometry::{RdpScissorRect, TexrectAxis, TexrectDraw};
 pub use shading::{
     CombinerProgramCycles, TexrectConstantRegister, TexrectShading, TexrectTileBinding,

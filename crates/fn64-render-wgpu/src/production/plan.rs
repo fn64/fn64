@@ -195,6 +195,7 @@ pub(super) struct PlanCollector {
         u8,
         u32,
         bool,
+        Option<ColorImage>,
     )>,
     /// One entry per admitted **flat raw triangle** that declared a
     /// destination write: its declared access span, its index into
@@ -218,6 +219,7 @@ pub(super) struct ScheduledRawTriangle {
     pub(super) span: fn64_render::TriangleAccessSpan,
     pub(super) triangle_index: TriangleIndex,
     pub(super) command_index: u32,
+    pub(super) color_image: Option<ColorImage>,
     pub(super) decoded: Result<crate::raw_dpc::RawTriangle, ScheduledRawTriangleDecodeError>,
 }
 
@@ -402,7 +404,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                     && self
                         .texrect_commands
                         .last()
-                        .is_some_and(|(_, first, _, _, _)| *first + 1 == triangle_index);
+                        .is_some_and(|(_, first, _, _, _, _)| *first + 1 == triangle_index);
                 self.triangle_commands.push(if second_half {
                     *self
                         .triangle_commands
@@ -445,6 +447,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                             span,
                             triangle_index: TriangleIndex::new(triangle_index),
                             command_index,
+                            color_image: self.draw.color_image,
                             decoded,
                         });
                     }
@@ -453,7 +456,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                     let previous_was_first_half = self
                         .texrect_commands
                         .last()
-                        .is_some_and(|(_, first, _, _, _)| *first + 1 == triangle_index);
+                        .is_some_and(|(_, first, _, _, _, _)| *first + 1 == triangle_index);
                     if !previous_was_first_half {
                         // The tile index is wire word 1 bits 26:24, the
                         // same field `texrect_words_in_target` writes and
@@ -472,6 +475,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                             raw_words
                                 .first()
                                 .is_some_and(|word| ((word >> 24) & 0x3f) == 0x25),
+                            self.draw.color_image,
                         ));
                     }
                 }
