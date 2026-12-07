@@ -17,6 +17,7 @@ wgpu-renderer = ["dep:egui-wgpu", "dep:wgpu"]
 [dependencies]
 egui = "0.36"
 egui-wgpu = { version = "0.36", optional = true }
+sha2 = "0.10"
 # Pinned identically to fn64-render-wgpu and fn64-shell so the workspace
 # resolves one unified wgpu/naga/objc2 tree.
 wgpu = { version = "=30.0.0", default-features = false, features = ["dx12", "metal", "vulkan", "vulkan-portability", "wgsl"], optional = true }

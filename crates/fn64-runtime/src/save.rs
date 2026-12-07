@@ -256,6 +256,12 @@ pub trait SaveStorage {
         let filler = vec![0xFFu8; len];
         self.write_from(offset, &filler);
     }
+
+    /// Flush and synchronize durable backing storage on quit or relaunch.
+    /// In-memory stores are a clean no-op; file-backed stores sync to disk.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// In-memory `SaveStorage` -- what this crate's own tests use, and a valid
@@ -329,8 +335,11 @@ impl FileSaveStorage {
     /// Open (or create) `path` as a save file of exactly `len` bytes. If the
     /// file is new or shorter than `len`, it is extended with the real
     /// hardware erased-state fill (`0xFF`) -- never zero-filled, matching
-    /// `InMemorySaveStorage::new`'s same reasoning.
+    /// `InMemorySaveStorage::new`'s same reasoning. An existing file larger
+    /// than `len` is rejected loudly so a mismatched save device (e.g. a
+    /// 32 KiB SRAM file opened as 512 B EEPROM) can never be misread silently.
     pub fn open(path: &std::path::Path, len: usize) -> std::io::Result<Self> {
+        let existed = path.try_exists().unwrap_or(true);
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -339,11 +348,28 @@ impl FileSaveStorage {
             .open(path)?;
 
         let current_len = file.metadata()?.len() as usize;
+        if current_len > len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "save file {} is {current_len} bytes, larger than device size {len} bytes",
+                    path.display()
+                ),
+            ));
+        }
         if current_len < len {
             file.seek(SeekFrom::End(0))?;
             let pad = vec![0xFFu8; len - current_len];
             file.write_all(&pad)?;
             file.flush()?;
+            file.sync_data()?;
+        }
+        if !existed {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
         }
 
         Ok(FileSaveStorage { file, len })
@@ -393,6 +419,11 @@ impl SaveStorage for FileSaveStorage {
         self.file
             .flush()
             .expect("FileSaveStorage::write_from: flush failed -- save file I/O error");
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()?;
+        self.file.sync_data()
     }
 }
 
@@ -606,6 +637,7 @@ mod tests {
             let mut storage = FileSaveStorage::open_for_device(&path, SaveType::Eeprom4k).unwrap();
             let data = [9, 8, 7, 6, 5, 4, 3, 2];
             eeprom_write_block(&mut storage, 1, &data);
+            storage.flush().expect("file-backed save storage flushes cleanly");
         }
 
         {
@@ -691,6 +723,27 @@ mod tests {
                 Mbc3BatteryMetadataError::ChecksumMismatch
             ))
         ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_backed_storage_rejects_oversized_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "fn64_oversized_save_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sram_as_eeprom.sav");
+        std::fs::write(&path, vec![0xAA; SaveType::SramBanked.byte_len()]).unwrap();
+        let err = match FileSaveStorage::open_for_device(&path, SaveType::Eeprom4k) {
+            Ok(_) => panic!("opening a 32 KiB SRAM file as 4k EEPROM must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

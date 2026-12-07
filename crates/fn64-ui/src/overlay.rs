@@ -281,6 +281,7 @@ impl Overlay {
                     ctx,
                     &snapshot.input,
                     &snapshot.video,
+                    snapshot.title_settings,
                     &mut tab,
                     &mut capture,
                     &mut reset_armed,
@@ -503,6 +504,7 @@ fn draw_ui(
     ctx: &egui::Context,
     input: &InputSnapshot<'_>,
     video: &VideoSnapshot<'_>,
+    title_settings: &[crate::settings::TitleSettingEntry<'_>],
     tab: &mut Tab,
     capture: &mut Option<Capture>,
     reset_armed: &mut bool,
@@ -574,7 +576,7 @@ fn draw_ui(
                     egui::ScrollArea::vertical()
                         .max_height(body_max_height)
                         .show(ui, |ui| {
-                            draw_video_tab(ui, video, commands);
+                            draw_video_tab(ui, video, title_settings, commands);
                         });
                 }
                 Tab::Audio => draw_audio_tab(ui),
@@ -753,7 +755,12 @@ fn resolution_selector(
     }
 }
 
-fn draw_video_tab(ui: &mut egui::Ui, video: &VideoSnapshot<'_>, commands: &mut Vec<UiCommand>) {
+fn draw_video_tab(
+    ui: &mut egui::Ui,
+    video: &VideoSnapshot<'_>,
+    title_settings: &[crate::settings::TitleSettingEntry<'_>],
+    commands: &mut Vec<UiCommand>,
+) {
     ui.label(RichText::new("DISPLAY").color(MUTED).small().strong());
     let mut hud = video.hud_visible;
     if ui
@@ -762,15 +769,18 @@ fn draw_video_tab(ui: &mut egui::Ui, video: &VideoSnapshot<'_>, commands: &mut V
     {
         commands.push(UiCommand::SetHudVisible(hud));
     }
+    let title_owns_camera = title_settings.iter().any(|entry| entry.decl.key == "camera");
     if let Some(id) = video.widescreen_profile_id {
-        camera_selector(ui, video, id, commands);
-        ui.label(
-            RichText::new(
-                "Widescreen expands the match camera horizontally. Menus keep their original framing.",
-            )
-            .color(MUTED)
-            .small(),
-        );
+        if !title_owns_camera {
+            camera_selector(ui, video, id, commands);
+            ui.label(
+                RichText::new(
+                    "Widescreen expands the match camera horizontally. Menus keep their original framing.",
+                )
+                .color(MUTED)
+                .small(),
+            );
+        }
         if video.geometry_supported {
             resolution_selector(ui, video, id, "3D resolution", commands);
         }
@@ -819,24 +829,124 @@ fn draw_video_tab(ui: &mut egui::Ui, video: &VideoSnapshot<'_>, commands: &mut V
     );
 
     ui.add_space(8.0);
-    if video.widescreen_profile_id.is_some() {
-        return;
+    if video.widescreen_profile_id.is_none() {
+        let mut zoom_fill = video.zoom_fill;
+        if ui
+            .checkbox(&mut zoom_fill, "Stretch image to fill window")
+            .changed()
+        {
+            commands.push(UiCommand::SetZoomFill(zoom_fill));
+        }
+        ui.label(
+            RichText::new(
+                "Off preserves the original 4:3 picture. Stretch changes the shape of the picture. \
+                 The game camera keeps the same field of view.",
+            )
+            .color(MUTED)
+            .small(),
+        );
     }
-    let mut zoom_fill = video.zoom_fill;
-    if ui
-        .checkbox(&mut zoom_fill, "Stretch image to fill window")
-        .changed()
-    {
-        commands.push(UiCommand::SetZoomFill(zoom_fill));
+
+    if !title_settings.is_empty() {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(RichText::new("TITLE SETTINGS").color(MUTED).small().strong());
+        draw_title_settings(ui, title_settings, commands);
     }
-    ui.label(
-        RichText::new(
-            "Off preserves the original 4:3 picture. Stretch changes the shape of the picture. \
-             The game camera keeps the same field of view.",
-        )
-        .color(MUTED)
-        .small(),
-    );
+}
+
+fn draw_title_settings(
+    ui: &mut egui::Ui,
+    entries: &[crate::settings::TitleSettingEntry<'_>],
+    commands: &mut Vec<UiCommand>,
+) {
+    use crate::settings::{SettingKind, SettingScope, SettingValue};
+    for entry in entries {
+        let decl = entry.decl;
+        ui.add_space(4.0);
+        let draw_badges = |ui: &mut egui::Ui| {
+            if decl.scope == SettingScope::Simulation {
+                ui.label(RichText::new("SYNCED").color(C_YELLOW).small().strong());
+            }
+            if decl.requires_restart {
+                ui.label(RichText::new("RESTART").color(START_RED).small().strong());
+            }
+        };
+        match (decl.kind, &entry.value) {
+            (SettingKind::Bool, SettingValue::Bool(current)) => {
+                let mut val = *current;
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut val, decl.label).changed() {
+                        commands.push(UiCommand::SetTitleSetting {
+                            key: decl.key.to_owned(),
+                            value: SettingValue::Bool(val),
+                        });
+                    }
+                    draw_badges(ui);
+                });
+            }
+            (SettingKind::Enum { variants }, SettingValue::Enum(current)) => {
+                ui.horizontal(|ui| {
+                    ui.label(decl.label);
+                    draw_badges(ui);
+                    let mut selected = current.as_str();
+                    for &(variant_key, variant_label) in variants {
+                        if ui
+                            .selectable_value(&mut selected, variant_key, variant_label)
+                            .changed()
+                        {
+                            commands.push(UiCommand::SetTitleSetting {
+                                key: decl.key.to_owned(),
+                                value: SettingValue::Enum(variant_key.to_owned()),
+                            });
+                        }
+                    }
+                });
+            }
+            (SettingKind::IntRange { min, max, suffix }, SettingValue::Int(current)) => {
+                ui.horizontal(|ui| {
+                    ui.label(decl.label);
+                    draw_badges(ui);
+                    let mut val = *current;
+                    let slider = if suffix.is_empty() {
+                        egui::Slider::new(&mut val, min..=max)
+                    } else {
+                        egui::Slider::new(&mut val, min..=max).suffix(suffix)
+                    };
+                    if ui.add(slider).changed() {
+                        commands.push(UiCommand::SetTitleSetting {
+                            key: decl.key.to_owned(),
+                            value: SettingValue::Int(val),
+                        });
+                    }
+                });
+            }
+            (SettingKind::FloatRange { min, max, decimals }, SettingValue::Float(current)) => {
+                ui.horizontal(|ui| {
+                    ui.label(decl.label);
+                    draw_badges(ui);
+                    let mut val = *current;
+                    if ui
+                        .add(egui::Slider::new(&mut val, min..=max).fixed_decimals(decimals))
+                        .changed()
+                    {
+                        commands.push(UiCommand::SetTitleSetting {
+                            key: decl.key.to_owned(),
+                            value: SettingValue::Float(val),
+                        });
+                    }
+                });
+            }
+            (kind, value) => unreachable!(
+                "SettingDecl `{}` kind {:?} mismatched rendered value {:?}",
+                decl.key, kind, value
+            ),
+        }
+        if !decl.description.is_empty() {
+            ui.label(RichText::new(decl.description).color(MUTED).small());
+        }
+    }
 }
 
 fn draw_audio_tab(ui: &mut egui::Ui) {
@@ -1099,6 +1209,7 @@ mod tests {
                 ..Default::default()
             },
             hud: Some(&readout),
+            title_settings: &[],
         };
         let mut first = overlay.run_frame((640, 480), 1.0, &snapshot);
         first.full_output.textures_delta.clear();
@@ -1152,6 +1263,7 @@ mod tests {
                     input: InputSnapshot::default(),
                     video: *video,
                     hud: None,
+                    title_settings: &[],
                 };
                 let mut frame = overlay.run_frame((640, 480), 1.0, &snapshot);
                 frame.full_output.textures_delta.clear();
@@ -1261,6 +1373,49 @@ mod tests {
         assert!(
             !overlay.wants_keyboard_input(),
             "settings panel without a focused text field must not claim keyboard input"
+        );
+    }
+
+    #[test]
+    fn declarative_title_settings_render_and_emit_typed_commands() {
+        use crate::settings::{SettingDecl, SettingDefault, SettingKind, SettingScope, SettingStore, SettingValue};
+        const DECLS: &[SettingDecl] = &[SettingDecl {
+            key: "extended-draw",
+            label: "Extended draw distance",
+            description: "Increases guest frustum distance.",
+            scope: SettingScope::Simulation,
+            requires_restart: false,
+            kind: SettingKind::Bool,
+            default: SettingDefault::Bool(false),
+        }];
+        let store = SettingStore::new();
+        let entries = store.entries(DECLS);
+
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        overlay.select_tab(Tab::Video);
+        let snapshot = UiSnapshot {
+            title_settings: &entries,
+            ..UiSnapshot::default()
+        };
+        let mut first = overlay.run_frame((640, 640), 1.0, &snapshot);
+        first.full_output.textures_delta.clear();
+        let mut layout = overlay.run_frame((640, 640), 1.0, &snapshot);
+        layout.full_output.textures_delta.clear();
+
+        let toggle =
+            label_center(&layout.full_output, "Extended draw distance").expect("title bool widget");
+        for ev in click(toggle) {
+            overlay.push_event(ev);
+        }
+        let mut after = overlay.run_frame((640, 640), 1.0, &snapshot);
+        after.full_output.textures_delta.clear();
+        assert_eq!(
+            after.commands,
+            vec![UiCommand::SetTitleSetting {
+                key: "extended-draw".into(),
+                value: SettingValue::Bool(true),
+            }]
         );
     }
 }

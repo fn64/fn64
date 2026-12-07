@@ -1,0 +1,139 @@
+//! Profile directory isolation (`--profile-dir <DIR>`).
+//!
+//! When `--profile-dir <DIR>` is supplied, every mutable per-user file
+//! (`fn64.toml`, `video.toml`, `input.toml`, saves, and cached ROMs) lives
+//! strictly under `<DIR>`, never reading or modifying the host user's default
+//! config/data directories. This isolates multi-process netplay tests and
+//! parallel QA runs on one machine.
+
+use std::path::{Path, PathBuf};
+
+/// Resolved directories for one fn64 user profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfilePaths {
+    /// True when constructed from an explicit `--profile-dir`.
+    isolated: bool,
+    config_dir: Option<PathBuf>,
+    saves_dir: PathBuf,
+    roms_dir: PathBuf,
+}
+
+impl ProfilePaths {
+    /// Resolve paths for the live process. When `profile_dir` is `Some(dir)`,
+    /// all config, save, and ROM storage is isolated strictly inside `dir`.
+    pub fn resolve(profile_dir: Option<&Path>) -> Self {
+        Self::resolve_with_platform_dirs(profile_dir, dirs::config_dir(), dirs::data_dir())
+    }
+
+    /// Pure constructor taking platform dirs explicitly so tests never touch
+    /// the developer's home directory.
+    pub fn resolve_with_platform_dirs(
+        profile_dir: Option<&Path>,
+        platform_config_dir: Option<PathBuf>,
+        platform_data_dir: Option<PathBuf>,
+    ) -> Self {
+        if let Some(root) = profile_dir {
+            return Self {
+                isolated: true,
+                config_dir: Some(root.join("config")),
+                saves_dir: root.join("saves"),
+                roms_dir: root.join("roms"),
+            };
+        }
+        let config_dir = platform_config_dir.map(|d| d.join("fn64"));
+        let data_root = platform_data_dir
+            .map(|d| d.join("fn64"))
+            .unwrap_or_else(|| PathBuf::from(".fn64"));
+        Self {
+            isolated: false,
+            config_dir,
+            saves_dir: data_root.join("saves"),
+            roms_dir: data_root.join("roms"),
+        }
+    }
+
+    pub fn is_isolated(&self) -> bool {
+        self.isolated
+    }
+
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.config_dir.as_deref()
+    }
+
+    pub fn fn64_toml_path(&self) -> Option<PathBuf> {
+        Some(self.config_dir.as_ref()?.join("fn64.toml"))
+    }
+
+    pub fn video_toml_path(&self) -> Option<PathBuf> {
+        Some(self.config_dir.as_ref()?.join("video.toml"))
+    }
+
+    pub fn input_toml_path(&self) -> Option<PathBuf> {
+        Some(self.config_dir.as_ref()?.join("input.toml"))
+    }
+
+    pub fn saves_dir(&self) -> &Path {
+        &self.saves_dir
+    }
+
+    pub fn roms_dir(&self) -> &Path {
+        &self.roms_dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_dir_isolates_config_saves_and_roms_from_platform_dirs() {
+        let paths = ProfilePaths::resolve_with_platform_dirs(
+            Some(Path::new("/tmp/peer-a")),
+            Some(PathBuf::from("/Users/dev/Library/Application Support")),
+            Some(PathBuf::from("/Users/dev/Library/Application Support")),
+        );
+        assert!(paths.is_isolated());
+        assert_eq!(paths.config_dir(), Some(Path::new("/tmp/peer-a/config")));
+        assert_eq!(
+            paths.fn64_toml_path(),
+            Some(PathBuf::from("/tmp/peer-a/config/fn64.toml"))
+        );
+        assert_eq!(
+            paths.video_toml_path(),
+            Some(PathBuf::from("/tmp/peer-a/config/video.toml"))
+        );
+        assert_eq!(
+            paths.input_toml_path(),
+            Some(PathBuf::from("/tmp/peer-a/config/input.toml"))
+        );
+        assert_eq!(paths.saves_dir(), Path::new("/tmp/peer-a/saves"));
+        assert_eq!(paths.roms_dir(), Path::new("/tmp/peer-a/roms"));
+    }
+
+    #[test]
+    fn default_profile_uses_platform_config_and_data_dirs_with_relative_fallback() {
+        let std_paths = ProfilePaths::resolve_with_platform_dirs(
+            None,
+            Some(PathBuf::from("/home/p/.config")),
+            Some(PathBuf::from("/home/p/.local/share")),
+        );
+        assert!(!std_paths.is_isolated());
+        assert_eq!(
+            std_paths.config_dir(),
+            Some(Path::new("/home/p/.config/fn64"))
+        );
+        assert_eq!(
+            std_paths.saves_dir(),
+            Path::new("/home/p/.local/share/fn64/saves")
+        );
+        assert_eq!(
+            std_paths.roms_dir(),
+            Path::new("/home/p/.local/share/fn64/roms")
+        );
+
+        let headless = ProfilePaths::resolve_with_platform_dirs(None, None, None);
+        assert_eq!(headless.config_dir(), None);
+        assert_eq!(headless.saves_dir(), Path::new(".fn64/saves"));
+        assert_eq!(headless.roms_dir(), Path::new(".fn64/roms"));
+    }
+}

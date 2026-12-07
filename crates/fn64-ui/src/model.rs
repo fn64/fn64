@@ -278,6 +278,8 @@ pub struct UiSnapshot<'a> {
     pub input: InputSnapshot<'a>,
     pub video: VideoSnapshot<'a>,
     pub hud: Option<&'a HudReadout>,
+    /// Declarative title-owned settings rendered generically in the Video tab.
+    pub title_settings: &'a [crate::settings::TitleSettingEntry<'a>],
 }
 
 /// Typed player-initiated commands returned by [`crate::Overlay::run_frame`].
@@ -308,6 +310,11 @@ pub enum UiCommand {
     SetDisplayFilter(DisplayFilter),
     SetOverscan(u32),
     SetZoomFill(bool),
+    /// Update one declarative title setting declared via [`crate::SettingDecl`].
+    SetTitleSetting {
+        key: String,
+        value: crate::settings::SettingValue,
+    },
     CloseOverlay,
 }
 

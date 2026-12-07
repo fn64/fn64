@@ -264,6 +264,7 @@ impl ApplicationHandler for Demo {
                         // backend and no pump, so it has no stack to report
                         // and no framerate that would mean anything.
                         None,
+                        None,
                         frame_presenter,
                     )
                 } else {
@@ -377,7 +378,8 @@ pub fn run(knobs: &crate::cli::Knobs) {
             overlay
         },
         config: if knobs.settings {
-            InputConfig::load()
+            let profile = knobs.profile_paths();
+            InputConfig::load_in(profile.is_isolated().then(|| profile.config_dir()).flatten())
         } else {
             InputConfig {
                 persist: false,
@@ -385,7 +387,11 @@ pub fn run(knobs: &crate::cli::Knobs) {
             }
         },
         video: if knobs.settings {
-            let mut video = crate::video_config::VideoConfig::load(None);
+            let profile = knobs.profile_paths();
+            let mut video = crate::video_config::VideoConfig::load_in(
+                profile.is_isolated().then(|| profile.config_dir()).flatten(),
+                None,
+            );
             video.hud_override = knobs.video.hud;
             video
         } else {

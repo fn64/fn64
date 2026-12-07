@@ -195,6 +195,10 @@ pub struct VideoConfig {
     /// in-memory copy (e.g. the `--demo` throwaway), not of the user's file.
     #[serde(skip, default = "persist_default")]
     pub persist: bool,
+    /// Optional explicit config directory (e.g. from `--profile-dir`), isolating
+    /// `video.toml` reads and writes from the host platform's default directory.
+    #[serde(skip)]
+    pub config_dir_override: Option<std::path::PathBuf>,
 }
 
 fn persist_default() -> bool {
@@ -222,6 +226,7 @@ impl Default for VideoConfig {
             anti_aliasing_override: None,
             field_camera: CameraAspect::Original,
             persist: true,
+            config_dir_override: None,
         }
     }
 }
@@ -318,21 +323,109 @@ impl VideoConfig {
         }
     }
 
-    /// `~/.config/fn64/video.toml` (platform equivalent via `dirs`).
-    pub fn path() -> Option<std::path::PathBuf> {
-        Some(dirs::config_dir()?.join("fn64").join("video.toml"))
+    /// `~/.config/fn64/fn64.toml` (platform equivalent via `dirs`).
+    pub fn config_dir() -> Option<std::path::PathBuf> {
+        Some(dirs::config_dir()?.join("fn64"))
     }
 
-    /// Load the saved config, then apply `overscan_override` if the resolved
-    /// configuration supplied one. Never fatal: a missing file is first-run,
-    /// and a malformed one is logged and replaced by defaults in memory.
+    /// Legacy `~/.config/fn64/video.toml` path (used only as read fallback when
+    /// `fn64.toml` does not yet exist).
+    pub fn path() -> Option<std::path::PathBuf> {
+        Some(Self::config_dir()?.join("video.toml"))
+    }
+
+    fn effective_config_dir(&self) -> Option<std::path::PathBuf> {
+        match &self.config_dir_override {
+            Some(dir) => Some(dir.clone()),
+            None => Self::config_dir(),
+        }
+    }
+
+    /// Load the saved config from the platform config directory, then apply
+    /// `overscan_override` if the resolved configuration supplied one.
     pub fn load(overscan_override: Option<u32>) -> Self {
-        let mut config = Self::path().map_or_else(Self::default, |path| Self::load_from(&path));
+        Self::load_in(None, overscan_override)
+    }
+
+    /// Load the saved config from `config_dir_override` (if set, e.g. from
+    /// `--profile-dir`) or the platform config directory, pinning future
+    /// [`Self::save`] calls to that exact directory.
+    ///
+    /// Reads `<config_dir>/fn64.toml` when present (the consolidated user
+    /// config), falling back to legacy `<config_dir>/video.toml` only when
+    /// `fn64.toml` does not yet exist.
+    pub fn load_in(
+        config_dir_override: Option<&Path>,
+        overscan_override: Option<u32>,
+    ) -> Self {
+        let dir = match config_dir_override {
+            Some(dir) => Some(dir.to_path_buf()),
+            None => Self::config_dir(),
+        };
+        let mut config = dir.map_or_else(Self::default, |dir| Self::load_from_dir(&dir));
+        config.config_dir_override = config_dir_override.map(Path::to_path_buf);
         if let Some(px) = overscan_override {
             println!("[fn64-shell] overscan={px} overrides the saved value for this session");
             config.saved_overscan = Some(std::mem::replace(&mut config.overscan, px));
         }
         config
+    }
+
+    fn load_from_dir(dir: &Path) -> Self {
+        let unified = dir.join("fn64.toml");
+        if unified.is_file() {
+            match fs::read_to_string(&unified) {
+                Ok(text) => match toml::from_str::<crate::cli::FileConfig>(&text) {
+                    Ok(file) => {
+                        let mut config = Self::default();
+                        if let Some(hud) = file.video.hud {
+                            config.hud = hud;
+                        }
+                        if let Some(overscan) = file.video.overscan {
+                            config.overscan = overscan;
+                        }
+                        if let Some(zoom_fill) = file.video.zoom_fill {
+                            config.zoom_fill = zoom_fill;
+                        }
+                        if let Some(display_filter) = file.video.display_filter {
+                            config.display_filter = display_filter;
+                        }
+                        if let Some(style) = file.video.upscale_style {
+                            config.upscale_style = style;
+                        }
+                        if let Some(filter) = file.video.sprite_filter {
+                            config.sprite_filter = filter;
+                        }
+                        if let Some(aa) = file.video.anti_aliasing {
+                            config.anti_aliasing = aa;
+                        }
+                        for (sha, game) in file.game {
+                            if let Some(cam) = game.camera {
+                                config.game_cameras.insert(sha.clone(), cam);
+                            }
+                            if let Some(res) = game.render_scale {
+                                config.game_resolutions.insert(sha, res);
+                            }
+                        }
+                        println!(
+                            "[fn64-shell] video preferences loaded from {}",
+                            unified.display()
+                        );
+                        return config;
+                    }
+                    Err(error) => eprintln!(
+                        "[fn64-shell] fn64.toml {} is malformed ({error}) -- using default video settings",
+                        unified.display()
+                    ),
+                },
+                Err(error) => eprintln!(
+                    "[fn64-shell] failed to read {}: {error} -- using default video settings",
+                    unified.display()
+                ),
+            }
+            return Self::default();
+        }
+        Self::load_from(&dir.join("video.toml"))
     }
 
     fn load_from(path: &Path) -> Self {
@@ -356,18 +449,21 @@ impl VideoConfig {
         Self::default()
     }
 
-    /// Persist to disk. Failures are logged, never fatal.
+    /// Persist user video preferences into `<config_dir>/fn64.toml`, preserving
+    /// all unrelated sections (`[boot]`, `[audio]`, `[input]`, `[diagnostics]`,
+    /// `[game.<sha>.settings]`). Failures are logged, never fatal.
     pub fn save(&self) {
         if !self.persist {
             return;
         }
-        let Some(path) = Self::path() else {
+        let Some(dir) = self.effective_config_dir() else {
             eprintln!(
                 "[fn64-shell] no config directory on this platform -- video config not saved"
             );
             return;
         };
-        if let Err(e) = write_atomic(&path, &self.saved_toml()) {
+        let path = dir.join("fn64.toml");
+        if let Err(e) = self.save_into_fn64_toml(&path) {
             eprintln!(
                 "[fn64-shell] failed to save video config {}: {e}",
                 path.display()
@@ -375,6 +471,103 @@ impl VideoConfig {
         }
     }
 
+    fn save_into_fn64_toml(&self, path: &Path) -> io::Result<()> {
+        let mut root = match fs::read_to_string(path) {
+            Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing to overwrite malformed {}: {err}", path.display()),
+                )
+            })?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+            Err(err) => return Err(err),
+        };
+
+        let saved_overscan = self.saved_overscan.unwrap_or(self.overscan);
+        let video_table = match root.get_mut("video") {
+            Some(toml::Value::Table(t)) => t,
+            _ => {
+                root.insert("video".into(), toml::Value::Table(toml::Table::new()));
+                match root.get_mut("video") {
+                    Some(toml::Value::Table(t)) => t,
+                    _ => unreachable!(),
+                }
+            }
+        };
+        video_table.insert("hud".into(), toml::Value::Boolean(self.hud));
+        video_table.insert(
+            "overscan".into(),
+            toml::Value::Integer(i64::from(saved_overscan)),
+        );
+        video_table.insert("zoom-fill".into(), toml::Value::Boolean(self.zoom_fill));
+        video_table.insert(
+            "display-filter".into(),
+            toml::Value::try_from(self.display_filter).expect("serialize display_filter"),
+        );
+        video_table.insert(
+            "upscale-style".into(),
+            toml::Value::try_from(self.upscale_style).expect("serialize upscale_style"),
+        );
+        video_table.insert(
+            "sprite-filter".into(),
+            toml::Value::try_from(self.sprite_filter).expect("serialize sprite_filter"),
+        );
+        video_table.insert(
+            "anti-aliasing".into(),
+            toml::Value::try_from(self.anti_aliasing).expect("serialize anti_aliasing"),
+        );
+
+        let has_valid_game_entries = self
+            .game_cameras
+            .keys()
+            .chain(self.game_resolutions.keys())
+            .any(|k| fn64_boot_harness::is_valid_sha256_hex(k));
+        if has_valid_game_entries {
+            let game_table = match root.get_mut("game") {
+                Some(toml::Value::Table(t)) => t,
+                _ => {
+                    root.insert("game".into(), toml::Value::Table(toml::Table::new()));
+                    match root.get_mut("game") {
+                        Some(toml::Value::Table(t)) => t,
+                        _ => unreachable!(),
+                    }
+                }
+            };
+            for (sha, &cam) in &self.game_cameras {
+                if !fn64_boot_harness::is_valid_sha256_hex(sha) {
+                    continue;
+                }
+                let entry = game_table
+                    .entry(sha.clone())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if let toml::Value::Table(t) = entry {
+                    t.insert(
+                        "camera".into(),
+                        toml::Value::try_from(cam).expect("serialize game camera"),
+                    );
+                }
+            }
+            for (sha, &res) in &self.game_resolutions {
+                if !fn64_boot_harness::is_valid_sha256_hex(sha) {
+                    continue;
+                }
+                let entry = game_table
+                    .entry(sha.clone())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if let toml::Value::Table(t) = entry {
+                    t.insert(
+                        "render-scale".into(),
+                        toml::Value::try_from(res).expect("serialize game render-scale"),
+                    );
+                }
+            }
+        }
+
+        let rendered = toml::to_string_pretty(&root).expect("serialize fn64.toml");
+        write_atomic(path, &rendered)
+    }
+
+    #[cfg(test)]
     fn saved_toml(&self) -> String {
         let snapshot;
         let saved = match self.saved_overscan {
@@ -391,13 +584,82 @@ impl VideoConfig {
     }
 }
 
+/// Persist one validated declarative title setting under
+/// `[game.<rom_sha256>.settings]` in `<config_dir>/fn64.toml`.
+pub fn save_title_setting(
+    config_dir: Option<&Path>,
+    rom_sha256: &str,
+    key: &str,
+    value: &fn64_ui::SettingValue,
+) -> io::Result<()> {
+    assert!(
+        fn64_boot_harness::is_valid_sha256_hex(rom_sha256),
+        "save_title_setting: invalid ROM SHA-256 {rom_sha256:?}"
+    );
+    let Some(dir) = config_dir
+        .map(Path::to_path_buf)
+        .or_else(VideoConfig::config_dir)
+    else {
+        return Ok(());
+    };
+    let path = dir.join("fn64.toml");
+    let mut root = match fs::read_to_string(&path) {
+        Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("refusing to overwrite malformed {}: {err}", path.display()),
+            )
+        })?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+        Err(err) => return Err(err),
+    };
+    let game_table = match root.get_mut("game") {
+        Some(toml::Value::Table(t)) => t,
+        _ => {
+            root.insert("game".into(), toml::Value::Table(toml::Table::new()));
+            match root.get_mut("game") {
+                Some(toml::Value::Table(t)) => t,
+                _ => unreachable!(),
+            }
+        }
+    };
+    let per_game = game_table
+        .entry(rom_sha256.to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let toml::Value::Table(per_game_table) = per_game else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected table at [game.{rom_sha256}]"),
+        ));
+    };
+    let settings = per_game_table
+        .entry("settings".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let toml::Value::Table(settings_table) = settings else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected table at [game.{rom_sha256}.settings]"),
+        ));
+    };
+    let toml_val = match value {
+        fn64_ui::SettingValue::Bool(b) => toml::Value::Boolean(*b),
+        fn64_ui::SettingValue::Enum(s) => toml::Value::String(s.clone()),
+        fn64_ui::SettingValue::Int(i) => toml::Value::Integer(*i),
+        fn64_ui::SettingValue::Float(f) => toml::Value::Float(f64::from(*f)),
+    };
+    settings_table.insert(key.to_owned(), toml_val);
+    let rendered = toml::to_string_pretty(&root).expect("serialize fn64.toml");
+    write_atomic(&path, &rendered)
+}
+
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-    fs::create_dir_all(path.parent().expect("config path has a parent"))?;
+    let parent = path.parent().expect("config path has a parent");
+    fs::create_dir_all(parent)?;
     let (temp, mut file) = loop {
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".video.toml.{}.{serial}.tmp", std::process::id()));
+        let temp = path.with_file_name(format!(".fn64.toml.{}.{serial}.tmp", std::process::id()));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => break (temp, file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -411,6 +673,8 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let result = result.and_then(|()| fs::rename(&temp, path));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
+    } else {
+        crate::save_file::sync_dir(parent);
     }
     result
 }
@@ -457,6 +721,7 @@ mod tests {
             sprite_filter_override: None,
             anti_aliasing_override: None,
             persist: true,
+            config_dir_override: None,
         };
         let text = toml::to_string_pretty(&c).expect("serializes");
         let back: VideoConfig = toml::from_str(&text).expect("deserializes");

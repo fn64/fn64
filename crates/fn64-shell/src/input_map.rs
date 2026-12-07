@@ -179,6 +179,10 @@ pub struct InputConfig {
     /// the moment someone dragged the deadzone slider.
     #[serde(skip, default = "crate::input_map::persist_default")]
     pub persist: bool,
+    /// Optional explicit config directory (e.g. from `--profile-dir`), isolating
+    /// `input.toml` reads and writes from the host platform's default directory.
+    #[serde(skip)]
+    pub config_dir_override: Option<std::path::PathBuf>,
 }
 
 /// Configs that come from disk or `default()` persist; only an explicitly
@@ -235,6 +239,7 @@ impl Default for InputConfig {
             gamepad,
             deadzone: 0.15,
             persist: true,
+            config_dir_override: None,
         }
     }
 }
@@ -245,14 +250,32 @@ impl InputConfig {
         Some(dirs::config_dir()?.join("fn64").join("input.toml"))
     }
 
+    fn effective_path(&self) -> Option<std::path::PathBuf> {
+        match &self.config_dir_override {
+            Some(dir) => Some(dir.join("input.toml")),
+            None => Self::path(),
+        }
+    }
+
     /// Load the saved config, or defaults. Never fatal: a missing file is
     /// the common first-run case, a malformed one is logged and replaced by
     /// defaults in memory (the file is only overwritten on the next save).
     pub fn load() -> Self {
-        let Some(path) = Self::path() else {
+        Self::load_in(None)
+    }
+
+    /// Load the saved config from `config_dir_override` (if set, e.g. from
+    /// `--profile-dir`) or the platform config directory, pinning future
+    /// [`Self::save`] calls to that exact directory.
+    pub fn load_in(config_dir_override: Option<&std::path::Path>) -> Self {
+        let path = match config_dir_override {
+            Some(dir) => Some(dir.join("input.toml")),
+            None => Self::path(),
+        };
+        let Some(path) = path else {
             return Self::default();
         };
-        match std::fs::read_to_string(&path) {
+        let mut loaded = match std::fs::read_to_string(&path) {
             Ok(text) => match toml::from_str::<InputConfig>(&text) {
                 Ok(mut config) => {
                     // A hand-edited deadzone outside the slider's range
@@ -271,7 +294,9 @@ impl InputConfig {
                 }
             },
             Err(_) => Self::default(),
-        }
+        };
+        loaded.config_dir_override = config_dir_override.map(std::path::Path::to_path_buf);
+        loaded
     }
 
     /// Persist to disk. Failures are logged, never fatal -- the in-memory
@@ -280,7 +305,7 @@ impl InputConfig {
         if !self.persist {
             return;
         }
-        let Some(path) = Self::path() else {
+        let Some(path) = self.effective_path() else {
             eprintln!(
                 "[fn64-shell] no config directory on this platform -- input config not saved"
             );
@@ -360,8 +385,10 @@ impl InputConfig {
     /// would silently grant it permission to overwrite the user's real file.
     pub fn restore_defaults(&mut self) {
         let persist = self.persist;
+        let config_dir_override = self.config_dir_override.clone();
         *self = Self {
             persist,
+            config_dir_override,
             ..Self::default()
         };
     }

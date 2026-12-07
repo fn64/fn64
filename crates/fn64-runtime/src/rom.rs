@@ -352,6 +352,14 @@ impl<R: RomStorage> PiDma<R> {
         self.save.is_some()
     }
 
+    /// Flush and sync the installed save backing store, if one is attached.
+    pub fn flush_save(&mut self) -> std::io::Result<()> {
+        match self.save.as_deref_mut() {
+            Some(save) => save.flush(),
+            None => Ok(()),
+        }
+    }
+
     /// Installed save-device capacity, used by protocol probes to distinguish
     /// EEPROM types without duplicating ownership of the backing store.
     pub fn save_len(&self) -> Option<usize> {

@@ -497,6 +497,12 @@ pub fn configure_leo_disk(config: LeoDiskConfig) {
     with_host(|host| host.leo_disk = Some(config));
 }
 
+/// Flush and sync the installed save-backing store, if any. Called on clean
+/// shutdown and before process relaunch so writes are durable on disk.
+pub fn flush_save() -> std::io::Result<()> {
+    with_host(|host| host.device_fabric.pi_dma_mut().flush_save())
+}
+
 /// Register the game's save-backing store (SRAM/EEPROM/Flash) the domain-2
 /// PI-DMA path routes to -- `fn64-shell`/the harness supplies an
 /// `InMemorySaveStorage`/`FileSaveStorage` sized for the game's save device

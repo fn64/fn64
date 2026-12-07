@@ -20,6 +20,9 @@ rt64 = ["fn64-render-rt64/rt64"]
 # section bridge only when RECOMPILED_DIR is set (see build.rs). A no-op otherwise, so a
 # content-free workspace build needs no C toolchain invocation.
 cc = "1"
+# Computes normalized ROM and boot-context SHA-256 digests for the compiled-in
+# TitleManifest emitted by build.rs when linking a game.
+sha2 = "0.10"
 
 [dependencies]
 fn64-runtime = { path = "../fn64-runtime" }

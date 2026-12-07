@@ -27,6 +27,7 @@ mod release_program_build_receipt;
 mod release_run_env;
 mod render_evidence;
 mod report_series;
+mod title_manifest;
 mod unsupported_journal;
 
 pub use audio_output::{
@@ -194,6 +195,10 @@ pub use render_evidence::{
 pub use report_series::{
     verify_release_evidence_series, verify_release_report_series, ReportSeriesError,
     VerifiedReportSeries,
+};
+pub use title_manifest::{
+    is_valid_sha256_hex, parse_save_chip, parse_tv_type, sha256_hex, AcceptedRomInput,
+    CartridgeSaveChip, RomTransform, TitleManifest, TitleManifestError,
 };
 pub use unsupported_journal::{
     parse_unsupported_journal, verify_release_report_journal, ParsedUnsupportedJournal,

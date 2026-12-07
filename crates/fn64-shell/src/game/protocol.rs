@@ -10,6 +10,10 @@ pub(super) struct ReadyInfo {
     pub title: String,
     pub icon_rgba: Vec<u8>,
     pub video: VideoConfig,
+    /// Explicit config directory when `--profile-dir` isolates per-user config.
+    pub config_dir_override: Option<PathBuf>,
+    /// Live title plugin + validated declarative setting store, when linked.
+    pub title_settings: Option<crate::title::TitleSettingsState>,
     pub active_renderer: &'static str,
     pub screenshot_dir: PathBuf,
     pub census_armed: bool,

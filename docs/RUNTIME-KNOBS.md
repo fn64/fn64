@@ -87,7 +87,7 @@
 | fn64-audio | `FN64_DUMP_AUDIO_OUTPUT_STREAM_PCM` | `crates/fn64-audio/src/lib.rs` | 1 | runtime | diagnostic | One-shot PCM dump path for audio output stream. |
 | fn64-audio | `FN64_DUMP_AUDIO_OUTPUT_STREAM_SECONDS` | `crates/fn64-audio/src/lib.rs` | 2 | runtime | diagnostic | Duration in seconds for the audio-output-stream dump. |
 | fn64-audio | `FN64_DUMP_AUDIO_STREAM_ARM_ON_NONZERO` | `crates/fn64-audio/src/lib.rs` | 1 | runtime | diagnostic | Arms the audio-stream dump only once a nonzero sample is seen. |
-| fn64-boot-harness | `FN64_BOOT_CONTEXT` | `crates/fn64-boot-harness/src/generated_runner_build/build.rs` | 8 | unknown | user | Names the boot-context/title being run; a normal harness invocation sets this to select which game boots. |
+| fn64-boot-harness | `FN64_BOOT_CONTEXT` | `crates/fn64-boot-harness/src/generated_runner_build/build.rs` | 7 | unknown | user | Names the boot-context/title being run; a normal harness invocation sets this to select which game boots. |
 | fn64-boot-harness | `FN64_BUILD_CARGO_CANONICAL_PATH` | `crates/fn64-boot-harness/src/platform_certification.rs` | 1 | build-time | build-time | Platform-certification provenance: canonicalized cargo path, read only via env!() -- baked into the binary at compile time, never a runtime knob. |
 | fn64-boot-harness | `FN64_BUILD_CARGO_PATH` | `crates/fn64-boot-harness/src/platform_certification.rs` | 1 | build-time | build-time | Platform-certification provenance: raw cargo path, read only via env!() -- baked into the binary at compile time, never a runtime knob. |
 | fn64-boot-harness | `FN64_BUILD_CARGO_SHA256` | `crates/fn64-boot-harness/src/generated_runner_build/build.rs` | 4 | build-time | build-time | Platform-certification provenance: cargo binary content hash, read only via env!() -- baked into the binary at compile time, never a runtime knob. |
@@ -279,10 +279,10 @@
 | fn64-shell | `FN64_FRAME_TRIP` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Named frame-trip capture toggle, paired with FN64_FRAME_TRIP_FRAMES. |
 | fn64-shell | `FN64_FRAME_TRIP_FRAMES` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Frame count/range for the frame-trip capture. |
 | fn64-shell | `FN64_FXAA_SAMPLES` | `crates/fn64-shell/src/zoom_fill.rs` | 4 | runtime | test-only | Comma-separated in.ppm:out.ppm pairs for fn64-shell's ignored zoom_fill::tests::fxaa_export_samples, which presents each field 1:1 through the real FXAA pass and prints warm present timings. Unset: the test exports nothing. |
-| fn64-shell | `FN64_HUD` | `crates/fn64-shell/src/cli.rs` | 10 | unknown | user | Toggles the on-screen HUD overlay; a normal player-facing display setting. |
+| fn64-shell | `FN64_HUD` | `crates/fn64-shell/src/cli.rs` | 11 | unknown | user | Toggles the on-screen HUD overlay; a normal player-facing display setting. |
 | fn64-shell | `FN64_INPUT_PROBE` | `crates/fn64-shell/src/cli.rs` | 7 | unknown | diagnostic | Probes controller input delivery. |
 | fn64-shell | `FN64_NO_AUDIO` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | user | Disables audio output; a normal player-facing runtime setting. |
-| fn64-shell | `FN64_OVERSCAN` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | user | Controls display overscan/safe-area cropping; a normal player-facing display setting. |
+| fn64-shell | `FN64_OVERSCAN` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | user | Controls display overscan/safe-area cropping; a normal player-facing display setting. |
 | fn64-shell | `FN64_PRESENTATION_TRACE` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 3 | unknown | diagnostic | Enables presentation-timing trace output. |
 | fn64-shell | `FN64_PRESENTATION_TRACE_ID` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Filters the presentation trace to one identifier. |
 | fn64-shell | `FN64_PRESENT_CACHE` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | A/B control for the present-frame cache. |
@@ -291,7 +291,7 @@
 | fn64-shell | `FN64_PUMP_CENSUS_SEQUENCE` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Per-sequence breakdown for the pump census. |
 | fn64-shell | `FN64_PUMP_CENSUS_WARMUP` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Warmup pump count before the pump census starts counting. |
 | fn64-shell | `FN64_RESIDENT_SECTIONS` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | user | Overrides the always-resident section count for a title; documented example override for games whose resident layout differs from the OoT/NWXE defaults. |
-| fn64-shell | `FN64_SCREENSHOT_DIR` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | user | Output directory for shell screenshots; a normal player-facing setting. |
+| fn64-shell | `FN64_SCREENSHOT_DIR` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | user | Output directory for shell screenshots; a normal player-facing setting. |
 | fn64-shell | `FN64_SHELL_BUILD_ROM` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the ROM path baked into a shell binary at compile time; set by a packager building a fixed-ROM shell, never read at runtime. |
 | fn64-shell | `FN64_SHELL_GAME_SOURCE` | `crates/fn64-shell/src/stack.rs` | 1 | build-time | build-time | option_env! pinning the game-source label baked into a shell binary at compile time; set by a packager building a fixed-game shell, never read at runtime. |
 | fn64-shell | `FN64_WM2000_CAPTURE_DIR` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | diagnostic | Capture the original NWXE ROM's scripted match fields offscreen with in-memory saves. scripts/capture-wm2000-widescreen.py drives and checks the paired runs. |

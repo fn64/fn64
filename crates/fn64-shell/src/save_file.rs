@@ -1,43 +1,46 @@
-//! Where a ROM's save file lives.
+//! Where a ROM's save file lives: SHA-256 keyed with one-time legacy migration.
 //!
-//! Pure path derivation, split from `main.rs`'s `save_storage_for_rom`, which
-//! keeps the I/O (creating the directory, opening the file, and falling back
-//! to an in-memory store when either fails). Deciding the path and trying to
-//! open it are different jobs, and only the first can be tested without a
-//! filesystem.
-//!
-//! The path is `<data_dir>/fn64/saves/<rom-file-stem>.sav`. `dirs::data_dir()`
-//! is the same platform-data-dir crate `InputConfig` already uses for its
-//! config file (see input_map.rs); saves use `data_dir` rather than
-//! `config_dir` because a save is user data, not configuration.
-//!
-//! This never fails. It only picks where the caller will *try* to open a
-//! file; the caller is what actually falls further back if that path cannot
-//! be opened.
+//! Saves live at `<saves_dir>/<normalized_rom_sha256>.sav` so renaming,
+//! relinking, or importing a ROM through an archive never silently abandons a
+//! player's save file (Opus F5). On first boot after upgrading from older
+//! `<stem>.sav` files, [`prepare_save_path`] performs a one-time atomic
+//! no-clobber migration from `<saves_dir>/<stem>.sav` to
+//! `<saves_dir>/<sha256>.sav`.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fn64_boot_harness::CartridgeSaveChip;
+
+/// Size of the legacy hard-coded 256 Kbit banked SRAM save file (32 KiB).
+const LEGACY_SRAM_BYTES: u64 = 32 * 1024;
 
 /// The saves directory: `<data_dir>/fn64/saves`, or `.fn64/saves` under the
 /// current directory when the platform reports no data dir (an unusual or
 /// headless host).
-///
-/// `data_dir` is taken as an argument rather than read from `dirs` so the
-/// fallback is reachable from a test: the real caller passes
-/// `dirs::data_dir()`.
-pub fn saves_dir(data_dir: Option<std::path::PathBuf>) -> std::path::PathBuf {
+pub fn saves_dir(data_dir: Option<PathBuf>) -> PathBuf {
     data_dir
         .map(|dir| dir.join("fn64").join("saves"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".fn64").join("saves"))
+        .unwrap_or_else(|| PathBuf::from(".fn64").join("saves"))
 }
 
-/// Per-ROM save file path: `<saves_dir>/<rom-file-stem>.sav`.
+/// Canonical SHA-keyed save file path: `<saves_dir>/<sha256>.sav`.
 ///
-/// A ROM path with no usable file stem (a bare `/`, or a path ending in
-/// `..`) yields `rom.sav` rather than an empty or malformed name -- the point
-/// is that this function always returns *some* openable-looking path, and
-/// lets the caller's open decide the outcome.
-pub fn save_path_for_rom(
-    saves_dir: &std::path::Path,
-    rom_path: &std::path::Path,
-) -> std::path::PathBuf {
+/// Panics loudly if `rom_sha256` is not 64 lowercase ASCII hex digits, so a
+/// corrupted or unvalidated identifier can never write to an arbitrary path.
+pub fn save_path_for_sha(saves_dir: &Path, rom_sha256: &str) -> PathBuf {
+    assert!(
+        fn64_boot_harness::is_valid_sha256_hex(rom_sha256),
+        "save_path_for_sha: invalid ROM SHA-256 {rom_sha256:?} (expected 64 lowercase hex digits)"
+    );
+    saves_dir.join(format!("{rom_sha256}.sav"))
+}
+
+/// Legacy file-stem save path (`<saves_dir>/<rom-file-stem>.sav`), retained
+/// solely as the one-time migration source for [`prepare_save_path`].
+pub fn legacy_save_path_for_rom(saves_dir: &Path, rom_path: &Path) -> PathBuf {
     let stem = rom_path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -45,10 +48,233 @@ pub fn save_path_for_rom(
     saves_dir.join(format!("{stem}.sav"))
 }
 
+/// Result of resolving and migrating a save file path before opening it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavePathOutcome {
+    /// `<sha256>.sav` already existed and was left untouched.
+    Existing(PathBuf),
+    /// One-time migration moved `from` (`<stem>.sav`) into `to` (`<sha256>.sav`).
+    Migrated { from: PathBuf, to: PathBuf },
+    /// Neither `<sha256>.sav` nor a legacy `<stem>.sav` existed; caller opens a fresh file.
+    Fresh(PathBuf),
+}
+
+impl SavePathOutcome {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Existing(p) | Self::Fresh(p) => p,
+            Self::Migrated { to, .. } => to,
+        }
+    }
+}
+
+/// Fsync a directory after creating, renaming, or unlinking a durable file.
+pub(crate) fn sync_dir(dir: &Path) {
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+/// Atomically install `tmp` at `dst` without overwriting an existing `dst`.
+///
+/// Returns `Ok(true)` when `tmp` became `dst` (caller must not delete `tmp`),
+/// or `Ok(false)` when `dst` already existed (this helper deletes `tmp` and
+/// leaves `dst` completely untouched). Uses `renamex_np(RENAME_EXCL)` on macOS
+/// and `renameat2(RENAME_NOREPLACE)` on Linux so two racing processes can never
+/// clobber an existing file.
+pub(crate) fn install_file_no_clobber(tmp: &Path, dst: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let src = CString::new(tmp.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "temp path contains NUL byte")
+        })?;
+        let target = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "dest path contains NUL byte")
+        })?;
+        let rc = unsafe { libc::renamex_np(src.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(tmp);
+            return Ok(false);
+        }
+        // Some filesystems (e.g. FAT32/ExFAT) return ENOTSUP for RENAME_EXCL;
+        // fall through to `create_new` below.
+        if err.raw_os_error() != Some(libc::ENOTSUP) {
+            let _ = fs::remove_file(tmp);
+            return Err(err);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let src = CString::new(tmp.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "temp path contains NUL byte")
+        })?;
+        let target = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "dest path contains NUL byte")
+        })?;
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                src.as_ptr(),
+                libc::AT_FDCWD,
+                target.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(tmp);
+            return Ok(false);
+        }
+        if err.raw_os_error() != Some(libc::EINVAL) && err.raw_os_error() != Some(libc::ENOSYS) {
+            let _ = fs::remove_file(tmp);
+            return Err(err);
+        }
+    }
+
+    // Kernel-enforced O_CREAT | O_EXCL fallback when atomic no-replace rename
+    // is unsupported by the host OS or underlying filesystem: never clobbers an
+    // existing `dst`.
+    let bytes = fs::read(tmp)?;
+    match OpenOptions::new().write(true).create_new(true).open(dst) {
+        Ok(mut f) => {
+            let write_res = f.write_all(&bytes).and_then(|()| f.sync_all());
+            let _ = fs::remove_file(tmp);
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(dst);
+                return Err(err);
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(tmp);
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(tmp);
+            Err(err)
+        }
+    }
+}
+
+/// Resolve `<saves_dir>/<rom_sha256>.sav`, migrating `<saves_dir>/<stem>.sav`
+/// once if and only if the SHA-keyed save does not already exist AND the legacy
+/// save matches the old 32 KiB banked SRAM format for a `SramBanked` title.
+///
+/// Uses an atomic no-clobber hard-link + unlink on filesystems that support
+/// hard links, falling back to temp-copy + `sync_all` + kernel-enforced
+/// no-clobber install (`renamex_np(RENAME_EXCL)` / `renameat2(RENAME_NOREPLACE)`
+/// / `O_CREAT|O_EXCL`) + directory fsync so a concurrent process never loses or
+/// overwrites an existing SHA-keyed save.
+pub fn prepare_save_path(
+    saves_dir: &Path,
+    rom_sha256: &str,
+    legacy_rom_path: Option<&Path>,
+    save_chip: CartridgeSaveChip,
+) -> io::Result<SavePathOutcome> {
+    let sha_path = save_path_for_sha(saves_dir, rom_sha256);
+    if sha_path.try_exists()? {
+        return Ok(SavePathOutcome::Existing(sha_path));
+    }
+    let Some(rom_path) = legacy_rom_path else {
+        return Ok(SavePathOutcome::Fresh(sha_path));
+    };
+    let legacy_path = legacy_save_path_for_rom(saves_dir, rom_path);
+    if legacy_path == sha_path || !legacy_path.is_file() {
+        return Ok(SavePathOutcome::Fresh(sha_path));
+    }
+    if save_chip != CartridgeSaveChip::SramBanked {
+        eprintln!(
+            "[fn64-shell] WARNING: skipping legacy SRAM save migration from {} because this \
+             title declares {save_chip:?} (leaving legacy file untouched)",
+            legacy_path.display()
+        );
+        return Ok(SavePathOutcome::Fresh(sha_path));
+    }
+    let legacy_len = fs::metadata(&legacy_path)?.len();
+    if legacy_len != LEGACY_SRAM_BYTES {
+        eprintln!(
+            "[fn64-shell] WARNING: skipping legacy save migration from {} (expected {} bytes \
+             for 32 KiB SRAM, found {} bytes; leaving legacy file untouched)",
+            legacy_path.display(),
+            LEGACY_SRAM_BYTES,
+            legacy_len
+        );
+        return Ok(SavePathOutcome::Fresh(sha_path));
+    }
+    fs::create_dir_all(saves_dir)?;
+
+    match fs::hard_link(&legacy_path, &sha_path) {
+        Ok(()) => {
+            sync_dir(saves_dir);
+            if let Err(err) = fs::remove_file(&legacy_path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+            sync_dir(saves_dir);
+            Ok(SavePathOutcome::Migrated {
+                from: legacy_path,
+                to: sha_path,
+            })
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(SavePathOutcome::Existing(sha_path))
+        }
+        Err(_) => {
+            // Filesystem without hard links (e.g. FAT32): copy to unique temp,
+            // fsync, and install with kernel-enforced no-clobber semantics.
+            let bytes = fs::read(&legacy_path)?;
+            static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let tmp = saves_dir.join(format!(".{rom_sha256}.{}.{serial}.tmp", std::process::id()));
+            let write_res = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .and_then(|mut f| {
+                    f.write_all(&bytes)?;
+                    f.sync_all()
+                });
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            if !install_file_no_clobber(&tmp, &sha_path)? {
+                return Ok(SavePathOutcome::Existing(sha_path));
+            }
+            sync_dir(saves_dir);
+            if let Err(err) = fs::remove_file(&legacy_path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
+            sync_dir(saves_dir);
+            Ok(SavePathOutcome::Migrated {
+                from: legacy_path,
+                to: sha_path,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
+
+    const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     #[test]
     fn saves_live_under_fn64_saves_in_the_platform_data_dir() {
@@ -56,80 +282,138 @@ mod tests {
             saves_dir(Some(PathBuf::from("/home/p/.local/share"))),
             Path::new("/home/p/.local/share/fn64/saves")
         );
-    }
-
-    /// A host with no data dir still gets a usable relative location rather
-    /// than a panic or an empty path.
-    #[test]
-    fn a_host_without_a_data_dir_falls_back_to_a_relative_dot_fn64_dir() {
         assert_eq!(saves_dir(None), Path::new(".fn64/saves"));
     }
 
-    /// The stem, not the file name: the extension is replaced by `.sav`, so
-    /// the same title in two container formats does not collide with itself
-    /// under two names.
     #[test]
-    fn the_rom_extension_is_replaced_by_sav() {
-        let dir = saves_dir(Some(PathBuf::from("/data")));
+    fn sha_keyed_save_ignores_rom_filename_and_separates_distinct_roms() {
+        let dir = Path::new("/data/fn64/saves");
         assert_eq!(
-            save_path_for_rom(&dir, Path::new("/roms/oot-ntsc-1.0.z64")),
-            Path::new("/data/fn64/saves/oot-ntsc-1.0.sav")
+            save_path_for_sha(dir, SHA_A),
+            Path::new(&format!("/data/fn64/saves/{SHA_A}.sav"))
+        );
+        assert_ne!(save_path_for_sha(dir, SHA_A), save_path_for_sha(dir, SHA_B));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid ROM SHA-256")]
+    fn invalid_sha_digest_traps_loudly() {
+        let _ = save_path_for_sha(Path::new("/s"), "../escape");
+    }
+
+    fn synthetic_sram(tag: u8) -> Vec<u8> {
+        vec![tag; LEGACY_SRAM_BYTES as usize]
+    }
+
+    #[test]
+    fn legacy_stem_save_migrates_once_and_never_clobbers_existing_sha_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let saves = tmp.path();
+        let rom_path = Path::new("/roms/wm2000.z64");
+        let legacy = legacy_save_path_for_rom(saves, rom_path);
+        let original = synthetic_sram(0x42);
+        fs::write(&legacy, &original).unwrap();
+
+        let first =
+            prepare_save_path(saves, SHA_A, Some(rom_path), CartridgeSaveChip::SramBanked).unwrap();
+        let expected_sha = save_path_for_sha(saves, SHA_A);
+        assert_eq!(
+            first,
+            SavePathOutcome::Migrated {
+                from: legacy.clone(),
+                to: expected_sha.clone(),
+            }
+        );
+        assert_eq!(fs::read(&expected_sha).unwrap(), original);
+        assert!(
+            !legacy.exists(),
+            "legacy file must be moved once, not left behind"
+        );
+
+        // Second boot sees Existing and never re-migrates even if another legacy file appears.
+        fs::write(&legacy, synthetic_sram(0x99)).unwrap();
+        let second =
+            prepare_save_path(saves, SHA_A, Some(rom_path), CartridgeSaveChip::SramBanked).unwrap();
+        assert_eq!(second, SavePathOutcome::Existing(expected_sha.clone()));
+        assert_eq!(
+            fs::read(&expected_sha).unwrap(),
+            original,
+            "existing SHA save must never be overwritten by a legacy file"
         );
     }
 
-    /// Only the last extension goes. A dotted stem keeps its dots, so two
-    /// revisions distinguished by a dotted suffix stay distinct files.
     #[test]
-    fn a_dotted_stem_keeps_every_dot_but_the_last_extension() {
-        let dir = PathBuf::from("/s");
+    fn migration_skips_non_sram_chip_and_wrong_size_legacy_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let saves = tmp.path();
+        let rom_path = Path::new("/roms/eeprom_game.z64");
+        let legacy = legacy_save_path_for_rom(saves, rom_path);
+        fs::write(&legacy, synthetic_sram(0x55)).unwrap();
+
+        // Non-SRAM title must NOT migrate a 32 KiB legacy SRAM file into an EEPROM slot.
+        let outcome =
+            prepare_save_path(saves, SHA_A, Some(rom_path), CartridgeSaveChip::Eeprom4k).unwrap();
+        assert_eq!(outcome, SavePathOutcome::Fresh(save_path_for_sha(saves, SHA_A)));
+        assert!(legacy.exists(), "skipped legacy save must remain untouched");
+
+        // Wrong-size legacy file must also be skipped cleanly.
+        let short_rom = Path::new("/roms/short.z64");
+        let short_legacy = legacy_save_path_for_rom(saves, short_rom);
+        fs::write(&short_legacy, b"too-short").unwrap();
+        let short_outcome =
+            prepare_save_path(saves, SHA_B, Some(short_rom), CartridgeSaveChip::SramBanked)
+                .unwrap();
         assert_eq!(
-            save_path_for_rom(&dir, Path::new("/roms/wm2000.v1.2.z64")),
+            short_outcome,
+            SavePathOutcome::Fresh(save_path_for_sha(saves, SHA_B))
+        );
+        assert!(short_legacy.exists());
+    }
+
+    #[test]
+    fn install_file_no_clobber_refuses_to_overwrite_existing_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("target.sav");
+        let src1 = tmp.path().join(".tmp1");
+        let src2 = tmp.path().join(".tmp2");
+        fs::write(&src1, b"winner").unwrap();
+        fs::write(&src2, b"loser").unwrap();
+
+        assert!(install_file_no_clobber(&src1, &dst).unwrap());
+        assert_eq!(fs::read(&dst).unwrap(), b"winner");
+        assert!(!src1.exists());
+
+        assert!(!install_file_no_clobber(&src2, &dst).unwrap());
+        assert_eq!(fs::read(&dst).unwrap(), b"winner");
+        assert!(!src2.exists(), "rejected temp file must be cleaned up");
+    }
+
+    #[test]
+    fn fresh_save_reports_fresh_when_no_legacy_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outcome = prepare_save_path(
+            tmp.path(),
+            SHA_B,
+            Some(Path::new("/roms/newgame.z64")),
+            CartridgeSaveChip::SramBanked,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            SavePathOutcome::Fresh(save_path_for_sha(tmp.path(), SHA_B))
+        );
+    }
+
+    #[test]
+    fn legacy_stem_derivation_preserves_old_compatibility_rules() {
+        let dir = Path::new("/s");
+        assert_eq!(
+            legacy_save_path_for_rom(dir, Path::new("/roms/wm2000.v1.2.z64")),
             Path::new("/s/wm2000.v1.2.sav")
         );
-    }
-
-    /// Different ROMs never share a save file -- the property that keeps one
-    /// title from overwriting another's progress.
-    #[test]
-    fn distinct_rom_names_map_to_distinct_save_files() {
-        let dir = PathBuf::from("/s");
-        let a = save_path_for_rom(&dir, Path::new("/a/wm2000.z64"));
-        let b = save_path_for_rom(&dir, Path::new("/b/nomercy.z64"));
-        assert_ne!(a, b);
-    }
-
-    /// The ROM's own directory is irrelevant: the save lands in the saves
-    /// dir, so a ROM on read-only media still saves somewhere writable.
-    #[test]
-    fn the_save_ignores_the_roms_own_directory() {
-        let dir = PathBuf::from("/s");
         assert_eq!(
-            save_path_for_rom(&dir, Path::new("/Volumes/readonly/g.z64")),
-            save_path_for_rom(&dir, Path::new("/home/me/g.z64"))
-        );
-    }
-
-    /// A path with no file stem still produces an openable-looking name. This
-    /// function never fails; the caller's open is what decides the outcome.
-    #[test]
-    fn a_rom_path_without_a_stem_becomes_rom_sav() {
-        let dir = PathBuf::from("/s");
-        assert_eq!(
-            save_path_for_rom(&dir, Path::new("/")),
+            legacy_save_path_for_rom(dir, Path::new("/")),
             Path::new("/s/rom.sav")
-        );
-        assert_eq!(
-            save_path_for_rom(&dir, Path::new("..")),
-            Path::new("/s/rom.sav")
-        );
-    }
-
-    /// A ROM with no extension keeps its whole name as the stem.
-    #[test]
-    fn an_extensionless_rom_keeps_its_whole_name() {
-        assert_eq!(
-            save_path_for_rom(Path::new("/s"), Path::new("/roms/wm2000")),
-            Path::new("/s/wm2000.sav")
         );
     }
 }

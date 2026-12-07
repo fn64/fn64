@@ -109,6 +109,7 @@ impl Overlay {
         video: &mut VideoConfig,
         gamepads: &Gamepads,
         hud: Option<&HudReadout>,
+        title_settings: Option<&mut crate::title::TitleSettingsState>,
         frame_presenter: &mut crate::zoom_fill::FramePresenter,
     ) -> Result<PresentOutcome, PresentError> {
         let size = window.inner_size();
@@ -117,9 +118,21 @@ impl Overlay {
         let scale_factor = window.scale_factor() as f32;
 
         let active_pad_name = gamepads.active_name();
-        let snapshot = build_snapshot(config, video, active_pad_name.as_deref(), gamepads.raw_stick(), hud);
+        let title_entries = title_settings
+            .as_deref()
+            .map(crate::title::TitleSettingsState::entries)
+            .unwrap_or_default();
+        let snapshot = build_snapshot(
+            config,
+            video,
+            active_pad_name.as_deref(),
+            gamepads.raw_stick(),
+            hud,
+            &title_entries,
+        );
         let frame = self.0.run_frame((width, height), scale_factor, &snapshot);
-        apply_commands(&frame.commands, config, video);
+        drop(title_entries);
+        apply_commands(&frame.commands, config, video, title_settings);
 
         if frame.needs_immediate_repaint {
             window.request_redraw();
@@ -203,6 +216,7 @@ fn build_snapshot<'a>(
     active_pad_name: Option<&'a str>,
     raw_stick: (f32, f32),
     hud: Option<&'a HudReadout>,
+    title_settings: &'a [fn64_ui::TitleSettingEntry<'a>],
 ) -> fn64_ui::UiSnapshot<'a> {
     let key_stick_labels = std::array::from_fn(|i| {
         let dir = stick_dir_from_ui(fn64_ui::StickDir::ALL[i]);
@@ -240,6 +254,7 @@ fn build_snapshot<'a>(
             zoom_fill: video.zoom_fill,
         },
         hud,
+        title_settings,
     }
 }
 
@@ -248,6 +263,7 @@ pub fn apply_commands(
     commands: &[fn64_ui::UiCommand],
     config: &mut InputConfig,
     video: &mut VideoConfig,
+    mut title_settings: Option<&mut crate::title::TitleSettingsState>,
 ) {
     let mut input_dirty = false;
     let mut video_dirty = false;
@@ -271,7 +287,20 @@ pub fn apply_commands(
             fn64_ui::UiCommand::SetGameCamera { profile_id, aspect } => {
                 let aspect = aspect_from_ui(*aspect);
                 video.game_cameras.insert(profile_id.clone(), aspect);
-                crate::widescreen::request(aspect);
+                if let Some(ts) = title_settings.as_deref_mut() {
+                    let mode = match aspect {
+                        CameraAspect::Original => "original",
+                        CameraAspect::Widescreen => "widescreen",
+                    };
+                    ts.set_and_apply(
+                        "camera",
+                        fn64_ui::SettingValue::Enum(mode.to_owned()),
+                        video,
+                        false,
+                    );
+                } else {
+                    crate::widescreen::request(aspect);
+                }
                 video_dirty = true;
             }
             fn64_ui::UiCommand::SetGameResolution {
@@ -304,6 +333,17 @@ pub fn apply_commands(
             fn64_ui::UiCommand::SetZoomFill(zoom_fill) => {
                 video.zoom_fill = *zoom_fill;
                 video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetTitleSetting { key, value } => {
+                let ts = title_settings.as_deref_mut().unwrap_or_else(|| {
+                    panic!(
+                        "fn64: UiCommand::SetTitleSetting({key:?}) emitted with no active TitlePlugin"
+                    )
+                });
+                ts.set_and_apply(key, value.clone(), video, true);
+                if key == "camera" {
+                    video_dirty = true;
+                }
             }
             fn64_ui::UiCommand::CloseOverlay => {
                 // `fn64_ui::Overlay::run_frame` already updated `self.open = false`.
@@ -502,12 +542,18 @@ mod tests {
             )],
             &mut config,
             &mut video,
+            None,
         );
         assert_eq!(video.display_filter, DisplayFilter::Smooth);
         assert_eq!(video.overscan, 0);
         assert_eq!(video.saved_overscan, Some(4));
 
-        apply_commands(&[fn64_ui::UiCommand::SetOverscan(2)], &mut config, &mut video);
+        apply_commands(
+            &[fn64_ui::UiCommand::SetOverscan(2)],
+            &mut config,
+            &mut video,
+            None,
+        );
         assert_eq!(video.overscan, 2);
         assert_eq!(video.saved_overscan, None);
     }
@@ -535,6 +581,7 @@ mod tests {
             ],
             &mut config,
             &mut video,
+            None,
         );
         assert_eq!(
             video.game_resolutions.get("test-game"),
@@ -546,6 +593,53 @@ mod tests {
         );
         assert_eq!(config.keyboard.get(&N64Button::A), Some(&KeyCode::KeyX));
         assert!(!config.persist);
+        crate::widescreen::request(CameraAspect::Original);
+    }
+
+    #[test]
+    fn apply_commands_dispatches_title_settings_and_updates_simulation_digest() {
+        const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        static INPUTS: [fn64_boot_harness::AcceptedRomInput; 1] =
+            [fn64_boot_harness::AcceptedRomInput {
+                normalized_sha256: SHA,
+                transform: fn64_boot_harness::RomTransform::Identity,
+            }];
+        static MANIFEST: fn64_boot_harness::TitleManifest = fn64_boot_harness::TitleManifest {
+            title: "Overlay Title Test",
+            normalized_rom_sha256: SHA,
+            boot_context_sha256: None,
+            video_profile_id: Some(SHA),
+            save_chip: fn64_boot_harness::CartridgeSaveChip::SramBanked,
+            cart_handle_vram: None,
+            resident_sections: None,
+            tv_standard: fn64_boot_harness::TvType::Ntsc,
+            port_count: 4,
+            accepted_inputs: &INPUTS,
+        };
+        let mut config = scratch_config();
+        let mut video = VideoConfig {
+            persist: false,
+            ..VideoConfig::default()
+        };
+        let plugin = Box::new(crate::title::LinkedTitlePlugin::new(&MANIFEST));
+        let mut title_settings =
+            crate::title::TitleSettingsState::new(plugin, None, SHA.to_owned());
+        let before = title_settings.simulation_digest();
+
+        apply_commands(
+            &[fn64_ui::UiCommand::SetTitleSetting {
+                key: "camera".into(),
+                value: fn64_ui::SettingValue::Enum("widescreen".into()),
+            }],
+            &mut config,
+            &mut video,
+            Some(&mut title_settings),
+        );
+        assert_ne!(title_settings.simulation_digest(), before);
+        assert_eq!(
+            video.game_cameras.get(SHA),
+            Some(&CameraAspect::Widescreen)
+        );
         crate::widescreen::request(CameraAspect::Original);
     }
 }

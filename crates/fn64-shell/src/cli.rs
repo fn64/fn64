@@ -38,10 +38,11 @@
 //! need not be UTF-8), the only sites in this crate permitted to read the
 //! environment.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::video_config::{
-    AntiAliasing, CameraAspect, RenderResolution, SpriteFilter, UpscaleStyle,
+    AntiAliasing, CameraAspect, DisplayFilter, RenderResolution, SpriteFilter, UpscaleStyle,
 };
 use clap::Parser;
 
@@ -294,6 +295,11 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// Isolate all per-user config, save files, and cached ROMs under this
+    /// directory instead of the platform config/data directories.
+    #[arg(long, value_name = "DIR")]
+    pub profile_dir: Option<PathBuf>,
+
     /// Print the fully resolved configuration as TOML and exit. Save the
     /// output as `fn64.toml` to make this run's settings the default.
     #[arg(long)]
@@ -330,6 +336,46 @@ pub struct FileConfig {
     pub diagnostics: FileDiagnostics,
     #[serde(default)]
     pub wgpu: FileWgpu,
+    /// Optional legacy-imported input configuration (`[input]`).
+    #[serde(default)]
+    pub input: Option<toml::Table>,
+    /// Per-ROM overrides keyed by lowercase 64-hex normalized ROM SHA-256
+    /// (`[game.<sha256>]`).
+    #[serde(default)]
+    pub game: BTreeMap<String, FileGameConfig>,
+}
+
+/// Per-title overrides under `[game.<sha256>]` in `fn64.toml`.
+#[derive(Debug, Default, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct FileGameConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraAspect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_scale: Option<RenderResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upscale_style: Option<UpscaleStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sprite_filter: Option<SpriteFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_aliasing: Option<AntiAliasing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overscan: Option<u32>,
+    /// Declarative per-title `SettingDecl` overrides (`key = value`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, toml::Value>,
+}
+
+impl FileGameConfig {
+    fn is_empty(&self) -> bool {
+        self.camera.is_none()
+            && self.render_scale.is_none()
+            && self.upscale_style.is_none()
+            && self.sprite_filter.is_none()
+            && self.anti_aliasing.is_none()
+            && self.overscan.is_none()
+            && self.settings.is_empty()
+    }
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -350,6 +396,10 @@ pub struct FileVideo {
     pub hud: Option<bool>,
     #[serde(default)]
     pub overscan: Option<u32>,
+    #[serde(default)]
+    pub zoom_fill: Option<bool>,
+    #[serde(default)]
+    pub display_filter: Option<DisplayFilter>,
     #[serde(default)]
     pub camera: Option<CameraAspect>,
     #[serde(default)]
@@ -424,7 +474,7 @@ pub struct FileWgpu {
 /// Sub-structs group by the subsystem that consumes them, so a call site takes
 /// `&knobs.video` rather than the whole struct and the compiler says which
 /// settings a function actually depends on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Knobs {
     /// ROM image to boot. `None` means "the `ROM` environment variable", which
     /// is what the build-time intake contract has always used.
@@ -446,6 +496,42 @@ pub struct Knobs {
     pub print_config: bool,
     pub controller_replay: Option<PathBuf>,
     pub export_app_identity: Option<PathBuf>,
+    /// Isolated profile root (`--profile-dir <DIR>`).
+    pub profile_dir: Option<PathBuf>,
+    /// Per-ROM `[game.<sha256>]` overrides from `fn64.toml` (with any active
+    /// CLI video overrides cleared so CLI > `[game.<sha256>]` > `[video]`).
+    pub games: BTreeMap<String, FileGameConfig>,
+    /// Video overrides originating strictly from CLI flags or `FN64_*` env vars
+    /// (never from `fn64.toml`), so settings persisted in the user's profile
+    /// `fn64.toml` stay editable in the UI rather than acting as immutable
+    /// session overrides.
+    pub video_cli_overrides: VideoKnobs,
+    /// Path of the `fn64.toml` file loaded during process startup, if any.
+    pub config_source_path: Option<PathBuf>,
+}
+
+impl PartialEq for Knobs {
+    fn eq(&self, other: &Self) -> bool {
+        // Compare all resolved knob values; provenance metadata
+        // (`video_cli_overrides`, `config_source_path`) records *where* a
+        // value came from rather than *what* the run resolved to.
+        self.rom == other.rom
+            && self.shard_root == other.shard_root
+            && self.boot_context == other.boot_context
+            && self.recomp == other.recomp
+            && self.render == other.render
+            && self.audio == other.audio
+            && self.video == other.video
+            && self.boot == other.boot
+            && self.diagnostics == other.diagnostics
+            && self.settings == other.settings
+            && self.demo == other.demo
+            && self.print_config == other.print_config
+            && self.controller_replay == other.controller_replay
+            && self.export_app_identity == other.export_app_identity
+            && self.profile_dir == other.profile_dir
+            && self.games == other.games
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,10 +581,57 @@ pub struct VideoKnobs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootKnobs {
-    /// `__CartRomHandle` BSS address. Defaults to OoT NTSC 1.0's.
+    /// `__CartRomHandle` BSS address. Defaults to OoT NTSC 1.0's when neither
+    /// a compiled `TitleManifest` nor an explicit override supplies one.
     pub cart_handle_vram: u32,
+    /// True when `cart_handle_vram` came from CLI, `fn64.toml`, or env rather
+    /// than the fallback default.
+    pub cart_handle_vram_explicit: bool,
     /// Always-resident linked section count.
     pub resident_sections: usize,
+    /// True when `resident_sections` came from CLI, `fn64.toml`, or env rather
+    /// than the fallback default.
+    pub resident_sections_explicit: bool,
+}
+
+impl BootKnobs {
+    /// Effective cart handle: manifest-declared value when present (trapping
+    /// loudly if an explicit runtime override disagrees), else explicit runtime
+    /// override, else default.
+    pub fn effective_cart_handle_vram(
+        &self,
+        manifest: Option<&fn64_boot_harness::TitleManifest>,
+    ) -> u32 {
+        let explicit = self
+            .cart_handle_vram_explicit
+            .then_some(self.cart_handle_vram);
+        match manifest {
+            Some(m) => m
+                .resolve_cart_handle_vram(explicit)
+                .unwrap_or_else(|err| panic!("fn64: {err}"))
+                .unwrap_or(self.cart_handle_vram),
+            None => self.cart_handle_vram,
+        }
+    }
+
+    /// Effective resident section count: manifest-declared value when present
+    /// (trapping loudly if an explicit runtime override disagrees), else
+    /// explicit runtime override, else default.
+    pub fn effective_resident_sections(
+        &self,
+        manifest: Option<&fn64_boot_harness::TitleManifest>,
+    ) -> usize {
+        let explicit = self
+            .resident_sections_explicit
+            .then_some(self.resident_sections);
+        match manifest {
+            Some(m) => m
+                .resolve_resident_sections(explicit)
+                .unwrap_or_else(|err| panic!("fn64: {err}"))
+                .unwrap_or(self.resident_sections),
+            None => self.resident_sections,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -600,7 +733,9 @@ impl Default for Knobs {
             },
             boot: BootKnobs {
                 cart_handle_vram: DEFAULT_CART_HANDLE_VRAM,
+                cart_handle_vram_explicit: false,
                 resident_sections: DEFAULT_RESIDENT_SECTIONS,
+                resident_sections_explicit: false,
             },
             diagnostics: DiagnosticKnobs {
                 present_cache: None,
@@ -616,6 +751,19 @@ impl Default for Knobs {
             print_config: false,
             controller_replay: None,
             export_app_identity: None,
+            profile_dir: None,
+            games: BTreeMap::new(),
+            video_cli_overrides: VideoKnobs {
+                hud: None,
+                overscan: None,
+                camera: None,
+                render_scale: None,
+                upscale_style: None,
+                sprite_filter: None,
+                anti_aliasing: None,
+                screenshot_dir: None,
+            },
+            config_source_path: None,
         }
     }
 }
@@ -767,6 +915,11 @@ impl Knobs {
             })
             .or(default.audio.priority_join_budget_ms);
 
+        let cli_hud = if cli.hud {
+            Some(true)
+        } else {
+            env_str("FN64_HUD").map(|v| truthy(&v))
+        };
         let hud = if cli.hud {
             Some(true)
         } else {
@@ -775,12 +928,19 @@ impl Knobs {
                 .or_else(|| env_str("FN64_HUD").map(|v| truthy(&v)))
         };
 
+        let cli_overscan = cli
+            .overscan
+            .or_else(|| env_str("FN64_OVERSCAN").and_then(|v| v.trim().parse().ok()));
         let overscan = cli
             .overscan
             .or(file.video.overscan)
             .or_else(|| env_str("FN64_OVERSCAN").and_then(|v| v.trim().parse().ok()))
             .or(default.video.overscan);
 
+        let cli_screenshot_dir = cli
+            .screenshot_dir
+            .clone()
+            .or_else(|| env_str("FN64_SCREENSHOT_DIR").map(PathBuf::from));
         let screenshot_dir = cli
             .screenshot_dir
             .or(file.video.screenshot_dir)
@@ -791,7 +951,7 @@ impl Knobs {
         // failure everywhere it can be: the old code panicked, and a silently
         // defaulted cart handle aborts boot much later inside `osCartRomInit`
         // with a symptom that names nothing.
-        let cart_handle_vram = cli
+        let cart_handle_override = cli
             .cart_handle_vram
             .or(file.boot.cart_handle_vram)
             .or_else(|| env_str("FN64_CART_HANDLE_VRAM"))
@@ -799,10 +959,11 @@ impl Knobs {
                 u32::from_str_radix(raw.trim().trim_start_matches("0x"), 16).unwrap_or_else(|_| {
                     panic!("cart-handle-vram must be a hex vram address, got {raw:?}")
                 })
-            })
-            .unwrap_or(default.boot.cart_handle_vram);
+            });
+        let cart_handle_vram_explicit = cart_handle_override.is_some();
+        let cart_handle_vram = cart_handle_override.unwrap_or(default.boot.cart_handle_vram);
 
-        let resident_sections = cli
+        let resident_sections_override = cli
             .resident_sections
             .or(file.boot.resident_sections)
             .or_else(|| {
@@ -811,8 +972,10 @@ impl Knobs {
                         panic!("resident-sections must be a count, got {raw:?}")
                     })
                 })
-            })
-            .unwrap_or(default.boot.resident_sections);
+            });
+        let resident_sections_explicit = resident_sections_override.is_some();
+        let resident_sections =
+            resident_sections_override.unwrap_or(default.boot.resident_sections);
 
         let present_cache = cli
             .present_cache
@@ -960,6 +1123,36 @@ impl Knobs {
                 .unwrap_or(wgpu_default.raw_dpc_task_cpu_color_batch),
         };
 
+        let mut games = file.game;
+        for (sha, entry) in &mut games {
+            assert!(
+                fn64_boot_harness::is_valid_sha256_hex(sha),
+                "fn64.toml: [game.{sha:?}] key must be a 64-character lowercase hex SHA-256"
+            );
+            // CLI flags beat `[game.<sha256>]` overrides, which in turn beat
+            // global `[video]`. Clearing CLI-overridden fields on per-game
+            // entries lets `video_for_game` apply `game.or(video)` cleanly.
+            if cli.camera.is_some() {
+                entry.camera = None;
+            }
+            if cli.render_scale.is_some() {
+                entry.render_scale = None;
+            }
+            if cli.upscale_style.is_some() {
+                entry.upscale_style = None;
+            }
+            if cli.sprite_filter.is_some() {
+                entry.sprite_filter = None;
+            }
+            if cli.anti_aliasing.is_some() {
+                entry.anti_aliasing = None;
+            }
+            if cli.overscan.is_some() {
+                entry.overscan = None;
+            }
+        }
+        games.retain(|_, entry| !entry.is_empty());
+
         Knobs {
             rom,
             shard_root,
@@ -983,7 +1176,9 @@ impl Knobs {
             },
             boot: BootKnobs {
                 cart_handle_vram,
+                cart_handle_vram_explicit,
                 resident_sections,
+                resident_sections_explicit,
             },
             diagnostics: DiagnosticKnobs {
                 present_cache,
@@ -999,16 +1194,104 @@ impl Knobs {
             print_config: cli.print_config,
             controller_replay: cli.controller_replay,
             export_app_identity: cli.export_app_identity,
+            profile_dir: cli.profile_dir,
+            games,
+            video_cli_overrides: VideoKnobs {
+                hud: cli_hud,
+                overscan: cli_overscan,
+                camera: cli.camera,
+                render_scale: cli.render_scale,
+                upscale_style: cli.upscale_style,
+                sprite_filter: cli.sprite_filter,
+                anti_aliasing: cli.anti_aliasing,
+                screenshot_dir: cli_screenshot_dir,
+            },
+            config_source_path: None,
         }
     }
 
-    /// Resolve from the real process: parse `argv`, find and read `fn64.toml`,
-    /// and use the real environment as the compatibility layer.
+    /// Resolve effective video knobs for a specific ROM SHA-256, applying
+    /// precedence `CLI > [game.<sha256>] > global [video]`.
+    pub fn video_for_game(&self, rom_sha256: &str) -> VideoKnobs {
+        let Some(game) = self.games.get(rom_sha256) else {
+            return self.video.clone();
+        };
+        VideoKnobs {
+            hud: self.video.hud,
+            overscan: game.overscan.or(self.video.overscan),
+            camera: game.camera.or(self.video.camera),
+            render_scale: game.render_scale.or(self.video.render_scale),
+            upscale_style: game.upscale_style.or(self.video.upscale_style),
+            sprite_filter: game.sprite_filter.or(self.video.sprite_filter),
+            anti_aliasing: game.anti_aliasing.or(self.video.anti_aliasing),
+            screenshot_dir: self.video.screenshot_dir.clone(),
+        }
+    }
+
+    /// Session-only video overrides for `rom_sha256`.
+    ///
+    /// When the loaded `fn64.toml` is the user's own profile config
+    /// (`<profile_config_dir>/fn64.toml`), `VideoConfig::load_in` has already
+    /// loaded its `[video]` and `[game.<sha256>]` fields as editable persisted
+    /// preferences, so ONLY CLI flags / `FN64_*` env vars act as session
+    /// overrides (preventing saved settings from freezing across launches).
+    /// When an external `--config` or shard-root `fn64.toml` was loaded, its
+    /// values apply as session overrides without overwriting the user's profile.
+    pub fn session_video_overrides_for_game(
+        &self,
+        rom_sha256: &str,
+        profile_config_dir: Option<&Path>,
+    ) -> VideoKnobs {
+        let own_profile_toml = profile_config_dir
+            .map(|dir| dir.join("fn64.toml"))
+            .or_else(|| crate::video_config::VideoConfig::config_dir().map(|d| d.join("fn64.toml")));
+        let loaded_from_own_profile = match (&self.config_source_path, &own_profile_toml) {
+            (None, _) => true,
+            (Some(loaded), Some(own)) => loaded == own,
+            (Some(_), None) => false,
+        };
+        if loaded_from_own_profile {
+            let mut overrides = self.video_cli_overrides.clone();
+            // Per-game `[game.<sha>]` overrides for fields not owned by
+            // `VideoConfig::game_*` (upscale_style, sprite_filter, anti_aliasing,
+            // overscan) still layer over global `[video]` when set in fn64.toml.
+            if let Some(game) = self.games.get(rom_sha256) {
+                overrides.upscale_style = overrides.upscale_style.or(game.upscale_style);
+                overrides.sprite_filter = overrides.sprite_filter.or(game.sprite_filter);
+                overrides.anti_aliasing = overrides.anti_aliasing.or(game.anti_aliasing);
+                overrides.overscan = overrides.overscan.or(game.overscan);
+            }
+            overrides
+        } else {
+            self.video_for_game(rom_sha256)
+        }
+    }
+
+    /// Declarative `[game.<sha256>.settings]` table for `rom_sha256`, if any.
+    pub fn game_settings(&self, rom_sha256: &str) -> Option<&BTreeMap<String, toml::Value>> {
+        self.games
+            .get(rom_sha256)
+            .map(|g| &g.settings)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Resolve the profile directories (`config/`, `saves/`, `roms/`) honoring
+    /// `--profile-dir` isolation when set.
+    pub fn profile_paths(&self) -> crate::profile_paths::ProfilePaths {
+        crate::profile_paths::ProfilePaths::resolve(self.profile_dir.as_deref())
+    }
+
+    /// Resolve from the real process: parse `argv`, optionally run one-time
+    /// legacy config import when no `fn64.toml` exists yet (never on read-only
+    /// commands like `--print-config`), read `fn64.toml`, and use the real
+    /// environment as the compatibility layer.
     ///
     /// This is `main`'s entry point and the ONLY path that touches global
     /// state. Everything downstream takes the `Knobs` it returns.
     pub fn from_process() -> Self {
         let cli = Cli::parse();
+        let profile_paths =
+            crate::profile_paths::ProfilePaths::resolve(cli.profile_dir.as_deref());
         // The shard root the config search uses must come from the flag or the
         // env directly: it is what tells us WHERE to look, so it cannot itself
         // wait on the file we have not read yet.
@@ -1016,8 +1299,30 @@ impl Knobs {
             .shard_root
             .clone()
             .or_else(|| process_env("FN64_SHARD_ROOT").map(PathBuf::from));
-        let file = load_file_config(cli.config.as_deref(), shard_root_hint.as_deref());
-        Knobs::resolve_with_os_env(cli, file, process_env, process_env_os)
+        let is_read_only =
+            cli.print_config || cli.demo || cli.export_app_identity.is_some() || cli.config.is_some();
+        if !is_read_only {
+            let search_paths = config_search_paths_with_profile(
+                cli.profile_dir.as_deref(),
+                shard_root_hint.as_deref(),
+            );
+            if let Some(config_dir) = profile_paths.config_dir() {
+                if let Err(error) = import_legacy_configs_once_checked(config_dir, &search_paths) {
+                    eprintln!(
+                        "[fn64-shell] ERROR: legacy config import in {} failed ({error})",
+                        config_dir.display()
+                    );
+                }
+            }
+        }
+        let (file, source_path) = load_file_config_with_profile_and_path(
+            cli.config.as_deref(),
+            cli.profile_dir.as_deref(),
+            shard_root_hint.as_deref(),
+        );
+        let mut knobs = Knobs::resolve_with_os_env(cli, file, process_env, process_env_os);
+        knobs.config_source_path = source_path;
+        knobs
     }
 
     /// Reject alternate launch modes that resolved together from any mix of
@@ -1134,16 +1439,60 @@ impl Knobs {
             "wm2000-capture-dir",
             &self.diagnostics.wm2000_capture_dir,
         ));
+        for (sha, game) in &self.games {
+            out.push_str(&format!("\n[game.{sha:?}]\n"));
+            if let Some(camera) = game.camera {
+                let v = toml::Value::try_from(camera).expect("serialize game camera");
+                out.push_str(&format!("camera = {v}\n"));
+            }
+            if let Some(scale) = game.render_scale {
+                out.push_str(&format!("render-scale = \"{}x\"\n", scale.factor()));
+            }
+            if let Some(style) = game.upscale_style {
+                let v = toml::Value::try_from(style).expect("serialize game upscale-style");
+                out.push_str(&format!("upscale-style = {v}\n"));
+            }
+            if let Some(filter) = game.sprite_filter {
+                let v = toml::Value::try_from(filter).expect("serialize game sprite-filter");
+                out.push_str(&format!("sprite-filter = {v}\n"));
+            }
+            if let Some(aa) = game.anti_aliasing {
+                let v = toml::Value::try_from(aa).expect("serialize game anti-aliasing");
+                out.push_str(&format!("anti-aliasing = {v}\n"));
+            }
+            if let Some(px) = game.overscan {
+                out.push_str(&format!("overscan = {px}\n"));
+            }
+            if !game.settings.is_empty() {
+                out.push_str(&format!("\n[game.{sha:?}.settings]\n"));
+                let mut single = toml::Table::new();
+                for (k, v) in &game.settings {
+                    single.insert(k.clone(), v.clone());
+                }
+                out.push_str(
+                    &toml::to_string(&single).expect("serialize [game.<sha>.settings] table"),
+                );
+            }
+        }
         out
     }
 }
 
-/// Where `fn64.toml` is looked for, in order. `--config` short-circuits the
-/// search and makes a missing or malformed file FATAL: an explicit path that
-/// silently did nothing is exactly the class of quiet failure AGENTS.md's
-/// "loud traps, no silent shrugs" exists to stop. A file found by SEARCH, by
-/// contrast, is optional -- not having one is the normal case.
-pub fn config_search_paths(shard_root: Option<&std::path::Path>) -> Vec<PathBuf> {
+/// Where `fn64.toml` is looked for, in order. When `profile_dir` is set
+/// (`--profile-dir <DIR>`), the search is strictly isolated to
+/// `<DIR>/config/fn64.toml` so host configs never leak into isolated peers.
+pub fn config_search_paths_with_profile(
+    profile_dir: Option<&Path>,
+    shard_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    if let Some(dir) = profile_dir {
+        return vec![dir.join("config").join("fn64.toml")];
+    }
+    config_search_paths(shard_root)
+}
+
+/// Where `fn64.toml` is looked for when no `--profile-dir` is active.
+pub fn config_search_paths(shard_root: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(root) = shard_root {
         paths.push(root.join("fn64.toml"));
@@ -1161,9 +1510,27 @@ pub fn config_search_paths(shard_root: Option<&std::path::Path>) -> Vec<PathBuf>
 
 /// Read the first `fn64.toml` that exists, or the one `--config` named.
 pub fn load_file_config(
-    explicit: Option<&std::path::Path>,
-    shard_root: Option<&std::path::Path>,
+    explicit: Option<&Path>,
+    shard_root: Option<&Path>,
 ) -> Option<FileConfig> {
+    load_file_config_with_profile(explicit, None, shard_root)
+}
+
+/// Read `fn64.toml`, isolating discovery to `profile_dir/config/fn64.toml` when
+/// `--profile-dir` is set.
+pub fn load_file_config_with_profile(
+    explicit: Option<&Path>,
+    profile_dir: Option<&Path>,
+    shard_root: Option<&Path>,
+) -> Option<FileConfig> {
+    load_file_config_with_profile_and_path(explicit, profile_dir, shard_root).0
+}
+
+fn load_file_config_with_profile_and_path(
+    explicit: Option<&Path>,
+    profile_dir: Option<&Path>,
+    shard_root: Option<&Path>,
+) -> (Option<FileConfig>, Option<PathBuf>) {
     if let Some(path) = explicit {
         let text = std::fs::read_to_string(path).unwrap_or_else(|error| {
             panic!(
@@ -1175,26 +1542,18 @@ pub fn load_file_config(
             panic!("fn64: --config {} is malformed: {error}", path.display())
         });
         println!("[fn64-shell] config loaded from {}", path.display());
-        return Some(config);
+        return (Some(config), Some(path.to_path_buf()));
     }
-    for path in config_search_paths(shard_root) {
+    for path in config_search_paths_with_profile(profile_dir, shard_root) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         match toml::from_str(&text) {
             Ok(config) => {
                 println!("[fn64-shell] config loaded from {}", path.display());
-                return Some(config);
+                return (Some(config), Some(path));
             }
             Err(error) => {
-                // Found but unusable: FATAL, exactly as for `--config`.
-                //
-                // Falling back to defaults here would be a silent shrug: the
-                // user has a config file on disk, believes it is in effect,
-                // and would get a run configured by something else entirely
-                // -- with a warning that scrolls past in a log they are not
-                // reading. A user who wants the defaults deletes or renames
-                // the file, which is unambiguous and takes one command.
                 panic!(
                     "fn64: config {} is malformed: {error}\n\
                      Fix it, or delete/rename it to run with the defaults.",
@@ -1203,7 +1562,194 @@ pub fn load_file_config(
             }
         }
     }
-    None
+    (None, None)
+}
+
+/// Outcome of one-time legacy `video.toml`/`input.toml` import into `fn64.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyConfigImport {
+    /// `fn64.toml` already exists; legacy files were not touched.
+    AlreadyPresent,
+    /// Neither `video.toml` nor `input.toml` existed in `config_dir`.
+    NothingToImport,
+    /// Imported legacy settings into a newly created `fn64.toml`.
+    Imported {
+        path: PathBuf,
+        video_imported: bool,
+        input_imported: bool,
+        games_imported: usize,
+    },
+}
+
+/// One-time migration of legacy `video.toml` and `input.toml` into `fn64.toml`.
+///
+/// Convenience wrapper that checks only `config_dir/fn64.toml`.
+pub fn import_legacy_configs_once(config_dir: &Path) -> std::io::Result<LegacyConfigImport> {
+    let target = config_dir.join("fn64.toml");
+    import_legacy_configs_once_checked(config_dir, &[target])
+}
+
+/// One-time migration of legacy `video.toml` and `input.toml` into
+/// `<config_dir>/fn64.toml`, skipping if ANY candidate in `search_paths`
+/// already exists so we never create a shadowed duplicate.
+///
+/// Fails loudly (`InvalidData`) if an existing `video.toml` or `input.toml` is
+/// malformed instead of writing a partial `fn64.toml` that would suppress retry.
+/// Installs `fn64.toml` via temp + `sync_all` + atomic no-clobber install +
+/// directory fsync.
+pub fn import_legacy_configs_once_checked(
+    config_dir: &Path,
+    search_paths: &[PathBuf],
+) -> std::io::Result<LegacyConfigImport> {
+    let target = config_dir.join("fn64.toml");
+    for candidate in search_paths {
+        if candidate.try_exists()? {
+            return Ok(LegacyConfigImport::AlreadyPresent);
+        }
+    }
+    if target.try_exists()? {
+        return Ok(LegacyConfigImport::AlreadyPresent);
+    }
+    let video_path = config_dir.join("video.toml");
+    let input_path = config_dir.join("input.toml");
+    let has_video = video_path.is_file();
+    let has_input = input_path.is_file();
+    if !has_video && !has_input {
+        return Ok(LegacyConfigImport::NothingToImport);
+    }
+
+    let mut root = toml::Table::new();
+    let mut games: BTreeMap<String, FileGameConfig> = BTreeMap::new();
+    let mut video_imported = false;
+    let mut input_imported = false;
+
+    if has_video {
+        let text = std::fs::read_to_string(&video_path)?;
+        let legacy = toml::from_str::<crate::video_config::VideoConfig>(&text).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "malformed legacy video config {}: {err}",
+                    video_path.display()
+                ),
+            )
+        })?;
+        let mut v = toml::Table::new();
+        v.insert("hud".into(), toml::Value::Boolean(legacy.hud));
+        v.insert(
+            "overscan".into(),
+            toml::Value::Integer(i64::from(legacy.overscan)),
+        );
+        v.insert("zoom-fill".into(), toml::Value::Boolean(legacy.zoom_fill));
+        v.insert(
+            "display-filter".into(),
+            toml::Value::try_from(legacy.display_filter).expect("serialize display_filter"),
+        );
+        v.insert(
+            "upscale-style".into(),
+            toml::Value::try_from(legacy.upscale_style).expect("serialize upscale_style"),
+        );
+        v.insert(
+            "sprite-filter".into(),
+            toml::Value::try_from(legacy.sprite_filter).expect("serialize sprite_filter"),
+        );
+        v.insert(
+            "anti-aliasing".into(),
+            toml::Value::try_from(legacy.anti_aliasing).expect("serialize anti_aliasing"),
+        );
+        root.insert("video".into(), toml::Value::Table(v));
+        for (sha, cam) in legacy.game_cameras {
+            if fn64_boot_harness::is_valid_sha256_hex(&sha) {
+                games.entry(sha).or_default().camera = Some(cam);
+            }
+        }
+        for (sha, res) in legacy.game_resolutions {
+            if fn64_boot_harness::is_valid_sha256_hex(&sha) {
+                games.entry(sha).or_default().render_scale = Some(res);
+            }
+        }
+        video_imported = true;
+    }
+
+    if has_input {
+        let text = std::fs::read_to_string(&input_path)?;
+        let table = toml::from_str::<toml::Table>(&text).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "malformed legacy input config {}: {err}",
+                    input_path.display()
+                ),
+            )
+        })?;
+        root.insert("input".into(), toml::Value::Table(table));
+        input_imported = true;
+    }
+
+    let games_imported = games.len();
+    if !games.is_empty() {
+        let mut game_table = toml::Table::new();
+        for (sha, cfg) in games {
+            let value = toml::Value::try_from(cfg).expect("serialize FileGameConfig");
+            game_table.insert(sha, value);
+        }
+        root.insert("game".into(), toml::Value::Table(game_table));
+    }
+
+    let rendered = format!(
+        "# Imported automatically from legacy video.toml / input.toml.\n{}",
+        toml::to_string_pretty(&root).expect("serialize imported fn64.toml")
+    );
+    // Validate our generated TOML parses cleanly under FileConfig's strict schema
+    // before touching disk.
+    let _: FileConfig = toml::from_str(&rendered)
+        .expect("legacy config import must emit a valid FileConfig");
+
+    std::fs::create_dir_all(config_dir)?;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = config_dir.join(format!(
+            ".fn64.toml.{}.{serial}.tmp",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = file
+        .write_all(rendered.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if !crate::save_file::install_file_no_clobber(&tmp, &target)? {
+        return Ok(LegacyConfigImport::AlreadyPresent);
+    }
+    crate::save_file::sync_dir(config_dir);
+    println!(
+        "[fn64-shell] imported legacy config into {} (video={}, input={}, games={})",
+        target.display(),
+        video_imported,
+        input_imported,
+        games_imported
+    );
+    Ok(LegacyConfigImport::Imported {
+        path: target,
+        video_imported,
+        input_imported,
+        games_imported,
+    })
 }
 
 #[cfg(test)]
@@ -1931,5 +2477,387 @@ mod tests {
             fn64_render_wgpu::WgpuKnobs::default(),
             "resolve must not invent a policy the backend does not document"
         );
+    }
+
+    #[test]
+    fn game_sha_section_beats_global_video_and_loses_to_cli_and_roundtrips() {
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let toml_text = format!(
+            "[video]\n\
+             camera = \"original\"\n\
+             render-scale = \"2x\"\n\
+             overscan = 1\n\
+             \n\
+             [game.\"{sha}\"]\n\
+             camera = \"widescreen\"\n\
+             render-scale = \"4x\"\n\
+             overscan = 3\n\
+             \n\
+             [game.\"{sha}\".settings]\n\
+             draw-distance = 2\n"
+        );
+        let parsed: FileConfig = toml::from_str(&toml_text).expect("valid fn64.toml");
+        let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(parsed), |_| None);
+
+        let for_game = knobs.video_for_game(sha);
+        assert_eq!(for_game.camera, Some(CameraAspect::Widescreen));
+        assert_eq!(for_game.render_scale, Some(RenderResolution::Quadruple));
+        assert_eq!(for_game.overscan, Some(3));
+
+        // Round-trip through --print-config TOML preserves [game.<sha256>].
+        let printed = knobs.to_toml();
+        let reparsed: FileConfig = toml::from_str(&printed).expect("reparse printed toml");
+        let rt_knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
+        assert_eq!(rt_knobs.games, knobs.games);
+
+        // CLI flag beats [game.<sha256>].
+        let parsed_cli: FileConfig = toml::from_str(&toml_text).expect("valid fn64.toml");
+        let cli_wins = Knobs::resolve(
+            Cli::parse_from(["fn64", "--camera", "original", "--render-scale", "1x"]),
+            Some(parsed_cli),
+            |_| None,
+        );
+        let cli_game = cli_wins.video_for_game(sha);
+        assert_eq!(cli_game.camera, Some(CameraAspect::Original));
+        assert_eq!(cli_game.render_scale, Some(RenderResolution::Native));
+        assert_eq!(cli_game.overscan, Some(3));
+    }
+
+    #[test]
+    #[should_panic(expected = "64-character lowercase hex SHA-256")]
+    fn malformed_game_sha_key_in_fn64_toml_panics_loudly() {
+        let parsed: FileConfig =
+            toml::from_str("[game.not-a-sha]\ncamera = \"widescreen\"\n").expect("parses table");
+        let _ = Knobs::resolve(Cli::parse_from(["fn64"]), Some(parsed), |_| None);
+    }
+
+    #[test]
+    fn profile_dir_isolates_config_search_and_persisted_configs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let peer_a = tmp.path().join("peer-a");
+        let peer_b = tmp.path().join("peer-b");
+
+        let paths_a = config_search_paths_with_profile(Some(&peer_a), Some(tmp.path()));
+        assert_eq!(paths_a, vec![peer_a.join("config").join("fn64.toml")]);
+
+        let profile_a = crate::profile_paths::ProfilePaths::resolve(Some(&peer_a));
+        let profile_b = crate::profile_paths::ProfilePaths::resolve(Some(&peer_b));
+        let mut vid_a = crate::video_config::VideoConfig::load_in(profile_a.config_dir(), None);
+        vid_a.overscan = 7;
+        vid_a.save();
+
+        let vid_a_reloaded =
+            crate::video_config::VideoConfig::load_in(profile_a.config_dir(), None);
+        let vid_b = crate::video_config::VideoConfig::load_in(profile_b.config_dir(), None);
+        assert_eq!(vid_a_reloaded.overscan, 7);
+        assert_eq!(vid_b.overscan, 1, "peer-b must not see peer-a's video.toml");
+
+        let mut in_a = crate::input_map::InputConfig::load_in(profile_a.config_dir());
+        in_a.deadzone = 0.33;
+        in_a.save();
+        assert_eq!(
+            crate::input_map::InputConfig::load_in(profile_a.config_dir()).deadzone,
+            0.33
+        );
+        assert_eq!(
+            crate::input_map::InputConfig::load_in(profile_b.config_dir()).deadzone,
+            0.15
+        );
+    }
+
+    #[test]
+    fn legacy_video_and_input_toml_import_once_into_fn64_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path();
+        let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let mut legacy_video = crate::video_config::VideoConfig {
+            overscan: 4,
+            hud: true,
+            ..Default::default()
+        };
+        legacy_video
+            .game_cameras
+            .insert(sha.to_owned(), CameraAspect::Widescreen);
+        legacy_video
+            .game_resolutions
+            .insert(sha.to_owned(), RenderResolution::Quadruple);
+        std::fs::write(
+            cfg.join("video.toml"),
+            toml::to_string_pretty(&legacy_video).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join("input.toml"),
+            toml::to_string_pretty(&crate::input_map::InputConfig::default()).unwrap(),
+        )
+        .unwrap();
+
+        let first = import_legacy_configs_once(cfg).unwrap();
+        assert!(matches!(
+            first,
+            LegacyConfigImport::Imported {
+                video_imported: true,
+                input_imported: true,
+                games_imported: 1,
+                ..
+            }
+        ));
+
+        let imported_text = std::fs::read_to_string(cfg.join("fn64.toml")).unwrap();
+        let parsed: FileConfig = toml::from_str(&imported_text).expect("imported fn64.toml parses");
+        let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(parsed), |_| None);
+        assert_eq!(knobs.video.overscan, Some(4));
+        assert_eq!(knobs.video.hud, Some(true));
+        let per_game = knobs.video_for_game(sha);
+        assert_eq!(per_game.camera, Some(CameraAspect::Widescreen));
+        assert_eq!(per_game.render_scale, Some(RenderResolution::Quadruple));
+
+        // Second run does not overwrite an existing fn64.toml.
+        std::fs::write(cfg.join("fn64.toml"), "# user edited\n").unwrap();
+        assert_eq!(
+            import_legacy_configs_once(cfg).unwrap(),
+            LegacyConfigImport::AlreadyPresent
+        );
+        assert_eq!(
+            std::fs::read_to_string(cfg.join("fn64.toml")).unwrap(),
+            "# user edited\n"
+        );
+    }
+
+    #[test]
+    fn imported_video_settings_remain_editable_across_relaunch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path();
+        let sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+        // 1. Start with a legacy video.toml and run one-time import.
+        let mut legacy = crate::video_config::VideoConfig {
+            overscan: 4,
+            hud: true,
+            upscale_style: UpscaleStyle::NativeMatch,
+            ..Default::default()
+        };
+        legacy
+            .game_cameras
+            .insert(sha.to_owned(), CameraAspect::Widescreen);
+        std::fs::write(
+            cfg.join("video.toml"),
+            toml::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            import_legacy_configs_once(cfg).unwrap(),
+            LegacyConfigImport::Imported {
+                video_imported: true,
+                ..
+            }
+        ));
+
+        // 2. First launch loads from fn64.toml with no CLI flags.
+        let file1: FileConfig =
+            toml::from_str(&std::fs::read_to_string(cfg.join("fn64.toml")).unwrap()).unwrap();
+        let mut knobs1 = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file1), |_| None);
+        knobs1.config_source_path = Some(cfg.join("fn64.toml"));
+        let overrides1 = knobs1.session_video_overrides_for_game(sha, Some(cfg));
+        let mut video1 = crate::video_config::VideoConfig::load_in(Some(cfg), overrides1.overscan);
+        video1.hud_override = overrides1.hud;
+        video1.upscale_style_override = overrides1.upscale_style;
+        assert!(video1.hud_visible());
+        assert_eq!(video1.overscan, 4);
+        assert_eq!(video1.effective_upscale_style(), UpscaleStyle::NativeMatch);
+        assert_eq!(
+            video1.game_cameras.get(sha).copied(),
+            Some(CameraAspect::Widescreen)
+        );
+
+        // 3. Player edits settings in the UI and saves.
+        video1.set_hud(false);
+        video1.set_overscan(2);
+        video1.set_upscale_style(UpscaleStyle::CrispHd);
+        video1
+            .game_cameras
+            .insert(sha.to_owned(), CameraAspect::Original);
+        video1.save();
+
+        // 4. Simulated second launch reloads fn64.toml — edits MUST persist!
+        let file2: FileConfig =
+            toml::from_str(&std::fs::read_to_string(cfg.join("fn64.toml")).unwrap()).unwrap();
+        let mut knobs2 = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file2), |_| None);
+        knobs2.config_source_path = Some(cfg.join("fn64.toml"));
+        let overrides2 = knobs2.session_video_overrides_for_game(sha, Some(cfg));
+        let mut video2 = crate::video_config::VideoConfig::load_in(Some(cfg), overrides2.overscan);
+        video2.hud_override = overrides2.hud;
+        video2.upscale_style_override = overrides2.upscale_style;
+        assert!(!video2.hud_visible(), "HUD edit must persist across relaunch");
+        assert_eq!(video2.overscan, 2, "overscan edit must persist across relaunch");
+        assert_eq!(
+            video2.effective_upscale_style(),
+            UpscaleStyle::CrispHd,
+            "upscale style edit must persist across relaunch"
+        );
+        assert_eq!(
+            video2.game_cameras.get(sha).copied(),
+            Some(CameraAspect::Original),
+            "per-game camera edit must persist across relaunch"
+        );
+    }
+
+    #[test]
+    fn legacy_import_rejects_malformed_file_and_respects_earlier_search_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_dir = tmp.path().join("bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("video.toml"), "not valid = [toml").unwrap();
+        let err = import_legacy_configs_once(&bad_dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            !bad_dir.join("fn64.toml").exists(),
+            "malformed legacy file must not write a partial fn64.toml"
+        );
+
+        // An existing fn64.toml earlier in search_paths suppresses import.
+        let earlier = tmp.path().join("earlier").join("fn64.toml");
+        std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
+        std::fs::write(&earlier, "# existing\n").unwrap();
+        let later_dir = tmp.path().join("later");
+        std::fs::create_dir_all(&later_dir).unwrap();
+        std::fs::write(
+            later_dir.join("video.toml"),
+            toml::to_string_pretty(&crate::video_config::VideoConfig::default()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            import_legacy_configs_once_checked(
+                &later_dir,
+                &[earlier, later_dir.join("fn64.toml")],
+            )
+            .unwrap(),
+            LegacyConfigImport::AlreadyPresent
+        );
+        assert!(!later_dir.join("fn64.toml").exists());
+    }
+
+    #[test]
+    fn boot_knobs_use_declared_manifest_and_allow_override_when_undeclared() {
+        const SHA: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        static INPUTS: [fn64_boot_harness::AcceptedRomInput; 1] =
+            [fn64_boot_harness::AcceptedRomInput {
+                normalized_sha256: SHA,
+                transform: fn64_boot_harness::RomTransform::Identity,
+            }];
+        let declared_manifest = fn64_boot_harness::TitleManifest {
+            title: "Custom Cart",
+            normalized_rom_sha256: SHA,
+            boot_context_sha256: None,
+            video_profile_id: None,
+            save_chip: fn64_boot_harness::CartridgeSaveChip::Eeprom16k,
+            cart_handle_vram: Some(0x8008_39A0),
+            resident_sections: Some(2),
+            tv_standard: fn64_boot_harness::TvType::Ntsc,
+            port_count: 4,
+            accepted_inputs: &INPUTS,
+        };
+        let undeclared_manifest = fn64_boot_harness::TitleManifest {
+            cart_handle_vram: None,
+            resident_sections: None,
+            ..declared_manifest
+        };
+
+        let defaults = Knobs::resolve(Cli::parse_from(["fn64"]), None, |_| None);
+        assert_eq!(
+            defaults.boot.effective_cart_handle_vram(None),
+            DEFAULT_CART_HANDLE_VRAM
+        );
+        assert_eq!(
+            defaults
+                .boot
+                .effective_cart_handle_vram(Some(&declared_manifest)),
+            0x8008_39A0
+        );
+        assert_eq!(
+            defaults
+                .boot
+                .effective_resident_sections(Some(&declared_manifest)),
+            2
+        );
+
+        let matching = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--cart-handle-vram",
+                "0x800839a0",
+                "--resident-sections",
+                "2",
+            ]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            matching
+                .boot
+                .effective_cart_handle_vram(Some(&declared_manifest)),
+            0x8008_39A0
+        );
+        assert_eq!(
+            matching
+                .boot
+                .effective_resident_sections(Some(&declared_manifest)),
+            2
+        );
+
+        // When manifest leaves fields undeclared, explicit runtime overrides apply.
+        let explicit = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--cart-handle-vram",
+                "0x80090000",
+                "--resident-sections",
+                "4",
+            ]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            explicit
+                .boot
+                .effective_cart_handle_vram(Some(&undeclared_manifest)),
+            0x8009_0000
+        );
+        assert_eq!(
+            explicit
+                .boot
+                .effective_resident_sections(Some(&undeclared_manifest)),
+            4
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cart_handle_vram override mismatch")]
+    fn conflicting_cli_cart_handle_vs_declared_manifest_panics_loudly() {
+        const SHA: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        static INPUTS: [fn64_boot_harness::AcceptedRomInput; 1] =
+            [fn64_boot_harness::AcceptedRomInput {
+                normalized_sha256: SHA,
+                transform: fn64_boot_harness::RomTransform::Identity,
+            }];
+        let manifest = fn64_boot_harness::TitleManifest {
+            title: "Custom Cart",
+            normalized_rom_sha256: SHA,
+            boot_context_sha256: None,
+            video_profile_id: None,
+            save_chip: fn64_boot_harness::CartridgeSaveChip::Eeprom16k,
+            cart_handle_vram: Some(0x8008_39A0),
+            resident_sections: Some(2),
+            tv_standard: fn64_boot_harness::TvType::Ntsc,
+            port_count: 4,
+            accepted_inputs: &INPUTS,
+        };
+        let conflicting = Knobs::resolve(
+            Cli::parse_from(["fn64", "--cart-handle-vram", "0x80090000"]),
+            None,
+            |_| None,
+        );
+        let _ = conflicting.boot.effective_cart_handle_vram(Some(&manifest));
     }
 }

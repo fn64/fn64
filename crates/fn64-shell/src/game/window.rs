@@ -39,6 +39,7 @@ pub(super) struct WindowApp {
     pad: PadState,
     config: InputConfig,
     video: crate::video_config::VideoConfig,
+    title_settings: Option<crate::title::TitleSettingsState>,
     gamepads: Gamepads,
     overlay: Overlay,
     window: Option<Arc<Window>>,
@@ -80,8 +81,9 @@ impl WindowApp {
             census_armed: ready.census_armed,
             needs_every_presentation: ready.needs_every_presentation,
             pad: PadState::new(),
-            config: InputConfig::load(),
+            config: InputConfig::load_in(ready.config_dir_override.as_deref()),
             video: ready.video,
+            title_settings: ready.title_settings,
             gamepads: Gamepads::new(),
             overlay,
             window: None,
@@ -376,6 +378,7 @@ impl WindowApp {
                 &mut self.video,
                 &self.gamepads,
                 hud.as_ref(),
+                self.title_settings.as_mut(),
                 frame_presenter,
             )
         } else {
@@ -666,6 +669,7 @@ impl WindowApp {
                         &mut self.video,
                         &self.gamepads,
                         None,
+                        self.title_settings.as_mut(),
                         frame,
                     ) {
                         self.fail_presentation(event_loop, "settings-presentation-failed", error);

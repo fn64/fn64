@@ -141,6 +141,9 @@ mod present;
 mod present_policy;
 #[allow(dead_code)]
 mod presentation_trace;
+/// Profile directory isolation (`--profile-dir <DIR>`).
+#[allow(dead_code)]
+mod profile_paths;
 /// Per-pump cost attribution, gated by `FN64_PUMP_CENSUS=1`. Answers what is
 /// inside a slow pump that is not inside a fast one -- the decomposition the
 /// heartbeat's distribution cannot supply.
@@ -158,6 +161,9 @@ mod screenshot;
 mod stack;
 #[allow(dead_code)]
 mod timing;
+/// Compiled `TitleManifest`, `TitlePlugin`, and mechanical simulation-setting digest.
+#[allow(dead_code)]
+mod title;
 /// The frame tripwire's settled verdict rendered as an operator line plus a
 /// process exit status. Pure; the caller keeps the write and the printing.
 #[allow(dead_code)]
@@ -466,30 +472,55 @@ mod game {
     // config file, and the variable, and whose failure message names all
     // three.
 
-    /// Open the real, file-backed save store for `rom_path`, falling back to
-    /// the ephemeral in-memory store (same one oot-boot always uses -- see
-    /// its main.rs comment) on any I/O error, so a read-only filesystem or
-    /// permission issue degrades gracefully instead of aborting boot.
-    fn save_storage_for_rom(rom_path: &std::path::Path) -> Box<dyn fn64_runtime::SaveStorage> {
-        // The path is decided by `save_file` (pure, tested); everything below
-        // is the I/O that decision feeds.
-        let save_path = crate::save_file::save_path_for_rom(
-            &crate::save_file::saves_dir(dirs::data_dir()),
-            rom_path,
-        );
+    /// Open the real, file-backed SHA-keyed save store (`<saves_dir>/<sha256>.sav`),
+    /// running one-time auto-migration from legacy `<saves_dir>/<stem>.sav` when
+    /// the title declares 32 KiB banked SRAM, and falling back to an ephemeral
+    /// in-memory store on I/O error.
+    fn save_storage_for_rom(
+        saves_dir: &std::path::Path,
+        rom_sha256: &str,
+        rom_path: &std::path::Path,
+        save_chip: fn64_boot_harness::CartridgeSaveChip,
+    ) -> Box<dyn fn64_runtime::SaveStorage> {
+        let save_type = save_chip
+            .save_type()
+            .expect("save_storage_for_rom requires a chip with backing storage");
+        let save_path = match crate::save_file::prepare_save_path(
+            saves_dir,
+            rom_sha256,
+            Some(rom_path),
+            save_chip,
+        ) {
+            Ok(crate::save_file::SavePathOutcome::Migrated { from, to }) => {
+                println!(
+                    "[fn64-shell] migrated legacy save {} -> {}",
+                    from.display(),
+                    to.display()
+                );
+                to
+            }
+            Ok(outcome) => outcome.path().to_path_buf(),
+            Err(e) => {
+                let fallback = crate::save_file::save_path_for_sha(saves_dir, rom_sha256);
+                eprintln!(
+                    "[fn64-shell] WARNING: save migration check for {} failed ({e}) -- \
+                     attempting direct open",
+                    fallback.display()
+                );
+                fallback
+            }
+        };
         let open_result = save_path
             .parent()
             .map(std::fs::create_dir_all)
             .unwrap_or(Ok(()))
-            .and_then(|()| {
-                fn64_runtime::FileSaveStorage::open_for_device(
-                    &save_path,
-                    fn64_runtime::SaveType::SramBanked,
-                )
-            });
+            .and_then(|()| fn64_runtime::FileSaveStorage::open_for_device(&save_path, save_type));
         match open_result {
             Ok(storage) => {
-                println!("[fn64-shell] save file: {}", save_path.display());
+                println!(
+                    "[fn64-shell] save file ({save_type:?}): {}",
+                    save_path.display()
+                );
                 Box::new(storage)
             }
             Err(e) => {
@@ -498,9 +529,7 @@ mod game {
                      an IN-MEMORY save store (progress will NOT persist across exit)",
                     save_path.display()
                 );
-                Box::new(fn64_runtime::InMemorySaveStorage::for_device(
-                    fn64_runtime::SaveType::SramBanked,
-                ))
+                Box::new(fn64_runtime::InMemorySaveStorage::for_device(save_type))
             }
         }
     }
@@ -511,6 +540,7 @@ mod game {
     /// [`window::WindowApp`].
     struct Shell {
         identity: crate::game_identity::GameIdentity,
+        title_settings: Option<crate::title::TitleSettingsState>,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
         rdram: Vec<u8>,
         /// The controller level the window last published.
@@ -756,61 +786,129 @@ mod game {
                     rom_path.display()
                 )
             });
-            let mut video = crate::video_config::VideoConfig::load(knobs.video.overscan);
-            video.hud_override = knobs.video.hud;
-            video.resolution_override = knobs
-                .video
+            let manifest = crate::title::LINKED_TITLE_MANIFEST.as_ref();
+            if let Some(manifest) = manifest {
+                manifest
+                    .validate_runtime_boot(identity.id(), None, None, None)
+                    .unwrap_or_else(|err| {
+                        panic!("fn64-shell: compiled title manifest rejected boot: {err}")
+                    });
+            }
+            let profile_paths = knobs.profile_paths();
+            let session_video =
+                knobs.session_video_overrides_for_game(identity.id(), profile_paths.config_dir());
+            let mut video = crate::video_config::VideoConfig::load_in(
+                profile_paths.config_dir(),
+                session_video.overscan,
+            );
+            video.hud_override = session_video.hud;
+            video.resolution_override = session_video
                 .render_scale
                 .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
-            video.upscale_style_override = knobs.video.upscale_style;
-            video.sprite_filter_override = knobs.video.sprite_filter;
-            video.anti_aliasing_override = knobs.video.anti_aliasing;
+            video.upscale_style_override = session_video.upscale_style;
+            video.sprite_filter_override = session_video.sprite_filter;
+            video.anti_aliasing_override = session_video.anti_aliasing;
             crate::widescreen::initialize(identity.id());
+            let raw_title_settings = knobs.game_settings(identity.id());
+            let mut title_settings = crate::title::LinkedTitlePlugin::linked().map(|plugin| {
+                crate::title::TitleSettingsState::new(
+                    Box::new(plugin),
+                    raw_title_settings,
+                    identity.id().to_owned(),
+                )
+            });
+            if title_settings.is_none() {
+                if let Some(raw) = raw_title_settings {
+                    let _ = crate::title::load_validated_title_settings(&[], raw);
+                }
+            }
             if let Some(id) = crate::widescreen::profile_id() {
-                let camera = knobs
-                    .video
+                let setting_camera = title_settings
+                    .as_ref()
+                    .and_then(|ts| ts.effective("camera"))
+                    .and_then(|v| match v {
+                        fn64_ui::SettingValue::Enum(s) if s == "widescreen" => {
+                            Some(crate::video_config::CameraAspect::Widescreen)
+                        }
+                        fn64_ui::SettingValue::Enum(s) if s == "original" => {
+                            Some(crate::video_config::CameraAspect::Original)
+                        }
+                        _ => None,
+                    });
+                let camera = session_video
                     .camera
                     .or_else(|| video.game_cameras.get(id).copied())
+                    .or(setting_camera)
                     .unwrap_or_default();
-                crate::widescreen::request(camera);
+                if let Some(ts) = title_settings.as_mut() {
+                    let mode = match camera {
+                        crate::video_config::CameraAspect::Original => "original",
+                        crate::video_config::CameraAspect::Widescreen => "widescreen",
+                    };
+                    ts.set_and_apply(
+                        "camera",
+                        fn64_ui::SettingValue::Enum(mode.to_owned()),
+                        &mut video,
+                        false,
+                    );
+                } else {
+                    crate::widescreen::request(camera);
+                }
                 println!(
                     "[fn64-shell] linked camera profile: {camera:?} ({})",
                     identity.display_title()
                 );
-            } else if knobs.video.camera == Some(crate::video_config::CameraAspect::Widescreen) {
+            } else if session_video.camera == Some(crate::video_config::CameraAspect::Widescreen) {
                 panic!(
                     "fn64-shell: this linked game has no widescreen camera profile for ROM {}",
                     identity.id()
                 );
             }
-            let tv_type = fn64_boot_harness::TvType::Ntsc;
+            if let Some(ts) = title_settings.as_ref() {
+                ts.apply_all();
+                let digest = ts.simulation_digest();
+                let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                println!("[fn64-shell] simulation settings digest: {digest_hex}");
+            }
+            let tv_type = manifest.map_or(fn64_boot_harness::TvType::Ntsc, |m| m.tv_standard);
+            let save_chip = manifest.map_or(
+                fn64_boot_harness::CartridgeSaveChip::SramBanked,
+                |m| m.save_chip,
+            );
             let mut rdram = fn64_boot_harness::new_rdram(tv_type);
             fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
             fn64_abi::load_rom(rom_bytes.clone());
 
-            // The game's aligned __CartRomHandle BSS address: guest code
-            // dereferences osCartRomInit's returned handle, so the shim must
-            // return the game-linked object, not an opaque token (same
-            // registration as oot-boot main.rs -- its absence aborts boot in
-            // bootproc's osCartRomInit call). Default is OoT NTSC 1.0's;
-            // other titles override via `--cart-handle-vram` (hex), e.g.
-            // WM2000/NWXE's D_800839A0.
-            fn64_abi::set_cart_rom_handle_vram(knobs.boot.cart_handle_vram);
+            // The game's aligned __CartRomHandle BSS address: declared manifest
+            // (trapping on conflicting explicit override) > explicit override > default.
+            fn64_abi::set_cart_rom_handle_vram(knobs.boot.effective_cart_handle_vram(manifest));
 
-            // Save-backing store (banked SRAM), same device as oot-boot --
-            // domain-2 PI DMAs need somewhere to land. Unlike oot-boot (which
-            // deliberately stays in-memory -- that harness is a bring-up
-            // tool, not a play session), the interactive shell is where a
-            // player actually leaves the game running and quits, so this
-            // wires the real `FileSaveStorage`, falling back to the same
-            // in-memory store oot-boot uses if the save file can't be opened
-            // (e.g. a read-only filesystem) rather than aborting boot.
-            if capture {
-                fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
-                    fn64_runtime::SaveType::SramBanked,
-                )));
-            } else {
-                fn64_abi::set_save(save_storage_for_rom(&rom_path));
+            // Save-backing store sized and typed from the compiled TitleManifest
+            // (SHA-keyed under `<profile_dir>/saves/<sha256>.sav` with one-time
+            // 32 KiB SRAM migration from `<stem>.sav`).
+            match save_chip.save_type() {
+                None => {
+                    crate::title::install_save_for_chip(save_chip, None);
+                }
+                Some(save_type) if capture => {
+                    crate::title::install_save_for_chip(
+                        save_chip,
+                        Some(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+                            save_type,
+                        ))),
+                    );
+                }
+                Some(_) => {
+                    crate::title::install_save_for_chip(
+                        save_chip,
+                        Some(save_storage_for_rom(
+                            profile_paths.saves_dir(),
+                            identity.id(),
+                            &rom_path,
+                            save_chip,
+                        )),
+                    );
+                }
             }
 
             #[cfg(not(fn64_cpu_runtime))]
@@ -820,11 +918,7 @@ mod game {
                     "[fn64-shell] bridge reports {} sections",
                     registration.reported_count()
                 );
-                // Always-resident section count: OoT keeps 0/1/2
-                // (makerom.ent/boot/code) resident; NWXE only 0/1 (its
-                // section 2 is an overlay bank). `--resident-sections`
-                // overrides; overlays stay DMA-loaded on demand either way.
-                let resident_count: usize = knobs.boot.resident_sections;
+                let resident_count: usize = knobs.boot.effective_resident_sections(manifest);
                 for section_key in 0..resident_count {
                     if let Some(idx) = registration.registry_index(section_key) {
                         fn64_abi::set_section_loaded(idx);
@@ -871,11 +965,6 @@ mod game {
 
             #[cfg(fn64_cpu_runtime)]
             let boot_context = {
-                // The rs lane cannot boot without one, and the failure used to
-                // be a bare "required environment variable FN64_BOOT_CONTEXT
-                // not set" from a helper that named no way to supply it --
-                // scripts/play-wm2000.sh hit exactly that, having never set
-                // the variable it silently depended on. Name the flag.
                 let path = knobs.boot_context.clone().unwrap_or_else(|| {
                     panic!(
                         "fn64-shell: the rs lane needs an identity-checked IPL3 boot context. \
@@ -883,13 +972,37 @@ mod game {
                          FN64_BOOT_CONTEXT=<path>."
                     )
                 });
-                let context = fn64_boot_harness::load_boot_context(&path, &rom_bytes, tv_type)
+                let bc_bytes = std::fs::read(&path).unwrap_or_else(|error| {
+                    panic!(
+                        "fn64-shell: failed to read boot context {}: {error}",
+                        path.display()
+                    )
+                });
+                let context = fn64_boot_harness::parse_boot_context(&bc_bytes, &rom_bytes, tv_type)
                     .unwrap_or_else(|error| {
                         panic!(
                             "fn64-shell: rejected boot context {}: {error}",
                             path.display()
                         )
                     });
+                if let Some(manifest) = manifest {
+                    let bc_tv = match context.region.tv_standard {
+                        fn64_cpu_runtime::BootTvStandard::Ntsc => fn64_boot_harness::TvType::Ntsc,
+                        fn64_cpu_runtime::BootTvStandard::Pal => fn64_boot_harness::TvType::Pal,
+                        fn64_cpu_runtime::BootTvStandard::Mpal => fn64_boot_harness::TvType::Mpal,
+                    };
+                    let bc_rom_sha = context.normalized_rom_sha256.to_string();
+                    manifest
+                        .validate_runtime_boot(
+                            identity.id(),
+                            Some(&bc_bytes),
+                            Some(&bc_rom_sha),
+                            Some(bc_tv),
+                        )
+                        .unwrap_or_else(|err| {
+                            panic!("fn64-shell: compiled title manifest rejected boot context: {err}")
+                        });
+                }
                 println!(
                     "[fn64-shell] restored identity-checked IPL3 CPU context from {}",
                     path.display()
@@ -1146,6 +1259,7 @@ mod game {
             Shell {
                 controller_replay,
                 identity,
+                title_settings,
                 rdram,
                 pad_latch,
                 video,
@@ -2530,11 +2644,17 @@ mod game {
             }
         }
 
-        fn ready_info(&self, knobs: &crate::cli::Knobs) -> ReadyInfo {
+        fn ready_info(&mut self, knobs: &crate::cli::Knobs) -> ReadyInfo {
+            let profile_paths = knobs.profile_paths();
             ReadyInfo {
                 title: self.identity.display_title().to_owned(),
                 icon_rgba: self.identity.icon_rgba(crate::app_identity::ICON_SIZE),
                 video: self.video.clone(),
+                config_dir_override: profile_paths
+                    .is_isolated()
+                    .then(|| profile_paths.config_dir().map(std::path::Path::to_path_buf))
+                    .flatten(),
+                title_settings: self.title_settings.take(),
                 active_renderer: self.active_renderer,
                 screenshot_dir: crate::screenshot::resolve_dir(
                     knobs
@@ -2627,17 +2747,22 @@ mod game {
 
     impl TerminalTeardown for LiveAbiTeardown {
         type Stopped = fn64_abi::TerminalAudioProbes;
-        type Sealed = fn64_runtime::ProcessExitSummary;
+        type Sealed = (fn64_runtime::ProcessExitSummary, Option<String>);
 
         fn stop(&mut self) -> Self::Stopped {
             fn64_abi::stop_audio_backend_for_process_exit()
         }
 
         fn seal(&mut self) -> Self::Sealed {
-            fn64_abi::prepare_process_exit()
+            let flush_err = fn64_abi::flush_save().err().map(|err| err.to_string());
+            if let Some(ref err) = flush_err {
+                eprintln!("[fn64-shell] ERROR: failed to flush save storage on exit: {err}");
+            }
+            let exit = fn64_abi::prepare_process_exit();
+            (exit, flush_err)
         }
 
-        fn sealed_on_drop(&mut self, exit: Self::Sealed) {
+        fn sealed_on_drop(&mut self, (exit, _flush_err): Self::Sealed) {
             eprintln!(
                 "[fn64-exit-diagnostic] path=unwind threads={} detached={} left_un_detached={}",
                 exit.threads,
@@ -2744,7 +2869,8 @@ mod game {
         if let Some(key) = knobs.diagnostics.input_probe.as_deref() {
             let mut shell = BootedShell::new(Shell::boot(knobs, false, PadLatch::default()));
             let mut abi = AbiTeardown::arm(LiveAbiTeardown);
-            input_probe(&mut shell, key);
+            let profile_paths = knobs.profile_paths();
+            input_probe(&mut shell, key, profile_paths.config_dir());
             prepare_clean_exit(&mut shell, "input-probe", &mut abi);
             return;
         }
@@ -2890,7 +3016,7 @@ mod game {
                 receipt.records, receipt.bytes, receipt.sha256
             );
         }
-        let exit = abi.seal();
+        let (exit, flush_err) = abi.seal();
         let left_un_detached = exit.threads - exit.detached_coroutines;
         println!(
             "[fn64-exit-diagnostic] path={path} threads={} detached={} left_un_detached={left_un_detached}",
@@ -2899,11 +3025,16 @@ mod game {
         shell.process_exit_prepared = true;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
+        if let Some(err) = flush_err {
+            eprintln!("[fn64-shell] FATAL: exiting non-zero because final save flush failed: {err}");
+            let _ = std::io::stderr().flush();
+            std::process::exit(1);
+        }
     }
 
     /// Drive the keyboard->controller path once, headlessly, and report what
     /// reached `fn64_abi`. Proves the seam without a physical keyboard.
-    fn input_probe(shell: &mut Shell, key_name: &str) {
+    fn input_probe(shell: &mut Shell, key_name: &str, config_dir_override: Option<&std::path::Path>) {
         let Some(code) = crate::input_map::key_from_name(key_name) else {
             eprintln!(
                 "[fn64-shell] FN64_INPUT_PROBE={key_name:?}: unknown key name (try Enter, X, Z, \
@@ -2913,7 +3044,7 @@ mod game {
         };
         println!("[fn64-shell] INPUT PROBE: simulating key-down {code:?}");
         let mut pad = PadState::new();
-        let changed = pad.apply(&InputConfig::load(), code, true);
+        let changed = pad.apply(&InputConfig::load_in(config_dir_override), code, true);
         let (buttons, sx, sy) = pad.resolve();
         // The window publishes this level after every input event; each
         // pump step feeds it to the controller.
