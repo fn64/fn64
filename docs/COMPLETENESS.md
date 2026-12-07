@@ -250,16 +250,16 @@ Live headline: **116/116 canonical shims are exported** — 116 implemented, 0 p
 
 | Subsystem | Shim | Status | Evidence |
 |---|---|---|---|
-| core/OS | `__osInitialize_common_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:46` |
-| core/OS | `osInitialize_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:57` |
-| core/OS | `osGetMemSize_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:83` |
+| core/OS | `__osInitialize_common_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:50` |
+| core/OS | `osInitialize_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:61` |
+| core/OS | `osGetMemSize_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:87` |
 | core/OS | `osSetIntMask_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:11` |
-| core/OS | `__osDisableInt_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:95` |
-| core/OS | `__osRestoreInt_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:109` |
+| core/OS | `__osDisableInt_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:99` |
+| core/OS | `__osRestoreInt_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:113` |
 | core/OS | `osVirtualToPhysical_recomp` | **implemented** | `crates/fn64-abi/src/pi/timing.rs:1157` |
-| core/OS | `osGetCount_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:147` |
-| core/OS | `osSetCount_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:166` |
-| core/OS | `__osSetFpcCsr_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:181` |
+| core/OS | `osGetCount_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:151` |
+| core/OS | `osSetCount_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:170` |
+| core/OS | `__osSetFpcCsr_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:185` |
 | core/OS | `osInvalDCache_recomp` | **implemented** | `crates/fn64-abi/src/cache.rs:16` |
 | core/OS | `osInvalICache_recomp` | **implemented** | `crates/fn64-abi/src/cache.rs:27` |
 | core/OS | `osWritebackDCache_recomp` | **implemented** | `crates/fn64-abi/src/cache.rs:36` |
@@ -290,8 +290,8 @@ Live headline: **116/116 canonical shims are exported** — 116 implemented, 0 p
 | message queue | `osSendMesg_recomp` | **implemented** | `crates/fn64-abi/src/mesgqueue.rs:33` |
 | message queue | `osJamMesg_recomp` | **implemented** | `crates/fn64-abi/src/mesgqueue.rs:216` |
 | message queue | `osSetEventMesg_recomp` | **implemented** | `crates/fn64-abi/src/mesgqueue.rs:181` |
-| timer | `osGetTime_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:126` |
-| timer | `osSetTime_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:196` |
+| timer | `osGetTime_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:130` |
+| timer | `osSetTime_recomp` | **implemented** | `crates/fn64-abi/src/system.rs:200` |
 | timer | `osSetTimer_recomp` | **implemented** | `crates/fn64-abi/src/timer.rs:30` |
 | timer | `osStopTimer_recomp` | **implemented** | `crates/fn64-abi/src/timer.rs:87` |
 | PI/ROM DMA | `osCartRomInit_recomp` | **implemented** | `crates/fn64-abi/src/pi/timing.rs:924` |

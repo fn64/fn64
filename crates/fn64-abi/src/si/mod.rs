@@ -2061,6 +2061,36 @@ pub unsafe extern "C" fn osMotorStop_recomp(rdram: *mut u8, ctx: *mut RecompCont
     motor_access(rdram, ctx);
 }
 
+pub(crate) fn with_committed_poll_gate<R>(
+    read: impl FnOnce(&fn64_runtime::AuthoritativeControllerPolls) -> R,
+) -> Result<R, crate::SimulationStateDigestError> {
+    use crate::SimulationStateDigestError::*;
+    AUTHORITATIVE_POLLS.with(|cell| {
+        let state = cell.try_borrow().map_err(|_| UncommittedBoundary)?;
+        let AuthoritativePollState {
+            polls,
+            wait,
+            held_target,
+            gate_hold,
+            hle_stepped_before_wait,
+        } = state.as_ref().ok_or(NoAuthoritativeInput)?;
+        if let Some(error) = polls.failure() {
+            return Err(InputFailed(error));
+        }
+        if let Some(wait) = wait {
+            return Err(Waiting(*wait));
+        }
+        if polls.is_latched()
+            || held_target.is_some()
+            || gate_hold.is_some()
+            || *hle_stepped_before_wait
+        {
+            return Err(UncommittedBoundary);
+        }
+        Ok(read(polls))
+    })
+}
+
 #[cfg(test)]
 mod netplay_tests;
 #[cfg(test)]

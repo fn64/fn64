@@ -8,6 +8,10 @@ use crate::task_dispatch::{
 // Host-facing (non-`_recomp`) helpers.
 // ---------------------------------------------------------------------
 
+pub use simulation_digest::{
+    simulation_state_digest, SimulationStateDigest, SimulationStateDigestError,
+};
+
 /// Host-side entry point for injecting an external (SI/PI/VI-style)
 /// completion into the executor -- not a `_recomp` shim.
 pub fn inject_external_event(event: ExternalEvent) {
@@ -1698,4 +1702,949 @@ pub struct SessionPhaseTotals {
     pub execute_ns: u64,
     pub commit_ns: u64,
     pub submissions: u64,
+}
+
+mod simulation_digest {
+    use super::*;
+    use fn64_runtime::*;
+    use sha2::{Digest, Sha256};
+
+    pub use fn64_runtime::SimulationStateDigest;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+    pub enum SimulationStateDigestError {
+        #[error("a simulation state digest requires an authoritative controller input gate")]
+        NoAuthoritativeInput,
+        #[error(transparent)]
+        Waiting(#[from] ControllerInputWait),
+        #[error("authoritative controller input failed: {0}")]
+        InputFailed(InputSourceError),
+        #[error("the simulation has not reached a committed time boundary")]
+        UncommittedBoundary,
+        #[error("executor state is inconsistent at the simulation boundary: {0:?}")]
+        ExecutorInvariant(ExecutorControlInvariantError),
+        #[error("simulation digest requires registered physical RDRAM")]
+        NoRdram,
+        #[error("registered RDRAM only covers {byte_len} bytes of physical memory")]
+        IncompleteRdram { byte_len: usize },
+        #[error("a renderer transaction is still in flight at the simulation boundary")]
+        RendererInFlight,
+        #[error("an RSP interpreter phase is still in flight at the simulation boundary")]
+        RspInFlight,
+    }
+
+    /// Compare committed guest state between peers using the same simulation
+    /// policy. Call after the host pump returns, at the same virtual time on
+    /// both peers. The observation never advances time or queries the source.
+    pub fn simulation_state_digest() -> Result<SimulationStateDigest, SimulationStateDigestError> {
+        use SimulationStateDigestError::*;
+
+        let mut state = Encoding::default();
+        crate::si::with_committed_poll_gate(|gate| {
+            state.field(gate.session().as_bytes());
+            state.field(&gate.ports());
+            state.field(&gate.next_ordinal());
+            state.field(&ControllerPort::ALL.map(|port| gate.port_read_ordinal(port)));
+            state.field(&gate.last_committed());
+            state.field(&gate.committed_polls());
+        })?;
+        if ACTIVE_YIELDER.with(|active| active.get().is_some()) {
+            return Err(UncommittedBoundary);
+        }
+
+        let executor = with_executor(|executor| {
+            match executor.validate_control_evidence_invariants() {
+                Ok(()) => {}
+                Err(ExecutorControlInvariantError::UncommittedTimeTarget(_)) => {
+                    return Err(UncommittedBoundary);
+                }
+                Err(error) => return Err(ExecutorInvariant(error)),
+            }
+            Ok::<_, SimulationStateDigestError>(executor.control_evidence_snapshot())
+        })?;
+        if executor.running != ExecutorRunningEvidenceSnapshot::Quiescent {
+            return Err(UncommittedBoundary);
+        }
+        let (rdram, byte_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+        let physical_len = fn64_runtime::rdram::DEFAULT_RDRAM_SIZE;
+        if rdram.is_null() {
+            return Err(NoRdram);
+        }
+        if byte_len < physical_len {
+            return Err(IncompleteRdram { byte_len });
+        }
+
+        if crate::task_dispatch::HLE_RENDER_CONTINUATION.with_borrow(Option::is_some)
+            || crate::task_dispatch::async_lle_render_pending()
+        {
+            return Err(RendererInFlight);
+        }
+        with_host(|host| {
+            let fabric = &mut host.device_fabric;
+            if fabric.snapshot().now.get() != executor.sim_time {
+                return Err(UncommittedBoundary);
+            }
+            // A pending submission also owns rollback counters and an early DMA
+            // completion latch which the public fabric snapshot cannot represent.
+            if fabric.pending_dpc_submission().is_some()
+                || fabric.outstanding_dpc_retirement().is_some()
+            {
+                return Err(RendererInFlight);
+            }
+            if matches!(
+                host.rsp_interpreter_state,
+                RspInterpreterStateEvidenceSnapshot::InFlight { .. }
+            ) {
+                return Err(RspInFlight);
+            }
+            state.field(&fabric.evidence_snapshot());
+            state.field(&fabric.stalled_dpc());
+            state.field(&fabric.pending_dpc_retirements().collect::<Vec<_>>());
+            // The release snapshot omits this latch. It decides whether PI
+            // completion copies bytes into guest memory or only posts a message.
+            state.field(
+                &host
+                    .pending_pi_completions
+                    .iter()
+                    .map(|pending| {
+                        let PendingPiCompletion {
+                            request: _,
+                            rdram: _,
+                            rdram_len: _,
+                            ret_queue: _,
+                            ret_mesg: _,
+                            bytes_committed,
+                        } = pending;
+                        *bytes_committed
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            Ok(())
+        })?;
+        state.field(&executor);
+        state.field(&host_evidence_snapshot());
+        state.field(&crate::system::current_fpc_csr());
+
+        let mut sha = Sha256::new();
+        hash_field(&mut sha, b"fn64-sim-state-digest-v1");
+        hash_field(&mut sha, &state.0);
+        sha.update(wire_len(physical_len));
+        with_registered_physical_rdram_read(|rdram| {
+            const CHUNK_SIZE: usize = 64 * 1024;
+            let mut bytes = Vec::with_capacity(CHUNK_SIZE);
+            for offset in (0..physical_len).step_by(CHUNK_SIZE) {
+                rdram.copy_storage_range(offset, CHUNK_SIZE.min(physical_len - offset), &mut bytes);
+                // Logical byte offset n occupies storage lane n ^ 3.
+                for word in bytes.chunks_exact_mut(4) {
+                    word.reverse();
+                }
+                sha.update(&bytes);
+            }
+        })
+        .ok_or(NoRdram)?;
+        Ok(SimulationStateDigest::from_bytes(sha.finalize().into()))
+    }
+
+    fn wire_len(len: usize) -> [u8; 8] {
+        u64::try_from(len)
+            .expect("simulation digest field length exceeds u64")
+            .to_le_bytes()
+    }
+
+    fn hash_field(sha: &mut Sha256, bytes: &[u8]) {
+        sha.update(wire_len(bytes.len()));
+        sha.update(bytes);
+    }
+
+    /// The v1 projection uses little-endian scalars, explicit enum tags and an
+    /// eight-byte length prefix on each field. Snapshot owners sort unordered
+    /// collections by guest identity and retain semantically ordered queues.
+    #[derive(Default)]
+    struct Encoding(Vec<u8>);
+
+    impl Encoding {
+        fn field(&mut self, value: &impl Encode) {
+            let offset = self.0.len();
+            self.0.extend_from_slice(&[0; 8]);
+            value.encode(self);
+            let len = wire_len(self.0.len() - offset - 8);
+            self.0[offset..offset + 8].copy_from_slice(&len);
+        }
+    }
+
+    trait Encode {
+        fn encode(&self, out: &mut Encoding);
+
+        fn encode_slice(values: &[Self], out: &mut Encoding)
+        where
+            Self: Sized,
+        {
+            for value in values {
+                out.field(value);
+            }
+        }
+    }
+
+    macro_rules! integer {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl Encode for $ty {
+            fn encode(&self, out: &mut Encoding) {
+                out.0.extend_from_slice(&self.to_le_bytes());
+            }
+        }
+    )+};
+}
+    integer!(i8, i16, i32, i64, u16, u32, u64);
+
+    impl Encode for u8 {
+        fn encode(&self, out: &mut Encoding) {
+            out.0.push(*self);
+        }
+        fn encode_slice(values: &[Self], out: &mut Encoding) {
+            out.0.extend_from_slice(values);
+        }
+    }
+
+    impl Encode for bool {
+        fn encode(&self, out: &mut Encoding) {
+            u8::from(*self).encode(out);
+        }
+    }
+
+    impl<T: Encode> Encode for &T {
+        fn encode(&self, out: &mut Encoding) {
+            (*self).encode(out);
+        }
+    }
+
+    impl<T: Encode, const N: usize> Encode for [T; N] {
+        fn encode(&self, out: &mut Encoding) {
+            T::encode_slice(self, out);
+        }
+    }
+
+    impl<T: Encode> Encode for Vec<T> {
+        fn encode(&self, out: &mut Encoding) {
+            T::encode_slice(self, out);
+        }
+    }
+
+    impl<T: Encode> Encode for Option<T> {
+        fn encode(&self, out: &mut Encoding) {
+            match self {
+                None => out.field(&0u8),
+                Some(value) => {
+                    out.field(&1u8);
+                    out.field(value);
+                }
+            }
+        }
+    }
+
+    impl<A: Encode, B: Encode> Encode for (A, B) {
+        fn encode(&self, out: &mut Encoding) {
+            out.field(&self.0);
+            out.field(&self.1);
+        }
+    }
+
+    macro_rules! scalar {
+        ($ty:ty, $get:ident) => {
+            impl Encode for $ty {
+                fn encode(&self, out: &mut Encoding) {
+                    self.$get().encode(out);
+                }
+            }
+        };
+    }
+    scalar!(RdramAddr, offset);
+    scalar!(RspMemAddr, get);
+    scalar!(EmulatedInstant, get);
+    scalar!(Cycles, get);
+    scalar!(AiDmaId, get);
+    scalar!(SavedRcpInterruptMask, bits);
+    scalar!(ControllerPollOrdinal, get);
+    scalar!(ControllerReadOrdinal, get);
+    scalar!(ControllerPortSet, bits);
+
+    // Destructure every snapshot so a field added by an owner requires an
+    // explicit decision here. Exclusions are named at the point of encoding.
+    macro_rules! structure {
+    ($name:ident { $($field:ident),+ $(,)? } $(ignore { $($ignored:ident),+ $(,)? })?) => {
+        impl Encode for $name {
+            fn encode(&self, out: &mut Encoding) {
+                let Self { $($field),+ $(, $($ignored: _),+)? } = self;
+                $(out.field($field);)+
+            }
+        }
+    };
+}
+
+    macro_rules! variants {
+    ($name:ident { $($tag:literal => $variant:ident $(($arg:ident))? $({$($field:ident),+})?),+ $(,)? }) => {
+        impl Encode for $name {
+            fn encode(&self, out: &mut Encoding) {
+                match self {
+                    $(Self::$variant $(($arg))? $({$($field),+})? => {
+                        out.field(&($tag as u8));
+                        $(out.field($arg);)?
+                        $($(out.field($field);)+)?
+                    })+
+                }
+            }
+        }
+    };
+}
+
+    structure!(CommittedControllerPoll {
+        ordinal,
+        at,
+        bundle,
+        ports_read,
+        port_read_ordinals
+    });
+    structure!(ContInput {
+        button,
+        stick_x,
+        stick_y
+    });
+
+    // External getter-only type from `fn64-runtime::multiplayer`; fields are
+    // session, poll_ordinal, active port set, and the four-port input array.
+    impl Encode for InputBundle {
+        fn encode(&self, out: &mut Encoding) {
+            out.field(self.session().as_bytes());
+            out.field(&self.poll_ordinal());
+            out.field(&self.ports());
+            out.field(&ControllerPort::ALL.map(|port| self.input(port)));
+        }
+    }
+
+    structure!(ExecutorControlEvidenceSnapshot {
+        kernel_authority,
+        rdram,
+        threads,
+        run_queue,
+        pending_resumes,
+        queues,
+        timers,
+        event_table,
+        running,
+        host_kernel_work,
+        sim_time,
+        os_time_bias,
+        cp0_count,
+        cp0_count_phase,
+        cp0_compare,
+        cp0_timer_pending,
+    });
+    variants!(KernelAuthorityEvidenceSnapshot { 0 => HostKernel, 1 => GuestKernel });
+    variants!(RdramRegistrationEvidenceSnapshot { 0 => Absent, 1 => LegacyUnbounded, 2 => Present {len} });
+    structure!(ThreadEvidenceSnapshot {
+        id,
+        priority,
+        state,
+        started,
+        rcp_interrupt_mask
+    });
+    variants!(ThreadState { 0 => Stopped, 1 => Runnable, 2 => Running, 3 => BlockedOnRecv, 4 => BlockedOnSend, 5 => Dead });
+    variants!(ThreadRcpInterruptMaskEvidenceSnapshot { 0 => Live(mask), 1 => Retired });
+    structure!(PendingResumeEvidenceSnapshot { thread, resume });
+    variants!(Resume { 0 => Start, 1 => Continue, 2 => Delivered(message), 3 => SendUnblocked, 4 => WouldBlock });
+    structure!(ExecutorQueueEvidenceSnapshot { address, queue });
+    structure!(MesgQueueEvidenceSnapshot {
+        capacity,
+        first,
+        messages,
+        blocked_receivers,
+        blocked_senders
+    });
+    structure!(BlockedReceiverEvidenceSnapshot { id, priority });
+    structure!(BlockedSenderEvidenceSnapshot {
+        id,
+        priority,
+        msg,
+        placement
+    });
+    variants!(SendPlacement { 0 => Tail, 1 => Head });
+    structure!(TimerWheelEvidenceSnapshot {
+        next_id,
+        firing_order
+    });
+    structure!(TimerEvidenceSnapshot {
+        id,
+        deadline,
+        interval,
+        queue_addr,
+        msg,
+        armed_by
+    });
+    structure!(EventRegistrationEvidenceSnapshot {
+        event,
+        queue_addr,
+        msg
+    });
+    variants!(ExecutorRunningEvidenceSnapshot { 0 => Quiescent, 1 => Active(thread) });
+    structure!(HostKernelWorkEvidenceSnapshot {
+        profile,
+        service_class,
+        occurrence,
+        interrupted_thread,
+        accepted_at,
+        deadline
+    });
+    variants!(HostKernelAdapterProfile { 0 => N64RecompLibultraV1 });
+    variants!(HostKernelServiceClass { 0 => DirectPifSi });
+
+    structure!(DeviceSnapshot {
+        now,
+        pi_dram_addr,
+        pi_cart_addr,
+        pi_status,
+        ai_status,
+        ai_length,
+        ai_dram_addr,
+        ai_control,
+        ai_dacrate,
+        ai_bitrate,
+        si_dram_addr,
+        si_status,
+        vi_current,
+        vi_intr,
+        vi_v_sync,
+        tv_type,
+        vi_field_interval,
+        sp_busy,
+        sp_status,
+        sp_mem_addr,
+        sp_dram_addr,
+        sp_imem_generation,
+        dp_busy,
+        dpc_start,
+        dpc_end,
+        dpc_current,
+        dpc_status,
+        dpc_clock,
+        dpc_busy,
+        dpc_pipe_busy,
+        dpc_tmem_busy,
+        pending_dpc,
+        mi_pending,
+        mi_mask,
+        pi_domain1,
+        pi_domain2,
+    });
+    structure!(DeviceEvidenceSnapshot {
+        guest,
+        pi_timing_policy,
+        pending_pi,
+        current_ai,
+        queued_ai,
+        pending_dpc,
+        pending_si,
+        si_dma_error,
+        si_latency,
+        pif_control_latency,
+        mi_interrupt_occurrences,
+        pif_ram,
+        rsp_dmem,
+        rsp_imem,
+        sp_rd_len,
+        sp_wr_len,
+        sp_pc,
+        sp_semaphore,
+        active_sp_dma,
+        queued_sp_dma,
+        sp_dma_setup_cycles,
+        vi_registers,
+        vi_epoch,
+        pending_vi_token,
+        pending_sp_token,
+        pending_dp_token,
+        scheduled_events,
+        next_event_sequence,
+        next_ai_dma_id,
+        save_bytes,
+        pending_eeprom_write,
+    });
+    variants!(TvType { 0 => Pal, 1 => Ntsc, 2 => Mpal });
+    structure!(PiDomainTiming {
+        latency,
+        pulse_width,
+        page_size,
+        release
+    });
+    structure!(PendingPiSnapshot { token, request });
+    structure!(PiDmaRequest {
+        direction,
+        dram_addr,
+        device,
+        len
+    });
+    variants!(DmaDirection { 0 => ToRdram, 1 => FromRdram });
+    variants!(PiDeviceAddress { 0 => RomOffset(offset), 1 => SramOffset(offset) });
+    structure!(PendingAiSnapshot {
+        id,
+        token,
+        request,
+        started_at,
+        deadline
+    });
+    structure!(QueuedAiSnapshot { id, request });
+    structure!(AiDmaRequest {
+        dram_addr,
+        len,
+        sample_rate_hz
+    });
+    structure!(PendingDpcSnapshot {
+        submission,
+        rollback_start,
+        rollback_end,
+        rollback_current,
+        rollback_status
+    });
+    structure!(DpcSubmission {
+        token,
+        source,
+        start,
+        end
+    });
+    variants!(DpcSubmissionSource { 0 => Rdram, 1 => Dmem });
+    variants!(PendingSiSnapshot {
+        0 => Dma {token, request},
+        1 => PifControl {token, command},
+    });
+    structure!(SiDmaRequest { kind, dram_addr });
+    variants!(SiDmaKind { 0 => DramToPif, 1 => PifToDram, 2 => ControllerQuery, 3 => ControllerRead });
+    variants!(PifControlCommand { 0 => TerminateBoot });
+    structure!(InterruptOccurrence {
+        source,
+        at,
+        event_sequence
+    });
+    variants!(InterruptSource { 0 => Sp, 1 => Si, 2 => Ai, 3 => Vi, 4 => Pi, 5 => Dp });
+    structure!(PendingSpDmaSnapshot { token, request });
+    structure!(SpDmaRequest {
+        direction,
+        mem_addr,
+        dram_addr,
+        encoded_len
+    });
+    variants!(SpDmaDirection { 0 => RdramToRsp, 1 => RspToRdram });
+    structure!(ScheduledDeviceEventSnapshot {
+        at,
+        sequence,
+        token,
+        kind
+    });
+    variants!(ScheduledDeviceEventKind {
+        0 => Pi, 1 => Ai, 2 => Si, 3 => PifControl, 4 => SpDma, 5 => Vi, 6 => Sp, 7 => Dp, 8 => DpcRetire,
+    });
+    structure!(PendingEepromWriteSnapshot {
+        offset,
+        data,
+        ready_at
+    });
+
+    use fn64_runtime::device::StalledDpc;
+    structure!(StalledDpc {
+        source,
+        command_start,
+        exposed_end,
+        bytes_required,
+        retained_words
+    });
+    // External getter-only type from `fn64-runtime::device`; fields are token,
+    // deadline, completion kind, and redeemed flag.
+    impl Encode for PendingDpcRetirement {
+        fn encode(&self, out: &mut Encoding) {
+            out.field(&self.token());
+            out.field(&self.deadline());
+            out.field(&self.completion());
+            out.field(&self.redeemed());
+        }
+    }
+    variants!(DpcRetirementCompletion { 0 => FullSync, 1 => NoInterrupt });
+
+    structure!(AbiHostEvidenceSnapshot {
+        runtime_peripherals,
+        controller_manager,
+        flash,
+        sections,
+        rsp_boot_images,
+        loaded_rsp_task,
+        rsp_task_lineages,
+        next_rsp_task_admission_generation,
+        rsp_interpreter_state,
+        audio_task_execution,
+        rom_installed,
+        installed_rom,
+        cartridge_save,
+        cart_rom_handle_vram,
+        flash_handle_vram,
+        leo_disk,
+        thread_handles,
+        thread_guest_ids,
+        guest_running_thread_global,
+        timer_handles,
+        next_synthetic_thread_id,
+        registered_rdram,
+        debug_hardware,
+    });
+    structure!(RuntimePeripheralEvidenceSnapshot {
+        peripherals,
+        pending_pi_completions,
+        pending_si_completion,
+        pending_host_interrupt_routes,
+        completed_pfs_is_plug,
+        vi,
+    });
+    structure!(PeripheralsEvidenceSnapshot {
+        vi,
+        retrace,
+        pif,
+        controller_paks,
+        transfer_paks,
+        voice_units
+    });
+    // The authoritative gate supplies every pad sample while the digest is usable.
+    structure!(PifEvidenceSnapshot { ports, rumble_on } ignore { inputs });
+    variants!(PortState {
+        0 => StandardControllerNoPak, 1 => StandardControllerControllerPak,
+        2 => StandardControllerRumblePak, 3 => StandardControllerTransferPak,
+        4 => VoiceRecognitionUnit, 5 => Absent,
+    });
+    structure!(ControllerPakEvidenceSnapshot {
+        bank_count,
+        active_bank,
+        notes,
+        raw
+    });
+    structure!(PfsNoteEvidenceSnapshot { key, pages });
+    structure!(PfsKey {
+        company_code,
+        game_code,
+        game_name,
+        ext_name
+    });
+    structure!(TransferPakEvidenceSnapshot {
+        now,
+        enabled,
+        transfer_bank,
+        access_mode,
+        cartridge,
+        cartridge_pulled,
+        reset_detected,
+    });
+    structure!(GameBoyCartridgeEvidenceSnapshot { rom, ram, mapper });
+    variants!(GameBoyMapperEvidenceSnapshot {
+        0 => RomOnly,
+        1 => Mbc1 {ram_enabled, rom_low5, upper2, ram_mode},
+        2 => Mbc2 {ram_enabled, rom_bank},
+        3 => Mbc3 {timer_present, ram_enabled, rom_bank, select, latch_armed, rtc, latched_rtc, subsecond_cycles},
+        4 => Mbc5 {ram_enabled, rom_bank, ram_bank, rumble_variant},
+    });
+    use fn64_runtime::voice::VoiceEvidenceSnapshot;
+    structure!(VoiceEvidenceSnapshot {
+        initialized,
+        raw_init_step,
+        expected_words,
+        words,
+        mask,
+        analog_gain,
+        digital_gain,
+        status,
+        pending_result,
+    });
+    structure!(VoiceData {
+        warning,
+        answer_num,
+        voice_level,
+        voice_sn,
+        voice_time,
+        answer,
+        distance
+    });
+    structure!(ViEvidenceSnapshot {
+        mode_ptr,
+        next_mode_ptr,
+        next_mode_resets_overrides,
+        special_features,
+        next_special_features,
+        x_scale_bits,
+        y_scale_bits,
+        next_x_scale_bits,
+        next_y_scale_bits,
+        blanked,
+        next_blanked,
+        fade,
+        next_fade,
+        repeat_line,
+        next_repeat_line,
+        current_framebuffer,
+        next_framebuffer,
+        swap_count,
+        retrace_target,
+        retrace_count,
+        retrace_phase,
+    });
+    variants!(PendingViFade { 0 => Unchanged, 1 => Disabled, 2 => Factor(factor) });
+    structure!(RetraceScheduleEvidenceSnapshot { interval, next_due });
+    structure!(PendingPiCompletionEvidenceSnapshot {
+        request,
+        rdram_len,
+        ret_queue,
+        ret_mesg
+    });
+    structure!(PendingSiCompletionEvidenceSnapshot { request, owner });
+    variants!(PendingSiCompletionOwnerEvidenceSnapshot {
+        0 => ProcessRdram {rdram_len},
+        1 => OsEvent,
+        2 => PfsIsPlug(transaction),
+    });
+    structure!(PfsIsPlugTransactionEvidenceSnapshot {
+        thread,
+        queue,
+        message,
+        result_addr,
+        bitpattern
+    });
+    structure!(PendingHostInterruptRouteEvidenceSnapshot { occurrence });
+    structure!(PendingViModeEvidenceSnapshot { registers, fields });
+    structure!(AbiViEvidenceSnapshot {
+        pending_mode,
+        active_mode,
+        pending_control,
+        pending_x_scale_bits,
+        pending_y_scale_bits,
+        active_x_scale_bits,
+        active_y_scale_bits,
+    });
+    structure!(ControllerManagerEvidenceSnapshot {
+        initialized,
+        channels
+    });
+    structure!(FlashEvidenceSnapshot {
+        write_buffer,
+        erase_complete,
+        status,
+        identity,
+        initialized,
+        pending
+    });
+    structure!(FlashIdentity {
+        flash_type,
+        flash_maker
+    });
+    structure!(PendingFlashOperation {
+        operation,
+        ready_at
+    });
+
+    impl Encode for FlashOperation {
+        fn encode(&self, out: &mut Encoding) {
+            // These usize values are offsets and lengths in the cartridge save.
+            match *self {
+                Self::Erase { offset, len } => {
+                    out.field(&0u8);
+                    out.field(&u64::try_from(offset).expect("Flash offset exceeds u64"));
+                    out.field(&u64::try_from(len).expect("Flash erase length exceeds u64"));
+                }
+                Self::Program { offset } => {
+                    out.field(&1u8);
+                    out.field(&u64::try_from(offset).expect("Flash offset exceeds u64"));
+                }
+            }
+        }
+    }
+
+    use fn64_runtime::overlay::FuncEntryEvidenceSnapshot;
+    impl Encode for SectionRegistryEvidenceSnapshot {
+        fn encode(&self, out: &mut Encoding) {
+            let Self {
+                sections,
+                loaded_sections,
+                runtime_loads,
+                static_mirror,
+                static_storage_ends,
+            } = self;
+            out.field(sections);
+            let loaded: Vec<_> = loaded_sections
+                .iter()
+                .map(|&section| u64::try_from(section).expect("section index exceeds u64"))
+                .collect();
+            out.field(&loaded);
+            out.field(runtime_loads);
+            out.field(static_mirror);
+            out.field(static_storage_ends);
+        }
+    }
+    structure!(SectionEvidenceSnapshot {
+        rom_addr,
+        ram_addr,
+        size,
+        funcs
+    });
+    structure!(FuncEntryEvidenceSnapshot { offset, rom_size });
+
+    impl Encode for SectionLoadEvidenceSnapshot {
+        fn encode(&self, out: &mut Encoding) {
+            let Self { section, load_vram } = self;
+            out.field(&u64::try_from(*section).expect("section index exceeds u64"));
+            out.field(load_vram);
+        }
+    }
+
+    impl Encode for StaticMirrorEvidenceSnapshot {
+        fn encode(&self, out: &mut Encoding) {
+            let Self {
+                section,
+                next_rom,
+                next_static_off,
+            } = self;
+            out.field(&u64::try_from(*section).expect("section index exceeds u64"));
+            out.field(next_rom);
+            out.field(next_static_off);
+        }
+    }
+
+    impl Encode for StaticStorageEndEvidenceSnapshot {
+        fn encode(&self, out: &mut Encoding) {
+            let Self { section, end } = self;
+            out.field(&u64::try_from(*section).expect("section index exceeds u64"));
+            out.field(end);
+        }
+    }
+
+    structure!(RspBootImageEvidenceSnapshot {
+        rdram_offset,
+        bytes
+    });
+    structure!(LoadedRspTaskEvidenceSnapshot {
+        task_offset,
+        admission_generation,
+        header,
+        resumed_data_identity
+    });
+    structure!(RspTaskDataIdentityEvidenceSnapshot {
+        rdram_offset,
+        byte_len,
+        sha256
+    });
+    structure!(RspTaskLineageEvidenceSnapshot {
+        task_offset,
+        admission_generation,
+        original_header,
+        data_identity,
+        phase
+    });
+    variants!(RspTaskLineagePhaseEvidenceSnapshot { 0 => Running, 1 => ResumeAuthorized, 2 => ResumeLoaded });
+    structure!(OsTaskHeader {
+        task_type,
+        flags,
+        ucode_boot,
+        ucode_boot_size,
+        ucode,
+        ucode_size,
+        ucode_data,
+        ucode_data_size,
+        dram_stack,
+        dram_stack_size,
+        output_buff,
+        output_buff_size,
+        data_ptr,
+        data_size,
+        yield_data_ptr,
+        yield_data_size,
+    });
+    variants!(RspInterpreterStateEvidenceSnapshot {
+        0 => Reset, 1 => Exact(state), 2 => HleCompatibility(state),
+        3 => HleCompatibilityUnavailable {owner}, 4 => InFlight {owner},
+    });
+    variants!(RspInterpreterOwner {
+        0 => Task {offset, admission_generation}, 1 => RawKick {admission_generation},
+    });
+    scalar!(task_dispatch::RspTaskAdmissionGeneration, get);
+    variants!(AudioTaskExecutionPolicy {
+        0 => Unconfigured, 1 => Translated {artifact_sha256}, 2 => LleAccuracy, 3 => DiagnosticSkip,
+    });
+    structure!(InstalledRomEvidenceSnapshot { byte_len, sha256 });
+    variants!(CartridgeSaveEvidenceSnapshot { 0 => Unidentified, 1 => NoCartridgeSave, 2 => Configured(save_type) });
+    variants!(CartridgeSaveType { 0 => Eeprom4k, 1 => Eeprom16k, 2 => SramBanked, 3 => FlashRam });
+    structure!(LeoDiskConfig {
+        handle_vram,
+        latency,
+        page_size,
+        release,
+        pulse_width
+    });
+    structure!(ThreadHandleEvidenceSnapshot {
+        osthread_offset,
+        executor_thread_id
+    });
+    structure!(ThreadGuestIdEvidenceSnapshot {
+        executor_thread_id,
+        guest_os_id
+    });
+    structure!(TimerHandleEvidenceSnapshot {
+        ostimer_offset,
+        timer_id
+    });
+    structure!(RegisteredRdramEvidenceSnapshot { present, byte_len });
+    variants!(DebugHardware { 0 => None, 1 => Msp, 2 => Kmc, 3 => Isv });
+
+    use fn64_audio::rsp::runtime::{RspArchitecturalState, RspDpCommandSource, RspDpSubmission};
+
+    // External getter-only type from `fn64-audio::rsp::runtime`. Intentionally
+    // excludes host-internal replay bookkeeping (`rdram_read_epoch`,
+    // `rdram_before_images`, `rdram_storage_identity`), which has no public
+    // getter and is documented in `docs/NETPLAY.md`.
+    impl Encode for RspArchitecturalState {
+        fn encode(&self, out: &mut Encoding) {
+            out.field(self.gprs());
+            out.field(&self.dma_dram_address());
+            out.field(&self.dma_mem_address());
+            out.field(&self.jump_target());
+            out.field(&self.resume_address());
+            out.field(&self.resume_delay());
+            let vu = self.vu();
+            out.field(&vu.regs.r);
+            out.field(&std::array::from_fn::<_, 8, _>(|lane| vu.acc.signed(lane)));
+            out.field(&vu.flags.vco);
+            out.field(&vu.flags.vcc);
+            out.field(&vu.flags.vce);
+            out.field(&vu.div_in);
+            out.field(&vu.div_in_loaded);
+            out.field(&vu.div_out);
+            out.field(&self.sp_status());
+            out.field(&self.sp_semaphore());
+            out.field(&self.dma_read_length());
+            out.field(&self.dma_write_length());
+            out.field(&self.dp_start());
+            out.field(&self.dp_end());
+            out.field(&self.dp_current());
+            out.field(&self.dp_status());
+            out.field(&self.dp_clock());
+            out.field(&self.dp_busy());
+            out.field(&self.dp_pipe_busy());
+            out.field(&self.dp_tmem_busy());
+            out.field(&self.dp_submissions());
+        }
+    }
+
+    impl Encode for RspDpSubmission {
+        fn encode(&self, out: &mut Encoding) {
+            out.field(&self.start);
+            out.field(&self.end);
+            out.field(self.source());
+            out.field(&self.read_epoch().get());
+        }
+    }
+    variants!(RspDpCommandSource { 0 => RdramWords(words), 1 => XbusBytes(bytes) });
+
+    impl<T: Encode> Encode for &[T] {
+        fn encode(&self, out: &mut Encoding) {
+            T::encode_slice(self, out);
+        }
+    }
 }

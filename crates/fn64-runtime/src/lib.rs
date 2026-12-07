@@ -101,7 +101,9 @@ pub use multiplayer::{
     ControllerPortSet, ControllerReadOrdinal, DeterministicInputBroker, InputBundle,
     InputBundleError, InputDelay, InputIngress, InputMailboxError, InputPollRequest,
     InputRecording, InputRecordingError, InputSourceError, NetplaySessionId, PollAdmission,
-    RecordingInputSource, ReplayInputSource, SubmitDisposition,
+    DesyncReport, LockstepDesyncError, LockstepPollDigest, LockstepSessionConfig,
+    LockstepSessionError, LoopbackLockstepSession, RecordingInputSource, ReplayInputSource,
+    SimulationStateDigest, SubmitDisposition,
 };
 pub use overlay::{
     FuncEntry, FuncEntryEvidenceSnapshot, Section, SectionEvidenceSnapshot, SectionIndex,

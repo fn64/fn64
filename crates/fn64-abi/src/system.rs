@@ -33,6 +33,10 @@ pub(crate) fn initialize_common() {
     FPC_CSR.with(|csr| csr.set(FPCSR_FS | FPCSR_EV));
 }
 
+pub(crate) fn current_fpc_csr() -> u32 {
+    FPC_CSR.with(Cell::get)
+}
+
 /// `__osInitialize_common(void)` -- initialization shared by retail and the
 /// MSP/KMC/ISV development-hardware entry points. The public `osInitialize`
 /// and internal-routine manuals require FPCSR_FS and FPCSR_EV at startup.

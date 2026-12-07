@@ -1,8 +1,9 @@
 # Deterministic multiplayer-input foundation
 
-Status: input foundation and the local authoritative SI/PIF poll gate are
-implemented and tested with record/replay. The shell does not use the gate yet.
-State digest, session runner, transport, and networking are not implemented.
+The authoritative SI/PIF poll gate, simulation-state digest, and delayed-lockstep
+loopback coordinator are implemented. ROM-free tests exercise two independent
+ABI simulations with matching inputs and with an injected divergence. Shell
+integration, a wire protocol, and network sessions remain future stages.
 
 ## Scope
 
@@ -17,9 +18,10 @@ online multiplayer can be trustworthy:
   window;
 - strict errors for missing, duplicate, conflicting, stale, wrong-session,
   wrong-port-set, outside-window, exhausted-replay, and disconnected input;
-- contiguous authoritative recording and exact replay; and
-- an abstract `ControllerInputSource` poll seam with no socket, UI, game, or
-  renderer dependency.
+- contiguous authoritative recording and exact replay;
+- an abstract `ControllerInputSource` poll seam; and
+- a bounded loopback coordinator for delayed bundles and per-poll digest
+  reports, independent of sockets, UI, game code, and renderer backends.
 
 This is delayed-lockstep infrastructure. It intentionally contains no peer
 discovery, lobby, relay, NAT traversal, authentication, socket, or transport
@@ -168,23 +170,96 @@ Interleavings covered by tests in `crates/fn64-abi/src/si/netplay_tests.rs`
 - a guest shim advancing device time into a missing poll traps instead of
   waiting (it cannot be suspended mid-call).
 
-## What is not done
+## Committed simulation digest
+
+Call `fn64_abi::simulation_state_digest()` after the host pump returns, at
+the same committed poll and virtual-time boundary on both peers. Its
+`SimulationStateDigest` wraps a SHA-256 under the
+`fn64-sim-state-digest-v1` domain. Fixed-width encodings, explicit enum tags,
+and length-prefixed fields make the digest independent of Rust layout and map
+insertion order. Event and queue ordering is preserved.
+
+The digest covers the eight MiB of physical RDRAM in logical guest-byte order,
+the virtual clock and CP0 timer state, the guest-visible `FPC_CSR` register,
+scheduled OS timers, and the executor's representable thread, interrupt, and
+message-queue state. It binds MI, SI/PIF, PI, VI, AI, SP, and DP registers,
+RSP memory and exposed interpreter registers, queued device events and
+deadlines, PI/SI manager completion latches, cartridge save bytes, pending
+EEPROM writes, and the FlashRAM command sequencer.
+Controller identities, rumble, Controller Pak memory, Transfer Pak state, VRU
+state, and the last committed bundle and read ordinals also enter the digest.
+The poll gate contributes its session, fixed port set, poll counts, and next
+poll ordinal.
+
+The digest requires an installed authoritative gate and a registered physical
+RDRAM device. An input wait, poisoned source, uncommitted time target, active
+guest, or in-flight renderer or RSP transaction returns a typed error. Digest
+capture leaves the source, guest clock, and devices at the same boundary.
+Per-poll digest runtime over 8 MiB of RDRAM has not been benchmarked yet, so
+choosing per-poll vs. periodic cadence belongs to the session layer.
+
+Live `PifModel` pad samples, future input ingress, wait retry counts, host
+pointers and file paths, wall-clock timestamps, and renderer, audio, and trace
+diagnostics are excluded. Also currently excluded (and therefore outside this
+digest's authority): native coroutine stacks, execution state held only by a
+recompiler or renderer backend, compatibility `MmioSpace` fallback registers
+not owned by `DeviceFabric` (such as `MI_MODE` at `0xA430_0000`),
+`GRAPHICS_TASK_EXECUTION_POLICY`, `RspArchitecturalState`'s internal
+`rdram_read_epoch` / `rdram_before_images` / `rdram_storage_identity` replay
+metadata, and program compatibility policy. The digest compares the exposed
+runtime state after commitment, including guest-visible renderer or audio
+writes already published to RDRAM.
+
+## Loopback delayed lockstep
+
+Start one `LoopbackLockstepSession` per peer with a `LockstepSessionConfig`.
+It declares the session, port set, delay in polls, and mailbox/reorder capacity.
+`start` requires `delay < capacity` so poll `p + delay` can be ingested before
+poll `p` drains; when two peers may run skewed up to `delay` polls apart, size
+`capacity >= 2 * delay + 2`. Callers supply a contiguous startup sequence for
+`0..delay`. A delay of two requires bundles for polls 0 and 1. Startup rejects
+gaps, extra bundles, `delay >= capacity`, and a wrong session or port set. Each
+peer installs the returned `BrokeredInputSource` in its own
+`AuthoritativeControllerInput` gate.
+
+`capture_local_input` labels a complete sample at the opening of poll `p`
+for poll `p + delay`. One complete bundle per poll is assembled outside the
+session and delivered once per peer through `ingest_bundle` (a second copy for
+the same ordinal poisons the broker with `Duplicate`). The ABI reports
+`ControllerInputWait` until the broker has the next exact bundle. The host
+retries the held time target after delivery.
+
+After a poll commits, the host records its digest with `record_local_digest`
+and exchanges the returned `LockstepPollDigest` through
+`receive_remote_digest`. Reports may arrive out of order within the bounded
+window; if `record_local_digest` returns `DigestOutsideWindow`, the host must
+stall the pump until earlier remote digests drain. The coordinator compares the
+contiguous prefix and stops accepting work on the first mismatch, returning a
+`LockstepDesyncError` with the poll ordinal and both digests. The host owns the
+simulation pump and stops it on that error.
+
+The ABI loopback test drives two independent executors with two polls of delay
+against the same assembled bundles and compares their per-poll digests. One
+peer holds back delivery to force waits and reordered arrivals while the other
+runs ready; both produce identical digests at every committed poll and at
+session end despite different unused live pad samples. Flipping one RDRAM bit
+on one peer produces a desync report at the same diverging poll on both peers.
+
+## Remaining integration
 
 - The shell does not install the gate or check `controller_input_wait()`. A
   pump that treats `run_one_step() == false` as idle and calls
   `advance_virtual_time` will spin on the wait without progress until input
-  arrives. Wiring the pump, and what it does with wall-clock time while
-  waiting, belongs to the session runner.
+  arrives. The shell pump still needs to install the source, suspend guest
+  advancement on a wait, and choose its wall-clock policy.
 - Guest-initiated time advances (for example the EEPROM busy-wait shims) cannot
   wait. If one reaches a poll whose input has not arrived, it traps. The
   session layer must keep input ahead of the guest's poll cadence.
 - The bundle carries button and stick state only. Accessory identity, rumble,
   Transfer Pak, and VRU state are not part of it; the handshake must bind them.
-- `PifModel` still stores the last live input per port. It is unused while the
-  gate is installed, so the Stage 2 state digest must leave it out.
-- Only the most recently committed poll is kept as evidence
-  (`last_committed_controller_poll()`), to bound memory. The test digest in
-  `netplay_tests.rs` is a test oracle, not the Stage 2 digest.
+- The ABI gate retains only the most recently committed poll as evidence
+  (`last_committed_controller_poll()`). The loopback coordinator retains
+  digests only while they await comparison within its bounded window.
 
 ## Record/replay role
 
@@ -230,13 +305,14 @@ this input queue.
 1. Done: `ControllerInputSource` is integrated at authoritative SI read
    admission, with local record/replay identity proven. The shell and a
    second-process consumer are not wired.
-2. Add a deterministic state digest for desync detection at a committed
-   boundary; a diagnostic evidence snapshot is not automatically sufficient.
-3. Implement a loopback session runner with declared input delay and explicit
-   startup bundles.
-4. Define a versioned transport wire and session handshake, then test two
-   processes over loopback/LAN with loss, duplication, delay, and reordering.
-5. Add internet session/relay/UI policy separately.
+2. Done. The ABI produces a fail-closed simulation digest at a committed
+   boundary.
+3. Done. The socket-free loopback coordinator exchanges delayed input
+   bundles and compares committed per-poll digests.
+4. Pending. Define a versioned wire protocol and session handshake, then
+   verify two processes over loopback or LAN with loss, duplication, delay,
+   and reordering.
+5. Pending. Add internet sessions, relays, and UI policy.
 
 None of those stages should couple renderer presentation or audio-device
 delivery to simulation advancement. Render and host audio are consumers of

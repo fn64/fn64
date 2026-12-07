@@ -16,6 +16,12 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 
+mod lockstep;
+pub use lockstep::{
+    DesyncReport, LockstepDesyncError, LockstepPollDigest, LockstepSessionConfig,
+    LockstepSessionError, LoopbackLockstepSession, SimulationStateDigest,
+};
+
 pub const CONTROLLER_PORT_COUNT: usize = 4;
 
 /// One physical N64 controller port, indexed exactly as the PIF model indexes it.

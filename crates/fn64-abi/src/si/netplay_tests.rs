@@ -1236,6 +1236,10 @@ fn netplay_shorter_advance_never_erases_a_held_time_target() {
     );
     assert_eq!(crate::sim_time(), deadline);
     assert_eq!(held_controller_time_target(), Some(target));
+    assert_eq!(
+        crate::simulation_state_digest(),
+        Err(crate::SimulationStateDigestError::UncommittedBoundary)
+    );
     assert!(
         !guest_ran.get(),
         "the guest still may not run before the held target"
@@ -1344,4 +1348,438 @@ fn netplay_malformed_channel_before_valid_read_traps_without_consulting_the_sour
     );
     assert_eq!(controller_input_wait(), None);
     assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(0)));
+}
+
+mod lockstep {
+    use super::*;
+    use crate::{simulation_state_digest, SimulationStateDigestError};
+    use fn64_runtime::{
+        DesyncReport, InputDelay, LockstepDesyncError, LockstepPollDigest, LockstepSessionConfig,
+        LockstepSessionError, LoopbackLockstepSession, SimulationStateDigest,
+    };
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    fn physical_rdram() -> Vec<u8> {
+        vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE]
+    }
+
+    fn register_rdram(rdram: &mut [u8]) {
+        // SAFETY: each fixture retains the allocation until its last guest or
+        // device operation completes and resets the runtime before releasing it.
+        unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    }
+
+    fn install_digest_gate(first: u64) -> (InputIngress, AuthoritativeControllerInput) {
+        let ports = session_ports();
+        let (ingress, source) = bounded_input_loopback(
+            SESSION,
+            ports,
+            NonZeroUsize::new(8).unwrap(),
+            ordinal(first),
+        )
+        .unwrap();
+        let gate =
+            AuthoritativeControllerInput::install(Box::new(source), SESSION, ports, ordinal(first))
+                .unwrap();
+        (ingress, gate)
+    }
+
+    #[test]
+    fn simulation_state_digest_perturbation_matrix() {
+        use fn64_runtime::{ControllerPak, Cycles, InMemorySaveStorage, InterruptSource, SaveType};
+        type Perturbation = (&'static str, fn(&mut [u8]));
+
+        let cases: &[Perturbation] = &[
+            ("RDRAM", |rdram| rdram[0x100] ^= 1),
+            ("PIF RAM", |_| {
+                with_host(|host| host.device_fabric.pif_ram_cpu_write_w(0, 1).unwrap())
+            }),
+            ("MI interrupt", |_| {
+                with_host(|host| host.device_fabric.raise_interrupt(InterruptSource::Si))
+            }),
+            ("MI mask", |_| {
+                with_host(|host| {
+                    host.device_fabric
+                        .set_interrupt_mask(InterruptSource::Si, true)
+                })
+            }),
+            ("VI origin", |_| mmio_write(0xA440_0004, 8)),
+            ("PI DRAM address", |_| mmio_write(0xA460_0000, 8)),
+            ("SI DRAM address", |_| mmio_write(0xA480_0000, 8)),
+            ("AI bit rate", |_| mmio_write(0xA450_0014, 1)),
+            ("SP memory address", |_| mmio_write(0xA404_0000, 8)),
+            ("DPC start address", |_| mmio_write(0xA410_0000, 8)),
+            ("Flash identity", |_| {
+                let mut identity = crate::flash_evidence_snapshot().identity;
+                identity.flash_maker ^= 1;
+                crate::set_flash_identity(identity);
+            }),
+            ("Controller Pak block", |_| {
+                with_executor(|exec| {
+                    let pak = exec.controller_pak_mut(0).unwrap();
+                    let mut block = [0; 32];
+                    pak.raw_read_block(0x1000, &mut block).unwrap();
+                    block[0] ^= 1;
+                    pak.raw_write_block(0x1000, &block).unwrap();
+                })
+            }),
+            ("controller presence", |_| {
+                with_executor(|exec| {
+                    exec.set_controller_port_state(
+                        3,
+                        fn64_runtime::PortState::StandardControllerNoPak,
+                    );
+                })
+            }),
+            ("EEPROM save bytes", |_| {
+                with_host(|host| {
+                    let pi = host.device_fabric.pi_dma_mut();
+                    let mut block = pi.eeprom_read_block(Cycles::ZERO, 0).unwrap();
+                    block[0] ^= 1;
+                    let deadline = pi.start_eeprom_write(Cycles::ZERO, 0, block).unwrap();
+                    pi.advance_eeprom_to(deadline);
+                })
+            }),
+            ("virtual time", |_| {
+                assert_eq!(crate::advance_virtual_time(1).controller_input_wait(), None);
+            }),
+            ("timer wheel", |_| {
+                with_executor(|exec| {
+                    exec.set_timer(100, 0, RdramAddr::from_offset(QUEUE), 1, 0);
+                })
+            }),
+            ("message queue", |_| {
+                with_executor(|exec| {
+                    assert_eq!(
+                        exec.send_mesg(0, RdramAddr::from_offset(QUEUE), 1, false),
+                        fn64_runtime::SendMesgOutcome::Delivered,
+                    );
+                })
+            }),
+            ("fpc_csr", |_| {
+                let mut ctx = crate::RecompContext::zeroed();
+                ctx.r4 = u64::from(crate::system::FPCSR_FS);
+                // SAFETY: `__osSetFpcCsr_recomp` only updates thread-local `FPC_CSR` and `ctx.r2`.
+                unsafe { crate::system::__osSetFpcCsr_recomp(std::ptr::null_mut(), &mut ctx) };
+            }),
+        ];
+
+        let mut rdram = physical_rdram();
+        for (family, perturb) in cases {
+            reset();
+            rdram.fill(0);
+            register_rdram(&mut rdram);
+            crate::load_rom(vec![0; 64]);
+            crate::set_save(Box::new(InMemorySaveStorage::for_device(
+                SaveType::Eeprom4k,
+            )));
+            with_executor(|exec| exec.attach_controller_pak(0, ControllerPak::new()));
+            register_si_queue();
+            let (_ingress, gate) = install_digest_gate(0);
+            let before = simulation_state_digest().unwrap();
+            perturb(&mut rdram);
+            assert_ne!(before, simulation_state_digest().unwrap(), "{family}");
+            drop(gate);
+        }
+        reset();
+    }
+
+    #[test]
+    fn simulation_state_digest_binds_poll_ordinal_but_excludes_live_input_and_host_addresses() {
+        let mut first = physical_rdram();
+        let mut second = physical_rdram();
+        assert_ne!(first.as_ptr(), second.as_ptr());
+        first[0x100] = 0x80;
+        second.copy_from_slice(&first);
+
+        let sample = |rdram: &mut [u8], poll, noise| {
+            reset();
+            register_rdram(rdram);
+            let (_ingress, gate) = install_digest_gate(poll);
+            set_controller_state(0, noise, 100, -100);
+            let digest = simulation_state_digest().unwrap();
+            set_controller_state(0, !noise, -100, 100);
+            crate::set_trace_enabled(true);
+            crate::set_device_trace_enabled(true);
+            assert_eq!(digest, simulation_state_digest().unwrap());
+            drop(gate);
+            reset();
+            digest
+        };
+        let baseline = sample(&mut first, 0, 0x5555);
+        assert_eq!(baseline, sample(&mut second, 0, 0xAAAA));
+        assert_ne!(baseline, sample(&mut second, 1, 0xAAAA));
+    }
+
+    #[test]
+    fn simulation_state_digest_rejects_unregistered_waiting_and_poisoned_states() {
+        use SimulationStateDigestError::*;
+        reset();
+        assert_eq!(simulation_state_digest(), Err(NoAuthoritativeInput));
+        let (ingress, gate) = install_digest_gate(0);
+        assert_eq!(simulation_state_digest(), Err(NoRdram));
+        let mut rdram = physical_rdram();
+        register_rdram(&mut rdram);
+        let queue = register_si_queue();
+        initialize_controller_manager_for_test_channels(4);
+        start_controller_poll(queue, ControllerPollKind::Read, 4).unwrap();
+        let deadline = crate::next_device_deadline().unwrap();
+        let wait = ControllerInputWait {
+            ordinal: ordinal(0),
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                crate::advance_virtual_time(deadline).controller_input_wait(),
+                Some(wait)
+            );
+            assert_eq!(simulation_state_digest(), Err(Waiting(wait)));
+        }
+
+        let wrong_session = NetplaySessionId::from_bytes([0xAB; 16]);
+        let wrong_bundle =
+            InputBundle::try_new(wrong_session, ordinal(0), scripted_bundle(0).inputs()).unwrap();
+        ingress.try_submit(wrong_bundle).unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline))).is_err());
+        let failure =
+            InputSourceError::IngressRejected(fn64_runtime::BrokerSubmitError::WrongSession {
+                expected: SESSION,
+                found: wrong_session,
+            });
+        assert_eq!(authoritative_controller_input_failure(), Some(failure));
+        assert_eq!(simulation_state_digest(), Err(InputFailed(failure)));
+        drop(gate);
+        reset();
+    }
+
+    #[test]
+    fn simulation_state_digest_binds_pending_deadlines_and_rejects_uncommitted_dpc() {
+        use fn64_runtime::{Cycles, DpcSubmissionSource};
+
+        let sample = |cycles| {
+            reset();
+            let mut rdram = physical_rdram();
+            register_rdram(&mut rdram);
+            let (_ingress, gate) = install_digest_gate(0);
+            with_host(|host| {
+                host.device_fabric
+                    .start_dp_full_sync(Cycles::new(cycles))
+                    .unwrap();
+            });
+            let digest = simulation_state_digest().unwrap();
+            let token = with_host(|host| {
+                host.device_fabric
+                    .request_dpc_submission(DpcSubmissionSource::Rdram, 0x100, 0x108)
+                    .unwrap()
+                    .unwrap()
+                    .token
+            });
+            assert_eq!(
+                simulation_state_digest(),
+                Err(SimulationStateDigestError::RendererInFlight)
+            );
+            with_host(|host| host.device_fabric.cancel_dpc_submission(token).unwrap());
+            drop(gate);
+            reset();
+            digest
+        };
+        assert_ne!(sample(4), sample(5));
+    }
+
+    #[derive(Debug)]
+    struct PeerTrace {
+        polls: Vec<SimulationStateDigest>,
+        end: Option<SimulationStateDigest>,
+        waits: u32,
+        desync: Option<DesyncReport>,
+    }
+
+    fn run_peer(
+        late: bool,
+        flip_rdram_at: Option<u64>,
+        send_input: Sender<InputBundle>,
+        receive_input: Receiver<InputBundle>,
+        send_digest: Sender<LockstepPollDigest>,
+        receive_digest: Receiver<LockstepPollDigest>,
+    ) -> PeerTrace {
+        reset();
+        let mut rdram = physical_rdram();
+        register_rdram(&mut rdram);
+        let queue = register_si_queue();
+        let config = LockstepSessionConfig {
+            session: SESSION,
+            ports: session_ports(),
+            delay: InputDelay::new(2),
+            capacity: NonZeroUsize::new(8).unwrap(),
+        };
+        let (mut session, source) =
+            LoopbackLockstepSession::start(config, &[scripted_bundle(0), scripted_bundle(1)])
+                .unwrap();
+        let gate = AuthoritativeControllerInput::install(
+            Box::new(source),
+            config.session,
+            config.ports,
+            ControllerPollOrdinal::ZERO,
+        )
+        .unwrap();
+
+        let mut trace = PeerTrace {
+            polls: Vec::new(),
+            end: None,
+            waits: 0,
+            desync: None,
+        };
+        let mut waiting_delivery = std::collections::BTreeMap::new();
+        for (index, plan) in PLANS.iter().enumerate() {
+            let poll = index as u64;
+            let captured = session
+                .capture_local_input(
+                    ordinal(poll),
+                    scripted_bundle(poll + config.delay.polls()).inputs(),
+                )
+                .unwrap();
+            assert_eq!(captured.poll_ordinal(), ordinal(poll + 2));
+            send_input.send(captured).unwrap();
+            let received = receive_input.recv().unwrap();
+            if late {
+                assert!(waiting_delivery
+                    .insert(received.poll_ordinal(), received)
+                    .is_none());
+            } else {
+                session.ingest_bundle(received).unwrap();
+            }
+            if late && poll == 3 {
+                session
+                    .ingest_bundle(waiting_delivery.remove(&ordinal(4)).unwrap())
+                    .unwrap();
+            }
+            set_controller_state(0, if late { 0x8000 } else { 0x4000 }, 100, -100);
+            initialize_controller_manager_for_test_channels(plan.channels);
+            start_controller_poll(queue, ControllerPollKind::Read, usize::from(plan.channels))
+                .unwrap();
+            let deadline = crate::next_device_deadline().unwrap();
+            if late && (poll == 2 || poll == 3 || poll == 5) {
+                let wait = ControllerInputWait {
+                    ordinal: ordinal(poll),
+                };
+                for _ in 0..2 {
+                    assert_eq!(
+                        crate::advance_virtual_time(deadline).controller_input_wait(),
+                        Some(wait)
+                    );
+                    assert_eq!(
+                        simulation_state_digest(),
+                        Err(SimulationStateDigestError::Waiting(wait))
+                    );
+                    trace.waits += 1;
+                }
+                session
+                    .ingest_bundle(waiting_delivery.remove(&ordinal(poll)).unwrap())
+                    .unwrap();
+            }
+            assert_eq!(
+                crate::advance_virtual_time(deadline).controller_input_wait(),
+                None
+            );
+            let committed = last_committed_controller_poll().unwrap();
+            assert_eq!(committed.ordinal, ordinal(poll));
+            assert_eq!(committed.bundle, scripted_bundle(poll));
+            assert_eq!(
+                committed.ports_read.len(),
+                usize::from(plan.channels.min(3))
+            );
+            drain_si_completion(queue);
+            let mut get = ctx_zeroed();
+            get.r4 = 0x8000_0000 | u64::from(PAD_BASE);
+            // SAFETY: the pad outputs fit the registered physical allocation.
+            unsafe { osContGetReadData_recomp(rdram.as_mut_ptr(), &mut get) };
+            if flip_rdram_at == Some(poll) {
+                rdram[0x100] ^= 1;
+            }
+            let digest = simulation_state_digest().unwrap();
+            trace.polls.push(digest);
+            send_digest
+                .send(
+                    session
+                        .record_local_digest(committed.ordinal, digest)
+                        .unwrap(),
+                )
+                .unwrap();
+            match session.receive_remote_digest(receive_digest.recv().unwrap()) {
+                Ok(()) => {}
+                Err(LockstepSessionError::Desync(LockstepDesyncError(report))) => {
+                    trace.desync = Some(report);
+                    break;
+                }
+                Err(error) => panic!("unexpected loopback error: {error}"),
+            }
+        }
+        if trace.desync.is_none() {
+            assert_eq!(
+                crate::advance_virtual_time(crate::sim_time() + 1).controller_input_wait(),
+                None
+            );
+            trace.end = Some(simulation_state_digest().unwrap());
+        }
+        drop(gate);
+        reset();
+        trace
+    }
+
+    fn run_pair(flip_rdram_at: Option<u64>) -> (PeerTrace, PeerTrace) {
+        let (input_a, input_to_b) = channel();
+        let (input_b, input_to_a) = channel();
+        let (digest_a, digest_to_b) = channel();
+        let (digest_b, digest_to_a) = channel();
+
+        std::thread::scope(|scope| {
+            let a =
+                scope.spawn(|| run_peer(true, None, input_a, input_to_a, digest_a, digest_to_a));
+            let b = scope.spawn(|| {
+                run_peer(
+                    false,
+                    flip_rdram_at,
+                    input_b,
+                    input_to_b,
+                    digest_b,
+                    digest_to_b,
+                )
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn lockstep_delay_two_matches_across_retries_and_reordered_delivery() {
+        let (a, b) = run_pair(None);
+        assert_eq!(a.waits, 6);
+        assert_eq!(b.waits, 0);
+        assert_eq!(a.polls.len(), PLANS.len());
+        assert_eq!(a.polls, b.polls);
+        assert_eq!(a.end.expect("peer A ended"), b.end.expect("peer B ended"));
+    }
+
+    #[test]
+    fn lockstep_reports_the_first_divergent_poll_on_both_peers() {
+        let (a, b) = run_pair(Some(3));
+        assert_eq!(&a.polls[..3], &b.polls[..3]);
+        assert_eq!(a.polls.len(), 4);
+        assert_eq!(b.polls.len(), 4);
+        assert_ne!(a.polls[3], b.polls[3]);
+        assert_eq!(
+            a.desync,
+            Some(DesyncReport {
+                ordinal: ordinal(3),
+                local: a.polls[3],
+                remote: b.polls[3]
+            })
+        );
+        assert_eq!(
+            b.desync,
+            Some(DesyncReport {
+                ordinal: ordinal(3),
+                local: b.polls[3],
+                remote: a.polls[3]
+            })
+        );
+    }
 }
