@@ -133,8 +133,6 @@
 | fn64-cpu-runtime-codegen | `FN64_CONFIG` | `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs` | 8 | runtime | user | recompile_rom CLI: path to the recompiler config TOML; a normal invocation sets this. |
 | fn64-cpu-runtime-codegen | `FN64_OUT` | `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs` | 3 | runtime | user | recompile_rom CLI: output directory for generated code; a normal invocation sets this. |
 | fn64-cpu-runtime-codegen | `FN64_ROM` | `crates/fn64-cpu-runtime-codegen/src/bin/recompile_rom.rs` | 11 | runtime | user | recompile_rom CLI: input ROM path; a normal invocation sets this. |
-| fn64-discover | `FN64_BLOCK_PACK_ROM_SHA256` | `crates/fn64-discover/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: content hash of the source ROM, consumed by discovery gate binaries. |
-| fn64-discover | `FN64_BLOCK_PROGRAM_SOURCE_SCHEMA` | `crates/fn64-discover/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: schema version of the emitted block program, consumed by discovery gate binaries. |
 | fn64-discover | `FN64_CARGO_ARTIFACTS` | `crates/fn64-discover/src/commands/gate_rom_recompile/cargo_artifacts.rs` | 4 | runtime | test-only | Generic ROM recompile gate: Cargo JSON message file from the build of the active fn64-discover binary; resolves the runtime and dependency artifacts for generated rustc invocations. |
 | fn64-discover | `FN64_CLOSURE_AUDIT_DIR` | `crates/fn64-discover/src/commands/gate_closure.rs` | 2 | unknown | test-only | Output directory for the discovery closure audit, read only by gate binaries. |
 | fn64-discover | `FN64_DELTA_VOTE_FULL_SWEEP` | `crates/fn64-discover/src/commands/gate_delta_vote.rs` | 2 | runtime | test-only | Forces a full sweep in delta-vote adjudication; a discovery-corpus gate control. |
@@ -170,7 +168,6 @@
 | fn64-discover | `FN64_DISCOVER_PRINT_GRADES` | `crates/fn64-discover/src/commands/gate_decomp_functions.rs` | 2 | runtime | test-only | Discovery gate: prints per-entry grades. |
 | fn64-discover | `FN64_DISCOVER_PRINT_OPEN` | `crates/fn64-discover/src/commands/gate_decomp_functions.rs` | 4 | runtime | test-only | Discovery gate: prints still-open frontier entries. |
 | fn64-discover | `FN64_DISCOVER_PRINT_ROOTS` | `crates/fn64-discover/src/commands/gate_decomp_functions.rs` | 2 | runtime | test-only | Discovery gate: prints authority-root entries. |
-| fn64-discover | `FN64_DISCOVER_REPORT_PROJECTION_STATS` | `crates/fn64-discover/src/snapshot/mod.rs` | 1 | unknown | test-only | Discovery gate: reports projection statistics for the snapshot module. |
 | fn64-discover | `FN64_DISCOVER_REQUEST_DMA` | `crates/fn64-discover/src/commands/gate_decomp_functions.rs` | 4 | unknown | test-only | Discovery gate: requests a DMA trace during corpus grading. |
 | fn64-discover | `FN64_DISCOVER_ROM` | `crates/fn64-discover/src/commands/gate_decomp_functions.rs` | 12 | unknown | test-only | Generic discovery corpus ROM path, read only by gate binaries. |
 | fn64-discover | `FN64_DISCOVER_SCRIPT_PTRS` | `crates/fn64-discover/src/commands/gate_decomp_functions.rs` | 2 | unknown | test-only | Discovery gate: script-pointer table path. |
@@ -190,6 +187,9 @@
 | fn64-discover | `FN64_REBUILD_OUT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuilt ROM. |
 | fn64-discover | `FN64_REBUILD_REPORT` | `crates/fn64-discover/src/commands/gate_rom_rebuild.rs` | 2 | runtime | test-only | gate_rom_rebuild: output path for the rebuild report. |
 | fn64-discover | `FN64_RECOMPILE_REPORT` | `crates/fn64-discover/src/commands/gate_rom_recompile.rs` | 2 | runtime | test-only | Recompile gate: output path for the recompilation report. |
+| fn64-discover-core | `FN64_BLOCK_PACK_ROM_SHA256` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: content hash of the source ROM, consumed by discovery gate binaries. |
+| fn64-discover-core | `FN64_BLOCK_PROGRAM_SOURCE_SCHEMA` | `crates/fn64-discover-core/src/block_pack/mod.rs` | 1 | unknown | test-only | block_pack manifest field: schema version of the emitted block program, consumed by discovery gate binaries. |
+| fn64-discover-core | `FN64_DISCOVER_REPORT_PROJECTION_STATS` | `crates/fn64-discover-core/src/snapshot/mod.rs` | 1 | unknown | test-only | Discovery gate: reports projection statistics for the snapshot module. |
 | fn64-render-conformance | `FN64_ANGRYLION_ORACLE` | `crates/fn64-render-conformance/src/bin/fn64-render-conformance-parity-runner/backends.rs` | 1 | unknown | test-only | render-conformance parity runner: path to the angrylion oracle output for comparison. |
 | fn64-render-conformance | `FN64_CONFORMANCE_ENV_SENTINEL` | `crates/fn64-render-conformance/src/bin/fn64-render-conformance-test-runner.rs` | 1 | runtime | test-only | render-conformance test runner: sentinel variable used to prove env propagation into the test process. |
 | fn64-render-conformance | `FN64_DUMP_CASE` | `crates/fn64-render-conformance/src/bin/fn64-render-conformance-parity-runner.rs` | 2 | runtime | test-only | render-conformance: dumps one named test case's intermediate state. |

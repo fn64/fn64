@@ -38,14 +38,8 @@ use fn64_discover::{run_discovery, Fact};
 use std::path::Path;
 
 const OOT_BOOT_CODE_END: u32 = 0x8000_6230;
-const OOT_BOOT_FUNCTIONS_CSV: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/testdata/oot_boot_functions.csv"
-);
-const NWXE_BOOT_FUNCTIONS_CSV: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/testdata/nwxe_boot_functions.csv"
-);
+const OOT_BOOT_FUNCTIONS_CSV: &str = fn64_discover::bundled_testdata::OOT_BOOT_FUNCTIONS_CSV;
+const NWXE_BOOT_FUNCTIONS_CSV: &str = fn64_discover::bundled_testdata::NWXE_BOOT_FUNCTIONS_CSV;
 
 /// One [start, end) extent this ROM's answer key calls a real function.
 struct FunctionExtent {
@@ -112,9 +106,7 @@ fn run_oot() -> Result<(), String> {
     let report = classify_consumers(&cfg, bank_bytes, va_start);
     print_report(&report);
 
-    let csv = std::fs::read_to_string(OOT_BOOT_FUNCTIONS_CSV)
-        .map_err(|e| format!("reading {OOT_BOOT_FUNCTIONS_CSV}: {e}"))?;
-    let parsed = parse_oot_csv(&csv);
+    let parsed = parse_oot_csv(OOT_BOOT_FUNCTIONS_CSV);
     if !parsed.skipped.is_empty() {
         println!(
             "  (skipped {} malformed OoT answer-key rows)",
@@ -175,9 +167,7 @@ fn run_nwxe() -> Result<(), String> {
     let report = classify_consumers(&cfg, bank_bytes, va_start);
     print_report(&report);
 
-    let csv = std::fs::read_to_string(NWXE_BOOT_FUNCTIONS_CSV)
-        .map_err(|e| format!("reading {NWXE_BOOT_FUNCTIONS_CSV}: {e}"))?;
-    let parsed = parse_nwxe_csv(&csv);
+    let parsed = parse_nwxe_csv(NWXE_BOOT_FUNCTIONS_CSV);
     if !parsed.skipped.is_empty() {
         println!(
             "  (skipped {} malformed NWXE answer-key rows)",

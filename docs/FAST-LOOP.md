@@ -232,14 +232,14 @@ that currently means 134 targets even when the expression selects one test.
 The supported loops are therefore:
 
 ```sh
-# Unit/data-flow iteration: builds and runs only the library test binary.
-scripts/guarded-cargo-test.zsh -p fn64-discover --lib FILTER
+# Unit/data-flow iteration: builds and runs only the core library test binary.
+scripts/guarded-cargo-test.zsh -p fn64-discover-core --lib FILTER
 
 # One integration-test binary.
 scripts/guarded-cargo-test.zsh -p fn64-discover --test TEST_TARGET FILTER
 
 # Milestone/package gate: prepares and runs the complete nextest inventory.
-scripts/guarded-nextest.zsh -p fn64-discover
+scripts/guarded-nextest.zsh -p fn64-discover-core -p fn64-discover
 ```
 
 Both wrappers serialize Cargo compilation explicitly and execute inside a

@@ -1905,7 +1905,7 @@ creates no mapping or installed host binding.
 ### Widened WM_BLOCK recognizers and the validated external-symbol fallback
 
 The fifteen `WM_BLOCK_RUNTIME_HOST_SYMBOLS` recognizers in
-`crates/fn64-discover/src/host_bindings/mod.rs` were tuned against the 1998
+`crates/fn64-discover-core/src/host_bindings/mod.rs` were tuned against the 1998
 register-resident libultra. WCW vs nWo World Tour ships the **1997 toolchain,
 which spills every argument to the stack and reloads it per use**, so a genuine
 routine's ABI writes fall outside a positional window and the register-positional
@@ -2165,7 +2165,7 @@ their marginal impact remain open.
 | Loop | Target time | Gate |
 |---|---:|---|
 | Synthetic feature/proof tests | under 1 s | exact fact/state assertions |
-| `cargo test -p fn64-discover` | under 10 s | all unit and determinism tests |
+| `cargo test -p fn64-discover-core -p fn64-discover` | under 10 s | all unit and determinism tests |
 | Corpus entry/boundary grade | under 15 s | per-provider and per-bank deltas |
 | One-bank pack/recompile smoke | under 1 min | no missing direct targets or overlaps |
 | Scripted emulator scenario | minutes | named frame/audio/trace comparison |

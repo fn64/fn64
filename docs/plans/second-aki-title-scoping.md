@@ -48,7 +48,7 @@ that the gate does not produce.
 | 1 | Shard pack emitter | `recomps/wm2000/packages/wm2000-block-shards/build.rs` | **Mechanical** |
 | 2 | Shard crate directories (32) | `recomps/wm2000/packages/wm2000-block-shards/shard*/`, `overlay*/` | **Mechanical** (generatable boilerplate) |
 | 3 | Shard inventory / package list | `shard_inventory.in`, `generated_runner_build/mod.rs:142-162` | **Mechanical but structural — the critical path** |
-| 4 | Host-binding recognizers (15) | `crates/fn64-discover/src/host_bindings/mod.rs` | **Mechanical** (signature-scanned) |
+| 4 | Host-binding recognizers (15) | `crates/fn64-discover-core/src/host_bindings/mod.rs` | **Mechanical** (signature-scanned) |
 | 5 | Boot example build | `recomps/wm2000/packages/wm2000-block-boot/build.rs` | **Mechanical** |
 | 6 | Boot context capture | `~/Code/aki-recomp/captures/*-boot-context.json` | **Semi-mechanical** (one automated emulator run) |
 | 7 | Executable-image group (≥3 captures) | `captures/wm-general-exception-images/` | **Semi-mechanical** (automated run + human-located PCs) |
@@ -131,7 +131,7 @@ this is a build-system change. Prior estimate M–L, and I agree — this is now
 The gate says the boot harness "needs host-binding recognizers this gate never
 consults." **A grep for `fn recognize` in `fn64-boot-harness` correctly returns
 nothing** — the harness contains zero host-binding code. The recognizers live in
-`crates/fn64-discover/src/host_bindings/mod.rs` (1,782 lines); the harness
+`crates/fn64-discover-core/src/host_bindings/mod.rs` (1,782 lines); the harness
 receives an already-issued catalog one level up, from the example crate's build
 script.
 
@@ -265,7 +265,7 @@ Captured by `recomps/wm2000/scripts/capture-wm-executable-image-group.zsh` (in-t
 runs the producer **≥3 times** (`:10`, `:91`) and validates byte-identity across
 runs into a group receipt via `validate_executable_image_group`. Reproducibility
 is enforced on producer, PCs, lineage, geometry, digest, and exact words
-(`crates/fn64-discover/src/trace/mod.rs:127-143`).
+(`crates/fn64-discover-core/src/trace/mod.rs:127-143`).
 
 **The human step:** the script requires `--capture-pc`, `--first-pc`, `--start`,
 `--word-count`, `--image-id` (usage at `:18`). These are **not discovered** — a

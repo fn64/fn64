@@ -60,10 +60,10 @@ else
     fail "$(tail -1 /tmp/fn64-review-hotpath.txt)"
 fi
 
-echo "== fn64-discover tests"
+echo "== fn64-discover-core + fn64-discover tests"
 # nextest colorizes its summary, so strip escapes before matching -- the
 # regex silently missed every line otherwise and reported a phantom failure.
-tests=$(cargo nextest run -p fn64-discover 2>&1 |
+tests=$(cargo nextest run -p fn64-discover-core -p fn64-discover 2>&1 |
     sed $'s/\033\\[[0-9;]*m//g' |
     grep -oE '[0-9]+ tests run: [0-9]+ passed' | head -1)
 if printf '%s' "$tests" | grep -q 'run'; then

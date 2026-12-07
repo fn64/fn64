@@ -37,8 +37,7 @@ struct RomIdentity {
     internal_name: &'static str,
 }
 
-const BANJO_KEY: &str =
-    include_str!("../../testdata/answer_keys/banjo_kazooie.symbol_addrs.us.v10.txt");
+const BANJO_KEY: &str = fn64_discover::bundled_testdata::BANJO_KAZOOIE_SYMBOL_ADDRS;
 
 /// Perfect Dark key text is intentionally absent: `n64decomp/perfect_dark`
 /// (MIT, verified) is an armips matching decomp with symbols in `ld/*.inc`

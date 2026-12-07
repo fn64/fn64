@@ -22,6 +22,7 @@ members = [
     "crates/fn64-cpu-runtime-codegen",
     "crates/fn64-diff",
     "crates/fn64-timing-trace",
+    "crates/fn64-discover-core",
     "crates/fn64-discover",
 ]
 # Exclude the inert RT64 characterization portfolio from bare `cargo` commands
@@ -49,6 +50,7 @@ default-members = [
     "crates/fn64-cpu-runtime-codegen",
     "crates/fn64-diff",
     "crates/fn64-timing-trace",
+    "crates/fn64-discover-core",
     "crates/fn64-discover",
 ]
 

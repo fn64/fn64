@@ -18,7 +18,7 @@
 //! This is a *build-time-detectable* condition: a plain static `jal`
 //! immediate is independent, unambiguous evidence that its target is a real
 //! callable root. `fn64-discover`'s CFG builder already encodes exactly this
-//! rule (`crates/fn64-discover/src/cfg.rs`, the `ControlOp::Jal` arm promotes
+//! rule (`crates/fn64-discover-core/src/cfg.rs`, the `ControlOp::Jal` arm promotes
 //! every in-range target to a `proven_root`, while the `ControlOp::J` arm
 //! deliberately does NOT, because ordinary intra-function jumps are what
 //! spimdisasm legitimately represents as `alabel`s).

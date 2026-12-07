@@ -1944,7 +1944,7 @@ generation.
 
 **The fix is to digest only the text extent.** `OverlayLoadRecipeV1` already
 carries `text_start`/`text_end`/`data_end`/`bss_end`
-(`crates/fn64-discover/src/overlay_recipe.rs:26-30`); the pack builder simply
+(`crates/fn64-discover-core/src/overlay_recipe.rs:26-30`); the pack builder simply
 uses the full image span instead.
 
 This also explains the shape of every earlier dead end. The bytes really were

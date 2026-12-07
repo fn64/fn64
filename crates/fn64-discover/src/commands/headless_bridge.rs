@@ -1,6 +1,6 @@
 //! Driver for the black-box headless-emulator bridge.
 //!
-//! `crates/fn64-discover/src/headless.rs` has carried both halves of this
+//! `crates/fn64-discover-core/src/headless.rs` has carried both halves of this
 //! bridge -- `prepare_headless_run` and `normalize_headless_jsonl` -- with no
 //! consumer. This binary is the consumer, and it exists to feed exactly one
 //! thing: `trace::fold_pi_dmas_into_fact_db`, the only composition mechanism

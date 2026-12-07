@@ -975,12 +975,28 @@ name = "fn64-discover"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "flate2",
+ "fn64-boot-harness",
+ "fn64-cpu-runtime",
+ "fn64-cpu-runtime-codegen",
+ "fn64-discover-core",
+ "fn64-runtime",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+]
+
+[[package]]
+name = "fn64-discover-core"
+version = "0.0.0"
+dependencies = [
  "csv",
  "flate2",
  "fn64-boot-harness",
  "fn64-cpu-runtime",
  "fn64-cpu-runtime-codegen",
- "fn64-runtime",
  "fn64-timing-trace",
  "libc",
  "md-5",

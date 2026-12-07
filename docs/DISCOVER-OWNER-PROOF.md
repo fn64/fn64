@@ -73,7 +73,7 @@ typed blockers, so a serializer or recompiler cannot accidentally consume a
 guessed end address as exact metadata. Missing backing remains a candidate;
 competing images and invalid backing geometry are typed ambiguities.
 
-[`fn64-discover::coverage`](../crates/fn64-discover/src/coverage.rs) aggregates
+[`fn64-discover::coverage`](../crates/fn64-discover-core/src/coverage.rs) aggregates
 these reports separately from entry and executable-byte coverage. A discovery
 report that has not run owner proof says `function_owners.state = not_run`;
 zero exact owners is never used to imply that every owner passed. Candidate

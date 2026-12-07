@@ -35,7 +35,7 @@ from typing import Any, Iterable
 
 CATALOG_SCHEMA = "fn64.rom-catalog.v1"
 
-# Header magics, mirrored from crates/fn64-discover/src/rom.rs. A catalog that
+# Header magics, mirrored from crates/fn64-discover-core/src/rom.rs. A catalog that
 # disagrees with the discovery crate about byte order would silently key rows
 # to the wrong normalized digest.
 MAGIC_Z64 = 0x8037_1240
@@ -192,7 +192,7 @@ def shannon_entropy(data: bytes) -> float:
 
 
 def read_header_fields(rom: bytes) -> dict[str, Any]:
-    """Tier 1. Offsets mirror crates/fn64-discover/src/rom.rs RomHeader."""
+    """Tier 1. Offsets mirror crates/fn64-discover-core/src/rom.rs RomHeader."""
     name = rom[0x20:0x34].decode("ascii", "replace").strip().strip("\x00").strip()
     cartridge_id = rom[0x3B:0x3F]
     return {

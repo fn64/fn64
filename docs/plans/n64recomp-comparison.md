@@ -283,7 +283,7 @@ obligation fn64 must also meet.
 (**9-word descriptor table** in fixed-segment data)."
 
 **This independently corroborates fn64's overlay recovery.**
-`crates/fn64-discover/src/overlay_recipe.rs:1-10` describes promoting exactly a
+`crates/fn64-discover-core/src/overlay_recipe.rs:1-10` describes promoting exactly a
 "complete nine-word layout … ROM bounds, loaded image start, text/data cache
 extents, and the zeroed BSS extent," and only "when every word is present and
 all independent range equations agree." Two projects independently identifying

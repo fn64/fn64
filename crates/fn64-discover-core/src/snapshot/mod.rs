@@ -127,15 +127,15 @@ pub struct ProgramSnapshotV1 {
 /// deserialize or author `Proven` conclusions themselves.
 ///
 /// ```compile_fail
-/// let _forged = fn64_discover::snapshot::ValidatedComposedSnapshotsV2 {
+/// let _forged = fn64_discover_core::snapshot::ValidatedComposedSnapshotsV2 {
 ///     snapshots: Vec::new(),
 /// };
 /// ```
 ///
 /// ```compile_fail
-/// # use fn64_discover::{NormalizedRom, snapshot::ProgramSnapshotV1};
+/// # use fn64_discover_core::{NormalizedRom, snapshot::ProgramSnapshotV1};
 /// fn promote_deserialized(snapshot: &ProgramSnapshotV1, rom: &NormalizedRom) {
-///     let _ = fn64_discover::block_pack::emit_validated_block_pack_v2(snapshot, 0, rom);
+///     let _ = fn64_discover_core::block_pack::emit_validated_block_pack_v2(snapshot, 0, rom);
 /// }
 /// ```
 #[derive(Debug)]

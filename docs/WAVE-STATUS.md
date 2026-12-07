@@ -9,8 +9,8 @@ claims meet the `AGENTS.md` ten-run bar only where a 10/10 count is stated.
 
 ## Whole-program forward/reverse transfer index
 
-**FILES:** `crates/fn64-discover/src/program_transfer_index.rs`; the module
-exports in `crates/fn64-discover/src/lib.rs`; the migration note in
+**FILES:** `crates/fn64-discover-core/src/program_transfer_index.rs`; the module
+exports in `crates/fn64-discover-core/src/lib.rs`; the migration note in
 `docs/DISCOVER-STORAGE.md`.
 
 **STATE:** Done as an interim in-memory view. It indexes authority-rooted
@@ -46,9 +46,9 @@ shows whether the remaining `Vec`/`BTreeMap` rebuild cost is material.
 
 ## Static boot-TLB write and alias diagnostics
 
-**FILES:** `crates/fn64-discover/src/{resolve.rs,boot_tlb_alias.rs}`;
+**FILES:** `crates/fn64-discover-core/src/{resolve.rs,boot_tlb_alias.rs}`;
 `crates/fn64-discover/src/commands/fn64_discover_run.rs`; the related module export in
-`crates/fn64-discover/src/lib.rs`; `crates/fn64-cpu-runtime/src/{runtime.rs,lib.rs}`;
+`crates/fn64-discover-core/src/lib.rs`; `crates/fn64-cpu-runtime/src/{runtime.rs,lib.rs}`;
 `docs/DESIGN.md`; `tools/mupen-trace/README.md`.
 
 **STATE:** Done as a diagnostic-only mechanism. The analyzer carries COP0 TLB

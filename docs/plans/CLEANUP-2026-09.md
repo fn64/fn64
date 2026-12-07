@@ -564,7 +564,7 @@ crates. The boilerplate tax is why new code reaches for `String`.
 
 **Files:** every file with `impl std::fmt::Display for *Error`;
 `crates/fn64-abi/src/recompiled/runners.rs` (8 `String` returns),
-`crates/fn64-discover/src/banks/mod.rs` (3).
+`crates/fn64-discover-core/src/banks/mod.rs` (3).
 
 - [x] **Step 1:** Add `thiserror = "2"` to each crate. Convert `Display`
   impls to `#[derive(thiserror::Error)]` with `#[error("...")]` carrying
@@ -683,7 +683,7 @@ validation." A move-only guard makes losing it a compile error.
 
 ### Task 3.7: Discovery identity types
 
-**Why:** `BankAddr.bank: String` (`crates/fn64-discover/src/facts/mod.rs:21`)
+**Why:** `BankAddr.bank: String` (`crates/fn64-discover-core/src/facts/mod.rs:21`)
 is the corpus identity key with 419 references; a typo is a silent miss.
 `snapshot_workspace.rs:816` already invented `StrictBankAddr` in response.
 ROM offsets mix physical and virtual spaces in bare `u32` at 81 signatures

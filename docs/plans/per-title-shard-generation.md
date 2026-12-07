@@ -126,7 +126,7 @@ resident tail 0x26aa0 ->  3 tail shards       (WM2000: 0x1e870 ->  2)
 
 ## 3. 64 KiB tiling and mid-shard generations — already honored
 
-`generation_source_span` (`crates/fn64-discover/src/overlay_recipe.rs:63-72`) is
+`generation_source_span` (`crates/fn64-discover-core/src/overlay_recipe.rs:63-72`) is
 the single source of truth:
 
 ```rust

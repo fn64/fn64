@@ -28,7 +28,8 @@ fn64-recomp  N64Recomp adapter for the comparison lane
 fn64-audio     RSP audio ucode execution
 fn64-diff      the first-divergence comparator, pure/no-I/O (§4's comparator lane)
 fn64-timing-trace producer-neutral typed device-timing wire and DeviceFabric capture adapter
-fn64-discover  ROM discovery: symbol/section metadata without a decomp (Phase D)
+fn64-discover-core ROM discovery library: symbol/section metadata without a decomp (Phase D)
+fn64-discover  ROM discovery CLI; re-exports fn64-discover-core so `fn64_discover::*` paths are stable
 ```
 
 (`fn64-rt64` is this doc's older name for `fn64-render-rt64`; the crate is

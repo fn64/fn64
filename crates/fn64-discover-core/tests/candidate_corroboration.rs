@@ -3,25 +3,25 @@
 //! Everything here is synthetic: no game image or extracted game output is
 //! read or retained by the test.
 
-use fn64_discover::banks::BOOT_BANK;
-use fn64_discover::candidate_corroboration::{
+use fn64_discover_core::banks::BOOT_BANK;
+use fn64_discover_core::candidate_corroboration::{
     validate_discovery_only_tool_claims_v1, CandidateCorroborationError, DiscoveryOnlyReceiptBundle,
 };
-use fn64_discover::candidate_relation_report::{
+use fn64_discover_core::candidate_relation_report::{
     probe_baseline_unreached_candidates_v1, report_candidate_native_relations_v1,
 };
-use fn64_discover::facts::{
+use fn64_discover_core::facts::{
     executable_range_subject, BankAddr, CandidateDetector, Fact, FactDb, FunctionEntryEvidence,
     ProloguePattern, ProofState, RomAddressSpace,
 };
-use fn64_discover::snapshot::{compose_materialized_bank_v1, MaterializedBankInput};
-use fn64_discover::tool_adapter::{
+use fn64_discover_core::snapshot::{compose_materialized_bank_v1, MaterializedBankInput};
+use fn64_discover_core::tool_adapter::{
     canonical_claim_records_sha256, export_complete_tool_jsonl_v2, ingest_tool_jsonl,
     AdapterLimits, CompleteToolRun, Sha256Digest, ToolAdapterExpectation, ToolCandidateKind,
     ToolClaimRecord, ToolIdentity, ToolLineageRef, ToolLineageRole, ToolResourceDiagnostics,
     ToolRunRole,
 };
-use fn64_discover::tool_claims::{
+use fn64_discover_core::tool_claims::{
     bank_input_identity_v1, discovery_snapshot_lineage_v3, freeze_tool_claims_v1,
     program_snapshot_sha256_v3,
 };
@@ -92,7 +92,7 @@ fn fixture() -> Fixture {
     {
         image[0x1000 + index * 4..0x1004 + index * 4].copy_from_slice(&word.to_be_bytes());
     }
-    let rom = fn64_discover::normalize(&image).unwrap();
+    let rom = fn64_discover_core::normalize(&image).unwrap();
     let bank_bytes = rom.bytes[0x1000..].to_vec();
     let mut facts = FactDb::new();
     let mapping = facts.insert(Fact::RomMapping {
@@ -138,7 +138,7 @@ fn fixture() -> Fixture {
     });
     facts
         .conclude(
-            fn64_discover::facts::function_entry_subject(&target),
+            fn64_discover_core::facts::function_entry_subject(&target),
             ProofState::Proven,
             vec![entry],
             "candidate_corroboration_fixture",
@@ -417,7 +417,7 @@ fn accepts_only_an_exact_synthetic_discovery_only_receipt_chain() {
     assert_eq!(admitted.claims().claims.len(), 1);
     assert_eq!(
         admitted.analyzer_completeness(),
-        fn64_discover::candidate_corroboration::AnalyzerCompleteness::Unknown
+        fn64_discover_core::candidate_corroboration::AnalyzerCompleteness::Unknown
     );
     let relations = report_candidate_native_relations_v1(&admitted).unwrap();
     assert_eq!(relations.candidate_entries, 1);

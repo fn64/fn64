@@ -29,14 +29,14 @@ Follow the repository `AGENTS.md` read order. For this work, then read:
 - [`../DISCOVER-PLAN.md`](../DISCOVER-PLAN.md), especially “Current measured
   baseline,” “Multi-view analysis,” and the experiment impact ledger
 - [`../DISCOVER-OWNER-PROOF.md`](../DISCOVER-OWNER-PROOF.md)
-- `crates/fn64-discover/src/cfg.rs`
-- `crates/fn64-discover/src/resolve/mod.rs`
-- `crates/fn64-discover/src/tool_claims.rs`
-- `crates/fn64-discover/src/candidate_corroboration.rs`
-- `crates/fn64-discover/src/candidate_relation_report.rs`
-- `crates/fn64-discover/src/spimdisasm_adapter.rs`
-- `crates/fn64-discover/src/spimdisasm_reference.rs`
-- `crates/fn64-discover/src/coverage.rs`
+- `crates/fn64-discover-core/src/cfg.rs`
+- `crates/fn64-discover-core/src/resolve/mod.rs`
+- `crates/fn64-discover-core/src/tool_claims.rs`
+- `crates/fn64-discover-core/src/candidate_corroboration.rs`
+- `crates/fn64-discover-core/src/candidate_relation_report.rs`
+- `crates/fn64-discover-core/src/spimdisasm_adapter.rs`
+- `crates/fn64-discover-core/src/spimdisasm_reference.rs`
+- `crates/fn64-discover-core/src/coverage.rs`
 
 The clean-room restrictions remain in force. In particular, do not install,
 invoke, read, vendor, or adapt m2c. External permissive tools remain candidate
@@ -297,7 +297,7 @@ Apply these when measurements show they matter:
 Run the narrow tests first, then the repository doc sweep:
 
 ```sh
-cargo test -p fn64-discover
+cargo test -p fn64-discover-core -p fn64-discover
 python3 scripts/lint-docs.py
 git diff --check
 ```

@@ -51,10 +51,7 @@ use std::process::Command;
 fn required(variable: &str, what: &str) -> Result<String, String> {
     fn64_discover::required_env_path(variable, what).map_err(|error| error.to_string())
 }
-const OOT_BOOT_FUNCTIONS_CSV: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/testdata/oot_boot_functions.csv"
-);
+const OOT_BOOT_FUNCTIONS_CSV: &str = fn64_discover::bundled_testdata::OOT_BOOT_FUNCTIONS_CSV;
 /// The decomp's own linker map places `.boot`'s real code region
 /// `[0x80000400, 0x80006230)` -- see `grade_oot_functions.rs`'s doc comment
 /// and the extraction script for provenance; used only as the CFG scan's
@@ -70,17 +67,11 @@ const OOT_BOOT_CODE_END: u32 = 0x8000_6230;
 /// here ONLY as a grading assertion -- proof the mechanical resolution
 /// reproduces the hand-verified value -- never as a seed.
 const NW4E_MAIN_ENTRY_VRAM: u32 = 0x8000_0460;
-const NW4E_SYMBOL_ADDRS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/testdata/nw4e_hand_fixed_symbol_addrs.txt"
-);
+const NW4E_SYMBOL_ADDRS: &str = fn64_discover::bundled_testdata::NW4E_HAND_FIXED_SYMBOL_ADDRS;
 
 const NWXE_MD5: &str = "d9030ca30e4d1af805acce1bfed988cc";
 const NWXE_MAIN_ENTRY_VRAM: u32 = 0x8000_0460;
-const NWXE_BOOT_FUNCTIONS_CSV: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/testdata/nwxe_boot_functions.csv"
-);
+const NWXE_BOOT_FUNCTIONS_CSV: &str = fn64_discover::bundled_testdata::NWXE_BOOT_FUNCTIONS_CSV;
 /// NWXE's key covers all 847 resident functions, while entrypoint-only
 /// traversal currently reaches 28 owners before Phase 3 function-pointer
 /// harvesting. Three percent therefore requires at least 26 answer-key
@@ -321,9 +312,7 @@ fn run_oot_function_gate() -> Result<(), String> {
         ));
     }
 
-    let csv = std::fs::read_to_string(OOT_BOOT_FUNCTIONS_CSV)
-        .map_err(|e| format!("reading {OOT_BOOT_FUNCTIONS_CSV}: {e}"))?;
-    let parsed = parse_function_csv(&csv);
+    let parsed = parse_function_csv(OOT_BOOT_FUNCTIONS_CSV);
     if !parsed.skipped.is_empty() {
         println!(
             "  (skipped {} malformed answer-key rows)",
@@ -518,9 +507,7 @@ fn run_nw4e_grind_collapse_gate() -> Result<(), String> {
         );
     }
 
-    let text = std::fs::read_to_string(NW4E_SYMBOL_ADDRS)
-        .map_err(|e| format!("reading {NW4E_SYMBOL_ADDRS}: {e}"))?;
-    let parsed = parse_symbol_addrs(&text);
+    let parsed = parse_symbol_addrs(NW4E_SYMBOL_ADDRS);
     if !parsed.skipped.is_empty() {
         return Err(format!(
             "{} unparsed rows in hand-fixed symbol_addrs.txt: {:?}",
@@ -775,9 +762,7 @@ fn run_nwxe_function_gate() -> Result<(), String> {
         ));
     }
 
-    let csv = std::fs::read_to_string(NWXE_BOOT_FUNCTIONS_CSV)
-        .map_err(|e| format!("reading {NWXE_BOOT_FUNCTIONS_CSV}: {e}"))?;
-    let parsed = parse_nwxe_function_csv(&csv);
+    let parsed = parse_nwxe_function_csv(NWXE_BOOT_FUNCTIONS_CSV);
     if !parsed.skipped.is_empty() {
         return Err(format!(
             "{} malformed NWXE answer-key rows: {:?}",
