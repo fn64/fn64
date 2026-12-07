@@ -1685,22 +1685,32 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             // `false` and this is the original condition.
             let continues_run = continues_run && !exact_stepping;
             shade_span_values = match (shade, shade_span_values, continues_run) {
-                (Some(planes), Some(values), true) => Some(std::array::from_fn(|c| {
-                    triangle_span::AttributeSpanRow::step(planes[c], values[c])
-                })),
-                (Some(planes), _, _) => Some(std::array::from_fn(|c| {
-                    attribute_span.interpolate(planes[c], x as i32)
-                })),
+                (Some(planes), Some(values), true) => Some([
+                    triangle_span::AttributeSpanRow::step(planes[0], values[0]),
+                    triangle_span::AttributeSpanRow::step(planes[1], values[1]),
+                    triangle_span::AttributeSpanRow::step(planes[2], values[2]),
+                    triangle_span::AttributeSpanRow::step(planes[3], values[3]),
+                ]),
+                (Some(planes), _, _) => Some([
+                    attribute_span.interpolate(planes[0], x as i32),
+                    attribute_span.interpolate(planes[1], x as i32),
+                    attribute_span.interpolate(planes[2], x as i32),
+                    attribute_span.interpolate(planes[3], x as i32),
+                ]),
                 (None, _, _) => None,
             };
             texture_values = if incremental_texture_planes {
                 match (texture_planes, texture_values, continues_run) {
-                    (Some(planes), Some(values), true) => Some(std::array::from_fn(|component| {
-                        triangle_span::AttributeSpanRow::step(planes[component], values[component])
-                    })),
-                    (Some(planes), _, _) => Some(std::array::from_fn(|component| {
-                        attribute_span.interpolate(planes[component], x as i32)
-                    })),
+                    (Some(planes), Some(values), true) => Some([
+                        triangle_span::AttributeSpanRow::step(planes[0], values[0]),
+                        triangle_span::AttributeSpanRow::step(planes[1], values[1]),
+                        triangle_span::AttributeSpanRow::step(planes[2], values[2]),
+                    ]),
+                    (Some(planes), _, _) => Some([
+                        attribute_span.interpolate(planes[0], x as i32),
+                        attribute_span.interpolate(planes[1], x as i32),
+                        attribute_span.interpolate(planes[2], x as i32),
+                    ]),
                     (None, _, _) => None,
                 }
             } else {
@@ -1712,13 +1722,28 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     let values =
                         shade_span_values.expect("a shaded triangle carries span-latched values");
                     let first_coverage_bit = coverage_mask.0.trailing_zeros();
-                    let shade_color = std::array::from_fn(|component| {
+                    let shade_color = [
                         f32::from(triangle_span::AttributeSpanRow::shade_component(
-                            planes[component],
-                            values[component],
+                            planes[0],
+                            values[0],
                             first_coverage_bit,
-                        )) / 255.0
-                    });
+                        )) / 255.0,
+                        f32::from(triangle_span::AttributeSpanRow::shade_component(
+                            planes[1],
+                            values[1],
+                            first_coverage_bit,
+                        )) / 255.0,
+                        f32::from(triangle_span::AttributeSpanRow::shade_component(
+                            planes[2],
+                            values[2],
+                            first_coverage_bit,
+                        )) / 255.0,
+                        f32::from(triangle_span::AttributeSpanRow::shade_component(
+                            planes[3],
+                            values[3],
+                            first_coverage_bit,
+                        )) / 255.0,
+                    ];
                     crate::CombinerInputs {
                         shade_color,
                         ..base_inputs
@@ -1746,9 +1771,11 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         texture_values
                             .expect("a textured triangle carries incremental S/T/W values")
                     } else {
-                        core::array::from_fn(|component| {
-                            attribute_span.interpolate(planes[component], x as i32)
-                        })
+                        [
+                            attribute_span.interpolate(planes[0], x as i32),
+                            attribute_span.interpolate(planes[1], x as i32),
+                            attribute_span.interpolate(planes[2], x as i32),
+                        ]
                     };
                     let (s, t) = triangle_span::texture_coordinates_s10_5(stw, perspective);
                     if census_pixels {

@@ -52,6 +52,14 @@ else
     fail "whole-ROM emission cache"
 fi
 
+echo "== hot-path pattern lint"
+if python3 scripts/lint-hot-path-patterns.py --self-test > /dev/null &&
+   python3 scripts/lint-hot-path-patterns.py > /tmp/fn64-review-hotpath.txt 2>&1; then
+    pass "$(tail -1 /tmp/fn64-review-hotpath.txt)"
+else
+    fail "$(tail -1 /tmp/fn64-review-hotpath.txt)"
+fi
+
 echo "== fn64-discover tests"
 # nextest colorizes its summary, so strip escapes before matching -- the
 # regex silently missed every line otherwise and reported a phantom failure.

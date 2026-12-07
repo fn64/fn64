@@ -1521,9 +1521,42 @@ fn merge_staged_writes_in_journal_order(
     color_writes: &[CompletedWrite],
     tmem_writes: &[CompletedWrite],
 ) -> Result<Vec<CompletedWrite>, WgpuRawDpcExecutionError> {
-    let mut staged: Vec<Option<CompletedWrite>> = color_writes
+    let total = color_writes.len() + tmem_writes.len();
+    let mut merged = Vec::with_capacity(total);
+
+    // Zero-hash fast path: color_writes and tmem_writes are normally produced
+    // in journal order, so a two-cursor merge avoids HashMap/SipHash and
+    // per-bucket VecDeque allocations on every packet.
+    let mut ci = 0usize;
+    let mut ti = 0usize;
+    let mut expected_iter = expected.iter().filter(|access| access.mode().writes());
+    let mut fallback_declared: Option<&ResourceAccess> = None;
+    for declared in expected_iter.by_ref() {
+        if let Some(&write) = color_writes.get(ci).filter(|w| w.access() == *declared) {
+            merged.push(write);
+            ci += 1;
+        } else if let Some(&write) = tmem_writes.get(ti).filter(|w| w.access() == *declared) {
+            merged.push(write);
+            ti += 1;
+        } else {
+            fallback_declared = Some(declared);
+            break;
+        }
+    }
+
+    if fallback_declared.is_none() {
+        if let Some(write) = color_writes.get(ci).or_else(|| tmem_writes.get(ti)) {
+            return Err(WgpuRawDpcExecutionError::MergedWriteUndeclared {
+                access_index: write.access().operation().get(),
+            });
+        }
+        return Ok(merged);
+    }
+
+    // Reordered fallback for the unclaimed remainder only.
+    let mut staged: Vec<Option<CompletedWrite>> = color_writes[ci..]
         .iter()
-        .chain(tmem_writes)
+        .chain(&tmem_writes[ti..])
         .copied()
         .map(Some)
         .collect();
@@ -1538,8 +1571,7 @@ fn merge_staged_writes_in_journal_order(
         by_access.entry(access).or_default().push_back(index);
     }
 
-    let mut merged = Vec::with_capacity(staged.len());
-    for declared in expected.iter().filter(|access| access.mode().writes()) {
+    for declared in fallback_declared.into_iter().chain(expected_iter) {
         let index = by_access
             .get_mut(declared)
             .and_then(std::collections::VecDeque::pop_front)

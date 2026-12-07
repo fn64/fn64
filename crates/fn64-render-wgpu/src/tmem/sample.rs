@@ -667,14 +667,22 @@ pub fn average_texture_cell(cell: CommittedTextureCell) -> [u8; 4] {
     average_rgba_texture_cell(texels)
 }
 
+#[inline]
 fn average_rgba_texture_cell(texels: [[u8; 4]; 4]) -> [u8; 4] {
-    std::array::from_fn(|channel| {
-        let sum = texels
-            .iter()
-            .map(|sample| u16::from(sample[channel]))
-            .sum::<u16>();
+    #[inline]
+    fn avg(texels: [[u8; 4]; 4], ch: usize) -> u8 {
+        let sum = u16::from(texels[0][ch])
+            + u16::from(texels[1][ch])
+            + u16::from(texels[2][ch])
+            + u16::from(texels[3][ch]);
         ((sum + 2) / 4) as u8
-    })
+    }
+    [
+        avg(texels, 0),
+        avg(texels, 1),
+        avg(texels, 2),
+        avg(texels, 3),
+    ]
 }
 
 const TEXEL_FRACTION_HALF_SCALE: i64 = TEXEL_FRACTION_SCALE / 2;

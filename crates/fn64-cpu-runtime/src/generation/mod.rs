@@ -1019,10 +1019,47 @@ impl BackedPrecompiledGenerationCatalogV1 {
         reserved_banks.sort_unstable();
         reserved_banks.dedup();
 
+        assert_eq!(
+            backings.len(),
+            catalog.generations.len(),
+            "backed generation catalog must maintain a 1-to-1 bijection with generations"
+        );
+        debug_assert!(
+            backings
+                .iter()
+                .zip(&catalog.generations)
+                .all(|(backing, generation)| backing.generation == generation.id),
+            "backings and generations must be aligned in ascending GenerationId order"
+        );
+
         Ok(Self {
             catalog,
             backings,
             reserved_banks,
+        })
+    }
+
+    /// Zero-allocation check: whether `[physical_start, physical_end)`
+    /// intersects the digested image of any currently active generation.
+    ///
+    /// Mirrors `invalidate_physical_write`: both consult
+    /// [`PrecompiledGenerationBackingV1::digested_image_intersects`] over the
+    /// active generations so store-boundary classification and retirement
+    /// cannot drift.
+    pub fn any_active_digested_image_intersects(
+        &self,
+        physical_start: u32,
+        physical_end: u32,
+    ) -> bool {
+        let generations = &self.catalog.generations;
+        self.catalog.active.iter().any(|segment| {
+            let generation = &generations[segment.generation];
+            self.backings[segment.generation].digested_image_intersects(
+                generation.image_start,
+                generation.image_end,
+                physical_start,
+                physical_end,
+            )
         })
     }
 
@@ -1350,15 +1387,43 @@ impl BackedPrecompiledGenerationCatalogV1 {
 
     pub fn validate_program(&self, program: &BlockProgram) -> Result<(), GenerationCatalogError> {
         self.catalog.validate_program(program)?;
+        let mut by_start: Vec<(GuestPc, GuestPc, usize)> = self
+            .catalog
+            .generations
+            .iter()
+            .enumerate()
+            .map(|(idx, generation)| (generation.invalidation_start, generation.invalidation_end, idx))
+            .collect();
+        by_start.sort_unstable_by_key(|&(start, _, idx)| (start, idx));
+        let mut prefix_max_end = Vec::with_capacity(by_start.len());
+        let mut running_max = GuestPc::new(0);
+        for &(_, end, _) in &by_start {
+            if end > running_max {
+                running_max = end;
+            }
+            prefix_max_end.push(running_max);
+        }
+
         for bank in program.code().banks() {
             if self.contains_reserved_bank(bank.id()) {
                 continue;
             }
             for span in bank.spans() {
-                if let Some(generation) = self.catalog.generations.iter().find(|generation| {
-                    span.vram_start() < generation.invalidation_end
-                        && span.vram_end() > generation.invalidation_start
-                }) {
+                let hi = by_start.partition_point(|&(start, _, _)| start < span.vram_end());
+                let mut overlap_idx: Option<usize> = None;
+                for pos in (0..hi).rev() {
+                    if prefix_max_end[pos] <= span.vram_start() {
+                        break;
+                    }
+                    let (inv_start, inv_end, gen_idx) = by_start[pos];
+                    if span.vram_start() < inv_end && span.vram_end() > inv_start {
+                        if overlap_idx.is_none_or(|best| gen_idx < best) {
+                            overlap_idx = Some(gen_idx);
+                        }
+                    }
+                }
+                if let Some(gen_idx) = overlap_idx {
+                    let generation = &self.catalog.generations[gen_idx];
                     return Err(
                         GenerationCatalogError::StaticBankOverlapsGenerationOwnership {
                             bank: bank.id(),

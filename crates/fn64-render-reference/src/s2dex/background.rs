@@ -100,6 +100,8 @@ impl BackgroundCopyWindow {
     pub(super) fn slices(self) -> Vec<BackgroundCopySlice> {
         let image_texels = u64::from(self.image_width) * u64::from(self.image_height);
         let mut slices: Vec<BackgroundCopySlice> = Vec::new();
+        let mut latest_by_span: std::collections::BTreeMap<(u32, u32, u32, u32), usize> =
+            std::collections::BTreeMap::new();
         for output_y in 0..self.frame_height {
             let row_start = (u64::from((self.image_y + output_y) % self.image_height)
                 * u64::from(self.image_width)
@@ -129,20 +131,23 @@ impl BackgroundCopyWindow {
                     (source_x, source_x + run)
                 };
 
-                let matching = slices.iter_mut().rev().find(|slice| {
-                    slice.output_x_start == output_x
-                        && slice.output_x_end == output_x + run
-                        && slice.source_x_start == source_x_start
-                        && slice.source_x_end == source_x_end
-                        && slice.reverse_s == self.reverse_s
+                let span_key = (output_x, output_x + run, source_x_start, source_x_end);
+                let extended = latest_by_span.get(&span_key).copied().is_some_and(|idx| {
+                    let slice = &mut slices[idx];
+                    if slice.reverse_s == self.reverse_s
                         && slice.output_y_end == output_y
                         && slice.source_y_end == source_y
                         && slice.source_y_end - slice.source_y_start < self.max_source_rows
+                    {
+                        slice.output_y_end += 1;
+                        slice.source_y_end += 1;
+                        true
+                    } else {
+                        false
+                    }
                 });
-                if let Some(slice) = matching {
-                    slice.output_y_end += 1;
-                    slice.source_y_end += 1;
-                } else {
+                if !extended {
+                    let idx = slices.len();
                     slices.push(BackgroundCopySlice {
                         output_x_start: output_x,
                         output_x_end: output_x + run,
@@ -154,6 +159,7 @@ impl BackgroundCopyWindow {
                         source_y_end: source_y + 1,
                         reverse_s: self.reverse_s,
                     });
+                    latest_by_span.insert(span_key, idx);
                 }
                 output_x += run;
             }

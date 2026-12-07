@@ -554,13 +554,10 @@ fn apply_divot(source: &Framebuffer, output: &mut Framebuffer) {
                 continue;
             }
             for channel in 0..3 {
-                let mut samples = [
-                    original[(pixel - 1) * 4 + channel],
-                    original[pixel * 4 + channel],
-                    original[(pixel + 1) * 4 + channel],
-                ];
-                samples.sort_unstable();
-                output.pixels[pixel * 4 + channel] = samples[1];
+                let a = original[(pixel - 1) * 4 + channel];
+                let b = original[pixel * 4 + channel];
+                let c = original[(pixel + 1) * 4 + channel];
+                output.pixels[pixel * 4 + channel] = a.max(b).min(a.min(b).max(c));
             }
         }
     }

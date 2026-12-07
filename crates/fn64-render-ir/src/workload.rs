@@ -433,13 +433,22 @@ struct CommandReadKey {
     end: u32,
 }
 
+impl CommandReadKey {
+    const fn sort_key(self) -> (u8, u32, u32) {
+        let kind_tag = match self.kind {
+            RawStreamKind::Dram => 0,
+            RawStreamKind::Xbus => 1,
+        };
+        (kind_tag, self.start, self.end)
+    }
+}
+
 fn validate_one_to_one_command_reads(
     streams: &[RawCommandStream],
     journal: &ResourceJournal,
 ) -> Result<(), ValidationError> {
-    let expected = streams
-        .iter()
-        .map(|stream| {
+    let expected_iter = || {
+        streams.iter().map(|stream| {
             let (start, end) = stream.source_bounds();
             CommandReadKey {
                 kind: stream.kind(),
@@ -447,10 +456,9 @@ fn validate_one_to_one_command_reads(
                 end,
             }
         })
-        .collect::<Vec<_>>();
-    let actual = journal
-        .command_reads()
-        .map(|access| match access.region() {
+    };
+    let actual_iter = || {
+        journal.command_reads().map(|access| match access.region() {
             ResourceRegion::Rdram {
                 resource: RdramResource::RawCommands,
                 range,
@@ -466,25 +474,46 @@ fn validate_one_to_one_command_reads(
             },
             _ => unreachable!("ResourceAccess construction restricts CommandDecode resources"),
         })
-        .collect::<Vec<_>>();
+    };
 
-    let mut consumed = vec![false; actual.len()];
-    for key in expected {
-        let Some(index) = actual.iter().enumerate().find_map(|(index, candidate)| {
-            (!consumed[index] && *candidate == key).then_some(index)
-        }) else {
+    // Zero-allocation fast path: in the common case streams and journal
+    // command reads appear in exact 1-to-1 order.
+    if expected_iter().eq(actual_iter()) {
+        return Ok(());
+    }
+
+    let mut actual_by_key: std::collections::BTreeMap<
+        (u8, u32, u32),
+        (CommandReadKey, std::collections::VecDeque<usize>),
+    > = std::collections::BTreeMap::new();
+    for (index, key) in actual_iter().enumerate() {
+        actual_by_key
+            .entry(key.sort_key())
+            .or_insert_with(|| (key, std::collections::VecDeque::new()))
+            .1
+            .push_back(index);
+    }
+
+    for key in expected_iter() {
+        let Some((_, indices)) = actual_by_key.get_mut(&key.sort_key()) else {
             return Err(ValidationError::MissingCommandReadDeclaration {
                 stream: key.kind,
                 start: key.start,
                 end: key.end,
             });
         };
-        consumed[index] = true;
+        if indices.pop_front().is_none() {
+            return Err(ValidationError::MissingCommandReadDeclaration {
+                stream: key.kind,
+                start: key.start,
+                end: key.end,
+            });
+        }
     }
-    if let Some((index, key)) = actual
-        .iter()
-        .enumerate()
-        .find(|(index, _)| !consumed[*index])
+    if let Some((index, key)) = actual_by_key
+        .into_values()
+        .filter_map(|(key, mut indices)| indices.pop_front().map(|index| (index, key)))
+        .min_by_key(|&(index, _)| index)
     {
         return Err(ValidationError::UnmatchedCommandReadDeclaration {
             access_index: index,
@@ -845,5 +874,95 @@ mod tests {
             ),
             Err(ValidationError::PacketCommandBytesExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn command_read_validation_accepts_large_in_order_and_reordered_streams() {
+        let count = 64u32;
+        let layout = PhysicalMemoryLayout::try_new(0x10_000).unwrap();
+        let streams: Vec<RawCommandStream> = (0..count)
+            .map(|i| {
+                let range = layout.range(i * 16, i * 16 + 8).unwrap();
+                RawCommandStream::Dram(
+                    DramCommandStream::try_new(vec![DramCommandChunk::try_new(
+                        range,
+                        vec![0, 0],
+                        TemporalBoundary::new(u64::from(i), DpInterruptState::Clear),
+                        vec![],
+                    )
+                    .unwrap()])
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let in_order_accesses: Vec<ResourceAccess> = (0..count)
+            .map(|i| {
+                let range = layout.range(i * 16, i * 16 + 8).unwrap();
+                ResourceAccess::try_new(
+                    OperationId::new(i),
+                    AccessMode::Read,
+                    AccessPurpose::CommandDecode,
+                    ResourceRegion::Rdram {
+                        resource: crate::RdramResource::RawCommands,
+                        range,
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        let reversed_accesses: Vec<ResourceAccess> = in_order_accesses
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(op, access)| {
+                ResourceAccess::try_new(
+                    OperationId::new(op as u32),
+                    AccessMode::Read,
+                    AccessPurpose::CommandDecode,
+                    access.region(),
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let limits = ResourceJournalLimits::try_new(count as usize + 2, 0x10_000).unwrap();
+        let in_order_journal = ResourceJournal::try_new(limits, in_order_accesses).unwrap();
+        assert!(validate_one_to_one_command_reads(&streams, &in_order_journal).is_ok());
+
+        let reversed_journal = ResourceJournal::try_new(limits, reversed_accesses.clone()).unwrap();
+        assert!(validate_one_to_one_command_reads(&streams, &reversed_journal).is_ok());
+
+        // Extra unmatched declaration at index 0 must report access_index = 0.
+        let mut with_extra = vec![ResourceAccess::try_new(
+            OperationId::new(0),
+            AccessMode::Read,
+            AccessPurpose::CommandDecode,
+            ResourceRegion::Rdram {
+                resource: crate::RdramResource::RawCommands,
+                range: layout.range(0x8000, 0x8008).unwrap(),
+            },
+        )
+        .unwrap()];
+        for (idx, access) in reversed_accesses.into_iter().enumerate() {
+            with_extra.push(
+                ResourceAccess::try_new(
+                    OperationId::new((idx + 1) as u32),
+                    AccessMode::Read,
+                    AccessPurpose::CommandDecode,
+                    access.region(),
+                )
+                .unwrap(),
+            );
+        }
+        let extra_journal = ResourceJournal::try_new(limits, with_extra).unwrap();
+        assert_eq!(
+            validate_one_to_one_command_reads(&streams, &extra_journal),
+            Err(ValidationError::UnmatchedCommandReadDeclaration {
+                access_index: 0,
+                stream: RawStreamKind::Dram,
+                start: 0x8000,
+                end: 0x8008,
+            })
+        );
     }
 }

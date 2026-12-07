@@ -568,13 +568,12 @@ pub mod texrect {
         // Distinct programs, most frequent first. The count of distinct
         // programs is the quantity that sizes a combiner implementation: one
         // program is a special case, many is the general evaluator.
-        let mut programs: Vec<(&str, usize)> = Vec::new();
+        let mut program_counts: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
         for row in &rows {
-            match programs.iter_mut().find(|(p, _)| *p == row.program) {
-                Some((_, count)) => *count += 1,
-                None => programs.push((row.program.as_str(), 1)),
-            }
+            *program_counts.entry(row.program.as_str()).or_insert(0) += 1;
         }
+        let mut programs: Vec<(&str, usize)> = program_counts.into_iter().collect();
         programs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
         text.push_str(&format!("# distinct_programs\t{}\n", programs.len()));
         for (program, count) in &programs {

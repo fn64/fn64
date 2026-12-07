@@ -209,6 +209,32 @@ impl ReferenceIrRawDpcAdapter {
                     )));
                 }
 
+                let merge_ranges = |ranges: &[(usize, usize)]| -> Vec<(usize, usize)> {
+                    let mut sorted: Vec<(usize, usize)> = ranges
+                        .iter()
+                        .copied()
+                        .filter(|&(start, end)| start < end)
+                        .collect();
+                    sorted.sort_unstable();
+                    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+                    for (start, end) in sorted {
+                        if let Some(last) = merged.last_mut() {
+                            if start <= last.1 {
+                                last.1 = last.1.max(end);
+                                continue;
+                            }
+                        }
+                        merged.push((start, end));
+                    }
+                    merged
+                };
+                let merged_declared = merge_ranges(&declared_ranges);
+                let merged_written = merge_ranges(&written_ranges);
+                let contains_offset = |merged: &[(usize, usize)], offset: usize| -> bool {
+                    let idx = merged.partition_point(|&(start, _)| start <= offset);
+                    idx > 0 && offset < merged[idx - 1].1
+                };
+
                 for &(start, end) in &written_ranges {
                     if end > shadow.len() {
                         return Err(adapter_error(format!(
@@ -216,10 +242,7 @@ impl ReferenceIrRawDpcAdapter {
                         )));
                     }
                     for offset in start..end {
-                        if !declared_ranges
-                            .iter()
-                            .any(|&(start, end)| offset >= start && offset < end)
-                        {
+                        if !contains_offset(&merged_declared, offset) {
                             return Err(adapter_error(format!(
                                 "reference backend wrote undeclared RDRAM byte {offset:#010x}"
                             )));
@@ -227,17 +250,33 @@ impl ReferenceIrRawDpcAdapter {
                         shadow[offset] = stream_image[offset];
                     }
                 }
-                if let Some(offset) = installed.iter().zip(&stream_image).enumerate().find_map(
-                    |(offset, (before, after))| {
-                        (before != after
-                            && !written_ranges
-                                .iter()
-                                .any(|&(start, end)| offset >= start && offset < end))
-                        .then_some(offset)
-                    },
-                ) {
+                let mut cursor = 0usize;
+                for &(w_start, w_end) in &merged_written {
+                    let gap_end = w_start.min(installed.len());
+                    if cursor < gap_end && installed[cursor..gap_end] != stream_image[cursor..gap_end] {
+                        let rel = installed[cursor..gap_end]
+                            .iter()
+                            .zip(&stream_image[cursor..gap_end])
+                            .position(|(before, after)| before != after)
+                            .expect("mismatched slice must contain differing byte");
+                        return Err(adapter_error(format!(
+                            "reference backend changed untraced RDRAM byte {:#010x}",
+                            cursor + rel
+                        )));
+                    }
+                    cursor = cursor.max(w_end.min(installed.len()));
+                }
+                if cursor < installed.len()
+                    && installed[cursor..] != stream_image[cursor..]
+                {
+                    let rel = installed[cursor..]
+                        .iter()
+                        .zip(&stream_image[cursor..])
+                        .position(|(before, after)| before != after)
+                        .expect("mismatched slice must contain differing byte");
                     return Err(adapter_error(format!(
-                        "reference backend changed untraced RDRAM byte {offset:#010x}"
+                        "reference backend changed untraced RDRAM byte {:#010x}",
+                        cursor + rel
                     )));
                 }
             }

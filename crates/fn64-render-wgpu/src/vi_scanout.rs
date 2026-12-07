@@ -1222,13 +1222,10 @@ impl SourcePlane {
                     continue;
                 }
                 for channel in 0..3 {
-                    let mut samples = [
-                        original[(pixel - 1) * 4 + channel],
-                        original[pixel * 4 + channel],
-                        original[(pixel + 1) * 4 + channel],
-                    ];
-                    samples.sort_unstable();
-                    self.rgba8[pixel * 4 + channel] = samples[1];
+                    let a = original[(pixel - 1) * 4 + channel];
+                    let b = original[pixel * 4 + channel];
+                    let c = original[(pixel + 1) * 4 + channel];
+                    self.rgba8[pixel * 4 + channel] = a.max(b).min(a.min(b).max(c));
                 }
             }
         }

@@ -168,6 +168,11 @@ impl Section {
 #[derive(Default)]
 pub struct SectionRegistry {
     sections: Vec<Section>,
+    /// Derived per-section `offset -> first func_ptr` index, excluded from
+    /// evidence snapshots just like `cache`. Turns cold-miss `resolve` lookups
+    /// from O(F) linear scans into O(1) lookups while keeping `section.funcs`
+    /// in its semantic registration order.
+    section_func_maps: Vec<HashMap<u32, usize>>,
     /// Which section indices are currently PI-mapped/resident. Per module
     /// doc: a section not in this set is never considered for resolution,
     /// even if its declared `ram_addr` range would otherwise match --
@@ -283,7 +288,12 @@ impl SectionRegistry {
     /// responsibility, not re-derived here, since this crate doesn't parse
     /// the `.inl` itself).
     pub fn register_section(&mut self, section: Section) -> SectionIndex {
+        let mut by_offset = HashMap::with_capacity(section.funcs.len());
+        for entry in &section.funcs {
+            by_offset.entry(entry.offset).or_insert(entry.func_ptr);
+        }
         self.sections.push(section);
+        self.section_func_maps.push(by_offset);
         self.sections.len() - 1
     }
 
@@ -564,9 +574,9 @@ impl SectionRegistry {
                     continue;
                 }
                 let want_offset = vram - base;
-                if let Some(entry) = section.funcs.iter().find(|f| f.offset == want_offset) {
-                    self.cache.insert(vram, entry.func_ptr);
-                    return entry.func_ptr;
+                if let Some(&func_ptr) = self.section_func_maps[idx].get(&want_offset) {
+                    self.cache.insert(vram, func_ptr);
+                    return func_ptr;
                 }
             }
         }

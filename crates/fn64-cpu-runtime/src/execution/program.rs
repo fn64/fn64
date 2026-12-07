@@ -638,6 +638,14 @@ pub struct ResolvedInstruction {
     pub word: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VirtualSpanIndexEntry {
+    start: GuestPc,
+    end: GuestPc,
+    bank: BankId,
+    prefix_max_end: GuestPc,
+}
+
 /// Deterministic registry of immutable executable images.
 ///
 /// Banks may overlap in virtual address space.  Only their identities must be
@@ -646,11 +654,39 @@ pub struct ResolvedInstruction {
 #[derive(Clone, Debug, Default)]
 pub struct CodeCatalog {
     banks: BTreeMap<BankId, CodeBank>,
+    /// Flat VA-sorted interval index across all registered banks' spans, with
+    /// augmented `prefix_max_end` so `resolve_unique_virtual_where` runs in
+    /// `O(log S + k)` instead of scanning every bank in `self.banks`.
+    virtual_spans: Vec<VirtualSpanIndexEntry>,
 }
 
 impl CodeCatalog {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn rebuild_virtual_span_index(&mut self) {
+        self.virtual_spans.clear();
+        for bank in self.banks.values() {
+            let bank_id = bank.id();
+            for span in bank.spans() {
+                self.virtual_spans.push(VirtualSpanIndexEntry {
+                    start: span.vram_start(),
+                    end: span.vram_end(),
+                    bank: bank_id,
+                    prefix_max_end: span.vram_end(),
+                });
+            }
+        }
+        self.virtual_spans
+            .sort_unstable_by_key(|entry| (entry.start, entry.bank));
+        let mut running_max = GuestPc::new(0);
+        for entry in &mut self.virtual_spans {
+            if entry.end > running_max {
+                running_max = entry.end;
+            }
+            entry.prefix_max_end = running_max;
+        }
     }
 
     pub fn register(&mut self, bank: CodeBank) -> Result<(), BankError> {
@@ -659,6 +695,7 @@ impl CodeCatalog {
             return Err(BankError::DuplicateId { bank: id });
         }
         self.banks.insert(id, bank);
+        self.rebuild_virtual_span_index();
         Ok(())
     }
 
@@ -671,7 +708,11 @@ impl CodeCatalog {
     }
 
     fn unregister(&mut self, id: BankId) -> Option<CodeBank> {
-        self.banks.remove(&id)
+        let removed = self.banks.remove(&id);
+        if removed.is_some() {
+            self.rebuild_virtual_span_index();
+        }
+        removed
     }
 
     pub fn resolve(&self, key: ExecutionKey) -> Result<ResolvedInstruction, CpuFault> {
@@ -725,22 +766,53 @@ impl CodeCatalog {
         target_pc: GuestPc,
         mut admits_bank: impl FnMut(BankId) -> bool,
     ) -> Result<ExecutionKey, CpuFault> {
-        let mut candidates = self
-            .banks
-            .values()
-            .filter(|bank| admits_bank(bank.id()) && bank.resolve(target_pc).is_some())
-            .map(CodeBank::id);
-        let Some(first_candidate) = candidates.next() else {
+        // Callers guarantee `target_pc.is_instruction_aligned()`, so a bank
+        // resolves `target_pc` iff one of its disjoint spans satisfies
+        // `span.start <= target_pc < span.end`. Track the two smallest
+        // matching `BankId`s in O(log S + k) without allocating, matching
+        // `self.banks.values()` ascending `BankId` order on `AmbiguousPc`.
+        let hi = self
+            .virtual_spans
+            .partition_point(|entry| entry.start <= target_pc);
+        let mut first_candidate: Option<BankId> = None;
+        let mut second_candidate: Option<BankId> = None;
+        let mut candidate_count: u32 = 0;
+        for entry in self.virtual_spans[..hi].iter().rev() {
+            if entry.prefix_max_end <= target_pc {
+                break;
+            }
+            if target_pc < entry.end && admits_bank(entry.bank) {
+                candidate_count = candidate_count
+                    .checked_add(1)
+                    .expect("virtual code-bank candidate count exceeds u32");
+                let bank = entry.bank;
+                match (first_candidate, second_candidate) {
+                    (None, _) => first_candidate = Some(bank),
+                    (Some(first), None) => {
+                        if bank < first {
+                            first_candidate = Some(bank);
+                            second_candidate = Some(first);
+                        } else {
+                            second_candidate = Some(bank);
+                        }
+                    }
+                    (Some(first), Some(second)) => {
+                        if bank < first {
+                            first_candidate = Some(bank);
+                            second_candidate = Some(first);
+                        } else if bank < second {
+                            second_candidate = Some(bank);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(first_candidate) = first_candidate else {
             return Err(self.missing_virtual_mapping(fault_bank, target_pc));
         };
-        let Some(second_candidate) = candidates.next() else {
+        let Some(second_candidate) = second_candidate else {
             return Ok(ExecutionKey::new(first_candidate, target_pc));
         };
-        let remaining = candidates.count();
-        let candidate_count = u32::try_from(remaining)
-            .ok()
-            .and_then(|remaining| remaining.checked_add(2))
-            .expect("virtual code-bank candidate count exceeds u32");
         Err(CpuFault {
             at: ExecutionKey::new(fault_bank, target_pc),
             kind: CpuFaultKind::AmbiguousPc {
@@ -1568,5 +1640,56 @@ impl BlockProgram {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod virtual_span_index_tests {
+    use super::*;
+
+    #[test]
+    fn code_catalog_indexed_virtual_lookup_scales_and_orders_ambiguity() {
+        let mut catalog = CodeCatalog::new();
+        for idx in 0..512u32 {
+            let bank_id = BankId::new(10 + u64::from(idx));
+            let start = GuestPc::new(0x8000_0000 + idx * 0x100);
+            catalog
+                .register(CodeBank::new(bank_id, start, vec![0; 16]).unwrap())
+                .unwrap();
+        }
+        // Register three overlapping banks in non-ascending registration order
+        // to verify `AmbiguousPc` still reports the lowest two BankIds.
+        let overlap_va = GuestPc::new(0x8040_0000);
+        for raw_id in [900u64, 700, 800] {
+            catalog
+                .register(CodeBank::new(BankId::new(raw_id), overlap_va, vec![0; 8]).unwrap())
+                .unwrap();
+        }
+
+        for idx in 0..512u32 {
+            let pc = GuestPc::new(0x8000_0000 + idx * 0x100 + 8);
+            let resolved = catalog.resolve_entry(BankId::new(10), pc).unwrap();
+            assert_eq!(resolved.bank, BankId::new(10 + u64::from(idx)));
+            assert_eq!(resolved.pc, pc);
+        }
+
+        let err = catalog
+            .resolve_entry(BankId::new(10), overlap_va)
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            CpuFaultKind::AmbiguousPc {
+                first_candidate: BankId::new(700),
+                second_candidate: BankId::new(800),
+                candidate_count: 3,
+            }
+        );
+
+        // Unregistering two overlapping banks leaves the last one uniquely
+        // resolvable through the rebuilt span index.
+        catalog.unregister(BankId::new(700));
+        catalog.unregister(BankId::new(800));
+        let unique = catalog.resolve_entry(BankId::new(10), overlap_va).unwrap();
+        assert_eq!(unique.bank, BankId::new(900));
     }
 }
