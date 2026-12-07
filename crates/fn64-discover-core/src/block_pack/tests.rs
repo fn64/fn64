@@ -7,8 +7,9 @@
     use crate::materialized_image::evaluate_materialized_image_v1;
     use flate2::{write::DeflateEncoder, Compression};
     use fn64_cpu_runtime::{BankId, CpuFaultKind, ExecutionKey, GuestPc, InstructionBudget};
+    use std::collections::BTreeSet;
     use std::io::Write as _;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::process::Command;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -617,8 +618,7 @@ fn main() {{
     }
 
     fn compile_and_run(source: &str) {
-        let deps = current_dependency_dir();
-        let rlib = current_recomp_rlib(&deps);
+        let (rlib, dependency_dirs) = cpu_runtime_link_inputs();
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -631,20 +631,22 @@ fn main() {{
         let source_path = temp.join("main.rs");
         let binary_path = temp.join("generated-block-program");
         std::fs::write(&source_path, source).unwrap();
-        let compile = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+        let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+        rustc
             .arg("--edition=2021")
             .arg(&source_path)
             .arg("--extern")
             .arg(format!("fn64_cpu_runtime={}", rlib.display()))
-            .arg("-L")
-            .arg(format!("dependency={}", deps.display()))
             .arg("-o")
-            .arg(&binary_path)
-            .output()
-            .unwrap();
+            .arg(&binary_path);
+        for dir in &dependency_dirs {
+            rustc.arg("-L").arg(format!("dependency={}", dir.display()));
+        }
+        let compile = rustc.output().unwrap();
         assert!(
             compile.status.success(),
-            "generated source failed to compile:\nstdout:\n{}\nstderr:\n{}\nsource:\n{}",
+            "generated source failed to compile with {rlib:?} and dependency search paths \
+             {dependency_dirs:?}:\nstdout:\n{}\nstderr:\n{}\nsource:\n{}",
             String::from_utf8_lossy(&compile.stdout),
             String::from_utf8_lossy(&compile.stderr),
             source
@@ -659,30 +661,54 @@ fn main() {{
         std::fs::remove_dir_all(temp).unwrap();
     }
 
-    fn current_dependency_dir() -> PathBuf {
-        let executable = std::env::current_exe().unwrap();
-        executable
-            .parent()
-            .expect("fn64-discover test executable has a dependency directory")
-            .to_owned()
-    }
+    fn cpu_runtime_link_inputs() -> (PathBuf, BTreeSet<PathBuf>) {
+        // Cargo reports fresh artifacts too. Its messages bind the runtime and
+        // transitive dependencies to one build, even when each unit has its own directory.
+        let cargo = Command::new(env!("CARGO"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+            .args([
+                "build",
+                "-p",
+                env!("CARGO_PKG_NAME"),
+                "--lib",
+                "--frozen",
+                "--message-format=json",
+            ])
+            .output()
+            .expect("run Cargo to locate fn64-cpu-runtime and its dependencies");
+        let stdout = String::from_utf8(cargo.stdout).expect("UTF-8 Cargo JSON messages");
+        assert!(
+            cargo.status.success(),
+            "Cargo could not locate fn64-cpu-runtime artifacts:\n{}\n{stdout}",
+            String::from_utf8_lossy(&cargo.stderr),
+        );
 
-    fn current_recomp_rlib(deps: &Path) -> PathBuf {
-        std::fs::read_dir(deps)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        name.starts_with("libfn64_cpu_runtime-") && name.ends_with(".rlib")
-                    })
-            })
-            .max_by_key(|path| {
-                path.metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-            })
-            .expect("fn64-cpu-runtime rlib is beside fn64-discover test executable")
+        let mut dependency_dirs = BTreeSet::new();
+        let mut rlibs = BTreeSet::new();
+        for line in stdout.lines() {
+            let message: serde_json::Value = serde_json::from_str(line).expect("Cargo JSON message");
+            if message["reason"] != "compiler-artifact" {
+                continue;
+            }
+            for filename in message["filenames"].as_array().expect("Cargo artifact paths") {
+                let filename = PathBuf::from(filename.as_str().expect("Cargo artifact path"));
+                dependency_dirs.insert(filename.parent().expect("artifact directory").to_owned());
+                if message["target"]["name"] == "fn64_cpu_runtime"
+                    && filename.extension().is_some_and(|ext| ext == "rlib")
+                {
+                    rlibs.insert(filename);
+                }
+            }
+        }
+        assert_eq!(
+            rlibs.len(), 1,
+            "expected one fn64-cpu-runtime rlib, found {rlibs:?} in Cargo artifacts from \
+             {dependency_dirs:?}",
+        );
+        let rlib = rlibs.into_iter().next().unwrap();
+        assert!(
+            rlib.is_file(),
+            "Cargo reported a missing artifact: {rlib:?}"
+        );
+        (rlib, dependency_dirs)
     }

@@ -389,10 +389,10 @@ fn fixture_bundle() -> Result<Value, Box<dyn std::error::Error>> {
     Ok(json!({"replay": replay, "authority": authority}))
 }
 
-/// What the wgpu backend did with the fixture: either the framebuffer bytes
-/// it published, or the named guard that refused it.
+/// Whether the wgpu backend published framebuffer bytes to guest RDRAM or
+/// a named guard refused the fixture.
 enum WgpuOutcome {
-    Rendered(Vec<u8>),
+    Rendered,
     Refused(ConformanceRefusal),
 }
 
@@ -447,7 +447,7 @@ fn render(rdram: &mut [u8]) -> Result<WgpuOutcome, Box<dyn std::error::Error>> {
         RdramAddr::from_offset(FRAMEBUFFER),
         &published[..FRAMEBUFFER_BYTES as usize],
     );
-    Ok(WgpuOutcome::Rendered(published))
+    Ok(WgpuOutcome::Rendered)
 }
 
 fn run(request: RunnerRequest) -> Result<Value, Box<dyn std::error::Error>> {
@@ -513,7 +513,7 @@ fn diff() -> Result<Value, Box<dyn std::error::Error>> {
             "status": "refused",
             "refusal": refusal.to_string(),
         })),
-        WgpuOutcome::Rendered(_) => {
+        WgpuOutcome::Rendered => {
             let observed = observation_bytes(&rdram);
             let key = observation_bytes(&expected);
             let disagreements: Vec<Value> = (0..PIXEL_COUNT as usize)
