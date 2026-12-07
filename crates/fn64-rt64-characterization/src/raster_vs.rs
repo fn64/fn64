@@ -66,7 +66,7 @@
 //! pipeline/bind-group wiring, triangle rasterization, and RT64 parity or
 //! performance claims.
 
-use crate::state::{CycleType, OtherMode, PrimDepth};
+use fn64_render_wgpu::{CycleType, OtherMode, PrimDepth};
 
 /// One RDP-rasterizer vertex position as `RasterVS` receives it: RDP
 /// screen-pixel `x`/`y`, RDP depth `z`, and clip-space `w` (already produced
@@ -165,3 +165,5 @@ pub const RASTER_VS_ENTRY_POINT: &str = "raster_vs";
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod triangle_composition;

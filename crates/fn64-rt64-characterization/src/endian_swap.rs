@@ -44,12 +44,12 @@
 //! so this is a self-contained literal re-expression citing RT64's source
 //! directly, not a re-derivation of anything in the reference crate.
 //!
-//! ## `EndianSwapUINT`'s size dispatch reuses `crate::state::PixelSize`
+//! ## `EndianSwapUINT`'s size dispatch reuses `fn64_render_wgpu::PixelSize`
 //!
 //! RT64's `EndianSwapUINT` switches on a raw `G_IM_SIZ_*` integer with an
 //! explicit `default: return 0` arm for any value outside the four known
 //! sizes. This crate already has an exhaustive, already-landed encoding of
-//! those exact four sizes -- `crate::state::PixelSize` (`Bits4`/`Bits8`/
+//! those exact four sizes -- `fn64_render_wgpu::PixelSize` (`Bits4`/`Bits8`/
 //! `Bits16`/`Bits32`) -- so [`endian_swap_uint`] takes a `PixelSize` directly
 //! rather than a raw integer. A Rust `match` over `PixelSize`'s four variants
 //! is exhaustive without a default/wildcard arm, so on the **Rust side**
@@ -75,7 +75,7 @@
 //! draw path, `raw_dpc`, `state.rs`, `tmem`, the ABI/runtime, or any native GPU
 //! execution. It makes no RT64 parity or performance claim.
 
-use crate::state::PixelSize;
+use fn64_render_wgpu::PixelSize;
 
 /// Literal port of `EndianSwapUINT16(uint i)` (`FbCommon.hlsli:10-12`):
 /// `((i << 8) & 0xFF00) | ((i >> 8) & 0xFF)` -- swaps the low two bytes of

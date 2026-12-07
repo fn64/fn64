@@ -1215,8 +1215,8 @@ same stated reason. Listed so a later lane does not re-audit them.
 - **`DitherRestorationNonRgba16`** (`vi_scanout.rs:80`). wgpu cites the
   reference's own matching refusal text and the reference does refuse it
   (`crates/fn64-render-reference/src/vi.rs:92`). Converged.
-- **Three-nearest texture filter** (`shader_manifest.rs:1764-1815`). wgpu
-  duplicates the reference's `filter_three_nearest_s10_5`
+- **Three-nearest texture filter** (historical standalone compute fixture,
+  now retired). The fixture duplicated the reference's `filter_three_nearest_s10_5`
   (`gbi/types.rs:954-972`) literally, only because that function is
   `pub(super)` and not cross-crate reachable. Same arithmetic, no disagreement.
 - **`UnsupportedIndexSize` at 32-bit under an enabled TLUT.** Both lanes refuse,

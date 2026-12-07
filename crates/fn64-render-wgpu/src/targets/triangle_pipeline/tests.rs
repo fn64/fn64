@@ -6,8 +6,8 @@ use crate::depth_strict_less::{
 
 // Fixed fixture (port card §3/§6): one triangle covering a known pixel
 // subset of an 8x8 target. Vertices are chosen in RDP screen-pixel space
-// (matching `RasterVsPosition`'s `iPosition` convention -- see
-// `raster_vs.rs`'s module doc) so the NDC transform in
+// (matching `fn64_rt64_characterization::raster_vs::RasterVsPosition`'s
+// `iPosition` convention) so the NDC transform in
 // `triangle_pipeline_vertex.wgsl` is exercised, not bypassed.
 const EXTENT: TriangleTargetExtent = TriangleTargetExtent {
     width: 8,

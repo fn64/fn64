@@ -95,7 +95,7 @@
 //! - [`crate::rt64_float4_quantize::float4_to_rgba16`] (M4.6) for
 //!   `Float4ToRGBA16(inputColor, ditherValue, usesHDR)` -- both `usesHDR`
 //!   branches, unchanged.
-//! - [`fn64_render_wgpu::RandomState::init`] for `initRand(val0, val1, 16)` and
+//! - [`crate::random::RandomState::init`] for `initRand(val0, val1, 16)` and
 //!   [`fn64_render_wgpu::dither_pattern_value`]/[`fn64_render_wgpu::RgbDither`]/
 //!   [`fn64_render_wgpu::DitherNoiseByte`] for `DitherPatternValue`, rather
 //!   than re-transcribing the PRNG or the 4x4 ordered-dither tables a third
@@ -109,7 +109,7 @@
 //!   need on top (`fbcommon.rs`'s `uint16_to_float4`'s `Rgba` arm is the
 //!   established precedent for that exact `rgba8888[i] as f32 / 255.0`
 //!   pattern, reused verbatim here rather than reinvented).
-//! - [`fn64_render_wgpu::float_to_uint8`] for `FloatToUINT8`, unchanged.
+//! - [`crate::formats_dither::float_to_uint8`] for `FloatToUINT8`, unchanged.
 //! - [`fn64_render_wgpu::ImageFormat`]/[`fn64_render_wgpu::PixelSize`] as the typed
 //!   carriers for the dispatch predicate chain's `srcFmt`/`dstFmt`/`srcSiz`/
 //!   `dstSiz` fields, matching `fbcommon.rs`'s/`rt64_float4_quantize.rs`'s
@@ -245,8 +245,8 @@
 //! normalization glue and the four kernels' own surrounding arithmetic.
 
 use crate::rt64_float4_quantize::float4_to_rgba16;
-use fn64_render_wgpu::float_to_uint8;
-use fn64_render_wgpu::RandomState;
+use crate::formats_dither::float_to_uint8;
+use crate::random::RandomState;
 use fn64_render_wgpu::{decode_direct_texel, RawTexel};
 use fn64_render_wgpu::{dither_pattern_value, DitherNoiseByte, RgbDither};
 use fn64_render_wgpu::{ImageFormat, PixelSize};

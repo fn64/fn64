@@ -25443,7 +25443,7 @@
       "workstream": "rdp-framebuffer",
       "port_state": "ported",
       "ported_as": [
-        "crates/fn64-render-wgpu/src/endian_swap.rs",
+        "crates/fn64-rt64-characterization/src/endian_swap.rs",
         "crates/fn64-rt64-characterization/src/fbcommon.rs",
         "crates/fn64-rt64-characterization/src/rt64_float4_quantize.rs"
       ],
@@ -25459,7 +25459,7 @@
         "owner_lane": "gpu-render",
         "recommended_profile": "I/high",
         "writable_paths": [
-          "crates/fn64-render-wgpu/src/endian_swap.rs",
+          "crates/fn64-rt64-characterization/src/endian_swap.rs",
           "crates/fn64-rt64-characterization/src/fbcommon.rs",
           "crates/fn64-rt64-characterization/src/rt64_float4_quantize.rs"
         ],
@@ -26041,7 +26041,6 @@
       "workstream": "feature-parity",
       "port_state": "ported",
       "ported_as": [
-        "crates/fn64-render-wgpu/src/shader_manifest.rs",
         "crates/fn64-render-wgpu/src/tmem/texel.rs",
         "crates/fn64-rt64-characterization/src/rt64_float4_quantize.rs"
       ],
@@ -26057,7 +26056,6 @@
         "owner_lane": "semantic-frontend",
         "recommended_profile": "I/high",
         "writable_paths": [
-          "crates/fn64-render-wgpu/src/shader_manifest.rs",
           "crates/fn64-render-wgpu/src/tmem/texel.rs",
           "crates/fn64-rt64-characterization/src/rt64_float4_quantize.rs"
         ],
@@ -26927,7 +26925,7 @@
       "workstream": "feature-parity",
       "port_state": "ported",
       "ported_as": [
-        "crates/fn64-render-wgpu/src/math_hlsli.rs"
+        "crates/fn64-rt64-characterization/src/math_hlsli.rs"
       ],
       "evidence_state": "source-digests-verified",
       "task_card": {
@@ -26941,7 +26939,7 @@
         "owner_lane": "semantic-frontend",
         "recommended_profile": "I/high",
         "writable_paths": [
-          "crates/fn64-render-wgpu/src/math_hlsli.rs"
+          "crates/fn64-rt64-characterization/src/math_hlsli.rs"
         ],
         "non_goals": [
           "Do not edit, vendor, or transliterate the RT64 C++ source.",
@@ -27457,7 +27455,7 @@
       "workstream": "rdp-framebuffer",
       "port_state": "ported",
       "ported_as": [
-        "crates/fn64-render-wgpu/src/random.rs"
+        "crates/fn64-rt64-characterization/src/random.rs"
       ],
       "evidence_state": "source-digests-verified",
       "task_card": {
@@ -27471,7 +27469,7 @@
         "owner_lane": "gpu-render",
         "recommended_profile": "I/high",
         "writable_paths": [
-          "crates/fn64-render-wgpu/src/random.rs"
+          "crates/fn64-rt64-characterization/src/random.rs"
         ],
         "non_goals": [
           "Do not edit, vendor, or transliterate the RT64 C++ source.",
@@ -27650,7 +27648,7 @@
       "workstream": "rdp-framebuffer",
       "port_state": "ported",
       "ported_as": [
-        "crates/fn64-render-wgpu/src/raster_vs.rs"
+        "crates/fn64-rt64-characterization/src/raster_vs.rs"
       ],
       "evidence_state": "source-digests-verified",
       "task_card": {
@@ -27664,7 +27662,7 @@
         "owner_lane": "gpu-render",
         "recommended_profile": "I/high",
         "writable_paths": [
-          "crates/fn64-render-wgpu/src/raster_vs.rs"
+          "crates/fn64-rt64-characterization/src/raster_vs.rs"
         ],
         "non_goals": [
           "Do not edit, vendor, or transliterate the RT64 C++ source.",
@@ -28195,7 +28193,6 @@
       "workstream": "rdp-framebuffer",
       "port_state": "ported",
       "ported_as": [
-        "crates/fn64-render-wgpu/src/shader_manifest.rs",
         "crates/fn64-render-wgpu/src/tmem/texel.rs"
       ],
       "evidence_state": "source-digests-verified",
@@ -28210,7 +28207,6 @@
         "owner_lane": "gpu-render",
         "recommended_profile": "I/high",
         "writable_paths": [
-          "crates/fn64-render-wgpu/src/shader_manifest.rs",
           "crates/fn64-render-wgpu/src/tmem/texel.rs"
         ],
         "non_goals": [
@@ -28266,7 +28262,7 @@
       "workstream": "rdp-framebuffer",
       "port_state": "ported",
       "ported_as": [
-        "crates/fn64-render-wgpu/src/texture_gen.rs"
+        "crates/fn64-rt64-characterization/src/texture_gen.rs"
       ],
       "evidence_state": "source-digests-verified",
       "task_card": {
@@ -28280,7 +28276,7 @@
         "owner_lane": "gpu-render",
         "recommended_profile": "I/high",
         "writable_paths": [
-          "crates/fn64-render-wgpu/src/texture_gen.rs"
+          "crates/fn64-rt64-characterization/src/texture_gen.rs"
         ],
         "non_goals": [
           "Do not edit, vendor, or transliterate the RT64 C++ source.",

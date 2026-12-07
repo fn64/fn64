@@ -324,9 +324,9 @@ pub const fn attribute_sample(mask: CoverageMask) -> AttributeSamplePoint {
 // from its own private header/tail plus the shared body via `concat!` of
 // `include_str!` literals.
 pub const COVERAGE_WGSL: &str = concat!(
-    include_str!("coverage_header.wgsl"),
-    include_str!("coverage_body.wgsl"),
-    include_str!("coverage_tail.wgsl"),
+    include_str!("shaders/fragment/coverage_header.wgsl"),
+    include_str!("shaders/fragment/coverage_body.wgsl"),
+    include_str!("shaders/fragment/coverage_tail.wgsl"),
 );
 pub const COVERAGE_ENTRY_POINT: &str = "evaluate_coverage";
 
@@ -347,9 +347,9 @@ pub const COVERAGE_ENTRY_POINT: &str = "evaluate_coverage";
 /// this constant's sibling for why this assembly's bytes differ from the
 /// pre-Task-4.4 source (a rebaselined hash, not a wiring change).
 pub const COVERAGE_FRAGMENT_FN_WGSL: &str = concat!(
-    include_str!("coverage_fragment_fn_header.wgsl"),
-    include_str!("coverage_body.wgsl"),
-    include_str!("coverage_fragment_fn_tail.wgsl"),
+    include_str!("shaders/fragment/coverage_fragment_fn_header.wgsl"),
+    include_str!("shaders/fragment/coverage_body.wgsl"),
+    include_str!("shaders/fragment/coverage_fragment_fn_tail.wgsl"),
 );
 
 #[cfg(test)]

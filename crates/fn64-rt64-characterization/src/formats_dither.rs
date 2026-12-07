@@ -42,7 +42,7 @@
 //!
 //! ## `AlphaDitherValue` is not `apply_alpha_dither`
 //!
-//! `crate::alpha_compare::apply_alpha_dither` already ports a *different*,
+//! `fn64_render_wgpu::apply_alpha_dither` already ports a *different*,
 //! higher-level RT64 function (`RasterPS.hlsl`'s alpha-dither reduction,
 //! itself sourced from `fn64-render-reference`'s `blend.rs:75-103`): it takes
 //! a full eight-bit alpha and rounds it down to a five-bit blender input.
@@ -51,8 +51,8 @@
 //! `colorDither`/`alphaDither` mode integers, a screen coordinate, and a
 //! random seed, it selects a single `0..=7` dither *threshold* -- structurally
 //! parallel to `Formats.hlsli`'s own `DitherPatternValue`
-//! (`crate::rgb_dither::dither_pattern_value`), not a duplicate of
-//! `apply_alpha_dither`. This module reuses [`crate::rgb_dither`]'s existing
+//! (`fn64_render_wgpu::dither_pattern_value`), not a duplicate of
+//! `apply_alpha_dither`. This module reuses the backend's existing
 //! `dither_pattern_value`/`RgbDither` rather than re-transcribing
 //! `DitherPatternBayer`/`DitherPatternMagicSquare` a third time in this
 //! crate, matching `Formats.hlsli`'s own source-level call from
@@ -60,12 +60,12 @@
 //!
 //! `AlphaDitherValue`'s wire encoding for `alphaDither`
 //! (`0=PATTERN,1=NOTPATTERN,2=NOISE,3=DISABLE`) is byte-identical to this
-//! crate's already-landed `crate::state::AlphaDither` decode
+//! crate's already-landed `fn64_render_wgpu::AlphaDither` decode
 //! (`state.rs`'s `alpha_dither()`: `0=Pattern,1=InversePattern,2=Noise,
 //! 3=Disabled`), so this module reuses that enum rather than defining a
 //! duplicate. `colorDither`'s low bit selects between the same two ordered
 //! tables `DitherPatternValue` itself selects between (`0=MagicSquare,
-//! 1=Bayer`), matching `crate::rgb_dither::RgbDither`'s own wire order for
+//! 1=Bayer`), matching `fn64_render_wgpu::RgbDither`'s own wire order for
 //! those two variants; `AlphaDitherValue` never observes `colorDither`'s
 //! other bits (RT64's own comment: "Only the first bit of color dither is
 //! used here for pattern selection"), so this module's `color_dither_bit`
@@ -81,8 +81,7 @@
 //! `state.rs`, `tmem`, the ABI/runtime, or any native GPU execution. It makes
 //! no parity or performance claim.
 
-use crate::rgb_dither::{dither_pattern_value, DitherNoiseByte, RgbDither};
-use crate::state::AlphaDither;
+use fn64_render_wgpu::{dither_pattern_value, AlphaDither, DitherNoiseByte, RgbDither};
 
 /// Literal port of `FloatToUINT8(float i)` (`Formats.hlsli:67-69`):
 /// `round(clamp(i, 0.0f, 1.0f) * 255.0f)`. Clamps first (so out-of-range

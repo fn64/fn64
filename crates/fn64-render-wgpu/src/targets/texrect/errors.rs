@@ -172,7 +172,7 @@ pub enum TexrectExecutionError {
     /// that sequence and refuses rather than inventing one.**
     ///
     /// Two generators exist in the workspace and they are different
-    /// sequences, neither claiming to be silicon: `crate::random`'s
+    /// sequences, neither claiming to be silicon: `fn64_rt64_characterization::random`'s
     /// `initRand`/`nextRand` is RT64's shader PRNG seeded from
     /// `frameCount` and pixel position, and
     /// `fn64-render-reference`'s is a SplitMix64 policy its own source

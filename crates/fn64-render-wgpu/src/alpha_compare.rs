@@ -276,9 +276,9 @@ pub const fn apply_alpha_dither(
 // so no downstream digest (`shader_manifest.rs`'s
 // `TRIANGLE_PIPELINE_FRAGMENT_SOURCE_SHA256`) needed rebaselining.
 pub const ALPHA_COMPARE_WGSL: &str = concat!(
-    include_str!("alpha_compare_header.wgsl"),
-    include_str!("alpha_compare_body.wgsl"),
-    include_str!("alpha_compare_tail.wgsl"),
+    include_str!("shaders/fragment/alpha_compare_header.wgsl"),
+    include_str!("shaders/fragment/alpha_compare_body.wgsl"),
+    include_str!("shaders/fragment/alpha_compare_tail.wgsl"),
 );
 pub const ALPHA_COMPARE_ENTRY_POINT: &str = "alpha_compare_fragment";
 
@@ -300,9 +300,9 @@ pub const ALPHA_COMPARE_ENTRY_POINT: &str = "alpha_compare_fragment";
 /// concatenated text is byte-identical to this constant's pre-split source
 /// (see this module's tests) -- no hash rebaseline needed.
 pub const ALPHA_COMPARE_FRAGMENT_FN_WGSL: &str = concat!(
-    include_str!("alpha_compare_fragment_fn_header.wgsl"),
-    include_str!("alpha_compare_body.wgsl"),
-    include_str!("alpha_compare_fragment_fn_tail.wgsl"),
+    include_str!("shaders/fragment/alpha_compare_fragment_fn_header.wgsl"),
+    include_str!("shaders/fragment/alpha_compare_body.wgsl"),
+    include_str!("shaders/fragment/alpha_compare_fragment_fn_tail.wgsl"),
 );
 
 #[cfg(test)]
@@ -986,7 +986,7 @@ mod tests {
 
     #[test]
     fn shared_body_is_byte_identical_between_assembled_variants() {
-        let body = include_str!("alpha_compare_body.wgsl");
+        let body = include_str!("shaders/fragment/alpha_compare_body.wgsl");
         assert!(
             !body.is_empty(),
             "sanity: the shared body file must be nonempty"

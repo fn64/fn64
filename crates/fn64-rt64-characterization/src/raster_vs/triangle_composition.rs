@@ -6,7 +6,7 @@
 //! production draw-path wiring. Its entire purpose is to prove -- ahead of a
 //! separate, larger GPU-pipeline investment -- that the types these three
 //! already-landed pure Rust oracles produce and consume actually compose:
-//! `RawTriangle` (this module's parent, `triangle.rs`) decodes one wire
+//! `fn64_render_wgpu::RawTriangle` decodes one wire
 //! triangle command; `decode_triangle_vertices` (`triangle_vertices.rs`)
 //! converts it to three `TriangleVertex` values; `raster_vs`
 //! (`crate::raster_vs`) is RT64's `RasterVS.hlsl` screen-space transform,
@@ -34,7 +34,7 @@
 //! Projection::Type::Rectangle)`, inside `RDP::drawRect`, the fill/texture
 //! rectangle path). No code path sets `Projection::Type::Rectangle` from a
 //! triangle draw, and no code path sets `Projection::Type::Triangle` from a
-//! rect draw. `crate::raw_dpc::mod.rs`'s own `decode_stream` mirrors this
+//! rect draw. The wgpu backend's `raw_dpc::decode_stream` mirrors this
 //! split at the wire level: opcodes `0x08..=0x0f` decode to
 //! `RawDpcCommandKind::RawTriangle`, while fill/texture rectangles decode to
 //! their own, disjoint `RawDpcCommandKind` variants. This module therefore
@@ -48,10 +48,10 @@
 //! draw-path wiring beyond this isolated composition, no RT64 parity or
 //! performance claim, no claim about triangle edge-walk/fill semantics.
 
-use super::triangle::RawTriangle;
-use super::triangle_vertices::{decode_triangle_vertices, TriangleVertex, TriangleVertices};
-use crate::raster_vs::{raster_vs, RasterVsParams, RasterVsPosition};
-use crate::state::{OtherMode, PrimDepth};
+use super::{raster_vs, RasterVsParams, RasterVsPosition, Resolution, ScreenTransform};
+use fn64_render_wgpu::{
+    decode_triangle_vertices, OtherMode, PrimDepth, RawTriangle, TriangleVertex, TriangleVertices,
+};
 
 /// Adapts one decoded `TriangleVertex` to `raster_vs`'s `RasterVsPosition`
 /// input. Both types already carry an `x`/`y`/`z`/`w` position in the same
@@ -75,13 +75,13 @@ const fn triangle_vertex_to_raster_vs_position(vertex: TriangleVertex) -> Raster
 /// `is_rect` finding, a `RawTriangle`-sourced draw is always `is_rect ==
 /// false`, so this function fixes that field rather than exposing a
 /// parameter that could only ever be called with one value.
-pub fn compose_triangle_through_raster_vs(
+fn compose_triangle_through_raster_vs(
     triangle: &RawTriangle,
     texture_perspective: bool,
     other_mode: OtherMode,
     prim_depth: PrimDepth,
-    resolution: crate::raster_vs::Resolution,
-    screen: crate::raster_vs::ScreenTransform,
+    resolution: Resolution,
+    screen: ScreenTransform,
 ) -> [RasterVsPosition; 3] {
     let vertices: TriangleVertices = decode_triangle_vertices(triangle, texture_perspective);
     let params = RasterVsParams {
@@ -99,7 +99,6 @@ pub fn compose_triangle_through_raster_vs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raster_vs::{Resolution, ScreenTransform};
 
     fn word_bytes(w0: u32, w1: u32) -> [u8; 8] {
         let mut bytes = [0u8; 8];

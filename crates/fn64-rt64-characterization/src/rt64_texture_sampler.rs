@@ -84,7 +84,7 @@
 //! }
 //! ```
 //!
-//! **Reuse, not new type.** [`fn64_render_wgpu::modulo`] is reused verbatim
+//! **Reuse, not new type.** [`crate::math_hlsli::modulo`] is reused verbatim
 //! (already ported from `Math.hlsli:11-17`, this crate's existing floored
 //! `i32` modulo with its own `y == 0` passthrough documented in that
 //! module) -- this module adds no second `modulo`. `fn64_render_wgpu::OtherMode`
@@ -92,8 +92,8 @@
 //! `TextureSampler.hlsli` ports already landed in this crate; neither is
 //! called from here (this module owns only `clampWrapMirrorSample`'s
 //! address arithmetic and `sampleTextureLevel`'s filter blends, not LOD
-//! selection or dispatch). `crates/fn64-render-wgpu/src/shaders/three_nearest_filter.wgsl`
-//! is a **different** three-sample filter: it is RDP's fixed-point
+//! selection or dispatch). The backend's `shaders/tmem_sample.wgsl` uses
+//! the RDP's fixed-point three-sample filter: a
 //! `filter_three_nearest_s10_5`-style corner blend (S.5 fixed-point `sf`/`tf`
 //! fractions, `SCALE = 32`, an `if sf+tf<=32 {...} else {...}` corner
 //! selection over integer RGBA8888 bytes) used by a different pipeline
@@ -209,7 +209,7 @@
 //!   from ever reaching the mirror formula's own `masks - 1` /
 //!   `modulo(texelInt.x, masks)` calls, so the `masks <= 0` case *always*
 //!   falls through to the wrap `else` branch's `modulo(texelInt.x, masks)`
-//!   -- which, per [`fn64_render_wgpu::modulo`]'s own already-landed and
+//!   -- which, per [`crate::math_hlsli::modulo`]'s own already-landed and
 //!   already-documented `y == 0` passthrough (`x - y * floor(x/y)`'s
 //!   division guarded to return `x` unchanged when `y == 0`, not a crash or
 //!   `NaN`/`inf` propagation), returns `texelInt.x` unmodified for
@@ -222,7 +222,7 @@
 //!   body (`math_hlsli.rs:103-109`), not in this module. This module does
 //!   not add a second guard at its own call sites (that would be a
 //!   redundant, silently-duplicated safety net this port does not invent);
-//!   it calls `fn64_render_wgpu::modulo` exactly as the source calls
+//!   it calls `crate::math_hlsli::modulo` exactly as the source calls
 //!   `modulo`, and the non-panicking, defined `y == 0` behavior is entirely
 //!   attributable to that already-reviewed sibling module, reported here
 //!   rather than re-derived or re-guarded.
@@ -298,7 +298,7 @@
 //!   `texelInt.x`/`.y` with `G_TX_CLAMP` unset for that axis skips the
 //!   optional clamp step entirely (per the ordering rule above) and flows
 //!   straight into the unconditional `mask`/`modulo` step, where
-//!   [`fn64_render_wgpu::modulo`]'s floored (Python-`%`-like, not
+//!   [`crate::math_hlsli::modulo`]'s floored (Python-`%`-like, not
 //!   Rust-`%`-like) semantics -- already documented in that module --
 //!   produce a non-negative result whenever `masks/maskt > 0` (floored
 //!   modulo's result always shares the divisor's sign for a positive
@@ -353,7 +353,7 @@
 //! the sample-population loops inside `sampleTextureLevel` (`:150-187`)
 //! remain unported and are not claimed here.
 
-use fn64_render_wgpu::modulo;
+use crate::math_hlsli::modulo;
 
 /// HLSL `lerp(x, y, s) = x + s * (y - x)`, spelled out literally -- **never**
 /// the algebraically-equal-in-exact-arithmetic-but-different-in-floating-

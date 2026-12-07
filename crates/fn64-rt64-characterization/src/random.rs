@@ -48,8 +48,8 @@
 //!   R/G/B dither-noise channels in that fixed order.
 //! - `src/shaders/FbReinterpretCS.hlsl:21`: `initRand(gConstants.ditherRandomSeed,
 //!   ditherCoord.y * gConstants.resolution.x + ditherCoord.x, 16)`, whose
-//!   result seeds `DitherPatternValue` (`Formats.hlsli`, ported at
-//!   `crate::rgb_dither`) rather than calling `nextRand` itself.
+//!   result seeds `DitherPatternValue` (`Formats.hlsli`, ported in
+//!   `fn64_render_wgpu::rgb_dither`) rather than calling `nextRand` itself.
 //! - `src/shaders/FbWriteColorCS.hlsl:19`: `initRand(gConstants.ditherRandomSeed,
 //!   dstIndex, 16)`, likewise feeding `DitherPatternValue` directly.
 //! - `src/shaders/DebugPS.hlsl:67-68`: `initRand(instanceId, 0, 16)`, then
@@ -87,9 +87,9 @@
 //! ## Nonclaims
 //!
 //! This module characterizes `Random.hlsli` in isolation. It does not wire
-//! into `crate::combiner`, `crate::alpha_compare`, `crate::rgb_dither`, any
-//! shader-pipeline/draw-path, `crate::raw_dpc`, `crate::state`, `crate::tmem`,
-//! the ABI/runtime, or any native GPU execution -- see this crate's README
+//! into `fn64_render_wgpu`'s `combiner`, `alpha_compare`, `rgb_dither`, any
+//! shader-pipeline/draw-path, `raw_dpc`, `state`, `tmem`,
+//! the ABI/runtime, or any native GPU execution -- see `fn64-render-wgpu`'s README
 //! for where those seams already live. It makes no randomness-quality claim
 //! (this is RT64's own PRNG, transcribed exactly, not evaluated), no
 //! silicon/hardware claim (the RDP's real noise generator remains
@@ -187,7 +187,7 @@ impl RandomState {
     }
 }
 
-pub const RANDOM_WGSL: &str = include_str!("random.wgsl");
+pub const RANDOM_WGSL: &str = include_str!("shaders/random.wgsl");
 pub const RANDOM_ENTRY_POINT: &str = "random_advance";
 
 #[cfg(test)]
@@ -492,7 +492,7 @@ mod tests {
         // FbReinterpretCS.hlsl:21 `initRand(gConstants.ditherRandomSeed,
         // ditherCoord.y * gConstants.resolution.x + ditherCoord.x, 16)`. This
         // call site never calls `nextRand`/`nextRandUint` itself -- its
-        // result feeds `DitherPatternValue` (`crate::rgb_dither`) directly.
+        // result feeds `DitherPatternValue` (`fn64_render_wgpu::rgb_dither`) directly.
         // This test pins only `initRand`'s own seed-composition result,
         // matching that scope boundary: it does not call `next_uint`/
         // `next_unit_float` at all.

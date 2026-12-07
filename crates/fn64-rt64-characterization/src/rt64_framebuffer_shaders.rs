@@ -167,8 +167,8 @@
 //! Most of the arithmetic these shaders perform was **already ported** by
 //! earlier cards. This module calls those ports; it re-derives nothing:
 //!
-//! - [`fn64_render_wgpu::endian_swap_uint`] and
-//!   [`fn64_render_wgpu::endian_swap_uint16`] for `EndianSwapUINT`/
+//! - [`crate::endian_swap::endian_swap_uint`] and
+//!   [`crate::endian_swap::endian_swap_uint16`] for `EndianSwapUINT`/
 //!   `EndianSwapUINT16` (`FbWriteColorCS.hlsl:22`, `FbWriteDepthCS.hlsl:28`,
 //!   `FbReadAnyFullCS.hlsl:19`, `FbReadAnyChangesCS.hlsl:22`).
 //! - [`crate::rt64_float4_quantize::float4_to_uint`] for
@@ -184,7 +184,7 @@
 //!   `Depth16ToFloat` (`FbWriteDepthCS.hlsl:28`, `FbReadAnyFullCS.hlsl:21`,
 //!   `FbReadAnyChangesCS.hlsl:24`, `RtCopyDepthToColorPS.hlsl:42`,
 //!   `RtCopyColorToDepthPS.hlsl:38,43`).
-//! - [`fn64_render_wgpu::RandomState::init`] for `initRand(seed, dstIndex, 16)`
+//! - [`crate::random::RandomState::init`] for `initRand(seed, dstIndex, 16)`
 //!   and [`fn64_render_wgpu::dither_pattern_value`] for
 //!   `DitherPatternValue` (`FbWriteColorCS.hlsl:19-20`), exactly as
 //!   `rt64_fb_reinterpret.rs` already does for the same two calls.
@@ -298,12 +298,11 @@
 //! fixed.** See [`histogram_clear_store_byte_address`].
 
 use crate::depth_encode::{depth16_to_float, float_to_depth16};
+use crate::endian_swap::{endian_swap_uint, endian_swap_uint16};
 use crate::fbcommon::uint_to_float4;
+use crate::random::RandomState;
 use crate::rt64_float4_quantize::{float4_to_rgba16, float4_to_uint};
-use fn64_render_wgpu::RandomState;
-use fn64_render_wgpu::{dither_pattern_value, DitherNoiseByte, RgbDither};
-use fn64_render_wgpu::{endian_swap_uint, endian_swap_uint16};
-use fn64_render_wgpu::{ImageFormat, PixelSize};
+use fn64_render_wgpu::{dither_pattern_value, DitherNoiseByte, ImageFormat, PixelSize, RgbDither};
 
 // ---------------------------------------------------------------------------
 // Math.hlsli constants consumed by Background.hlsli

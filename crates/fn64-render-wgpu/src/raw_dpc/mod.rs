@@ -5,8 +5,6 @@ mod production_adapter;
 mod s10_5_properties;
 mod texture_rectangle;
 mod triangle;
-#[cfg(test)]
-mod triangle_composition;
 mod triangle_draw_data;
 pub(crate) mod triangle_span;
 mod triangle_vertices;

@@ -1264,8 +1264,8 @@ impl TrianglePipelineRenderer {
                 // Published committed-TMEM textured-draw card §2/§3
                 // (Option B, mandatory): the committed TMEM byte image and
                 // its parallel validity bitmap, read-only storage buffers
-                // (this crate's own existing `direct_texel_decode.wgsl`/
-                // `three_nearest_filter.wgsl` convention -- not
+                // (the storage-buffer convention carried over from the retired
+                // standalone direct-texel / three-nearest prototypes -- not
                 // `texture_2d`/`sampler`, which Option A would have used
                 // and which this card explicitly rejects), plus the bound
                 // tile's `TileBindingParams` uniform.

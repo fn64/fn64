@@ -952,7 +952,7 @@ fn fragment_fn_wgsl_source_contains_the_exact_literal_expressions_the_oracle_dep
 // test fails.
 #[test]
 fn shared_body_is_byte_identical_between_assembled_variants() {
-    let body = include_str!("../coverage_body.wgsl");
+    let body = include_str!("../shaders/fragment/coverage_body.wgsl");
     assert!(
         !body.is_empty(),
         "sanity: the shared body file must be nonempty"

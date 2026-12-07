@@ -715,7 +715,8 @@ pub struct PrimDepth {
 }
 
 impl PrimDepth {
-    pub(crate) const fn from_wire(w1: u32) -> Self {
+    /// Decodes the value word of a SetPrimDepth command.
+    pub const fn from_wire(w1: u32) -> Self {
         let raw_z = (w1 >> 16) as u16;
         let raw_dz = w1 as u16;
         Self {

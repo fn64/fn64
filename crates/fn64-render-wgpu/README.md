@@ -421,46 +421,12 @@ Exact row plans describe the byte ranges a draw can touch. A completed write
 binds its bytes to the planned target generation before publication. The
 RGBA5551/RGBA32 packing and unpacking functions are test oracles for those bytes.
 
-M2.5.3a retains a separate repository-owned compute shader for the seven
-direct texel conversions already implemented by `tmem::decode_direct_texel`:
-RGBA16, RGBA32, IA4, IA8, IA16, I4, and I8. Its closed manifest exposes no raw
-feature or limit selection, requests no optional wgpu feature, and labels the
-21 denominator rows whose source closure contains the shared format helper as
-candidate consumers only. The manifest state is explicitly `NotQualified` and
-`NativeUnverified`. Naga validation plus the deterministic 131,710-case CPU
-oracle fixture establish candidate mechanics; they qualify no component and
-promote zero complete shader rows. The available host had no native adapter,
-so no native receipt exists. A future opt-in host run requires a named native
-adapter, exact frozen source/entry/fixture/input/expected identities, the exact
-typed device contract, checked module/pipeline creation, exact submission
-completion, callback observation, bounded readback, and exact output bytes.
-Qualification requires 10 consecutive clean native runs of one frozen source;
-a missing adapter, one run, or CPU/Naga evidence cannot satisfy that gate. See
-[`../../docs/rt64/RT64-RUNTIME-SHADER-CORPUS.md`](../../docs/rt64/RT64-RUNTIME-SHADER-CORPUS.md).
-
-M2.5.3b adds a second repository-owned compute shader, `three_nearest_filter`,
-implementing the RDP three-nearest triangular interpolation formula over four
-caller-supplied RGBA8888 corners and 5-bit S/T fractions. Its oracle is
-`fn64-render-reference::filter_three_nearest_s10_5` directly; because that
-function is `pub(super)` and its visibility is out of this component's scope,
-the deterministic 262,144-case fixture duplicates the reference sweep's exact
-seed/formula logic (`fn64-render-reference/src/gbi/tests/group4.rs`) rather
-than calling it cross-crate. The struct fields use the reference formula's own
-corner names (`c00`/`c10`/`c01`/`c11` = upper-left/upper-right/lower-left/
-lower-right), not `CommittedTextureCell`'s `[UL, LL, UR, LR]` order; a future
-caller wiring gathered corners into this component must remap by name. The
-per-channel accumulator is `i32` rather than the reference's `i64`; a range
-proof (checked exhaustively by a dedicated test) shows the accumulated value
-is always non-negative for valid byte-range corners and in-range fractions, so
-WGSL's toward-zero integer division never diverges from the reference's. The
-manifest state is `NotQualified` and `NativeUnverified`, matching M2.5.3a's own
-zero-row-promotion precedent. This component does not wire itself to
-`CommittedTextureCell`/`gather_committed_texture_cell`, select filter mode, or
-perform TMEM read/decode/addressing; it claims no RT64 visual/pixel parity and
-no hardware-accuracy verdict on the accumulator width. No RT64 upstream source
-exists for this formula — its sole provenance is this repository's own
-reference lane and its citation to the public Nintendo 64 Programming Manual,
-"TF: Texture Filter" and "Sampling Overview".
+M2.5.3a and M2.5.3b prototyped standalone compute shaders for direct texel
+decode and three-nearest filtering. The candidate manifests, fixtures,
+device profile, native receipt, and standalone shaders were retired once
+the live triangle pipelines used their own TMEM sampler. The historical
+fixtures and their evidence are recorded in the
+[RT64 runtime shader corpus](../../docs/rt64/RT64-RUNTIME-SHADER-CORPUS.md).
 
 Provenance: command fields, load-word layout, DXT, and fill-cycle rules use the
 public SGI *RDP Command Summary* and the public Nintendo 64 Programming
@@ -614,7 +580,7 @@ and constructs `CombineParams` only in its own tests.
 
 ## Depth: strict-less compare/update (port-card slice 1)
 
-`depth_strict_less` is the smallest fragment-pipeline slice from the
+The test-only `depth_strict_less` module is the smallest fragment-pipeline slice from the
 characterization-first RT64 blender/coverage/alpha-compare/depth/render-target
 port card: a literal, self-contained re-expression of
 `fn64-render-reference`'s `Framebuffer::set_depth_tested`
@@ -782,8 +748,8 @@ WGSL's ordinary function-concatenation build seam — the same mechanism
 `color_combiner.wgsl`. `coverage.rs` exposes it as a new constant,
 `COVERAGE_FRAGMENT_FN_WGSL` (`include_str!`), re-exported from this crate's
 root alongside the existing `COVERAGE_WGSL`/`COVERAGE_ENTRY_POINT`
-constants. The existing `coverage.wgsl` `@compute` entry point, and every
-existing test in `coverage.rs`/`coverage/tests.rs`, are unmodified.
+constants. The coverage `@compute` entry point assembles its source from
+the header, body, and tail files in [`src/shaders/fragment/`](src/shaders/fragment/).
 
 The new function ports the **complete** four-way `cvg_dst` match
 (`Clamp`/`Wrap`/`Full`/`Save`) — there is no honest partial port of
@@ -1046,7 +1012,9 @@ Both **MagicSquare** and **Bayer** are byte-identical at every cell against
 `magic_square_matches_reference_oracle_at_every_cell` and
 `bayer_matrix_matches_reference_oracle_at_every_cell`.
 
-**Quantization: `quantize_post_float_rgba16_non_hdr`.** This function is
+**Quantization: `quantize_post_float_rgba16_non_hdr`.** The quantizer and its
+WGSL companion live in `fn64-rt64-characterization`, which consumes the
+backend's checked `DitherThreshold` and shared selector. This function is
 deliberately *not* named or shaped like a complete `Float4ToRGBA16` port: it
 takes no `float4` and performs none of RT64's float rounding. RT64's real
 signature is `Float4ToRGBA16(float4 i, uint dither, bool usesHDR)`, and three
@@ -1377,7 +1345,7 @@ state to attach to and does not reproduce.
 
 ## RT64 fragment PRNG (`random`)
 
-`random` is a characterization-first literal port of the permitted MIT RT64
+`fn64_rt64_characterization::random` is a characterization-first literal port of the permitted MIT RT64
 Rust-port source pinned at commit `5473732a822a4423b5696e7cb18fecc425a59875`
 (`docs/rt64/RT64-PORT-AUTHORITY.md`), `src/shaders/Random.hlsli` (SHA-256
 `6ce04cebcd02f7269464684f60c1448e8fb2d0d172d93b8860ff1cca5a114fb9`): `initRand`,
@@ -1449,7 +1417,7 @@ module does not modify `state.rs`, `combiner.rs`, `alpha_compare.rs`,
 
 ## Texture-coordinate generation (`texture_gen`)
 
-`texture_gen` is a characterization-first literal port of the permitted MIT
+`fn64_rt64_characterization::texture_gen` is a characterization-first literal port of the permitted MIT
 RT64 Rust-port source pinned at commit
 `5473732a822a4423b5696e7cb18fecc425a59875` (`docs/rt64/RT64-PORT-AUTHORITY.md`),
 `src/shaders/TextureGen.hlsli`: `normalizeSafe` (lines 9-17) and
@@ -1491,7 +1459,7 @@ the same two separate ops rather than a fused single expression. Finally,
 regardless of mode: `(inputUV / 65536.0) * texgenUV`.
 
 An independently-derived Rust oracle (`compute_texture_gen`) is matched by an
-owned, Naga-validated WGSL transcription (`shaders/texture_gen.wgsl`,
+owned, Naga-validated WGSL transcription (`fn64-rt64-characterization/src/shaders/texture_gen.wgsl`,
 `TEXTURE_GEN_WGSL`, entry point `TEXTURE_GEN_ENTRY_POINT`); neither is
 compiled into any pipeline or wired to a draw path, matching
 `alpha_compare.wgsl`/`rgb_dither.wgsl`'s precedent.
@@ -1518,7 +1486,7 @@ existing file besides `lib.rs`'s module registration and re-exports.
 
 ## `FloatToUINT8`/`Float4ToRGBA32`/`AlphaDitherValue` (`formats_dither`)
 
-`formats_dither` is a characterization-first literal port of the permitted
+`fn64_rt64_characterization::formats_dither` is a characterization-first literal port of the permitted
 MIT RT64 Rust-port source pinned at commit
 `5473732a822a4423b5696e7cb18fecc425a59875` (`docs/rt64/RT64-PORT-AUTHORITY.md`),
 `src/shaders/Formats.hlsli`'s three remaining unported primitives:
@@ -1558,7 +1526,7 @@ function is the lower-level `Formats.hlsli` primitive that selects a raw
 `apply_alpha_dither`.
 
 An independently-derived Rust oracle is matched by an owned, Naga-validated
-WGSL transcription (`shaders/formats_dither.wgsl`, `FORMATS_DITHER_WGSL`,
+WGSL transcription (`fn64-rt64-characterization/src/shaders/formats_dither.wgsl`, `FORMATS_DITHER_WGSL`,
 entry point `FORMATS_DITHER_ENTRY_POINT`); neither is compiled into any
 pipeline or wired to a draw path, matching `rgb_dither.wgsl`/`random.wgsl`'s
 precedent.
@@ -1588,7 +1556,7 @@ besides `lib.rs`'s module registration and re-exports.
 
 ## `EndianSwapUINT16`/`EndianSwapUINT32`/`EndianSwapUINT` (`endian_swap`)
 
-`endian_swap` is a characterization-first literal port of the permitted MIT
+`fn64_rt64_characterization::endian_swap` is a characterization-first literal port of the permitted MIT
 RT64 Rust-port source pinned at commit
 `5473732a822a4423b5696e7cb18fecc425a59875` (`docs/rt64/RT64-PORT-AUTHORITY.md`),
 `src/shaders/FbCommon.hlsli:9-33`: `EndianSwapUINT16` (line 10),
@@ -1613,7 +1581,7 @@ side** since `PixelSize` cannot represent an out-of-range size in the first
 place: a stronger, compile-time guarantee than RT64's own runtime check, not
 a divergence from it.
 
-That does not extend to the WGSL companion. `shaders/endian_swap.wgsl`'s
+That does not extend to the WGSL companion. `fn64-rt64-characterization/src/shaders/endian_swap.wgsl`'s
 `endian_swap_uint(i: u32, siz: u32)` takes an unrestricted `u32`, exactly
 like RT64's HLSL, so an out-of-range `siz` is representable there at
 runtime -- the WGSL function replicates RT64's `default: return 0` branch
@@ -1624,7 +1592,7 @@ invalid `PixelSize`), the WGSL function rejects it at runtime with the same
 explicit fallback branch RT64 itself uses.
 
 An independently-derived Rust oracle is matched by an owned, Naga-validated
-WGSL transcription (`shaders/endian_swap.wgsl`, `ENDIAN_SWAP_WGSL`, entry
+WGSL transcription (`fn64-rt64-characterization/src/shaders/endian_swap.wgsl`, `ENDIAN_SWAP_WGSL`, entry
 point `ENDIAN_SWAP_ENTRY_POINT`); neither is compiled into any pipeline or
 wired to a draw path, matching `rgb_dither.wgsl`/`random.wgsl`/
 `formats_dither.wgsl`'s precedent.
@@ -1819,9 +1787,9 @@ function-concatenation build seam — the same mechanism
 `color_combiner.wgsl`. `alpha_compare.rs` exposes it as a new constant,
 `ALPHA_COMPARE_FRAGMENT_FN_WGSL` (`include_str!`), re-exported from this
 crate's root alongside the existing `ALPHA_COMPARE_WGSL`/
-`ALPHA_COMPARE_ENTRY_POINT` constants. The existing `alpha_compare.wgsl`
-`@compute` entry point, and every existing test in `alpha_compare.rs`, are
-unmodified.
+`ALPHA_COMPARE_ENTRY_POINT` constants. The alpha-compare `@compute` entry
+point assembles its source from the header, body, and tail files in
+[`src/shaders/fragment/`](src/shaders/fragment/).
 
 **Tests.** Naga parse/validation and textual structural guards (the exact
 cross-multiply expression, the exact `None`/`Threshold`/copy-cycle literal
@@ -1898,9 +1866,9 @@ gather plus 5-bit S/T fractions), `tmem_rgba16_texel_address`/
 parity — applied independently per addressed byte, matching
 `tmem/read.rs`'s own `read_linear_bytes` exactly, not once on a shared base
 address), `decode_rgba16` (byte-for-byte port of
-`direct_texel_decode.wgsl`'s RGBA5551 expansion), and
+the former direct-decode compute fixture's RGBA5551 expansion), and
 `filter_three_nearest_wgsl` (the same fixed-point formula
-`shaders/three_nearest_filter.wgsl` already carries). Scope: RGBA16 direct
+the former three-nearest compute fixture carried). Scope: RGBA16 direct
 format only, matching this slice's own fixed fragment-shader call site —
 CI4/CI8/TLUT, RGBA32, IA4/IA8/IA16, I4/I8, and YUV are out of scope.
 
@@ -1925,8 +1893,8 @@ at 1/32 the size a per-byte `u32` flag array would cost.
 
 **Bind-group extension** (`targets/triangle_pipeline.rs`): bindings 2/3
 (read-only storage buffers, `tmem_bytes: array<u32, 1024>`/
-`tmem_validity_words: array<u32, 128>`, matching this crate's own
-`direct_texel_decode.wgsl`/`three_nearest_filter.wgsl` storage-buffer
+`tmem_validity_words: array<u32, 128>`, matching the former standalone
+decode/filter fixtures' storage-buffer
 convention, not `texture_2d`/`sampler`) and binding 4 (`TileBindingParams`
 uniform — `tmem/gpu_projection.rs`'s host-side mirror of the WGSL struct,
 field-for-field in the same declaration order, mechanically proven equal by
@@ -2587,14 +2555,13 @@ fall back to a defensive, never-actually-taken value rather than indexing
 out of bounds. New binding 8, `FragmentBlendParams`, added at every
 bind-group-layout/bind-group site (prewarm and per-draw).
 
-**Manifest hash.** `shader_manifest.rs`'s frozen
+**Shader source hash.** `shader_manifest.rs`'s frozen
 `TRIANGLE_PIPELINE_FRAGMENT_SOURCE_SHA256`/`_FIXTURE_SHA256`/`_SOURCE_BYTES`
 constants are recomputed and refrozen for the new six-file combined source
 (previously five), via this file's existing `#[ignore]`
-freeze-print-and-paste convention — the hash-gated test that would have
-caught a stale freeze (`triangle_pipeline_fragment_manifest_retains_zero_
-row_promotion_and_matches_its_own_source`) is green against the refrozen
-values.
+freeze-print-and-paste convention.
+`triangle_pipeline_fragment_matches_frozen_shader_source` checks the
+assembled source against the frozen values.
 
 **Out of scope, held (this slice).** The memory-dependent sub-case (§3c of
 the originating card): no storage-texture read-back binding, no second
@@ -2761,7 +2728,7 @@ handoff into cycle 1 or the last cycle's `final_alpha` correctly. It ports:
   the alpha channel (conflates the blend fraction with the actual output
   alpha).
 
-**Manifest hash.** `shader_manifest.rs`'s frozen
+**Shader source hash.** `shader_manifest.rs`'s frozen
 `TRIANGLE_PIPELINE_FRAGMENT_SOURCE_SHA256`/`_FIXTURE_SHA256`/`_SOURCE_BYTES`
 constants are recomputed and refrozen for the extended combined source
 (86,405 bytes, up from 75,087), via this file's existing `#[ignore]`

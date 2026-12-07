@@ -1,6 +1,6 @@
 # RT64 GPU test matrix: running the gated tests without a GPU
 
-`crates/fn64-render-wgpu` carries **33** `#[cfg(feature = "host-gpu-tests")]`
+At `a22762f3`, `crates/fn64-render-wgpu` carried **33** `#[cfg(feature = "host-gpu-tests")]`
 tests across **9** files. Under a default `cargo nextest run` they are not
 skipped and not reported -- they are not compiled, so they do not appear in the
 count at all. That is how a lane came to describe
@@ -9,7 +9,8 @@ count at all. That is how a lane came to describe
 
 This document records the software adapter that makes them runnable on a
 GPU-less CI runner, the classification of what such a run does and does not
-prove, and the measured software-vs-Metal results.
+prove, and the measured software-vs-Metal results. The matrix includes the
+standalone direct-texel decode test, which was retired in Wave 2.
 
 **Correction to the brief this work was dispatched with.** The brief stated
 "50 gates across 12 files". Measured in this checkout at `a22762f3`: `grep -rn

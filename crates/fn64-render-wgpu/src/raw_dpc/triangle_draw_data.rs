@@ -11,7 +11,7 @@
 //! Two seams:
 //! - [`neutral_vertex_to_raster_vertex`]: a plain field-by-field adapter,
 //!   `NeutralTriangleVertex -> RasterVertex`, no arithmetic -- same shape as
-//!   `triangle_composition.rs`'s existing position-only adapter, but wider
+//!   the characterization crate's position-only adapter, but wider
 //!   output (position/uv/color instead of position alone).
 //! - [`TriangleDrawStateCollector`]/[`RetrievedTriangleDraw`]: an
 //!   [`fn64_render::ExactRawDpcPlanVisitor`] implementation (same shape as

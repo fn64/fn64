@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 # The ports characterize behavior against this crate's already-public
-# primitives (`state`, `tmem`, `blend`, `rgb_dither`, `texture_gen`, ...).
+# primitives (`state`, `tmem`, `blend`, `rgb_dither`, ...).
 # The arrow points one way, into the backend: nothing in fn64-render-wgpu
 # calls into this crate, which is what keeps the portfolio inert.
 fn64-render-wgpu = { path = "../fn64-render-wgpu" }

@@ -16,7 +16,7 @@ use super::*;
 /// **Why an endpoint rather than a refusal.** This crate has no authority
 /// for the RDP's random sequence -- the two generators in the workspace are
 /// different sequences and neither claims to be silicon
-/// (`crate::random`'s RT64 shader PRNG;
+/// (`fn64_rt64_characterization::random`'s RT64 shader PRNG;
 /// `fn64-render-reference/src/raster/mod.rs:85-119`'s SplitMix64, whose own
 /// source calls it "deliberately not described as the silicon sequence").
 /// Emitting either would agree with one implementation by construction and

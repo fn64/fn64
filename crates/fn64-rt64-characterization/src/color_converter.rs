@@ -122,7 +122,7 @@
 //! `_mm_round_ps(..., _MM_FROUND_TO_NEAREST_INT)`) is round-half-to-even, not
 //! `f32::round()`'s round-half-away-from-zero. This module uses
 //! `f32::round_ties_even()` (stable since Rust 1.77), matching the same
-//! rounding-mode requirement `fn64_render_wgpu::float_to_uint8`
+//! rounding-mode requirement `crate::formats_dither::float_to_uint8`
 //! (`formats_dither.rs:82-96`) already documents and decided for a sibling
 //! float-to-fixed conversion; cited here, not re-derived.
 //!
@@ -152,7 +152,7 @@
 //!    [`rgba32_packed_to_float`] halves, but on the GPU-TMEM-sample decode
 //!    path only; this module's encode halves ([`rgba16_to_packed`],
 //!    [`rgba32_to_packed`]) are genuinely new, not a duplicate.
-//! 2. `fn64_render_wgpu::float_to_uint8` shares the same
+//! 2. `crate::formats_dither::float_to_uint8` shares the same
 //!    round-half-to-even rounding idiom; cited above as prior art, not
 //!    re-derived.
 //! 3. `crate::rgb_dither`'s `quantize_post_float_rgba16_non_hdr`/

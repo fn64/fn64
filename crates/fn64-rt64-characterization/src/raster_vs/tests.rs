@@ -1,7 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::*;
-use crate::state::OtherMode;
 
 fn one_cycle_mode(zsrc_prim: bool) -> OtherMode {
     let low = if zsrc_prim { 1u32 << 2 } else { 0 };

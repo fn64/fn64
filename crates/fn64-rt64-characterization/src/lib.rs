@@ -21,7 +21,13 @@
 pub mod color_converter;
 pub mod color_hlsli;
 pub mod depth_encode;
+pub mod endian_swap;
 pub mod fbcommon;
+pub mod formats_dither;
+pub mod math_hlsli;
+pub mod random;
+pub mod raster_vs;
+pub mod rgb_dither;
 pub mod rt64_blender_emulation;
 pub mod rt64_common;
 pub mod rt64_extended_gbi;
@@ -81,6 +87,7 @@ pub mod rt64_upload_geometry;
 pub mod rt64_user_configuration;
 pub mod rt64_vi_timing;
 pub mod rt64_workload_geometry;
+pub mod texture_gen;
 pub mod texture_lod;
 
 /// The portfolio's own census. It is the moved counterpart of
@@ -101,7 +108,7 @@ mod portfolio_census {
             .filter_map(|line| line.strip_prefix("pub mod "))
             .filter_map(|line| line.strip_suffix(';'))
             .collect();
-        assert_eq!(declared.len(), 64);
+        assert_eq!(declared.len(), 71);
         let ports = declared.iter().filter(|n| n.starts_with("rt64_")).count();
         assert_eq!(
             ports, 59,

@@ -1,6 +1,14 @@
 # RT64 runtime shader corpus
 
-Status: **shared component mechanism only; 0/56 runtime-ready rows**.
+Status: **0/56 runtime-ready rows**.
+
+The standalone direct-texel decode and three-nearest filter compute shaders
+were retired in the Wave 2 refactor, along with their admission manifests,
+candidate-consumer lists, frozen fixtures, and the direct-decode device
+profile and native receipt. This page records the direct-decode prototype's
+original evidence. The live triangle pipelines assemble their sampler from
+`crates/fn64-render-wgpu/src/shaders/tmem_sample.wgsl` and still check the
+assembled triangle shaders against their frozen digests.
 
 M2.5.3 must produce a separately checked runtime implementation for every one
 of the 56 rows in `rt64-shader-source-denominator.json`. Conditional reference
@@ -16,17 +24,14 @@ I4, and I8. It consumes isolated typed values and performs no physical TMEM
 read, CI/TLUT resolution, YUV conversion, addressing, sampling, filtering,
 LOD, rasterization, framebuffer, or presentation work.
 
-The retained identities are:
+The prototype's fixture is summarized below. Its frozen digests remain in
+the historical `shader_manifest.rs` at `184af28e`.
 
 | field | value |
 |---|---|
 | component | `DirectTexelDecodeV1` |
 | entry | compute `decode_direct_texels` |
-| source SHA-256 | `2f59380f62db77f1c11b81e149894947d01ad8c812ee11e3771125317fff3880` |
 | fixture schema | `fn64.render-wgpu.direct-texel-decode-fixture.v1` |
-| fixture SHA-256 | `f24aca795ae8954ae362280cd91c75017623bf7db1601688e9bc2775dcfb7d37` |
-| input SHA-256 | `6199dd74587f3a8ca86e24fbab5949bb0dcb04db8c4c47f3e9a65504edd9c274` |
-| expected-output SHA-256 | `89bce88b397fa2a5e08eb1549498eba49465368968ff844ed0e42e407c17114f` |
 | cases | `131710` |
 | input/output bytes | `2107360` / `1053680` |
 | workgroups | `2058` at `64` invocations |
@@ -39,11 +44,13 @@ one-hot value, every one-hot complement, and eight channel-order vectors.
 Expected records are generated only through `RawTexel::try_new` and
 `decode_direct_texel`; the large byte vectors are not checked into git.
 
-The closed device profile requests `wgpu::Features::empty()`, two compute
+The closed device profile requested `wgpu::Features::empty()`, two compute
 storage buffers, workgroup width/invocations 64, binding sizes sufficient for
-the exact fixture, and 2058 workgroups in one dimension. Callers cannot add
-features or limits. Repository tests parse the owned source with Naga 30's WGSL
-frontend and validate it with all validation flags and no extra capabilities.
+the exact fixture, and 2058 workgroups in one dimension. Callers could not add
+features or limits. Historical prototype tests parsed the owned source with
+Naga 30's WGSL frontend and validated it with all validation flags and no extra
+capabilities before that standalone candidate machinery was retired in favor of
+the live `triangle_pipeline` WGSL assembly.
 Before submission, the host path rechecks frozen source, entry point, fixture,
 input, and expected-output identities and requires the requested features and
 every requested limit (including `max_buffer_size`) to exactly equal the typed
@@ -53,18 +60,16 @@ fixture, and input identities, checked pipeline creation, exact submission
 wait, callback observation, readback size and digest, and zero unexpected
 device errors.
 
-No native receipt exists: the available host returned no native adapter before
-device creation. That is an honest unsupported-host observation, not a skip or
-a passing native result. The current evidence is one final-source Naga/CPU
-diagnostic only. This component remains `NotQualified` and
-`NativeUnverified`. Promotion requires 10 consecutive clean native
-differential processes against the same frozen source and identities; neither
-one native run nor any number of Naga/CPU-only runs satisfies that gate.
+The original run found no native adapter before device creation. A later
+GPU test matrix recorded one passing execution per adapter on Lavapipe and
+Metal. Qualification required 10 consecutive clean native differential
+processes for one frozen source and fixture, and the prototype retired
+without a promoted row. See [the historical GPU test matrix](RT64-GPU-TEST-MATRIX.md).
 
 ## Candidate composition, not row promotion
 
 The frozen denominator records `src/shaders/Formats.hlsli` in 21 rows. Those
-row IDs are retained in `DIRECT_TEXEL_DECODE_CANDIDATE_CONSUMERS` so later
+row IDs were retained in `DIRECT_TEXEL_DECODE_CANDIDATE_CONSUMERS` so later
 complete row ports can reuse one checked component identity. Eight of those
 rows also contain `TextureDecoder.hlsli`; `src-shaders-texturedecodecs` is the
 natural first complete-row target.

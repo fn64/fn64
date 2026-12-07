@@ -49,11 +49,10 @@
 //! or VI behavior; derivatives, detail/sharpen, or two-cycle selection;
 //! full-ROM qualification; RT64 pixel parity; visual/silicon parity; or
 //! performance claim.
-//! M2.5.3a adds one repository-owned WGSL component for M4.3.3a's exact
-//! seven direct texel conversions. Its closed manifest, baseline device
-//! profile, Naga validation, and CPU oracle establish candidate mechanics.
-//! The component remains `NotQualified` and `NativeUnverified`; no complete
-//! RT64 shader-denominator row is promoted.
+//! The standalone M2.5.3a direct-texel and three-nearest candidate WGSL
+//! manifests and device-profile receipt machinery were retired once live
+//! production triangle/compute WGSL assembly superseded them; `shader_manifest`
+//! now retains only the live WGSL assembly functions and their frozen digests.
 //! The RT64 color combiner port (characterization-first, source: MIT RT64
 //! pinned commit `5473732a822a4423b5696e7cb18fecc425a59875`,
 //! `docs/rt64/RT64-PORT-AUTHORITY.md`'s Rust-port source pin) adds typed
@@ -185,23 +184,10 @@
 //! execution, target storage, presentation, native adapter qualification,
 //! full-ROM/pixel parity, or performance claim.
 //!
-//! `texture_gen` is a characterization-first literal port of RT64's
-//! `normalizeSafe`/`computeTextureGen` (`src/shaders/TextureGen.hlsli:9-34`,
-//! pinned commit `5473732a822a4423b5696e7cb18fecc425a59875`,
-//! `docs/rt64/RT64-PORT-AUTHORITY.md`): safe vector normalization, the
-//! row-vector-form `mul(lookAt-axis, worldMatrix)` transform (preserved
-//! exactly as the pinned source calls it, not reconciled with the opposite
-//! matrix-first convention used elsewhere in the same RT64 source tree), the
-//! unconditional pre-branch `[-1,1]` clamp, both the linear
-//! (`acos(-x) * 325.94932`) and non-linear (`(x+1) * 512`) modes, and the
-//! final `(inputUV / 65536) * texgenUV` scale. An independently-derived Rust
-//! oracle (`compute_texture_gen`) is matched by an owned, Naga-validated
-//! WGSL transcription (`shaders/texture_gen.wgsl`); neither is compiled into
-//! any pipeline or wired to a draw path. It adds no RSP lookat-matrix
-//! derivation, world-matrix upload/storage-buffer plumbing, vertex-shader
-//! integration, combiner/texture-sample consumption of the returned UV,
-//! draw-path or production-DPC wiring, or RT64 visual/pixel/silicon parity
-//! or performance claim.
+//! The characterization-only RT64 shader-port leaves (`math_hlsli`,
+//! `endian_swap`, `texture_gen`, `formats_dither`, `random`, `raster_vs`, and
+//! the RGBA16 quantizer half of `rgb_dither`) live in the inert sibling crate
+//! `fn64-rt64-characterization` rather than in this backend crate.
 // Denied rather than forbidden for exactly one exception: the raster band
 // pool's Darwin QoS call (`targets/raw_triangle/band_pool.rs`).
 #![deny(unsafe_code)]
@@ -216,16 +202,12 @@ mod combiner;
 pub mod conformance;
 mod coverage;
 mod depth_mode;
+#[cfg(test)]
 mod depth_strict_less;
 mod device;
 mod diag_env;
-mod endian_swap;
-mod formats_dither;
 mod knobs;
-mod math_hlsli;
 mod production;
-mod random;
-mod raster_vs;
 mod raw_dpc;
 #[cfg(test)]
 mod rdp_harness;
@@ -236,7 +218,6 @@ pub(crate) mod rt64_vi_registers;
 mod shader_manifest;
 mod state;
 mod targets;
-mod texture_gen;
 mod tmem;
 mod vi_scanout;
 #[cfg(test)]
@@ -365,30 +346,12 @@ pub use depth_mode::{
     depth_mode_decision, mode_passes, relations, DepthModeDecision, DepthRelations,
     DEPTH_MODE_ENTRY_POINT, DEPTH_MODE_WGSL,
 };
-pub use depth_strict_less::{
-    strict_less_depth_test, strict_less_depth_write, StrictLessDepthOutcome, StrictLessDepthSample,
-    StrictLessDepthWrite, STRICT_LESS_DEPTH_ENTRY_POINT, STRICT_LESS_DEPTH_WGSL,
-};
 pub use device::{adapter_selection::NoAdapter, HeadlessBackend};
-pub use endian_swap::{
-    endian_swap_uint, endian_swap_uint16, endian_swap_uint32, ENDIAN_SWAP_ENTRY_POINT,
-    ENDIAN_SWAP_WGSL,
-};
-pub use formats_dither::{
-    alpha_dither_value, float4_to_rgba32, float_to_uint8, Rgba32Packed, FORMATS_DITHER_ENTRY_POINT,
-    FORMATS_DITHER_WGSL,
-};
 pub use knobs::{ProbePolicy, WgpuKnobs};
-pub use math_hlsli::{get_perpendicular_vector, modulo};
 pub use production::{
     task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationComposeMode,
     PresentationGeometryControl, PresentationGeometryScale, PresentationSpriteFilter,
     TaskCpuPhaseRunningTotals, WgpuBackend, WgpuBackendConstructionError, WgpuRawDpcExecutionError,
-};
-pub use random::{RandomState, RANDOM_ENTRY_POINT, RANDOM_WGSL};
-pub use raster_vs::{
-    raster_vs, RasterVsParams, RasterVsPosition, Resolution, ScreenTransform,
-    RASTER_VS_ENTRY_POINT, RASTER_VS_WGSL,
 };
 pub use raw_dpc::{
     decode_raw_dpc, decode_raw_dpc_after, decode_triangle_vertices,
@@ -403,9 +366,8 @@ pub use raw_dpc::{
     TriangleVertex, TriangleVertices, UnadmittedRawDpcCommand, TEXTURE_RECTANGLE_COMMAND_BYTES,
 };
 pub use rgb_dither::{
-    dither_pattern_index, dither_pattern_value, quantize_post_float_rgba16_non_hdr,
-    CoverageModulo8, CoverageModulo8Error, DitherNoiseByte, DitherThreshold, DitherThresholdError,
-    Rgba16Packed, Rgba16QuantizeInput, RGB_DITHER_ENTRY_POINT, RGB_DITHER_WGSL,
+    dither_pattern_index, dither_pattern_value, DitherNoiseByte, DitherThreshold,
+    DitherThresholdError,
 };
 /// The ported `rt64_vi.h` two-bit STATUS `type` field values, published for
 /// `fn64-rt64-characterization`'s VI timing characterization -- the only
@@ -418,39 +380,8 @@ pub use rt64_vi_registers::{
 };
 pub use shader_manifest::triangle_pipeline_fragment_wgsl;
 pub use shader_manifest::{
-    DirectTexelDecodeDeviceProfile, DirectTexelDecodeNativeError, DirectTexelDecodeNativeReceipt,
-    DirectTexelDecodeProfileError, DirectTexelShaderInput, DirectTexelShaderStatus,
-    RuntimeShaderComponentId, RuntimeShaderComponentManifest, RuntimeShaderNativeState,
-    RuntimeShaderPromotion, RuntimeShaderStage, ValidatedDirectTexelDecodeProfile,
-    DIRECT_TEXEL_DECODE_CANDIDATE_CONSUMERS, DIRECT_TEXEL_DECODE_CASES,
-    DIRECT_TEXEL_DECODE_DENOMINATOR_PATH, DIRECT_TEXEL_DECODE_DENOMINATOR_SHA256,
-    DIRECT_TEXEL_DECODE_DEPENDENCY_SOURCES, DIRECT_TEXEL_DECODE_ENTRY_POINT,
-    DIRECT_TEXEL_DECODE_EXPECTED_SHA256, DIRECT_TEXEL_DECODE_FIXTURE_SCHEMA,
-    DIRECT_TEXEL_DECODE_FIXTURE_SHA256, DIRECT_TEXEL_DECODE_FORMATS_SHA256,
-    DIRECT_TEXEL_DECODE_INPUT_BYTES, DIRECT_TEXEL_DECODE_INPUT_SHA256,
-    DIRECT_TEXEL_DECODE_MANIFEST, DIRECT_TEXEL_DECODE_OUTPUT_BYTES,
-    DIRECT_TEXEL_DECODE_RT64_SOURCE_COMMIT, DIRECT_TEXEL_DECODE_SOURCE_SHA256,
-    DIRECT_TEXEL_DECODE_TEXTURE_DECODER_SHA256, DIRECT_TEXEL_DECODE_WGSL,
-    DIRECT_TEXEL_DECODE_WORKGROUPS, THREE_NEAREST_FILTER_CANDIDATE_CONSUMERS,
-    THREE_NEAREST_FILTER_CASES, THREE_NEAREST_FILTER_DENOMINATOR_PATH,
-    THREE_NEAREST_FILTER_DENOMINATOR_SHA256, THREE_NEAREST_FILTER_DEPENDENCY_SOURCES,
-    THREE_NEAREST_FILTER_ENTRY_POINT, THREE_NEAREST_FILTER_EXPECTED_SHA256,
-    THREE_NEAREST_FILTER_FIXTURE_SCHEMA, THREE_NEAREST_FILTER_FIXTURE_SHA256,
-    THREE_NEAREST_FILTER_FORMATS_SHA256, THREE_NEAREST_FILTER_INPUT_BYTES,
-    THREE_NEAREST_FILTER_INPUT_SHA256, THREE_NEAREST_FILTER_MANIFEST,
-    THREE_NEAREST_FILTER_OUTPUT_BYTES, THREE_NEAREST_FILTER_RT64_SOURCE_COMMIT,
-    THREE_NEAREST_FILTER_SOURCE_SHA256, THREE_NEAREST_FILTER_TEXTURE_DECODER_SHA256,
-    THREE_NEAREST_FILTER_WGSL, THREE_NEAREST_FILTER_WORKGROUPS,
-    TRIANGLE_PIPELINE_FRAGMENT_CANDIDATE_CONSUMERS, TRIANGLE_PIPELINE_FRAGMENT_CASES,
-    TRIANGLE_PIPELINE_FRAGMENT_DEPENDENCY_SOURCES, TRIANGLE_PIPELINE_FRAGMENT_ENTRY_POINT,
-    TRIANGLE_PIPELINE_FRAGMENT_FIXTURE_SCHEMA, TRIANGLE_PIPELINE_FRAGMENT_MANIFEST,
-    TRIANGLE_PIPELINE_FRAGMENT_MANIFEST_ENTRY_POINT, TRIANGLE_PIPELINE_FRAGMENT_RT64_SOURCE_COMMIT,
-    TRIANGLE_PIPELINE_FRAGMENT_WRAPPER_WGSL, TRIANGLE_PIPELINE_VERTEX_CANDIDATE_CONSUMERS,
-    TRIANGLE_PIPELINE_VERTEX_CASES, TRIANGLE_PIPELINE_VERTEX_DEPENDENCY_SOURCES,
-    TRIANGLE_PIPELINE_VERTEX_ENTRY_POINT, TRIANGLE_PIPELINE_VERTEX_FIXTURE_SCHEMA,
-    TRIANGLE_PIPELINE_VERTEX_FIXTURE_SHA256, TRIANGLE_PIPELINE_VERTEX_MANIFEST,
-    TRIANGLE_PIPELINE_VERTEX_RT64_SOURCE_COMMIT, TRIANGLE_PIPELINE_VERTEX_SOURCE_SHA256,
-    TRIANGLE_PIPELINE_VERTEX_WGSL,
+    TRIANGLE_PIPELINE_FRAGMENT_ENTRY_POINT, TRIANGLE_PIPELINE_FRAGMENT_WRAPPER_WGSL,
+    TRIANGLE_PIPELINE_VERTEX_ENTRY_POINT, TRIANGLE_PIPELINE_VERTEX_WGSL,
 };
 pub use state::{
     AlphaCompare, AlphaDither, BlenderCycle, Color4, ColorImage, CoverageDestination, CycleType,
@@ -471,10 +402,6 @@ pub use targets::{
     TriangleRasterParams, TriangleTargetExtent, UninitializedTrianglePipeline,
     TMEM_SAMPLE_STATUS_INVALID_BYTE, TMEM_SAMPLE_STATUS_NO_TILE_BINDING, TMEM_SAMPLE_STATUS_OK,
     TMEM_SAMPLE_STATUS_REVERSED_EXTENT, TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT,
-};
-pub use texture_gen::{
-    compute_texture_gen, normalize_safe, RspLookAt, WorldMatrix, TEXTURE_GEN_ENTRY_POINT,
-    TEXTURE_GEN_WGSL,
 };
 pub use tmem::{
     address_point_texel, address_texture_cell, average_texture_cell, decode_direct_texel,

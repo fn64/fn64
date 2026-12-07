@@ -1205,7 +1205,7 @@ impl WgpuBackend {
     /// available. Real backend construction still returns `NoAdapter`, and
     /// host-GPU tests still require successful creation before reaching this
     /// test-only seam.
-    #[cfg(any(test, feature = "conformance-runner"))]
+    #[cfg(test)]
     pub(crate) fn disable_adapterless_gpu_diagnostic(&mut self) {
         assert!(
             self.triangle_pipeline.is_none(),

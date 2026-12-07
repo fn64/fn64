@@ -293,7 +293,7 @@
 //!   against, because fn64 has never needed to name these bit positions.
 //!   Every existing mention of `RenderFlags`/`GPUTile` in this crate
 //!   (`rt64_shader_description.rs`, `raster_vs.rs`,
-//!   `raw_dpc/triangle_composition.rs`, `targets/triangle_pipeline.rs`) is a
+//!   `raster_vs/triangle_composition.rs`, `targets/triangle_pipeline.rs`) is a
 //!   *documentation citation only*; those modules pass the flags word around
 //!   as an opaque `u32`. This module is the first to state the layout, and
 //!   `raster_vs.rs:17`'s second-hand citation -- "`renderFlagRect`,
