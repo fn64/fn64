@@ -1,29 +1,14 @@
 //! Pure-Rust wgpu renderer ownership for fn64.
 //!
-//! M4.1 adds typed, transaction-local texture-image, tile, tile-size, sync,
-//! block, tile, and TLUT load decoding with exact M4.0-owned source-read
-//! identities. M4.2.0 binds LoadBlock and LoadTile to ordered 64-bit transfer
-//! words plus a separate canonical sorted/disjoint physical-TMEM destination
-//! union. Undefined word padding remains distinct from defined source bytes;
-//! direct four-bit loads, YUV destination planning, and LoadTLUT destination
-//! execution stay loud gaps.
-//! M4.2a adds renderer-owned 4 KiB physical TMEM with per-byte validity and
-//! last-touch generation. One move-only packet transaction chains every exact
-//! admitted LoadBlock/LoadTile, snapshots each load's canonical device-local
-//! effect before later overlaps, and publishes one final generation only after
-//! exact GPU-effect and guest-commit lifecycle evidence. Physical lane bytes
-//! can be asserted only inside this crate, carry an explicit eight-lane
-//! defined mask, and are move-only/exact-load-bound; M4.2b and M4.2c own the
-//! captured-source mapping for LoadTile and LoadBlock respectively.
-//! M4.2b executes one exact checked LoadTile and M4.2c executes one exact
-//! checked LoadBlock from the submitted packet's owned guest-read set into
-//! that M4.2a transaction. Preparation binds every
-//! global source access index, operation, range, and byte count; execution is
-//! complete 64-bit words, never spills a source tail, exchanges linear
-//! odd-row halves, and maps RGBA32 texel channels into the low/high 2 KiB
-//! banks. Each executor returns only transaction-local state and ordered physical
-//! fragment descriptors. Durable publication and backend reports remain
-//! later owners.
+//! The production raw-DPC executor binds captured guest reads to checked
+//! LoadBlock, LoadTile, and LoadTLUT transfer words. Tile and block loads
+//! exchange the halves of linear odd-row words and map RGBA32 channels to
+//! separate 2 KiB banks. TLUT loads replicate each two-byte entry into four
+//! 16-bit lanes. Undefined word padding remains invalid.
+//! Physical TMEM retains per-byte validity and last-touch generations. The
+//! packet transaction preserves intermediate post-images for draws and
+//! publishes the final generation after the matching guest commit.
+//!
 //! M4.3.3a adds `RawTexel`, a format-neutral raw-value carrier reusable by
 //! later CI/TLUT and YUV layers, and `decode_direct_texel`, a pure,
 //! allocation-free RGBA8888 decoder for the seven direct texel pairs (RGBA16,
@@ -96,15 +81,6 @@
 //! is not hardware authority for this slice. M4.2a does not execute guest
 //! reads, assemble backend reports, issue lifecycle receipts, migrate
 //! production dispatch, or establish parity or performance.
-//! M4.3.2 adds a LoadTLUT executor (`tmem/execute/load_tlut.rs`) alongside
-//! M4.2b/M4.2c's LoadTile/LoadBlock executors: it consumes one checked
-//! LoadTLUT transfer and the submitted packet's owned guest reads, then
-//! quadricates each entry's 2 captured source bytes into all four 16-bit
-//! lanes of its high-bank destination word through the same M4.2a
-//! move-only staged-transaction API. Like its siblings it returns only
-//! transaction-local state; it does not publish durable bytes or issue a
-//! lifecycle receipt.
-//!
 //! T3 Phase A adds `PendingTmemTransaction::into_physical_successor`, the
 //! inactive-slot `next_physical` shape `fn64_render::RawDpcCoordinator::
 //! complete_execution` needs. T3 Phase B (`production` module) adds the
@@ -155,18 +131,6 @@
 //! # drop((first, second));
 //! ```
 //!
-//! A prepared LoadTile is one-use operation authority:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::{PreparedLoadTile, StagedTmemTransaction};
-//! # fn prepared() -> PreparedLoadTile { unimplemented!() }
-//! # fn staged() -> StagedTmemTransaction { unimplemented!() }
-//! let prepared = prepared();
-//! let first = prepared.execute(staged());
-//! let second = prepared.execute(staged());
-//! # drop((first, second));
-//! ```
-//!
 //! Packet transactions and their pending publication owner are move-only:
 //!
 //! ```compile_fail
@@ -175,35 +139,6 @@
 //! let pending = pending();
 //! let duplicate = pending.clone();
 //! # drop(duplicate);
-//! ```
-//!
-//! M3.3c executes M3.3a's exact native 4x2 RGBA16 fill through a prewarmed
-//! wgpu pipeline, M3.3b's typed target generations, and M3.3d's separately
-//! typed bounded VI mechanism. The target and RDP state publish only after the
-//! guest owner commits the exact backing-storage bytes. This remains one
-//! synthetic mechanism: it is not a general raster/VI implementation, live VI
-//! adapter, surface path, RT64 parity result, or performance claim.
-//!
-//! Submission and completion are type states. An in-flight operation has no
-//! early receipt conversion:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::InFlightFill;
-//! # fn in_flight() -> InFlightFill<'static> { unimplemented!() }
-//! let in_flight = in_flight();
-//! let completion = in_flight.into_completion();
-//! # drop(completion);
-//! ```
-//!
-//! Completed effects are move-only and cannot be published twice:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::WgpuBackendCompletion;
-//! # fn completion() -> WgpuBackendCompletion { unimplemented!() }
-//! let completion = completion();
-//! let first = completion.into_parts();
-//! let second = completion.into_parts();
-//! # drop((first, second));
 //! ```
 //!
 //! Transaction-local RDP state is likewise consumed by an explicit successor
@@ -231,51 +166,6 @@
 //! let first = decode_raw_dpc(submitted, &RdpState::default());
 //! let duplicate = decode_raw_dpc(submitted, &RdpState::default());
 //! # drop((first, duplicate));
-//! ```
-//!
-//! Preparation does not grant public GPU-completion authority. Backend modules
-//! inside this crate must own that transition:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::PreparedNativeFill;
-//! # fn prepared() -> PreparedNativeFill<'static> { unimplemented!() }
-//! let in_flight = prepared().begin();
-//! # drop(in_flight);
-//! ```
-//!
-//! The exclusive durable-state borrow remains live until the candidate is
-//! dropped or guest commit succeeds, so no competing early publication fits:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::{prepare_native_fill, DecodedRawDpc, NativeDurableState};
-//! # fn decoded() -> DecodedRawDpc { unimplemented!() }
-//! let mut durable = NativeDurableState::default();
-//! let prepared = prepare_native_fill(decoded(), &mut durable).unwrap();
-//! let early = durable.generation();
-//! # drop((prepared, early));
-//! ```
-//!
-//! Logical/device pixels and N64Recomp ABI backing-storage bytes are distinct
-//! types, so the guest commit seam cannot accept unswizzled RGBA16 by accident:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::{DeviceRgba16Bytes, N64RecompRdramStorageBytes};
-//! # fn device_pixels() -> DeviceRgba16Bytes { unimplemented!() }
-//! # fn abi_storage() -> N64RecompRdramStorageBytes { unimplemented!() }
-//! # fn assemble_native_output(_: DeviceRgba16Bytes, _: N64RecompRdramStorageBytes) {}
-//! assemble_native_output(abi_storage(), device_pixels());
-//! ```
-//!
-//! Native completion is move-only, so one GPU observation cannot publish two
-//! target generations:
-//!
-//! ```compile_fail
-//! use fn64_render_wgpu::{InFlightNativeRasterFill, NativeRasterError};
-//! # fn in_flight() -> InFlightNativeRasterFill<'static, 'static> { unimplemented!() }
-//! let in_flight = in_flight();
-//! let first = in_flight.complete();
-//! let second = in_flight.complete();
-//! # let _: (Result<_, NativeRasterError>, Result<_, NativeRasterError>) = (first, second);
 //! ```
 //!
 //! Blender (port card §1, characterization-first port of
@@ -332,9 +222,7 @@ mod diag_env;
 mod endian_swap;
 mod formats_dither;
 mod knobs;
-mod lifecycle;
 mod math_hlsli;
-mod native_contract;
 mod production;
 mod random;
 mod raster_vs;
@@ -350,7 +238,6 @@ mod state;
 mod targets;
 mod texture_gen;
 mod tmem;
-mod vi;
 mod vi_scanout;
 #[cfg(test)]
 mod wire_words;
@@ -482,10 +369,7 @@ pub use depth_strict_less::{
     strict_less_depth_test, strict_less_depth_write, StrictLessDepthOutcome, StrictLessDepthSample,
     StrictLessDepthWrite, STRICT_LESS_DEPTH_ENTRY_POINT, STRICT_LESS_DEPTH_WGSL,
 };
-pub use device::{
-    HeadlessBackend, HeadlessDeviceOutcome, InFlightFill, NoAdapter, PrewarmedRenderer,
-    UninitializedRenderer,
-};
+pub use device::{adapter_selection::NoAdapter, HeadlessBackend};
 pub use endian_swap::{
     endian_swap_uint, endian_swap_uint16, endian_swap_uint32, ENDIAN_SWAP_ENTRY_POINT,
     ENDIAN_SWAP_WGSL,
@@ -495,25 +379,7 @@ pub use formats_dither::{
     FORMATS_DITHER_WGSL,
 };
 pub use knobs::{ProbePolicy, WgpuKnobs};
-pub use lifecycle::{
-    NativeCompletionIdentity, StagedWgpuEffect, WgpuBackendCompletion, WgpuRenderError,
-    FILL_FIXTURE_BYTES, FILL_FIXTURE_HEIGHT, FILL_FIXTURE_TEST_COLOR, FILL_FIXTURE_TEST_OUTPUT,
-    FILL_FIXTURE_WIDTH,
-};
 pub use math_hlsli::{get_perpendicular_vector, modulo};
-pub use native_contract::{
-    prepare_native_fill, CommittedNativeFrame, DeviceRgba16Bytes, InFlightNativeFill,
-    N64RecompRdramStorageBytes, NativeContractError, NativeDurableState, NativeFrameBinding,
-    NativeGuestCommitError, NativeTargetIdentity, PendingNativeCommit, PreparedNativeFill,
-    NATIVE_FILL_COMMAND_END, NATIVE_FILL_COMMAND_START, NATIVE_FILL_COMMAND_WORDS,
-    NATIVE_FILL_DEVICE_RGBA16, NATIVE_FILL_FIXTURE_SCHEMA, NATIVE_FILL_HEIGHT,
-    NATIVE_FILL_JOURNAL_SHA256, NATIVE_FILL_N64RECOMP_STORAGE_RGBA16,
-    NATIVE_FILL_N64RECOMP_STORAGE_RGBA16_SHA256, NATIVE_FILL_NATIVE_RGBA8,
-    NATIVE_FILL_NATIVE_RGBA8_SHA256, NATIVE_FILL_POST_VI_BGRA8, NATIVE_FILL_POST_VI_BGRA8_SHA256,
-    NATIVE_FILL_RDRAM_BYTES, NATIVE_FILL_STREAM_SHA256, NATIVE_FILL_TARGET_END,
-    NATIVE_FILL_TARGET_START, NATIVE_FILL_TRANSACTION_SEQUENCE, NATIVE_FILL_WIDTH,
-    NATIVE_FILL_WORKLOAD_SHA256,
-};
 pub use production::{
     task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationComposeMode,
     PresentationGeometryControl, PresentationGeometryScale, PresentationSpriteFilter,
@@ -593,22 +459,18 @@ pub use state::{
 };
 pub use targets::{
     decode_fill_cycle_pixel, execute_combined_fill_rectangle, execute_fill_rectangle,
-    execute_texture_rectangle, fixed_fixture_other_mode, pack_device_pixels,
-    resolve_fill_pixel_rectangle, unpack_device_pixels, CandidateColorTarget, ColorTargetExtent,
-    ColorTargetFormat, ColorTargetKey, ColorTargetRegistry, CommittedNativeRasterFrame,
-    CompletedColorTargetWrite, ComputeCoverageTriangle, ComputeRasterSample, DeviceColorBytes,
-    ExactRowPlan, FillCycleBypassHazards, FillExecutionError,
-    FillPixelRectangle, InFlightNativeRasterFill, InFlightTriangleDraw,
-    InitializedCandidateColorTarget, InitializedRegionProof, NativeRasterDeviceOutcome,
-    NativeRasterError, NativeRasterRenderer, PendingNativeRasterCommit, PrimitiveClip, RasterVertex,
-    ResidentColorTarget, Rgba8, TargetError, TargetGeneration, TargetRectangle, TargetRowRange,
-    TargetRows, TexrectAxis, TexrectConstantRegister, TexrectDraw, TexrectExecutionError,
-    TexrectShading, TexrectTileBinding, TriangleDrawOutput, TriangleFixture,
+    execute_texture_rectangle, fixed_fixture_other_mode, resolve_fill_pixel_rectangle,
+    CandidateColorTarget, ColorTargetExtent, ColorTargetFormat, ColorTargetKey,
+    ColorTargetRegistry, CompletedColorTargetWrite, ComputeCoverageTriangle, ComputeRasterSample,
+    DeviceColorBytes, ExactRowPlan, FillCycleBypassHazards, FillExecutionError, FillPixelRectangle,
+    InFlightTriangleDraw, InitializedCandidateColorTarget, InitializedRegionProof, PrimitiveClip,
+    RasterVertex, ResidentColorTarget, Rgba8, TargetError, TargetGeneration, TargetRectangle,
+    TargetRowRange, TargetRows, TexrectAxis, TexrectConstantRegister, TexrectDraw,
+    TexrectExecutionError, TexrectShading, TexrectTileBinding, TriangleDrawOutput, TriangleFixture,
     TrianglePipelineDeviceOutcome, TrianglePipelineError, TrianglePipelineRenderer,
-    TriangleRasterParams, TriangleTargetExtent, UninitializedNativeRaster,
-    UninitializedTrianglePipeline, TMEM_SAMPLE_STATUS_INVALID_BYTE,
-    TMEM_SAMPLE_STATUS_NO_TILE_BINDING, TMEM_SAMPLE_STATUS_OK, TMEM_SAMPLE_STATUS_REVERSED_EXTENT,
-    TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT,
+    TriangleRasterParams, TriangleTargetExtent, UninitializedTrianglePipeline,
+    TMEM_SAMPLE_STATUS_INVALID_BYTE, TMEM_SAMPLE_STATUS_NO_TILE_BINDING, TMEM_SAMPLE_STATUS_OK,
+    TMEM_SAMPLE_STATUS_REVERSED_EXTENT, TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT,
 };
 pub use texture_gen::{
     compute_texture_gen, normalize_safe, RspLookAt, WorldMatrix, TEXTURE_GEN_ENTRY_POINT,
@@ -616,29 +478,26 @@ pub use texture_gen::{
 };
 pub use tmem::{
     address_point_texel, address_texture_cell, average_texture_cell, decode_direct_texel,
-    decode_tlut_entry, execute_ordered_tmem_loads, filter_three_nearest_committed_cell,
-    gather_committed_texture_cell, gather_texture_cell, prepare_load_block, prepare_load_tile,
-    prepare_load_tlut, project_committed_tmem, project_tmem, read_committed_texel, read_texel,
+    decode_tlut_entry, filter_three_nearest_committed_cell, gather_committed_texture_cell,
+    gather_texture_cell, project_committed_tmem, project_tmem, read_committed_texel, read_texel,
     resolve_indexed_texel, sample_committed_point, sample_point, sample_texture, unpack_ci4_texel,
     AddressedTextureCell, AddressedTmemTexel, Ci4Palette, Ci4PaletteError, Ci4UnpackError,
     CommittedTextureCell, CommittedTmemTransaction, DecodedPhysicalTexel, DecodedTexel,
-    DefinedPhysicalTmemWordBytes, DirectTexelDecodeError, ExecutedLoadBlock, ExecutedLoadTile,
-    ExecutedLoadTlut, GpuBoundTmemTransaction, IndexedTexelResolveError, LoadBlockExecutionError,
-    LoadTileExecutionError, LoadTlutExecutionError, PendingTmemImage, PendingTmemTransaction,
-    PhysicalTexelReadError, PhysicalTmemBinding, PhysicalTmemError, PhysicalTmemPacketTransaction,
+    DefinedPhysicalTmemWordBytes, DirectTexelDecodeError, GpuBoundTmemTransaction,
+    IndexedTexelResolveError, PendingTmemImage, PendingTmemTransaction, PhysicalTexelReadError,
+    PhysicalTmemBinding, PhysicalTmemError, PhysicalTmemPacketTransaction,
     PhysicalTmemPublicationAuthority, PhysicalTmemSnapshotIdentity, PhysicalTmemState,
     PhysicalTmemStateIdentity, PhysicalTmemTransactionIdentity, PointAddressError,
-    PointSampleCoordinates, PointSampleError, PointSampleRequest, PreparedLoadBlock,
-    PreparedLoadTile, PreparedLoadTlut, PreparedTextureSampler, ProposedTmemImageIdentity,
-    RawTexel, RawTexelError, ResolvedIndexedTexel, StagedTmemTransaction, TexelColumnParity,
-    TextureAxis, TextureCellCorner, TextureCellFractions, TextureCellSampleError,
-    TextureCoordinateS10_5, TextureImage, TextureSampleError, TileAddressMode, TileBindingParams,
-    TileCoordinate, TileDescriptor, TileIndex, TileSize, TileState, TlutEntryCount,
-    TlutEntryDecodeError, TlutLookup, TmemByteSource, TmemDxt, TmemFirstRowParity,
-    TmemGpuProjection, TmemLoad, TmemLoadContract, TmemLoadDestinationPlan, TmemLoadEpoch,
-    TmemLoadKind, TmemLoadSourceIdentity, TmemLoadSourcePlan, TmemPacketExecutionError,
-    TmemSnapshotIdentity, TmemState, TmemTransferLayout, TmemTransferPhysicalWord,
-    TmemTransferPlan, TmemTransferWord, TmemWordAddress, TILE_BINDING_PARAMS_BYTES,
-    TILE_BINDING_PARAMS_FIELDS, TMEM_BYTE_WORDS, TMEM_VALIDITY_WORDS,
+    PointSampleCoordinates, PointSampleError, PointSampleRequest, PreparedTextureSampler,
+    ProposedTmemImageIdentity, RawTexel, RawTexelError, ResolvedIndexedTexel,
+    StagedTmemTransaction, TexelColumnParity, TextureAxis, TextureCellCorner, TextureCellFractions,
+    TextureCellSampleError, TextureCoordinateS10_5, TextureImage, TextureSampleError,
+    TileAddressMode, TileBindingParams, TileCoordinate, TileDescriptor, TileIndex, TileSize,
+    TileState, TlutEntryCount, TlutEntryDecodeError, TlutLookup, TmemByteSource, TmemDxt,
+    TmemFirstRowParity, TmemGpuProjection, TmemLoad, TmemLoadContract, TmemLoadDestinationPlan,
+    TmemLoadEpoch, TmemLoadKind, TmemLoadSourceIdentity, TmemLoadSourcePlan, TmemSnapshotIdentity,
+    TmemState, TmemTransferLayout, TmemTransferPhysicalWord, TmemTransferPlan, TmemTransferWord,
+    TmemWordAddress, TILE_BINDING_PARAMS_BYTES, TILE_BINDING_PARAMS_FIELDS, TMEM_BYTE_WORDS,
+    TMEM_VALIDITY_WORDS,
 };
 pub use vi_scanout::PresentedField;

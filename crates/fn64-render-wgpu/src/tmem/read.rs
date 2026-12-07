@@ -792,7 +792,7 @@ fn read_valid_byte<S: TmemByteSource + ?Sized>(
 ///
 /// The RDP quadricates on `LoadTLUT` -- one 16-bit palette entry into all
 /// four 16-bit lanes of the 64-bit word -- and this crate's loader does
-/// too (`tmem/execute/load_tlut.rs`'s `map_physical_lanes`), matching
+/// too (`production/execute.rs`'s `map_physical_lanes`), matching
 /// RT64's `src/hle/rt64_rdp.cpp:368-397` (`loadWord<_, TLUT = true>`,
 /// which masks the RDRAM offset to `& 0x1` and stores all eight bytes).
 ///
@@ -815,9 +815,9 @@ fn read_valid_byte<S: TmemByteSource + ?Sized>(
 /// (`fn64-render-reference` `src/gbi/state.rs:853-869`, `read_tlut`).
 ///
 /// The refusal was also self-inconsistent: this crate's own
-/// `load_tlut.rs` deliberately supports wrapping TLUT bases (base 511
-/// across the bank), which writes exactly the unequal lanes this
-/// function then refused to read.
+/// `project_tlut_full_domain_word` (`tmem/types.rs`) deliberately supports
+/// wrapping TLUT bases (base 511 across the bank), which writes exactly the
+/// unequal lanes this function then refused to read.
 ///
 /// What is KEPT is the rule that governs every other read in this file:
 /// a byte the reader actually addresses must have been written. Lane 0's
@@ -1313,7 +1313,7 @@ mod tests {
     ///   `words_per_row` words per row are written -- a gap when
     ///   `words_per_row < line_words`, and a 6-byte tail gap here because
     ///   the row's last word is only partly defined.
-    /// - `tmem/execute/load_tile.rs`'s `map_physical_lanes` writes lane
+    /// - `production/execute.rs`'s `map_physical_lanes` writes lane
     ///   `source_lane ^ (4 * odd_row_exchange)` for the `Linear64` layout.
     ///
     /// Returns a source whose valid set is precisely that, so a read of any
@@ -1550,12 +1550,9 @@ mod tests {
     //   The quadrication CONVENTION is still real on the write side --
     //   RT64 `src/hle/rt64_rdp.cpp:368-397` (`loadWord<_, TLUT=true>`)
     //   masks the RDRAM offset to `& 0x1` and stores all eight TMEM
-    //   bytes -- and this crate's `tmem/execute/load_tlut.rs` does the
-    //   same. What was wrong was promoting a WRITE convention into a
-    //   READ precondition, which this crate's own loader can then
-    //   violate: `load_tlut.rs`'s wrapping-base support (base 511
-    //   wrapping across the bank) writes exactly the unequal lanes the
-    //   reader refused.
+    //   bytes, as does `production/execute.rs`. The former read
+    //   precondition refused unequal lanes that can occur when
+    //   `project_tlut_full_domain_word` wraps the destination address.
     //
     //   The validity requirement is NOT dropped, only narrowed to the
     //   two bytes actually read. Inventing an unloaded palette byte

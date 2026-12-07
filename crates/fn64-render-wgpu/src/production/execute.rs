@@ -888,8 +888,7 @@ pub(super) fn destination_access_run(
 /// **access** the word names (`word.source_access_index()`, resolved
 /// against the load's own `source_access_index()` base) and then by
 /// `word.source_access_byte_offset()`/`defined_source_byte_mask()` within
-/// that access's captured bytes -- mirrors `load_tile.rs`'s `bytes_for_word`
-/// exactly, including its two-step binding.
+/// that access's captured bytes.
 ///
 /// The offset is relative to the word's own source access, never to the
 /// concatenation of the run: `tmem::physical`'s word projection subtracts
@@ -911,19 +910,46 @@ pub(super) fn word_source_bytes<'a>(
     access_bytes.get(start..end)
 }
 
-pub(super) fn map_physical_lanes(
-    load: &TmemLoadSemantics,
+/// Maps captured logical source bytes into the eight physical TMEM fragment
+/// lanes for a single transfer word.
+///
+/// Provenance: SGI *N64 Programming Manual* §13.9 (TMEM odd-row 32-bit word
+/// exchange via `lane ^ 4` for linear loads, RGBA32 low/high bank split across
+/// `[0, 1, 4, 5, 2, 3, 6, 7]`) and the SGI *RDP Command Summary* (`LoadTLUT`
+/// big-endian 16-bit entry quadrication `[hi, lo] × 4` per 64-bit TMEM word).
+fn map_physical_lanes(
+    shape: TmemLoadShape,
     word: TmemTransferWord,
     bytes: &[u8],
 ) -> Result<[Option<u8>; 8], PhysicalTmemError> {
-    match load.shape() {
-        TmemLoadShape::Block => Ok(crate::tmem::map_physical_lanes_block(word, bytes)),
-        // LoadTile shares LoadBlock's exact mapping; see
-        // `tmem::execute::mod`'s re-export comment for why only one copy is
-        // reused here.
-        TmemLoadShape::Tile => Ok(crate::tmem::map_physical_lanes_block(word, bytes)),
-        TmemLoadShape::Tlut => crate::tmem::map_physical_lanes_tlut(word, bytes)
-            .map_err(|_| PhysicalTmemError::InvalidPhysicalFragment),
+    match shape {
+        TmemLoadShape::Block | TmemLoadShape::Tile => {
+            use crate::tmem::TmemTransferPhysicalWord;
+
+            let mut lanes = [None; 8];
+            match word.physical() {
+                TmemTransferPhysicalWord::Linear(_) => {
+                    let exchange = usize::from(word.odd_row_exchange()) * 4;
+                    for (source_lane, byte) in bytes.iter().copied().enumerate() {
+                        lanes[source_lane ^ exchange] = Some(byte);
+                    }
+                }
+                TmemTransferPhysicalWord::SplitBanks { .. } => {
+                    const SOURCE_TO_PHYSICAL_LANE: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
+                    for (source_lane, byte) in bytes.iter().copied().enumerate() {
+                        lanes[SOURCE_TO_PHYSICAL_LANE[source_lane]] = Some(byte);
+                    }
+                }
+            }
+            Ok(lanes)
+        }
+        TmemLoadShape::Tlut => {
+            let &[hi, lo] = bytes else {
+                return Err(PhysicalTmemError::InvalidPhysicalFragment);
+            };
+            let (hi, lo) = (Some(hi), Some(lo));
+            Ok([hi, lo, hi, lo, hi, lo, hi, lo])
+        }
     }
 }
 
@@ -2249,7 +2275,7 @@ pub(super) fn stage_and_report(
                         word,
                     )
                     .ok_or(WgpuRawDpcExecutionError::MissingCapturedSource { command_index })?;
-                    let physical_lanes = map_physical_lanes(load, word, bytes)
+                    let physical_lanes = map_physical_lanes(load.shape(), word, bytes)
                         .map_err(WgpuRawDpcExecutionError::Physical)?;
                     staged
                         .stage_next_physical_lanes(physical_lanes)
@@ -2297,7 +2323,7 @@ pub(super) fn stage_and_report(
             collector.task_cpu_phase_census.as_deref_mut(),
             cpu_phase_attributed,
             task_cpu_phase_census::Phase::PrefixCapture,
-            || finished.capture_prefix(crate::tmem::TmemLoadStreamPosition::new(command_index)),
+            || finished.capture_prefix(),
         );
         prefixes.push((command_index, prefix));
         packet_transaction = Some(finished);
@@ -2546,4 +2572,134 @@ pub(super) fn stage_fills_and_report(
     let effects = BackendEffectReport::try_new(packet, staged.guest_writes.clone())
         .map_err(WgpuRawDpcExecutionError::Effect)?;
     Ok(StagedOutcome::GuestWritesOnly(effects, staged))
+}
+
+#[cfg(test)]
+mod lane_mapping_tests {
+    use super::*;
+    use crate::tmem::TmemTransferPhysicalWord;
+    use fn64_render_ir::TmemRange;
+
+    fn linear_word(odd_row_exchange: bool, mask: u8) -> TmemTransferWord {
+        TmemTransferWord::new(
+            0,
+            0,
+            1,
+            0,
+            mask,
+            mask,
+            0,
+            u16::from(odd_row_exchange),
+            odd_row_exchange,
+            TmemTransferPhysicalWord::Linear(TmemRange::try_new(0, 8).unwrap()),
+        )
+    }
+
+    fn split_bank_word() -> TmemTransferWord {
+        TmemTransferWord::new(
+            0,
+            0,
+            1,
+            0,
+            0xff,
+            0xff,
+            0,
+            0,
+            false,
+            TmemTransferPhysicalWord::SplitBanks {
+                low: TmemRange::try_new(0, 4).unwrap(),
+                high: TmemRange::try_new(0x800, 0x804).unwrap(),
+            },
+        )
+    }
+
+    #[test]
+    fn linear_odd_row_full_word_exchanges_lane_halves() {
+        let bytes = [0x10, 0x11, 0x12, 0x13, 0x24, 0x25, 0x26, 0x27];
+        assert_eq!(
+            map_physical_lanes(TmemLoadShape::Block, linear_word(false, 0xff), &bytes).unwrap(),
+            bytes.map(Some)
+        );
+        assert_eq!(
+            map_physical_lanes(TmemLoadShape::Block, linear_word(true, 0xff), &bytes).unwrap(),
+            [0x24, 0x25, 0x26, 0x27, 0x10, 0x11, 0x12, 0x13].map(Some)
+        );
+        // Padded 2-byte tail on an odd row moves into lanes 4..6 via XOR 4.
+        assert_eq!(
+            map_physical_lanes(TmemLoadShape::Tile, linear_word(true, 0x03), &[0xaa, 0xbb])
+                .unwrap(),
+            [None, None, None, None, Some(0xaa), Some(0xbb), None, None]
+        );
+    }
+
+    #[test]
+    fn split_bank_word_places_source_lanes_into_low_and_high_banks() {
+        let bytes = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        assert_eq!(
+            map_physical_lanes(TmemLoadShape::Block, split_bank_word(), &bytes).unwrap(),
+            [
+                Some(0x00),
+                Some(0x01),
+                Some(0x04),
+                Some(0x05),
+                Some(0x02),
+                Some(0x03),
+                Some(0x06),
+                Some(0x07),
+            ]
+        );
+    }
+
+    #[test]
+    fn tlut_big_endian_source_bytes_replicate_hi_lo_across_all_four_lanes() {
+        let word = TmemTransferWord::new(
+            0,
+            0,
+            1,
+            0,
+            0x03,
+            0xff,
+            256,
+            0,
+            false,
+            TmemTransferPhysicalWord::Linear(TmemRange::try_new(0x800, 0x808).unwrap()),
+        );
+        assert_eq!(
+            map_physical_lanes(TmemLoadShape::Tlut, word, &[0xbe, 0xef]).unwrap(),
+            [
+                Some(0xbe),
+                Some(0xef),
+                Some(0xbe),
+                Some(0xef),
+                Some(0xbe),
+                Some(0xef),
+                Some(0xbe),
+                Some(0xef),
+            ]
+        );
+    }
+
+    #[test]
+    fn tlut_wrong_source_length_returns_invalid_physical_fragment() {
+        let word = TmemTransferWord::new(
+            0,
+            0,
+            1,
+            0,
+            0x03,
+            0xff,
+            256,
+            0,
+            false,
+            TmemTransferPhysicalWord::Linear(TmemRange::try_new(0x800, 0x808).unwrap()),
+        );
+        assert_eq!(
+            map_physical_lanes(TmemLoadShape::Tlut, word, &[0xbe]),
+            Err(PhysicalTmemError::InvalidPhysicalFragment)
+        );
+        assert_eq!(
+            map_physical_lanes(TmemLoadShape::Tlut, word, &[0xbe, 0xef, 0x00]),
+            Err(PhysicalTmemError::InvalidPhysicalFragment)
+        );
+    }
 }

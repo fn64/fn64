@@ -14,15 +14,10 @@
 //! transfer word's defined destination-byte mask is a distinct, checked fact
 //! from its defined source-byte mask -- equal by construction for Block/Tile,
 //! but not for TLUT, whose 2 captured source bytes quadricate into 8 defined
-//! destination bytes. M4.3.2's LoadTLUT executor (`execute::load_tlut`) maps
-//! that quadrication into M4.2a's physical TMEM lanes the same way M4.2b/c's
-//! LoadTile/LoadBlock executors already do, and `execute::packet`'s
-//! packet-level outer loop now dispatches `LoadTlut` alongside
-//! `LoadTile`/`LoadBlock` in decode order; a YUV-deferred Tile/Block contract
-//! remains the only refused load kind. M4.2a consumes those exact plans into
-//! one packet-local physical-state transaction, retaining intermediate load
-//! effects across overlaps and publishing durable state only after exact GPU
-//! and guest lifecycle evidence. M4.3.3a's [`texel`] module adds a
+//! destination bytes. The production raw-DPC executor maps checked transfer
+//! words into one packet-local physical TMEM transaction, retaining
+//! intermediate post-images for draws and publishing durable state after guest
+//! commit. M4.3.3a's [`texel`] module adds a
 //! format-neutral raw texel carrier reusable by later CI/TLUT and YUV
 //! layers, plus a pure, allocation-free decoder for the seven direct-format
 //! texel pairs (RGBA16, RGBA32, IA4, IA8, IA16, I4, I8); it makes no TMEM,
@@ -45,7 +40,6 @@
 //! explicit caller-owned first-row parity and does not combine colors or relax
 //! unequal TLUT banks. RT64 is not hardware authority for this module.
 
-mod execute;
 mod gpu_projection;
 mod physical;
 mod read;
@@ -57,13 +51,6 @@ mod texel;
 mod types;
 mod wire;
 
-pub use execute::{
-    execute_ordered_tmem_loads, prepare_load_block, prepare_load_tile, prepare_load_tlut,
-    ExecutedLoadBlock, ExecutedLoadTile, ExecutedLoadTlut, LoadBlockExecutionError,
-    LoadTileExecutionError, LoadTlutExecutionError, PreparedLoadBlock, PreparedLoadTile,
-    PreparedLoadTlut, TmemPacketExecutionError,
-};
-pub(crate) use execute::{map_physical_lanes_block, map_physical_lanes_tlut};
 #[cfg(test)]
 pub(crate) use gpu_projection::TLUT_MODE_DISABLED;
 pub use gpu_projection::{
@@ -76,9 +63,7 @@ pub use physical::{
     PhysicalTmemPacketTransaction, PhysicalTmemPublicationAuthority, PhysicalTmemState,
     PhysicalTmemStateIdentity, PhysicalTmemTransactionIdentity, StagedTmemTransaction,
 };
-pub(crate) use physical::{
-    DeferredPhysicalTmemSuccessor, TmemLoadStreamPosition, TmemPrefixSnapshot,
-};
+pub(crate) use physical::{DeferredPhysicalTmemSuccessor, TmemPrefixSnapshot};
 #[cfg(test)]
 pub(crate) use read::proposed_identity_for_test;
 pub use read::{

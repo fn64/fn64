@@ -67,7 +67,7 @@ by `an_admitted_fill_reaches_the_write_barrier_journal`). Three survived:
 |---|---|---|---|
 | M6 | `targets/texrect.rs:250-255` -- delete **both** the `NegativeViewportOrigin` and `EmptyViewport` guards | 8319/8319 green | **Genuine coverage gap.** Guards every one of 2,520 texrects |
 | M7 | `targets/texrect.rs:260-265` -- delete **both** the `NonIntegralTexcoord` and `TexcoordOutOfRange` guards, leaving a silent `as i16` truncation | 8319/8319 green | **Genuine coverage gap.** Silent truncation is exactly the "no silent shrugs" ban |
-| M8 | `tmem/execute/load_tlut.rs:322-331` -- delete **both** `validate_transfer_shape` `TransferMismatch` checks | 8319/8319 green | **Coverage gap or unreachable-by-construction -- undetermined.** Nothing in the crate distinguishes the two. Pinned by an `#[ignore]`d marker test in that file |
+| M8 | Standalone LoadTLUT fixture -- delete both `validate_transfer_shape` `TransferMismatch` checks | 8319/8319 green | **Coverage gap or unreachable by construction at the time of the audit.** The fixture and its ignored marker test have since been retired. |
 
 M6/M7 sit in `targets/texrect.rs`, another lane's file: reported, not pinned
 in place.

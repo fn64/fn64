@@ -202,8 +202,7 @@ adopt them.
   `UninitializedTrianglePipeline::request()` creates the shader modules
   (`:749,754`), ten fixed buffers (`:759-813`), the bind-group layout (`:819`),
   a prewarm bind group (`:954`, labelled `fn64-triangle-pipeline-prewarm-bind-group`),
-  and the render pipelines (`:1016`) — all before any draw. `targets/raster.rs:3`
-  makes the same claim for the raster path ("owns one prewarmed raster pipeline").
+  and the render pipelines (`:1016`) — all before any draw.
   This is real G2 groundwork: pipeline creation is already off the draw path.
 
 - **A real measurement wire schema, mechanically checked.**

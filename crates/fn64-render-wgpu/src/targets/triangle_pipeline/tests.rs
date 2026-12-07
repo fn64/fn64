@@ -1238,13 +1238,7 @@ fn raster_params_bytes_only_touches_the_is_rect_byte_range() {
 /// `submit_admitted_triangle` adds ahead of any device call -- the
 /// `NeutralTriangleVertex -> RasterVertex` adaptation and `TriangleFixture`
 /// assembly -- is proven not to panic and to build the exact fixture a real
-/// device call would receive, entirely without a device: if this ever
-/// needs a device to run, it would silently stop covering the
-/// device-unavailable case (any panic here would occur before device
-/// request, same as a real `NoAdapter` return -- so this is the same
-/// coverage `NativeRasterDeviceOutcome::NoAdapter`'s non-panicking
-/// construction gets elsewhere in this crate, applied to this card's new
-/// pre-device logic).
+/// device call would receive, entirely without a device.
 #[test]
 fn admitted_triangle_fixture_assembly_never_panics_and_needs_no_device() {
     let vertices = [
@@ -3101,7 +3095,7 @@ mod host_gpu_tests {
         /// - `project_tmem_transfer_word`'s `Tile` arm places transfer word
         ///   `w` at destination word `tmem + (w / words_per_row) *
         ///   line_words + (w % words_per_row)`.
-        /// - `tmem/execute/load_tile.rs`'s `map_physical_lanes` writes lane
+        /// - `production/execute.rs`'s `map_physical_lanes` writes lane
         ///   `source_lane ^ (4 * odd_row_exchange)` with
         ///   `odd_row_exchange = row & 1` -- the tile-relative row's parity
         ///   alone, with no T-origin term. Pinned RT64 derives `oddRow` from
@@ -3466,9 +3460,7 @@ mod host_gpu_tests {
     /// the real render pipeline and validates 2-3 known-covered pixels'
     /// color against the CPU combiner oracle and depth against
     /// `depth_strict_less.rs`'s oracle. Panics with the typed no-adapter
-    /// reason if this host has no native GPU adapter, rather than silently
-    /// skipping -- matching `targets/raster.rs`'s own required-host-GPU test
-    /// convention.
+    /// reason if this host has no native GPU adapter.
     #[test]
     fn required_host_rasterizes_covering_triangle_and_matches_combiner_and_depth_oracles() {
         let requested =

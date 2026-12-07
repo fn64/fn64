@@ -115,7 +115,7 @@ fn exact_4x2_rgba16_rows_cover_the_frozen_fixture_once() {
 }
 
 #[test]
-fn exact_fixture_packs_to_m3_3a_device_domain() {
+fn rgba16_oracle_packs_solid_red() {
     let red = Rgba8::new(255, 0, 0, 255);
     let pixels = [red; 8];
     let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
@@ -124,8 +124,6 @@ fn exact_fixture_packs_to_m3_3a_device_domain() {
         .unwrap();
     let packed = pack_device_pixels(&candidate, &pixels).unwrap();
     assert_eq!(packed.device_bytes(), [0xf8, 0x01].repeat(8));
-    let m3_3a = packed.into_m3_3a_rgba16().unwrap();
-    assert_eq!(m3_3a.device_bytes(), [0xf8, 0x01].repeat(8));
 }
 
 #[test]
@@ -187,10 +185,6 @@ fn rgba32_oracle_is_byte_exact() {
         &*unpack_device_pixels(ColorTargetFormat::Rgba32, packed.device_bytes()).unwrap(),
         &pixels
     );
-    assert!(matches!(
-        packed.into_m3_3a_rgba16(),
-        Err(TargetError::DeviceDomainMismatch { .. })
-    ));
 }
 
 #[test]

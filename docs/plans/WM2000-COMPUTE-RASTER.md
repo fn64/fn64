@@ -869,8 +869,7 @@ silently approximated.
 The existing diagnostic triangle render pipeline is not the implementation:
 its target is RGBA8 at `RenderConfig` extent and its hardware interpolation and
 coverage are not the guest-visible CPU raster's exact semantics. The compute
-path instead uses the `SetColorImage` RGBA16 extent and a storage buffer, the
-same representation proven by `targets/native_fill_rgba16.wgsl`.
+path uses the `SetColorImage` RGBA16 extent and a storage buffer.
 
 ## Ordered implementation units
 

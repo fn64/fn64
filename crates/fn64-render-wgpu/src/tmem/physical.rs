@@ -30,13 +30,6 @@ const PROPOSAL_DOMAIN: &[u8] = b"fn64.render-wgpu.physical-tmem-proposal.v1\0";
 static NEXT_PHYSICAL_TMEM_STATE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PHYSICAL_TMEM_TRANSACTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PHYSICAL_TMEM_LOAD_ID: AtomicU64 = AtomicU64::new(1);
-// Retained per 4a99af32's "reusable unwired foundations" decision (beside
-// the ACFF disproof) rather than pending wiring; only read from
-// defer_physical_successor_with_prefixes below, exercised by this module's
-// own tests.
-#[cfg_attr(not(test), allow(dead_code))]
-static NEXT_SEALED_PREFIX_ARENA_ID: AtomicU64 = AtomicU64::new(1);
-
 #[cfg(test)]
 std::thread_local! {
     static NEUTRAL_TRANSFER_WORD_CONVERSIONS: core::cell::Cell<usize> = const {
@@ -74,9 +67,9 @@ struct PhysicalTmemLoadIdentity(u64);
 /// word, lanes 0..4 ascend through the low-bank fragment and lanes 4..8 ascend
 /// through the high-bank fragment. `None` is required for every undefined
 /// lane. The crate-private constructor validates the physical lane mask but
-/// does not accept or map a captured logical source read: M4.2b's LoadTile
-/// and M4.2c's LoadBlock executors must perform the source-to-physical-lane
-/// mapping.
+/// does not accept or map a captured logical source read: production's
+/// `production::execute::map_physical_lanes` performs the source-to-physical
+/// lane mapping (and stages via `stage_next_physical_lanes`).
 ///
 /// The payload is move-only and bound to the exact uncaller-chosen packet and
 /// load transaction that created it. Equal word geometry cannot rebind it to
@@ -131,7 +124,7 @@ pub struct PhysicalTmemState {
 impl PhysicalTmemState {
     pub fn try_new() -> Result<Self, PhysicalTmemError> {
         let identity = NEXT_PHYSICAL_TMEM_STATE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map(PhysicalTmemStateIdentity)
@@ -286,28 +279,6 @@ pub struct PhysicalTmemBinding {
     base_generation: u64,
     next_generation: u64,
     base_last_load_epoch: Option<TmemLoadEpoch>,
-}
-
-/// Opaque position of a completed TMEM load in one decoded command stream.
-///
-/// The physical layer does not interpret raw-DPC command indices. It retains
-/// only their strict order so a sealed prefix cannot later be rebound to a
-/// different draw position with identical bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TmemLoadStreamPosition(u32);
-
-impl TmemLoadStreamPosition {
-    pub(crate) const fn new(position: u32) -> Self {
-        Self(position)
-    }
-
-    // Retained per 4a99af32's "reusable unwired foundations" decision; only
-    // read from validate_prefix_snapshots below, exercised by this module's
-    // own tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const fn get(self) -> u32 {
-        self.0
-    }
 }
 
 impl PhysicalTmemBinding {
@@ -499,33 +470,13 @@ impl PhysicalTmemPacketTransaction {
     /// post-image holds only the seventh load's texels and all seven
     /// texrects would draw the seventh sprite.
     ///
-    /// The seal is still once per packet. This is a *prefix* of the very
-    /// same staging arrays `into_pending` will hand to
-    /// [`PendingTmemTransaction`], taken while the loop still owns them, so:
-    ///
-    /// - **No second seal.** `into_pending` still runs once, still requires
-    ///   access-for-access coverage of every journal destination write, and
-    ///   still computes exactly one `proposal_identity`.
-    /// - **No forged generation.** The captured binding, completed-load
-    ///   ordinal, and opaque stream position are checked against the sealed
-    ///   transaction before a prefix may outlive it. Both borrowed
-    ///   [`PendingTmemPrefixImage`] views and owned sealed-prefix views report
-    ///   that transaction's proposed identity; neither can publish.
-    /// - **No new digest.** The prefix's reads answer with the sealed
-    ///   transaction's own `proposal_identity`. The move-only transaction's
-    ///   private immutable fields keep that identity bound to its post-image.
-    ///
-    /// A prefix therefore cannot publish or advance anything. The ordinary
-    /// view borrows [`PendingTmemTransaction`]. Deferred row execution must
-    /// instead consume the transaction through
-    /// [`PendingTmemTransaction::defer_physical_successor_with_prefixes`],
-    /// which validates the complete ordered prefix set before exposing either
-    /// the one physical successor or the immutable prefix arena.
-    pub(crate) fn capture_prefix(&self, position: TmemLoadStreamPosition) -> TmemPrefixSnapshot {
+    /// Bind the captured bytes to the packet and completed-load ordinal.
+    /// [`PendingTmemTransaction::prefix_image`] checks both before a draw
+    /// can read the snapshot. The command loop owns the snapshot's position.
+    pub(crate) fn capture_prefix(&self) -> TmemPrefixSnapshot {
         TmemPrefixSnapshot {
             binding: Some(self.binding),
             load_ordinal: self.projections.len(),
-            position,
             bytes: self.bytes.clone(),
             valid: self.valid.clone(),
         }
@@ -617,10 +568,11 @@ impl StagedTmemTransaction {
         self.words.get(self.next_word).copied()
     }
 
-    /// Asserts bytes that M4.2b's LoadTile, M4.2c's LoadBlock, or M4.3.2's
-    /// LoadTLUT executor has already arranged into this active load's
-    /// physical fragment lanes. The returned payload cannot be rebound to an
-    /// equal-looking word in another load or packet transaction.
+    /// Asserts bytes that a caller has already arranged into this active load's
+    /// physical fragment lanes (retained as the crate-private payload-minting
+    /// seam exercised by unit tests; production stages via
+    /// [`Self::stage_next_physical_lanes`]). The returned payload cannot be
+    /// rebound to an equal-looking word in another load or packet transaction.
     pub(crate) fn physical_word_payload(
         &self,
         word: TmemTransferWord,
@@ -813,10 +765,10 @@ impl StagedTmemTransaction {
     }
 }
 
-// M4.2b's LoadTile, M4.2c's LoadBlock, and M4.3.2's LoadTLUT executors are
-// the production callers of this crate-private assertion seam. Retain its
-// exact type in ordinary builds without making raw physical-byte assertion
-// reachable to downstream crates beyond those owners.
+// Production stages physical TMEM via `stage_next_physical_lanes` from
+// `production::execute`; `physical_word_payload` remains a crate-private
+// assertion seam exercised by unit tests. Retain both exact signatures in
+// ordinary builds without exposing raw physical-byte assertion downstream.
 type PhysicalWordPayloadMint = fn(
     &StagedTmemTransaction,
     TmemTransferWord,
@@ -1013,7 +965,7 @@ impl PendingTmemTransaction {
         }
 
         let identity = NEXT_PHYSICAL_TMEM_STATE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map(PhysicalTmemStateIdentity)
@@ -1059,7 +1011,7 @@ impl PendingTmemTransaction {
             validate_proposal(&self)?;
         }
         let identity = NEXT_PHYSICAL_TMEM_STATE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map(PhysicalTmemStateIdentity)
@@ -1076,96 +1028,6 @@ impl PendingTmemTransaction {
             proposed_effects: self.effects,
         })
     }
-
-    /// Atomically binds the one physical successor authority to the immutable,
-    /// position-bound prefix images needed by deferred raster.
-    ///
-    /// Prefixes are validated before the bundle is exposed. The successor
-    /// remains the only value that can advance durable TMEM; neither component
-    /// can be removed and paired with authority from another transaction.
-    //
-    // Sealed-TMEM-prefix-arena mechanism retained per 4a99af32's "reusable
-    // unwired foundations" decision (beside the ACFF disproof), not pending
-    // wiring; only called from this module's own tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn defer_physical_successor_with_prefixes(
-        self,
-        base: &PhysicalTmemState,
-        expected_writes: &[fn64_render_ir::ResourceAccess],
-        prefixes: Box<[TmemPrefixSnapshot]>,
-    ) -> Result<DeferredPhysicalTmemWithPrefixes, PhysicalTmemError> {
-        validate_prefix_snapshots(&self, &prefixes)?;
-        let proposed = ProposedTmemImageIdentity::new(
-            self.proposal_identity,
-            self.binding.state,
-            self.binding.transaction,
-            self.binding.next_generation,
-        );
-        let sealed = prefixes
-            .into_vec()
-            .into_iter()
-            .map(|prefix| SealedTmemPrefixImage {
-                proposed,
-                position: prefix.position,
-                load_ordinal: prefix.load_ordinal,
-                bytes: prefix.bytes,
-                valid: prefix.valid,
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let arena = NEXT_SEALED_PREFIX_ARENA_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .map(SealedTmemPrefixArenaIdentity)
-            .map_err(|_| PhysicalTmemError::PrefixArenaIdentityExhausted)?;
-        let predecessor = self.binding;
-        let successor = self.defer_physical_successor(base, expected_writes)?;
-        Ok(DeferredPhysicalTmemWithPrefixes {
-            predecessor,
-            successor,
-            prefixes: SealedTmemPrefixArena {
-                identity: arena,
-                images: sealed,
-            },
-        })
-    }
-}
-
-// Retained per 4a99af32's "reusable unwired foundations" decision; only
-// called from defer_physical_successor_with_prefixes above.
-#[cfg_attr(not(test), allow(dead_code))]
-fn validate_prefix_snapshots(
-    pending: &PendingTmemTransaction,
-    prefixes: &[TmemPrefixSnapshot],
-) -> Result<(), PhysicalTmemError> {
-    if prefixes.len() != pending.projections.len() {
-        return Err(PhysicalTmemError::PrefixCountMismatch {
-            expected: pending.projections.len(),
-            actual: prefixes.len(),
-        });
-    }
-    let mut previous = None;
-    for (index, prefix) in prefixes.iter().enumerate() {
-        if prefix.binding != Some(pending.binding) {
-            return Err(PhysicalTmemError::PrefixBindingMismatch);
-        }
-        let expected = index + 1;
-        if prefix.load_ordinal != expected {
-            return Err(PhysicalTmemError::PrefixOrdinalMismatch {
-                expected,
-                actual: prefix.load_ordinal,
-            });
-        }
-        if previous.is_some_and(|position| prefix.position <= position) {
-            return Err(PhysicalTmemError::PrefixPositionNotIncreasing {
-                previous: previous.map(TmemLoadStreamPosition::get),
-                actual: prefix.position.get(),
-            });
-        }
-        previous = Some(prefix.position);
-    }
-    Ok(())
 }
 
 /// Private TMEM successor whose bytes are complete but whose enclosing
@@ -1193,111 +1055,6 @@ impl DeferredPhysicalTmemSuccessor {
     }
 }
 
-/// Inseparable deferred successor and the immutable prefix images derived
-/// from that same pending transaction. Keeping the pair move-only prevents a
-/// caller from laundering one transaction's read prefixes into another
-/// transaction's durable successor.
-pub(crate) struct DeferredPhysicalTmemWithPrefixes {
-    // Retained per 4a99af32's "reusable unwired foundations" decision;
-    // read only from this module's own tests (bind_predecessor/
-    // validate_predecessor below).
-    #[cfg_attr(not(test), allow(dead_code))]
-    predecessor: PhysicalTmemBinding,
-    #[cfg_attr(not(test), allow(dead_code))]
-    successor: DeferredPhysicalTmemSuccessor,
-    prefixes: SealedTmemPrefixArena,
-}
-
-/// Read authority for one deferred packet bound to its exact durable
-/// predecessor. A draw before the packet's first local load reads that
-/// predecessor; a later draw reads the last sealed local prefix before its
-/// stream position.
-// Retained per 4a99af32's "reusable unwired foundations" decision; only
-// constructed and read by this module's own tests.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct BoundDeferredPhysicalTmemPrefixes<'a> {
-    predecessor: &'a PhysicalTmemState,
-    prefixes: &'a SealedTmemPrefixArena,
-}
-
-impl<'a> BoundDeferredPhysicalTmemPrefixes<'a> {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn image_before(
-        &self,
-        position: TmemLoadStreamPosition,
-    ) -> Result<&'a (dyn TmemByteSource + Sync), PhysicalTmemError> {
-        match self.prefixes.prefix_before(position) {
-            Some(prefix) => Ok(self.prefixes.image(prefix)?),
-            None => Ok(self.predecessor),
-        }
-    }
-}
-
-// Retained per 4a99af32's "reusable unwired foundations" decision (beside the
-// ACFF disproof); most methods here are exercised only by this module's own
-// tests, and proposed_effects/complete below have no caller at all yet
-// (kept for the same reason -- reusable foundation, not pending work).
-#[allow(dead_code)]
-impl DeferredPhysicalTmemWithPrefixes {
-    pub(crate) fn validate_predecessor(
-        &self,
-        predecessor: &PhysicalTmemState,
-    ) -> Result<(), PhysicalTmemError> {
-        if predecessor.identity != self.predecessor.state {
-            return Err(PhysicalTmemError::CrossStatePublication {
-                expected: self.predecessor.state,
-                actual: predecessor.identity,
-            });
-        }
-        if predecessor.generation != self.predecessor.base_generation {
-            return Err(PhysicalTmemError::StaleBaseGeneration {
-                expected: self.predecessor.base_generation,
-                actual: predecessor.generation,
-            });
-        }
-        if predecessor.last_load_epoch != self.predecessor.base_last_load_epoch {
-            return Err(PhysicalTmemError::StaleLoadEpoch {
-                expected: self.predecessor.base_last_load_epoch,
-                actual: predecessor.last_load_epoch,
-            });
-        }
-        Ok(())
-    }
-
-    /// Validates and binds the only two exact read sources available to this
-    /// deferred packet. The returned capability cannot be constructed with a
-    /// stale or foreign predecessor, and local prefixes remain arena-bound.
-    pub(crate) fn bind_predecessor<'a>(
-        &'a self,
-        predecessor: &'a PhysicalTmemState,
-    ) -> Result<BoundDeferredPhysicalTmemPrefixes<'a>, PhysicalTmemError> {
-        self.validate_predecessor(predecessor)?;
-        Ok(BoundDeferredPhysicalTmemPrefixes {
-            predecessor,
-            prefixes: &self.prefixes,
-        })
-    }
-
-    pub(crate) const fn physical(&self) -> &PhysicalTmemState {
-        self.successor.physical()
-    }
-
-    pub(crate) fn proposed_effects(&self) -> &[CompletedWrite] {
-        self.successor.proposed_effects()
-    }
-
-    pub(crate) const fn prefixes(&self) -> &SealedTmemPrefixArena {
-        &self.prefixes
-    }
-
-    pub(crate) fn complete(
-        self,
-        effects: &fn64_render_ir::BackendEffectReport,
-    ) -> Result<PhysicalTmemState, PhysicalTmemError> {
-        self.successor.complete(effects)
-    }
-}
-
 /// TMEM `bytes`/`valid` copied out of an in-progress
 /// [`PhysicalTmemPacketTransaction`] after some prefix of its loads.
 ///
@@ -1307,19 +1064,10 @@ impl DeferredPhysicalTmemWithPrefixes {
 /// reopen the "TMEM rejection leaves no color token in existence" ordering
 /// this backend keeps by running the two as sequential phases.
 ///
-/// The captured binding, completed-load ordinal, and opaque stream position
-/// are not sufficient read authority by themselves. Pair this with the
-/// pending transaction for an ordinary borrowed read, or consume the complete
-/// ordered set through the deferred-successor split to obtain owned sealed
-/// read authority.
+/// Reading the snapshot requires the matching pending transaction.
 pub(crate) struct TmemPrefixSnapshot {
     binding: Option<PhysicalTmemBinding>,
     load_ordinal: usize,
-    // Retained per 4a99af32's "reusable unwired foundations" decision; only
-    // read from validate_prefix_snapshots, exercised by this module's own
-    // tests.
-    #[cfg_attr(not(test), allow(dead_code))]
-    position: TmemLoadStreamPosition,
     bytes: Box<[u8; TMEM_LEN]>,
     valid: Box<[bool; TMEM_LEN]>,
 }
@@ -1337,100 +1085,9 @@ impl TmemPrefixSnapshot {
             // Selection-only fixtures cannot be sealed into a transaction.
             binding: None,
             load_ordinal: 1,
-            position: TmemLoadStreamPosition::new(0),
             bytes: Box::new([0u8; TMEM_LEN]),
             valid: Box::new([false; TMEM_LEN]),
         }
-    }
-}
-
-/// Typed index into one sealed transaction's immutable prefix arena.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SealedTmemPrefixIndex {
-    arena: SealedTmemPrefixArenaIdentity,
-    index: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SealedTmemPrefixArenaIdentity(u64);
-
-/// Move-only prefix images paired with the transaction proposal that sealed
-/// them. The arena owns the arrays once and lends them to any number of
-/// disjoint row workers.
-pub(crate) struct SealedTmemPrefixArena {
-    identity: SealedTmemPrefixArenaIdentity,
-    images: Box<[SealedTmemPrefixImage]>,
-}
-
-impl SealedTmemPrefixArena {
-    pub(crate) fn prefix_before(
-        &self,
-        position: TmemLoadStreamPosition,
-    ) -> Option<SealedTmemPrefixIndex> {
-        self.images
-            .partition_point(|image| image.position < position)
-            .checked_sub(1)
-            .map(|index| SealedTmemPrefixIndex {
-                arena: self.identity,
-                index,
-            })
-    }
-
-    pub(crate) fn image(
-        &self,
-        index: SealedTmemPrefixIndex,
-    ) -> Result<&SealedTmemPrefixImage, PhysicalTmemError> {
-        if index.arena != self.identity {
-            return Err(PhysicalTmemError::PrefixArenaMismatch);
-        }
-        self.images
-            .get(index.index)
-            .ok_or(PhysicalTmemError::PrefixIndexOutOfBounds {
-                index: index.index,
-                len: self.images.len(),
-            })
-    }
-
-    // Retained per 4a99af32's "reusable unwired foundations" decision; only
-    // called from this module's own tests (arena.len() at
-    // defer_physical_successor_with_prefixes's test sites).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn len(&self) -> usize {
-        self.images.len()
-    }
-}
-
-/// Read-only TMEM prefix that outlives consumption of its pending transaction.
-pub(crate) struct SealedTmemPrefixImage {
-    proposed: ProposedTmemImageIdentity,
-    position: TmemLoadStreamPosition,
-    load_ordinal: usize,
-    bytes: Box<[u8; TMEM_LEN]>,
-    valid: Box<[bool; TMEM_LEN]>,
-}
-
-impl fmt::Debug for SealedTmemPrefixImage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SealedTmemPrefixImage")
-            .field("position", &self.position)
-            .field("load_ordinal", &self.load_ordinal)
-            .field(
-                "valid_bytes",
-                &self.valid.iter().filter(|valid| **valid).count(),
-            )
-            .finish()
-    }
-}
-
-impl TmemByteSource for SealedTmemPrefixImage {
-    fn snapshot(&self) -> TmemSnapshotIdentity {
-        TmemSnapshotIdentity::Proposed(self.proposed)
-    }
-
-    fn valid_byte(&self, address: u16) -> Option<u8> {
-        let address = usize::from(address);
-        (address < TMEM_LEN && self.valid[address]).then(|| self.bytes[address])
     }
 }
 
@@ -1694,8 +1351,6 @@ pub enum PhysicalTmemError {
     TransactionIdentityExhausted,
     #[error("physical TMEM load identity authority exhausted")]
     LoadIdentityExhausted,
-    #[error("TMEM sealed-prefix arena identity space is exhausted")]
-    PrefixArenaIdentityExhausted,
     #[error(
         "physical TMEM state accepts only an exact closed LoadBlock/LoadTile/LoadTLUT transfer plan, never a still-deferred contract"
     )]
@@ -1773,38 +1428,12 @@ pub enum PhysicalTmemError {
         expected: usize,
         actual: usize,
     },
-    #[error(
-        "TMEM prefix seal received {actual} snapshots for {expected} completed loads"
-    )]
-    PrefixCountMismatch {
-        expected: usize,
-        actual: usize,
-    },
     #[error("TMEM prefix snapshot belongs to another packet transaction")]
     PrefixBindingMismatch,
     #[error("TMEM prefix ordinal {actual} is outside 1..={completed} completed loads")]
     PrefixOrdinalOutOfRange {
         completed: usize,
         actual: usize,
-    },
-    #[error("TMEM prefix ordinal {actual} does not match completed load {expected}")]
-    PrefixOrdinalMismatch {
-        expected: usize,
-        actual: usize,
-    },
-    #[error(
-        "TMEM prefix stream position {actual} does not strictly follow {previous:?}"
-    )]
-    PrefixPositionNotIncreasing {
-        previous: Option<u32>,
-        actual: u32,
-    },
-    #[error("TMEM sealed-prefix index belongs to another arena")]
-    PrefixArenaMismatch,
-    #[error("TMEM sealed-prefix index {index} is outside arena length {len}")]
-    PrefixIndexOutOfBounds {
-        index: usize,
-        len: usize,
     },
     #[error("TMEM transfer contains a malformed physical fragment")]
     InvalidPhysicalFragment,
@@ -2149,7 +1778,7 @@ pub(super) fn next_transaction_identity_for_test() -> PhysicalTmemTransactionIde
 
 fn mint_transaction_identity() -> Result<PhysicalTmemTransactionIdentity, PhysicalTmemError> {
     NEXT_PHYSICAL_TMEM_TRANSACTION_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         })
         .map(PhysicalTmemTransactionIdentity)
@@ -2158,7 +1787,7 @@ fn mint_transaction_identity() -> Result<PhysicalTmemTransactionIdentity, Physic
 
 fn mint_load_identity() -> Result<PhysicalTmemLoadIdentity, PhysicalTmemError> {
     NEXT_PHYSICAL_TMEM_LOAD_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         })
         .map(PhysicalTmemLoadIdentity)
@@ -2345,8 +1974,9 @@ const fn mask_is_low_prefix(mask: u8) -> bool {
 }
 
 /// Converts only the accepted word's defined-lane shape. Actual logical
-/// source bytes are never inspected or rearranged here; M4.2b's LoadTile and
-/// M4.2c's LoadBlock executors own that source-to-physical payload mapping.
+/// source bytes are never inspected or rearranged here;
+/// `production::execute::map_physical_lanes` owns that source-to-physical
+/// payload mapping.
 ///
 /// The physical lane mask is derived from `defined_destination_byte_mask`,
 /// not `defined_source_byte_mask`: those two coincide for Block/Tile (every
@@ -3358,286 +2988,35 @@ mod tests {
         packet.into_pending().unwrap()
     }
 
-    fn stage_all_with_prefixes(
+    fn stage_with_prefix(
         state: &PhysicalTmemState,
         decoded: &crate::DecodedRawDpc,
-        first_bytes: &[u8],
-        positions: &[u32],
-    ) -> (PendingTmemTransaction, Box<[TmemPrefixSnapshot]>) {
-        assert_eq!(first_bytes.len(), positions.len());
-        let first_load = load(decoded, 0);
-        let first_transfer = decoded
+        first_byte: u8,
+    ) -> (PendingTmemTransaction, TmemPrefixSnapshot) {
+        let transfer = decoded
             .resource_plan()
-            .bind_tmem_transfer(first_load)
+            .bind_tmem_transfer(load(decoded, 0))
             .unwrap();
-        let first = state
-            .stage_transfer(decoded.submitted(), &first_transfer)
-            .unwrap();
-        let mut packet = finish_words(first, first_bytes[0]);
-        let mut prefixes = vec![packet.capture_prefix(TmemLoadStreamPosition::new(positions[0]))];
-        for (ordinal, (&first_byte, &position)) in
-            first_bytes.iter().zip(positions).enumerate().skip(1)
-        {
-            let next_load = load(decoded, ordinal);
-            let next_transfer = decoded
-                .resource_plan()
-                .bind_tmem_transfer(next_load)
-                .unwrap();
-            let staged = packet
-                .stage_transfer(decoded.submitted(), &next_transfer)
-                .unwrap();
-            packet = finish_words(staged, first_byte);
-            prefixes.push(packet.capture_prefix(TmemLoadStreamPosition::new(position)));
-        }
-        (packet.into_pending().unwrap(), prefixes.into_boxed_slice())
-    }
-
-    fn expected_writes(pending: &PendingTmemTransaction) -> Vec<ResourceAccess> {
-        pending
-            .proposed_effects()
-            .iter()
-            .map(|effect| effect.access())
-            .collect()
-    }
-
-    #[test]
-    fn sealed_prefix_arena_outlives_successor_split_and_preserves_positions() {
-        let state = PhysicalTmemState::try_new().unwrap();
-        let fixture = fixture(2);
-        let (pending, prefixes) =
-            stage_all_with_prefixes(&state, &fixture.decoded, &[0x10, 0x80], &[5, 10]);
-        let proposal = pending.proposal_identity();
-        let expected = expected_writes(&pending);
-        let deferred = pending
-            .defer_physical_successor_with_prefixes(&state, &expected, prefixes)
-            .unwrap();
-        let arena = deferred.prefixes();
-
-        assert_eq!(arena.len(), 2);
-        assert_eq!(arena.prefix_before(TmemLoadStreamPosition::new(5)), None);
-        let first = arena
-            .image(arena.prefix_before(TmemLoadStreamPosition::new(6)).unwrap())
-            .unwrap();
-        let second = arena
-            .image(
-                arena
-                    .prefix_before(TmemLoadStreamPosition::new(11))
-                    .unwrap(),
-            )
-            .unwrap();
-        assert!(matches!(
-            first.snapshot(),
-            TmemSnapshotIdentity::Proposed(identity) if identity.proposal() == proposal
-        ));
-        assert_eq!(first.snapshot(), second.snapshot());
-        assert!((0..TMEM_LEN as u16)
-            .any(|address| { first.valid_byte(address) != second.valid_byte(address) }));
-        assert_eq!(deferred.physical().generation(), 1);
-        assert_eq!(state.generation(), 0);
-    }
-
-    #[test]
-    fn deferred_prefix_reads_use_durable_predecessor_until_first_local_load() {
-        let mut predecessor = PhysicalTmemState::try_new().unwrap();
-        predecessor.bytes[0] = 0x20;
-        predecessor.valid[0] = true;
-
-        let local = fixture(1);
-        let (local_pending, local_prefixes) =
-            stage_all_with_prefixes(&predecessor, &local.decoded, &[0x90], &[5]);
-        let proposal = local_pending.proposal_identity();
-        let local_expected = expected_writes(&local_pending);
-        let deferred = local_pending
-            .defer_physical_successor_with_prefixes(&predecessor, &local_expected, local_prefixes)
-            .unwrap();
-        let bound = deferred.bind_predecessor(&predecessor).unwrap();
-
-        let before = bound.image_before(TmemLoadStreamPosition::new(5)).unwrap();
-        assert_eq!(before.snapshot(), predecessor.snapshot());
-        assert!((0..TMEM_LEN as u16)
-            .all(|address| before.valid_byte(address) == predecessor.valid_byte(address)));
-
-        let after = bound.image_before(TmemLoadStreamPosition::new(6)).unwrap();
-        assert!(matches!(
-            after.snapshot(),
-            TmemSnapshotIdentity::Proposed(identity) if identity.proposal() == proposal
-        ));
-        assert!((0..TMEM_LEN as u16)
-            .any(|address| before.valid_byte(address) != after.valid_byte(address)));
-    }
-
-    #[test]
-    fn deferred_prefix_read_binding_rejects_stale_predecessor_generation() {
-        let state = PhysicalTmemState::try_new().unwrap();
-        let case = fixture(1);
-        let (pending, prefixes) = stage_all_with_prefixes(&state, &case.decoded, &[0x10], &[5]);
-        let expected = expected_writes(&pending);
-        let deferred = pending
-            .defer_physical_successor_with_prefixes(&state, &expected, prefixes)
-            .unwrap();
-        let stale = PhysicalTmemState {
-            identity: state.identity,
-            bytes: state.bytes.clone(),
-            valid: state.valid.clone(),
-            last_touched_generation: state.last_touched_generation.clone(),
-            generation: state.generation + 1,
-            last_load_epoch: state.last_load_epoch,
-        };
-
-        assert!(matches!(
-            deferred.bind_predecessor(&stale),
-            Err(PhysicalTmemError::StaleBaseGeneration {
-                expected: 0,
-                actual: 1
-            })
-        ));
-    }
-
-    #[test]
-    fn sealed_prefix_arena_rejects_foreign_missing_reordered_and_duplicate_positions() {
-        let state = PhysicalTmemState::try_new().unwrap();
-
-        let case = fixture(2);
-        let (pending, prefixes) =
-            stage_all_with_prefixes(&state, &case.decoded, &[0x10, 0x80], &[5, 10]);
-        let expected = expected_writes(&pending);
-        let mut missing = prefixes.into_vec();
-        missing.pop();
-        assert!(matches!(
-            pending.defer_physical_successor_with_prefixes(
-                &state,
-                &expected,
-                missing.into_boxed_slice()
-            ),
-            Err(PhysicalTmemError::PrefixCountMismatch {
-                expected: 2,
-                actual: 1
-            })
-        ));
-
-        let case = fixture(2);
-        let (pending, prefixes) =
-            stage_all_with_prefixes(&state, &case.decoded, &[0x10, 0x80], &[5, 10]);
-        let expected = expected_writes(&pending);
-        let mut reordered = prefixes.into_vec();
-        reordered.swap(0, 1);
-        assert!(matches!(
-            pending.defer_physical_successor_with_prefixes(
-                &state,
-                &expected,
-                reordered.into_boxed_slice()
-            ),
-            Err(PhysicalTmemError::PrefixOrdinalMismatch {
-                expected: 1,
-                actual: 2
-            })
-        ));
-
-        let case = fixture(2);
-        let (pending, prefixes) =
-            stage_all_with_prefixes(&state, &case.decoded, &[0x10, 0x80], &[5, 10]);
-        let expected = expected_writes(&pending);
-        let mut duplicate_position = prefixes.into_vec();
-        duplicate_position[1].position = duplicate_position[0].position;
-        assert!(matches!(
-            pending.defer_physical_successor_with_prefixes(
-                &state,
-                &expected,
-                duplicate_position.into_boxed_slice()
-            ),
-            Err(PhysicalTmemError::PrefixPositionNotIncreasing {
-                previous: Some(5),
-                actual: 5
-            })
-        ));
-
-        let owner = fixture(2);
-        let (_, foreign_prefixes) =
-            stage_all_with_prefixes(&state, &owner.decoded, &[0x10, 0x80], &[5, 10]);
-        let target = fixture(2);
-        let (pending, _) =
-            stage_all_with_prefixes(&state, &target.decoded, &[0x10, 0x80], &[5, 10]);
-        let expected = expected_writes(&pending);
-        assert!(matches!(
-            pending.defer_physical_successor_with_prefixes(&state, &expected, foreign_prefixes),
-            Err(PhysicalTmemError::PrefixBindingMismatch)
-        ));
-    }
-
-    #[test]
-    fn sealed_prefix_index_cannot_cross_or_outlive_its_arena() {
-        let state = PhysicalTmemState::try_new().unwrap();
-        let case_a = fixture(1);
-        let (pending_a, prefixes_a) =
-            stage_all_with_prefixes(&state, &case_a.decoded, &[0x10], &[5]);
-        let expected_a = expected_writes(&pending_a);
-        let deferred_a = pending_a
-            .defer_physical_successor_with_prefixes(&state, &expected_a, prefixes_a)
-            .unwrap();
-        let foreign = deferred_a
-            .prefixes()
-            .prefix_before(TmemLoadStreamPosition::new(6))
-            .unwrap();
-
-        let case_b = fixture(1);
-        let (pending_b, prefixes_b) =
-            stage_all_with_prefixes(&state, &case_b.decoded, &[0x20], &[5]);
-        let expected_b = expected_writes(&pending_b);
-        let deferred_b = pending_b
-            .defer_physical_successor_with_prefixes(&state, &expected_b, prefixes_b)
-            .unwrap();
-        assert!(matches!(
-            deferred_b.prefixes().image(foreign),
-            Err(PhysicalTmemError::PrefixArenaMismatch)
-        ));
-
-        drop(deferred_a);
-        let case_c = fixture(1);
-        let (pending_c, prefixes_c) =
-            stage_all_with_prefixes(&state, &case_c.decoded, &[0x30], &[5]);
-        let expected_c = expected_writes(&pending_c);
-        let deferred_c = pending_c
-            .defer_physical_successor_with_prefixes(&state, &expected_c, prefixes_c)
-            .unwrap();
-        assert!(matches!(
-            deferred_c.prefixes().image(foreign),
-            Err(PhysicalTmemError::PrefixArenaMismatch)
-        ));
-    }
-
-    #[test]
-    fn deferred_prefix_bundle_binds_to_its_exact_predecessor() {
-        let state = PhysicalTmemState::try_new().unwrap();
-        let first = fixture(1);
-        let (pending_a, prefixes_a) =
-            stage_all_with_prefixes(&state, &first.decoded, &[0x10], &[5]);
-        let expected_a = expected_writes(&pending_a);
-        let deferred_a = pending_a
-            .defer_physical_successor_with_prefixes(&state, &expected_a, prefixes_a)
-            .unwrap();
-        deferred_a.validate_predecessor(&state).unwrap();
-        let foreign = PhysicalTmemState::try_new().unwrap();
-        assert!(matches!(
-            deferred_a.validate_predecessor(&foreign),
-            Err(PhysicalTmemError::CrossStatePublication { .. })
-        ));
+        let staged = state.stage_transfer(decoded.submitted(), &transfer).unwrap();
+        let packet = finish_words(staged, first_byte);
+        let prefix = packet.capture_prefix();
+        (packet.into_pending().unwrap(), prefix)
     }
 
     #[test]
     fn borrowed_prefix_image_rejects_foreign_and_out_of_range_snapshots() {
         let state = PhysicalTmemState::try_new().unwrap();
         let owner = fixture(1);
-        let (_, owner_prefixes) = stage_all_with_prefixes(&state, &owner.decoded, &[0x10], &[5]);
+        let (_, owner_prefix) = stage_with_prefix(&state, &owner.decoded, 0x10);
         let target = fixture(1);
-        let (pending, _) = stage_all_with_prefixes(&state, &target.decoded, &[0x20], &[5]);
+        let (pending, _) = stage_with_prefix(&state, &target.decoded, 0x20);
         assert!(matches!(
-            pending.prefix_image(&owner_prefixes[0]),
+            pending.prefix_image(&owner_prefix),
             Err(PhysicalTmemError::PrefixBindingMismatch)
         ));
 
         let own = fixture(1);
-        let (pending, prefixes) = stage_all_with_prefixes(&state, &own.decoded, &[0x30], &[5]);
-        let mut zero = prefixes.into_vec().remove(0);
+        let (pending, mut zero) = stage_with_prefix(&state, &own.decoded, 0x30);
         zero.load_ordinal = 0;
         assert!(matches!(
             pending.prefix_image(&zero),
@@ -3663,7 +3042,7 @@ mod tests {
     ) -> GpuCompleteTicket {
         let report = BackendEffectReport::try_new(decoded.submitted().packet(), effects).unwrap();
         let receipt = backend.issue(decoded.submitted(), report).unwrap();
-        let submitted = decoded.into_contract_parts().submitted;
+        let submitted = decoded.into_submitted();
         submitted.gpu_complete(receipt).unwrap()
     }
 
@@ -4446,7 +3825,7 @@ mod tests {
         )
         .unwrap();
         let receipt = backend.issue(decoded_b.submitted(), report).unwrap();
-        let submitted_b = decoded_b.into_contract_parts().submitted;
+        let submitted_b = decoded_b.into_submitted();
         let complete_b = submitted_b.gpu_complete(receipt).unwrap();
 
         assert!(matches!(

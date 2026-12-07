@@ -286,8 +286,8 @@ the load populated, rather than the row walk being off.
 
 ### Wall 4 addendum — the loader cannot produce this word, so a second writer did
 
-`crates/fn64-render-wgpu/src/tmem/execute/load_tlut.rs:403-420`
-(`map_physical_lanes`) writes `[hi, lo]` into **all four** lanes
+`map_physical_lanes` in `crates/fn64-render-wgpu/src/production/execute.rs`
+writes `[hi, lo]` into **all four** lanes
 unconditionally:
 
 ```
@@ -312,7 +312,7 @@ walking to exactly 0x800.
 in TMEM high/low-half partitioning, seen three ways — a read addressing
 an unloaded byte (W2), a read walking past 0x7ff (W3), and a write
 landing in the TLUT region (W4). Investigate the write side
-(`tmem/execute/`) and `linear_byte_address`/`fragment_lanes` together,
+(`map_physical_lanes`) and `linear_byte_address`/`fragment_lanes` together,
 not the three refusals separately.
 
 ### Walls 2/3/4 root-cause candidate — partially-defined tail words
@@ -449,11 +449,9 @@ its path") is now upgraded to **measured: WM2000 hits all three**.
 Two revisions to my own guesses above, on the audit's evidence:
 
 - **Wall 4 is better explained by D13 than by my split-bank theory.**
-  D13 records that wgpu's own
-  `tmem/execute/load_tlut.rs:811-822` *deliberately* supports wrapping
-  TLUT bases (base 511 across the bank), *"which produces exactly the
-  unequal lanes `read.rs` then hard-refuses. **wgpu can write a state it
-  will not read.**"* That is a simpler and better-sourced account of
+  D13 identified TLUT destination wrapping (base 511 across the bank) as a
+  source of the unequal lanes the old reader refused. The wrap rule lives
+  in `project_tlut_full_domain_word`. That is a simpler and better-sourced account of
   `[0100, 0100, 0100, 8f94]` than a foreign load clobbering lane 3. My
   split-bank reading stands as a *second* possible route, not the
   leading one.

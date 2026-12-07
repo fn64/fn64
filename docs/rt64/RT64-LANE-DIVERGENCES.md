@@ -503,11 +503,9 @@ unreachable today or blocked behind another row.
      `Coverage::stored()`, bit 2 into the visible halfword and bits 0..=1
      into the sidecar (`backend/framebuffer_io.rs:143-190`), so on that
      lane the visible LSB really is the coverage MSB. On the wgpu lane that
-     bit is **alpha**: `targets::pack_device_pixels`
-     (`targets/oracle.rs:128-131`) and the private `write_pixel`s in
-     `targets/fill.rs` and `targets/texrect.rs` all emit `alpha >> 7`, and
-     `crate::coverage::Coverage::stored()` has zero production callers.
-     wgpu's committed RDRAM carries no coverage information in any bit.
+     bit was **alpha** in the draw writers observed by this audit. This
+     finding predates the physical hidden-coverage sidecar. The current
+     color-target packer is a test oracle that supplies full coverage.
 
   The real shape is two pieces, in order: a coverage stage that computes
   and *retains* a per-pixel count through the draw path (the executors
@@ -875,8 +873,9 @@ unreachable today or blocked behind another row.
   execution is deferred pending a public pairing contract", so no transfer plan
   is ever built); `crates/fn64-render-wgpu/src/tmem/types.rs:1116-1118`
   (`transfer_plan()` errors on `DeferredYuv`); and
-  `crates/fn64-render-wgpu/src/tmem/execute/packet.rs:147-152`, where a YUV
-  load **rejects the entire packet**, including the non-YUV loads sharing it.
+  `crates/fn64-render-wgpu/src/raw_dpc/production_adapter.rs`'s
+  `push_tmem_load`, where the transfer-binding failure rejects the exact
+  plan containing the deferred YUV load.
 - **reference implements the complete contract.**
   `crates/fn64-render-reference/src/gbi/state.rs:780-802` (`write_yuv_pair`:
   chroma U/V in the low 2 KiB, luma Y0/Y1 at `low + TMEM_HALF_BYTES`);
@@ -899,9 +898,7 @@ unreachable today or blocked behind another row.
 
 #### D12 — Direct four-bit TMEM loads · **REACHES WM2000: plausible — IA4 tiles are measured**
 
-- **wgpu** `crates/fn64-render-wgpu/src/tmem/execute/load_tile.rs:323`
-  (`LoadTileExecutionError::DirectFourBit`, message at `:455`), and
-  `crates/fn64-render-wgpu/src/tmem/wire.rs:776-778`, `:793-796` — *"direct
+- **wgpu** `crates/fn64-render-wgpu/src/tmem/wire.rs:776-778`, `:793-796` — *"direct
   four-bit TMEM loads are unsupported; load through a public 16-bit form."*
 - **reference** `crates/fn64-render-reference/src/gbi/tmem.rs:127-130`
   (`source_texel` 4-bit via `packed_nibble`), `:154`
@@ -950,9 +947,9 @@ unreachable today or blocked behind another row.
   4 and 5.
 - **Which lane was right: REFERENCE on `NonCanonicalTlutEntry`.** The decisive
   point is an internal inconsistency: wgpu's own
-  `crates/fn64-render-wgpu/src/tmem/execute/load_tlut.rs:811-822` deliberately
-  supports arbitrary wrapping TLUT bases (base 511 across the bank), which
-  produces exactly the unequal lanes `read.rs` then hard-refuses. **wgpu can
+  `project_tlut_full_domain_word` in `crates/fn64-render-wgpu/src/tmem/types.rs`
+  wraps TLUT destinations across the full word domain. The audit identified
+  this wrap as a source of unequal lanes the old reader refused. **wgpu can
   write a state it will not read.** wgpu's own header concedes the refusal is
   not authority-backed (`read.rs:10-13`: "a conservative admitted subset;
   partial/unequal sample-lane behavior remains deferred to hardware

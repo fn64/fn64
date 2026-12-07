@@ -1086,8 +1086,8 @@ fn a_textured_triangle_samples_the_tile_its_own_wire_word_names() {
 /// trip at all, which is exactly what breaks if an origin term is
 /// reintroduced on either side of the exchange. The word-level fixture for a
 /// genuinely exchanged row is
-/// `tmem::execute::load_block::linear_odd_row_full_word_exchanges_lane_halves`,
-/// which reaches row 1 through a nonzero DXT.
+/// `production::execute::lane_mapping_tests::linear_odd_row_full_word_exchanges_lane_halves`,
+/// which exercises the odd-row XOR-4 lane exchange directly.
 ///
 /// Every other texture fixture in this file uses `low_t = 0`, where a
 /// nonzero origin and a zero one coincide, so this is the only place an

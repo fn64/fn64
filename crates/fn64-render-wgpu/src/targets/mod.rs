@@ -1,10 +1,9 @@
 //! Typed ownership for native color-target generations.
 //!
 //! The base types plan exact device-byte rows and admit a resident generation
-//! only after the complete target range is structurally covered. M3.3c's
-//! bounded raster child is the sole production constructor of that completed
-//! write: it requires exact GPU wait/callback/readback authority. This module
-//! does not establish general raster, VI, parity, or performance behavior.
+//! only after the complete target range is structurally covered. Move-only
+//! completed writes bind the target key, generation, and exact byte domain
+//! before publication.
 //!
 //! Format and image-width semantics follow the public SGI *RDP Command
 //! Summary* and libultra `gDPSetColorImage` documentation. RGBA5551 component
@@ -26,7 +25,6 @@ mod compute_batch;
 mod fill;
 mod hidden_coverage;
 mod oracle;
-mod raster;
 mod raw_triangle;
 mod texrect;
 mod triangle_pipeline;
@@ -50,11 +48,9 @@ pub(crate) use fill::{execute_combined_fill_rectangle_owned, execute_fill_rectan
 pub(crate) use hidden_coverage::{
     ColorCoverageState, HiddenCoveragePublication, RdramHiddenCoverage,
 };
-pub use oracle::{pack_device_pixels, unpack_device_pixels, DeviceColorBytes, Rgba8};
-pub use raster::{
-    CommittedNativeRasterFrame, InFlightNativeRasterFill, NativeRasterDeviceOutcome,
-    NativeRasterError, NativeRasterRenderer, PendingNativeRasterCommit, UninitializedNativeRaster,
-};
+#[cfg(test)]
+pub(crate) use oracle::{pack_device_pixels, unpack_device_pixels};
+pub use oracle::{DeviceColorBytes, Rgba8};
 pub(crate) use raw_triangle::execute_raw_triangle_with_coverage;
 pub use raw_triangle::{execute_raw_triangle, DepthCell, RawTriangleDepth, RawTriangleTexture};
 pub(crate) use texrect::execute_texture_rectangle_owned;
@@ -2084,11 +2080,6 @@ pub enum TargetError {
         format: ColorTargetFormat,
         actual: usize,
         required_multiple: usize,
-    },
-    #[error("device color-byte domain mismatch: expected {expected:?}, actual {actual:?}")]
-    DeviceDomainMismatch {
-        expected: ColorTargetFormat,
-        actual: ColorTargetFormat,
     },
 }
 

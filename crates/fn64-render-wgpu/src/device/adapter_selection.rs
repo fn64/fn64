@@ -62,6 +62,23 @@
 //! `DYLD_FALLBACK_LIBRARY_PATH` is the variable that survives. A Linux CI
 //! runner needs neither -- `libvulkan.so.1` resolves normally there.
 
+use super::HeadlessBackend;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoAdapter {
+    requested: HeadlessBackend,
+}
+
+impl NoAdapter {
+    pub(crate) const fn new(requested: HeadlessBackend) -> Self {
+        Self { requested }
+    }
+
+    pub const fn requested(self) -> HeadlessBackend {
+        self.requested
+    }
+}
+
 /// Whether this process was asked to run against a software adapter.
 ///
 /// Read from the environment on every call rather than cached: a test

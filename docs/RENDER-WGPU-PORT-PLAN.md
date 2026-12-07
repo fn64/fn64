@@ -1327,10 +1327,10 @@ The accelerated wave keeps dependency-safe work active in parallel:
     triangles, a combiner, blend, coverage, or depth; it writes no GPU
     buffer and drives no wgpu pipeline (CPU-side `DeviceColorBytes` write
     only); it establishes no VI, presentation, or full-frame path; it claims
-    no visual/silicon parity or performance. `targets/raster.rs`'s M3.3c
-    fixture demo, T0's sealed coordinator, T1's TMEM-only production
-    adapter, T3's `PendingTmemTransaction::into_physical_successor`, and the
-    M4.3.3f three-nearest filter are all unchanged.
+    no visual/silicon parity or performance. This slice left the M3.3c
+    synthetic raster fixture, T0's sealed coordinator, T1's TMEM-only
+    production adapter, T3's physical successor, and the three-nearest filter
+    intact. The M3.3c fixture has since been retired.
 
 22. **T1 -- admit `NoOp` into the production raw-DPC seam.**
     Closes one of the three still-open raw-DPC admission gaps the M4.3.4

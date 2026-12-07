@@ -664,7 +664,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | owner | raw-DPC decoder/state writer |
 | branch | `port/m3-raw-dpc-decoder` -> `main` |
 | dependencies | M3.1=INTEGRATED |
-| writable paths | `crates/fn64-render-wgpu/Cargo.toml`, `crates/fn64-render-wgpu/src/lib.rs`, `crates/fn64-render-wgpu/src/lifecycle.rs`, `crates/fn64-render-wgpu/src/raw_dpc`, `crates/fn64-render-wgpu/src/state.rs`, `crates/fn64-render-wgpu/README.md` |
+| writable paths | `crates/fn64-render-wgpu/Cargo.toml`, `crates/fn64-render-wgpu/src/lib.rs`, `crates/fn64-render-wgpu/src/raw_dpc`, `crates/fn64-render-wgpu/src/state.rs`, `crates/fn64-render-wgpu/README.md` |
 | reliability | **MET (cargo test -p fn64-render-wgpu --lib: 10/10 deterministic)** |
 
 **Findings:**
@@ -704,7 +704,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | owner | native fill contract writer |
 | branch | `port/m3-native-contract` -> `main` |
 | dependencies | M3.2=INTEGRATED |
-| writable paths | `crates/fn64-render-wgpu/src/native_contract.rs`, `crates/fn64-render-wgpu/src/raw_dpc/mod.rs`, `crates/fn64-render-wgpu/src/lib.rs`, `crates/fn64-render-wgpu/README.md` |
+| writable paths | `crates/fn64-render-wgpu/src/raw_dpc/mod.rs`, `crates/fn64-render-wgpu/src/lib.rs`, `crates/fn64-render-wgpu/README.md` |
 | reliability | **MET (cargo test -p fn64-render-wgpu --lib && cargo test -p fn64-render-wgpu --doc: 10/10 deterministic)** |
 
 **Findings:**
@@ -761,7 +761,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | owner | /root/m3_3c_raster_impl |
 | branch | `port/m3-3c-native-raster` -> `main` |
 | dependencies | M3.3.1=INTEGRATED, M3.3.2=INTEGRATED |
-| writable paths | `crates/fn64-render-wgpu/src/raster`, `crates/fn64-render-wgpu/src/device`, `crates/fn64-render-wgpu/src/native_contract.rs`, `crates/fn64-render-wgpu/src/lib.rs`, `crates/fn64-render-wgpu/README.md` |
+| writable paths | `crates/fn64-render-wgpu/src/device`, `crates/fn64-render-wgpu/src/lib.rs`, `crates/fn64-render-wgpu/README.md` |
 | reliability | **MET (cargo test -p fn64-render-wgpu --no-default-features: 10/10 deterministic, cargo test -p fn64-render-wgpu --features host-gpu-tests: 20/20 concurrency)** |
 
 **Findings:**
@@ -797,7 +797,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | owner | /root/m3_3d_vi_impl |
 | branch | `port/m3-3d-vi-capture` -> `main` |
 | dependencies | M3.3.1=INTEGRATED |
-| writable paths | `crates/fn64-render-wgpu/src/vi`, `crates/fn64-render-wgpu/src/lib.rs`, `crates/fn64-render-wgpu/README.md` |
+| writable paths | `crates/fn64-render-wgpu/src/lib.rs`, `crates/fn64-render-wgpu/README.md` |
 | reliability | **MET (cargo test -p fn64-render-wgpu --lib 'vi::tests': 10/10 deterministic, cargo test -p fn64-render-wgpu --lib: 1/1 single, cargo test -p fn64-render-wgpu --doc: 1/1 single)** |
 
 **Findings:**
@@ -904,7 +904,7 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 | owner | /root/m4_2a_physical_state_impl |
 | branch | `port/m4-2a-physical-state` -> `main` |
 | dependencies | M4.1=INTEGRATED |
-| writable paths | `crates/fn64-render-wgpu/src/tmem`, `crates/fn64-render-wgpu/src/raw_dpc`, `crates/fn64-render-wgpu/src/state.rs`, `crates/fn64-render-wgpu/src/native_contract.rs`, `crates/fn64-render-wgpu/src/lib.rs` |
+| writable paths | `crates/fn64-render-wgpu/src/tmem`, `crates/fn64-render-wgpu/src/raw_dpc`, `crates/fn64-render-wgpu/src/state.rs`, `crates/fn64-render-wgpu/src/lib.rs` |
 | reliability | **MET (scripts/guarded-cargo-test.zsh -p fn64-render-wgpu: 10/10 deterministic)** |
 
 **Findings:**

@@ -4,13 +4,8 @@
 //! RT64's own D3D12/Vulkan/Metal backend works, rather than a CPU software
 //! rasterizer (explicitly rejected, see the card's header).
 //!
-//! Modeled on `targets/raster.rs`'s `NativeRasterRenderer` shape (§2a):
-//! adapter/device/queue request sequence, `BoundedErrorSink`
-//! device-poisoning pattern, exact-submission-wait + callback-channel
-//! completion protocol -- all reused verbatim in structure, not shared code
-//! (this module owns its own device, a third device-owning path alongside
-//! `device/mod.rs` and `targets/raster.rs`, matching that file's own
-//! precedent of not sharing a device, port card §5).
+//! This module owns its device and queue. Completion waits for the exact
+//! submission index and observes the encoder's callback before reading back.
 //!
 //! Restriction set (port card §3): one fixed triangle, hardcoded
 //! vertex positions/colors/UVs in the test fixture (no `RawTriangle`
@@ -129,7 +124,7 @@ use fixture_upload::{FixtureLayout, FixtureUpload};
 #[cfg(all(test, feature = "host-gpu-tests"))]
 use fixture_upload::{DRAWS_PER_PAGE, TMEM_ENTRY_LIFETIME_FIELDS};
 
-use crate::device::{HeadlessBackend, NoAdapter};
+use crate::{HeadlessBackend, NoAdapter};
 use crate::shader_manifest::{
     triangle_pipeline_fragment_wgsl, COMPUTE_RASTER_RGBA16_ROUND_TRIP_ENTRY_POINT,
     COMPUTE_RASTER_RGBA16_ROUND_TRIP_WGSL, COMPUTE_TRIANGLE_COVERAGE_ENTRY_POINT,
@@ -1599,7 +1594,7 @@ impl BoundedErrorSink {
     fn record(&self, error: String) {
         let _ = self
             .count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1)
             });
         let mut first = self.first.lock().expect("wgpu error sink poisoned");

@@ -63,9 +63,8 @@
 //! ([`RASTER_VS_WGSL`]). Explicitly out of scope: `oUV`/`oSmoothColor`/
 //! `oFlatColor` passthrough (RT64 copies these fields unchanged from input
 //! to output; there is no arithmetic to port), vertex buffer layout,
-//! pipeline/bind-group wiring, actual triangle rasterization, any
-//! `targets/raster.rs` integration, and any RT64 parity or performance
-//! claim.
+//! pipeline/bind-group wiring, triangle rasterization, and RT64 parity or
+//! performance claims.
 
 use crate::state::{CycleType, OtherMode, PrimDepth};
 

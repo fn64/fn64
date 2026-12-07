@@ -1,8 +1,6 @@
-use crate::native_contract::DeviceRgba16Bytes;
-
-use super::{
-    CandidateColorTarget, ColorTargetFormat, ColorTargetKey, TargetError, TargetGeneration,
-};
+#[cfg(test)]
+use super::CandidateColorTarget;
+use super::{ColorTargetFormat, ColorTargetKey, TargetError, TargetGeneration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba8 {
@@ -52,12 +50,7 @@ impl DeviceColorBytes {
         self.bytes
     }
 
-    /// Constructs a full-extent device-byte buffer from an already fill-
-    /// executed row patch. The M4.3.4 fill executor's own production
-    /// constructor -- `bytes` must already be the target's complete,
-    /// full-extent byte content (patched with the newly-filled sub-
-    /// rectangle where applicable), matching `pack_device_pixels`'s
-    /// invariant for every other producer of this type.
+    /// Checks that the fill's patched device bytes cover the complete target.
     pub(crate) fn new_for_fill(
         key: ColorTargetKey,
         generation: TargetGeneration,
@@ -85,19 +78,6 @@ impl DeviceColorBytes {
             bytes: bytes.into_boxed_slice(),
         })
     }
-
-    /// M3.3a's logical/device-order domain is narrower than this module's
-    /// RGBA16/32 oracle. Keep the narrowing explicit at the integration seam.
-    #[allow(dead_code)] // Reserved for the M3.3a native-output integration seam.
-    pub(crate) fn into_m3_3a_rgba16(self) -> Result<DeviceRgba16Bytes, TargetError> {
-        if self.format != ColorTargetFormat::Rgba16 {
-            return Err(TargetError::DeviceDomainMismatch {
-                expected: ColorTargetFormat::Rgba16,
-                actual: self.format,
-            });
-        }
-        Ok(DeviceRgba16Bytes::from_device_bytes(self.bytes.into_vec()))
-    }
 }
 
 /// Packs the oracle's color-only pixels with full destination coverage.
@@ -105,7 +85,8 @@ impl DeviceColorBytes {
 /// 15.5.6, 15.7), so primitive alpha never selects it. This generic oracle
 /// has no render-mode or sample-mask input and therefore makes only the
 /// explicit full-coverage fixture claim, not a geometric-coverage claim.
-pub fn pack_device_pixels(
+#[cfg(test)]
+pub(crate) fn pack_device_pixels(
     candidate: &CandidateColorTarget,
     pixels: &[Rgba8],
 ) -> Result<DeviceColorBytes, TargetError> {
@@ -151,7 +132,8 @@ pub fn pack_device_pixels(
     })
 }
 
-pub fn unpack_device_pixels(
+#[cfg(test)]
+pub(crate) fn unpack_device_pixels(
     format: ColorTargetFormat,
     bytes: &[u8],
 ) -> Result<Box<[Rgba8]>, TargetError> {
@@ -186,6 +168,7 @@ pub fn unpack_device_pixels(
     Ok(pixels.into_boxed_slice())
 }
 
+#[cfg(test)]
 const fn expand_five(value: u8) -> u8 {
     (value << 3) | (value >> 2)
 }

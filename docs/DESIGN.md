@@ -20,7 +20,7 @@ fn64-render-conformance Rust-decoded replay fixtures and private-authority evalu
 fn64-render    backend-neutral render seam, exact microcode admission, and diagnostic raw-DPC inspection
 fn64-render-reference deterministic pure-Rust ReferenceBackend
 fn64-render-rt64 FFI bridge to RT64 (C++)
-fn64-render-wgpu pure-Rust wgpu backend; bounded M3.1 lifecycle fixture today
+fn64-render-wgpu pure-Rust renderer with CPU raster and admitted wgpu compute
 fn64-certification executable behavioral evidence gates over the public renderer seams
 fn64-cpu-runtime  linked typed execution runtime for generated VR4300 Rust runners
 fn64-cpu-runtime-codegen  build-side Rust emitter and whole-ROM driver (§1.1's `rs` lane)
@@ -100,9 +100,9 @@ directly), but `poison` is a live `fn64-runtime` API a future backend-rejection
 path can call and the phase is not excluded by the type system, so the
 alternative would be silently validating un-acknowledged work.
 
-M3.1 adds `fn64-render-wgpu` as the first native GPU consumer of that ownership
-model (`docs/RENDER-WGPU-PORT-PLAN.md`, M3.1). It is not wired into production
-dispatch. Its only admitted packet is one synthetic 2x2 RGBA fill with an exact
+M3.1 introduced `fn64-render-wgpu` as the first native GPU consumer of that
+ownership model (`docs/RENDER-WGPU-PORT-PLAN.md`, M3.1). The retired synthetic
+fixture admitted one 2x2 RGBA fill with an exact
 `CMD_END -> FullSync -> DP interrupt` observation sequence and one 16-byte
 journal-declared color-framebuffer effect. Its journal is exactly ordered as
 operation-zero command read then operation-one framebuffer write; additional,

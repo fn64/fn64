@@ -590,7 +590,7 @@ impl LiveGeometry {
             .extend(members.into_iter().map(|PreparedMember(id, op)| (id, op)));
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(super) fn pending_count(&self) -> usize {
         self.pending.len()
     }

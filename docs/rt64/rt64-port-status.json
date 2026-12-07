@@ -855,7 +855,6 @@
       "writable_paths": [
         "crates/fn64-render-wgpu/Cargo.toml",
         "crates/fn64-render-wgpu/src/lib.rs",
-        "crates/fn64-render-wgpu/src/lifecycle.rs",
         "crates/fn64-render-wgpu/src/raw_dpc",
         "crates/fn64-render-wgpu/src/state.rs",
         "crates/fn64-render-wgpu/README.md"
@@ -905,7 +904,6 @@
       "branch": "port/m3-native-contract",
       "base_branch": "main",
       "writable_paths": [
-        "crates/fn64-render-wgpu/src/native_contract.rs",
         "crates/fn64-render-wgpu/src/raw_dpc/mod.rs",
         "crates/fn64-render-wgpu/src/lib.rs",
         "crates/fn64-render-wgpu/README.md"
@@ -988,9 +986,7 @@
       "branch": "port/m3-3c-native-raster",
       "base_branch": "main",
       "writable_paths": [
-        "crates/fn64-render-wgpu/src/raster",
         "crates/fn64-render-wgpu/src/device",
-        "crates/fn64-render-wgpu/src/native_contract.rs",
         "crates/fn64-render-wgpu/src/lib.rs",
         "crates/fn64-render-wgpu/README.md"
       ],
@@ -1041,7 +1037,6 @@
       "branch": "port/m3-3d-vi-capture",
       "base_branch": "main",
       "writable_paths": [
-        "crates/fn64-render-wgpu/src/vi",
         "crates/fn64-render-wgpu/src/lib.rs",
         "crates/fn64-render-wgpu/README.md"
       ],
@@ -1213,7 +1208,6 @@
         "crates/fn64-render-wgpu/src/tmem",
         "crates/fn64-render-wgpu/src/raw_dpc",
         "crates/fn64-render-wgpu/src/state.rs",
-        "crates/fn64-render-wgpu/src/native_contract.rs",
         "crates/fn64-render-wgpu/src/lib.rs"
       ],
       "dependencies": [

@@ -1449,11 +1449,8 @@ mod host_gpu_tests {
     /// directly so a `NoAdapter` outcome is distinguishable, by type,
     /// from any other failure -- not to make it non-panicking: a
     /// `NoAdapter` here is still a loud, named panic (`required host
-    /// GPU evidence unavailable`), matching this crate's own existing
-    /// convention for required host-GPU test evidence
-    /// (`device/mod.rs`'s `host_gpu_tests` module panics identically
-    /// on its own `HeadlessDeviceOutcome::NoAdapter`). The value of
-    /// the typed `WgpuCreateError` here is that this panic message
+    /// GPU evidence unavailable`) for required host-GPU evidence. The typed
+    /// `WgpuCreateError` lets this panic message
     /// names exactly which failure occurred, instead of an opaque
     /// `RenderError::Backend` string a caller would have to parse.
     #[test]

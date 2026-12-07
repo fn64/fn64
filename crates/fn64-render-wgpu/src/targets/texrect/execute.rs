@@ -206,7 +206,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // The writer's rule is `tmem/types.rs`'s `project_tmem_transfer_word`,
     // `TmemLoadKind::Tile` arm: `odd_row_exchange = (bounds.low_t().integer()
     // + row) & 1`, applied to the physical lanes by
-    // `tmem/execute/load_tile.rs`'s `map_physical_lanes`. The reader's rule
+    // `production/execute.rs`'s `map_physical_lanes`. The reader's rule
     // is `tmem/read.rs`'s `odd_row_exchange`: `first_is_odd ^ (row & 1)`.
     // The two agree exactly when `first_is_odd == low_t.integer() & 1`, and
     // this line is that equality.

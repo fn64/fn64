@@ -678,8 +678,7 @@ validation." A move-only guard makes losing it a compile error.
   keyed by the existing `DpcTransactionId` from
   `crates/fn64-runtime/src/dpc_schedule.rs:12`); `validate(self, guard: DpcAckGuard)` consumes it. Delete the assert.
 - [x] Add a `compile_fail` doctest showing that validating without the
-  guard does not compile, matching the pattern already used for
-  `PreparedNativeFill` in `crates/fn64-render-wgpu/src/lib.rs`.
+  guard does not compile.
 - [x] Commit: `abi: DpcAckGuard replaces the ack-owner assert`.
 
 ### Task 3.7: Discovery identity types

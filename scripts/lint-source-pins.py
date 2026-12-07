@@ -605,8 +605,8 @@ def _base_region(base_name: str, target_text: str, values: dict) -> tuple[int, i
 def _eval_split_chain(expr: str, target_text: str, values: dict) -> "Region | None":
     """`BASE.split_once("A").expect(...).1.split_once("B").expect(...).0`
     and `BASE.split("A").nth(N).and_then(|tail| tail.split("B").next())` --
-    the two split-based bounding shapes this tree uses
-    (`load_tlut.rs:1334`, `raw_dpc/production_adapter.rs:1449`). Neither is
+    split-based bounding shapes used by source-pin tests (for example
+    `raw_dpc/production_adapter.rs`). Neither is
     a `.find()`-anchored slice, so `_eval_offset_expr`/the plain slice
     matcher in `_eval_region_expr` never see them; handled here as their
     own small chain-walker over the SAME text/offset bookkeeping.
