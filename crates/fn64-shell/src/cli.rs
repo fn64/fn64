@@ -1543,7 +1543,7 @@ mod tests {
                 "--camera",
                 "widescreen",
                 "--render-scale",
-                "8x",
+                "4x",
                 "--upscale-style",
                 "native-match",
                 "--sprite-filter",

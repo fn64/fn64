@@ -74,12 +74,9 @@ pub enum RenderResolution {
     #[serde(rename = "2x")]
     #[value(name = "2x")]
     Double,
-    #[serde(rename = "4x")]
+    #[serde(rename = "4x", alias = "8x")]
     #[value(name = "4x")]
     Quadruple,
-    #[serde(rename = "8x")]
-    #[value(name = "8x")]
-    Octuple,
 }
 
 impl RenderResolution {
@@ -88,7 +85,6 @@ impl RenderResolution {
             Self::Native => 1,
             Self::Double => 2,
             Self::Quadruple => 4,
-            Self::Octuple => 8,
         }
     }
 }
@@ -101,7 +97,6 @@ pub enum UpscaleStyle {
     #[default]
     CrispHd,
     /// Keep each native pixel's average color and neighborhood palette.
-    /// Available at 2x and 4x; 8x shows the native image under this style.
     NativeMatch,
 }
 
@@ -296,7 +291,6 @@ impl VideoConfig {
                 RenderResolution::Native => None,
                 RenderResolution::Double => Some(PresentationGeometryScale::X2),
                 RenderResolution::Quadruple => Some(PresentationGeometryScale::X4),
-                RenderResolution::Octuple => Some(PresentationGeometryScale::X8),
             });
         }
     }
@@ -455,7 +449,7 @@ mod tests {
             hud_override: Some(false),
             field_camera: CameraAspect::Original,
             game_cameras: BTreeMap::from([("test-game".into(), CameraAspect::Widescreen)]),
-            game_resolutions: BTreeMap::from([("test-game".into(), RenderResolution::Octuple)]),
+            game_resolutions: BTreeMap::from([("test-game".into(), RenderResolution::Quadruple)]),
             upscale_style: UpscaleStyle::NativeMatch,
             sprite_filter: SpriteFilter::EdgeSmooth,
             anti_aliasing: AntiAliasing::Fxaa,
@@ -477,11 +471,17 @@ mod tests {
         assert_eq!(back.game_resolutions, c.game_resolutions);
         assert_eq!(back.upscale_style, UpscaleStyle::NativeMatch);
         assert!(text.contains("upscale_style = \"native-match\""), "{text}");
-        assert!(text.contains("\"8x\""), "{text}");
+        assert!(text.contains("\"4x\""), "{text}");
         assert_eq!(back.sprite_filter, SpriteFilter::EdgeSmooth);
         assert_eq!(back.anti_aliasing, AntiAliasing::Fxaa);
         assert!(text.contains("sprite_filter = \"edge-smooth\""), "{text}");
         assert!(text.contains("anti_aliasing = \"fxaa\""), "{text}");
+        let legacy: VideoConfig = toml::from_str("[game_resolutions]\ntest-game = \"8x\"\n")
+            .expect("legacy 8x config downgrades cleanly to 4x");
+        assert_eq!(
+            legacy.game_resolutions.get("test-game"),
+            Some(&RenderResolution::Quadruple)
+        );
     }
 
     #[test]

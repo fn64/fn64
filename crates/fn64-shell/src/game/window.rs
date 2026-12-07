@@ -722,14 +722,11 @@ impl WindowApp {
         {
             if let Some(id) = crate::widescreen::profile_id() {
                 if pressed {
-                    use crate::video_config::RenderResolution::{
-                        Double, Native, Octuple, Quadruple,
-                    };
+                    use crate::video_config::RenderResolution::{Double, Native, Quadruple};
                     let next = match self.video.game_resolution() {
                         Native => Double,
                         Double => Quadruple,
-                        Quadruple => Octuple,
-                        Octuple => Native,
+                        Quadruple => Native,
                     };
                     self.video.set_game_resolution(id, next);
                     self.video.save();
