@@ -377,13 +377,21 @@ pub fn audit_undispatchable_call_targets(
     use fn64_cpu_runtime::decode;
 
     // Spans of every emitted function, from its declared word count.
-    let spans: Vec<(u32, u32, &str)> = funcs
+    let mut spans: Vec<(u32, u32, &str, usize)> = funcs
         .iter()
-        .map(|f| (f.vram, f.vram + (f.words.len() as u32) * 4, f.name))
+        .enumerate()
+        .map(|(idx, f)| (f.vram, f.vram + (f.words.len() as u32) * 4, f.name, idx))
         .collect();
+    spans.sort_unstable_by_key(|&(start, _, _, idx)| (start, idx));
+    let mut prefix_max_end: Vec<u32> = Vec::with_capacity(spans.len());
+    let mut running_max_end = 0u32;
+    for &(_, end, _, _) in &spans {
+        running_max_end = running_max_end.max(end);
+        prefix_max_end.push(running_max_end);
+    }
 
-    // target -> (containing function, callers)
-    let mut found: HashMap<u32, (String, u32, Vec<String>)> = HashMap::new();
+    // target -> (containing function, containing vram, callers)
+    let mut found: HashMap<u32, (String, u32, std::collections::BTreeSet<String>)> = HashMap::new();
 
     for f in funcs {
         for (i, &w) in f.words.iter().enumerate() {
@@ -421,31 +429,41 @@ pub fn audit_undispatchable_call_targets(
                 continue;
             }
             // A target inside a function's span -- but not its entry -- can
-            // never be reached by an entry-keyed table.
-            let Some(&(cv, _, cname)) = spans
-                .iter()
-                .find(|&&(start, end, _)| target > start && target < end)
-            else {
+            // never be reached by an entry-keyed table. Binary-search the
+            // sorted spans and walk backwards only while `prefix_max_end` can
+            // still cover `target`, picking the earliest original index to
+            // preserve first-in-`funcs` determinism when overlays overlap.
+            let hi = spans.partition_point(|&(start, _, _, _)| start < target);
+            let mut containing: Option<(u32, &str, usize)> = None;
+            for idx in (0..hi).rev() {
+                if prefix_max_end[idx] <= target {
+                    break;
+                }
+                let (start, end, cname, orig_idx) = spans[idx];
+                if target > start && target < end {
+                    if containing.is_none_or(|(_, _, best_idx)| orig_idx < best_idx) {
+                        containing = Some((start, cname, orig_idx));
+                    }
+                }
+            }
+            let Some((cv, cname, _)) = containing else {
                 continue;
             };
             let row = found
                 .entry(target)
-                .or_insert_with(|| (cname.to_string(), cv, Vec::new()));
-            if !row.2.iter().any(|c| c == f.name) {
-                row.2.push(f.name.to_string());
-            }
+                .or_insert_with(|| (cname.to_string(), cv, std::collections::BTreeSet::new()));
+            row.2.insert(f.name.to_string());
         }
     }
 
     let mut out: Vec<UndispatchableCallTarget> = found
         .into_iter()
-        .map(|(target, (containing_function, containing_vram, mut callers))| {
-            callers.sort();
+        .map(|(target, (containing_function, containing_vram, callers))| {
             UndispatchableCallTarget {
                 target,
                 containing_function,
                 containing_vram,
-                callers,
+                callers: callers.into_iter().collect(),
             }
         })
         .collect();

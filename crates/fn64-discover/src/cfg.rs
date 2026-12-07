@@ -984,6 +984,19 @@ pub fn build_cfg_fenced(
     }
 }
 
+fn is_delay_slot_control_terminator(terminator: &BlockTerminator) -> bool {
+    matches!(
+        terminator,
+        BlockTerminator::Tail { .. }
+            | BlockTerminator::Call { .. }
+            | BlockTerminator::Return
+            | BlockTerminator::Indirect { .. }
+            | BlockTerminator::ResolvedIndirect { .. }
+            | BlockTerminator::Branch { .. }
+            | BlockTerminator::BranchLikely { .. }
+    )
+}
+
 fn extract_plain_delay_entry_aliases(
     blocks: &mut Vec<BasicBlock>,
     bank_bytes: &[u8],
@@ -991,10 +1004,22 @@ fn extract_plain_delay_entry_aliases(
 ) -> (Vec<PlainDelayEntryAlias>, Vec<UnsupportedDelayEntry>) {
     let mut aliases = Vec::new();
     let mut unsupported = Vec::new();
-    let entry_candidates = blocks
-        .iter()
-        .map(|block| block.start_va)
-        .collect::<BTreeSet<_>>();
+    let mut by_start: BTreeMap<u32, BasicBlock> = BTreeMap::new();
+    let mut control_by_end: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for block in blocks.drain(..) {
+        if is_delay_slot_control_terminator(&block.terminator) {
+            control_by_end
+                .entry(block.end_va)
+                .or_default()
+                .push(block.start_va);
+        }
+        let replaced = by_start.insert(block.start_va, block);
+        debug_assert!(
+            replaced.is_none(),
+            "CFG worklist must emit at most one block per start_va"
+        );
+    }
+    let entry_candidates: Vec<u32> = by_start.keys().copied().collect();
     for entry_va in entry_candidates {
         let Some(control_pc) = entry_va.checked_sub(4) else {
             continue;
@@ -1006,24 +1031,11 @@ fn extract_plain_delay_entry_aliases(
             .checked_sub(va_start)
             .and_then(|off| read_word(bank_bytes, off as usize))
             .is_some_and(|word| matches!(classify_control(word), ControlOp::Plain));
-        let predecessor_reached = blocks.iter().any(|block| {
-            block.end_va == continuation_va
-                && block.start_va <= control_pc
-                && matches!(
-                    block.terminator,
-                    BlockTerminator::Tail { .. }
-                        | BlockTerminator::Call { .. }
-                        | BlockTerminator::Return
-                        | BlockTerminator::Indirect { .. }
-                        | BlockTerminator::ResolvedIndirect { .. }
-                        | BlockTerminator::Branch { .. }
-                        | BlockTerminator::BranchLikely { .. }
-                )
-        });
-        let Some(alias_index) = blocks.iter().position(|block| block.start_va == entry_va) else {
-            continue;
-        };
-        if !predecessor_reached {
+        // bounded-n: blocks sharing one exact `end_va` (typically 1-2).
+        let predecessor_reached = control_by_end
+            .get(&continuation_va)
+            .is_some_and(|starts| starts.iter().any(|&start| start <= control_pc));
+        if !by_start.contains_key(&entry_va) || !predecessor_reached {
             continue;
         }
 
@@ -1034,16 +1046,26 @@ fn extract_plain_delay_entry_aliases(
             });
             continue;
         }
-        if blocks
-            .iter()
-            .enumerate()
-            .any(|(index, block)| index != alias_index && block.start_va == continuation_va)
-        {
-            blocks.remove(alias_index);
-        } else if blocks[alias_index].end_va > continuation_va {
-            blocks[alias_index].start_va = continuation_va;
-        } else {
-            blocks.remove(alias_index);
+        let mut block = by_start
+            .remove(&entry_va)
+            .expect("verified present by contains_key above");
+        let was_control = is_delay_slot_control_terminator(&block.terminator);
+        if was_control {
+            if let Some(starts) = control_by_end.get_mut(&block.end_va) {
+                if let Some(pos) = starts.iter().position(|&start| start == entry_va) {
+                    starts.swap_remove(pos);
+                }
+            }
+        }
+        if !by_start.contains_key(&continuation_va) && block.end_va > continuation_va {
+            block.start_va = continuation_va;
+            if was_control {
+                control_by_end
+                    .entry(block.end_va)
+                    .or_default()
+                    .push(continuation_va);
+            }
+            by_start.insert(continuation_va, block);
         }
         aliases.push(PlainDelayEntryAlias {
             entry_va,
@@ -1051,7 +1073,7 @@ fn extract_plain_delay_entry_aliases(
             continuation_va,
         });
     }
-    blocks.sort_by_key(|block| block.start_va);
+    blocks.extend(by_start.into_values());
     aliases.sort_by_key(|alias| alias.entry_va);
     aliases.dedup_by_key(|alias| alias.entry_va);
     unsupported.sort_by_key(|entry| entry.entry_va);
@@ -1068,11 +1090,16 @@ fn canonicalize_blocks(blocks: &mut [BasicBlock], retained_overlaps: &BTreeSet<u
     blocks.sort_by_key(|block| block.start_va);
     let starts: Vec<u32> = blocks.iter().map(|block| block.start_va).collect();
     for block in blocks.iter_mut() {
-        if let Some(&leader) = starts.iter().find(|&&start| {
-            start > block.start_va && start < block.end_va && !retained_overlaps.contains(&start)
-        }) {
-            block.end_va = leader;
-            block.terminator = BlockTerminator::Fallthrough { next: leader };
+        let first_after = starts.partition_point(|&start| start <= block.start_va);
+        for &leader in &starts[first_after..] {
+            if leader >= block.end_va {
+                break;
+            }
+            if !retained_overlaps.contains(&leader) {
+                block.end_va = leader;
+                block.terminator = BlockTerminator::Fallthrough { next: leader };
+                break;
+            }
         }
     }
 }
@@ -1735,5 +1762,40 @@ mod tests {
         let json_a = serde_json::to_string(&cfg_a).unwrap();
         let json_b = serde_json::to_string(&cfg_b).unwrap();
         assert_eq!(json_a, json_b);
+    }
+
+    #[test]
+    fn canonicalize_blocks_truncates_large_table_without_quadratic_scan() {
+        const COUNT: u32 = 8192;
+        let base = 0x8000_0000u32;
+        let mut blocks: Vec<BasicBlock> = (0..COUNT)
+            .rev()
+            .map(|i| {
+                let start = base + i * 8;
+                // Intentionally overshoot by 8 bytes so every block except the
+                // last overlaps the next leader and must be truncated.
+                BasicBlock {
+                    start_va: start,
+                    end_va: start + 16,
+                    terminator: BlockTerminator::Return,
+                }
+            })
+            .collect();
+        let retained = BTreeSet::new();
+        canonicalize_blocks(&mut blocks, &retained);
+        assert_eq!(blocks.len(), COUNT as usize);
+        for i in 0..(COUNT - 1) as usize {
+            let expected_start = base + (i as u32) * 8;
+            let expected_end = expected_start + 8;
+            assert_eq!(blocks[i].start_va, expected_start);
+            assert_eq!(blocks[i].end_va, expected_end);
+            assert_eq!(
+                blocks[i].terminator,
+                BlockTerminator::Fallthrough { next: expected_end }
+            );
+        }
+        let last = blocks.last().unwrap();
+        assert_eq!(last.end_va, last.start_va + 16);
+        assert_eq!(last.terminator, BlockTerminator::Return);
     }
 }

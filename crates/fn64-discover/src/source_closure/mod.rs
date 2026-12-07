@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::transfer_scan::{TransferScanEvidenceV1, TransferScanV1};
 
@@ -1072,16 +1072,23 @@ impl ExecutableSourceFrontierV1 {
                 });
             }
         }
+        let mut dense_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut dense_by_id: BTreeMap<u64, usize> = BTreeMap::new();
         for (index, generation) in input.dense_generations.iter().enumerate() {
-            if input.dense_generations[..index].iter().any(|known| {
-                (known.name == generation.name || known.bank_id == generation.bank_id)
-                    && known != generation
-            }) {
+            let name_conflict = dense_by_name
+                .get(generation.name.as_str())
+                .is_some_and(|&known_idx| &input.dense_generations[known_idx] != generation);
+            let id_conflict = dense_by_id
+                .get(&generation.bank_id)
+                .is_some_and(|&known_idx| &input.dense_generations[known_idx] != generation);
+            if name_conflict || id_conflict {
                 return Err(SourceFrontierError::AmbiguousDenseGenerationIdentity {
                     bank: generation.name.clone(),
                     bank_id: generation.bank_id,
                 });
             }
+            dense_by_name.entry(generation.name.as_str()).or_insert(index);
+            dense_by_id.entry(generation.bank_id).or_insert(index);
         }
         for image in &input.external_images {
             require_sha256(&image.sha256, "external_images.sha256")?;
@@ -1099,29 +1106,48 @@ impl ExecutableSourceFrontierV1 {
                 });
             }
         }
+        let mut external_by_key: BTreeMap<(&str, u64), usize> = BTreeMap::new();
+        let mut external_by_va: Vec<usize> = Vec::with_capacity(input.external_images.len());
         for (index, image) in input.external_images.iter().enumerate() {
-            if input.external_images[..index].iter().any(|known| {
-                known.image_id == image.image_id
-                    && known.generation == image.generation
-                    && known != image
-            }) {
-                return Err(SourceFrontierError::AmbiguousExternalImageIdentity {
-                    image_id: image.image_id.clone(),
-                    generation: image.generation,
-                });
+            if let Some(&known_idx) = external_by_key.get(&(image.image_id.as_str(), image.generation))
+            {
+                if &input.external_images[known_idx] != image {
+                    return Err(SourceFrontierError::AmbiguousExternalImageIdentity {
+                        image_id: image.image_id.clone(),
+                        generation: image.generation,
+                    });
+                }
+            } else {
+                external_by_key.insert((image.image_id.as_str(), image.generation), index);
             }
+            external_by_va.push(index);
+        }
+        external_by_va.sort_unstable_by_key(|&idx| {
+            let image = &input.external_images[idx];
+            (image.va_start, image.va_start + image.byte_len, idx)
+        });
+        let mut active_max_end: Option<(u32, usize)> = None;
+        for &idx in &external_by_va {
+            let image = &input.external_images[idx];
             let image_end = image.va_start + image.byte_len;
-            if let Some(known) = input.external_images[..index].iter().find(|known| {
-                *known != image
-                    && known.va_start < image_end
-                    && image.va_start < known.va_start + known.byte_len
-            }) {
-                return Err(SourceFrontierError::OverlappingExternalImages {
-                    first_image_id: known.image_id.clone(),
-                    first_generation: known.generation,
-                    second_image_id: image.image_id.clone(),
-                    second_generation: image.generation,
-                });
+            if let Some((prev_end, prev_idx)) = active_max_end {
+                let prev = &input.external_images[prev_idx];
+                if image.va_start < prev_end && prev != image {
+                    let (first, second) = if prev_idx < idx {
+                        (prev, image)
+                    } else {
+                        (image, prev)
+                    };
+                    return Err(SourceFrontierError::OverlappingExternalImages {
+                        first_image_id: first.image_id.clone(),
+                        first_generation: first.generation,
+                        second_image_id: second.image_id.clone(),
+                        second_generation: second.generation,
+                    });
+                }
+            }
+            if active_max_end.is_none_or(|(end, _)| image_end > end) {
+                active_max_end = Some((image_end, idx));
             }
         }
         for scan in &mut input.external_cop0_status_scans {
@@ -1133,14 +1159,16 @@ impl ExecutableSourceFrontierV1 {
             }
             sort_dedup(&mut scan.proven_code_value_proofs);
             sort_dedup(&mut scan.open_indirect_sites);
-            let Some(image) = input.external_images.iter().find(|image| {
-                image.image_id == scan.image_id
-                    && image.generation == scan.generation
-                    && image.va_start == scan.va_start
-                    && image.byte_len == scan.byte_len
-                    && image.sha256 == scan.sha256
-                    && image.first_executed_pc == scan.first_executed_pc
-            }) else {
+            let Some(image) = external_by_key
+                .get(&(scan.image_id.as_str(), scan.generation))
+                .map(|&idx| &input.external_images[idx])
+                .filter(|image| {
+                    image.va_start == scan.va_start
+                        && image.byte_len == scan.byte_len
+                        && image.sha256 == scan.sha256
+                        && image.first_executed_pc == scan.first_executed_pc
+                })
+            else {
                 return Err(SourceFrontierError::InvalidExternalCop0StatusScan {
                     image_id: scan.image_id.clone(),
                     generation: scan.generation,
@@ -1244,15 +1272,16 @@ impl ExecutableSourceFrontierV1 {
                                 .checked_add(4)
                                 .is_some_and(|entry_end| entry_end <= end)
                     });
-                    let bound_external_image = input.external_images.iter().any(|image| {
-                        image.image_id == owner.image_id
-                            && image.lineage == owner.lineage
-                            && image.generation == owner.generation
-                            && image.va_start == owner.va_start
-                            && image.byte_len == owner.byte_len
-                            && image.sha256 == owner.sha256
-                            && image.first_executed_pc == owner.first_executed_pc
-                    });
+                    let bound_external_image = external_by_key
+                        .get(&(owner.image_id.as_str(), owner.generation))
+                        .map(|&idx| &input.external_images[idx])
+                        .is_some_and(|image| {
+                            image.lineage == owner.lineage
+                                && image.va_start == owner.va_start
+                                && image.byte_len == owner.byte_len
+                                && image.sha256 == owner.sha256
+                                && image.first_executed_pc == owner.first_executed_pc
+                        });
                     if !owns_entry
                         || owner.first_executed_pc != vector.destination
                         || !bound_external_image
@@ -1308,14 +1337,22 @@ impl ExecutableSourceFrontierV1 {
                 site_pc: 0,
             });
         }
+        let watched_destinations: BTreeSet<u32> = input
+            .cpu_store_watched_destinations
+            .iter()
+            .copied()
+            .collect();
+        let mut conditional_counts: BTreeMap<(&str, u64), usize> = BTreeMap::new();
         for store in &mut input.conditional_cpu_word_stores {
             sort_dedup(&mut store.open_requirements);
-            let writer = input.dense_generations.iter().find(|generation| {
-                generation.name == store.writer_bank && generation.bank_id == store.writer_bank_id
-            });
-            let source = input.dense_generations.iter().find(|generation| {
-                generation.name == store.source_bank && generation.bank_id == store.source_bank_id
-            });
+            let writer = dense_by_id
+                .get(&store.writer_bank_id)
+                .map(|&idx| &input.dense_generations[idx])
+                .filter(|generation| generation.name == store.writer_bank);
+            let source = dense_by_id
+                .get(&store.source_bank_id)
+                .map(|&idx| &input.dense_generations[idx])
+                .filter(|generation| generation.name == store.source_bank);
             let writer_contains_site = writer.is_some_and(|generation| {
                 generation.load_start <= store.site_pc
                     && store
@@ -1338,9 +1375,7 @@ impl ExecutableSourceFrontierV1 {
                 || !source_contains_word
                 || store.source_value != store.value
                 || !store.destination.is_multiple_of(4)
-                || !input
-                    .cpu_store_watched_destinations
-                    .contains(&store.destination)
+                || !watched_destinations.contains(&store.destination)
                 || store.open_requirements.as_slice() != required_conditions
             {
                 return Err(SourceFrontierError::InvalidConditionalCpuWordStore {
@@ -1348,44 +1383,44 @@ impl ExecutableSourceFrontierV1 {
                     site_pc: store.site_pc,
                 });
             }
+            *conditional_counts
+                .entry((store.writer_bank.as_str(), store.writer_bank_id))
+                .or_insert(0) += 1;
         }
+        let mut open_counts: BTreeMap<(&str, u64), usize> = BTreeMap::new();
         for store in &mut input.open_cpu_word_stores {
             sort_dedup(&mut store.blockers);
-            let writer_contains_site = input.dense_generations.iter().any(|generation| {
-                generation.name == store.writer_bank
-                    && generation.bank_id == store.writer_bank_id
-                    && generation.load_start <= store.site_pc
-                    && store
-                        .site_pc
-                        .checked_add(4)
-                        .is_some_and(|end| end <= generation.load_end)
-            });
+            let writer_contains_site = dense_by_id
+                .get(&store.writer_bank_id)
+                .map(|&idx| &input.dense_generations[idx])
+                .is_some_and(|generation| {
+                    generation.name == store.writer_bank
+                        && generation.load_start <= store.site_pc
+                        && store
+                            .site_pc
+                            .checked_add(4)
+                            .is_some_and(|end| end <= generation.load_end)
+                });
             if !writer_contains_site || store.blockers.is_empty() {
                 return Err(SourceFrontierError::InvalidOpenCpuWordStore {
                     bank: store.writer_bank.clone(),
                     site_pc: store.site_pc,
                 });
             }
+            *open_counts
+                .entry((store.writer_bank.as_str(), store.writer_bank_id))
+                .or_insert(0) += 1;
         }
         sort_dedup(&mut input.cpu_store_scans);
+        let mut scan_counts: BTreeMap<(&str, u64), usize> = BTreeMap::new();
         for scan in &input.cpu_store_scans {
-            let generation_exists = input.dense_generations.iter().any(|generation| {
-                generation.name == scan.bank && generation.bank_id == scan.bank_id
-            });
-            let conditional_count = input
-                .conditional_cpu_word_stores
-                .iter()
-                .filter(|store| {
-                    store.writer_bank == scan.bank && store.writer_bank_id == scan.bank_id
-                })
-                .count();
-            let open_count = input
-                .open_cpu_word_stores
-                .iter()
-                .filter(|store| {
-                    store.writer_bank == scan.bank && store.writer_bank_id == scan.bank_id
-                })
-                .count();
+            let generation_exists = dense_by_id
+                .get(&scan.bank_id)
+                .map(|&idx| &input.dense_generations[idx])
+                .is_some_and(|generation| generation.name == scan.bank);
+            let key = (scan.bank.as_str(), scan.bank_id);
+            let conditional_count = conditional_counts.get(&key).copied().unwrap_or(0);
+            let open_count = open_counts.get(&key).copied().unwrap_or(0);
             if !generation_exists
                 || conditional_count != scan.conditional_store_count as usize
                 || open_count != scan.open_store_count as usize
@@ -1395,16 +1430,14 @@ impl ExecutableSourceFrontierV1 {
                     bank_id: scan.bank_id,
                 });
             }
+            *scan_counts.entry(key).or_insert(0) += 1;
         }
         if !input.cpu_store_watched_destinations.is_empty() {
             for generation in &input.dense_generations {
-                let matching_scans = input
-                    .cpu_store_scans
-                    .iter()
-                    .filter(|scan| {
-                        scan.bank == generation.name && scan.bank_id == generation.bank_id
-                    })
-                    .count();
+                let matching_scans = scan_counts
+                    .get(&(generation.name.as_str(), generation.bank_id))
+                    .copied()
+                    .unwrap_or(0);
                 if matching_scans != 1 {
                     return Err(SourceFrontierError::MissingCpuStoreScan {
                         bank: generation.name.clone(),
@@ -1422,9 +1455,11 @@ impl ExecutableSourceFrontierV1 {
             }
             sort_dedup(&mut scan.proven_code_value_proofs);
             sort_dedup(&mut scan.open_indirect_sites);
-            let Some(generation) = input.dense_generations.iter().find(|generation| {
-                generation.name == scan.bank && generation.bank_id == scan.bank_id
-            }) else {
+            let Some(generation) = dense_by_id
+                .get(&scan.bank_id)
+                .map(|&idx| &input.dense_generations[idx])
+                .filter(|generation| generation.name == scan.bank)
+            else {
                 return Err(SourceFrontierError::InvalidCop0StatusScan {
                     bank: scan.bank.clone(),
                     bank_id: scan.bank_id,

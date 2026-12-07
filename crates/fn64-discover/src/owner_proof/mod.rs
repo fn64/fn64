@@ -319,14 +319,19 @@ impl OwnerProofAuthority {
                 entries.insert(root);
             }
         }
+        let valid_entries: BTreeSet<u32> = cfg
+            .blocks
+            .iter()
+            .map(|block| block.start_va)
+            .chain(
+                cfg.plain_delay_entry_aliases
+                    .iter()
+                    .map(|alias| alias.entry_va),
+            )
+            .collect();
         for block in &cfg.blocks {
             if let Some((_, target)) = exact_authority_direct_call(cfg, block) {
-                if cfg.blocks.iter().any(|block| block.start_va == target)
-                    || cfg
-                        .plain_delay_entry_aliases
-                        .iter()
-                        .any(|alias| alias.entry_va == target)
-                {
+                if valid_entries.contains(&target) {
                     entries.insert(target);
                 }
             }
@@ -340,13 +345,12 @@ impl OwnerProofAuthority {
                 via_call: true,
             } = &block.terminator
             {
-                entries.extend(targets.iter().copied().filter(|target| {
-                    cfg.blocks.iter().any(|block| block.start_va == *target)
-                        || cfg
-                            .plain_delay_entry_aliases
-                            .iter()
-                            .any(|alias| alias.entry_va == *target)
-                }));
+                entries.extend(
+                    targets
+                        .iter()
+                        .copied()
+                        .filter(|target| valid_entries.contains(target)),
+                );
             }
         }
         let proven_images = facts.proven_bank_images();

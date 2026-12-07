@@ -616,15 +616,29 @@ fn ordinary_prefix_end(block: &BasicBlock) -> u32 {
 
 fn is_compatible_internal_plain_fallthrough(
     authority_blocks: &[BasicBlock],
+    authority_prefix_max_end: &[u32],
     successor: ConcreteSuccessor,
 ) -> bool {
-    successor.kind == ConcreteTransferKind::PlainFallthrough
-        && successor.source_site_va.checked_add(4) == Some(successor.destination_va)
-        && authority_blocks.iter().any(|authority| {
-            authority.start_va <= successor.source_site_va
-                && successor.source_site_va < ordinary_prefix_end(authority)
-                && successor.destination_va < authority.end_va
-        })
+    if successor.kind != ConcreteTransferKind::PlainFallthrough
+        || successor.source_site_va.checked_add(4) != Some(successor.destination_va)
+    {
+        return false;
+    }
+    let hi = authority_blocks
+        .partition_point(|authority| authority.start_va <= successor.source_site_va);
+    for idx in (0..hi).rev() {
+        if authority_prefix_max_end[idx] <= successor.destination_va {
+            break;
+        }
+        let authority = &authority_blocks[idx];
+        if authority.start_va <= successor.source_site_va
+            && successor.source_site_va < ordinary_prefix_end(authority)
+            && successor.destination_va < authority.end_va
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Project final CFG successors through authority at their exact source site.
@@ -640,6 +654,12 @@ fn is_compatible_internal_plain_fallthrough(
 /// compatibility never crosses the authority block's terminal/control boundary.
 fn authority_projected_successors(bank: &BankSnapshotV1) -> Vec<(&BasicBlock, ConcreteSuccessor)> {
     let authority_blocks = bank.authority_closure.cfg.blocks.as_slice();
+    let mut authority_prefix_max_end = Vec::with_capacity(authority_blocks.len());
+    let mut running_max_end = 0u32;
+    for block in authority_blocks {
+        running_max_end = running_max_end.max(block.end_va);
+        authority_prefix_max_end.push(running_max_end);
+    }
     let authority_successors = bank
         .authority_closure
         .cfg
@@ -660,6 +680,7 @@ fn authority_projected_successors(bank: &BankSnapshotV1) -> Vec<(&BasicBlock, Co
         .blocks
         .iter()
         .flat_map(|block| {
+            let authority_prefix_max_end = &authority_prefix_max_end;
             concrete_successors(block)
                 .into_iter()
                 .filter(|successor| {
@@ -667,34 +688,55 @@ fn authority_projected_successors(bank: &BankSnapshotV1) -> Vec<(&BasicBlock, Co
                         successor.source_site_va,
                         successor.destination_va,
                         successor.kind,
-                    )) || is_compatible_internal_plain_fallthrough(authority_blocks, *successor)
+                    )) || is_compatible_internal_plain_fallthrough(
+                        authority_blocks,
+                        authority_prefix_max_end,
+                        *successor,
+                    )
                 })
                 .map(move |successor| (block, successor))
         })
         .collect::<Vec<_>>();
-    for alias in &bank.closure.cfg.plain_delay_entry_aliases {
-        if !bank
+    if !bank.closure.cfg.plain_delay_entry_aliases.is_empty() {
+        let authority_aliases: BTreeSet<(u32, u32, u32)> = bank
             .authority_closure
             .cfg
             .plain_delay_entry_aliases
             .iter()
-            .any(|authority| authority == alias)
-        {
-            continue;
+            .map(|alias| (alias.entry_va, alias.control_pc, alias.continuation_va))
+            .collect();
+        let mut blocks_by_end: BTreeMap<u32, Vec<&BasicBlock>> = BTreeMap::new();
+        for block in &bank.closure.cfg.blocks {
+            blocks_by_end.entry(block.end_va).or_default().push(block);
         }
-        let Some(predecessor) = bank.closure.cfg.blocks.iter().find(|block| {
-            block.start_va <= alias.control_pc && block.end_va == alias.continuation_va
-        }) else {
-            continue;
-        };
-        projected.push((
-            predecessor,
-            ConcreteSuccessor {
-                destination_va: alias.continuation_va,
-                source_site_va: alias.entry_va,
-                kind: ConcreteTransferKind::DelayEntryContinuation,
-            },
-        ));
+        for alias in &bank.closure.cfg.plain_delay_entry_aliases {
+            if !authority_aliases.contains(&(
+                alias.entry_va,
+                alias.control_pc,
+                alias.continuation_va,
+            )) {
+                continue;
+            }
+            // bounded-n: blocks sharing one exact `end_va` (typically 1-2).
+            let Some(&predecessor) = blocks_by_end
+                .get(&alias.continuation_va)
+                .and_then(|blocks| {
+                    blocks
+                        .iter()
+                        .find(|block| block.start_va <= alias.control_pc)
+                })
+            else {
+                continue;
+            };
+            projected.push((
+                predecessor,
+                ConcreteSuccessor {
+                    destination_va: alias.continuation_va,
+                    source_site_va: alias.entry_va,
+                    kind: ConcreteTransferKind::DelayEntryContinuation,
+                },
+            ));
+        }
     }
     projected
 }
