@@ -1306,6 +1306,12 @@ mod game {
                         10,
                     );
                 }
+                // Interactive playback runs indefinitely without exporting
+                // certification receipts: disable unbounded history/evidence
+                // rings while keeping all runtime safety traps active.
+                fn64_abi::recompiled::set_function_execution_destination_history_enabled(false);
+                fn64_abi::recompiled::set_block_host_boundary_history_enabled(false);
+                fn64_abi::recompiled::set_executable_mutation_journal_evidence_enabled(false);
             }
             #[cfg(not(fn64_cpu_runtime))]
             unsafe {
