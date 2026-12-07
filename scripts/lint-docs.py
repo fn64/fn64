@@ -1304,6 +1304,71 @@ def check_symbol_citations(
     return found
 
 
+AGENTS_TRIGGER_REF = re.compile(
+    r"(?:^|[^\w/.-])(docs/[\w./-]+\.md)(?:#([\w-]+))?"
+)
+
+
+def _md_heading_slugs(text: str) -> set[str]:
+    """GitHub-style anchor slugs for every ATX markdown heading in `text`."""
+    slugs: set[str] = set()
+    counts: dict[str, int] = {}
+    in_fence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if not m:
+            continue
+        raw = m.group(1)
+        # Strip inline markdown link targets `[label](url)` -> `label` and backticks.
+        raw = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", raw)
+        raw = raw.replace("`", "")
+        slug = re.sub(r"[^\w\s-]", "", raw.lower())
+        slug = re.sub(r"\s+", "-", slug.strip())
+        if not slug:
+            continue
+        seen = counts.get(slug, 0)
+        counts[slug] = seen + 1
+        slugs.add(slug if seen == 0 else f"{slug}-{seen}")
+    return slugs
+
+
+def check_agents_triggers(root: Path = ROOT) -> list[str]:
+    """Every `docs/*.md` (and optional `#anchor`) cited in AGENTS.md must resolve.
+
+    AGENTS.md delegates situational rules behind instruction triggers ("Before
+    X, read `docs/Y.md#z`"). A broken file path or renamed heading silently
+    drops the rule for every future session.
+    """
+    agents = root / "AGENTS.md"
+    if not agents.is_file():
+        return []
+    found: list[str] = []
+    slug_cache: dict[Path, set[str]] = {}
+    for lineno, line in enumerate(agents.read_text().splitlines(), 1):
+        for path_str, anchor in AGENTS_TRIGGER_REF.findall(line):
+            target = root / path_str
+            if not target.is_file():
+                found.append(
+                    f"AGENTS.md:{lineno}: trigger target `{path_str}` does not exist"
+                )
+                continue
+            if anchor:
+                if target not in slug_cache:
+                    slug_cache[target] = _md_heading_slugs(target.read_text())
+                if anchor not in slug_cache[target]:
+                    found.append(
+                        f"AGENTS.md:{lineno}: trigger anchor `#{anchor}` not found "
+                        f"in `{path_str}`"
+                    )
+    return found
+
+
 def check_scripts() -> None:
     for doc in docs():
         for raw in REF.findall(doc.read_text()):
@@ -1462,6 +1527,12 @@ def _run_symbol_citations() -> None:
         fail(where, msg)
 
 
+def _run_agents_triggers() -> None:
+    for e in check_agents_triggers():
+        where, _, msg = e.partition(": ")
+        fail(where, msg)
+
+
 def main() -> int:
     if "--selftest" in sys.argv:
         return selftest()
@@ -1479,6 +1550,7 @@ def main() -> int:
                check_knob_registry,
                check_stale_deferrals,
                check_scripts,
+               _run_agents_triggers,
                _run_section_anchors,
                _run_symbol_citations):
         fn()

@@ -112,3 +112,28 @@ lane.
 
 Provenance: generated C is N64Recomp's MIT output; generated Rust and this
 method are fn64-owned. No GPL runtime implementation is read or required.
+
+## Differential mechanisms
+
+Use a differential that actually runs, and attach the diff (or its absence) to
+your claim:
+
+- `scripts/lane-parity.sh N` — first mechanically audits the c/rs generated
+  callable-body sets, then compares per-swap framebuffer SHAs only if that
+  authority precondition holds. The current legacy C lane has callable empty
+  bodies that fn64 recompiles correctly, so default mode rejects it as an
+  arbiter from swap zero. `scripts/lane-parity.sh --observe N` retains a
+  labeled, non-authoritative framebuffer comparison; no observed matching
+  horizon proves the missing bodies were irrelevant.
+- `cargo nextest run -p fn64-abi` — `c_smoke` links a real C caller against
+  the staticlib, so the ABI shape is proven by a test, not by prose.
+- `crates/fn64-cpu-runtime/tests/oracle.rs` + friends — per-instruction
+  differential of fn64's emitted bodies against N64Recomp's C. Note its
+  blind spot: it compares CODEGEN, so anything applied above codegen (a
+  config stub, a patch) is invisible to it.
+
+Diffing against the reference *runtime* (ultramodern et al.) is NOT a
+mechanism this repo has — `fn64-diff` implements a comparator but the
+savestate-transplant path it needed cannot work (see `docs/DESIGN.md`:
+functions are the smallest resumable unit). Do not cite a differential you did
+not run.

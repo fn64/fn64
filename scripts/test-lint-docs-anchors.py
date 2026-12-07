@@ -30,6 +30,7 @@ _SPEC.loader.exec_module(lint_docs)
 
 check_section_anchors = lint_docs.check_section_anchors
 check_symbol_citations = lint_docs.check_symbol_citations
+check_agents_triggers = lint_docs.check_agents_triggers
 
 
 class TempRepo:
@@ -190,6 +191,47 @@ class SymbolCitationTests(unittest.TestCase):
         self.repo.write("docs/plans/p.md", "`missing_fn` in `scripts/tool.py`.\n")
         errors = check_symbol_citations(self.repo.root)
         self.assertEqual(len(errors), 1, errors)
+
+
+class AgentsTriggerTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = TempRepo()
+        self.addCleanup(self.repo.close)
+
+    def test_valid_trigger_file_and_anchor_pass(self):
+        self.repo.write(
+            "docs/RENDER-PORTING.md",
+            "# Renderer porting\n\n## One vector type per port\n",
+        )
+        self.repo.write(
+            "docs/CLEAN-ROOM.md",
+            "# Clean-room\n\n## Historical provenance (`ABI-SURFACE.md`)\n",
+        )
+        self.repo.write(
+            "AGENTS.md",
+            "Before porting, read `docs/RENDER-PORTING.md#one-vector-type-per-port`.\n"
+            "Read `docs/CLEAN-ROOM.md#historical-provenance-abi-surfacemd`.\n"
+            "Read `docs/CLEAN-ROOM.md` first.\n",
+        )
+        self.assertEqual(check_agents_triggers(self.repo.root), [])
+
+    def test_missing_trigger_file_fails(self):
+        self.repo.write("AGENTS.md", "Read `docs/MISSING.md` first.\n")
+        errors = check_agents_triggers(self.repo.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("docs/MISSING.md", errors[0])
+        self.assertIn("does not exist", errors[0])
+
+    def test_missing_trigger_anchor_fails(self):
+        self.repo.write("docs/RENDER-PORTING.md", "# Renderer porting\n\n## Other\n")
+        self.repo.write(
+            "AGENTS.md",
+            "Before porting, read `docs/RENDER-PORTING.md#one-vector-type-per-port`.\n",
+        )
+        errors = check_agents_triggers(self.repo.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("#one-vector-type-per-port", errors[0])
+        self.assertIn("not found", errors[0])
 
 
 if __name__ == "__main__":
