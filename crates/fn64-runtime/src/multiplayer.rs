@@ -1,8 +1,7 @@
 //! Deterministic controller-input transport for local replay and delayed lockstep.
 //!
-//! This module owns no socket, executor, RDRAM, clock, or renderer. A transport
-//! producer can submit immutable future input bundles through the bounded
-//! ingress, while the simulation thread exclusively owns the consumer and
+//! The UDP adapter owns the socket and submits immutable future input bundles
+//! through bounded ingress. The simulation thread owns the consumer and
 //! asks for one exact controller-poll ordinal at the authoritative SI poll.
 //! Missing input is an error and never becomes an inferred neutral input.
 //!
@@ -17,8 +16,11 @@ use std::num::NonZeroUsize;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 
 mod lockstep;
+pub mod transport;
+pub mod wire;
+
 pub use lockstep::{
-    DesyncReport, LockstepDesyncError, LockstepPollDigest, LockstepSessionConfig,
+    DesyncReport, LockstepDesyncError, LockstepDigestTracker, LockstepPollDigest, LockstepSessionConfig,
     LockstepSessionError, LoopbackLockstepSession, SimulationStateDigest,
 };
 

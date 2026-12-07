@@ -1,9 +1,10 @@
 # Deterministic multiplayer-input foundation
 
-The authoritative SI/PIF poll gate, simulation-state digest, and delayed-lockstep
-loopback coordinator are implemented. ROM-free tests exercise two independent
-ABI simulations with matching inputs and with an injected divergence. Shell
-integration, a wire protocol, and network sessions remain future stages.
+The authoritative SI/PIF poll gate, simulation-state digest, delayed-lockstep
+coordinator, and two-peer loopback UDP adapter are implemented. ROM-free ABI
+tests exercise two independent simulations. Separate runtime tests exercise
+real UDP sockets through a fault-injecting relay with deterministic inputs and
+fixture digests. Shell integration and internet sessions remain future stages.
 
 ## Scope
 
@@ -19,15 +20,10 @@ online multiplayer can be trustworthy:
 - strict errors for missing, duplicate, conflicting, stale, wrong-session,
   wrong-port-set, outside-window, exhausted-replay, and disconnected input;
 - contiguous authoritative recording and exact replay;
-- an abstract `ControllerInputSource` poll seam; and
-- a bounded loopback coordinator for delayed bundles and per-poll digest
-  reports, independent of sockets, UI, game code, and renderer backends.
-
-This is delayed-lockstep infrastructure. It intentionally contains no peer
-discovery, lobby, relay, NAT traversal, authentication, socket, or transport
-wire format. A later transport receives and validates packets, constructs
-typed bundles, and owns only `InputIngress`. It cannot reach the executor,
-RDRAM, devices, or renderer through this API.
+- an abstract `ControllerInputSource` poll seam;
+- a socket-free coordinator for delayed bundles and per-poll digest reports; and
+- a versioned two-peer UDP adapter with explicit compatibility checks and
+  bounded retransmission on loopback addresses.
 
 ## Ownership and timing
 
@@ -245,6 +241,89 @@ runs ready; both produce identical digests at every committed poll and at
 session end despite different unused live pad samples. Flipping one RDRAM bit
 on one peer produces a desync report at the same diverging poll on both peers.
 
+## Version 1 loopback UDP
+
+Both peers preconfigure loopback addresses, complementary host and guest roles,
+and one fresh session identity. `HandshakeConfig` binds the ROM SHA-256, a
+fingerprint of the runtime build and exact linked game program, television
+standard, active ports and their ownership, input delay, reorder capacity, and
+`SimulationPolicyDigest`. The caller supplies the fingerprints. The policy
+commitment covers gameplay-affecting configuration such as initial accessory
+configuration and compatibility or timing policy. Include renderer settings
+in that commitment when they affect guest-visible timing or state.
+
+The active port set is nonempty. Host and guest masks are disjoint and their
+union equals the active set. Either peer may have an empty assignment. Because
+skewed UDP peers can run up to `input_delay` polls apart, the handshake shape
+requires `capacity >= 2 * input_delay + 2`. The same checks apply
+even when both peers present identical configurations. Each peer sends offers
+until it receives a compatible accept. A compatible offer gets an accept even
+after establishment, so a lost accept can be recovered. A compatible accept
+binds the whole configuration and opposite role before that endpoint admits
+data. A reject carries the typed failure for matching-session configuration
+mismatches and terminates the handshake; unsupported wire versions and
+different session IDs are discarded before handshake parsing and therefore end
+in `HandshakeTimeout`. While the handshake is pending, `ConnectionRefused`
+(ICMP port-unreachable before the peer binds) is treated as a recoverable miss.
+
+Every datagram starts with `FN64NP01`, the version as `u16` (`1`), a one-byte
+message tag, and the 16-byte session ID. Integers are little-endian, controller
+masks use the low four bits in physical-port order, and enum tags are explicit.
+The largest datagram is 138 bytes. Oversized, truncated, and trailing-byte
+encodings fail decoding, as do invalid tags and port masks.
+
+| Tag | Message | Body after the session ID |
+| --- | --- | --- |
+| 1, 2 | Offer, accept | Role (`u8`), ROM SHA-256, runtime/program fingerprint, policy digest (32 bytes each), TV tag, active/host/guest masks (`u8` each), delay (`u64`), capacity (`u16`) |
+| 3 | Reject | Typed mismatch (`u8`) |
+| 4 | Input | Poll ordinal (`u64`), sender's port mask (`u8`), then button bits (`u16`) and signed X/Y (`i8` each) in ascending port order |
+| 5 | Digest | Poll ordinal (`u64`) and 32-byte simulation-state digest |
+| 6 | Acknowledgment | Input or digest tag (`u8`) and poll ordinal (`u64`) |
+| 7 | Disconnect | Typed reason (`u8`) |
+
+`LoopbackUdpTransport` owns the socket, handshake, bounded delivery and input
+assembly state, and the `InputIngress` producer. The simulation owner installs
+the returned `BrokeredInputSource` and controls advancement. Once established,
+each peer supplies its owned-port contributions explicitly for `0..delay`, then
+samples once at poll `p` for `p + delay`. The adapter assembles and submits one
+complete bundle per poll once all assigned ports are present. A peer with zero
+assigned ports supplies no contributions. The mailbox and broker still enforce
+the exact complete-bundle contract described above.
+
+After consuming the input and committing a simulation poll, the host records
+its digest with `LockstepDigestTracker` and passes the returned report to
+`queue_digest` before it advances the next poll. This confirms the committed
+input frontier to the transport. The host drains `receive` until `Idle` and
+forwards each `RemoteDigest` to the same tracker in receive order. The tracker
+compares only the contiguous prefix. A mismatch returns `LockstepDesyncError`
+and the host stops advancement. A terminal transport error likewise ends the
+session. When an outbound window is full, or when `LockstepDigestTracker::record_local_digest`
+returns `DigestOutsideWindow` because an earlier remote digest has not yet
+arrived, the host stalls advancement and retries once acknowledgments or remote
+digests arrive.
+
+The reliable key is the message kind and poll ordinal within the session. The
+host drives `tick` once per retry interval, including during input waits. Each
+unacknowledged send gets up to 12 attempts. An input acknowledgment confirms
+retention in the adapter, and a digest acknowledgment confirms acceptance for
+host delivery. The oldest unacknowledged ordinal pins its send window.
+Identical repeats are acknowledged again without reaching the broker or tracker.
+The adapter retains the remote pad values and digest needed for exact duplicate
+checks after releasing completed assembly slots. As an explicit Stage 4
+trade-off, receipt history grows linearly with session length (~48 B per poll)
+so conflicts at any prior ordinal remain detectable; bounding receipt history
+is deferred to a later stage. Malformed, wrong-session, premature, and
+outside-window packets are explicitly discarded. A disconnect datagram is best
+effort.
+
+The loopback relay test drops offers, accepts, data, and acknowledgments and
+injects duplication, delay, and delivery reordering. Both endpoints assemble
+matching input and compare fixture digests across 24 committed polls. The same
+socket harness checks retained input conflicts and a one-bit digest divergence
+at its exact ordinal. The relay and both endpoints are in one test process.
+This evidence covers the runtime transport and broker seam. The independent
+ABI loopback test covers guest digest capture.
+
 ## Remaining integration
 
 - The shell does not install the gate or check `controller_input_wait()`. A
@@ -255,8 +334,9 @@ on one peer produces a desync report at the same diverging poll on both peers.
 - Guest-initiated time advances (for example the EEPROM busy-wait shims) cannot
   wait. If one reaches a poll whose input has not arrived, it traps. The
   session layer must keep input ahead of the guest's poll cadence.
-- The bundle carries button and stick state only. Accessory identity, rumble,
-  Transfer Pak, and VRU state are not part of it; the handshake must bind them.
+- The bundle carries button and stick state only. The session creator still
+  needs to construct and verify the program and policy fingerprints from
+  the actual runtime, game program, and accessory setup.
 - The ABI gate retains only the most recently committed poll as evidence
   (`last_committed_controller_poll()`). The loopback coordinator retains
   digests only while they await comparison within its bounded window.
@@ -266,8 +346,8 @@ on one peer produces a desync report at the same diverging poll on both peers.
 `RecordingInputSource` appends only bundles successfully consumed by the
 wrapped source. A missing poll records nothing. `ReplayInputSource` requires
 the same session, active ports, and contiguous next ordinal and fails when the
-recording ends. This gives the SI integration a deterministic local oracle
-before a real network transport exists.
+recording ends. This gives SI integration a deterministic local oracle for
+the input stream accepted through the UDP adapter.
 
 `netplay_record_replay_is_byte_identical_across_multi_port_polls_and_missing_waits`
 records a six-poll, three-port session through the gate, with waits and a
@@ -278,12 +358,9 @@ one bit in one bundle changes the digest from that poll on. An exhausted
 replay, a wrong session, a wrong port set, and a conflicting duplicate each
 stop with the exact `InputSourceError` and leave the ordinal where it was.
 
-A persistent wire format is deferred until the session handshake defines the
-identities it must bind. At minimum that handshake must bind the exact game
-program/ROM identity, runtime build, TV standard, controller-port ownership,
-input delay, and gameplay-affecting runtime policy. Renderer settings should
-not affect simulation identity unless measurements prove they feed guest-
-visible timing or state.
+The recording retains authoritative complete bundles. UDP captures retain
+peer contributions and transport events such as retries. The host can compare
+successful polls against a recording independently of packet arrival order.
 
 ## Why this is not rollback
 
@@ -309,10 +386,11 @@ this input queue.
    boundary.
 3. Done. The socket-free loopback coordinator exchanges delayed input
    bundles and compares committed per-poll digests.
-4. Pending. Define a versioned wire protocol and session handshake, then
-   verify two processes over loopback or LAN with loss, duplication, delay,
-   and reordering.
-5. Pending. Add internet sessions, relays, and UI policy.
+4. Implemented and verified at the runtime seam with versioned datagrams,
+   a strict handshake, and two real loopback endpoints under injected faults.
+   A separate-process game run and LAN integration still need host wiring.
+5. Pending. Add shell and UI integration, real-game session evidence, internet
+   sessions, authentication, peer discovery, relays, and NAT traversal.
 
 None of those stages should couple renderer presentation or audio-device
 delivery to simulation advancement. Render and host audio are consumers of

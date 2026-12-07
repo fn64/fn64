@@ -108,11 +108,7 @@ pub enum LockstepSessionError {
 pub struct LoopbackLockstepSession {
     config: LockstepSessionConfig,
     ingress: InputIngress,
-    next_local_digest: ControllerPollOrdinal,
-    next_comparison: ControllerPollOrdinal,
-    local: BTreeMap<ControllerPollOrdinal, SimulationStateDigest>,
-    remote: BTreeMap<ControllerPollOrdinal, SimulationStateDigest>,
-    desync: Option<LockstepDesyncError>,
+    digests: LockstepDigestTracker,
 }
 
 impl LoopbackLockstepSession {
@@ -151,11 +147,7 @@ impl LoopbackLockstepSession {
             Self {
                 config,
                 ingress,
-                next_local_digest: first,
-                next_comparison: first,
-                local: BTreeMap::new(),
-                remote: BTreeMap::new(),
-                desync: None,
+                digests: LockstepDigestTracker::new(config),
             },
             source,
         ))
@@ -169,7 +161,7 @@ impl LoopbackLockstepSession {
         observed: ControllerPollOrdinal,
         inputs: impl IntoIterator<Item = (ControllerPort, ContInput)>,
     ) -> Result<InputBundle, LockstepSessionError> {
-        self.check_desync()?;
+        self.digests.check_desync()?;
         let target = observed
             .checked_after(self.config.delay)
             .filter(|target| target.checked_next().is_some())
@@ -187,9 +179,54 @@ impl LoopbackLockstepSession {
     /// Deliver an exchanged or externally assembled complete bundle. Exact
     /// ordinal and protocol checks are owned by the simulation-side broker.
     pub fn ingest_bundle(&self, bundle: InputBundle) -> Result<(), LockstepSessionError> {
-        self.check_desync()?;
+        self.digests.check_desync()?;
         self.ingress.try_submit(bundle)?;
         Ok(())
+    }
+
+    /// Record the digest for the next committed local poll.
+    pub fn record_local_digest(
+        &mut self,
+        ordinal: ControllerPollOrdinal,
+        digest: SimulationStateDigest,
+    ) -> Result<LockstepPollDigest, LockstepSessionError> {
+        self.digests.record_local_digest(ordinal, digest)
+    }
+
+    /// Accept a reordered remote report and compare the contiguous prefix.
+    pub fn receive_remote_digest(
+        &mut self,
+        report: LockstepPollDigest,
+    ) -> Result<(), LockstepSessionError> {
+        self.digests.receive_remote_digest(report)
+    }
+}
+
+/// Host-owned digest comparison for peers using either mailbox or UDP delivery.
+pub struct LockstepDigestTracker {
+    config: LockstepSessionConfig,
+    next_local_digest: ControllerPollOrdinal,
+    next_comparison: ControllerPollOrdinal,
+    local: BTreeMap<ControllerPollOrdinal, SimulationStateDigest>,
+    remote: BTreeMap<ControllerPollOrdinal, SimulationStateDigest>,
+    desync: Option<LockstepDesyncError>,
+}
+
+impl LockstepDigestTracker {
+    pub fn new(config: LockstepSessionConfig) -> Self {
+        Self {
+            config,
+            next_local_digest: ControllerPollOrdinal::ZERO,
+            next_comparison: ControllerPollOrdinal::ZERO,
+            local: BTreeMap::new(),
+            remote: BTreeMap::new(),
+            desync: None,
+        }
+    }
+
+    /// First poll whose two committed digests have yet to compare equal.
+    pub fn next_comparison_ordinal(&self) -> ControllerPollOrdinal {
+        self.next_comparison
     }
 
     /// Record the digest for the next committed local poll and return the

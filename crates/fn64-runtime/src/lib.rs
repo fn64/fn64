@@ -101,9 +101,17 @@ pub use multiplayer::{
     ControllerPortSet, ControllerReadOrdinal, DeterministicInputBroker, InputBundle,
     InputBundleError, InputDelay, InputIngress, InputMailboxError, InputPollRequest,
     InputRecording, InputRecordingError, InputSourceError, NetplaySessionId, PollAdmission,
-    DesyncReport, LockstepDesyncError, LockstepPollDigest, LockstepSessionConfig,
+    DesyncReport, LockstepDesyncError, LockstepDigestTracker, LockstepPollDigest, LockstepSessionConfig,
     LockstepSessionError, LoopbackLockstepSession, RecordingInputSource, ReplayInputSource,
     SimulationStateDigest, SubmitDisposition,
+};
+pub use multiplayer::transport::{
+    DatagramDiscard, LoopbackUdpTransport, UdpTransportError, UdpTransportEvent, UdpTransportStats,
+};
+pub use multiplayer::wire::{
+    DisconnectReason, HandshakeConfig, HandshakeMismatch, InputBundleDatagram, NetplayPeer,
+    PollDigestDatagram, PortOwnership, ReliableDatagramKind, SimulationPolicyDigest, WireDatagram,
+    WireDecodeError, MAX_NETPLAY_DATAGRAM_SIZE, NETPLAY_PROTOCOL_VERSION, NETPLAY_WIRE_MAGIC,
 };
 pub use overlay::{
     FuncEntry, FuncEntryEvidenceSnapshot, Section, SectionEvidenceSnapshot, SectionIndex,
