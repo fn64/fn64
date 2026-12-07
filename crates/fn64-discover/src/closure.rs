@@ -29,6 +29,7 @@
 
 use crate::block_proof::{BlockAssessment, BlockProofBlocker};
 use crate::cfg::{BasicBlock, BlockTerminator, WordClass};
+use crate::hardware_address::direct_mapped_physical_address;
 use crate::owner_proof::OwnerAssessment;
 use crate::resolve::{IndirectProofState, IndirectResolutionKind};
 use crate::snapshot::{BankSnapshotV1, OwnerBlockerKind, ProgramSnapshotV1};
@@ -109,6 +110,15 @@ pub enum DestinationReason {
     OutsideAllMappings,
 }
 
+/// Hardware domain of an unsupported, unmapped CPU destination. The physical
+/// address identifies a device or RAM bank independently of its loaded bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmappedHardwareDomain {
+    ExpansionPakRdram,
+    RspDmem,
+    RspImem,
+}
+
 impl DestinationReason {
     pub const ALL: [Self; 8] = [
         Self::InExactOwner,
@@ -131,6 +141,22 @@ impl DestinationReason {
             Self::ProvenCodeNoOwner => "proven_code_no_owner",
             Self::IntoProvenData => "into_proven_data",
             Self::OutsideAllMappings => "outside_all_mappings",
+        }
+    }
+
+    /// Refine the address-level diagnostic while preserving the receipt's
+    /// `outside_all_mappings` bucket and the unsupported gate verdict.
+    pub fn unmapped_hardware_domain(self, va: u32) -> Option<UnmappedHardwareDomain> {
+        if self != Self::OutsideAllMappings {
+            return None;
+        }
+        // Programming Cautions (12), Capacity of the RDRAM; libultra rcp.h,
+        // SP Memory. KSEG0 and KSEG1 aliases select the same physical memory.
+        match direct_mapped_physical_address(va)? {
+            0x0040_0000..=0x007f_ffff => Some(UnmappedHardwareDomain::ExpansionPakRdram),
+            0x0400_0000..=0x0400_0fff => Some(UnmappedHardwareDomain::RspDmem),
+            0x0400_1000..=0x0400_1fff => Some(UnmappedHardwareDomain::RspImem),
+            _ => None,
         }
     }
 
@@ -1353,6 +1379,59 @@ mod tests {
                     kind: ConcreteTransferKind::Tail,
                 }],
             }]
+        );
+    }
+
+    #[test]
+    fn unmapped_hardware_domains_keep_concrete_transfers_unsupported() {
+        use UnmappedHardwareDomain::{ExpansionPakRdram, RspDmem, RspImem};
+
+        for (target, expected_domain) in [
+            (0x803f_fffcu32, None),
+            (0x8040_0000, Some(ExpansionPakRdram)),
+            (0x807f_fffc, Some(ExpansionPakRdram)),
+            (0x8080_0000, None),
+            (0x8400_0000, Some(RspDmem)),
+            (0x8400_0ffc, Some(RspDmem)),
+            (0x8400_1000, Some(RspImem)),
+            (0x8400_1ffc, Some(RspImem)),
+            (0x8400_2000, None),
+        ] {
+            let bytes = asm(&[0x0800_0000 | ((target >> 2) & 0x03ff_ffff), NOP]);
+            let rom = rom_with_bank(&bytes);
+            let facts = facts_for(bytes.len() as u32, &[BASE]);
+            let snapshot = compose(&rom, &facts, &bytes, &[BASE]);
+            let snapshots = std::slice::from_ref(&snapshot);
+            let audit = unsupported_destination_audit_v1(snapshots);
+            assert_eq!(audit.len(), 1);
+            assert_eq!(audit[0].destination_va, target);
+            assert_eq!(
+                audit[0].reason.unmapped_hardware_domain(target),
+                expected_domain
+            );
+            let board = scoreboard(snapshots);
+            assert_eq!(board.unsupported, 1);
+            assert_eq!(board.reason_count(DestinationReason::OutsideAllMappings), 1);
+            assert_eq!(board.dynamic_mips, 0);
+        }
+
+        let unmapped = DestinationReason::OutsideAllMappings;
+        assert_eq!(
+            unmapped.unmapped_hardware_domain(0xa040_0000),
+            Some(ExpansionPakRdram)
+        );
+        assert_eq!(
+            unmapped.unmapped_hardware_domain(0xa400_0000),
+            Some(RspDmem)
+        );
+        assert_eq!(
+            unmapped.unmapped_hardware_domain(0xa400_1000),
+            Some(RspImem)
+        );
+        assert_eq!(unmapped.unmapped_hardware_domain(0x0400_1000), None);
+        assert_eq!(
+            DestinationReason::InProvenBlock.unmapped_hardware_domain(0x8040_0000),
+            None
         );
     }
 

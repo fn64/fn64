@@ -15,16 +15,15 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 |---|---|
 | Tracked titles | **33** |
 | Without shipped external recomp/decomp | **26** |
-| Cold `gate-rom-recompile` pass rate (of tested) | **20/32 (62%)** |
+| Cold `gate-rom-recompile` pass rate (of tested) | **21/32 (66%)** |
 | Live `fn64-render-wgpu` VI/playable | **3** |
 
 ### Cold Discovery Blocker Breakdown
 
 | Blocker Class | Titles |
 |---|---|
-| `Fail (OutsideAllMappings)` | 6 |
+| `Fail (OutsideAllMappings)` | 7 |
 | `Timeout (90s debug)` | 3 |
-| `Fail (InvalidResidentSplit)` | 2 |
 | `Fail (NoUniqueAdmittedTable)` | 1 |
 
 ## Flagship Showcase
@@ -41,7 +40,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NW2E` | WCW/nWo Revenge | AKI / `F3DEX2` | None | Pass | 3D Attract | Live VI | Retail USA exception-image capture pending (Starrcade v1.01 ran 132 VI frames cleanly) |
 | `NW4E` | WWF No Mercy | AKI / `F3DEX2` | None | Pass | Blocked | Untested | FlashRAM declaration lifecycle rerun pending |
 | `NTEA` | 1080 Snowboarding | Nintendo EAD / `F3DEX` | None | Pass | Untested | Untested | Passes gate-rom-recompile cold; clean first-party non-AKI boot target. |
-| `NWRE` | Wave Race 64 | Nintendo EAD / `Fast3D` | Decomp WIP (lloyd/waverace64 (early decomp)) | Fail (InvalidResidentSplit) | Blocked | Untested | InvalidResidentSplit when building generation topology |
+| `NWRE` | Wave Race 64 | Nintendo EAD / `Fast3D` | Decomp WIP (lloyd/waverace64 (early decomp)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings: 9 unmapped ordinary RDRAM targets (0x801dd85c..0x801eb180) after resident-topology fix |
 | `CFZE` | F-Zero X | Nintendo EAD / `F3DEX2` | Decomp WIP (blazpl/fzerox (decomp WIP)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8040xxxx (Expansion Pak / 64DD high-RAM region) |
 | `NGUE` | Sin and Punishment | Treasure / `F3DEX2` | None | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x84001064 (KSEG0-aliased RSP IMEM) |
 | `NDYE` | Diddy Kong Racing | Rare / `F3DEX` | Decomp WIP (DavidSM64/Diddy-Kong-Racing (high-progress decomp)) | Timeout (90s debug) | Untested | Untested | Exceeded 90s debug-profile gate-rom-recompile timeout (needs --release rerun) |
@@ -70,7 +69,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NFUE` | Conker's Bad Fur Day | Rare / `F3DEX2` | Decomp WIP (mkst/conker (decomp WIP)) | Pass | Untested | Untested | Passes gate-rom-recompile cold with zero config! Huge demand (note custom Rare uCode at runtime). |
 | `NDOE` | Donkey Kong 64 | Rare / `F3DEX2` | Decomp WIP (dk64 decomp) | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x805fb300 (Expansion Pak high-RAM overlay) |
 | `NHVE` | Hybrid Heaven | Konami / `F3DEX2` | None | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8012xxxx-0x8013xxxx (unrecovered Konami overlays) |
-| `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Fail (InvalidResidentSplit) | Blocked | Untested | InvalidResidentSplit when building generation topology |
+| `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Pass | Untested | Untested | Passes gate-rom-recompile cold (28 banks, 74,968 blocks, zero unsupported; exceeds 60s default sweep timeout). |
 
 ## Ecosystem Benchmarks (External Recomp/Decomp Exists)
 

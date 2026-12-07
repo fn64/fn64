@@ -447,6 +447,78 @@
         (rom, pack, recipes)
     }
 
+    #[test]
+    fn resident_split_uses_only_overlays_that_displace_resident_bytes() {
+        let overlay = |name, source, load_start, bss_end| DenseAotGenerationInput {
+            name,
+            source_rom_start: source,
+            source_rom_end: source + 0x10,
+            load_start,
+            text_start: load_start,
+            text_end: load_start + 0x10,
+            data_start: load_start + 0x10,
+            data_end: load_start + 0x10,
+            bss_start: load_start + 0x10,
+            bss_end,
+        };
+        let below = overlay("below", 0x3000, BOOT - 0x20, BOOT);
+        let above = overlay("above", 0x3020, BOOT + 0x2000, BOOT + 0x2010);
+        let (rom, pack, recipes) = fixture_with_overlays(&[below.clone(), above.clone()]);
+        let analysis = build_generation_geometry_analysis_v1(
+            &rom,
+            &pack,
+            "boot",
+            RESIDENT_ID_DOMAIN,
+            &recipes,
+            GenerationGeometryStateSpaceLimits::default(),
+        )
+        .unwrap();
+        let topology = analysis.topology();
+        assert_eq!(topology.immutable_prefix.va_end, BOOT + 0x2000);
+        assert!(topology
+            .generations
+            .iter()
+            .all(|generation| { generation.role == CatalogGenerationRoleV1::Overlay }));
+        assert!(analysis
+            .state_space()
+            .states
+            .iter()
+            .any(|state| state.active_segments.is_empty()));
+        assert!(analysis.pcs_may_coexist_by_geometry_v1("boot", BOOT, "above", BOOT + 0x2000));
+        crate::runtime_generation_catalog::build_backed_dense_generation_catalog_v1(
+            &rom, &pack, topology,
+        )
+        .unwrap();
+
+        // Disjoint loads must not extend an intersecting load's resident tail.
+        let middle = overlay("middle", 0x3030, OVERLAY, OVERLAY + 0x20);
+        let (rom, pack, recipes) = fixture_with_overlays(&[below, middle, above]);
+        let topology =
+            build_generation_topology_v1(&rom, &pack, "boot", RESIDENT_ID_DOMAIN, &recipes).unwrap();
+        assert_eq!(topology.immutable_prefix.va_end, OVERLAY);
+        let tail = &topology.generations[0];
+        assert_eq!(tail.role, CatalogGenerationRoleV1::ResidentTail);
+        assert_eq!(
+            (tail.image_start, tail.image_end),
+            (OVERLAY, OVERLAY + 0x20)
+        );
+        assert_eq!(tail.invalidation_end, OVERLAY + 0x20);
+
+        // A write that starts below the boot image can still displace its head.
+        let crossing = overlay("crossing", 0x3000, BOOT - 0x10, BOOT + 0x10);
+        let (rom, pack, recipes) = fixture_with_overlays(&[crossing]);
+        let topology =
+            build_generation_topology_v1(&rom, &pack, "boot", RESIDENT_ID_DOMAIN, &recipes).unwrap();
+        assert_eq!(topology.immutable_prefix.va_end, BOOT);
+        let tail = &topology.generations[0];
+        assert_eq!((tail.image_start, tail.image_end), (BOOT, BOOT + 0x10));
+        assert_eq!(tail.invalidation_start, BOOT);
+        crate::runtime_generation_catalog::build_backed_dense_generation_catalog_v1(
+            &rom, &pack, &topology,
+        )
+        .unwrap();
+    }
+
     /// The measured WCW/nWo Revenge and WCW vs nWo World Tour geometry (M1b
     /// two-overlay swap pair): both overlay images load at ONE VA inside the
     /// resident bank, and their invalidation union stops SHORT of
@@ -533,23 +605,8 @@
         .unwrap();
     }
 
-    /// Fail-closed: when overlays stop writing at or before the split there is
-    /// no contended resident byte at all, so there is no resident-tail
-    /// generation to compose. `EmptyResidentTail` rejects that precisely,
-    /// instead of emitting a zero-length generation the runtime would refuse
-    /// as `InvalidRange`.
-    ///
-    /// A well-formed recipe cannot reach it -- `build_dense_aot_pack_v1`
-    /// already enforces `bss_end >= bss_start >= data_end > load_start`, so the
-    /// union always exceeds the minimum `load_start` that becomes the split.
-    /// That is precisely why the guard is asserted here rather than through a
-    /// fixture: it is the defensive floor that keeps the clamp from ever
-    /// silently producing an empty image if those upstream relations are later
-    /// loosened. This test pins that a recipe set which WOULD trip it is
-    /// unconstructible, so the guard's unreachability is a checked property
-    /// rather than an assumption.
     #[test]
-    fn an_empty_resident_tail_is_unconstructible_from_well_formed_recipes() {
+    fn overlay_invalidation_end_must_cover_its_image() {
         let (rom, _, _) = fixture();
         // bss_end below load_start is exactly the shape that would clamp the
         // tail to nothing, and the dense pack refuses to build it at all.
@@ -571,10 +628,8 @@
         .is_err());
     }
 
-    /// The clauses that survive: a split outside the resident bank is still a
-    /// blanket rejection, because it describes no split of that bank at all.
     #[test]
-    fn a_split_outside_the_resident_bank_is_still_rejected() {
+    fn a_moved_recipe_cannot_override_the_dense_pack() {
         let (rom, pack, recipes) = fixture();
         for (load_start, label) in [
             (BOOT, "at the resident start"),
@@ -586,10 +641,31 @@
             }
             assert_eq!(
                 build_generation_topology_v1(&rom, &pack, "boot", RESIDENT_ID_DOMAIN, &moved),
-                Err(GenerationTopologyError::InvalidResidentSplit),
+                Err(GenerationTopologyError::OverlayRecipeMismatch { index: 0 }),
                 "a split {label} must not compose"
             );
         }
+    }
+
+    #[test]
+    fn resident_split_refuses_physical_overlap_through_a_different_kseg_alias() {
+        let alias = BOOT + 0x2000_0000;
+        let (rom, pack, recipes) = fixture_with_overlays(&[DenseAotGenerationInput {
+            name: "overlay_alias",
+            source_rom_start: 0x3000,
+            source_rom_end: 0x3010,
+            load_start: alias,
+            text_start: alias,
+            text_end: alias + 0x10,
+            data_start: alias + 0x10,
+            data_end: alias + 0x10,
+            bss_start: alias + 0x10,
+            bss_end: alias + 0x10,
+        }]);
+        assert_eq!(
+            build_generation_topology_v1(&rom, &pack, "boot", RESIDENT_ID_DOMAIN, &recipes),
+            Err(GenerationTopologyError::ResidentAliasConflict { index: 0 }),
+        );
     }
 
     #[test]

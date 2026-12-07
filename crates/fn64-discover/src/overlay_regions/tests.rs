@@ -436,6 +436,67 @@
     }
 
     #[test]
+    fn two_independently_admitted_descriptor_arrays_compose_disjoint_recipes() {
+        let mut rom = RomBuilder::new(0x2_0000);
+        let mut expected = Vec::new();
+        let tables = [
+            (0x2000, 0x8000, 0x8010_0000),
+            (0x3000, 0x1_0000, 0x8020_0000),
+        ]
+        .into_iter()
+        .map(|(offset, source, dest)| {
+            let records = (0..2)
+                .map(|index| {
+                    let start = source + index * 0x2000;
+                    let end = start + 0x1000;
+                    let load = dest + index * 0x2000;
+                    let data_start = load + 0x800;
+                    let data_end = load + 0x1000;
+                    let bss_end = load + 0x1200;
+                    let fields = [
+                        start, end, load, load, data_start, data_start, data_end, data_end, bss_end,
+                    ];
+                    for (field, word) in fields.into_iter().enumerate() {
+                        rom.put_u32(offset + index * 0x24 + field as u32 * 4, word);
+                    }
+                    rom.plant_admissible_region(start, 0x1000, load);
+                    expected.push((start, end, load, bss_end));
+                    CandidateRecord {
+                        rom_start: start,
+                        rom_end: end,
+                        vram_dest: load,
+                    }
+                })
+                .collect();
+            CandidateTable {
+                table_rom_offset: offset,
+                record_stride: 0x24,
+                field_rom_start: 0,
+                field_rom_end: 4,
+                field_vram_dest: 8,
+                destination_field: DestinationFieldSemantics::Start,
+                records,
+            }
+        })
+        .collect();
+        let recovery = admit_overlay_region_tables(
+            &rom.bytes,
+            &SearchConfig::aki_family(),
+            &DeltaVoteConfig::default(),
+            2,
+            tables,
+        );
+        assert_eq!(recovery.admissions.iter().filter(|a| a.admitted).count(), 2);
+        let recipes =
+            crate::overlay_recipe::admitted_overlay_load_recipes_v1(&rom.bytes, &recovery).unwrap();
+        let actual: Vec<_> = recipes
+            .iter()
+            .map(|r| (r.rom_start, r.rom_end, r.load_start, r.bss_end))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn exclusive_end_destination_fields_are_normalized_before_admission() {
         let mut rom = RomBuilder::new(0x40_000);
         let table_off = 0x2000u32;

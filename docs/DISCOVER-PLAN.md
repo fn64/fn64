@@ -1432,10 +1432,14 @@ measurement is not verifier-owned authority.
 
 The reusable `generation_topology` substrate now derives the catalog-shaped
 geometry needed to replace VA fanout: a ROM-bound immutable boot prefix,
-displaced resident-tail generation, and every exact overlay image and
-invalidation interval. Dense-manifest and independently admitted recipe fields
-must agree exactly. From the initially resident tail it enumerates, under an
-explicit state cap, every canonical segment arrangement permitted by applying
+an optional displaced resident-tail generation, and every exact overlay image
+and invalidation interval. Dense-manifest and independently admitted recipe
+fields must agree exactly. Only overlay write ranges that intersect the boot
+image contribute to the resident split. A write that enters from below can
+leave an empty prefix, and disjoint writes leave the whole boot image in the
+prefix with no resident-tail generation. A physical overlap through another
+KSEG alias remains an explicit refusal. From the resident layout it enumerates,
+under an explicit state cap, every canonical segment arrangement permitted by applying
 the split/invalidate geometry. These are not runtime-reachable states: the
 runtime begins with no active segment, and activation requires modeled bytes,
 writes, and digest selection. The bank-qualified coexistence query is therefore
@@ -1445,6 +1449,53 @@ about execution. An overlapping address alone proves nothing. The serialized
 catalog's canonical-definition digest. This remains a topology substrate until
 composition binds its materialized banks, digests, and generation identities
 to that actual runtime catalog.
+
+The cold CPU recompile gate's admitted-layout check re-reads the descriptor
+fields and requires the corroborated delta to match each declared destination
+when several physical tables were admitted. Exact duplicates and strict
+subsets can describe one layout. The lowest descriptor offset is retained for
+equivalent records. Combining separate fragments requires disjoint ROM source
+intervals and complete, disjoint write intervals through BSS. Load-only
+records cannot establish the latter condition. Conflicting section extents or
+mixed parse-shape mismatches (where one admitted table parses as complete
+section recipes and another does not) retain `NoUniqueAdmittedTable` and cannot
+be flattened through the gate's load-only fallback.
+
+Re-measured on the local NTSC cartridge revisions listed in the compatibility
+tracker, Wave Race 64 (`NWRE`, revision 1) had two composed overlays starting
+at `0x802c5800`, above its resident end `0x80146800`. Mega Man 64 (`NM6E`,
+revision 0) had 27 composed overlays starting at `0x80225150`, above its
+resident end `0x80125c00`. Both tripped the old interior-split guard despite
+having no resident bytes in either overlay slot. Wave Race now reaches block
+emission and the compiled runner probe. The cold gate still reports nine
+unsupported ordinary RDRAM destinations between `0x801dd85c` and `0x801eb180`.
+Mega Man 64 passed `gate-rom-recompile` with zero unsupported destinations,
+28 compiled banks and 74,968 emitted blocks. That run required more time than
+the compatibility sweep's default 60-second per-ROM timeout.
+
+Ogre Battle 64 (`NOBE`, revision 1) retains `NoUniqueAdmittedTable`. The two
+admitted `0x28`-stride fragments at ROM `0x387ac` and `0x3889c` have four and
+thirteen source intervals with no shared records. Their exclusive-end fields
+do not supply complete section recipes. The second fragment contains
+delta-corroborated loaded ranges `[0x801f4050,0x801fda20)` and
+`[0x801f7100,0x8020a2f0)`, which overlap at distinct starts before accounting
+for any BSS. Disjoint ROM intervals cannot establish disjoint writes or select
+which image owns the overlap.
+
+Concrete unmapped CPU destinations can carry an Expansion Pak RDRAM, RSP DMEM,
+or RSP IMEM diagnostic in the cold recompile punch list. The diagnostic applies
+to the direct-mapped KSEG0 and KSEG1 aliases and preserves the existing
+`outside_all_mappings` receipt bucket and `unsupported` verdict. Expansion RAM
+needs proof of the loaded image. An RSP memory address identifies a hardware
+window and supplies no evidence of the bytes present at the CPU transfer.
+[VR4300 User's Manual, Memory Management System](https://n64dev.org/p/U10504EJ7V0UMJ1.pdf#page=137),
+[Programming Cautions 12, Capacity of the RDRAM](https://ultra64.ca/files/documentation/online-manuals/man-v5-1/caution/caution/index12.htm),
+[libultra rcp.h, SP Memory](https://ultra64.ca/files/documentation/online-manuals/man/header/rcp.htm).
+
+The cold gate reported nine Expansion Pak RDRAM destinations for F-Zero X
+(`CFZE`) and one for Donkey Kong 64 (`NDOE`, `0x805fb300`). Sin & Punishment
+(`NGUE`) reported one RSP IMEM destination at `0x84001064`. All three retained
+their unsupported verdicts.
 
 The first such binding is now implemented for exact direct transfers. Its
 move-only capability binds normalized-ROM, dense-manifest, topology, backed

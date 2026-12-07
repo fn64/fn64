@@ -22,10 +22,13 @@
 //! bank composition and reporting; it is not a recompilation input, and the
 //! absence of a `From` impl is the mechanism that keeps it out.
 
-use crate::overlay_regions::{CandidateTable, OverlayRecovery};
+use crate::overlay_regions::admitted_layout::{
+    reconcile_admitted_layouts, OverlayExtent, OverlayLayout,
+};
+use crate::overlay_regions::{CandidateTable, DestinationFieldSemantics, OverlayRecovery};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 pub const OVERLAY_LOAD_MAPPING_SCHEMA_V1: &str = "fn64.overlay-load-mapping.v1";
 
@@ -324,6 +327,16 @@ pub fn parse_overlay_load_mappings_v1(
                 record: record_index,
             });
         }
+        let raw_dest = read(table.field_vram_dest)?;
+        let descriptor_start = match table.destination_field {
+            DestinationFieldSemantics::Start => Some(raw_dest),
+            DestinationFieldSemantics::ExclusiveEnd => raw_dest.checked_sub(rom_end - rom_start),
+        };
+        if descriptor_start != Some(candidate.vram_dest) {
+            return Err(OverlayLoadMappingError::SourceFieldsChanged {
+                record: record_index,
+            });
+        }
 
         // An allocation extent, when the record's own words prove one.
         //
@@ -375,26 +388,31 @@ pub fn parse_overlay_load_mappings_v1(
     Ok(mappings)
 }
 
-/// Recover load-only mappings from the single admitted physical table.
-///
-/// Competing admissions stay an explicit failure here exactly as they are for
-/// recipes: a weaker product must not also be a laxer one about which table it
-/// describes.
+/// Recover load-only mappings from one admitted layout. Multiple equivalent
+/// or subsumed tables may prove that layout. The missing upper bound on writes
+/// prevents inferring that independent layouts can safely be combined.
 pub fn admitted_overlay_load_mappings_v1(
     rom_bytes: &[u8],
     recovery: &OverlayRecovery,
 ) -> Result<Vec<OverlayLoadMappingV1>, OverlayLoadMappingError> {
-    let admitted = recovery
-        .admissions
-        .iter()
-        .filter(|admission| admission.admitted)
-        .collect::<Vec<_>>();
-    let [admission] = admitted.as_slice() else {
-        return Err(OverlayLoadMappingError::NoUniqueAdmittedTable {
-            admitted: admitted.len(),
-        });
-    };
-    parse_overlay_load_mappings_v1(rom_bytes, &admission.table)
+    reconcile_admitted_layouts(
+        rom_bytes,
+        recovery,
+        parse_overlay_load_mappings_v1,
+        |mapping| {
+            Some((
+                mapping.descriptor_rom_offset,
+                OverlayLayout {
+                    rom: mapping.rom_start..mapping.rom_end,
+                    load_start: mapping.load_start?,
+                    extent: OverlayExtent::LoadOnly {
+                        allocation_end: mapping.allocation_end,
+                    },
+                },
+            ))
+        },
+        |admitted| OverlayLoadMappingError::NoUniqueAdmittedTable { admitted },
+    )
 }
 
 #[cfg(test)]

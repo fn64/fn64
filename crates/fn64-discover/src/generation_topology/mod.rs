@@ -6,6 +6,7 @@ use crate::dense_aot_pack::{
     build_dense_aot_pack_v1, DenseAotGenerationInput, DenseAotGenerationV1, DenseAotPackV1,
     DENSE_AOT_PACK_SCHEMA_V1,
 };
+use crate::hardware_address::direct_mapped_physical_span;
 use crate::overlay_recipe::{OverlayLoadRecipeV1, OVERLAY_RECIPE_SCHEMA_V1};
 use crate::NormalizedRom;
 use fn64_cpu_runtime::{
@@ -284,12 +285,7 @@ pub enum GenerationTopologyError {
     DuplicateGenerationId { generation_id: u64 },
     InvalidDigest { field: &'static str },
     InvalidResidentSplit,
-    /// The split and the overlay invalidation union leave no contended
-    /// resident bytes, so there is no resident-tail generation to compose.
-    EmptyResidentTail {
-        split: u32,
-        tail_image_end: u32,
-    },
+    ResidentAliasConflict { index: usize },
     ResidentTailOutsideRom,
     OverlayRecipeMismatch { index: usize },
     StateLimitExceeded { states: usize, limit: usize },
@@ -333,11 +329,11 @@ fn overlay_matches(generation: &DenseAotGenerationV1, recipe: &OverlayLoadRecipe
     // WHICH overlay this is.
     recipe.schema == OVERLAY_RECIPE_SCHEMA_V1
         && generation.source_rom_start == recipe.rom_start
-        && generation.source_rom_end
-            == recipe.rom_start + crate::overlay_recipe::generation_source_span(recipe)
         && generation.load_start == recipe.load_start
-        && generation.load_end
-            == recipe.load_start + crate::overlay_recipe::generation_source_span(recipe)
+        && generation.load_end == recipe.text_end
+        && generation.load_start < generation.load_end
+        && generation.source_rom_end.checked_sub(generation.source_rom_start)
+            == recipe.text_end.checked_sub(recipe.load_start)
         && generation.text_start == recipe.text_start
         && generation.text_end == recipe.text_end
         && generation.data_start == recipe.data_start
@@ -422,102 +418,30 @@ pub fn build_generation_topology_v1(
     if !valid_sha256(&resident.loaded_sha256) {
         return Err(GenerationTopologyError::InvalidDigest { field: "resident" });
     }
-    let split = recipes
-        .iter()
-        .map(|recipe| recipe.load_start)
-        .min()
-        .unwrap();
-    let invalidation_end = recipes.iter().map(|recipe| recipe.bss_end).max().unwrap();
-    if !split.is_multiple_of(4) || split <= resident.load_start || split >= resident.load_end {
-        return Err(GenerationTopologyError::InvalidResidentSplit);
-    }
-    // The resident tail is the part of the resident bank overlay activations
-    // actually contend for, so its image ends where the overlay invalidation
-    // union ends -- NOT unconditionally at `resident.load_end`.
-    //
-    // `resident.load_end` is not a discovered code extent: for every ROM this
-    // path admits it is `entry - ipl3_delta + BOOT_COPY_SIZE`, the fixed 1 MiB
-    // IPL3 boot copy (`banks/mod.rs`). Nothing makes a game's overlays reach
-    // that hardware constant. WM2000's do (union `0x80171a60` past a resident
-    // end of `0x80100400`), which is why requiring
-    // `invalidation_end >= resident.load_end` went unnoticed; the two-overlay
-    // swap-pair titles measured on 2026-08-03 do not:
-    //
-    //   WCW/nWo Revenge      resident [0x80000400,0x80100400)
-    //                        split 0x80090000, union end 0x800fafa0
-    //   WCW vs nWo World Tour resident [0x80000400,0x80100400)
-    //                        split 0x80090000, union end 0x800f8af0
-    //
-    // Both left a trailing resident span (21,600 and 30,992 bytes) that no
-    // overlay ever writes. That span is immutable executable territory, the
-    // same status as the pre-split prefix -- so folding it into the tail image
-    // was the actual error. Clamping is what keeps the runtime's own
-    // `invalidation >= image` invariant true by construction
-    // (`PrecompiledGeneration::new`, which rejects
-    // `InvalidationDoesNotContainImage`) instead of by luck of geometry.
-    //
-    // Widening is fail-closed: the clamp only ever SHRINKS the tail image, so
-    // no byte becomes owned by the resident tail that the old rule did not
-    // already give it, and a geometry with no contended tail at all is still
-    // rejected below.
-    let tail_image_end = resident.load_end.min(invalidation_end);
-    // A split at or past where overlays stop writing leaves an empty tail: the
-    // resident bank and the overlays never contend for a single byte, so there
-    // is no generation to compose. Reject it precisely rather than emitting a
-    // zero-length generation the runtime would refuse as `InvalidRange`.
-    if tail_image_end <= split {
-        return Err(GenerationTopologyError::EmptyResidentTail {
-            split,
-            tail_image_end,
-        });
-    }
-    let tail_rom_start = resident
-        .source_rom_start
-        .checked_add(split - resident.load_start)
-        .ok_or(GenerationTopologyError::ResidentTailOutsideRom)?;
-    let tail_rom_end = tail_rom_start
-        .checked_add(tail_image_end - split)
-        .ok_or(GenerationTopologyError::ResidentTailOutsideRom)?;
-    if tail_rom_end > resident.source_rom_end {
-        return Err(GenerationTopologyError::ResidentTailOutsideRom);
-    }
-    let tail_bytes = rom
-        .bytes
-        .get(tail_rom_start as usize..tail_rom_end as usize)
-        .ok_or(GenerationTopologyError::ResidentTailOutsideRom)?;
-    if tail_bytes.len() != (tail_image_end - split) as usize {
-        return Err(GenerationTopologyError::ResidentTailOutsideRom);
-    }
-    let tail_digest: [u8; 32] = Sha256::digest(tail_bytes).into();
-    let tail_sha256 = tail_digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let mut generations = vec![CatalogGenerationGeometryV1 {
-        role: CatalogGenerationRoleV1::ResidentTail,
-        name: format!("{resident_bank}:resident_tail"),
-        materialized_bank: resident_bank.to_owned(),
-        generation_id: resident_tail_generation_id_v1(
-            resident_tail_identity_domain,
-            &rom.sha256,
-            split,
-            tail_image_end,
-            split,
-            invalidation_end,
-            tail_digest,
-        ),
-        image_start: split,
-        image_end: tail_image_end,
-        invalidation_start: split,
-        invalidation_end,
-        image_sha256: tail_sha256,
-    }];
+    let resident_physical = direct_mapped_physical_span(resident.load_start, resident.load_end)
+        .ok_or(GenerationTopologyError::InvalidResidentSplit)?;
+    let mut split = resident.load_end;
+    let mut invalidation_end = resident.load_start;
+    let mut generations = Vec::with_capacity(overlays.len() + 1);
     for (index, (generation, recipe)) in overlays.iter().zip(recipes).enumerate() {
         if !overlay_matches(generation, recipe) {
             return Err(GenerationTopologyError::OverlayRecipeMismatch { index });
         }
         if !valid_sha256(&generation.loaded_sha256) {
             return Err(GenerationTopologyError::InvalidDigest { field: "overlay" });
+        }
+        let overlay_physical = direct_mapped_physical_span(recipe.load_start, recipe.bss_end)
+            .ok_or(GenerationTopologyError::InvalidResidentSplit)?;
+        if overlay_physical.start < resident_physical.end
+            && resident_physical.start < overlay_physical.end
+        {
+            // The topology represents one resident VA interval. A second alias
+            // of its physical bytes would need explicit alias-aware ownership.
+            if recipe.load_start >= resident.load_end || recipe.bss_end <= resident.load_start {
+                return Err(GenerationTopologyError::ResidentAliasConflict { index });
+            }
+            split = split.min(recipe.load_start.max(resident.load_start));
+            invalidation_end = invalidation_end.max(recipe.bss_end);
         }
         generations.push(CatalogGenerationGeometryV1 {
             role: CatalogGenerationRoleV1::Overlay,
@@ -529,6 +453,43 @@ pub fn build_generation_topology_v1(
             invalidation_start: generation.load_start,
             invalidation_end: generation.bss_end,
             image_sha256: generation.loaded_sha256.clone(),
+        });
+    }
+    // Only writes intersecting the resident image contribute to its tail.
+    // A disjoint slot cannot extend that tail or require an empty generation.
+    if split < resident.load_end {
+        let tail_image_end = resident.load_end.min(invalidation_end);
+        let tail_rom_start = resident
+            .source_rom_start
+            .checked_add(split - resident.load_start)
+            .ok_or(GenerationTopologyError::ResidentTailOutsideRom)?;
+        let tail_rom_end = tail_rom_start
+            .checked_add(tail_image_end - split)
+            .filter(|end| *end <= resident.source_rom_end)
+            .ok_or(GenerationTopologyError::ResidentTailOutsideRom)?;
+        let tail_bytes = rom
+            .bytes
+            .get(tail_rom_start as usize..tail_rom_end as usize)
+            .ok_or(GenerationTopologyError::ResidentTailOutsideRom)?;
+        let digest = Sha256::digest(tail_bytes);
+        generations.push(CatalogGenerationGeometryV1 {
+            role: CatalogGenerationRoleV1::ResidentTail,
+            name: format!("{resident_bank}:resident_tail"),
+            materialized_bank: resident_bank.to_owned(),
+            generation_id: resident_tail_generation_id_v1(
+                resident_tail_identity_domain,
+                &rom.sha256,
+                split,
+                tail_image_end,
+                split,
+                invalidation_end,
+                digest.into(),
+            ),
+            image_start: split,
+            image_end: tail_image_end,
+            invalidation_start: split,
+            invalidation_end,
+            image_sha256: format!("{digest:x}"),
         });
     }
     let mut expected_inputs = vec![DenseAotGenerationInput {
@@ -624,24 +585,23 @@ fn activate(
     }
 }
 
-/// Enumerate geometry-possible interval states from a hypothetical resident
-/// tail. This mirrors split/invalidate geometry but does not prove the runtime
-/// starts in, or can transition to, any state.
+/// Enumerate geometry-possible interval states from the resident layout
+/// before overlays activate. Geometry alone does not prove runtime reachability.
 fn enumerate_geometry_states_v1(
     topology: &GenerationTopologyV1,
     limits: GenerationGeometryStateSpaceLimits,
 ) -> Result<GenerationGeometryStateSpaceV1, GenerationTopologyError> {
-    let resident = topology
-        .generations
-        .iter()
-        .find(|generation| generation.role == CatalogGenerationRoleV1::ResidentTail)
-        .ok_or(GenerationTopologyError::NoResidentGeneration)?;
     let initial = CatalogGeometryStateV1 {
-        active_segments: vec![CatalogActiveSegmentV1 {
-            start: resident.image_start,
-            end: resident.image_end,
-            generation_id: resident.generation_id,
-        }],
+        active_segments: topology
+            .generations
+            .iter()
+            .filter(|generation| generation.role == CatalogGenerationRoleV1::ResidentTail)
+            .map(|generation| CatalogActiveSegmentV1 {
+                start: generation.image_start,
+                end: generation.image_end,
+                generation_id: generation.generation_id,
+            })
+            .collect(),
     };
     if limits.max_states == 0 {
         return Err(GenerationTopologyError::StateLimitExceeded {

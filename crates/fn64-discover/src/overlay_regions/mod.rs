@@ -91,6 +91,8 @@ use crate::loaders::{Physical, RomOffset};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod admitted_layout;
+
 /// Bounds and predicates the family search validates each record against.
 /// Every field is part of the reported result's meaning; a gate must print
 /// the configuration it searched with.
@@ -483,9 +485,9 @@ fn canonicalize(mut raw: Vec<CandidateTable>) -> Vec<CandidateTable> {
 ///
 /// [`canonicalize`] cannot see them, because it collapses only exact geometry
 /// matches and a subset is not a match. Left standing they inflate the
-/// admitted-table count, and `admitted_overlay_load_recipes_v1` then refuses
-/// the ROM for having no unique table -- Bottom of the 9th admits four tables
-/// at strides 0x10/0x20/0x30/0x40 that are all the one array at 0x48038.
+/// admitted-table count and leave repeated records for consumers to reconcile.
+/// Bottom of the 9th admits four tables at strides 0x10/0x20/0x30/0x40 that
+/// are all the one array at 0x48038.
 ///
 /// Subset alone is not enough to drop a table: two genuinely different arrays
 /// can nest when a game loads a subset of its overlays through a second,

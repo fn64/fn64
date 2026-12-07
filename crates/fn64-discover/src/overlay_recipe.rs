@@ -8,7 +8,10 @@
 //! agree. A malformed or ambiguous table fails loudly; it never degrades to a
 //! simple linear mapping.
 
-use crate::overlay_regions::{CandidateTable, OverlayRecovery};
+use crate::overlay_regions::admitted_layout::{
+    reconcile_admitted_layouts, OverlayExtent, OverlayLayout,
+};
+use crate::overlay_regions::{CandidateTable, DestinationFieldSemantics, OverlayRecovery};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -116,6 +119,12 @@ pub fn parse_overlay_load_recipes_v1(
     rom_bytes: &[u8],
     table: &CandidateTable,
 ) -> Result<Vec<OverlayLoadRecipeV1>, OverlayRecipeError> {
+    if table.record_stride < 9 * 4
+        || table.field_rom_start.checked_add(4) != Some(table.field_rom_end)
+        || table.field_rom_start.checked_add(8) != Some(table.field_vram_dest)
+    {
+        return Err(OverlayRecipeError::InvalidRangeRelations { record: 0 });
+    }
     let mut recipes = Vec::with_capacity(table.records.len());
     for (record_index, candidate) in table.records.iter().enumerate() {
         let record_delta = u32::try_from(record_index)
@@ -145,8 +154,9 @@ pub fn parse_overlay_load_recipes_v1(
         }
         let [rom_start, rom_end, load_start, text_start, text_end, data_start, data_end, bss_start, bss_end] =
             fields;
-        if (rom_start, rom_end, load_start)
-            != (candidate.rom_start, candidate.rom_end, candidate.vram_dest)
+        if table.destination_field != DestinationFieldSemantics::Start
+            || (rom_start, rom_end, load_start)
+                != (candidate.rom_start, candidate.rom_end, candidate.vram_dest)
         {
             return Err(OverlayRecipeError::SourceFieldsChanged {
                 record: record_index,
@@ -224,29 +234,38 @@ pub fn parse_overlay_load_recipes_v1(
     Ok(recipes)
 }
 
-/// Recover recipes only from the single admitted physical table. Competing
-/// admissions remain an explicit closure failure.
+/// Recover recipes from one admitted layout. Multiple tables can describe
+/// the same records or a layout with independently proven, disjoint writes.
 pub fn admitted_overlay_load_recipes_v1(
     rom_bytes: &[u8],
     recovery: &OverlayRecovery,
 ) -> Result<Vec<OverlayLoadRecipeV1>, OverlayRecipeError> {
-    let admitted = recovery
-        .admissions
-        .iter()
-        .filter(|admission| admission.admitted)
-        .collect::<Vec<_>>();
-    let [admission] = admitted.as_slice() else {
-        return Err(OverlayRecipeError::NoUniqueAdmittedTable {
-            admitted: admitted.len(),
-        });
-    };
-    parse_overlay_load_recipes_v1(rom_bytes, &admission.table)
+    reconcile_admitted_layouts(
+        rom_bytes,
+        recovery,
+        parse_overlay_load_recipes_v1,
+        |recipe| {
+            Some((
+                recipe.descriptor_rom_offset,
+                OverlayLayout {
+                    rom: recipe.rom_start..recipe.rom_end,
+                    load_start: recipe.load_start,
+                    extent: OverlayExtent::Sections {
+                        text_end: recipe.text_end,
+                        data_end: recipe.data_end,
+                        bss_end: recipe.bss_end,
+                    },
+                },
+            ))
+        },
+        |admitted| OverlayRecipeError::NoUniqueAdmittedTable { admitted },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overlay_regions::CandidateRecord;
+    use crate::overlay_regions::{CandidateRecord, SearchConfig, TableAdmission};
 
     fn put(words: &mut [u8], offset: usize, value: u32) {
         words[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
@@ -326,5 +345,110 @@ mod tests {
             parse_overlay_load_recipes_v1(&rom, &table),
             Err(OverlayRecipeError::LoadedExtentMismatch { record: 0 })
         );
+    }
+
+    #[test]
+    fn admitted_layout_requires_equivalent_records_or_disjoint_complete_footprints() {
+        let mut rom = vec![0u8; 0x3000];
+        let mut table = |offset: u32, entries: &[(u32, u32, u32)]| {
+            let records = entries
+                .iter()
+                .enumerate()
+                .map(|(index, &(source, load, bss_end))| {
+                    let words = [
+                        source,
+                        source + 0x40,
+                        load,
+                        load,
+                        load + 0x20,
+                        load + 0x20,
+                        load + 0x40,
+                        load + 0x40,
+                        bss_end,
+                    ];
+                    for (field, value) in words.into_iter().enumerate() {
+                        put(&mut rom, offset as usize + index * 0x24 + field * 4, value);
+                    }
+                    CandidateRecord {
+                        rom_start: source,
+                        rom_end: source + 0x40,
+                        vram_dest: load,
+                    }
+                })
+                .collect();
+            CandidateTable {
+                table_rom_offset: offset,
+                record_stride: 0x24,
+                field_rom_start: 0,
+                field_rom_end: 4,
+                field_vram_dest: 8,
+                destination_field: DestinationFieldSemantics::Start,
+                records,
+            }
+        };
+        let a = (0x2000, 0x8004_0000, 0x8004_0100);
+        let b = (0x2040, 0x8004_0100, 0x8004_0200);
+        let shared_slot = (0x2080, a.1, a.2);
+        let left = table(0x100, &[a]);
+        let alias = table(0x200, &[a]);
+        let disjoint = table(0x300, &[b]);
+        let superset = table(0x400, &[shared_slot, a]);
+        let different_bss = table(0x500, &[(a.0, a.1, a.2 + 4)]);
+        let overlapping_bss = table(0x600, &[(b.0, b.1 - 4, b.2)]);
+        let recovery = |tables: Vec<CandidateTable>| OverlayRecovery {
+            config: SearchConfig::aki_family(),
+            delta_config: Default::default(),
+            min_mapped_regions: 1,
+            candidate_tables: tables.clone(),
+            admissions: tables
+                .into_iter()
+                .map(|table| TableAdmission {
+                    mapped_regions: table.records.len() as u32,
+                    region_deltas: table
+                        .records
+                        .iter()
+                        .map(|record| {
+                            Some((
+                                record.vram_dest.wrapping_sub(record.rom_start),
+                                record.vram_dest,
+                            ))
+                        })
+                        .collect(),
+                    table,
+                    admitted: true,
+                })
+                .collect(),
+        };
+
+        for (right, expected_sources) in [
+            (alias, vec![a.0]),
+            (superset, vec![a.0, shared_slot.0]),
+            (disjoint, vec![a.0, b.0]),
+        ] {
+            let parsed = admitted_overlay_load_recipes_v1(
+                &rom,
+                &recovery(vec![left.clone(), right.clone()]),
+            )
+            .unwrap();
+            assert_eq!(
+                parsed
+                    .iter()
+                    .map(|recipe| recipe.rom_start)
+                    .collect::<Vec<_>>(),
+                expected_sources
+            );
+            assert_eq!(parsed[0].descriptor_rom_offset, 0x100);
+            let reversed =
+                admitted_overlay_load_recipes_v1(&rom, &recovery(vec![right, left.clone()]))
+                    .unwrap();
+            assert_eq!(parsed, reversed);
+        }
+
+        for conflict in [different_bss, overlapping_bss] {
+            assert_eq!(
+                admitted_overlay_load_recipes_v1(&rom, &recovery(vec![left.clone(), conflict])),
+                Err(OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2 }),
+            );
+        }
     }
 }

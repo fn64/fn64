@@ -243,6 +243,7 @@ pub mod grade_nw4e_symbols;
 pub mod grade_nwxe_functions;
 pub mod grade_oot;
 pub mod grade_oot_functions;
+mod hardware_address;
 pub mod harvest;
 pub mod headered_raw_deflate;
 pub mod headless;

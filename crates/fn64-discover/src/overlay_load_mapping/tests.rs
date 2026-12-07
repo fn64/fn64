@@ -105,29 +105,72 @@ fn an_empty_or_reversed_rom_interval_is_refused() {
     );
 }
 
-/// Competing admissions stay a failure here exactly as they do for recipes.
 #[test]
-fn competing_admitted_tables_are_still_refused() {
-    let (rom, table) = load_only_rom();
+fn load_only_layout_accepts_aliases_but_refuses_unbounded_disjoint_writes() {
+    let (mut rom, table) = load_only_rom();
+    let mut left = table.clone();
+    left.records.truncate(1);
+    let mut right = table.clone();
+    right.table_rom_offset += table.record_stride;
+    right.records.remove(0);
+    let mut alias = left.clone();
+    alias.table_rom_offset = 0x180;
+    rom.copy_within(0x100..0x110, 0x180);
     let admission = |table: CandidateTable| crate::overlay_regions::TableAdmission {
-        region_deltas: vec![None; table.records.len()],
+        region_deltas: table
+            .records
+            .iter()
+            .map(|record| {
+                Some((
+                    record.vram_dest.wrapping_sub(record.rom_start),
+                    record.vram_dest,
+                ))
+            })
+            .collect(),
+        mapped_regions: table.records.len() as u32,
         table,
-        mapped_regions: 0,
         admitted: true,
     };
-    let recovery = crate::overlay_regions::OverlayRecovery {
+    let recovery = |tables: Vec<CandidateTable>| crate::overlay_regions::OverlayRecovery {
         config: crate::overlay_regions::SearchConfig::aki_family(),
         delta_config: crate::delta_vote::DeltaVoteConfig::default(),
         min_mapped_regions: 1,
-        candidate_tables: vec![table.clone()],
-        admissions: vec![admission(table.clone()), admission(table)],
+        candidate_tables: tables.clone(),
+        admissions: tables.into_iter().map(admission).collect(),
     };
 
-    let error = admitted_overlay_load_mappings_v1(&rom, &recovery).unwrap_err();
-
+    let equivalent = recovery(vec![alias, left.clone()]);
     assert_eq!(
-        error,
-        OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 }
+        admitted_overlay_load_mappings_v1(&rom, &equivalent).unwrap(),
+        parse_overlay_load_mappings_v1(&rom, &left).unwrap(),
+    );
+    let disjoint = recovery(vec![left, right]);
+    assert_eq!(
+        admitted_overlay_load_mappings_v1(&rom, &disjoint),
+        Err(OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 }),
+    );
+}
+
+#[test]
+fn load_only_exclusive_end_must_match_the_normalized_destination() {
+    let (mut rom, mut table) = load_only_rom();
+    table.destination_field = DestinationFieldSemantics::ExclusiveEnd;
+    for (index, record) in table.records.iter().enumerate() {
+        let field =
+            table.table_rom_offset + index as u32 * table.record_stride + table.field_vram_dest;
+        put(
+            &mut rom,
+            field as usize,
+            record.vram_dest + record.byte_len(),
+        );
+    }
+    let mappings = parse_overlay_load_mappings_v1(&rom, &table).unwrap();
+    assert_eq!(mappings[0].load_start, Some(table.records[0].vram_dest));
+
+    put(&mut rom, 0x108, table.records[0].vram_dest);
+    assert_eq!(
+        parse_overlay_load_mappings_v1(&rom, &table),
+        Err(OverlayLoadMappingError::SourceFieldsChanged { record: 0 }),
     );
 }
 

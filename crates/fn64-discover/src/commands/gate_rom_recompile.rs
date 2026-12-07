@@ -46,7 +46,8 @@ use fn64_discover::overlay_load_mapping::{
     admitted_overlay_load_mappings_v1, per_slot_invalidation_ranges, OverlayLoadMappingV1,
 };
 use fn64_discover::overlay_recipe::{
-    admitted_overlay_load_recipes_v1, OverlayLoadRecipeV1, OVERLAY_RECIPE_SCHEMA_V1,
+    admitted_overlay_load_recipes_v1, OverlayLoadRecipeV1, OverlayRecipeError,
+    OVERLAY_RECIPE_SCHEMA_V1,
 };
 use fn64_discover::overlay_regions::SearchConfig;
 use fn64_discover::runtime_generation_catalog::build_backed_dense_generation_catalog_v1;
@@ -318,7 +319,13 @@ fn run_impl() -> Result<(), String> {
     let unsupported: Vec<String> = classified_destinations(snapshots)
         .into_iter()
         .filter(|destination| destination.class() == DestinationClass::Unsupported)
-        .map(|destination| format!("{:#010x}:{:?}", destination.va, destination.reason))
+        .map(|destination| {
+            let mut item = format!("{:#010x}:{:?}", destination.va, destination.reason);
+            if let Some(domain) = destination.reason.unmapped_hardware_domain(destination.va) {
+                item.push_str(&format!("({domain:?})"));
+            }
+            item
+        })
         .collect();
     println!("unsupported_punch_list=[{}]", unsupported.join(", "));
 
@@ -446,6 +453,11 @@ fn compose_catalog_bound_overlay_snapshots(
     // `synthesize_flat_text_recipes` for what that costs and why it is sound.
     let recipes = match admitted_overlay_load_recipes_v1(rom_bytes, &recovery) {
         Ok(recipes) => recipes,
+        Err(error @ OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2.. }) => {
+            return Err(format!(
+                "recovering complete overlay load recipes: {error:?}"
+            ));
+        }
         Err(recipe_error) => {
             let mappings = admitted_overlay_load_mappings_v1(rom_bytes, &recovery).map_err(
                 |mapping_error| {

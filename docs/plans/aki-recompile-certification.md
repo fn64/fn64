@@ -126,7 +126,10 @@ old rule was not protecting an invariant, it was working around one. The
 clamp only ever shrinks the tail image, so no byte becomes tail-owned that
 the old rule did not already grant; the surviving clauses still reject a
 split outside the resident bank, and a degenerate empty tail now returns a
-precise `EmptyResidentTail` rather than the blanket error.
+precise `EmptyResidentTail` rather than the blanket error. *(2026-12-07
+correction: `generation_topology` was subsequently updated so overlays loaded
+strictly above the resident image omit the resident tail rather than tripping
+an interior-split rejection; see `docs/DISCOVER-PLAN.md`.)*
 
 ## What jessetbh's pipeline tells us about the answer keys
 
