@@ -129,7 +129,7 @@ def validate_manifest(manifest: dict) -> None:
         port["disposition"] == "accepted-port-input-retain-old-oracle",
         "port source disposition drift",
     )
-    require(port["commits_ahead_of_oracle"] == 9, "reviewed upstream delta count drift")
+    require(port["commits_ahead_of_oracle"] == 16, "reviewed upstream delta count drift")
 
     overlays = manifest["overlays"]
     require(overlays["default_id"].startswith("fn64:"), "default overlay id must be namespaced")
@@ -164,6 +164,12 @@ def validate_manifest(manifest: dict) -> None:
             require(item["license"] == "NOASSERTION", f"{item['path']}: missing license must be NOASSERTION")
         else:
             require(HEX64.fullmatch(item["license_sha256"]) is not None, f"{item['path']}: bad license digest")
+        if "port_license_sha256" in item:
+            require(item["license_path"] is not None, f"{item['path']}: port digest without license path")
+            require(HEX64.fullmatch(item["port_license_sha256"]) is not None, f"{item['path']}: bad port license digest")
+            require(item["port_revision"] != item["oracle_revision"], f"{item['path']}: port license differs at the same revision")
+            require(item["port_license_sha256"] != item["license_sha256"], f"{item['path']}: redundant port license digest")
+            require(item.get("note"), f"{item['path']}: port license change needs a review note")
 
     nested_paths: set[str] = set()
     for item in manifest["nested_submodules"]:
@@ -252,6 +258,9 @@ def validate_port_tree(manifest: dict, tree: Path) -> None:
     require(ahead == port["commits_ahead_of_oracle"], "port-source delta count mismatch")
     for item in manifest["submodules"]:
         require(tree_gitlink(tree, port["commit"], item["path"]) == item["port_revision"], f"{item['path']}: port gitlink mismatch")
+        if item["license_path"] is not None:
+            license_digest = item.get("port_license_sha256", item["license_sha256"])
+            require(sha256_file(tree / item["license_path"]) == license_digest, f"{item['path']}: port license digest mismatch")
 
 
 def render_document(manifest: dict) -> str:
@@ -271,6 +280,7 @@ def render_document(manifest: dict) -> str:
         f"- Reviewed: `{manifest['reviewed_on']}`.",
         f"- Executable oracle: [`{oracle['commit'][:7]}`]({manifest['repository']}/commit/{oracle['commit']}) (`{oracle['status']}`).",
         f"- Rust-port source: [`{port['commit'][:7]}`]({manifest['repository']}/commit/{port['commit']}) (`{port['status']}`).",
+        f"- Reviewed upstream delta: {port['commits_ahead_of_oracle']} commits ahead of the executable oracle.",
         f"- Disposition: `{port['disposition']}`.",
         "",
         port["reason"],
@@ -303,6 +313,13 @@ def render_document(manifest: dict) -> str:
             f"| `{item['path']}` | `{item['oracle_revision'][:7]}` | "
             f"`{item['port_revision'][:7]}` | `{item['license']}` | `{item['admission']}` |"
         )
+    for item in manifest["submodules"]:
+        if "port_license_sha256" in item:
+            lines.extend([
+                "",
+                f"The manifest pins separate oracle and port-source digests for `{item['license_path']}`.",
+                item["note"],
+            ])
     lines.extend([
         "",
         "`allowed` means admissible for the reviewed source closure, not proof that",

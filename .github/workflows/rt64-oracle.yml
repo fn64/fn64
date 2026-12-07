@@ -69,7 +69,7 @@ permissions:
 
 env:
   # The executable oracle pin from docs/rt64/RT64-PORT-AUTHORITY.md. This is NOT
-  # the port_source pin (5473732a); the two are both correct by design and
+  # the port_source pin (d9817c68); the two are both correct by design and
   # must not be reconciled. `fn64-render-rt64/build.rs` asserts that the
   # checkout's HEAD equals `oracle.commit` in docs/rt64/rt64-port-authority.json,
   # so a drift here fails the build loudly rather than silently comparing

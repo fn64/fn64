@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "reviewed_on": "2026-08-15",
+  "reviewed_on": "2026-12-07",
   "repository": "https://github.com/rt64/rt64",
   "oracle": {
     "commit": "f0728a2520d5aa735886240de3fee75cc805f6d6",
@@ -12,12 +12,12 @@
     "gitmodules_sha256": "74ea60dd0d82be7798fc5eab917dfc1251e4d30ae0a28ea1a55672b5bb680c84"
   },
   "port_source": {
-    "commit": "5473732a822a4423b5696e7cb18fecc425a59875",
+    "commit": "d9817c68ffd7328cd0af383af124971489366e18",
     "status": "reviewed-not-runtime-qualified",
-    "commits_ahead_of_oracle": 9,
-    "main_checked_on": "2026-08-15",
+    "commits_ahead_of_oracle": 16,
+    "main_checked_on": "2026-12-07",
     "disposition": "accepted-port-input-retain-old-oracle",
-    "reason": "The candidate contains merged TMEM/framebuffer synchronization and viewport-aware draw-region fixes plus an upstream Plume lifetime redesign. It is the intended semantic source for the Rust port, but it changes source-bound behavior and invalidates every retained native RT64 receipt. The old pin remains the executable oracle until the candidate-specific overlay removal, build, repeated Metal matrix, focused new fixtures, and private full-ROM exact-ten series pass."
+    "reason": "The candidate retains the #259 TMEM/framebuffer synchronization and #262 viewport-aware draw-region fixes and the upstream Plume lifetime redesign. The seven commits since 5473732a add the RDNA4 Vulkan fallback for D3D12 (#265), inverted or empty VI rejection (#264), the Metal inspector and PNG texture dumps with ImGui and ImPlot updates and shared shader header moves (#276), clearing the consumed texture dump directory result (b7ebbf4), RGBA16 fill-rectangle coverage encoding (#260), an extended GBI scissor-aspect override (#269), and configurable present wait with a Linux/NVIDIA automatic exception (#281). This delta changes two oracle-gated files, src/hle/rt64_state.cpp and src/hle/rt64_present_queue.cpp. Retained oracle receipts stay bound to f0728a25 and its existing overlays."
   },
   "overlays": {
     "default_id": "fn64:raster-shader-start-stop:v1+vi-region-rate:v1+ucode-generation-admission:v1+vi-gamma-dither:v1+vi-dither-filter:v1+vi-divot:v1+vi-silhouette-aa:v1+vi-retrace-cadence:v1+rdp-alpha-dither:v1+rdp-shared-fragment-noise:v1+s2dex-object-rect:v3",
@@ -132,16 +132,18 @@
     {
       "path": "src/contrib/imgui",
       "oracle_revision": "277ae93c41314ba5f4c7444f37c4319cdf07e8cf",
-      "port_revision": "277ae93c41314ba5f4c7444f37c4319cdf07e8cf",
+      "port_revision": "ed73ef4e84c9488256c5710de6ff1ebc2c9a8496",
       "license": "MIT",
       "license_path": "src/contrib/imgui/LICENSE.txt",
       "license_sha256": "0ebf8feb061536bdebd7c6a365b64808ae3479048b1c44113e19037680c5f2be",
-      "admission": "allowed"
+      "port_license_sha256": "173506a2d6f7fb67990d257fb2507f188690eca39060c39469ae7bef43aae2a3",
+      "admission": "allowed",
+      "note": "The port-source MIT notice extends Omar Cornut's copyright years from 2014–2024 to 2014–2026."
     },
     {
       "path": "src/contrib/implot",
       "oracle_revision": "f156599faefe316f7dd20fe6c783bf87c8bb6fd9",
-      "port_revision": "f156599faefe316f7dd20fe6c783bf87c8bb6fd9",
+      "port_revision": "09e2ba71766e25d88053a2173936c9d1043bae42",
       "license": "MIT",
       "license_path": "src/contrib/implot/LICENSE",
       "license_sha256": "38bd30c2111fe7e3d8fb86d8607491239659eff1df1b1004b9a8349e20a91967",
@@ -340,9 +342,11 @@
   ],
   "qualification_required_for_port_source": [
     "remove the old-pin Plume textual retain overlay; candidate Plume already owns those lifetimes",
-    "review and update the rt64_state.cpp full-file gate without weakening its exact replacement contexts",
+    "re-gate vi-retrace-cadence:v1 for src/hle/rt64_state.cpp and hfr-post-present-call:v1 for src/hle/rt64_present_queue.cpp at d9817c68 while preserving exact replacement contexts",
     "add focused #259 TMEM/TLUT/RGBA32 synchronization fixtures",
     "add focused #262 viewport/scissor draw-region fixtures",
+    "exercise #265 RDNA4 Vulkan fallback, #276 Metal inspector and PNG texture dumps, and b7ebbf4 texture dump result clearing on their applicable platforms",
+    "add focused fixtures for #264 inverted and empty VI, #260 RGBA16 fill coverage, #269 scissor aspect modes, and #281 present wait policy",
     "run every Metal platform case in 20 fresh processes because Plume synchronization, residency, and teardown changed",
     "rerun every additional source-pinned native feature gate",
     "run the private schema-v35 full-ROM exact-ten series",

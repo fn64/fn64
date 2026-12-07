@@ -203,8 +203,9 @@ Each milestone's exit gate (from `docs/RENDER-WGPU-PORT-PLAN.md`):
 
 **Findings:**
 
-- The dual-pin inventory schema fn64.rt64-port-inventory.v2 records 276 files across the included prefixes with per-file oracle/port digests, include edges, and non-exhaustive declaration/definition hints.
-- 6 files are modified between the oracle and accepted port-source commits; 270 are unchanged; 0 added or removed.
+- At integration, the dual-pin inventory schema fn64.rt64-port-inventory.v2 recorded 276 files with per-file oracle/port digests, include edges, and non-exhaustive declaration/definition hints. Compared with the oracle, 6 files were modified and 270 were unchanged.
+- The 2026-12-07 refresh with port source d9817c68 and executable oracle f0728a25 records 279 paths (43 modified, 231 unchanged, 3 port-only, 2 oracle-only). Moved shader headers retain oracle-path evidence while their src/shared/ replacements and rt64_tmem_decoder.h enter as not-started.
+- Pending d9817c68 re-assessment: 26 modified ported paths still cite oracle (f0728a25) hashes and 10 modified refused paths (incl. rt64_rdp_tmem.h, rt64_state.h, rt64_inspector.cpp) need updated refusal audits. rt64-shader-source-denominator.json remains pinned at 5473732a.
 - Every file carries a task_card with id/outcome/authority/owner_lane/recommended_profile/writable_paths/non_goals/baseline_command/exit_gate/evidence_state/claim_status.
 
 **Verification:**

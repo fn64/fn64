@@ -8,12 +8,13 @@ do not edit this report directly.
 
 ## Decision
 
-- Reviewed: `2026-08-15`.
+- Reviewed: `2026-12-07`.
 - Executable oracle: [`f0728a2`](https://github.com/rt64/rt64/commit/f0728a2520d5aa735886240de3fee75cc805f6d6) (`active-gated`).
-- Rust-port source: [`5473732`](https://github.com/rt64/rt64/commit/5473732a822a4423b5696e7cb18fecc425a59875) (`reviewed-not-runtime-qualified`).
+- Rust-port source: [`d9817c6`](https://github.com/rt64/rt64/commit/d9817c68ffd7328cd0af383af124971489366e18) (`reviewed-not-runtime-qualified`).
+- Reviewed upstream delta: 16 commits ahead of the executable oracle.
 - Disposition: `accepted-port-input-retain-old-oracle`.
 
-The candidate contains merged TMEM/framebuffer synchronization and viewport-aware draw-region fixes plus an upstream Plume lifetime redesign. It is the intended semantic source for the Rust port, but it changes source-bound behavior and invalidates every retained native RT64 receipt. The old pin remains the executable oracle until the candidate-specific overlay removal, build, repeated Metal matrix, focused new fixtures, and private full-ROM exact-ten series pass.
+The candidate retains the #259 TMEM/framebuffer synchronization and #262 viewport-aware draw-region fixes and the upstream Plume lifetime redesign. The seven commits since 5473732a add the RDNA4 Vulkan fallback for D3D12 (#265), inverted or empty VI rejection (#264), the Metal inspector and PNG texture dumps with ImGui and ImPlot updates and shared shader header moves (#276), clearing the consumed texture dump directory result (b7ebbf4), RGBA16 fill-rectangle coverage encoding (#260), an extended GBI scissor-aspect override (#269), and configurable present wait with a Linux/NVIDIA automatic exception (#281). This delta changes two oracle-gated files, src/hle/rt64_state.cpp and src/hle/rt64_present_queue.cpp. Retained oracle receipts stay bound to f0728a25 and its existing overlays.
 
 The port source is accepted design/behavior input, not an executable
 replacement for the source-bound RT64 receipts. Historical evidence remains
@@ -45,8 +46,8 @@ Default identity: `fn64:raster-shader-start-stop:v1+vi-region-rate:v1+ucode-gene
 | `src/contrib/dxc` | `cc15e71` | `cc15e71` | `NOASSERTION` | `blocked-windows` |
 | `src/contrib/hlslpp` | `6f5274c` | `6f5274c` | `MIT` | `allowed` |
 | `src/contrib/im3d` | `d039417` | `d039417` | `MIT` | `allowed` |
-| `src/contrib/imgui` | `277ae93` | `277ae93` | `MIT` | `allowed` |
-| `src/contrib/implot` | `f156599` | `f156599` | `MIT` | `allowed` |
+| `src/contrib/imgui` | `277ae93` | `ed73ef4` | `MIT` | `allowed` |
+| `src/contrib/implot` | `f156599` | `09e2ba7` | `MIT` | `allowed` |
 | `src/contrib/mupen64plus-core` | `860fac3` | `860fac3` | `GPL-2.0-only` | `excluded` |
 | `src/contrib/mupen64plus-win32-deps` | `de8111f` | `de8111f` | `Zlib` | `blocked-windows` |
 | `src/contrib/nativefiledialog-extended` | `17b6e8c` | `17b6e8c` | `Zlib` | `allowed` |
@@ -56,6 +57,9 @@ Default identity: `fn64:raster-shader-start-stop:v1+vi-region-rate:v1+ucode-gene
 | `src/contrib/stb` | `ae721c5` | `ae721c5` | `MIT OR Unlicense` | `allowed` |
 | `src/contrib/xxHash` | `1864a50` | `1864a50` | `BSD-2-Clause` | `allowed` |
 | `src/contrib/zstd` | `0ff651d` | `0ff651d` | `BSD-3-Clause` | `allowed` |
+
+The manifest pins separate oracle and port-source digests for `src/contrib/imgui/LICENSE.txt`.
+The port-source MIT notice extends Omar Cornut's copyright years from 2014–2024 to 2014–2026.
 
 `allowed` means admissible for the reviewed source closure, not proof that
 every platform links the component. `excluded` must remain outside the fn64
@@ -90,9 +94,11 @@ target. `blocked-windows` is an explicit distribution-certification blocker.
 ## Port-source qualification still required
 
 - [ ] remove the old-pin Plume textual retain overlay; candidate Plume already owns those lifetimes
-- [ ] review and update the rt64_state.cpp full-file gate without weakening its exact replacement contexts
+- [ ] re-gate vi-retrace-cadence:v1 for src/hle/rt64_state.cpp and hfr-post-present-call:v1 for src/hle/rt64_present_queue.cpp at d9817c68 while preserving exact replacement contexts
 - [ ] add focused #259 TMEM/TLUT/RGBA32 synchronization fixtures
 - [ ] add focused #262 viewport/scissor draw-region fixtures
+- [ ] exercise #265 RDNA4 Vulkan fallback, #276 Metal inspector and PNG texture dumps, and b7ebbf4 texture dump result clearing on their applicable platforms
+- [ ] add focused fixtures for #264 inverted and empty VI, #260 RGBA16 fill coverage, #269 scissor aspect modes, and #281 present wait policy
 - [ ] run every Metal platform case in 20 fresh processes because Plume synchronization, residency, and teardown changed
 - [ ] rerun every additional source-pinned native feature gate
 - [ ] run the private schema-v35 full-ROM exact-ten series

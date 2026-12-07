@@ -50,7 +50,7 @@ Declared in [`rt64-port-authority.json`](rt64-port-authority.json), reported in
 | Pin | Commit | Role |
 |---|---|---|
 | Executable oracle | `f0728a2520d5aa735886240de3fee75cc805f6d6` | `active-gated`. Every retained native RT64 receipt is bound to it. |
-| Rust-port source | `5473732a822a4423b5696e7cb18fecc425a59875` | `reviewed-not-runtime-qualified`, 9 commits ahead. **Cards read C++ from here.** |
+| Rust-port source | `d9817c68ffd7328cd0af383af124971489366e18` | `reviewed-not-runtime-qualified`, 16 commits ahead. **Cards read C++ from here.** |
 
 The divergence is deliberate: the candidate carries merged TMEM/framebuffer
 synchronization and viewport draw-region fixes plus a Plume lifetime redesign,
@@ -340,7 +340,7 @@ Worked examples of different shapes:
 
 - [ ] Baselines measured in the target worktree — crate tests, workspace tests, `lint-docs` (stashed), not quoted from the brief.
 - [ ] Grepped for an existing port and for a real blocker before accepting either premise.
-- [ ] Read C++ from the port-source pin `5473732a`; checkout `HEAD` matches.
+- [ ] Read C++ from the port-source pin `d9817c68`; checkout `HEAD` matches.
 - [ ] Every digest recomputed with `shasum -a 256` and cross-checked against the inventory; nothing cited that is not ported or deliberately refused.
 - [ ] Per-file drift disclosed; inventory not regenerated.
 - [ ] Every mask/shift/derived constant asserted two independent ways and reconciled; every non-obvious constant derived twice, in the target precision.

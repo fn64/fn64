@@ -23,7 +23,7 @@ AUTHORITY_PATH = ROOT / "docs/rt64/rt64-port-authority.json"
 DEFAULT_JSON = ROOT / "docs/rt64/rt64-port-inventory.json"
 DEFAULT_DOC = ROOT / "docs/rt64/RT64-PORT-INVENTORY.md"
 SCHEMA = "fn64.rt64-port-inventory.v2"
-EXPECTED_SOURCE_SET_SHA256 = "86704d407a71722233e71938b8517d647b38b6d2ff71d1702cc7c5e5c0232c8b"
+EXPECTED_SOURCE_SET_SHA256 = "a7f2f98cf7ec1782851d7aa618c52943abfeee251205e0c996e1ba7600b8ab18"
 SOURCE_SELECTIONS = ("oracle", "port")
 SOURCE_PREFIXES = (
     "include",
@@ -779,6 +779,8 @@ def route_for(relative: str, gates: dict[str, dict]) -> tuple[str, str, str, str
         return "M5", "gbi-deferred-rsp", "semantic-frontend", "I/high", False
     if lower.startswith("src/shared/") and any(token in name for token in ("f3d", "point_light", "rsp_")):
         return "M5", "gbi-deferred-rsp", "semantic-frontend", "I/high", False
+    if relative in {"src/common/rt64_tmem_decoder.h", "src/shared/rt64_formats.h"}:
+        return "M4", "rdp-framebuffer", "gpu-render", "I/high", False
     if lower.startswith("src/shaders/fb") or any(token in lower for token in ("framebuffer", "/rt64_rdp", "raster", "texture", "tile_processor", "native_target", "render_target", "videointerface", "video_interface", "vi_renderer", "renderparams", "postblend", "rtcopy", "depth.hlsli", "random.hlsli", "bluenoise.hlsli", "background.hlsli", "library.hlsli")):
         return "M4", "rdp-framebuffer", "gpu-render", "I/high", False
     if lower.startswith("src/shared/") and any(token in name for token in ("blender", "color_combiner", "fb_", "other_mode", "rdp_", "render_params", "render_indices", "render_flags", "gpu_tile", "interleaved")):
@@ -1042,8 +1044,8 @@ def build_inventory(oracle_tree: Path, port_tree: Path, authority: dict) -> dict
                 "id": card_id(relative, milestone),
                 "outcome": f"Port the admitted behavior represented by {relative} into an owned Rust module without widening behavior claims.",
                 "authority": {
-                    "port_source": authority_locator(authority, "port", relative),
-                    "comparison_oracle": authority_locator(authority, "oracle", relative),
+                    "port_source": authority_locator(authority, "port", relative) if sources["port"] is not None else None,
+                    "comparison_oracle": authority_locator(authority, "oracle", relative) if sources["oracle"] is not None else None,
                     "plan": "docs/RENDER-WGPU-PORT-PLAN.md",
                 },
                 "owner_lane": owner,
@@ -1241,8 +1243,10 @@ def validate_inventory(value: dict, authority: dict) -> None:
         require(item["evidence_state"] == "source-digests-verified", f"{path}: source evidence state drift")
         require(card["id"] == card_id(path, item["milestone"]), f"{path}: task-card id drift")
         require(set(card["authority"]) == {"port_source", "comparison_oracle", "plan"}, f"{path}: task authority fields changed")
-        require(card["authority"]["port_source"] == authority_locator(authority, "port", path), f"{path}: port authority drift")
-        require(card["authority"]["comparison_oracle"] == authority_locator(authority, "oracle", path), f"{path}: oracle authority drift")
+        expected_port_locator = authority_locator(authority, "port", path) if item["sources"]["port"] is not None else None
+        expected_oracle_locator = authority_locator(authority, "oracle", path) if item["sources"]["oracle"] is not None else None
+        require(card["authority"]["port_source"] == expected_port_locator, f"{path}: port authority drift")
+        require(card["authority"]["comparison_oracle"] == expected_oracle_locator, f"{path}: oracle authority drift")
         require(card["authority"]["plan"] == "docs/RENDER-WGPU-PORT-PLAN.md", f"{path}: plan authority drift")
         require(isinstance(card["outcome"], str) and path in card["outcome"], f"{path}: task outcome is not source-bound")
         require(card["non_goals"] and all(isinstance(text, str) for text in card["non_goals"]), f"{path}: task non-goals missing")
@@ -1489,8 +1493,13 @@ def self_test() -> None:
     mutated["files"][0]["sources"]["oracle"]["sha256"] = "0" * 64
     expect_rejected(mutated, authority, "zero source digest")
     mutated = copy.deepcopy(base)
-    mutated["files"][0]["sources"]["oracle"]["sha256"] = "f" * 64
-    mutated["files"][0]["port_delta"] = "modified"
+    # Keep any Rust citation valid through the identical port snapshot.
+    unchanged = next(
+        item for item in mutated["files"]
+        if item["port_delta"] == "unchanged" and "authority_gate" not in item
+    )
+    unchanged["sources"]["oracle"]["sha256"] = "f" * 64
+    unchanged["port_delta"] = "modified"
     mutated["port_delta_counts"]["unchanged"] -= 1
     mutated["port_delta_counts"]["modified"] += 1
     expect_rejected(mutated, authority, "source-set digest mismatch")
@@ -1667,8 +1676,10 @@ def main() -> int:
     parser.add_argument("--port-dir", type=Path, help="explicit clean accepted port-source checkout")
     parser.add_argument("--output", type=Path, default=DEFAULT_JSON, help="JSON inventory output path")
     parser.add_argument("--markdown-output", type=Path, default=DEFAULT_DOC, help="generated Markdown report path")
-    parser.add_argument("--check", action="store_true", help="structurally check outputs; with both source dirs also rederive every byte")
-    parser.add_argument("--self-test", action="store_true", help="run fail-closed mutation tests")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="structurally check outputs; with both source dirs also rederive every byte")
+    mode.add_argument("--write", action="store_true", help="regenerate JSON and Markdown from both source dirs (default with both dirs)")
+    mode.add_argument("--self-test", action="store_true", help="run fail-closed mutation tests")
     arguments = parser.parse_args()
     try:
         if arguments.self_test:
