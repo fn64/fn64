@@ -197,6 +197,253 @@ struct FragmentOutput {
     @location(1) tmem_sample_status: vec4<f32>,
 }
 
+// This draw's alpha-compare gate: the single call site of
+// `alpha_compare_fragment_fn`, shared by `fs_main`'s discard and the sprite
+// filters' cutout classification. `noise_byte` is always `0u` (mode is
+// guaranteed 0 or 1 by CPU-side rejection, see `FragmentAlphaCompareParams`);
+// `copy_cycle_rgba16` is always `0u` (no copy-cycle triangle path exists in
+// this pipeline yet).
+fn alpha_compare_passes(alpha_u32: u32) -> bool {
+    return alpha_compare_fragment_fn(
+        fragment_alpha_compare_params.mode,
+        alpha_u32,
+        fragment_alpha_compare_params.threshold_alpha,
+        0u,
+        0u,
+    );
+}
+
+// Presentation sprite filter, `sampling_flags` bits 2..4. The host sets it
+// only on point-sampled draws in the host-resolution presentation raster;
+// guest and single-sample draws always carry 0 and point-sample.
+const SPRITE_FILTER_SMOOTH: u32 = 1u;
+const SPRITE_FILTER_EDGE: u32 = 2u;
+
+// The filters work in tile texel space: S/T after the tile's `G_SETTILE`
+// shift and origin, as `relative_axis_coordinate` addresses them. A shifted
+// tile (WM2000's ATTITUDE text draws two texel rows per guest line) would
+// otherwise put neighbouring taps a fraction of a texel apart.
+fn sprite_axis_scale(shift: u32) -> f32 {
+    if shift == 0u {
+        return 1.0;
+    }
+    if shift <= 10u {
+        return 1.0 / f32(1u << shift);
+    }
+    return f32(1u << (16u - shift));
+}
+
+fn sprite_scale() -> vec2<f32> {
+    return vec2<f32>(
+        sprite_axis_scale(tmem_tile_binding.shift_s),
+        sprite_axis_scale(tmem_tile_binding.shift_t),
+    );
+}
+
+fn sprite_origin() -> vec2<f32> {
+    return vec2<f32>(
+        f32(i32(tmem_tile_binding.low_s) * TILE_TO_TEXEL_FRACTION_SCALE),
+        f32(i32(tmem_tile_binding.low_t) * TILE_TO_TEXEL_FRACTION_SCALE),
+    );
+}
+
+// Continuous texel coordinate of a raw S10.5 S/T aligned to the point
+// sampler's quantized boundary (`ceil(origin / scale) * scale`) while
+// `sprite_tap` retains the hardware origin for tap addressing.
+fn sprite_texel_position(coord: vec2<f32>) -> vec2<f32> {
+    let scale = sprite_scale();
+    let grid_origin = ceil(sprite_origin() / scale) * scale;
+    return (coord * scale - grid_origin) / f32(TEXEL_FRACTION_SCALE);
+}
+
+// The raw S/T whose shifted value is the smallest that lands in `texel`
+// (plus half a texel when the shift loses no resolution), so the point
+// sampler reads exactly `texel`.
+fn sprite_tap(texel: vec2<i32>) -> TmemSampleResult {
+    let scale = sprite_scale();
+    let centre = select(vec2<f32>(0.0), vec2<f32>(0.5), scale <= vec2<f32>(1.0));
+    let shifted = (vec2<f32>(texel) + centre) * f32(TEXEL_FRACTION_SCALE) + sprite_origin();
+    let raw = vec2<i32>(ceil(shifted / scale));
+    return sample_committed_rgba16_point_bound(raw.x, raw.y);
+}
+
+// Whether the draw uses post-combiner alpha as a cutout: zero CVG_X_ALPHA
+// coverage or the alpha-compare threshold discards the fragment.
+fn sprite_cutout() -> bool {
+    return fragment_coverage_params.coverage_times_alpha != 0u
+        || fragment_alpha_compare_params.mode != 0u;
+}
+
+// Evaluate the same post-combiner discard rule `fs_main` applies on one
+// sampled texel, so draws whose combiner alpha comes from `prim`/`shade`
+// never misclassify a colored alpha-0 texel as invisible black.
+fn sprite_kept(texel_color: vec4<f32>, shade_color: vec4<f32>) -> bool {
+    var tap_inputs: CombinerInputs;
+    tap_inputs.tex_val0 = texel_color;
+    tap_inputs.tex_val1 = texel_color;
+    tap_inputs.prim_color = fragment_material_params.prim_color;
+    tap_inputs.shade_color = shade_color;
+    tap_inputs.env_color = fragment_material_params.env_color;
+    tap_inputs.key_center = vec3<f32>(0.0, 0.0, 0.0);
+    tap_inputs.key_scale = vec3<f32>(0.0, 0.0, 0.0);
+    tap_inputs.lod_fraction = 0.0;
+    tap_inputs.prim_lod_frac = fragment_material_params.prim_lod_frac;
+    tap_inputs.noise = 0.0;
+    tap_inputs.k4 = 0.0;
+    tap_inputs.k5 = 0.0;
+    let params = CombineParams(fragment_combine_params.low, fragment_combine_params.high);
+    let combined = run_one_cycle(params, tap_inputs).combiner_color;
+    let alpha_u32 = u32(clamp(combined.a, 0.0, 1.0) * 255.0 + 0.5);
+    let passed = alpha_compare_passes(alpha_u32);
+    let zero_cvg = fragment_coverage_params.coverage_times_alpha != 0u
+        && coverage_times_alpha_value(COVERAGE_FULL, alpha_u32) == 0u;
+    return passed && !zero_cvg;
+}
+
+// A weighted texel blend that never lets transparent texels' RGB (often
+// black) bleed into visible ones.
+struct SpriteBlend {
+    status: u32,
+    weight: f32,
+    kept: f32,
+    color: vec4<f32>,
+    kept_color: vec4<f32>,
+}
+
+fn sprite_add(
+    blend: ptr<function, SpriteBlend>,
+    tap: TmemSampleResult,
+    w: f32,
+    cutout: bool,
+    shade_color: vec4<f32>,
+) {
+    if (*blend).status == TMEM_SAMPLE_STATUS_OK {
+        (*blend).status = tap.status;
+    }
+    let k = select(tap.color.a, select(0.0, 1.0, sprite_kept(tap.color, shade_color)), cutout);
+    (*blend).weight += w;
+    (*blend).kept += w * k;
+    (*blend).color += w * tap.color;
+    (*blend).kept_color += (w * k) * tap.color;
+}
+
+fn sprite_finish(blend: SpriteBlend, cutout: bool) -> TmemSampleResult {
+    var result: TmemSampleResult;
+    result.status = blend.status;
+    let plain = blend.color / max(blend.weight, 1.0e-6);
+    if blend.kept <= 0.0 {
+        result.color = select(plain, vec4<f32>(0.0), cutout);
+    } else if cutout {
+        let visible = blend.kept >= 0.5 * blend.weight;
+        result.color = select(vec4<f32>(0.0), blend.kept_color / blend.kept, visible);
+    } else {
+        result.color = vec4<f32>(blend.kept_color.rgb / blend.kept, plain.a);
+    }
+    return result;
+}
+
+// `p` is the texel position of exactly the S/T the point sample floors (a
+// rectangle's leading pixel corner, a triangle's pixel centre), so texel
+// centres sit at `n + 0.5` and the filtered image stays registered with the
+// point-sampled one. Zero-weight taps are skipped so unloaded neighbor rows
+// at exact texel centers never raise spurious TMEM status errors.
+fn sprite_bilinear(p: vec2<f32>, shade_color: vec4<f32>) -> TmemSampleResult {
+    let t = p - 0.5;
+    let base = vec2<i32>(floor(t));
+    let f = t - floor(t);
+    let cutout = sprite_cutout();
+    var blend = SpriteBlend(TMEM_SAMPLE_STATUS_OK, 0.0, 0.0, vec4<f32>(0.0), vec4<f32>(0.0));
+    let w00 = (1.0 - f.x) * (1.0 - f.y);
+    let w10 = f.x * (1.0 - f.y);
+    let w01 = (1.0 - f.x) * f.y;
+    let w11 = f.x * f.y;
+    if w00 > 0.0 {
+        sprite_add(&blend, sprite_tap(base), w00, cutout, shade_color);
+    }
+    if w10 > 0.0 {
+        sprite_add(&blend, sprite_tap(base + vec2<i32>(1, 0)), w10, cutout, shade_color);
+    }
+    if w01 > 0.0 {
+        sprite_add(&blend, sprite_tap(base + vec2<i32>(0, 1)), w01, cutout, shade_color);
+    }
+    if w11 > 0.0 {
+        sprite_add(&blend, sprite_tap(base + vec2<i32>(1, 1)), w11, cutout, shade_color);
+    }
+    return sprite_finish(blend, cutout);
+}
+
+// What the edge rule compares: invisible texels are all equal whatever
+// RGB they carry.
+fn sprite_key(color: vec4<f32>, cutout: bool, shade_color: vec4<f32>) -> vec4<f32> {
+    if cutout {
+        return select(vec4<f32>(0.0), color, sprite_kept(color, shade_color));
+    }
+    return vec4<f32>(color.rgb * color.a, color.a);
+}
+
+fn sprite_same(a: vec4<f32>, b: vec4<f32>) -> bool {
+    let d = abs(a - b);
+    return max(max(d.r, d.g), max(d.b, d.a)) < (1.0 / 64.0);
+}
+
+fn sprite_status(a: u32, b: u32) -> u32 {
+    return select(a, b, a == TMEM_SAMPLE_STATUS_OK);
+}
+
+// Edge-directed corner rounding (the Scale2x/EPX corner rule with an
+// analytic diagonal instead of a 2x grid). Short-circuits before reading
+// neighbor texels whenever the sub-texel position lies outside the corner
+// bevel ramp so unloaded adjacent TMEM rows cannot refuse valid centers.
+fn sprite_edge(p: vec2<f32>, ramp: f32, shade_color: vec4<f32>) -> TmemSampleResult {
+    let e_texel = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    let t = vec2<i32>(select(1, -1, f.x < 0.5), select(1, -1, f.y < 0.5));
+    let local = select(f, 1.0 - f, t > vec2<i32>(0));
+    let geometric_weight = clamp((0.5 - (local.x + local.y)) / ramp + 0.5, 0.0, 1.0);
+    let e = sprite_tap(e_texel);
+    if geometric_weight <= 0.0 {
+        return e;
+    }
+    let n_h = sprite_tap(e_texel + vec2<i32>(t.x, 0));
+    let n_v = sprite_tap(e_texel + vec2<i32>(0, t.y));
+    let o_h = sprite_tap(e_texel - vec2<i32>(t.x, 0));
+    let o_v = sprite_tap(e_texel - vec2<i32>(0, t.y));
+    let d_h = sprite_tap(e_texel + vec2<i32>(t.x, -t.y));
+    let d_v = sprite_tap(e_texel + vec2<i32>(-t.x, t.y));
+    let s_h = sprite_tap(e_texel + vec2<i32>(2 * t.x, -t.y));
+    let s_v = sprite_tap(e_texel + vec2<i32>(-t.x, 2 * t.y));
+    let cutout = sprite_cutout();
+    let ke = sprite_key(e.color, cutout, shade_color);
+    let kh = sprite_key(n_h.color, cutout, shade_color);
+    let kv = sprite_key(n_v.color, cutout, shade_color);
+    let diagonal_h = sprite_same(sprite_key(d_h.color, cutout, shade_color), ke);
+    let diagonal_v = sprite_same(sprite_key(d_v.color, cutout, shade_color), ke);
+    let staircase = (diagonal_h && diagonal_v)
+        || (diagonal_h && sprite_same(sprite_key(s_h.color, cutout, shade_color), kh))
+        || (diagonal_v && sprite_same(sprite_key(s_v.color, cutout, shade_color), kh));
+    var weight = 0.0;
+    if sprite_same(kh, kv)
+        && !sprite_same(kh, ke)
+        && !sprite_same(kh, sprite_key(o_h.color, cutout, shade_color))
+        && !sprite_same(kv, sprite_key(o_v.color, cutout, shade_color))
+        && staircase {
+        weight = geometric_weight;
+    }
+    var blend = SpriteBlend(TMEM_SAMPLE_STATUS_OK, 0.0, 0.0, vec4<f32>(0.0), vec4<f32>(0.0));
+    sprite_add(&blend, e, 1.0 - weight, cutout, shade_color);
+    sprite_add(&blend, n_h, 0.5 * weight, cutout, shade_color);
+    sprite_add(&blend, n_v, 0.5 * weight, cutout, shade_color);
+    var result = sprite_finish(blend, cutout);
+    result.status = sprite_status(
+        sprite_status(sprite_status(e.status, n_h.status), sprite_status(n_v.status, o_h.status)),
+        sprite_status(
+            sprite_status(o_v.status, sprite_status(d_h.status, d_v.status)),
+            sprite_status(s_h.status, s_v.status),
+        ),
+    );
+    return result;
+}
+
 @fragment
 fn fs_main(
     @builtin(position) position: vec4<f32>,
@@ -223,7 +470,16 @@ fn fs_main(
             coord -= 0.5 * (dpdx(uv) + dpdy(uv));
         }
         let raw = vec2<i32>(floor(coord));
-        if (fragment_combine_params.sampling_flags & 1u) != 0u {
+        let sprite_filter = (fragment_combine_params.sampling_flags >> 2u) & 3u;
+        // Derivatives stay in uniform control flow: the branch above and the
+        // filter selection below depend only on uniforms.
+        let texel = sprite_texel_position(coord);
+        let ramp = max(length(fwidth(texel)), 1.0e-4);
+        if sprite_filter == SPRITE_FILTER_SMOOTH {
+            sample = sprite_bilinear(texel, color);
+        } else if sprite_filter == SPRITE_FILTER_EDGE {
+            sample = sprite_edge(texel, ramp, color);
+        } else if (fragment_combine_params.sampling_flags & 1u) != 0u {
             sample = sample_committed_rgba16_point_bound(raw.x, raw.y);
         } else {
             sample = sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);
@@ -263,13 +519,7 @@ fn fs_main(
     // struct doc above); `copy_cycle_rgba16` is always `0u` (no copy-cycle
     // triangle path exists in this pipeline yet).
     let alpha_u32 = u32(clamp(result.combiner_color.a, 0.0, 1.0) * 255.0 + 0.5);
-    let alpha_compare_passed = alpha_compare_fragment_fn(
-        fragment_alpha_compare_params.mode,
-        alpha_u32,
-        fragment_alpha_compare_params.threshold_alpha,
-        0u,
-        0u,
-    );
+    let alpha_compare_passed = alpha_compare_passes(alpha_u32);
     // Zero fragment coverage (`CVG_X_ALPHA` multiplying full pixel coverage
     // to 0) discards the fragment before color/depth write, matching N64 RDP
     // hardware and fn64's CPU rasterizers (`targets/texrect/fragment.rs`,

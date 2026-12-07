@@ -210,6 +210,7 @@ fn covering_triangle_fixture() -> TriangleFixture {
         alpha_coverage_select: false,
         is_rect: false,
         point_sampling: false,
+        sprite_filter: crate::PresentationSpriteFilter::Off,
     }
 }
 
@@ -793,7 +794,8 @@ fn framebuffer_snapshot_bounds_follow_scaled_guest_pixels_and_keep_projective_cr
 /// Byte-offset proof for `FragmentCombineParams`
 /// (`shaders/triangle_pipeline_fragment.wgsl`'s uniform struct): low/high at
 /// 0..8 (the raw `SetCombine` wire split), `texture_referenced` at 8..12
-/// (SHADE-only-triangle repair), bytes 12..16 select point filtering and rectangle origin.
+/// (SHADE-only-triangle repair), bytes 12..16 select point filtering, rectangle
+/// origin, and the presentation sprite filter.
 /// Uses the SHADE-passthrough fixture (no texture reference expected) and
 /// the real-textured-differential fixture shape (texture reference
 /// expected) so this test also pins the serialized value, not just its
@@ -801,7 +803,8 @@ fn framebuffer_snapshot_bounds_follow_scaled_guest_pixels_and_keep_projective_cr
 #[test]
 fn fragment_combine_params_byte_layout_is_16_bytes_with_low_high_and_texture_referenced_flag() {
     let shade_only = shade_passthrough_combine_params();
-    let shade_only_bytes = fragment_combine_params_bytes(shade_only, false, false);
+    use crate::PresentationSpriteFilter::{EdgeSmooth, Off, Smooth};
+    let shade_only_bytes = fragment_combine_params_bytes(shade_only, false, false, Off);
     assert_eq!(shade_only_bytes.len(), COMBINE_PARAMS_BYTES as usize);
     assert_eq!(&shade_only_bytes[0..4], &shade_only.low().to_le_bytes());
     assert_eq!(&shade_only_bytes[4..8], &shade_only.high().to_le_bytes());
@@ -814,11 +817,34 @@ fn fragment_combine_params_byte_layout_is_16_bytes_with_low_high_and_texture_ref
     // matching `shade_passthrough_combine_params`'s own doc), so
     // `texture_referenced` must serialize as 1.
     let textured = CombineParams::from_wire(0, 1 << 6);
-    let textured_bytes = fragment_combine_params_bytes(textured, true, true);
+    let textured_bytes = fragment_combine_params_bytes(textured, true, true, Off);
     assert_eq!(&textured_bytes[0..4], &textured.low().to_le_bytes());
     assert_eq!(&textured_bytes[4..8], &textured.high().to_le_bytes());
     assert_eq!(&textured_bytes[8..12], &1u32.to_le_bytes());
     assert_eq!(&textured_bytes[12..16], &3u32.to_le_bytes());
+
+    // The sprite filter occupies bits 2..4, only for point-sampled draws.
+    let flags = |point, rect, filter| {
+        let bytes = fragment_combine_params_bytes(textured, point, rect, filter);
+        u32::from_le_bytes(bytes[12..16].try_into().unwrap())
+    };
+    assert_eq!(flags(true, true, Smooth), 0b0111);
+    assert_eq!(flags(true, true, EdgeSmooth), 0b1011);
+    assert_eq!(
+        flags(false, true, EdgeSmooth),
+        0b0010,
+        "bilinear rects keep TF"
+    );
+    assert_eq!(
+        flags(true, false, Smooth),
+        0b0101,
+        "point triangle quads filter"
+    );
+    assert_eq!(
+        flags(false, false, EdgeSmooth),
+        0,
+        "bilinear triangles keep TF"
+    );
 }
 
 /// Byte-offset proof for `FragmentAlphaCompareParams` (alpha-compare
@@ -1259,6 +1285,7 @@ fn admitted_triangle_fixture_assembly_never_panics_and_needs_no_device() {
         alpha_coverage_select: false,
         is_rect: false,
         point_sampling: false,
+        sprite_filter: crate::PresentationSpriteFilter::Off,
     };
     assert_eq!(fixture.vertices[0].position, [0.0, 0.0, 0.5, 1.0]);
     assert_eq!(fixture.vertices[1].uv, [1.0, 0.0]);

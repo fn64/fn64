@@ -763,6 +763,8 @@ mod game {
                 .render_scale
                 .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
             video.upscale_style_override = knobs.video.upscale_style;
+            video.sprite_filter_override = knobs.video.sprite_filter;
+            video.anti_aliasing_override = knobs.video.anti_aliasing;
             crate::widescreen::initialize(identity.id());
             if let Some(id) = crate::widescreen::profile_id() {
                 let camera = knobs

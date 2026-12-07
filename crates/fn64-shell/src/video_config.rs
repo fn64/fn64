@@ -114,6 +114,41 @@ impl UpscaleStyle {
     }
 }
 
+/// Presentation-only smoothing of the game's point-sampled 2D art (HUD text,
+/// sprites) in the higher-resolution raster. Native resolution and guest
+/// memory are unaffected.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpriteFilter {
+    /// The console's own nearest-texel look.
+    Off,
+    /// Bilinear between texels.
+    Smooth,
+    /// Rounds staircase diagonals and keeps straight strokes and corners sharp.
+    #[default]
+    EdgeSmooth,
+}
+
+impl SpriteFilter {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationSpriteFilter {
+        match self {
+            Self::Off => fn64_render_wgpu::PresentationSpriteFilter::Off,
+            Self::Smooth => fn64_render_wgpu::PresentationSpriteFilter::Smooth,
+            Self::EdgeSmooth => fn64_render_wgpu::PresentationSpriteFilter::EdgeSmooth,
+        }
+    }
+}
+
+/// Screen-space anti-aliasing applied to the presented field.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum AntiAliasing {
+    Off,
+    /// Luma-edge FXAA over the field before it is resized to the window.
+    #[default]
+    Fxaa,
+}
+
 // `OVERSCAN_ENV` (the `FN64_OVERSCAN` name and its `std::env::var` read) lived
 // here. The name still works, but `cli.rs` owns it now: `--overscan <px>`,
 // `[video] overscan` in `fn64.toml`, and the variable all resolve there, and
@@ -144,6 +179,8 @@ pub struct VideoConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub game_resolutions: BTreeMap<String, RenderResolution>,
     pub upscale_style: UpscaleStyle,
+    pub sprite_filter: SpriteFilter,
+    pub anti_aliasing: AntiAliasing,
     #[serde(skip)]
     pub geometry_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
     #[serde(skip)]
@@ -151,6 +188,12 @@ pub struct VideoConfig {
     /// Session override for `upscale_style`; never saved.
     #[serde(skip)]
     pub upscale_style_override: Option<UpscaleStyle>,
+    /// Session override for `sprite_filter`; never saved.
+    #[serde(skip)]
+    pub sprite_filter_override: Option<SpriteFilter>,
+    /// Session override for `anti_aliasing`; never saved.
+    #[serde(skip)]
+    pub anti_aliasing_override: Option<AntiAliasing>,
     #[serde(skip)]
     pub field_camera: CameraAspect,
     /// When false, [`VideoConfig::save`] is a no-op -- a property of this
@@ -175,9 +218,13 @@ impl Default for VideoConfig {
             game_cameras: BTreeMap::new(),
             game_resolutions: BTreeMap::new(),
             upscale_style: UpscaleStyle::CrispHd,
+            sprite_filter: SpriteFilter::EdgeSmooth,
+            anti_aliasing: AntiAliasing::Fxaa,
             geometry_control: None,
             resolution_override: None,
             upscale_style_override: None,
+            sprite_filter_override: None,
+            anti_aliasing_override: None,
             field_camera: CameraAspect::Original,
             persist: true,
         }
@@ -221,10 +268,30 @@ impl VideoConfig {
         self.apply_resolution();
     }
 
+    pub fn effective_sprite_filter(&self) -> SpriteFilter {
+        self.sprite_filter_override.unwrap_or(self.sprite_filter)
+    }
+
+    pub fn set_sprite_filter(&mut self, filter: SpriteFilter) {
+        self.sprite_filter_override = None;
+        self.sprite_filter = filter;
+        self.apply_resolution();
+    }
+
+    pub fn effective_anti_aliasing(&self) -> AntiAliasing {
+        self.anti_aliasing_override.unwrap_or(self.anti_aliasing)
+    }
+
+    pub fn set_anti_aliasing(&mut self, anti_aliasing: AntiAliasing) {
+        self.anti_aliasing_override = None;
+        self.anti_aliasing = anti_aliasing;
+    }
+
     pub fn apply_resolution(&self) {
         if let Some(control) = &self.geometry_control {
             use fn64_render_wgpu::PresentationGeometryScale;
             control.set_compose_mode(self.effective_upscale_style().compose_mode());
+            control.set_sprite_filter(self.effective_sprite_filter().presentation());
             control.set_scale(match self.game_resolution() {
                 RenderResolution::Native => None,
                 RenderResolution::Double => Some(PresentationGeometryScale::X2),
@@ -390,9 +457,13 @@ mod tests {
             game_cameras: BTreeMap::from([("test-game".into(), CameraAspect::Widescreen)]),
             game_resolutions: BTreeMap::from([("test-game".into(), RenderResolution::Octuple)]),
             upscale_style: UpscaleStyle::NativeMatch,
+            sprite_filter: SpriteFilter::EdgeSmooth,
+            anti_aliasing: AntiAliasing::Fxaa,
             geometry_control: None,
             resolution_override: None,
             upscale_style_override: None,
+            sprite_filter_override: None,
+            anti_aliasing_override: None,
             persist: true,
         };
         let text = toml::to_string_pretty(&c).expect("serializes");
@@ -407,6 +478,49 @@ mod tests {
         assert_eq!(back.upscale_style, UpscaleStyle::NativeMatch);
         assert!(text.contains("upscale_style = \"native-match\""), "{text}");
         assert!(text.contains("\"8x\""), "{text}");
+        assert_eq!(back.sprite_filter, SpriteFilter::EdgeSmooth);
+        assert_eq!(back.anti_aliasing, AntiAliasing::Fxaa);
+        assert!(text.contains("sprite_filter = \"edge-smooth\""), "{text}");
+        assert!(text.contains("anti_aliasing = \"fxaa\""), "{text}");
+    }
+
+    #[test]
+    fn sprite_filter_and_anti_aliasing_session_overrides_stay_unsaved() {
+        assert_eq!(
+            VideoConfig::default().sprite_filter,
+            SpriteFilter::EdgeSmooth
+        );
+        assert_eq!(VideoConfig::default().anti_aliasing, AntiAliasing::Fxaa);
+        let control = fn64_render_wgpu::PresentationGeometryControl::default();
+        let mut video = VideoConfig {
+            sprite_filter: SpriteFilter::Smooth,
+            anti_aliasing: AntiAliasing::Off,
+            sprite_filter_override: Some(SpriteFilter::EdgeSmooth),
+            anti_aliasing_override: Some(AntiAliasing::Fxaa),
+            geometry_control: Some(control.clone()),
+            ..VideoConfig::default()
+        };
+        video.apply_resolution();
+        assert_eq!(
+            control.sprite_filter(),
+            fn64_render_wgpu::PresentationSpriteFilter::EdgeSmooth
+        );
+        assert_eq!(video.effective_anti_aliasing(), AntiAliasing::Fxaa);
+        let saved: VideoConfig = toml::from_str(&video.saved_toml()).unwrap();
+        assert_eq!(saved.sprite_filter, SpriteFilter::Smooth);
+        assert_eq!(saved.anti_aliasing, AntiAliasing::Off);
+        assert_eq!(
+            (saved.sprite_filter_override, saved.anti_aliasing_override),
+            (None, None)
+        );
+        video.set_sprite_filter(SpriteFilter::Off);
+        video.set_anti_aliasing(AntiAliasing::Off);
+        assert_eq!(video.effective_sprite_filter(), SpriteFilter::Off);
+        assert_eq!(video.effective_anti_aliasing(), AntiAliasing::Off);
+        assert_eq!(
+            control.sprite_filter(),
+            fn64_render_wgpu::PresentationSpriteFilter::Off
+        );
     }
 
     #[test]
@@ -472,5 +586,7 @@ mod tests {
         assert!(!back.zoom_fill); // #[serde(default)] filled it
         assert_eq!(back.display_filter, DisplayFilter::Sharp);
         assert_eq!(back.upscale_style, UpscaleStyle::CrispHd);
+        assert_eq!(back.sprite_filter, SpriteFilter::EdgeSmooth);
+        assert_eq!(back.anti_aliasing, AntiAliasing::Fxaa);
     }
 }

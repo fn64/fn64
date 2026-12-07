@@ -17,9 +17,15 @@
 //! [`DisplayFilter::Smooth`]. Every tap is a `textureLoad` of the
 //! `Rgba8UnormSrgb` field, so all weighting happens in linear light and does
 //! not depend on a GPU's sampler precision.
+//!
+//! [`AntiAliasing::Fxaa`] first runs a luma-edge FXAA pass over the field at
+//! its own resolution into a retained intermediate texture, which the
+//! resampling pass then reads instead of the field. The intermediate is
+//! rebuilt only when the field's extent changes. [`AntiAliasing::Off`] runs
+//! the resampling pass alone.
 
 use crate::present::{PresentError, PresentOutcome, Presenter};
-use crate::video_config::{DisplayFilter, VideoConfig};
+use crate::video_config::{AntiAliasing, DisplayFilter, VideoConfig};
 
 const SHADER: &str = r#"
 struct VertexOutput {
@@ -143,6 +149,154 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Luma-edge FXAA in the 3.11 "quality" shape (Lottes, NVIDIA whitepaper,
+/// 2009/2011): a local-contrast gate, a horizontal/vertical edge decision
+/// from second differences of the 3x3 luma, an endpoint search along the
+/// edge, and a sub-pixel blend. Every tap is a `textureLoad` of the
+/// `Rgba8UnormSrgb` field, so blends are linear light; luma is Rec. 709 over
+/// gamma-2 approximated values so the contrast thresholds act on perceived
+/// steps. A pixel below the contrast gate is returned unchanged.
+const FXAA_SHADER: &str = r#"
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
+    var position: vec2<f32>;
+    switch index {
+        case 0u: { position = vec2<f32>(-1.0, -1.0); }
+        case 1u: { position = vec2<f32>( 3.0, -1.0); }
+        default: { position = vec2<f32>(-1.0,  3.0); }
+    }
+    var output: VertexOutput;
+    output.position = vec4<f32>(position, 0.0, 1.0);
+    return output;
+}
+
+@group(0) @binding(0) var frame: texture_2d<f32>;
+
+// Contrast gate: skip pixels whose local luma range is below
+// max(EDGE_MIN, EDGE_RELATIVE * local maximum).
+const EDGE_RELATIVE: f32 = 0.125;
+const EDGE_MIN: f32 = 0.0312;
+const SUBPIXEL: f32 = 0.75;
+const SEARCH_STEPS: i32 = 8;
+
+fn load(p: vec2<i32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(frame));
+    return textureLoad(frame, clamp(p, vec2<i32>(0), size - 1), 0);
+}
+
+fn luma(color: vec4<f32>) -> f32 {
+    return dot(sqrt(max(color.rgb, vec3<f32>(0.0))), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Bilinear in linear light; `p` is in pixels with centres at n + 0.5.
+fn bilinear(p: vec2<f32>) -> vec4<f32> {
+    let t = p - 0.5;
+    let base = vec2<i32>(floor(t));
+    let f = t - floor(t);
+    let top = mix(load(base), load(base + vec2<i32>(1, 0)), f.x);
+    let bottom = mix(load(base + vec2<i32>(0, 1)), load(base + vec2<i32>(1, 1)), f.x);
+    return mix(top, bottom, f.y);
+}
+
+fn search_step(i: i32) -> f32 {
+    switch i {
+        case 0, 1, 2, 3: { return 1.0; }
+        case 4: { return 1.5; }
+        case 5, 6: { return 2.0; }
+        default: { return 4.0; }
+    }
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(input.position.xy));
+    let center = load(p);
+    let m = luma(center);
+    let n = luma(load(p + vec2<i32>(0, -1)));
+    let s = luma(load(p + vec2<i32>(0, 1)));
+    let e = luma(load(p + vec2<i32>(1, 0)));
+    let w = luma(load(p + vec2<i32>(-1, 0)));
+    let high = max(m, max(max(n, s), max(e, w)));
+    let low = min(m, min(min(n, s), min(e, w)));
+    let range = high - low;
+    if range < max(EDGE_MIN, high * EDGE_RELATIVE) {
+        return center;
+    }
+    let nw = luma(load(p + vec2<i32>(-1, -1)));
+    let ne = luma(load(p + vec2<i32>(1, -1)));
+    let sw = luma(load(p + vec2<i32>(-1, 1)));
+    let se = luma(load(p + vec2<i32>(1, 1)));
+
+    // Sub-pixel aliasing: how far the centre stands out from its 3x3 mean.
+    let mean = (2.0 * (n + s + e + w) + (nw + ne + sw + se)) / 12.0;
+    let contrast = clamp(abs(mean - m) / range, 0.0, 1.0);
+    let smoothed = contrast * contrast * (3.0 - 2.0 * contrast);
+    let subpixel = smoothed * smoothed * SUBPIXEL;
+
+    // Second differences down each column respond to a horizontal edge,
+    // along each row to a vertical one.
+    let horizontal_edge = abs(0.25 * nw - 0.5 * w + 0.25 * sw)
+        + abs(0.5 * n - m + 0.5 * s)
+        + abs(0.25 * ne - 0.5 * e + 0.25 * se);
+    let vertical_edge = abs(0.25 * nw - 0.5 * n + 0.25 * ne)
+        + abs(0.5 * w - m + 0.5 * e)
+        + abs(0.25 * sw - 0.5 * s + 0.25 * se);
+    let horizontal = horizontal_edge >= vertical_edge;
+
+    // Which neighbour across the edge differs most.
+    let before = select(w, n, horizontal);
+    let after = select(e, s, horizontal);
+    let gradient_before = abs(before - m);
+    let gradient_after = abs(after - m);
+    let toward_before = gradient_before >= gradient_after;
+    let gradient = 0.25 * max(gradient_before, gradient_after);
+    let across = select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), horizontal)
+        * select(1.0, -1.0, toward_before);
+    let edge_luma = 0.5 * (m + select(after, before, toward_before));
+
+    // Walk both ways along the edge, half a pixel across it, until the
+    // luma leaves the edge's average by more than a quarter of its step.
+    let along = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), horizontal);
+    let origin = vec2<f32>(p) + 0.5 + 0.5 * across;
+    var end_a = origin - along;
+    var end_b = origin + along;
+    var delta_a = luma(bilinear(end_a)) - edge_luma;
+    var delta_b = luma(bilinear(end_b)) - edge_luma;
+    var done_a = abs(delta_a) >= gradient;
+    var done_b = abs(delta_b) >= gradient;
+    for (var i = 1; i < SEARCH_STEPS && !(done_a && done_b); i++) {
+        let step = search_step(i);
+        if !done_a {
+            end_a -= along * step;
+            delta_a = luma(bilinear(end_a)) - edge_luma;
+            done_a = abs(delta_a) >= gradient;
+        }
+        if !done_b {
+            end_b += along * step;
+            delta_b = luma(bilinear(end_b)) - edge_luma;
+            done_b = abs(delta_b) >= gradient;
+        }
+    }
+    let here = vec2<f32>(p) + 0.5;
+    let distance_a = dot(here - end_a, along);
+    let distance_b = dot(end_b - here, along);
+    let nearer_a = distance_a < distance_b;
+    let nearest = min(distance_a, distance_b);
+    let edge_offset = 0.5 - nearest / (distance_a + distance_b);
+    // Blend only on the side of the edge whose endpoint luma moves the way
+    // the centre's does; otherwise this pixel is the edge's far side.
+    let centre_below = m < edge_luma;
+    let end_delta = select(delta_b, delta_a, nearer_a);
+    let edge_blend = select(0.0, edge_offset, (end_delta < 0.0) != centre_below);
+    let offset = max(edge_blend, subpixel);
+    return bilinear(here + across * offset);
+}
+"#;
+
 const PARAMS_BYTES: u64 = 16;
 
 fn params_bytes(viewport: PresentationViewport, filter: DisplayFilter) -> [u8; 16] {
@@ -155,18 +309,21 @@ fn params_bytes(viewport: PresentationViewport, filter: DisplayFilter) -> [u8; 1
 
 #[cfg(test)]
 mod tests {
-    use super::{presentation_viewport, PresentationViewport, SHADER};
+    use super::{presentation_viewport, PresentationViewport, FXAA_SHADER, SHADER};
     use crate::video_config::FrameShape;
 
     #[test]
     fn presentation_shader_validates_with_the_shipped_naga_line() {
-        let module = naga::front::wgsl::parse_str(SHADER).expect("presentation WGSL parses");
-        naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::all(),
-        )
-        .validate(&module)
-        .expect("presentation WGSL validates under the naga wgpu 30 ships");
+        for (name, source) in [("presentation", SHADER), ("FXAA", FXAA_SHADER)] {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|error| panic!("{name} WGSL parses: {error}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{name} WGSL validates: {error:?}"));
+        }
     }
 
     #[test]
@@ -296,6 +453,20 @@ mod tests {
         target: (u32, u32),
         filter: crate::video_config::DisplayFilter,
     ) -> Vec<u8> {
+        render_field_styled(
+            source,
+            target,
+            filter,
+            crate::video_config::AntiAliasing::Off,
+        )
+    }
+
+    fn render_field_styled(
+        source: (u32, u32, &[u8]),
+        target: (u32, u32),
+        filter: crate::video_config::DisplayFilter,
+        anti_aliasing: crate::video_config::AntiAliasing,
+    ) -> Vec<u8> {
         use crate::present::pollster_block_on;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster_block_on(instance.request_adapter(&Default::default()))
@@ -339,18 +510,20 @@ mod tests {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
         let mut renderer = super::FramePresenter::from_texture(&device, &queue, &field, format);
+        let pitch = (target.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 256 * u64::from(target.1),
+            size: u64::from(pitch) * u64::from(target.1),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.encode(
+        renderer.encode_styled(
             &mut encoder,
             &output.create_view(&Default::default()),
             presentation_viewport(target, FrameShape::Stretch),
             filter,
+            anti_aliasing,
         );
         encoder.copy_texture_to_buffer(
             output.as_image_copy(),
@@ -358,7 +531,7 @@ mod tests {
                 buffer: &readback,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(256),
+                    bytes_per_row: Some(pitch),
                     rows_per_image: Some(target.1),
                 },
             },
@@ -378,9 +551,178 @@ mod tests {
             .unwrap();
         rx.recv_timeout(timeout).unwrap().unwrap();
         let data = readback.slice(..).get_mapped_range().unwrap();
-        data.chunks_exact(256)
+        data.chunks_exact(pitch as usize)
             .flat_map(|row| row[..target.0 as usize * 4].to_vec())
             .collect()
+    }
+
+    /// FXAA blends across a one-pixel-step diagonal staircase in linear
+    /// light and returns every pixel below its contrast gate untouched, so a
+    /// flat field passes through byte for byte.
+    #[test]
+    #[ignore = "requires a host graphics adapter"]
+    fn fxaa_smooths_a_diagonal_staircase_and_leaves_flat_color_unchanged() {
+        use crate::video_config::AntiAliasing::{Fxaa, Off};
+        use crate::video_config::DisplayFilter::Sharp;
+        const SIZE: u32 = 32;
+        // A 1:3 staircase edge between dark and light, as an aliased
+        // rasterizer draws it.
+        let inside = |x: u32, y: u32| 3 * y < x + 16;
+        let staircase: Vec<u8> = (0..SIZE * SIZE)
+            .flat_map(|i| {
+                if inside(i % SIZE, i / SIZE) {
+                    [230, 230, 230, 255]
+                } else {
+                    [20, 20, 20, 255]
+                }
+            })
+            .collect();
+        let field = (SIZE, SIZE, staircase.as_slice());
+        let plain = render_field_styled(field, (SIZE, SIZE), Sharp, Off);
+        assert_eq!(plain, staircase, "1:1 Sharp presentation copies the field");
+        let smoothed = render_field_styled(field, (SIZE, SIZE), Sharp, Fxaa);
+        let mut blended = 0;
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let i = ((y * SIZE + x) * 4) as usize;
+                let pixel = &smoothed[i..i + 4];
+                assert_eq!(pixel[3], 255);
+                if pixel != &staircase[i..i + 4] {
+                    // Only pixels beside the edge may change.
+                    let near = (0..SIZE).any(|x2| {
+                        (x2 as i32 - x as i32).abs() <= 1
+                            && [y.saturating_sub(1), y, (y + 1).min(SIZE - 1)]
+                                .iter()
+                                .any(|&y2| inside(x2, y2) != inside(x, y))
+                    });
+                    assert!(near, "({x}, {y}) changed away from the edge: {pixel:?}");
+                    if (40..=210).contains(&pixel[0]) {
+                        blended += 1;
+                    }
+                }
+            }
+        }
+        // The edge crosses about 32 columns; most of its pixels blend.
+        assert!(blended >= 24, "only {blended} edge pixels blended");
+
+        let flat: Vec<u8> = [32, 144, 178, 255].repeat((SIZE * SIZE) as usize);
+        let field = (SIZE, SIZE, flat.as_slice());
+        assert_eq!(render_field_styled(field, (SIZE, SIZE), Sharp, Fxaa), flat);
+    }
+
+    /// Manual sample export through the real presentation path: each
+    /// `in.ppm:out.ppm` pair in `FN64_FXAA_SAMPLES` (comma separated) is
+    /// presented 1:1 with FXAA. Without the variable this test does nothing.
+    #[test]
+    #[ignore = "manual: requires a host graphics adapter and FN64_FXAA_SAMPLES"]
+    fn fxaa_export_samples() {
+        use crate::video_config::{AntiAliasing, AntiAliasing::Fxaa, DisplayFilter::Sharp};
+        let Some(pairs) = std::env::var_os("FN64_FXAA_SAMPLES") else {
+            eprintln!("FN64_FXAA_SAMPLES unset; nothing exported");
+            return;
+        };
+        for pair in pairs.to_str().expect("UTF-8 sample paths").split(',') {
+            let (input, output) = pair.split_once(':').expect("in.ppm:out.ppm");
+            let data = std::fs::read(input).expect("read sample PPM");
+            let header: Vec<&[u8]> = data.splitn(5, |b| b.is_ascii_whitespace()).collect();
+            assert_eq!(header[0], b"P6", "{input} is not a binary PPM");
+            let number =
+                |field: &[u8]| -> u32 { std::str::from_utf8(field).unwrap().parse().unwrap() };
+            let (width, height) = (number(header[1]), number(header[2]));
+            let rgb = &data[data.len() - (width * height * 3) as usize..];
+            let rgba: Vec<u8> = rgb
+                .chunks_exact(3)
+                .flat_map(|p| [p[0], p[1], p[2], 255])
+                .collect();
+            let started = std::time::Instant::now();
+            let out = render_field_styled((width, height, &rgba), (width, height), Sharp, Fxaa);
+            eprintln!(
+                "{input} -> {output}: {width}x{height} in {:?}",
+                started.elapsed()
+            );
+            let mut file = format!("P6\n{width} {height}\n255\n").into_bytes();
+            file.extend(out.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+            std::fs::write(output, file).expect("write FXAA sample");
+            for (name, mode) in [("off", AntiAliasing::Off), ("fxaa", Fxaa)] {
+                let mut waits = time_presentation((width, height, &rgba), mode, 20);
+                waits.sort_unstable();
+                eprintln!(
+                    "  warm 1:1 present+wait {name}: p50={:?} min={:?} max={:?}",
+                    waits[waits.len() / 2],
+                    waits[0],
+                    waits[waits.len() - 1]
+                );
+            }
+        }
+    }
+
+    /// Wall time of `reps` warm submit-and-wait presentations of one field.
+    fn time_presentation(
+        source: (u32, u32, &[u8]),
+        anti_aliasing: crate::video_config::AntiAliasing,
+        reps: usize,
+    ) -> Vec<std::time::Duration> {
+        use crate::present::pollster_block_on;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster_block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster_block_on(adapter.request_device(&Default::default())).unwrap();
+        let (width, height, rgba) = source;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let texture = |usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let field = texture(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        queue.write_texture(
+            field.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            field.size(),
+        );
+        let output = texture(wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let view = output.create_view(&Default::default());
+        let mut renderer = super::FramePresenter::from_texture(&device, &queue, &field, format);
+        let viewport = presentation_viewport((width, height), FrameShape::Stretch);
+        let mut waits = Vec::with_capacity(reps);
+        for rep in 0..=reps {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode_styled(
+                &mut encoder,
+                &view,
+                viewport,
+                crate::video_config::DisplayFilter::Sharp,
+                anti_aliasing,
+            );
+            let started = std::time::Instant::now();
+            let submission = queue.submit([encoder.finish()]);
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(std::time::Duration::from_secs(10)),
+                })
+                .unwrap();
+            if rep > 0 {
+                waits.push(started.elapsed());
+            }
+        }
+        waits
     }
 
     /// A minified axis integrates the destination pixel's source footprint
@@ -505,6 +847,7 @@ mod tests {
             for (camera, width) in [(CameraAspect::Original, 24), (CameraAspect::Widescreen, 32)] {
                 let mut video = VideoConfig {
                     field_camera: camera,
+                    anti_aliasing: crate::video_config::AntiAliasing::Off,
                     ..VideoConfig::default()
                 };
                 let shot = renderer
@@ -633,6 +976,25 @@ pub struct FramePresenter {
     bind_groups: [wgpu::BindGroup; 2],
     texture_extent: wgpu::Extent3d,
     surface_format: wgpu::TextureFormat,
+    device: wgpu::Device,
+    source: wgpu::Texture,
+    /// Built on the first FXAA frame; its target follows the field extent.
+    fxaa: Option<Fxaa>,
+}
+
+struct Fxaa {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    target: Option<FxaaTarget>,
+}
+
+/// The anti-aliased copy of one field extent and the bind groups that read
+/// the field into it and the copy out of it.
+struct FxaaTarget {
+    extent: wgpu::Extent3d,
+    view: wgpu::TextureView,
+    input: wgpu::BindGroup,
+    present: [wgpu::BindGroup; 2],
 }
 
 pub struct GameScreenshot {
@@ -744,7 +1106,106 @@ impl FramePresenter {
             bind_groups,
             texture_extent,
             surface_format,
+            device: device.clone(),
+            source: texture.clone(),
+            fxaa: None,
         }
+    }
+
+    fn fxaa_target(&mut self) -> &FxaaTarget {
+        let device = &self.device;
+        let fxaa = self.fxaa.get_or_insert_with(|| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fn64 FXAA shader"),
+                source: wgpu::ShaderSource::Wgsl(FXAA_SHADER.into()),
+            });
+            let bind_group_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("fn64 FXAA bind group layout"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    }],
+                });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("fn64 FXAA pipeline layout"),
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("fn64 FXAA pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.source.format(),
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            Fxaa {
+                pipeline,
+                bind_group_layout,
+                target: None,
+            }
+        });
+        let extent = self.source.size();
+        if fxaa
+            .target
+            .as_ref()
+            .is_none_or(|target| target.extent != extent)
+        {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("fn64 FXAA field"),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.source.format(),
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let source_view = self.source.create_view(&Default::default());
+            let input = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fn64 FXAA input bind group"),
+                layout: &fxaa.bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&source_view),
+                }],
+            });
+            let present = self.params.each_ref().map(|(buffer, _)| {
+                Self::make_bind_group(device, &self.bind_group_layout, buffer, &texture)
+            });
+            fxaa.target = Some(FxaaTarget {
+                extent,
+                view: texture.create_view(&Default::default()),
+                input,
+                present,
+            });
+        }
+        fxaa.target.as_ref().expect("target was just ensured")
     }
 
     fn make_bind_group(
@@ -782,6 +1243,13 @@ impl FramePresenter {
                 )
             });
             self.texture_extent = texture_extent;
+            self.source = presenter.texture().clone();
+            // Retire cached FXAA input bind group whenever the presenter
+            // swaps its source texture so an A -> B -> A extent cycle never
+            // reuses the retired A texture when FXAA is re-enabled.
+            if let Some(fxaa) = &mut self.fxaa {
+                fxaa.target = None;
+            }
         }
     }
 
@@ -792,7 +1260,51 @@ impl FramePresenter {
         viewport: PresentationViewport,
         filter: DisplayFilter,
     ) {
+        self.encode_styled(encoder, target, viewport, filter, AntiAliasing::Off);
+    }
+
+    /// [`Self::encode`] with an optional FXAA pass over the field first.
+    pub fn encode_styled(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        viewport: PresentationViewport,
+        filter: DisplayFilter,
+        anti_aliasing: AntiAliasing,
+    ) {
         let slot = usize::from(filter == DisplayFilter::Smooth);
+        let bind_group = match anti_aliasing {
+            AntiAliasing::Off => self.bind_groups[slot].clone(),
+            AntiAliasing::Fxaa => {
+                let fxaa_target = self.fxaa_target();
+                let (view, input, present) = (
+                    fxaa_target.view.clone(),
+                    fxaa_target.input.clone(),
+                    fxaa_target.present[slot].clone(),
+                );
+                let pipeline = &self.fxaa.as_ref().expect("built above").pipeline;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("fn64 FXAA pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &input, &[]);
+                pass.draw(0..3, 0..1);
+                present
+            }
+        };
         let (buffer, written) = &mut self.params[slot];
         if *written != Some(viewport) {
             self.queue
@@ -816,7 +1328,7 @@ impl FramePresenter {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_groups[slot], &[]);
+        pass.set_bind_group(0, &bind_group, &[]);
         pass.set_viewport(
             viewport.x as f32,
             viewport.y as f32,
@@ -838,7 +1350,13 @@ impl FramePresenter {
         self.refresh_texture(presenter);
         let viewport = presentation_viewport(surface_size, video.frame_shape());
         presenter.render_with(|encoder, target, _device, _queue| {
-            self.encode(encoder, target, viewport, video.display_filter);
+            self.encode_styled(
+                encoder,
+                target,
+                viewport,
+                video.display_filter,
+                video.effective_anti_aliasing(),
+            );
         })
     }
 
@@ -936,7 +1454,7 @@ impl FramePresenter {
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.encode(
+        self.encode_styled(
             &mut encoder,
             &target.create_view(&Default::default()),
             PresentationViewport {
@@ -946,6 +1464,7 @@ impl FramePresenter {
                 height,
             },
             video.display_filter,
+            video.effective_anti_aliasing(),
         );
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),

@@ -40,7 +40,9 @@
 
 use std::path::PathBuf;
 
-use crate::video_config::{CameraAspect, RenderResolution, UpscaleStyle};
+use crate::video_config::{
+    AntiAliasing, CameraAspect, RenderResolution, SpriteFilter, UpscaleStyle,
+};
 use clap::Parser;
 
 /// The one thing in this crate allowed to read the process environment.
@@ -219,6 +221,16 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "STYLE")]
     pub upscale_style: Option<UpscaleStyle>,
 
+    /// Smoothing of the game's 2D HUD and sprite art at higher resolutions
+    /// for this session: `off`, `smooth` (bilinear) or `edge-smooth`
+    /// (rounds staircase diagonals, keeps strokes sharp).
+    #[arg(long, value_enum, value_name = "FILTER")]
+    pub sprite_filter: Option<SpriteFilter>,
+
+    /// Screen-space anti-aliasing for this session: `off` or `fxaa`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub anti_aliasing: Option<AntiAliasing>,
+
     /// Where F2 screenshots land. (`FN64_SCREENSHOT_DIR`)
     #[arg(long, value_name = "DIR")]
     pub screenshot_dir: Option<PathBuf>,
@@ -345,6 +357,10 @@ pub struct FileVideo {
     #[serde(default)]
     pub upscale_style: Option<UpscaleStyle>,
     #[serde(default)]
+    pub sprite_filter: Option<SpriteFilter>,
+    #[serde(default)]
+    pub anti_aliasing: Option<AntiAliasing>,
+    #[serde(default)]
     pub screenshot_dir: Option<PathBuf>,
 }
 
@@ -469,6 +485,10 @@ pub struct VideoKnobs {
     pub render_scale: Option<RenderResolution>,
     /// A session override for the saved upscale style.
     pub upscale_style: Option<UpscaleStyle>,
+    /// A session override for the saved 2D sprite filter.
+    pub sprite_filter: Option<SpriteFilter>,
+    /// A session override for the saved anti-aliasing mode.
+    pub anti_aliasing: Option<AntiAliasing>,
     /// `None` means `screenshot::resolve_dir`'s own default.
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -574,6 +594,8 @@ impl Default for Knobs {
                 camera: None,
                 render_scale: None,
                 upscale_style: None,
+                sprite_filter: None,
+                anti_aliasing: None,
                 screenshot_dir: None,
             },
             boot: BootKnobs {
@@ -955,6 +977,8 @@ impl Knobs {
                 camera: cli.camera.or(file.video.camera),
                 render_scale: cli.render_scale.or(file.video.render_scale),
                 upscale_style: cli.upscale_style.or(file.video.upscale_style),
+                sprite_filter: cli.sprite_filter.or(file.video.sprite_filter),
+                anti_aliasing: cli.anti_aliasing.or(file.video.anti_aliasing),
                 screenshot_dir,
             },
             boot: BootKnobs {
@@ -1067,6 +1091,14 @@ impl Knobs {
         if let Some(style) = self.video.upscale_style {
             let style = toml::Value::try_from(style).expect("serialize upscale style");
             out.push_str(&format!("upscale-style = {style}\n"));
+        }
+        if let Some(filter) = self.video.sprite_filter {
+            let filter = toml::Value::try_from(filter).expect("serialize sprite filter");
+            out.push_str(&format!("sprite-filter = {filter}\n"));
+        }
+        if let Some(mode) = self.video.anti_aliasing {
+            let mode = toml::Value::try_from(mode).expect("serialize anti-aliasing");
+            out.push_str(&format!("anti-aliasing = {mode}\n"));
         }
         out.push_str(&path_line("screenshot-dir", &self.video.screenshot_dir));
 
@@ -1514,6 +1546,10 @@ mod tests {
                 "8x",
                 "--upscale-style",
                 "native-match",
+                "--sprite-filter",
+                "edge-smooth",
+                "--anti-aliasing",
+                "fxaa",
                 "--resident-sections",
                 "2",
                 "--cart-handle-vram",
@@ -1553,6 +1589,8 @@ mod tests {
             "--camera",
             "--render-scale",
             "--upscale-style",
+            "--sprite-filter",
+            "--anti-aliasing",
             "--screenshot-dir",
             "--cart-handle-vram",
             "--resident-sections",

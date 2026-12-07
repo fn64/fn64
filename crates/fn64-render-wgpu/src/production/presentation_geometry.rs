@@ -59,13 +59,47 @@ impl PresentationComposeMode {
     }
 }
 
-// Stamp layout: bits 0..2 scale code (0 = off), bit 2 compose mode, and a
-// generation counter above. Any setting change bumps the generation, so a
-// value that toggles away and back never equals a stamp captured before.
-const STAMP_SCALE_MASK: u64 = 0b011;
+/// Presentation-only resampling of point-sampled textured draws in the
+/// host-resolution raster: texture rectangles and the screen-space triangle
+/// quads games also use for HUD art (WM2000's ATTITUDE bars are CI4 triangle
+/// pairs, its timer digits are rectangles). Draws the game bilinear-filters
+/// keep the hardware filter. Guest rasterization and single-sample draws
+/// always sample exactly as the RDP does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PresentationSpriteFilter {
+    /// The RDP's own point sample.
+    #[default]
+    Off = 0,
+    /// Alpha-premultiplied bilinear over the four nearest texels.
+    Smooth = 1,
+    /// Edge-directed pixel-art filter: rounds genuine diagonal corners and
+    /// leaves one-texel strokes intact.
+    EdgeSmooth = 2,
+}
+
+impl PresentationSpriteFilter {
+    const fn from_code(code: u64) -> Self {
+        match code {
+            1 => Self::Smooth,
+            2 => Self::EdgeSmooth,
+            _ => Self::Off,
+        }
+    }
+}
+
+// Stamp layout: bits 0..2 scale code (0 = off), bit 2 compose mode, bits 3..5
+// sprite filter, and a generation counter above. Any setting change bumps the
+// generation, so a value that toggles away and back never equals a stamp
+// captured before.
+const STAMP_SCALE_MASK: u64 = 0b0_0011;
 const STAMP_MODE_SHIFT: u32 = 2;
-const STAMP_SETTINGS_MASK: u64 = 0b111;
+const STAMP_MODE_MASK: u64 = 1 << STAMP_MODE_SHIFT;
+const STAMP_SPRITE_SHIFT: u32 = 3;
+const STAMP_SPRITE_MASK: u64 = 0b11 << STAMP_SPRITE_SHIFT;
+const STAMP_SETTINGS_MASK: u64 = STAMP_SCALE_MASK | STAMP_MODE_MASK | STAMP_SPRITE_MASK;
 const STAMP_GENERATION: u64 = STAMP_SETTINGS_MASK + 1;
+const _: () = assert!(STAMP_SETTINGS_MASK == 0b1_1111);
 
 #[derive(Clone, Default)]
 pub struct PresentationGeometryControl(Arc<worker::Shared>);
@@ -152,14 +186,20 @@ impl PresentationGeometryControl {
     /// A mode change invalidates exactly as a density change does, so no
     /// image composed under the previous mode is delivered after it.
     pub fn set_compose_mode(&self, mode: PresentationComposeMode) {
-        self.update_settings(
-            STAMP_SETTINGS_MASK & !STAMP_SCALE_MASK,
-            (mode as u64) << STAMP_MODE_SHIFT,
-        );
+        self.update_settings(STAMP_MODE_MASK, (mode as u64) << STAMP_MODE_SHIFT);
     }
 
     pub fn compose_mode(&self) -> PresentationComposeMode {
         stamp_mode(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    /// A sprite-filter change invalidates cached rasters like a mode change.
+    pub fn set_sprite_filter(&self, filter: PresentationSpriteFilter) {
+        self.update_settings(STAMP_SPRITE_MASK, (filter as u64) << STAMP_SPRITE_SHIFT);
+    }
+
+    pub fn sprite_filter(&self) -> PresentationSpriteFilter {
+        stamp_sprite_filter(self.0.stamp.load(Ordering::Acquire))
     }
 
     fn update_settings(&self, mask: u64, code: u64) {
@@ -181,8 +221,12 @@ impl PresentationGeometryControl {
     }
 }
 
+fn stamp_sprite_filter(stamp: u64) -> PresentationSpriteFilter {
+    PresentationSpriteFilter::from_code((stamp & STAMP_SPRITE_MASK) >> STAMP_SPRITE_SHIFT)
+}
+
 fn stamp_mode(stamp: u64) -> PresentationComposeMode {
-    if (stamp >> STAMP_MODE_SHIFT) & 1 == 1 {
+    if stamp & STAMP_MODE_MASK != 0 {
         PresentationComposeMode::NativeMean
     } else {
         PresentationComposeMode::Direct
@@ -947,6 +991,12 @@ fn worker_renderer(
                         .map_err(|_| Refusal::UnsupportedTask)?,
                     );
                 }
+                // Only this host-resolution raster resamples sprites; the
+                // guest-path fixtures above are built with the filter off.
+                let sprite_filter = stamp_sprite_filter(epoch.scale);
+                for fixture in &mut fixtures {
+                    fixture.sprite_filter = sprite_filter;
+                }
                 let expanded;
                 let seed = match uniform_seed(&geometry) {
                     Some(rgba) => crate::targets::GeometrySpanSeed::Uniform(rgba),
@@ -1013,37 +1063,48 @@ mod tests {
     }
 
     #[test]
-    fn compose_mode_and_scale_share_one_stamp_without_collisions() {
+    fn compose_mode_sprite_filter_and_scale_share_one_stamp_without_collisions() {
         use PresentationComposeMode::{Direct, NativeMean};
         use PresentationGeometryScale::{X2, X4, X8};
+        use PresentationSpriteFilter::{EdgeSmooth, Off, Smooth};
         let state = LiveGeometry::default();
         let control = state.control();
         assert_eq!(control.compose_mode(), Direct);
+        assert_eq!(control.sprite_filter(), Off);
         let mut seen = std::collections::HashSet::new();
         for scale in [X2, X4, X8] {
             control.set_scale(Some(scale));
             for mode in [Direct, NativeMean, Direct] {
                 control.set_compose_mode(mode);
-                let (stamp, requested) = state.requested().unwrap();
-                assert_eq!((requested, control.compose_mode()), (scale, mode));
-                assert!(seen.insert(stamp), "stamp {stamp:#x} repeated");
+                for filter in [Off, Smooth, EdgeSmooth, Off, EdgeSmooth] {
+                    control.set_sprite_filter(filter);
+                    let (stamp, requested) = state.requested().unwrap();
+                    assert_eq!(
+                        (requested, control.compose_mode(), control.sprite_filter()),
+                        (scale, mode, filter)
+                    );
+                    assert_eq!(stamp_sprite_filter(stamp), filter);
+                    assert!(seen.insert(stamp), "stamp {stamp:#x} repeated");
+                }
             }
         }
         let before = state.requested().unwrap().0;
         control.set_compose_mode(Direct);
         control.set_scale(Some(X8));
+        control.set_sprite_filter(EdgeSmooth);
         assert_eq!(
             state.requested().unwrap().0,
             before,
             "no-op settings keep the stamp"
         );
         control.set_compose_mode(NativeMean);
+        control.set_sprite_filter(Smooth);
         control.set_scale(None);
         assert_eq!(state.requested(), None);
         assert_eq!(
-            control.compose_mode(),
-            NativeMean,
-            "the mode outlives disabling"
+            (control.compose_mode(), control.sprite_filter()),
+            (NativeMean, Smooth),
+            "the mode and filter outlive disabling"
         );
     }
 

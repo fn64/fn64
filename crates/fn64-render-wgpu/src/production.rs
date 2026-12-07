@@ -94,7 +94,7 @@ mod state;
 
 pub use presentation_geometry::{
     GeometryTraceSelect, GpuComposedImage, PresentationComposeMode, PresentationGeometryControl,
-    PresentationGeometryScale,
+    PresentationGeometryScale, PresentationSpriteFilter,
 };
 
 use census::{

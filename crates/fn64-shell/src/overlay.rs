@@ -342,7 +342,13 @@ impl Overlay {
             }
         }
         let outcome = presenter.render_with(|encoder, target, device, queue| {
-            frame_presenter.encode(encoder, target, viewport, video.display_filter);
+            frame_presenter.encode_styled(
+                encoder,
+                target,
+                viewport,
+                video.display_filter,
+                video.effective_anti_aliasing(),
+            );
             let user_buffers =
                 renderer.update_buffers(device, queue, encoder, &primitives, &screen);
             debug_assert!(user_buffers.is_empty(), "no egui paint callbacks in use");
@@ -778,6 +784,28 @@ fn resolution_selector(
     {
         ui.label(RichText::new(note).color(MUTED).small());
     }
+    ui.horizontal(|ui| {
+        use crate::video_config::SpriteFilter::{EdgeSmooth, Off, Smooth};
+        ui.label("2D HUD filter");
+        let mut filter = video.effective_sprite_filter();
+        for (value, name) in [
+            (Off, "Off"),
+            (Smooth, "Smooth"),
+            (EdgeSmooth, "Edge Smooth"),
+        ] {
+            if ui.selectable_value(&mut filter, value, name).changed() {
+                video.set_sprite_filter(value);
+                *video_dirty = true;
+            }
+        }
+    });
+    if video.game_resolution() == crate::video_config::RenderResolution::Native {
+        ui.label(
+            RichText::new("The 2D HUD filter applies at 2×, 4× and 8×.")
+                .color(MUTED)
+                .small(),
+        );
+    }
 }
 
 /// Why the selected combination presents differently than its name suggests.
@@ -809,6 +837,17 @@ fn draw_video_tab(ui: &mut egui::Ui, video: &mut VideoConfig, video_dirty: &mut 
         }
     }
     ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        use crate::video_config::AntiAliasing::{Fxaa, Off};
+        ui.label("Anti-aliasing");
+        let mut mode = video.effective_anti_aliasing();
+        for (value, name) in [(Off, "Off"), (Fxaa, "FXAA")] {
+            if ui.selectable_value(&mut mode, value, name).changed() {
+                video.set_anti_aliasing(value);
+                *video_dirty = true;
+            }
+        }
+    });
     ui.horizontal(|ui| {
         ui.label("Display filter");
         for (filter, name) in [

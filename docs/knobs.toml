@@ -169,6 +169,10 @@ note = "Skip count before frame-census sequence capture starts."
 class = "diagnostic"
 note = "Warmup graphics-task count before frame census starts counting."
 
+[FN64_FXAA_SAMPLES]
+class = "test-only"
+note = "Comma-separated in.ppm:out.ppm pairs for fn64-shell's ignored zoom_fill::tests::fxaa_export_samples, which presents each field 1:1 through the real FXAA pass and prints warm present timings. Unset: the test exports nothing."
+
 [FN64_FUNCTION_ENTRY_OBSERVATION_SCHEMA]
 class = "diagnostic"
 note = "Selects the function-entry observation schema/version for characterization output."

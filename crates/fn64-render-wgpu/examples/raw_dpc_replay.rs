@@ -46,7 +46,10 @@
 //! [direct|native-mean]` runs the captured FullSync-delimited tasks through
 //! the player backend, then presents an active field using its exact VI
 //! retrace cycle and register state. The optional last word selects the
-//! compose mode (default `direct`); `native-mean` refuses 8x.
+//! compose mode (default `direct`); `native-mean` refuses 8x. A trailing
+//! `--sprite-filter <off|smooth|edge-smooth>` selects the presentation-only
+//! filter for point-sampled texture rectangles (default `off`); guest RDRAM
+//! and the write transcript do not depend on it.
 //! The text file contains the decimal retrace cycle followed by all 14
 //! decimal VI register words in hardware order (whitespace-separated).
 //! The native RGBA readback must match the supplied live field byte for byte.
@@ -135,6 +138,7 @@ impl Timings {
 struct FieldReplay {
     scale: fn64_render_wgpu::PresentationGeometryScale,
     mode: fn64_render_wgpu::PresentationComposeMode,
+    sprite_filter: fn64_render_wgpu::PresentationSpriteFilter,
     presentation: fn64_render::ViPresentation,
     native_path: String,
     output_path: String,
@@ -171,15 +175,30 @@ impl FieldReplay {
         );
         let native_path = args.next().expect("missing captured native RGBA field");
         let output_path = args.next().expect("missing enhanced field output PPM");
-        let mode = match args.next().as_deref() {
-            None | Some("direct") => Direct,
-            Some("native-mean") => NativeMean,
-            Some(other) => panic!("compose mode must be direct or native-mean, not {other}"),
-        };
-        assert!(args.next().is_none(), "unexpected field replay arguments");
+        use fn64_render_wgpu::PresentationSpriteFilter as Sprite;
+        let mut mode = Direct;
+        let mut sprite_filter = Sprite::Off;
+        while let Some(word) = args.next() {
+            match word.as_str() {
+                "direct" => mode = Direct,
+                "native-mean" => mode = NativeMean,
+                "--sprite-filter" => {
+                    sprite_filter = match args.next().as_deref() {
+                        Some("off") => Sprite::Off,
+                        Some("smooth") => Sprite::Smooth,
+                        Some("edge-smooth") => Sprite::EdgeSmooth,
+                        other => panic!(
+                            "--sprite-filter must be off, smooth or edge-smooth, not {other:?}"
+                        ),
+                    }
+                }
+                other => panic!("unexpected field replay argument {other}"),
+            }
+        }
         Self {
             scale,
             mode,
+            sprite_filter,
             presentation: fn64_render::ViPresentation {
                 noise_seed,
                 scanout: fn64_render::ViScanoutState::Registers(
@@ -572,8 +591,10 @@ fn main() {
             .expect("enable player field delivery");
         let control = backend.presentation_geometry_control();
         control.set_compose_mode(field.mode);
+        control.set_sprite_filter(field.sprite_filter);
         control.set_scale(Some(field.scale));
         println!("post_vi_compose_mode={:?}", field.mode);
+        println!("post_vi_sprite_filter={:?}", field.sprite_filter);
     }
 
     let mut postimage = pristine.clone();

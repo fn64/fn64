@@ -515,10 +515,9 @@ pub use native_contract::{
     NATIVE_FILL_WORKLOAD_SHA256,
 };
 pub use production::{
-    task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationGeometryControl,
-    PresentationComposeMode, PresentationGeometryScale,
-    TaskCpuPhaseRunningTotals, WgpuBackend,
-    WgpuBackendConstructionError, WgpuRawDpcExecutionError,
+    task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationComposeMode,
+    PresentationGeometryControl, PresentationGeometryScale, PresentationSpriteFilter,
+    TaskCpuPhaseRunningTotals, WgpuBackend, WgpuBackendConstructionError, WgpuRawDpcExecutionError,
 };
 pub use random::{RandomState, RANDOM_ENTRY_POINT, RANDOM_WGSL};
 pub use raster_vs::{

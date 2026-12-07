@@ -159,6 +159,15 @@ cannot be reconstructed use the game's own VI image. A single launch accepts
 **Crisp HD** (the default) shows the GPU image directly. **Native Match** keeps
 each original pixel's average color, at 2× and 4× only. A single launch accepts
 `--upscale-style crisp-hd|native-match`, or `upscale-style` under `[video]`.
+**2D HUD filter** changes how the game's pixel-art HUD and sprites look at
+2×, 4× and 8×. **Edge Smooth** (the default) rounds stair-step diagonals while
+straight strokes stay sharp, **Smooth** blends neighboring pixels, and **Off**
+keeps the console's square pixels. It changes only the picture, never the game's
+memory. **Anti-aliasing** defaults to **FXAA**, which softens jagged edges
+across the whole image before it is scaled to the window (**Off** disables it).
+A single launch accepts `--sprite-filter off|smooth|edge-smooth` and
+`--anti-aliasing off|fxaa`, or `sprite-filter` and `anti-aliasing` under
+`[video]`.
 
 On the supported NWXE cartridge revision, choose **Widescreen** in Video
 settings to widen the native fn64 match camera to 16:9. Choose **Original**

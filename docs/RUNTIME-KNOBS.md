@@ -2,7 +2,7 @@
 <!-- Classification source of truth: docs/knobs.toml -->
 # Runtime knob registry
 
-288 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+289 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -278,6 +278,7 @@
 | fn64-shell | `FN64_FRAME_DUMP` | `crates/fn64-shell/src/cli.rs` | 2 | unknown | diagnostic | Dumps rendered frames to disk. |
 | fn64-shell | `FN64_FRAME_TRIP` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | diagnostic | Named frame-trip capture toggle, paired with FN64_FRAME_TRIP_FRAMES. |
 | fn64-shell | `FN64_FRAME_TRIP_FRAMES` | `crates/fn64-shell/src/cli.rs` | 3 | unknown | diagnostic | Frame count/range for the frame-trip capture. |
+| fn64-shell | `FN64_FXAA_SAMPLES` | `crates/fn64-shell/src/zoom_fill.rs` | 4 | runtime | test-only | Comma-separated in.ppm:out.ppm pairs for fn64-shell's ignored zoom_fill::tests::fxaa_export_samples, which presents each field 1:1 through the real FXAA pass and prints warm present timings. Unset: the test exports nothing. |
 | fn64-shell | `FN64_HUD` | `crates/fn64-shell/src/cli.rs` | 10 | unknown | user | Toggles the on-screen HUD overlay; a normal player-facing display setting. |
 | fn64-shell | `FN64_INPUT_PROBE` | `crates/fn64-shell/src/cli.rs` | 7 | unknown | diagnostic | Probes controller input delivery. |
 | fn64-shell | `FN64_NO_AUDIO` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | user | Disables audio output; a normal player-facing runtime setting. |

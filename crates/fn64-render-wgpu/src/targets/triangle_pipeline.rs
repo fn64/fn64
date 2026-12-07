@@ -286,18 +286,24 @@ fn bytemuck_f32x2(values: [f32; 2]) -> [u8; 8] {
 /// (the raw `SetCombine` wire split, `CombineParams::low`/`high`),
 /// `texture_referenced` at bytes 8..12 (SHADE-only-triangle repair --
 /// `CombineParams::references_texels_in_first_cycle`'s own doc), and bytes
-/// 12..16 select point filtering (bit 0) and rectangle sample origin (bit 1).
+/// 12..16 select point filtering (bit 0), rectangle sample origin (bit 1),
+/// and the presentation sprite filter (bits 2..4). The sprite filter applies
+/// only to point-sampled draws: a draw the game bilinear-filters keeps the
+/// hardware three-nearest filter.
 fn fragment_combine_params_bytes(
     combine_params: CombineParams,
     point: bool,
     is_rect: bool,
+    sprite_filter: crate::PresentationSpriteFilter,
 ) -> [u8; COMBINE_PARAMS_BYTES as usize] {
     let mut bytes = [0u8; COMBINE_PARAMS_BYTES as usize];
     bytes[0..4].copy_from_slice(&combine_params.low().to_le_bytes());
     bytes[4..8].copy_from_slice(&combine_params.high().to_le_bytes());
     let texture_referenced: u32 = combine_params.references_texels_in_first_cycle().into();
     bytes[8..12].copy_from_slice(&texture_referenced.to_le_bytes());
-    bytes[12..16].copy_from_slice(&(u32::from(point) | u32::from(is_rect) << 1).to_le_bytes());
+    let sprite = if point { sprite_filter as u32 } else { 0 };
+    let flags = u32::from(point) | u32::from(is_rect) << 1 | sprite << 2;
+    bytes[12..16].copy_from_slice(&flags.to_le_bytes());
     bytes
 }
 
@@ -732,6 +738,9 @@ pub struct TriangleFixture {
     /// (see `shaders/triangle_pipeline_vertex.wgsl`'s `is_rect` gate) since
     /// a rectangle's six vertices are already fixed NDC corners.
     pub is_rect: bool,
+    /// Presentation-raster resampling for point-sampled draws. Every guest
+    /// and single-sample path leaves it `Off`.
+    pub sprite_filter: crate::PresentationSpriteFilter,
 }
 
 /// A draw reads destination color only inside its projected triangle. For
@@ -836,6 +845,7 @@ pub(crate) fn admitted_triangle_fixture(
         coverage_times_alpha: other_mode.coverage_times_alpha(),
         alpha_coverage_select: other_mode.alpha_coverage_select(),
         is_rect,
+        sprite_filter: crate::PresentationSpriteFilter::Off,
     }
 }
 
@@ -3912,6 +3922,7 @@ impl TrianglePipelineRenderer {
             &self.queue,
             fixtures,
             padded_bytes_per_row / 4,
+            true,
         );
         self.ensure_presentation_resources(extent, padded_bytes_per_row);
         let resources = self
@@ -4278,6 +4289,7 @@ impl TrianglePipelineRenderer {
             &self.queue,
             fixtures,
             row_stride_words,
+            false,
         );
 
         let (color_texture, depth_texture, seeded_color, retained_depth) = match &self.geometry_span

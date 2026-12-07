@@ -120,6 +120,8 @@ pub(super) type VideoKey = (
     bool,
     crate::video_config::RenderResolution,
     crate::video_config::UpscaleStyle,
+    crate::video_config::SpriteFilter,
+    crate::video_config::AntiAliasing,
 );
 
 pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
@@ -130,5 +132,7 @@ pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
         video.hud_visible(),
         video.game_resolution(),
         video.effective_upscale_style(),
+        video.effective_sprite_filter(),
+        video.effective_anti_aliasing(),
     )
 }

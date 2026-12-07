@@ -66,16 +66,32 @@ impl FixtureLayout {
         }
     }
 
-    fn encode(&self, dest: &mut [u8], f: &TriangleFixture, row_stride_words: u32) {
+    fn encode(
+        &self,
+        dest: &mut [u8],
+        f: &TriangleFixture,
+        row_stride_words: u32,
+        allow_sprite_filter: bool,
+    ) {
         let mut put = |index: usize, bytes: &[u8]| {
             debug_assert_eq!(bytes.len() as u64, SIZES[index]);
             let at = self.offsets[index] as usize;
             dest[at..at + bytes.len()].copy_from_slice(bytes);
         };
+        let sprite_filter = if allow_sprite_filter {
+            f.sprite_filter
+        } else {
+            crate::PresentationSpriteFilter::Off
+        };
         put(0, &raster_params_bytes(f.raster_params, f.is_rect));
         put(
             1,
-            &fragment_combine_params_bytes(f.combine_params, f.point_sampling, f.is_rect),
+            &fragment_combine_params_bytes(
+                f.combine_params,
+                f.point_sampling,
+                f.is_rect,
+                sprite_filter,
+            ),
         );
         put(4, &f.tile_binding.to_bytes());
         put(
@@ -271,6 +287,7 @@ impl FixtureUpload {
         queue: &wgpu::Queue,
         fixtures: &[TriangleFixture],
         row_stride_words: u32,
+        allow_sprite_filter: bool,
     ) {
         self.pool.begin_field();
         let mut previous: Option<(&TmemGpuProjection, u32)> = None;
@@ -306,7 +323,7 @@ impl FixtureUpload {
             for (slot, (bytes, fixture)) in
                 self.scratch.chunks_exact_mut(stride).zip(draws).enumerate()
             {
-                layout.encode(bytes, fixture, row_stride_words);
+                layout.encode(bytes, fixture, row_stride_words, allow_sprite_filter);
                 let entry = match previous {
                     Some((image, entry)) if *image == fixture.tmem => entry,
                     _ => self.pool.intern(layout, &fixture.tmem),
