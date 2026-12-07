@@ -1,0 +1,23 @@
+[package]
+name = "fn64-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Host-neutral in-game settings overlay, HUD, and typed UiSnapshot/UiCommand state machine for fn64 shells."
+
+[features]
+default = ["winit", "wgpu-renderer"]
+# Hand-rolled winit WindowEvent -> egui::Event translation (mouse + text input,
+# without pulling in egui-winit). Non-winit platform hosts can disable this.
+winit = ["dep:winit"]
+# Optional egui-wgpu render-pass integration using the workspace's single wgpu 30 pin.
+wgpu-renderer = ["dep:egui-wgpu", "dep:wgpu"]
+
+[dependencies]
+egui = "0.36"
+egui-wgpu = { version = "0.36", optional = true }
+# Pinned identically to fn64-render-wgpu and fn64-shell so the workspace
+# resolves one unified wgpu/naga/objc2 tree.
+wgpu = { version = "=30.0.0", default-features = false, features = ["dx12", "metal", "vulkan", "vulkan-portability", "wgsl"], optional = true }
+winit = { version = "0.30", optional = true }

@@ -295,19 +295,17 @@ impl VideoConfig {
         }
     }
 
-    /// Let the settings UI edit the persisted crop. An explicit crop edit
-    /// takes effect in this session just like an explicit resolution edit.
-    pub(crate) fn edit_settings<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> T {
-        let Some(saved) = self.saved_overscan.take() else {
-            return edit(self);
-        };
-        let effective = std::mem::replace(&mut self.overscan, saved);
-        let result = edit(self);
-        if self.overscan == saved {
-            self.overscan = effective;
-            self.saved_overscan = Some(saved);
-        }
-        result
+    /// The overscan value displayed in settings: the persisted crop even when
+    /// a one-shot CLI override is active for this session.
+    pub fn editable_overscan(&self) -> u32 {
+        self.saved_overscan.unwrap_or(self.overscan)
+    }
+
+    /// Apply an explicit settings edit to overscan, replacing any one-shot
+    /// session override just like [`Self::set_game_resolution`].
+    pub fn set_overscan(&mut self, overscan: u32) {
+        self.saved_overscan = None;
+        self.overscan = overscan;
     }
 
     pub fn frame_shape(&self) -> FrameShape {
@@ -566,15 +564,13 @@ mod tests {
             assert_eq!(saved.resolution_override, None);
             assert_eq!(saved.display_filter, DisplayFilter::Smooth);
         };
-        video.edit_settings(|settings| {
-            assert_eq!(settings.overscan, 4);
-            settings.display_filter = DisplayFilter::Smooth;
-            assert_saved(settings, 4);
-        });
+        assert_eq!(video.editable_overscan(), 4);
+        video.display_filter = DisplayFilter::Smooth;
         assert_eq!(video.overscan, 0);
         assert_saved(&video, 4);
-        video.edit_settings(|settings| settings.overscan = 2);
+        video.set_overscan(2);
         assert_eq!(video.overscan, 2);
+        assert_eq!(video.editable_overscan(), 2);
         assert_saved(&video, 2);
     }
 

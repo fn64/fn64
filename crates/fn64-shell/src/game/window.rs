@@ -369,17 +369,15 @@ impl WindowApp {
                     alarm: self.active_renderer == "reference-fallback",
                 }
             });
-            self.video.edit_settings(|video| {
-                self.overlay.render_over(
-                    self.presenter.as_mut().expect("checked above"),
-                    window,
-                    &mut self.config,
-                    video,
-                    &self.gamepads,
-                    hud.as_ref(),
-                    frame_presenter,
-                )
-            })
+            self.overlay.render_over(
+                self.presenter.as_mut().expect("checked above"),
+                window,
+                &mut self.config,
+                &mut self.video,
+                &self.gamepads,
+                hud.as_ref(),
+                frame_presenter,
+            )
         } else {
             let window = self
                 .window
@@ -661,17 +659,15 @@ impl WindowApp {
                 if let (Some(window), Some(presenter), Some(frame)) =
                     (&self.window, &mut self.presenter, &mut self.frame_presenter)
                 {
-                    if let Err(error) = self.video.edit_settings(|video| {
-                        self.overlay.render_over(
-                            presenter,
-                            window,
-                            &mut self.config,
-                            video,
-                            &self.gamepads,
-                            None,
-                            frame,
-                        )
-                    }) {
+                    if let Err(error) = self.overlay.render_over(
+                        presenter,
+                        window,
+                        &mut self.config,
+                        &mut self.video,
+                        &self.gamepads,
+                        None,
+                        frame,
+                    ) {
                         self.fail_presentation(event_loop, "settings-presentation-failed", error);
                     }
                 }

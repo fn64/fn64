@@ -38,7 +38,6 @@ winit = { version = "0.30", features = ["serde"] }
 wgpu = { version = "=30.0.0", default-features = false, features = ["dx12", "metal", "vulkan", "vulkan-portability", "wgsl"] }
 gilrs = { version = "0.11", features = ["serde-serialize"] }
 egui = "0.36"
-egui-wgpu = "0.36"
 # Same pin as the workspace manifest: this workspace compiles the SAME
 # src/main.rs, so src/cli.rs's argument parser must be available here too.
 clap = { version = "4", features = ["derive"] }
@@ -62,6 +61,7 @@ fn64-runtime = { path = "../../fn64-runtime" }
 fn64-timing-trace = { path = "../../fn64-timing-trace" }
 fn64-abi = { path = "../../fn64-abi", features = ["recomp-rs"] }
 fn64-boot-harness = { path = "../../fn64-boot-harness", default-features = false, features = ["recomp-rs"] }
+fn64-ui = { path = "../../fn64-ui" }
 fn64-cpu-runtime = { path = "../../fn64-cpu-runtime" }
 fn64-render = { path = "../../fn64-render" }
 fn64-render-reference = { path = "../../fn64-render-reference" }

@@ -1,0 +1,353 @@
+//! Pure UI data boundary: [`UiSnapshot`] in, [`UiCommand`] out.
+//!
+//! Every enum and struct here is independent of `fn64-shell`'s persistence,
+//! CLI parser, `fn64-render-wgpu`, and `gilrs`, so `fn64-ui` stays a lean leaf
+//! crate that any shell or platform host can depend on by path.
+
+/// Every N64 controller button, in the overlay's display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum N64Button {
+    A,
+    B,
+    Start,
+    Z,
+    L,
+    R,
+    CUp,
+    CDown,
+    CLeft,
+    CRight,
+    DUp,
+    DDown,
+    DLeft,
+    DRight,
+}
+
+impl N64Button {
+    pub const ALL: [N64Button; 14] = [
+        N64Button::A,
+        N64Button::B,
+        N64Button::Start,
+        N64Button::Z,
+        N64Button::L,
+        N64Button::R,
+        N64Button::CUp,
+        N64Button::CDown,
+        N64Button::CLeft,
+        N64Button::CRight,
+        N64Button::DUp,
+        N64Button::DDown,
+        N64Button::DLeft,
+        N64Button::DRight,
+    ];
+
+    /// Dense index matching [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            N64Button::A => 0,
+            N64Button::B => 1,
+            N64Button::Start => 2,
+            N64Button::Z => 3,
+            N64Button::L => 4,
+            N64Button::R => 5,
+            N64Button::CUp => 6,
+            N64Button::CDown => 7,
+            N64Button::CLeft => 8,
+            N64Button::CRight => 9,
+            N64Button::DUp => 10,
+            N64Button::DDown => 11,
+            N64Button::DLeft => 12,
+            N64Button::DRight => 13,
+        }
+    }
+
+    /// Display label, matching the console's own labeling.
+    pub const fn label(self) -> &'static str {
+        match self {
+            N64Button::A => "A",
+            N64Button::B => "B",
+            N64Button::Start => "Start",
+            N64Button::Z => "Z",
+            N64Button::L => "L",
+            N64Button::R => "R",
+            N64Button::CUp => "C-Up",
+            N64Button::CDown => "C-Down",
+            N64Button::CLeft => "C-Left",
+            N64Button::CRight => "C-Right",
+            N64Button::DUp => "D-Up",
+            N64Button::DDown => "D-Down",
+            N64Button::DLeft => "D-Left",
+            N64Button::DRight => "D-Right",
+        }
+    }
+}
+
+/// The four keyboard directions that drive the analog stick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StickDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+impl StickDir {
+    pub const ALL: [StickDir; 4] = [
+        StickDir::Up,
+        StickDir::Down,
+        StickDir::Left,
+        StickDir::Right,
+    ];
+
+    /// Dense index matching [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            StickDir::Up => 0,
+            StickDir::Down => 1,
+            StickDir::Left => 2,
+            StickDir::Right => 3,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            StickDir::Up => "Stick Up",
+            StickDir::Down => "Stick Down",
+            StickDir::Left => "Stick Left",
+            StickDir::Right => "Stick Right",
+        }
+    }
+}
+
+/// A rebindable keyboard slot: an N64 button or a stick direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BindTarget {
+    Button(N64Button),
+    Stick(StickDir),
+}
+
+/// What the next input event will be bound to, once armed by clicking a
+/// binding slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capture {
+    Key(BindTarget),
+    Pad(N64Button),
+}
+
+/// Outcome of resolving an armed capture against an arriving key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureResolution {
+    BindKey(BindTarget),
+    UnbindKey(BindTarget),
+    UnbindPad(N64Button),
+}
+
+/// Which settings tab the overlay is showing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Input,
+    Video,
+    Audio,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CameraAspect {
+    #[default]
+    Original,
+    Widescreen,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DisplayFilter {
+    #[default]
+    Sharp,
+    Smooth,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RenderResolution {
+    #[default]
+    Native,
+    Double,
+    Quadruple,
+}
+
+impl RenderResolution {
+    pub const fn factor(self) -> u32 {
+        match self {
+            Self::Native => 1,
+            Self::Double => 2,
+            Self::Quadruple => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpscaleStyle {
+    #[default]
+    CrispHd,
+    NativeMatch,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpriteFilter {
+    Off,
+    Smooth,
+    #[default]
+    EdgeSmooth,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AntiAliasing {
+    Off,
+    #[default]
+    Fxaa,
+}
+
+/// Identity, staged image, and timing for the field being presented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudReadout {
+    /// `(label, value)` identity rows.
+    pub identity: [(&'static str, String); 2],
+    /// Live timing line, or `None` before the first heartbeat window has
+    /// enough samples. Shown as "measuring…" rather than a fabricated zero.
+    pub live: Option<String>,
+    pub geometry: String,
+    pub camera: String,
+    pub profile: Option<&'static str>,
+    pub geometry_supported: bool,
+    pub scale_shortcut: bool,
+    /// True when the renderer is a silent fallback, so the panel carries the
+    /// alarm colour rather than only the text.
+    pub alarm: bool,
+}
+
+/// Immutable input state shown in the Input settings tab.
+#[derive(Debug, Clone, Default)]
+pub struct InputSnapshot<'a> {
+    pub active_pad_name: Option<&'a str>,
+    pub raw_stick: (f32, f32),
+    pub deadzone: f32,
+    /// Formatted keyboard binding labels indexed by [`StickDir::index`].
+    pub key_stick_labels: [Option<String>; 4],
+    /// Formatted keyboard binding labels indexed by [`N64Button::index`].
+    pub key_button_labels: [Option<String>; 14],
+    /// Formatted gamepad binding labels indexed by [`N64Button::index`].
+    pub pad_button_labels: [Option<String>; 14],
+}
+
+/// Immutable video state shown in the Video settings tab and interactive HUD.
+#[derive(Debug, Clone, Copy)]
+pub struct VideoSnapshot<'a> {
+    pub hud_visible: bool,
+    pub widescreen_profile_id: Option<&'a str>,
+    pub widescreen_enabled: bool,
+    pub geometry_supported: bool,
+    pub game_resolution: RenderResolution,
+    pub upscale_style: UpscaleStyle,
+    pub sprite_filter: SpriteFilter,
+    pub anti_aliasing: AntiAliasing,
+    pub display_filter: DisplayFilter,
+    /// Editable overscan crop (the persisted value, ignoring any one-shot CLI override).
+    pub overscan: u32,
+    pub zoom_fill: bool,
+}
+
+impl Default for VideoSnapshot<'_> {
+    fn default() -> Self {
+        Self {
+            hud_visible: false,
+            widescreen_profile_id: None,
+            widescreen_enabled: false,
+            geometry_supported: false,
+            game_resolution: RenderResolution::Native,
+            upscale_style: UpscaleStyle::CrispHd,
+            sprite_filter: SpriteFilter::EdgeSmooth,
+            anti_aliasing: AntiAliasing::Fxaa,
+            display_filter: DisplayFilter::Sharp,
+            overscan: 1,
+            zoom_fill: false,
+        }
+    }
+}
+
+/// Read-only snapshot handed to [`crate::Overlay::run_frame`] each frame.
+#[derive(Debug, Clone, Default)]
+pub struct UiSnapshot<'a> {
+    pub input: InputSnapshot<'a>,
+    pub video: VideoSnapshot<'a>,
+    pub hud: Option<&'a HudReadout>,
+}
+
+/// Typed player-initiated commands returned by [`crate::Overlay::run_frame`].
+///
+/// The UI crate never mutates config files or process globals directly; the
+/// host validates, applies, and persists these commands in one place.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiCommand {
+    /// Update analog deadzone. `commit` is true only when a drag ends or a
+    /// non-drag click adjusts the slider, matching auto-save semantics.
+    SetDeadzone {
+        deadzone: f32,
+        commit: bool,
+    },
+    RestoreInputDefaults,
+    SetHudVisible(bool),
+    SetGameCamera {
+        profile_id: String,
+        aspect: CameraAspect,
+    },
+    SetGameResolution {
+        profile_id: String,
+        resolution: RenderResolution,
+    },
+    SetUpscaleStyle(UpscaleStyle),
+    SetSpriteFilter(SpriteFilter),
+    SetAntiAliasing(AntiAliasing),
+    SetDisplayFilter(DisplayFilter),
+    SetOverscan(u32),
+    SetZoomFill(bool),
+    CloseOverlay,
+}
+
+/// Un-quantized radial deadzone + rescale in `[-1, 1]` space, for the live
+/// analog-stick scope dot.
+pub fn apply_deadzone_f(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
+    let mag = (x * x + y * y).sqrt();
+    if mag <= deadzone || mag == 0.0 || deadzone >= 1.0 {
+        return (0.0, 0.0);
+    }
+    let scale = ((mag - deadzone) / (1.0 - deadzone)).min(1.0) / mag;
+    (x * scale, y * scale)
+}
+
+pub fn geometry_readout(
+    selected: Option<RenderResolution>,
+    staged_scale: u32,
+    width: u32,
+    height: u32,
+) -> String {
+    let setting = selected.map_or_else(
+        || "upscaling unavailable".to_owned(),
+        |scale| format!("{}× selected", scale.factor()),
+    );
+    if staged_scale == 1 {
+        format!("Native (1×) · {width}×{height} · {setting}")
+    } else {
+        format!("{staged_scale}× active · {width}×{height} · {setting}")
+    }
+}
+
+pub fn camera_readout(field: CameraAspect, selected: Option<CameraAspect>) -> String {
+    let active = match field {
+        CameraAspect::Original => "4:3",
+        CameraAspect::Widescreen => "16:9",
+    };
+    let setting = match selected {
+        None => "widescreen unavailable",
+        Some(CameraAspect::Original) => "4:3 selected",
+        Some(CameraAspect::Widescreen) => "16:9 selected",
+    };
+    format!("{active} active · {setting}")
+}

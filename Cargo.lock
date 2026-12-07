@@ -1113,7 +1113,6 @@ dependencies = [
  "clap",
  "dirs",
  "egui",
- "egui-wgpu",
  "fn64-abi",
  "fn64-audio",
  "fn64-boot-harness",
@@ -1123,6 +1122,7 @@ dependencies = [
  "fn64-render-wgpu",
  "fn64-runtime",
  "fn64-timing-trace",
+ "fn64-ui",
  "gilrs",
  "libc",
  "naga",
@@ -1146,6 +1146,16 @@ dependencies = [
  "fn64-runtime",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "fn64-ui"
+version = "0.0.0"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

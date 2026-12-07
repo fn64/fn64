@@ -1,221 +1,86 @@
-//! The in-game input settings overlay (issue #5): an egui panel over the
-//! paused-input framebuffer, toggled with F1. Press-to-bind remapping for
-//! keyboard and gamepad, a deadzone slider with a live analog-stick scope,
-//! auto-saved to the `InputConfig` TOML.
+//! Shell adapter for [`fn64_ui::Overlay`].
 //!
-//! ## Why no egui-winit / egui-winit-free event feed
-//!
-//! The overlay only needs mouse events (no text fields), so the translation
-//! layer egui-winit would provide is ~40 lines here: cursor position,
-//! clicks, scroll. Keyboard goes straight from the winit handler in
-//! `main.rs` to the capture flow, never through egui. Taking egui-winit
-//! would add a second winit-version constraint on the shell's window for a
-//! feed this size.
+//! Translates `fn64-shell`'s live [`InputConfig`], [`VideoConfig`],
+//! [`Gamepads`], and widescreen state into immutable [`fn64_ui::UiSnapshot`]s,
+//! dispatches the resulting [`fn64_ui::UiCommand`]s back onto the shell's
+//! state/persistence layer, and composites the overlay over the presented game
+//! surface via [`Presenter`].
 
-use crate::gamepad::{apply_deadzone_f, Gamepads};
+use crate::gamepad::Gamepads;
 use crate::input_map::{BindTarget, InputConfig, N64Button, StickDir};
 use crate::present::{PresentError, PresentOutcome, Presenter};
-use crate::video_config::VideoConfig;
-use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use crate::video_config::{
+    AntiAliasing, CameraAspect, DisplayFilter, RenderResolution, SpriteFilter, UpscaleStyle,
+    VideoConfig,
+};
+use std::ops::{Deref, DerefMut};
 use winit::keyboard::KeyCode;
 
-// The N64's own hardware palette carries the accents; everything else stays
-// quiet (frontend-design brief: spend the boldness in one place).
-const SMOKE: Color32 = Color32::from_rgb(0x14, 0x14, 0x17);
-const INK: Color32 = Color32::from_rgb(0xE8, 0xE6, 0xE1);
-const A_BLUE: Color32 = Color32::from_rgb(0x2E, 0x64, 0xFE);
-const B_GREEN: Color32 = Color32::from_rgb(0x00, 0xA6, 0x51);
-const START_RED: Color32 = Color32::from_rgb(0xE6, 0x00, 0x12);
-const C_YELLOW: Color32 = Color32::from_rgb(0xF5, 0xB3, 0x01);
-const MUTED: Color32 = Color32::from_rgb(0x8A, 0x88, 0x83);
+pub use fn64_ui::{Capture, HudReadout, Tab};
 
-/// What the next input event will be bound to, once armed by clicking a
-/// binding slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Capture {
-    Key(BindTarget),
-    Pad(N64Button),
+/// Shell-side wrapper around [`fn64_ui::Overlay`], keeping one source of truth
+/// for overlay state while providing shell-specific `render_over` and capture
+/// helpers.
+pub struct Overlay(fn64_ui::Overlay);
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-/// Which settings tab the overlay is showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Tab {
-    #[default]
-    Input,
-    Video,
-    Audio,
+impl Deref for Overlay {
+    type Target = fn64_ui::Overlay;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-pub struct Overlay {
-    pub open: bool,
-    pub before_game: bool,
-    /// The selected settings tab, persisted across redraws (not to disk).
-    tab: Tab,
-    pub capture: Option<Capture>,
-    ctx: egui::Context,
-    renderer: Option<egui_wgpu::Renderer>,
-    /// Pending egui events translated from winit, drained each frame.
-    events: Vec<egui::Event>,
-    /// Last cursor position in egui points.
-    cursor: Pos2,
-    started: std::time::Instant,
-    /// Reset is deliberately two-step: a stray click must not replace every
-    /// binding in a persistent user config.
-    reset_armed: bool,
+impl DerefMut for Overlay {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl Overlay {
     pub fn new() -> Self {
-        let ctx = egui::Context::default();
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = SMOKE;
-        visuals.window_fill = SMOKE;
-        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x2A, 0x2F));
-        visuals.window_corner_radius = CornerRadius::same(6);
-        visuals.override_text_color = Some(INK);
-        ctx.set_visuals(visuals);
-        ctx.all_styles_mut(|style| {
-            use egui::{FontFamily, FontId, TextStyle};
-            style.text_styles.insert(
-                TextStyle::Small,
-                FontId::new(13.0, FontFamily::Proportional),
-            );
-            style
-                .text_styles
-                .insert(TextStyle::Body, FontId::new(16.0, FontFamily::Proportional));
-            style.text_styles.insert(
-                TextStyle::Button,
-                FontId::new(16.0, FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                TextStyle::Monospace,
-                FontId::new(15.5, FontFamily::Monospace),
-            );
-            style.text_styles.insert(
-                TextStyle::Heading,
-                FontId::new(22.0, FontFamily::Proportional),
-            );
-            style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        });
-        Overlay {
-            open: false,
-            before_game: false,
-            tab: Tab::default(),
-            capture: None,
-            ctx,
-            renderer: None,
-            events: Vec::new(),
-            cursor: Pos2::ZERO,
-            started: std::time::Instant::now(),
-            reset_armed: false,
-        }
+        Self(fn64_ui::Overlay::new())
     }
 
     /// Create the egui GPU pipeline while the window is still being set up.
-    /// `Renderer::new` is a one-time host cost; deferring it until F1 makes
-    /// opening settings the frame that pays for shader/pipeline creation.
     pub fn prepare(&mut self, presenter: &Presenter) {
-        self.renderer.get_or_insert_with(|| {
-            egui_wgpu::Renderer::new(
-                presenter.device(),
-                presenter.surface_texture_format(),
-                egui_wgpu::RendererOptions {
-                    msaa_samples: 1,
-                    depth_stencil_format: None,
-                    ..Default::default()
-                },
-            )
-        });
+        self.0
+            .prepare_wgpu(presenter.device(), presenter.surface_texture_format());
     }
 
     /// Whether anything at all needs the egui pass this frame. `present()`
     /// takes the plain blit path when this is false, so a run with both
     /// surfaces closed pays exactly what it paid before.
     pub fn active(&self, video: &VideoConfig) -> bool {
-        self.open || video.hud_visible()
-    }
-
-    pub fn toggle(&mut self) {
-        self.open = !self.open;
-        self.capture = None;
-        self.reset_armed = false;
-        // Undrained mouse events from the closing frame would replay into
-        // the next open.
-        self.events.clear();
-    }
-
-    /// Translate the few winit window events egui needs. Call for every
-    /// window event while the overlay is open; cheap no-ops otherwise.
-    pub fn on_window_event(&mut self, event: &WindowEvent, scale_factor: f32, hud_visible: bool) {
-        if !self.open && !hud_visible {
-            self.events.clear();
-            return;
-        }
-        match event {
-            WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = Pos2::new(
-                    position.x as f32 / scale_factor,
-                    position.y as f32 / scale_factor,
-                );
-                self.events.push(egui::Event::PointerMoved(self.cursor));
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let button = match button {
-                    MouseButton::Left => egui::PointerButton::Primary,
-                    MouseButton::Right => egui::PointerButton::Secondary,
-                    MouseButton::Middle => egui::PointerButton::Middle,
-                    _ => return,
-                };
-                self.events.push(egui::Event::PointerButton {
-                    pos: self.cursor,
-                    button,
-                    pressed: *state == ElementState::Pressed,
-                    modifiers: egui::Modifiers::default(),
-                });
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                let points = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => Vec2::new(x * 20.0, y * 20.0),
-                    MouseScrollDelta::PixelDelta(p) => {
-                        Vec2::new(p.x as f32, p.y as f32) / scale_factor
-                    }
-                };
-                self.events.push(egui::Event::MouseWheel {
-                    // winit's line/pixel deltas arrive without trackpad
-                    // phase information here, and the overlay has no
-                    // momentum-scroll behaviour to distinguish. `Move` is
-                    // what egui documents for the unknown case.
-                    phase: egui::TouchPhase::Move,
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: points,
-                    modifiers: egui::Modifiers::default(),
-                });
-            }
-            _ => {}
-        }
+        self.0.active(video.hud_visible())
     }
 
     /// A keyboard key arrived while a capture was armed. Delete/Backspace
     /// clears either kind of slot; any other key binds a keyboard slot.
     /// Returns true when the event changed the active capture.
-    /// Jump to a tab (F1/F2/F3 while the panel is open). A pending key capture
-    /// is dropped -- switching tabs abandons an armed rebind.
-    pub fn select_tab(&mut self, tab: Tab) {
-        self.tab = tab;
-        self.capture = None;
-    }
-
     pub fn apply_key_capture(&mut self, config: &mut InputConfig, key: KeyCode) -> bool {
         let clear = matches!(key, KeyCode::Delete | KeyCode::Backspace);
-        match self.capture {
-            Some(Capture::Key(target)) if clear => config.unbind_key(target),
-            Some(Capture::Pad(target)) if clear => config.unbind_pad(target),
-            Some(Capture::Key(target)) => config.bind_key(target, key),
-            Some(Capture::Pad(_)) | None => return false,
+        let Some(resolution) = self.0.resolve_key_capture(clear) else {
+            return false;
+        };
+        match resolution {
+            fn64_ui::CaptureResolution::UnbindKey(target) => {
+                config.unbind_key(bind_target_from_ui(target));
+            }
+            fn64_ui::CaptureResolution::UnbindPad(target) => {
+                config.unbind_pad(n64_button_from_ui(target));
+            }
+            fn64_ui::CaptureResolution::BindKey(target) => {
+                config.bind_key(bind_target_from_ui(target), key);
+            }
         }
         config.save();
-        self.capture = None;
         if clear {
             println!("[fn64-shell] input: cleared binding via settings overlay");
         } else {
@@ -226,12 +91,11 @@ impl Overlay {
 
     /// A gamepad button arrived while a gamepad capture was armed.
     pub fn apply_pad_capture(&mut self, config: &mut InputConfig, button: gilrs::Button) {
-        let Some(Capture::Pad(target)) = self.capture else {
+        let Some(target) = self.0.resolve_pad_capture() else {
             return;
         };
-        config.bind_pad(target, button);
+        config.bind_pad(n64_button_from_ui(target), button);
         config.save();
-        self.capture = None;
         println!("[fn64-shell] input: bound gamepad {button:?} via settings overlay");
     }
 
@@ -251,90 +115,25 @@ impl Overlay {
         let was_wide = crate::widescreen::enabled();
         let (width, height) = (size.width.max(1), size.height.max(1));
         let scale_factor = window.scale_factor() as f32;
-        let mut raw = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                Pos2::ZERO,
-                Vec2::new(width as f32, height as f32) / scale_factor,
-            )),
-            time: Some(self.started.elapsed().as_secs_f64()),
-            events: std::mem::take(&mut self.events),
-            ..Default::default()
-        };
-        raw.viewports
-            .entry(egui::ViewportId::ROOT)
-            .or_default()
-            .native_pixels_per_point = Some(scale_factor);
 
-        let mut capture = self.capture;
-        let mut reset_armed = self.reset_armed;
-        let mut tab = self.tab;
-        let mut dirty = false;
-        let mut video_dirty = false;
-        let mut close_requested = false;
-        let settings_open = self.open;
-        let full_output = self.ctx.clone().run_ui(raw, |ui| {
-            let ctx = ui.ctx();
-            if let Some(readout) = hud {
-                draw_hud(ctx, readout, video, !settings_open, &mut video_dirty);
-            }
-            if settings_open {
-                draw_ui(
-                    ctx,
-                    config,
-                    video,
-                    gamepads,
-                    &mut tab,
-                    &mut capture,
-                    &mut reset_armed,
-                    &mut dirty,
-                    &mut video_dirty,
-                    &mut close_requested,
-                    self.before_game,
-                );
-            }
-        });
-        self.capture = capture;
-        self.reset_armed = reset_armed;
-        self.tab = tab;
-        if close_requested {
-            self.open = false;
-            self.capture = None;
-            self.reset_armed = false;
-        }
-        if dirty {
-            config.save();
-        }
-        if video_dirty {
-            video.save();
-        }
+        let active_pad_name = gamepads.active_name();
+        let snapshot = build_snapshot(config, video, active_pad_name.as_deref(), gamepads.raw_stick(), hud);
+        let frame = self.0.run_frame((width, height), scale_factor, &snapshot);
+        apply_commands(&frame.commands, config, video);
 
-        // Before Play no VI fields drive redraws. egui asks for a second
-        // pass after measuring the panel on its first (invisible) pass.
-        if self.before_game
-            && self.open
-            && full_output.viewport_output[&egui::ViewportId::ROOT]
-                .repaint_delay
-                .is_zero()
-        {
+        if frame.needs_immediate_repaint {
             window.request_redraw();
         }
 
-        let pixels_per_point = full_output.pixels_per_point;
-        let primitives = self.ctx.tessellate(full_output.shapes, pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [width, height],
-            pixels_per_point,
-        };
-        let mut textures_delta = full_output.textures_delta;
         frame_presenter.prepare(presenter);
         if was_wide != crate::widescreen::enabled()
             && window.fullscreen().is_none()
             && !window.is_maximized()
         {
             let aspect = if crate::widescreen::enabled() {
-                crate::video_config::CameraAspect::Widescreen
+                CameraAspect::Widescreen
             } else {
-                crate::video_config::CameraAspect::Original
+                CameraAspect::Original
             };
             let limit = window
                 .current_monitor()
@@ -347,190 +146,46 @@ impl Overlay {
         }
         let viewport =
             crate::zoom_fill::presentation_viewport((width, height), video.frame_shape());
-        let renderer = self.renderer.get_or_insert_with(|| {
-            egui_wgpu::Renderer::new(
-                presenter.device(),
-                presenter.surface_texture_format(),
-                egui_wgpu::RendererOptions {
-                    msaa_samples: 1,
-                    depth_stencil_format: None,
-                    ..Default::default()
-                },
-            )
-        });
-        // egui emits each font atlas update once, even if this window has no drawable.
-        for (id, deltas) in textures_delta.set.drain() {
-            for delta in deltas {
-                renderer.update_texture(presenter.device(), presenter.queue(), id, &delta);
-            }
-        }
+        let prepared = self.0.prepare_gpu_frame(
+            presenter.device(),
+            presenter.queue(),
+            presenter.surface_texture_format(),
+            frame.full_output,
+            (width, height),
+        );
+        let display_filter = video.display_filter;
+        let anti_aliasing = video.effective_anti_aliasing();
         let outcome = presenter.render_with(|encoder, target, device, queue| {
             frame_presenter.encode_styled(
                 encoder,
                 target,
                 viewport,
-                video.display_filter,
-                video.effective_anti_aliasing(),
+                display_filter,
+                anti_aliasing,
             );
-            let user_buffers =
-                renderer.update_buffers(device, queue, encoder, &primitives, &screen);
-            debug_assert!(user_buffers.is_empty(), "no egui paint callbacks in use");
-            {
-                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("fn64 overlay"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
-            }
+            self.0
+                .encode_gpu_frame(device, queue, encoder, target, &prepared);
         });
-        for id in textures_delta.free.drain() {
-            renderer.free_texture(&id);
-        }
+        self.0.finish_gpu_frame(prepared);
         outcome
     }
 }
 
-/// Identity, staged image, and timing for the field being presented.
-pub struct HudReadout {
-    /// `(label, value)` identity rows -- see `stack::hud_identity`.
-    pub identity: [(&'static str, String); 2],
-    /// The live timing line, or `None` before the first heartbeat window has
-    /// enough samples. Shown as "measuring" rather than as a fabricated zero:
-    /// a HUD that displays 0.0 fps for the first second teaches the reader to
-    /// distrust it.
-    pub live: Option<String>,
-    pub geometry: String,
-    pub camera: String,
-    pub profile: Option<&'static str>,
-    pub geometry_supported: bool,
-    pub scale_shortcut: bool,
-    /// True when the renderer is a silent fallback, so the panel can carry the
-    /// alarm colour rather than only the text.
-    pub alarm: bool,
+pub fn scale_shortcut_unbound(config: &InputConfig) -> bool {
+    config.button_for_key(KeyCode::F4).is_none() && config.stick_axis(KeyCode::F4).is_none()
 }
 
 pub fn geometry_readout(
-    selected: Option<crate::video_config::RenderResolution>,
+    selected: Option<RenderResolution>,
     staged_scale: u32,
     width: u32,
     height: u32,
 ) -> String {
-    let setting = selected.map_or_else(
-        || "upscaling unavailable".to_owned(),
-        |scale| format!("{}× selected", scale.factor()),
-    );
-    if staged_scale == 1 {
-        format!("Native (1×) · {width}×{height} · {setting}")
-    } else {
-        format!("{staged_scale}× active · {width}×{height} · {setting}")
-    }
+    fn64_ui::geometry_readout(selected.map(resolution_to_ui), staged_scale, width, height)
 }
 
-pub fn camera_readout(
-    field: crate::video_config::CameraAspect,
-    selected: Option<crate::video_config::CameraAspect>,
-) -> String {
-    use crate::video_config::CameraAspect::{Original, Widescreen};
-    let active = match field {
-        Original => "4:3",
-        Widescreen => "16:9",
-    };
-    let setting = match selected {
-        None => "widescreen unavailable",
-        Some(Original) => "4:3 selected",
-        Some(Widescreen) => "16:9 selected",
-    };
-    format!("{active} active · {setting}")
-}
-
-/// The HUD accepts pointer input in game. Settings takes over when its modal is open.
-fn draw_hud(
-    ctx: &egui::Context,
-    readout: &HudReadout,
-    video: &mut VideoConfig,
-    interactive: bool,
-    video_dirty: &mut bool,
-) {
-    let frame = egui::Frame::new()
-        .fill(Color32::from_black_alpha(205))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .stroke(Stroke::new(
-            1.0,
-            if readout.alarm {
-                START_RED
-            } else {
-                Color32::from_rgb(0x2A, 0x2A, 0x2F)
-            },
-        ));
-    egui::Area::new(egui::Id::new("fn64-hud"))
-        .order(egui::Order::Foreground)
-        // Offset from the corner so it clears a window manager's rounding and
-        // stays readable in borderless fullscreen.
-        .fixed_pos(Pos2::new(12.0, 12.0))
-        .movable(false)
-        .interactable(interactive)
-        .show(ctx, |ui| {
-            frame.show(ui, |ui| {
-                for (label, value) in readout
-                    .identity
-                    .iter()
-                    .map(|(label, value)| (*label, value))
-                    .chain([("3D", &readout.geometry), ("Camera", &readout.camera)])
-                {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(label).color(MUTED).strong());
-                        ui.label(
-                            RichText::new(value)
-                                .color(if readout.alarm && label == "GPU" {
-                                    START_RED
-                                } else {
-                                    INK
-                                })
-                                .monospace(),
-                        );
-                    });
-                }
-                if let Some(id) = readout.profile.filter(|_| interactive) {
-                    camera_selector(ui, video, id, video_dirty);
-                    if readout.geometry_supported {
-                        let label = if readout.scale_shortcut {
-                            "3D resolution  F4"
-                        } else {
-                            "3D resolution"
-                        };
-                        resolution_selector(ui, video, id, video_dirty, label);
-                    }
-                }
-                ui.label(
-                    RichText::new(readout.live.as_deref().unwrap_or("measuring…"))
-                        .color(if readout.live.is_some() { INK } else { MUTED })
-                        .monospace(),
-                );
-            });
-        });
-}
-
-fn accent(button: N64Button) -> Color32 {
-    match button {
-        N64Button::A => A_BLUE,
-        N64Button::B => B_GREEN,
-        N64Button::Start => START_RED,
-        N64Button::CUp | N64Button::CDown | N64Button::CLeft | N64Button::CRight => C_YELLOW,
-        _ => MUTED,
-    }
+pub fn camera_readout(field: CameraAspect, selected: Option<CameraAspect>) -> String {
+    fn64_ui::camera_readout(aspect_to_ui(field), selected.map(aspect_to_ui))
 }
 
 /// Compact display of a keyboard binding ("KeyX" -> "X", "Digit4" -> "4").
@@ -542,538 +197,248 @@ fn key_label(key: KeyCode) -> String {
         .to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_ui(
-    ctx: &egui::Context,
-    config: &mut InputConfig,
-    video: &mut VideoConfig,
-    gamepads: &Gamepads,
-    tab: &mut Tab,
-    capture: &mut Option<Capture>,
-    reset_armed: &mut bool,
-    dirty: &mut bool,
-    video_dirty: &mut bool,
-    close_requested: &mut bool,
-    before_game: bool,
-) {
-    // Dim the game underneath so the panel reads as a modal layer.
-    egui::Area::new(egui::Id::new("fn64-dim"))
-        .order(egui::Order::Background)
-        .fixed_pos(Pos2::ZERO)
-        .show(ctx, |ui| {
-            ui.painter().rect_filled(
-                ctx.content_rect(),
-                CornerRadius::ZERO,
-                Color32::from_black_alpha(140),
-            );
-        });
+fn build_snapshot<'a>(
+    config: &InputConfig,
+    video: &VideoConfig,
+    active_pad_name: Option<&'a str>,
+    raw_stick: (f32, f32),
+    hud: Option<&'a HudReadout>,
+) -> fn64_ui::UiSnapshot<'a> {
+    let key_stick_labels = std::array::from_fn(|i| {
+        let dir = stick_dir_from_ui(fn64_ui::StickDir::ALL[i]);
+        config.keyboard_stick.get(&dir).map(|&k| key_label(k))
+    });
+    let key_button_labels = std::array::from_fn(|i| {
+        let btn = n64_button_from_ui(fn64_ui::N64Button::ALL[i]);
+        config.keyboard.get(&btn).map(|&k| key_label(k))
+    });
+    let pad_button_labels = std::array::from_fn(|i| {
+        let btn = n64_button_from_ui(fn64_ui::N64Button::ALL[i]);
+        config.gamepad.get(&btn).map(|&b| format!("{b:?}"))
+    });
 
-    // The bindings list grows with the binding count while the viewport does
-    // not, so the panel must be BOUNDED by the screen rather than sized by its
-    // content: an unbounded CENTER_CENTER window overflows symmetrically and
-    // clips its own title off the top edge (measured 752.5px of content in a
-    // 720px viewport, panel top at y=-16.5). Reserve room for the title bar,
-    // hint row, and frame padding, then let the body scroll inside what is
-    // left.
-    let screen = ctx.content_rect();
-    // Room for the title bar, the hint row, and the window frame's padding.
-    let chrome = 142.0;
-    // NO lower floor here: a `.max(160.0)` would win whenever the viewport is
-    // under 256px tall and hand the ScrollArea more height than the screen
-    // has, reintroducing the clipped-title bug it exists to fix. Both the game
-    // path and the demo set a 320x240 minimum inner size, so that range is
-    // reachable by dragging the window down. Clamp to something still usable
-    // instead, and let the ScrollArea scroll.
-    let body_max_height = (screen.height() - chrome).clamp(48.0, screen.height());
-    egui::Window::new(RichText::new("SETTINGS").strong().color(INK))
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .collapsible(false)
-        .resizable(false)
-        .max_height(screen.height() - 24.0)
-        .max_width(screen.width() - 24.0)
-        .show(ctx, |ui| {
-            // Tab bar: Input / Video / Audio. Selection lives in `tab`, owned
-            // by the Overlay so it survives redraws. The F-key affordance
-            // matches the shortcuts wired in main.rs (F1/F2/F3 while open).
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(*tab == Tab::Input, RichText::new("Input  F1").strong())
-                    .clicked()
-                {
-                    *tab = Tab::Input;
-                    *capture = None;
-                }
-                if ui
-                    .selectable_label(*tab == Tab::Video, RichText::new("Video  F2").strong())
-                    .clicked()
-                {
-                    *tab = Tab::Video;
-                    *capture = None;
-                }
-                if ui
-                    .selectable_label(*tab == Tab::Audio, RichText::new("Audio  F3").strong())
-                    .clicked()
-                {
-                    *tab = Tab::Audio;
-                    *capture = None;
-                }
-            });
-            ui.separator();
-            ui.add_space(4.0);
-
-            match *tab {
-                Tab::Input => draw_input_tab(
-                    ui,
-                    config,
-                    gamepads,
-                    capture,
-                    reset_armed,
-                    dirty,
-                    body_max_height,
-                ),
-                Tab::Video => {
-                    egui::ScrollArea::vertical()
-                        .max_height(body_max_height)
-                        .show(ui, |ui| {
-                            draw_video_tab(ui, video, video_dirty);
-                        });
-                }
-                Tab::Audio => draw_audio_tab(ui),
-            }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let action = if before_game { "Play" } else { "Done" };
-                if ui.button(RichText::new(action).strong()).clicked() {
-                    *close_requested = true;
-                }
-                ui.label(
-                    RichText::new("Changes save automatically")
-                        .color(MUTED)
-                        .small(),
-                );
-            });
-            ui.add_space(3.0);
-            let hint = match capture {
-                Some(Capture::Key(_)) => "press a key to bind · Delete clears · Esc cancels",
-                Some(Capture::Pad(_)) => "press a controller button · Delete clears · Esc cancels",
-                None => "F1/F2/F3 switch tabs · Esc closes · F11 fullscreen",
-            };
-            ui.label(RichText::new(hint).color(MUTED).small());
-        });
-}
-
-/// The Input tab: the existing bindings + analog-stick UI, unchanged, hosted
-/// under the tab bar.
-fn draw_input_tab(
-    ui: &mut egui::Ui,
-    config: &mut InputConfig,
-    gamepads: &Gamepads,
-    capture: &mut Option<Capture>,
-    reset_armed: &mut bool,
-    dirty: &mut bool,
-    body_max_height: f32,
-) {
-    {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("PLAYER 1").color(MUTED).small().strong());
-            ui.separator();
-            match gamepads.active_name() {
-                Some(name) => {
-                    ui.label(RichText::new("CONNECTED").color(B_GREEN).small().strong());
-                    ui.label(RichText::new(name).color(INK).small())
-                }
-                None => ui.label(
-                    RichText::new("Keyboard only — connect a controller at any time")
-                        .color(MUTED)
-                        .small(),
-                ),
-            };
-        });
-        ui.label(
-            RichText::new("Select a slot, then press the key or controller button you want.")
-                .color(MUTED)
-                .small(),
-        );
-        ui.add_space(6.0);
-
-        // ONE scroll area around BOTH columns, bounded by the viewport.
-        // Previously each column sized itself freely and the window grew to
-        // fit their max, so the panel could exceed the screen height and
-        // clip its own title bar off the top.
-        egui::ScrollArea::vertical()
-            .max_height(body_max_height)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    // Left: bindings, grouped by the controller's physical
-                    // regions (structure = the real hardware, not a flat list).
-                    ui.vertical(|ui| {
-                        bindings_grid(ui, config, capture);
-                    });
-                    ui.separator();
-                    // Right: the analog column — deadzone + live scope.
-                    ui.vertical(|ui| {
-                        stick_scope(ui, config, gamepads, dirty);
-                    });
-                });
-            });
-
-        ui.add_space(6.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            if *reset_armed {
-                ui.label(
-                    RichText::new("Replace every binding?")
-                        .color(START_RED)
-                        .small(),
-                );
-                if ui
-                    .button(RichText::new("Confirm reset").color(START_RED))
-                    .clicked()
-                {
-                    config.restore_defaults();
-                    *capture = None;
-                    *reset_armed = false;
-                    *dirty = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    *reset_armed = false;
-                }
-            } else if ui.button("Restore defaults").clicked() {
-                *capture = None;
-                *reset_armed = true;
-            }
-        });
+    fn64_ui::UiSnapshot {
+        input: fn64_ui::InputSnapshot {
+            active_pad_name,
+            raw_stick,
+            deadzone: config.deadzone,
+            key_stick_labels,
+            key_button_labels,
+            pad_button_labels,
+        },
+        video: fn64_ui::VideoSnapshot {
+            hud_visible: video.hud_visible(),
+            widescreen_profile_id: crate::widescreen::profile_id(),
+            widescreen_enabled: crate::widescreen::enabled(),
+            geometry_supported: video.geometry_control.is_some(),
+            game_resolution: resolution_to_ui(video.game_resolution()),
+            upscale_style: upscale_style_to_ui(video.effective_upscale_style()),
+            sprite_filter: sprite_filter_to_ui(video.effective_sprite_filter()),
+            anti_aliasing: anti_aliasing_to_ui(video.effective_anti_aliasing()),
+            display_filter: display_filter_to_ui(video.display_filter),
+            overscan: video.editable_overscan(),
+            zoom_fill: video.zoom_fill,
+        },
+        hud,
     }
 }
 
-/// Player-facing composition and scaling of the final field.
-fn camera_selector(ui: &mut egui::Ui, video: &mut VideoConfig, id: &str, video_dirty: &mut bool) {
-    use crate::video_config::CameraAspect::{Original, Widescreen};
-    ui.horizontal(|ui| {
-        ui.label("Game camera");
-        let mut selected = if crate::widescreen::enabled() {
-            Widescreen
-        } else {
-            Original
-        };
-        for (aspect, label) in [(Original, "Original 4:3"), (Widescreen, "Widescreen 16:9")] {
-            if ui.selectable_value(&mut selected, aspect, label).changed() {
-                video.game_cameras.insert(id.to_owned(), aspect);
+/// Apply typed [`fn64_ui::UiCommand`]s onto shell state and persist changed configs.
+pub fn apply_commands(
+    commands: &[fn64_ui::UiCommand],
+    config: &mut InputConfig,
+    video: &mut VideoConfig,
+) {
+    let mut input_dirty = false;
+    let mut video_dirty = false;
+
+    for command in commands {
+        match command {
+            fn64_ui::UiCommand::SetDeadzone { deadzone, commit } => {
+                config.deadzone = deadzone.clamp(0.0, 0.5);
+                if *commit {
+                    input_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::RestoreInputDefaults => {
+                config.restore_defaults();
+                input_dirty = true;
+            }
+            fn64_ui::UiCommand::SetHudVisible(visible) => {
+                video.set_hud(*visible);
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetGameCamera { profile_id, aspect } => {
+                let aspect = aspect_from_ui(*aspect);
+                video.game_cameras.insert(profile_id.clone(), aspect);
                 crate::widescreen::request(aspect);
-                *video_dirty = true;
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetGameResolution {
+                profile_id,
+                resolution,
+            } => {
+                video.set_game_resolution(profile_id, resolution_from_ui(*resolution));
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetUpscaleStyle(style) => {
+                video.set_upscale_style(upscale_style_from_ui(*style));
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetSpriteFilter(filter) => {
+                video.set_sprite_filter(sprite_filter_from_ui(*filter));
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetAntiAliasing(mode) => {
+                video.set_anti_aliasing(anti_aliasing_from_ui(*mode));
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetDisplayFilter(filter) => {
+                video.display_filter = display_filter_from_ui(*filter);
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetOverscan(overscan) => {
+                video.set_overscan(*overscan);
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetZoomFill(zoom_fill) => {
+                video.zoom_fill = *zoom_fill;
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::CloseOverlay => {
+                // `fn64_ui::Overlay::run_frame` already updated `self.open = false`.
             }
         }
-    });
-}
+    }
 
-pub fn scale_shortcut_unbound(config: &InputConfig) -> bool {
-    config.button_for_key(KeyCode::F4).is_none() && config.stick_axis(KeyCode::F4).is_none()
-}
-
-fn resolution_selector(
-    ui: &mut egui::Ui,
-    video: &mut VideoConfig,
-    id: &str,
-    video_dirty: &mut bool,
-    label: &str,
-) {
-    use crate::video_config::RenderResolution::{Double, Native, Quadruple};
-    use crate::video_config::UpscaleStyle::{CrispHd, NativeMatch};
-    ui.horizontal(|ui| {
-        ui.label(label);
-        let mut resolution = video.game_resolution();
-        for (scale, name) in [(Native, "Native"), (Double, "2×"), (Quadruple, "4×")] {
-            if ui.selectable_value(&mut resolution, scale, name).changed() {
-                video.set_game_resolution(id, scale);
-                *video_dirty = true;
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Upscale style");
-        let mut style = video.effective_upscale_style();
-        for (value, name) in [(CrispHd, "Crisp HD"), (NativeMatch, "Native Match")] {
-            if ui.selectable_value(&mut style, value, name).changed() {
-                video.set_upscale_style(value);
-                *video_dirty = true;
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        use crate::video_config::SpriteFilter::{EdgeSmooth, Off, Smooth};
-        ui.label("2D HUD filter");
-        let mut filter = video.effective_sprite_filter();
-        for (value, name) in [
-            (Off, "Off"),
-            (Smooth, "Smooth"),
-            (EdgeSmooth, "Edge Smooth"),
-        ] {
-            if ui.selectable_value(&mut filter, value, name).changed() {
-                video.set_sprite_filter(value);
-                *video_dirty = true;
-            }
-        }
-    });
-    if video.game_resolution() == crate::video_config::RenderResolution::Native {
-        ui.label(
-            RichText::new("The 2D HUD filter applies at 2× and 4×.")
-                .color(MUTED)
-                .small(),
-        );
+    if input_dirty {
+        config.save();
+    }
+    if video_dirty {
+        video.save();
     }
 }
 
-fn draw_video_tab(ui: &mut egui::Ui, video: &mut VideoConfig, video_dirty: &mut bool) {
-    use crate::video_config::DisplayFilter;
-    ui.label(RichText::new("DISPLAY").color(MUTED).small().strong());
-    let mut hud = video.hud_visible();
-    if ui
-        .checkbox(&mut hud, "Show fn64 HUD (F3 in game)")
-        .changed()
-    {
-        video.set_hud(hud);
-        *video_dirty = true;
-    }
-    if let Some(id) = crate::widescreen::profile_id() {
-        camera_selector(ui, video, id, video_dirty);
-        ui.label(RichText::new("Widescreen expands the match camera horizontally. Menus keep their original framing.").color(MUTED).small());
-        if video.geometry_control.is_some() {
-            resolution_selector(ui, video, id, video_dirty, "3D resolution");
-        }
-    }
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        use crate::video_config::AntiAliasing::{Fxaa, Off};
-        ui.label("Anti-aliasing");
-        let mut mode = video.effective_anti_aliasing();
-        for (value, name) in [(Off, "Off"), (Fxaa, "FXAA")] {
-            if ui.selectable_value(&mut mode, value, name).changed() {
-                video.set_anti_aliasing(value);
-                *video_dirty = true;
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Display filter");
-        for (filter, name) in [
-            (DisplayFilter::Sharp, "Sharp"),
-            (DisplayFilter::Smooth, "Smooth"),
-        ] {
-            if ui
-                .selectable_value(&mut video.display_filter, filter, name)
-                .changed()
-            {
-                *video_dirty = true;
-            }
-        }
-    });
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label("Overscan crop");
-        if ui
-            .add(egui::Slider::new(&mut video.overscan, 0..=16).suffix(" px"))
-            .changed()
-        {
-            *video_dirty = true;
-        }
-    });
-    ui.label(
-        RichText::new(
-            "Columns cropped from the right edge on present. Hides the uncovered \
-             overscan column some games leave as stale pixels. 0 shows the raw scanout.",
-        )
-        .color(MUTED)
-        .small(),
-    );
-
-    ui.add_space(8.0);
-    if crate::widescreen::profile_id().is_some() {
-        return;
-    }
-    if ui
-        .checkbox(&mut video.zoom_fill, "Stretch image to fill window")
-        .changed()
-    {
-        *video_dirty = true;
-    }
-    ui.label(
-        RichText::new(
-            "Off preserves the original 4:3 picture. Stretch changes the shape of the picture. \
-             The game camera keeps the same field of view.",
-        )
-        .color(MUTED)
-        .small(),
-    );
-}
-
-/// The Audio tab: a placeholder frame for future audio settings.
-fn draw_audio_tab(ui: &mut egui::Ui) {
-    ui.label(RichText::new("AUDIO").color(MUTED).small().strong());
-    ui.add_space(4.0);
-    ui.label(RichText::new("No audio settings yet.").color(MUTED));
-}
-
-fn bindings_grid(ui: &mut egui::Ui, config: &mut InputConfig, capture: &mut Option<Capture>) {
-    let sections: [(&str, &[N64Button]); 4] = [
-        ("FACE", &[N64Button::A, N64Button::B, N64Button::Start]),
-        (
-            "C-CLUSTER",
-            &[
-                N64Button::CUp,
-                N64Button::CDown,
-                N64Button::CLeft,
-                N64Button::CRight,
-            ],
-        ),
-        ("TRIGGERS", &[N64Button::Z, N64Button::L, N64Button::R]),
-        (
-            "D-PAD",
-            &[
-                N64Button::DUp,
-                N64Button::DDown,
-                N64Button::DLeft,
-                N64Button::DRight,
-            ],
-        ),
-    ];
-
-    // Stick section first: it's the control players touch most.
-    ui.label(RichText::new("STICK").color(MUTED).small());
-    egui::Grid::new("stick-grid").num_columns(3).show(ui, |ui| {
-        ui.label(RichText::new("CONTROL").color(MUTED).small());
-        ui.label(RichText::new("KEYBOARD").color(MUTED).small());
-        ui.label(RichText::new("GAMEPAD").color(MUTED).small());
-        ui.end_row();
-        for dir in StickDir::ALL {
-            ui.label(RichText::new(dir.label()).color(MUTED));
-            let armed = *capture == Some(Capture::Key(BindTarget::Stick(dir)));
-            let text = if armed {
-                "…".to_string()
-            } else {
-                config
-                    .keyboard_stick
-                    .get(&dir)
-                    .map(|&k| key_label(k))
-                    .unwrap_or_else(|| "—".to_string())
-            };
-            if ui
-                .button(RichText::new(text).monospace())
-                .on_hover_text("Click, then press a keyboard key")
-                .clicked()
-            {
-                *capture = Some(Capture::Key(BindTarget::Stick(dir)));
-            }
-            // Gamepad column: the stick is always the physical left stick.
-            ui.label(RichText::new("left stick").color(MUTED).small());
-            ui.end_row();
-        }
-    });
-
-    for (title, buttons) in sections {
-        ui.add_space(4.0);
-        ui.label(RichText::new(title).color(MUTED).small());
-        egui::Grid::new(title).num_columns(3).show(ui, |ui| {
-            for &button in buttons {
-                ui.label(RichText::new(button.label()).color(accent(button)).strong());
-
-                let key_armed = *capture == Some(Capture::Key(BindTarget::Button(button)));
-                let key_text = if key_armed {
-                    "…".to_string()
-                } else {
-                    config
-                        .keyboard
-                        .get(&button)
-                        .map(|&k| key_label(k))
-                        .unwrap_or_else(|| "—".to_string())
-                };
-                if ui
-                    .button(RichText::new(key_text).monospace())
-                    .on_hover_text("Click, then press a keyboard key")
-                    .clicked()
-                {
-                    *capture = Some(Capture::Key(BindTarget::Button(button)));
-                }
-
-                let pad_armed = *capture == Some(Capture::Pad(button));
-                let pad_text = if pad_armed {
-                    "…".to_string()
-                } else {
-                    config
-                        .gamepad
-                        .get(&button)
-                        .map(|&b| format!("{b:?}"))
-                        .unwrap_or_else(|| {
-                            if matches!(
-                                button,
-                                N64Button::CUp
-                                    | N64Button::CDown
-                                    | N64Button::CLeft
-                                    | N64Button::CRight
-                            ) {
-                                "right stick".to_string()
-                            } else {
-                                "—".to_string()
-                            }
-                        })
-                };
-                if ui
-                    .button(RichText::new(pad_text).monospace())
-                    .on_hover_text("Click, then press a controller button")
-                    .clicked()
-                {
-                    *capture = Some(Capture::Pad(button));
-                }
-                ui.end_row();
-            }
-        });
+fn n64_button_from_ui(button: fn64_ui::N64Button) -> N64Button {
+    match button {
+        fn64_ui::N64Button::A => N64Button::A,
+        fn64_ui::N64Button::B => N64Button::B,
+        fn64_ui::N64Button::Start => N64Button::Start,
+        fn64_ui::N64Button::Z => N64Button::Z,
+        fn64_ui::N64Button::L => N64Button::L,
+        fn64_ui::N64Button::R => N64Button::R,
+        fn64_ui::N64Button::CUp => N64Button::CUp,
+        fn64_ui::N64Button::CDown => N64Button::CDown,
+        fn64_ui::N64Button::CLeft => N64Button::CLeft,
+        fn64_ui::N64Button::CRight => N64Button::CRight,
+        fn64_ui::N64Button::DUp => N64Button::DUp,
+        fn64_ui::N64Button::DDown => N64Button::DDown,
+        fn64_ui::N64Button::DLeft => N64Button::DLeft,
+        fn64_ui::N64Button::DRight => N64Button::DRight,
     }
 }
 
-/// The signature element: a live scope showing the raw stick position, the
-/// deadzone ring, and the post-deadzone position the game actually sees.
-fn stick_scope(ui: &mut egui::Ui, config: &mut InputConfig, gamepads: &Gamepads, dirty: &mut bool) {
-    ui.label(RichText::new("ANALOG").color(MUTED).small());
-    let (response, painter) = ui.allocate_painter(Vec2::splat(132.0), egui::Sense::hover());
-    let rect = response.rect;
-    let center = rect.center();
-    let radius = rect.width() / 2.0 - 6.0;
+fn stick_dir_from_ui(dir: fn64_ui::StickDir) -> StickDir {
+    match dir {
+        fn64_ui::StickDir::Up => StickDir::Up,
+        fn64_ui::StickDir::Down => StickDir::Down,
+        fn64_ui::StickDir::Left => StickDir::Left,
+        fn64_ui::StickDir::Right => StickDir::Right,
+    }
+}
 
-    painter.circle_stroke(center, radius, Stroke::new(1.0_f32, MUTED));
-    painter.circle_filled(
-        center,
-        radius * config.deadzone,
-        Color32::from_rgb(0x22, 0x22, 0x27),
-    );
-    painter.circle_stroke(
-        center,
-        radius * config.deadzone,
-        Stroke::new(1.0_f32, Color32::from_rgb(0x3A, 0x3A, 0x41)),
-    );
+fn bind_target_from_ui(target: fn64_ui::BindTarget) -> BindTarget {
+    match target {
+        fn64_ui::BindTarget::Button(button) => BindTarget::Button(n64_button_from_ui(button)),
+        fn64_ui::BindTarget::Stick(dir) => BindTarget::Stick(stick_dir_from_ui(dir)),
+    }
+}
 
-    // egui y grows downward; stick y grows upward.
-    let to_screen = |x: f32, y: f32| center + Vec2::new(x, -y) * radius;
-    let (rx, ry) = gamepads.raw_stick();
-    let (fx, fy) = apply_deadzone_f(rx, ry, config.deadzone);
-    painter.circle_filled(to_screen(rx, ry), 3.0, MUTED);
-    painter.circle_filled(to_screen(fx, fy), 4.5, C_YELLOW);
-    painter.line_segment(
-        [to_screen(rx, ry), to_screen(fx, fy)],
-        Stroke::new(1.0_f32, Color32::from_rgb(0x3A, 0x3A, 0x41)),
-    );
+fn aspect_to_ui(aspect: CameraAspect) -> fn64_ui::CameraAspect {
+    match aspect {
+        CameraAspect::Original => fn64_ui::CameraAspect::Original,
+        CameraAspect::Widescreen => fn64_ui::CameraAspect::Widescreen,
+    }
+}
 
-    ui.add_space(4.0);
-    ui.label(RichText::new("deadzone").color(MUTED).small());
-    let slider = ui.add(
-        egui::Slider::new(&mut config.deadzone, 0.0..=0.5)
-            .fixed_decimals(2)
-            .trailing_fill(true),
-    );
-    // Save when the drag ends, not on every tick of the drag.
-    if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
-        *dirty = true;
+fn aspect_from_ui(aspect: fn64_ui::CameraAspect) -> CameraAspect {
+    match aspect {
+        fn64_ui::CameraAspect::Original => CameraAspect::Original,
+        fn64_ui::CameraAspect::Widescreen => CameraAspect::Widescreen,
+    }
+}
+
+fn display_filter_to_ui(filter: DisplayFilter) -> fn64_ui::DisplayFilter {
+    match filter {
+        DisplayFilter::Sharp => fn64_ui::DisplayFilter::Sharp,
+        DisplayFilter::Smooth => fn64_ui::DisplayFilter::Smooth,
+    }
+}
+
+fn display_filter_from_ui(filter: fn64_ui::DisplayFilter) -> DisplayFilter {
+    match filter {
+        fn64_ui::DisplayFilter::Sharp => DisplayFilter::Sharp,
+        fn64_ui::DisplayFilter::Smooth => DisplayFilter::Smooth,
+    }
+}
+
+fn resolution_to_ui(resolution: RenderResolution) -> fn64_ui::RenderResolution {
+    match resolution {
+        RenderResolution::Native => fn64_ui::RenderResolution::Native,
+        RenderResolution::Double => fn64_ui::RenderResolution::Double,
+        RenderResolution::Quadruple => fn64_ui::RenderResolution::Quadruple,
+    }
+}
+
+fn resolution_from_ui(resolution: fn64_ui::RenderResolution) -> RenderResolution {
+    match resolution {
+        fn64_ui::RenderResolution::Native => RenderResolution::Native,
+        fn64_ui::RenderResolution::Double => RenderResolution::Double,
+        fn64_ui::RenderResolution::Quadruple => RenderResolution::Quadruple,
+    }
+}
+
+fn upscale_style_to_ui(style: UpscaleStyle) -> fn64_ui::UpscaleStyle {
+    match style {
+        UpscaleStyle::CrispHd => fn64_ui::UpscaleStyle::CrispHd,
+        UpscaleStyle::NativeMatch => fn64_ui::UpscaleStyle::NativeMatch,
+    }
+}
+
+fn upscale_style_from_ui(style: fn64_ui::UpscaleStyle) -> UpscaleStyle {
+    match style {
+        fn64_ui::UpscaleStyle::CrispHd => UpscaleStyle::CrispHd,
+        fn64_ui::UpscaleStyle::NativeMatch => UpscaleStyle::NativeMatch,
+    }
+}
+
+fn sprite_filter_to_ui(filter: SpriteFilter) -> fn64_ui::SpriteFilter {
+    match filter {
+        SpriteFilter::Off => fn64_ui::SpriteFilter::Off,
+        SpriteFilter::Smooth => fn64_ui::SpriteFilter::Smooth,
+        SpriteFilter::EdgeSmooth => fn64_ui::SpriteFilter::EdgeSmooth,
+    }
+}
+
+fn sprite_filter_from_ui(filter: fn64_ui::SpriteFilter) -> SpriteFilter {
+    match filter {
+        fn64_ui::SpriteFilter::Off => SpriteFilter::Off,
+        fn64_ui::SpriteFilter::Smooth => SpriteFilter::Smooth,
+        fn64_ui::SpriteFilter::EdgeSmooth => SpriteFilter::EdgeSmooth,
+    }
+}
+
+fn anti_aliasing_to_ui(mode: AntiAliasing) -> fn64_ui::AntiAliasing {
+    match mode {
+        AntiAliasing::Off => fn64_ui::AntiAliasing::Off,
+        AntiAliasing::Fxaa => fn64_ui::AntiAliasing::Fxaa,
+    }
+}
+
+fn anti_aliasing_from_ui(mode: fn64_ui::AntiAliasing) -> AntiAliasing {
+    match mode {
+        fn64_ui::AntiAliasing::Off => AntiAliasing::Off,
+        fn64_ui::AntiAliasing::Fxaa => AntiAliasing::Fxaa,
     }
 }
 
@@ -1092,7 +457,9 @@ mod tests {
     fn armed_keyboard_capture_rebinds_once_and_disarms() {
         let mut overlay = Overlay::new();
         let mut config = scratch_config();
-        overlay.capture = Some(Capture::Key(BindTarget::Button(N64Button::A)));
+        overlay.capture = Some(Capture::Key(fn64_ui::BindTarget::Button(
+            fn64_ui::N64Button::A,
+        )));
 
         assert!(overlay.apply_key_capture(&mut config, KeyCode::F12));
         assert_eq!(config.keyboard.get(&N64Button::A), Some(&KeyCode::F12));
@@ -1106,208 +473,79 @@ mod tests {
         let mut overlay = Overlay::new();
         let mut config = scratch_config();
 
-        overlay.capture = Some(Capture::Key(BindTarget::Stick(StickDir::Up)));
+        overlay.capture = Some(Capture::Key(fn64_ui::BindTarget::Stick(
+            fn64_ui::StickDir::Up,
+        )));
         assert!(overlay.apply_key_capture(&mut config, KeyCode::Delete));
         assert!(!config.keyboard_stick.contains_key(&StickDir::Up));
         assert_eq!(overlay.capture, None);
 
-        overlay.capture = Some(Capture::Pad(N64Button::Start));
+        overlay.capture = Some(Capture::Pad(fn64_ui::N64Button::Start));
         assert!(overlay.apply_key_capture(&mut config, KeyCode::Backspace));
         assert!(!config.gamepad.contains_key(&N64Button::Start));
         assert_eq!(overlay.capture, None);
     }
 
     #[test]
-    fn overlay_typography_exceeds_egui_nine_point_small_default() {
-        let overlay = Overlay::new();
-        let style = overlay.ctx.style_of(egui::Theme::Dark);
-        assert!(style.text_styles[&egui::TextStyle::Small].size >= 13.0);
-        assert!(style.text_styles[&egui::TextStyle::Body].size >= 16.0);
-        assert!(style.text_styles[&egui::TextStyle::Monospace].size >= 15.0);
-    }
-
-    #[test]
-    fn toggle_clears_transient_capture_and_reset_state() {
-        let mut overlay = Overlay::new();
-        overlay.capture = Some(Capture::Pad(N64Button::Start));
-        overlay.reset_armed = true;
-
-        overlay.toggle();
-
-        assert!(overlay.open);
-        assert_eq!(overlay.capture, None);
-        assert!(!overlay.reset_armed);
-    }
-
-    fn label_center(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
-        output
-            .shapes
-            .iter()
-            .find_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-    }
-    fn click(pos: Pos2) -> Vec<egui::Event> {
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
+    fn apply_commands_preserves_session_overscan_override_until_edited() {
+        let mut config = scratch_config();
+        let mut video = VideoConfig {
+            overscan: 0,
+            saved_overscan: Some(4),
+            persist: false,
+            ..VideoConfig::default()
         };
-        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+
+        apply_commands(
+            &[fn64_ui::UiCommand::SetDisplayFilter(
+                fn64_ui::DisplayFilter::Smooth,
+            )],
+            &mut config,
+            &mut video,
+        );
+        assert_eq!(video.display_filter, DisplayFilter::Smooth);
+        assert_eq!(video.overscan, 0);
+        assert_eq!(video.saved_overscan, Some(4));
+
+        apply_commands(&[fn64_ui::UiCommand::SetOverscan(2)], &mut config, &mut video);
+        assert_eq!(video.overscan, 2);
+        assert_eq!(video.saved_overscan, None);
     }
 
     #[test]
-    fn hud_changes_game_camera_and_resolution_while_playing() {
-        use crate::video_config::{CameraAspect::Widescreen, RenderResolution::Double};
-
-        let ctx = Overlay::new().ctx;
+    fn apply_commands_updates_camera_resolution_and_input_defaults() {
+        let mut config = scratch_config();
+        config.bind_key(BindTarget::Button(N64Button::A), KeyCode::F12);
         let mut video = VideoConfig {
             persist: false,
-            ..Default::default()
+            ..VideoConfig::default()
         };
-        let readout = HudReadout {
-            identity: crate::stack::hud_identity("wgpu"),
-            camera: "4:3 active".into(),
-            geometry: "Native (1×)".into(),
-            profile: Some("test-game"),
-            geometry_supported: true,
-            scale_shortcut: true,
-            alarm: false,
-            live: None,
-        };
-        let mut frame = |events| {
-            let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 480.))),
-                events,
-                ..Default::default()
-            };
-            let mut dirty = false;
-            let mut output = ctx.run_ui(raw, |ui| {
-                draw_hud(ui.ctx(), &readout, &mut video, true, &mut dirty);
-            });
-            output.textures_delta.clear();
-            (output, dirty)
-        };
-        frame(Vec::new());
-        let (layout, _) = frame(Vec::new());
-        let scale = label_center(&layout, "2×").expect("HUD scale choice");
-        let (layout, dirty) = frame(click(scale));
-        assert!(dirty);
-        let wide = label_center(&layout, "Widescreen 16:9").expect("HUD widescreen choice");
-        let (_, dirty) = frame(click(wide));
-        assert!(dirty);
-        assert_eq!(video.game_resolutions.get("test-game"), Some(&Double));
-        assert_eq!(video.game_cameras.get("test-game"), Some(&Widescreen));
-        crate::widescreen::request(crate::video_config::CameraAspect::Original);
-    }
 
-    #[test]
-    fn hud_distinguishes_staged_extensions_from_selected_settings() {
-        use crate::video_config::CameraAspect::{Original, Widescreen};
-        use crate::video_config::RenderResolution::Quadruple;
-        assert_eq!(
-            geometry_readout(Some(Quadruple), 1, 480, 237),
-            "Native (1×) · 480×237 · 4× selected"
+        apply_commands(
+            &[
+                fn64_ui::UiCommand::SetGameResolution {
+                    profile_id: "test-game".into(),
+                    resolution: fn64_ui::RenderResolution::Double,
+                },
+                fn64_ui::UiCommand::SetGameCamera {
+                    profile_id: "test-game".into(),
+                    aspect: fn64_ui::CameraAspect::Widescreen,
+                },
+                fn64_ui::UiCommand::RestoreInputDefaults,
+            ],
+            &mut config,
+            &mut video,
         );
         assert_eq!(
-            geometry_readout(Some(Quadruple), 4, 1916, 948),
-            "4× active · 1916×948 · 4× selected"
+            video.game_resolutions.get("test-game"),
+            Some(&RenderResolution::Double)
         );
         assert_eq!(
-            camera_readout(Original, Some(Widescreen)),
-            "4:3 active · 16:9 selected"
+            video.game_cameras.get("test-game"),
+            Some(&CameraAspect::Widescreen)
         );
-        assert_eq!(
-            camera_readout(Widescreen, Some(Widescreen)),
-            "16:9 active · 16:9 selected"
-        );
-        assert_eq!(
-            camera_readout(Original, None),
-            "4:3 active · widescreen unavailable"
-        );
-        assert_eq!(
-            geometry_readout(None, 1, 320, 240),
-            "Native (1×) · 320×240 · upscaling unavailable"
-        );
-    }
-
-    #[test]
-    fn video_panel_changes_filter_and_completes_with_play_or_done() {
-        use crate::video_config::DisplayFilter;
-
-        let pads = Gamepads::new();
-        for (before_game, action) in [(true, "Play"), (false, "Done")] {
-            let ctx = Overlay::new().ctx;
-            let mut config = scratch_config();
-            let mut video = VideoConfig {
-                persist: false,
-                ..Default::default()
-            };
-            let mut tab = Tab::Video;
-            let mut capture = None;
-            let mut reset_armed = false;
-            let mut frame = |events| {
-                let mut input_dirty = false;
-                let mut video_dirty = false;
-                let mut closed = false;
-                let raw = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 480.))),
-                    events,
-                    ..Default::default()
-                };
-                let mut output = ctx.run_ui(raw, |ui| {
-                    draw_ui(
-                        ui.ctx(),
-                        &mut config,
-                        &mut video,
-                        &pads,
-                        &mut tab,
-                        &mut capture,
-                        &mut reset_armed,
-                        &mut input_dirty,
-                        &mut video_dirty,
-                        &mut closed,
-                        before_game,
-                    );
-                });
-                // This headless test inspects widget shapes without a texture renderer.
-                output.textures_delta.clear();
-                assert!(!input_dirty);
-                (
-                    output,
-                    video.display_filter,
-                    video_dirty,
-                    closed,
-                    video.hud_visible(),
-                )
-            };
-            let (first, initial_filter, dirty, closed, hud_open) = frame(Vec::new());
-            assert_eq!(initial_filter, DisplayFilter::Sharp);
-            assert!(!dirty && !closed && !hud_open);
-            if label_center(&first, action).is_none() {
-                assert!(
-                    first.viewport_output[&egui::ViewportId::ROOT]
-                        .repaint_delay
-                        .is_zero(),
-                    "egui must request another frame while the window is sizing"
-                );
-            }
-            let (layout, ..) = frame(Vec::new());
-            let toggle = label_center(&layout, "Show fn64 HUD (F3 in game)").expect("HUD checkbox");
-            let (layout, _, dirty, closed, hud_open) = frame(click(toggle));
-            assert!(hud_open && dirty && !closed);
-            let smooth = label_center(&layout, "Smooth").expect("visible Smooth selector");
-            let (selected, filter, dirty, closed, _) = frame(click(smooth));
-            assert_eq!(filter, DisplayFilter::Smooth);
-            assert!(dirty && !closed);
-            let button = label_center(&selected, action).expect("visible panel action");
-            let (_, filter, dirty, closed, hud_open) = frame(click(button));
-            assert_eq!(filter, DisplayFilter::Smooth);
-            assert!(!dirty && closed && hud_open);
-        }
+        assert_eq!(config.keyboard.get(&N64Button::A), Some(&KeyCode::KeyX));
+        assert!(!config.persist);
+        crate::widescreen::request(CameraAspect::Original);
     }
 }

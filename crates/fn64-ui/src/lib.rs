@@ -1,0 +1,34 @@
+//! Host-neutral UI crate for fn64 shells (`fn64-shell` and out-of-tree title
+//! harnesses).
+//!
+//! ## Architecture: one-way `UiSnapshot` -> `Vec<UiCommand>`
+//!
+//! `fn64-ui` owns presentation state for the settings overlay and HUD, but
+//! never touches disk, process-global state, `fn64-abi`, `fn64-runtime`, or
+//! controller/window backends directly. Every frame, the host builds an
+//! immutable [`UiSnapshot`] and calls [`Overlay::run_frame`]; the UI renders
+//! widgets and returns a [`UiFrame`] carrying typed [`UiCommand`]s for the
+//! host to validate, apply, and persist.
+//!
+//! ## Why no `egui-winit`
+//!
+//! The overlay only needs pointer events plus basic text entry and editing
+//! keys (for future room codes and direct IP fields). Keeping that translation
+//! hand-rolled in [`winit_input`] avoids a second winit-version coupling while
+//! keeping `fn64-ui` usable on non-winit hosts (`default-features = false`).
+
+pub mod model;
+pub mod overlay;
+#[cfg(feature = "winit")]
+pub mod winit_input;
+
+pub use model::{
+    apply_deadzone_f, camera_readout, geometry_readout, AntiAliasing, BindTarget, CameraAspect,
+    Capture, CaptureResolution, DisplayFilter, HudReadout, InputSnapshot, N64Button,
+    RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle,
+    VideoSnapshot,
+};
+pub use overlay::{Overlay, UiFrame};
+
+#[cfg(feature = "wgpu-renderer")]
+pub use overlay::PreparedOverlayPaint;

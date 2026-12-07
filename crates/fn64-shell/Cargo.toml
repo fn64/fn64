@@ -26,6 +26,7 @@ fn64-runtime = { path = "../fn64-runtime" }
 fn64-timing-trace = { path = "../fn64-timing-trace" }
 fn64-abi = { path = "../fn64-abi" }
 fn64-boot-harness = { path = "../fn64-boot-harness" }
+fn64-ui = { path = "../fn64-ui" }
 fn64-render = { path = "../fn64-render" }
 fn64-render-reference = { path = "../fn64-render-reference" }
 fn64-render-rt64 = { path = "../fn64-render-rt64" }
@@ -56,12 +57,9 @@ wgpu = { version = "=30.0.0", default-features = false, features = ["dx12", "met
 # bindings in the input config TOML.
 gilrs = { version = "0.11", features = ["serde-serialize"] }
 
-# The in-game settings overlay (issue #5). 0.36 is the egui line built
-# against wgpu 30 and winit 0.30 -- the versions this shell already uses.
-# egui-winit is deliberately absent; the shell hand-translates the few mouse
-# events the overlay needs (see overlay.rs).
+# Bundled font rasterization for the generated game icon (game_identity.rs).
+# The settings overlay and egui-wgpu pipeline live in `fn64-ui`.
 egui = "0.36"
-egui-wgpu = "0.36"
 
 # The one argument parser (src/cli.rs). `derive` because every flag's doc
 # comment IS its --help text: one place to edit, so the help a user reads and
