@@ -967,7 +967,52 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         &mut self,
         requested: crate::EmulatedInstant,
         rdram: &mut M,
+        execute_pif: impl FnMut(crate::EmulatedInstant, &mut [u8; 64], &mut PiDma<R>),
+    ) -> Result<Vec<DeviceNotification>, DeviceFault> {
+        self.advance_to_with_pif_gated(requested, rdram, execute_pif, |_, _| true)
+    }
+
+    /// [`Self::advance_to_with_pif`] with a gate consulted at the turn of each
+    /// SI event that will execute PIF commands.
+    ///
+    /// `gate_pif(deadline, image)` runs after every event ordered before the
+    /// SI event in `(deadline, sequence)` order has committed and before the
+    /// SI event itself mutates anything, with the exact 64-byte command image
+    /// the event is about to execute (read from `rdram` for a DRAM-to-PIF
+    /// transfer, so an earlier same-cycle writer of those bytes is already
+    /// visible). Returning `false` stops the advance with the SI event still
+    /// scheduled and every notification of the events that did commit
+    /// returned; a later call re-offers the same event unchanged.
+    pub fn advance_to_with_pif_gated<M: DmaMemory + ?Sized>(
+        &mut self,
+        requested: crate::EmulatedInstant,
+        rdram: &mut M,
+        execute_pif: impl FnMut(crate::EmulatedInstant, &mut [u8; 64], &mut PiDma<R>),
+        gate_pif: impl FnMut(crate::EmulatedInstant, &[u8; 64]) -> bool,
+    ) -> Result<Vec<DeviceNotification>, DeviceFault> {
+        self.advance_to_with_hooks(
+            requested,
+            rdram,
+            false,
+            execute_pif,
+            gate_pif,
+            |_, _| {},
+        )
+    }
+
+    /// Like [`Self::advance_to_with_pif_gated`], additionally running
+    /// `on_pi_complete` at each PI completion's own event turn (before any
+    /// later same-cycle event such as raw SI reads RDRAM) and optionally
+    /// stopping cleanly right before an unjoined `DeviceEvent::DpcRetire` so
+    /// an earlier same-cycle SI gate can hold before renderer settlement runs.
+    pub fn advance_to_with_hooks<M: DmaMemory + ?Sized>(
+        &mut self,
+        requested: crate::EmulatedInstant,
+        rdram: &mut M,
+        stop_before_unjoined_dpc: bool,
         mut execute_pif: impl FnMut(crate::EmulatedInstant, &mut [u8; 64], &mut PiDma<R>),
+        mut gate_pif: impl FnMut(crate::EmulatedInstant, &[u8; 64]) -> bool,
+        mut on_pi_complete: impl FnMut(DmaCompletion, &PiDma<R>),
     ) -> Result<Vec<DeviceNotification>, DeviceFault> {
         if requested < self.now {
             return Err(DeviceFault::TimeWentBack {
@@ -978,19 +1023,34 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         // Loud trap before any mutation: reaching an unjoined retirement would
         // either raise DP for render effects the guest cannot yet observe or
         // silently slip the deadline to whenever the host renderer finishes.
-        if let Some(unjoined) = self
-            .pending_dpc_retirements
-            .iter()
-            .find(|retirement| !retirement.redeemed && retirement.deadline <= requested)
-        {
-            return Err(DeviceFault::DpcRetirementUnjoined {
-                deadline: unjoined.deadline,
-            });
+        if !stop_before_unjoined_dpc {
+            if let Some(unjoined) = self
+                .pending_dpc_retirements
+                .iter()
+                .find(|retirement| !retirement.redeemed && retirement.deadline <= requested)
+            {
+                return Err(DeviceFault::DpcRetirementUnjoined {
+                    deadline: unjoined.deadline,
+                });
+            }
         }
         let mut notifications = Vec::new();
+        let mut held_at_gate = false;
         while let Some((&key, &event)) = self.events.first_key_value() {
             if key.0 > requested {
                 break;
+            }
+            if stop_before_unjoined_dpc {
+                if let DeviceEvent::DpcRetire { token } = event {
+                    if self
+                        .pending_dpc_retirements
+                        .iter()
+                        .any(|r| r.token == token && !r.redeemed)
+                    {
+                        held_at_gate = true;
+                        break;
+                    }
+                }
             }
             let prepared_ai_promotion = match event {
                 DeviceEvent::Ai { token }
@@ -1004,6 +1064,34 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 }
                 _ => None,
             };
+            if let DeviceEvent::Si { token } = event {
+                if let Some(PendingSi::Dma {
+                    token: pending,
+                    request,
+                }) = self.pending_si
+                {
+                    if pending == token {
+                        let image: Option<[u8; 64]> = match request.kind {
+                            SiDmaKind::DramToPif => Some(
+                                rdram
+                                    .dma_read_bytes_flat(request.dram_addr.offset() as usize, 64)
+                                    .try_into()
+                                    .expect("DRAM-to-PIF image is 64 bytes"),
+                            ),
+                            SiDmaKind::ControllerQuery | SiDmaKind::ControllerRead => {
+                                Some(self.pif_ram)
+                            }
+                            SiDmaKind::PifToDram => None,
+                        };
+                        if let Some(image) = image {
+                            if !gate_pif(key.0, &image) {
+                                held_at_gate = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             self.events.remove(&key);
             self.now = key.0;
             self.pi_dma.advance_eeprom_to(Cycles::new(self.now.get()));
@@ -1044,6 +1132,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     self.pi_status &= !PI_STATUS_DMA_BUSY;
                     self.record(DeviceTraceKind::PiBusyCleared);
                     self.raise_interrupt(InterruptSource::Pi);
+                    on_pi_complete(completion, &self.pi_dma);
                     let notification = DeviceNotification::PiDmaComplete(completion);
                     notifications.push(notification);
                     self.record(DeviceTraceKind::NotificationReady(notification));
@@ -1315,6 +1404,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     self.record(DeviceTraceKind::NotificationReady(notification));
                 }
             }
+        }
+        if held_at_gate {
+            return Ok(notifications);
         }
         self.now = requested;
         self.pi_dma.advance_eeprom_to(Cycles::new(self.now.get()));

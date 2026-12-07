@@ -36,6 +36,7 @@ pub fn executor_yield_census_armed() -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VirtualTimeAdvance {
     vi_retrace_ticks: u32,
+    controller_input_wait: Option<fn64_runtime::ControllerInputWait>,
 }
 
 /// Install one requested clock target by visiting every combined hardware or
@@ -72,6 +73,42 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             sim_time()
         );
 
+        // Exact interleaving closed here: when the pending authoritative SI
+        // poll is the very first event of this boundary its input is admitted
+        // before the renderer is settled and before any clock or device
+        // reaches the deadline, so a missing bundle returns with clocks,
+        // RDRAM, SI, ordinal and renderer untouched and a retry loop cannot
+        // advance anything. A poll that has an earlier event in the same cycle
+        // is gated at its own turn inside the device fabric instead, once the
+        // earlier events (which may rewrite its PIF packet) have committed. A
+        // guest shim cannot be suspended mid-call to wait, so reaching a
+        // missing poll from guest context is a loud trap.
+        if let Err(wait) = crate::si::admit_due_controller_poll(boundary) {
+            hold_or_trap_on_missing_poll(wait, boundary, target);
+            return vi_retrace_ticks;
+        }
+        // When an authoritative SI poll shares `boundary` AFTER earlier
+        // same-cycle events (e.g. SP-to-RDRAM DMA) but BEFORE an unjoined
+        // DPC retirement at `boundary`, execute only the events ordered before
+        // `DpcRetire` first so SI is gated on the post-DMA bytes without
+        // prematurely joining or copying back the later DPC batch on `Missing`.
+        if crate::si::authoritative_controller_input_installed()
+            && with_host(|host| {
+                host.device_fabric
+                    .has_pending_pif_before_unjoined_dpc_at(fn64_runtime::EmulatedInstant::new(
+                        boundary,
+                    ))
+            })
+        {
+            with_executor(|exec| exec.advance_clock_to(boundary));
+            vi_retrace_ticks = vi_retrace_ticks
+                .checked_add(crate::pi::advance_device_time_before_dpc_retire(boundary))
+                .expect("VI retrace count overflow during pre-DPC authoritative SI gate");
+            if let Some(wait) = crate::si::take_controller_gate_hold() {
+                hold_or_trap_on_missing_poll(wait, boundary, target);
+                return vi_retrace_ticks;
+            }
+        }
         settle_renderer(boundary);
         let refreshed_device =
             with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
@@ -104,10 +141,15 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
         vi_retrace_ticks = vi_retrace_ticks
             .checked_add(crate::pi::advance_device_time(boundary))
             .expect("VI retrace count overflow during central time advance");
+        if let Some(wait) = crate::si::take_controller_gate_hold() {
+            hold_or_trap_on_missing_poll(wait, boundary, target);
+            return vi_retrace_ticks;
+        }
         crate::pi::commit_due_host_kernel_work();
         with_executor(fn64_runtime::Executor::commit_due_time_events);
 
         if boundary == target {
+            crate::si::release_reached_controller_time_target(target);
             return vi_retrace_ticks;
         }
         let next_device = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
@@ -126,6 +168,20 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             "same-cycle event fixpoint retained deadline {next} at {boundary}"
         );
     }
+}
+
+fn hold_or_trap_on_missing_poll(
+    wait: fn64_runtime::ControllerInputWait,
+    boundary: u64,
+    target: u64,
+) {
+    assert!(
+        ACTIVE_YIELDER.with(|cell| cell.get()).is_none(),
+        "{wait}: guest-initiated device-time advance to cycle {boundary} reached an \
+         authoritative controller poll whose input has not arrived; the host must supply \
+         input before the guest can run to this instant"
+    );
+    crate::si::hold_controller_input_wait(wait, target);
 }
 
 /// Join a raw-DPC batch exactly when its deterministic retirement deadline
@@ -152,6 +208,13 @@ impl VirtualTimeAdvance {
     pub const fn vi_retrace_ticks(self) -> u32 {
         self.vi_retrace_ticks
     }
+
+    /// Set when an installed authoritative controller source has not yet
+    /// delivered the input for the next SI poll. Device time stopped before
+    /// that poll's deadline; see [`crate::controller_input_wait`].
+    pub const fn controller_input_wait(self) -> Option<fn64_runtime::ControllerInputWait> {
+        self.controller_input_wait
+    }
 }
 
 /// Host-side virtual-clock driver.
@@ -163,8 +226,25 @@ impl VirtualTimeAdvance {
 /// interval prediction, so callers can distinguish an actual VI edge from an
 /// earlier DMA/RCP deadline.
 pub fn advance_virtual_time(now: u64) -> VirtualTimeAdvance {
-    crate::task_dispatch::advance_hle_render_task();
+    // A retry while the held poll's input is still missing is a pure query:
+    // it must not step an HLE render chunk or settle anything, or renderer
+    // state would depend on how often the host retried. It only records that
+    // the host now wants time to reach `now`, never shortening an earlier
+    // held target.
+    if let Some(wait) = crate::si::recheck_held_controller_wait() {
+        crate::si::hold_controller_input_wait(wait, now);
+        return VirtualTimeAdvance {
+            vi_retrace_ticks: 0,
+            controller_input_wait: Some(wait),
+        };
+    }
+    if !crate::si::take_hle_stepped_before_wait() {
+        crate::task_dispatch::advance_hle_render_task();
+    }
     let vi_retrace_ticks = commit_time_target(now);
+    if crate::si::controller_input_wait().is_some() {
+        crate::si::mark_hle_stepped_before_wait();
+    }
     if vi_retrace_ticks != 0 {
         // Per-field latency census, off unless `FN64_FRAME_CENSUS=1`. Armed
         // here rather than from a harness `main` because this is the one seam
@@ -182,7 +262,10 @@ pub fn advance_virtual_time(now: u64) -> VirtualTimeAdvance {
         crate::frame_census::install();
         crate::frame_census::observe_vi_fields(vi_retrace_ticks, now);
     }
-    VirtualTimeAdvance { vi_retrace_ticks }
+    VirtualTimeAdvance {
+        vi_retrace_ticks,
+        controller_input_wait: crate::si::controller_input_wait(),
+    }
 }
 
 /// Next pending hardware-device or OS-timer deadline, or an immediately
@@ -492,6 +575,15 @@ pub fn run_one_step() -> bool {
     crate::task_dispatch::INSIDE_RUN_ONE_STEP.with(|f| f.set(true));
     let _step_depth = StepDepth;
     let started = PHASE_TIMING.with(Cell::get).then(std::time::Instant::now);
+    if let Some(held_target) = crate::si::held_controller_time_target() {
+        // A previous step's committed time target stopped at a controller poll
+        // whose input had not arrived. No guest may run until that target is
+        // reached, or it would observe an instant a replay never exposes.
+        commit_time_target(held_target);
+        if crate::si::controller_input_wait().is_some() {
+            return false;
+        }
+    }
     if let Some(deadline) = with_executor(|exec| {
         exec.host_kernel_work_deadline()
             .map(fn64_runtime::EmulatedInstant::get)
@@ -501,6 +593,9 @@ pub fn run_one_step() -> bool {
         // for another scheduling step -> central time reaches and commits the
         // exact HostKernel work before any thread can receive a new RunToken.
         commit_time_target(deadline);
+        if crate::si::controller_input_wait().is_some() {
+            return false;
+        }
     }
     // Split `executor_ns`, which has no sub-counters and is 61% of a WM2000
     // render field. Separately gated from `PHASE_TIMING` because these clocks

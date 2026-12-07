@@ -1,0 +1,1347 @@
+//! Authoritative SI/PIF controller-poll gate: deterministic record/replay
+//! identity, typed waits, and loud protocol failures. Content-free: no ROM,
+//! game, or renderer; the guest side is the Controller Manager shims.
+
+use super::*;
+use crate::test_support::*;
+use fn64_runtime::{
+    bounded_input_loopback, ContInput, ControllerInputSource, ControllerInputWait,
+    ControllerPollOrdinal, ControllerPort, ControllerPortSet, InputBundle, InputIngress,
+    InputPollRequest, InputRecording, InputSourceError, NetplaySessionId, RecordingInputSource,
+    ReplayInputSource,
+};
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::num::NonZeroUsize;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
+
+const SESSION: NetplaySessionId = NetplaySessionId::from_bytes([0x4e; 16]);
+const PAD_BASE: u32 = 0x20;
+const QUEUE: u32 = 8;
+
+fn session_ports() -> ControllerPortSet {
+    ControllerPortSet::from_ports([
+        ControllerPort::PORT_1,
+        ControllerPort::PORT_2,
+        ControllerPort::PORT_3,
+    ])
+}
+
+fn ordinal(value: u64) -> ControllerPollOrdinal {
+    ControllerPollOrdinal::new(value)
+}
+
+fn scripted_input(poll: u64, port: ControllerPort) -> ContInput {
+    let lane = port.wire_index();
+    ContInput {
+        button: (((poll as u16) + 1) << 4) ^ (u16::from(lane) << 12) ^ 0x0001,
+        stick_x: (poll as i8).wrapping_mul(13).wrapping_add(lane as i8),
+        stick_y: (poll as i8).wrapping_mul(-5).wrapping_sub(lane as i8),
+    }
+}
+
+fn scripted_bundle(poll: u64) -> InputBundle {
+    InputBundle::try_new(
+        SESSION,
+        ordinal(poll),
+        session_ports()
+            .iter()
+            .map(|port| (port, scripted_input(poll, port))),
+    )
+    .unwrap()
+}
+
+fn reset() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    with_host(|host| *host = HostState::default());
+}
+
+fn write_logical_bytes(rdram: &mut [u8], offset: u32, bytes: &[u8]) {
+    let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        view.write_u8(
+            RdramAddr::from_offset(offset + u32::try_from(index).unwrap()),
+            byte,
+        );
+    }
+}
+
+fn register_si_queue() -> RdramAddr {
+    let queue = RdramAddr::from_offset(QUEUE);
+    with_executor(|exec| {
+        exec.create_mesg_queue(queue, 1);
+        exec.set_event_mesg(OS_EVENT_SI, queue, 0xCAFE);
+    });
+    queue
+}
+
+fn drain_si_completion(queue: RdramAddr) {
+    assert_eq!(
+        with_executor(|exec| exec.recv_mesg(999, queue, false)),
+        fn64_runtime::RecvMesgOutcome::Delivered(0xCAFE)
+    );
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .expect("panic payload carries a message")
+}
+
+/// Delegates to a source the test keeps a handle to, so the recording can be
+/// recovered after the executor-owned gate drops its box.
+struct Shared<S>(Rc<RefCell<S>>);
+
+impl<S: ControllerInputSource> ControllerInputSource for Shared<S> {
+    fn take_for_poll(
+        &mut self,
+        request: InputPollRequest,
+    ) -> Result<InputBundle, InputSourceError> {
+        self.0.borrow_mut().take_for_poll(request)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Arrival {
+    /// Input is queued before the poll starts.
+    Ready,
+    /// The deadline is reached `retries` times without input before it lands.
+    Late { retries: u32 },
+    /// The *next* poll's bundle arrives first, then this one after one wait.
+    NextFirstThenLate,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PollPlan {
+    channels: u8,
+    arrival: Arrival,
+}
+
+const PLANS: [PollPlan; 6] = [
+    PollPlan {
+        channels: 4,
+        arrival: Arrival::Ready,
+    },
+    PollPlan {
+        channels: 4,
+        arrival: Arrival::Late { retries: 3 },
+    },
+    PollPlan {
+        channels: 2,
+        arrival: Arrival::Late { retries: 1 },
+    },
+    PollPlan {
+        channels: 4,
+        arrival: Arrival::NextFirstThenLate,
+    },
+    PollPlan {
+        channels: 1,
+        arrival: Arrival::Ready,
+    },
+    PollPlan {
+        channels: 4,
+        arrival: Arrival::Late { retries: 2 },
+    },
+];
+
+#[derive(Debug, PartialEq, Eq)]
+struct SessionTrace {
+    poll_digests: Vec<[u8; 32]>,
+    final_digest: [u8; 32],
+    waits_observed: u32,
+    port_reads: [u64; 4],
+}
+
+fn hash_all(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+fn evidence_digest(rdram: &[u8]) -> [u8; 32] {
+    let fabric = with_host(|host| format!("{:?}", host.device_fabric.evidence_snapshot()));
+    // `PifModel::inputs` holds only the last live host sample, which an
+    // authoritative source never reads; it is excluded so the digest covers
+    // simulation-visible PIF state (identities and motor latches) only.
+    let pif = with_executor(|exec| {
+        let snapshot = exec.pif().evidence_snapshot();
+        format!("{:?}{:?}", snapshot.ports, snapshot.rumble_on)
+    });
+    let operations = format!("{:?}", copy_controller_operations());
+    hash_all(&[
+        rdram,
+        fabric.as_bytes(),
+        pif.as_bytes(),
+        operations.as_bytes(),
+    ])
+}
+
+fn read_pad(rdram: &[u8], port: usize) -> (u16, i8, i8, u8) {
+    let view = fn64_runtime::RdramView::from_storage(rdram);
+    let base = PAD_BASE + u32::try_from(port).unwrap() * 6;
+    (
+        view.read_u16(RdramAddr::from_offset(base)),
+        view.read_u8(RdramAddr::from_offset(base + 2)) as i8,
+        view.read_u8(RdramAddr::from_offset(base + 3)) as i8,
+        view.read_u8(RdramAddr::from_offset(base + 4)),
+    )
+}
+
+/// Drive one Controller Manager session through `PLANS`. `ingress` is `None`
+/// for replay, which owns its input and never waits.
+fn drive_session(
+    ingress: Option<&InputIngress>,
+    live_noise: u16,
+    expected: &dyn Fn(u64) -> InputBundle,
+) -> SessionTrace {
+    let queue = register_si_queue();
+    let submitted = RefCell::new([false; PLANS.len()]);
+    let already_submitted = |poll: usize| submitted.borrow()[poll];
+    let submit = |poll: usize| {
+        if let Some(ingress) = ingress {
+            assert!(
+                !already_submitted(poll),
+                "test plan submits poll {poll} twice"
+            );
+            submitted.borrow_mut()[poll] = true;
+            ingress.try_submit(scripted_bundle(poll as u64)).unwrap();
+        }
+    };
+    let mut rdram = vec![0u8; 0x80];
+    // Each poll digest chains the previous one, so a divergence persists.
+    let mut chain = [0u8; 32];
+    let mut poll_digests = Vec::new();
+    let mut waits_observed = 0u32;
+    let mut expected_port_reads = [0u64; 4];
+
+    for (index, plan) in PLANS.into_iter().enumerate() {
+        let poll = index as u64;
+        // Live host input must be ignored while an authoritative source is
+        // installed; vary it so any leak changes the digest.
+        set_controller_state(0, live_noise ^ (index as u16), 100, -100);
+        match plan.arrival {
+            Arrival::Ready if !already_submitted(index) => submit(index),
+            Arrival::Ready | Arrival::Late { .. } => {}
+            Arrival::NextFirstThenLate => {
+                if index + 1 < PLANS.len() {
+                    submit(index + 1);
+                }
+            }
+        }
+        initialize_controller_manager_for_test_channels(plan.channels);
+        start_controller_poll(queue, ControllerPollKind::Read, usize::from(plan.channels)).unwrap();
+        let deadline = crate::next_device_deadline().expect("SI deadline is scheduled");
+        let before = (
+            crate::sim_time(),
+            with_host(|host| host.device_fabric.now().get()),
+        );
+
+        // A replay source owns every bundle up front and therefore never
+        // waits; only the live loopback run exercises the missing-input path.
+        let retries = match plan.arrival {
+            _ if ingress.is_none() => 0,
+            Arrival::Ready => 0,
+            Arrival::Late { retries } => retries,
+            Arrival::NextFirstThenLate => 1,
+        };
+        for attempt in 0..retries {
+            let advance = crate::advance_virtual_time(deadline);
+            let wait = ControllerInputWait {
+                ordinal: ordinal(poll),
+            };
+            assert_eq!(advance.controller_input_wait(), Some(wait));
+            assert_eq!(controller_input_wait(), Some(wait));
+            assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(poll)));
+            assert_eq!(
+                (
+                    crate::sim_time(),
+                    with_host(|host| host.device_fabric.now().get())
+                ),
+                before,
+                "a waiting poll {poll} attempt {attempt} moved a clock"
+            );
+            assert!(
+                with_host(|host| host.device_fabric.pending_si_request().is_some()),
+                "a waiting poll must leave its SI transaction uncommitted"
+            );
+            waits_observed += 1;
+        }
+        match plan.arrival {
+            Arrival::Late { .. } => submit(index),
+            Arrival::NextFirstThenLate => submit(index),
+            Arrival::Ready => {}
+        }
+
+        let advance = crate::advance_virtual_time(deadline);
+        assert_eq!(advance.controller_input_wait(), None);
+        assert_eq!(controller_input_wait(), None);
+        assert_eq!(
+            authoritative_controller_poll_ordinal(),
+            Some(ordinal(poll + 1)),
+            "ordinal advances exactly once per committed poll"
+        );
+        drain_si_completion(queue);
+
+        let mut get = ctx_zeroed();
+        get.r4 = 0x8000_0000 | u64::from(PAD_BASE);
+        unsafe { osContGetReadData_recomp(rdram.as_mut_ptr(), &mut get) };
+
+        let committed = last_committed_controller_poll().expect("a poll committed");
+        assert_eq!(committed.ordinal, ordinal(poll));
+        assert_eq!(committed.bundle, expected(poll));
+        assert_eq!(committed.at.get(), deadline);
+        let read_ports: Vec<usize> = (0..usize::from(plan.channels).min(3)).collect();
+        assert_eq!(
+            committed
+                .ports_read
+                .iter()
+                .map(ControllerPort::index)
+                .collect::<Vec<_>>(),
+            read_ports
+        );
+        for port in &read_ports {
+            expected_port_reads[*port] += 1;
+            let input = expected(poll)
+                .input(ControllerPort::try_from(*port).unwrap())
+                .unwrap();
+            assert_eq!(
+                read_pad(&rdram, *port),
+                (input.button, input.stick_x, input.stick_y, 0),
+                "poll {poll} port {port} must read the latched bundle, not live input"
+            );
+            assert_eq!(
+                committed.port_read_ordinals[*port].get() + 1,
+                expected_port_reads[*port]
+            );
+        }
+
+        let pif = with_host(|host| *host.device_fabric.pif_ram());
+        let committed_text = format!("{committed:?}");
+        chain = hash_all(&[
+            &chain,
+            &poll.to_le_bytes(),
+            &crate::sim_time().to_le_bytes(),
+            &pif,
+            committed_text.as_bytes(),
+            &rdram,
+        ]);
+        poll_digests.push(chain);
+    }
+
+    let port_reads = std::array::from_fn(|port| {
+        authoritative_polls_port_reads(ControllerPort::try_from(port).unwrap())
+    });
+    assert_eq!(port_reads, expected_port_reads);
+    SessionTrace {
+        poll_digests,
+        final_digest: hash_all(&[&chain, &evidence_digest(&rdram)]),
+        waits_observed,
+        port_reads,
+    }
+}
+
+fn authoritative_polls_port_reads(port: ControllerPort) -> u64 {
+    with_authoritative_polls(|state| state.polls.port_read_ordinal(port).get())
+        .expect("authoritative source installed")
+}
+
+fn initialize_controller_manager_for_test_channels(channels: u8) {
+    with_host(|host| {
+        if !host.controller_manager.initialized {
+            assert!(host.controller_manager.initialize());
+        }
+        host.controller_manager.set_channels(channels);
+    });
+}
+
+fn record_session(live_noise: u16) -> (SessionTrace, InputRecording) {
+    reset();
+    let (ingress, brokered) = bounded_input_loopback(
+        SESSION,
+        session_ports(),
+        NonZeroUsize::new(8).unwrap(),
+        ControllerPollOrdinal::ZERO,
+    )
+    .unwrap();
+    let recording = Rc::new(RefCell::new(
+        RecordingInputSource::new(
+            brokered,
+            SESSION,
+            session_ports(),
+            ControllerPollOrdinal::ZERO,
+        )
+        .unwrap(),
+    ));
+    let guard = AuthoritativeControllerInput::install(
+        Box::new(Shared(Rc::clone(&recording))),
+        SESSION,
+        session_ports(),
+        ControllerPollOrdinal::ZERO,
+    )
+    .unwrap();
+    let trace = drive_session(Some(&ingress), live_noise, &scripted_bundle);
+    drop(guard);
+    let (_, recording) = Rc::try_unwrap(recording)
+        .ok()
+        .expect("gate released its source handle")
+        .into_inner()
+        .into_parts();
+    (trace, recording)
+}
+
+fn replay_session(
+    recording: InputRecording,
+    live_noise: u16,
+    expected: &dyn Fn(u64) -> InputBundle,
+) -> SessionTrace {
+    reset();
+    let guard = AuthoritativeControllerInput::install(
+        Box::new(ReplayInputSource::new(recording)),
+        SESSION,
+        session_ports(),
+        ControllerPollOrdinal::ZERO,
+    )
+    .unwrap();
+    let trace = drive_session(None, live_noise, expected);
+    drop(guard);
+    trace
+}
+
+fn scripted_recording() -> InputRecording {
+    let mut recording =
+        InputRecording::new(SESSION, session_ports(), ControllerPollOrdinal::ZERO).unwrap();
+    for poll in 0..PLANS.len() as u64 {
+        recording.append(scripted_bundle(poll)).unwrap();
+    }
+    recording
+}
+
+#[test]
+fn netplay_record_replay_is_byte_identical_across_multi_port_polls_and_missing_waits() {
+    let (recorded, recording) = record_session(0xA5A5);
+    assert_eq!(recording.bundles().len(), PLANS.len());
+    for (poll, bundle) in recording.bundles().iter().enumerate() {
+        assert_eq!(*bundle, scripted_bundle(poll as u64));
+    }
+    // Waits happened (3 + 1 + 1 + 2) and recorded nothing for themselves.
+    assert_eq!(recorded.waits_observed, 7);
+    // Global ordinal advanced 6 times while per-port counts diverged.
+    assert_eq!(recorded.port_reads, [6, 5, 4, 0]);
+
+    let replayed = replay_session(recording, 0x1234, &scripted_bundle);
+    assert_eq!(replayed.waits_observed, 0, "replay never waits");
+    assert_eq!(replayed.poll_digests, recorded.poll_digests);
+    assert_eq!(replayed.final_digest, recorded.final_digest);
+    assert_eq!(replayed.port_reads, recorded.port_reads);
+
+    // Live input restored once the authoritative source is dropped.
+    assert_eq!(authoritative_controller_poll_ordinal(), None);
+    assert_eq!(controller_input_wait(), None);
+}
+
+#[test]
+fn netplay_one_bit_input_perturbation_diverges_at_exactly_the_perturbed_poll() {
+    let (recorded, _) = record_session(0);
+
+    let perturb = |poll: u64| {
+        let mut bundle = scripted_bundle(poll);
+        if poll == 3 {
+            let mut inputs: Vec<_> = bundle.inputs().collect();
+            inputs[1].1.button ^= 0x0001;
+            bundle = InputBundle::try_new(SESSION, ordinal(poll), inputs).unwrap();
+        }
+        bundle
+    };
+    let mut perturbed =
+        InputRecording::new(SESSION, session_ports(), ControllerPollOrdinal::ZERO).unwrap();
+    for poll in 0..PLANS.len() as u64 {
+        perturbed.append(perturb(poll)).unwrap();
+    }
+    let replayed = replay_session(perturbed, 0, &perturb);
+    assert_eq!(replayed.poll_digests[..3], recorded.poll_digests[..3]);
+    for poll in 3..PLANS.len() {
+        assert_ne!(
+            replayed.poll_digests[poll], recorded.poll_digests[poll],
+            "poll {poll} must reflect the one-bit change"
+        );
+    }
+    assert_ne!(replayed.final_digest, recorded.final_digest);
+}
+
+/// Returns the panic message and the still-installed guard so the caller can
+/// inspect the poisoned gate before dropping it.
+fn run_until_poll_panics(
+    source: Box<dyn ControllerInputSource>,
+    ports: ControllerPortSet,
+) -> (String, AuthoritativeControllerInput) {
+    reset();
+    let queue = register_si_queue();
+    let guard = AuthoritativeControllerInput::install(source, SESSION, ports, ordinal(0)).unwrap();
+    initialize_controller_manager_for_test_channels(4);
+    start_controller_poll(queue, ControllerPollKind::Read, 4).unwrap();
+    let deadline = crate::next_device_deadline().unwrap();
+    let before = crate::sim_time();
+    let outcome = catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)));
+    assert_eq!(
+        crate::sim_time(),
+        before,
+        "a rejected poll must not advance time"
+    );
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(0)));
+    (
+        panic_message(outcome.expect_err("poll admission must trap loudly")),
+        guard,
+    )
+}
+
+#[test]
+fn netplay_replay_exhaustion_is_the_exact_typed_error_and_terminal() {
+    let mut recording =
+        InputRecording::new(SESSION, session_ports(), ControllerPollOrdinal::ZERO).unwrap();
+    recording.append(scripted_bundle(0)).unwrap();
+    reset();
+    let queue = register_si_queue();
+    let _guard = AuthoritativeControllerInput::install(
+        Box::new(ReplayInputSource::new(recording)),
+        SESSION,
+        session_ports(),
+        ordinal(0),
+    )
+    .unwrap();
+    initialize_controller_manager_for_test_channels(4);
+
+    start_controller_poll(queue, ControllerPollKind::Read, 4).unwrap();
+    crate::advance_virtual_time(crate::next_device_deadline().unwrap());
+    drain_si_completion(queue);
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(1)));
+
+    start_controller_poll(queue, ControllerPollKind::Read, 4).unwrap();
+    let deadline = crate::next_device_deadline().unwrap();
+    let message = panic_message(
+        catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)))
+            .expect_err("exhausted replay must trap"),
+    );
+    let expected = InputSourceError::ReplayExhausted {
+        ordinal: ordinal(1),
+    };
+    assert!(message.contains(&expected.to_string()), "{message}");
+    assert_eq!(authoritative_controller_input_failure(), Some(expected));
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(1)));
+    // Terminal: the same error again, never a fall back to live input.
+    let again = panic_message(
+        catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)))
+            .expect_err("poisoned source stays poisoned"),
+    );
+    assert!(again.contains(&expected.to_string()), "{again}");
+}
+
+#[test]
+fn netplay_wrong_session_and_wrong_port_set_replay_fail_with_exact_typed_errors() {
+    let other_session = NetplaySessionId::from_bytes([0x6b; 16]);
+    let mut foreign = InputRecording::new(other_session, session_ports(), ordinal(0)).unwrap();
+    foreign
+        .append(
+            InputBundle::try_new(
+                other_session,
+                ordinal(0),
+                session_ports().iter().map(|p| (p, ContInput::default())),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let (message, guard) =
+        run_until_poll_panics(Box::new(ReplayInputSource::new(foreign)), session_ports());
+    let expected = InputSourceError::WrongSession {
+        expected: other_session,
+        found: SESSION,
+    };
+    assert!(message.contains(&expected.to_string()), "{message}");
+    assert_eq!(authoritative_controller_input_failure(), Some(expected));
+    drop(guard);
+
+    let narrow = ControllerPortSet::from_ports([ControllerPort::PORT_1, ControllerPort::PORT_2]);
+    let mut two_port = InputRecording::new(SESSION, narrow, ordinal(0)).unwrap();
+    two_port
+        .append(
+            InputBundle::try_new(
+                SESSION,
+                ordinal(0),
+                narrow.iter().map(|p| (p, ContInput::default())),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let (message, _guard) =
+        run_until_poll_panics(Box::new(ReplayInputSource::new(two_port)), session_ports());
+    let expected = InputSourceError::WrongPorts {
+        expected: narrow,
+        found: session_ports(),
+    };
+    assert!(message.contains(&expected.to_string()), "{message}");
+    assert_eq!(authoritative_controller_input_failure(), Some(expected));
+}
+
+#[test]
+fn netplay_duplicate_and_conflicting_ingress_poison_the_source_loudly() {
+    let (ingress, source) = bounded_input_loopback(
+        SESSION,
+        session_ports(),
+        NonZeroUsize::new(4).unwrap(),
+        ordinal(0),
+    )
+    .unwrap();
+    ingress.try_submit(scripted_bundle(0)).unwrap();
+    let mut conflicting = scripted_bundle(0).inputs().collect::<Vec<_>>();
+    conflicting[0].1.button ^= 1;
+    ingress
+        .try_submit(InputBundle::try_new(SESSION, ordinal(0), conflicting).unwrap())
+        .unwrap();
+    let (message, _guard) = run_until_poll_panics(Box::new(source), session_ports());
+    let expected =
+        InputSourceError::IngressRejected(fn64_runtime::BrokerSubmitError::ConflictingDuplicate {
+            ordinal: ordinal(0),
+        });
+    assert!(message.contains(&expected.to_string()), "{message}");
+    assert_eq!(authoritative_controller_input_failure(), Some(expected));
+}
+
+#[test]
+fn netplay_source_bundle_for_the_wrong_ordinal_is_rejected_not_latched() {
+    struct Wrong;
+    impl ControllerInputSource for Wrong {
+        fn take_for_poll(&mut self, _: InputPollRequest) -> Result<InputBundle, InputSourceError> {
+            Ok(scripted_bundle(5))
+        }
+    }
+    let (message, _guard) = run_until_poll_panics(Box::new(Wrong), session_ports());
+    let expected = InputSourceError::UnexpectedOrdinal {
+        expected: ordinal(0),
+        found: ordinal(5),
+    };
+    assert!(message.contains(&expected.to_string()), "{message}");
+    assert_eq!(authoritative_controller_input_failure(), Some(expected));
+}
+
+#[test]
+fn netplay_missing_input_freezes_guest_time_ordinal_and_si_until_it_arrives() {
+    reset();
+    let queue = register_si_queue();
+    let (ingress, source) = bounded_input_loopback(
+        SESSION,
+        session_ports(),
+        NonZeroUsize::new(4).unwrap(),
+        ordinal(0),
+    )
+    .unwrap();
+    let _guard = AuthoritativeControllerInput::install(
+        Box::new(source),
+        SESSION,
+        session_ports(),
+        ordinal(0),
+    )
+    .unwrap();
+    initialize_controller_manager_for_test_channels(4);
+    // Live input must not become a substitute for the missing poll.
+    set_controller_state(0, 0xFFFF, 127, 127);
+
+    let guest_ran = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&guest_ran);
+    spawn_test_thread(360, 10, move || flag.set(true));
+
+    start_controller_poll(queue, ControllerPollKind::Read, 4).unwrap();
+    let deadline = crate::next_device_deadline().unwrap();
+    let wait = ControllerInputWait {
+        ordinal: ordinal(0),
+    };
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        Some(wait)
+    );
+
+    // Exact interleaving: input missing at the SI deadline, then the host asks
+    // the scheduler for a step. The held time target must be retried first,
+    // so no guest observes an instant the replay never exposes.
+    for _ in 0..3 {
+        assert!(
+            !crate::run_one_step(),
+            "no guest may run while input is missing"
+        );
+        assert!(!guest_ran.get());
+        assert_eq!(controller_input_wait(), Some(wait));
+    }
+    let mut busy = ctx_zeroed();
+    unsafe { __osSiDeviceBusy_recomp(std::ptr::null_mut(), &mut busy) };
+    assert_eq!(busy.r2, 1, "the SI transaction stays uncommitted and busy");
+    assert_eq!(
+        with_executor(|exec| exec.recv_mesg(999, queue, false)),
+        fn64_runtime::RecvMesgOutcome::WouldBlock,
+        "no SI completion before the poll commits"
+    );
+    assert_eq!(last_committed_controller_poll(), None);
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(0)));
+
+    ingress.try_submit(scripted_bundle(0)).unwrap();
+    assert!(
+        crate::run_one_step(),
+        "input arrived: held target commits, guest runs"
+    );
+    assert!(guest_ran.get());
+    assert_eq!(controller_input_wait(), None);
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(1)));
+    drain_si_completion(queue);
+    let committed = last_committed_controller_poll().unwrap();
+    assert_eq!(committed.bundle, scripted_bundle(0));
+    assert_eq!(committed.at.get(), deadline);
+}
+
+#[test]
+fn netplay_guest_initiated_time_advance_into_a_missing_poll_traps_instead_of_waiting() {
+    reset();
+    let queue = register_si_queue();
+    let (_ingress, source) = bounded_input_loopback(
+        SESSION,
+        session_ports(),
+        NonZeroUsize::new(4).unwrap(),
+        ordinal(0),
+    )
+    .unwrap();
+    let _guard = AuthoritativeControllerInput::install(
+        Box::new(source),
+        SESSION,
+        session_ports(),
+        ordinal(0),
+    )
+    .unwrap();
+    initialize_controller_manager_for_test_channels(4);
+    start_controller_poll(queue, ControllerPollKind::Read, 4).unwrap();
+    let deadline = crate::next_device_deadline().unwrap();
+
+    let message = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&message);
+    spawn_test_thread(361, 10, move || {
+        let outcome = catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)));
+        *slot.borrow_mut() = Some(panic_message(outcome.expect_err("must trap")));
+    });
+    assert!(crate::run_one_step());
+    let message = message.borrow().clone().expect("guest recorded the trap");
+    assert!(
+        message.contains("guest-initiated device-time advance"),
+        "{message}"
+    );
+    assert!(
+        message.contains("controller input for poll ordinal 0"),
+        "{message}"
+    );
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(0)));
+}
+
+#[test]
+fn netplay_raw_dram_to_pif_controller_read_is_gated_before_its_deadline() {
+    reset();
+    let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1, ControllerPort::PORT_2]);
+    let (ingress, source) =
+        bounded_input_loopback(SESSION, ports, NonZeroUsize::new(4).unwrap(), ordinal(0)).unwrap();
+    let _guard =
+        AuthoritativeControllerInput::install(Box::new(source), SESSION, ports, ordinal(0))
+            .unwrap();
+
+    // Two raw read-buttons channels (tx=1, rx=4, cmd 0x01) then the 0xFE end.
+    let mut block = [0u8; 64];
+    for channel in 0..2 {
+        let at = channel * 7;
+        block[at..at + 3].copy_from_slice(&[1, 4, 0x01]);
+    }
+    block[14] = 0xFE;
+    block[63] = 1;
+    let mut rdram = vec![0u8; 0x100];
+    write_logical_bytes(&mut rdram, 0, &block);
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 1;
+    ctx.r5 = 0x8000_0000;
+    unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert_eq!(ctx.r2, 0);
+    let deadline = crate::next_device_deadline().unwrap();
+
+    let wait = ControllerInputWait {
+        ordinal: ordinal(0),
+    };
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        Some(wait)
+    );
+    let mut busy = ctx_zeroed();
+    unsafe { __osSiDeviceBusy_recomp(std::ptr::null_mut(), &mut busy) };
+    assert_eq!(busy.r2, 1);
+    assert_eq!(last_committed_controller_poll(), None);
+
+    let bundle = InputBundle::try_new(
+        SESSION,
+        ordinal(0),
+        ports.iter().map(|p| (p, scripted_input(0, p))),
+    )
+    .unwrap();
+    ingress.try_submit(bundle).unwrap();
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None
+    );
+    let pif = with_host(|host| *host.device_fabric.pif_ram());
+    assert_eq!(
+        &pif[3..7],
+        &scripted_input(0, ControllerPort::PORT_1).read_data_response()
+    );
+    assert_eq!(
+        &pif[10..14],
+        &scripted_input(0, ControllerPort::PORT_2).read_data_response()
+    );
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(1)));
+}
+
+#[test]
+fn netplay_pif_read_without_an_admitted_poll_traps_instead_of_using_live_input() {
+    reset();
+    crate::pi::load_rom(vec![0; 0x100]);
+    let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+    let (_ingress, source) =
+        bounded_input_loopback(SESSION, ports, NonZeroUsize::new(2).unwrap(), ordinal(0)).unwrap();
+    let _guard =
+        AuthoritativeControllerInput::install(Box::new(source), SESSION, ports, ordinal(0))
+            .unwrap();
+    set_controller_state(0, 0x8000, 1, 2);
+    let mut packet = controller_pif_command(ControllerPollKind::Read, 1);
+    let message = panic_message(
+        catch_unwind(AssertUnwindSafe(|| {
+            crate::pi::with_pi_dma("unadmitted read", |pi_dma| {
+                execute_controller_pif(Cycles::new(5), &mut packet, pi_dma)
+                    .controller_operations
+                    .len()
+            })
+        }))
+        .expect_err("an unadmitted authoritative read must trap"),
+    );
+    assert!(message.contains("without an admitted poll"), "{message}");
+}
+
+#[test]
+fn netplay_install_is_exclusive_with_itself_and_with_scripted_read_overrides() {
+    reset();
+    let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+    let source = || {
+        Box::new(
+            bounded_input_loopback(SESSION, ports, NonZeroUsize::new(2).unwrap(), ordinal(0))
+                .unwrap()
+                .1,
+        )
+    };
+    let first =
+        AuthoritativeControllerInput::install(source(), SESSION, ports, ordinal(0)).unwrap();
+    assert!(matches!(
+        AuthoritativeControllerInput::install(source(), SESSION, ports, ordinal(0)),
+        Err(AuthoritativeInputInstallError::AlreadyInstalled)
+    ));
+    drop(first);
+
+    let override_guard = ControllerReadOverride::install([false; 4], |_| ContInput::default());
+    assert!(matches!(
+        AuthoritativeControllerInput::install(source(), SESSION, ports, ordinal(0)),
+        Err(AuthoritativeInputInstallError::ReadOverrideActive)
+    ));
+    drop(override_guard);
+
+    assert!(matches!(
+        AuthoritativeControllerInput::install(
+            source(),
+            SESSION,
+            ControllerPortSet::empty(),
+            ordinal(0)
+        ),
+        Err(AuthoritativeInputInstallError::Config(
+            fn64_runtime::BrokerConfigError::EmptyPortSet
+        ))
+    ));
+}
+
+#[test]
+fn netplay_scripted_recording_matches_loopback_recording_bundles() {
+    let (_, recording) = record_session(7);
+    assert_eq!(recording, scripted_recording());
+}
+
+// ---------------------------------------------------------------------------
+// Admission ordering at a shared deadline, held targets, malformed packets.
+// ---------------------------------------------------------------------------
+
+const MI_INTERRUPT: u64 = 0xFFFF_FFFF_A430_0008;
+const MI_INTERRUPT_SI: u32 = 1 << 1;
+const SP_MEM_ADDR: u64 = 0xFFFF_FFFF_A404_0000;
+const SP_DRAM_ADDR: u64 = 0xFFFF_FFFF_A404_0004;
+const SP_WR_LEN: u64 = 0xFFFF_FFFF_A404_000C;
+const SP_DMA_BUSY: u64 = 0xFFFF_FFFF_A404_0018;
+const SP_DMEM: u64 = 0xFFFF_FFFF_A400_0000;
+
+fn mmio_read(vaddr: u64) -> u32 {
+    crate::pi::read_raw_mmio_word(vaddr).expect("mapped device register")
+}
+
+fn mmio_write(vaddr: u64, value: u32) {
+    assert!(
+        crate::pi::write_raw_mmio_word(vaddr, value),
+        "unmapped write {vaddr:#x}"
+    );
+}
+
+/// `reads` consecutive raw `tx=1 rx=4 cmd=0x01` channels, then `0xFE`, with
+/// the PIF-control byte set as a guest's DRAM-to-PIF block would.
+fn raw_read_packet(reads: usize) -> [u8; 64] {
+    let mut block = [0u8; 64];
+    for channel in 0..reads {
+        let at = channel * 7;
+        block[at..at + 3].copy_from_slice(&[1, 4, 0x01]);
+    }
+    block[reads * 7] = 0xFE;
+    block[63] = 1;
+    block
+}
+
+fn read_logical_bytes(base: *mut u8, offset: u32, len: usize) -> Vec<u8> {
+    // SAFETY: every caller passes the pointer of a live test allocation that
+    // is at least `offset + len` bytes long.
+    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(base) };
+    (0..len)
+        .map(|index| unsafe {
+            storage.read_u8(RdramAddr::from_offset(
+                offset + u32::try_from(index).unwrap(),
+            ))
+        })
+        .collect()
+}
+
+fn start_raw_si_dram_to_pif(rdram: &mut [u8], dram_offset: u32) {
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 1;
+    ctx.r5 = 0x8000_0000 | u64::from(dram_offset);
+    unsafe { __osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert_eq!(ctx.r2, 0);
+}
+
+/// Queue an SP-to-RDRAM DMA of `len` DMEM bytes (from DMEM 0) to `dram`.
+fn start_sp_dmem_to_rdram(dmem: &[u8], dram: u32) {
+    for (index, word) in dmem.chunks(4).enumerate() {
+        mmio_write(
+            SP_DMEM + 4 * index as u64,
+            u32::from_be_bytes(word.try_into().unwrap()),
+        );
+    }
+    mmio_write(SP_MEM_ADDR, 0);
+    mmio_write(SP_DRAM_ADDR, dram);
+    mmio_write(SP_WR_LEN, u32::try_from(dmem.len() - 1).unwrap());
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HeldFingerprint {
+    sim_time: u64,
+    fabric_now: u64,
+    next_deadline: Option<u64>,
+    rdram: Vec<u8>,
+    mi_interrupt: u32,
+    sp_dma_busy: u32,
+    si_busy: bool,
+    poll_ordinal: Option<ControllerPollOrdinal>,
+    wait: Option<ControllerInputWait>,
+    held_target: Option<u64>,
+    pif: [u8; 64],
+}
+
+fn held_fingerprint(base: *mut u8, len: usize) -> HeldFingerprint {
+    HeldFingerprint {
+        sim_time: crate::sim_time(),
+        fabric_now: with_host(|host| host.device_fabric.now().get()),
+        next_deadline: crate::next_device_deadline(),
+        rdram: read_logical_bytes(base, 0, len),
+        mi_interrupt: mmio_read(MI_INTERRUPT),
+        sp_dma_busy: mmio_read(SP_DMA_BUSY),
+        si_busy: with_host(|host| host.device_fabric.pending_si_request().is_some()),
+        poll_ordinal: authoritative_controller_poll_ordinal(),
+        wait: controller_input_wait(),
+        held_target: held_controller_time_target(),
+        pif: with_host(|host| *host.device_fabric.pif_ram()),
+    }
+}
+
+fn two_port_session() -> (
+    ControllerPortSet,
+    InputIngress,
+    AuthoritativeControllerInput,
+) {
+    let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1, ControllerPort::PORT_2]);
+    let (ingress, source) =
+        bounded_input_loopback(SESSION, ports, NonZeroUsize::new(4).unwrap(), ordinal(0)).unwrap();
+    let guard = AuthoritativeControllerInput::install(Box::new(source), SESSION, ports, ordinal(0))
+        .unwrap();
+    (ports, ingress, guard)
+}
+
+fn session_bundle(ports: ControllerPortSet, poll: u64) -> InputBundle {
+    InputBundle::try_new(
+        SESSION,
+        ordinal(poll),
+        ports.iter().map(|port| (port, scripted_input(poll, port))),
+    )
+    .unwrap()
+}
+
+/// Exact interleaving closed: an SP-to-RDRAM DMA ordered *before* the raw SI
+/// event in the same cycle rewrites the 64-byte PIF packet from "read port 1"
+/// to "read ports 1 and 2". Admission must be decided on the rewritten bytes
+/// at the SI event's own turn. A preflight on the pre-cycle bytes would latch
+/// a one-port read set and trap at execution with a read-set mismatch.
+#[test]
+fn netplay_same_cycle_sp_dma_rewriting_the_raw_si_packet_is_admitted_on_the_new_bytes() {
+    reset();
+    let (ports, ingress, _guard) = two_port_session();
+    let mut rdram = vec![0u8; 0x100];
+    let base = rdram.as_mut_ptr();
+    unsafe { crate::register_process_rdram(base, rdram.len()) };
+    write_logical_bytes(&mut rdram, 0, &raw_read_packet(1));
+
+    // SP DMA first (lower event sequence), then SI with the same deadline.
+    start_sp_dmem_to_rdram(&raw_read_packet(2), 0);
+    let deadline = crate::next_device_deadline().expect("SP DMA deadline");
+    with_host(|host| host.device_fabric.set_si_latency(Cycles::new(deadline)));
+    start_raw_si_dram_to_pif(&mut rdram, 0);
+    assert_eq!(crate::next_device_deadline(), Some(deadline));
+    assert_eq!(
+        shared_deadline_kinds(deadline),
+        vec![
+            fn64_runtime::ScheduledDeviceEventKind::SpDma,
+            fn64_runtime::ScheduledDeviceEventKind::Si
+        ],
+        "the SP DMA must be ordered before the SI event at the shared deadline"
+    );
+    assert_eq!(mmio_read(SP_DMA_BUSY), 1);
+
+    let wait = ControllerInputWait {
+        ordinal: ordinal(0),
+    };
+    let first = crate::advance_virtual_time(deadline);
+    assert_eq!(first.controller_input_wait(), Some(wait));
+    assert_eq!(
+        read_logical_bytes(base, 0, 64),
+        raw_read_packet(2).to_vec(),
+        "the earlier same-cycle SP DMA committed before the SI packet was inspected"
+    );
+    assert_eq!(mmio_read(SP_DMA_BUSY), 0, "the earlier event is committed");
+    assert_eq!(
+        mmio_read(MI_INTERRUPT) & MI_INTERRUPT_SI,
+        0,
+        "the SI event itself must not have fired"
+    );
+    assert!(with_host(|host| host
+        .device_fabric
+        .pending_si_request()
+        .is_some()));
+    assert_eq!(last_committed_controller_poll(), None);
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(0)));
+
+    // Every further retry is a pure no-op across clocks, RDRAM, SI and MI.
+    let held = held_fingerprint(base, rdram.len());
+    for _ in 0..4 {
+        let retry = crate::advance_virtual_time(deadline);
+        assert_eq!(retry.controller_input_wait(), Some(wait));
+        assert_eq!(held_fingerprint(base, rdram.len()), held);
+    }
+
+    ingress.try_submit(session_bundle(ports, 0)).unwrap();
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None
+    );
+    let committed = last_committed_controller_poll().expect("the poll committed");
+    assert_eq!(
+        committed.ports_read, ports,
+        "admission saw both rewritten ports"
+    );
+    assert_eq!(committed.at.get(), deadline);
+    assert_ne!(mmio_read(MI_INTERRUPT) & MI_INTERRUPT_SI, 0);
+    let pif = with_host(|host| *host.device_fabric.pif_ram());
+    assert_eq!(
+        &pif[3..7],
+        &scripted_input(0, ControllerPort::PORT_1).read_data_response()
+    );
+    assert_eq!(
+        &pif[10..14],
+        &scripted_input(0, ControllerPort::PORT_2).read_data_response()
+    );
+}
+
+/// Cycles of a 64-byte SP DMA from device time 0 (`sp_dma_setup_cycles` 8 plus
+/// 64/8 transfer cycles); asserted against the scheduled events below.
+const SP_DMA_64_BYTE_CYCLES: u64 = 16;
+
+fn shared_deadline_kinds(deadline: u64) -> Vec<fn64_runtime::ScheduledDeviceEventKind> {
+    let mut events = with_host(|host| host.device_fabric.evidence_snapshot().scheduled_events);
+    events.sort_by_key(|event| (event.at, event.sequence));
+    events
+        .into_iter()
+        .filter(|event| event.at.get() == deadline)
+        .map(|event| event.kind)
+        .collect()
+}
+
+/// The SI event is first at its deadline and an SP DMA completes after it in
+/// the same cycle. With input missing, neither the SI completion nor the later
+/// event may be visible through MI/SP registers; both commit, in event order,
+/// once the input arrives. Retries leave every observable register untouched.
+#[test]
+fn netplay_shared_deadline_events_after_a_missing_si_poll_wait_with_mi_registers_unchanged() {
+    reset();
+    let (ports, ingress, _guard) = two_port_session();
+    let mut rdram = vec![0u8; 0x100];
+    let base = rdram.as_mut_ptr();
+    unsafe { crate::register_process_rdram(base, rdram.len()) };
+    write_logical_bytes(&mut rdram, 0, &raw_read_packet(2));
+
+    with_host(|host| {
+        host.device_fabric
+            .set_si_latency(Cycles::new(SP_DMA_64_BYTE_CYCLES))
+    });
+    start_raw_si_dram_to_pif(&mut rdram, 0);
+    start_sp_dmem_to_rdram(&[0xAB; 64], 0x80);
+    assert_eq!(
+        shared_deadline_kinds(SP_DMA_64_BYTE_CYCLES),
+        vec![
+            fn64_runtime::ScheduledDeviceEventKind::Si,
+            fn64_runtime::ScheduledDeviceEventKind::SpDma
+        ],
+        "SI must be ordered first at the shared deadline"
+    );
+    let deadline = SP_DMA_64_BYTE_CYCLES;
+    assert_eq!(mmio_read(SP_DMA_BUSY), 1);
+
+    let wait = ControllerInputWait {
+        ordinal: ordinal(0),
+    };
+    let before = held_fingerprint(base, rdram.len());
+    for attempt in 0..4 {
+        let advance = crate::advance_virtual_time(deadline);
+        assert_eq!(
+            advance.controller_input_wait(),
+            Some(wait),
+            "attempt {attempt}"
+        );
+        assert_eq!(
+            held_fingerprint(base, rdram.len()),
+            HeldFingerprint {
+                wait: Some(wait),
+                held_target: Some(deadline),
+                rdram: before.rdram.clone(),
+                ..before
+            },
+            "attempt {attempt}: a missing SI poll moved state"
+        );
+        assert_eq!(mmio_read(MI_INTERRUPT) & MI_INTERRUPT_SI, 0);
+        assert_eq!(mmio_read(SP_DMA_BUSY), 1, "the later event must wait too");
+    }
+
+    ingress.try_submit(session_bundle(ports, 0)).unwrap();
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None
+    );
+    assert_ne!(mmio_read(MI_INTERRUPT) & MI_INTERRUPT_SI, 0);
+    assert_eq!(mmio_read(SP_DMA_BUSY), 0);
+    assert_eq!(read_logical_bytes(base, 0x80, 64), vec![0xAB; 64]);
+    assert_eq!(held_controller_time_target(), None);
+}
+
+/// A shorter `advance_virtual_time` while input is missing must neither
+/// resume the guest nor shorten or discard the remainder of the held target.
+#[test]
+fn netplay_shorter_advance_never_erases_a_held_time_target() {
+    reset();
+    let queue = register_si_queue();
+    let (ingress, source) = bounded_input_loopback(
+        SESSION,
+        session_ports(),
+        NonZeroUsize::new(4).unwrap(),
+        ordinal(0),
+    )
+    .unwrap();
+    let _guard = AuthoritativeControllerInput::install(
+        Box::new(source),
+        SESSION,
+        session_ports(),
+        ordinal(0),
+    )
+    .unwrap();
+    initialize_controller_manager_for_test_channels(4);
+    let guest_ran = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&guest_ran);
+    spawn_test_thread(362, 10, move || flag.set(true));
+
+    start_controller_poll(queue, ControllerPollKind::Read, 4).unwrap();
+    let deadline = crate::next_device_deadline().unwrap();
+    let target = deadline + 1_000;
+    let wait = ControllerInputWait {
+        ordinal: ordinal(0),
+    };
+    assert_eq!(
+        crate::advance_virtual_time(target).controller_input_wait(),
+        Some(wait)
+    );
+    assert_eq!(held_controller_time_target(), Some(target));
+    let frozen = (
+        crate::sim_time(),
+        with_host(|host| host.device_fabric.now().get()),
+    );
+
+    // A shorter or no-op advance keeps the wait and the full target.
+    for shorter in [crate::sim_time(), deadline] {
+        assert_eq!(
+            crate::advance_virtual_time(shorter).controller_input_wait(),
+            Some(wait),
+            "advance to {shorter} while missing"
+        );
+        assert_eq!(
+            held_controller_time_target(),
+            Some(target),
+            "advance to {shorter}"
+        );
+        assert!(
+            !crate::run_one_step(),
+            "no guest may run while input is missing"
+        );
+        assert!(!guest_ran.get());
+        assert_eq!(held_controller_time_target(), Some(target));
+        assert_eq!(
+            (
+                crate::sim_time(),
+                with_host(|host| host.device_fabric.now().get())
+            ),
+            frozen
+        );
+    }
+
+    // Input arrives; the SI deadline itself commits without losing the rest.
+    ingress.try_submit(scripted_bundle(0)).unwrap();
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None
+    );
+    assert_eq!(crate::sim_time(), deadline);
+    assert_eq!(held_controller_time_target(), Some(target));
+    assert!(
+        !guest_ran.get(),
+        "the guest still may not run before the held target"
+    );
+    assert!(crate::run_one_step());
+    assert!(guest_ran.get());
+    assert!(crate::sim_time() >= target);
+    assert_eq!(held_controller_time_target(), None);
+    drain_si_completion(queue);
+}
+
+/// A malformed `0x01` command (here `tx=1 rx=3`) is not a controller read: the
+/// preflight neither consumes a bundle nor reports `Missing`, and execution
+/// traps loudly on the shape without ever touching the source.
+#[test]
+fn netplay_malformed_controller_read_shape_traps_without_consulting_the_source() {
+    struct CountingSource(Rc<Cell<u32>>);
+    impl ControllerInputSource for CountingSource {
+        fn take_for_poll(&mut self, _: InputPollRequest) -> Result<InputBundle, InputSourceError> {
+            self.0.set(self.0.get() + 1);
+            Err(InputSourceError::Missing {
+                ordinal: ordinal(0),
+            })
+        }
+    }
+    reset();
+    let consulted = Rc::new(Cell::new(0));
+    let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+    let _guard = AuthoritativeControllerInput::install(
+        Box::new(CountingSource(Rc::clone(&consulted))),
+        SESSION,
+        ports,
+        ordinal(0),
+    )
+    .unwrap();
+    let mut block = [0u8; 64];
+    block[..3].copy_from_slice(&[1, 3, 0x01]);
+    block[3 + 3] = 0xFE;
+    block[63] = 1;
+    let mut rdram = vec![0u8; 0x100];
+    let base = rdram.as_mut_ptr();
+    unsafe { crate::register_process_rdram(base, rdram.len()) };
+    write_logical_bytes(&mut rdram, 0, &block);
+    start_raw_si_dram_to_pif(&mut rdram, 0);
+    let deadline = crate::next_device_deadline().unwrap();
+
+    let message = panic_message(
+        catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)))
+            .expect_err("a malformed controller read must trap"),
+    );
+    assert!(message.contains("tx=1 rx=3"), "{message}");
+    assert!(message.contains("expected tx=1 rx=4"), "{message}");
+    assert_eq!(consulted.get(), 0, "the source must not be consulted");
+    assert_eq!(controller_input_wait(), None);
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(0)));
+}
+
+/// A malformed channel *preceding* a valid `1/4` read must also trap without
+/// consulting the authoritative source: preflight stops on the malformed
+/// channel instead of skipping ahead to the later valid read.
+#[test]
+fn netplay_malformed_channel_before_valid_read_traps_without_consulting_the_source() {
+    struct CountingSource(Rc<Cell<u32>>);
+    impl ControllerInputSource for CountingSource {
+        fn take_for_poll(&mut self, _: InputPollRequest) -> Result<InputBundle, InputSourceError> {
+            self.0.set(self.0.get() + 1);
+            Err(InputSourceError::Missing {
+                ordinal: ordinal(0),
+            })
+        }
+    }
+    reset();
+    let consulted = Rc::new(Cell::new(0));
+    let ports =
+        ControllerPortSet::from_ports([ControllerPort::PORT_1, ControllerPort::PORT_2]);
+    let _guard = AuthoritativeControllerInput::install(
+        Box::new(CountingSource(Rc::clone(&consulted))),
+        SESSION,
+        ports,
+        ordinal(0),
+    )
+    .unwrap();
+    let mut block = [0u8; 64];
+    // Port 0: malformed `0x01` (tx=1, rx=3 -> 6 bytes).
+    block[0..3].copy_from_slice(&[1, 3, 0x01]);
+    // Port 1: valid `0x01` (tx=1, rx=4 -> 7 bytes).
+    block[6..9].copy_from_slice(&[1, 4, 0x01]);
+    block[13] = 0xFE;
+    block[63] = 1;
+    let mut rdram = vec![0u8; 0x100];
+    let base = rdram.as_mut_ptr();
+    unsafe { crate::register_process_rdram(base, rdram.len()) };
+    write_logical_bytes(&mut rdram, 0, &block);
+    start_raw_si_dram_to_pif(&mut rdram, 0);
+    let deadline = crate::next_device_deadline().unwrap();
+
+    let message = panic_message(
+        catch_unwind(AssertUnwindSafe(|| crate::advance_virtual_time(deadline)))
+            .expect_err("a malformed leading channel must trap"),
+    );
+    assert!(message.contains("tx=1 rx=3"), "{message}");
+    assert_eq!(
+        consulted.get(),
+        0,
+        "preflight must stop on the malformed leading channel without consulting the source"
+    );
+    assert_eq!(controller_input_wait(), None);
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(0)));
+}

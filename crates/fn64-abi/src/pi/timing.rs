@@ -312,7 +312,7 @@ pub(crate) fn advance_device_time(now: u64) -> u32 {
         vi_retrace_ticks = vi_retrace_ticks
             .checked_add(advance_device_time_step(step))
             .expect("VI retrace count overflow during one virtual-time advance");
-        if step == now {
+        if step == now || crate::si::controller_gate_hold_pending() {
             break;
         }
     }
@@ -473,6 +473,18 @@ pub(crate) fn commit_due_host_kernel_work() {
 /// field before the fabric advances again, while executor wakeups remain
 /// deferred until the committed event has been converted to owned messages.
 pub(crate) fn advance_device_time_step(now: u64) -> u32 {
+    advance_device_time_step_inner(now, false)
+}
+
+/// Advance same-cycle events at `now` up to (and stopping before) any unjoined
+/// `DeviceEvent::DpcRetire`. Used when an authoritative SI poll shares `now`
+/// ahead of a DPC retirement and must be gated after earlier same-cycle DMAs
+/// commit without prematurely joining the later DPC batch on `Missing`.
+pub(crate) fn advance_device_time_before_dpc_retire(now: u64) -> u32 {
+    advance_device_time_step_inner(now, true)
+}
+
+fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u32 {
     if crate::boot_probe_enabled() {
         let next = with_host(|host| host.device_fabric.next_deadline().map(|d| d.get()));
         if next.is_some_and(|d| d <= now) {
@@ -530,6 +542,47 @@ pub(crate) fn advance_device_time_step(now: u64) -> u32 {
         let mut raw_save_operations = Vec::new();
         let mut raw_controller_operations = Vec::new();
         let fabric = &mut host.device_fabric;
+        let sections = &mut host.sections;
+        let pending_pi_completions = &host.pending_pi_completions;
+        let mut pi_complete_cursor = 0usize;
+        let mut apply_pi_static_mirror =
+            |completion: fn64_runtime::DmaCompletion, pi_dma: &fn64_runtime::PiDma<_>| {
+                let pending = pending_pi_completions
+                    .get(pi_complete_cursor)
+                    .copied()
+                    .expect("PI hardware completed without OS-side completion metadata");
+                pi_complete_cursor += 1;
+                if let (
+                    DmaDirection::ToRdram,
+                    fn64_runtime::PiDeviceAddress::RomOffset(rom_offset),
+                ) = (completion.direction, completion.device)
+                {
+                    if let Some(static_off) =
+                        sections.plan_static_mirror(rom_offset, completion.len)
+                    {
+                        let mut bytes = vec![0u8; completion.len as usize];
+                        pi_dma.read_rom_bytes(rom_offset, &mut bytes);
+                        let storage =
+                            unsafe { fn64_runtime::RdramPtr::from_storage_ptr(pending.rdram) };
+                        let mirror = RdramAddr::from_offset(static_off);
+                        for (index, byte) in bytes.into_iter().enumerate() {
+                            unsafe {
+                                storage.write_u8(
+                                    mirror
+                                        .checked_add(
+                                            u32::try_from(index)
+                                                .expect("PI mirror length exceeds u32"),
+                                        )
+                                        .expect("PI mirror logical address overflow"),
+                                    byte,
+                                );
+                            }
+                        }
+                        #[cfg(feature = "recomp-rs")]
+                        fn64_cpu_runtime::notify_pi_dma_write(mirror.offset(), completion.len);
+                    }
+                }
+            };
         let notifications = if let Some((rdram, rdram_len)) = memory {
             assert!(
                 !rdram.is_null(),
@@ -545,9 +598,10 @@ pub(crate) fn advance_device_time_step(now: u64) -> u32 {
                 fn64_runtime::ProcessDmaMemory::from_raw_parts(rdram, rdram_len, &mut committed)
             };
             fabric
-                .advance_to_with_pif(
+                .advance_to_with_hooks(
                     fn64_runtime::EmulatedInstant::new(now),
                     &mut view,
+                    stop_before_unjoined_dpc,
                     |device_time, pif_ram, pi_dma| {
                         raw_save_operations.extend(pi_dma.take_save_operations());
                         let observations = crate::si::execute_controller_pif(
@@ -559,14 +613,17 @@ pub(crate) fn advance_device_time_step(now: u64) -> u32 {
                         raw_controller_operations.extend(observations.controller_operations);
                         raw_save_operations.extend(pi_dma.take_save_operations());
                     },
+                    |_, image| crate::si::gate_pif_execution(image),
+                    &mut apply_pi_static_mirror,
                 )
                 .unwrap_or_else(|error| panic!("device advance failed: {error}"))
         } else {
             let mut empty = fn64_runtime::RdramViewMut::from_storage(&mut []);
             fabric
-                .advance_to_with_pif(
+                .advance_to_with_hooks(
                     fn64_runtime::EmulatedInstant::new(now),
                     &mut empty,
+                    stop_before_unjoined_dpc,
                     |device_time, pif_ram, pi_dma| {
                         raw_save_operations.extend(pi_dma.take_save_operations());
                         let observations = crate::si::execute_controller_pif(
@@ -578,6 +635,8 @@ pub(crate) fn advance_device_time_step(now: u64) -> u32 {
                         raw_controller_operations.extend(observations.controller_operations);
                         raw_save_operations.extend(pi_dma.take_save_operations());
                     },
+                    |_, image| crate::si::gate_pif_execution(image),
+                    &mut apply_pi_static_mirror,
                 )
                 .unwrap_or_else(|error| panic!("device clock advance failed: {error}"))
         };
@@ -610,32 +669,6 @@ pub(crate) fn advance_device_time_step(now: u64) -> u32 {
                         fn64_runtime::PiDeviceAddress::RomOffset(rom_offset),
                     ) = (completion.direction, completion.device)
                     {
-                        if let Some(static_off) =
-                            host.sections.plan_static_mirror(rom_offset, completion.len)
-                        {
-                            let mut bytes = vec![0u8; completion.len as usize];
-                            host.device_fabric
-                                .pi_dma_mut()
-                                .read_rom_bytes(rom_offset, &mut bytes);
-                            let storage =
-                                unsafe { fn64_runtime::RdramPtr::from_storage_ptr(pending.rdram) };
-                            let mirror = RdramAddr::from_offset(static_off);
-                            for (index, byte) in bytes.into_iter().enumerate() {
-                                unsafe {
-                                    storage.write_u8(
-                                        mirror
-                                            .checked_add(
-                                                u32::try_from(index)
-                                                    .expect("PI mirror length exceeds u32"),
-                                            )
-                                            .expect("PI mirror logical address overflow"),
-                                        byte,
-                                    );
-                                }
-                            }
-                            #[cfg(feature = "recomp-rs")]
-                            fn64_cpu_runtime::notify_pi_dma_write(mirror.offset(), completion.len);
-                        }
                         overlays.push((
                             rom_offset,
                             completion.dram_addr.offset() | 0x8000_0000,

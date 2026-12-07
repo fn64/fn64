@@ -185,6 +185,164 @@ impl PifExecutionObservations {
     }
 }
 
+/// One step of the 64-byte PIF command-block walk. Execution and the
+/// authoritative-poll preflight share this decoder so both agree on exactly
+/// which channel each command belongs to.
+enum PifWalkStep {
+    /// `0x00`/`0x80` (skip bit, zero TX) and `0xFD` skip this Joybus channel
+    /// without consuming an RX length byte (n64brew PIF-NUS frame format).
+    SkipChannel,
+    /// `0xFF` dummy byte.
+    Dummy,
+    /// `0xFE` format end.
+    End,
+    Command(PifCommandHeader),
+}
+
+struct PifCommandHeader {
+    tx_size: u8,
+    rx_size: u8,
+    command: u8,
+    rx_off: usize,
+    next: usize,
+}
+
+fn decode_pif_step(pif_ram: &[u8; 64], cursor: usize) -> PifWalkStep {
+    let tx_size = pif_ram[cursor];
+    match tx_size {
+        0x00 | 0x80 | 0xFD => return PifWalkStep::SkipChannel,
+        0xFE => return PifWalkStep::End,
+        0xFF => return PifWalkStep::Dummy,
+        _ => {}
+    }
+    assert!(
+        cursor + 2 < pif_ram.len(),
+        "SI PIF command header at {cursor:#x} exceeds 64-byte PIF RAM"
+    );
+    let raw_tx = tx_size;
+    let tx_size = tx_size & 0x3F;
+    let rx_size = pif_ram[cursor + 1] & 0x3F;
+    let command = pif_ram[cursor + 2];
+    let rx_off = cursor + 2 + tx_size as usize;
+    let next = rx_off + rx_size as usize;
+    assert!(
+        next <= pif_ram.len(),
+        "SI PIF command at {cursor:#x} overruns PIF RAM: raw_tx={raw_tx:#04x} tx={tx_size} rx={rx_size} pif_ram={pif_ram:02x?}"
+    );
+    PifWalkStep::Command(PifCommandHeader {
+        tx_size,
+        rx_size,
+        command,
+        rx_off,
+        next,
+    })
+}
+
+fn is_standard_controller(state: fn64_runtime::PortState) -> bool {
+    matches!(
+        state,
+        fn64_runtime::PortState::StandardControllerNoPak
+            | fn64_runtime::PortState::StandardControllerControllerPak
+            | fn64_runtime::PortState::StandardControllerRumblePak
+            | fn64_runtime::PortState::StandardControllerTransferPak
+    )
+}
+
+/// Pure shape check matching [`execute_pif_commands`]. Returning `false` means
+/// execution will trap on this channel before reaching any subsequent channel,
+/// so preflight must stop without consulting the authoritative input source.
+fn preflight_command_shape_valid(
+    pif_ram: &[u8; 64],
+    cursor: usize,
+    port: usize,
+    header: &PifCommandHeader,
+    port_state: fn64_runtime::PortState,
+) -> bool {
+    let is_vru = matches!(port_state, fn64_runtime::PortState::VoiceRecognitionUnit);
+    match header.command {
+        0x00 | 0xFF if port <= EEPROM_CHANNEL => header.tx_size == 1 && header.rx_size == 3,
+        0x01 if port < EEPROM_CHANNEL => header.tx_size == 1 && header.rx_size == 4,
+        0x02 if port < EEPROM_CHANNEL && !is_vru => header.tx_size == 3 && header.rx_size == 33,
+        0x03 if port < EEPROM_CHANNEL && !is_vru => header.tx_size == 35 && header.rx_size == 1,
+        0x04 if port == EEPROM_CHANNEL => header.tx_size == 2 && header.rx_size == 8,
+        0x05 if port == EEPROM_CHANNEL => header.tx_size == 10 && header.rx_size == 1,
+        0x0B if port < EEPROM_CHANNEL && is_vru => {
+            header.tx_size == 3
+                && header.rx_size == 3
+                && pif_ram[cursor + 3] == 0
+                && pif_ram[cursor + 4] == 0
+        }
+        0x09 if port < EEPROM_CHANNEL && is_vru => header.tx_size == 3 && header.rx_size == 37,
+        0x0C if port < EEPROM_CHANNEL && is_vru => header.tx_size == 7 && header.rx_size == 1,
+        0x0D if port < EEPROM_CHANNEL && is_vru => header.tx_size == 3 && header.rx_size == 1,
+        _ => false,
+    }
+}
+
+/// Physical ports whose standard-controller read command (`0x01`) the PIF
+/// block will answer with live input. Mirrors [`execute_pif_commands`] over
+/// the same decoder; if any channel is malformed or overruns PIF RAM before
+/// reaching later channels, returns empty so execution traps without ever
+/// consulting or stalling on the authoritative input source.
+fn standard_controller_read_ports(
+    pif_ram: &[u8; 64],
+    port_state: impl Fn(usize) -> fn64_runtime::PortState,
+) -> fn64_runtime::ControllerPortSet {
+    let mut reads = fn64_runtime::ControllerPortSet::empty();
+    let mut port = 0usize;
+    let mut cursor = 0usize;
+    while cursor < pif_ram.len() {
+        let tx_raw = pif_ram[cursor];
+        match tx_raw {
+            0x00 | 0x80 => {
+                port += 1;
+                cursor += 1;
+                continue;
+            }
+            0xFD | 0xFE => break,
+            0xFF => {
+                cursor += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if cursor + 2 >= pif_ram.len() {
+            return fn64_runtime::ControllerPortSet::empty();
+        }
+        let tx_size = tx_raw & 0x3F;
+        let rx_size = pif_ram[cursor + 1] & 0x3F;
+        let rx_off = cursor + 2 + tx_size as usize;
+        let next = rx_off + rx_size as usize;
+        if next > pif_ram.len() {
+            return fn64_runtime::ControllerPortSet::empty();
+        }
+        let header = PifCommandHeader {
+            tx_size,
+            rx_size,
+            command: pif_ram[cursor + 2],
+            rx_off,
+            next,
+        };
+        let state = if port < EEPROM_CHANNEL {
+            port_state(port)
+        } else {
+            fn64_runtime::PortState::Absent
+        };
+        if !preflight_command_shape_valid(pif_ram, cursor, port, &header, state) {
+            return fn64_runtime::ControllerPortSet::empty();
+        }
+        if header.command == 0x01 && port < EEPROM_CHANNEL && is_standard_controller(state) {
+            reads.insert(
+                fn64_runtime::ControllerPort::try_from(port)
+                    .expect("standard controller must occupy a physical port"),
+            );
+        }
+        cursor = header.next;
+        port += 1;
+    }
+    reads
+}
+
 fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     now: Cycles,
     pif_ram: &mut [u8; 64],
@@ -193,46 +351,31 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     observations: &mut PifExecutionObservations,
 ) {
     executor.advance_transfer_paks_to(now);
+    let mut executed_reads = fn64_runtime::ControllerPortSet::empty();
     let mut port = 0usize;
     let mut cursor = 0usize;
     while cursor < pif_ram.len() {
-        let tx_size = pif_ram[cursor];
-        match tx_size {
-            // `0x00` and `0x80` (skip bit with zero TX length) skip this
-            // Joybus channel without consuming an RX length byte (n64brew
-            // PIF-NUS Joybus frame format).
-            0x00 | 0x80 => {
+        let PifCommandHeader {
+            tx_size,
+            rx_size,
+            command,
+            rx_off,
+            next,
+            ..
+        } = match decode_pif_step(pif_ram, cursor) {
+            PifWalkStep::SkipChannel => {
                 port += 1;
                 cursor += 1;
                 continue;
             }
-            0xFD => {
-                port += 1;
+            PifWalkStep::Dummy => {
                 cursor += 1;
                 continue;
             }
-            0xFE => break,
-            0xFF => {
-                cursor += 1;
-                continue;
-            }
-            _ => {}
-        }
-        assert!(
-            cursor + 2 < pif_ram.len(),
-            "SI PIF command header at {cursor:#x} exceeds 64-byte PIF RAM"
-        );
-        let raw_tx = tx_size;
-        let tx_size = tx_size & 0x3F;
-        let rx_size = pif_ram[cursor + 1] & 0x3F;
+            PifWalkStep::End => break,
+            PifWalkStep::Command(header) => header,
+        };
         pif_ram[cursor + 1] = rx_size;
-        let command = pif_ram[cursor + 2];
-        let rx_off = cursor + 2 + tx_size as usize;
-        let next = rx_off + rx_size as usize;
-        assert!(
-            next <= pif_ram.len(),
-            "SI PIF command at {cursor:#x} overruns PIF RAM: raw_tx={raw_tx:#04x} tx={tx_size} rx={rx_size} pif_ram={pif_ram:02x?}"
-        );
         match command {
             0x00 | 0xFF if port < EEPROM_CHANNEL => {
                 require_pif_shape(command, port, tx_size, rx_size, 1, 3);
@@ -261,16 +404,17 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
             0x01 if port < EEPROM_CHANNEL => {
                 require_pif_shape(command, port, tx_size, rx_size, 1, 4);
                 match executor.pif().port_state(port) {
-                    fn64_runtime::PortState::StandardControllerNoPak
-                    | fn64_runtime::PortState::StandardControllerControllerPak
-                    | fn64_runtime::PortState::StandardControllerRumblePak
-                    | fn64_runtime::PortState::StandardControllerTransferPak => {
-                        let response = CONTROLLER_READ_SOURCE.with_borrow_mut(|source| match source {
-                            Some(read) => read(fn64_runtime::ControllerPort::try_from(port)
-                                .expect("standard controller must occupy a physical port"))
-                                .read_data_response(),
-                            None => executor.pif().read_data_response(port),
-                        });
+                    state if is_standard_controller(state) => {
+                        let physical = fn64_runtime::ControllerPort::try_from(port)
+                            .expect("standard controller must occupy a physical port");
+                        executed_reads.insert(physical);
+                        let response = match authoritative_input(physical) {
+                            Some(input) => input.read_data_response(),
+                            None => CONTROLLER_READ_SOURCE.with_borrow_mut(|source| match source {
+                                Some(read) => read(physical).read_data_response(),
+                                None => executor.pif().read_data_response(port),
+                            }),
+                        };
                         pif_ram[rx_off..next].copy_from_slice(&response);
                         observations.record_controller(
                             now,
@@ -281,6 +425,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
                     }
                     fn64_runtime::PortState::VoiceRecognitionUnit
                     | fn64_runtime::PortState::Absent => mark_no_response(pif_ram, cursor),
+                    _ => unreachable!("standard controller states are handled above"),
                 }
             }
             0x02 if port < EEPROM_CHANNEL => {
@@ -612,6 +757,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     // can poll that byte to confirm completion, and leaving the guest's 0x01
     // in place reads as "PIF still busy" forever.
     pif_ram[63] = 0;
+    commit_authoritative_poll(executed_reads, now);
 }
 
 pub(crate) fn execute_controller_pif<R: fn64_runtime::RomStorage>(
@@ -786,6 +932,10 @@ impl ControllerReadOverride {
                 source.is_none(),
                 "a controller read override is already active"
             );
+            assert!(
+                !AUTHORITATIVE_POLLS.with_borrow(Option::is_some),
+                "an authoritative controller input source is already installed"
+            );
             *source = Some(Box::new(read));
         });
         let attached = with_executor(|executor| {
@@ -818,6 +968,376 @@ impl Drop for ControllerReadOverride {
                 }
             }
         });
+    }
+}
+
+struct AuthoritativePollState {
+    polls: fn64_runtime::AuthoritativeControllerPolls,
+    /// Typed reason the last device advance stopped at a poll, until a later
+    /// admission of that poll succeeds.
+    wait: Option<fn64_runtime::ControllerInputWait>,
+    /// Latest device-time target the host asked for and has not yet reached;
+    /// survives shorter advances until simulated time actually reaches it.
+    held_target: Option<u64>,
+    /// Set by the SI-turn gate for the device advance in progress and consumed
+    /// by the central time commit.
+    gate_hold: Option<fn64_runtime::ControllerInputWait>,
+    /// True after `advance_virtual_time` stepped one HLE render chunk and then
+    /// stopped on a controller input wait; consumed on the succeeding retry so
+    /// a waiting run steps the exact same HLE chunk count as a ready replay.
+    hle_stepped_before_wait: bool,
+}
+
+thread_local! {
+    static AUTHORITATIVE_POLLS: std::cell::RefCell<Option<AuthoritativePollState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AuthoritativeInputInstallError {
+    #[error("an authoritative controller input source is already installed")]
+    AlreadyInstalled,
+    #[error("a scripted controller read override is active")]
+    ReadOverrideActive,
+    #[error(transparent)]
+    Config(#[from] fn64_runtime::BrokerConfigError),
+}
+
+/// Makes a [`fn64_runtime::ControllerInputSource`] the only authority for
+/// standard-controller read input.
+///
+/// While installed, every SI/PIF transaction that reads a standard controller
+/// is one *poll*: it is admitted (one exact [`InputBundle`] is latched for the
+/// global [`fn64_runtime::ControllerPollOrdinal`]) on the exact bytes the PIF
+/// will execute and before it samples anything, every read port of that
+/// transaction answers from the same bundle, and the ordinal advances once when
+/// the transaction commits. If the source reports `Missing`, the SI event and
+/// everything after it in its cycle do not execute: see
+/// [`controller_input_wait`]. Live `set_controller_state` input is never
+/// consulted. The source runs inside device-time commit and must not call back
+/// into the ABI.
+///
+/// Dropping the guard restores live input and the original port identities.
+///
+/// [`InputBundle`]: fn64_runtime::InputBundle
+#[must_use = "dropping this guard restores live input and the original port configuration"]
+pub struct AuthoritativeControllerInput {
+    attached: [bool; 4],
+    // The device and its input source belong to the installing thread.
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl AuthoritativeControllerInput {
+    /// Session ports that are physically absent are attached as standard
+    /// controllers for the guard's lifetime, matching [`ControllerReadOverride`].
+    pub fn install(
+        source: Box<dyn fn64_runtime::ControllerInputSource>,
+        session: fn64_runtime::NetplaySessionId,
+        ports: fn64_runtime::ControllerPortSet,
+        first: fn64_runtime::ControllerPollOrdinal,
+    ) -> Result<Self, AuthoritativeInputInstallError> {
+        let polls = fn64_runtime::AuthoritativeControllerPolls::new(source, session, ports, first)?;
+        if CONTROLLER_READ_SOURCE.with_borrow(Option::is_some) {
+            return Err(AuthoritativeInputInstallError::ReadOverrideActive);
+        }
+        AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
+            if state.is_some() {
+                return Err(AuthoritativeInputInstallError::AlreadyInstalled);
+            }
+            *state = Some(AuthoritativePollState {
+                polls,
+                wait: None,
+                held_target: None,
+                gate_hold: None,
+                hle_stepped_before_wait: false,
+            });
+            Ok(())
+        })?;
+        let attached = with_executor(|executor| {
+            std::array::from_fn(|port| {
+                let attach = ports.contains(
+                    fn64_runtime::ControllerPort::try_from(port)
+                        .expect("array index is a physical port"),
+                ) && executor.pif().port_state(port)
+                    == fn64_runtime::PortState::Absent;
+                if attach {
+                    executor.set_controller_port_state(
+                        port,
+                        fn64_runtime::PortState::StandardControllerNoPak,
+                    );
+                }
+                attach
+            })
+        });
+        Ok(Self {
+            attached,
+            _thread: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for AuthoritativeControllerInput {
+    fn drop(&mut self) {
+        AUTHORITATIVE_POLLS.with_borrow_mut(|state| state.take());
+        with_executor(|executor| {
+            for (port, attached) in self.attached.iter().enumerate() {
+                if *attached {
+                    executor.set_controller_port_state(port, fn64_runtime::PortState::Absent);
+                }
+            }
+        });
+    }
+}
+
+fn with_authoritative_polls<T>(read: impl FnOnce(&AuthoritativePollState) -> T) -> Option<T> {
+    AUTHORITATIVE_POLLS.with_borrow(|state| state.as_ref().map(read))
+}
+
+/// The typed reason device time is held back, if the installed authoritative
+/// source has not yet delivered the input for the next controller poll.
+///
+/// While this is `Some`, the SI event of that poll has not executed: every
+/// event ordered before it at its deadline has committed (the SI event reads
+/// the PIF image they may have written), the SI event itself and everything
+/// after it in the same cycle are still pending, the poll ordinal did not
+/// advance, and no previous or neutral input was substituted.
+/// [`run_one_step`] runs no guest and returns `false`, and
+/// [`advance_virtual_time`] reports the same wait without stepping anything.
+/// The host resolves it by delivering input to the source and calling either
+/// again; it must not step the guest or inject live input in the meantime.
+pub fn controller_input_wait() -> Option<fn64_runtime::ControllerInputWait> {
+    with_authoritative_polls(|state| state.wait).flatten()
+}
+
+/// The ordinal the next committed authoritative controller poll will consume.
+pub fn authoritative_controller_poll_ordinal() -> Option<fn64_runtime::ControllerPollOrdinal> {
+    with_authoritative_polls(|state| state.polls.next_ordinal())
+}
+
+/// Evidence for the most recently committed authoritative poll.
+pub fn last_committed_controller_poll() -> Option<fn64_runtime::CommittedControllerPoll> {
+    with_authoritative_polls(|state| state.polls.last_committed()).flatten()
+}
+
+/// The terminal protocol error that poisoned the authoritative source, if any.
+pub fn authoritative_controller_input_failure() -> Option<fn64_runtime::InputSourceError> {
+    with_authoritative_polls(|state| state.polls.failure()).flatten()
+}
+
+/// Record that the central time commit toward `target` stopped at a poll
+/// whose input is missing. A later, shorter target never shortens `target`.
+pub(crate) fn hold_controller_input_wait(wait: fn64_runtime::ControllerInputWait, target: u64) {
+    AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
+        let state = state
+            .as_mut()
+            .expect("a controller input wait requires an installed authoritative source");
+        state.wait = Some(wait);
+        state.held_target = Some(state.held_target.map_or(target, |held| held.max(target)));
+    });
+}
+
+/// The held target is discharged only once simulated time has reached it.
+pub(crate) fn release_reached_controller_time_target(now: u64) {
+    AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            if state.held_target.is_some_and(|target| target <= now) {
+                state.held_target = None;
+            }
+        }
+    });
+}
+
+pub(crate) fn held_controller_time_target() -> Option<u64> {
+    with_authoritative_polls(|state| state.held_target).flatten()
+}
+
+/// Record that `advance_virtual_time` already stepped its HLE render chunk
+/// before stopping on a missing poll wait.
+pub(crate) fn mark_hle_stepped_before_wait() {
+    AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.hle_stepped_before_wait = true;
+        }
+    });
+}
+
+/// Consume whether `advance_virtual_time` already stepped its HLE chunk before
+/// the wait that just resolved.
+pub(crate) fn take_hle_stepped_before_wait() -> bool {
+    AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
+        state
+            .as_mut()
+            .is_some_and(|s| std::mem::take(&mut s.hle_stepped_before_wait))
+    })
+}
+
+/// True when an authoritative controller input source is currently installed.
+pub(crate) fn authoritative_controller_input_installed() -> bool {
+    AUTHORITATIVE_POLLS.with_borrow(Option::is_some)
+}
+
+/// Consume the hold the SI-turn gate raised during the device advance that
+/// just ran.
+pub(crate) fn take_controller_gate_hold() -> Option<fn64_runtime::ControllerInputWait> {
+    AUTHORITATIVE_POLLS.with_borrow_mut(|state| state.as_mut().and_then(|s| s.gate_hold.take()))
+}
+
+/// Whether the SI-turn gate stopped the device advance in progress.
+pub(crate) fn controller_gate_hold_pending() -> bool {
+    with_authoritative_polls(|state| state.gate_hold.is_some()).unwrap_or(false)
+}
+
+fn rdram_pif_image(dram_addr: RdramAddr) -> [u8; 64] {
+    let (rdram, rdram_len) = with_host(|host| {
+        match host.pending_si_completion {
+        Some(PendingSiCompletion {
+            owner: PendingSiCompletionOwner::ProcessRdram { rdram, rdram_len },
+            ..
+        }) => (rdram, rdram_len),
+        other => panic!(
+            "authoritative controller poll preflight cannot read a raw DRAM-to-PIF image without process RDRAM ownership: {:?}",
+            other.map(|pending| pending.request)
+        ),
+    }
+    });
+    assert!(
+        dram_addr.offset() as usize + 64 <= rdram_len,
+        "raw DRAM-to-PIF image {:#010x} exceeds registered RDRAM length {rdram_len:#x}",
+        dram_addr.offset()
+    );
+    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+    std::array::from_fn(|index| {
+        let address = dram_addr
+            .checked_add(index as u32)
+            .expect("raw DRAM-to-PIF image address overflow");
+        // SAFETY: bounds were checked against the registered allocation above.
+        unsafe { storage.read_u8(address) }
+    })
+}
+
+/// Admit the poll of one SI command `image`: `Ok` when it reads no standard
+/// controller or its bundle is latched, `Err` when its input is missing.
+fn admit_pif_image(image: &[u8; 64]) -> Result<(), fn64_runtime::ControllerInputWait> {
+    let reads = with_executor(|executor| {
+        standard_controller_read_ports(image, |port| executor.pif().port_state(port))
+    });
+    if reads.is_empty() {
+        return Ok(());
+    }
+    let admission = AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
+        state
+            .as_mut()
+            .expect("authoritative source checked by the caller")
+            .polls
+            .admit(reads)
+    });
+    match admission {
+        Ok(fn64_runtime::PollAdmission::Latched(_)) => Ok(()),
+        Ok(fn64_runtime::PollAdmission::Waiting(wait)) => Err(wait),
+        Err(error) => panic!("authoritative controller poll rejected at an SI deadline: {error}"),
+    }
+}
+
+/// Pure pre-admission at a time-commit boundary, run before anything at
+/// `boundary` (renderer settlement, clocks, devices) is touched.
+///
+/// It only decides when the pending SI event is the very first event of the
+/// boundary: then nothing can be ordered before it, so its image is already
+/// final and a `Missing` result leaves the whole simulation -- clocks, RDRAM,
+/// SI and renderer -- exactly as it was, however often the host retries. When
+/// an earlier same-cycle event exists the image is not final yet; that event
+/// must commit first and [`gate_pif_execution`] decides at the SI event's own
+/// turn instead.
+pub(crate) fn admit_due_controller_poll(
+    boundary: u64,
+) -> Result<(), fn64_runtime::ControllerInputWait> {
+    if !AUTHORITATIVE_POLLS.with_borrow(Option::is_some) {
+        return Ok(());
+    }
+    let Some(pending) = with_host(|host| host.device_fabric.pending_pif_execution()) else {
+        return Ok(());
+    };
+    if pending.deadline.get() != boundary || !pending.first_in_event_order {
+        return Ok(());
+    }
+    let image = match pending.source {
+        fn64_runtime::PifExecutionSource::StagedImage(image) => image,
+        fn64_runtime::PifExecutionSource::RdramImage { dram_addr } => rdram_pif_image(dram_addr),
+    };
+    admit_pif_image(&image)
+}
+
+/// Re-ask the source for the poll a previous advance stopped at. `Some` means
+/// its input is still missing and nothing may advance; `None` means there is
+/// no held wait or the input has arrived. Reads no state it does not leave
+/// untouched.
+pub(crate) fn recheck_held_controller_wait() -> Option<fn64_runtime::ControllerInputWait> {
+    controller_input_wait()?;
+    let pending = with_host(|host| host.device_fabric.pending_pif_execution())?;
+    let image = match pending.source {
+        fn64_runtime::PifExecutionSource::StagedImage(image) => image,
+        fn64_runtime::PifExecutionSource::RdramImage { dram_addr } => rdram_pif_image(dram_addr),
+    };
+    admit_pif_image(&image).err()
+}
+
+/// SI-turn gate: called by the device fabric with the exact image an SI event
+/// is about to execute, after every earlier event of the same cycle has
+/// committed. Returns `false` to leave the SI event unexecuted.
+///
+/// Exact interleaving closed here: an earlier same-cycle event (an SP-to-RDRAM
+/// DMA, a renderer copyback) rewrites the 64-byte PIF packet before the SI
+/// event reads it, so the read set is decided on the bytes the PIF will really
+/// execute, never on a stale pre-cycle copy. A previously latched bundle whose
+/// read set no longer matches is invalidated by the poll gate and traps.
+pub(crate) fn gate_pif_execution(image: &[u8; 64]) -> bool {
+    if !AUTHORITATIVE_POLLS.with_borrow(Option::is_some) {
+        return true;
+    }
+    match admit_pif_image(image) {
+        Ok(()) => {
+            AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
+                if let Some(state) = state {
+                    state.wait = None;
+                }
+            });
+            true
+        }
+        Err(wait) => {
+            AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
+                state
+                    .as_mut()
+                    .expect("authoritative source checked above")
+                    .gate_hold = Some(wait);
+            });
+            false
+        }
+    }
+}
+
+/// Input latched for `port`'s read, or `None` when no authoritative source is
+/// installed. With one installed, a read without an admitted poll traps.
+fn authoritative_input(port: fn64_runtime::ControllerPort) -> Option<fn64_runtime::ContInput> {
+    let latched = with_authoritative_polls(|state| state.polls.latched_input(port))?;
+    match latched {
+        Ok(input) => Some(input),
+        Err(error) => panic!("SI PIF standard-controller read: {error}"),
+    }
+}
+
+fn commit_authoritative_poll(executed: fn64_runtime::ControllerPortSet, now: Cycles) {
+    let outcome = AUTHORITATIVE_POLLS.with_borrow_mut(|state| {
+        let state = state.as_mut()?;
+        if executed.is_empty() && !state.polls.is_latched() {
+            return None;
+        }
+        Some(state.polls.commit(executed, now))
+    });
+    if let Some(Err(error)) = outcome {
+        panic!(
+            "SI PIF controller poll commit at guest cycle {}: {error}",
+            now.get()
+        );
     }
 }
 
@@ -1541,6 +2061,8 @@ pub unsafe extern "C" fn osMotorStop_recomp(rdram: *mut u8, ctx: *mut RecompCont
     motor_access(rdram, ctx);
 }
 
+#[cfg(test)]
+mod netplay_tests;
 #[cfg(test)]
 mod tests;
 

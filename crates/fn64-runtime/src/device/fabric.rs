@@ -212,6 +212,77 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
     }
 
+    /// The PIF command image the pending SI transaction will execute at its
+    /// deadline, without mutating the fabric. `None` when no pending
+    /// transaction runs PIF commands (idle, `PifToDram`, or boot PIF control).
+    ///
+    /// This lets the owner of an authoritative input source decide whether the
+    /// deadline is a controller-read poll *before* committing it; once the
+    /// event has fired the PIF has already sampled its input.
+    pub fn pending_pif_execution(&self) -> Option<PendingPifExecution> {
+        let Some(PendingSi::Dma { token, request }) = self.pending_si else {
+            return None;
+        };
+        let source = match request.kind {
+            SiDmaKind::DramToPif => PifExecutionSource::RdramImage {
+                dram_addr: request.dram_addr,
+            },
+            SiDmaKind::ControllerQuery | SiDmaKind::ControllerRead => {
+                PifExecutionSource::StagedImage(self.pif_ram)
+            }
+            SiDmaKind::PifToDram => return None,
+        };
+        let (deadline, event_key) = self
+            .events
+            .iter()
+            .find_map(|(key, event)| match event {
+                DeviceEvent::Si { token: event_token } if *event_token == token => {
+                    Some((key.0, *key))
+                }
+                _ => None,
+            })
+            .expect("pending SI transaction has no scheduled completion event");
+        let first_in_event_order = self
+            .events
+            .first_key_value()
+            .is_some_and(|(first, _)| *first == event_key);
+        Some(PendingPifExecution {
+            deadline,
+            source,
+            first_in_event_order,
+        })
+    }
+
+    /// True when a pending PIF-executing SI event at `deadline` is ordered
+    /// strictly before an unjoined DPC retirement at the same `deadline`
+    /// (for example `SP DMA -> SI -> DPC retirement` sharing one cycle).
+    pub fn has_pending_pif_before_unjoined_dpc_at(
+        &self,
+        deadline: crate::EmulatedInstant,
+    ) -> bool {
+        let Some(PendingSi::Dma { token, request }) = self.pending_si else {
+            return false;
+        };
+        if matches!(request.kind, SiDmaKind::PifToDram) {
+            return false;
+        }
+        let Some(si_key) = self.events.iter().find_map(|(key, event)| match event {
+            DeviceEvent::Si { token: event_token }
+                if *event_token == token && key.0 == deadline =>
+            {
+                Some(*key)
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        self.pending_dpc_retirements.iter().any(|retirement| {
+            !retirement.redeemed
+                && retirement.deadline == deadline
+                && si_key < (retirement.deadline, retirement.token)
+        })
+    }
+
     pub fn snapshot(&self) -> DeviceSnapshot {
         DeviceSnapshot {
             now: self.now,

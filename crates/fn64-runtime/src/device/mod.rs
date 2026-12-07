@@ -1071,6 +1071,26 @@ pub(crate) struct PendingDpc {
     dma_completed_early: bool,
 }
 
+/// Where the pending SI transaction's PIF command image comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PifExecutionSource {
+    /// Controller Manager commands already staged in the fabric's PIF RAM.
+    StagedImage([u8; 64]),
+    /// A raw DRAM-to-PIF transfer reads its image from RDRAM at the deadline.
+    RdramImage { dram_addr: RdramAddr },
+}
+
+/// A pending SI transaction that will run PIF commands at `deadline`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingPifExecution {
+    pub deadline: crate::EmulatedInstant,
+    pub source: PifExecutionSource,
+    /// No other event is ordered before this one, so `source` is already the
+    /// image the PIF will execute; otherwise an earlier same-cycle event may
+    /// still rewrite it.
+    pub first_in_event_order: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingSi {
     Dma {

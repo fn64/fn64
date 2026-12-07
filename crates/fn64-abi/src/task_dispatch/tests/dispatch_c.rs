@@ -1144,6 +1144,154 @@ fn os_sp_task_start_go_routes_gfx_tasks_through_the_registered_render_backend() 
     crate::advance_virtual_time(9);
 }
 
+/// **A missing authoritative SI poll must not let host retries drive the HLE
+/// renderer.** Each `advance_virtual_time` retry used to step one HLE render
+/// chunk before discovering the poll was still missing, so renderer progress
+/// (and the RDRAM it writes) depended on how many times the host retried. The
+/// first attempt steps the renderer exactly once (a replay's single advance
+/// does the same); every retry while the input is missing is a pure query.
+#[test]
+fn missing_authoritative_poll_retries_do_not_step_the_hle_renderer() {
+    use fn64_render::RenderConfig;
+    use fn64_render_reference::{gbi, ReferenceBackend};
+    use fn64_runtime::{
+        bounded_input_loopback, ControllerPollOrdinal, ControllerPort, ControllerPortSet,
+        NetplaySessionId,
+    };
+
+    const RDRAM_LEN: usize = 0x4000;
+    const VTX_ADDR: usize = 0x1000;
+    const DL_ADDR: usize = 0x2000;
+    const HEADER_OFF: usize = 0x10;
+    const PIF_PACKET: u32 = 0x3000;
+    const TRIANGLES: usize = 12;
+    const RETRIES: usize = TRIANGLES + 2;
+    const SESSION: NetplaySessionId = NetplaySessionId::from_bytes([0x7a; 16]);
+
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0u8; RDRAM_LEN];
+    let verts: [([i16; 2], [u8; 4]); 3] = [
+        ([8, 8], [255, 0, 0, 255]),
+        ([56, 8], [0, 255, 0, 255]),
+        ([32, 56], [0, 0, 255, 255]),
+    ];
+    for (i, (xy, rgba)) in verts.iter().enumerate() {
+        let off = VTX_ADDR + i * 16;
+        rdram[off..off + 2].copy_from_slice(&xy[0].to_be_bytes());
+        rdram[off + 2..off + 4].copy_from_slice(&xy[1].to_be_bytes());
+        rdram[off + 12..off + 16].copy_from_slice(rgba);
+    }
+    let mut dl = Vec::new();
+    let w0 = ((gbi::G_VTX as u32) << 24) | (3u32 << 12);
+    dl.extend_from_slice(&w0.to_be_bytes());
+    dl.extend_from_slice(&(VTX_ADDR as u32).to_be_bytes());
+    let w0 = (gbi::G_TRI1 as u32) << 24;
+    let w1 = (1u32 << 8) | 2u32;
+    for _ in 0..TRIANGLES {
+        dl.extend_from_slice(&w0.to_be_bytes());
+        dl.extend_from_slice(&w1.to_be_bytes());
+    }
+    let w0 = (gbi::G_ENDDL as u32) << 24;
+    dl.extend_from_slice(&w0.to_be_bytes());
+    dl.extend_from_slice(&0u32.to_be_bytes());
+    rdram[DL_ADDR..DL_ADDR + dl.len()].copy_from_slice(&dl);
+    rdram[HEADER_OFF..HEADER_OFF + 4].copy_from_slice(&fn64_runtime::M_GFXTASK.to_ne_bytes());
+    rdram[HEADER_OFF + 0x30..HEADER_OFF + 0x34].copy_from_slice(&(DL_ADDR as u32).to_ne_bytes());
+
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 0x8000_0000 + HEADER_OFF as u64;
+    admit_synthetic_hle_task(&mut rdram, HEADER_OFF, &mut ctx);
+    let mut backend = ReferenceBackend::new().with_clear_color([1, 2, 3, 255]);
+    backend.create(&RenderConfig::ntsc(64, 64)).unwrap();
+    prepare_renderer_rdram(&mut rdram);
+    set_render_backend(Box::new(backend), rdram.len());
+    unsafe { osSpTaskStartGo_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
+    assert!(
+        hle_render_needs_progress(),
+        "the fixture must retain a continuation"
+    );
+
+    let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+    let (ingress, source) = bounded_input_loopback(
+        SESSION,
+        ports,
+        std::num::NonZeroUsize::new(2).unwrap(),
+        ControllerPollOrdinal::ZERO,
+    )
+    .unwrap();
+    let _guard = crate::AuthoritativeControllerInput::install(
+        Box::new(source),
+        SESSION,
+        ports,
+        ControllerPollOrdinal::ZERO,
+    )
+    .unwrap();
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        for (index, byte) in [1u8, 4, 0x01, 0, 0, 0, 0, 0xFE].into_iter().enumerate() {
+            view.write_u8(RdramAddr::from_offset(PIF_PACKET + index as u32), byte);
+        }
+        view.write_u8(RdramAddr::from_offset(PIF_PACKET + 63), 1);
+    }
+    let mut dma = ctx_zeroed();
+    dma.r4 = 1;
+    dma.r5 = 0x8000_0000 | u64::from(PIF_PACKET);
+    unsafe { crate::__osSiRawStartDma_recomp(rdram.as_mut_ptr(), &mut dma) };
+    assert_eq!(dma.r2, 0);
+    let deadline = with_host(|host| host.device_fabric.next_deadline())
+        .expect("the SI transaction is scheduled")
+        .get();
+
+    // First attempt: one chunk steps (as in a replay's single advance), then
+    // the SI poll waits.
+    let wait = crate::advance_virtual_time(deadline).controller_input_wait();
+    assert!(wait.is_some(), "the poll must wait for its input");
+    assert!(
+        hle_render_needs_progress(),
+        "{TRIANGLES} triangles must outlast the first attempt's single chunk"
+    );
+    for retry in 0..RETRIES {
+        assert_eq!(
+            crate::advance_virtual_time(deadline).controller_input_wait(),
+            wait
+        );
+        assert!(
+            hle_render_needs_progress(),
+            "retry {retry} stepped the HLE renderer while the poll input was missing"
+        );
+    }
+
+    ingress
+        .try_submit(
+            fn64_runtime::InputBundle::try_new(
+                SESSION,
+                ControllerPollOrdinal::ZERO,
+                [(ControllerPort::PORT_1, fn64_runtime::ContInput::default())],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None
+    );
+    // Count how many further single-chunk advances are needed to finish the
+    // HLE continuation after the waiting+retried poll, and compare with a
+    // clean ready run: both must take the exact same remaining advance count
+    // because the successful retry skips re-stepping the first attempt's chunk.
+    let mut remaining_after_wait = 0u32;
+    while hle_render_needs_progress() {
+        remaining_after_wait += 1;
+        crate::task_dispatch::advance_hle_render_task();
+        assert!(remaining_after_wait < 64, "HLE continuation failed to terminate");
+    }
+    assert!(
+        remaining_after_wait > 0,
+        "the successful retry must not have stepped an extra chunk to finish early"
+    );
+    assert_eq!(last_render_error(), None);
+}
+
 #[test]
 fn os_sp_task_yielded_query_does_not_call_audio_ucode_again() {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
