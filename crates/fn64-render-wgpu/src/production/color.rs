@@ -452,12 +452,40 @@ pub(super) fn stage_color_commands(
         runs.push((image, vec![entry]));
     }
     let (final_image, schedule) = runs.pop().expect("non-empty schedule produces at least one run");
-    let mut prior_targets = Vec::new();
+    // Flush any active ordered CPU color accumulator BEFORE staging prior
+    // target runs so `stage_prior_target_run` observes the exact latest
+    // resident generation and bytes committed by earlier members in the same
+    // task batch.
+    if !runs.is_empty() {
+        if let Some(batch) = collector.ordered_cpu_color_batch.as_deref_mut() {
+            if batch.tail.is_some() {
+                batch.flush(
+                    collector
+                        .color_targets
+                        .as_mut()
+                        .expect("an ordered CPU accumulator implies a registry"),
+                )?;
+            }
+        }
+    }
+    let mut prior_targets: Vec<InitializedCandidateColorTarget> = Vec::new();
+    let mut prior_target_write_counts: Vec<usize> = Vec::new();
     let mut prior_guest_writes = Vec::new();
+    let mut packet_prior_batch = (!runs.is_empty()).then(ColorTargetExecutionBatch::new);
     for (run_image, run_schedule) in runs {
-        if let Some((initialized, guest_writes)) =
-            stage_prior_target_run(collector, packet, &tmem, run_image, &run_schedule)?
-        {
+        let batch = packet_prior_batch
+            .as_mut()
+            .expect("non-empty prior runs constructed packet_prior_batch");
+        if let Some((initialized, guest_writes)) = stage_prior_target_run(
+            collector,
+            packet,
+            &tmem,
+            run_image,
+            &run_schedule,
+            batch,
+            &prior_targets,
+        )? {
+            prior_target_write_counts.push(guest_writes.len());
             prior_targets.push(initialized);
             prior_guest_writes.extend(guest_writes);
         }
@@ -563,7 +591,12 @@ pub(super) fn stage_color_commands(
                         .color_targets
                         .as_ref()
                         .expect("color_target_key populates the registry");
-                    (registry.begin_candidate(key)?, None)
+                    if let Some(prior_batch) = packet_prior_batch.as_mut() {
+                        let (candidate, _) = prior_batch.begin_candidate(registry, key)?;
+                        (candidate, None)
+                    } else {
+                        (registry.begin_candidate(key)?, None)
+                    }
                 }
                 None => match collector.color_execution_batch.as_deref_mut() {
                     Some(batch) => {
@@ -579,7 +612,12 @@ pub(super) fn stage_color_commands(
                             .color_targets
                             .as_ref()
                             .expect("color_target_key populates the registry");
-                        (registry.begin_candidate(key)?, None)
+                        if let Some(prior_batch) = packet_prior_batch.as_mut() {
+                            let (candidate, _) = prior_batch.begin_candidate(registry, key)?;
+                            (candidate, None)
+                        } else {
+                            (registry.begin_candidate(key)?, None)
+                        }
                     }
                 },
             })
@@ -623,6 +661,16 @@ pub(super) fn stage_color_commands(
         || {
             if cpu_tracks_coverage && replacement.is_none() {
                 let seed = ordered_seed.or_else(|| {
+                    if let Some(prior) = prior_targets
+                        .iter()
+                        .rev()
+                        .find(|prior| prior.key() == key)
+                    {
+                        return Some((
+                            prior.device_bytes().device_bytes().to_vec(),
+                            prior.coverage().clone(),
+                        ));
+                    }
                     if task_input == Some(TaskColorInput::PriorTaskCheckpoint) {
                         None
                     } else {
@@ -650,6 +698,13 @@ pub(super) fn stage_color_commands(
                 }
             } else {
                 let bytes = ordered_seed.map(|(bytes, _)| bytes).or_else(|| {
+                    if let Some(prior) = prior_targets
+                        .iter()
+                        .rev()
+                        .find(|prior| prior.key() == key)
+                    {
+                        return Some(prior.device_bytes().device_bytes().to_vec());
+                    }
                     if task_input == Some(TaskColorInput::PriorTaskCheckpoint) {
                         None
                     } else {
@@ -783,6 +838,7 @@ pub(super) fn stage_color_commands(
         });
         return Ok(Some(StagedFill {
             prior_targets,
+            prior_target_write_counts,
             initialized,
             guest_writes,
             prepared_sparse_checkpoint: None,
@@ -1057,8 +1113,10 @@ pub(super) fn stage_color_commands(
     if last_completed.is_none() {
         let Some(final_claimed) = claimed else {
             if let Some(last_prior) = prior_targets.pop() {
+                let _ = prior_target_write_counts.pop();
                 return Ok(Some(StagedFill {
                     prior_targets,
+                    prior_target_write_counts,
                     initialized: last_prior,
                     guest_writes: prior_guest_writes,
                     prepared_sparse_checkpoint: None,
@@ -1124,6 +1182,7 @@ pub(super) fn stage_color_commands(
             guest_writes.extend(final_guest_writes);
             Ok(Some(StagedFill {
                 prior_targets,
+                prior_target_write_counts,
                 initialized,
                 guest_writes,
                 prepared_sparse_checkpoint,
@@ -1405,21 +1464,33 @@ fn stage_prior_target_run(
     tmem: &TexrectTmemSource<'_>,
     image: ColorImage,
     schedule: &[(u32, ColorCommandKind)],
+    prior_batch: &mut ColorTargetExecutionBatch,
+    prior_targets: &[InitializedCandidateColorTarget],
 ) -> Result<Option<(InitializedCandidateColorTarget, Vec<CompletedWrite>)>, WgpuRawDpcExecutionError> {
     let key = color_target_key_for_image(collector, packet, image)?;
-    let candidate = collector
-        .color_targets
-        .as_ref()
-        .expect("color_target_key_for_image populates the registry")
-        .begin_candidate(key)?;
-    let mut accumulated: Option<Vec<u8>> = collector
-        .color_targets
-        .as_ref()
-        .expect("color_target_key_for_image populates the registry")
-        .residents()
+    let mut trial_batch = prior_batch.clone();
+    let (candidate, _) = trial_batch.begin_candidate(
+        collector
+            .color_targets
+            .as_ref()
+            .expect("color_target_key_for_image populates the registry"),
+        key,
+    )?;
+    let mut accumulated: Option<Vec<u8>> = prior_targets
         .iter()
-        .find(|resident| resident.key() == key)
-        .map(|resident| resident.device_bytes().device_bytes().to_vec());
+        .rev()
+        .find(|prior| prior.key() == key)
+        .map(|prior| prior.device_bytes().device_bytes().to_vec())
+        .or_else(|| {
+            collector
+                .color_targets
+                .as_ref()
+                .expect("color_target_key_for_image populates the registry")
+                .residents()
+                .iter()
+                .find(|resident| resident.key() == key)
+                .map(|resident| resident.device_bytes().device_bytes().to_vec())
+        });
     let mut claimed: Option<TargetRectangle> = None;
     let mut declared: Vec<ResourceAccess> = Vec::new();
     let mut last_completed: Option<CompletedColorTargetWrite> = None;
@@ -1551,6 +1622,7 @@ fn stage_prior_target_run(
     );
     let initialized = candidate.admit_completed_initialization(completed)?;
     let guest_writes = fill_completed_writes(key, initialized.device_bytes(), &declared)?;
+    *prior_batch = trial_batch;
     Ok(Some((initialized, guest_writes)))
 }
 

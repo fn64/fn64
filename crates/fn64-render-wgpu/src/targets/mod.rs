@@ -847,6 +847,10 @@ impl InitializedCandidateColorTarget {
         &self.device_bytes
     }
 
+    pub(crate) const fn coverage(&self) -> &ColorCoverageState {
+        &self.coverage
+    }
+
     /// Captures exactly the journal-declared byte payloads of this completed
     /// generation while leaving its one full-target image available to the
     /// ordered task accumulator. The sparse value is independently move-only:
@@ -1184,6 +1188,7 @@ pub struct ColorTargetRegistry {
 /// color-target counterpart of `RawDpcExecutionBatch`: later task members
 /// can be planned before an earlier member's device result has been read
 /// back, without publishing a placeholder resident.
+#[derive(Clone)]
 pub(crate) struct ColorTargetExecutionBatch {
     reserved: Vec<ReservedColorTargetGeneration>,
 }

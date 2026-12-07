@@ -765,6 +765,9 @@ pub(super) struct PendingFillPublication {
     /// Earlier color targets published in the same packet before `color`
     /// (e.g. a Z-buffer clear preceding the main color-buffer clear/draws).
     pub(super) prior_targets: Vec<InitializedCandidateColorTarget>,
+    /// Exact count of leading `guest_writes` contributed by each `prior_targets`
+    /// entry in order; the remaining `guest_writes` belong to `color`.
+    pub(super) prior_target_write_counts: Vec<usize>,
     pub(super) color: PendingColorPublication,
     /// Sparse publication already sealed from the same final accumulator
     /// that produced `guest_writes`. Present only while an ordered CPU member
@@ -2737,15 +2740,25 @@ impl RawDpcBackend for WgpuBackend {
                         if members.peek().is_some()
                             && matches!(&pending.color, PendingColorPublication::Full(_))
                         {
+                            let shadow_registry = private_color_targets
+                                .as_mut()
+                                .expect("a staged color completion built the private registry");
+                            for prior in &pending.prior_targets {
+                                let prior_bytes = prior.device_bytes().device_bytes().len();
+                                task_compute_census::timed_shadow_clone(prior_bytes, || {
+                                    shadow_registry.commit_task_shadow_segment(
+                                        CompletedTaskColorSegment::new(prior),
+                                    )
+                                })
+                                .map_err(WgpuRawDpcExecutionError::Target)
+                                .map_err(RenderError::from)?;
+                            }
                             let shadow_byte_count =
                                 pending.color.full().device_bytes().device_bytes().len();
                             task_compute_census::timed_shadow_clone(shadow_byte_count, || {
-                                private_color_targets
-                                    .as_mut()
-                                    .expect("a staged color completion built the private registry")
-                                    .commit_task_shadow_segment(CompletedTaskColorSegment::new(
-                                        pending.color.full(),
-                                    ))
+                                shadow_registry.commit_task_shadow_segment(
+                                    CompletedTaskColorSegment::new(pending.color.full()),
+                                )
                             })
                             .map_err(WgpuRawDpcExecutionError::Target)
                             .map_err(RenderError::from)?;
@@ -2900,32 +2913,35 @@ impl RawDpcBackend for WgpuBackend {
                 .map(Arc::<[u8]>::from)
         };
         let initialized = pending.color.full();
-        pending
-            .guest_writes
+        let slice_write = |target: &InitializedCandidateColorTarget, write: &CompletedWrite| {
+            let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+            else {
+                panic!(
+                    "a staged guest render-target write must name an RDRAM region; \
+                     fill_completed_writes rejected every other kind when it built this list"
+                );
+            };
+            slice_from_target(target, range).expect(
+                "every staged write's range starts at or after its own color target's \
+                 base and lies inside its producing color target -- \
+                 fill_completed_writes sliced these same bounds to compute the digests",
+            )
+        };
+        let mut payloads = Vec::with_capacity(pending.guest_writes.len());
+        let mut write_iter = pending.guest_writes.iter();
+        for (prior, &count) in pending
+            .prior_targets
             .iter()
-            .map(|write| {
-                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
-                else {
-                    panic!(
-                        "a staged guest render-target write must name an RDRAM region; \
-                         fill_completed_writes rejected every other kind when it built this list"
-                    );
-                };
-                slice_from_target(initialized, range)
-                    .or_else(|| {
-                        pending
-                            .prior_targets
-                            .iter()
-                            .rev()
-                            .find_map(|prior| slice_from_target(prior, range))
-                    })
-                    .expect(
-                        "every staged write's range starts at or after its own color target's \
-                         base and lies inside one of its submission's color targets -- \
-                         fill_completed_writes sliced these same bounds to compute the digests",
-                    )
-            })
-            .collect()
+            .zip(&pending.prior_target_write_counts)
+        {
+            for write in write_iter.by_ref().take(count) {
+                payloads.push(slice_write(prior, write));
+            }
+        }
+        for write in write_iter {
+            payloads.push(slice_write(initialized, write));
+        }
+        payloads
     }
 
     fn take_raw_dpc_visual_target_snapshot(

@@ -161,6 +161,7 @@ pub(super) struct DeferredComputeColor {
 /// submission it belongs to and the coordinator has accepted the completion.
 pub(super) struct StagedFill {
     pub(super) prior_targets: Vec<InitializedCandidateColorTarget>,
+    pub(super) prior_target_write_counts: Vec<usize>,
     pub(super) initialized: InitializedCandidateColorTarget,
     pub(super) guest_writes: Vec<CompletedWrite>,
     pub(super) prepared_sparse_checkpoint: Option<SparseInitializedColorCheckpoint>,
@@ -1345,6 +1346,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                     pending = Some(PendingFillPublication {
                         submission,
                         prior_targets: staged.prior_targets,
+                        prior_target_write_counts: staged.prior_target_write_counts,
                         color: PendingColorPublication::Full(staged.initialized),
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
@@ -1375,6 +1377,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                     pending = Some(PendingFillPublication {
                         submission,
                         prior_targets: staged.prior_targets,
+                        prior_target_write_counts: staged.prior_target_write_counts,
                         color: PendingColorPublication::Full(staged.initialized),
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
@@ -1721,6 +1724,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                 next_physical,
                 StagedFill {
                     prior_targets: Vec::new(),
+                    prior_target_write_counts: Vec::new(),
                     initialized,
                     guest_writes,
                     prepared_sparse_checkpoint: None,
@@ -1732,6 +1736,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                 effects,
                 StagedFill {
                     prior_targets: Vec::new(),
+                    prior_target_write_counts: Vec::new(),
                     initialized,
                     guest_writes,
                     prepared_sparse_checkpoint: None,

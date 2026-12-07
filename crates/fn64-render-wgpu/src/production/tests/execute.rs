@@ -269,6 +269,104 @@ fn task_batch_privately_chains_a_whole_target_then_partial_fill_before_ordered_p
     assert!(!backend.has_pending_fill_publication());
 }
 
+/// Regression guard for three coupled multi-target task-batch invariants:
+/// 1. `stage_prior_target_run` must flush any pending `OrderedCpuColorBatch`
+///    tail before beginning a candidate so it sees the latest generation/bytes
+///    from earlier members in the same task batch (otherwise `publish_raw_dpc`
+///    traps with a stale candidate predecessor).
+/// 2. A multi-target member must commit its `prior_targets` into the task
+///    shadow registry before a subsequent member begins on the same target.
+/// 3. A single packet switching `A -> B -> A` with overlapping writes on `A`
+///    must chain `G -> G+1 -> G+2` cleanly and serve each write's copyback
+///    payload from the exact target run whose digest matched it.
+#[test]
+fn task_batch_multi_target_and_aba_switch_chain_generations_and_payloads() {
+    const SECOND_TARGET_ADDRESS: u32 = FILL_TARGET_ADDRESS + 0x400;
+    let set_color_at = |addr: u32| [word(SET_COLOR_IMAGE, 2 << 19 | (FILL_TARGET_WIDTH - 1)), addr];
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+
+    // Member 0: single-target fill on A (enters OrderedCpuColorBatch tail).
+    let member0 = whole_target_fill_words();
+
+    // Member 1: multi-target packet switching A -> B -> A with distinct fill
+    // colors on the same pixel rectangle of A so copyback digests discriminate
+    // Run 0 vs Run 2.
+    let mut member1 = Vec::new();
+    member1.extend(fill_cycle_other_mode(0));
+    member1.extend(set_color_at(FILL_TARGET_ADDRESS));
+    member1.extend(set_fill_color(0x1111_1111));
+    member1.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+    member1.extend(set_color_at(SECOND_TARGET_ADDRESS));
+    member1.extend(set_fill_color(0x2222_2222));
+    member1.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+    member1.extend(set_color_at(FILL_TARGET_ADDRESS));
+    member1.extend(set_fill_color(0x3333_3333));
+    member1.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+
+    // Member 2: follow-up fill on B (which was only a prior_target of Member 1!)
+    let mut member2 = Vec::new();
+    member2.extend(fill_cycle_other_mode(0));
+    member2.extend(set_color_at(SECOND_TARGET_ADDRESS));
+    member2.extend(set_fill_color(0x4444_4444));
+    member2.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+
+    let requests = vec![
+        session.plan_request(capture(member0)),
+        session.plan_request(capture(member1)),
+        session.plan_request(capture(member2)),
+    ];
+    let planned = backend.plan_raw_dpc_task_batch(requests).unwrap();
+    let mut bounds = Vec::new();
+    let mut submissions = Vec::new();
+    for member in planned {
+        let bound = finalize_and_submit_pair(&mut session, member).unwrap();
+        submissions.push(bound.submission());
+        bounds.push(bound);
+    }
+    let prepared = backend.execute_raw_dpc_task_batch(bounds).unwrap();
+    assert_eq!(prepared.len(), 3);
+
+    for (index, member) in prepared.into_iter().enumerate() {
+        let writes = backend.staged_guest_render_target_writes(submissions[index]);
+        let payloads = backend.committed_guest_render_target_bytes(submissions[index]);
+        assert_eq!(
+            writes.len(),
+            payloads.len(),
+            "member {index} copyback payload count must match staged writes"
+        );
+        for (write, payload) in writes.iter().zip(&payloads) {
+            let verified = CompletedWrite::try_from_bytes(write.access(), payload).unwrap();
+            assert_eq!(
+                verified.content(),
+                write.content(),
+                "member {index} copyback payload must match its producing target run's digest"
+            );
+        }
+        let committed = session
+            .commit_guest_render_target_writes(member, writes)
+            .unwrap();
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        let capsule = session.seal_publication(committed, ready).unwrap();
+        backend.publish_raw_dpc(capsule);
+    }
+
+    let residents = backend.color_targets().unwrap().residents();
+    let target_a = residents
+        .iter()
+        .find(|r| r.key().address().get() == FILL_TARGET_ADDRESS)
+        .expect("target A must be resident");
+    let target_b = residents
+        .iter()
+        .find(|r| r.key().address().get() == SECOND_TARGET_ADDRESS)
+        .expect("target B must be resident");
+    assert_eq!(target_a.generation().get(), 3, "A: member0(1) -> member1.run0(2) -> member1.final(3)");
+    assert_eq!(target_b.generation().get(), 2, "B: member1.run1(1) -> member2(2)");
+    assert!(!backend.has_pending_fill_publication());
+}
+
 #[test]
 fn rejected_task_batch_plan_installs_neither_state_nor_pending_members() {
     let (mut backend, session) = WgpuBackend::try_new().unwrap();
