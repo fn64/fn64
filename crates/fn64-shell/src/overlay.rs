@@ -75,6 +75,29 @@ impl Overlay {
         visuals.window_corner_radius = CornerRadius::same(6);
         visuals.override_text_color = Some(INK);
         ctx.set_visuals(visuals);
+        ctx.all_styles_mut(|style| {
+            use egui::{FontFamily, FontId, TextStyle};
+            style.text_styles.insert(
+                TextStyle::Small,
+                FontId::new(13.0, FontFamily::Proportional),
+            );
+            style
+                .text_styles
+                .insert(TextStyle::Body, FontId::new(16.0, FontFamily::Proportional));
+            style.text_styles.insert(
+                TextStyle::Button,
+                FontId::new(16.0, FontFamily::Proportional),
+            );
+            style.text_styles.insert(
+                TextStyle::Monospace,
+                FontId::new(15.5, FontFamily::Monospace),
+            );
+            style.text_styles.insert(
+                TextStyle::Heading,
+                FontId::new(22.0, FontFamily::Proportional),
+            );
+            style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        });
         Overlay {
             open: false,
             before_game: false,
@@ -441,9 +464,9 @@ fn draw_hud(
     video_dirty: &mut bool,
 ) {
     let frame = egui::Frame::new()
-        .fill(Color32::from_black_alpha(190))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(8, 6))
+        .fill(Color32::from_black_alpha(205))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .stroke(Stroke::new(
             1.0,
             if readout.alarm {
@@ -456,7 +479,7 @@ fn draw_hud(
         .order(egui::Order::Foreground)
         // Offset from the corner so it clears a window manager's rounding and
         // stays readable in borderless fullscreen.
-        .fixed_pos(Pos2::new(10.0, 10.0))
+        .fixed_pos(Pos2::new(12.0, 12.0))
         .movable(false)
         .interactable(interactive)
         .show(ctx, |ui| {
@@ -468,7 +491,7 @@ fn draw_hud(
                     .chain([("3D", &readout.geometry), ("Camera", &readout.camera)])
                 {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(label).color(MUTED).small().strong());
+                        ui.label(RichText::new(label).color(MUTED).strong());
                         ui.label(
                             RichText::new(value)
                                 .color(if readout.alarm && label == "GPU" {
@@ -476,7 +499,6 @@ fn draw_hud(
                                 } else {
                                     INK
                                 })
-                                .small()
                                 .monospace(),
                         );
                     });
@@ -495,7 +517,6 @@ fn draw_hud(
                 ui.label(
                     RichText::new(readout.live.as_deref().unwrap_or("measuring…"))
                         .color(if readout.live.is_some() { INK } else { MUTED })
-                        .small()
                         .monospace(),
                 );
             });
@@ -610,7 +631,13 @@ fn draw_ui(
                     dirty,
                     body_max_height,
                 ),
-                Tab::Video => draw_video_tab(ui, video, video_dirty),
+                Tab::Video => {
+                    egui::ScrollArea::vertical()
+                        .max_height(body_max_height)
+                        .show(ui, |ui| {
+                            draw_video_tab(ui, video, video_dirty);
+                        });
+                }
                 Tab::Audio => draw_audio_tab(ui),
             }
 
@@ -1107,6 +1134,15 @@ mod tests {
         assert!(overlay.apply_key_capture(&mut config, KeyCode::Backspace));
         assert!(!config.gamepad.contains_key(&N64Button::Start));
         assert_eq!(overlay.capture, None);
+    }
+
+    #[test]
+    fn overlay_typography_exceeds_egui_nine_point_small_default() {
+        let overlay = Overlay::new();
+        let style = overlay.ctx.style_of(egui::Theme::Dark);
+        assert!(style.text_styles[&egui::TextStyle::Small].size >= 13.0);
+        assert!(style.text_styles[&egui::TextStyle::Body].size >= 16.0);
+        assert!(style.text_styles[&egui::TextStyle::Monospace].size >= 15.0);
     }
 
     #[test]
