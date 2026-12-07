@@ -1512,7 +1512,9 @@ pub struct CatalogResolverInstallEvidenceV1 {
     pub build_receipt: StaticExecutionBuildReceipt,
 }
 
-/// Stable names for the WM canonical catalog's public libultra shims.
+/// Stable names for public libultra host shims issued by `fn64-abi` (the
+/// fifteen-symbol WM canonical catalog plus optional legacy PI, programmed-IO,
+/// and FlashRAM shims).
 ///
 /// A caller may select one of these names and its guest target PC, but cannot
 /// supply the callable or its writer-effect declaration. Both are selected by
@@ -1549,6 +1551,8 @@ pub enum AbiHostShimV1 {
     OsFlashSectorErase,
     /// `osFlashReadArray(OSIoMesg *, s32, u32, void *, u32, OSMesgQueue *)`.
     OsFlashReadArray,
+    /// Legacy seven-argument PI DMA.
+    OsPiStartDma,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

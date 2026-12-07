@@ -141,13 +141,14 @@ fn shape_sanity_at(
         HostBindingSymbol::OsSpTaskYielded => 32,
         HostBindingSymbol::OsSpTaskStartGo => 16,
         HostBindingSymbol::OsSpTaskYield => 8,
-        // osRecvMesg is validated by the overlay call chain, not a window.
+        // A fallback osRecvMesg reference requires overlay call-chain evidence.
         HostBindingSymbol::OsRecvMesg => 1,
         HostBindingSymbol::OsDriveRomInit
         | HostBindingSymbol::OsEPiWriteIo
         | HostBindingSymbol::OsEPiReadIo
         | HostBindingSymbol::OsFlashInit
         | HostBindingSymbol::OsFlashSectorErase
+        | HostBindingSymbol::OsPiStartDma
         | HostBindingSymbol::OsFlashReadArray => 1,
     };
     let body = &words[index..(index + width).min(words.len())];
@@ -196,10 +197,8 @@ fn shape_sanity_at(
                     needs: "osCreateMesgQueue + osEPiStartDma",
                 });
             };
-            // osRecvMesg has no standalone structural signature; the recognizer
-            // identifies it as the call target of the overlay loader's blocking
-            // receive. Shape-validating an external osRecvMesg address therefore
-            // means proving the overlay chain names *this* address.
+            // A unique structural receive already resolves in the probe.
+            // Validate the fallback address using the overlay call chain.
             match probe_overlay_recv_mesg(words, va_start, create, epi) {
                 HostBindingProbeOutcome::Resolved { vram } => vram == external,
                 _ => false,
@@ -211,6 +210,7 @@ fn shape_sanity_at(
         | HostBindingSymbol::OsEPiReadIo
         | HostBindingSymbol::OsFlashInit
         | HostBindingSymbol::OsFlashSectorErase
+        | HostBindingSymbol::OsPiStartDma
         | HostBindingSymbol::OsFlashReadArray => false,
     };
 
@@ -306,6 +306,14 @@ pub fn discover_wm_block_runtime_host_bindings_with_external_reference(
                     symbol,
                     vram: *vram,
                     provenance,
+                });
+            }
+            HostBindingProbeOutcome::Ambiguous { candidates }
+                if symbol == HostBindingSymbol::OsRecvMesg =>
+            {
+                return Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                    symbol,
+                    candidates: candidates.clone(),
                 });
             }
             // The recognizer did not uniquely resolve. Fall back to the external

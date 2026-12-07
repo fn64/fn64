@@ -1253,7 +1253,7 @@ mod per_symbol_probe_agrees_with_the_chain {
     }
 
     /// Zeroed words match nothing, so every standalone role is Absent and the
-    /// three derived roles are NotReached. Absent and NotReached must never
+    /// two derived roles are NotReached. Absent and NotReached must never
     /// collapse into one another -- that conflation is the whole reason this
     /// probe exists.
     #[test]
@@ -1268,7 +1268,6 @@ mod per_symbol_probe_agrees_with_the_chain {
                 .expect("every symbol is reported")
         };
         for symbol in [
-            HostBindingSymbol::OsRecvMesg,
             HostBindingSymbol::OsSpTaskStartGo,
             HostBindingSymbol::OsSpTaskYield,
         ] {
@@ -1280,6 +1279,7 @@ mod per_symbol_probe_agrees_with_the_chain {
         for symbol in [
             HostBindingSymbol::OsCreateMesgQueue,
             HostBindingSymbol::OsEPiStartDma,
+            HostBindingSymbol::OsRecvMesg,
             HostBindingSymbol::OsSetTimer,
             HostBindingSymbol::OsSiDeviceBusy,
             HostBindingSymbol::OsSpTaskLoad,
@@ -2063,6 +2063,46 @@ mod external_reference_fallback {
         (words, base, addresses)
     }
 
+    #[test]
+    fn structural_receive_reconciles_with_overlay_call_chain() {
+        use HostBindingProbeOutcome as Outcome;
+        let (mut words, base, addresses) = wm_block_15_image();
+        let symbol = HostBindingSymbol::OsRecvMesg;
+        let chain = addresses[&symbol];
+        let structural = base + words.len() as u32 * 4;
+        let receive_call = words
+            .iter()
+            .position(|&word| word == jal(base, chain))
+            .unwrap();
+        words.extend(super::standalone_message_bindings::receive(false));
+
+        let candidates = vec![chain, structural];
+        assert_eq!(
+            discover_overlay_loader_host_bindings(&words, base),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                symbol,
+                candidates: candidates.clone(),
+            })
+        );
+        let probe_receive = |words: &[u32]| {
+            probe_wm_block_runtime_host_bindings(words, base)
+                .into_iter()
+                .find_map(|(candidate, outcome)| (candidate == symbol).then_some(outcome))
+                .unwrap()
+        };
+        assert_eq!(probe_receive(&words), Outcome::Ambiguous { candidates });
+
+        for overlay_target in [None, Some(structural)] {
+            words[receive_call] = overlay_target.map_or(0, |target| jal(base, target));
+            let bindings = discover_overlay_loader_host_bindings(&words, base).unwrap();
+            assert!(bindings.contains(&HostBinding {
+                symbol,
+                vram: structural,
+            }));
+            assert_eq!(probe_receive(&words), Outcome::Resolved { vram: structural });
+        }
+    }
+
     /// The recognizer-only fixture resolves 15/15 by recognizer, so it is the
     /// right base to model the World Tour split on. Sanity-check that first.
     #[test]
@@ -2339,6 +2379,238 @@ mod external_reference_fallback {
         for binding in &resolved {
             assert_eq!(binding.provenance, ResolutionProvenance::ByRecognizer);
             assert_eq!(binding.vram, addresses[&binding.symbol], "{:?}", binding.symbol);
+        }
+    }
+}
+
+mod standalone_message_bindings {
+    use super::*;
+
+    const BASE: u32 = 0x8010_0000;
+
+    fn instruction(opcode: u32, target: u32, source: u32, offset: i16) -> u32 {
+        opcode << 26 | source << 21 | target << 16 | u32::from(offset as u16)
+    }
+
+    fn lw(target: u32, source: u32, offset: i16) -> u32 {
+        instruction(0x23, target, source, offset)
+    }
+
+    fn sw(target: u32, source: u32, offset: i16) -> u32 {
+        instruction(0x2b, target, source, offset)
+    }
+
+    fn addiu(target: u32, source: u32, offset: i16) -> u32 {
+        instruction(0x09, target, source, offset)
+    }
+
+    fn move_reg(target: u32, source: u32) -> u32 {
+        source << 21 | target << 11 | 0x25
+    }
+
+    fn call(target: u32) -> u32 {
+        0x0c00_0000 | (target >> 2 & 0x03ff_ffff)
+    }
+
+    pub(super) fn receive(spill: bool) -> Vec<u32> {
+        let mut words = vec![addiu(29, 29, -32), sw(31, 29, 28)];
+        if spill {
+            words.extend([sw(4, 29, 32), sw(5, 29, 36), sw(6, 29, 40)]);
+        } else {
+            words.extend([move_reg(17, 4), move_reg(18, 5), move_reg(19, 6)]);
+        }
+        words.extend([call(BASE + 0x5000), 0]);
+        if spill {
+            words.extend([lw(17, 29, 32), lw(18, 29, 36), lw(19, 29, 40)]);
+        }
+        words.extend([
+            move_reg(16, 2),
+            lw(8, 17, 8),
+            instruction(5, 0, 8, 11),
+            0,
+            instruction(5, 0, 19, 5),
+            if spill { 0 } else { move_reg(4, 17) },
+            call(BASE + 0x5100),
+            move_reg(4, 16),
+            instruction(4, 0, 0, 33),
+            addiu(2, 0, -1),
+            call(BASE + 0x5200),
+            if spill { move_reg(4, 17) } else { 0 },
+            instruction(4, 0, 0, -12),
+            0,
+            instruction(4, 0, 18, 7),
+            0,
+            lw(8, 17, 12),
+            lw(9, 17, 20),
+            (8 << 16) | (8 << 11) | (2 << 6),
+            (8 << 21) | (9 << 16) | (8 << 11) | 0x21,
+            lw(8, 8, 0),
+            sw(8, 18, 0),
+            lw(8, 17, 12),
+            lw(9, 17, 16),
+            addiu(8, 8, 1),
+            (8 << 21) | (9 << 16) | 0x1b,
+            (8 << 11) | 0x10,
+            sw(8, 17, 12),
+            lw(8, 17, 8),
+            addiu(8, 8, -1),
+            sw(8, 17, 8),
+            lw(8, 17, 4),
+            lw(8, 8, 0),
+            instruction(4, 0, 8, 5),
+            0,
+            call(BASE + 0x5300),
+            addiu(4, 17, 4),
+            call(BASE + 0x5400),
+            move_reg(4, 2),
+            call(BASE + 0x5100),
+            move_reg(4, 16),
+            move_reg(2, 0),
+            lw(31, 29, 28),
+            0x03e0_0008,
+            addiu(29, 29, 32),
+        ]);
+        words
+    }
+
+    fn outcome(words: &[u32], symbol: HostBindingSymbol) -> HostBindingProbeOutcome {
+        probe_wm_block_runtime_host_bindings(words, BASE)
+            .into_iter()
+            .find_map(|(candidate, outcome)| (candidate == symbol).then_some(outcome))
+            .unwrap()
+    }
+
+    #[test]
+    fn receive_resolves_without_overlay_prerequisites_for_both_abi_layouts() {
+        for spill in [false, true] {
+            let words = receive(spill);
+            assert_eq!(
+                outcome(&words, HostBindingSymbol::OsRecvMesg),
+                HostBindingProbeOutcome::Resolved { vram: BASE }
+            );
+            for (before, after) in [
+                (sw(8, 18, 0), sw(8, 17, 0)),
+                (addiu(8, 8, 1), addiu(8, 8, 2)),
+                (addiu(8, 8, -1), addiu(8, 8, 1)),
+                (addiu(4, 17, 4), move_reg(4, 17)),
+                (move_reg(4, 2), move_reg(4, 0)),
+                (move_reg(4, 16), move_reg(4, 0)),
+                (addiu(29, 29, 32), 0),
+            ] {
+                let mut broken = words.clone();
+                let index = broken.iter().position(|&word| word == before).unwrap();
+                broken[index] = after;
+                assert_eq!(
+                    outcome(&broken, HostBindingSymbol::OsRecvMesg),
+                    HostBindingProbeOutcome::Absent,
+                    "mutated receive instruction at word {index}"
+                );
+            }
+        }
+    }
+
+    fn legacy_pi(spill: bool) -> Vec<u32> {
+        let mut words = vec![
+            addiu(29, 29, -48),
+            instruction(0x0f, 9, 0, -32000),
+            lw(9, 9, 16),
+            sw(31, 29, 44),
+            instruction(5, 0, 9, 3),
+            0,
+            0,
+            addiu(2, 0, -1),
+        ];
+        let (message, priority, direction, device) = if spill {
+            for arg in 4..=7 {
+                words.push(sw(arg, 29, 48 + (arg as i16 - 4) * 4));
+            }
+            for arg in 0..4 {
+                words.push(lw(16 + arg, 29, 48 + arg as i16 * 4));
+            }
+            (16, 17, 18, 19)
+        } else {
+            (4, 5, 6, 7)
+        };
+        words.extend([
+            instruction(5, 0, direction, 2),
+            addiu(8, 0, 12),
+            addiu(8, 0, 11),
+            instruction(0x29, 8, message, 0),
+            instruction(0x28, priority, message, 2),
+            instruction(0x28, 0, message, 3),
+            lw(8, 29, 72),
+            sw(8, message, 4),
+            lw(8, 29, 64),
+            sw(8, message, 8),
+            sw(device, message, 12),
+            lw(8, 29, 68),
+            sw(8, message, 16),
+            call(BASE + 0x6000),
+            0,
+            lw(31, 29, 44),
+            0x03e0_0008,
+            addiu(29, 29, 48),
+        ]);
+        words[6] = instruction(4, 0, 0, (words.len() - 10) as i16);
+        words
+    }
+
+    #[test]
+    fn legacy_pi_requires_the_guard_direction_and_o32_message_fields() {
+        let symbol = HostBindingSymbol::OsPiStartDma;
+        assert!(!WM_BLOCK_RUNTIME_HOST_SYMBOLS.contains(&symbol));
+        assert_eq!(discover_pi_start_dma_host_binding(&[], BASE), Ok(None));
+        for spill in [false, true] {
+            let words = legacy_pi(spill);
+            assert_eq!(
+                discover_pi_start_dma_host_binding(&words, BASE),
+                Ok(Some(HostBinding { symbol, vram: BASE }))
+            );
+            // Omitting the optional `hdr.status = 0` store (some libultra builds
+            // leave status for the PI manager) is accepted, while storing a
+            // non-zero status byte is still rejected.
+            let status_store = instruction(0x28, 0, if spill { 16 } else { 4 }, 3);
+            let mut without_status = words.clone();
+            let status_idx = without_status
+                .iter()
+                .position(|&word| word == status_store)
+                .unwrap();
+            without_status[status_idx] = 0;
+            assert_eq!(
+                discover_pi_start_dma_host_binding(&without_status, BASE),
+                Ok(Some(HostBinding { symbol, vram: BASE })),
+                "omitting optional hdr.status zero store must still match"
+            );
+            for (before, after) in [
+                (addiu(2, 0, -1), addiu(2, 0, 0)),
+                (addiu(8, 0, 11), addiu(8, 0, 15)),
+                (addiu(8, 0, 12), addiu(8, 0, 16)),
+                (lw(8, 29, 68), lw(8, 29, 72)),
+                (
+                    status_store,
+                    instruction(0x28, 8, if spill { 16 } else { 4 }, 3),
+                ),
+                // `ori $v0, $zero, 0xffff` zero-extends to 65535, not -1.
+                (addiu(2, 0, -1), instruction(0x0d, 2, 0, -1)),
+            ] {
+                let mut broken = words.clone();
+                let index = broken.iter().position(|&word| word == before).unwrap();
+                broken[index] = after;
+                assert_eq!(
+                    discover_pi_start_dma_host_binding(&broken, BASE),
+                    Ok(None),
+                    "mutated legacy PI instruction at word {index}"
+                );
+            }
+            let duplicate = BASE + words.len() as u32 * 4;
+            let double = [words.as_slice(), words.as_slice()].concat();
+            assert_eq!(
+                discover_pi_start_dma_host_binding(&double, BASE),
+                Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                    symbol,
+                    candidates: vec![BASE, duplicate],
+                })
+            );
         }
     }
 }

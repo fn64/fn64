@@ -1,5 +1,5 @@
 //! `osCreateMesgQueue`, `osEPiStartDma` (plus its PI-wrapper-shape and
-//! candidate-classification support), and `osSendMesg` recognizers.
+//! candidate-classification support), `osPiStartDma`, and message queue recognizers.
 
 use super::core::{
     absolute_from_lui_offset, authoritative_root, image_words, imm, is_addiu, is_jr_ra, is_lui,
@@ -691,6 +691,404 @@ pub(super) fn classify_os_pi_start_dma_candidate_with_limits(
         os_epi_start_dma_shape_vram: *epi,
         device_base: OsPiDeviceBasePrerequisite::UnresolvedCartHandleAndDeviceBase,
     })
+}
+
+pub(super) const RECV_MESG_WORDS: usize = 96;
+pub(super) const PI_START_DMA_WORDS: usize = 96;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MesgAbiValue {
+    Unknown,
+    Literal(i16),
+    Stack(i32),
+    StaticBase,
+    PiManagerActive,
+    IoMessage,
+    Priority,
+    Direction,
+    DeviceAddress,
+    DramAddress,
+    ByteCount,
+    ReturnQueue,
+    Queue,
+    OutPtr,
+    Flag,
+    SavedMask,
+    RecvWait,
+    SendWait,
+    WaitingSender,
+    SenderThread,
+    Valid,
+    ValidDecremented,
+    First,
+    FirstIncremented,
+    FirstWrapped,
+    Count,
+    Buffer,
+    ByteIndex,
+    Slot,
+    Message,
+}
+
+#[derive(Clone)]
+struct MesgAbiState {
+    registers: [MesgAbiValue; 32],
+    stack: BTreeMap<i32, MesgAbiValue>,
+    hi: MesgAbiValue,
+}
+
+impl MesgAbiState {
+    fn new(frame: i16, arguments: &[MesgAbiValue]) -> Self {
+        use MesgAbiValue as V;
+
+        let mut registers = [V::Unknown; 32];
+        registers[0] = V::Literal(0);
+        registers[29] = V::Stack(i32::from(frame));
+        registers[4..4 + arguments.len()].copy_from_slice(arguments);
+        Self {
+            registers,
+            stack: BTreeMap::new(),
+            hi: V::Unknown,
+        }
+    }
+
+    fn read(&self, register: u32) -> MesgAbiValue {
+        self.registers[register as usize]
+    }
+
+    fn clobber_call(&mut self, result: MesgAbiValue) {
+        for caller_saved in (1..16).chain([24, 25, 31]) {
+            self.registers[caller_saved] = MesgAbiValue::Unknown;
+        }
+        self.registers[2] = result;
+        self.hi = MesgAbiValue::Unknown;
+    }
+
+    fn step(&mut self, word: u32) {
+        use MesgAbiValue as V;
+
+        let source = self.read(rs(word));
+        let target = self.read(rt(word));
+        let offset = imm(word);
+        let value = match op(word) {
+            0x09 => match (source, offset) {
+                (V::Literal(0), value) => V::Literal(value),
+                (V::Stack(base), value) => V::Stack(base + i32::from(value)),
+                (V::Queue, 0) => V::RecvWait,
+                (V::Queue, 4) => V::SendWait,
+                (V::Valid, -1) => V::ValidDecremented,
+                (V::First, 1) => V::FirstIncremented,
+                (value, 0) => value,
+                _ => V::Unknown,
+            },
+            // `ori` zero-extends its 16-bit immediate, so values >= 0x8000 are
+            // unsigned positives (e.g. 0xffff = 65535), never negative i16s.
+            0x0d if rs(word) == 0 => i16::try_from(word & 0xffff).map_or(V::Unknown, V::Literal),
+            0x0f => V::StaticBase,
+            0x23 => match (source, offset) {
+                (V::Stack(base), offset) => self
+                    .stack
+                    .get(&(base + i32::from(offset)))
+                    .copied()
+                    .unwrap_or(V::Unknown),
+                (V::StaticBase, _) => V::PiManagerActive,
+                (V::Queue, 4) => V::SendWait,
+                (V::Queue, 8) => V::Valid,
+                (V::Queue, 12) => V::First,
+                (V::Queue, 16) => V::Count,
+                (V::Queue, 20) => V::Buffer,
+                (V::SendWait, 0) => V::WaitingSender,
+                (V::Slot, 0) => V::Message,
+                _ => V::Unknown,
+            },
+            0x2b => {
+                if let V::Stack(base) = source {
+                    self.stack.insert(base + i32::from(offset), target);
+                }
+                return;
+            }
+            0 => match word & 0x3f {
+                0x00 if (word >> 6 & 31) == 2 && target == V::First => V::ByteIndex,
+                0x20 | 0x21 | 0x25 if rt(word) == 0 => source,
+                0x20 | 0x21 | 0x25 if rs(word) == 0 => target,
+                0x20 | 0x21
+                    if matches!(
+                        (source, target),
+                        (V::Buffer, V::ByteIndex) | (V::ByteIndex, V::Buffer)
+                    ) =>
+                {
+                    V::Slot
+                }
+                0x1a | 0x1b => {
+                    self.hi = if source == V::FirstIncremented && target == V::Count {
+                        V::FirstWrapped
+                    } else {
+                        V::Unknown
+                    };
+                    return;
+                }
+                0x10 => self.hi,
+                0x11 => {
+                    self.hi = V::Unknown;
+                    return;
+                }
+                _ => V::Unknown,
+            },
+            _ => V::Unknown,
+        };
+        if let Some(register) = written_gpr(word) {
+            self.registers[register as usize] = value;
+        }
+    }
+}
+
+fn framed_entry(words: &[u32]) -> Option<i16> {
+    let &first = words.first()?;
+    let frame = imm(first);
+    (frame < 0 && is_addiu(first, 29, 29, frame)).then_some(frame)
+}
+
+fn equality_branch(word: u32) -> bool {
+    matches!(op(word), 4 | 5 | 0x14 | 0x15)
+}
+
+/// Public libultra Functions Reference, `osRecvMesg`: check the queue for an
+/// empty nonblocking receive, copy the head unless the output is null, advance
+/// the ring, and wake a blocked sender. Track o32 spills and call delay slots.
+pub(super) fn is_recv_mesg(words: &[u32]) -> bool {
+    use MesgAbiValue as V;
+
+    let Some(frame) = framed_entry(words) else {
+        return false;
+    };
+    let mut state = MesgAbiState::new(frame, &[V::Queue, V::OutPtr, V::Flag]);
+    let mut disabled = false;
+    let mut empty_checked = false;
+    let mut nonblock_checked = false;
+    let mut restore = None;
+    let mut returned_empty = false;
+    let mut blocked = false;
+    let mut output_checked = false;
+    let mut copied_message = false;
+    let mut advanced_first = false;
+    let mut decremented_valid = false;
+    let mut sender_checked = false;
+    let mut woke_sender = false;
+    let mut restored_mask = false;
+    let mut blocking_path = None;
+
+    let mut index = 1;
+    while let Some(&word) = words.get(index) {
+        if blocking_path
+            .as_ref()
+            .is_some_and(|(target, _)| *target == index)
+        {
+            state = blocking_path.take().unwrap().1;
+        }
+        if is_jr_ra(word) {
+            let Some(&slot) = words.get(index + 1) else {
+                return false;
+            };
+            state.step(slot);
+            return state.read(29) == V::Stack(0)
+                && returned_empty
+                && blocked
+                && copied_message
+                && advanced_first
+                && decremented_valid
+                && woke_sender
+                && restored_mask;
+        }
+        if let Some(target) = jal_field(word) {
+            let Some(&slot) = words.get(index + 1) else {
+                return false;
+            };
+            state.step(slot);
+            let arg = state.read(4);
+            match arg {
+                V::SavedMask if nonblock_checked && !blocked => restore = Some(target),
+                V::Queue | V::RecvWait if returned_empty && !copied_message => blocked = true,
+                V::SenderThread => woke_sender = true,
+                V::SavedMask if woke_sender && restore == Some(target) => restored_mask = true,
+                _ => {}
+            }
+            let result = if !disabled {
+                V::SavedMask
+            } else if arg == V::SendWait && sender_checked {
+                V::SenderThread
+            } else {
+                V::Unknown
+            };
+            state.clobber_call(result);
+            disabled = true;
+            index += 2;
+            continue;
+        }
+        let left = state.read(rs(word));
+        let right = state.read(rt(word));
+        if equality_branch(word) {
+            let tested = match (left, right) {
+                (value, V::Literal(0)) | (V::Literal(0), value) => value,
+                (V::Flag, V::Literal(1)) | (V::Literal(1), V::Flag) => V::Flag,
+                _ => V::Unknown,
+            };
+            empty_checked |= disabled && tested == V::Valid;
+            if empty_checked && tested == V::Flag {
+                nonblock_checked = true;
+                let equality = matches!(op(word), 4 | 0x14);
+                let compares_to_block = left == V::Literal(1) || right == V::Literal(1);
+                let target = index + 1 + usize::from(imm(word) as u16);
+                if equality == compares_to_block && imm(word) > 0 {
+                    if let Some(&slot) = words.get(index + 1) {
+                        // The no-block restore can clobber a queue argument
+                        // prepared in the flag branch's shared delay slot.
+                        let mut taken_state = state.clone();
+                        taken_state.step(slot);
+                        blocking_path = Some((target, taken_state));
+                    }
+                }
+            }
+            output_checked |= blocked && tested == V::OutPtr;
+            sender_checked |= advanced_first && decremented_valid && tested == V::WaitingSender;
+        }
+        if op(word) == 0x2b {
+            match (left, imm(word), right) {
+                (V::OutPtr, 0, V::Message) => copied_message |= output_checked,
+                (V::Queue, 12, V::FirstWrapped) => advanced_first |= copied_message,
+                (V::Queue, 8, V::ValidDecremented) => decremented_valid |= copied_message,
+                _ => {}
+            }
+        }
+        if restore.is_some() && !blocked && is_addiu(word, 2, 0, -1) {
+            returned_empty = true;
+        }
+        state.step(word);
+        index += 1;
+    }
+    false
+}
+
+/// Public libultra Functions Reference, `osCreatePiManager` / `osPiStartDma`.
+/// Check the inactive-manager return and both initialized request directions
+/// independently so a type constant from an untaken branch cannot count.
+pub(super) fn is_pi_start_dma(words: &[u32], pc: u32) -> bool {
+    use MesgAbiValue as V;
+
+    let Some(frame) = framed_entry(words) else {
+        return false;
+    };
+    let mut entry = MesgAbiState::new(
+        frame,
+        &[V::IoMessage, V::Priority, V::Direction, V::DeviceAddress],
+    );
+    entry.stack.extend([
+        (16, V::DramAddress),
+        (20, V::ByteCount),
+        (24, V::ReturnQueue),
+    ]);
+    pi_dma_path(words, pc, &entry, false, false)
+        && pi_dma_path(words, pc, &entry, true, false)
+        && pi_dma_path(words, pc, &entry, true, true)
+}
+
+fn pi_dma_path(words: &[u32], pc: u32, entry: &MesgAbiState, active: bool, write: bool) -> bool {
+    use MesgAbiValue as V;
+
+    let mut state = entry.clone();
+    let constant = |value| match value {
+        V::Literal(value) => Some(value),
+        V::PiManagerActive => Some(i16::from(active)),
+        V::Direction => Some(i16::from(write)),
+        _ => None,
+    };
+    let transfer_type = if write { 12 } else { 11 };
+    // Required public `OSIoMesg` fields populated by `osPiStartDma`:
+    // hdr.type (11/12), hdr.pri, hdr.retQueue, dramAddr, devAddr, size.
+    // `hdr.status` (offset 3) is optional on entry (some libultra builds leave
+    // it for the PI manager to set on completion), so a zero store is accepted
+    // without requiring one.
+    const REQUIRED_FIELDS: u8 = (1 << 6) - 1;
+    let mut fields = 0u8;
+    let mut index = 1;
+    for _ in 0..words.len() {
+        let Some(&word) = words.get(index) else {
+            return false;
+        };
+        let control = op(word);
+        let next = if equality_branch(word) {
+            let left = state.read(rs(word));
+            let right = state.read(rt(word));
+            let equal = if rs(word) == rt(word) {
+                Some(true)
+            } else {
+                constant(left)
+                    .zip(constant(right))
+                    .map(|(left, right)| left == right)
+            };
+            if let Some(equal) = equal {
+                let taken = equal == matches!(control, 4 | 0x14);
+                if !taken && matches!(control, 0x14 | 0x15) {
+                    index += 2;
+                    continue;
+                }
+                Some(if taken {
+                    (index + 1).checked_add_signed(isize::from(imm(word)))
+                } else {
+                    Some(index + 2)
+                })
+            } else {
+                if matches!(control, 0x14 | 0x15) {
+                    return active && fields == REQUIRED_FIELDS;
+                }
+                Some(None)
+            }
+        } else if control == 2 {
+            let branch_pc = pc.wrapping_add(index as u32 * 4 + 4);
+            let target = (branch_pc & 0xf000_0000) | ((word & 0x03ff_ffff) << 2);
+            Some(target.checked_sub(pc).map(|offset| (offset / 4) as usize))
+        } else if is_jr_ra(word) || jal_field(word).is_some() {
+            Some(None)
+        } else {
+            None
+        };
+
+        let executed = if next.is_some() {
+            let Some(&slot) = words.get(index + 1) else {
+                return false;
+            };
+            slot
+        } else {
+            word
+        };
+        if is_store_opcode(op(executed)) && state.read(rs(executed)) == V::IoMessage {
+            if !active {
+                return false;
+            }
+            fields |= match (op(executed), imm(executed), state.read(rt(executed))) {
+                (0x29, 0, V::Literal(value)) if value == transfer_type => 1 << 0,
+                (0x28, 2, V::Priority) => 1 << 1,
+                (0x28, 3, V::Literal(0)) => 0,
+                (0x2b, 4, V::ReturnQueue) => 1 << 2,
+                (0x2b, 8, V::DramAddress) => 1 << 3,
+                (0x2b, 12, V::DeviceAddress) => 1 << 4,
+                (0x2b, 16, V::ByteCount) => 1 << 5,
+                (0x2b, 20, _) => 0,
+                _ => return false,
+            };
+        }
+        state.step(executed);
+        match next {
+            None => index += 1,
+            Some(Some(target)) => index = target,
+            Some(None) if !active => {
+                return is_jr_ra(word)
+                    && state.read(29) == V::Stack(0)
+                    && state.read(2) == V::Literal(-1);
+            }
+            Some(None) => return fields == REQUIRED_FIELDS,
+        }
+    }
+    false
 }
 
 pub(super) fn is_send_mesg(words: &[u32]) -> bool {

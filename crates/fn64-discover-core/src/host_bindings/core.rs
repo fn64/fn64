@@ -36,7 +36,12 @@ pub enum HostBindingSymbol {
     OsFlashSectorErase,
     /// `osFlashReadArray(OSIoMesg *, s32, u32, void *, u32, OSMesgQueue *)`.
     OsFlashReadArray,
+    /// `osPiStartDma(OSIoMesg *, s32, s32, u32, void *, u32, OSMesgQueue *)`.
+    OsPiStartDma,
 }
+
+/// Optional legacy PI DMA, discovered independently of the WM catalog.
+pub const LEGACY_PI_HOST_SYMBOLS: [HostBindingSymbol; 1] = [HostBindingSymbol::OsPiStartDma];
 
 /// The programmed-IO roles, discovered separately from
 /// [`WM_BLOCK_RUNTIME_HOST_SYMBOLS`] and deliberately NOT part of it.
@@ -111,6 +116,7 @@ impl HostBindingSymbol {
             | Self::OsCreateThread
             | Self::OsDriveRomInit
             | Self::OsEPiStartDma
+            | Self::OsPiStartDma
             | Self::OsGetThreadPri
             | Self::OsRecvMesg
             | Self::OsSendMesg
@@ -137,6 +143,7 @@ impl HostBindingSymbol {
             Self::OsCreateMesgQueue
             | Self::OsDriveRomInit
             | Self::OsEPiStartDma
+            | Self::OsPiStartDma
             | Self::OsGetThreadPri
             | Self::OsRecvMesg
             | Self::OsSendMesg
@@ -464,16 +471,45 @@ pub(super) fn unique_match(
     symbol: HostBindingSymbol,
     predicate: impl Fn(&[u32]) -> bool,
 ) -> Result<u32, HostBindingDiscoveryError> {
-    let mut candidates = words
+    let candidates = words
         .windows(width)
         .enumerate()
-        .filter_map(|(index, window)| {
-            predicate(window)
-                .then(|| va_start.checked_add(u32::try_from(index).ok()?.checked_mul(4)?))?
-        })
+        .filter_map(|(index, window)| predicate(window).then_some(index));
+    unique_match_addresses(va_start, symbol, candidates)
+}
+
+/// Scan bounded routine bodies whose predicates prove their own entry and end.
+pub(super) fn unique_entry_match(
+    words: &[u32],
+    va_start: u32,
+    width: usize,
+    symbol: HostBindingSymbol,
+    predicate: impl Fn(&[u32], u32) -> bool,
+) -> Result<u32, HostBindingDiscoveryError> {
+    unique_match_addresses(
+        va_start,
+        symbol,
+        (0..words.len()).filter(|&index| {
+            let Some(address) = match_address(va_start, index) else {
+                return false;
+            };
+            predicate(&words[index..(index + width).min(words.len())], address)
+        }),
+    )
+}
+
+fn match_address(va_start: u32, index: usize) -> Option<u32> {
+    va_start.checked_add(u32::try_from(index).ok()?.checked_mul(4)?)
+}
+
+fn unique_match_addresses(
+    va_start: u32,
+    symbol: HostBindingSymbol,
+    indices: impl Iterator<Item = usize>,
+) -> Result<u32, HostBindingDiscoveryError> {
+    let candidates = indices
+        .filter_map(|index| match_address(va_start, index))
         .collect::<Vec<_>>();
-    candidates.sort_unstable();
-    candidates.dedup();
     let candidates = collapse_overlapping_runs(&candidates);
     match candidates.as_slice() {
         [address] => Ok(*address),

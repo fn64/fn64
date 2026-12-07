@@ -4,10 +4,13 @@
 
 use super::core::{
     absolute_from_lui_offset, imm, is_addiu, is_jr_ra, is_lui, is_lw, jal_field, jal_target, op,
-    rd, resolve_call_value, rs, rt, unique_match, CallValue, HostBinding,
+    rd, resolve_call_value, rs, rt, unique_entry_match, unique_match, CallValue, HostBinding,
     HostBindingDiscoveryError, HostBindingSymbol,
 };
-use super::mesg::{is_create_mesg_queue, is_epi_start_dma, is_send_mesg, is_set_event_mesg};
+use super::mesg::{
+    is_create_mesg_queue, is_epi_start_dma, is_pi_start_dma, is_recv_mesg, is_send_mesg,
+    is_set_event_mesg, PI_START_DMA_WORDS, RECV_MESG_WORDS,
+};
 use super::sp_task::{
     extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
     is_sp_task_yielded,
@@ -445,6 +448,120 @@ pub fn discover_overlay_loader_host_bindings(
         HostBindingSymbol::OsStartThread,
         is_start_thread,
     )?;
+    let chains = overlay_recv_call_chains(words, va_start, create, epi);
+    let recv = discover_recv_mesg(words, va_start, chains)?;
+    Ok(vec![
+        HostBinding {
+            symbol: HostBindingSymbol::OsCreateMesgQueue,
+            vram: create,
+        },
+        HostBinding {
+            symbol: HostBindingSymbol::OsCreateThread,
+            vram: create_thread,
+        },
+        HostBinding {
+            symbol: HostBindingSymbol::OsEPiStartDma,
+            vram: epi,
+        },
+        HostBinding {
+            symbol: HostBindingSymbol::OsGetThreadPri,
+            vram: get_thread_pri,
+        },
+        HostBinding {
+            symbol: HostBindingSymbol::OsRecvMesg,
+            vram: recv,
+        },
+        HostBinding {
+            symbol: HostBindingSymbol::OsSendMesg,
+            vram: send,
+        },
+        HostBinding {
+            symbol: HostBindingSymbol::OsSetEventMesg,
+            vram: set_event,
+        },
+        HostBinding {
+            symbol: HostBindingSymbol::OsSetThreadPri,
+            vram: set_thread_pri,
+        },
+        HostBinding {
+            symbol: HostBindingSymbol::OsStartThread,
+            vram: start_thread,
+        },
+    ])
+}
+
+/// Discover the optional legacy PI DMA entry in one resident image.
+pub fn discover_pi_start_dma_host_binding(
+    words: &[u32],
+    va_start: u32,
+) -> Result<Option<HostBinding>, HostBindingDiscoveryError> {
+    if !va_start.is_multiple_of(4) {
+        return Err(HostBindingDiscoveryError::UnalignedImage);
+    }
+    va_start
+        .checked_add(
+            u32::try_from(words.len())
+                .map_err(|_| HostBindingDiscoveryError::AddressOverflow)?
+                .checked_mul(4)
+                .ok_or(HostBindingDiscoveryError::AddressOverflow)?,
+        )
+        .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
+
+    let symbol = HostBindingSymbol::OsPiStartDma;
+    match unique_entry_match(words, va_start, PI_START_DMA_WORDS, symbol, is_pi_start_dma) {
+        Ok(vram) => Ok(Some(HostBinding { symbol, vram })),
+        Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. })
+            if candidates.is_empty() =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn discover_recv_mesg(
+    words: &[u32],
+    va_start: u32,
+    chains: Vec<(u32, u32, u32)>,
+) -> Result<u32, HostBindingDiscoveryError> {
+    let symbol = HostBindingSymbol::OsRecvMesg;
+    let structural =
+        match unique_entry_match(words, va_start, RECV_MESG_WORDS, symbol, |body, _| {
+            is_recv_mesg(body)
+        }) {
+            Ok(vram) => Some(vram),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. })
+                if candidates.is_empty() =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+    match (overlay_recv_targets(&chains).as_slice(), structural) {
+        ([chain], Some(vram)) if *chain != vram => {
+            let mut candidates = vec![*chain, vram];
+            candidates.sort_unstable();
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { symbol, candidates })
+        }
+        ([vram], _) => Ok(*vram),
+        ([], Some(vram)) => Ok(vram),
+        _ => Err(HostBindingDiscoveryError::NonUniqueOverlayCallChain { candidates: chains }),
+    }
+}
+
+pub(super) fn overlay_recv_targets(chains: &[(u32, u32, u32)]) -> Vec<u32> {
+    let mut targets = chains.iter().map(|(_, _, recv)| *recv).collect::<Vec<_>>();
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+pub(super) fn overlay_recv_call_chains(
+    words: &[u32],
+    va_start: u32,
+    create: u32,
+    epi: u32,
+) -> Vec<(u32, u32, u32)> {
     let mut chains = Vec::new();
     for (create_call_index, &word) in words.iter().enumerate() {
         let create_call_pc = va_start + create_call_index as u32 * 4;
@@ -507,53 +624,7 @@ pub fn discover_overlay_loader_host_bindings(
     }
     chains.sort_unstable();
     chains.dedup();
-    let mut recv_targets = chains.iter().map(|(_, _, recv)| *recv).collect::<Vec<_>>();
-    recv_targets.sort_unstable();
-    recv_targets.dedup();
-    let recv = match recv_targets.as_slice() {
-        [recv] => *recv,
-        _ => {
-            return Err(HostBindingDiscoveryError::NonUniqueOverlayCallChain { candidates: chains })
-        }
-    };
-    Ok(vec![
-        HostBinding {
-            symbol: HostBindingSymbol::OsCreateMesgQueue,
-            vram: create,
-        },
-        HostBinding {
-            symbol: HostBindingSymbol::OsCreateThread,
-            vram: create_thread,
-        },
-        HostBinding {
-            symbol: HostBindingSymbol::OsEPiStartDma,
-            vram: epi,
-        },
-        HostBinding {
-            symbol: HostBindingSymbol::OsGetThreadPri,
-            vram: get_thread_pri,
-        },
-        HostBinding {
-            symbol: HostBindingSymbol::OsRecvMesg,
-            vram: recv,
-        },
-        HostBinding {
-            symbol: HostBindingSymbol::OsSendMesg,
-            vram: send,
-        },
-        HostBinding {
-            symbol: HostBindingSymbol::OsSetEventMesg,
-            vram: set_event,
-        },
-        HostBinding {
-            symbol: HostBindingSymbol::OsSetThreadPri,
-            vram: set_thread_pri,
-        },
-        HostBinding {
-            symbol: HostBindingSymbol::OsStartThread,
-            vram: start_thread,
-        },
-    ])
+    chains
 }
 
 /// Discover the public RSP task admission/start and yield/query routines in a

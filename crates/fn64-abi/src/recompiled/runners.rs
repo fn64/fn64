@@ -2053,6 +2053,7 @@ pub(super) fn abi_host_shim_callable(shim: AbiHostShimV1) -> RecompFunc {
         AbiHostShimV1::OsCreateMesgQueue => os_create_mesg_queue,
         AbiHostShimV1::OsCreateThread => os_create_thread,
         AbiHostShimV1::OsEPiStartDma => os_epi_start_dma,
+        AbiHostShimV1::OsPiStartDma => os_pi_start_dma,
         AbiHostShimV1::OsGetThreadPri => os_get_thread_pri,
         AbiHostShimV1::OsRecvMesg => os_recv_mesg,
         AbiHostShimV1::OsSendMesg => os_send_mesg,
@@ -2091,10 +2092,10 @@ pub(super) fn abi_host_shim_writer_effects(shim: AbiHostShimV1) -> Vec<WriterCha
         ]
     };
     match shim {
-        // Programmed single-word IO commits through the same PI save-device
-        // path as a domain-2 DMA, so it carries the same channels as
-        // `osEPiStartDma` rather than the HostAbi-only default.
+        // PI DMA (`osEPiStartDma`, legacy `osPiStartDma`) and programmed
+        // single-word IO commit through the same PI device path.
         AbiHostShimV1::OsEPiStartDma
+        | AbiHostShimV1::OsPiStartDma
         | AbiHostShimV1::OsEPiWriteIo
         | AbiHostShimV1::OsEPiReadIo
         // The FlashRAM API commits to the same PI-backed save store, and

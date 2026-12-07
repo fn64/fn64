@@ -16,13 +16,13 @@
 //! Usage:
 //!     cargo run --release -p fn64-discover \
 //!         --example probe_host_bindings_per_symbol -- <rom.z64> [more.z64 ...]
+use fn64_discover::banks::{discover_boot_bank, BootBankDiscovery, BOOT_BANK};
+use fn64_discover::facts::{Fact, FactDb};
 use fn64_discover::host_bindings::{
-    HostBindingProbeOutcome, HostBindingSymbol, WM_BLOCK_RUNTIME_HOST_SYMBOLS,
+    discover_pi_start_dma_host_binding, probe_wm_block_runtime_host_bindings,
+    HostBindingDiscoveryError, HostBindingProbeOutcome, HostBindingSymbol, LEGACY_PI_HOST_SYMBOLS,
+    WM_BLOCK_RUNTIME_HOST_SYMBOLS,
 };
-
-const ROM_START: usize = 0x1000;
-const BOOT_BYTES: usize = 0x100000;
-const VA_START: u32 = 0x8000_0400;
 
 /// The nine roles the earlier published matrix scored, kept as a named subset
 /// so this probe's numbers stay comparable to the figures already on record.
@@ -45,6 +45,7 @@ fn symbol_name(symbol: HostBindingSymbol) -> &'static str {
         HostBindingSymbol::OsDriveRomInit => "osDriveRomInit",
         HostBindingSymbol::OsEPiStartDma => "osEPiStartDma",
         HostBindingSymbol::OsGetThreadPri => "osGetThreadPri",
+        HostBindingSymbol::OsPiStartDma => "osPiStartDma",
         HostBindingSymbol::OsRecvMesg => "osRecvMesg",
         HostBindingSymbol::OsSendMesg => "osSendMesg",
         HostBindingSymbol::OsSetEventMesg => "osSetEventMesg",
@@ -78,6 +79,8 @@ fn cell(outcome: &HostBindingProbeOutcome) -> String {
 
 struct ProbedRom {
     label: String,
+    va_start: u32,
+    pi: HostBindingProbeOutcome,
     outcomes: Vec<(HostBindingSymbol, HostBindingProbeOutcome)>,
 }
 
@@ -102,18 +105,46 @@ fn main() {
             println!("{label}\tNORMALIZE_FAILED");
             continue;
         };
-        if rom.bytes.len() < ROM_START + BOOT_BYTES {
-            println!("{label}\tROM_TOO_SMALL");
+        let mut facts = FactDb::new();
+        if let BootBankDiscovery::Open { reason } = discover_boot_bank(&rom, &mut facts) {
+            println!("{label}\tBOOT_BANK_OPEN\t{reason:?}");
             continue;
         }
-        let words = rom.bytes[ROM_START..ROM_START + BOOT_BYTES]
+        let mappings = facts.proven_rom_mappings();
+        let Some((rom_start, rom_end, va_start)) = mappings.iter().find_map(|fact| match fact {
+            Fact::RomMapping {
+                bank,
+                rom_start,
+                rom_end,
+                va_start,
+                ..
+            } if bank == BOOT_BANK => Some((*rom_start as usize, *rom_end as usize, *va_start)),
+            _ => None,
+        }) else {
+            println!("{label}\tBOOT_MAPPING_MISSING");
+            continue;
+        };
+        let words = rom.bytes[rom_start..rom_end]
             .chunks_exact(4)
             .map(|word| u32::from_be_bytes(word.try_into().expect("four bytes")))
             .collect::<Vec<_>>();
-        let outcomes = fn64_discover::host_bindings::probe_wm_block_runtime_host_bindings(
-            &words, VA_START,
-        );
-        probed.push(ProbedRom { label, outcomes });
+        let outcomes = probe_wm_block_runtime_host_bindings(&words, va_start);
+        let pi = match discover_pi_start_dma_host_binding(&words, va_start) {
+            Ok(Some(binding)) => HostBindingProbeOutcome::Resolved { vram: binding.vram },
+            Ok(None) => HostBindingProbeOutcome::Absent,
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. }) => {
+                HostBindingProbeOutcome::Ambiguous { candidates }
+            }
+            Err(error) => HostBindingProbeOutcome::Failed {
+                detail: format!("{error:?}"),
+            },
+        };
+        probed.push(ProbedRom {
+            label,
+            va_start,
+            pi,
+            outcomes,
+        });
     }
 
     if probed.is_empty() {
@@ -122,10 +153,15 @@ fn main() {
 
     // Per-ROM detail.
     for rom in &probed {
-        println!("== {} ==", rom.label);
+        println!("== {} (boot VA {:08x}) ==", rom.label, rom.va_start);
         for (symbol, outcome) in &rom.outcomes {
             println!("  {:<18} {}", symbol_name(*symbol), cell(outcome));
         }
+        println!(
+            "  {:<18} {} (optional)",
+            symbol_name(HostBindingSymbol::OsPiStartDma),
+            cell(&rom.pi)
+        );
         let all = WM_BLOCK_RUNTIME_HOST_SYMBOLS.len();
         let evaluated = rom
             .outcomes
@@ -158,18 +194,25 @@ fn main() {
     }
 
     // Matrix across ROMs.
-    println!("== matrix (1 = resolved, 0 = recognizer ran and did not resolve, - = not reached) ==");
+    println!(
+        "== matrix (1 = resolved, 0 = recognizer ran and did not resolve, - = not reached) =="
+    );
     print!("{:<18}", "symbol");
     for rom in &probed {
         print!(" | {:>14}", truncate(&rom.label, 14));
     }
     println!();
-    for symbol in WM_BLOCK_RUNTIME_HOST_SYMBOLS {
+    for symbol in WM_BLOCK_RUNTIME_HOST_SYMBOLS
+        .into_iter()
+        .chain(LEGACY_PI_HOST_SYMBOLS)
+    {
         print!("{:<18}", symbol_name(symbol));
         for rom in &probed {
             let mark = rom
                 .outcomes
                 .iter()
+                .map(|(symbol, outcome)| (*symbol, outcome))
+                .chain([(HostBindingSymbol::OsPiStartDma, &rom.pi)])
                 .find(|(candidate, _)| *candidate == symbol)
                 .map(|(_, outcome)| match outcome {
                     HostBindingProbeOutcome::Resolved { .. } => "1",

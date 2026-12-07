@@ -3,10 +3,11 @@
 //! discovery on a single unresolved role.
 
 use super::core::{
-    imm, is_addiu, jal_target, resolve_call_value, unique_match, CallValue,
-    HostBindingDiscoveryError, HostBindingSymbol, WM_BLOCK_RUNTIME_HOST_SYMBOLS,
+    unique_match, HostBindingDiscoveryError, HostBindingSymbol, WM_BLOCK_RUNTIME_HOST_SYMBOLS,
 };
-use super::io::is_si_device_busy;
+use super::io::{
+    discover_recv_mesg, is_si_device_busy, overlay_recv_call_chains, overlay_recv_targets,
+};
 use super::mesg::{is_create_mesg_queue, is_epi_start_dma, is_send_mesg, is_set_event_mesg};
 use super::sp_task::{
     extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
@@ -79,14 +80,11 @@ impl HostBindingProbeOutcome {
 /// point short-circuits, which makes it unable to answer "how many roles does
 /// this ROM resolve".
 ///
-/// Twelve of the fifteen roles are separable this way. The remaining three are
-/// genuinely derived from an earlier stage's output rather than matched
-/// standalone -- `osRecvMesg` is identified by a call chain through the
-/// resolved `osCreateMesgQueue` and `osEPiStartDma` addresses, and
-/// `osSpTaskStartGo`/`osSpTaskYield` are matched against helper addresses
-/// extracted from a resolved `osSpTaskLoad` body. When their prerequisite
-/// resolves they are evaluated for real; when it does not they are reported
-/// [`HostBindingProbeOutcome::NotReached`] rather than counted as absent.
+/// Thirteen roles run standalone. A resolved overlay chain, when available,
+/// cross-checks the structural `osRecvMesg` result. The remaining two roles,
+/// `osSpTaskStartGo` and `osSpTaskYield`, require helper addresses from
+/// `osSpTaskLoad` and report [`HostBindingProbeOutcome::NotReached`] when it
+/// cannot be resolved.
 ///
 /// The returned vector is symbol-sorted and always contains every one of
 /// [`WM_BLOCK_RUNTIME_HOST_SYMBOLS`].
@@ -160,15 +158,17 @@ pub fn probe_wm_block_runtime_host_bindings(
         ),
     };
 
-    // osRecvMesg is identified by the overlay call chain, which needs both the
-    // queue initializer and the DMA starter resolved first.
-    let recv = match (&create, &epi) {
+    let chains = match (&create, &epi) {
         (Outcome::Resolved { vram: create_vram }, Outcome::Resolved { vram: epi_vram }) => {
-            probe_overlay_recv_mesg(words, va_start, *create_vram, *epi_vram)
+            overlay_recv_call_chains(words, va_start, *create_vram, *epi_vram)
         }
-        _ => Outcome::NotReached {
-            needs: "osCreateMesgQueue + osEPiStartDma",
-        },
+        _ => Vec::new(),
+    };
+    let recv = match discover_recv_mesg(words, va_start, chains) {
+        Err(HostBindingDiscoveryError::NonUniqueOverlayCallChain { candidates }) => {
+            recv_probe_outcome(&overlay_recv_targets(&candidates))
+        }
+        result => Outcome::from_unique(result),
     };
 
     let mut outcomes = vec![
@@ -192,82 +192,21 @@ pub fn probe_wm_block_runtime_host_bindings(
     outcomes
 }
 
-/// The `osRecvMesg` half of the overlay call chain, factored out so the probe
-/// can run it once its two prerequisites are known. This mirrors the chain
-/// search in [`discover_overlay_loader_host_bindings`] exactly.
+/// Probe the legacy overlay-chain evidence for external reference validation.
 pub(super) fn probe_overlay_recv_mesg(
     words: &[u32],
     va_start: u32,
     create: u32,
     epi: u32,
 ) -> HostBindingProbeOutcome {
-    let mut chains = Vec::new();
-    for (create_call_index, &word) in words.iter().enumerate() {
-        let create_call_pc = va_start + create_call_index as u32 * 4;
-        if jal_target(word, create_call_pc) != Some(create) {
-            continue;
-        }
-        let search_end = (create_call_index + 128).min(words.len());
-        for epi_call_index in create_call_index + 1..search_end {
-            let epi_call_pc = va_start + epi_call_index as u32 * 4;
-            if jal_target(words[epi_call_index], epi_call_pc) != Some(epi) {
-                continue;
-            }
-            let recv_end = (epi_call_index + 12).min(words.len());
-            for recv_call_index in epi_call_index + 1..recv_end {
-                if recv_call_index + 1 >= words.len() {
-                    continue;
-                }
-                let recv_call_pc = va_start + recv_call_index as u32 * 4;
-                let Some(recv) = jal_target(words[recv_call_index], recv_call_pc) else {
-                    continue;
-                };
-                let lower = (create_call_index.saturating_sub(96)..=create_call_index)
-                    .rev()
-                    .find(|&candidate| {
-                        is_addiu(words[candidate], 29, 29, imm(words[candidate]))
-                            && imm(words[candidate]) < 0
-                    })
-                    .unwrap_or(create_call_index.saturating_sub(32));
-                let create_queue = resolve_call_value(words, lower, create_call_index, 4, 0);
-                let recv_queue = resolve_call_value(words, lower, recv_call_index, 4, 0);
-                let recv_output = resolve_call_value(words, lower, recv_call_index, 5, 0);
-                let recv_block = if is_addiu(words[recv_call_index + 1], 6, 0, 1) {
-                    CallValue::Constant(1)
-                } else {
-                    resolve_call_value(words, lower, recv_call_index, 6, 0)
-                };
-                if create_queue != CallValue::Unknown
-                    && create_queue == recv_queue
-                    && matches!(recv_output, CallValue::Stack(_))
-                    && recv_block == CallValue::Constant(1)
-                    || recv_call_index >= 2
-                        && is_addiu(
-                            words[recv_call_index - 2],
-                            4,
-                            29,
-                            imm(words[recv_call_index - 2]),
-                        )
-                        && is_addiu(
-                            words[recv_call_index - 1],
-                            5,
-                            29,
-                            imm(words[recv_call_index - 1]),
-                        )
-                        && recv_block == CallValue::Constant(1)
-                {
-                    chains.push((create_call_pc, epi_call_pc, recv));
-                }
-            }
-        }
-    }
-    chains.sort_unstable();
-    chains.dedup();
-    let mut recv_targets = chains.iter().map(|(_, _, recv)| *recv).collect::<Vec<_>>();
-    recv_targets.sort_unstable();
-    recv_targets.dedup();
-    match recv_targets.as_slice() {
-        [recv] => HostBindingProbeOutcome::Resolved { vram: *recv },
+    recv_probe_outcome(&overlay_recv_targets(&overlay_recv_call_chains(
+        words, va_start, create, epi,
+    )))
+}
+
+fn recv_probe_outcome(targets: &[u32]) -> HostBindingProbeOutcome {
+    match targets {
+        [vram] => HostBindingProbeOutcome::Resolved { vram: *vram },
         [] => HostBindingProbeOutcome::Absent,
         several => HostBindingProbeOutcome::Ambiguous {
             candidates: several.to_vec(),

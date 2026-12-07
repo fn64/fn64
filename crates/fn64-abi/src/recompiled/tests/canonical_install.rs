@@ -414,6 +414,31 @@ fn abi_issued_host_catalog_selects_callables_and_effects_privately() {
 }
 
 #[test]
+fn abi_issued_catalog_resolves_legacy_pi_dma_with_pi_writer_effects() {
+    let target_pc = 0x8000_8000;
+    let shim = AbiHostShimV1::OsPiStartDma;
+    let authority =
+        issue_abi_host_function_catalog_v1(vec![AbiHostShimBindingV1 { target_pc, shim }]).unwrap();
+    assert_eq!(
+        authority.evidence().bindings,
+        vec![AbiHostShimBindingEvidenceV1 {
+            target_pc,
+            shim,
+            writer_effects: vec![WriterChannel::PiDma, WriterChannel::HostAbi],
+        }]
+    );
+    let install = CatalogResolverInstallV1::new_with_abi_host_catalog(
+        install_test_program(BankId::new(0xca74), 0x44),
+        authority,
+        ProgramArtifactIdentity::new([0xd4; 32]),
+    );
+    assert!(std::ptr::fn_addr_eq(
+        install.resolve_host(target_pc).unwrap(),
+        os_pi_start_dma as RecompFunc,
+    ));
+}
+
+#[test]
 fn abi_issued_host_catalog_rejects_invalid_target_geometry() {
     assert!(matches!(
         issue_abi_host_function_catalog_v1(vec![AbiHostShimBindingV1 {
