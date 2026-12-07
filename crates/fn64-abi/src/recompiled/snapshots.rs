@@ -854,6 +854,30 @@ pub fn set_block_host_boundary_history_enabled(enabled: bool) {
     }
 }
 
+/// Enable or suppress cryptographic SHA-256 page-tree hashing and unbounded
+/// journal-entry retention on the canonical executable mutation guard.
+///
+/// Enabled by default (`true`), preserving complete cryptographic evidence for
+/// certification and validation runs. Disabling it for long-running interactive
+/// sessions keeps every undeclared-write baseline check and loud trap active
+/// while skipping per-commit SHA-256 Merkle hashing and unbounded `entries`
+/// growth; once suppressed, `canonical_executable_mutation_journal_evidence_snapshot`
+/// returns `None` rather than a silently incomplete journal.
+pub fn set_executable_mutation_journal_evidence_enabled(enabled: bool) {
+    EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED.with(|installed| installed.set(enabled));
+    if !enabled {
+        with_host(|host| {
+            if let Some(live) = host.canonical_recompiled_program.as_ref() {
+                if let Some(state) = live.mutation_state.as_ref() {
+                    let mut state = state.borrow_mut();
+                    state.entries.clear();
+                    state.evidence_omitted = true;
+                }
+            }
+        });
+    }
+}
+
 fn observe_block_host_boundary(
     phase: BlockHostBoundaryPhase,
     target: GuestPc,

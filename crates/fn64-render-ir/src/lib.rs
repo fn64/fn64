@@ -33,7 +33,7 @@ pub use command::{
 };
 pub use digest::{
     ContentDigest, EffectIdentity, FastContentDigest, GuestReadPlanIdentity, GuestReadSetIdentity,
-    JournalIdentity, RawStreamIdentity, RecordIdentity, WorkloadIdentity,
+    JournalIdentity, RawStreamIdentity, RecordIdentity, WorkloadIdentity, WriteContentDigest,
 };
 pub use error::ValidationError;
 pub use guest_read::{

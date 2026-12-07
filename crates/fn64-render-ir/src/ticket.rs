@@ -3,8 +3,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    journal::hash_region, ContentDigest, EffectIdentity, JournalIdentity, ResourceAccess,
-    ValidationError, WorkloadIdentity, WorkloadPacket,
+    journal::hash_region, ContentDigest, EffectIdentity, FastContentDigest, JournalIdentity,
+    ResourceAccess, ValidationError, WorkloadIdentity, WorkloadPacket, WriteContentDigest,
 };
 
 static NEXT_AUTHORITY_ID: AtomicU64 = AtomicU64::new(1);
@@ -238,15 +238,17 @@ impl SubmittedTicket {
 pub struct CompletedWrite {
     access: ResourceAccess,
     byte_count: u32,
-    content: ContentDigest,
+    content: WriteContentDigest,
 }
 
-/// Canonical identity for exact renderer-produced effect bytes.
+/// Canonical fast 128-bit identity (XXH3-128) for exact renderer-produced
+/// effect bytes across the runtime backend/guest-commit transport seam.
 ///
 /// Backends and guest-commit adapters share this domain so the same staged
-/// bytes cannot acquire backend-specific identities at the ownership seam.
-pub fn effect_content_digest(bytes: &[u8]) -> ContentDigest {
-    ContentDigest::hash(b"fn64.render.ir-effect-bytes.v1\0", &[bytes])
+/// bytes cannot acquire backend-specific identities at the ownership seam,
+/// without paying cryptographic SHA-256 on every live render-target write.
+pub fn effect_content_digest(bytes: &[u8]) -> FastContentDigest {
+    FastContentDigest::hash(b"fn64.render.ir-effect-bytes.v1\0", &[bytes])
 }
 
 impl CompletedWrite {
@@ -359,7 +361,7 @@ impl CompletedWrite {
     pub fn try_new(
         access: ResourceAccess,
         byte_count: u32,
-        content: ContentDigest,
+        content: impl Into<WriteContentDigest>,
     ) -> Result<Self, ValidationError> {
         if !access.mode().writes() {
             return Err(ValidationError::EffectForReadOnlyAccess);
@@ -374,7 +376,7 @@ impl CompletedWrite {
         Ok(Self {
             access,
             byte_count,
-            content,
+            content: content.into(),
         })
     }
 
@@ -394,7 +396,7 @@ impl CompletedWrite {
         self.byte_count
     }
 
-    pub const fn content(self) -> ContentDigest {
+    pub const fn content(self) -> WriteContentDigest {
         self.content
     }
 }
@@ -877,12 +879,23 @@ fn hash_effects(domain: &[u8], writes: &[CompletedWrite]) -> EffectIdentity {
     let mut hash = Sha256::new();
     hash.update(domain);
     hash.update((writes.len() as u32).to_be_bytes());
+    let mut header = [0u8; 6];
     for effect in writes {
-        hash.update(effect.access.operation().get().to_be_bytes());
-        hash.update([effect.access.mode().tag(), effect.access.purpose().tag()]);
+        header[0..4].copy_from_slice(&effect.access.operation().get().to_be_bytes());
+        header[4] = effect.access.mode().tag();
+        header[5] = effect.access.purpose().tag();
+        hash.update(header);
         hash_region(&mut hash, effect.access.region());
         hash.update(effect.byte_count.to_be_bytes());
-        hash.update(effect.content.as_ref());
+        match effect.content {
+            WriteContentDigest::Sha256(digest) => hash.update(digest.as_ref()),
+            WriteContentDigest::FastXxh3(digest) => {
+                let mut buf = [0u8; 20];
+                buf[0..4].copy_from_slice(b"xxh3");
+                buf[4..20].copy_from_slice(&digest.as_bytes());
+                hash.update(buf);
+            }
+        }
     }
     EffectIdentity::new(ContentDigest::from_bytes(hash.finalize().into()))
 }

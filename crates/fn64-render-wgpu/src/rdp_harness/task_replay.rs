@@ -230,7 +230,15 @@ pub(super) fn replay_fresh(recipe: &StructuralTaskRecipe) -> TaskReplayReceipt {
                     _ => unreachable!("validated guest write names RDRAM"),
                 })
                 .collect(),
-            write_contents: writes.iter().map(|write| write.content()).collect(),
+            // Cold test receipt keeps stable SHA-256 per-write digests computed
+            // over the already-verified payloads, matching commit eaacbe69's
+            // hot-XXH3 / cold-SHA-256 split.
+            write_contents: payloads
+                .iter()
+                .map(|payload| {
+                    ContentDigest::hash(b"fn64.render.ir-effect-bytes.v1\0", &[payload.as_ref()])
+                })
+                .collect(),
             payload_sha256: sha256(payloads.iter().flat_map(|payload| payload.iter().copied())),
             tmem_generation: backend.physical_tmem().generation(),
             tmem_sha256: sha256(

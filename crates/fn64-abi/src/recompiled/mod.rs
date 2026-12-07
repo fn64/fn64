@@ -87,6 +87,7 @@ thread_local! {
         Cell::new(None)
     };
     static BLOCK_HOST_BOUNDARY_HISTORY_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED: Cell<bool> = const { Cell::new(true) };
     static CPU_INSTRUCTION_STORE_TRACE: RefCell<Option<CpuInstructionStoreTraceV1>> = const {
         RefCell::new(None)
     };
@@ -772,7 +773,14 @@ impl WatchedExecutableBytesV1 {
     /// Returns the buffer it replaced so the caller can recycle it.
     #[must_use]
     fn set_expected(&mut self, bytes: Vec<u8>) -> Vec<u8> {
-        self.refresh_page_digests(&bytes);
+        self.set_expected_with_digests(bytes, true)
+    }
+
+    #[must_use]
+    fn set_expected_with_digests(&mut self, bytes: Vec<u8>, refresh_digests: bool) -> Vec<u8> {
+        if refresh_digests {
+            self.refresh_page_digests(&bytes);
+        }
         self.expected_storage_order.clear();
         self.expected_storage_order.extend_from_slice(&bytes);
         // Mirror `RdramView::copy_logical_bytes`' mapping exactly: only the
@@ -996,6 +1004,7 @@ impl WatchedExecutableBytesV1 {
         &mut self,
         view: &fn64_runtime::RdramView<'_>,
         changed: &[(u32, u32)],
+        refresh_digests: bool,
     ) {
         if changed.is_empty() {
             return;
@@ -1041,7 +1050,9 @@ impl WatchedExecutableBytesV1 {
                 word.reverse();
             }
         }
-        self.refresh_page_digests_over(changed);
+        if refresh_digests {
+            self.refresh_page_digests_over(changed);
+        }
     }
 
     /// Rehash exactly the pages the changed ranges touch.
@@ -1407,6 +1418,11 @@ struct CanonicalExecutableMutationStateV1 {
     sealed: bool,
     expected_sha256: Option<[u8; 32]>,
     entries: Vec<ExecutableMutationBatchEvidenceV1>,
+    /// True once any commit ran with cryptographic mutation-journal evidence
+    /// disabled (`set_executable_mutation_journal_evidence_enabled(false)`).
+    /// Prevents `mutation_evidence_snapshot` from returning an incomplete or
+    /// stale cryptographic journal.
+    evidence_omitted: bool,
     journal_root_sha256: [u8; 32],
     next_sequence: u64,
     next_transaction_id: u64,

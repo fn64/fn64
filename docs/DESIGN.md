@@ -106,9 +106,12 @@ dispatch. Its only admitted packet is one synthetic 2x2 RGBA fill with an exact
 journal-declared color-framebuffer effect. Its journal is exactly ordered as
 operation-zero command read then operation-one framebuffer write; additional,
 reordered, or renumbered accesses are not part of this fixture. Render-IR owns
-the canonical effect-byte digest used by both the pre-existing M1.2 guest
-staging adapter and wgpu, so identical bytes cannot acquire backend-specific
-receipt identities. The backend exclusively borrows its prewarmed headless
+the canonical effect-byte digest (`WriteContentDigest::FastXxh3`, xxh3-128 for
+runtime renderer-to-guest byte transport; cryptographic SHA-256 `ContentDigest`
+is retained at conformance wire and frozen-TMEM boundaries) used by both the
+pre-existing M1.2 guest staging adapter and wgpu, so identical bytes cannot
+acquire backend-specific receipt identities. The backend exclusively borrows its
+prewarmed headless
 device while one move-only `SubmittedTicket` is in flight, binds that semantic
 identity to wgpu's opaque `SubmissionIndex`, and retains its paired
 `BackendCompletionAuthority`. It issues a receipt only after the exact indexed

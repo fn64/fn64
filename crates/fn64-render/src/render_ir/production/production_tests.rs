@@ -1829,7 +1829,7 @@ fn render_target_write_fixture(
     queue: SubmissionQueue,
     mut backend_authority: BackendCompletionAuthority,
     guest: GuestCommitAuthority,
-    content: fn64_render_ir::ContentDigest,
+    content: impl Into<fn64_render_ir::WriteContentDigest>,
 ) -> (
     SubmissionQueue,
     BackendCompletionAuthority,
@@ -2169,7 +2169,7 @@ fn three_row_render_target_write_fixture(
     queue: SubmissionQueue,
     mut backend_authority: BackendCompletionAuthority,
     guest: GuestCommitAuthority,
-    contents: [fn64_render_ir::ContentDigest; 3],
+    contents: [fn64_render_ir::FastContentDigest; 3],
 ) -> (
     SubmissionQueue,
     BackendCompletionAuthority,
@@ -2273,7 +2273,7 @@ fn three_row_render_target_write_fixture(
     (queue, backend_authority, guest, prepared, row_accesses)
 }
 
-fn three_row_contents() -> [fn64_render_ir::ContentDigest; 3] {
+fn three_row_contents() -> [fn64_render_ir::FastContentDigest; 3] {
     [
         fn64_render_ir::effect_content_digest(&[0xa0; 16]),
         fn64_render_ir::effect_content_digest(&[0xa1; 16]),
@@ -2283,7 +2283,7 @@ fn three_row_contents() -> [fn64_render_ir::ContentDigest; 3] {
 
 fn three_row_writes(
     accesses: [ResourceAccess; 3],
-    contents: [fn64_render_ir::ContentDigest; 3],
+    contents: [fn64_render_ir::FastContentDigest; 3],
 ) -> Vec<CompletedWrite> {
     (0..3)
         .map(|row| {

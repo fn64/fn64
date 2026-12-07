@@ -81,6 +81,7 @@ pub(super) fn set_block_program(program: LiveBlockProgram, rdram_len: usize) {
     BLOCK_HOST_BOUNDARIES.with(|boundaries| boundaries.borrow_mut().clear());
     BLOCK_HOST_BOUNDARY_HISTORY_LIMIT.with(|limit| limit.set(None));
     BLOCK_HOST_BOUNDARY_HISTORY_ENABLED.with(|enabled| enabled.set(true));
+    EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED.with(|enabled| enabled.set(true));
     FUNCTION_LANE_ARTIFACT_IDENTITY.with(|installed| installed.set(None));
     FUNCTION_LANE_ENTRY_OBSERVATION_SCHEMA.with(|installed| installed.set(None));
     fn64_cpu_runtime::set_function_entry_observer(None);
@@ -141,6 +142,7 @@ fn set_catalog_program_parts(
     BLOCK_HOST_BOUNDARIES.with(|boundaries| boundaries.borrow_mut().clear());
     BLOCK_HOST_BOUNDARY_HISTORY_LIMIT.with(|limit| limit.set(None));
     BLOCK_HOST_BOUNDARY_HISTORY_ENABLED.with(|enabled| enabled.set(true));
+    EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED.with(|enabled| enabled.set(true));
     FUNCTION_LANE_ARTIFACT_IDENTITY.with(|installed| installed.set(None));
     FUNCTION_LANE_ENTRY_OBSERVATION_SCHEMA.with(|installed| installed.set(None));
     fn64_cpu_runtime::set_function_entry_observer(None);

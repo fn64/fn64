@@ -29,6 +29,76 @@ impl fmt::Debug for FastContentDigest {
     }
 }
 
+/// Content identity carried by one [`crate::CompletedWrite`].
+///
+/// Cryptographic SHA-256 [`ContentDigest`] is kept at wire/conformance and
+/// frozen-TMEM boundaries; runtime renderer-to-guest transport equality uses
+/// [`FastContentDigest`] (XXH3-128), matching [`crate::CapturedGuestRead`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum WriteContentDigest {
+    Sha256(ContentDigest),
+    FastXxh3(FastContentDigest),
+}
+
+impl WriteContentDigest {
+    /// Returns the underlying SHA-256 digest when this identity is SHA-256.
+    pub const fn as_sha256(self) -> Option<ContentDigest> {
+        match self {
+            Self::Sha256(digest) => Some(digest),
+            Self::FastXxh3(_) => None,
+        }
+    }
+
+    /// Appends canonical, domain-separated bytes for this digest into `out`.
+    /// SHA-256 variants append their raw 32 bytes (preserving existing wire
+    /// encodings); XXH3-128 variants append a distinct domain prefix + 16 bytes.
+    pub fn extend_canonical_bytes(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Sha256(digest) => out.extend_from_slice(digest.as_ref()),
+            Self::FastXxh3(digest) => {
+                out.extend_from_slice(b"xxh3");
+                out.extend_from_slice(&digest.as_bytes());
+            }
+        }
+    }
+}
+
+impl From<ContentDigest> for WriteContentDigest {
+    fn from(digest: ContentDigest) -> Self {
+        Self::Sha256(digest)
+    }
+}
+
+impl From<FastContentDigest> for WriteContentDigest {
+    fn from(digest: FastContentDigest) -> Self {
+        Self::FastXxh3(digest)
+    }
+}
+
+impl PartialEq<ContentDigest> for WriteContentDigest {
+    fn eq(&self, other: &ContentDigest) -> bool {
+        matches!(self, Self::Sha256(digest) if digest == other)
+    }
+}
+
+impl PartialEq<WriteContentDigest> for ContentDigest {
+    fn eq(&self, other: &WriteContentDigest) -> bool {
+        matches!(other, WriteContentDigest::Sha256(digest) if digest == self)
+    }
+}
+
+impl PartialEq<FastContentDigest> for WriteContentDigest {
+    fn eq(&self, other: &FastContentDigest) -> bool {
+        matches!(self, Self::FastXxh3(digest) if digest == other)
+    }
+}
+
+impl PartialEq<WriteContentDigest> for FastContentDigest {
+    fn eq(&self, other: &WriteContentDigest) -> bool {
+        matches!(other, WriteContentDigest::FastXxh3(digest) if digest == self)
+    }
+}
+
 /// One SHA-256 content digest at a semantic boundary.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ContentDigest([u8; 32]);

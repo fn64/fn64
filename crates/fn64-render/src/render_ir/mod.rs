@@ -172,9 +172,9 @@ fn preflight_raw_dpc_capture_impl(
     Ok(IrRawDpcPacketPreflight { packet })
 }
 
-/// Shared content identity for bytes produced by a renderer and rechecked by
-/// the guest-memory owner before copyback.
-pub fn ir_effect_content_digest(bytes: &[u8]) -> ContentDigest {
+/// Shared fast 128-bit content identity (XXH3-128) for bytes produced by a
+/// renderer and rechecked by the guest-memory owner before copyback.
+pub fn ir_effect_content_digest(bytes: &[u8]) -> fn64_render_ir::FastContentDigest {
     fn64_render_ir::effect_content_digest(bytes)
 }
 

@@ -1889,3 +1889,67 @@ fn start_timed_pi_dma_drains_attributed_executable_writes_immediately() {
         "start_timed_pi_dma must drain attributed executable writes before returning"
     );
 }
+
+#[test]
+fn disabling_mutation_journal_evidence_keeps_undeclared_write_guard_and_skips_sha256_entries() {
+    let mut storage = vec![0u8; 0x200];
+    let mut state = CanonicalExecutableMutationStateV1::new(&[(0x100, 0x140)]);
+    {
+        let view = fn64_runtime::RdramView::from_storage(&storage);
+        state.seal_with(|physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical)));
+    }
+    let tree_before = state.watched[0].expected_page_tree.clone();
+
+    set_executable_mutation_journal_evidence_enabled(false);
+    // Declared write advances the baseline mirror without growing `entries` or
+    // recomputing SHA-256 page digests.
+    for offset in 0x108u32..0x10cu32 {
+        storage[(offset ^ 3) as usize] = (offset as u8).wrapping_add(1);
+    }
+    let view = fn64_runtime::RdramView::from_storage(&storage);
+    let changed = state
+        .changed_ranges_from_view(&view)
+        .expect("watched range is mapped");
+    assert_eq!(changed, vec![(0x108, 0x10c)]);
+    state.commit_from_view(
+        &view,
+        changed,
+        vec![GuestWriteEvent::Range {
+            channel: WriterChannel::CpuInstructionStore,
+            physical_offset: 0x108,
+            len: 4,
+        }],
+        vec![],
+    );
+    assert!(
+        state.matches_view(&view),
+        "baseline mirror must still advance so subsequent clean boundaries pass"
+    );
+    assert!(
+        state.entries.is_empty(),
+        "disabled journal evidence must not accumulate unbounded entries"
+    );
+    assert!(
+        state.evidence_omitted,
+        "omitted evidence must be marked so snapshot export refuses to return a partial journal"
+    );
+    assert_eq!(
+        state.watched[0].expected_page_tree, tree_before,
+        "disabled journal evidence must skip SHA-256 page-tree rehashing"
+    );
+
+    // An undeclared write must STILL trap loudly even with evidence disabled.
+    storage[(0x110 ^ 3) as usize] ^= 0xff;
+    let undeclared_view = fn64_runtime::RdramView::from_storage(&storage);
+    let undeclared_changed = state
+        .changed_ranges_from_view(&undeclared_view)
+        .expect("watched range is mapped");
+    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.commit_from_view(&undeclared_view, undeclared_changed, vec![], vec![]);
+    }));
+    set_executable_mutation_journal_evidence_enabled(true);
+    assert!(
+        panic_result.is_err(),
+        "undeclared executable write must still panic loudly when journal evidence is disabled"
+    );
+}

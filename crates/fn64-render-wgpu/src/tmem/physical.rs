@@ -2544,7 +2544,7 @@ fn proposal_identity(
     for effect in effects {
         effect_projection.extend_from_slice(&effect.access().operation().get().to_be_bytes());
         effect_projection.extend_from_slice(&effect.byte_count().to_be_bytes());
-        effect_projection.extend_from_slice(effect.content().as_ref());
+        effect.content().extend_canonical_bytes(&mut effect_projection);
     }
     ContentDigest::hash(
         PROPOSAL_DOMAIN,

@@ -163,6 +163,7 @@ impl CanonicalExecutableMutationStateV1 {
             sealed: false,
             expected_sha256: None,
             entries: Vec::new(),
+            evidence_omitted: false,
             journal_root_sha256: [0; 32],
             next_sequence: 0,
             next_transaction_id: 0,
@@ -956,12 +957,18 @@ impl CanonicalExecutableMutationStateV1 {
         if !self.sealed || changed.is_empty() {
             return;
         }
+        let record_evidence =
+            !self.evidence_omitted && EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED.with(Cell::get);
         self.pending_changed = changed;
-        self.adopt_changed_from_view(view);
+        self.adopt_changed_from_view(view, record_evidence);
         self.pending_changed.clear();
-        // AFTER the baseline update: the incremental root reads the page
-        // digests `apply_changed_from_view` just refreshed.
-        self.expected_sha256 = Some(self.digest_expected());
+        if record_evidence {
+            // AFTER the baseline update: the incremental root reads the page
+            // digests `apply_changed_from_view` just refreshed.
+            self.expected_sha256 = Some(self.digest_expected());
+        } else {
+            self.evidence_omitted = true;
+        }
     }
 
     pub(super) fn commit_snapshot(
@@ -976,16 +983,21 @@ impl CanonicalExecutableMutationStateV1 {
             "canonical executable mutation state is not sealed"
         );
         let changed = self.current_changed_ranges(&snapshot);
-        self.commit_changed(changed, events, invalidated_generations, |state| {
-            let mut recycled = state.recycled.borrow_mut();
-            let watched_len = state.watched.len();
-            for (range, bytes) in state.watched.iter_mut().zip(snapshot) {
-                let retired = range.set_expected(bytes);
-                if recycled.len() < watched_len {
-                    recycled.push(retired);
+        self.commit_changed(
+            changed,
+            events,
+            invalidated_generations,
+            |state, record_evidence| {
+                let mut recycled = state.recycled.borrow_mut();
+                let watched_len = state.watched.len();
+                for (range, bytes) in state.watched.iter_mut().zip(snapshot) {
+                    let retired = range.set_expected_with_digests(bytes, record_evidence);
+                    if recycled.len() < watched_len {
+                        recycled.push(retired);
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     /// Commit a change set whose bytes are already in live RDRAM.
@@ -1013,8 +1025,8 @@ impl CanonicalExecutableMutationStateV1 {
             self.sealed,
             "canonical executable mutation state is not sealed"
         );
-        self.commit_changed(changed, events, invalidated_generations, |state| {
-            state.adopt_changed_from_view(view);
+        self.commit_changed(changed, events, invalidated_generations, |state, record_evidence| {
+            state.adopt_changed_from_view(view, record_evidence);
         });
     }
 
@@ -1023,7 +1035,11 @@ impl CanonicalExecutableMutationStateV1 {
     /// Split out so both commit forms hand `commit_changed` a closure of the
     /// same shape. The changed list is partitioned by watched range here rather
     /// than carried per range, because the journal entry needs it flat.
-    fn adopt_changed_from_view(&mut self, view: &fn64_runtime::RdramView<'_>) {
+    fn adopt_changed_from_view(
+        &mut self,
+        view: &fn64_runtime::RdramView<'_>,
+        refresh_digests: bool,
+    ) {
         let changed = std::mem::take(&mut self.pending_changed);
         let mut cursor = 0;
         for range in &mut self.watched {
@@ -1031,7 +1047,7 @@ impl CanonicalExecutableMutationStateV1 {
             while cursor < changed.len() && changed[cursor].0 < range.physical_end {
                 cursor += 1;
             }
-            range.apply_changed_from_view(view, &changed[first..cursor]);
+            range.apply_changed_from_view(view, &changed[first..cursor], refresh_digests);
         }
         debug_assert_eq!(cursor, changed.len());
         self.pending_changed = changed;
@@ -1042,7 +1058,7 @@ impl CanonicalExecutableMutationStateV1 {
         changed: Vec<(u32, u32)>,
         events: Vec<GuestWriteEvent>,
         mut invalidated_generations: Vec<GenerationId>,
-        adopt: impl FnOnce(&mut Self),
+        adopt: impl FnOnce(&mut Self, bool),
     ) {
         let declarations = self.clipped_declarations(&events);
         if let Some((physical_start, physical_end)) =
@@ -1104,9 +1120,20 @@ impl CanonicalExecutableMutationStateV1 {
         // `current_changed_ranges` comparison and the
         // `first_uncovered_changed_range` guard -- has already run and
         // panicked if it was going to, and `changed` is already materialized.
+        let record_evidence =
+            !self.evidence_omitted && EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED.with(Cell::get);
         self.pending_changed = changed;
-        adopt(self);
+        adopt(self, record_evidence);
         let changed = std::mem::take(&mut self.pending_changed);
+        let sequence = self.next_sequence;
+        self.next_sequence = self
+            .next_sequence
+            .checked_add(1)
+            .expect("canonical executable mutation sequence overflow");
+        if !record_evidence {
+            self.evidence_omitted = true;
+            return;
+        }
         let after_sha256 = if changed.is_empty() {
             before_sha256
         } else {
@@ -1114,11 +1141,6 @@ impl CanonicalExecutableMutationStateV1 {
         };
         invalidated_generations.sort_unstable();
         invalidated_generations.dedup();
-        let sequence = self.next_sequence;
-        self.next_sequence = self
-            .next_sequence
-            .checked_add(1)
-            .expect("canonical executable mutation sequence overflow");
         let mut entry = ExecutableMutationBatchEvidenceV1 {
             sequence,
             declared_writes: declarations,
@@ -2871,9 +2893,10 @@ impl CanonicalLiveBlockProgramV1 {
     pub(super) fn mutation_evidence_snapshot(
         &self,
     ) -> Option<CanonicalExecutableMutationJournalEvidenceV1> {
-        self.mutation_state
-            .as_ref()
-            .map(|state| state.borrow().evidence_snapshot())
+        self.mutation_state.as_ref().and_then(|state| {
+            let state = state.borrow();
+            (!state.evidence_omitted).then(|| state.evidence_snapshot())
+        })
     }
 
     pub(super) fn generation_evidence_snapshot(&self) -> Option<BackedGenerationCatalogEvidenceV1> {
@@ -2935,34 +2958,5 @@ pub(super) fn resident_backing_intersects_catalog(
     physical_start: u32,
     physical_end: u32,
 ) -> bool {
-    let backings = catalog.backings();
-    let generations = catalog.generations();
-    catalog.active_generations().into_iter().any(|generation| {
-        // `map_or(true, ..)`, not `is_ok_and`, in BOTH lookups. A missing
-        // backing or a missing generation means the catalog disagrees with its
-        // own lists -- a construction invariant enforced over in
-        // `fn64-cpu-runtime`, a different crate from this caller. `is_ok_and`
-        // answers "not resident" there, the PERMISSIVE direction: a false
-        // negative lets the write skip its block boundary and stale translated
-        // code executes. Every other unanswerable case in this predicate
-        // resolves to "resident" (`unwrap_or(true)` in `snapshots.rs`); these
-        // match.
-        let Ok(backing_index) =
-            backings.binary_search_by_key(&generation, |backing| backing.generation())
-        else {
-            return true;
-        };
-        let Ok(generation_index) =
-            generations.binary_search_by_key(&generation, |generation| generation.id())
-        else {
-            return true;
-        };
-        let generation = &generations[generation_index];
-        backings[backing_index].digested_image_intersects(
-            generation.image_start(),
-            generation.image_end(),
-            physical_start,
-            physical_end,
-        )
-    })
+    catalog.any_active_digested_image_intersects(physical_start, physical_end)
 }
