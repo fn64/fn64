@@ -59,6 +59,20 @@ pub const WIDESCREEN_CAMERA_SETTINGS: &[SettingDecl] = &[SettingDecl {
     default: SettingDefault::Enum("original"),
 }];
 
+const CONTROLLER_PAK_SETTING: SettingDecl = SettingDecl {
+    key: "controller-pak",
+    label: "Controller Pak",
+    description: "Equip controller port 1 with a persistent Controller Pak.",
+    scope: SettingScope::Simulation,
+    requires_restart: true,
+    kind: SettingKind::Bool,
+    default: SettingDefault::Bool(false),
+};
+
+const STANDARD_TITLE_SETTINGS: &[SettingDecl] = &[CONTROLLER_PAK_SETTING];
+const WIDESCREEN_TITLE_SETTINGS: &[SettingDecl] =
+    &[WIDESCREEN_CAMERA_SETTINGS[0], CONTROLLER_PAK_SETTING];
+
 /// Standalone single-title plugin backed by the build-time compiled
 /// [`TitleManifest`].
 pub struct LinkedTitlePlugin {
@@ -83,9 +97,9 @@ impl TitlePlugin for LinkedTitlePlugin {
 
     fn settings(&self) -> &'static [SettingDecl] {
         if self.manifest.video_profile_id.is_some() {
-            WIDESCREEN_CAMERA_SETTINGS
+            WIDESCREEN_TITLE_SETTINGS
         } else {
-            &[]
+            STANDARD_TITLE_SETTINGS
         }
     }
 
@@ -107,6 +121,36 @@ impl TitlePlugin for LinkedTitlePlugin {
                 ),
             }
         }
+    }
+}
+
+/// Optional aligned guest BSS address in `[game."<sha256>".settings]`.
+/// Flash titles only need it when their guest calls `osFlashInit`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FlashHandleVram(u32);
+
+impl FlashHandleVram {
+    pub fn take_from(settings: &mut BTreeMap<String, toml::Value>) -> Option<Self> {
+        settings.remove("flash-handle-vram").map(|value| {
+            let address = value
+                .as_integer()
+                .and_then(|value| u32::try_from(value).ok())
+                .expect("fn64: flash-handle-vram must be a 32-bit integer address");
+            assert!(
+                (0x8000_0000..0xC000_0000).contains(&address) && address.is_multiple_of(4),
+                "fn64: flash-handle-vram must be an aligned KSEG0/KSEG1 address"
+            );
+            Self(address)
+        })
+    }
+
+    pub fn register(self, save_chip: CartridgeSaveChip) {
+        assert_eq!(
+            save_chip,
+            CartridgeSaveChip::FlashRam,
+            "fn64: flash-handle-vram requires a FlashRAM cartridge save declaration"
+        );
+        fn64_abi::set_flash_handle_vram(self.0);
     }
 }
 
@@ -247,9 +291,7 @@ impl TitleSettingsState {
                 )
             });
         self.store.set(decl, value.clone()).unwrap_or_else(|err| {
-            panic!(
-                "fn64: TitleSettingsState rejected value for `{key}`: {err}"
-            )
+            panic!("fn64: TitleSettingsState rejected value for `{key}`: {err}")
         });
         self.plugin.on_setting_changed(key, &value);
         if key == "camera" {
@@ -269,25 +311,28 @@ impl TitleSettingsState {
                 key,
                 &value,
             ) {
-                eprintln!(
-                    "[fn64-shell] failed to save title setting `{key}` to fn64.toml: {err}"
-                );
+                eprintln!("[fn64-shell] failed to save title setting `{key}` to fn64.toml: {err}");
             }
         }
     }
 
     /// Mechanical SHA-256 simulation settings digest for netplay/replay handshakes.
     pub fn simulation_digest(&self) -> [u8; 32] {
-        simulation_digest(self.plugin.as_ref(), &self.store)
+        let mut active = self.store.clone();
+        for decl in self.plugin.settings() {
+            if let Some(boot) = self.boot_values.get(decl.key) {
+                active
+                    .set(decl, boot.clone())
+                    .expect("validated boot value");
+            }
+        }
+        simulation_digest(self.plugin.as_ref(), &active)
     }
 }
 
 /// Install a save backing store into `fn64-abi` using the exact hardware
 /// [`CartridgeSaveChip`] declared by the title's [`TitleManifest`].
-pub fn install_save_for_chip(
-    save_chip: CartridgeSaveChip,
-    storage: Option<Box<dyn SaveStorage>>,
-) {
+pub fn install_save_for_chip(save_chip: CartridgeSaveChip, storage: Option<Box<dyn SaveStorage>>) {
     match save_chip {
         CartridgeSaveChip::None => {
             assert!(
@@ -328,6 +373,46 @@ mod tests {
     use super::*;
     use fn64_boot_harness::{AcceptedRomInput, RomTransform, TvType};
 
+    #[test]
+    fn controller_pak_setting_changes_the_linked_title_simulation_digest() {
+        let mut raw: BTreeMap<String, toml::Value> =
+            toml::from_str("controller-pak = true\nflash-handle-vram = 0x80001200").unwrap();
+        assert_eq!(
+            FlashHandleVram::take_from(&mut raw),
+            Some(FlashHandleVram(0x8000_1200))
+        );
+        assert_eq!(FlashHandleVram::take_from(&mut raw), None);
+        let active = TitleSettingsState::new(
+            Box::new(LinkedTitlePlugin::new(&TEST_MANIFEST_PLAIN)),
+            Some(&raw),
+            SHA_TEST.to_owned(),
+        );
+        let mut default = TitleSettingsState::new(
+            Box::new(LinkedTitlePlugin::new(&TEST_MANIFEST_PLAIN)),
+            None,
+            SHA_TEST.to_owned(),
+        );
+        assert_eq!(
+            active.effective("controller-pak"),
+            Some(SettingValue::Bool(true))
+        );
+        assert_eq!(
+            default.effective("controller-pak"),
+            Some(SettingValue::Bool(false))
+        );
+        assert_ne!(active.simulation_digest(), default.simulation_digest());
+
+        let boot_digest = default.simulation_digest();
+        default.set_and_apply(
+            "controller-pak",
+            SettingValue::Bool(true),
+            &mut crate::video_config::VideoConfig::default(),
+            false,
+        );
+        assert!(default.restart_pending());
+        assert_eq!(default.simulation_digest(), boot_digest);
+    }
+
     const SHA_TEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     static TEST_INPUTS: [AcceptedRomInput; 1] = [AcceptedRomInput {
         normalized_sha256: SHA_TEST,
@@ -353,7 +438,7 @@ mod tests {
     #[test]
     fn linked_plugin_exposes_widescreen_simulation_setting_and_mechanical_digest() {
         let wide_plugin = LinkedTitlePlugin::new(&TEST_MANIFEST_WITH_WIDE);
-        assert_eq!(wide_plugin.settings().len(), 1);
+        assert_eq!(wide_plugin.settings().len(), 2);
         assert_eq!(wide_plugin.settings()[0].scope, SettingScope::Simulation);
 
         let mut store = SettingStore::new();
@@ -368,8 +453,11 @@ mod tests {
         assert_ne!(d_orig, d_wide);
 
         let plain_plugin = LinkedTitlePlugin::new(&TEST_MANIFEST_PLAIN);
-        assert!(plain_plugin.settings().is_empty());
-        assert_ne!(simulation_digest(&plain_plugin, &SettingStore::new()), d_orig);
+        assert_eq!(plain_plugin.settings(), STANDARD_TITLE_SETTINGS);
+        assert_ne!(
+            simulation_digest(&plain_plugin, &SettingStore::new()),
+            d_orig
+        );
     }
 
     #[test]
@@ -383,7 +471,10 @@ mod tests {
     #[test]
     fn load_validated_title_settings_accepts_declared_values_and_rejects_unknown_keys() {
         let mut raw = BTreeMap::new();
-        raw.insert("camera".to_owned(), toml::Value::String("widescreen".into()));
+        raw.insert(
+            "camera".to_owned(),
+            toml::Value::String("widescreen".into()),
+        );
         let store = load_validated_title_settings(WIDESCREEN_CAMERA_SETTINGS, &raw);
         assert_eq!(
             store.effective(&WIDESCREEN_CAMERA_SETTINGS[0]),

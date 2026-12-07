@@ -113,12 +113,29 @@ typed motor latch with `osMotor*`. The parser distinguishes 4K and 16K EEPROM
 identities, reports the documented absent-device responses, and traps
 malformed shapes or checksums with protocol context.
 
-Release evidence separately records typed successful save operations at the
+In the linked shell, `controller-pak = true` under
+`[game."<sha256>".settings]` equips port 1 with a Controller Pak after relaunch.
+The setting contributes to the active simulation digest. Physical images live
+at `<profile-saves>/<sha256>.p1.mpk`. The shell takes an exclusive writer lock
+and atomically replaces the image after a guest pump with dirty PFS or Joybus
+writes, with a final flush at exit. A process killed during a pump can lose
+that pump's unflushed changes. Field capture uses a fresh in-memory image.
+When a checksum-valid Pak ID is available, a valid copy must agree with the
+image's bank count for the shell to mount it.
+
+The same settings table accepts `flash-handle-vram` as an optional, aligned
+32-bit KSEG0 or KSEG1 guest BSS address for FlashRAM titles. Title boot can
+proceed without the key. A guest call to `osFlashInit` requires the registered
+address and validates it against RDRAM and the full cartridge handle span.
+
+Release evidence separately records typed committed save operations at the
 authoritative storage boundary: raw and high-level EEPROM reads plus matured
 programming commits, completed 32-KiB domain-2 SRAM DMA, FlashRAM read/write/
 erase, and high-level or raw Controller Pak data read/write. It does not count
-probes, rejected requests, Flash staging, a pending EEPROM write, or Controller
-Pak upper-half reads and bank-latch writes. EEPROM events are owned by PiDma,
+probes, requests that return before touching storage, Flash staging, pending
+programs or erases, or Controller Pak upper-half reads and bank-latch writes.
+A Flash program that returns an error after clearing bits still records the
+commit. EEPROM events are owned by PiDma,
 where both Joybus paths converge; raw Controller Pak events are emitted only
 after a lower-half block operation succeeds against the typed Pak image.
 Timed SRAM events are likewise recorded by PiDma at the exact PI commit cycle,
@@ -291,24 +308,24 @@ Live headline: **116/116 canonical shims are exported** — 116 implemented, 0 p
 | SI/controller | `osContStartQuery_recomp` | **implemented** | `crates/fn64-abi/src/si/mod.rs:1386` |
 | SI/controller | `osContGetQuery_recomp` | **implemented** | `crates/fn64-abi/src/si/mod.rs:1103` |
 | SI/controller | `osContSetCh_recomp` | **implemented** | `crates/fn64-abi/src/si/mod.rs:1368` |
-| EEPROM | `osEepromProbe_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:221` |
-| EEPROM | `osEepromWrite_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:367` |
-| EEPROM | `osEepromLongWrite_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:398` |
-| EEPROM | `osEepromRead_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:353` |
-| EEPROM | `osEepromLongRead_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:383` |
-| Flash | `osFlashInit_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:459` |
-| Flash | `osFlashReadStatus_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:500` |
-| Flash | `osFlashReadId_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:518` |
-| Flash | `osFlashClearStatus_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:542` |
-| Flash | `osFlashAllErase_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:595` |
-| Flash | `osFlashAllEraseThrough_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:607` |
-| Flash | `osFlashSectorErase_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:618` |
-| Flash | `osFlashSectorEraseThrough_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:629` |
-| Flash | `osFlashCheckEraseEnd_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:654` |
-| Flash | `osFlashWriteBuffer_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:672` |
-| Flash | `osFlashWriteArray_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:694` |
-| Flash | `osFlashReadArray_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:731` |
-| Flash | `osFlashChange_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:775` |
+| EEPROM | `osEepromProbe_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:277` |
+| EEPROM | `osEepromWrite_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:423` |
+| EEPROM | `osEepromLongWrite_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:454` |
+| EEPROM | `osEepromRead_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:409` |
+| EEPROM | `osEepromLongRead_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:439` |
+| Flash | `osFlashInit_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:689` |
+| Flash | `osFlashReadStatus_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:725` |
+| Flash | `osFlashReadId_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:740` |
+| Flash | `osFlashClearStatus_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:765` |
+| Flash | `osFlashAllErase_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:775` |
+| Flash | `osFlashAllEraseThrough_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:791` |
+| Flash | `osFlashSectorErase_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:806` |
+| Flash | `osFlashSectorEraseThrough_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:824` |
+| Flash | `osFlashCheckEraseEnd_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:839` |
+| Flash | `osFlashWriteBuffer_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:862` |
+| Flash | `osFlashWriteArray_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:880` |
+| Flash | `osFlashReadArray_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:902` |
+| Flash | `osFlashChange_recomp` | **implemented** | `crates/fn64-abi/src/save.rs:947` |
 | Controller Pak/PFS | `osPfsInitPak_recomp` | **implemented** | `crates/fn64-abi/src/pfs.rs:294` |
 | Controller Pak/PFS | `osPfsFreeBlocks_recomp` | **implemented** | `crates/fn64-abi/src/pfs.rs:323` |
 | Controller Pak/PFS | `osPfsAllocateFile_recomp` | **implemented** | `crates/fn64-abi/src/pfs.rs:339` |

@@ -15,10 +15,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{fs, io};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -354,10 +352,7 @@ impl VideoConfig {
     /// Reads `<config_dir>/fn64.toml` when present (the consolidated user
     /// config), falling back to legacy `<config_dir>/video.toml` only when
     /// `fn64.toml` does not yet exist.
-    pub fn load_in(
-        config_dir_override: Option<&Path>,
-        overscan_override: Option<u32>,
-    ) -> Self {
+    pub fn load_in(config_dir_override: Option<&Path>, overscan_override: Option<u32>) -> Self {
         let dir = match config_dir_override {
             Some(dir) => Some(dir.to_path_buf()),
             None => Self::config_dir(),
@@ -653,30 +648,7 @@ pub fn save_title_setting(
 }
 
 pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
-    let parent = path.parent().expect("config path has a parent");
-    fs::create_dir_all(parent)?;
-    let (temp, mut file) = loop {
-        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".fn64.toml.{}.{serial}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
-            Ok(file) => break (temp, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let result = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    let result = result.and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    } else {
-        crate::save_file::sync_dir(parent);
-    }
-    result
+    crate::save_file::write_atomic(path, text.as_bytes())
 }
 
 #[cfg(test)]

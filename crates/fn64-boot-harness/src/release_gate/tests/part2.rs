@@ -43,8 +43,7 @@ fn device_evidence_wire_binds_every_future_state_family() {
     changed!(
         "AI DRAM address latch",
         |value: &mut DeviceEvidenceSnapshot| {
-            value.guest.ai_dram_addr =
-                RdramAddr::from_offset(value.guest.ai_dram_addr.offset() ^ 8)
+            value.guest.ai_dram_addr = RdramAddr::from_offset(value.guest.ai_dram_addr.offset() ^ 8)
         }
     );
     changed!("AI control latch", |value: &mut DeviceEvidenceSnapshot| {
@@ -106,9 +105,7 @@ fn device_evidence_wire_binds_every_future_state_family() {
     );
     changed!(
         "guest pending DPC end",
-        |value: &mut DeviceEvidenceSnapshot| {
-            value.guest.pending_dpc.as_mut().unwrap().end ^= 8
-        }
+        |value: &mut DeviceEvidenceSnapshot| { value.guest.pending_dpc.as_mut().unwrap().end ^= 8 }
     );
     changed!("pending DPC token", |value: &mut DeviceEvidenceSnapshot| {
         value.pending_dpc.as_mut().unwrap().submission.token ^= 1
@@ -204,42 +201,55 @@ fn device_evidence_wire_binds_every_future_state_family() {
     changed!("SI policy", |value: &mut DeviceEvidenceSnapshot| {
         value.si_latency = Cycles::new(2)
     });
-    changed!("pending direct PIF control", |value: &mut DeviceEvidenceSnapshot| {
-        value.pending_si = Some(PendingSiSnapshot::PifControl {
-            token: 4,
-            command: fn64_runtime::PifControlCommand::TerminateBoot,
-        })
-    });
-    changed!("direct PIF control policy", |value: &mut DeviceEvidenceSnapshot| {
-        value.pif_control_latency = Cycles::new(4_618)
-    });
-    changed!("MI interrupt occurrence source", |value: &mut DeviceEvidenceSnapshot| {
-        value.guest.mi_pending |= fn64_runtime::InterruptSource::Pi.bit();
-        value.next_event_sequence = 8;
-        value.mi_interrupt_occurrences[4] = Some(fn64_runtime::InterruptOccurrence {
-            source: fn64_runtime::InterruptSource::Pi,
-            at: fn64_runtime::EmulatedInstant::new(42),
-            event_sequence: 7,
-        })
-    });
-    changed!("MI interrupt occurrence time", |value: &mut DeviceEvidenceSnapshot| {
-        value.guest.mi_pending |= fn64_runtime::InterruptSource::Si.bit();
-        value.next_event_sequence = 8;
-        value.mi_interrupt_occurrences[1] = Some(fn64_runtime::InterruptOccurrence {
-            source: fn64_runtime::InterruptSource::Si,
-            at: fn64_runtime::EmulatedInstant::new(43),
-            event_sequence: 7,
-        })
-    });
-    changed!("MI interrupt occurrence sequence", |value: &mut DeviceEvidenceSnapshot| {
-        value.guest.mi_pending |= fn64_runtime::InterruptSource::Si.bit();
-        value.next_event_sequence = 9;
-        value.mi_interrupt_occurrences[1] = Some(fn64_runtime::InterruptOccurrence {
-            source: fn64_runtime::InterruptSource::Si,
-            at: fn64_runtime::EmulatedInstant::new(42),
-            event_sequence: 8,
-        })
-    });
+    changed!(
+        "pending direct PIF control",
+        |value: &mut DeviceEvidenceSnapshot| {
+            value.pending_si = Some(PendingSiSnapshot::PifControl {
+                token: 4,
+                command: fn64_runtime::PifControlCommand::TerminateBoot,
+            })
+        }
+    );
+    changed!(
+        "direct PIF control policy",
+        |value: &mut DeviceEvidenceSnapshot| { value.pif_control_latency = Cycles::new(4_618) }
+    );
+    changed!(
+        "MI interrupt occurrence source",
+        |value: &mut DeviceEvidenceSnapshot| {
+            value.guest.mi_pending |= fn64_runtime::InterruptSource::Pi.bit();
+            value.next_event_sequence = 8;
+            value.mi_interrupt_occurrences[4] = Some(fn64_runtime::InterruptOccurrence {
+                source: fn64_runtime::InterruptSource::Pi,
+                at: fn64_runtime::EmulatedInstant::new(42),
+                event_sequence: 7,
+            })
+        }
+    );
+    changed!(
+        "MI interrupt occurrence time",
+        |value: &mut DeviceEvidenceSnapshot| {
+            value.guest.mi_pending |= fn64_runtime::InterruptSource::Si.bit();
+            value.next_event_sequence = 8;
+            value.mi_interrupt_occurrences[1] = Some(fn64_runtime::InterruptOccurrence {
+                source: fn64_runtime::InterruptSource::Si,
+                at: fn64_runtime::EmulatedInstant::new(43),
+                event_sequence: 7,
+            })
+        }
+    );
+    changed!(
+        "MI interrupt occurrence sequence",
+        |value: &mut DeviceEvidenceSnapshot| {
+            value.guest.mi_pending |= fn64_runtime::InterruptSource::Si.bit();
+            value.next_event_sequence = 9;
+            value.mi_interrupt_occurrences[1] = Some(fn64_runtime::InterruptOccurrence {
+                source: fn64_runtime::InterruptSource::Si,
+                at: fn64_runtime::EmulatedInstant::new(42),
+                event_sequence: 8,
+            })
+        }
+    );
     changed!("PIF RAM", |value: &mut DeviceEvidenceSnapshot| {
         value.pif_ram[63] = 1
     });
@@ -330,7 +340,7 @@ fn device_evidence_wire_binds_every_future_state_family() {
 }
 
 #[test]
-fn device_state_v20_rejects_incoherent_mi_interrupt_occurrences() {
+fn device_state_v21_rejects_incoherent_mi_interrupt_occurrences() {
     let occurrence = |source, event_sequence| fn64_runtime::InterruptOccurrence {
         source,
         at: fn64_runtime::EmulatedInstant::new(42),
@@ -340,8 +350,7 @@ fn device_state_v20_rejects_incoherent_mi_interrupt_occurrences() {
     let mut wrong_slot = snapshot(42);
     wrong_slot.guest.mi_pending |= fn64_runtime::InterruptSource::Pi.bit();
     wrong_slot.next_event_sequence = 8;
-    wrong_slot.mi_interrupt_occurrences[1] =
-        Some(occurrence(fn64_runtime::InterruptSource::Pi, 7));
+    wrong_slot.mi_interrupt_occurrences[1] = Some(occurrence(fn64_runtime::InterruptSource::Pi, 7));
     assert!(matches!(
         try_encode_device_component_v16(wrong_slot),
         Err(GateError::InvalidMiInterruptOccurrence {
@@ -353,8 +362,7 @@ fn device_state_v20_rejects_incoherent_mi_interrupt_occurrences() {
 
     let mut unasserted = snapshot(42);
     unasserted.next_event_sequence = 8;
-    unasserted.mi_interrupt_occurrences[1] =
-        Some(occurrence(fn64_runtime::InterruptSource::Si, 7));
+    unasserted.mi_interrupt_occurrences[1] = Some(occurrence(fn64_runtime::InterruptSource::Si, 7));
     assert!(matches!(
         try_encode_device_component_v16(unasserted),
         Err(GateError::InvalidMiInterruptOccurrence {
@@ -367,8 +375,7 @@ fn device_state_v20_rejects_incoherent_mi_interrupt_occurrences() {
     let mut unreserved = snapshot(42);
     unreserved.guest.mi_pending |= fn64_runtime::InterruptSource::Si.bit();
     unreserved.next_event_sequence = 7;
-    unreserved.mi_interrupt_occurrences[1] =
-        Some(occurrence(fn64_runtime::InterruptSource::Si, 7));
+    unreserved.mi_interrupt_occurrences[1] = Some(occurrence(fn64_runtime::InterruptSource::Si, 7));
     assert!(matches!(
         try_encode_device_component_v16(unreserved),
         Err(GateError::InvalidMiInterruptOccurrence {
@@ -382,10 +389,9 @@ fn device_state_v20_rejects_incoherent_mi_interrupt_occurrences() {
 #[test]
 fn device_evidence_wire_binds_executor_peripheral_and_manager_state() {
     use fn64_runtime::{
-        ContInput, ControllerPak, GameBoyCartridgeEvidenceSnapshot,
-        GameBoyMapperEvidenceSnapshot, PfsKey, PfsNoteEvidenceSnapshot, PortState,
-        RetraceScheduleEvidenceSnapshot, TransferPakEvidenceSnapshot, VoiceData,
-        VoiceEvidenceSnapshot,
+        ContInput, ControllerPak, GameBoyCartridgeEvidenceSnapshot, GameBoyMapperEvidenceSnapshot,
+        PfsKey, PfsNoteEvidenceSnapshot, PortState, RetraceScheduleEvidenceSnapshot,
+        TransferPakEvidenceSnapshot, VoiceData, VoiceEvidenceSnapshot,
     };
 
     let device = snapshot(42);
@@ -711,13 +717,12 @@ fn device_state_v16_accepts_maximum_canonical_dpc_counters() {
 }
 
 #[test]
-fn device_state_v20_wire_binds_executor_and_abi_host_families() {
+fn device_state_v21_wire_binds_executor_and_abi_host_families() {
     use fn64_runtime::{
         EventRegistrationEvidenceSnapshot, ExecutorQueueEvidenceSnapshot,
-        ExecutorRunningEvidenceSnapshot, MesgQueueEvidenceSnapshot,
-        PendingResumeEvidenceSnapshot, RdramRegistrationEvidenceSnapshot,
-        SectionEvidenceSnapshot, SectionLoadEvidenceSnapshot, StaticMirrorEvidenceSnapshot,
-        StaticStorageEndEvidenceSnapshot, ThreadEvidenceSnapshot,
+        ExecutorRunningEvidenceSnapshot, MesgQueueEvidenceSnapshot, PendingResumeEvidenceSnapshot,
+        RdramRegistrationEvidenceSnapshot, SectionEvidenceSnapshot, SectionLoadEvidenceSnapshot,
+        StaticMirrorEvidenceSnapshot, StaticStorageEndEvidenceSnapshot, ThreadEvidenceSnapshot,
         ThreadRcpInterruptMaskEvidenceSnapshot,
     };
 
@@ -730,7 +735,7 @@ fn device_state_v20_wire_binds_executor_and_abi_host_families() {
         host.clone(),
         crate::ProgramEvidenceSnapshot::NoProgram,
     );
-    assert!(encoded.starts_with(b"fn64.device-evidence.v20\0"));
+    assert!(encoded.starts_with(b"fn64.device-evidence.v21\0"));
     assert!(!encoded.starts_with(b"fn64.device-evidence.v12\0"));
     let baseline = sha256_hex(&encode_device_snapshot(
         device.clone(),
@@ -751,7 +756,7 @@ fn device_state_v20_wire_binds_executor_and_abi_host_families() {
                     crate::ProgramEvidenceSnapshot::NoProgram,
                 )),
                 baseline,
-                "device-state-v15 evidence omitted executor family {}",
+                "DeviceState evidence omitted executor family {}",
                 $name
             );
         }};
@@ -863,7 +868,7 @@ fn device_state_v20_wire_binds_executor_and_abi_host_families() {
                     crate::ProgramEvidenceSnapshot::NoProgram,
                 )),
                 baseline,
-                "device-state-v15 evidence omitted ABI HostState family {}",
+                "DeviceState evidence omitted ABI HostState family {}",
                 $name
             );
         }};
@@ -881,13 +886,87 @@ fn device_state_v20_wire_binds_executor_and_abi_host_families() {
         "Flash sequencer",
         // Perturb relative to the baseline rather than assigning a literal.
         // This assertion previously wrote 0x80, which silently stopped being a
-        // mutation when `FlashState::default().status` became FLASH_STATUS_READY
-        // (0x80) in 8c54a81 -- the coverage claim then passed vacuously and the
-        // `assert_ne!` failed against an unchanged digest. Flipping a bit keeps
-        // the probe honest under any future default.
+        // mutation when `FlashState::default().status` became 0x80 in 8c54a81
+        // (and later 0x8C on Macronix) -- the coverage claim then passed vacuously
+        // and the `assert_ne!` failed against an unchanged digest. Flipping a bit
+        // keeps the probe honest under any future default.
         |value: &mut fn64_abi::AbiHostEvidenceSnapshot| {
             value.flash.status ^= 0x20;
         }
+    );
+    changed_host!(
+        "Flash initialization",
+        |value: &mut fn64_abi::AbiHostEvidenceSnapshot| {
+            value.flash.initialized = !value.flash.initialized;
+        }
+    );
+    let pending = fn64_abi::PendingFlashOperation {
+        ready_at: fn64_runtime::Cycles::new(100),
+        operation: fn64_abi::FlashOperation::Erase {
+            offset: 0x4000,
+            len: 0x4000,
+        },
+    };
+    let digest_with_pending = |operation| {
+        let mut host = host.clone();
+        host.flash.pending = Some(operation);
+        sha256_hex(&encode_device_snapshot(
+            device.clone(),
+            executor.clone(),
+            host,
+            crate::ProgramEvidenceSnapshot::NoProgram,
+        ))
+    };
+    let pending_digest = digest_with_pending(pending);
+    assert_ne!(pending_digest, baseline, "Flash pending operation");
+    let mut live_flash = host.clone();
+    live_flash.flash.initialized = true;
+    live_flash.flash.pending = Some(pending);
+    let historical_digest = |host| {
+        operational_state_component_digests_v1(device.clone(), executor.clone(), host)
+            .unwrap()
+            .abi_host_sha256
+    };
+    assert_eq!(
+        historical_digest(host.clone()),
+        historical_digest(live_flash)
+    );
+    for changed in [
+        fn64_abi::PendingFlashOperation {
+            ready_at: fn64_runtime::Cycles::new(101),
+            ..pending
+        },
+        fn64_abi::PendingFlashOperation {
+            operation: fn64_abi::FlashOperation::Erase {
+                offset: 0x8000,
+                len: 0x4000,
+            },
+            ..pending
+        },
+        fn64_abi::PendingFlashOperation {
+            operation: fn64_abi::FlashOperation::Erase {
+                offset: 0x4000,
+                len: 0x8000,
+            },
+            ..pending
+        },
+        fn64_abi::PendingFlashOperation {
+            operation: fn64_abi::FlashOperation::Program { offset: 0x4000 },
+            ..pending
+        },
+    ] {
+        assert_ne!(digest_with_pending(changed), pending_digest, "{changed:?}");
+    }
+    assert_ne!(
+        digest_with_pending(fn64_abi::PendingFlashOperation {
+            operation: fn64_abi::FlashOperation::Program { offset: 0x4000 },
+            ..pending
+        }),
+        digest_with_pending(fn64_abi::PendingFlashOperation {
+            operation: fn64_abi::FlashOperation::Program { offset: 0x4080 },
+            ..pending
+        }),
+        "Flash program target"
     );
     changed_host!(
         "section registry",
@@ -1076,8 +1155,7 @@ fn device_state_v16_wire_binds_complete_rsp_interpreter_state() {
     let baseline_state = rsp_architectural_state(|_| {});
     let digest = |state| {
         let mut host = host_snapshot();
-        host.rsp_interpreter_state =
-            fn64_abi::RspInterpreterStateEvidenceSnapshot::Exact(state);
+        host.rsp_interpreter_state = fn64_abi::RspInterpreterStateEvidenceSnapshot::Exact(state);
         sha256_hex(&encode_device_snapshot(
             device.clone(),
             executor.clone(),
@@ -1092,7 +1170,7 @@ fn device_state_v16_wire_binds_complete_rsp_interpreter_state() {
             assert_ne!(
                 digest(rsp_architectural_state($body)),
                 baseline,
-                "device-state-v15 evidence omitted RSP interpreter family {}",
+                "DeviceState evidence omitted RSP interpreter family {}",
                 $name
             );
         }};
@@ -1209,7 +1287,7 @@ fn device_state_v16_wire_binds_complete_rsp_interpreter_state() {
     assert_ne!(
         ordered_digest(false),
         ordered_digest(true),
-        "device-state-v15 evidence omitted queued DPC submission order"
+        "DeviceState evidence omitted queued DPC submission order"
     );
 }
 
@@ -1377,7 +1455,7 @@ fn device_state_v16_wire_distinguishes_rsp_task_admission_generations() {
     assert_ne!(
         encoded(next_first),
         encoded(next_second),
-        "device-state-v15 evidence omitted next admission generation"
+        "DeviceState evidence omitted next admission generation"
     );
 }
 
@@ -1474,10 +1552,9 @@ fn device_state_v16_wire_distinguishes_native_program_classes_and_identity() {
         crate::NativeProgramArtifactIdentity::new([0x42; 32]),
     ));
 
-    let distinct: std::collections::BTreeSet<_> =
-        [no_program, unidentified, native_a, native_b]
-            .into_iter()
-            .collect();
+    let distinct: std::collections::BTreeSet<_> = [no_program, unidentified, native_a, native_b]
+        .into_iter()
+        .collect();
     assert_eq!(distinct.len(), 4);
 }
 
@@ -1489,11 +1566,10 @@ fn device_state_v16_wire_binds_typed_program_identity_and_dynamic_state() {
         RecompiledProgramEvidenceSnapshot,
     };
     use fn64_cpu_runtime::{
-        BankId, BlockProgramEvidenceSnapshot, CodeBankEvidenceSnapshot,
-        CodeSpanEvidenceSnapshot, ExecutionKey, GuestPc, InstructionWordIdentity,
-        MappedAotEvidenceSnapshot, PhysicalCodeBankEvidenceSnapshot,
-        PhysicalCodeSpanEvidenceSnapshot, ProgramArtifactIdentity,
-        ProgramIdentityEvidenceSnapshot, ProgramIdentitySource,
+        BankId, BlockProgramEvidenceSnapshot, CodeBankEvidenceSnapshot, CodeSpanEvidenceSnapshot,
+        ExecutionKey, GuestPc, InstructionWordIdentity, MappedAotEvidenceSnapshot,
+        PhysicalCodeBankEvidenceSnapshot, PhysicalCodeSpanEvidenceSnapshot,
+        ProgramArtifactIdentity, ProgramIdentityEvidenceSnapshot, ProgramIdentitySource,
     };
 
     let identity = |byte| ProgramArtifactIdentity::new([byte; 32]);
@@ -1506,14 +1582,13 @@ fn device_state_v16_wire_binds_typed_program_identity_and_dynamic_state() {
         host.clone(),
         crate::ProgramEvidenceSnapshot::NoProgram,
     ));
-    let function = crate::ProgramEvidenceSnapshot::TypedRust(
-        RecompiledProgramEvidenceSnapshot::Function {
+    let function =
+        crate::ProgramEvidenceSnapshot::TypedRust(RecompiledProgramEvidenceSnapshot::Function {
             identity: ProgramIdentityEvidenceSnapshot {
                 identity: identity(1),
                 source: ProgramIdentitySource::CallerSupplied,
             },
-        },
-    );
+        });
     let function_sha = sha256_hex(&encode_device_snapshot(
         device.clone(),
         executor.clone(),
@@ -1551,8 +1626,7 @@ fn device_state_v16_wire_binds_typed_program_identity_and_dynamic_state() {
                 active_generation: 6,
                 next_generation: 7,
                 builder_artifact_identity: identity(8),
-                activation:
-                    fn64_abi::recompiled::ExecutableActivationEvidence::EagerPublication,
+                activation: fn64_abi::recompiled::ExecutableActivationEvidence::EagerPublication,
             }],
             pending_executable_writes: vec![PendingExecutableWriteEvidenceSnapshot {
                 physical_start: 0x1100,

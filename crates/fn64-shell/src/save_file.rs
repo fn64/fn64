@@ -6,9 +6,13 @@
 //! `<stem>.sav` files, [`prepare_save_path`] performs a one-time atomic
 //! no-clobber migration from `<saves_dir>/<stem>.sav` to
 //! `<saves_dir>/<sha256>.sav`.
+//!
+//! A Controller Pak is a raw bank image at `<saves_dir>/<sha256>.p1.mpk`.
+//! The shell flushes dirty bytes at guest pump boundaries and on exit. The
+//! separate writer lock survives atomic image replacement.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,6 +40,111 @@ pub fn save_path_for_sha(saves_dir: &Path, rom_sha256: &str) -> PathBuf {
         "save_path_for_sha: invalid ROM SHA-256 {rom_sha256:?} (expected 64 lowercase hex digits)"
     );
     saves_dir.join(format!("{rom_sha256}.sav"))
+}
+
+/// A Controller Pak image and its exclusive host writer for one play session.
+/// The lock lives beside the image because renaming replaces the image inode.
+pub struct ControllerPakFile {
+    path: PathBuf,
+    _lock: fs::File,
+}
+
+impl ControllerPakFile {
+    pub fn open(
+        saves_dir: &Path,
+        rom_sha256: &str,
+    ) -> io::Result<(Self, fn64_runtime::ControllerPak)> {
+        use fn64_runtime::pfs::{PFS_BANK_CAPACITY, PFS_MAX_BANKS};
+
+        let path = save_path_for_sha(saves_dir, rom_sha256).with_extension("p1.mpk");
+        let result = (|| {
+            fs::create_dir_all(saves_dir)?;
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.with_extension("mpk.lock"))?;
+            lock.try_lock().map_err(io::Error::from)?;
+
+            let pak = match fs::File::open(&path) {
+                Ok(file) => {
+                    let mut bytes = Vec::new();
+                    let max_len = PFS_BANK_CAPACITY * usize::from(PFS_MAX_BANKS);
+                    file.take(max_len as u64 + 1).read_to_end(&mut bytes)?;
+                    let len = bytes.len();
+                    fn64_runtime::ControllerPak::from_raw_image(bytes.into_boxed_slice()).map_err(
+                        |_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("invalid {len}-byte Controller Pak bank image"),
+                            )
+                        },
+                    )?
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fn64_runtime::ControllerPak::new()
+                }
+                Err(err) => return Err(err),
+            };
+            Ok((
+                Self {
+                    path: path.clone(),
+                    _lock: lock,
+                },
+                pak,
+            ))
+        })();
+        result.map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))
+    }
+
+    pub fn flush_port_one(&self) -> io::Result<()> {
+        fn64_abi::flush_controller_pak(0, |image| self.write_image(image))
+    }
+
+    fn write_image(&self, image: &[u8]) -> io::Result<()> {
+        write_atomic(&self.path, image)
+            .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", self.path.display())))
+    }
+}
+
+/// Stage and sync bytes beside the destination before replacing it atomically.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "atomic write path has no file name",
+        )
+    })?;
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let (temp, mut file) = loop {
+        let mut temp_name = std::ffi::OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp = path.with_file_name(temp_name);
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let write = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write.and_then(|()| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    sync_dir(parent);
+    Ok(())
 }
 
 /// Legacy file-stem save path (`<saves_dir>/<rom-file-stem>.sav`), retained
@@ -277,6 +386,79 @@ mod tests {
     const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     #[test]
+    fn controller_pak_round_trips_across_profiles_and_releases_writer() {
+        use fn64_runtime::pfs::{ControllerPakBankCount, PFS_BANK_CAPACITY, PFS_BLOCK_SIZE};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let profile_a = crate::profile_paths::ProfilePaths::resolve(Some(&tmp.path().join("a")));
+        let profile_b = crate::profile_paths::ProfilePaths::resolve(Some(&tmp.path().join("b")));
+        let path_a = profile_a.saves_dir().join(format!("{SHA_A}.p1.mpk"));
+        let pak =
+            fn64_runtime::ControllerPak::with_bank_count(ControllerPakBankCount::new(2).unwrap());
+        fs::create_dir_all(profile_a.saves_dir()).unwrap();
+        fs::write(&path_a, pak.raw_image()).unwrap();
+
+        let (file, mut pak) = ControllerPakFile::open(profile_a.saves_dir(), SHA_A).unwrap();
+        assert!(ControllerPakFile::open(profile_a.saves_dir(), SHA_A).is_err());
+        pak.raw_write_block(PFS_BANK_CAPACITY, &[1; PFS_BLOCK_SIZE])
+            .unwrap();
+        pak.raw_write_block(PFS_BLOCK_SIZE * 8, &[0xA5; PFS_BLOCK_SIZE])
+            .unwrap();
+        pak.persist(|image| file.write_image(image)).unwrap();
+        drop(file);
+
+        let (_file, mut reloaded) = ControllerPakFile::open(profile_a.saves_dir(), SHA_A).unwrap();
+        assert_eq!(reloaded.raw_image(), pak.raw_image());
+        assert_eq!(reloaded.active_bank(), 0);
+        reloaded.check_and_repair().unwrap();
+        let (_isolated_file, isolated) =
+            ControllerPakFile::open(profile_b.saves_dir(), SHA_A).unwrap();
+        assert_eq!(isolated.bank_count(), ControllerPakBankCount::STANDARD);
+        assert!(!profile_b
+            .saves_dir()
+            .join(format!("{SHA_A}.p1.mpk"))
+            .exists());
+        assert!(!profile_a.saves_dir().join(format!("{SHA_A}.sav")).exists());
+        assert!(fs::read_dir(profile_a.saves_dir()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+    }
+
+    #[test]
+    fn controller_pak_flush_reads_retained_slot_after_disconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, mut pak) = ControllerPakFile::open(tmp.path(), SHA_A).unwrap();
+        assert_eq!(
+            file.flush_port_one().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let offset = fn64_runtime::pfs::PFS_BLOCK_SIZE * 8;
+        let data = [0xD3; fn64_runtime::pfs::PFS_BLOCK_SIZE];
+        pak.raw_write_block(offset, &data).unwrap();
+        fn64_abi::attach_controller_pak(0, pak);
+        fn64_abi::set_controller_port_state(0, fn64_runtime::PortState::Absent);
+        file.flush_port_one().unwrap();
+        let image = fs::read(&file.path).unwrap();
+        assert_eq!(image[offset..offset + data.len()], data);
+    }
+
+    #[test]
+    fn controller_pak_rejects_invalid_capacity_without_replacing_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(format!("{SHA_A}.p1.mpk"));
+        fs::write(&path, b"wrong size").unwrap();
+        let Err(error) = ControllerPakFile::open(tmp.path(), SHA_A) else {
+            panic!("accepted a truncated Controller Pak");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(path).unwrap(), b"wrong size");
+    }
+
+    #[test]
     fn saves_live_under_fn64_saves_in_the_platform_data_dir() {
         assert_eq!(
             saves_dir(Some(PathBuf::from("/home/p/.local/share"))),
@@ -353,7 +535,10 @@ mod tests {
         // Non-SRAM title must NOT migrate a 32 KiB legacy SRAM file into an EEPROM slot.
         let outcome =
             prepare_save_path(saves, SHA_A, Some(rom_path), CartridgeSaveChip::Eeprom4k).unwrap();
-        assert_eq!(outcome, SavePathOutcome::Fresh(save_path_for_sha(saves, SHA_A)));
+        assert_eq!(
+            outcome,
+            SavePathOutcome::Fresh(save_path_for_sha(saves, SHA_A))
+        );
         assert!(legacy.exists(), "skipped legacy save must remain untouched");
 
         // Wrong-size legacy file must also be skipped cleanly.

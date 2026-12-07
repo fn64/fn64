@@ -110,6 +110,7 @@ pub struct ControllerPak {
     raw: Box<[u8]>,
     bank_count: ControllerPakBankCount,
     active_bank: u8,
+    dirty: bool,
 }
 
 impl Default for ControllerPak {
@@ -131,7 +132,53 @@ impl ControllerPak {
             raw,
             bank_count,
             active_bank: 0,
+            dirty: true,
         }
+    }
+
+    /// Mount a linear physical image. A checksum-valid ID copy must agree
+    /// with the file geometry when any valid ID exists. Damaged metadata
+    /// remains visible to the guest. The bank latch powers on at zero.
+    pub fn from_raw_image(raw: Box<[u8]>) -> Result<Self, PfsError> {
+        let bank_count = u8::try_from(raw.len() / PFS_BANK_CAPACITY)
+            .ok()
+            .and_then(ControllerPakBankCount::new)
+            .filter(|_| raw.len().is_multiple_of(PFS_BANK_CAPACITY))
+            .ok_or(PfsError::Invalid)?;
+        let mut declared_banks = std::iter::once(PFS_ID_PRIMARY_OFFSET)
+            .chain(PFS_ID_BACKUP_OFFSETS)
+            .filter_map(|offset| {
+                let id = &raw[offset..offset + PFS_BLOCK_SIZE];
+                let (checksum, inverse) = id_checksums(id);
+                (id[0x1c..0x1e] == checksum.to_be_bytes()
+                    && id[0x1e..0x20] == inverse.to_be_bytes())
+                .then_some(id[0x1a])
+            })
+            .peekable();
+        if declared_banks.peek().is_some() && !declared_banks.any(|count| count == bank_count.get())
+        {
+            return Err(PfsError::Invalid);
+        }
+        Ok(Self {
+            raw,
+            bank_count,
+            active_bank: 0,
+            dirty: false,
+        })
+    }
+
+    /// Physical bytes shared by PFS and Joybus, in increasing bank order.
+    pub fn raw_image(&self) -> &[u8] {
+        &self.raw
+    }
+
+    /// Persist changed physical bytes. A failed write leaves them dirty.
+    pub fn persist<E>(&mut self, write: impl FnOnce(&[u8]) -> Result<(), E>) -> Result<(), E> {
+        if self.dirty {
+            write(self.raw_image())?;
+            self.dirty = false;
+        }
+        Ok(())
     }
 
     pub const fn bank_count(&self) -> ControllerPakBankCount {
@@ -240,6 +287,7 @@ impl ControllerPak {
         }
         self.write_fat_copies(&fat);
         self.write_directory_entry(slot, key, pages[0]);
+        self.dirty = true;
         Ok(slot)
     }
 
@@ -268,6 +316,7 @@ impl ControllerPak {
         self.write_fat_copies(&fat);
         let start = self.directory_entry_offset(slot);
         self.raw[start..start + PFS_DIRECTORY_ENTRY_SIZE].fill(0);
+        self.dirty = true;
         Ok(())
     }
 
@@ -308,6 +357,7 @@ impl ControllerPak {
             .ok_or(PfsError::Invalid)?;
         validate_io_range(note.pages.len() * PFS_PAGE_SIZE, offset, source.len())?;
         write_note_bytes(&mut self.raw[..], &note.pages, offset, source);
+        self.dirty = true;
         Ok(())
     }
 
@@ -364,6 +414,7 @@ impl ControllerPak {
         }
         let physical = usize::from(self.active_bank) * PFS_BANK_CAPACITY + address;
         self.raw[physical..physical + PFS_BLOCK_SIZE].copy_from_slice(source);
+        self.dirty = true;
         Ok(())
     }
 
@@ -473,6 +524,7 @@ impl ControllerPak {
             .try_into()
             .expect("fixed Controller Pak FAT page");
         self.raw[destination..destination + PFS_PAGE_SIZE].copy_from_slice(&bytes);
+        self.dirty = true;
     }
 
     fn directory_entry_offset(&self, slot: usize) -> usize {
@@ -521,17 +573,22 @@ impl ControllerPak {
     }
 }
 
+fn id_checksums(id: &[u8]) -> (u16, u16) {
+    let checksum = id[..0x1c]
+        .chunks_exact(2)
+        .map(|word| u16::from_be_bytes([word[0], word[1]]))
+        .fold(0u16, u16::wrapping_add);
+    (checksum, 0xfff2u16.wrapping_sub(checksum))
+}
+
 fn format_image(raw: &mut [u8], bank_count: ControllerPakBankCount) {
     raw[..PFS_BLOCK_SIZE].fill(0);
     let mut id = [0u8; PFS_BLOCK_SIZE];
     id[0x19] = 1;
     id[0x1a] = bank_count.get();
-    let checksum = id[..0x1c]
-        .chunks_exact(2)
-        .map(|word| u16::from_be_bytes([word[0], word[1]]))
-        .fold(0u16, u16::wrapping_add);
+    let (checksum, inverse) = id_checksums(&id);
     id[0x1c..0x1e].copy_from_slice(&checksum.to_be_bytes());
-    id[0x1e..0x20].copy_from_slice(&0xfff2u16.wrapping_sub(checksum).to_be_bytes());
+    id[0x1e..0x20].copy_from_slice(&inverse.to_be_bytes());
     raw[PFS_ID_PRIMARY_OFFSET..PFS_ID_PRIMARY_OFFSET + PFS_BLOCK_SIZE].copy_from_slice(&id);
     for offset in PFS_ID_BACKUP_OFFSETS {
         raw[offset..offset + PFS_BLOCK_SIZE].copy_from_slice(&id);
@@ -634,6 +691,66 @@ fn validate_io_range(file_len: usize, offset: usize, len: usize) -> Result<(), P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_image_mount_preserves_redundant_fat_for_guest_repair() {
+        let count = ControllerPakBankCount::new(PFS_MAX_BANKS).unwrap();
+        let pristine = ControllerPak::with_bank_count(count);
+        let mut raw = Box::<[u8]>::from(pristine.raw_image());
+        raw[PFS_PAGE_SIZE + 1] ^= 1;
+        let mut mounted = ControllerPak::from_raw_image(raw).unwrap();
+        assert_eq!(mounted.bank_count(), count);
+        assert_ne!(mounted.raw_image(), pristine.raw_image());
+        mounted.check_and_repair().unwrap();
+        assert_eq!(mounted.raw_image(), pristine.raw_image());
+        assert!(ControllerPak::from_raw_image(Box::new([])).is_err());
+        assert!(ControllerPak::from_raw_image(
+            vec![0; (usize::from(PFS_MAX_BANKS) + 1) * PFS_BANK_CAPACITY].into_boxed_slice()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn controller_pak_mount_rejects_bank_count_file_length_mismatch() {
+        let mut raw = ControllerPak::new().raw_image().to_vec();
+        raw.resize(2 * PFS_BANK_CAPACITY, 0);
+        assert!(matches!(
+            ControllerPak::from_raw_image(raw.into_boxed_slice()),
+            Err(PfsError::Invalid)
+        ));
+        let pak = ControllerPak::with_bank_count(ControllerPakBankCount::new(2).unwrap());
+        assert!(matches!(
+            ControllerPak::from_raw_image(pak.raw_image()[..PFS_BANK_CAPACITY].into()),
+            Err(PfsError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn controller_pak_dirty_persistence_retries_and_ignores_the_bank_latch() {
+        let mut pak = ControllerPak::with_bank_count(ControllerPakBankCount::new(2).unwrap());
+        let mut save_count = 0;
+        let mut save = |_: &[u8]| {
+            save_count += 1;
+            Ok::<(), ()>(())
+        };
+        assert_eq!(pak.persist(|_| Err(())), Err(()));
+        pak.persist(&mut save).unwrap();
+        pak.raw_write_block(PFS_BANK_CAPACITY, &[1; PFS_BLOCK_SIZE])
+            .unwrap();
+        pak.persist::<()>(|_| panic!("bank latch triggered a write"))
+            .unwrap();
+        let slot = pak.allocate(key(7), PFS_PAGE_SIZE).unwrap();
+        pak.persist(&mut save).unwrap();
+        pak.write(slot, 0, &[0xAB; PFS_BLOCK_SIZE]).unwrap();
+        pak.persist(&mut save).unwrap();
+        pak.delete(key(7)).unwrap();
+        pak.persist(&mut save).unwrap();
+        pak.raw_write_block(PFS_BLOCK_SIZE * 8, &[0xCD; PFS_BLOCK_SIZE])
+            .unwrap();
+        pak.persist(&mut save).unwrap();
+        pak.persist(&mut save).unwrap();
+        assert_eq!(save_count, 5);
+    }
 
     fn key(id: u8) -> PfsKey {
         PfsKey {

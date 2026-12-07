@@ -369,20 +369,19 @@ AKI; each is a candidate cause if a specific title misbehaves.
   **management-page inode/directory decoding over raw Joybus remains open**, and
   several Voice command forms trap (`:684-686`). The high-level `osPfs*` path is
   complete; a game driving the pak through raw SI could hit this.
-- **Flash is synchronous and single-chip — the weakest family, and No Mercy is
-  the flash title.** Reads/writes/erases are real
-  (`crates/fn64-abi/src/save.rs:608/575/503/480`), but four entry points are
-  thinner than the rest of the ABI: `osFlashReadStatus` (`:396`) returns a status
-  word that is always clear because all mutations complete synchronously
-  (`:390-391`); `osFlashReadId` (`:413`) returns a constant identity
-  (`FLASH_TYPE_1MBIT`/Macronix, `:24-25`) unless the host overrides it;
-  `osFlashCheckEraseEnd` (`:537`) hardcodes success and can never report failure;
-  and `osFlashChange` (`:652`) asserts `flash_num == 0` and otherwise does
-  nothing. `osFlashInit` (`:374`) also requires the embedder to have registered a
-  handle VRAM and panics otherwise. A game that polls flash status through an
-  erase cycle, or checks the chip id, may behave differently than on hardware.
-  **This is the one place where "116/116 implemented" most overstates behavioral
-  readiness, and it sits directly under a target title.**
+- **FlashRAM lifecycle.** The ABI models a single initialized 128 KiB chip.
+  Through-erases return while busy, and status reads and completion checks
+  observe deterministic guest-cycle deadlines. Blocking erase and page
+  program advance the guest clock to completion inside the shim. That can
+  delay guest audio scheduling and cause a hitch. Silicon ID and status
+  defaults distinguish Macronix and Matsushita. Page programs can only clear
+  bits, and a request that also tries to set a bit returns an error after
+  applying the bitwise-AND result. Clean exit commits only operations whose
+  deadlines already elapsed. The shell accepts an optional aligned guest
+  BSS address for the Flash handle and checks for a registered address when
+  the guest calls `osFlashInit`. Raw EPI operations through device type 8
+  and additional chips remain unsupported. These lifecycle checks use
+  ROM-free fixtures. No Mercy's live timing and audio remain unverified.
 - **`osSpTaskYield` is one status-bit write** (`lifecycle.rs:1355`). It sets
   `SP_SET_YIELD` but does not interrupt in-flight RSP work. AKI submits several
   RSP tasks per visual frame, so this is worth watching.

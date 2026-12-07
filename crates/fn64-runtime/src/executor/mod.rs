@@ -1623,6 +1623,13 @@ impl Executor {
         self.peripherals.controller_pak_mut(port)
     }
 
+    pub fn retained_controller_pak_mut(
+        &mut self,
+        port: usize,
+    ) -> Option<&mut crate::pfs::ControllerPak> {
+        self.peripherals.retained_controller_pak_mut(port)
+    }
+
     pub fn transfer_pak(&self, port: usize) -> Option<&crate::transfer_pak::TransferPak> {
         self.peripherals.transfer_pak(port)
     }

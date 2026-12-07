@@ -8,7 +8,7 @@ const TEMPLATE_ENV: &str = "FN64_TEST_RELEASE_TEMPLATE";
 
 #[test]
 fn private_series_tracks_the_current_release_report_schema() {
-    assert_eq!(RELEASE_REPORT_SCHEMA, "fn64.release-gate.v34");
+    assert_eq!(RELEASE_REPORT_SCHEMA, "fn64.release-gate.v35");
 }
 
 struct TestDirectory(PathBuf);
@@ -194,8 +194,7 @@ fn fresh_child_fixture() {
     let report_path = PathBuf::from(std::env::var(RELEASE_REPORT_ENV).unwrap());
     let cycle = std::env::var(RELEASE_GATE_CYCLE_ENV).unwrap();
     let event = std::env::var(RELEASE_RUN_EVENT_SHA256_ENV).unwrap();
-    let report: ReleaseGateReport =
-        serde_json::from_slice(&fs::read(&template).unwrap()).unwrap();
+    let report: ReleaseGateReport = serde_json::from_slice(&fs::read(&template).unwrap()).unwrap();
     fs::copy(template, &report_path).unwrap();
     let journal = report_path.with_extension("unsupported.jsonl");
     fs::write(
@@ -234,8 +233,7 @@ fn launches_and_reverifies_ten_fresh_child_processes() {
 
     let mut substituted_receipt = receipt.clone();
     substituted_receipt.runner_executable_sha256 = "aa".repeat(32);
-    substituted_receipt.receipt_sha256 =
-        substituted_receipt.recompute_receipt_sha256().unwrap();
+    substituted_receipt.receipt_sha256 = substituted_receipt.recompute_receipt_sha256().unwrap();
     assert!(verify_private_release_series_with_runner(
         &contract,
         &output,
@@ -245,15 +243,12 @@ fn launches_and_reverifies_ten_fresh_child_processes() {
     .unwrap_err()
     .to_string()
     .contains("differs from the exact receipt retained"));
-    assert!(verify_private_release_series_with_runner(
-        &contract,
-        &output,
-        &receipt,
-        &non_runner,
-    )
-    .unwrap_err()
-    .to_string()
-    .contains("not a native"));
+    assert!(
+        verify_private_release_series_with_runner(&contract, &output, &receipt, &non_runner,)
+            .unwrap_err()
+            .to_string()
+            .contains("not a native")
+    );
 
     fs::write(output.join(report_name(1)), b"retained report drift").unwrap();
     assert!(verified_series

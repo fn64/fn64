@@ -5,15 +5,15 @@
 //! exact guest cycle. That keeps a missing observation distinct from a proved
 //! zero and prevents a shorter boot from masquerading as release closure.
 
+pub(crate) const REPORT_SCHEMA: &str = "fn64.release-gate.v35";
 
-
-
-pub(crate) const REPORT_SCHEMA: &str = "fn64.release-gate.v34";
-
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{self, Write};
-use std::path::Path;
+use crate::{
+    FramebufferObservationSource, ObservationEvidenceError, ReleaseAudioTaskExecutionPolicy,
+    ReleaseCartridgeSave, ReleaseControllerPort, ReleaseEnvironmentEvidence, ReleaseGraphicsApi,
+    ReleaseGraphicsExecutionPolicy, ReleaseHostPlatform, ReleaseObservationGeometry,
+    ReleaseRendererEvidence, ReleaseWindowsFamily, ReleaseWindowsProductType,
+    ReleaseWindowsVersionEvidence,
+};
 use fn64_runtime::{
     ControllerOperationDevice, ControllerOperationEvent, DeviceEvidenceSnapshot, DeviceSnapshot,
     DeviceTraceEvent, DeviceTraceKind, DmaDirection, GameBoyMapperEvidenceSnapshot, PendingViFade,
@@ -23,26 +23,23 @@ use fn64_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use crate::{
-    FramebufferObservationSource, ObservationEvidenceError, ReleaseAudioTaskExecutionPolicy,
-    ReleaseCartridgeSave, ReleaseControllerPort, ReleaseEnvironmentEvidence, ReleaseGraphicsApi,
-    ReleaseGraphicsExecutionPolicy, ReleaseHostPlatform, ReleaseObservationGeometry,
-    ReleaseRendererEvidence, ReleaseWindowsFamily, ReleaseWindowsProductType,
-    ReleaseWindowsVersionEvidence,
-};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
 
-mod rom;
+mod encode;
 mod evidence;
 mod live_gate;
-mod report;
-mod encode;
 mod publication;
+mod report;
+mod rom;
 
-pub use rom::*;
+pub use encode::*;
 pub use evidence::*;
 pub use live_gate::*;
 pub use report::*;
-pub use encode::*;
+pub use rom::*;
 // publication's pub items all sit behind the recomp-rs feature; without it
 // the glob would re-export nothing public and rustc warns. The siblings and
 // tests still need its pub(super) items either way.
@@ -126,7 +123,6 @@ fn test_rsp_rdp_evidence(
     };
     RspRdpEvidence::from_ordered(ordered)
 }
-
 
 #[cfg(test)]
 mod tests;

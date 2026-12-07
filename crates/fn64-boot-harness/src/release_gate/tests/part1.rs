@@ -1,19 +1,19 @@
 use super::*;
 
 #[test]
-fn schema_v34_binds_thread_masks_pif_control_kernel_authority_and_pending_host_irq() {
+fn schema_v35_binds_thread_masks_pif_control_kernel_authority_and_pending_host_irq() {
     let bytes = encode_device_snapshot(
         snapshot(42),
         executor_snapshot(),
         host_snapshot(),
         crate::ProgramEvidenceSnapshot::NoProgram,
     );
-    assert_eq!(bytes.len(), 8_900);
-    // DeviceState v20 retains v19's direct-PIF and HostKernel service evidence,
-    // then binds each logical thread's saved RCP interrupt-mask lifecycle.
+    assert_eq!(bytes.len(), 8_902);
+    // DeviceState v21 adds Flash initialization and pending operations to the
+    // v20 interrupt ownership and per-thread RCP interrupt-mask evidence.
     assert_eq!(
         sha256_hex(&bytes),
-        "7f58c204c3a0541179fdb2263da7c6e94ede0ad0ce2d3e22043d09f8d87b02df"
+        "3183fee1511a99228fdf430b2547f4298b47400d824d4f1d49f13e71d107899b"
     );
 }
 
@@ -67,8 +67,7 @@ fn operational_component_digests_isolate_device_executor_and_abi_host() {
 
     let mut changed_host = host.clone();
     changed_host.debug_hardware = fn64_abi::DebugHardware::Msp;
-    let changed =
-        operational_state_component_digests_v1(device, executor, changed_host).unwrap();
+    let changed = operational_state_component_digests_v1(device, executor, changed_host).unwrap();
     assert_eq!(changed.device_sha256, baseline.device_sha256);
     assert_eq!(changed.executor_sha256, baseline.executor_sha256);
     assert_ne!(changed.abi_host_sha256, baseline.abi_host_sha256);
@@ -78,10 +77,10 @@ fn operational_component_digests_isolate_device_executor_and_abi_host() {
 fn operational_v1_device_wire_is_the_exact_historical_v19_shape() {
     let device = snapshot(42);
     let v19 = try_encode_device_component_v19_for_operational_v1(device.clone()).unwrap();
-    let v20 = try_encode_device_component_v16(device.clone()).unwrap();
+    let v21 = try_encode_device_component_v16(device.clone()).unwrap();
     assert!(v19.starts_with(b"fn64.device-evidence.v19\0"));
-    assert!(v20.starts_with(b"fn64.device-evidence.v20\0"));
-    assert_ne!(v19, v20);
+    assert!(v21.starts_with(b"fn64.device-evidence.v21\0"));
+    assert_ne!(v19, v21);
     assert_eq!(v19.len(), 8_585);
     assert_eq!(
         sha256_hex(&v19),
@@ -135,7 +134,7 @@ fn operational_v1_device_wire_is_the_exact_historical_v19_shape() {
 }
 
 #[test]
-fn schema_v34_distinguishes_kernel_authority_while_operational_v1_stays_legacy() {
+fn schema_v35_distinguishes_kernel_authority_while_operational_v1_stays_legacy() {
     let host_kernel = executor_snapshot();
     let guest_kernel = fn64_runtime::Executor::new_with_kernel_authority(
         fn64_runtime::KernelAuthority::guest_kernel(),
@@ -158,18 +157,14 @@ fn schema_v34_distinguishes_kernel_authority_while_operational_v1_stays_legacy()
     );
     assert_ne!(host_wire, guest_wire);
 
-    let host_v1 = operational_state_component_digests_v1(
-        device.clone(),
-        host_kernel,
-        host.clone(),
-    )
-    .unwrap();
+    let host_v1 =
+        operational_state_component_digests_v1(device.clone(), host_kernel, host.clone()).unwrap();
     let guest_v1 = operational_state_component_digests_v1(device, guest_kernel, host).unwrap();
     assert_eq!(host_v1.executor_sha256, guest_v1.executor_sha256);
 }
 
 #[test]
-fn schema_v34_binds_pending_host_interrupt_service_while_operational_v1_stays_legacy() {
+fn schema_v35_binds_pending_host_interrupt_service_while_operational_v1_stays_legacy() {
     let device = snapshot(42);
     let executor = executor_snapshot();
     let baseline_host = host_snapshot();
@@ -192,15 +187,14 @@ fn schema_v34_binds_pending_host_interrupt_service_while_operational_v1_stays_le
     let baseline_v1 =
         operational_state_component_digests_v1(device.clone(), executor.clone(), baseline_host)
             .unwrap();
-    let pending_v1 = operational_state_component_digests_v1(device, executor, pending_host).unwrap();
+    let pending_v1 =
+        operational_state_component_digests_v1(device, executor, pending_host).unwrap();
     assert_eq!(baseline_v1.abi_host_sha256, pending_v1.abi_host_sha256);
 }
 
 #[test]
-fn schema_v34_binds_each_thread_rcp_interrupt_mask_while_operational_v1_stays_legacy() {
-    use fn64_runtime::{
-        SavedRcpInterruptMask, ThreadRcpInterruptMaskEvidenceSnapshot,
-    };
+fn schema_v35_binds_each_thread_rcp_interrupt_mask_while_operational_v1_stays_legacy() {
+    use fn64_runtime::{SavedRcpInterruptMask, ThreadRcpInterruptMaskEvidenceSnapshot};
 
     let device = snapshot(42);
     let host = host_snapshot();
@@ -241,7 +235,7 @@ fn schema_v34_binds_each_thread_rcp_interrupt_mask_while_operational_v1_stays_le
 }
 
 #[test]
-fn schema_v34_binds_active_host_kernel_work_while_operational_v1_stays_legacy() {
+fn schema_v35_binds_active_host_kernel_work_while_operational_v1_stays_legacy() {
     use fn64_runtime::{
         EmulatedInstant, HostKernelAdapterProfile, HostKernelServiceClass,
         HostKernelWorkEvidenceSnapshot, InterruptOccurrence, InterruptSource,
@@ -300,7 +294,7 @@ fn schema_v34_binds_active_host_kernel_work_while_operational_v1_stays_legacy() 
 }
 
 #[test]
-fn schema_v34_release_snapshot_rejects_detached_host_interrupt_evidence() {
+fn schema_v35_release_snapshot_rejects_detached_host_interrupt_evidence() {
     use fn64_runtime::{
         EmulatedInstant, HostKernelAdapterProfile, HostKernelServiceClass,
         HostKernelWorkEvidenceSnapshot, InterruptOccurrence, InterruptSource,
@@ -390,9 +384,7 @@ fn schema_v34_release_snapshot_rejects_detached_host_interrupt_evidence() {
 #[cfg(feature = "recomp-rs")]
 #[test]
 fn operational_thread_publication_digests_have_stable_golden_wire() {
-    use fn64_abi::recompiled::{
-        CanonicalThreadCheckpointEvidenceV1, CanonicalThreadPublicationV1,
-    };
+    use fn64_abi::recompiled::{CanonicalThreadCheckpointEvidenceV1, CanonicalThreadPublicationV1};
 
     let publications = vec![
         CanonicalThreadPublicationV1::Exact(CanonicalThreadCheckpointEvidenceV1 {
@@ -491,9 +483,7 @@ fn operational_thread_publication_digests_have_stable_golden_wire() {
 #[cfg(feature = "recomp-rs")]
 #[test]
 fn operational_thread_publication_digests_isolate_cpu_and_continuation() {
-    use fn64_abi::recompiled::{
-        CanonicalThreadCheckpointEvidenceV1, CanonicalThreadPublicationV1,
-    };
+    use fn64_abi::recompiled::{CanonicalThreadCheckpointEvidenceV1, CanonicalThreadPublicationV1};
 
     let baseline_publications = vec![CanonicalThreadPublicationV1::Exact(
         CanonicalThreadCheckpointEvidenceV1 {
@@ -501,10 +491,7 @@ fn operational_thread_publication_digests_isolate_cpu_and_continuation() {
             cpu: publication_cpu_snapshot(11),
             charged_instructions: 2,
             canonical_charged_instructions_at_publication: 101,
-            pending_exit: fn64_cpu_runtime::BlockExit::Checkpoint(publication_key(
-                5,
-                0x8000_3000,
-            )),
+            pending_exit: fn64_cpu_runtime::BlockExit::Checkpoint(publication_key(5, 0x8000_3000)),
             prepared_continuation: None,
         },
     )];
@@ -551,8 +538,7 @@ fn operational_thread_publication_digests_isolate_cpu_and_continuation() {
     );
 
     let mut image_base_publications = baseline_publications.clone();
-    let CanonicalThreadPublicationV1::Exact(checkpoint) = &mut image_base_publications[0]
-    else {
+    let CanonicalThreadPublicationV1::Exact(checkpoint) = &mut image_base_publications[0] else {
         unreachable!();
     };
     checkpoint.pending_exit = fn64_cpu_runtime::BlockExit::ImageChanged {
@@ -571,8 +557,7 @@ fn operational_thread_publication_digests_isolate_cpu_and_continuation() {
             entry: publication_key(7, 0x8000_3800),
         },
     );
-    let image_base =
-        operational_thread_publication_digests_v1(&image_base_publications).unwrap();
+    let image_base = operational_thread_publication_digests_v1(&image_base_publications).unwrap();
     let mut changed_prepared = image_base_publications.clone();
     let CanonicalThreadPublicationV1::Exact(checkpoint) = &mut changed_prepared[0] else {
         unreachable!();
@@ -582,8 +567,7 @@ fn operational_thread_publication_digests_isolate_cpu_and_continuation() {
             entry: publication_key(8, 0x8000_3800),
         },
     );
-    let changed_prepared =
-        operational_thread_publication_digests_v1(&changed_prepared).unwrap();
+    let changed_prepared = operational_thread_publication_digests_v1(&changed_prepared).unwrap();
     assert_eq!(changed_prepared.cpu_sha256, image_base.cpu_sha256);
     assert_ne!(
         changed_prepared.continuation_sha256,
@@ -591,8 +575,7 @@ fn operational_thread_publication_digests_isolate_cpu_and_continuation() {
     );
 
     let mut inactive_base_publications = baseline_publications.clone();
-    let CanonicalThreadPublicationV1::Exact(checkpoint) = &mut inactive_base_publications[0]
-    else {
+    let CanonicalThreadPublicationV1::Exact(checkpoint) = &mut inactive_base_publications[0] else {
         unreachable!();
     };
     checkpoint.pending_exit = fn64_cpu_runtime::BlockExit::Fault(fn64_cpu_runtime::CpuFault {
@@ -607,8 +590,7 @@ fn operational_thread_publication_digests_isolate_cpu_and_continuation() {
     let inactive_base =
         operational_thread_publication_digests_v1(&inactive_base_publications).unwrap();
     let mut changed_inactive_prepared = inactive_base_publications.clone();
-    let CanonicalThreadPublicationV1::Exact(checkpoint) = &mut changed_inactive_prepared[0]
-    else {
+    let CanonicalThreadPublicationV1::Exact(checkpoint) = &mut changed_inactive_prepared[0] else {
         unreachable!();
     };
     checkpoint.prepared_continuation = Some(
@@ -736,10 +718,7 @@ fn operational_thread_publication_digests_v2_ignore_only_valid_slice_partitionin
             cpu: publication_cpu_snapshot_without_pending_timing(11),
             charged_instructions: 2,
             canonical_charged_instructions_at_publication: 101,
-            pending_exit: fn64_cpu_runtime::BlockExit::Checkpoint(publication_key(
-                5,
-                0x8000_3000,
-            )),
+            pending_exit: fn64_cpu_runtime::BlockExit::Checkpoint(publication_key(5, 0x8000_3000)),
             prepared_continuation: None,
         },
     )];
@@ -822,8 +801,7 @@ fn operational_thread_publication_digests_v2_ignore_only_valid_slice_partitionin
 
     for count_write in [true, false] {
         let mut pending_timing_write = baseline_publications.clone();
-        let CanonicalThreadPublicationV1::Exact(checkpoint) = &mut pending_timing_write[0]
-        else {
+        let CanonicalThreadPublicationV1::Exact(checkpoint) = &mut pending_timing_write[0] else {
             unreachable!();
         };
         if count_write {
@@ -833,9 +811,7 @@ fn operational_thread_publication_digests_v2_ignore_only_valid_slice_partitionin
         }
         assert!(matches!(
             operational_thread_publication_digests_v2(&pending_timing_write),
-            Err(
-                OperationalThreadPublicationDigestErrorV1::PendingCop0TimingWrite { thread: 3 }
-            )
+            Err(OperationalThreadPublicationDigestErrorV1::PendingCop0TimingWrite { thread: 3 })
         ));
     }
 
@@ -879,8 +855,7 @@ fn operational_thread_publication_digests_v2_ignore_only_valid_slice_partitionin
     checkpoint.prepared_continuation = Some(CanonicalPreparedContinuationV1::ImageChanged {
         entry: publication_key(8, 0x8000_3800),
     });
-    let changed_prepared =
-        operational_thread_publication_digests_v2(&changed_prepared).unwrap();
+    let changed_prepared = operational_thread_publication_digests_v2(&changed_prepared).unwrap();
     assert_eq!(changed_prepared.cpu_sha256, image.cpu_sha256);
     assert_ne!(
         changed_prepared.continuation_sha256,
@@ -990,10 +965,7 @@ fn operational_thread_publication_digests_reject_incoherent_native_continuations
             cpu: publication_cpu_snapshot(3),
             charged_instructions: 1,
             canonical_charged_instructions_at_publication: 1,
-            pending_exit: fn64_cpu_runtime::BlockExit::Checkpoint(publication_key(
-                3,
-                0x8000_3000,
-            )),
+            pending_exit: fn64_cpu_runtime::BlockExit::Checkpoint(publication_key(3, 0x8000_3000)),
             prepared_continuation: Some(CanonicalPreparedContinuationV1::ImageChanged {
                 entry: publication_key(4, 0x8000_4000),
             }),
@@ -1002,9 +974,7 @@ fn operational_thread_publication_digests_reject_incoherent_native_continuations
     assert!(matches!(
         operational_thread_publication_digests_v1(&incoherent_prepared),
         Err(
-            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation {
-                thread: 3
-            }
+            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation { thread: 3 }
         )
     ));
 
@@ -1031,9 +1001,7 @@ fn operational_thread_publication_digests_reject_incoherent_native_continuations
     assert!(matches!(
         operational_thread_publication_digests_v1(&missing_image_continuation),
         Err(
-            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation {
-                thread: 3
-            }
+            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation { thread: 3 }
         )
     ));
 
@@ -1053,9 +1021,7 @@ fn operational_thread_publication_digests_reject_incoherent_native_continuations
     assert!(matches!(
         operational_thread_publication_digests_v1(&missing_inactive_continuation),
         Err(
-            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation {
-                thread: 3
-            }
+            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation { thread: 3 }
         )
     ));
 
@@ -1077,9 +1043,7 @@ fn operational_thread_publication_digests_reject_incoherent_native_continuations
     assert!(matches!(
         operational_thread_publication_digests_v1(&mismatched_pc),
         Err(
-            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation {
-                thread: 3
-            }
+            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation { thread: 3 }
         )
     ));
 
@@ -1101,9 +1065,7 @@ fn operational_thread_publication_digests_reject_incoherent_native_continuations
     assert!(matches!(
         operational_thread_publication_digests_v1(&cross_variant),
         Err(
-            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation {
-                thread: 3
-            }
+            OperationalThreadPublicationDigestErrorV1::IncoherentPreparedContinuation { thread: 3 }
         )
     ));
 
@@ -1220,12 +1182,9 @@ fn schema_v20_rom_identity_normalizes_byte_order_and_decodes_every_tv_class() {
         (n64_order(&ntsc), ReleaseRomByteOrder::N64),
         (v64_order(&ntsc), ReleaseRomByteOrder::V64),
     ] {
-        let observed = ReleaseRomEvidence::from_bytes(
-            &bytes,
-            ReleaseRomClass::RetailCartridge,
-            TvType::Ntsc,
-        )
-        .unwrap();
+        let observed =
+            ReleaseRomEvidence::from_bytes(&bytes, ReleaseRomClass::RetailCartridge, TvType::Ntsc)
+                .unwrap();
         assert_eq!(observed.source_byte_order, order);
         assert_eq!(observed.canonical_sha256, expected.canonical_sha256);
     }
@@ -1486,14 +1445,13 @@ fn typed_function_destination_binds_identity_cycle_symbol_order_and_counts() {
     };
 
     let identity = ProgramArtifactIdentity::new([0x44; 32]);
-    let program = crate::ProgramEvidenceSnapshot::TypedRust(
-        RecompiledProgramEvidenceSnapshot::Function {
+    let program =
+        crate::ProgramEvidenceSnapshot::TypedRust(RecompiledProgramEvidenceSnapshot::Function {
             identity: ProgramIdentityEvidenceSnapshot {
                 identity,
                 source: ProgramIdentitySource::CallerSupplied,
             },
-        },
-    );
+        });
     let event = |cycle, vram, symbol| FunctionExecutionDestinationObservation {
         at: fn64_runtime::Cycles::new(cycle),
         artifact_identity: identity,
@@ -1567,11 +1525,7 @@ fn typed_function_destination_binds_identity_cycle_symbol_order_and_counts() {
     ));
 
     assert!(matches!(
-        capture_execution_destinations(
-            &program,
-            frozen(vec![event(6, 0x8000_1000, "entry")]),
-            5,
-        ),
+        capture_execution_destinations(&program, frozen(vec![event(6, 0x8000_1000, "entry")]), 5,),
         Err(GateError::FutureExecutionDestinationEvent { .. })
     ));
     let future_retained = ExecutionDestinationEvidence::from_ordered(
@@ -1673,18 +1627,18 @@ fn live_gate_rejects_function_execution_destination_before_arm() {
 }
 
 #[test]
-fn schema_v34_fixed_cycle_digest_is_stable_and_complete() {
+fn schema_v35_fixed_cycle_digest_is_stable_and_complete() {
     assert_eq!(complete_digest(), complete_digest());
     assert_eq!(complete_digest().artifacts.len(), 5);
     // This root includes the internal device-evidence wire pinned above.
     assert_eq!(
         complete_digest().root_sha256,
-        "ff42a6391f8821a5eaab6b72914b762a397c43cf5f6fba4df6e4827e7ec7e074"
+        "81a788e31d4bebc23db65be247f0e7e6ceaf2bc5ddfa376062ca71a25491d245"
     );
 }
 
 #[test]
-fn schema_v34_report_wire_binds_rom_identity_class_and_tv_authorities() {
+fn schema_v35_report_wire_binds_rom_identity_class_and_tv_authorities() {
     let input = test_rom(b'E');
     let geometry = observations();
     let rom =

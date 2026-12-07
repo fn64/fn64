@@ -336,7 +336,10 @@ pub(super) fn encode_port_state(state: PortState) -> u8 {
     }
 }
 
-pub(super) fn encode_controller_pak(out: &mut Vec<u8>, snapshot: fn64_runtime::ControllerPakEvidenceSnapshot) {
+pub(super) fn encode_controller_pak(
+    out: &mut Vec<u8>,
+    snapshot: fn64_runtime::ControllerPakEvidenceSnapshot,
+) {
     out.extend_from_slice(&[snapshot.bank_count, snapshot.active_bank]);
     for note in snapshot.notes {
         match note {
@@ -405,7 +408,10 @@ pub(super) fn encode_game_boy_mapper(out: &mut Vec<u8>, mapper: GameBoyMapperEvi
     }
 }
 
-pub(super) fn encode_transfer_pak(out: &mut Vec<u8>, snapshot: fn64_runtime::TransferPakEvidenceSnapshot) {
+pub(super) fn encode_transfer_pak(
+    out: &mut Vec<u8>,
+    snapshot: fn64_runtime::TransferPakEvidenceSnapshot,
+) {
     push_u64(out, snapshot.now.get());
     out.extend_from_slice(&[
         snapshot.enabled as u8,
@@ -1033,32 +1039,59 @@ pub(super) fn encode_rsp_interpreter_state(
 }
 
 pub(super) fn encode_abi_host(out: &mut Vec<u8>, snapshot: fn64_abi::AbiHostEvidenceSnapshot) {
-    encode_abi_host_with_interrupt_routes(out, snapshot, true);
+    encode_abi_host_wire(out, snapshot, true);
 }
 
-fn encode_abi_host_with_interrupt_routes(
+fn encode_abi_host_wire(
     out: &mut Vec<u8>,
     snapshot: fn64_abi::AbiHostEvidenceSnapshot,
-    bind_pending_host_interrupt_routes: bool,
+    current_wire: bool,
 ) {
-    encode_runtime_peripherals(
-        out,
-        snapshot.runtime_peripherals,
-        bind_pending_host_interrupt_routes,
-    );
+    encode_runtime_peripherals(out, snapshot.runtime_peripherals, current_wire);
     out.push(snapshot.controller_manager.initialized as u8);
     out.push(snapshot.controller_manager.channels);
-    match snapshot.flash.write_buffer {
+    let fn64_abi::FlashEvidenceSnapshot {
+        write_buffer,
+        erase_complete,
+        status,
+        identity,
+        initialized,
+        pending,
+    } = snapshot.flash;
+    match write_buffer {
         Some(bytes) => {
             out.push(1);
             out.extend_from_slice(&bytes);
         }
         None => out.push(0),
     }
-    out.push(snapshot.flash.erase_complete as u8);
-    out.push(snapshot.flash.status);
-    push_u32(out, snapshot.flash.identity.flash_type);
-    push_u32(out, snapshot.flash.identity.flash_maker);
+    out.push(erase_complete as u8);
+    out.push(status);
+    push_u32(out, identity.flash_type);
+    push_u32(out, identity.flash_maker);
+    if current_wire {
+        out.push(u8::from(initialized));
+        match pending {
+            None => out.push(0),
+            Some(fn64_abi::PendingFlashOperation {
+                ready_at,
+                operation: fn64_abi::FlashOperation::Erase { offset, len },
+            }) => {
+                out.push(1);
+                push_u64(out, ready_at.get());
+                push_u64(out, offset as u64);
+                push_u64(out, len as u64);
+            }
+            Some(fn64_abi::PendingFlashOperation {
+                ready_at,
+                operation: fn64_abi::FlashOperation::Program { offset },
+            }) => {
+                out.push(2);
+                push_u64(out, ready_at.get());
+                push_u64(out, offset as u64);
+            }
+        }
+    }
     encode_section_registry(out, snapshot.sections);
     push_u64(out, snapshot.rsp_boot_images.len() as u64);
     for image in snapshot.rsp_boot_images {
@@ -1263,13 +1296,11 @@ pub(super) fn encode_program(out: &mut Vec<u8>, snapshot: crate::ProgramEvidence
 
 #[derive(Copy, Clone)]
 enum DeviceComponentWire {
-    CurrentV20,
+    CurrentV21,
     OperationalV1V19,
 }
 
-fn validate_mi_interrupt_occurrences(
-    snapshot: &DeviceEvidenceSnapshot,
-) -> Result<(), GateError> {
+fn validate_mi_interrupt_occurrences(snapshot: &DeviceEvidenceSnapshot) -> Result<(), GateError> {
     const SOURCES: [fn64_runtime::InterruptSource; 6] = [
         fn64_runtime::InterruptSource::Sp,
         fn64_runtime::InterruptSource::Si,
@@ -1310,7 +1341,7 @@ fn validate_mi_interrupt_occurrences(
 pub(super) fn try_encode_device_component_v16(
     snapshot: DeviceEvidenceSnapshot,
 ) -> Result<Vec<u8>, GateError> {
-    try_encode_device_component(snapshot, DeviceComponentWire::CurrentV20)
+    try_encode_device_component(snapshot, DeviceComponentWire::CurrentV21)
 }
 
 pub(super) fn try_encode_device_component_v19_for_operational_v1(
@@ -1323,7 +1354,7 @@ fn try_encode_device_component(
     snapshot: DeviceEvidenceSnapshot,
     wire: DeviceComponentWire,
 ) -> Result<Vec<u8>, GateError> {
-    if matches!(wire, DeviceComponentWire::CurrentV20) {
+    if matches!(wire, DeviceComponentWire::CurrentV21) {
         validate_mi_interrupt_occurrences(&snapshot)?;
     }
     const DPC_COUNTER_MASK: u32 = 0x00ff_ffff;
@@ -1339,7 +1370,7 @@ fn try_encode_device_component(
     }
     let mut out = Vec::with_capacity(8 * 1024 + snapshot.save_bytes.as_ref().map_or(0, Vec::len));
     out.extend_from_slice(match wire {
-        DeviceComponentWire::CurrentV20 => b"fn64.device-evidence.v20\0",
+        DeviceComponentWire::CurrentV21 => b"fn64.device-evidence.v21\0",
         DeviceComponentWire::OperationalV1V19 => b"fn64.device-evidence.v19\0",
     });
     encode_guest_device_snapshot(&mut out, snapshot.guest);
@@ -1405,7 +1436,7 @@ fn try_encode_device_component(
     out.push(snapshot.si_dma_error as u8);
     push_u64(&mut out, snapshot.si_latency.get());
     push_u64(&mut out, snapshot.pif_control_latency.get());
-    if matches!(wire, DeviceComponentWire::CurrentV20) {
+    if matches!(wire, DeviceComponentWire::CurrentV21) {
         for occurrence in snapshot.mi_interrupt_occurrences {
             match occurrence {
                 Some(occurrence) => {
@@ -1530,7 +1561,7 @@ pub(super) fn encode_abi_host_component(snapshot: fn64_abi::AbiHostEvidenceSnaps
 
 fn encode_abi_host_component_v1(snapshot: fn64_abi::AbiHostEvidenceSnapshot) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_abi_host_with_interrupt_routes(&mut out, snapshot, false);
+    encode_abi_host_wire(&mut out, snapshot, false);
     out
 }
 
@@ -1555,7 +1586,7 @@ pub fn operational_state_component_digests_v1(
 ) -> Result<OperationalStateComponentDigestsV1, GateError> {
     let device = try_encode_device_component_v19_for_operational_v1(snapshot)?;
     // V1 predates typed kernel ownership and exact MI occurrences. Preserve
-    // its exact v19 device wire while the release report uses DeviceState v20.
+    // its exact v19 device wire while the release report uses DeviceState v21.
     let executor = encode_executor_control_component_v1(executor);
     let abi_host = encode_abi_host_component_v1(host);
     Ok(OperationalStateComponentDigestsV1 {
@@ -1591,21 +1622,13 @@ mod rsp_dp_submission_tests {
 
     #[test]
     fn typed_dpc_sources_preserve_the_release_evidence_wire_shape() {
-        let xbus_bytes = vec![
-            0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd,
-        ];
+        let xbus_bytes = vec![0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb, 0xcc, 0xdd];
         let xbus = RspDpSubmission::from_xbus_bytes(0x100, 0x108, xbus_bytes.clone());
         let mut encoded = Vec::new();
         encode_rsp_dp_submission(&mut encoded, &xbus);
         assert_eq!(
             encoded,
-            encode_legacy_shape(
-                0x100,
-                0x108,
-                true,
-                &xbus_bytes,
-                &[0x1122_3344, 0xaabb_ccdd],
-            )
+            encode_legacy_shape(0x100, 0x108, true, &xbus_bytes, &[0x1122_3344, 0xaabb_ccdd],)
         );
 
         let words = vec![0x0123_4567, 0x89ab_cdef];

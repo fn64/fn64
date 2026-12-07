@@ -6,9 +6,19 @@
 //! of libultra's synchronous SI protocol but carries no completion visible to
 //! the caller. Writes latch immediately, program the backing store at a
 //! deterministic guest-cycle deadline, and share that busy state with raw
-//! Joybus commands. Flash command sequencing and identity follow the public
-//! N64 FlashRAM Programming Manual; [`FlashEvidenceSnapshot`] is the exhaustive
-//! owner-local view of the ABI fields that can change a later Flash command.
+//! Joybus commands.
+//!
+//! Flash command sequencing and identity follow the public Nintendo 64
+//! Programming Manual §§28.1–28.3. The earlier Macronix-family DQ7/DQ5/DQ4
+//! interpretation used a generic flash register. The cartridge observations in
+//! [N64brew Flash, revision 5773](https://n64brew.dev/wiki/Flash?oldid=5773)
+//! show that DQ5/DQ4 do not report failures on these parts. The N64 register
+//! uses 0x80 for ready, 0x08 and 0x04 for erase and program success, and 0x02
+//! and 0x01 for erase and program busy. The Macronix default is 0x8C.
+//! The same revision documents approximate Macronix timings and Matsushita
+//! MN63F8MPN upper bounds of 280 ms for sector erase, 300 ms for chip erase,
+//! and 300 µs for page program. The model uses those bounds as deterministic
+//! deadlines. [`FlashEvidenceSnapshot`] captures the command sequencer state.
 
 use super::*;
 use crate::pi::with_pi_dma;
@@ -24,8 +34,12 @@ const FLASH_PAGE_COUNT: usize = fn64_runtime::SaveType::FlashRam.byte_len() / FL
 const FLASH_TYPE_1MBIT: u32 = 0x1111_8001;
 const FLASH_MAKER_MACRONIX_C: u32 = 0x00C2_001E;
 const FLASH_STATUS_READY: u8 = 0x80;
-const FLASH_STATUS_ERASE_ERROR_BIT: u8 = 0x20;
-const FLASH_STATUS_WRITE_ERROR_BIT: u8 = 0x10;
+const FLASH_MAKER_MATSUSHITA: u32 = 0x0032_00F1;
+const FLASH_STATUS_ERASE_OK_BIT: u8 = 0x08;
+const FLASH_STATUS_PROGRAM_OK: u8 = 0x04;
+const FLASH_STATUS_ERASING: u8 = 0x02;
+const FLASH_STATUS_PROGRAMMING: u8 = 0x01;
+const FLASH_CYCLES_PER_MS: u64 = fn64_runtime::tv::CPU_CLOCK_HZ / 1_000;
 const FLASH_STATUS_ERASE_BUSY: i32 = 2;
 const FLASH_STATUS_ERASE_OK: i32 = 0;
 const FLASH_STATUS_ERASE_ERROR: i32 = -1;
@@ -44,19 +58,33 @@ pub struct FlashIdentity {
     pub flash_maker: u32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlashOperation {
+    Erase { offset: usize, len: usize },
+    Program { offset: usize },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PendingFlashOperation {
+    pub operation: FlashOperation,
+    pub ready_at: Cycles,
+}
+
 /// Owned, read-only evidence for every future-affecting field in the ABI's
 /// FlashRAM command sequencer. Guest pointers and the append-only save
 /// operation log are deliberately absent: neither changes a later Flash
 /// command's result.
 ///
-/// This is an ABI-owner snapshot only. Release schemas may embed it later,
-/// but acquiring it neither consumes a staged page nor acknowledges an erase.
+/// Acquiring this ABI-owner snapshot neither consumes a staged page nor
+/// acknowledges an erase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlashEvidenceSnapshot {
     pub write_buffer: Option<[u8; FLASH_PAGE_SIZE]>,
     pub erase_complete: bool,
     pub status: u8,
     pub identity: FlashIdentity,
+    pub initialized: bool,
+    pub pending: Option<PendingFlashOperation>,
 }
 
 pub(crate) struct FlashState {
@@ -64,6 +92,8 @@ pub(crate) struct FlashState {
     erase_complete: bool,
     status: u8,
     identity: FlashIdentity,
+    initialized: bool,
+    pending: Option<PendingFlashOperation>,
 }
 
 impl Default for FlashState {
@@ -71,23 +101,18 @@ impl Default for FlashState {
         Self {
             write_buffer: None,
             erase_complete: false,
-            status: FLASH_STATUS_READY,
+            status: FLASH_STATUS_READY | FLASH_STATUS_ERASE_OK_BIT | FLASH_STATUS_PROGRAM_OK,
             identity: FlashIdentity {
                 flash_type: FLASH_TYPE_1MBIT,
                 flash_maker: FLASH_MAKER_MACRONIX_C,
             },
+            initialized: false,
+            pending: None,
         }
     }
 }
 
-/// Host-visible outcome for the most recent through-erase operation.
-///
-/// The Macronix MX29L-family Status Register table defines DQ7 as ready/busy
-/// and DQ5 as erase failure; the public `<PR/os_flash.h>` maps the three
-/// `osFlashCheckEraseEnd` results to 2, 0, and -1. Fn64's in-memory device
-/// completes erases before the initiating shim returns, but a host backed by a
-/// fallible or timed physical device can publish the other documented outcomes
-/// through this typed seam.
+/// Host-visible outcome for a separately managed through-erase operation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FlashEraseStatus {
     Busy,
@@ -95,38 +120,69 @@ pub enum FlashEraseStatus {
     Failed,
 }
 
-/// Publish the status of a host-managed through-erase operation.
+/// Publish a status for a host-managed erase without replacing a local one.
 pub fn set_flash_erase_status(status: FlashEraseStatus) {
-    with_host(|host| match status {
-        FlashEraseStatus::Busy => {
-            host.flash.erase_complete = false;
-            host.flash.status = 0;
-        }
-        FlashEraseStatus::Succeeded => {
-            host.flash.erase_complete = true;
-            host.flash.status = FLASH_STATUS_READY;
-        }
-        FlashEraseStatus::Failed => {
-            host.flash.erase_complete = true;
-            host.flash.status = FLASH_STATUS_READY | FLASH_STATUS_ERASE_ERROR_BIT;
-        }
+    with_host(|host| {
+        assert!(
+            host.flash.pending.is_none(),
+            "cannot override a local FlashRAM operation"
+        );
+        host.flash.set_erase_status(status);
     });
 }
 
 impl FlashState {
+    fn clear_status(&mut self) {
+        self.erase_complete = false;
+        self.status = FLASH_STATUS_READY;
+        if self.identity.flash_maker == FLASH_MAKER_MACRONIX_C {
+            self.status |= FLASH_STATUS_ERASE_OK_BIT | FLASH_STATUS_PROGRAM_OK;
+        }
+    }
+
+    fn set_erase_status(&mut self, status: FlashEraseStatus) {
+        self.status &= !(FLASH_STATUS_READY | FLASH_STATUS_ERASING | FLASH_STATUS_ERASE_OK_BIT);
+        self.erase_complete = status != FlashEraseStatus::Busy;
+        self.status |= match status {
+            FlashEraseStatus::Busy => FLASH_STATUS_ERASING,
+            FlashEraseStatus::Succeeded => FLASH_STATUS_READY | FLASH_STATUS_ERASE_OK_BIT,
+            FlashEraseStatus::Failed => FLASH_STATUS_READY,
+        };
+    }
+
+    fn duration(&self, operation: FlashOperation) -> Cycles {
+        // Nominal MX29L1100 observations and documented upper bounds for
+        // MN63F8MPN. Other identities use the default device timing.
+        let matsushita = self.identity.flash_maker == FLASH_MAKER_MATSUSHITA;
+        let cycles = match operation {
+            FlashOperation::Erase { len, .. } if matsushita => {
+                let ms = if len == FLASH_PAGE_COUNT * FLASH_PAGE_SIZE {
+                    300
+                } else {
+                    280
+                };
+                ms * FLASH_CYCLES_PER_MS
+            }
+            FlashOperation::Erase { .. } => 85 * FLASH_CYCLES_PER_MS,
+            FlashOperation::Program { .. } if matsushita => 3 * FLASH_CYCLES_PER_MS / 10,
+            FlashOperation::Program { .. } => 7 * FLASH_CYCLES_PER_MS / 2,
+        };
+        Cycles::new(cycles)
+    }
+
     pub(crate) fn evidence_snapshot(&self) -> FlashEvidenceSnapshot {
         FlashEvidenceSnapshot {
             write_buffer: self.write_buffer,
             erase_complete: self.erase_complete,
             status: self.status,
             identity: self.identity,
+            initialized: self.initialized,
+            pending: self.pending,
         }
     }
 }
 
-/// Snapshot the complete ABI-owned FlashRAM command state without mutating
-/// it. This intentionally does not aggregate the snapshot into a release
-/// artifact; callers receive the typed owner-local evidence directly.
+/// Snapshot the complete ABI-owned FlashRAM command state without mutating it.
 pub fn flash_evidence_snapshot() -> FlashEvidenceSnapshot {
     with_host(|host| host.flash.evidence_snapshot())
 }
@@ -406,33 +462,72 @@ pub unsafe extern "C" fn osEepromLongWrite_recomp(rdram: *mut u8, ctx: *mut Reco
     );
 }
 
-/// Register the guest-owned BSS address used for FlashRAM's `OSPiHandle`.
-/// Keeping this separate from the cartridge-ROM handle prevents callers from
-/// observing a fabricated handle alias across distinct PI domains.
+/// Register the guest-owned BSS address used for FlashRAM's OSPiHandle.
 pub fn set_flash_handle_vram(vram: u32) {
     assert!(
         (0x8000_0000..0xC000_0000).contains(&vram) && vram.is_multiple_of(4),
         "Flash OSPiHandle must be an aligned KSEG0/KSEG1 guest address, got {vram:#010x}"
     );
-    with_host(|host| host.flash_handle_vram = Some(vram));
+    with_host(|host| {
+        assert!(
+            !host.flash.initialized || host.flash_handle_vram == Some(vram),
+            "Flash OSPiHandle address cannot change after osFlashInit"
+        );
+        host.flash_handle_vram = Some(vram);
+    });
 }
 
-/// Override the physical Flash ID returned to the guest. The default is the
-/// public programming manual's currently-used Macronix C-version 1-Mbit part.
+/// Override the physical ID before Flash initialization.
 pub fn set_flash_identity(identity: FlashIdentity) {
-    with_host(|host| host.flash.identity = identity);
+    with_host(|host| {
+        assert!(
+            !host.flash.initialized,
+            "FlashRAM identity cannot change after osFlashInit"
+        );
+        host.flash.identity = identity;
+        host.flash.clear_status();
+    });
 }
 
-fn require_flash_len(shim: &str, dma: &PiDma<InMemoryRom>) -> usize {
-    let len = dma
-        .save_len()
-        .unwrap_or_else(|| panic!("{shim}: no FlashRAM save backing store is installed"));
-    assert_eq!(
-        len,
-        fn64_runtime::SaveType::FlashRam.byte_len(),
-        "{shim}: installed save is {len} bytes, not a 128 KiB FlashRAM"
+const FLASH_LEN: usize = FLASH_PAGE_COUNT * FLASH_PAGE_SIZE;
+
+fn require_flash_backing(shim: &str) {
+    with_pi_dma(shim, |dma| {
+        assert_eq!(
+            dma.save_len(),
+            Some(FLASH_LEN),
+            "{shim}: no 128 KiB FlashRAM backing store is installed"
+        );
+    });
+}
+
+fn require_flash_initialized(shim: &str) {
+    require_flash_backing(shim);
+    assert!(
+        with_host(|host| host.flash.initialized),
+        "{shim}: osFlashInit has not run"
     );
-    len
+}
+
+fn flash_guest_span(shim: &str, raw: u64, len: usize) -> RdramAddr {
+    let vram = raw as u32;
+    assert!(
+        (0x8000_0000..0xC000_0000).contains(&vram)
+            && (raw == u64::from(vram) || raw == vram as i32 as u64),
+        "{shim}: guest address {raw:#018x} is outside KSEG0/KSEG1"
+    );
+    let physical = (vram & 0x1fff_ffff) as usize;
+    let registered_len = with_host(|host| host.runtime_rdram_len);
+    let limit = if registered_len == 0 {
+        fn64_runtime::rdram::DEFAULT_RDRAM_SIZE
+    } else {
+        registered_len.min(fn64_runtime::rdram::DEFAULT_RDRAM_SIZE)
+    };
+    assert!(
+        physical < limit && len <= limit - physical,
+        "{shim}: guest buffer {vram:#010x} ({len} bytes) exceeds RDRAM"
+    );
+    RdramAddr::from_gpr(raw)
 }
 
 fn post_flash_completion(queue: u32) {
@@ -446,182 +541,282 @@ fn post_flash_completion(queue: u32) {
     }
 }
 
-/// `osFlashInit(void) -> OSPiHandle*`. Public `<PR/os_flash.h>` fixes the
-/// handle's device type, PI timing, and physical start address; the public
-/// `OSPiHandle` layout represents that start in uncached KSEG1 form. Its storage
-/// address is nevertheless a libultra BSS symbol in each linked ROM, so the
-/// host must register that address rather than fn64 guessing a writable hole
-/// in guest memory.
+/// Apply a matured Flash operation at the next ABI boundary that observes it.
+/// The shell also calls this before flushing the cartridge on clean exit.
+pub fn settle_flash_at_current_time() {
+    let now = Cycles::new(crate::sim_time());
+    let Some(pending) =
+        with_host(|host| host.flash.pending.filter(|pending| now >= pending.ready_at))
+    else {
+        return;
+    };
+    use fn64_runtime::{SaveOperationKind, SaveType};
+    match pending.operation {
+        FlashOperation::Erase { offset, len } => {
+            with_pi_dma("FlashRAM erase completion", |dma| {
+                dma.save_erase(offset, len)
+            });
+            with_host(|host| host.flash.set_erase_status(FlashEraseStatus::Succeeded));
+            crate::record_save_operation(SaveType::FlashRam, SaveOperationKind::Erase, offset, len);
+        }
+        FlashOperation::Program { offset } => {
+            let staged =
+                with_host(|host| host.flash.write_buffer.expect("pending Flash page lost"));
+            let programmed = with_pi_dma("FlashRAM program completion", |dma| {
+                let mut programmed = [0; FLASH_PAGE_SIZE];
+                dma.save_read_into(offset, &mut programmed);
+                for (previous, input) in programmed.iter_mut().zip(staged) {
+                    *previous &= input;
+                }
+                dma.save_write_from(offset, &programmed);
+                programmed
+            });
+            with_host(|host| {
+                host.flash.write_buffer = None;
+                host.flash.status &= !FLASH_STATUS_PROGRAMMING;
+                host.flash.status |= FLASH_STATUS_READY;
+                if programmed == staged {
+                    host.flash.status |= FLASH_STATUS_PROGRAM_OK;
+                }
+            });
+            crate::record_save_operation(
+                SaveType::FlashRam,
+                SaveOperationKind::Write,
+                offset,
+                FLASH_PAGE_SIZE,
+            );
+        }
+    }
+    with_host(|host| host.flash.pending = None);
+}
+
+fn require_flash_ready(shim: &str) {
+    require_flash_initialized(shim);
+    settle_flash_at_current_time();
+    assert!(
+        with_host(|host| host.flash.status & FLASH_STATUS_READY != 0),
+        "{shim}: FlashRAM is busy"
+    );
+}
+
+fn start_flash_operation(shim: &str, operation: FlashOperation) -> Cycles {
+    require_flash_ready(shim);
+    let now = Cycles::new(crate::sim_time());
+    with_host(|host| {
+        let flash = &mut host.flash;
+        let ready_at = now
+            .checked_add(flash.duration(operation))
+            .expect("FlashRAM deadline overflow");
+        match operation {
+            FlashOperation::Erase { .. } => flash.set_erase_status(FlashEraseStatus::Busy),
+            FlashOperation::Program { .. } => {
+                assert!(
+                    flash.write_buffer.is_some(),
+                    "{shim}: no page staged by osFlashWriteBuffer"
+                );
+                flash.status &= !(FLASH_STATUS_READY | FLASH_STATUS_PROGRAM_OK);
+                flash.status |= FLASH_STATUS_PROGRAMMING;
+            }
+        }
+        flash.pending = Some(PendingFlashOperation {
+            operation,
+            ready_at,
+        });
+        ready_at
+    })
+}
+
+fn poll_flash_status(shim: &str) -> u8 {
+    require_flash_initialized(shim);
+    settle_flash_at_current_time();
+    let (status, pending) = with_host(|host| (host.flash.status, host.flash.pending));
+    if let Some(pending) = pending {
+        // Intercepted polling has no PI I/O instructions to charge. Move
+        // guest time even in a tight C-lane loop that never yields.
+        let next_poll = crate::sim_time().saturating_add(FLASH_CYCLES_PER_MS);
+        crate::advance_virtual_time(next_poll.min(pending.ready_at.get()));
+        settle_flash_at_current_time();
+    }
+    status
+}
+
+fn flash_sector(page: u32) -> Option<FlashOperation> {
+    let page = page as usize;
+    (page < FLASH_PAGE_COUNT).then(|| FlashOperation::Erase {
+        offset: page / (FLASH_SECTOR_SIZE / FLASH_PAGE_SIZE) * FLASH_SECTOR_SIZE,
+        len: FLASH_SECTOR_SIZE,
+    })
+}
+
+fn flash_handle_base(shim: &str, handle: u32, cart_handle: Option<u32>) -> RdramAddr {
+    // Public libultra <PR/os.h>, o32: 20-byte prefix including speed, followed
+    // by __OSTranxInfo (24 bytes of fields and two 36-byte __OSBlockInfo records).
+    const HANDLE_LEN: usize = 20 + 24 + 2 * 36;
+    let base = flash_guest_span(shim, u64::from(handle), HANDLE_LEN);
+    if let Some(cart_handle) = cart_handle {
+        assert!(
+            base.offset().abs_diff(cart_handle & 0x1fff_ffff) >= HANDLE_LEN as u32,
+            "{shim}: Flash OSPiHandle overlaps the cartridge ROM handle"
+        );
+    }
+    base
+}
+
+fn run_flash_operation(shim: &str, operation: FlashOperation) -> i32 {
+    let ready_at = start_flash_operation(shim, operation);
+    crate::advance_virtual_time(ready_at.get());
+    settle_flash_at_current_time();
+    with_host(|host| {
+        let success_bit = match operation {
+            FlashOperation::Erase { .. } => FLASH_STATUS_ERASE_OK_BIT,
+            FlashOperation::Program { .. } => FLASH_STATUS_PROGRAM_OK,
+        };
+        let succeeded = host.flash.status & success_bit != 0;
+        host.flash.clear_status();
+        if succeeded {
+            0
+        } else {
+            -1
+        }
+    })
+}
+
+/// Materialize the public Domain 2 OSPiHandle prefix in the title's guest BSS.
 ///
 /// # Safety
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashInit_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    with_pi_dma("osFlashInit_recomp", |dma| {
-        require_flash_len("osFlashInit_recomp", dma);
+    const SHIM: &str = "osFlashInit_recomp";
+    const PREFIX_LEN: usize = 16;
+    require_flash_backing(SHIM);
+    let (handle, cart_handle, initialized) = with_host(|host| {
+        let handle = host.flash_handle_vram.expect(
+            "osFlashInit_recomp: register the guest Flash OSPiHandle with set_flash_handle_vram",
+        );
+        (handle, host.cart_rom_handle_vram, host.flash.initialized)
     });
-    let handle = with_host(|host| {
-        host.flash_handle_vram.unwrap_or_else(|| {
-            panic!(
-                "osFlashInit_recomp: no guest Flash OSPiHandle address registered -- call \
-                 fn64_abi::set_flash_handle_vram before initialization"
-            )
-        })
-    });
-    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let base = RdramAddr::from_gpr(handle as u64);
-    unsafe {
-        // Public OSPiHandle prefix through baseAddress. Transfer state begins
-        // after byte 16 and is not initialized by the Flash acquisition API.
-        storage.write_u32(base, 0);
-        storage.write_u8(base.checked_add(4).unwrap(), FLASH_DEVICE_TYPE);
-        storage.write_u8(base.checked_add(5).unwrap(), FLASH_PI_LATENCY);
-        storage.write_u8(base.checked_add(6).unwrap(), FLASH_PI_PAGE_SIZE);
-        storage.write_u8(base.checked_add(7).unwrap(), FLASH_PI_RELEASE);
-        storage.write_u8(base.checked_add(8).unwrap(), FLASH_PI_PULSE);
-        storage.write_u8(base.checked_add(9).unwrap(), FLASH_PI_DOMAIN);
-        storage.write_u16(base.checked_add(10).unwrap(), 0);
-        storage.write_u32(base.checked_add(12).unwrap(), FLASH_KSEG1_BASE);
+    let base = flash_handle_base(SHIM, handle, cart_handle);
+    if !initialized {
+        assert!(!rdram.is_null(), "{SHIM}: missing guest RDRAM");
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        unsafe {
+            storage.write_u32(base, 0);
+            storage.write_u8(base.checked_add(4).unwrap(), FLASH_DEVICE_TYPE);
+            storage.write_u8(base.checked_add(5).unwrap(), FLASH_PI_LATENCY);
+            storage.write_u8(base.checked_add(6).unwrap(), FLASH_PI_PAGE_SIZE);
+            storage.write_u8(base.checked_add(7).unwrap(), FLASH_PI_RELEASE);
+            storage.write_u8(base.checked_add(8).unwrap(), FLASH_PI_PULSE);
+            storage.write_u8(base.checked_add(9).unwrap(), FLASH_PI_DOMAIN);
+            storage.write_u16(base.checked_add(10).unwrap(), 0);
+            storage.write_u32(base.checked_add(12).unwrap(), FLASH_KSEG1_BASE);
+        }
+        declare_guest_write(base, PREFIX_LEN as u32);
+        with_host(|host| host.flash.initialized = true);
     }
-    // The public OSPiHandle prefix this shim just wrote: bytes 0 through 15.
-    declare_guest_write(base, 16);
     unsafe { &mut *ctx }.r2 = handle as i32 as u64;
 }
 
-/// `osFlashReadStatus(u8 *flash_status)`. The Macronix MX29L-family Status
-/// Register table reports DQ7 set when ready and clear while busy; DQ5 and DQ4
-/// retain erase and write failures until `osFlashClearStatus`. Fn64's in-memory
-/// mutations complete synchronously, so guest code normally observes ready
-/// immediately.
+/// `osFlashReadStatus(u8 *flash_status)` observes the Flash status register.
 ///
 /// # Safety
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashReadStatus_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    with_pi_dma("osFlashReadStatus_recomp", |dma| {
-        require_flash_len("osFlashReadStatus_recomp", dma);
-    });
-    let destination = RdramAddr::from_gpr(unsafe { &*ctx }.r4);
-    let status = with_host(|host| host.flash.status);
+    const SHIM: &str = "osFlashReadStatus_recomp";
+    let destination = flash_guest_span(SHIM, unsafe { &*ctx }.r4, 1);
+    let status = poll_flash_status(SHIM);
     let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
     unsafe { storage.write_u8(destination, status) };
     declare_guest_write(destination, 1);
 }
 
-/// `osFlashReadId(u32 *flash_type, u32 *flash_maker)`. The default values are
-/// the public programming manual's 1-Mbit type and Macronix C-version IDs;
-/// hosts emulating another documented chip can install a different identity.
+/// `osFlashReadId(u32 *flash_type, u32 *flash_maker)` returns the configured
+/// silicon ID. Libultra's page APIs address logical pages for either chip family.
 ///
 /// # Safety
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashReadId_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
-    with_pi_dma("osFlashReadId_recomp", |dma| {
-        require_flash_len("osFlashReadId_recomp", dma);
-    });
+    const SHIM: &str = "osFlashReadId_recomp";
+    require_flash_ready(SHIM);
     let ctx = unsafe { &*ctx };
-    let type_destination = RdramAddr::from_gpr(ctx.r4);
-    let maker_destination = RdramAddr::from_gpr(ctx.r5);
+    assert!(
+        (ctx.r4 | ctx.r5).is_multiple_of(4),
+        "{SHIM}: unaligned ID pointer"
+    );
+    let type_destination = flash_guest_span(SHIM, ctx.r4, 4);
+    let maker_destination = flash_guest_span(SHIM, ctx.r5, 4);
     let identity = with_host(|host| host.flash.identity);
     let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
     unsafe {
         storage.write_u32(type_destination, identity.flash_type);
         storage.write_u32(maker_destination, identity.flash_maker);
     }
-    // Two independent guest pointers, so two declarations rather than a span.
     declare_guest_write(type_destination, 4);
     declare_guest_write(maker_destination, 4);
 }
 
-/// `osFlashClearStatus(void)`. Clearing the retained DQ5/DQ4 failure bits
-/// leaves DQ7 set because the synchronous in-memory device is ready.
+/// `osFlashClearStatus(void)` restores the chip's idle status.
 ///
 /// # Safety
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashClearStatus_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    with_host(|host| {
-        host.flash.erase_complete = false;
-        host.flash.status = FLASH_STATUS_READY;
-    });
+    require_flash_ready("osFlashClearStatus_recomp");
+    with_host(|host| host.flash.clear_status());
 }
 
-fn flash_all_erase(shim: &str) {
-    let len = with_pi_dma(shim, |dma| {
-        let len = require_flash_len(shim, dma);
-        dma.save_erase(0, len);
-        len
-    });
-    crate::record_save_operation(
-        fn64_runtime::SaveType::FlashRam,
-        fn64_runtime::SaveOperationKind::Erase,
-        0,
-        len,
-    );
-    with_host(|host| {
-        host.flash.erase_complete = false;
-        host.flash.status = FLASH_STATUS_READY;
-    });
-}
-
-fn flash_sector_erase(shim: &str, page: u32) -> i32 {
-    let page = page as usize;
-    if page >= FLASH_PAGE_COUNT {
-        return -1;
-    }
-    let sector = page / (FLASH_SECTOR_SIZE / FLASH_PAGE_SIZE);
-    with_pi_dma(shim, |dma| {
-        require_flash_len(shim, dma);
-        dma.save_erase(sector * FLASH_SECTOR_SIZE, FLASH_SECTOR_SIZE);
-    });
-    crate::record_save_operation(
-        fn64_runtime::SaveType::FlashRam,
-        fn64_runtime::SaveOperationKind::Erase,
-        sector * FLASH_SECTOR_SIZE,
-        FLASH_SECTOR_SIZE,
-    );
-    with_host(|host| {
-        host.flash.erase_complete = false;
-        host.flash.status = FLASH_STATUS_READY;
-    });
-    0
-}
-
-/// `osFlashAllErase(void) -> s32`.
+/// `osFlashAllErase(void) -> s32` waits for the complete-chip erase.
 ///
 /// # Safety
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashAllErase_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    flash_all_erase("osFlashAllErase_recomp");
-    set_result(unsafe { &mut *ctx }, 0);
+    let result = run_flash_operation(
+        "osFlashAllErase_recomp",
+        FlashOperation::Erase {
+            offset: 0,
+            len: FLASH_LEN,
+        },
+    );
+    set_result(unsafe { &mut *ctx }, result);
 }
 
-/// `osFlashAllEraseThrough(void)`. The public API defers its status check;
-/// fn64 commits deterministic storage synchronously and records a completed
-/// operation for `osFlashCheckEraseEnd`.
+/// `osFlashAllEraseThrough(void)` starts an erase and returns while busy.
 ///
 /// # Safety
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashAllEraseThrough_recomp(_rdram: *mut u8, _ctx: *mut RecompContext) {
-    flash_all_erase("osFlashAllEraseThrough_recomp");
-    set_flash_erase_status(FlashEraseStatus::Succeeded);
+    start_flash_operation(
+        "osFlashAllEraseThrough_recomp",
+        FlashOperation::Erase {
+            offset: 0,
+            len: FLASH_LEN,
+        },
+    );
 }
 
-/// `osFlashSectorErase(u32 page_num) -> s32`; page numbers are converted to
-/// their containing 128-page erase sector per the public manual.
+/// `osFlashSectorErase(u32 page_num) -> s32` waits for the containing sector.
 ///
 /// # Safety
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashSectorErase_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
+    const SHIM: &str = "osFlashSectorErase_recomp";
     let ctx = unsafe { &mut *ctx };
-    let result = flash_sector_erase("osFlashSectorErase_recomp", ctx.r4 as u32);
+    let result = flash_sector(ctx.r4 as u32).map_or_else(
+        || {
+            require_flash_ready(SHIM);
+            -1
+        },
+        |operation| run_flash_operation(SHIM, operation),
+    );
     set_result(ctx, result);
 }
 
-/// `osFlashSectorEraseThrough(u32 page_num)`.
+/// `osFlashSectorEraseThrough(u32 page_num)` starts a sector erase and returns.
 ///
 /// # Safety
 /// Same guest-context contract as the other ABI shims.
@@ -630,37 +825,32 @@ pub unsafe extern "C" fn osFlashSectorEraseThrough_recomp(
     _rdram: *mut u8,
     ctx: *mut RecompContext,
 ) {
-    let result = flash_sector_erase(
-        "osFlashSectorEraseThrough_recomp",
-        unsafe { &*ctx }.r4 as u32,
-    );
-    assert_eq!(
-        result, 0,
-        "osFlashSectorEraseThrough_recomp: page out of range"
-    );
-    set_flash_erase_status(FlashEraseStatus::Succeeded);
+    const SHIM: &str = "osFlashSectorEraseThrough_recomp";
+    let operation = flash_sector(unsafe { &*ctx }.r4 as u32)
+        .unwrap_or_else(|| panic!("{SHIM}: Flash page is out of range"));
+    start_flash_operation(SHIM, operation);
 }
 
-/// `osFlashCheckEraseEnd(void) -> s32`. Public `<PR/os_flash.h>` defines 2,
-/// -1, and 0 for erase-busy, erase-error, and erase-ok; the Programming Manual
-/// section 28.2.9 assigns those three outcomes to this function. The in-memory
-/// backing store transitions directly to success; [`set_flash_erase_status`]
-/// preserves the other documented observations for timed or fallible hosts
-/// without introducing an erase-duration policy here.
+/// `osFlashCheckEraseEnd(void) -> s32` reports busy, success, or failure.
 ///
 /// # Safety
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashCheckEraseEnd_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
-    let (complete, status) = with_host(|host| (host.flash.erase_complete, host.flash.status));
-    let result = if !complete || status & FLASH_STATUS_READY == 0 {
+    const SHIM: &str = "osFlashCheckEraseEnd_recomp";
+    set_result(unsafe { &mut *ctx }, check_flash_erase_end(SHIM));
+}
+
+fn check_flash_erase_end(shim: &str) -> i32 {
+    let status = poll_flash_status(shim);
+    if status & FLASH_STATUS_ERASING != 0 {
         FLASH_STATUS_ERASE_BUSY
-    } else if status & FLASH_STATUS_ERASE_ERROR_BIT != 0 {
-        FLASH_STATUS_ERASE_ERROR
-    } else {
+    } else if status & FLASH_STATUS_ERASE_OK_BIT != 0 && with_host(|host| host.flash.erase_complete)
+    {
         FLASH_STATUS_ERASE_OK
-    };
-    set_result(unsafe { &mut *ctx }, result);
+    } else {
+        FLASH_STATUS_ERASE_ERROR
+    }
 }
 
 /// `osFlashWriteBuffer(OSIoMesg *mb, s32 priority, void *dramAddr,
@@ -670,104 +860,86 @@ pub unsafe extern "C" fn osFlashCheckEraseEnd_recomp(_rdram: *mut u8, ctx: *mut 
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashWriteBuffer_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
+    const SHIM: &str = "osFlashWriteBuffer_recomp";
+    require_flash_ready(SHIM);
     let ctx = unsafe { &mut *ctx };
-    with_pi_dma("osFlashWriteBuffer_recomp", |dma| {
-        require_flash_len("osFlashWriteBuffer_recomp", dma);
-    });
+    let source = flash_guest_span(SHIM, ctx.r6, FLASH_PAGE_SIZE);
     let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
-    let source = RdramAddr::from_gpr(ctx.r6);
     let bytes = unsafe { copy_from_guest(storage, source, FLASH_PAGE_SIZE) };
-    let page: [u8; FLASH_PAGE_SIZE] = bytes
-        .try_into()
-        .expect("fixed Flash write-buffer length must fit one page");
+    let page: [u8; FLASH_PAGE_SIZE] = bytes.try_into().expect("fixed Flash page size");
     with_host(|host| host.flash.write_buffer = Some(page));
     post_flash_completion(ctx.r7 as u32);
     set_result(ctx, 0);
 }
 
-/// `osFlashWriteArray(u32 page_num) -> s32` commits the previously staged
-/// write buffer to one Flash page.
+/// `osFlashWriteArray(u32 page_num) -> s32` waits for programming the staged page.
 ///
 /// # Safety
 /// Same guest-context contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashWriteArray_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
+    const SHIM: &str = "osFlashWriteArray_recomp";
     let ctx = unsafe { &mut *ctx };
     let page = ctx.r4 as u32 as usize;
     if page >= FLASH_PAGE_COUNT {
+        require_flash_ready(SHIM);
         set_result(ctx, -1);
         return;
     }
-    let buffer = with_host(|host| {
-        host.flash
-            .write_buffer
-            .take()
-            .expect("osFlashWriteArray_recomp: no page staged by osFlashWriteBuffer")
-    });
-    with_pi_dma("osFlashWriteArray_recomp", |dma| {
-        require_flash_len("osFlashWriteArray_recomp", dma);
-        dma.save_write_from(page * FLASH_PAGE_SIZE, &buffer);
-    });
-    crate::record_save_operation(
-        fn64_runtime::SaveType::FlashRam,
-        fn64_runtime::SaveOperationKind::Write,
-        page * FLASH_PAGE_SIZE,
-        FLASH_PAGE_SIZE,
-    );
-    with_host(|host| {
-        host.flash.status &= !FLASH_STATUS_WRITE_ERROR_BIT;
-        host.flash.status |= FLASH_STATUS_READY;
-    });
-    set_result(ctx, 0);
+    let offset = page * FLASH_PAGE_SIZE;
+    let result = run_flash_operation(SHIM, FlashOperation::Program { offset });
+    set_result(ctx, result);
 }
 
 /// `osFlashReadArray(OSIoMesg *mb, s32 priority, u32 page_num,
-/// void *dramAddr, u32 n_pages, OSMesgQueue *mq) -> s32`. The fifth and
-/// sixth o32 arguments are read from `sp+0x10` and `sp+0x14`.
+/// void *dramAddr, u32 n_pages, OSMesgQueue *mq) -> s32`. The shim copies the
+/// logical bytes across 32 KiB burst boundaries as the library's split DMA
+/// would, then posts the completion. o32 passes arguments five and six on stack.
 ///
 /// # Safety
 /// Same raw guest-memory contract as the other ABI shims.
 #[no_mangle]
 pub unsafe extern "C" fn osFlashReadArray_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
+    const SHIM: &str = "osFlashReadArray_recomp";
+    require_flash_ready(SHIM);
     let ctx = unsafe { &mut *ctx };
     let first_page = ctx.r6 as u32 as usize;
-    let destination = RdramAddr::from_gpr(ctx.r7);
+    if first_page > FLASH_PAGE_COUNT {
+        set_result(ctx, -1);
+        return;
+    }
+    flash_guest_span(SHIM, ctx.r29, 0x18);
+    assert!(ctx.r29.is_multiple_of(4), "{SHIM}: unaligned stack");
     let page_count = unsafe { read_stack_word(rdram, ctx.r29, 0x10) } as usize;
     let queue = unsafe { read_stack_word(rdram, ctx.r29, 0x14) };
-    let Some(end_page) = first_page.checked_add(page_count) else {
-        set_result(ctx, -1);
-        return;
-    };
-    if end_page > FLASH_PAGE_COUNT {
+    if page_count > FLASH_PAGE_COUNT - first_page {
         set_result(ctx, -1);
         return;
     }
-    let len = page_count
-        .checked_mul(FLASH_PAGE_SIZE)
-        .expect("Flash read length overflow");
-    let bytes = with_pi_dma("osFlashReadArray_recomp", |dma| {
-        require_flash_len("osFlashReadArray_recomp", dma);
-        let mut bytes = vec![0; len];
-        dma.save_read_into(first_page * FLASH_PAGE_SIZE, &mut bytes);
-        bytes
-    });
+    if page_count == 0 {
+        post_flash_completion(queue);
+        set_result(ctx, 0);
+        return;
+    }
+    let len = page_count * FLASH_PAGE_SIZE;
+    let offset = first_page * FLASH_PAGE_SIZE;
+    let destination = flash_guest_span(SHIM, ctx.r7, len);
+    let mut bytes = vec![0; len];
+    with_pi_dma(SHIM, |dma| dma.save_read_into(offset, &mut bytes));
     let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
     unsafe { copy_to_guest(storage, destination, &bytes) };
-    if len > 0 {
-        crate::record_save_operation(
-            fn64_runtime::SaveType::FlashRam,
-            fn64_runtime::SaveOperationKind::Read,
-            first_page * FLASH_PAGE_SIZE,
-            len,
-        );
-    }
+    crate::record_save_operation(
+        fn64_runtime::SaveType::FlashRam,
+        fn64_runtime::SaveOperationKind::Read,
+        offset,
+        len,
+    );
     post_flash_completion(queue);
     set_result(ctx, 0);
 }
 
-/// `osFlashChange(u32 flash_num)`. One backing store represents one physical
-/// chip; chip zero is selectable and additional chips trap until the host API
-/// can install independent stores for them.
+/// `osFlashChange(u32 flash_num)` selects the installed chip. The single
+/// cartridge save store represents chip zero at physical 0x0800_0000.
 ///
 /// # Safety
 /// Same guest-context contract as the other ABI shims.
@@ -776,15 +948,13 @@ pub unsafe extern "C" fn osFlashChange_recomp(_rdram: *mut u8, ctx: *mut RecompC
     let flash_num = unsafe { &*ctx }.r4 as u32;
     assert!(
         flash_num <= 3,
-        "osFlashChange_recomp: flash chip selector {flash_num} exceeds the documented 0..=3 range"
+        "osFlashChange_recomp: chip selector {flash_num} exceeds 0..=3"
     );
     assert_eq!(
         flash_num, 0,
-        "osFlashChange_recomp: flash chip {flash_num} requested, but only chip 0 is installed"
+        "osFlashChange_recomp: chip {flash_num} is not installed"
     );
-    with_pi_dma("osFlashChange_recomp", |dma| {
-        require_flash_len("osFlashChange_recomp", dma);
-    });
+    require_flash_ready("osFlashChange_recomp");
 }
 
 #[cfg(test)]
@@ -919,25 +1089,41 @@ mod tests {
         assert!(rdram.iter().all(|&byte| byte == 0xA5));
     }
 
-    fn install_flash() {
+    const MACRONIX_IDLE: u8 =
+        FLASH_STATUS_READY | FLASH_STATUS_ERASE_OK_BIT | FLASH_STATUS_PROGRAM_OK;
+
+    fn prepare_flash() {
+        with_executor(|exec| *exec = fn64_runtime::Executor::new());
+        with_host(|host| *host = HostState::default());
         load_rom(vec![0; 0x100]);
         set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
             fn64_runtime::SaveType::FlashRam,
         )));
         set_flash_handle_vram(0x8000_1200);
-        with_host(|host| host.flash = FlashState::default());
+    }
+
+    fn initialize_flash() {
+        let mut rdram = vec![0; 0x1300];
+        unsafe { osFlashInit_recomp(rdram.as_mut_ptr(), &mut ctx_zeroed()) };
+    }
+
+    fn install_flash() {
+        prepare_flash();
+        initialize_flash();
     }
 
     #[test]
     fn flash_evidence_snapshot_covers_each_field_independently() {
-        install_flash();
+        prepare_flash();
         let baseline = flash_evidence_snapshot();
         assert_eq!(
             baseline,
             FlashEvidenceSnapshot {
                 write_buffer: None,
                 erase_complete: false,
-                status: FLASH_STATUS_READY,
+                status: MACRONIX_IDLE,
+                initialized: false,
+                pending: None,
                 identity: FlashIdentity {
                     flash_type: FLASH_TYPE_1MBIT,
                     flash_maker: FLASH_MAKER_MACRONIX_C,
@@ -991,6 +1177,37 @@ mod tests {
             flash_evidence_snapshot(),
             FlashEvidenceSnapshot {
                 identity,
+                ..baseline.clone()
+            }
+        );
+
+        with_host(|host| {
+            host.flash = FlashState::default();
+            host.flash.initialized = true;
+        });
+        assert_eq!(
+            flash_evidence_snapshot(),
+            FlashEvidenceSnapshot {
+                initialized: true,
+                ..baseline.clone()
+            }
+        );
+
+        let pending = PendingFlashOperation {
+            operation: FlashOperation::Erase {
+                offset: FLASH_SECTOR_SIZE,
+                len: FLASH_SECTOR_SIZE,
+            },
+            ready_at: Cycles::new(123_456),
+        };
+        with_host(|host| {
+            host.flash = FlashState::default();
+            host.flash.pending = Some(pending);
+        });
+        assert_eq!(
+            flash_evidence_snapshot(),
+            FlashEvidenceSnapshot {
+                pending: Some(pending),
                 ..baseline
             }
         );
@@ -1024,9 +1241,6 @@ mod tests {
     fn flash_erase_latch_predicts_the_next_completion_check() {
         install_flash();
         let mut check = ctx_zeroed();
-        unsafe { osFlashCheckEraseEnd_recomp(std::ptr::null_mut(), &mut check) };
-        assert_eq!(check.r2, FLASH_STATUS_ERASE_BUSY as u64);
-
         set_flash_erase_status(FlashEraseStatus::Succeeded);
         assert!(flash_evidence_snapshot().erase_complete);
         unsafe { osFlashCheckEraseEnd_recomp(std::ptr::null_mut(), &mut check) };
@@ -1034,7 +1248,7 @@ mod tests {
 
         unsafe { osFlashClearStatus_recomp(std::ptr::null_mut(), std::ptr::null_mut()) };
         assert!(!flash_evidence_snapshot().erase_complete);
-        assert_eq!(flash_evidence_snapshot().status, FLASH_STATUS_READY);
+        assert_eq!(flash_evidence_snapshot().status, MACRONIX_IDLE);
     }
 
     #[test]
@@ -1055,13 +1269,13 @@ mod tests {
         assert_eq!(check.r2, u64::MAX);
         assert_eq!(
             flash_evidence_snapshot().status,
-            FLASH_STATUS_READY | FLASH_STATUS_ERASE_ERROR_BIT
+            FLASH_STATUS_READY | FLASH_STATUS_PROGRAM_OK
         );
     }
 
     #[test]
     fn flash_init_materializes_the_public_pi_handle() {
-        install_flash();
+        prepare_flash();
         let mut rdram = vec![0xA5; 0x1300];
         let mut init = ctx_zeroed();
         unsafe { osFlashInit_recomp(rdram.as_mut_ptr(), &mut init) };
@@ -1103,13 +1317,14 @@ mod tests {
 
     #[test]
     fn flash_identity_snapshot_predicts_the_next_id_read() {
-        install_flash();
+        prepare_flash();
         let identity = FlashIdentity {
             flash_type: 0x1020_3040,
             flash_maker: 0x5060_7080,
         };
         set_flash_identity(identity);
         assert_eq!(flash_evidence_snapshot().identity, identity);
+        initialize_flash();
 
         let mut rdram = vec![0u8; 0x80];
         let mut read = ctx_zeroed();
@@ -1155,7 +1370,7 @@ mod tests {
     #[cfg(feature = "recomp-rs")]
     #[test]
     fn flash_shims_leave_no_uncommitted_writer_events() {
-        install_flash();
+        prepare_flash();
         let mut rdram = vec![0u8; 0x2000];
 
         let mut init = ctx_zeroed();
@@ -1278,7 +1493,34 @@ mod tests {
         let mut erase = ctx_zeroed();
         erase.r4 = 191;
         unsafe { osFlashSectorEraseThrough_recomp(rdram.as_mut_ptr(), &mut erase) };
+        let pending = flash_evidence_snapshot().pending.unwrap();
+        assert_eq!(
+            pending.operation,
+            FlashOperation::Erase {
+                offset: FLASH_SECTOR_SIZE,
+                len: FLASH_SECTOR_SIZE
+            }
+        );
         let mut status = ctx_zeroed();
+        status.r4 = 0x8000_0030;
+        unsafe { osFlashReadStatus_recomp(rdram.as_mut_ptr(), &mut status) };
+        assert_eq!(
+            rdram[0x30 ^ 3],
+            FLASH_STATUS_ERASING | FLASH_STATUS_PROGRAM_OK
+        );
+        unsafe { osFlashCheckEraseEnd_recomp(rdram.as_mut_ptr(), &mut status) };
+        assert_eq!(status.r2, FLASH_STATUS_ERASE_BUSY as u64);
+        assert_eq!(
+            with_pi_dma("pending Flash sector erase", |dma| {
+                let mut page = [0; FLASH_PAGE_SIZE];
+                dma.save_read_into(130 * FLASH_PAGE_SIZE, &mut page);
+                page
+            }),
+            [0x5A; FLASH_PAGE_SIZE],
+        );
+        crate::advance_virtual_time(pending.ready_at.get());
+        unsafe { osFlashReadStatus_recomp(rdram.as_mut_ptr(), &mut status) };
+        assert_eq!(rdram[0x30 ^ 3], MACRONIX_IDLE);
         unsafe { osFlashCheckEraseEnd_recomp(rdram.as_mut_ptr(), &mut status) };
         assert_eq!(status.r2, 0);
         unsafe { osFlashCheckEraseEnd_recomp(rdram.as_mut_ptr(), &mut status) };
@@ -1298,6 +1540,211 @@ mod tests {
     }
 
     #[test]
+    fn flash_program_only_clears_bits_and_blocking_erase_restores_ones() {
+        install_flash();
+        let mut rdram = vec![0; 0x200];
+        let mut stage = ctx_zeroed();
+        stage.r6 = 0x8000_0100;
+        let mut commit = ctx_zeroed();
+        commit.r4 = 7;
+        let start = crate::sim_time();
+        for (pattern, result) in [(0x33, 0), (0x55, u64::MAX)] {
+            rdram[0x100..0x180].fill(pattern);
+            unsafe { osFlashWriteBuffer_recomp(rdram.as_mut_ptr(), &mut stage) };
+            unsafe { osFlashWriteArray_recomp(rdram.as_mut_ptr(), &mut commit) };
+            assert_eq!(commit.r2, result);
+        }
+        assert_eq!(crate::sim_time(), start + 7 * FLASH_CYCLES_PER_MS);
+        let read_page = || {
+            with_pi_dma("Flash program test", |dma| {
+                let mut bytes = [0; FLASH_PAGE_SIZE];
+                dma.save_read_into(7 * FLASH_PAGE_SIZE, &mut bytes);
+                bytes
+            })
+        };
+        assert_eq!(read_page(), [0x11; FLASH_PAGE_SIZE]);
+        let operations = crate::copy_save_operations();
+        assert_eq!(operations.len(), 2);
+        for operation in operations {
+            assert_eq!(operation.operation, fn64_runtime::SaveOperationKind::Write);
+            assert_eq!(operation.offset, (7 * FLASH_PAGE_SIZE) as u32);
+            assert_eq!(operation.len, FLASH_PAGE_SIZE as u32);
+        }
+        let mut erase = ctx_zeroed();
+        unsafe { osFlashAllErase_recomp(std::ptr::null_mut(), &mut erase) };
+        assert_eq!(erase.r2, 0);
+        assert_eq!(crate::sim_time(), start + 92 * FLASH_CYCLES_PER_MS);
+        assert_eq!(read_page(), [0xFF; FLASH_PAGE_SIZE]);
+    }
+
+    #[test]
+    fn flash_matsushita_status_and_deadlines() {
+        prepare_flash();
+        set_flash_identity(FlashIdentity {
+            flash_type: FLASH_TYPE_1MBIT,
+            flash_maker: FLASH_MAKER_MATSUSHITA,
+        });
+        initialize_flash();
+        const CLOCK: u64 = fn64_runtime::tv::CPU_CLOCK_HZ;
+        const SHIM: &str = "Matsushita test";
+        for (operation, expected_cycles, busy, complete) in [
+            (flash_sector(0).unwrap(), CLOCK * 280 / 1_000, 0x02, 0x88),
+            (
+                FlashOperation::Erase {
+                    offset: 0,
+                    len: FLASH_LEN,
+                },
+                CLOCK * 300 / 1_000,
+                0x02,
+                0x88,
+            ),
+            (
+                FlashOperation::Program { offset: 0 },
+                CLOCK * 300 / 1_000_000,
+                0x01,
+                0x84,
+            ),
+        ] {
+            assert_eq!(flash_evidence_snapshot().status, 0x80);
+            if matches!(operation, FlashOperation::Program { .. }) {
+                with_host(|host| host.flash.write_buffer = Some([0x5A; FLASH_PAGE_SIZE]));
+            }
+            let start = crate::sim_time();
+            let ready = start_flash_operation(SHIM, operation);
+            assert_eq!(ready.get(), start + expected_cycles);
+            assert_eq!(flash_evidence_snapshot().status, busy);
+            crate::advance_virtual_time(ready.get() - 1);
+            settle_flash_at_current_time();
+            assert_eq!(flash_evidence_snapshot().status, busy);
+            crate::advance_virtual_time(ready.get());
+            settle_flash_at_current_time();
+            assert_eq!(flash_evidence_snapshot().status, complete);
+            assert!(flash_evidence_snapshot().pending.is_none());
+            unsafe { osFlashClearStatus_recomp(std::ptr::null_mut(), std::ptr::null_mut()) };
+        }
+    }
+
+    #[test]
+    fn flash_busy_operation_rejects_a_second_command_without_mutating_state() {
+        install_flash();
+        let operation = flash_sector(0).unwrap();
+        start_flash_operation("initial erase", operation);
+        let busy = flash_evidence_snapshot();
+        let second = std::panic::catch_unwind(|| start_flash_operation("second erase", operation));
+        assert!(second.is_err());
+        assert_eq!(flash_evidence_snapshot(), busy);
+        assert!(crate::copy_save_operations().is_empty());
+    }
+
+    #[test]
+    fn flash_host_erase_status_cannot_override_a_pending_operation() {
+        install_flash();
+        start_flash_operation("pending erase", flash_sector(0).unwrap());
+        let busy = flash_evidence_snapshot();
+        let override_status =
+            std::panic::catch_unwind(|| set_flash_erase_status(FlashEraseStatus::Succeeded));
+        assert!(override_status.is_err());
+        assert_eq!(flash_evidence_snapshot(), busy);
+    }
+
+    #[test]
+    fn flash_unfinished_operation_is_not_committed_at_exit() {
+        install_flash();
+        with_pi_dma("exit fixture", |dma| {
+            dma.save_write_from(0, &[0x5A; FLASH_PAGE_SIZE])
+        });
+        let ready = start_flash_operation("exit fixture", flash_sector(0).unwrap());
+        crate::advance_virtual_time(ready.get() - 1);
+
+        settle_flash_at_current_time();
+        crate::flush_save().unwrap();
+        assert_eq!(crate::sim_time(), ready.get() - 1);
+        crate::prepare_process_exit();
+        let mut bytes = [0; FLASH_PAGE_SIZE];
+        with_pi_dma("exit fixture", |dma| dma.save_read_into(0, &mut bytes));
+        assert_eq!(bytes, [0x5A; FLASH_PAGE_SIZE]);
+        assert!(crate::copy_save_operations().is_empty());
+    }
+
+    #[test]
+    fn flash_guest_span_uses_registered_rdram_and_checks_the_complete_range() {
+        prepare_flash();
+        with_host(|host| host.runtime_rdram_len = 0x400000);
+        for raw in [0x803f_fffc, 0xffff_ffff_a03f_fffc] {
+            assert_eq!(flash_guest_span("bounds", raw, 4).offset(), 0x3f_fffc);
+        }
+        for (raw, len) in [
+            (0x803f_fffc, 5),
+            (0x8040_0000, 1),
+            (0x003f_fffc, 4),
+            (0x0000_0001_803f_fffc, 4),
+            (0x8000_0000, usize::MAX),
+        ] {
+            assert!(std::panic::catch_unwind(|| flash_guest_span("bounds", raw, len)).is_err());
+        }
+    }
+
+    #[test]
+    fn flash_handle_rejects_overlap_with_cart_transfer_info() {
+        prepare_flash();
+        let cart = Some(0x8000_1200);
+        let adjacent = flash_handle_base("overlap", 0x8000_1274, cart);
+        assert_eq!(adjacent.offset(), 0x1274);
+        for handle in [0xA000_1270, 0x8000_1190] {
+            assert!(
+                std::panic::catch_unwind(|| flash_handle_base("overlap", handle, cart)).is_err()
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "erase check: osFlashInit has not run")]
+    fn flash_erase_check_requires_initialization_first() {
+        prepare_flash();
+        check_flash_erase_end("erase check");
+    }
+
+    #[test]
+    fn flash_array_and_erase_calls_return_recoverable_results() {
+        install_flash();
+        let mut rdram = vec![0; 0x100];
+        let ptr = rdram.as_mut_ptr();
+        let mut ctx = ctx_zeroed();
+        unsafe { osFlashCheckEraseEnd_recomp(ptr, &mut ctx) };
+        assert_eq!(ctx.r2, u64::MAX);
+        unsafe { osFlashSectorErase_recomp(ptr, &mut ctx) };
+        assert_eq!(ctx.r2, 0);
+        unsafe { osFlashCheckEraseEnd_recomp(ptr, &mut ctx) };
+        assert_eq!(ctx.r2, u64::MAX);
+        let before = crate::copy_save_operations();
+
+        ctx.r4 = FLASH_PAGE_COUNT as u64;
+        unsafe { osFlashSectorErase_recomp(ptr, &mut ctx) };
+        assert_eq!(ctx.r2, u64::MAX);
+        unsafe { osFlashWriteArray_recomp(ptr, &mut ctx) };
+        assert_eq!(ctx.r2, u64::MAX);
+
+        ctx.r6 = FLASH_PAGE_COUNT as u64;
+        ctx.r29 = 0x8000_0040;
+        unsafe { osFlashReadArray_recomp(ptr, &mut ctx) };
+        assert_eq!(ctx.r2, 0);
+        for (page, count) in [(FLASH_PAGE_COUNT, 1u32), (usize::MAX, 0)] {
+            ctx.r6 = page as u64;
+            rdram[0x50..0x54].copy_from_slice(&count.to_ne_bytes());
+            unsafe { osFlashReadArray_recomp(ptr, &mut ctx) };
+            assert_eq!(ctx.r2, u64::MAX);
+        }
+        assert_eq!(crate::copy_save_operations(), before);
+    }
+
+    #[test]
+    #[should_panic(expected = "Flash test: osFlashInit has not run")]
+    fn flash_traps_before_guest_initialization() {
+        prepare_flash();
+        require_flash_ready("Flash test");
+    }
+
+    #[test]
     fn flash_status_and_identity_use_public_logical_layout() {
         install_flash();
         let mut rdram = vec![0xA5u8; 0x100];
@@ -1305,7 +1752,7 @@ mod tests {
         let mut status = ctx_zeroed();
         status.r4 = 0x8000_0020;
         unsafe { osFlashReadStatus_recomp(rdram.as_mut_ptr(), &mut status) };
-        assert_eq!(rdram[0x20 ^ 3], FLASH_STATUS_READY);
+        assert_eq!(rdram[0x20 ^ 3], MACRONIX_IDLE);
 
         let mut identity = ctx_zeroed();
         identity.r4 = 0x8000_0040;

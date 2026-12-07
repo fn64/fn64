@@ -151,16 +151,16 @@ mod profile_paths;
 /// heartbeat's distribution cannot supply.
 #[allow(dead_code)]
 mod pump_census;
+#[allow(dead_code)]
+mod relaunch;
+#[allow(dead_code)]
+mod rom_linker;
 /// Where a ROM's save file lives: pure path derivation, split from the I/O
 /// that opens it.
 #[allow(dead_code)]
 mod save_file;
 #[allow(dead_code)]
 mod screenshot;
-#[allow(dead_code)]
-mod relaunch;
-#[allow(dead_code)]
-mod rom_linker;
 /// What this build is running on: the recompiler lane, the renderer, and
 /// whether a game is linked. Printed unconditionally at startup and exit.
 #[allow(dead_code)]
@@ -428,7 +428,13 @@ mod heartbeat {
             let printed_a = cadence.take(Some(a)).expect("A opens a heartbeat window");
             assert_eq!(printed_a, a);
             let line = geometry_heartbeat_line(
-                "heartbeat", &printed_a.geometry, [1, 0, 2], [1, 0, 2], true, 0, None,
+                "heartbeat",
+                &printed_a.geometry,
+                [1, 0, 2],
+                [1, 0, 2],
+                true,
+                0,
+                None,
             );
             assert!(line.contains(" read=10 eligible=10 enhanced=5 "), "{line}");
             assert!(line.contains(" submitted_8x=2 distinct_8x=2"), "{line}");
@@ -456,22 +462,22 @@ mod game {
         PadLatch, RumbleLatch, Schedule, SessionEvent, TeardownGuard, TerminalTeardown, Waker,
     };
     use crate::framebuffer::{self, FB_BYTES, FB_HEIGHT, FB_WIDTH};
+    use crate::heartbeat::{
+        geometry_heartbeat_line, geometry_scale_slot, AudioCheckpoint, GeometryCheckpoint,
+        GuestCheckpoint, HeartbeatCadence,
+    };
     use crate::input_map::{InputConfig, PadState};
     use crate::pump_census::CallbackPhase;
-    use protocol::{
-        EmuCommand, ExitReport, FramePayload, PresentReport, PresentResult, ReadyInfo, Stage, UiState,
-    };
-    use window::{EmuSession, WindowApp};
     use crate::timing::{
         subfield_device_deadline, vi_field_wall_duration, DrainDecision, RetraceDrain,
         RetraceOutcome, TimingWindow, VideoSyncLandmark, VideoSyncProbe,
     };
-    use std::sync::Arc;
-    use crate::heartbeat::{
-        geometry_heartbeat_line, geometry_scale_slot, AudioCheckpoint, GeometryCheckpoint,
-        GuestCheckpoint,
-        HeartbeatCadence,
+    use protocol::{
+        EmuCommand, ExitReport, FramePayload, PresentReport, PresentResult, ReadyInfo, Stage,
+        UiState,
     };
+    use std::sync::Arc;
+    use window::{EmuSession, WindowApp};
 
     #[cfg(fn64_cpu_runtime)]
     use crate::recompiled;
@@ -553,6 +559,8 @@ mod game {
     struct Shell {
         identity: crate::game_identity::GameIdentity,
         title_settings: Option<crate::title::TitleSettingsState>,
+        controller_pak_file: std::rc::Weak<crate::save_file::ControllerPakFile>,
+        controller_pak_flush_failed: bool,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
         rdram: Vec<u8>,
         /// The controller level the window last published.
@@ -781,7 +789,7 @@ mod game {
             pad_latch: PadLatch,
             port_mask: ControllerPortMask,
             rumble_latch: RumbleLatch,
-        ) -> Self {
+        ) -> (BootedShell, AbiTeardown) {
             // Before the first pump: `pump_census::enabled()` is consulted
             // from paths with no `Knobs` in scope, so its settings are
             // installed once here rather than threaded through the loop.
@@ -809,7 +817,10 @@ mod game {
             });
             println!("[fn64-shell] loading ROM from {}", rom_path.display());
             let ingested = fn64_rom_intake::ingest_rom_file(&rom_path).unwrap_or_else(|e| {
-                panic!("fn64-shell: failed to ingest ROM {}: {e}", rom_path.display())
+                panic!(
+                    "fn64-shell: failed to ingest ROM {}: {e}",
+                    rom_path.display()
+                )
             });
             let rom_bytes = ingested.bytes;
             println!(
@@ -846,43 +857,41 @@ mod game {
             video.sprite_filter_override = session_video.sprite_filter;
             video.anti_aliasing_override = session_video.anti_aliasing;
             crate::widescreen::initialize(identity.id());
-            let raw_title_settings = knobs.game_settings(identity.id());
-            let mut title_settings = crate::title::LinkedTitlePlugin::linked().map(|plugin| {
-                crate::title::TitleSettingsState::new(
-                    Box::new(plugin),
-                    raw_title_settings,
-                    identity.id().to_owned(),
-                )
-            });
-            if title_settings.is_none() {
-                if let Some(raw) = raw_title_settings {
-                    let _ = crate::title::load_validated_title_settings(&[], raw);
-                }
-            }
+            let mut raw_title_settings = knobs
+                .game_settings(identity.id())
+                .cloned()
+                .unwrap_or_default();
+            let flash_handle = crate::title::FlashHandleVram::take_from(&mut raw_title_settings);
+            let plugin = crate::title::LinkedTitlePlugin::linked()
+                .expect("fn64-shell: linked build must declare a title manifest");
+            let mut title_settings = crate::title::TitleSettingsState::new(
+                Box::new(plugin),
+                Some(&raw_title_settings),
+                identity.id().to_owned(),
+            );
+            let enable_controller_pak = title_settings.effective("controller-pak")
+                == Some(fn64_ui::SettingValue::Bool(true));
             if let Some(id) = crate::widescreen::profile_id() {
-                let setting_camera = title_settings
-                    .as_ref()
-                    .and_then(|ts| ts.effective("camera"))
-                    .and_then(|v| match v {
-                        fn64_ui::SettingValue::Enum(s) if s == "widescreen" => {
-                            Some(crate::video_config::CameraAspect::Widescreen)
-                        }
-                        fn64_ui::SettingValue::Enum(s) if s == "original" => {
-                            Some(crate::video_config::CameraAspect::Original)
-                        }
-                        _ => None,
-                    });
+                let setting_camera = title_settings.effective("camera").and_then(|v| match v {
+                    fn64_ui::SettingValue::Enum(s) if s == "widescreen" => {
+                        Some(crate::video_config::CameraAspect::Widescreen)
+                    }
+                    fn64_ui::SettingValue::Enum(s) if s == "original" => {
+                        Some(crate::video_config::CameraAspect::Original)
+                    }
+                    _ => None,
+                });
                 let camera = session_video
                     .camera
                     .or_else(|| video.game_cameras.get(id).copied())
                     .or(setting_camera)
                     .unwrap_or_default();
-                if let Some(ts) = title_settings.as_mut() {
+                if title_settings.effective("camera").is_some() {
                     let mode = match camera {
                         crate::video_config::CameraAspect::Original => "original",
                         crate::video_config::CameraAspect::Widescreen => "widescreen",
                     };
-                    ts.set_and_apply(
+                    title_settings.set_and_apply(
                         "camera",
                         fn64_ui::SettingValue::Enum(mode.to_owned()),
                         &mut video,
@@ -901,20 +910,21 @@ mod game {
                     identity.id()
                 );
             }
-            if let Some(ts) = title_settings.as_ref() {
-                ts.apply_all();
-                let digest = ts.simulation_digest();
-                let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-                println!("[fn64-shell] simulation settings digest: {digest_hex}");
-            }
+            title_settings.apply_all();
+            let digest = title_settings.simulation_digest();
+            let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            println!("[fn64-shell] simulation settings digest: {digest_hex}");
             let tv_type = manifest.map_or(fn64_boot_harness::TvType::Ntsc, |m| m.tv_standard);
-            let save_chip = manifest.map_or(
-                fn64_boot_harness::CartridgeSaveChip::SramBanked,
-                |m| m.save_chip,
-            );
+            let save_chip = manifest
+                .map_or(fn64_boot_harness::CartridgeSaveChip::SramBanked, |m| {
+                    m.save_chip
+                });
             let mut rdram = fn64_boot_harness::new_rdram(tv_type);
             fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
             fn64_abi::load_rom(rom_bytes.clone());
+            if let Some(handle) = flash_handle {
+                handle.register(save_chip);
+            }
 
             // The game's aligned __CartRomHandle BSS address: declared manifest
             // (trapping on conflicting explicit override) > explicit override > default.
@@ -1037,7 +1047,9 @@ mod game {
                             Some(bc_tv),
                         )
                         .unwrap_or_else(|err| {
-                            panic!("fn64-shell: compiled title manifest rejected boot context: {err}")
+                            panic!(
+                                "fn64-shell: compiled title manifest rejected boot context: {err}"
+                            )
                         });
                 }
                 println!(
@@ -1235,6 +1247,21 @@ mod game {
                 );
             }
 
+            let (controller_pak_file, controller_pak) = match (enable_controller_pak, capture) {
+                (true, false) => {
+                    let (file, pak) = crate::save_file::ControllerPakFile::open(
+                        profile_paths.saves_dir(),
+                        identity.id(),
+                    )
+                    .unwrap_or_else(|err| {
+                        panic!("fn64-shell: could not open Controller Pak: {err}")
+                    });
+                    (Some(std::rc::Rc::new(file)), Some(pak))
+                }
+                (true, true) => (None, Some(fn64_runtime::ControllerPak::new())),
+                (false, _) => (None, None),
+            };
+
             let controller_replay = knobs.controller_replay.as_deref().map(|path| {
                 crate::controller_replay::install(path).unwrap_or_else(|error| {
                     eprintln!(
@@ -1302,7 +1329,9 @@ mod game {
                 present_cache_mode.suppresses_redraw(true),
             );
 
-            let port_count = manifest.map_or(4, |m| usize::from(m.port_count)).clamp(1, 4);
+            let port_count = manifest
+                .map_or(4, |m| usize::from(m.port_count))
+                .clamp(1, 4);
             let applied_port_mask = if controller_replay.is_none() {
                 sync_pif_ports(
                     0,
@@ -1314,10 +1343,20 @@ mod game {
                 0
             };
 
-            Shell {
+            // Live port synchronization keeps P1 connected after startup.
+            if let Some(pak) = controller_pak {
+                fn64_abi::attach_controller_pak(0, pak);
+            }
+
+            let shell = BootedShell::new(Shell {
                 controller_replay,
                 identity,
-                title_settings,
+                title_settings: Some(title_settings),
+                controller_pak_file: controller_pak_file
+                    .as_ref()
+                    .map(std::rc::Rc::downgrade)
+                    .unwrap_or_default(),
+                controller_pak_flush_failed: false,
                 rdram,
                 pad_latch,
                 port_mask,
@@ -1390,7 +1429,11 @@ mod game {
                 process_exit_prepared: false,
                 active_renderer,
                 hud_timing: crate::stack::HudTiming::default(),
-            }
+            });
+            let abi = AbiTeardown::arm(LiveAbiTeardown {
+                controller_pak_file,
+            });
+            (shell, abi)
         }
 
         /// Advance one VI retrace and drive every runnable non-idle guest
@@ -2330,7 +2373,12 @@ mod game {
             }
         }
 
-        fn print_present_heartbeat(&mut self, checkpoint: &GuestCheckpoint, blank: bool, rgba_hash: u64) {
+        fn print_present_heartbeat(
+            &mut self,
+            checkpoint: &GuestCheckpoint,
+            blank: bool,
+            rgba_hash: u64,
+        ) {
             let swaps = checkpoint.swap;
             let state = if blank { "uniform" } else { "non-uniform" };
             // Audio counters in the same line: shows at a glance whether the
@@ -2549,7 +2597,8 @@ mod game {
                 .emulated_wall_clock
                 .expect("schedule establishes the wall epoch before a paced pump");
             let scheduled_deadline = wall_clock.deadline(
-                fn64_abi::next_vi_instant().expect("programmed VI interval must own a pending edge"),
+                fn64_abi::next_vi_instant()
+                    .expect("programmed VI interval must own a pending edge"),
             );
             if now_t < scheduled_deadline {
                 return Flow::Continue;
@@ -2570,7 +2619,8 @@ mod game {
             self.drain_audio_underrun_trace();
             let pump_wall = now_t.elapsed();
             let following_field = vi_field_wall_duration(
-                fn64_abi::vi_field_interval().expect("typed television standard must keep VI armed"),
+                fn64_abi::vi_field_interval()
+                    .expect("typed television standard must keep VI armed"),
             );
             // Outside `pump_wall`, so the diagnostic byte traversal is not
             // charged to emulated work; includes the bounded window's final pump.
@@ -2693,7 +2743,8 @@ mod game {
                 }
             }
             if !self.reported_av_sync_pair {
-                if let (Some(audio), Some(video)) = (self.audio_sync_landmark, self.video_sync_landmark)
+                if let (Some(audio), Some(video)) =
+                    (self.audio_sync_landmark, self.video_sync_landmark)
                 {
                     let audio_cycle = crate::av_sync::landmark_cycle(
                         audio.dma_started_at.map(fn64_runtime::Cycles::get),
@@ -2765,19 +2816,29 @@ mod game {
                 return Schedule::Now;
             }
             let current = fn64_abi::emulated_now();
-            let next_vi =
-                fn64_abi::next_vi_instant().expect("programmed VI interval must own a pending edge");
+            let next_vi = fn64_abi::next_vi_instant()
+                .expect("programmed VI interval must own a pending edge");
             // The immutable emulated/host wall epoch, fixed at the first
             // programmed field after `Start` -- i.e. after the window's
             // presentation path was prewarmed.
-            let wall_clock = *self
-                .emulated_wall_clock
-                .get_or_insert_with(|| crate::timing::EmulatedWallClock::new(current, std::time::Instant::now()));
+            let wall_clock = *self.emulated_wall_clock.get_or_insert_with(|| {
+                crate::timing::EmulatedWallClock::new(current, std::time::Instant::now())
+            });
             Schedule::At(wall_clock.deadline(next_vi))
         }
 
         fn pump(&mut self, endpoint: &Endpoint) -> Flow {
-            self.emu_pump(endpoint)
+            let flow = self.emu_pump(endpoint);
+            if let Some(file) = self.controller_pak_file.upgrade() {
+                let flush = file.flush_port_one();
+                if !self.controller_pak_flush_failed {
+                    if let Err(err) = &flush {
+                        eprintln!("[fn64-shell] ERROR: Controller Pak flush failed: {err}");
+                    }
+                }
+                self.controller_pak_flush_failed = flush.is_err();
+            }
+            flow
         }
 
         fn command(&mut self, _endpoint: &Endpoint, command: EmuCommand) -> Flow {
@@ -2828,7 +2889,9 @@ mod game {
     /// booted it: stop the audio backend (its realtime callback), then cancel
     /// live DPC retirement, join the renderer workers, and detach guest
     /// coroutines before that thread's TLS could force-unwind them.
-    struct LiveAbiTeardown;
+    struct LiveAbiTeardown {
+        controller_pak_file: Option<std::rc::Rc<crate::save_file::ControllerPakFile>>,
+    }
 
     impl TerminalTeardown for LiveAbiTeardown {
         type Stopped = fn64_abi::TerminalAudioProbes;
@@ -2839,16 +2902,35 @@ mod game {
         }
 
         fn seal(&mut self) -> Self::Sealed {
-            let flush_err = fn64_abi::flush_save().err().map(|err| err.to_string());
+            if !std::thread::panicking() {
+                fn64_abi::settle_flash_at_current_time();
+            }
+            let cartridge = fn64_abi::flush_save();
+            let controller_pak = self
+                .controller_pak_file
+                .take()
+                .map_or(Ok(()), |file| file.flush_port_one());
+            let flush_err = match (cartridge, controller_pak) {
+                (Ok(()), Ok(())) => None,
+                (Err(err), Ok(())) => Some(format!("cartridge: {err}")),
+                (Ok(()), Err(err)) => Some(format!("Controller Pak: {err}")),
+                (Err(cart), Err(pak)) => Some(format!("cartridge: {cart}, Controller Pak: {pak}")),
+            };
             if let Some(ref err) = flush_err {
-                eprintln!("[fn64-shell] ERROR: failed to flush save storage on exit: {err}");
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "[fn64-shell] ERROR: failed to flush save storage on exit: {err}"
+                );
             }
             let exit = fn64_abi::prepare_process_exit();
             (exit, flush_err)
         }
 
         fn sealed_on_drop(&mut self, (exit, _flush_err): Self::Sealed) {
-            eprintln!(
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "[fn64-exit-diagnostic] path=unwind threads={} detached={} left_un_detached={}",
                 exit.threads,
                 exit.detached_coroutines,
@@ -2918,14 +3000,13 @@ mod game {
     /// same thread before its TLS drops -- by the guard when anything after
     /// boot panics.
     fn emulation_thread(knobs: crate::cli::Knobs, mut endpoint: Endpoint) -> ExitReport {
-        let mut shell = BootedShell::new(Shell::boot(
+        let (mut shell, mut abi) = Shell::boot(
             &knobs,
             false,
             endpoint.pad(),
             endpoint.port_mask(),
             endpoint.rumble(),
-        ));
-        let mut abi = AbiTeardown::arm(LiveAbiTeardown);
+        );
         let ready = shell.ready_info(&knobs);
         // The only place the chords are announced to a player who never opens
         // a source file (see `intake::hotkey_hint`).
@@ -2965,14 +3046,13 @@ mod game {
         // Headless entrypoints stay single-threaded on the calling thread and
         // never build an event loop: there is no window to keep responsive.
         if let Some(directory) = knobs.diagnostics.wm2000_capture_dir.clone() {
-            let mut shell = BootedShell::new(Shell::boot(
+            let (mut shell, mut abi) = Shell::boot(
                 knobs,
                 true,
                 PadLatch::default(),
                 ControllerPortMask::default(),
                 RumbleLatch::default(),
-            ));
-            let mut abi = AbiTeardown::arm(LiveAbiTeardown);
+            );
             let result = wm2000_capture::run(&mut shell, &directory);
             prepare_clean_exit(&mut shell, "wm2000-field-capture", &mut abi);
             if let Err(error) = result {
@@ -2985,14 +3065,13 @@ mod game {
         // press through the exact PadState -> pad level -> controller path a
         // real keypress uses and asserts the game-facing state is non-neutral.
         if let Some(key) = knobs.diagnostics.input_probe.as_deref() {
-            let mut shell = BootedShell::new(Shell::boot(
+            let (mut shell, mut abi) = Shell::boot(
                 knobs,
                 false,
                 PadLatch::default(),
                 ControllerPortMask::default(),
                 RumbleLatch::default(),
-            ));
-            let mut abi = AbiTeardown::arm(LiveAbiTeardown);
+            );
             let profile_paths = knobs.profile_paths();
             input_probe(&mut shell, key, profile_paths.config_dir());
             prepare_clean_exit(&mut shell, "input-probe", &mut abi);
@@ -3040,8 +3119,11 @@ mod game {
                 .send_event(event);
         });
         let emu_knobs = effective_knobs.clone();
-        let session = EmuSession::spawn(waker, move |endpoint| emulation_thread(emu_knobs, endpoint))
-            .unwrap_or_else(|error| panic!("fn64-shell: cannot spawn the fn64-emu thread: {error}"));
+        let session =
+            EmuSession::spawn(waker, move |endpoint| emulation_thread(emu_knobs, endpoint))
+                .unwrap_or_else(|error| {
+                    panic!("fn64-shell: cannot spawn the fn64-emu thread: {error}")
+                });
         let Some(ready) = session.wait_ready() else {
             // Boot ended before the window could open; surface its panic.
             match session.join() {
@@ -3187,7 +3269,9 @@ mod game {
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
         if let Some(err) = flush_err {
-            eprintln!("[fn64-shell] FATAL: exiting non-zero because final save flush failed: {err}");
+            eprintln!(
+                "[fn64-shell] FATAL: exiting non-zero because final save flush failed: {err}"
+            );
             let _ = std::io::stderr().flush();
             std::process::exit(1);
         }
@@ -3195,7 +3279,11 @@ mod game {
 
     /// Drive the keyboard->controller path once, headlessly, and report what
     /// reached `fn64_abi`. Proves the seam without a physical keyboard.
-    fn input_probe(shell: &mut Shell, key_name: &str, config_dir_override: Option<&std::path::Path>) {
+    fn input_probe(
+        shell: &mut Shell,
+        key_name: &str,
+        config_dir_override: Option<&std::path::Path>,
+    ) {
         let Some(code) = crate::input_map::key_from_name(key_name) else {
             eprintln!(
                 "[fn64-shell] FN64_INPUT_PROBE={key_name:?}: unknown key name (try Enter, X, Z, \

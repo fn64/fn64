@@ -467,6 +467,27 @@ pub unsafe extern "C" fn osPfsReadWriteFile_recomp(rdram: *mut u8, ctx: *mut Rec
     set_result(ctx, result);
 }
 
+/// Attach a host-loaded physical image to the same Pak used by PFS and Joybus.
+pub fn attach_controller_pak(port: usize, pak: fn64_runtime::ControllerPak) {
+    with_executor(|exec| exec.attach_controller_pak(port, pak));
+}
+
+/// Persist dirty bytes from the retained slot on the owning emulation thread.
+pub fn flush_controller_pak(
+    port: usize,
+    write: impl FnOnce(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    with_executor(|exec| {
+        let pak = exec.retained_controller_pak_mut(port).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no retained Controller Pak in slot {port}"),
+            )
+        })?;
+        pak.persist(write)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

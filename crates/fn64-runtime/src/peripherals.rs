@@ -313,6 +313,14 @@ impl Peripherals {
         self.controller_paks.get_mut(port)?.as_mut()
     }
 
+    /// Persist the retained Pak slot even when its controller is disconnected.
+    pub(crate) fn retained_controller_pak_mut(
+        &mut self,
+        port: usize,
+    ) -> Option<&mut ControllerPak> {
+        self.controller_paks.get_mut(port)?.as_mut()
+    }
+
     pub fn transfer_pak(&self, port: usize) -> Option<&TransferPak> {
         if !matches!(
             self.pif.port_state(port),
