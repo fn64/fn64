@@ -1,5 +1,150 @@
     use super::*;
 
+    mod os_stop_thread {
+        use super::*;
+
+        const BASE: u32 = 0x8000_1000;
+        const SYMBOL: HostBindingSymbol = HostBindingSymbol::OsStopThread;
+
+        fn i(opcode: u32, rt: u32, rs: u32, imm: i16) -> u32 {
+            opcode << 26 | rs << 21 | rt << 16 | u32::from(imm as u16)
+        }
+
+        fn mov(dst: u32, src: u32) -> u32 {
+            src << 21 | dst << 11 | 0x25
+        }
+
+        fn jal(slot: u32) -> u32 {
+            0x0c00_1000 | slot
+        }
+
+        fn branch(words: &mut [u32], at: usize, target: usize) {
+            words[at] |= (target - at - 1) as u32;
+        }
+
+        fn stop_thread(spilled: bool) -> Vec<u32> {
+            let thread = if spilled { 13 } else { 19 };
+            let mut words = vec![
+                i(9, 29, 29, -40),
+                i(0x2b, 31, 29, 36),
+                if spilled {
+                    i(0x2b, 4, 29, 40)
+                } else {
+                    mov(thread, 4)
+                },
+                jal(0),
+                0,
+                if spilled {
+                    i(0x2b, 2, 29, 16)
+                } else {
+                    mov(20, 2)
+                },
+            ];
+            if spilled {
+                words.push(i(0x23, thread, 29, 40));
+            }
+            let null_check = words.len();
+            words.extend([i(4, 0, thread, 0), 0, i(0x25, 9, thread, 0x10)]);
+            let mut runnable_branch = None;
+            if spilled {
+                words.push(i(9, 10, 0, 1));
+            } else {
+                words.push(i(9, 10, 0, 2));
+                runnable_branch = Some(words.len());
+                words.extend([i(4, 10, 9, 0), i(9, 10, 0, 8)]);
+            }
+            let state_check = words.len();
+            words.extend([i(if spilled { 4 } else { 5 }, 10, 9, 0), 0]);
+            let dequeue = words.len();
+            words.extend([
+                i(0x23, 4, thread, 0x08),
+                mov(5, thread),
+                i(9, 8, 0, 1),
+                jal(1),
+                i(0x29, 8, thread, 0x10),
+            ]);
+            let skip_dispatch = words.len();
+            words.extend([i(4, 0, 0, 0), 0]);
+            let dispatch = words.len();
+            words.extend([
+                i(0x0f, 14, 0, 0x8022u16 as i16),
+                i(0x23, 14, 14, 0x2000),
+                i(9, 8, 0, 1),
+                jal(2),
+                i(0x29, 8, 14, 0x10),
+            ]);
+            let restore = words.len();
+            words.extend([
+                jal(3),
+                if spilled {
+                    i(0x23, 4, 29, 16)
+                } else {
+                    mov(4, 20)
+                },
+                i(0x23, 31, 29, 36),
+                0x03e0_0008,
+                i(9, 29, 29, 40),
+            ]);
+            if let Some(at) = runnable_branch {
+                branch(&mut words, at, dequeue);
+            }
+            branch(&mut words, null_check, dispatch);
+            branch(&mut words, state_check, restore);
+            branch(&mut words, skip_dispatch, restore);
+            words
+        }
+
+        #[test]
+        fn os_stop_thread_matches_register_resident_and_spilled_paths() {
+            assert_eq!(WM_BLOCK_RUNTIME_HOST_SYMBOLS.len(), 15);
+            assert!(!WM_BLOCK_RUNTIME_HOST_SYMBOLS.contains(&SYMBOL));
+            assert_eq!(discover_stop_thread_host_binding(&[], BASE), Ok(None));
+            for spilled in [false, true] {
+                let words = stop_thread(spilled);
+                assert_eq!(
+                    discover_stop_thread_host_binding(&words, BASE),
+                    Ok(Some(HostBinding {
+                        symbol: SYMBOL,
+                        vram: BASE
+                    }))
+                );
+                let double = [words.as_slice(), words.as_slice()].concat();
+                assert_eq!(
+                    discover_stop_thread_host_binding(&double, BASE),
+                    Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                        symbol: SYMBOL,
+                        candidates: vec![BASE, BASE + words.len() as u32 * 4],
+                    })
+                );
+            }
+        }
+
+        #[test]
+        fn os_stop_thread_requires_the_state_transitions_and_both_call_paths() {
+            let words = stop_thread(false);
+            for (expected, replacement) in [
+                (i(0x25, 9, 19, 0x10), i(0x25, 9, 19, 0x12)),
+                (i(9, 10, 0, 8), i(9, 10, 0, 4)),
+                (i(0x23, 4, 19, 0x08), i(0x23, 4, 19, 0x0c)),
+                (mov(5, 19), mov(5, 0)),
+                (i(0x29, 8, 19, 0x10), 0),
+                (i(0x29, 8, 14, 0x10), 0),
+                (jal(2), jal(1)),
+                (mov(4, 20), mov(4, 0)),
+                (i(9, 29, 29, 40), i(9, 29, 29, 32)),
+            ] {
+                let mut wrong = words.clone();
+                let at = wrong.iter().position(|&word| word == expected).unwrap();
+                wrong[at] = replacement;
+                assert_eq!(
+                    discover_stop_thread_host_binding(&wrong, BASE),
+                    Ok(None),
+                    "word {at}"
+                );
+            }
+        }
+    }
+
     mod os_pi_candidate_classifier {
         use super::*;
         use crate::cfg::{BasicBlock, BlockTerminator};

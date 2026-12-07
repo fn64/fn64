@@ -2026,6 +2026,7 @@ mod simulation_digest {
         threads,
         run_queue,
         pending_resumes,
+        stopped_waits,
         queues,
         timers,
         event_table,
@@ -2037,6 +2038,12 @@ mod simulation_digest {
         cp0_count_phase,
         cp0_compare,
         cp0_timer_pending,
+    });
+    structure!(StoppedWaitEvidenceSnapshot { thread, wait });
+    variants!(StoppedWaitKindEvidenceSnapshot {
+        0 => Recv { queue_addr },
+        1 => Send { queue_addr, msg, placement },
+        2 => CompletedResume(resume)
     });
     variants!(KernelAuthorityEvidenceSnapshot { 0 => HostKernel, 1 => GuestKernel });
     variants!(RdramRegistrationEvidenceSnapshot { 0 => Absent, 1 => LegacyUnbounded, 2 => Present {len} });

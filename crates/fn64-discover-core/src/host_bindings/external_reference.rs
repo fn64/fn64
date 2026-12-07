@@ -149,6 +149,7 @@ fn shape_sanity_at(
         | HostBindingSymbol::OsFlashInit
         | HostBindingSymbol::OsFlashSectorErase
         | HostBindingSymbol::OsPiStartDma
+        | HostBindingSymbol::OsStopThread
         | HostBindingSymbol::OsFlashReadArray => 1,
     };
     let body = &words[index..(index + width).min(words.len())];
@@ -211,6 +212,7 @@ fn shape_sanity_at(
         | HostBindingSymbol::OsFlashInit
         | HostBindingSymbol::OsFlashSectorErase
         | HostBindingSymbol::OsPiStartDma
+        | HostBindingSymbol::OsStopThread
         | HostBindingSymbol::OsFlashReadArray => false,
     };
 

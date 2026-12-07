@@ -19,8 +19,9 @@
 use fn64_discover::banks::{discover_boot_bank, BootBankDiscovery, BOOT_BANK};
 use fn64_discover::facts::{Fact, FactDb};
 use fn64_discover::host_bindings::{
-    discover_pi_start_dma_host_binding, probe_wm_block_runtime_host_bindings,
-    HostBindingDiscoveryError, HostBindingProbeOutcome, HostBindingSymbol, LEGACY_PI_HOST_SYMBOLS,
+    discover_pi_start_dma_host_binding, discover_stop_thread_host_binding,
+    probe_wm_block_runtime_host_bindings, HostBinding, HostBindingDiscoveryError,
+    HostBindingProbeOutcome, HostBindingSymbol, LEGACY_PI_HOST_SYMBOLS,
     WM_BLOCK_RUNTIME_HOST_SYMBOLS,
 };
 
@@ -57,6 +58,7 @@ fn symbol_name(symbol: HostBindingSymbol) -> &'static str {
         HostBindingSymbol::OsSpTaskYield => "osSpTaskYield",
         HostBindingSymbol::OsSpTaskYielded => "osSpTaskYielded",
         HostBindingSymbol::OsStartThread => "osStartThread",
+        HostBindingSymbol::OsStopThread => "osStopThread",
         HostBindingSymbol::OsEPiWriteIo => "osEPiWriteIo",
         HostBindingSymbol::OsEPiReadIo => "osEPiReadIo",
         HostBindingSymbol::OsFlashInit => "osFlashInit",
@@ -81,7 +83,23 @@ struct ProbedRom {
     label: String,
     va_start: u32,
     pi: HostBindingProbeOutcome,
+    stop_thread: HostBindingProbeOutcome,
     outcomes: Vec<(HostBindingSymbol, HostBindingProbeOutcome)>,
+}
+
+fn optional_outcome(
+    result: Result<Option<HostBinding>, HostBindingDiscoveryError>,
+) -> HostBindingProbeOutcome {
+    match result {
+        Ok(Some(binding)) => HostBindingProbeOutcome::Resolved { vram: binding.vram },
+        Ok(None) => HostBindingProbeOutcome::Absent,
+        Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. }) => {
+            HostBindingProbeOutcome::Ambiguous { candidates }
+        }
+        Err(error) => HostBindingProbeOutcome::Failed {
+            detail: format!("{error:?}"),
+        },
+    }
 }
 
 fn main() {
@@ -129,20 +147,11 @@ fn main() {
             .map(|word| u32::from_be_bytes(word.try_into().expect("four bytes")))
             .collect::<Vec<_>>();
         let outcomes = probe_wm_block_runtime_host_bindings(&words, va_start);
-        let pi = match discover_pi_start_dma_host_binding(&words, va_start) {
-            Ok(Some(binding)) => HostBindingProbeOutcome::Resolved { vram: binding.vram },
-            Ok(None) => HostBindingProbeOutcome::Absent,
-            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. }) => {
-                HostBindingProbeOutcome::Ambiguous { candidates }
-            }
-            Err(error) => HostBindingProbeOutcome::Failed {
-                detail: format!("{error:?}"),
-            },
-        };
         probed.push(ProbedRom {
             label,
             va_start,
-            pi,
+            pi: optional_outcome(discover_pi_start_dma_host_binding(&words, va_start)),
+            stop_thread: optional_outcome(discover_stop_thread_host_binding(&words, va_start)),
             outcomes,
         });
     }
@@ -157,11 +166,12 @@ fn main() {
         for (symbol, outcome) in &rom.outcomes {
             println!("  {:<18} {}", symbol_name(*symbol), cell(outcome));
         }
-        println!(
-            "  {:<18} {} (optional)",
-            symbol_name(HostBindingSymbol::OsPiStartDma),
-            cell(&rom.pi)
-        );
+        for (symbol, outcome) in [
+            (HostBindingSymbol::OsPiStartDma, &rom.pi),
+            (HostBindingSymbol::OsStopThread, &rom.stop_thread),
+        ] {
+            println!("  {:<18} {} (optional)", symbol_name(symbol), cell(outcome));
+        }
         let all = WM_BLOCK_RUNTIME_HOST_SYMBOLS.len();
         let evaluated = rom
             .outcomes
@@ -205,6 +215,7 @@ fn main() {
     for symbol in WM_BLOCK_RUNTIME_HOST_SYMBOLS
         .into_iter()
         .chain(LEGACY_PI_HOST_SYMBOLS)
+        .chain([HostBindingSymbol::OsStopThread])
     {
         print!("{:<18}", symbol_name(symbol));
         for rom in &probed {
@@ -212,7 +223,10 @@ fn main() {
                 .outcomes
                 .iter()
                 .map(|(symbol, outcome)| (*symbol, outcome))
-                .chain([(HostBindingSymbol::OsPiStartDma, &rom.pi)])
+                .chain([
+                    (HostBindingSymbol::OsPiStartDma, &rom.pi),
+                    (HostBindingSymbol::OsStopThread, &rom.stop_thread),
+                ])
                 .find(|(candidate, _)| *candidate == symbol)
                 .map(|(_, outcome)| match outcome {
                     HostBindingProbeOutcome::Resolved { .. } => "1",

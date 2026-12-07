@@ -38,6 +38,8 @@ pub enum HostBindingSymbol {
     OsFlashReadArray,
     /// `osPiStartDma(OSIoMesg *, s32, s32, u32, void *, u32, OSMesgQueue *)`.
     OsPiStartDma,
+    /// Optional `osStopThread(OSThread *)`.
+    OsStopThread,
 }
 
 /// Optional legacy PI DMA, discovered independently of the WM catalog.
@@ -129,6 +131,7 @@ impl HostBindingSymbol {
             | Self::OsSpTaskYield
             | Self::OsSpTaskYielded
             | Self::OsStartThread
+            | Self::OsStopThread
             | Self::OsEPiWriteIo
             | Self::OsEPiReadIo
             | Self::OsFlashInit
@@ -156,6 +159,7 @@ impl HostBindingSymbol {
             | Self::OsSpTaskYield
             | Self::OsSpTaskYielded
             | Self::OsStartThread
+            | Self::OsStopThread
             | Self::OsEPiWriteIo
             | Self::OsEPiReadIo
             | Self::OsFlashInit

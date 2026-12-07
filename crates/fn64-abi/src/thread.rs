@@ -289,10 +289,10 @@ pub unsafe extern "C" fn osDestroyThread_recomp(_rdram: *mut u8, ctx: *mut Recom
     with_executor(|exec| exec.destroy_thread(target));
 }
 
-/// `osStopThread(OSThread *t)` -- same shape as `osDestroyThread_recomp`,
-/// distinct "stop, don't destroy" semantics per `Executor::stop_thread`'s
-/// doc comment (the public libultra manual's documented distinction).
-/// Function-table slot only (`recomp_overlays.inl:54`).
+/// `osStopThread(OSThread *t)` parks the current coroutine when `t` is NULL
+/// or its own handle. The libultra Functions Reference specifies dispatch
+/// to the next runnable thread when the caller stops itself.
+/// Stopping another thread leaves the caller running.
 ///
 /// # Safety
 /// Same contract as every other shim in this file.
@@ -300,7 +300,16 @@ pub unsafe extern "C" fn osDestroyThread_recomp(_rdram: *mut u8, ctx: *mut Recom
 pub unsafe extern "C" fn osStopThread_recomp(_rdram: *mut u8, ctx: *mut RecompContext) {
     let ctx = unsafe { &*ctx };
     let target = resolve_thread_arg(ctx.r4, "osStopThread_recomp");
-    with_executor(|exec| exec.stop_thread(target));
+    if ACTIVE_THREAD_ID.with(|active| active.get() == Some(target)) {
+        let resumed = suspend_active_coroutine(Yield::StopSelf);
+        assert_eq!(
+            resumed,
+            Resume::Continue,
+            "osStopThread_recomp: self-stop resumed with {resumed:?}"
+        );
+    } else {
+        with_executor(|exec| exec.stop_thread(target));
+    }
 }
 
 #[cfg(test)]
@@ -341,6 +350,31 @@ mod tests {
         with_host(|host| {
             host.thread_handles.insert(handle, id);
         });
+    }
+
+    #[test]
+    fn os_stop_thread_parks_self_until_another_thread_restarts_it() {
+        for (id, handle, stop_arg) in [(300, 0x8000_0300, 0), (302, 0x8000_0302, 0x8000_0302)] {
+            let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let caller_order = order.clone();
+            spawn_test_thread(id, 20, move || {
+                caller_order.borrow_mut().push("before-stop");
+                let mut ctx = ctx_with(stop_arg, 0, 0);
+                unsafe { osStopThread_recomp(std::ptr::null_mut(), &mut ctx) };
+                caller_order.borrow_mut().push("after-restart");
+            });
+            register_test_thread_handle(handle, id);
+            let restarter_order = order.clone();
+            spawn_test_thread(id + 1, 10, move || {
+                restarter_order.borrow_mut().push("restart");
+                let mut ctx = ctx_with(handle, 0, 0);
+                unsafe { osStartThread_recomp(std::ptr::null_mut(), &mut ctx) };
+            });
+            assert!(run_one_step());
+            assert_eq!(*order.borrow(), ["before-stop"]);
+            run_to_idle_with_yielder_plumbing();
+            assert_eq!(*order.borrow(), ["before-stop", "restart", "after-restart"]);
+        }
     }
 
     #[test]

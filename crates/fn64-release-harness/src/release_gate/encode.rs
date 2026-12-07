@@ -721,6 +721,15 @@ fn encode_executor_control_body(
         push_u32(out, pending.thread);
         encode_resume(out, pending.resume);
     }
+    // Schema v35 predates `ExecutorControlEvidenceSnapshot::stopped_waits` and
+    // has a pinned empty-executor wire length/digest. Trap loudly if a
+    // release-gate certification ever encounters a non-empty `stopped_waits`
+    // set instead of silently omitting suspended `osStopThread` waits.
+    assert!(
+        snapshot.stopped_waits.is_empty(),
+        "release-gate schema v35 does not encode non-empty stopped_waits; \
+         bump DeviceState/report schema before certifying runs with suspended osStopThread waits"
+    );
     push_u64(out, snapshot.queues.len() as u64);
     for queue in snapshot.queues {
         push_u32(out, queue.address.offset());

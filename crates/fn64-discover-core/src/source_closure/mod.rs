@@ -441,6 +441,7 @@ pub enum HostBindingSymbolV1 {
     OsFlashSectorErase,
     OsFlashReadArray,
     OsPiStartDma,
+    OsStopThread,
 }
 
 impl From<crate::host_bindings::HostBindingSymbol> for HostBindingSymbolV1 {
@@ -469,6 +470,7 @@ impl From<crate::host_bindings::HostBindingSymbol> for HostBindingSymbolV1 {
             Source::OsFlashSectorErase => Self::OsFlashSectorErase,
             Source::OsFlashReadArray => Self::OsFlashReadArray,
             Source::OsPiStartDma => Self::OsPiStartDma,
+            Source::OsStopThread => Self::OsStopThread,
         }
     }
 }

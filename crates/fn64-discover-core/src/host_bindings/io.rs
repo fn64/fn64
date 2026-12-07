@@ -16,7 +16,8 @@ use super::sp_task::{
     is_sp_task_yielded,
 };
 use super::thread::{
-    is_get_thread_pri, is_set_thread_pri, is_start_thread, unique_create_thread_match,
+    is_get_thread_pri, is_set_thread_pri, is_start_thread, is_stop_thread,
+    unique_create_thread_match, STOP_THREAD_WORDS,
 };
 use super::timer::is_set_timer;
 
@@ -495,6 +496,36 @@ pub fn discover_pi_start_dma_host_binding(
     words: &[u32],
     va_start: u32,
 ) -> Result<Option<HostBinding>, HostBindingDiscoveryError> {
+    discover_optional_host_binding(
+        words,
+        va_start,
+        PI_START_DMA_WORDS,
+        HostBindingSymbol::OsPiStartDma,
+        is_pi_start_dma,
+    )
+}
+
+/// Discover the optional `osStopThread` entry in one resident image.
+pub fn discover_stop_thread_host_binding(
+    words: &[u32],
+    va_start: u32,
+) -> Result<Option<HostBinding>, HostBindingDiscoveryError> {
+    discover_optional_host_binding(
+        words,
+        va_start,
+        STOP_THREAD_WORDS,
+        HostBindingSymbol::OsStopThread,
+        is_stop_thread,
+    )
+}
+
+fn discover_optional_host_binding(
+    words: &[u32],
+    va_start: u32,
+    width: usize,
+    symbol: HostBindingSymbol,
+    predicate: impl Fn(&[u32], u32) -> bool,
+) -> Result<Option<HostBinding>, HostBindingDiscoveryError> {
     if !va_start.is_multiple_of(4) {
         return Err(HostBindingDiscoveryError::UnalignedImage);
     }
@@ -507,8 +538,7 @@ pub fn discover_pi_start_dma_host_binding(
         )
         .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
 
-    let symbol = HostBindingSymbol::OsPiStartDma;
-    match unique_entry_match(words, va_start, PI_START_DMA_WORDS, symbol, is_pi_start_dma) {
+    match unique_entry_match(words, va_start, width, symbol, predicate) {
         Ok(vram) => Ok(Some(HostBinding { symbol, vram })),
         Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. })
             if candidates.is_empty() =>

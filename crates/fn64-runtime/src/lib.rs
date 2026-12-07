@@ -77,7 +77,7 @@ pub use executor::{
     HostKernelWorkEvidenceSnapshot, KernelAuthority, KernelAuthorityEvidenceSnapshot,
     LogicalThreadSwitch, PendingResumeEvidenceSnapshot, PreparedHostKernelWork, ProcessExitSummary,
     RdramRegistrationEvidenceSnapshot, RecvMesgOutcome, SendMesgOutcome, ServicedHostKernelWork,
-    ThreadEvidenceSnapshot,
+    StoppedWaitEvidenceSnapshot, StoppedWaitKindEvidenceSnapshot, ThreadEvidenceSnapshot,
 };
 pub use executor_census::{
     ExecutorCheckpointChargeCensus, ExecutorThreadYieldCensus, ExecutorYieldCensusOverflow,

@@ -14,6 +14,8 @@
 //! cross-check when its call chain resolves. The optional legacy
 //! `osPiStartDma` tracks the seven o32 arguments through their `OSIoMesg`
 //! stores and verifies the PI manager guard and both transfer request types.
+//! The optional `osStopThread` follows the interrupt-masked dispatch and
+//! dequeue paths through the documented `OSThread` state and queue fields.
 //! The RSP task recognizers likewise follow the public task-load, start, yield,
 //! and yielded-query register/field behavior. `osSetEventMesg` scales the event
 //! selector by the documented eight-byte `OSEventState` stride and stores the
@@ -61,7 +63,8 @@ pub use io::{
     discover_drive_rom_init_host_binding, discover_os_create_thread_host_binding,
     discover_overlay_loader_host_bindings, discover_pi_start_dma_host_binding,
     discover_rsp_task_host_bindings, discover_si_device_busy_host_binding,
-    discover_timer_host_bindings, discover_wm_block_runtime_host_bindings, DriveRomInitBinding,
+    discover_stop_thread_host_binding, discover_timer_host_bindings,
+    discover_wm_block_runtime_host_bindings, DriveRomInitBinding,
 };
 pub use mesg::classify_os_pi_start_dma_candidate;
 pub use probe::{probe_wm_block_runtime_host_bindings, HostBindingProbeOutcome};

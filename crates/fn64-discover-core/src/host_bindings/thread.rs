@@ -1,10 +1,12 @@
-//! `osCreateThread`, `osStartThread`, and thread-priority accessor
+//! `osCreateThread`, `osStartThread`, `osStopThread`, and thread-priority accessor
 //! recognizers.
 
 use super::core::{
     imm, is_addiu, is_bne, is_jr_ra, is_lui, is_lw, is_lw_at, is_move_addu, is_sh, is_store_opcode,
     jal_field, op, rd, rs, rt, HostBindingDiscoveryError, HostBindingSymbol,
 };
+use crate::cfg::{classify_control, region_target, ControlOp};
+use crate::resolve::written_gpr;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,6 +387,235 @@ fn is_start_thread_register_resident(words: &[u32]) -> bool {
         && is_bne(words[12], 3, 2)
         && is_addiu(words[13], 2, 0, 2)
         && is_sh(words[14], 2, 16, 0x10)
+}
+
+pub(super) const STOP_THREAD_WORDS: usize = 80;
+
+/// Public libultra Functions Reference, `osStopThread`, and the Programming
+/// Manual's "Thread Functions" section. The null path stops and dispatches.
+/// Runnable and waiting arguments are stopped and dequeued; a stopped argument
+/// leaves the thread alone. The paths share the interrupt-mask bracket.
+pub(super) fn is_stop_thread(words: &[u32], pc: u32) -> bool {
+    let Some(&first) = words.first() else {
+        return false;
+    };
+    let frame = imm(first);
+    if frame >= 0 || !is_addiu(first, 29, 29, frame) {
+        return false;
+    }
+    let Some(return_index) = words.iter().position(|&word| is_jr_ra(word)) else {
+        return false;
+    };
+    let Some(body) = words.get(..return_index + 2) else {
+        return false;
+    };
+    let Some(current) = stop_thread_path(body, pc, frame, None) else {
+        return false;
+    };
+    let Some(stopped) = stop_thread_path(body, pc, frame, Some(1)) else {
+        return false;
+    };
+    let Some(runnable) = stop_thread_path(body, pc, frame, Some(2)) else {
+        return false;
+    };
+    current.operation != runnable.operation
+        && stop_thread_path(body, pc, frame, Some(8)).as_ref() == Some(&runnable)
+        && [stopped, runnable]
+            .into_iter()
+            .all(|path| path.disable == current.disable && path.restore == current.restore)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopValue {
+    Unknown,
+    Word(u32),
+    Stack(i32),
+    Thread,
+    ThreadQueue,
+    GlobalThread,
+    SavedMask,
+}
+
+#[derive(PartialEq, Eq)]
+struct StopThreadCalls {
+    disable: u32,
+    operation: Option<u32>,
+    restore: u32,
+}
+
+struct StopThreadPath {
+    registers: [StopValue; 32],
+    stack: BTreeMap<i32, StopValue>,
+    thread_state: Option<u32>,
+    read_state: bool,
+    stopped: bool,
+}
+
+impl StopThreadPath {
+    fn read(&self, register: u32) -> StopValue {
+        self.registers[register as usize]
+    }
+
+    fn step(&mut self, word: u32, interrupts_disabled: bool) -> Option<()> {
+        use StopValue as V;
+
+        if classify_control(word) != ControlOp::Plain {
+            return None;
+        }
+        let source = self.read(rs(word));
+        let target = self.read(rt(word));
+        let offset = i32::from(imm(word));
+        let value = match (op(word), source) {
+            (9, V::Stack(base)) => V::Stack(base + offset),
+            (9, V::Word(base)) => V::Word(base.wrapping_add_signed(offset)),
+            (9, _) if offset == 0 => source,
+            (0x0a | 0x0b, V::Word(base)) => V::Word(u32::from(if op(word) == 0x0a {
+                (base as i32) < offset
+            } else {
+                base < offset as u32
+            })),
+            (0x0c, V::Word(base)) => V::Word(base & u32::from(word as u16)),
+            (0x0d, V::Word(base)) => V::Word(base | u32::from(word as u16)),
+            (0x0f, _) => V::Word(word << 16),
+            (0x21 | 0x25, V::Thread) if offset == 0x10 && interrupts_disabled => {
+                self.read_state = true;
+                V::Word(self.thread_state?)
+            }
+            (0x23, V::Thread) if offset == 0x08 => V::ThreadQueue,
+            (0x23, V::Word(base)) if matches!(base >> 29, 4 | 5) => V::GlobalThread,
+            (0x23, V::Stack(base)) => self
+                .stack
+                .get(&(base + offset))
+                .copied()
+                .unwrap_or(V::Unknown),
+            (0x2b, V::Stack(base)) => {
+                self.stack.insert(base + offset, target);
+                return Some(());
+            }
+            (0x29, V::Thread | V::GlobalThread) if offset == 0x10 => {
+                let expected = if self.thread_state.is_none() {
+                    V::GlobalThread
+                } else {
+                    V::Thread
+                };
+                if !interrupts_disabled
+                    || source != expected
+                    || target != V::Word(1)
+                    || self.stopped
+                {
+                    return None;
+                }
+                self.stopped = true;
+                return Some(());
+            }
+            (0, _) if matches!(word & 0x3f, 0x20 | 0x21 | 0x25) => match (source, target) {
+                (V::Word(0), value) | (value, V::Word(0)) => value,
+                _ => V::Unknown,
+            },
+            _ => V::Unknown,
+        };
+        if let Some(register) = written_gpr(word) {
+            self.registers[usize::from(register)] = value;
+        }
+        Some(())
+    }
+}
+
+fn stop_thread_path(
+    words: &[u32],
+    pc: u32,
+    frame: i16,
+    thread_state: Option<u32>,
+) -> Option<StopThreadCalls> {
+    use StopValue as V;
+
+    let mut path = StopThreadPath {
+        registers: [V::Unknown; 32],
+        stack: BTreeMap::new(),
+        thread_state,
+        read_state: false,
+        stopped: false,
+    };
+    path.registers[0] = V::Word(0);
+    path.registers[4] = V::Thread;
+    path.registers[29] = V::Stack(i32::from(frame));
+    let (mut disable, mut operation, mut restore) = (None, None, None);
+    let mut checked_thread = false;
+    let mut index = 1;
+    while let Some(&word) = words.get(index) {
+        let masked = disable.is_some() && restore.is_none();
+        let opcode = op(word);
+        let next = if matches!(opcode, 4 | 5 | 0x14 | 0x15) {
+            let equal = match (path.read(rs(word)), path.read(rt(word))) {
+                (V::Thread, V::Word(0)) | (V::Word(0), V::Thread) if masked => {
+                    checked_thread = true;
+                    thread_state.is_none()
+                }
+                (V::Word(left), V::Word(right)) => left == right,
+                _ if rs(word) == rt(word) => true,
+                _ => return None,
+            };
+            let taken = equal == matches!(opcode, 4 | 0x14);
+            if taken || opcode < 0x14 {
+                path.step(*words.get(index + 1)?, masked)?;
+            }
+            if taken {
+                (index + 1).checked_add_signed(isize::from(imm(word)))?
+            } else {
+                index + 2
+            }
+        } else if opcode == 2 {
+            path.step(*words.get(index + 1)?, masked)?;
+            let target = region_target(pc + index as u32 * 4, word & 0x03ff_ffff);
+            (target.checked_sub(pc)? / 4) as usize
+        } else if let Some(target) = jal_field(word) {
+            path.step(*words.get(index + 1)?, masked)?;
+            let result = if disable.is_none() {
+                disable = Some(target);
+                V::SavedMask
+            } else if !masked || disable == Some(target) || operation == Some(target) {
+                return None;
+            } else if path.read(4) == V::SavedMask {
+                restore = Some(target);
+                V::Unknown
+            } else if operation.is_none()
+                && path.stopped
+                && (thread_state.is_none()
+                    || (path.read(4), path.read(5)) == (V::ThreadQueue, V::Thread))
+            {
+                operation = Some(target);
+                V::Unknown
+            } else {
+                return None;
+            };
+            for register in (1..16).chain([24, 25, 31]) {
+                path.registers[register] = V::Unknown;
+            }
+            path.registers[2] = result;
+            index + 2
+        } else if is_jr_ra(word) {
+            path.step(*words.get(index + 1)?, masked)?;
+            let needs_operation = thread_state != Some(1);
+            return (checked_thread
+                && path.read_state == thread_state.is_some()
+                && path.stopped == needs_operation
+                && operation.is_some() == needs_operation
+                && path.read(29) == V::Stack(0))
+            .then_some(StopThreadCalls {
+                disable: disable?,
+                operation,
+                restore: restore?,
+            });
+        } else {
+            path.step(word, masked)?;
+            index + 1
+        };
+        if next <= index {
+            return None;
+        }
+        index = next;
+    }
+    None
 }
 
 pub(super) fn is_get_thread_pri(words: &[u32]) -> bool {

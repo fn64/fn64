@@ -177,6 +177,27 @@ pub struct PendingResumeEvidenceSnapshot {
     pub resume: Resume,
 }
 
+/// Queue operation or completed queue result suspended by `osStopThread` until
+/// `osStartThread` restores the thread.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StoppedWaitKindEvidenceSnapshot {
+    Recv {
+        queue_addr: RdramAddr,
+    },
+    Send {
+        queue_addr: RdramAddr,
+        msg: Mesg,
+        placement: SendPlacement,
+    },
+    CompletedResume(Resume),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StoppedWaitEvidenceSnapshot {
+    pub thread: ThreadId,
+    pub wait: StoppedWaitKindEvidenceSnapshot,
+}
+
 /// Receipt for the executor's terminal host process-exit transition.
 ///
 /// `detached_coroutines` counts started guest stacks that were still
@@ -211,11 +232,12 @@ pub enum ExecutorRunningEvidenceSnapshot {
     Active(ThreadId),
 }
 
-/// Complete owner-local, pointer-free projection of executor control state.
+/// Owner-local, pointer-free projection of executor control state.
 ///
-/// This is evidence for deterministic fixed-cycle comparison, not a savestate:
-/// native coroutine continuations and diagnostic traces are deliberately not
-/// representable. [`Executor::control_evidence_snapshot`] validates all
+/// This fixed-cycle evidence schema omits only opaque native coroutine
+/// continuations and diagnostic traces; suspended queue operations and
+/// completed queue results held by stopped threads are projected in
+/// `stopped_waits`. [`Executor::control_evidence_snapshot`] validates
 /// cross-owner scheduler invariants before producing this value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutorControlEvidenceSnapshot {
@@ -227,6 +249,8 @@ pub struct ExecutorControlEvidenceSnapshot {
     pub run_queue: Vec<ThreadId>,
     /// Canonical ascending `ThreadId` order.
     pub pending_resumes: Vec<PendingResumeEvidenceSnapshot>,
+    /// Canonical ascending `ThreadId` order.
+    pub stopped_waits: Vec<StoppedWaitEvidenceSnapshot>,
     /// Canonical ascending guest-address order.
     pub queues: Vec<ExecutorQueueEvidenceSnapshot>,
     pub timers: TimerWheelEvidenceSnapshot,
@@ -263,6 +287,7 @@ pub enum ExecutorControlInvariantError {
     ReceiverWaiterStateMismatch(ThreadId, ThreadState),
     SenderWaiterStateMismatch(ThreadId, ThreadState),
     BlockedThreadMissingWaiter(ThreadId),
+    SuspendedWaitThreadNotStopped(ThreadId),
     PendingResumeUnknownThread(ThreadId),
     PendingResumeThreadNotRunnable(ThreadId, ThreadState),
     PendingResumeThreadNotQueued(ThreadId),
@@ -273,6 +298,29 @@ pub enum ExecutorControlInvariantError {
     HostKernelWorkWhileGuestRunning(ThreadId),
     HostKernelWorkUnknownThread(ThreadId),
     HostKernelWorkDeadThread(ThreadId),
+}
+
+#[derive(Clone, Copy)]
+enum StoppedQueueWait {
+    Recv(RdramAddr),
+    Send(RdramAddr, Mesg, SendPlacement),
+    CompletedResume(Resume),
+}
+
+impl StoppedQueueWait {
+    fn evidence_snapshot(self) -> StoppedWaitKindEvidenceSnapshot {
+        match self {
+            Self::Recv(queue_addr) => StoppedWaitKindEvidenceSnapshot::Recv { queue_addr },
+            Self::Send(queue_addr, msg, placement) => StoppedWaitKindEvidenceSnapshot::Send {
+                queue_addr,
+                msg,
+                placement,
+            },
+            Self::CompletedResume(resume) => {
+                StoppedWaitKindEvidenceSnapshot::CompletedResume(resume)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -328,6 +376,7 @@ pub struct Executor {
     /// Manager section) cited in `docs/DESIGN.md` section 2.
     run_queue: Vec<ThreadId>,
     queues: HashMap<u32, MesgQueue>,
+    stopped_waits: HashMap<ThreadId, StoppedQueueWait>,
     timers: TimerWheel,
     /// `osSetEventMesg`'s registration table (`docs/DESIGN.md` section 2:
     /// "a small EventTable... populated by osSetEventMesg_recomp"). Keyed
@@ -597,6 +646,13 @@ impl Executor {
                 ));
             }
         }
+        for &id in self.stopped_waits.keys() {
+            if !self.threads.get(&id).is_some_and(|thread| {
+                thread.state() == ThreadState::Stopped && thread.has_started()
+            }) {
+                return Err(ExecutorControlInvariantError::SuspendedWaitThreadNotStopped(id));
+            }
+        }
 
         for (&id, &resume) in &self.pending_resume {
             let Some(thread) = self.threads.get(&id) else {
@@ -672,6 +728,16 @@ impl Executor {
             .collect();
         pending_resumes.sort_by_key(|pending| pending.thread);
 
+        let mut stopped_waits: Vec<_> = self
+            .stopped_waits
+            .iter()
+            .map(|(&thread, &wait)| StoppedWaitEvidenceSnapshot {
+                thread,
+                wait: wait.evidence_snapshot(),
+            })
+            .collect();
+        stopped_waits.sort_by_key(|entry| entry.thread);
+
         let mut queues: Vec<_> = self
             .queues
             .iter()
@@ -701,6 +767,7 @@ impl Executor {
             threads,
             run_queue: self.run_queue.clone(),
             pending_resumes,
+            stopped_waits,
             queues,
             timers: self.timers.evidence_snapshot(),
             event_table,
@@ -1121,9 +1188,12 @@ impl Executor {
         );
     }
 
-    /// `osStartThread(t)`. Puts a stopped thread on the run queue. Its first
-    /// start installs `Resume::Start`; a later restart preserves the
-    /// coroutine's already-established continuation protocol.
+    /// The libultra `osStartThread` manual resumes a stopped thread; if the
+    /// thread was stopped while waiting on a message queue, this coroutine
+    /// model retries the suspended operation through `handle_yield` so it
+    /// completes immediately when the queue can satisfy it or rejoins the
+    /// priority-ordered wait queue otherwise. A thread stopped after wakeup
+    /// (with a pending queue result) restores that exact `Resume` value.
     pub fn start_thread(&mut self, id: ThreadId) {
         let thread = self
             .threads
@@ -1134,6 +1204,39 @@ impl Executor {
             ThreadState::Stopped,
             "osStartThread: thread {id} is not in the Stopped state"
         );
+        if let Some(wait) = self.stopped_waits.remove(&id) {
+            match wait {
+                StoppedQueueWait::Recv(mq_addr) => {
+                    self.handle_yield(
+                        id,
+                        Yield::BlockOnRecv {
+                            mq_addr,
+                            may_block: true,
+                        },
+                    );
+                    return;
+                }
+                StoppedQueueWait::Send(mq_addr, msg, placement) => {
+                    self.handle_yield(
+                        id,
+                        Yield::BlockOnSend {
+                            mq_addr,
+                            msg,
+                            may_block: true,
+                            jam: placement == SendPlacement::Head,
+                        },
+                    );
+                    return;
+                }
+                StoppedQueueWait::CompletedResume(resume) => {
+                    self.pending_resume.insert(id, resume);
+                    thread.set_state(ThreadState::Runnable);
+                    self.run_queue.push(id);
+                    self.sort_run_queue();
+                    return;
+                }
+            }
+        }
         if !thread.has_started() {
             self.pending_resume.insert(id, Resume::Start);
         }
@@ -1199,6 +1302,7 @@ impl Executor {
     /// it from the run queue and any blocked list it might be on.
     pub fn destroy_thread(&mut self, id: ThreadId) {
         self.remove_thread_from_waiters(id);
+        self.stopped_waits.remove(&id);
         if let Some(thread) = self.threads.get_mut(&id) {
             thread.set_state(ThreadState::Dead);
             thread.retire_saved_rcp_interrupt_mask();
@@ -1240,6 +1344,7 @@ impl Executor {
         self.threads.clear();
         self.run_queue.clear();
         self.pending_resume.clear();
+        self.stopped_waits.clear();
         self.last_resumed_thread = None;
         self.host_kernel_work = None;
         ProcessExitSummary {
@@ -1249,33 +1354,88 @@ impl Executor {
         }
     }
 
-    /// `osStopThread(t)` -- per the public libultra manual's Thread Manager
-    /// section, distinct from `osDestroyThread`: removes the thread from
-    /// the run queue (it stops being scheduled) but does NOT tear down its
-    /// identity/stack the way destroy does -- a stopped thread can be
-    /// `osStartThread`'d again later, matching real hardware's documented
-    /// "stop, don't destroy" semantics. Implemented as the same run-queue
-    /// removal `destroy_thread` does, but setting `ThreadState::Stopped`
-    /// (the same state `osCreateThread` itself starts a thread in, per
-    /// `GameThread::new`) rather than `Dead`, and leaving
-    /// `HostState::thread_handles`' identity mapping untouched (that's
-    /// `fn64-abi`'s concern, not this module's -- `destroy_thread` doesn't
-    /// touch it either).
+    /// The libultra `osStopThread` manual removes a thread from its queue
+    /// until it is explicitly restarted. A blocked coroutine retains the
+    /// message operation that its eventual resume must complete.
     pub fn stop_thread(&mut self, id: ThreadId) {
-        self.remove_thread_from_waiters(id);
-        if let Some(thread) = self.threads.get_mut(&id) {
-            thread.set_state(ThreadState::Stopped);
+        let state = self
+            .threads
+            .get(&id)
+            .unwrap_or_else(|| panic!("osStopThread: no such thread id {id}"))
+            .state();
+        match state {
+            ThreadState::Stopped => return,
+            ThreadState::Dead => panic!("osStopThread: thread {id} is dead"),
+            ThreadState::BlockedOnRecv | ThreadState::BlockedOnSend => {
+                let wait = self.detach_queue_wait(id, state);
+                assert!(
+                    self.stopped_waits.insert(id, wait).is_none(),
+                    "osStopThread: blocked thread {id} already has a suspended wait"
+                );
+            }
+            ThreadState::Runnable | ThreadState::Running => {}
         }
+        self.threads
+            .get_mut(&id)
+            .expect("osStopThread: target disappeared while detaching its wait")
+            .set_state(ThreadState::Stopped);
         self.run_queue.retain(|t| *t != id);
-        // Interleaving closed here: A is woken with a pending queue result,
-        // B stops A before its next resume, then B restarts A. The stopped
-        // interval cancels that scheduled resume; retaining it would replay a
-        // stale delivery after restart (and violates the invariant that every
-        // pending resume belongs to a currently runnable thread).
-        self.pending_resume.remove(&id);
+        // Interleaving closed here: A is woken with a queue result
+        // (`Delivered`, `SendUnblocked`, or `WouldBlock`), B stops A before A
+        // resumes, then B restarts A. Removing the pending resume keeps the
+        // invariant that `pending_resume` holds only runnable threads, while
+        // preserving the completed queue result in `stopped_waits` ensures A's
+        // coroutine receives its expected queue Resume (never `Continue`,
+        // which panics `osRecvMesg_recomp`/`osSendMesg_recomp`/`osJamMesg_recomp`)
+        // and does not lose an already-dequeued message.
+        if let Some(resume) = self.pending_resume.remove(&id) {
+            if matches!(
+                resume,
+                Resume::Delivered(_) | Resume::SendUnblocked | Resume::WouldBlock
+            ) {
+                assert!(
+                    self.stopped_waits
+                        .insert(id, StoppedQueueWait::CompletedResume(resume))
+                        .is_none(),
+                    "osStopThread: runnable thread {id} already has a suspended wait"
+                );
+            }
+        }
         if self.running == Some(id) {
             self.running = None;
         }
+    }
+
+    fn detach_queue_wait(&mut self, id: ThreadId, state: ThreadState) -> StoppedQueueWait {
+        // Stop after A parks and before another thread or a device uses the
+        // queue. The queue must stop owning the wait before A can be restarted.
+        let mut suspended = None;
+        for (&address, queue) in &mut self.queues {
+            let sender = (state == ThreadState::BlockedOnSend && queue.has_blocked_senders())
+                .then(|| {
+                    queue
+                        .evidence_snapshot()
+                        .blocked_senders
+                        .into_iter()
+                        .find(|s| s.id == id)
+                })
+                .flatten();
+            let roles = queue.remove_waiter(id);
+            let address = RdramAddr::from_offset(address);
+            let wait = match (roles.receivers, roles.senders, state, sender) {
+                (0, 0, _, _) => continue,
+                (1, 0, ThreadState::BlockedOnRecv, _) => StoppedQueueWait::Recv(address),
+                (0, 1, ThreadState::BlockedOnSend, Some(sender)) => {
+                    StoppedQueueWait::Send(address, sender.msg, sender.placement)
+                }
+                _ => panic!("osStopThread: mismatched waiters for blocked thread {id}"),
+            };
+            assert!(
+                suspended.replace(wait).is_none(),
+                "osStopThread: blocked thread {id} is on multiple queues"
+            );
+        }
+        suspended.unwrap_or_else(|| panic!("osStopThread: blocked thread {id} has no waiter"))
     }
 
     fn remove_thread_from_waiters(&mut self, id: ThreadId) {
@@ -2098,15 +2258,7 @@ impl Executor {
                 // Generated-C pause_self has no guest loop-back continuation.
                 // Parking here closes the interleaving where an assert-hang
                 // resumed at the following host statement and corrupted state.
-                self.remove_thread_from_waiters(id);
-                if let Some(thread) = self.threads.get_mut(&id) {
-                    thread.set_state(ThreadState::Stopped);
-                }
-                self.run_queue.retain(|thread| *thread != id);
-                self.pending_resume.remove(&id);
-                if self.running == Some(id) {
-                    self.running = None;
-                }
+                self.stop_thread(id);
             }
             Yield::InstructionCheckpoint { instructions } => {
                 assert!(

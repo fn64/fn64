@@ -3255,9 +3255,11 @@ pub struct MesgQueue {
   descending priority with FIFO ties, so a delayed
   `osJamMesg` commit cannot become an ordinary tail `osSendMesg` when another
   thread frees space. `osStopThread` and `osDestroyThread` sweep every queue's
-  sender and receiver roles before changing thread state. Thus the later
-  receive/event interleaving cannot rediscover a stale waiter and revive a
-  stopped or destroyed coroutine.
+  sender and receiver roles before changing thread state so later queue
+  activity cannot revive a stopped or destroyed coroutine; `osStopThread`
+  retains any suspended queue wait (or completed queue `Resume` for a thread
+  stopped after wakeup) in `stopped_waits` so a later `osStartThread` retries
+  the queue operation or restores its exact `Resume` value.
 - **Event queue registration (`osSetEventMesg`, VI/SI/PI sources).**
   Modeled as a small `EventTable: HashMap<OsEvent, (QueueHandle, Mesg)>` in
   `fn64-runtime`, populated by `osSetEventMesg_recomp`. VI/timer/SI/PI
@@ -3833,7 +3835,8 @@ body identity for the legacy C archive.
 projection for the same aggregate: RDRAM registration presence and length
 (never its host pointer), canonical thread/queue/event maps, exact runnable and
 waiter priority/FIFO-tie order (including each cached block-time priority),
-pending resume payloads, stable timer firing/tie order, the
+pending resume payloads, suspended waits held by stopped threads
+(`stopped_waits`), stable timer firing/tie order, the
 active run-token owner, virtual time, and CP0 Count/Compare/IP7 state. Snapshot
 construction first validates that runnable IDs are unique and match runnable
 thread state, queue waiters match blocked state, and pending resumes belong to

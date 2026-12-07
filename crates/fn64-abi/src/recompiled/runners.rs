@@ -2066,6 +2066,7 @@ pub(super) fn abi_host_shim_callable(shim: AbiHostShimV1) -> RecompFunc {
         AbiHostShimV1::OsSpTaskYield => os_sp_task_yield,
         AbiHostShimV1::OsSpTaskYielded => os_sp_task_yielded,
         AbiHostShimV1::OsStartThread => os_start_thread,
+        AbiHostShimV1::OsStopThread => os_stop_thread,
         AbiHostShimV1::OsEPiWriteIo => os_epi_write_io,
         AbiHostShimV1::OsEPiReadIo => os_epi_read_io,
         AbiHostShimV1::OsFlashInit => os_flash_init,
@@ -2078,7 +2079,7 @@ pub(super) fn abi_host_shim_writer_effects(shim: AbiHostShimV1) -> Vec<WriterCha
     // These are conservative synchronous/nested effects of invoking the shim,
     // not claims about all later guest execution. Every adapter may mutate
     // guest memory through its HostAbi parent transaction. Queue send/receive
-    // and thread start can suspend while another guest thread and every device
+    // and thread start/stop can suspend while another guest thread and every device
     // child advance; task start can execute RSP and RDP children synchronously.
     let all_live_channels = || {
         vec![
@@ -2105,9 +2106,10 @@ pub(super) fn abi_host_shim_writer_effects(shim: AbiHostShimV1) -> Vec<WriterCha
         | AbiHostShimV1::OsFlashReadArray => {
             vec![WriterChannel::PiDma, WriterChannel::HostAbi]
         }
-        AbiHostShimV1::OsRecvMesg | AbiHostShimV1::OsSendMesg | AbiHostShimV1::OsStartThread => {
-            all_live_channels()
-        }
+        AbiHostShimV1::OsRecvMesg
+        | AbiHostShimV1::OsSendMesg
+        | AbiHostShimV1::OsStartThread
+        | AbiHostShimV1::OsStopThread => all_live_channels(),
         AbiHostShimV1::OsSpTaskStartGo => vec![
             WriterChannel::RspExecutionOrHleWriteback,
             WriterChannel::RdpRenderer,

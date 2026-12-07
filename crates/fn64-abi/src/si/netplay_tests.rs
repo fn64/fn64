@@ -1512,6 +1512,53 @@ mod lockstep {
     }
 
     #[test]
+    fn simulation_state_digest_distinguishes_stopped_thread_suspended_waits() {
+        let mut rdram = physical_rdram();
+        let queue_a = RdramAddr::from_offset(0x400);
+        let queue_b = RdramAddr::from_offset(0x440);
+        let digest_for_wait = |rdram: &mut [u8], block_on: Option<RdramAddr>| {
+            reset();
+            rdram.fill(0);
+            register_rdram(rdram);
+            crate::load_rom(vec![0; 64]);
+            crate::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+                fn64_runtime::SaveType::Eeprom4k,
+            )));
+            register_si_queue();
+            with_executor(|exec| {
+                exec.create_mesg_queue(queue_a, 1);
+                exec.create_mesg_queue(queue_b, 1);
+                exec.create_thread(1, 10, move |yielder, _resume| {
+                    if let Some(mq_addr) = block_on {
+                        yielder.suspend(fn64_runtime::Yield::BlockOnRecv {
+                            mq_addr,
+                            may_block: true,
+                        });
+                    } else {
+                        yielder.suspend(fn64_runtime::Yield::PauseSelf);
+                    }
+                });
+                exec.start_thread(1);
+                assert!(exec.run_one_step());
+                exec.stop_thread(1);
+            });
+            let (_ingress, gate) = install_digest_gate(0);
+            let digest = simulation_state_digest().unwrap();
+            drop(gate);
+            digest
+        };
+        let paused = digest_for_wait(&mut rdram, None);
+        let wait_a = digest_for_wait(&mut rdram, Some(queue_a));
+        let wait_b = digest_for_wait(&mut rdram, Some(queue_b));
+        assert_ne!(paused, wait_a, "suspended recv wait must perturb digest");
+        assert_ne!(
+            wait_a, wait_b,
+            "different suspended wait queues must perturb digest"
+        );
+        reset();
+    }
+
+    #[test]
     fn simulation_state_digest_rejects_unregistered_waiting_and_poisoned_states() {
         use SimulationStateDigestError::*;
         reset();

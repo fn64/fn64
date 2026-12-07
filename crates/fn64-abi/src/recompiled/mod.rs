@@ -1553,6 +1553,7 @@ pub enum AbiHostShimV1 {
     OsFlashReadArray,
     /// Legacy seven-argument PI DMA.
     OsPiStartDma,
+    OsStopThread,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

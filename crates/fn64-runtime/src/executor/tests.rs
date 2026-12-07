@@ -541,7 +541,194 @@ fn control_evidence_rejects_corrupt_cross_owner_relationships() {
 }
 
 #[test]
-fn stopping_a_woken_thread_discards_its_stale_pending_resume() {
+fn stop_start_waiting_receiver_completes_from_queued_message() {
+    let mut exec = Executor::new();
+    let queue = RdramAddr::from_offset(0x100);
+    exec.create_mesg_queue(queue, 1);
+    exec.create_thread(1, 10, move |yielder, _| {
+        assert_eq!(
+            yielder.suspend(Yield::BlockOnRecv {
+                mq_addr: queue,
+                may_block: true
+            }),
+            Resume::Delivered(0x1234)
+        );
+    });
+    exec.start_thread(1);
+    assert!(exec.run_one_step());
+    exec.stop_thread(1);
+    exec.stop_thread(1);
+    assert_eq!(exec.queue_activity(queue).unwrap().blocked_receivers, 0);
+    exec.inject_event(ExternalEvent::DirectPost {
+        queue_addr: queue,
+        msg: 0x1234,
+    });
+    assert!(!exec.run_one_step());
+    exec.create_thread(2, 1, move |yielder, _| {
+        assert_eq!(
+            yielder.suspend(Yield::BlockOnSend {
+                mq_addr: queue,
+                msg: 0x5678,
+                may_block: true,
+                jam: false
+            }),
+            Resume::SendUnblocked
+        );
+    });
+    exec.start_thread(2);
+    assert!(exec.run_one_step());
+    assert_eq!(exec.queue_activity(queue).unwrap().blocked_senders, 1);
+    exec.start_thread(1);
+    assert_eq!(exec.validate_control_evidence_invariants(), Ok(()));
+    assert!(exec.run_one_step());
+    assert!(exec.run_one_step());
+    assert_eq!(
+        exec.recv_mesg(0, queue, false),
+        RecvMesgOutcome::Delivered(0x5678)
+    );
+}
+
+#[test]
+fn stop_start_waiting_receiver_rejoins_its_priority_group() {
+    let mut exec = Executor::new();
+    let queue = RdramAddr::from_offset(0x100);
+    exec.create_mesg_queue(queue, 1);
+    for (id, priority, message) in [(1, 10, 0x22), (2, 10, 0x11), (3, 1, 0x33)] {
+        exec.create_thread(id, priority, move |yielder, _| {
+            assert_eq!(
+                yielder.suspend(Yield::BlockOnRecv {
+                    mq_addr: queue,
+                    may_block: true
+                }),
+                Resume::Delivered(message)
+            );
+        });
+        exec.start_thread(id);
+        assert!(exec.run_one_step());
+    }
+    exec.stop_thread(1);
+    exec.start_thread(1);
+    assert_eq!(exec.validate_control_evidence_invariants(), Ok(()));
+    assert!(!exec.run_one_step());
+    for msg in [0x11, 0x22, 0x33] {
+        exec.inject_event(ExternalEvent::DirectPost {
+            queue_addr: queue,
+            msg,
+        });
+        assert!(exec.run_one_step());
+    }
+    assert!(!exec.run_one_step());
+}
+
+#[test]
+fn stop_start_waiting_sender_preserves_jam_and_waits_again_when_full() {
+    for free_slot in [false, true] {
+        let mut exec = Executor::new();
+        let queue = RdramAddr::from_offset(0x100);
+        exec.create_mesg_queue(queue, 2);
+        for msg in [0x11, 0x22] {
+            exec.inject_event(ExternalEvent::DirectPost {
+                queue_addr: queue,
+                msg,
+            });
+        }
+        exec.create_thread(1, 10, move |yielder, _| {
+            assert_eq!(
+                yielder.suspend(Yield::BlockOnSend {
+                    mq_addr: queue,
+                    msg: 0x33,
+                    may_block: true,
+                    jam: true
+                }),
+                Resume::SendUnblocked
+            );
+        });
+        exec.start_thread(1);
+        assert!(exec.run_one_step());
+        exec.stop_thread(1);
+        assert_eq!(exec.queue_activity(queue).unwrap().blocked_senders, 0);
+        if free_slot {
+            assert_eq!(
+                exec.recv_mesg(0, queue, false),
+                RecvMesgOutcome::Delivered(0x11)
+            );
+        }
+        exec.start_thread(1);
+        assert_eq!(exec.validate_control_evidence_invariants(), Ok(()));
+        if !free_slot {
+            assert!(!exec.run_one_step());
+            assert_eq!(
+                exec.recv_mesg(0, queue, false),
+                RecvMesgOutcome::Delivered(0x11)
+            );
+        }
+        assert!(exec.run_one_step());
+        assert_eq!(
+            exec.recv_mesg(0, queue, false),
+            RecvMesgOutcome::Delivered(0x33)
+        );
+        assert_eq!(
+            exec.recv_mesg(0, queue, false),
+            RecvMesgOutcome::Delivered(0x22)
+        );
+    }
+}
+
+#[test]
+fn stop_start_waiting_sender_can_hand_off_to_a_new_receiver_or_be_destroyed() {
+    for destroy in [false, true] {
+        let mut exec = Executor::new();
+        let queue = RdramAddr::from_offset(0x100);
+        exec.create_mesg_queue(queue, 1);
+        exec.inject_event(ExternalEvent::DirectPost {
+            queue_addr: queue,
+            msg: 0x11,
+        });
+        exec.create_thread(1, 10, move |yielder, _| {
+            assert_eq!(
+                yielder.suspend(Yield::BlockOnSend {
+                    mq_addr: queue,
+                    msg: 0x22,
+                    may_block: true,
+                    jam: false
+                }),
+                Resume::SendUnblocked
+            );
+        });
+        exec.start_thread(1);
+        assert!(exec.run_one_step());
+        exec.stop_thread(1);
+        assert_eq!(
+            exec.recv_mesg(0, queue, false),
+            RecvMesgOutcome::Delivered(0x11)
+        );
+        exec.create_thread(2, 5, move |yielder, _| {
+            assert_eq!(
+                yielder.suspend(Yield::BlockOnRecv {
+                    mq_addr: queue,
+                    may_block: true
+                }),
+                Resume::Delivered(0x22)
+            );
+        });
+        exec.start_thread(2);
+        assert!(exec.run_one_step());
+        if destroy {
+            exec.destroy_thread(1);
+            assert!(!exec.stopped_waits.contains_key(&1));
+            assert!(!exec.run_one_step());
+        } else {
+            exec.start_thread(1);
+            assert!(exec.run_one_step());
+            assert!(exec.run_one_step());
+            assert_eq!(exec.queue_valid_count(queue), Some(0));
+        }
+        assert_eq!(exec.validate_control_evidence_invariants(), Ok(()));
+    }
+}
+
+#[test]
+fn stopping_a_woken_thread_preserves_its_delivered_queue_resume() {
     let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let observed_by_thread = observed.clone();
     let queue = RdramAddr::from_offset(0x100);
@@ -563,9 +750,22 @@ fn stopping_a_woken_thread_discards_its_stale_pending_resume() {
     });
 
     exec.stop_thread(1);
+    let stopped_snapshot = exec.control_evidence_snapshot();
+    assert!(stopped_snapshot.pending_resumes.is_empty());
+    assert_eq!(
+        stopped_snapshot.stopped_waits,
+        vec![StoppedWaitEvidenceSnapshot {
+            thread: 1,
+            wait: StoppedWaitKindEvidenceSnapshot::CompletedResume(Resume::Delivered(0xCAFE)),
+        }]
+    );
+
     exec.start_thread(1);
     assert!(exec.run_one_step());
-    assert_eq!(&*observed.borrow(), &[Resume::Start, Resume::Continue]);
+    assert_eq!(
+        &*observed.borrow(),
+        &[Resume::Start, Resume::Delivered(0xCAFE)]
+    );
 }
 
 #[test]
