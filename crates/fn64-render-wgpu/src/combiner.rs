@@ -695,6 +695,7 @@ fn wrap_clamp(i: f32) -> f32 {
 /// function does not generate or validate them, matching RT64's own
 /// `fromColorInput`/`fromAlphaInput`, which take them as given struct
 /// fields with no range check either.
+#[inline]
 pub fn run_one_cycle(params: CombineParams, inputs: CombinerInputs) -> ([f32; 4], f32) {
     const SECOND_CYCLE: bool = true;
 

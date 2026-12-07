@@ -419,6 +419,7 @@ impl SourceGeometry {
     ///
     /// RGBA32 carries coverage in the top three bits of its fourth byte,
     /// which the reference reads the same way.
+    #[cfg(test)]
     fn coverage(
         self,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
@@ -453,6 +454,7 @@ impl SourceGeometry {
     }
 
     /// The lane-mapped physical address of one source pixel.
+    #[inline]
     fn pixel_address(self, source_x: u64, source_y: u64) -> fn64_runtime::RdramAddr {
         let index = source_y * u64::from(self.stride_pixels) + source_x;
         let byte_offset = index * u64::from(self.bytes_per_pixel);
@@ -463,28 +465,34 @@ impl SourceGeometry {
         fn64_runtime::RdramAddr::from_offset(logical)
     }
 
-    /// Read one source pixel through the lane-mapped physical capability and
-    /// expand it to 8-bit RGBA.
-    fn sample(
+    /// Read one source pixel and its coverage count (`1..=8`) in a single
+    /// lane-mapped pass over physical RDRAM, avoiding duplicate reads per pixel.
+    #[inline]
+    fn sample_and_coverage(
         self,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        hidden_coverage: Option<&RdramHiddenCoverage>,
         source_x: u64,
         source_y: u64,
-    ) -> [u8; 4] {
+    ) -> ([u8; 4], u8) {
         let address = self.pixel_address(source_x, source_y);
         match self.pixel_type {
             ViPixelType::Rgba16 => {
                 let pixel = memory.read_u16(address);
-                [
+                let rgba = [
                     expand_five_bit(((pixel >> 11) & 0x1f) as u8),
                     expand_five_bit(((pixel >> 6) & 0x1f) as u8),
                     expand_five_bit(((pixel >> 1) & 0x1f) as u8),
-                    // RGBA16's low bit is stored coverage bit 2. This
-                    // scanout emits an opaque field, matching the reference
-                    // backend's `load_vi_source`, which also writes 255 and
-                    // routes the low bit into coverage instead.
                     255,
-                ]
+                ];
+                let cov = if let Some(hidden) = hidden_coverage {
+                    hidden.rgba16_coverage(address.offset(), pixel).count()
+                } else {
+                    let low_bit = (pixel & 1) as u8;
+                    let stored = (low_bit << 2) | if low_bit == 0 { 0 } else { 3 };
+                    (stored & 7) + 1
+                };
+                (rgba, cov)
             }
             ViPixelType::Rgba32 => {
                 let red = memory.read_u8(address);
@@ -504,11 +512,59 @@ impl SourceGeometry {
                         .expect("VI RGBA32 alpha address overflow"),
                 );
                 let alpha5 = alpha_coverage & 0x1f;
-                [red, green, blue, (alpha5 << 3) | (alpha5 >> 2)]
+                let cov = ((alpha_coverage >> 5) & 7) + 1;
+                ([red, green, blue, (alpha5 << 3) | (alpha5 >> 2)], cov)
             }
             ViPixelType::Blank | ViPixelType::Reserved | ViPixelType::Unspecified => {
                 unreachable!("SourceGeometry::derive admits only Rgba16 and Rgba32")
             }
+        }
+    }
+
+    /// Byte-level hull in native-word-swizzled RDRAM storage covering every byte
+    /// read by this validated geometry.
+    fn storage_hull(self) -> (usize, usize) {
+        let row_bytes = usize::try_from(self.stride_pixels).expect("VI stride fits usize")
+            * usize::from(self.bytes_per_pixel);
+        let byte_len = row_bytes * usize::try_from(self.rows).expect("VI rows fit usize");
+        let logical_start = usize::try_from(self.origin).expect("VI origin fits usize");
+        let logical_end = logical_start + byte_len;
+        (logical_start & !3, (logical_end + 3) & !3)
+    }
+}
+
+/// Exact single-entry cache for repeated identical VI fields (e.g. 20/30 Hz
+/// games scanned out at 60 Hz). Every input to non-gamma-dithered scanout --
+/// the VI register image, blank/fade/repeat flags, hidden-coverage snapshot
+/// identity, and exact backing-storage bytes -- is verified byte-for-byte
+/// before reusing the scanned RGBA8 output.
+#[derive(Default)]
+pub(crate) struct ViScanoutCache {
+    entry: Option<ViScanoutCacheEntry>,
+}
+
+struct ViScanoutCacheEntry {
+    blanked: bool,
+    fade: Option<u16>,
+    repeat_line: bool,
+    scanout: fn64_render::ViScanoutState,
+    hidden_coverage: Option<std::sync::Arc<RdramHiddenCoverage>>,
+    storage_start: usize,
+    raw_storage: Vec<u8>,
+    width: u32,
+    height: u32,
+    rgba8: Vec<u8>,
+}
+
+impl ViScanoutCache {
+    fn same_hidden_coverage(
+        cached: &Option<std::sync::Arc<RdramHiddenCoverage>>,
+        current: Option<&std::sync::Arc<RdramHiddenCoverage>>,
+    ) -> bool {
+        match (cached.as_ref(), current) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
         }
     }
 }
@@ -602,6 +658,89 @@ pub(crate) fn scan_out_guest_rdram(
     memory: &fn64_runtime::PhysicalRdramRead<'_>,
 ) -> Result<PresentedField, RenderError> {
     scan_out_guest_rdram_with_hidden_coverage(vi, memory, None)
+}
+
+pub(crate) fn scan_out_guest_rdram_cached(
+    vi: ViPresentation,
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+    hidden_coverage: Option<&std::sync::Arc<RdramHiddenCoverage>>,
+    cache: &mut ViScanoutCache,
+) -> Result<PresentedField, RenderError> {
+    let Some(registers) = vi.scanout.registers() else {
+        return scan_out_guest_rdram_with_hidden_coverage(
+            vi,
+            memory,
+            hidden_coverage.map(std::sync::Arc::as_ref),
+        );
+    };
+    admitted_filters(vi).map_err(ViScanoutRefusal::into_error)?;
+    let filters = vi.scanout.filters();
+    if filters.gamma_dither {
+        cache.entry = None;
+        return scan_out_guest_rdram_with_hidden_coverage(
+            vi,
+            memory,
+            hidden_coverage.map(std::sync::Arc::as_ref),
+        );
+    }
+    let Some((geometry, output_width, output_height)) = SourceGeometry::derive(vi, registers)?
+    else {
+        return scan_out_guest_rdram_with_hidden_coverage(
+            vi,
+            memory,
+            hidden_coverage.map(std::sync::Arc::as_ref),
+        );
+    };
+    geometry.validate(memory.len())?;
+    let (storage_start, storage_end) = geometry.storage_hull();
+    let storage_len = storage_end - storage_start;
+    if let Some(entry) = cache.entry.as_ref() {
+        if entry.blanked == vi.blanked
+            && entry.fade == vi.fade
+            && entry.repeat_line == vi.repeat_line
+            && entry.scanout == vi.scanout
+            && entry.width == output_width
+            && entry.height == output_height
+            && entry.storage_start == storage_start
+            && entry.raw_storage.len() == storage_len
+            && ViScanoutCache::same_hidden_coverage(&entry.hidden_coverage, hidden_coverage)
+            && memory.storage_range_equals(storage_start, &entry.raw_storage)
+        {
+            let field = PresentedField {
+                width: entry.width,
+                height: entry.height,
+                rgba8: entry.rgba8.clone(),
+                presentation: vi,
+            };
+            report_field(&field, filters);
+            return Ok(field);
+        }
+    }
+
+    let field = scan_out_guest_rdram_with_hidden_coverage(
+        vi,
+        memory,
+        hidden_coverage.map(std::sync::Arc::as_ref),
+    )?;
+    let mut raw_storage = cache
+        .entry
+        .take()
+        .map(|entry| entry.raw_storage)
+        .unwrap_or_default();
+    memory.copy_storage_range(storage_start, storage_len, &mut raw_storage);
+    cache.entry = Some(ViScanoutCacheEntry {
+        blanked: vi.blanked,
+        fade: vi.fade,
+        repeat_line: vi.repeat_line,
+        scanout: vi.scanout,
+        hidden_coverage: hidden_coverage.cloned(),
+        storage_start,
+        raw_storage,
+        width: field.width,
+        height: field.height,
+        rgba8: field.rgba8.clone(),
+    });
+    Ok(field)
 }
 
 pub(crate) fn scan_out_guest_rdram_with_hidden_coverage(
@@ -906,8 +1045,10 @@ impl SourcePlane {
         let mut coverage = Vec::with_capacity(width * height);
         for source_y in 0..height as u64 {
             for source_x in 0..width as u64 {
-                rgba8.extend_from_slice(&geometry.sample(memory, source_x, source_y));
-                coverage.push(geometry.coverage(memory, hidden_coverage, source_x, source_y));
+                let (pixel, cov) =
+                    geometry.sample_and_coverage(memory, hidden_coverage, source_x, source_y);
+                rgba8.extend_from_slice(&pixel);
+                coverage.push(cov);
             }
         }
         Self {
@@ -978,39 +1119,75 @@ impl SourcePlane {
     /// modes 0 and 1), matching `fn64-render-reference/src/vi.rs`'s
     /// `filter_scanout` bit-for-bit.
     fn apply_silhouette_aa_from_snapshot(&mut self, original: &[u8], interlaced: bool) {
-        const NEIGHBORS: [(isize, isize); 6] =
-            [(-1, -1), (1, -1), (-2, 0), (2, 0), (-1, 1), (1, 1)];
         let width = self.width;
         let height = self.height;
+        let dy = if interlaced { 2usize } else { 1usize };
+        let dy_signed = dy as isize;
+        let neighbors_signed: [(isize, isize); 6] = [
+            (-1, -dy_signed),
+            (1, -dy_signed),
+            (-2, 0),
+            (2, 0),
+            (-1, dy_signed),
+            (1, dy_signed),
+        ];
+        let row_dy = dy * width;
         for y in 0..height {
+            let row_start = y * width;
+            let interior_y = y >= dy && y + dy < height;
             for x in 0..width {
-                let pixel = y * width + x;
+                let pixel = row_start + x;
                 let cov = self.coverage[pixel];
                 if cov >= 8 {
                     continue;
                 }
-                let mut colors = [[0u8; 3]; 6];
                 let mut len = 0usize;
-                for (offset_x, mut offset_y) in NEIGHBORS {
-                    if interlaced {
-                        offset_y *= 2;
-                    }
-                    let Some(nx) = x.checked_add_signed(offset_x) else {
-                        continue;
-                    };
-                    let Some(ny) = y.checked_add_signed(offset_y) else {
-                        continue;
-                    };
-                    if nx >= width || ny >= height {
-                        continue;
-                    }
-                    let neighbor = ny * width + nx;
+                let mut min1 = [255u8; 3];
+                let mut min2 = [255u8; 3];
+                let mut max1 = [0u8; 3];
+                let mut max2 = [0u8; 3];
+                let mut push_neighbor = |neighbor: usize| {
                     if self.coverage[neighbor] != 8 {
-                        continue;
+                        return;
                     }
                     let base = neighbor * 4;
-                    colors[len] = [original[base], original[base + 1], original[base + 2]];
                     len += 1;
+                    for channel in 0..3 {
+                        let v = original[base + channel];
+                        if v <= min1[channel] {
+                            min2[channel] = min1[channel];
+                            min1[channel] = v;
+                        } else if v < min2[channel] {
+                            min2[channel] = v;
+                        }
+                        if v >= max1[channel] {
+                            max2[channel] = max1[channel];
+                            max1[channel] = v;
+                        } else if v > max2[channel] {
+                            max2[channel] = v;
+                        }
+                    }
+                };
+                if interior_y && x >= 2 && x + 2 < width {
+                    push_neighbor(pixel - row_dy - 1);
+                    push_neighbor(pixel - row_dy + 1);
+                    push_neighbor(pixel - 2);
+                    push_neighbor(pixel + 2);
+                    push_neighbor(pixel + row_dy - 1);
+                    push_neighbor(pixel + row_dy + 1);
+                } else {
+                    for (offset_x, offset_y) in neighbors_signed {
+                        let Some(nx) = x.checked_add_signed(offset_x) else {
+                            continue;
+                        };
+                        let Some(ny) = y.checked_add_signed(offset_y) else {
+                            continue;
+                        };
+                        if nx >= width || ny >= height {
+                            continue;
+                        }
+                        push_neighbor(ny * width + nx);
+                    }
                 }
                 if len < 3 {
                     continue;
@@ -1020,13 +1197,8 @@ impl SourcePlane {
                 let bg_weight = 8 - fg_weight;
                 for channel in 0..3 {
                     let fg = original[fg_base + channel];
-                    let mut components = [0u8; 6];
-                    for index in 0..len {
-                        components[index] = colors[index][channel];
-                    }
-                    components[..len].sort_unstable();
-                    let low = fg.min(components[1]);
-                    let high = fg.max(components[len - 2]);
+                    let low = fg.min(min2[channel]);
+                    let high = fg.max(max2[channel]);
                     let bg = (i16::from(low) + i16::from(high) - i16::from(fg)).clamp(0, 255) as u8;
                     let weighted = fg_weight * u16::from(fg) + bg_weight * u16::from(bg);
                     self.rgba8[fg_base + channel] = ((weighted + 4) / 8) as u8;
@@ -1062,6 +1234,7 @@ impl SourcePlane {
         }
     }
 
+    #[cfg(test)]
     fn component(&self, x: usize, y: usize, channel: usize) -> u8 {
         self.rgba8[(y * self.width + x) * 4 + channel]
     }
@@ -1257,26 +1430,30 @@ fn restore_dither_row_typed(
     let cov_row = &coverage[y * width..(y + 1) * width];
 
     restore_dither_pixel_boundary(row, 0, y, width, height, original, coverage);
+    let mut p0 = rgb5_at(prev_row, 0);
+    let mut p1 = rgb5_at(prev_row, 1);
+    let mut c0 = rgb5_at(curr_row, 0);
+    let mut c1 = rgb5_at(curr_row, 1);
+    let mut n0 = rgb5_at(next_row, 0);
+    let mut n1 = rgb5_at(next_row, 1);
     for x in 1..width - 1 {
-        if cov_row[x] != 8 {
-            continue;
+        let p2 = rgb5_at(prev_row, x + 1);
+        let c2 = rgb5_at(curr_row, x + 1);
+        let n2 = rgb5_at(next_row, x + 1);
+        if cov_row[x] == 8 {
+            let neighbors = [p0, p1, p2, c0, c2, n0, n1, n2];
+            let restored = restore_rgba16_rgb5_bounded_v1(c1, &neighbors, 8);
+            let off = x * 4;
+            row[off] = restored[0];
+            row[off + 1] = restored[1];
+            row[off + 2] = restored[2];
         }
-        let center = rgb5_at(curr_row, x);
-        let neighbors = [
-            rgb5_at(prev_row, x - 1),
-            rgb5_at(prev_row, x),
-            rgb5_at(prev_row, x + 1),
-            rgb5_at(curr_row, x - 1),
-            rgb5_at(curr_row, x + 1),
-            rgb5_at(next_row, x - 1),
-            rgb5_at(next_row, x),
-            rgb5_at(next_row, x + 1),
-        ];
-        let restored = restore_rgba16_rgb5_bounded_v1(center, &neighbors, 8);
-        let off = x * 4;
-        row[off] = restored[0];
-        row[off + 1] = restored[1];
-        row[off + 2] = restored[2];
+        p0 = p1;
+        p1 = p2;
+        c0 = c1;
+        c1 = c2;
+        n0 = n1;
+        n1 = n2;
     }
     restore_dither_pixel_boundary(row, width - 1, y, width, height, original, coverage);
 }
@@ -1336,6 +1513,7 @@ impl AxisSample {
 /// `+ ONE / 2` rounding bias. The patents specify linear interpolation but
 /// not the accumulator's tie behavior, so this shares fn64's bounded policy
 /// rather than inventing a second one.
+#[cfg(test)]
 fn interpolate_u2_10(lower: u8, upper: u8, fraction_u0_10: u16) -> u8 {
     debug_assert!(fraction_u0_10 < ViScaleAxis::ONE);
     let upper_weight = u32::from(fraction_u0_10);
@@ -1369,34 +1547,55 @@ fn resample_bilinear(
 ) -> Vec<u8> {
     let width = output_width as usize;
     let height = output_height as usize;
-    let mut vertical = vec![0u8; height * plane.width * 4];
-    for output_y in 0..height {
-        let sample = AxisSample::from_output(output_y as u32, y_axis, plane.height);
-        for source_x in 0..plane.width {
-            let destination = (output_y * plane.width + source_x) * 4;
-            for channel in 0..4 {
-                vertical[destination + channel] = interpolate_u2_10(
-                    plane.component(source_x, sample.lower, channel),
-                    plane.component(source_x, sample.upper, channel),
-                    sample.fraction_u0_10,
-                );
-            }
-        }
-    }
-
+    let row_bytes = plane.width * 4;
+    let x_samples: Vec<_> = (0..output_width)
+        .map(|x| AxisSample::from_output(x, x_axis, plane.width))
+        .collect();
+    let x_all_exact = x_samples.iter().all(|sample| sample.fraction_u0_10 == 0);
+    let mut vertical = vec![0u8; row_bytes];
     let mut rgba8 = vec![0u8; width * height * 4];
-    for output_y in 0..height {
-        for output_x in 0..width {
-            let sample = AxisSample::from_output(output_x as u32, x_axis, plane.width);
-            let destination = (output_y * width + output_x) * 4;
-            let lower = (output_y * plane.width + sample.lower) * 4;
-            let upper = (output_y * plane.width + sample.upper) * 4;
-            for channel in 0..4 {
-                rgba8[destination + channel] = interpolate_u2_10(
-                    vertical[lower + channel],
-                    vertical[upper + channel],
-                    sample.fraction_u0_10,
-                );
+
+    for (output_y, out_row) in rgba8.chunks_exact_mut(width * 4).enumerate() {
+        let y_sample = AxisSample::from_output(output_y as u32, y_axis, plane.height);
+        let lower_row = &plane.rgba8[y_sample.lower * row_bytes..(y_sample.lower + 1) * row_bytes];
+        let source_row: &[u8] = if y_sample.lower == y_sample.upper || y_sample.fraction_u0_10 == 0
+        {
+            lower_row
+        } else {
+            let upper_row =
+                &plane.rgba8[y_sample.upper * row_bytes..(y_sample.upper + 1) * row_bytes];
+            let upper_weight = u32::from(y_sample.fraction_u0_10);
+            let lower_weight = u32::from(ViScaleAxis::ONE) - upper_weight;
+            for ((destination, &lo), &hi) in vertical.iter_mut().zip(lower_row).zip(upper_row) {
+                *destination = ((u32::from(lo) * lower_weight
+                    + u32::from(hi) * upper_weight
+                    + u32::from(ViScaleAxis::ONE / 2))
+                    >> ViScaleAxis::FRACTION_BITS) as u8;
+            }
+            &vertical
+        };
+
+        if x_all_exact {
+            for (dst, sample) in out_row.chunks_exact_mut(4).zip(&x_samples) {
+                let lower = sample.lower * 4;
+                dst.copy_from_slice(&source_row[lower..lower + 4]);
+            }
+        } else {
+            for (dst, sample) in out_row.chunks_exact_mut(4).zip(&x_samples) {
+                let lower = sample.lower * 4;
+                if sample.fraction_u0_10 == 0 {
+                    dst.copy_from_slice(&source_row[lower..lower + 4]);
+                } else {
+                    let upper = sample.upper * 4;
+                    let upper_weight = u32::from(sample.fraction_u0_10);
+                    let lower_weight = u32::from(ViScaleAxis::ONE) - upper_weight;
+                    for channel in 0..4 {
+                        dst[channel] = ((u32::from(source_row[lower + channel]) * lower_weight
+                            + u32::from(source_row[upper + channel]) * upper_weight
+                            + u32::from(ViScaleAxis::ONE / 2))
+                            >> ViScaleAxis::FRACTION_BITS) as u8;
+                    }
+                }
             }
         }
     }

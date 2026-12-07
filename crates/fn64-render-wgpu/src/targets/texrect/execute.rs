@@ -40,7 +40,7 @@ use super::*;
 /// post-image, so a `LoadBlock` staged before this call is visible and one
 /// staged after is not.
 #[allow(clippy::too_many_arguments)]
-pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + ?Sized>(
+pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + Sync + ?Sized>(
     candidate: &CandidateColorTarget,
     other_mode: OtherMode,
     draw: TexrectDraw,
@@ -70,7 +70,7 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + ?Sized>(
+pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + ?Sized>(
     candidate: &CandidateColorTarget,
     other_mode: OtherMode,
     draw: TexrectDraw,
@@ -133,7 +133,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + ?Sized>
             RankOneCi4Rgba16::admit(shading.combine(), other_mode, format, lut_mode, tile, draw)
         })
         .flatten();
-    let mut prepared_sampler = rank_one
+    let prepared_sampler = rank_one
         .is_none()
         .then(|| {
             PreparedTextureSampler::try_new(
@@ -148,8 +148,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + ?Sized>
             column: 0,
             row: 0,
             source,
-        })?
-        .map(|sampler| sampler.bind(tmem));
+        })?;
     let extent = key.extent();
     let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
         draw,
@@ -236,72 +235,77 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + ?Sized>
     // so a clipped rectangle samples the same texel at a given screen pixel
     // that an unclipped one would. Rebasing the ramp onto the clipped left
     // edge would slide the texture sideways by the clipped amount.
-    for row in clipped.rows() {
-        for column in clipped.columns() {
-            let (s, t) = draw.coordinates_at(column, row);
-            // The one texel fetch. `sample_point` is `tmem/sample.rs`'s
-            // existing sampler, monomorphized over the pending post-image
-            // rather than over durable state -- the same shift/mask/mirror/
-            // clamp addressing, the same validity-gated physical read, the
-            // same format and TLUT decode. There is no second sampler.
-            let request = PointSampleRequest::new(
-                PointSampleCoordinates::new(
-                    TextureCoordinateS10_5::from_raw(s),
-                    TextureCoordinateS10_5::from_raw(t),
-                ),
-                first_row_parity,
-            );
-            let sampled_rgba = match rank_one {
-                Some(specialized) => specialized.sample(tmem, s, t).map_err(Into::into),
-                None => prepared_sampler
-                    .as_mut()
-                    .expect("the generic texrect path prepared one sampler")
-                    .sample(request),
-            }
-            .map_err(|source| TexrectExecutionError::Sample {
-                column,
-                row,
-                source,
-            })?;
-            let rgba = match base_inputs {
-                // Copy cycle: the sampled texel's own RGBA8888, unchanged.
-                None => sampled_rgba,
-                // One cycle: `(A-B)*C+D` for color and alpha independently,
-                // then RT64's final `wrapClamp` -- all inside
-                // `run_one_cycle`, which is the triangle pipeline's own
-                // evaluator, not a second copy of the arithmetic. The
-                // texel enters as `tex_val0` normalized by `/ 255.0`,
-                // matching `RasterPS.hlsl`'s already-normalized sample, and
-                // the `[0.0, 1.0]` result is returned to bytes by
-                // `* 255.0` then round-half-away-from-zero (`f32::round`),
-                // the same quantization `production.rs`'s existing
-                // WGSL-agreement test uses. Rounding happens strictly
-                // after `wrap_clamp`: clamping a rounded value and
-                // rounding a clamped one differ at the boundary, and RT64
-                // clamps in float before any quantization.
-                Some(base) => combine_one_texel(shading.combine(), base, sampled_rgba, evaluation),
-            };
-            let pixel_x = draw.left() + column;
-            let pixel_y = draw.top() + row;
-            let offset =
-                (pixel_y as usize * extent.width() as usize + pixel_x as usize) * bytes_per_pixel;
-            // **The blender, the stage this executor previously declared it
-            // did not run**, composed with the write in one named function
-            // so a mutation that drops it is reachable from a unit test --
-            // the same reason `combine_one_texel` is a function rather than
-            // an inline block (see its own doc: while that arithmetic was
-            // inline, replacing `round()` with a truncating cast left the
-            // entire suite green).
-            blend_and_write_pixel(
-                format,
-                &mut bytes[offset..offset + bytes_per_pixel],
-                rgba,
-                blend_state,
-                stages,
-                column,
-                row,
-            )?;
-        }
+    let row_bytes = extent.width() as usize * bytes_per_pixel;
+    let first_screen_row = (draw.top() + clipped.first_row) as usize;
+    let row_count = (clipped.row_limit - clipped.first_row) as usize;
+    let drawn_pixels = u64::from(drawn.width()) * u64::from(drawn.height());
+    let screen_slice =
+        &mut bytes[first_screen_row * row_bytes..(first_screen_row + row_count) * row_bytes];
+
+    const MIN_PARALLEL_TEXRECT_PIXELS: u64 = 1_536;
+    const MIN_PARALLEL_TEXRECT_ROWS: usize = 8;
+    let use_parallel = crate::targets::raw_triangle::parallel_raster_enabled()
+        && drawn_pixels >= MIN_PARALLEL_TEXRECT_PIXELS
+        && row_count >= MIN_PARALLEL_TEXRECT_ROWS;
+
+    if use_parallel {
+        let workers = crate::targets::raw_triangle::band_pool::BAND_THREADS + 1;
+        let band_rows = row_count.div_ceil(workers).max(1);
+        let bands = screen_slice
+            .chunks_mut(band_rows * row_bytes)
+            .enumerate()
+            .map(|(band_index, band_bytes)| {
+                let row_offset = (band_index * band_rows) as u32;
+                let band_first_row = clipped.first_row + row_offset;
+                let band_row_count = (band_bytes.len() / row_bytes) as u32;
+                (band_first_row, band_first_row + band_row_count, band_bytes)
+            });
+        crate::targets::raw_triangle::band_pool::drain(
+            bands,
+            |(band_first_row, band_row_limit, band_bytes)| {
+                raster_texrect_rows(
+                    band_bytes,
+                    row_bytes,
+                    band_first_row,
+                    band_row_limit,
+                    clipped.first_column,
+                    clipped.column_limit,
+                    draw,
+                    format,
+                    bytes_per_pixel,
+                    first_row_parity,
+                    rank_one,
+                    prepared_sampler,
+                    tmem,
+                    shading,
+                    base_inputs,
+                    evaluation,
+                    blend_state,
+                    stages,
+                )
+            },
+        )?;
+    } else {
+        raster_texrect_rows(
+            screen_slice,
+            row_bytes,
+            clipped.first_row,
+            clipped.row_limit,
+            clipped.first_column,
+            clipped.column_limit,
+            draw,
+            format,
+            bytes_per_pixel,
+            first_row_parity,
+            rank_one,
+            prepared_sampler,
+            tmem,
+            shading,
+            base_inputs,
+            evaluation,
+            blend_state,
+            stages,
+        )?;
     }
 
     let device_bytes = DeviceColorBytes::new_for_fill(key, candidate.generation(), format, bytes)?;
@@ -338,6 +342,71 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + ?Sized>
         timing.finish(u64::from(drawn.width()) * u64::from(drawn.height()));
     }
     Ok(crate::targets::PrimitiveClip::Visible(completed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
+    band_bytes: &mut [u8],
+    row_bytes: usize,
+    first_row: u32,
+    row_limit: u32,
+    first_column: u32,
+    column_limit: u32,
+    draw: TexrectDraw,
+    format: ColorTargetFormat,
+    bytes_per_pixel: usize,
+    first_row_parity: TmemFirstRowParity,
+    rank_one: Option<RankOneCi4Rgba16>,
+    prepared_sampler: Option<PreparedTextureSampler>,
+    tmem: &S,
+    shading: TexrectShading,
+    base_inputs: Option<crate::CombinerInputs>,
+    evaluation: TexrectCombinerEvaluation,
+    blend_state: crate::BlendModeState,
+    stages: TexrectFragmentStages,
+) -> Result<(), TexrectExecutionError> {
+    let mut bound_sampler = prepared_sampler.map(|sampler| sampler.bind(tmem));
+    for (band_row_idx, row) in (first_row..row_limit).enumerate() {
+        let row_slice = &mut band_bytes[band_row_idx * row_bytes..(band_row_idx + 1) * row_bytes];
+        for column in first_column..column_limit {
+            let (s, t) = draw.coordinates_at(column, row);
+            let request = PointSampleRequest::new(
+                PointSampleCoordinates::new(
+                    TextureCoordinateS10_5::from_raw(s),
+                    TextureCoordinateS10_5::from_raw(t),
+                ),
+                first_row_parity,
+            );
+            let sampled_rgba = match rank_one {
+                Some(specialized) => specialized.sample(tmem, s, t).map_err(Into::into),
+                None => bound_sampler
+                    .as_mut()
+                    .expect("the generic texrect path prepared one sampler")
+                    .sample(request),
+            }
+            .map_err(|source| TexrectExecutionError::Sample {
+                column,
+                row,
+                source,
+            })?;
+            let rgba = match base_inputs {
+                None => sampled_rgba,
+                Some(base) => combine_one_texel(shading.combine(), base, sampled_rgba, evaluation),
+            };
+            let pixel_x = (draw.left() + column) as usize;
+            let offset = pixel_x * bytes_per_pixel;
+            blend_and_write_pixel(
+                format,
+                &mut row_slice[offset..offset + bytes_per_pixel],
+                rgba,
+                blend_state,
+                stages,
+                column,
+                row,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The smallest rectangle containing both, or `covered` alone when there is

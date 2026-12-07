@@ -97,7 +97,7 @@ use crate::tmem::{
 };
 use crate::{CombineParams, CycleType, OtherMode, TextureLutMode, TmemByteSource};
 
-mod band_pool;
+pub(crate) mod band_pool;
 mod closed_programs;
 mod prepared;
 mod span_programs;
@@ -778,6 +778,28 @@ fn incremental_texture_planes_enabled() -> bool {
     )
 }
 
+pub(crate) const MIN_PARALLEL_RASTER_PIXELS: u64 = 8_192;
+
+pub(crate) fn parallel_raster_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = match crate::diag_env::diag_env("FN64_PARALLEL_RASTER") {
+            Some(value) if value == "0" => false,
+            Some(value) if value == "1" => true,
+            Some(value) => panic!(
+                "FN64_PARALLEL_RASTER must be exactly 0 or 1, got {value:?}"
+            ),
+            None => true,
+        };
+        eprintln!(
+            "[fn64-render-wgpu] FN64_PARALLEL_RASTER={} (scanline threshold {} covered-range pixels)",
+            u8::from(enabled),
+            MIN_PARALLEL_RASTER_PIXELS,
+        );
+        enabled
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn raster_triangle<S: TmemByteSource + ?Sized>(
     bytes: &mut [u8],
@@ -798,28 +820,10 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
     mut exact_coverage: Option<&mut [u8]>,
     fragment_selection: FragmentProgramSelection,
 ) -> Result<(), TexrectExecutionError> {
-    const MIN_PARALLEL_PIXELS: u64 = 8_192;
+    const MIN_PARALLEL_PIXELS: u64 = MIN_PARALLEL_RASTER_PIXELS;
     const MIN_PARALLEL_ROWS: usize = 16;
 
-    fn parallel_enabled() -> bool {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            let enabled = match crate::diag_env::diag_env("FN64_PARALLEL_RASTER") {
-                Some(value) if value == "0" => false,
-                Some(value) if value == "1" => true,
-                Some(value) => panic!(
-                    "FN64_PARALLEL_RASTER must be exactly 0 or 1, got {value:?}"
-                ),
-                None => true,
-            };
-            eprintln!(
-                "[fn64-render-wgpu] FN64_PARALLEL_RASTER={} (scanline threshold {} covered-range pixels)",
-                u8::from(enabled),
-                MIN_PARALLEL_PIXELS,
-            );
-            enabled
-        })
-    }
+    let parallel_enabled = parallel_raster_enabled;
 
     let fragment_program = select_fragment_program(
         format,

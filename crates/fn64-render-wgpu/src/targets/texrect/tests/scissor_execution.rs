@@ -317,3 +317,127 @@ fn a_fully_scissored_rectangle_clips_empty_through_the_executor() {
         crate::targets::PrimitiveClip::Empty
     );
 }
+
+/// A large texrect (`64x32 = 2,048` pixels, 32 rows) takes the parallel
+/// `BandPool` path inside `execute_texture_rectangle_owned` and must match
+/// single-row inline execution byte-for-byte on both device bytes and coverage.
+#[test]
+fn parallel_band_pool_texrect_matches_inline_byte_for_byte() {
+    struct GradientTmem(crate::TmemSnapshotIdentity);
+    impl crate::TmemByteSource for GradientTmem {
+        fn snapshot(&self) -> crate::TmemSnapshotIdentity {
+            self.0
+        }
+        fn valid_byte(&self, address: u16) -> Option<u8> {
+            Some(((address as u32 * 37 + 13) & 0xff) as u8)
+        }
+    }
+
+    const W: u32 = 64;
+    const H: u32 = 32;
+    let key = ColorTargetKey::try_new(
+        layout().address(0x0010_0000).unwrap(),
+        ColorTargetExtent::try_new(W, H).unwrap(),
+        ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    let full = TargetRectangle::try_new(0, 0, W, H).unwrap();
+    let plan = candidate.plan_rows(full).unwrap();
+    let background = vec![BACKGROUND; key.extent().pixels() as usize];
+    let device = crate::targets::pack_device_pixels(&candidate, &background).unwrap();
+    let resident_bytes = device.device_bytes().to_vec();
+    let _ = candidate
+        .admit_completed_initialization(CompletedColorTargetWrite {
+            key,
+            generation: plan.generation,
+            range: key.range(),
+            rectangle: plan.rectangle,
+            device_bytes: device,
+            coverage: crate::targets::ColorCoverageState::unknown(key.extent()),
+        })
+        .unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    use crate::TmemByteSource as _;
+    let tmem = GradientTmem(crate::PhysicalTmemState::try_new().unwrap().snapshot());
+    let draw = TexrectDraw::try_from_viewport_and_texcoords(
+        RectViewportPixels {
+            left: 0,
+            top: 0,
+            right: W as i32,
+            bottom: H as i32,
+        },
+        [0.0, 0.0],
+        [1.0, 1.0],
+    )
+    .unwrap();
+    let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, (W * 4) as u16, (H * 4) as u16);
+    let shading = TexrectShading::new(
+        CombineParams::from_wire(0, 0),
+        Color4::from_wire(0),
+        PrimColor::from_wire(0, 0),
+    );
+    let blend = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0));
+
+    // Full 64x32 draw crosses the parallel BandPool threshold (2048 >= 1536 px, 32 >= 8 rows).
+    let crate::targets::PrimitiveClip::Visible(parallel) = execute_texture_rectangle(
+        &candidate,
+        copy_cycle_other_mode(),
+        draw,
+        tile(),
+        &tmem,
+        TextureLutMode::Disabled,
+        shading,
+        blend,
+        scissor,
+        Cow::Owned(resident_bytes.clone()),
+        None,
+    )
+    .expect("parallel texrect execution succeeds") else {
+        panic!("full-target texrect must be visible");
+    };
+
+    // Row-by-row scissored oracle: each 1-row draw stays strictly inline (1 row < 8).
+    let mut inline_bytes = resident_bytes;
+    for y in 0..H {
+        let row_scissor = RdpScissorRect::from_wire_quarter_pixels(
+            0,
+            0,
+            (y * 4) as u16,
+            (W * 4) as u16,
+            ((y + 1) * 4) as u16,
+        );
+        let crate::targets::PrimitiveClip::Visible(row_done) = execute_texture_rectangle(
+            &candidate,
+            copy_cycle_other_mode(),
+            draw,
+            tile(),
+            &tmem,
+            TextureLutMode::Disabled,
+            shading,
+            blend,
+            row_scissor,
+            Cow::Owned(inline_bytes),
+            None,
+        )
+        .expect("inline 1-row texrect execution succeeds") else {
+            panic!("row {y} must be visible");
+        };
+        let row_start = (y * W) as usize;
+        for x in 0..W as usize {
+            assert_eq!(
+                parallel.coverage.exact(row_start + x),
+                row_done.coverage.exact(row_start + x),
+                "parallel BandPool texrect coverage must match inline oracle at ({x}, {y})"
+            );
+        }
+        inline_bytes = row_done.device_bytes.into_device_bytes().to_vec();
+    }
+
+    assert_eq!(
+        parallel.device_bytes.device_bytes(),
+        inline_bytes.as_slice(),
+        "parallel BandPool texrect bytes must match inline row-by-row oracle byte-for-byte"
+    );
+}

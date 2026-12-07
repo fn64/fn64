@@ -703,6 +703,22 @@ fn temporal_rdram_history_reconstructs_overlapping_dma_rows_in_reverse() {
         .copy_storage_at(second_epoch, &rdram, 0x80, &mut second)
         .unwrap();
     assert_eq!(&second, b"ABCDEFGHijklmnop");
+    assert!(
+        history.has_writes_after(first_epoch, 0x80, 0x88),
+        "range 0x80..0x88 was overwritten after first_epoch"
+    );
+    assert!(
+        history.has_writes_after(second_epoch, 0x88, 0x90),
+        "range 0x88..0x90 was overwritten after second_epoch"
+    );
+    assert!(
+        !history.has_writes_after(first_epoch, 0x90, 0xa0),
+        "disjoint range 0x90..0xa0 had no writes after first_epoch"
+    );
+    assert!(
+        !history.has_writes_after(history.current_epoch(), 0x80, 0x90),
+        "current_epoch has no subsequent writes"
+    );
 }
 
 #[test]

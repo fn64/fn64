@@ -912,6 +912,60 @@ fn an_audio_lle_task_runs_to_sp_completion_while_the_graphics_gate_is_held() {
     teardown_gated();
 }
 
+/// A single-run DRAM FIFO graphics task (the F3DEX / World Tour shape where
+/// `coalesced_dp_runs.len() == 1`) must route asynchronously onto the threaded
+/// `fn64-rdp` worker rather than executing synchronously on the emulation
+/// thread. Regression guard for the former `coalesced_dp_runs.len() > 1` gate.
+#[test]
+fn single_run_rdram_fifo_task_routes_through_threaded_render_worker() {
+    const DRAM_DPC_START: u32 = 0x0010_0000;
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let cmd_bytes = words_to_be_bytes(&one_load_block_then_full_sync_words());
+    fn64_runtime::RdramViewMut::from_storage(&mut rdram).write_logical_bytes(
+        fn64_runtime::RdramAddr::from_offset(DRAM_DPC_START),
+        &cmd_bytes,
+    );
+    let dram_dpc_end = DRAM_DPC_START + cmd_bytes.len() as u32;
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        // Program writes DPC_STATUS = clear XBUS (bit 0), then one DRAM
+        // DPC_START/DPC_END pair, then BREAK.
+        let lui = |rt: u32, imm: u32| (0x0f << 26) | (rt << 16) | (imm & 0xffff);
+        let ori = |rt: u32, rs: u32, imm: u32| (0x0d << 26) | (rs << 21) | (rt << 16) | (imm & 0xffff);
+        let program = [
+            addiu_zero(3, 0b01), // CLR_XBUS_DMEM_DMA
+            mtc0(3, 11),
+            lui(2, DRAM_DPC_START >> 16),
+            ori(2, 2, DRAM_DPC_START & 0xffff),
+            mtc0(2, 8),
+            lui(4, dram_dpc_end >> 16),
+            ori(4, 4, dram_dpc_end & 0xffff),
+            mtc0(4, 9),
+            0x0000_000d,
+        ];
+        write_imem_program(memory, &program);
+    });
+
+    let parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_STEPS);
+    assert!(
+        crate::task_dispatch::async_lle_render_pending(),
+        "a single-run DRAM FIFO graphics task must park on fn64-rdp"
+    );
+
+    gate.release
+        .send(())
+        .expect("releasing the gated raw-DPC worker");
+    wait_for_batch_body(&gate);
+    crate::advance_virtual_time(parked.deadline);
+    assert!(!crate::task_dispatch::async_lle_render_pending());
+    assert!(dp_pending(), "single-run DRAM FIFO batch retires DP at deadline");
+    teardown_gated();
+}
+
 /// Block until the gated backend reports that its batch body has returned.
 ///
 /// This is the wrapper's own `finished` signal, fired after the real

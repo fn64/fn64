@@ -409,6 +409,7 @@ fn round_clamp_u8(value: f32) -> u8 {
 /// [`BlendImageReadError`] if any active cycle's selectors require a
 /// framebuffer sample that `memory` does not supply, including the final
 /// composite step.
+#[inline]
 pub fn blend_fragment(
     src: [u8; 4],
     memory: Option<BlendFramebufferSample>,

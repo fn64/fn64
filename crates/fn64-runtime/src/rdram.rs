@@ -94,6 +94,7 @@ impl<'call> PhysicalRdramRead<'call> {
         false
     }
 
+    #[inline]
     fn range(&self, addr: RdramAddr, width: usize, lane_xor: usize, op: &str) -> usize {
         let logical = addr.offset() as usize;
         let start = logical ^ lane_xor;
@@ -108,6 +109,7 @@ impl<'call> PhysicalRdramRead<'call> {
         start
     }
 
+    #[inline]
     pub fn read_u32(&self, addr: RdramAddr) -> u32 {
         assert!(
             addr.offset().is_multiple_of(4),
@@ -120,6 +122,7 @@ impl<'call> PhysicalRdramRead<'call> {
         unsafe { (self.storage.as_ptr().add(start) as *const u32).read_unaligned() }
     }
 
+    #[inline]
     pub fn read_u16(&self, addr: RdramAddr) -> u16 {
         assert!(
             addr.offset().is_multiple_of(2),
@@ -132,11 +135,44 @@ impl<'call> PhysicalRdramRead<'call> {
         unsafe { (self.storage.as_ptr().add(start) as *const u16).read_unaligned() }
     }
 
+    #[inline]
     pub fn read_u8(&self, addr: RdramAddr) -> u8 {
         let start = self.range(addr, 1, 3, "physical read_u8");
         // SAFETY: construction proves the complete physical device remains
         // live for this call, and `range` proves the byte is in it.
         unsafe { *self.storage.as_ptr().add(start) }
+    }
+
+    /// Compare a bounded raw backing-storage slice `[start..start + expected.len()]`
+    /// against `expected` without exposing a borrowing slice outside this call.
+    pub fn storage_range_equals(&self, start: usize, expected: &[u8]) -> bool {
+        let Some(end) = start.checked_add(expected.len()) else {
+            return false;
+        };
+        if end > DEFAULT_RDRAM_SIZE {
+            return false;
+        }
+        // SAFETY: construction proves the complete physical device remains live
+        // for this call, and `end <= DEFAULT_RDRAM_SIZE` bounds the comparison.
+        let actual = unsafe { std::slice::from_raw_parts(self.storage.as_ptr().add(start), expected.len()) };
+        actual == expected
+    }
+
+    /// Copy a bounded raw backing-storage slice `[start..start + len]` into `out`.
+    pub fn copy_storage_range(&self, start: usize, len: usize, out: &mut Vec<u8>) {
+        let end = start
+            .checked_add(len)
+            .expect("physical RDRAM storage copy range overflow");
+        assert!(
+            end <= DEFAULT_RDRAM_SIZE,
+            "physical RDRAM storage copy {start:#x}..{end:#x} exceeds {DEFAULT_RDRAM_SIZE:#x}"
+        );
+        out.clear();
+        out.reserve(len);
+        // SAFETY: construction proves the complete physical device remains live
+        // for this call, and `end <= DEFAULT_RDRAM_SIZE` bounds the read.
+        let src = unsafe { std::slice::from_raw_parts(self.storage.as_ptr().add(start), len) };
+        out.extend_from_slice(src);
     }
 
     /// Expose the quarantined pointer for a synchronous foreign renderer.

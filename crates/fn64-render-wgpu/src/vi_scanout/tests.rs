@@ -2680,3 +2680,107 @@ fn restored_row_stream_release_alternating_microbenchmark() {
         inline_med.as_secs_f64() / par_med.as_secs_f64()
     );
 }
+
+#[test]
+fn cached_vi_scanout_reuses_identical_field_and_invalidates_on_rdram_or_coverage_change() {
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(8 * 1024 * 1024).unwrap();
+    let origin = 0x1000u32;
+    let width = 16u32;
+    let height = 8u32;
+    let mut rdram = fresh_rdram();
+    for y in 0..height {
+        for x in 0..width {
+            let r = ((x * 2) & 0x1f) as u16;
+            let g = ((y * 3) & 0x1f) as u16;
+            let b = (((x + y) * 2) & 0x1f) as u16;
+            let cov_bit = u16::from((x + y) % 3 != 0);
+            let packed = (r << 11) | (g << 6) | (b << 1) | cov_bit;
+            write_rgba16(&mut rdram, origin + (y * width + x) * 2, packed);
+        }
+    }
+    // Silhouette AA + dither filter + divot, matching World Tour's live 3D mode.
+    let status = 0x0001_0012u32;
+    let registers = live_registers(
+        status,
+        origin,
+        width,
+        0,
+        width,
+        0,
+        height * 2,
+        u32::from(ViScaleAxis::ONE),
+        u32::from(ViScaleAxis::ONE),
+    );
+    let mut cache = ViScanoutCache::default();
+    let hidden_a = std::sync::Arc::new(crate::targets::RdramHiddenCoverage::new(layout));
+
+    let first_vi = ViPresentation {
+        noise_seed: 1,
+        ..presentation(registers)
+    };
+    let second_vi = ViPresentation {
+        noise_seed: 2,
+        ..presentation(registers)
+    };
+    {
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        let first = scan_out_guest_rdram_cached(first_vi, &memory, Some(&hidden_a), &mut cache)
+            .expect("initial cached scanout succeeds");
+        let reference =
+            scan_out_guest_rdram_with_hidden_coverage(first_vi, &memory, Some(&hidden_a))
+                .expect("uncached reference scanout succeeds");
+        assert_eq!(first.rgba8, reference.rgba8);
+
+        let second = scan_out_guest_rdram_cached(second_vi, &memory, Some(&hidden_a), &mut cache)
+            .expect("repeated identical field hits cache");
+        assert_eq!(second.rgba8, reference.rgba8);
+        assert_eq!(second.presentation.noise_seed, 2);
+    }
+
+    // Mutate one RDRAM pixel without changing hidden_coverage Arc identity.
+    write_rgba16(&mut rdram, origin + 4 * 2, 0xffff);
+    {
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        let after_rdram =
+            scan_out_guest_rdram_cached(second_vi, &memory, Some(&hidden_a), &mut cache)
+                .expect("RDRAM write invalidates cache");
+        let reference =
+            scan_out_guest_rdram_with_hidden_coverage(second_vi, &memory, Some(&hidden_a))
+                .expect("uncached reference after RDRAM write");
+        assert_eq!(after_rdram.rgba8, reference.rgba8);
+    }
+
+    // Replace hidden coverage Arc with different hidden bits for the same visible pixels.
+    let mut hidden_b_inner = crate::targets::RdramHiddenCoverage::new(layout);
+    let target_key = crate::targets::ColorTargetKey::try_new(
+        layout.address(origin).unwrap(),
+        crate::targets::ColorTargetExtent::try_new(width, height).unwrap(),
+        crate::targets::ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    let mut visible_bytes = Vec::with_capacity((width * height * 2) as usize);
+    let mut cov_state = crate::targets::ColorCoverageState::unknown(target_key.extent());
+    for i in 0..(width * height) {
+        let mem = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        let val = mem.read_u16(fn64_runtime::RdramAddr::from_offset(origin + i * 2));
+        visible_bytes.extend_from_slice(&val.to_be_bytes());
+        // Visible low bit 0 encodes coverage counts 1..=4 (cold sidecar falls back
+        // to 1); publishing count=4 changes silhouette AA without altering visible bytes.
+        let count = if (val & 1) == 0 { 4 } else { 8 };
+        cov_state.set_exact(i as usize, crate::Coverage::new(count));
+    }
+    hidden_b_inner
+        .publish(target_key, &visible_bytes, &cov_state)
+        .unwrap();
+    let hidden_b = std::sync::Arc::new(hidden_b_inner);
+    {
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        let after_cov =
+            scan_out_guest_rdram_cached(second_vi, &memory, Some(&hidden_b), &mut cache)
+                .expect("hidden coverage Arc change invalidates cache");
+        let reference =
+            scan_out_guest_rdram_with_hidden_coverage(second_vi, &memory, Some(&hidden_b))
+                .expect("uncached reference after hidden coverage change");
+        assert_eq!(after_cov.rgba8, reference.rgba8);
+    }
+}

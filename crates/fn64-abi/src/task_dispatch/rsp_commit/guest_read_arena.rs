@@ -120,11 +120,11 @@ fn resolve_guest_read_epoch(
                 0,
                 "one coalesced RSP DPC run must produce exactly one raw-DPC stream"
             );
+            let index = boundaries.partition_point(|boundary| {
+                boundary.command_end_byte_offset < moment.command_end_byte_offset()
+            });
             boundaries
-                .iter()
-                .find(|boundary| {
-                    boundary.command_end_byte_offset >= moment.command_end_byte_offset()
-                })
+                .get(index)
                 .unwrap_or_else(|| {
                     panic!(
                         "raw-DPC command ending at stream byte {} lies beyond the final RSP DPC END boundary {}",
@@ -158,6 +158,12 @@ fn read_historical_logical_bytes(
     history
         .copy_storage_at(epoch, final_storage, storage_start, &mut storage)
         .unwrap_or_else(|error| panic!("historical RSP guest read rejected: {error:?}"));
+    if storage_start == logical_start && storage_end == logical_end {
+        for word in storage.chunks_exact_mut(4) {
+            word.reverse();
+        }
+        return storage;
+    }
     (logical_start..logical_end)
         .map(|address| {
             let storage_address = address ^ 3;
@@ -210,10 +216,32 @@ impl<'a> TaskGuestReadCaptureArena<'a> {
                 .iter()
                 .map(|read| {
                     let range = read.range();
-                    let epoch =
+                    let raw_epoch =
                         resolve_guest_read_epoch(*read, boundaries, self.history.current_epoch());
+                    let current_epoch = self.history.current_epoch();
+                    let epoch = if raw_epoch == current_epoch {
+                        current_epoch
+                    } else {
+                        let logical_start = usize::try_from(range.start().get())
+                            .expect("guest-read physical start fits the host address space");
+                        let logical_end = usize::try_from(range.end())
+                            .expect("guest-read physical end fits the host address space");
+                        let storage_start = logical_start & !3;
+                        let storage_end = logical_end
+                            .checked_add(3)
+                            .expect("guest-read storage hull overflow")
+                            & !3;
+                        if self
+                            .history
+                            .has_writes_after(raw_epoch, storage_start, storage_end)
+                        {
+                            raw_epoch
+                        } else {
+                            current_epoch
+                        }
+                    };
                     let payload = self.payloads.entry((epoch, range)).or_insert_with(|| {
-                        let bytes = if epoch == self.history.current_epoch() {
+                        let bytes = if epoch == current_epoch {
                             view.read_logical_bytes(
                                 fn64_runtime::RdramAddr::from_offset(range.start().get()),
                                 range.len(),

@@ -157,6 +157,23 @@ impl RspDeferredDpcHistory {
         self.before_image_bytes
     }
 
+    /// Returns true if any recorded RDRAM write after `epoch` overlaps `[start, end)`.
+    pub fn has_writes_after(&self, epoch: RspRdramReadEpoch, start: usize, end: usize) -> bool {
+        for image in self.before_images.iter().rev() {
+            if image.after_epoch <= epoch {
+                continue;
+            }
+            let image_end = image
+                .start
+                .checked_add(image.bytes.len())
+                .expect("validated temporal before-image range overflowed later");
+            if start.max(image.start) < end.min(image_end) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Copy raw backing bytes as they existed at `epoch`.
     pub fn copy_storage_at(
         &self,

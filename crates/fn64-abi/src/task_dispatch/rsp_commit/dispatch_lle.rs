@@ -291,7 +291,24 @@ pub(crate) unsafe fn dispatch_lle_task(
     let mut pending_raw_dpc_task_batch = None;
     let mut completed_guest_task_observation = None;
     let trace_limit = rsp_trace_dpc_words_limit();
-    let task_batch = coalesced_dp_runs.len() > 1
+    // A raw SP_STATUS kick (`task_addr.is_none()`) does not know whether the
+    // microcode produces RDP commands until the RSP finishes. If it produced
+    // DP runs while an earlier threaded graphics batch is still in flight,
+    // join the earlier batch before borrowing the backend.
+    if task_addr.is_none()
+        && !coalesced_dp_runs.is_empty()
+        && crate::task_dispatch::async_lle_render_pending()
+    {
+        crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    }
+
+    // Route ANY non-empty coalesced DP run list (including single-run RDRAM
+    // FIFO tasks such as F3DEX / Fast3D titles) through the transactional
+    // task-batch path whenever the backend supports it. Previously `len() > 1`
+    // forced every 1-run FIFO graphics task onto synchronous `try_dispatch_raw_dpc_via_session`,
+    // bypassing `ThreadedRenderBackend` and stalling the emulation thread for
+    // the entire RDP rasterization duration.
+    let task_batch = !coalesced_dp_runs.is_empty()
         && raw_dpc_task_batch_enabled()
         && RAW_DPC_SESSION.with(|cell| cell.borrow().is_some())
         && RENDER_BACKEND.with(|cell| {

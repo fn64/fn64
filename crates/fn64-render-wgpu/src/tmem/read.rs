@@ -433,6 +433,7 @@ pub struct BoundPreparedTexelReader<'a, S: TmemByteSource + ?Sized> {
 }
 
 impl<S: TmemByteSource + ?Sized> BoundPreparedTexelReader<'_, S> {
+    #[inline]
     pub fn read(
         &mut self,
         addressed: AddressedTmemTexel,
@@ -442,6 +443,7 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTexelReader<'_, S> {
     }
 }
 
+#[inline]
 fn read_cached_rgba16<S: TmemByteSource + ?Sized>(
     state: &S,
     index: u8,
@@ -456,6 +458,7 @@ fn read_cached_rgba16<S: TmemByteSource + ?Sized>(
     Ok(decoded)
 }
 
+#[inline]
 fn read_cached_ia16<S: TmemByteSource + ?Sized>(
     state: &S,
     index: u8,
@@ -470,6 +473,7 @@ fn read_cached_ia16<S: TmemByteSource + ?Sized>(
     Ok(decoded)
 }
 
+#[inline]
 fn prepared_index_byte_address(
     tile: TileDescriptor,
     addressed: AddressedTmemTexel,

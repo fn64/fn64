@@ -292,11 +292,11 @@ fn decode_load_tile(
     if high_s < low_s || high_t < low_t {
         return Err(TmemWireError::new("LoadTile source bounds are inverted"));
     }
-    if high_s >= u32::from(image.width()) {
-        return Err(TmemWireError::new(
-            "LoadTile source bounds exceed the texture-image width",
-        ));
-    }
+    // SGI RDP Command Summary Table 7 treats `SetTextureImage.width` as the
+    // source row stride, not a horizontal clip on `LoadTile`'s `lrs` (`high_s`).
+    // Matching `fn64-render-reference::gbi::tmem::load_tile_into_tmem`, rows
+    // advance by `image.width()` texels and `source_row_range` below enforces
+    // the physical RDRAM bounds on every row's padded read span.
     let width = high_s - low_s + 1;
     // **One padded access PER ROW, including the full-width case.**
     //
@@ -1394,8 +1394,8 @@ mod tlut_transfer_plan_tests {
         // `decode_load_tlut` derives its source range purely from
         // `image.address() .. image.address() + entries * 2` -- it never
         // cross-checks `entries` against `SetTextureImage`'s own declared
-        // `width` (unlike `decode_load_tile`'s explicit `high_s >=
-        // image.width()` check). The only remaining backstop against a
+        // `width` (just as `decode_load_tile` treats `image.width()` as a row
+        // stride). The real backstop against a
         // source-descriptor/entry-count combination that reads past what
         // was actually captured is `PhysicalMemoryLayout::range`'s installed-
         // RDRAM bounds check. This proves that backstop actually holds: the
@@ -1409,6 +1409,42 @@ mod tlut_transfer_plan_tests {
         words.extend(load_sync());
         words.extend(load_tlut(7, 255));
         assert!(decode_raw_dpc(submit(hostile_packet(words)), &RdpState::default()).is_err());
+    }
+
+    #[test]
+    fn load_tile_admits_high_s_beyond_texture_image_stride_within_rdram() {
+        // World Tour issues LoadTile with `high_s >= image.width()` using
+        // `SetTextureImage.width` purely as row stride, matching hardware and
+        // `fn64-render-reference`. It must decode cleanly when every row's
+        // padded read stays inside installed RDRAM, and still reject when
+        // reading past installed RDRAM.
+        let mut words = Vec::new();
+        words.extend(set_texture_image(4, 0x300));
+        words.extend(set_tile(7, 0));
+        words.extend(load_sync());
+        // LoadTile tile 7: low_s=0, low_t=0, high_s=7 (> stride 4), high_t=1.
+        // Row 0 reads 0x300..0x310; row 1 advances by stride 4 (8 bytes) -> 0x308..0x318.
+        words.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (1 * 4)]);
+        let decoded = decode_raw_dpc(
+            submit(packet_with_tmem_sources(words, &[(0x300, 0x310), (0x308, 0x318)])),
+            &RdpState::default(),
+        )
+        .expect("LoadTile with high_s >= image.width() within RDRAM must be admitted");
+        let RawDpcCommandKind::LoadTile(load) = decoded.commands()[3].kind() else {
+            panic!("expected LoadTile");
+        };
+        assert_eq!(load.source_plan().access_count(), 2);
+        assert_eq!(load.source_plan().total_bytes(), 32);
+
+        let mut oob = Vec::new();
+        oob.extend(set_texture_image(4, LAYOUT_BYTES - 8));
+        oob.extend(set_tile(7, 0));
+        oob.extend(load_sync());
+        oob.extend([word(0x34, 0), (7 << 24) | ((7 * 4) << 12) | (1 * 4)]);
+        assert!(
+            decode_raw_dpc(submit(hostile_packet(oob)), &RdpState::default()).is_err(),
+            "LoadTile reading past installed RDRAM must still be rejected"
+        );
     }
 
     #[test]

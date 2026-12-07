@@ -22,6 +22,7 @@ pub(in crate::production) struct CommittedViState {
     delivery: PresentedFieldDelivery,
     pub(in crate::production) geometry: CommittedGeometry,
     hidden_coverage: Option<Arc<RdramHiddenCoverage>>,
+    scanout_cache: crate::vi_scanout::ViScanoutCache,
 }
 
 /// One retrace's output, before it is routed to the idle backend's
@@ -72,10 +73,11 @@ impl CommittedViState {
                 crate::vi_scanout::scan_out_rgba5551_source_field(vi, &memory)?,
             ),
             PresentedFieldDelivery::PostVi => {
-                let field = crate::vi_scanout::scan_out_guest_rdram_with_hidden_coverage(
+                let field = crate::vi_scanout::scan_out_guest_rdram_cached(
                     vi,
                     &memory,
-                    self.hidden_coverage.as_deref(),
+                    self.hidden_coverage.as_ref(),
+                    &mut self.scanout_cache,
                 )?;
                 let mut post_vi = fn64_render::PresentedPostViField::rgba8888(
                     field.presentation,
@@ -89,10 +91,11 @@ impl CommittedViState {
                 ScannedField::PostVi(post_vi)
             }
             PresentedFieldDelivery::ConcreteDiagnostic => {
-                ScannedField::Concrete(crate::vi_scanout::scan_out_guest_rdram_with_hidden_coverage(
+                ScannedField::Concrete(crate::vi_scanout::scan_out_guest_rdram_cached(
                     vi,
                     &memory,
-                    self.hidden_coverage.as_deref(),
+                    self.hidden_coverage.as_ref(),
+                    &mut self.scanout_cache,
                 )?)
             }
         })
@@ -109,6 +112,7 @@ impl CommittedVi {
             delivery: PresentedFieldDelivery::ConcreteDiagnostic,
             geometry,
             hidden_coverage: None,
+            scanout_cache: crate::vi_scanout::ViScanoutCache::default(),
         })))
     }
 

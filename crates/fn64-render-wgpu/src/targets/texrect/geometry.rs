@@ -127,6 +127,7 @@ impl TexrectDraw {
 
     /// The S/T pair at one destination pixel, applying opcode `0x25`'s
     /// transposed screen-axis assignment when requested.
+    #[inline]
     pub fn coordinates_at(self, column: u32, row: u32) -> (i16, i16) {
         if self.flipped_axes {
             (
@@ -289,11 +290,13 @@ pub struct ClippedTexrectExtent {
 
 impl ClippedTexrectExtent {
     /// Column offsets, relative to the rectangle's own left edge.
+    #[allow(dead_code)]
     pub const fn columns(self) -> core::ops::Range<u32> {
         self.first_column..self.column_limit
     }
 
     /// Row offsets, relative to the rectangle's own top edge.
+    #[allow(dead_code)]
     pub const fn rows(self) -> core::ops::Range<u32> {
         self.first_row..self.row_limit
     }

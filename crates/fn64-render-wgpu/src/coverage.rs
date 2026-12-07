@@ -134,6 +134,7 @@ pub struct CoverageResult {
 ///   **Wrap** -> `sum-8` if `wraps` else `sum` (only if `image_read_enabled`,
 ///   else `pixel`); **Full** -> always `Coverage::FULL`; **Save** -> always
 ///   `memory` (pass-through, no accumulation).
+#[inline]
 pub const fn coverage_result(
     pixel: Coverage,
     memory: Coverage,

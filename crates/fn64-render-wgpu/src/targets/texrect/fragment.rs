@@ -226,6 +226,7 @@ impl TexrectFragmentStages {
     /// with image read could likewise make those bits affect wrap and is
     /// refused; texrects normally cannot produce one unless CVG_X_ALPHA
     /// reduces their full primitive coverage.
+    #[inline]
     pub(super) fn coverage_for(
         self,
         pixel_coverage: Coverage,
@@ -338,6 +339,7 @@ pub(in crate::targets) fn require_blendable_mode(
 /// modes never select [`crate::blend::BlendBInput::FramebufferAlpha`] (see
 /// [`blend_texrect_fragment`]'s own refusal), so no admitted program reads
 /// it as a blend term.
+#[inline]
 pub(super) fn read_pixel(format: ColorTargetFormat, source: &[u8]) -> BlendFramebufferSample {
     match format {
         ColorTargetFormat::Rgba16 => {
@@ -414,6 +416,7 @@ pub(super) fn read_pixel(format: ColorTargetFormat, source: &[u8]) -> BlendFrame
 /// # Errors
 /// [`TexrectExecutionError::Blend`] when the blender selects a framebuffer
 /// term with `IM_RD` disabled -- propagated, never substituted.
+#[inline]
 pub(super) fn blend_texrect_fragment(
     combined: [u8; 4],
     destination: BlendFramebufferSample,
@@ -467,6 +470,7 @@ pub(super) fn blend_texrect_fragment(
 /// # Errors
 /// [`TexrectExecutionError::Blend`], propagated from
 /// [`blend_texrect_fragment`].
+#[inline]
 pub(in crate::targets) fn blend_and_write_pixel(
     format: ColorTargetFormat,
     dest: &mut [u8],
@@ -589,6 +593,7 @@ pub(in crate::targets) fn blend_and_write_pixel(
 
 /// Executes one fragment with exact primitive and destination coverage.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(in crate::targets) fn blend_and_write_pixel_with_coverage(
     format: ColorTargetFormat,
     dest: &mut [u8],

@@ -341,6 +341,11 @@ pub(crate) unsafe fn dispatch_dpc_submission(
         debug_assert!(parked, "park_incomplete_raw_dpc reports whether it parked");
         return;
     }
+    // A CPU-direct DPC_END write must wait for any earlier threaded RSP batch
+    // before borrowing `RENDER_BACKEND`.
+    if crate::task_dispatch::async_lle_render_pending() {
+        crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+    }
     // T4 routing decision, made BEFORE `LiveDpcTransaction::new` ever runs:
     // whether a production raw-DPC session is registered is read once, up
     // front, so there is exactly one fabric-owning `LiveDpcTransaction` for

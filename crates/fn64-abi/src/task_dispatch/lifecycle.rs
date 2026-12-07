@@ -3791,11 +3791,18 @@ pub(crate) unsafe fn dispatch_raw_rsp_start(rdram: *mut u8, pc: u32) {
         !rdram.is_null(),
         "raw SP_STATUS clear-halt at SP_PC {pc:#06x} has no registered process RDRAM"
     );
-    let lle = unsafe { dispatch_lle_task(rdram, None, false, None, None, None, None) };
-    assert!(
-        lle.pending_raw_dpc_task_batch.is_none(),
-        "raw SP_STATUS execution cannot retain a task-owned raw-DPC worker batch"
-    );
+    let mut lle = unsafe { dispatch_lle_task(rdram, None, false, None, None, None, None) };
+    if let Some(pending) = lle.pending_raw_dpc_task_batch.take() {
+        crate::pi::start_live_rcp_task_with_latency(
+            fn64_runtime::RcpTaskCompletionPlan::SpOnly,
+            lle.steps,
+        )
+        .unwrap_or_else(|error| {
+            panic!("raw SP_STATUS clear-halt at SP_PC {pc:#06x} threaded SP completion: {error}")
+        });
+        schedule_raw_dpc_task_batch(pending, lle.steps);
+        return;
+    }
     crate::pi::start_live_rcp_task_with_latency(
         rcp_completion_plan(lle.dp_full_sync, "raw SP kick"),
         lle.steps,

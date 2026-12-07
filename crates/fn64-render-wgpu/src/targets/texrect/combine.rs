@@ -95,6 +95,7 @@ impl TexrectCombinerEvaluation {
 /// cycle short-circuits at the call site with the texel's own bytes, and
 /// admitting it to a combiner call would evaluate a latched program the RDP
 /// ignores in that mode.
+#[inline]
 pub(in crate::targets) fn combine_one_texel(
     combine: CombineParams,
     base: CombinerInputs,
@@ -111,6 +112,7 @@ pub(in crate::targets) fn combine_one_texel(
     quantize_combined_color(combined_color)
 }
 
+#[inline]
 pub(in crate::targets) fn combine_one_texel_prepared_two_cycle(
     combine: PreparedTwoCycleCombiner,
     base: CombinerInputs,
@@ -120,6 +122,7 @@ pub(in crate::targets) fn combine_one_texel_prepared_two_cycle(
     quantize_combined_color(combined_color)
 }
 
+#[inline]
 fn inputs_with_texel(base: CombinerInputs, texel: [u8; 4]) -> CombinerInputs {
     let [red, green, blue, alpha] = texel;
     CombinerInputs {
@@ -133,6 +136,7 @@ fn inputs_with_texel(base: CombinerInputs, texel: [u8; 4]) -> CombinerInputs {
     }
 }
 
+#[inline]
 fn quantize_combined_color(combined_color: [f32; 4]) -> [u8; 4] {
     combined_color.map(|channel| (channel * 255.0).round() as u8)
 }

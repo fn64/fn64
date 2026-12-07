@@ -21,7 +21,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-pub(super) const BAND_THREADS: usize = 4;
+pub(crate) const BAND_THREADS: usize = 4;
 // Brief spin (~30-60 us on Apple Silicon) before kernel-parking workers on
 // `worker_cv`. Back-to-back giant triangles within one RDP frame arrive tens
 // of microseconds apart; avoiding a kernel sleep/wakeup per triangle cuts
@@ -32,7 +32,7 @@ const WORKER_SPIN_ITERS: u32 = 2_000;
 /// and on up to [`BAND_THREADS`] helpers. Returns once every claimed band has
 /// finished; after a failure is seen no thread claims another band, and one
 /// of the failures is returned.
-pub(super) fn drain<I, E>(bands: I, work: impl Fn(I::Item) -> Result<(), E> + Sync) -> Result<(), E>
+pub(crate) fn drain<I, E>(bands: I, work: impl Fn(I::Item) -> Result<(), E> + Sync) -> Result<(), E>
 where
     I: Iterator,
     I::Item: Send,

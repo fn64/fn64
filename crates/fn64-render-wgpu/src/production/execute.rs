@@ -1513,33 +1513,56 @@ impl ExactCheckpointImages {
     }
 }
 
-pub(super) fn merge_deferred_packet_writes(
+fn merge_staged_writes_in_journal_order(
     expected: &[ResourceAccess],
     color_writes: &[CompletedWrite],
     tmem_writes: &[CompletedWrite],
 ) -> Result<Vec<CompletedWrite>, WgpuRawDpcExecutionError> {
-    let mut staged: Vec<(CompletedWrite, bool)> = color_writes
+    let mut staged: Vec<Option<CompletedWrite>> = color_writes
         .iter()
         .chain(tmem_writes)
-        .map(|write| (*write, false))
+        .copied()
+        .map(Some)
         .collect();
+    let mut by_access: std::collections::HashMap<
+        ResourceAccess,
+        std::collections::VecDeque<usize>,
+    > = std::collections::HashMap::with_capacity(staged.len());
+    for (index, write) in staged.iter().enumerate() {
+        let access = write
+            .expect("freshly populated staged write is present")
+            .access();
+        by_access.entry(access).or_default().push_back(index);
+    }
+
     let mut merged = Vec::with_capacity(staged.len());
     for declared in expected.iter().filter(|access| access.mode().writes()) {
-        let claimed = staged
-            .iter_mut()
-            .find(|(write, taken)| !*taken && write.access() == *declared)
+        let index = by_access
+            .get_mut(declared)
+            .and_then(std::collections::VecDeque::pop_front)
             .ok_or(WgpuRawDpcExecutionError::MergedWriteUnclaimed {
                 access_index: declared.operation().get(),
             })?;
-        claimed.1 = true;
-        merged.push(claimed.0);
+        let write = staged[index]
+            .take()
+            .expect("each staged write index is claimed at most once");
+        merged.push(write);
     }
-    if let Some((write, _)) = staged.iter().find(|(_, taken)| !*taken) {
+
+    if let Some(write) = staged.into_iter().flatten().next() {
         return Err(WgpuRawDpcExecutionError::MergedWriteUndeclared {
             access_index: write.access().operation().get(),
         });
     }
     Ok(merged)
+}
+
+pub(super) fn merge_deferred_packet_writes(
+    expected: &[ResourceAccess],
+    color_writes: &[CompletedWrite],
+    tmem_writes: &[CompletedWrite],
+) -> Result<Vec<CompletedWrite>, WgpuRawDpcExecutionError> {
+    merge_staged_writes_in_journal_order(expected, color_writes, tmem_writes)
 }
 
 pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>(
@@ -2429,34 +2452,7 @@ pub(super) fn merged_fill_and_tmem_writes(
     fill_writes: &[CompletedWrite],
     tmem_writes: &[CompletedWrite],
 ) -> Result<Vec<CompletedWrite>, WgpuRawDpcExecutionError> {
-    let mut staged: Vec<(CompletedWrite, bool)> = fill_writes
-        .iter()
-        .chain(tmem_writes)
-        .map(|write| (*write, false))
-        .collect();
-
-    let mut merged = Vec::with_capacity(staged.len());
-    for declared in packet.journal().accesses() {
-        if !declared.mode().writes() {
-            continue;
-        }
-        let claimed = staged
-            .iter_mut()
-            .find(|(write, taken)| !*taken && write.access() == *declared)
-            .ok_or(WgpuRawDpcExecutionError::MergedWriteUnclaimed {
-                access_index: declared.operation().get(),
-            })?;
-        claimed.1 = true;
-        merged.push(claimed.0);
-    }
-
-    if let Some((write, _)) = staged.iter().find(|(_, taken)| !*taken) {
-        return Err(WgpuRawDpcExecutionError::MergedWriteUndeclared {
-            access_index: write.access().operation().get(),
-        });
-    }
-
-    Ok(merged)
+    merge_staged_writes_in_journal_order(packet.journal().accesses(), fill_writes, tmem_writes)
 }
 
 /// Executes every admitted `FillRectangle` this plan carried and reports

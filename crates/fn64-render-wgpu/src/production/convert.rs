@@ -455,7 +455,7 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
 /// produced, and the declared write run from the span the decoder recorded
 /// when it pushed those accesses.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + ?Sized>(
+pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized>(
     collector: &ExecutionCollector<'_>,
     candidate: &CandidateColorTarget,
     tmem: &S,
