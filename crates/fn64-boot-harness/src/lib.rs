@@ -11,7 +11,7 @@ mod audio_output;
 #[cfg(feature = "recomp-rs")]
 mod boot_context;
 mod certification_profile;
-mod controller_input_schedule;
+mod controller_ports;
 #[cfg(feature = "recomp-rs")]
 mod generated_runner_build;
 mod observation_evidence;
@@ -27,7 +27,6 @@ mod release_program_build_receipt;
 mod release_run_env;
 mod render_evidence;
 mod report_series;
-mod title_manifest;
 mod unsupported_journal;
 
 pub use audio_output::{
@@ -40,10 +39,7 @@ pub use certification_profile::{
     CertificationRequirementClass, CertificationRequirementRef, FullParityV1,
     FULL_PARITY_V1_DEFINITION_SHA256, FULL_PARITY_V1_SCHEMA,
 };
-pub use controller_input_schedule::{
-    attach_controllers_for_driven_ports, parse_controller_input_schedule, ControllerInputPhase,
-    ControllerInputSchedule, ControllerInputScheduleError, CONTROLLER_INPUT_SCHEDULE_SCHEMA,
-};
+pub use controller_ports::attach_controllers_for_driven_ports;
 #[cfg(feature = "recomp-rs")]
 pub use generated_runner_build::{
     build_generated_runner_v1, parse_generated_runner_bootstrap_runtime_report_v1,
@@ -196,10 +192,6 @@ pub use report_series::{
     verify_release_evidence_series, verify_release_report_series, ReportSeriesError,
     VerifiedReportSeries,
 };
-pub use title_manifest::{
-    is_valid_sha256_hex, parse_save_chip, parse_tv_type, sha256_hex, AcceptedRomInput,
-    CartridgeSaveChip, RomTransform, TitleManifest, TitleManifestError,
-};
 pub use unsupported_journal::{
     parse_unsupported_journal, verify_release_report_journal, ParsedUnsupportedJournal,
     ParsedUnsupportedJournalEvent, UnsupportedJournalCompletion, UnsupportedJournalError,
@@ -220,6 +212,7 @@ use std::collections::HashMap;
 pub use fn64_runtime::rdram::DEFAULT_RDRAM_SIZE;
 
 pub use fn64_runtime::TvType;
+pub use fn64_title::*;
 
 /// Decision for a headless host that drains guest work between virtual VI
 /// fields. The public libultra idle priority is the semantic boundary: one

@@ -1,0 +1,12 @@
+[package]
+name = "fn64-title"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Per-title manifest, accepted-ROM identity, and controller-input schedule types, free of the ABI/render/audio stack."
+
+[dependencies]
+fn64-runtime = { path = "../fn64-runtime" }
+sha2 = "0.10"
+thiserror.workspace = true

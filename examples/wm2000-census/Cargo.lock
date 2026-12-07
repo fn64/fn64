@@ -245,6 +245,7 @@ dependencies = [
  "fn64-abi",
  "fn64-audio",
  "fn64-runtime",
+ "fn64-title",
  "getrandom",
  "rustix",
  "serde",
@@ -285,6 +286,15 @@ version = "0.0.0"
 dependencies = [
  "corosensei",
  "sha2",
+]
+
+[[package]]
+name = "fn64-title"
+version = "0.0.0"
+dependencies = [
+ "fn64-runtime",
+ "sha2",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

@@ -40,7 +40,8 @@ Dependency direction is strictly one-way:
 fn64-shell ──depends on──> fn64-abi ──depends on──> fn64-runtime
     │                                                    ^
     └──────────────────depends on───────────────────────┘
-    └──depends on──> fn64-boot-harness ──depends on──> fn64-abi + fn64-runtime
+    └──depends on──> fn64-boot-harness ──depends on──> fn64-abi + fn64-runtime + fn64-title
+    ├──depends on──> fn64-rom-intake ──depends on──> fn64-title ──depends on──> fn64-runtime
     ├──depends on──> fn64-render-reference ──depends on──> fn64-render ──depends on──> fn64-runtime + fn64-render-ir
     ├──depends on──> fn64-render-rt64 ────────depends on──> fn64-render
     └──depends on──> fn64-timing-trace ───────depends on──> fn64-runtime

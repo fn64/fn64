@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fn64_boot_harness::{
+use fn64_title::{
     is_valid_sha256_hex, sha256_hex, AcceptedRomInput, RomTransform, TitleManifest,
 };
 
@@ -333,7 +333,7 @@ pub fn find_verified_cached_rom(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fn64_boot_harness::{CartridgeSaveChip, RomTransform, TvType};
+    use fn64_title::{CartridgeSaveChip, RomTransform, TvType};
 
     fn make_synthetic_z64(header_name: &[u8], body_seed: u8) -> Vec<u8> {
         let mut rom = vec![body_seed; 4096];

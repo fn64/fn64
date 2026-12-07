@@ -5,10 +5,8 @@
 //! silently boot a mismatched ROM, wrong TV standard, wrong save chip, or
 //! mismatched video profile.
 
-use fn64_runtime::SaveType;
+use fn64_runtime::{SaveType, TvType};
 use sha2::{Digest, Sha256};
-
-use crate::TvType;
 
 /// Hardware cartridge save chip mounted on the cartridge PCB.
 ///
