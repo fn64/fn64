@@ -1,35 +1,244 @@
-//! Gamepad input via `gilrs` (issue #4), merged with the keyboard `PadState`
-//! in the window loop. The LEFT stick is always the N64 analog stick (with
-//! the config's radial deadzone); the RIGHT stick always drives the
-//! C-buttons past a fixed threshold; everything else goes through the
-//! rebindable `InputConfig::gamepad` map.
+//! Multi-port (P1–P4) gamepad input via `gilrs`, N64 octagonal-gate stick
+//! calibration, Rumble Pak force-feedback haptics, and gamepad-navigable UI
+//! event generation.
+//!
+//! Provenance (allowed public hardware documentation):
+//! - Public libultra manual (`osContGetReadData`) and public N64 controller
+//!   optical-encoder documentation (`n64brew` Controller / Analog Stick docs)
+//!   document the physical octagonal notch boundary: cardinal maxima near
+//!   `±80` (`STICK_FULL`) and 45° diagonal notch maxima near `±68..70`
+//!   (`d = 68 / 80 = 0.85`). Modern circular thumbsticks only reach
+//!   `80 * cos(45°) ≈ 56.6` on diagonals; projecting the unit disk onto the
+//!   true 8-vertex N64 octagon with straight edges joining `(±1, 0)`,
+//!   `(0, ±1)`, and `(±d, ±d)` restores authentic diagonal travel without
+//!   pinning cardinal axes across a wide wedge.
 
-use crate::input_map::{InputConfig, BTN_CDOWN, BTN_CLEFT, BTN_CRIGHT, BTN_CUP, STICK_FULL};
-use gilrs::{Axis, Event, EventType, Gilrs};
+use std::time::{Duration, Instant};
+
+use fn64_ui::GamepadNavEvent;
+use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
+use gilrs::{Axis, Button, Event, EventType, GamepadId, Gilrs};
+
+use crate::input_map::{
+    InputConfig, BTN_CDOWN, BTN_CLEFT, BTN_CRIGHT, BTN_CUP, BTN_START, STICK_FULL,
+};
 
 /// Right-stick deflection past which a C-button registers. Fixed: C-buttons
 /// are digital, 0.5 is the conventional half-travel threshold.
 const C_STICK_THRESHOLD: f32 = 0.5;
 
+/// Normalized 45° diagonal notch coordinate on the N64 octagonal gate:
+/// `68 / 80 = 0.85`, so vertices sit at `(±1, 0)`, `(0, ±1)`, and `(±0.85, ±0.85)`
+/// joined by straight edges (`0.85 * hi + 0.15 * lo = 0.85`).
+const OCTAGON_DIAG_NOTCH: f32 = 0.85;
+
+/// Hold duration for Start+Select chord to toggle the settings overlay without
+/// touching a keyboard.
+const OVERLAY_CHORD_HOLD: Duration = Duration::from_secs(1);
+
+/// Left-stick deflection thresholds (with hysteresis) for menu D-pad nav.
+const NAV_STICK_ON: f32 = 0.60;
+const NAV_STICK_OFF: f32 = 0.35;
+
+/// Deterministic 4-port gamepad slot table (unit-tested independently of OS
+/// HID backends).
+///
+/// Tracks whether each slot has received real user input so a phantom/virtual
+/// device that happened to enumerate first into slot 0 yields P1 to the first
+/// real controller the player picks up and presses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortSlots<Id: Copy + Eq> {
+    slots: [Option<Id>; 4],
+    slot_used: [bool; 4],
+}
+
+impl<Id: Copy + Eq> Default for PortSlots<Id> {
+    fn default() -> Self {
+        Self {
+            slots: [None; 4],
+            slot_used: [false; 4],
+        }
+    }
+}
+
+impl<Id: Copy + Eq> PortSlots<Id> {
+    pub fn assign(&mut self, id: Id) -> Option<usize> {
+        if let Some(existing) = self.port_of(id) {
+            return Some(existing);
+        }
+        for (port, slot) in self.slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(id);
+                self.slot_used[port] = false;
+                return Some(port);
+            }
+        }
+        None
+    }
+
+    /// Record real button input on `id`. If `id` is in slot > 0 while slot 0
+    /// has never seen input (e.g. a virtual/phantom HID device enumerated
+    /// first), promote `id` into P1 (`slot 0`) by swapping the two slots.
+    /// Returns the resulting port assignment and whether slot 0 was swapped.
+    pub fn note_input(&mut self, id: Id) -> (Option<usize>, Option<usize>) {
+        let port = match self.port_of(id) {
+            Some(p) => p,
+            None => match self.assign(id) {
+                Some(p) => p,
+                None => return (None, None),
+            },
+        };
+        if port > 0 && !self.slot_used[0] {
+            self.slots.swap(0, port);
+            self.slot_used.swap(0, port);
+            self.slot_used[0] = true;
+            return (Some(0), Some(port));
+        }
+        self.slot_used[port] = true;
+        (Some(port), None)
+    }
+
+    pub fn remove(&mut self, id: Id) -> Option<usize> {
+        for (port, slot) in self.slots.iter_mut().enumerate() {
+            if *slot == Some(id) {
+                *slot = None;
+                self.slot_used[port] = false;
+                return Some(port);
+            }
+        }
+        None
+    }
+
+    pub fn port_of(&self, id: Id) -> Option<usize> {
+        self.slots.iter().position(|slot| *slot == Some(id))
+    }
+
+    pub fn get(&self, port: usize) -> Option<Id> {
+        self.slots.get(port).copied().flatten()
+    }
+
+    /// Effective ID for P1 (`port 0`): slot 0 when populated, else the lone
+    /// connected pad if only one pad is attached (e.g. after P1 disconnected
+    /// leaving one controller in slot 1).
+    pub fn effective_p1(&self) -> Option<Id> {
+        if let Some(p0) = self.slots[0] {
+            return Some(p0);
+        }
+        let mut iter = self.slots.iter().filter_map(|s| *s);
+        let first = iter.next()?;
+        if iter.next().is_none() {
+            Some(first)
+        } else {
+            None
+        }
+    }
+
+    /// 4-bit mask of occupied ports (bit 0 always reflects P1 keyboard/pad
+    /// presence once ORed by caller).
+    pub fn occupied_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (port, slot) in self.slots.iter().enumerate() {
+            if slot.is_some() {
+                mask |= 1u8 << port;
+            }
+        }
+        mask
+    }
+}
+
+/// Pure hold-chord + edge-triggered stick-navigation tracker (unit-tested
+/// headlessly without hardware gamepads).
+#[derive(Debug, Default)]
+struct UiNavTracker {
+    chord_started: Option<Instant>,
+    chord_fired: bool,
+    stick_up: bool,
+    stick_down: bool,
+    stick_left: bool,
+    stick_right: bool,
+}
+
+impl UiNavTracker {
+    fn update_chord(&mut self, start_held: bool, select_held: bool, now: Instant) -> bool {
+        if start_held && select_held {
+            let started = *self.chord_started.get_or_insert(now);
+            if !self.chord_fired && now.saturating_duration_since(started) >= OVERLAY_CHORD_HOLD {
+                self.chord_fired = true;
+                return true;
+            }
+        } else {
+            self.chord_started = None;
+            self.chord_fired = false;
+        }
+        false
+    }
+
+    fn update_stick(&mut self, sx: f32, sy: f32, out: &mut Vec<GamepadNavEvent>) {
+        if sy > NAV_STICK_ON && !self.stick_up {
+            self.stick_up = true;
+            out.push(GamepadNavEvent::Up);
+        } else if sy < NAV_STICK_OFF {
+            self.stick_up = false;
+        }
+        if sy < -NAV_STICK_ON && !self.stick_down {
+            self.stick_down = true;
+            out.push(GamepadNavEvent::Down);
+        } else if sy > -NAV_STICK_OFF {
+            self.stick_down = false;
+        }
+        if sx < -NAV_STICK_ON && !self.stick_left {
+            self.stick_left = true;
+            out.push(GamepadNavEvent::Left);
+        } else if sx > -NAV_STICK_OFF {
+            self.stick_left = false;
+        }
+        if sx > NAV_STICK_ON && !self.stick_right {
+            self.stick_right = true;
+            out.push(GamepadNavEvent::Right);
+        } else if sx < NAV_STICK_OFF {
+            self.stick_right = false;
+        }
+    }
+}
+
 pub struct Gamepads {
     /// `None` when gilrs failed to initialize (headless CI, missing OS
     /// backend) -- the shell stays keyboard-only, loudly, not fatally.
     gilrs: Option<Gilrs>,
-    /// The most recently active gamepad -- the one whose state we read.
-    /// First press wins; a different pad becomes active by being used.
-    active: Option<gilrs::GamepadId>,
+    /// Connected gamepads assigned to N64 controller ports P1..P4 (`0..4`).
+    ports: PortSlots<GamepadId>,
     /// Most recent button press drained by `poll`, for the overlay's
     /// press-to-bind capture. Cleared by `take_pressed`.
-    last_pressed: Option<gilrs::Button>,
+    last_pressed: Option<Button>,
+    /// Queued UI navigation events produced by button presses during `poll`.
+    pending_nav: Vec<GamepadNavEvent>,
+    nav_tracker: UiNavTracker,
+    /// When true, P1 game input stays neutral until South/East/Start/Select are
+    /// released (prevents closing the overlay with a gamepad button from
+    /// leaking that button press into the game).
+    suppress_p1_until_nav_release: bool,
+    /// Last applied 4-bit rumble mask + cached infinite-repeat FF effects per port.
+    last_rumble_mask: u8,
+    rumble_effects: [Option<Effect>; 4],
+    rumble_failed: [bool; 4],
 }
 
 impl Gamepads {
     pub fn new() -> Self {
+        let mut ports = PortSlots::default();
         let gilrs = match Gilrs::new() {
             Ok(g) => {
-                let names: Vec<String> = g.gamepads().map(|(_, p)| p.name().to_string()).collect();
+                let mut names = Vec::new();
+                for (id, pad) in g.gamepads() {
+                    if !pad.is_connected() {
+                        continue;
+                    }
+                    if let Some(port) = ports.assign(id) {
+                        names.push(format!("P{}={}", port + 1, pad.name()));
+                    }
+                }
                 if names.is_empty() {
-                    println!("[fn64-shell] gamepads: none connected (hotplug supported)");
+                    println!("[fn64-shell] gamepads: none connected (P1-P4 hotplug supported)");
                 } else {
                     println!("[fn64-shell] gamepads: {}", names.join(", "));
                 }
@@ -42,9 +251,26 @@ impl Gamepads {
         };
         Gamepads {
             gilrs,
-            active: None,
+            ports,
             last_pressed: None,
+            pending_nav: Vec::new(),
+            nav_tracker: UiNavTracker::default(),
+            suppress_p1_until_nav_release: false,
+            last_rumble_mask: 0,
+            rumble_effects: [None, None, None, None],
+            rumble_failed: [false; 4],
         }
+    }
+
+    /// Arm post-overlay-close input suppression until UI nav buttons release.
+    pub fn suppress_p1_until_nav_release(&mut self) {
+        self.suppress_p1_until_nav_release = true;
+    }
+
+    /// 4-bit connected port mask for `ControllerPortMask` (bit 0 is always set
+    /// for keyboard/P1; bits 1..4 reflect connected P2–P4 controllers).
+    pub fn connected_port_mask(&self) -> u8 {
+        self.ports.occupied_mask() | 0x01
     }
 
     /// Drain pending gilrs events. Call once per event-loop tick, BEFORE
@@ -57,52 +283,225 @@ impl Gamepads {
         while let Some(Event { id, event, .. }) = gilrs.next_event() {
             match event {
                 EventType::ButtonPressed(button, _) => {
-                    self.active = Some(id);
+                    let (_, swapped_from) = self.ports.note_input(id);
+                    if let Some(old_slot) = swapped_from {
+                        // Swap cached rumble state with the promoted slot.
+                        if let Some(e) = self.rumble_effects[0].take() {
+                            let _ = e.stop();
+                        }
+                        if let Some(e) = self.rumble_effects[old_slot].take() {
+                            let _ = e.stop();
+                        }
+                        self.rumble_failed[0] = false;
+                        self.rumble_failed[old_slot] = false;
+                        self.last_rumble_mask &= !(1u8 | (1u8 << old_slot));
+                    }
                     self.last_pressed = Some(button);
+                    if let Some(nav) = button_to_ui_nav(button) {
+                        self.pending_nav.push(nav);
+                    }
                 }
                 EventType::Connected => {
                     let name = gilrs.gamepad(id).name().to_string();
-                    println!("[fn64-shell] gamepad connected: {name}");
-                    self.active.get_or_insert(id);
+                    match self.ports.assign(id) {
+                        Some(port) => {
+                            self.rumble_failed[port] = false;
+                            println!("[fn64-shell] gamepad connected on P{}: {name}", port + 1);
+                        }
+                        None => {
+                            println!(
+                                "[fn64-shell] gamepad connected (all 4 ports occupied): {name}"
+                            );
+                        }
+                    }
                 }
                 EventType::Disconnected => {
-                    println!("[fn64-shell] gamepad disconnected");
-                    if self.active == Some(id) {
-                        self.active = None;
+                    if let Some(port) = self.ports.remove(id) {
+                        println!("[fn64-shell] gamepad disconnected from P{}", port + 1);
+                        if let Some(effect) = self.rumble_effects[port].take() {
+                            let _ = effect.stop();
+                        }
+                        self.rumble_failed[port] = false;
+                        self.last_rumble_mask &= !(1u8 << port);
+                    } else {
+                        println!("[fn64-shell] gamepad disconnected");
                     }
                 }
                 _ => {}
             }
         }
+        if self.suppress_p1_until_nav_release {
+            let nav_still_held = self.p1_pad().is_some_and(|pad| {
+                pad.is_pressed(Button::South)
+                    || pad.is_pressed(Button::East)
+                    || pad.is_pressed(Button::Start)
+                    || pad.is_pressed(Button::Select)
+            });
+            if !nav_still_held {
+                self.suppress_p1_until_nav_release = false;
+            }
+        }
+    }
+
+    /// Drain edge-triggered gamepad navigation events for `fn64-ui` (including
+    /// the 1.0 s Start+Select overlay toggle chord and left-stick navigation).
+    pub fn poll_ui_nav(&mut self, now: Instant, overlay_open: bool) -> Vec<GamepadNavEvent> {
+        let mut out = Vec::new();
+        let (start_held, select_held, sx, sy) = match self.p1_pad() {
+            Some(pad) => (
+                pad.is_pressed(Button::Start),
+                pad.is_pressed(Button::Select),
+                pad.value(Axis::LeftStickX),
+                pad.value(Axis::LeftStickY),
+            ),
+            None => (false, false, 0.0, 0.0),
+        };
+        if self
+            .nav_tracker
+            .update_chord(start_held, select_held, now)
+        {
+            out.push(GamepadNavEvent::ToggleOverlay);
+        }
+        if overlay_open {
+            out.append(&mut self.pending_nav);
+            self.nav_tracker.update_stick(sx, sy, &mut out);
+        } else {
+            self.pending_nav.clear();
+            let _ = self.nav_tracker.update_stick(0.0, 0.0, &mut Vec::new());
+        }
+        out
+    }
+
+    /// Synchronize the guest's 4-bit Rumble Pak motor mask onto connected pads'
+    /// force-feedback actuators. Caches one infinite-repeat `Effect` per port
+    /// and reuses `play()`/`stop()` across rapid motor pulses so FF upload
+    /// slots are never thrashed and sustained motors never expire.
+    pub fn sync_rumble(&mut self, mask: u8) {
+        let mask = mask & 0x0F;
+        if mask == self.last_rumble_mask {
+            return;
+        }
+        let Some(gilrs) = self.gilrs.as_mut() else {
+            self.last_rumble_mask = mask;
+            return;
+        };
+        for port in 0..4 {
+            let bit = 1u8 << port;
+            let want = (mask & bit) != 0;
+            let had = (self.last_rumble_mask & bit) != 0;
+            if want == had {
+                continue;
+            }
+            if want {
+                let id = if port == 0 {
+                    self.ports.effective_p1()
+                } else {
+                    self.ports.get(port)
+                };
+                let Some(id) = id else {
+                    continue;
+                };
+                if !gilrs.gamepad(id).is_ff_supported() {
+                    continue;
+                }
+                if self.rumble_effects[port].is_none() && !self.rumble_failed[port] {
+                    let built = EffectBuilder::new()
+                        .add_effect(BaseEffect {
+                            kind: BaseEffectType::Strong { magnitude: 45_000 },
+                            scheduling: Replay {
+                                play_for: Ticks::from_ms(1_000),
+                                with_delay: Ticks::from_ms(0),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                        .add_effect(BaseEffect {
+                            kind: BaseEffectType::Weak { magnitude: 30_000 },
+                            scheduling: Replay {
+                                play_for: Ticks::from_ms(1_000),
+                                with_delay: Ticks::from_ms(0),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        })
+                        .repeat(Repeat::Infinitely)
+                        .gamepads(&[id])
+                        .finish(gilrs);
+                    match built {
+                        Ok(effect) => self.rumble_effects[port] = Some(effect),
+                        Err(err) => {
+                            self.rumble_failed[port] = true;
+                            eprintln!(
+                                "[fn64-shell] P{} rumble effect upload failed ({err}) -- disabling haptics on this pad",
+                                port + 1
+                            );
+                        }
+                    }
+                }
+                if let Some(effect) = self.rumble_effects[port].as_ref() {
+                    if let Err(err) = effect.play() {
+                        if !self.rumble_failed[port] {
+                            self.rumble_failed[port] = true;
+                            eprintln!("[fn64-shell] P{} rumble play failed: {err}", port + 1);
+                        }
+                    }
+                }
+            } else if let Some(effect) = self.rumble_effects[port].as_ref() {
+                if let Err(err) = effect.stop() {
+                    if !self.rumble_failed[port] {
+                        self.rumble_failed[port] = true;
+                        eprintln!("[fn64-shell] P{} rumble stop failed: {err}", port + 1);
+                    }
+                }
+            }
+        }
+        self.last_rumble_mask = mask;
     }
 
     /// The most recent button press since the last call (capture mode).
-    pub fn take_pressed(&mut self) -> Option<gilrs::Button> {
+    pub fn take_pressed(&mut self) -> Option<Button> {
         self.last_pressed.take()
     }
 
     /// Raw left-stick position in [-1, 1] per axis, for the overlay's live
-    /// scope. `(0, 0)` with no active pad.
+    /// scope. Reads the same effective P1 pad that drives P1 gameplay.
     pub fn raw_stick(&self) -> (f32, f32) {
-        let Some(pad) = self.active_pad() else {
+        let Some(pad) = self.p1_pad() else {
             return (0.0, 0.0);
         };
         (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY))
     }
 
-    /// Resolve the active gamepad against `config`:
-    /// `(buttons, stick_x, stick_y)` in `set_controller_state` units.
-    /// Neutral when no pad is connected.
+    /// Resolve P1 (`port = 0`) against `config`.
     pub fn resolve(&self, config: &InputConfig) -> (u16, i8, i8) {
-        let Some(pad) = self.active_pad() else {
+        self.resolve_port(0, config)
+    }
+
+    /// Resolve controller port `port in 0..4` against `config`:
+    /// `(buttons, stick_x, stick_y)` in `set_controller_state` units.
+    /// Neutral when no pad is assigned to `port`.
+    pub fn resolve_port(&self, port: usize, config: &InputConfig) -> (u16, i8, i8) {
+        if port == 0 && self.suppress_p1_until_nav_release {
+            return (0, 0, 0);
+        }
+        let pad = if port == 0 {
+            self.p1_pad()
+        } else {
+            self.pad_for_port(port)
+        };
+        let Some(pad) = pad else {
             return (0, 0, 0);
         };
 
+        let suppress_start = port == 0 && pad.is_pressed(Button::Select);
         let mut buttons = 0u16;
-        for (&n64, &host) in &config.gamepad {
+        for (&n64, &host) in config.gamepad_map_for_port(port) {
             if pad.is_pressed(host) {
                 buttons |= n64.bit();
             }
+        }
+        if suppress_start {
+            buttons &= !BTN_START;
         }
 
         // Right stick -> C-buttons (digital, fixed threshold). Additive with
@@ -122,59 +521,119 @@ impl Gamepads {
             buttons |= BTN_CRIGHT;
         }
 
-        let (sx, sy) = apply_deadzone(
+        let (sx, sy) = map_n64_stick(
             pad.value(Axis::LeftStickX),
             pad.value(Axis::LeftStickY),
             config.deadzone,
+            config.stick_sensitivity,
+            config.octagonal_gate,
         );
         (buttons, sx, sy)
     }
 
-    /// True when a pad bound to `button` is currently held -- used by the
-    /// overlay to preview bindings.
-    pub fn is_pressed(&self, button: gilrs::Button) -> bool {
-        self.active_pad().is_some_and(|p| p.is_pressed(button))
+    /// True when the P1 pad has `button` currently held -- used by the overlay
+    /// to preview bindings consistently with P1 gameplay.
+    pub fn is_pressed(&self, button: Button) -> bool {
+        self.p1_pad().is_some_and(|p| p.is_pressed(button))
     }
 
-    /// Human name of the active pad, for the overlay header.
+    /// Human name of the P1 pad, for the overlay header.
     pub fn active_name(&self) -> Option<String> {
-        self.active_pad().map(|p| p.name().to_string())
+        self.p1_pad().map(|p| p.name().to_string())
     }
 
-    fn active_pad(&self) -> Option<gilrs::Gamepad<'_>> {
+    fn pad_for_port(&self, port: usize) -> Option<gilrs::Gamepad<'_>> {
         let gilrs = self.gilrs.as_ref()?;
-        // Fall back to any connected pad before its first button press, so
-        // the stick works immediately on launch.
-        let id = self
-            .active
-            .or_else(|| gilrs.gamepads().next().map(|(id, _)| id))?;
-        let pad = gilrs.connected_gamepad(id)?;
-        Some(pad)
+        let id = self.ports.get(port)?;
+        gilrs.connected_gamepad(id)
+    }
+
+    fn p1_pad(&self) -> Option<gilrs::Gamepad<'_>> {
+        let gilrs = self.gilrs.as_ref()?;
+        let id = self.ports.effective_p1()?;
+        gilrs.connected_gamepad(id)
     }
 }
 
-/// Radial deadzone + rescale: inside the zone -> neutral; outside, the
-/// remaining travel is rescaled to the full range so deflection stays
-/// continuous at the zone edge, then mapped to N64 `+/-STICK_FULL`.
-pub fn apply_deadzone(x: f32, y: f32, deadzone: f32) -> (i8, i8) {
-    let mag = (x * x + y * y).sqrt();
-    if mag <= deadzone || mag == 0.0 {
+impl Drop for Gamepads {
+    fn drop(&mut self) {
+        for effect in &mut self.rumble_effects {
+            if let Some(effect) = effect.take() {
+                let _ = effect.stop();
+            }
+        }
+    }
+}
+
+fn button_to_ui_nav(button: Button) -> Option<GamepadNavEvent> {
+    match button {
+        Button::DPadUp => Some(GamepadNavEvent::Up),
+        Button::DPadDown => Some(GamepadNavEvent::Down),
+        Button::DPadLeft => Some(GamepadNavEvent::Left),
+        Button::DPadRight => Some(GamepadNavEvent::Right),
+        Button::South => Some(GamepadNavEvent::Activate),
+        Button::East => Some(GamepadNavEvent::Back),
+        Button::LeftTrigger => Some(GamepadNavEvent::PrevTab),
+        Button::RightTrigger => Some(GamepadNavEvent::NextTab),
+        _ => None,
+    }
+}
+
+/// Radial deadzone + sensitivity curve + optional N64 octagonal-gate projection.
+///
+/// Maps circular modern stick inputs `(x, y)` in `[-1, 1]^2` onto N64
+/// `OSContPad` stick coordinates (`±STICK_FULL` at cardinals, `±68` at 45°
+/// diagonals, connected by straight octagonal edges when `octagonal_gate` is
+/// true).
+pub fn map_n64_stick(
+    x: f32,
+    y: f32,
+    deadzone: f32,
+    sensitivity: f32,
+    octagonal_gate: bool,
+) -> (i8, i8) {
+    if !x.is_finite() || !y.is_finite() {
         return (0, 0);
     }
-    let scale = ((mag - deadzone) / (1.0 - deadzone)).min(1.0) / mag;
-    let to_n64 = |v: f32| (v * scale * STICK_FULL as f32).round() as i8;
-    (to_n64(x), to_n64(y))
+    let dz = deadzone.clamp(0.0, 0.9);
+    let mag = (x * x + y * y).sqrt();
+    if mag <= dz || mag == 0.0 {
+        return (0, 0);
+    }
+    let norm_mag = ((mag - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+    let sens = if sensitivity.is_finite() {
+        sensitivity.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let curved = norm_mag.powf(1.0 / sens);
+    let ux = x / mag;
+    let uy = y / mag;
+
+    let (mx, my) = if octagonal_gate {
+        // Exact 8-vertex octagon joining cardinal vertices (1, 0) and diagonal
+        // notch vertices (d, d) where d = OCTAGON_DIAG_NOTCH (0.85 = 68/80):
+        // along the first-octant edge, d*hi + (1 - d)*lo = d.
+        let ax = ux.abs();
+        let ay = uy.abs();
+        let hi = ax.max(ay);
+        let lo = ax.min(ay);
+        let d = OCTAGON_DIAG_NOTCH;
+        let r_oct = d / (d * hi + (1.0 - d) * lo);
+        let r = curved * r_oct;
+        (ux * r, uy * r)
+    } else {
+        (ux * curved, uy * curved)
+    };
+
+    let full = STICK_FULL as f32;
+    let to_n64 = |v: f32| (v * full).round().clamp(-full, full) as i8;
+    (to_n64(mx), to_n64(my))
 }
 
-/// The un-quantized version of [`apply_deadzone`], for the overlay's scope
-/// dot (drawn in [-1, 1] space, not N64 units).
-pub fn apply_deadzone_f(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
-    let mag = (x * x + y * y).sqrt();
-    if mag <= deadzone || mag == 0.0 {
-        return (0.0, 0.0);
-    }
-    let scale = ((mag - deadzone) / (1.0 - deadzone)).min(1.0) / mag;
-    (x * scale, y * scale)
+/// Radial deadzone + linear circular rescale (legacy compatibility helper).
+pub fn apply_deadzone(x: f32, y: f32, deadzone: f32) -> (i8, i8) {
+    map_n64_stick(x, y, deadzone, 1.0, false)
 }
 
 #[cfg(test)]
@@ -183,12 +642,9 @@ mod tests {
 
     #[test]
     fn deadzone_zeroes_small_input_and_keeps_full_deflection() {
-        // Inside the zone: neutral.
         assert_eq!(apply_deadzone(0.1, 0.05, 0.15), (0, 0));
-        // Full deflection still reaches +/-80.
         assert_eq!(apply_deadzone(1.0, 0.0, 0.15), (STICK_FULL, 0));
         assert_eq!(apply_deadzone(0.0, -1.0, 0.15), (0, -STICK_FULL));
-        // Just past the zone edge: small but nonzero, continuous.
         let (sx, _) = apply_deadzone(0.2, 0.0, 0.15);
         assert!((1..=8).contains(&sx), "edge-of-zone x was {sx}");
     }
@@ -196,5 +652,82 @@ mod tests {
     #[test]
     fn zero_deadzone_is_identity_scaling() {
         assert_eq!(apply_deadzone(0.5, 0.0, 0.0), (40, 0));
+    }
+
+    #[test]
+    fn octagonal_gate_follows_true_straight_octagonal_edges_at_0_22_30_45_deg() {
+        // Cardinals hit +/-80.
+        assert_eq!(map_n64_stick(1.0, 0.0, 0.15, 1.0, true), (80, 0));
+        assert_eq!(map_n64_stick(0.0, -1.0, 0.15, 1.0, true), (0, -80));
+
+        // 45-degree unit-circle full deflection hits (68, 68).
+        let d = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(map_n64_stick(d, d, 0.15, 1.0, true), (68, 68));
+        assert_eq!(map_n64_stick(-d, -d, 0.15, 1.0, true), (-68, -68));
+
+        // 22.5 degrees lies on the straight edge from (80, 0) to (68, 68),
+        // giving ~(74.6, 30.9) -> (75, 31), NOT pinned at x=80.
+        let a22 = 22.5_f32.to_radians();
+        assert_eq!(map_n64_stick(a22.cos(), a22.sin(), 0.15, 1.0, true), (75, 31));
+
+        // 30 degrees lies on the same straight edge, giving ~(72.6, 41.9) -> (73, 42).
+        let a30 = 30.0_f32.to_radians();
+        assert_eq!(map_n64_stick(a30.cos(), a30.sin(), 0.15, 1.0, true), (73, 42));
+
+        // Monotonic along a 45-degree ray from deadzone edge to full travel.
+        let mut prev = 0i8;
+        for step in 2..=10 {
+            let f = step as f32 / 10.0;
+            let (sx, sy) = map_n64_stick(d * f, d * f, 0.15, 1.0, true);
+            assert_eq!(sx, sy);
+            assert!(sx >= prev, "non-monotonic diagonal at {f}: {sx} < {prev}");
+            prev = sx;
+        }
+        assert_eq!(prev, 68);
+    }
+
+    #[test]
+    fn port_slots_hotplug_preserves_other_players_and_promotes_active_pad_past_phantom_slot0() {
+        let mut slots = PortSlots::<u32>::default();
+        assert_eq!(slots.assign(10), Some(0)); // e.g. phantom/idle device
+        assert_eq!(slots.assign(20), Some(1)); // real controller player picks up
+        assert_eq!(slots.assign(30), Some(2));
+        assert_eq!(slots.assign(40), Some(3));
+        assert_eq!(slots.assign(50), None); // all 4 ports full
+
+        // Pressing on pad 20 while slot 0 was never used swaps pad 20 into P1.
+        assert_eq!(slots.note_input(20), (Some(0), Some(1)));
+        assert_eq!(slots.get(0), Some(20));
+        assert_eq!(slots.get(1), Some(10));
+
+        // Once P1 has been used, P3 pressing stays on P3.
+        assert_eq!(slots.note_input(30), (Some(2), None));
+        assert_eq!(slots.get(0), Some(20));
+        assert_eq!(slots.get(2), Some(30));
+
+        // Disconnect P2: P1, P3, P4 stay on their ports.
+        assert_eq!(slots.remove(10), Some(1));
+        assert_eq!(slots.get(0), Some(20));
+        assert_eq!(slots.get(1), None);
+        assert_eq!(slots.get(2), Some(30));
+        assert_eq!(slots.get(3), Some(40));
+
+        // New pad takes the freed P2 slot.
+        assert_eq!(slots.assign(50), Some(1));
+        assert_eq!(slots.get(1), Some(50));
+    }
+
+    #[test]
+    fn ui_nav_chord_requires_one_second_hold_and_fires_once() {
+        let mut tracker = UiNavTracker::default();
+        let t0 = Instant::now();
+        assert!(!tracker.update_chord(true, true, t0));
+        assert!(!tracker.update_chord(true, true, t0 + Duration::from_millis(900)));
+        assert!(tracker.update_chord(true, true, t0 + Duration::from_secs(1)));
+        assert!(!tracker.update_chord(true, true, t0 + Duration::from_secs(2)));
+        // Releasing resets the chord so it can fire again later.
+        assert!(!tracker.update_chord(false, true, t0 + Duration::from_secs(3)));
+        assert!(!tracker.update_chord(true, true, t0 + Duration::from_secs(4)));
+        assert!(tracker.update_chord(true, true, t0 + Duration::from_secs(5)));
     }
 }

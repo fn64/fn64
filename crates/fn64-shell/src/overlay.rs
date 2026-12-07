@@ -112,6 +112,9 @@ impl Overlay {
         window: &winit::window::Window,
         config: &mut InputConfig,
         video: &mut VideoConfig,
+        audio: &mut crate::audio_config::AudioConfig,
+        audio_controls: Option<&fn64_audio::AudioPresentationControls>,
+        window_focused: bool,
         gamepads: &Gamepads,
         hud: Option<&HudReadout>,
         title_settings: Option<&mut crate::title::TitleSettingsState>,
@@ -130,9 +133,20 @@ impl Overlay {
             .as_deref()
             .map(crate::title::TitleSettingsState::entries)
             .unwrap_or_default();
+        let audio_snapshot = fn64_ui::AudioSnapshot {
+            master_volume: audio.master_volume,
+            muted: audio.muted,
+            mute_on_unfocus: audio.mute_on_unfocus,
+            limiter_enabled: audio.limiter_enabled,
+            device_recovery_count: audio_controls.map_or(
+                0,
+                fn64_audio::AudioPresentationControls::device_recovery_count,
+            ),
+        };
         let snapshot = build_snapshot(
             config,
             video,
+            audio_snapshot,
             active_pad_name.as_deref(),
             gamepads.raw_stick(),
             hud,
@@ -141,7 +155,15 @@ impl Overlay {
         );
         let frame = self.0.run_frame((width, height), scale_factor, &snapshot);
         drop(title_entries);
-        if apply_commands(&frame.commands, config, video, title_settings) {
+        if apply_commands(
+            &frame.commands,
+            config,
+            video,
+            audio,
+            audio_controls,
+            window_focused,
+            title_settings,
+        ) {
             self.1 = true;
         }
 
@@ -224,6 +246,7 @@ fn key_label(key: KeyCode) -> String {
 fn build_snapshot<'a>(
     config: &InputConfig,
     video: &VideoConfig,
+    audio: fn64_ui::AudioSnapshot,
     active_pad_name: Option<&'a str>,
     raw_stick: (f32, f32),
     hud: Option<&'a HudReadout>,
@@ -265,6 +288,7 @@ fn build_snapshot<'a>(
             overscan: video.editable_overscan(),
             zoom_fill: video.zoom_fill,
         },
+        audio,
         hud,
         title_settings,
         restart_pending,
@@ -277,10 +301,15 @@ pub fn apply_commands(
     commands: &[fn64_ui::UiCommand],
     config: &mut InputConfig,
     video: &mut VideoConfig,
+    audio: &mut crate::audio_config::AudioConfig,
+    audio_controls: Option<&fn64_audio::AudioPresentationControls>,
+    window_focused: bool,
     mut title_settings: Option<&mut crate::title::TitleSettingsState>,
 ) -> bool {
     let mut input_dirty = false;
     let mut video_dirty = false;
+    let mut audio_changed = false;
+    let mut audio_dirty = false;
     let mut restart_requested = false;
 
     for command in commands {
@@ -349,6 +378,30 @@ pub fn apply_commands(
                 video.zoom_fill = *zoom_fill;
                 video_dirty = true;
             }
+            fn64_ui::UiCommand::SetMasterVolume { volume, commit } => {
+                if volume.is_finite() {
+                    audio.master_volume = volume.clamp(0.0, 1.0);
+                    audio_changed = true;
+                }
+                if *commit {
+                    audio_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::SetMuted(muted) => {
+                audio.muted = *muted;
+                audio_changed = true;
+                audio_dirty = true;
+            }
+            fn64_ui::UiCommand::SetMuteOnUnfocus(enabled) => {
+                audio.mute_on_unfocus = *enabled;
+                audio_changed = true;
+                audio_dirty = true;
+            }
+            fn64_ui::UiCommand::SetAudioLimiter(enabled) => {
+                audio.limiter_enabled = *enabled;
+                audio_changed = true;
+                audio_dirty = true;
+            }
             fn64_ui::UiCommand::SetTitleSetting { key, value } => {
                 let ts = title_settings.as_deref_mut().unwrap_or_else(|| {
                     panic!(
@@ -369,11 +422,19 @@ pub fn apply_commands(
         }
     }
 
+    if audio_changed {
+        if let Some(controls) = audio_controls {
+            audio.apply_to(controls, window_focused);
+        }
+    }
     if input_dirty {
         config.save();
     }
     if video_dirty {
         video.save();
+    }
+    if audio_dirty {
+        audio.save();
     }
     restart_requested
 }
@@ -545,9 +606,17 @@ mod tests {
         assert_eq!(overlay.capture, None);
     }
 
+    fn scratch_audio() -> crate::audio_config::AudioConfig {
+        crate::audio_config::AudioConfig {
+            persist: false,
+            ..crate::audio_config::AudioConfig::default()
+        }
+    }
+
     #[test]
     fn apply_commands_preserves_session_overscan_override_until_edited() {
         let mut config = scratch_config();
+        let mut audio = scratch_audio();
         let mut video = VideoConfig {
             overscan: 0,
             saved_overscan: Some(4),
@@ -561,6 +630,9 @@ mod tests {
             )],
             &mut config,
             &mut video,
+            &mut audio,
+            None,
+            true,
             None,
         );
         assert_eq!(video.display_filter, DisplayFilter::Smooth);
@@ -571,6 +643,9 @@ mod tests {
             &[fn64_ui::UiCommand::SetOverscan(2)],
             &mut config,
             &mut video,
+            &mut audio,
+            None,
+            true,
             None,
         );
         assert_eq!(video.overscan, 2);
@@ -580,6 +655,7 @@ mod tests {
     #[test]
     fn apply_commands_updates_camera_resolution_and_input_defaults() {
         let mut config = scratch_config();
+        let mut audio = scratch_audio();
         config.bind_key(BindTarget::Button(N64Button::A), KeyCode::F12);
         let mut video = VideoConfig {
             persist: false,
@@ -600,6 +676,9 @@ mod tests {
             ],
             &mut config,
             &mut video,
+            &mut audio,
+            None,
+            true,
             None,
         );
         assert_eq!(
@@ -613,6 +692,49 @@ mod tests {
         assert_eq!(config.keyboard.get(&N64Button::A), Some(&KeyCode::KeyX));
         assert!(!config.persist);
         crate::widescreen::request(CameraAspect::Original);
+    }
+
+    #[test]
+    fn apply_commands_updates_audio_presentation_controls_and_config() {
+        let mut config = scratch_config();
+        let mut video = VideoConfig {
+            persist: false,
+            ..VideoConfig::default()
+        };
+        let mut audio = scratch_audio();
+        let controls = fn64_audio::AudioPresentationControls::new();
+
+        apply_commands(
+            &[
+                fn64_ui::UiCommand::SetMasterVolume {
+                    volume: 0.4,
+                    commit: true,
+                },
+                fn64_ui::UiCommand::SetMuteOnUnfocus(true),
+                fn64_ui::UiCommand::SetAudioLimiter(false),
+            ],
+            &mut config,
+            &mut video,
+            &mut audio,
+            Some(&controls),
+            false,
+            None,
+        );
+        assert!((controls.volume() - 0.4).abs() < 1e-6);
+        assert!(controls.unfocused_muted());
+        assert!(!controls.limiter_enabled());
+
+        apply_commands(
+            &[fn64_ui::UiCommand::SetMuted(true)],
+            &mut config,
+            &mut video,
+            &mut audio,
+            Some(&controls),
+            true,
+            None,
+        );
+        assert!(controls.muted());
+        assert!(!controls.unfocused_muted());
     }
 
     #[test]
@@ -636,6 +758,7 @@ mod tests {
             accepted_inputs: &INPUTS,
         };
         let mut config = scratch_config();
+        let mut audio = scratch_audio();
         let mut video = VideoConfig {
             persist: false,
             ..VideoConfig::default()
@@ -652,6 +775,9 @@ mod tests {
             }],
             &mut config,
             &mut video,
+            &mut audio,
+            None,
+            true,
             Some(&mut title_settings),
         );
         assert_ne!(title_settings.simulation_digest(), before);

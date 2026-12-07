@@ -652,7 +652,7 @@ pub fn save_title_setting(
     write_atomic(&path, &rendered)
 }
 
-fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     let parent = path.parent().expect("config path has a parent");

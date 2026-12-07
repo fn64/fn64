@@ -10,10 +10,16 @@ pub(super) struct ReadyInfo {
     pub title: String,
     pub icon_rgba: Vec<u8>,
     pub video: VideoConfig,
+    /// Loaded host audio presentation preferences (single load from boot, with
+    /// any external `--config` / shard-root overrides already applied).
+    pub audio: crate::audio_config::AudioConfig,
     /// Explicit config directory when `--profile-dir` isolates per-user config.
     pub config_dir_override: Option<PathBuf>,
     /// Live title plugin + validated declarative setting store, when linked.
     pub title_settings: Option<crate::title::TitleSettingsState>,
+    /// Lock-free host audio presentation controls (volume, mute, limiter,
+    /// device-loss recovery count), when audio output is active.
+    pub audio_controls: Option<fn64_audio::AudioPresentationControls>,
     pub active_renderer: &'static str,
     pub screenshot_dir: PathBuf,
     pub census_armed: bool,

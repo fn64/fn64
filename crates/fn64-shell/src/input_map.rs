@@ -154,6 +154,32 @@ impl StickDir {
     }
 }
 
+/// Secondary N64 player controller port for per-port gamepad binding overrides.
+///
+/// Strongly typed so invalid TOML keys (e.g. `"p5"`) fail loudly at parse time
+/// rather than being silently ignored at runtime, and port lookups allocate
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PlayerPort {
+    #[serde(rename = "p2", alias = "2")]
+    P2,
+    #[serde(rename = "p3", alias = "3")]
+    P3,
+    #[serde(rename = "p4", alias = "4")]
+    P4,
+}
+
+impl PlayerPort {
+    pub const fn from_zero_based(port: usize) -> Option<Self> {
+        match port {
+            1 => Some(Self::P2),
+            2 => Some(Self::P3),
+            3 => Some(Self::P4),
+            _ => None,
+        }
+    }
+}
+
 /// User-editable input bindings + tuning. One binding per control
 /// (ponytail: no alternate bindings; add a second map if anyone asks).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,12 +190,25 @@ pub struct InputConfig {
     pub keyboard: BTreeMap<N64Button, KeyCode>,
     /// Keyboard keys driving the analog stick.
     pub keyboard_stick: BTreeMap<StickDir, KeyCode>,
-    /// Gamepad button -> N64 button. C-buttons additionally come from the
-    /// right stick regardless of this map (see `gamepad.rs`).
+    /// Gamepad button -> N64 button (default / P1 map). C-buttons additionally
+    /// come from the right stick regardless of this map (see `gamepad.rs`).
     pub gamepad: BTreeMap<N64Button, gilrs::Button>,
+    /// Optional per-port gamepad binding overrides keyed by [`PlayerPort`]
+    /// (`p2`/`2`, `p3`/`3`, `p4`/`4`); omitted ports inherit [`Self::gamepad`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_gamepads: BTreeMap<PlayerPort, BTreeMap<N64Button, gilrs::Button>>,
     /// Radial deadzone on the gamepad left stick, as a fraction of full
     /// deflection (0.0..=0.5).
     pub deadzone: f32,
+    /// Stick response sensitivity (`0.5..=2.0`, `1.0` = linear, `> 1.0` = more
+    /// responsive near center via `norm.powf(1.0 / sensitivity)`, `< 1.0` =
+    /// finer precision near center).
+    #[serde(default = "crate::input_map::default_stick_sensitivity")]
+    pub stick_sensitivity: f32,
+    /// Map circular modern analog sticks onto the N64's octagonal gate geometry
+    /// (cardinals ±80, 45° diagonals ±68 instead of the circular ±57 deficit).
+    #[serde(default = "crate::input_map::default_octagonal_gate")]
+    pub octagonal_gate: bool,
     /// When false, [`InputConfig::save`] is a no-op. Not persisted: it is a
     /// property of THIS in-memory copy, not of the user's settings.
     ///
@@ -188,6 +227,14 @@ pub struct InputConfig {
 /// Configs that come from disk or `default()` persist; only an explicitly
 /// scratch copy opts out.
 pub(crate) fn persist_default() -> bool {
+    true
+}
+
+pub(crate) fn default_stick_sensitivity() -> f32 {
+    1.0
+}
+
+pub(crate) fn default_octagonal_gate() -> bool {
     true
 }
 
@@ -237,7 +284,10 @@ impl Default for InputConfig {
             keyboard,
             keyboard_stick,
             gamepad,
+            port_gamepads: BTreeMap::new(),
             deadzone: 0.15,
+            stick_sensitivity: default_stick_sensitivity(),
+            octagonal_gate: default_octagonal_gate(),
             persist: true,
             config_dir_override: None,
         }
@@ -245,6 +295,14 @@ impl Default for InputConfig {
 }
 
 impl InputConfig {
+    /// Return the gamepad button map for 0-based N64 port `port in 0..4`,
+    /// falling back to the primary [`Self::gamepad`] map when no per-port
+    /// override exists. Zero allocations.
+    pub fn gamepad_map_for_port(&self, port: usize) -> &BTreeMap<N64Button, gilrs::Button> {
+        PlayerPort::from_zero_based(port)
+            .and_then(|p| self.port_gamepads.get(&p))
+            .unwrap_or(&self.gamepad)
+    }
     /// `~/.config/fn64/input.toml` (platform equivalent via `dirs`).
     pub fn path() -> Option<std::path::PathBuf> {
         Some(dirs::config_dir()?.join("fn64").join("input.toml"))
@@ -281,7 +339,26 @@ impl InputConfig {
                     // A hand-edited deadzone outside the slider's range
                     // breaks apply_deadzone (1.0 divides by zero; >1.0 kills
                     // the stick). Clamp to what the UI allows.
-                    config.deadzone = config.deadzone.clamp(0.0, 0.5);
+                    config.deadzone = if config.deadzone.is_finite() {
+                        config.deadzone.clamp(0.0, 0.5)
+                    } else {
+                        eprintln!(
+                            "[fn64-shell] non-finite deadzone ({:?}) in {} -- using default 0.15",
+                            config.deadzone,
+                            path.display()
+                        );
+                        0.15
+                    };
+                    config.stick_sensitivity = if config.stick_sensitivity.is_finite() {
+                        config.stick_sensitivity.clamp(0.5, 2.0)
+                    } else {
+                        eprintln!(
+                            "[fn64-shell] non-finite stick_sensitivity ({:?}) in {} -- using default 1.0",
+                            config.stick_sensitivity,
+                            path.display()
+                        );
+                        default_stick_sensitivity()
+                    };
                     println!("[fn64-shell] input config loaded from {}", path.display());
                     config
                 }
@@ -653,5 +730,36 @@ mod tests {
         let back: InputConfig = toml::from_str("deadzone = 0.3\n").expect("deserializes");
         assert_eq!(back.deadzone, 0.3);
         assert_eq!(back.button_for_key(KeyCode::KeyX), Some(BTN_A));
+        assert!((back.stick_sensitivity - 1.0).abs() < 1e-6);
+        assert!(back.octagonal_gate);
+    }
+
+    #[test]
+    fn per_port_gamepad_overrides_and_stick_calibration_roundtrip_toml() {
+        let mut c = InputConfig {
+            stick_sensitivity: 1.35,
+            octagonal_gate: false,
+            ..Default::default()
+        };
+        c.port_gamepads.insert(
+            PlayerPort::P2,
+            BTreeMap::from([(N64Button::A, gilrs::Button::East)]),
+        );
+        let text = toml::to_string_pretty(&c).expect("serializes");
+        let back: InputConfig = toml::from_str(&text).expect("deserializes");
+        assert!((back.stick_sensitivity - 1.35).abs() < 1e-6);
+        assert!(!back.octagonal_gate);
+        assert_eq!(
+            back.gamepad_map_for_port(1).get(&N64Button::A),
+            Some(&gilrs::Button::East)
+        );
+        // Unspecified port 3 falls back to primary P1 gamepad map.
+        assert_eq!(
+            back.gamepad_map_for_port(2).get(&N64Button::A),
+            Some(&gilrs::Button::South)
+        );
+        // Invalid port key fails loudly at TOML parse time.
+        let invalid = "[port_gamepads.p5]\nA = \"East\"\n";
+        assert!(toml::from_str::<InputConfig>(invalid).is_err());
     }
 }

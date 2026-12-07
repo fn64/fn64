@@ -247,11 +247,15 @@ terminal launcher. Double-click the app to open Video settings, then choose
 **Play**. During a match, **F1** reopens settings. The WM2000 packaging recipe
 sets the bundle's `FN64RawRaster` metadata to `inline` (applying
 `FN64_PARALLEL_RASTER=0` on ordinary launches while preserving an explicit
-runtime `FN64_PARALLEL_RASTER` override); generic `scripts/package-macos-game.py`
-packaging omits `FN64RawRaster` unless `--raw-raster` is passed so other titles
-keep the renderer default. Building the bundle requires
-the macOS command line tools and an output directory without an existing app
-of that name. Keep the resulting game bundle outside version control.
+runtime `FN64_PARALLEL_RASTER` override); generic `scripts/package-macos-game.py` packaging omits `FN64RawRaster` unless
+`--raw-raster` is passed so other titles keep the renderer default; pass
+`--romless` (plus `--audit-rom <ref.z64>`) to produce a distributable
+zero-ROM-byte bundle that links the user's own ROM via the pre-boot ROM Linker.
+For cross-platform standalone bundles (`macos`, `linux`, `windows`), use
+`scripts/fn64-pack.py --target <os> --mode standalone`. Building the macOS
+bundle requires the macOS command line tools and an output directory without an
+existing app of that name. Keep the resulting game bundle outside version
+control.
 
 For a repeatable playthrough, pass `--controller-replay /path/to/route.schedule`
 to the launcher or the bundled executable. The shell reads the
@@ -328,6 +332,10 @@ render = "wgpu"
 enabled = true
 priority = true
 # priority-join-budget-ms = 0   (unset: the ABI default)
+# volume = 1.0                  (host presentation master volume, 0.0..=1.0)
+# muted = false                 (host presentation mute)
+# mute-on-unfocus = false       (mute while the window is unfocused)
+# limiter = false               (optional 0.85-knee soft peak compression)
 
 [video]
 hud = true
@@ -350,6 +358,13 @@ Every setting appears even at its default, deliberately: a dump whose defaults
 are invisible does not answer "what is this run actually doing?", which is the
 question `--print-config` exists to answer. Commented-out lines are the unset
 ones — uncomment and fill in the ones you want.
+
+Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
+gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /
+`p3` / `p4`), `stick_sensitivity` (`0.5..=2.0`, default `1.0`), and
+`octagonal_gate` (default `true`, projecting circular thumbsticks onto the N64
+octagonal boundary). Hold **Start+Select** for 1 second on a gamepad to open
+the settings overlay without a keyboard or mouse.
 
 `--demo` opens the window on a synthetic framebuffer with no ROM and no
 recompilation, which is how the UI stack stays verifiable in a checkout with

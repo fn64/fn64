@@ -39,6 +39,9 @@ pub(super) struct WindowApp {
     pad: PadState,
     config: InputConfig,
     video: crate::video_config::VideoConfig,
+    audio: crate::audio_config::AudioConfig,
+    audio_controls: Option<fn64_audio::AudioPresentationControls>,
+    window_focused: bool,
     title_settings: Option<crate::title::TitleSettingsState>,
     gamepads: Gamepads,
     overlay: Overlay,
@@ -73,6 +76,10 @@ impl WindowApp {
             overlay.open = true;
             overlay.select_tab(crate::overlay::Tab::Video);
         }
+        let audio = ready.audio;
+        if let Some(controls) = ready.audio_controls.as_ref() {
+            audio.apply_to(controls, true);
+        }
         Self {
             session: Some(session),
             joined: None,
@@ -84,6 +91,9 @@ impl WindowApp {
             pad: PadState::new(),
             config: InputConfig::load_in(ready.config_dir_override.as_deref()),
             video: ready.video,
+            audio,
+            audio_controls: ready.audio_controls,
+            window_focused: true,
             title_settings: ready.title_settings,
             gamepads: Gamepads::new(),
             overlay,
@@ -201,7 +211,19 @@ impl WindowApp {
     /// may have changed it: the pad level, the UI state, the video settings.
     fn sync(&mut self) {
         if let Some(session) = &self.session {
-            session.pad().store(self.merged_input());
+            session
+                .port_mask()
+                .store_mask(self.gamepads.connected_port_mask());
+            session.pad().store_port(0, self.merged_input());
+            for port in 1..4 {
+                let state = if self.overlay.open {
+                    (0, 0, 0)
+                } else {
+                    self.gamepads.resolve_port(port, &self.config)
+                };
+                session.pad().store_port(port, state);
+            }
+            self.gamepads.sync_rumble(session.rumble_mask());
         }
         let ui = UiState {
             overlay_active: self.overlay.active(&self.video),
@@ -382,6 +404,9 @@ impl WindowApp {
                 window,
                 &mut self.config,
                 &mut self.video,
+                &mut self.audio,
+                self.audio_controls.as_ref(),
+                self.window_focused,
                 &self.gamepads,
                 hud.as_ref(),
                 self.title_settings.as_mut(),
@@ -542,6 +567,10 @@ impl WindowApp {
             }
         };
         crate::app_identity::install_platform_icon_from_rgba(&self.icon_rgba);
+        self.window_focused = window.has_focus();
+        if let Some(controls) = self.audio_controls.as_ref() {
+            self.audio.apply_to(controls, self.window_focused);
+        }
         self.surface_occluded = initially_occluded(&window);
         let win_size = window.inner_size();
         match Presenter::new(Arc::clone(&window), FB_WIDTH as u32, FB_HEIGHT as u32) {
@@ -644,6 +673,12 @@ impl WindowApp {
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.invalidate_present_cache();
             }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if let Some(controls) = self.audio_controls.as_ref() {
+                    self.audio.apply_to(controls, focused);
+                }
+            }
             WindowEvent::Occluded(occluded) => {
                 if self.surface_occluded != occluded {
                     self.occlusion_epoch += 1;
@@ -678,6 +713,9 @@ impl WindowApp {
                         window,
                         &mut self.config,
                         &mut self.video,
+                        &mut self.audio,
+                        self.audio_controls.as_ref(),
+                        self.window_focused,
                         &self.gamepads,
                         None,
                         self.title_settings.as_mut(),
@@ -814,10 +852,35 @@ impl WindowApp {
             return;
         }
         self.gamepads.poll();
+        let pad_capture_active = matches!(self.overlay.capture, Some(Capture::Pad(_)));
         let pad_press = self.gamepads.take_pressed();
-        if matches!(self.overlay.capture, Some(Capture::Pad(_))) {
+        if pad_capture_active {
             if let Some(button) = pad_press {
                 self.overlay.apply_pad_capture(&mut self.config, button);
+            }
+            let _ = self.gamepads.poll_ui_nav(Instant::now(), false);
+        } else {
+            let was_open = self.overlay.open;
+            let mut nav_changed = false;
+            for ev in self.gamepads.poll_ui_nav(Instant::now(), self.overlay.open) {
+                if self.overlay.handle_gamepad_nav(ev) {
+                    nav_changed = true;
+                }
+            }
+            if nav_changed {
+                if !was_open && self.overlay.open {
+                    self.pad.clear();
+                } else if was_open && !self.overlay.open {
+                    self.gamepads.suppress_p1_until_nav_release();
+                }
+                if was_open != self.overlay.open {
+                    self.invalidate_present_cache();
+                }
+                if !self.surface_occluded {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
             }
         }
         if self.overlay.before_game {

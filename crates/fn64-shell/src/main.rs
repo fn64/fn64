@@ -81,6 +81,8 @@
 #[allow(dead_code)]
 mod app_identity;
 #[allow(dead_code)]
+mod audio_config;
+#[allow(dead_code)]
 #[cfg(any(fn64_game_linked, test))]
 mod audio_underrun_seq;
 /// Audio/video sync arithmetic: an audio cue's place on the emulated cycle
@@ -450,8 +452,8 @@ mod game {
     mod window;
     mod wm2000_capture;
     use crate::emulation_session::{
-        run_paced, EmulationEndpoint, Flow, PacedEmulator, PadLatch, Schedule, SessionEvent,
-        TeardownGuard, TerminalTeardown, Waker,
+        run_paced, sync_pif_ports, ControllerPortMask, EmulationEndpoint, Flow, PacedEmulator,
+        PadLatch, RumbleLatch, Schedule, SessionEvent, TeardownGuard, TerminalTeardown, Waker,
     };
     use crate::framebuffer::{self, FB_BYTES, FB_HEIGHT, FB_WIDTH};
     use crate::input_map::{InputConfig, PadState};
@@ -555,6 +557,20 @@ mod game {
         rdram: Vec<u8>,
         /// The controller level the window last published.
         pad_latch: PadLatch,
+        /// 4-bit controller port presence mask published by the window thread.
+        port_mask: ControllerPortMask,
+        /// Maximum controller ports declared by the linked TitleManifest (1..=4).
+        port_count: usize,
+        /// Last port presence mask applied to `fn64_abi::set_controller_port_state`.
+        applied_port_mask: u8,
+        /// Last controller state pushed per port to avoid redundant ABI writes.
+        last_pushed_pads: [(u16, i8, i8); 4],
+        /// 4-bit Rumble Pak motor mask published to the window's gamepad haptics.
+        rumble_latch: RumbleLatch,
+        /// Loaded host audio presentation preferences handed once to the window.
+        audio: crate::audio_config::AudioConfig,
+        /// Lock-free host audio presentation controls shared with the window/UI.
+        audio_controls: Option<fn64_audio::AudioPresentationControls>,
         /// Display settings: the window's copy is authoritative (and edited
         /// live by the Video tab); this one follows it, except `field_camera`,
         /// which this side derives per field.
@@ -759,7 +775,13 @@ mod game {
     const STEPS_PER_PUMP: u64 = 200_000;
 
     impl Shell {
-        fn boot(knobs: &crate::cli::Knobs, capture: bool, pad_latch: PadLatch) -> Self {
+        fn boot(
+            knobs: &crate::cli::Knobs,
+            capture: bool,
+            pad_latch: PadLatch,
+            port_mask: ControllerPortMask,
+            rumble_latch: RumbleLatch,
+        ) -> Self {
             // Before the first pump: `pump_census::enabled()` is consulted
             // from paths with no `Knobs` in scope, so its settings are
             // installed once here rather than threaded through the loop.
@@ -1176,11 +1198,20 @@ mod game {
             // device doesn't abort; a create() failure is logged, not fatal.
             // The negotiated stream rate is logged by wire_audio; it does not
             // drive VI pacing or guest-visible AI DMA state.
-            wire_audio(
+            let isolated_config_dir = profile_paths
+                .is_isolated()
+                .then(|| profile_paths.config_dir())
+                .flatten();
+            let audio = crate::audio_config::AudioConfig::load_in_with_overrides(
+                isolated_config_dir,
+                knobs.session_audio_overrides(profile_paths.config_dir()),
+            );
+            let audio_controls = wire_audio(
                 knobs.audio.enabled,
                 rdram.len(),
                 presentation_trace.is_enabled(),
                 audio_underrun_seq.is_enabled(),
+                &audio,
             );
 
             configure_audio_tasks();
@@ -1271,12 +1302,31 @@ mod game {
                 present_cache_mode.suppresses_redraw(true),
             );
 
+            let port_count = manifest.map_or(4, |m| usize::from(m.port_count)).clamp(1, 4);
+            let applied_port_mask = if controller_replay.is_none() {
+                sync_pif_ports(
+                    0,
+                    port_mask.load_mask(),
+                    port_count,
+                    fn64_abi::set_controller_port_state,
+                )
+            } else {
+                0
+            };
+
             Shell {
                 controller_replay,
                 identity,
                 title_settings,
                 rdram,
                 pad_latch,
+                port_mask,
+                port_count,
+                applied_port_mask,
+                last_pushed_pads: [(0, 0, 0); 4],
+                rumble_latch,
+                audio,
+                audio_controls,
                 video,
                 ui: UiState::default(),
                 started: false,
@@ -1346,6 +1396,14 @@ mod game {
         /// Advance one VI retrace and drive every runnable non-idle guest
         /// thread to quiescence. Reports whether that retrace swapped.
         fn pump_one_frame(&mut self) -> RetraceOutcome {
+            if self.controller_replay.is_none() {
+                self.applied_port_mask = sync_pif_ports(
+                    self.applied_port_mask,
+                    self.port_mask.load_mask(),
+                    self.port_count,
+                    fn64_abi::set_controller_port_state,
+                );
+            }
             let start_swaps = fn64_abi::vi_swap_count();
             let mut drain = RetraceDrain::new(start_swaps);
 
@@ -1405,10 +1463,16 @@ mod game {
                     drain.steps() < STEPS_PER_PUMP,
                     "fn64-shell: non-idle guest work exceeded {STEPS_PER_PUMP} scheduling steps in one retrace pump"
                 );
-                // Feed the window's latest controller level before the game
-                // polls the controller this step.
-                let (buttons, sx, sy) = self.pad_latch.load();
-                fn64_abi::set_controller_state(0, buttons, sx, sy);
+                // Feed changed controller levels (P1-P4) before the game polls
+                // controllers this step, skipping unchanged ports to avoid
+                // redundant per-step TLS executor locks.
+                for port in 0..4 {
+                    let state = self.pad_latch.load_port(port);
+                    if state != self.last_pushed_pads[port] {
+                        self.last_pushed_pads[port] = state;
+                        fn64_abi::set_controller_state(port, state.0, state.1, state.2);
+                    }
+                }
 
                 let stepped = {
                     let _phase =
@@ -1431,6 +1495,10 @@ mod game {
                     break;
                 }
             }
+            let rumble_mask = (0..4).fold(0u8, |mask, port| {
+                mask | (u8::from(fn64_abi::rumble_active(port)) << port)
+            });
+            self.rumble_latch.store_mask(rumble_mask);
             // NOTE: the clock advance happens at the TOP of this fn, not here.
             // The old rule derived virtual time from WORK -- `tick += 100` per
             // idle iteration and again every 100 scheduling steps -- so its
@@ -2665,11 +2733,13 @@ mod game {
                 title: self.identity.display_title().to_owned(),
                 icon_rgba: self.identity.icon_rgba(crate::app_identity::ICON_SIZE),
                 video: self.video.clone(),
+                audio: self.audio.clone(),
                 config_dir_override: profile_paths
                     .is_isolated()
                     .then(|| profile_paths.config_dir().map(std::path::Path::to_path_buf))
                     .flatten(),
                 title_settings: self.title_settings.take(),
+                audio_controls: self.audio_controls.clone(),
                 active_renderer: self.active_renderer,
                 screenshot_dir: crate::screenshot::resolve_dir(
                     knobs
@@ -2848,7 +2918,13 @@ mod game {
     /// same thread before its TLS drops -- by the guard when anything after
     /// boot panics.
     fn emulation_thread(knobs: crate::cli::Knobs, mut endpoint: Endpoint) -> ExitReport {
-        let mut shell = BootedShell::new(Shell::boot(&knobs, false, endpoint.pad()));
+        let mut shell = BootedShell::new(Shell::boot(
+            &knobs,
+            false,
+            endpoint.pad(),
+            endpoint.port_mask(),
+            endpoint.rumble(),
+        ));
         let mut abi = AbiTeardown::arm(LiveAbiTeardown);
         let ready = shell.ready_info(&knobs);
         // The only place the chords are announced to a player who never opens
@@ -2889,7 +2965,13 @@ mod game {
         // Headless entrypoints stay single-threaded on the calling thread and
         // never build an event loop: there is no window to keep responsive.
         if let Some(directory) = knobs.diagnostics.wm2000_capture_dir.clone() {
-            let mut shell = BootedShell::new(Shell::boot(knobs, true, PadLatch::default()));
+            let mut shell = BootedShell::new(Shell::boot(
+                knobs,
+                true,
+                PadLatch::default(),
+                ControllerPortMask::default(),
+                RumbleLatch::default(),
+            ));
             let mut abi = AbiTeardown::arm(LiveAbiTeardown);
             let result = wm2000_capture::run(&mut shell, &directory);
             prepare_clean_exit(&mut shell, "wm2000-field-capture", &mut abi);
@@ -2903,7 +2985,13 @@ mod game {
         // press through the exact PadState -> pad level -> controller path a
         // real keypress uses and asserts the game-facing state is non-neutral.
         if let Some(key) = knobs.diagnostics.input_probe.as_deref() {
-            let mut shell = BootedShell::new(Shell::boot(knobs, false, PadLatch::default()));
+            let mut shell = BootedShell::new(Shell::boot(
+                knobs,
+                false,
+                PadLatch::default(),
+                ControllerPortMask::default(),
+                RumbleLatch::default(),
+            ));
             let mut abi = AbiTeardown::arm(LiveAbiTeardown);
             let profile_paths = knobs.profile_paths();
             input_probe(&mut shell, key, profile_paths.config_dir());
@@ -3152,10 +3240,11 @@ mod game {
         rdram_len: usize,
         host_trace_enabled: bool,
         underrun_seq_enabled: bool,
-    ) {
+        saved_audio: &crate::audio_config::AudioConfig,
+    ) -> Option<fn64_audio::AudioPresentationControls> {
         if !enabled {
             println!("[fn64-shell] --no-audio -- audio output disabled");
-            return;
+            return None;
         }
         use fn64_audio::{AudioBackend as _, AudioConfig, CpalBackend};
         // Request the guest's own rate; `CpalBackend::create` negotiates
@@ -3169,6 +3258,8 @@ mod game {
         // producer further).
         const N64_BOOT_AI_RATE_HZ: u32 = 32_000;
         let mut backend = CpalBackend::new();
+        let controls = backend.presentation_controls();
+        saved_audio.apply_to(&controls, true);
         if host_trace_enabled || underrun_seq_enabled {
             backend.install_host_execution_probe(fn64_audio::HostExecutionProbe::new());
         }
@@ -3184,16 +3275,24 @@ mod game {
                     .stream_rate_hz()
                     .unwrap_or_else(|| fn64_audio::HostSampleRateHz::new(N64_BOOT_AI_RATE_HZ));
                 fn64_abi::set_audio_backend(Box::new(backend), rdram_len);
+                let mute_note = if saved_audio.muted {
+                    " [MUTED by saved audio config]"
+                } else {
+                    ""
+                };
                 println!(
                     "[fn64-shell] audio output wired and host stream preactivated (cpal, guest \
-                     {N64_BOOT_AI_RATE_HZ} Hz -> stream {stream_rate} Hz stereo)"
+                     {N64_BOOT_AI_RATE_HZ} Hz -> stream {stream_rate} Hz stereo, volume {:.0}%){mute_note}",
+                    saved_audio.master_volume * 100.0
                 );
+                Some(controls)
             }
             Err(e) => {
                 eprintln!(
                     "[fn64-shell] audio output unavailable ({e}) -- continuing SILENT \
                      (window/input unaffected). Set FN64_NO_AUDIO to silence this."
                 );
+                None
             }
         }
     }

@@ -16,7 +16,7 @@
 //! mailbox lock is held only for a pointer swap, wakes are fire-and-forget,
 //! and commands are received with a deadline.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -38,23 +38,119 @@ pub enum SessionEvent {
 /// Fire-and-forget notification to the consumer; must never block.
 pub type Waker = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
-/// Latest controller state, overwritten by main and sampled by the guest's
-/// controller polls. No queue: the game reads a level, not edges.
-#[derive(Clone, Debug, Default)]
-pub struct PadLatch(Arc<AtomicU32>);
+/// Latest controller state for all 4 N64 controller ports, overwritten by main
+/// and sampled by the guest's controller polls. No queue: the game reads a
+/// level, not edges.
+#[derive(Clone, Debug)]
+pub struct PadLatch(Arc<[AtomicU32; 4]>);
+
+impl Default for PadLatch {
+    fn default() -> Self {
+        Self(Arc::new([
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+        ]))
+    }
+}
 
 impl PadLatch {
-    pub fn store(&self, (buttons, stick_x, stick_y): (u16, i8, i8)) {
-        let packed = u32::from(buttons)
-            | (u32::from(stick_x as u8) << 16)
-            | (u32::from(stick_y as u8) << 24);
-        self.0.store(packed, Ordering::Release);
+    pub fn store(&self, state: (u16, i8, i8)) {
+        self.store_port(0, state);
     }
 
     pub fn load(&self) -> (u16, i8, i8) {
-        let packed = self.0.load(Ordering::Acquire);
-        (packed as u16, (packed >> 16) as u8 as i8, (packed >> 24) as u8 as i8)
+        self.load_port(0)
     }
+
+    pub fn store_port(&self, port: usize, (buttons, stick_x, stick_y): (u16, i8, i8)) {
+        assert!(port < 4, "PadLatch::store_port: port {port} out of range 0..4");
+        let packed = u32::from(buttons)
+            | (u32::from(stick_x as u8) << 16)
+            | (u32::from(stick_y as u8) << 24);
+        self.0[port].store(packed, Ordering::Release);
+    }
+
+    pub fn load_port(&self, port: usize) -> (u16, i8, i8) {
+        assert!(port < 4, "PadLatch::load_port: port {port} out of range 0..4");
+        let packed = self.0[port].load(Ordering::Acquire);
+        (
+            packed as u16,
+            (packed >> 16) as u8 as i8,
+            (packed >> 24) as u8 as i8,
+        )
+    }
+}
+
+/// 4-bit lock-free Rumble Pak motor state mask (bit `port` = motor active on
+/// port `port in 0..4`), published by `fn64-emu` and polled by the window
+/// thread's gamepad haptics driver.
+#[derive(Clone, Debug, Default)]
+pub struct RumbleLatch(Arc<AtomicU8>);
+
+impl RumbleLatch {
+    pub fn store_mask(&self, mask: u8) {
+        self.0.store(mask & 0x0F, Ordering::Release);
+    }
+
+    pub fn load_mask(&self) -> u8 {
+        self.0.load(Ordering::Acquire) & 0x0F
+    }
+}
+
+/// 4-bit lock-free controller port presence mask (bit `port` = port `port in
+/// 0..4` has a controller attached; bit 0 is always set for keyboard/P1),
+/// published by the window thread and applied to `PifModel` by `fn64-emu`.
+#[derive(Clone, Debug)]
+pub struct ControllerPortMask(Arc<AtomicU8>);
+
+impl Default for ControllerPortMask {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU8::new(0x01)))
+    }
+}
+
+impl ControllerPortMask {
+    pub fn store_mask(&self, mask: u8) {
+        self.0.store((mask & 0x0F) | 0x01, Ordering::Release);
+    }
+
+    pub fn load_mask(&self) -> u8 {
+        (self.0.load(Ordering::Acquire) & 0x0F) | 0x01
+    }
+}
+
+/// Apply changed controller port presence bits to `set_port`, capped to
+/// `port_count.clamp(1, 4)`. Only ports whose presence bit changed are updated
+/// so hot-plugging P2–P4 never clears an active Rumble Pak motor on another
+/// port (since `PifModel::set_port_state` de-energizes the modified port).
+pub fn sync_pif_ports(
+    prev_applied_mask: u8,
+    desired_mask: u8,
+    port_count: usize,
+    mut set_port: impl FnMut(usize, fn64_runtime::PortState),
+) -> u8 {
+    let cap = port_count.clamp(1, 4);
+    let cap_bits = ((1u8 << cap) - 1) & 0x0F;
+    let effective = (desired_mask | 0x01) & cap_bits;
+    if effective == prev_applied_mask {
+        return prev_applied_mask;
+    }
+    for port in 0..4 {
+        let bit = 1u8 << port;
+        let was_present = (prev_applied_mask & bit) != 0;
+        let now_present = (effective & bit) != 0;
+        if was_present != now_present {
+            let state = if now_present {
+                fn64_runtime::PortState::StandardControllerRumblePak
+            } else {
+                fn64_runtime::PortState::Absent
+            };
+            set_port(port, state);
+        }
+    }
+    effective
 }
 
 /// Single-slot latest-wins handoff.
@@ -140,6 +236,8 @@ pub struct EmulationEndpoint<R, F, C> {
     ready: Option<SyncSender<R>>,
     frames: Arc<FrameMailbox<F>>,
     pad: PadLatch,
+    port_mask: ControllerPortMask,
+    rumble: RumbleLatch,
     waker: Waker,
 }
 
@@ -183,6 +281,14 @@ impl<R, F, C> EmulationEndpoint<R, F, C> {
 
     pub fn pad(&self) -> PadLatch {
         self.pad.clone()
+    }
+
+    pub fn port_mask(&self) -> ControllerPortMask {
+        self.port_mask.clone()
+    }
+
+    pub fn rumble(&self) -> RumbleLatch {
+        self.rumble.clone()
     }
 
     pub fn try_command(&self) -> CommandPoll<C> {
@@ -316,6 +422,8 @@ pub struct EmulationSession<R, F, C, X> {
     ready: Receiver<R>,
     frames: Arc<FrameMailbox<F>>,
     pad: PadLatch,
+    port_mask: ControllerPortMask,
+    rumble: RumbleLatch,
     thread: JoinHandle<X>,
 }
 
@@ -337,11 +445,15 @@ where
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let frames = Arc::new(FrameMailbox::default());
         let pad = PadLatch::default();
+        let port_mask = ControllerPortMask::default();
+        let rumble = RumbleLatch::default();
         let endpoint = EmulationEndpoint {
             commands: command_rx,
             ready: Some(ready_tx),
             frames: Arc::clone(&frames),
             pad: pad.clone(),
+            port_mask: port_mask.clone(),
+            rumble: rumble.clone(),
             waker: Arc::clone(&waker),
         };
         let thread = std::thread::Builder::new()
@@ -363,6 +475,8 @@ where
             ready: ready_rx,
             frames,
             pad,
+            port_mask,
+            rumble,
             thread,
         })
     }
@@ -388,6 +502,14 @@ where
 
     pub fn pad(&self) -> &PadLatch {
         &self.pad
+    }
+
+    pub fn port_mask(&self) -> &ControllerPortMask {
+        &self.port_mask
+    }
+
+    pub fn rumble_mask(&self) -> u8 {
+        self.rumble.load_mask()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -884,5 +1006,57 @@ mod tests {
         assert!(session.wait_ready().is_none());
         assert!(session.join().is_err());
         assert_eq!(wakes.count(SessionEvent::Exited), 1);
+    }
+
+    #[test]
+    fn pad_latch_and_rumble_latch_isolate_all_four_ports() {
+        let pad = PadLatch::default();
+        pad.store_port(0, (0x8000, 80, -80));
+        pad.store_port(1, (0x4000, -68, 68));
+        pad.store_port(2, (0x1000, 12, -34));
+        pad.store_port(3, (0x0010, -1, 1));
+        assert_eq!(pad.load(), (0x8000, 80, -80));
+        assert_eq!(pad.load_port(1), (0x4000, -68, 68));
+        assert_eq!(pad.load_port(2), (0x1000, 12, -34));
+        assert_eq!(pad.load_port(3), (0x0010, -1, 1));
+
+        let rumble = RumbleLatch::default();
+        assert_eq!(rumble.load_mask(), 0);
+        rumble.store_mask(0b1111_0101);
+        assert_eq!(rumble.load_mask(), 0b0101);
+    }
+
+    #[test]
+    fn sync_pif_ports_attaches_rumble_pak_hotplugs_p2_to_p4_and_preserves_other_ports_rumble() {
+        use fn64_runtime::{PifModel, PortState};
+
+        let mut pif = PifModel::new();
+        assert_eq!(pif.port_state(0), PortState::StandardControllerNoPak);
+        assert_eq!(pif.port_state(1), PortState::Absent);
+
+        // Initial sync: P1 becomes StandardControllerRumblePak so Rumble Pak works immediately.
+        let mut applied = sync_pif_ports(0, 0b0001, 4, |p, s| pif.set_port_state(p, s));
+        assert_eq!(applied, 0b0001);
+        assert_eq!(pif.port_state(0), PortState::StandardControllerRumblePak);
+        assert_eq!(pif.port_state(1), PortState::Absent);
+        pif.set_rumble(0, true).expect("P1 has Rumble Pak");
+        assert!(pif.rumble_active(0));
+
+        // Hot-plug P2 + P4 (capped to 3 ports -> only P2 attaches, P4 stays Absent).
+        applied = sync_pif_ports(applied, 0b1011, 3, |p, s| pif.set_port_state(p, s));
+        assert_eq!(applied, 0b0011);
+        assert_eq!(pif.port_state(1), PortState::StandardControllerRumblePak);
+        assert_eq!(pif.port_state(3), PortState::Absent);
+        // P1's active rumble must survive P2 hot-plug untouched!
+        assert!(pif.rumble_active(0));
+        pif.set_rumble(1, true).expect("P2 has Rumble Pak");
+        assert!(pif.rumble_active(1));
+
+        // Unplug P2: P2 returns to Absent and its rumble de-energizes; P1 stays active.
+        applied = sync_pif_ports(applied, 0b0001, 3, |p, s| pif.set_port_state(p, s));
+        assert_eq!(applied, 0b0001);
+        assert_eq!(pif.port_state(1), PortState::Absent);
+        assert!(!pif.rumble_active(1));
+        assert!(pif.rumble_active(0));
     }
 }

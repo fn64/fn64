@@ -387,6 +387,14 @@ pub struct FileAudio {
     pub priority: Option<bool>,
     #[serde(default)]
     pub priority_join_budget_ms: Option<u32>,
+    #[serde(default)]
+    pub volume: Option<f32>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub mute_on_unfocus: Option<bool>,
+    #[serde(default)]
+    pub limiter: Option<bool>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -558,6 +566,20 @@ pub struct AudioKnobs {
     pub priority: bool,
     /// Compatibility knob; a value only prints that it is ignored.
     pub priority_join_budget_ms: Option<u32>,
+    /// Optional master volume (`0..=1000` permille) from `fn64.toml` `[audio]`.
+    pub volume_milli: Option<u16>,
+    /// Optional mute state from `fn64.toml` `[audio]`.
+    pub muted: Option<bool>,
+    /// Optional mute-on-unfocus setting from `fn64.toml` `[audio]`.
+    pub mute_on_unfocus: Option<bool>,
+    /// Optional soft peak compression setting from `fn64.toml` `[audio]`.
+    pub limiter: Option<bool>,
+}
+
+impl AudioKnobs {
+    pub fn volume(&self) -> Option<f32> {
+        self.volume_milli.map(|m| f32::from(m) / 1000.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -720,6 +742,10 @@ impl Default for Knobs {
                 enabled: true,
                 priority: true,
                 priority_join_budget_ms: None,
+                volume_milli: None,
+                muted: None,
+                mute_on_unfocus: None,
+                limiter: None,
             },
             video: VideoKnobs {
                 hud: None,
@@ -914,6 +940,15 @@ impl Knobs {
                 env_str("FN64_AUDIO_PRIORITY_JOIN_BUDGET_MS").and_then(|v| v.trim().parse().ok())
             })
             .or(default.audio.priority_join_budget_ms);
+
+        let audio_volume_milli = file.audio.volume.and_then(|v| {
+            if v.is_finite() {
+                Some((v.clamp(0.0, 1.0) * 1000.0).round() as u16)
+            } else {
+                eprintln!("[fn64-shell] ignoring non-finite [audio].volume ({v:?}) in fn64.toml");
+                None
+            }
+        });
 
         let cli_hud = if cli.hud {
             Some(true)
@@ -1163,6 +1198,10 @@ impl Knobs {
                 enabled: audio_enabled,
                 priority: audio_priority,
                 priority_join_budget_ms: audio_priority_join_budget_ms,
+                volume_milli: audio_volume_milli,
+                muted: file.audio.muted,
+                mute_on_unfocus: file.audio.mute_on_unfocus,
+                limiter: file.audio.limiter,
             },
             video: VideoKnobs {
                 hud,
@@ -1264,6 +1303,34 @@ impl Knobs {
             overrides
         } else {
             self.video_for_game(rom_sha256)
+        }
+    }
+
+    /// Session-only audio presentation overrides from an external `--config`
+    /// or shard-root `fn64.toml`. Returns `AudioOverrides::default()` when
+    /// `fn64.toml` was loaded from the user's own profile config directory
+    /// (already owned by `AudioConfig::load_in`).
+    pub fn session_audio_overrides(
+        &self,
+        profile_config_dir: Option<&Path>,
+    ) -> crate::audio_config::AudioOverrides {
+        let own_profile_toml = profile_config_dir
+            .map(|dir| dir.join("fn64.toml"))
+            .or_else(|| crate::video_config::VideoConfig::config_dir().map(|d| d.join("fn64.toml")));
+        let loaded_from_own_profile = match (&self.config_source_path, &own_profile_toml) {
+            (None, _) => true,
+            (Some(loaded), Some(own)) => loaded == own,
+            (Some(_), None) => false,
+        };
+        if loaded_from_own_profile {
+            crate::audio_config::AudioOverrides::default()
+        } else {
+            crate::audio_config::AudioOverrides {
+                volume: self.audio.volume(),
+                muted: self.audio.muted,
+                mute_on_unfocus: self.audio.mute_on_unfocus,
+                limiter: self.audio.limiter,
+            }
         }
     }
 
@@ -1372,6 +1439,18 @@ impl Knobs {
             None => {
                 out.push_str("# priority-join-budget-ms = 0   (ignored: no host join budget)\n")
             }
+        }
+        if let Some(milli) = self.audio.volume_milli {
+            out.push_str(&format!("volume = {:.3}\n", f64::from(milli) / 1000.0));
+        }
+        if let Some(muted) = self.audio.muted {
+            out.push_str(&format!("muted = {muted}\n"));
+        }
+        if let Some(mute_unfocused) = self.audio.mute_on_unfocus {
+            out.push_str(&format!("mute-on-unfocus = {mute_unfocused}\n"));
+        }
+        if let Some(limiter) = self.audio.limiter {
+            out.push_str(&format!("limiter = {limiter}\n"));
         }
 
         out.push_str("\n[video]\n");
@@ -2859,5 +2938,38 @@ mod tests {
             |_| None,
         );
         let _ = conflicting.boot.effective_cart_handle_vram(Some(&manifest));
+    }
+
+    #[test]
+    fn external_config_audio_keys_flow_into_session_overrides_and_print_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let external_path = tmp.path().join("external.toml");
+        let profile_dir = tmp.path().join("profile");
+        let file: FileConfig = toml::from_str(
+            "[audio]\nvolume = 0.35\nmuted = true\nmute-on-unfocus = true\nlimiter = true\n",
+        )
+        .expect("parse [audio]");
+        let mut knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        knobs.config_source_path = Some(external_path);
+
+        let printed = knobs.to_toml();
+        assert!(printed.contains("volume = 0.350"), "printed:\n{printed}");
+        assert!(printed.contains("muted = true"), "printed:\n{printed}");
+        assert!(printed.contains("mute-on-unfocus = true"), "printed:\n{printed}");
+        assert!(printed.contains("limiter = true"), "printed:\n{printed}");
+
+        let overrides = knobs.session_audio_overrides(Some(&profile_dir));
+        assert_eq!(overrides.volume, Some(0.35));
+        assert_eq!(overrides.muted, Some(true));
+        assert_eq!(overrides.mute_on_unfocus, Some(true));
+        assert_eq!(overrides.limiter, Some(true));
+
+        // When loaded from the user's own profile fn64.toml, session overrides stay empty
+        // so in-app edits in Settings persist cleanly instead of freezing.
+        knobs.config_source_path = Some(profile_dir.join("fn64.toml"));
+        assert_eq!(
+            knobs.session_audio_overrides(Some(&profile_dir)),
+            crate::audio_config::AudioOverrides::default()
+        );
     }
 }

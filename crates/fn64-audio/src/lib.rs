@@ -1794,6 +1794,170 @@ struct BuiltHostStream {
     error_flag: Arc<AtomicBool>,
 }
 
+/// Lock-free host-presentation audio controls applied strictly at the final
+/// cpal `f32` output boundary (zero guest AI timing or ring-buffer impact).
+///
+/// Shared between the UI/window thread (which adjusts volume, mute, focus-mute,
+/// and limiter toggles) and the realtime host audio callback (which reads
+/// atomics once per callback without locks or allocations).
+#[derive(Clone, Debug)]
+pub struct AudioPresentationControls {
+    inner: Arc<AudioPresentationControlsInner>,
+}
+
+#[derive(Debug)]
+struct AudioPresentationControlsInner {
+    volume_bits: std::sync::atomic::AtomicU32,
+    muted: AtomicBool,
+    unfocused_muted: AtomicBool,
+    limiter_enabled: AtomicBool,
+    last_applied_gain_bits: std::sync::atomic::AtomicU32,
+    device_recovery_count: AtomicU64,
+}
+
+impl Default for AudioPresentationControls {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Soft-knee dynamic limiter threshold: samples at or below `0.85` pass
+/// untouched; louder peaks smoothly compress toward `1.0` via `tanh` instead
+/// of hard-clipping.
+pub const AUDIO_LIMITER_KNEE: f32 = 0.85;
+
+/// Apply master volume, mute, and optional soft-knee dynamic limiting to one
+/// normalized host `f32` sample. Pure and deterministic.
+#[inline]
+pub fn apply_presentation_sample(
+    sample: f32,
+    volume: f32,
+    effectively_muted: bool,
+    limiter_enabled: bool,
+) -> f32 {
+    if effectively_muted || !sample.is_finite() {
+        return 0.0;
+    }
+    let scaled = sample * volume.clamp(0.0, 1.0);
+    if !limiter_enabled {
+        return scaled.clamp(-1.0, 1.0);
+    }
+    let abs = scaled.abs();
+    if abs <= AUDIO_LIMITER_KNEE {
+        return scaled;
+    }
+    let headroom = 1.0 - AUDIO_LIMITER_KNEE;
+    let limited = AUDIO_LIMITER_KNEE + headroom * ((abs - AUDIO_LIMITER_KNEE) / headroom).tanh();
+    limited.copysign(scaled).clamp(-1.0, 1.0)
+}
+
+impl AudioPresentationControls {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(AudioPresentationControlsInner {
+                volume_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
+                muted: AtomicBool::new(false),
+                unfocused_muted: AtomicBool::new(false),
+                limiter_enabled: AtomicBool::new(false),
+                last_applied_gain_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
+                device_recovery_count: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.inner.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        if !volume.is_finite() {
+            eprintln!("[fn64-audio] ignoring non-finite presentation volume {volume:?}");
+            return;
+        }
+        let clamped = volume.clamp(0.0, 1.0);
+        self.inner
+            .volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn muted(&self) -> bool {
+        self.inner.muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.inner.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn unfocused_muted(&self) -> bool {
+        self.inner.unfocused_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn set_unfocused_muted(&self, muted: bool) {
+        self.inner.unfocused_muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn limiter_enabled(&self) -> bool {
+        self.inner.limiter_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_limiter_enabled(&self, enabled: bool) {
+        self.inner.limiter_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn device_recovery_count(&self) -> u64 {
+        self.inner.device_recovery_count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_device_recovery(&self) {
+        self.inner
+            .device_recovery_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Transform one host output callback buffer in place. Zero allocations,
+    /// zero locks, safe on realtime audio threads. Applies a short linear gain
+    /// ramp across the callback buffer when volume or mute changes so slider
+    /// drags and mute toggles never zipper or click.
+    pub fn process_buffer_in_place(&self, samples: &mut [f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let effectively_muted = self.muted() || self.unfocused_muted();
+        let target_gain = if effectively_muted {
+            0.0
+        } else {
+            self.volume()
+        };
+        let prev_gain = f32::from_bits(self.inner.last_applied_gain_bits.load(Ordering::Relaxed));
+        let limiter_enabled = self.limiter_enabled();
+
+        let ramping = (target_gain - prev_gain).abs() > 1e-6;
+        if !ramping {
+            if target_gain == 0.0 {
+                samples.fill(0.0);
+                return;
+            }
+            if (target_gain - 1.0).abs() <= f32::EPSILON && !limiter_enabled {
+                return;
+            }
+            for sample in samples.iter_mut() {
+                *sample = apply_presentation_sample(*sample, target_gain, false, limiter_enabled);
+            }
+            return;
+        }
+
+        let denom = samples.len() as f32;
+        for (idx, sample) in samples.iter_mut().enumerate() {
+            let t = (idx + 1) as f32 / denom;
+            let gain = prev_gain + (target_gain - prev_gain) * t;
+            *sample = apply_presentation_sample(*sample, gain, false, limiter_enabled);
+        }
+        self.inner
+            .last_applied_gain_bits
+            .store(target_gain.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// A real `AudioBackend` backed by a live `cpal` output stream. Consumes
 /// interleaved i16 PCM (see `AudioBackend::queue_samples`) into a shared
 /// ring buffer; cpal's own audio callback (running on its own realtime
@@ -1851,6 +2015,7 @@ pub struct CpalBackend {
     host_execution_probe: Option<HostExecutionProbe>,
     buffer_probe: Option<AudioBufferProbe>,
     device_recovery: DeviceLossRecovery,
+    output_controls: AudioPresentationControls,
     #[cfg(test)]
     scripted_streams: Option<ScriptedStreamFactory>,
 }
@@ -1896,9 +2061,16 @@ impl CpalBackend {
             host_execution_probe: None,
             buffer_probe: None,
             device_recovery: DeviceLossRecovery::new(DEVICE_RECOVERY_COOLDOWN),
+            output_controls: AudioPresentationControls::new(),
             #[cfg(test)]
             scripted_streams: None,
         }
+    }
+
+    /// Clone a handle to this backend's lock-free host presentation controls
+    /// (master volume, mute, mute-on-unfocus, dynamic limiter, and recovery count).
+    pub fn presentation_controls(&self) -> AudioPresentationControls {
+        self.output_controls.clone()
     }
 
     /// Rebind a failed host stream to the current default output device once
@@ -1913,11 +2085,14 @@ impl CpalBackend {
             return;
         };
         match self.recover_stream(&config) {
-            Ok(()) => eprintln!(
-                "fn64-audio: host output stream RECOVERED on the current default device \
-                 ({} Hz stream; queued host audio was lost with the old device)",
-                self.stream_rate_hz.map_or(0, HostSampleRateHz::get)
-            ),
+            Ok(()) => {
+                self.output_controls.record_device_recovery();
+                eprintln!(
+                    "fn64-audio: host output stream RECOVERED on the current default device \
+                     ({} Hz stream; queued host audio was lost with the old device)",
+                    self.stream_rate_hz.map_or(0, HostSampleRateHz::get)
+                );
+            }
             Err(error) => {
                 self.device_recovery
                     .attempt_failed(std::time::Instant::now().max(now));
@@ -2539,6 +2714,7 @@ impl CpalBackend {
             let error_flag = Arc::clone(&stream_error_flag);
             let host_execution_probe = self.host_execution_probe.clone();
             let buffer_probe = self.buffer_probe.clone();
+            let output_controls = self.output_controls.clone();
             let mut last_pull = None;
             device
                 .build_output_stream(
@@ -2598,6 +2774,7 @@ impl CpalBackend {
                         // neither side owns a mutex whose transient contention
                         // could be rendered as a full callback of silence.
                         let outcome = callback_ring.drain_into_f32(data);
+                        output_controls.process_buffer_in_place(data);
                         if let Some(probe) = host_execution_probe.as_ref() {
                             probe.record_underrun(now, outcome, host_phase);
                         }
@@ -4813,6 +4990,79 @@ mod tests {
             let mut recovery = DeviceLossRecovery::new(COOLDOWN);
             recovery.stream_error_flag.store(true, Ordering::Release);
             assert_eq!(recovery.begin_attempt(Instant::now()), None);
+        }
+
+        #[test]
+        fn successful_device_recovery_increments_presentation_recovery_count() {
+            let (mut backend, _script) = scripted_backend();
+            let controls = backend.presentation_controls();
+            assert_eq!(controls.device_recovery_count(), 0);
+            fail_current_stream(&backend);
+            backend.poll_device_recovery_at(Instant::now());
+            assert_eq!(controls.device_recovery_count(), 1);
+        }
+
+        #[test]
+        fn presentation_controls_apply_volume_mute_unfocus_and_soft_limiter() {
+            let controls = AudioPresentationControls::new();
+            assert_eq!(controls.volume(), 1.0);
+            assert!(!controls.muted());
+            assert!(
+                !controls.limiter_enabled(),
+                "soft peak compression defaults off for unmodified output"
+            );
+
+            // Default unity + limiter off is bit-exact identity.
+            let mut unity = [0.5_f32, -0.95, 0.99];
+            controls.process_buffer_in_place(&mut unity);
+            assert_eq!(unity, [0.5_f32, -0.95, 0.99]);
+
+            // Non-finite volume is rejected without resetting to full volume.
+            controls.set_volume(0.5);
+            controls.set_volume(f32::NAN);
+            assert!((controls.volume() - 0.5).abs() < 1e-6);
+
+            // First buffer ramps smoothly from 1.0 -> 0.5; second buffer is steady 0.5.
+            let mut ramp_buf = [1.0_f32, 1.0, 1.0, 1.0];
+            controls.process_buffer_in_place(&mut ramp_buf);
+            assert!(ramp_buf[0] > ramp_buf[3] && (ramp_buf[3] - 0.5).abs() < 1e-5);
+            let mut steady = [0.6_f32, -0.4, 0.0, 1.0];
+            controls.process_buffer_in_place(&mut steady);
+            assert!((steady[0] - 0.3).abs() < 1e-6);
+            assert!((steady[1] + 0.2).abs() < 1e-6);
+            assert_eq!(steady[2], 0.0);
+            assert!((steady[3] - 0.5).abs() < 1e-6);
+
+            // Opt-in soft compression bends peaks above 0.85 while leaving <= 0.85 linear.
+            controls.set_volume(1.0);
+            controls.set_limiter_enabled(true);
+            let mut settle = [0.0_f32; 2];
+            controls.process_buffer_in_place(&mut settle);
+            let mut loud = [0.95_f32, -0.99, 0.85];
+            controls.process_buffer_in_place(&mut loud);
+            assert!(loud[0] > AUDIO_LIMITER_KNEE && loud[0] < 0.95);
+            assert!(loud[1] < -AUDIO_LIMITER_KNEE && loud[1] > -0.99);
+            assert!((loud[2] - 0.85).abs() < 1e-6);
+
+            // Mute and unfocused-mute ramp to silence and produce exact silence steady-state.
+            controls.set_muted(true);
+            let mut m_ramp = [0.5_f32, 0.5];
+            controls.process_buffer_in_place(&mut m_ramp);
+            assert!(m_ramp[1].abs() < 1e-6);
+            let mut m = [0.5_f32, -0.5];
+            controls.process_buffer_in_place(&mut m);
+            assert_eq!(m, [0.0, 0.0]);
+            controls.set_muted(false);
+
+            controls.set_unfocused_muted(true);
+            let mut u_ramp = [0.5_f32, 0.5];
+            controls.process_buffer_in_place(&mut u_ramp);
+            let mut u = [0.5_f32, -0.5];
+            controls.process_buffer_in_place(&mut u);
+            assert_eq!(u, [0.0, 0.0]);
+
+            // Non-finite sample zeroes cleanly.
+            assert_eq!(apply_presentation_sample(f32::NAN, 1.0, false, true), 0.0);
         }
     }
 }

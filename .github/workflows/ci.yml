@@ -172,6 +172,9 @@ jobs:
       # is the behavior a local run without FN64_SHARD_ROOT now gets.
       - run: python3 scripts/check-reference-frame-digests.py --self-test
       - run: python3 scripts/check-reference-frame-digests.py --allow-missing
+      # Clean-IP bundle scanner & cross-platform standalone packager self-tests.
+      - run: python3 scripts/clean-ip-bundle-audit.py --self-test
+      - run: python3 scripts/fn64-pack.py --self-test
       # Mechanizes deny.toml's license/advisory policy (task 1.5).
       # `cargo deny check` is green: crossbeam-epoch bumped to 0.9.21
       # (clears RUSTSEC-2026-0204), RUSTSEC-2026-0194/-0195 (quick-xml,
@@ -181,3 +184,28 @@ jobs:
       # added to the license allow list (all three permissive) -- see the
       # batch-A report's fix-round entry for the full review record.
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  desktop-platforms:
+    name: desktop build & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: v1-desktop-${{ matrix.os }}
+      - uses: taiki-e/install-action@nextest
+      - run: cargo nextest run -p fn64-ui
+      - run: cargo nextest run -p fn64-ui --no-default-features
+      - run: cargo nextest run -p fn64-rom-intake
+      - run: cargo nextest run -p fn64-audio -E 'test(device_loss_recovery) | test(presentation_controls)'
+      - run: cargo nextest run -p fn64-shell -E 'not test(live_clock_anchor_brackets_instant_and_passes_its_rate_check)'

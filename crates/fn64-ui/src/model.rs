@@ -272,11 +272,58 @@ impl Default for VideoSnapshot<'_> {
     }
 }
 
+/// Edge-triggered gamepad UI navigation events (keyboard/mouse-free overlay control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GamepadNavEvent {
+    /// Hold Start+Select chord: opens or closes the settings overlay.
+    ToggleOverlay,
+    /// Move focus to the previous focusable control (`Shift+Tab`).
+    Up,
+    /// Move focus to the next focusable control (`Tab`).
+    Down,
+    /// Decrease focused slider or step left (`ArrowLeft`).
+    Left,
+    /// Increase focused slider or step right (`ArrowRight`).
+    Right,
+    /// Activate focused button/checkbox/choice (`Space` / `Enter`).
+    Activate,
+    /// Cancel rebind capture or close overlay (`B`).
+    Back,
+    /// Switch to the previous settings tab (`L1` / `LB`).
+    PrevTab,
+    /// Switch to the next settings tab (`R1` / `RB`).
+    NextTab,
+}
+
+/// Immutable host audio presentation state shown in the Audio settings tab.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioSnapshot {
+    pub master_volume: f32,
+    pub muted: bool,
+    pub mute_on_unfocus: bool,
+    pub limiter_enabled: bool,
+    /// Count of successful automatic host audio device-loss recoveries.
+    pub device_recovery_count: u64,
+}
+
+impl Default for AudioSnapshot {
+    fn default() -> Self {
+        Self {
+            master_volume: 1.0,
+            muted: false,
+            mute_on_unfocus: false,
+            limiter_enabled: false,
+            device_recovery_count: 0,
+        }
+    }
+}
+
 /// Read-only snapshot handed to [`crate::Overlay::run_frame`] each frame.
 #[derive(Debug, Clone, Default)]
 pub struct UiSnapshot<'a> {
     pub input: InputSnapshot<'a>,
     pub video: VideoSnapshot<'a>,
+    pub audio: AudioSnapshot,
     pub hud: Option<&'a HudReadout>,
     /// Declarative title-owned settings rendered generically in the Video tab.
     pub title_settings: &'a [crate::settings::TitleSettingEntry<'a>],
@@ -313,6 +360,15 @@ pub enum UiCommand {
     SetDisplayFilter(DisplayFilter),
     SetOverscan(u32),
     SetZoomFill(bool),
+    /// Update host presentation master volume (`0.0..=1.0`); `commit` marks
+    /// auto-save when drag ends or value steps cleanly.
+    SetMasterVolume {
+        volume: f32,
+        commit: bool,
+    },
+    SetMuted(bool),
+    SetMuteOnUnfocus(bool),
+    SetAudioLimiter(bool),
     /// Update one declarative title setting declared via [`crate::SettingDecl`].
     SetTitleSetting {
         key: String,

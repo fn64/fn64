@@ -5,9 +5,10 @@
 //! `Heading = 22 pt`) while keeping all mutations behind typed [`UiCommand`]s.
 
 use crate::model::{
-    apply_deadzone_f, AntiAliasing, BindTarget, CameraAspect, Capture, CaptureResolution,
-    DisplayFilter, HudReadout, InputSnapshot, N64Button, RenderResolution, SpriteFilter, StickDir,
-    Tab, UiCommand, UiSnapshot, UpscaleStyle, VideoSnapshot,
+    apply_deadzone_f, AntiAliasing, AudioSnapshot, BindTarget, CameraAspect, Capture,
+    CaptureResolution, DisplayFilter, GamepadNavEvent, HudReadout, InputSnapshot, N64Button,
+    RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle,
+    VideoSnapshot,
 };
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
@@ -206,6 +207,90 @@ impl Overlay {
         self.capture = None;
     }
 
+    /// Drive the overlay 100% from gamepad navigation events (no mouse or
+    /// keyboard required). Returns `true` when the overlay state or event queue
+    /// changed and a redraw is needed.
+    pub fn handle_gamepad_nav(&mut self, event: GamepadNavEvent) -> bool {
+        match event {
+            GamepadNavEvent::ToggleOverlay => {
+                if self.capture.is_some() {
+                    return false;
+                }
+                if self.open {
+                    self.close();
+                } else {
+                    self.open = true;
+                }
+                true
+            }
+            GamepadNavEvent::PrevTab if self.open && self.capture.is_none() => {
+                self.tab = match self.tab {
+                    Tab::Input => Tab::Audio,
+                    Tab::Video => Tab::Input,
+                    Tab::Audio => Tab::Video,
+                };
+                self.reset_armed = false;
+                true
+            }
+            GamepadNavEvent::NextTab if self.open && self.capture.is_none() => {
+                self.tab = match self.tab {
+                    Tab::Input => Tab::Video,
+                    Tab::Video => Tab::Audio,
+                    Tab::Audio => Tab::Input,
+                };
+                self.reset_armed = false;
+                true
+            }
+            GamepadNavEvent::Back if self.open => {
+                if self.capture.take().is_some() {
+                    return true;
+                }
+                self.close();
+                true
+            }
+            GamepadNavEvent::Up if self.open && self.capture.is_none() => {
+                self.push_nav_key(egui::Key::Tab, egui::Modifiers::SHIFT);
+                true
+            }
+            GamepadNavEvent::Down if self.open && self.capture.is_none() => {
+                self.push_nav_key(egui::Key::Tab, egui::Modifiers::NONE);
+                true
+            }
+            GamepadNavEvent::Left if self.open && self.capture.is_none() => {
+                self.push_nav_key(egui::Key::ArrowLeft, egui::Modifiers::NONE);
+                true
+            }
+            GamepadNavEvent::Right if self.open && self.capture.is_none() => {
+                self.push_nav_key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+                true
+            }
+            GamepadNavEvent::Activate if self.open && self.capture.is_none() => {
+                // `Space` activates buttons, checkboxes, and selectable labels in
+                // egui without opening numeric DragValue text boxes into text-edit mode.
+                self.push_nav_key(egui::Key::Space, egui::Modifiers::NONE);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn push_nav_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        self.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        });
+        self.events.push(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers,
+        });
+    }
+
     /// Queue a raw `egui::Event` directly (used by non-winit hosts and tests).
     pub fn push_event(&mut self, event: egui::Event) {
         self.events.push(event);
@@ -312,6 +397,7 @@ impl Overlay {
                     ctx,
                     &snapshot.input,
                     &snapshot.video,
+                    &snapshot.audio,
                     snapshot.title_settings,
                     snapshot.restart_pending,
                     &mut tab,
@@ -536,6 +622,7 @@ fn draw_ui(
     ctx: &egui::Context,
     input: &InputSnapshot<'_>,
     video: &VideoSnapshot<'_>,
+    audio: &AudioSnapshot,
     title_settings: &[crate::settings::TitleSettingEntry<'_>],
     restart_pending: bool,
     tab: &mut Tab,
@@ -612,7 +699,7 @@ fn draw_ui(
                             draw_video_tab(ui, video, title_settings, commands);
                         });
                 }
-                Tab::Audio => draw_audio_tab(ui),
+                Tab::Audio => draw_audio_tab(ui, audio, commands),
             }
 
             ui.add_space(6.0);
@@ -1002,10 +1089,60 @@ fn draw_title_settings(
     }
 }
 
-fn draw_audio_tab(ui: &mut egui::Ui) {
+fn draw_audio_tab(ui: &mut egui::Ui, audio: &AudioSnapshot, commands: &mut Vec<UiCommand>) {
     ui.label(RichText::new("AUDIO").color(MUTED).small().strong());
     ui.add_space(4.0);
-    ui.label(RichText::new("No audio settings yet.").color(MUTED));
+
+    let mut volume_pct = (audio.master_volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+    ui.horizontal(|ui| {
+        ui.label("Master volume");
+        let resp = ui.add(egui::Slider::new(&mut volume_pct, 0..=100).suffix("%"));
+        if resp.changed() || resp.drag_stopped() {
+            let volume = (volume_pct as f32 / 100.0).clamp(0.0, 1.0);
+            let commit = resp.drag_stopped() || (resp.changed() && !resp.dragged());
+            commands.push(UiCommand::SetMasterVolume { volume, commit });
+        }
+    });
+
+    let mut muted = audio.muted;
+    if ui.checkbox(&mut muted, "Mute audio").changed() {
+        commands.push(UiCommand::SetMuted(muted));
+    }
+
+    let mut mute_unfocused = audio.mute_on_unfocus;
+    if ui
+        .checkbox(&mut mute_unfocused, "Mute when window is unfocused")
+        .changed()
+    {
+        commands.push(UiCommand::SetMuteOnUnfocus(mute_unfocused));
+    }
+
+    let mut limiter = audio.limiter_enabled;
+    if ui
+        .checkbox(&mut limiter, "Soft peak compression (0.85 knee)")
+        .on_hover_text(
+            "Gently compresses peaks above -1.4 dBFS for quieter listening; off by default for unmodified output.",
+        )
+        .changed()
+    {
+        commands.push(UiCommand::SetAudioLimiter(limiter));
+    }
+
+    ui.add_space(6.0);
+    let recovery_line = if audio.device_recovery_count == 0 {
+        "Output device auto-recovery: active (0 recoveries)".to_owned()
+    } else {
+        format!(
+            "Output device auto-recovery: active (recovered {}×)",
+            audio.device_recovery_count
+        )
+    };
+    ui.label(RichText::new(recovery_line).color(MUTED).small());
+    ui.label(
+        RichText::new("Host presentation only — guest audio timing is unaffected.")
+            .color(MUTED)
+            .small(),
+    );
 }
 
 fn bindings_grid(ui: &mut egui::Ui, input: &InputSnapshot<'_>, capture: &mut Option<Capture>) {
@@ -1264,6 +1401,7 @@ mod tests {
             hud: Some(&readout),
             title_settings: &[],
             restart_pending: false,
+            audio: AudioSnapshot::default(),
         };
         let mut first = overlay.run_frame((640, 480), 1.0, &snapshot);
         first.full_output.textures_delta.clear();
@@ -1319,6 +1457,7 @@ mod tests {
                     hud: None,
                     title_settings: &[],
                     restart_pending: false,
+                    audio: AudioSnapshot::default(),
                 };
                 let mut frame = overlay.run_frame((640, 480), 1.0, &snapshot);
                 frame.full_output.textures_delta.clear();
@@ -1495,5 +1634,57 @@ mod tests {
         let mut after = overlay.run_frame((640, 640), 1.0, &snapshot);
         after.full_output.textures_delta.clear();
         assert_eq!(after.commands, vec![UiCommand::RestartNow]);
+    }
+
+    #[test]
+    fn gamepad_nav_opens_switches_tabs_toggles_audio_mute_and_closes_without_mouse_or_keyboard() {
+        let mut overlay = Overlay::new();
+        assert!(!overlay.open);
+
+        // Start+Select chord opens settings.
+        assert!(overlay.handle_gamepad_nav(GamepadNavEvent::ToggleOverlay));
+        assert!(overlay.open);
+        assert_eq!(overlay.tab(), Tab::Input);
+
+        // NextTab cycles Input -> Video -> Audio.
+        assert!(overlay.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(overlay.tab(), Tab::Video);
+        assert!(overlay.handle_gamepad_nav(GamepadNavEvent::NextTab));
+        assert_eq!(overlay.tab(), Tab::Audio);
+
+        let snapshot = UiSnapshot::default();
+        let step = |ov: &mut Overlay| {
+            let mut frame = ov.run_frame((640, 640), 1.0, &snapshot);
+            frame.full_output.textures_delta.clear();
+            frame.commands
+        };
+        let _ = step(&mut overlay);
+
+        // Step focus with D-pad Down through the Audio tab controls (skipping
+        // the first 3 top tab-bar buttons) and verify A toggles Mute without
+        // touching mouse or keyboard.
+        let mut got_mute = false;
+        for step_idx in 0..12 {
+            overlay.handle_gamepad_nav(GamepadNavEvent::Down);
+            let _ = step(&mut overlay);
+            // Skip the 3 tab bar buttons so we stay on the Audio tab.
+            if step_idx < 3 {
+                continue;
+            }
+            overlay.handle_gamepad_nav(GamepadNavEvent::Activate);
+            let cmds = step(&mut overlay);
+            if cmds.contains(&UiCommand::SetMuted(true)) {
+                got_mute = true;
+                break;
+            }
+        }
+        assert!(
+            got_mute,
+            "gamepad-only navigation must reach and toggle Audio tab Mute checkbox"
+        );
+
+        // B closes the overlay.
+        assert!(overlay.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert!(!overlay.open);
     }
 }

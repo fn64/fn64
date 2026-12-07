@@ -105,6 +105,7 @@ struct Demo {
     config: InputConfig,
     /// Standalone settings load the saved preferences. Demo preferences are transient.
     video: crate::video_config::VideoConfig,
+    audio: crate::audio_config::AudioConfig,
     /// The overlay's rebind UI reads live pad state; empty without a
     /// controller, which is a valid state rather than a special demo case.
     gamepads: Gamepads,
@@ -259,6 +260,9 @@ impl ApplicationHandler for Demo {
                         window,
                         &mut self.config,
                         &mut self.video,
+                        &mut self.audio,
+                        None,
+                        true,
                         &self.gamepads,
                         // The demo drives a synthetic field with no render
                         // backend and no pump, so it has no stack to report
@@ -319,10 +323,20 @@ impl ApplicationHandler for Demo {
         // Drain the press and feed an armed pad capture, as the game path
         // does. Polling without draining leaves pad rebinding permanently
         // inert while the UI says it is listening.
+        let pad_capture_active =
+            matches!(self.overlay.capture, Some(crate::overlay::Capture::Pad(_)));
         let pad_press = self.gamepads.take_pressed();
-        if matches!(self.overlay.capture, Some(crate::overlay::Capture::Pad(_))) {
+        if pad_capture_active {
             if let Some(button) = pad_press {
                 self.overlay.apply_pad_capture(&mut self.config, button);
+            }
+            let _ = self.gamepads.poll_ui_nav(std::time::Instant::now(), false);
+        } else {
+            for ev in self
+                .gamepads
+                .poll_ui_nav(std::time::Instant::now(), self.overlay.open)
+            {
+                let _ = self.overlay.handle_gamepad_nav(ev);
             }
         }
         if let Some(window) = self.window.as_ref() {
@@ -399,6 +413,17 @@ pub fn run(knobs: &crate::cli::Knobs) {
                 zoom_fill,
                 persist: false,
                 ..crate::video_config::VideoConfig::default()
+            }
+        },
+        audio: if knobs.settings {
+            let profile = knobs.profile_paths();
+            crate::audio_config::AudioConfig::load_in(
+                profile.is_isolated().then(|| profile.config_dir()).flatten(),
+            )
+        } else {
+            crate::audio_config::AudioConfig {
+                persist: false,
+                ..crate::audio_config::AudioConfig::default()
             }
         },
         gamepads: Gamepads::new(),
