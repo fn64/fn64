@@ -1,6 +1,6 @@
 use fn64_render_ir::PhysicalMemoryLayout;
 
-use super::super::texrect::{TexrectBlendRegisters, TexrectShading};
+use super::super::fragment::{TexrectBlendRegisters, TexrectShading};
 use super::super::{
     ColorTargetExtent, ColorTargetFormat, ColorTargetKey, ColorTargetRegistry, TargetError,
 };

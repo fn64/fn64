@@ -65,7 +65,7 @@
 
 use crate::state::{CycleType, FillColor, OtherMode};
 
-use super::texrect::{
+use super::fragment::{
     admitted_cycle_evaluation, blend_and_write_pixel, combine_one_texel, require_blendable_mode,
     TexrectBlendRegisters, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
 };

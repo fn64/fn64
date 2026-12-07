@@ -28,7 +28,7 @@
 
 use std::sync::OnceLock;
 
-use super::super::texrect::{
+use super::super::fragment::{
     blend_and_write_pixel, blend_and_write_pixel_with_coverage, TexrectExecutionError,
     TexrectFragmentStages,
 };

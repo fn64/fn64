@@ -104,15 +104,15 @@
 //!   instead would decline the power-on default `MagicSquare` that this
 //!   crate's own fixtures latch. Named frontier, unchanged behaviour.
 //! - **The `Noise` dither modes run at a proven endpoint, not a guessed
-//!   sample.** See [`NOISE_DITHER_THRESHOLD`]: over all 256 inputs the
+//!   sample.** See `targets::fragment::stages::NOISE_DITHER_THRESHOLD`: over all 256 inputs the
 //!   mode's output set is exactly `{floor, floor + 1}` in the five-bit
 //!   channel, and the maximum threshold selects `floor`. This crate has
 //!   no authority for the RDP's random sequence and does not invent one.
 //! - **`alphaCompareValue` is still discarded, and now for a different,
-//!   narrower reason.** [`run_one_cycle`]'s second return is the
+//!   narrower reason.** `combiner::run_one_cycle`'s second return is the
 //!   *combiner's* alpha output; the gate this executor runs takes its
 //!   comparand from the post-coverage fragment alpha, which is that value
-//!   after [`apply_coverage_alpha`] may have replaced it under
+//!   after `coverage::apply_coverage_alpha` may have replaced it under
 //!   `ALPHA_CVG_SEL` (`raster/draw.rs:243-263` applies coverage-alpha
 //!   before comparing). Reading the pre-coverage out-parameter would
 //!   bypass that. The value reaches the gate through `combined[3]`
@@ -208,88 +208,46 @@
 //! true before that fix and is no longer, so the odd-row-parity frontier it
 //! named is closed rather than open.
 
-use crate::alpha_compare::{alpha_compare_value, apply_alpha_dither, AlphaCompareNoise};
-use crate::blend::{
-    blend_fragment, BlendFramebufferSample, BlendImageReadError, BlendModeState, BlendedFragment,
-};
-use crate::combiner::{
-    combiner_inputs_from_fragment_registers, run_one_cycle, run_two_cycle, AlphaInput,
-    AlphaInputSlot, ColorInput, ColorInputSlot, CombineParams, CombinerInputs,
-    PreparedTwoCycleCombiner,
-};
-use crate::coverage::{apply_coverage_alpha, coverage_result, Coverage, CoverageModeBits};
-use crate::state::{AlphaCompare, AlphaDither, Color4, PrimColor, RgbDither};
+use crate::combiner::CombineParams;
 use crate::targets::oracle::DeviceColorBytes;
 use crate::targets::{
-    CandidateColorTarget, ColorTargetFormat, ColorTargetKey, CompletedColorTargetWrite,
-    TargetError, TargetRectangle,
+    CandidateColorTarget, ColorTargetFormat, CompletedColorTargetWrite, TargetError,
+    TargetRectangle,
 };
 use crate::tmem::{
     PhysicalTexelReadError, PointSampleCoordinates, PointSampleError, PointSampleRequest,
-    PreparedTextureSampler, TextureCoordinateS10_5, TextureSampleError, TileAddressMode,
-    TileCoordinate, TileDescriptor, TileSize, TmemFirstRowParity, TmemWordAddress,
+    PreparedTextureSampler, TextureCoordinateS10_5, TileAddressMode, TmemFirstRowParity,
 };
-use crate::{CycleType, ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
+use crate::{ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
 
+use super::fragment::{
+    admitted_cycle_evaluation, blend_and_write_pixel, combine_one_texel, require_blendable_mode,
+    TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,
+    TexrectShading, TexrectTileBinding,
+};
 use fn64_render::RectViewportPixels;
 #[cfg(test)]
-use std::borrow::Cow;
+use {
+    super::fragment::CombinerProgramCycles,
+    crate::combiner::{AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot},
+    crate::state::{Color4, PrimColor},
+    crate::targets::ColorTargetKey,
+    crate::CycleType,
+    std::borrow::Cow,
+};
 
-mod combine;
-mod errors;
 mod execute;
-mod fragment;
 mod geometry;
-mod shading;
+mod rank_one;
 
-pub use combine::TexrectBlendRegisters;
-pub use errors::TexrectExecutionError;
 #[cfg(test)]
 pub(crate) use execute::execute_texture_rectangle;
 pub(crate) use execute::execute_texture_rectangle_owned;
 pub use geometry::{RdpScissorRect, TexrectAxis, TexrectDraw};
-pub use shading::{CombinerProgramCycles, TexrectShading, TexrectTileBinding};
-
-pub(in crate::targets) use combine::{
-    admitted_cycle_evaluation, combine_one_texel, combine_one_texel_prepared_two_cycle,
-    TexrectCombinerEvaluation,
-};
-pub(in crate::targets) use fragment::{
-    blend_and_write_pixel, blend_and_write_pixel_with_coverage, require_blendable_mode,
-    TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
-};
 
 #[cfg(test)]
 #[path = "texrect/tests/one_cycle.rs"]
 mod one_cycle_tests;
-
-/// The blender stage this executor runs, checked against hand-derived
-/// arithmetic rather than against either implementation's output.
-///
-/// Every expectation here is derived from WM2000's frame-0 packet's own
-/// latched words and the public `GBL_c1` formula, computed independently in
-/// the test body from those words -- never captured from a run. The
-/// measured whole-image consequence lives in `fn64-abi`'s
-/// `wm2000_frame_zero_*` comparison against `fn64-render-reference`; these
-/// pin the arithmetic that produces it.
-#[cfg(test)]
-#[path = "texrect/tests/blend_stage.rs"]
-mod blend_stage_tests;
-
-/// The three post-combiner stages this card wired into the executor
-/// alongside the blender: coverage, alpha compare and alpha dither.
-///
-/// **None of these is validated by the WM2000 oracle comparison, and that
-/// is stated rather than implied.** All four captured entries latch
-/// `alpha_compare = G_AC_NONE`, `CVG_X_ALPHA` and `ALPHA_CVG_SEL` clear,
-/// and `alpha_dither = Noise` -- so the comparison would not detect a
-/// defect in the alpha-compare gate or in the coverage-alpha interaction
-/// at all, and detects the dither stage only as the endpoint it already
-/// produced. Every expectation below is therefore hand-derived twice and
-/// reconciled, because no differential covers it.
-#[cfg(test)]
-#[path = "texrect/tests/fragment_stage.rs"]
-mod fragment_stage_tests;
 
 /// Coverage for [`TexrectDraw::try_from_viewport_and_texcoords`]'s four
 /// construction refusals.

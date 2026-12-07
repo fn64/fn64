@@ -35,7 +35,7 @@
 //! hidden coverage; `tests/closed_programs.rs` checks the combiners and the
 //! weighted terminal against the generic stages directly.
 
-use super::super::texrect::{TexrectCombinerEvaluation, TexrectShading, NOISE_DITHER_THRESHOLD};
+use super::super::fragment::{TexrectCombinerEvaluation, TexrectShading, NOISE_DITHER_THRESHOLD};
 use super::super::ColorTargetFormat;
 use super::{combine_fog_lerp_parts, write_source_over_weighted_rgba16};
 use crate::blend::{BlendAlphaInput, BlendBInput, BlendColorInput, ResolvedBlendCycle};

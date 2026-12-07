@@ -1,4 +1,4 @@
-use super::fragment::TexrectNoiseStage;
+use super::stages::TexrectNoiseStage;
 use super::*;
 
 /// Why an admitted `TextureRectangle` could not be executed against a color

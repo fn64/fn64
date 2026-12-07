@@ -1,5 +1,5 @@
 use super::geometry::clip_texrect_extent;
-use super::shading::RankOneCi4Rgba16;
+use super::rank_one::RankOneCi4Rgba16;
 use super::*;
 
 /// Executes one admitted `TextureRectangle` against `candidate`, sampling

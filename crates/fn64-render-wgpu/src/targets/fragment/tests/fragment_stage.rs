@@ -1,4 +1,4 @@
-use super::fragment::{
+use super::stages::{
     alpha_compare_texrect_fragment, blend_texrect_fragment, write_pixel, TexrectNoiseStage,
     NOISE_DITHER_THRESHOLD,
 };

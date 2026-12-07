@@ -7,7 +7,7 @@
 use super::super::closed_programs::ClosedCombiner;
 use super::*;
 use crate::combiner::PreparedTwoCycleCombiner;
-use crate::targets::texrect::{
+use crate::targets::fragment::{
     blend_and_write_pixel, blend_and_write_pixel_with_coverage, combine_one_texel,
     combine_one_texel_prepared_two_cycle, TexrectFragmentStages,
 };

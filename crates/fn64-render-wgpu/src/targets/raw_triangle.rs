@@ -73,7 +73,7 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use super::texrect::{
+use super::fragment::{
     admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage,
     combine_one_texel, combine_one_texel_prepared_two_cycle, require_blendable_mode,
     TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,

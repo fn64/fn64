@@ -23,6 +23,7 @@ use crate::{ColorImage, ImageFormat, PixelSize};
 
 mod compute_batch;
 mod fill;
+mod fragment;
 mod hidden_coverage;
 mod oracle;
 mod raw_triangle;
@@ -45,6 +46,10 @@ pub(crate) use fill::decode_fill_cycle_pixel;
 #[cfg(test)]
 pub(crate) use fill::execute_fill_rectangle;
 pub(crate) use fill::{execute_combined_fill_rectangle_owned, execute_fill_rectangle_owned};
+pub use fragment::{
+    CombinerProgramCycles, TexrectBlendRegisters, TexrectExecutionError, TexrectShading,
+    TexrectTileBinding,
+};
 pub(crate) use hidden_coverage::{
     ColorCoverageState, HiddenCoveragePublication, RdramHiddenCoverage,
 };
@@ -54,10 +59,7 @@ pub use oracle::{DeviceColorBytes, Rgba8};
 pub(crate) use raw_triangle::execute_raw_triangle_with_coverage;
 pub use raw_triangle::{execute_raw_triangle, DepthCell, RawTriangleDepth, RawTriangleTexture};
 pub(crate) use texrect::execute_texture_rectangle_owned;
-pub use texrect::{
-    CombinerProgramCycles, RdpScissorRect, TexrectBlendRegisters, TexrectDraw,
-    TexrectExecutionError, TexrectShading, TexrectTileBinding,
-};
+pub use texrect::{RdpScissorRect, TexrectDraw};
 pub(crate) use triangle_pipeline::{
     admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch, GeometrySpanSeed,
     ResolvedFragmentBlendParams,
