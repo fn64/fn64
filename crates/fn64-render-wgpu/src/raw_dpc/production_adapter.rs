@@ -15,6 +15,8 @@
 //! `TextureRectangle` arm). `NoOp` is admitted and discarded: it carries no
 //! resource identity or state delta, so it is pushed nowhere and simply
 //! skipped.
+//! `SetConvert`, `SetKeyR`, and `SetKeyGB` are carried in the decoder's
+//! durable state delta. They have no resource accesses or raster consumer.
 //!
 //! `FillRectangle` is admitted too, as the one command here that declares
 //! guest-visible `RenderTarget` write accesses -- N of them, one per row for
@@ -47,7 +49,7 @@ use super::PlanningDecodedRawDpc;
 use crate::DecodedRawDpc;
 use crate::raw_dpc::FillAccessSpanError;
 use crate::raw_dpc::{decode_triangle_vertices, texture_rectangle_vertices};
-use crate::state::OtherMode;
+use crate::state::{OtherMode, RdpStateDelta};
 use crate::{
     ImageFormat, PixelSize, RawDpcCommandKind, RawDpcResourcePlan, TextureImage, TileAddressMode,
     TileDescriptor, TileIndex, TileSize, TmemLoad, TmemLoadKind, TmemTransferLayout,
@@ -89,17 +91,8 @@ impl DecodedPlanningView for PlanningDecodedRawDpc {
     }
 }
 
-/// A decoded raw-DPC command this production seam does not admit. Every
-/// command kind carried by [`RawDpcCommandKind`] outside `SetTextureImage`/
-/// `SetTile`/`SetTileSize`/`LoadSync`/`LoadBlock`/`LoadTile`/`LoadTlut`, the
-/// nine pure-RDP-state commands (`SetOtherMode`/`SetColorImage`/
-/// `SetFillColor`/`SetEnvColor`/`SetPrimColor`/`SetBlendColor`/
-/// `SetFogColor`/`SetPrimDepth`/`SetCombine`), `RawTriangle`,
-/// `TextureRectangle`, `FillRectangle`, and `FullSync` is rejected here,
-/// loudly, at the exact command index/location it was decoded at -- never
-/// silently dropped or aliased to a no-op push. No command kind is blanket-
-/// rejected any more. `NoOp` is not rejected: it is admitted and discarded
-/// (see `push_decoded_raw_dpc`'s `NoOp` arm), never producing this error.
+/// A raw-DPC command refused at its original index and location because
+/// the production plan cannot supply a prerequisite.
 ///
 /// Two admitted kinds can still reach this error through their own narrowed
 /// rejections: a `FillRectangle` whose staged `SetColorImage`/`SetFillColor`
@@ -298,6 +291,9 @@ fn opcode_name(kind: &RawDpcCommandKind) -> &'static str {
         | RawDpcCommandKind::SetPrimColor(_)
         | RawDpcCommandKind::SetBlendColor(_)
         | RawDpcCommandKind::SetFogColor(_)
+        | RawDpcCommandKind::SetConvert(_)
+        | RawDpcCommandKind::SetKeyR(_)
+        | RawDpcCommandKind::SetKeyGb(_)
         | RawDpcCommandKind::SetPrimDepth(_)
         | RawDpcCommandKind::SetCombine(_)
         | RawDpcCommandKind::SetTextureImage(_)
@@ -990,6 +986,12 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     after,
                 });
             }
+            RawDpcCommandKind::SetConvert(_)
+            | RawDpcCommandKind::SetKeyR(_)
+            | RawDpcCommandKind::SetKeyGb(_) => {
+                // The returned state delta carries these writes to the
+                // backend. No neutral execution command reads them.
+            }
             RawDpcCommandKind::SetScissor(value) => {
                 let neutral = neutral_scissor(value);
                 let after = RdpStateIdentity::of_scissor(neutral);
@@ -1350,12 +1352,13 @@ fn push_decoded_body<D: DecodedPlanningView>(
 
 pub(crate) fn push_planning_decoded_raw_dpc(
     writer: &mut ExactRawDpcPlanWriter,
-    decoded: &PlanningDecodedRawDpc,
+    decoded: PlanningDecodedRawDpc,
     capture_words: &[u32],
     layout: PhysicalMemoryLayout,
     submission_start: u32,
-) -> Result<(), PushDecodedRawDpcError> {
-    push_decoded_body(writer, decoded, capture_words, layout, submission_start)
+) -> Result<RdpStateDelta, PushDecodedRawDpcError> {
+    push_decoded_body(writer, &decoded, capture_words, layout, submission_start)?;
+    Ok(decoded.into_state_delta())
 }
 
 /// Push one admitted TMEM load into the plan.

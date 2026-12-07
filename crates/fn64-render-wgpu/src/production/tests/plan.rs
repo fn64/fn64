@@ -2071,6 +2071,91 @@ fn plan_raw_dpc_carries_durable_rdp_state_across_submissions() {
     );
 }
 
+#[test]
+fn raw_dpc_setup_registers_persist_across_committed_batches() {
+    use crate::state::{SetConvertState, SetKeyGbState, SetKeyRState};
+
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    let convert = SetConvertState {
+        k0: 0x001,
+        k1: 0x100,
+        k2: 0x1ab,
+        k3: 0x0ff,
+        k4: 0x1ff,
+        k5: 0x155,
+    };
+    let key_r = SetKeyRState {
+        width_r: 0xabc,
+        center_r: 0x12,
+        scale_r: 0x34,
+    };
+    let key_gb = SetKeyGbState {
+        width_g: 0x123,
+        width_b: 0xdef,
+        center_g: 0x45,
+        scale_g: 0x67,
+        center_b: 0x89,
+        scale_b: 0xab,
+    };
+    assert_eq!(backend.rdp_state().convert(), None);
+    assert_eq!(backend.rdp_state().key_r(), None);
+    assert_eq!(backend.rdp_state().key_gb(), None);
+
+    let setup = vec![
+        0xec00_0000,
+        0,
+        0xec00_300d,
+        0x5bff_ff55,
+        0xebff_ffff,
+        0xfabc_1234,
+    ];
+    let key_gb_words = vec![0xea12_3def, 0x4567_89ab];
+    let rejected = vec![
+        session.plan_request(capture(setup.clone())),
+        session.plan_request(capture(vec![0xf100_0000, 0])),
+    ];
+    assert!(backend.plan_raw_dpc_task_batch(rejected).is_err());
+    assert_eq!(backend.rdp_state(), &RdpState::default());
+    assert!(backend.pending_raw_dpc_task_batch.is_none());
+
+    let batches = [
+        [setup, key_gb_words],
+        [set_fill_color(0x1122_3344).to_vec(), vec![0xe700_0000, 0]],
+    ];
+    for batch in batches {
+        let requests = batch
+            .into_iter()
+            .map(|mut words| {
+                words.extend(sync_only_words());
+                session.plan_request(full_sync_capture(words))
+            })
+            .collect();
+        let planned = backend.plan_raw_dpc_task_batch(requests).unwrap();
+        let bounds = planned
+            .into_iter()
+            .map(|member| finalize_and_submit_pair(&mut session, member).unwrap())
+            .collect();
+        let prepared = backend.execute_raw_dpc_task_batch(bounds).unwrap();
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(
+            backend.take_raw_dpc_task_batch_execution_mechanism(),
+            fn64_render::RawDpcTaskBatchExecutionMechanism::try_new(2, 0)
+        );
+        for member in prepared {
+            let committed = session.commit_zero_guest_writes(member).unwrap();
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            let capsule = session.seal_publication(committed, ready).unwrap();
+            backend.publish_raw_dpc(capsule);
+        }
+        let state = backend.rdp_state();
+        assert_eq!(state.convert(), Some(convert));
+        assert_eq!(state.key_r(), Some(key_r));
+        assert_eq!(state.key_gb(), Some(key_gb));
+    }
+}
+
 /// Regression, cross-submission planning: a texrect whose destination
 /// `SetColorImage` was staged by an **earlier** submission must plan
 /// with the same declared `ColorFramebuffer` write run the real decode

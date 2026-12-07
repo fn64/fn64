@@ -1,4 +1,8 @@
 //! Bounded decoding for the first admitted raw-DPC command subset.
+//!
+//! `SetConvert`, `SetKeyR`, and `SetKeyGB` latch their wire fields into
+//! durable RDP state through the packet delta. Fragment input admission is
+//! independent of these setup writes.
 
 mod production_adapter;
 #[cfg(test)]
@@ -37,7 +41,7 @@ use crate::combiner::CombineParams;
 use crate::state::StagedRdpState;
 use crate::state::{
     Color4, ColorImage, CycleType, FillColor, ImageFormat, OtherMode, PixelSize, PrimColor,
-    PrimDepth, RdpState, RdpStateDelta, ZImage,
+    PrimDepth, RdpState, RdpStateDelta, SetConvertState, SetKeyGbState, SetKeyRState, ZImage,
 };
 use crate::tmem::{
     decode_tmem_command, TmemCommand, TmemLoad, TmemLoadContract, TmemLoadEpoch,
@@ -47,6 +51,10 @@ use crate::tmem::{
 };
 
 const SET_OTHER_MODE: u8 = 0x2f;
+// SGI RDP Command Summary, tables 28–30.
+const SET_KEY_GB: u8 = 0x2a;
+const SET_KEY_R: u8 = 0x2b;
+const SET_CONVERT: u8 = 0x2c;
 /// `G_SETSCISSOR` (`0xED`, as
 /// `crates/fn64-render-reference/src/gbi/wire.rs`'s `G_SETSCISSOR` already
 /// spells it); public SGI *RDP Command Summary* "Set Scissor". Admitted as
@@ -215,7 +223,7 @@ impl FillRectangle {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RawDpcCommandKind {
+pub(crate) enum RawDpcCommandKind {
     NoOp {
         variant: u8,
     },
@@ -255,6 +263,9 @@ pub enum RawDpcCommandKind {
     SetPrimColor(PrimColor),
     SetBlendColor(Color4),
     SetFogColor(Color4),
+    SetConvert(SetConvertState),
+    SetKeyR(SetKeyRState),
+    SetKeyGb(SetKeyGbState),
     SetPrimDepth(PrimDepth),
     SetCombine(CombineParams),
     FillRectangle(FillRectangle),
@@ -287,7 +298,7 @@ impl DecodedRawDpcCommand {
         self.location
     }
 
-    pub const fn kind(self) -> RawDpcCommandKind {
+    pub(crate) const fn kind(self) -> RawDpcCommandKind {
         self.kind
     }
 }
@@ -749,8 +760,8 @@ impl PlanningDecodedRawDpc {
         &self.commands
     }
 
-    pub(crate) const fn state_delta(&self) -> &RdpStateDelta {
-        &self.state_delta
+    pub(crate) fn into_state_delta(self) -> RdpStateDelta {
+        self.state_delta
     }
 
     pub(crate) const fn resource_plan(&self) -> &RawDpcResourcePlan {
@@ -1289,6 +1300,24 @@ fn decode_stream(
                 delta.set_fog_color(value);
                 state.apply(delta);
                 RawDpcCommandKind::SetFogColor(value)
+            }
+            SET_CONVERT => {
+                let value = SetConvertState::from_wire(w0, w1);
+                delta.set_convert(value);
+                state.apply(delta);
+                RawDpcCommandKind::SetConvert(value)
+            }
+            SET_KEY_R => {
+                let value = SetKeyRState::from_wire(w1);
+                delta.set_key_r(value);
+                state.apply(delta);
+                RawDpcCommandKind::SetKeyR(value)
+            }
+            SET_KEY_GB => {
+                let value = SetKeyGbState::from_wire(w0, w1);
+                delta.set_key_gb(value);
+                state.apply(delta);
+                RawDpcCommandKind::SetKeyGb(value)
             }
             SET_SCISSOR => {
                 // Reuses the pinned RT64 port verbatim. `ulx`/`uly` come

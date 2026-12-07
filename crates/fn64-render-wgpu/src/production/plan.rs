@@ -598,23 +598,24 @@ pub(super) fn plan_raw_dpc_inner(
         accesses,
     )
     .map_err(|error| format!("raw-DPC plan journal failed: {error}"))?;
-    let delta = decoded.state_delta().clone();
     let execution = classify_task_execution(decoded.commands(), durable_state);
 
-    let planned = raw_dpc_plan_census::timed(raw_dpc_plan_census::Phase::AdmitAndSeal, || {
-        let mut writer = coordinator.begin_plan(request);
-        push_planning_decoded_raw_dpc(
-            &mut writer,
-            &decoded,
-            &capture_words,
-            layout,
-            submission_start,
-        )
-        .map_err(|error| format!("raw-DPC plan admission failed: {error}"))?;
-        writer
-            .finish(journal)
-            .map_err(|error| format!("raw-DPC plan seal failed: {error}"))
-    })?;
+    let (planned, delta) =
+        raw_dpc_plan_census::timed(raw_dpc_plan_census::Phase::AdmitAndSeal, || {
+            let mut writer = coordinator.begin_plan(request);
+            let delta = push_planning_decoded_raw_dpc(
+                &mut writer,
+                decoded,
+                &capture_words,
+                layout,
+                submission_start,
+            )
+            .map_err(|error| format!("raw-DPC plan admission failed: {error}"))?;
+            let planned = writer
+                .finish(journal)
+                .map_err(|error| format!("raw-DPC plan seal failed: {error}"))?;
+            Ok::<_, String>((planned, delta))
+        })?;
     Ok((planned, delta, execution, geometry))
 }
 

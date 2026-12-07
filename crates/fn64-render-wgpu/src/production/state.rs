@@ -267,17 +267,11 @@ pub(super) enum PresentedFieldDelivery {
 /// `RawDpcBackendAuthority::into_coordinator`'s own doc comment.
 pub struct WgpuBackend {
     pub(super) coordinator: RawDpcCoordinator<PhysicalTmemState>,
-    /// Durable logical RDP state (`SetTile`/`SetTextureImage`/`SyncLoad`
-    /// fields `RdpState` tracks) carried across submissions. `decode_raw_dpc`
-    /// always forks a throwaway copy to decode against
-    /// (`RdpState::fork_for_decode`) and never mutates its input, so holding
-    /// this durably and applying each successful real decode's
-    /// `RdpStateDelta` back onto it (`RdpState::apply`) is what gives
-    /// `plan_raw_dpc` continuity across submissions instead of silently
-    /// re-decoding every command stream from a fresh default state, which
-    /// would be wrong for any submission whose commands depend on state a
-    /// prior submission set (e.g. a `SetTile` from submission N read by a
-    /// `LoadBlock` in submission N+1).
+    /// Durable RDP registers carried across submissions. Planning forks a
+    /// working copy and applies the returned `RdpStateDelta` back only on
+    /// commit (skipping that would silently re-decode later submissions from
+    /// default state). This includes the conversion and keying registers; the
+    /// per-draw snapshot contains only registers read during execution.
     pub(super) rdp_state: RdpState,
     /// The matching successful plan's complete pre-delta register state.
     /// Captured immediately before `RdpState::apply`; execution consumes this

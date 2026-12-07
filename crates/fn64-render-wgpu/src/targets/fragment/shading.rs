@@ -104,8 +104,10 @@ fn neutral_pixel_size(size: fn64_render::NeutralPixelSize) -> PixelSize {
 ///
 /// This is a different question from the selector refusals above, which
 /// stay: a register's power-on zero is its **real content**, whereas
-/// `Shade`/`Noise`/`K4`/`K5` have no register behind them at all and would
-/// combine against a value this executor made up.
+/// `Shade`/`Noise` have no register behind them and `K4`/`K5`/`KeyCenter`/
+/// `KeyScale` are latched in `RdpState` but not yet wired into this fragment
+/// executor, so admitting them would combine against a value this executor
+/// made up.
 ///
 /// Not a `CombinerInputs` itself: that struct is per-pixel (its `tex_val0`
 /// changes on every texel), whereas this is the per-rectangle half. The
@@ -152,8 +154,9 @@ pub struct TexrectShading {
 /// read the corresponding `CombinerInputs` field, not that this executor
 /// can fill it. `LodFraction`, `Noise`, `K4`, `K5`, `KeyCenter` and
 /// `KeyScale` all read fields [`TexrectShading::base_inputs`] leaves at
-/// zero -- there is no `SetConvert`/`SetKey` plumbing, no LOD stage, and no
-/// noise authority (the same one [`TexrectNoiseStage`] refuses by name).
+/// zero. The conversion and keying registers are latched in durable RDP
+/// state, and this fragment path has no inputs wired to them. It also has no
+/// LOD stage or noise authority (the same one [`TexrectNoiseStage`] refuses by name).
 /// Admitting them would combine against an invented zero, which is exactly
 /// the failure the `Shade` refusal exists to prevent. `Texel1` and
 /// `Texel1Alpha` stay refused because a rectangle binds one tile, which is

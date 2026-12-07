@@ -750,6 +750,73 @@ impl PrimDepth {
     }
 }
 
+/// The six signed nine-bit coefficients from SGI's *RDP Command Summary*,
+/// "Set Convert", stored as raw two's-complement bit patterns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SetConvertState {
+    pub(crate) k0: u16,
+    pub(crate) k1: u16,
+    pub(crate) k2: u16,
+    pub(crate) k3: u16,
+    pub(crate) k4: u16,
+    pub(crate) k5: u16,
+}
+
+impl SetConvertState {
+    pub(crate) const fn from_wire(w0: u32, w1: u32) -> Self {
+        Self {
+            k0: ((w0 >> 13) & 0x1ff) as u16,
+            k1: ((w0 >> 4) & 0x1ff) as u16,
+            k2: (((w0 & 0xf) << 5) | (w1 >> 27)) as u16,
+            k3: ((w1 >> 18) & 0x1ff) as u16,
+            k4: ((w1 >> 9) & 0x1ff) as u16,
+            k5: (w1 & 0x1ff) as u16,
+        }
+    }
+}
+
+/// Raw chroma-key fields from SGI's *RDP Command Summary*, "Set Key R".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SetKeyRState {
+    pub(crate) width_r: u16,
+    pub(crate) center_r: u8,
+    pub(crate) scale_r: u8,
+}
+
+impl SetKeyRState {
+    pub(crate) const fn from_wire(w1: u32) -> Self {
+        Self {
+            width_r: ((w1 >> 16) & 0xfff) as u16,
+            center_r: (w1 >> 8) as u8,
+            scale_r: w1 as u8,
+        }
+    }
+}
+
+/// Raw chroma-key fields from SGI's *RDP Command Summary*, "Set Key GB".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SetKeyGbState {
+    pub(crate) width_g: u16,
+    pub(crate) width_b: u16,
+    pub(crate) center_g: u8,
+    pub(crate) scale_g: u8,
+    pub(crate) center_b: u8,
+    pub(crate) scale_b: u8,
+}
+
+impl SetKeyGbState {
+    pub(crate) const fn from_wire(w0: u32, w1: u32) -> Self {
+        Self {
+            width_g: ((w0 >> 12) & 0xfff) as u16,
+            width_b: (w0 & 0xfff) as u16,
+            center_g: (w1 >> 24) as u8,
+            scale_g: (w1 >> 16) as u8,
+            center_b: (w1 >> 8) as u8,
+            scale_b: w1 as u8,
+        }
+    }
+}
+
 /// Durable renderer state is immutable to the decoder. A caller can publish a
 /// staged result only at a later owner-controlled commit boundary.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -783,6 +850,11 @@ pub struct RdpState {
     prim_color: PrimColor,
     blend_color: Color4,
     fog_color: Color4,
+    // Retain setup writes verbatim. Until a raster path consumes these
+    // registers, None records that the command has yet to be issued.
+    convert: Option<SetConvertState>,
+    key_r: Option<SetKeyRState>,
+    key_gb: Option<SetKeyGbState>,
     prim_depth: Option<PrimDepth>,
     combine: Option<CombineParams>,
     /// `G_SETSCISSOR`'s latched clip rect, in the quarter-pixel wire units
@@ -868,6 +940,21 @@ impl RdpState {
         self.fog_color
     }
 
+    #[cfg(test)]
+    pub(crate) const fn convert(&self) -> Option<SetConvertState> {
+        self.convert
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn key_r(&self) -> Option<SetKeyRState> {
+        self.key_r
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn key_gb(&self) -> Option<SetKeyGbState> {
+        self.key_gb
+    }
+
     pub const fn scissor(&self) -> Option<crate::targets::RdpScissorRect> {
         self.scissor
     }
@@ -901,6 +988,9 @@ impl RdpState {
             prim_color: self.prim_color,
             blend_color: self.blend_color,
             fog_color: self.fog_color,
+            convert: self.convert,
+            key_r: self.key_r,
+            key_gb: self.key_gb,
             prim_depth: self.prim_depth,
             combine: self.combine,
             tmem: self.tmem.clone(),
@@ -933,6 +1023,15 @@ impl RdpState {
         if let Some(value) = delta.fog_color {
             self.fog_color = value;
         }
+        if let Some(value) = delta.convert {
+            self.convert = Some(value);
+        }
+        if let Some(value) = delta.key_r {
+            self.key_r = Some(value);
+        }
+        if let Some(value) = delta.key_gb {
+            self.key_gb = Some(value);
+        }
         if let Some(value) = delta.prim_depth {
             self.prim_depth = Some(value);
         }
@@ -957,6 +1056,9 @@ pub struct RdpStateDelta {
     prim_color: Option<PrimColor>,
     blend_color: Option<Color4>,
     fog_color: Option<Color4>,
+    convert: Option<SetConvertState>,
+    key_r: Option<SetKeyRState>,
+    key_gb: Option<SetKeyGbState>,
     prim_depth: Option<PrimDepth>,
     combine: Option<CombineParams>,
     /// `None` here means "this packet issued no `SetScissor`", which is a
@@ -1027,6 +1129,18 @@ impl RdpStateDelta {
 
     pub(crate) fn set_fog_color(&mut self, value: Color4) {
         self.fog_color = Some(value);
+    }
+
+    pub(crate) fn set_convert(&mut self, value: SetConvertState) {
+        self.convert = Some(value);
+    }
+
+    pub(crate) fn set_key_r(&mut self, value: SetKeyRState) {
+        self.key_r = Some(value);
+    }
+
+    pub(crate) fn set_key_gb(&mut self, value: SetKeyGbState) {
+        self.key_gb = Some(value);
     }
 
     pub(crate) fn set_prim_depth(&mut self, value: PrimDepth) {

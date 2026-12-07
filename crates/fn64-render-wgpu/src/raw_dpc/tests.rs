@@ -11,6 +11,7 @@ use crate::TmemLoadKind;
 
 const LAYOUT_BYTES: u32 = 0x4000;
 const COMMAND_START: u32 = 0x1000;
+const UNSUPPORTED_OPCODE: u8 = 0x31;
 
 /// `note_textured` must route each arm to its OWN counter.
 ///
@@ -483,29 +484,16 @@ fn decode(words: Vec<u32>) -> Result<DecodedRawDpc, RawDpcDecodeError> {
 
 #[test]
 fn every_public_width_is_used_before_subset_rejection() {
-    // 0x2a is an unassigned single-word opcode slot (known width via
-    // `raw_rdp_command_width`, no `decode_stream` dispatch arm) -- a
-    // stand-in for "any unsupported opcode", not a texture-rectangle
-    // fixture. 0x24/0x25 moved to the "decodes successfully" test below
-    // now that they are admitted opcodes; 0x3e (`SetMaskImage`, the
-    // z-image binder aliased with `SetZImage` 0xfe) likewise moved out of
-    // this rejection table -- it now decodes to `SetZImage`, proven by
-    // `set_mask_image_and_set_z_image_both_decode_to_a_z_image_binding`.
-    for (opcode, width) in [(0x2a, 8)] {
-        let mut words = vec![0; width / 4];
-        words[0] = word(0x80, opcode, 0);
-        let error = decode(words).unwrap_err();
-        assert!(matches!(
-            error,
-            RawDpcDecodeError::UnsupportedCommand {
-                location,
-                decoded_opcode,
-                width: actual,
-            } if location.wire_opcode() == 0x80 | opcode
-                && decoded_opcode == opcode
-                && actual == width as u32
-        ));
-    }
+    let wire = 0x80 | UNSUPPORTED_OPCODE;
+    let error = decode(vec![word(0x80, UNSUPPORTED_OPCODE, 0), 0]).unwrap_err();
+    assert!(matches!(
+        error,
+        RawDpcDecodeError::UnsupportedCommand {
+            location,
+            decoded_opcode: UNSUPPORTED_OPCODE,
+            width: 8,
+        } if location.wire_opcode() == wire
+    ));
 }
 
 /// `SetZImage` (`0xfe`) and its `SetMaskImage` (`0x3e`) alias both mask
@@ -663,14 +651,9 @@ fn unknown_width_is_loud_with_complete_location() {
 
 #[test]
 fn unsupported_offset_table_is_byte_exact() {
-    // 0x2a is an unassigned single-word opcode slot (known width via
-    // `raw_rdp_command_width`'s `RDP_SYNC_LOAD..=0x3f` catch-all, but no
-    // `decode_stream` dispatch arm) -- a stand-in for "any unsupported
-    // opcode", not a texture-rectangle-specific fixture. 0x24/0x25 are
-    // no longer valid stand-ins for this now that they decode.
     for noops in [0usize, 1, 3, 7] {
         let mut words = vec![0; noops * 2];
-        words.extend([word(0x40, 0x2a, 0), 0]);
+        words.extend([word(0x40, UNSUPPORTED_OPCODE, 0), 0]);
         let submitted = submit(packet(7, words, &[]));
         let error = decode_raw_dpc(submitted, &RdpState::default()).unwrap_err();
         let rendered = error.to_string();
@@ -680,7 +663,7 @@ fn unsupported_offset_table_is_byte_exact() {
         let offset = u32::try_from(noops * 8).unwrap();
         assert_eq!(location.stream_byte_offset(), offset);
         assert_eq!(location.source_byte_offset(), COMMAND_START + offset);
-        assert_eq!(location.wire_opcode(), 0x6a);
+        assert_eq!(location.wire_opcode(), 0x40 | UNSUPPORTED_OPCODE);
         assert!(rendered.contains("chunk 0 source byte offset"));
     }
 }
@@ -702,12 +685,8 @@ fn source_offset_selects_the_exact_chunk() {
             DramCommandChunk::try_new(
                 second_range,
                 {
-                    // 0x2a is an unassigned single-word opcode slot, not
-                    // a texture-rectangle-specific fixture -- 0x24/0x25
-                    // are no longer valid stand-ins for "unsupported"
-                    // now that they decode.
                     let mut words = vec![0; 8];
-                    words[0] = word(0x80, 0x2a, 0);
+                    words[0] = word(0x80, UNSUPPORTED_OPCODE, 0);
                     words
                 },
                 TemporalBoundary::new(2, DpInterruptState::Clear),
@@ -750,7 +729,7 @@ fn source_offset_selects_the_exact_chunk() {
     assert_eq!(location.chunk_index(), 1);
     assert_eq!(location.stream_byte_offset(), 8);
     assert_eq!(location.source_byte_offset(), COMMAND_START + 8);
-    assert_eq!(location.wire_opcode(), 0xaa);
+    assert_eq!(location.wire_opcode(), 0x80 | UNSUPPORTED_OPCODE);
 }
 
 #[test]
@@ -973,10 +952,8 @@ fn a_mid_stream_terminator_does_not_truncate_what_follows() {
 ///   test against `decode_raw_dpc` and watching the packet builder panic
 ///   instead; asserting at the decoder would have been asserting against
 ///   a layer that never sees the input.
-/// - `0x2a`/`0x2b`/`0x2c` (`SetKeyGB`, `SetKeyR`, `SetConvert`) are real
-///   RDP commands with an admitted width but no decode arm, which the
-///   census measured at zero occurrences and says explicitly not to
-///   build. They reach the match's catch-all and name themselves.
+/// - `0x31` has an admitted width but no decode arm, so it reaches the
+///   match's catch-all and names itself.
 #[test]
 fn the_neighbouring_ids_are_still_refused() {
     let layout = PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
@@ -1004,17 +981,119 @@ fn the_neighbouring_ids_are_still_refused() {
     one_command_stream(STREAM_TERMINATOR)
         .expect("the measured terminator must be accepted where its neighbours are not");
 
-    for id in [0x2au8, 0x2b, 0x2c] {
-        let submitted = submit(packet(7, vec![word(0, id, 0), 0], &[]));
-        let error = decode_raw_dpc(submitted, &RdpState::default())
-            .expect_err("an unadmitted command must be refused");
-        let RawDpcDecodeError::UnsupportedCommand { decoded_opcode, .. } = error else {
-            panic!("id {id:#04x} must be refused as UnsupportedCommand, got {error:?}");
+    let submitted = submit(packet(7, vec![word(0, UNSUPPORTED_OPCODE, 0), 0], &[]));
+    let error = decode_raw_dpc(submitted, &RdpState::default())
+        .expect_err("an unadmitted command must be refused");
+    assert!(matches!(
+        error,
+        RawDpcDecodeError::UnsupportedCommand {
+            decoded_opcode: UNSUPPORTED_OPCODE,
+            width: 8,
+            ..
+        }
+    ));
+    assert!(error.to_string().contains("outside the M3.2 subset"));
+}
+
+#[test]
+fn raw_dpc_setup_commands_are_admitted() {
+    for prefix in [0x00, 0x40, 0x80, 0xc0] {
+        let submitted = submit(packet(
+            7,
+            vec![
+                word(prefix, SET_KEY_GB, 0),
+                0,
+                word(prefix, SET_KEY_R, 0),
+                0,
+                word(prefix, SET_CONVERT, 0),
+                0,
+            ],
+            &[],
+        ));
+        let decoded = decode_raw_dpc(submitted, &RdpState::default()).unwrap();
+        let [key_gb, key_r, convert] = decoded.commands() else {
+            panic!("expected three 8-byte setup commands");
         };
+        assert!(matches!(key_gb.kind(), RawDpcCommandKind::SetKeyGb(_)));
+        assert!(matches!(key_r.kind(), RawDpcCommandKind::SetKeyR(_)));
+        assert!(matches!(convert.kind(), RawDpcCommandKind::SetConvert(_)));
+        for (command, offset) in decoded.commands().iter().zip([0, 8, 16]) {
+            assert_eq!(command.location().stream_byte_offset(), offset);
+            assert_eq!(command.location().wire_opcode() & 0xc0, prefix);
+        }
+    }
+}
+
+#[test]
+fn raw_dpc_setup_command_fields_match_rt64() {
+    use crate::rt64_gbi_rdp_decode::{decode_set_convert, decode_set_key_gb, decode_set_key_r};
+
+    // Walking bits exercise every field boundary and reserved bit,
+    // including both halves of k2. The all-ones case checks each mask.
+    let patterns = [0, u64::MAX, 0x00bd_53c6_197a_82f1]
+        .into_iter()
+        .chain((0..56).map(|bit| 1u64 << bit));
+    for bits in patterns {
+        let w0 = (bits >> 32) as u32 & 0xff_ffff;
+        let w1 = bits as u32;
+        let convert_word = word(0xc0, SET_CONVERT, w0);
+        let key_r_word = word(0xc0, SET_KEY_R, w0);
+        let key_gb_word = word(0xc0, SET_KEY_GB, w0);
+        let submitted = submit(packet(
+            7,
+            vec![convert_word, w1, key_r_word, w1, key_gb_word, w1],
+            &[],
+        ));
+        let durable = RdpState::default();
+        let decoded = decode_raw_dpc(submitted, &durable).unwrap();
+        let [convert, key_r, key_gb] = decoded.commands() else {
+            panic!("expected three setup commands for {bits:#016x}");
+        };
+        let RawDpcCommandKind::SetConvert(convert) = convert.kind() else {
+            panic!("expected SetConvert");
+        };
+        let RawDpcCommandKind::SetKeyR(key_r) = key_r.kind() else {
+            panic!("expected SetKeyR");
+        };
+        let RawDpcCommandKind::SetKeyGb(key_gb) = key_gb.kind() else {
+            panic!("expected SetKeyGb");
+        };
+
+        let rt64 = decode_set_convert(convert_word, w1);
         assert_eq!(
-            decoded_opcode, id,
-            "the refusal must name the offending opcode"
+            [convert.k0, convert.k1, convert.k2, convert.k3, convert.k4, convert.k5].map(i32::from),
+            [rt64.k0, rt64.k1, rt64.k2, rt64.k3, rt64.k4, rt64.k5],
+            "SetConvert payload {bits:#016x}",
         );
+        let rt64 = decode_set_key_r(key_r_word, w1);
+        assert_eq!(
+            [
+                u32::from(key_r.width_r),
+                u32::from(key_r.center_r),
+                u32::from(key_r.scale_r)
+            ],
+            [rt64.w_r, rt64.c_r, rt64.s_r],
+            "SetKeyR payload {bits:#016x}",
+        );
+        let rt64 = decode_set_key_gb(key_gb_word, w1);
+        assert_eq!(
+            [
+                u32::from(key_gb.width_g),
+                u32::from(key_gb.width_b),
+                u32::from(key_gb.center_g),
+                u32::from(key_gb.scale_g),
+                u32::from(key_gb.center_b),
+                u32::from(key_gb.scale_b),
+            ],
+            [rt64.w_g, rt64.w_b, rt64.c_g, rt64.s_g, rt64.c_b, rt64.s_b],
+            "SetKeyGB payload {bits:#016x}",
+        );
+
+        let (staged, ..) = decoded.into_staged_state().into_parts();
+        assert_eq!(staged.convert(), Some(convert));
+        assert_eq!(staged.key_r(), Some(key_r));
+        assert_eq!(staged.key_gb(), Some(key_gb));
+        assert_eq!(durable, RdpState::default());
     }
 }
 
