@@ -801,15 +801,16 @@ fn framebuffer_snapshot_bounds_follow_scaled_guest_pixels_and_keep_projective_cr
 /// expected) so this test also pins the serialized value, not just its
 /// offset.
 #[test]
-fn fragment_combine_params_byte_layout_is_16_bytes_with_low_high_and_texture_referenced_flag() {
+fn fragment_combine_params_byte_layout_is_48_bytes_with_low_high_flags_and_rect_bounds() {
     let shade_only = shade_passthrough_combine_params();
     use crate::PresentationSpriteFilter::{EdgeSmooth, Off, Smooth};
-    let shade_only_bytes = fragment_combine_params_bytes(shade_only, false, false, Off);
+    let shade_only_bytes = fragment_combine_params_bytes(shade_only, false, false, Off, None);
     assert_eq!(shade_only_bytes.len(), COMBINE_PARAMS_BYTES as usize);
     assert_eq!(&shade_only_bytes[0..4], &shade_only.low().to_le_bytes());
     assert_eq!(&shade_only_bytes[4..8], &shade_only.high().to_le_bytes());
     assert_eq!(&shade_only_bytes[8..12], &0u32.to_le_bytes());
     assert_eq!(&shade_only_bytes[12..16], &[0u8; 4]);
+    assert_eq!(&shade_only_bytes[16..48], &[0u8; 32]);
 
     // TEXEL0-passthrough shape (`production.rs`'s real textured
     // differential fixtures): color_d=TEXEL0(1) is an unconditional D
@@ -817,31 +818,42 @@ fn fragment_combine_params_byte_layout_is_16_bytes_with_low_high_and_texture_ref
     // matching `shade_passthrough_combine_params`'s own doc), so
     // `texture_referenced` must serialize as 1.
     let textured = CombineParams::from_wire(0, 1 << 6);
-    let textured_bytes = fragment_combine_params_bytes(textured, true, true, Off);
+    let textured_bytes = fragment_combine_params_bytes(textured, true, true, Off, None);
     assert_eq!(&textured_bytes[0..4], &textured.low().to_le_bytes());
     assert_eq!(&textured_bytes[4..8], &textured.high().to_le_bytes());
     assert_eq!(&textured_bytes[8..12], &1u32.to_le_bytes());
     assert_eq!(&textured_bytes[12..16], &3u32.to_le_bytes());
 
-    // The sprite filter occupies bits 2..4, only for point-sampled draws.
-    let flags = |point, rect, filter| {
-        let bytes = fragment_combine_params_bytes(textured, point, rect, filter);
+    // The sprite filter occupies bits 2..4, only for point-sampled draws;
+    // bit 4 enables presentation rect UV bounds/centering only on rects.
+    let flags = |point, rect, filter, bounds| {
+        let bytes = fragment_combine_params_bytes(textured, point, rect, filter, bounds);
         u32::from_le_bytes(bytes[12..16].try_into().unwrap())
     };
-    assert_eq!(flags(true, true, Smooth), 0b0111);
-    assert_eq!(flags(true, true, EdgeSmooth), 0b1011);
+    let sample_bounds = Some(RectPresentationBounds {
+        uv_bounds: [0.0, 0.0, 224.0, 96.0],
+        rect_scale: [4.0, 4.0],
+    });
+    assert_eq!(flags(true, true, Smooth, None), 0b0111);
+    assert_eq!(flags(true, true, EdgeSmooth, None), 0b1011);
+    assert_eq!(flags(true, true, EdgeSmooth, sample_bounds), 0b1_1011);
     assert_eq!(
-        flags(false, true, EdgeSmooth),
+        flags(false, true, EdgeSmooth, None),
         0b0010,
         "bilinear rects keep TF"
     );
     assert_eq!(
-        flags(true, false, Smooth),
-        0b0101,
-        "point triangle quads filter"
+        flags(false, true, EdgeSmooth, sample_bounds),
+        0b1_0010,
+        "bilinear rects carry presentation UV bounds on bit 4"
     );
     assert_eq!(
-        flags(false, false, EdgeSmooth),
+        flags(true, false, Smooth, sample_bounds),
+        0b0101,
+        "non-rect point triangle quads ignore rect UV bounds"
+    );
+    assert_eq!(
+        flags(false, false, EdgeSmooth, sample_bounds),
         0,
         "bilinear triangles keep TF"
     );
@@ -5324,6 +5336,314 @@ mod host_gpu_tests {
             ];
             assert_close_rgba8(observed, expected_u8, 2);
             assert_eq!(expected_u8, triangle_color_255.map(|c| c as u8));
+        }
+
+        #[test]
+        fn presentation_rect_uv_bounds_match_1x_sampled_span() {
+            let make = |point: bool, extent_scale: u32, flip_x: bool, u_shift: f32| {
+                let (u_l, u_r) = if flip_x {
+                    (256.0 + u_shift, u_shift)
+                } else {
+                    (u_shift, 256.0 + u_shift)
+                };
+                let mut f = covering_triangle_fixture();
+                f.is_rect = true;
+                f.point_sampling = point;
+                f.raster_params = TriangleRasterParams {
+                    resolution: [16.0, 16.0],
+                    screen_scale: [0.5, 0.25], // 8x4 guest rect
+                    screen_offset: [0.0, 0.0],
+                };
+                f.extent = TriangleTargetExtent {
+                    width: 16 * extent_scale,
+                    height: 16 * extent_scale,
+                };
+                f.vertices = [
+                    RasterVertex {
+                        position: [-1.0, 1.0, 0.0, 1.0],
+                        uv: [u_l, 0.0],
+                        color: [1.0; 4],
+                    },
+                    RasterVertex {
+                        position: [1.0, 1.0, 0.0, 1.0],
+                        uv: [u_r, 0.0],
+                        color: [1.0; 4],
+                    },
+                    RasterVertex {
+                        position: [-1.0, -1.0, 0.0, 1.0],
+                        uv: [u_l, 128.0],
+                        color: [1.0; 4],
+                    },
+                ];
+                f
+            };
+            assert_eq!(rect_presentation_uv_bounds(&make(false, 1, false, 0.0)), None);
+            // 8x4 bilinear rect at 4x: dsdx=32, dtdy=32 -> 1x span is [0..224] x [0..96].
+            let bilerp = rect_presentation_uv_bounds(&make(false, 4, false, 0.0)).unwrap();
+            assert_eq!(bilerp.uv_bounds, [0.0, 0.0, 224.0, 96.0]);
+            assert_eq!(bilerp.rect_scale, [4.0, 4.0]);
+            // Flipped X (u_l=256, u_r=0 -> dsdx=-32): 1x span is [32..256] x [0..96].
+            let flipped = rect_presentation_uv_bounds(&make(false, 4, true, 0.0)).unwrap();
+            assert_eq!(flipped.uv_bounds, [32.0, 0.0, 256.0, 96.0]);
+            // 8x4 half-texel shifted point rect (S_ul=0.5 = 16 S10.5) at 4x:
+            // exact 1x sampled span is [16..240] (0.5..7.5 texels), never 8.25.
+            let point = rect_presentation_uv_bounds(&make(true, 4, false, 16.0)).unwrap();
+            assert_eq!(point.uv_bounds, [16.0, 0.0, 240.0, 96.0]);
+        }
+
+        #[test]
+        fn presentation_guards_stop_4x_texrect_wrap_and_atlas_bleed() {
+            let mut renderer = tlut_renderer();
+            let green = (31u16 << 6) | 1;
+            let magenta = (31u16 << 11) | (31u16 << 1) | 1;
+            let white = 0xffffu16;
+            let black = 1u16;
+            let write_row = |tmem: &mut TmemGpuProjection, row: usize, cols: [u16; 8]| {
+                for (col, val) in cols.into_iter().enumerate() {
+                    let mut byte = row * 16 + col * 2;
+                    if row % 2 == 1 {
+                        byte ^= 4;
+                    }
+                    let [hi, lo] = val.to_be_bytes();
+                    tmem.bytes[byte] = hi;
+                    tmem.bytes[byte + 1] = lo;
+                    tmem.validity_words[byte / 32] |= 1 << (byte % 32);
+                    tmem.validity_words[(byte + 1) / 32] |= 1 << ((byte + 1) % 32);
+                }
+            };
+            let empty_tmem = || TmemGpuProjection {
+                bytes: [0u8; fn64_render_ir::TMEM_BYTES as usize],
+                validity_words: [0u32; crate::TMEM_VALIDITY_WORDS],
+            };
+            // TMEM 1: texel 0 = bright green, texels 1..7 = black (wrap tests).
+            let mut tmem_wrap = empty_tmem();
+            for row in 0..4 {
+                write_row(
+                    &mut tmem_wrap,
+                    row,
+                    [green, black, black, black, black, black, black, black],
+                );
+            }
+            // TMEM 2: 4x2 white sub-atlas [0..4) x [0..2) surrounded by a
+            // magenta staircase on both horizontal and vertical borders so
+            // both Smooth and EdgeSmooth would bleed magenta at (3,1) if
+            // `sprite_tap` did not clamp to the sub-atlas span.
+            let mut tmem_atlas = empty_tmem();
+            write_row(&mut tmem_atlas, 0, [white, white, white, white, white, magenta, black, black]);
+            write_row(&mut tmem_atlas, 1, [white, white, white, white, magenta, black, black, black]);
+            write_row(&mut tmem_atlas, 2, [black, black, white, magenta, black, black, black, black]);
+            write_row(&mut tmem_atlas, 3, [black, black, magenta, black, black, black, black, black]);
+            // TMEM 3: row 0 = all black, rows 1..3 = all bright green so
+            // overflowing row 0 column 8 (physical byte 16, XOR4 -> row 1 col 2)
+            // unconditionally reads bright green unless clamped.
+            let mut tmem_overflow = empty_tmem();
+            write_row(&mut tmem_overflow, 0, [black; 8]);
+            for row in 1..4 {
+                write_row(&mut tmem_overflow, row, [green; 8]);
+            }
+
+            let make_rect = |tmem: TmemGpuProjection,
+                             point: bool,
+                             filter: crate::PresentationSpriteFilter,
+                             mask_s: u32,
+                             clamp_s: u32,
+                             u_start_texels: f32,
+                             guest_w: f32,
+                             guest_h: f32| {
+                let extent = TriangleTargetExtent {
+                    width: 32,
+                    height: 16,
+                };
+                let raster_params = TriangleRasterParams {
+                    resolution: [8.0, 4.0],
+                    screen_scale: [guest_w / 8.0, guest_h / 4.0],
+                    screen_offset: [-(8.0 - guest_w) / 8.0, (4.0 - guest_h) / 4.0],
+                };
+                let u_start = u_start_texels * 32.0;
+                let u_end = (u_start_texels + guest_w) * 32.0;
+                let v_end = guest_h * 32.0;
+                let tile_binding = TileBindingParams {
+                    tmem_word_address: 0,
+                    line_words: 2, // 16 bytes = 8 RGBA16 texels/row
+                    mask_s,
+                    shift_s: 0,
+                    mode_s_mirror: 0,
+                    mode_s_clamp: clamp_s,
+                    mask_t: 0,
+                    shift_t: 0,
+                    mode_t_mirror: 0,
+                    mode_t_clamp: 1,
+                    low_s: 0,
+                    low_t: 0,
+                    high_s: 7 << 2,
+                    high_t: 3 << 2,
+                    bound: 1,
+                    format: 0,
+                    pixel_size: 2,
+                    palette: 0,
+                    lut_mode: 0,
+                    reserved_zero: 0,
+                };
+                let combine_params = CombineParams::from_wire(0, 1 << 6); // TEXEL0
+                let v = |x, y, u, v| RasterVertex {
+                    position: [x, y, 0.0, 1.0],
+                    uv: [u, v],
+                    color: [1.0; 4],
+                };
+                let tri = |verts| TriangleFixture {
+                    vertices: verts,
+                    raster_params,
+                    combine_params,
+                    point_sampling: point,
+                    tile_binding,
+                    tmem,
+                    extent,
+                    is_rect: true,
+                    sprite_filter: filter,
+                    ..covering_triangle_fixture()
+                };
+                [
+                    tri([
+                        v(-1.0, 1.0, u_start, 0.0),
+                        v(1.0, 1.0, u_end, 0.0),
+                        v(-1.0, -1.0, u_start, v_end),
+                    ]),
+                    tri([
+                        v(1.0, -1.0, u_end, v_end),
+                        v(1.0, 1.0, u_end, 0.0),
+                        v(-1.0, -1.0, u_start, v_end),
+                    ]),
+                ]
+            };
+
+            let render_4x = |renderer: &mut TrianglePipelineRenderer, fixtures: &[TriangleFixture]| {
+                let extent = fixtures[0].extent;
+                let key = crate::ColorTargetKey::try_new(
+                    fn64_render_ir::PhysicalAddress::try_new(0x2000).unwrap(),
+                    crate::ColorTargetExtent::try_new(extent.width, extent.height).unwrap(),
+                    crate::ColorTargetFormat::Rgba16,
+                )
+                .unwrap();
+                renderer.begin_geometry_span(
+                    key,
+                    extent,
+                    super::GeometrySpanSeed::Uniform([0; 4]),
+                );
+                let raster = renderer
+                    .draw_presentation_resident(fixtures, |_, _| {})
+                    .unwrap();
+                renderer.reset_geometry_span();
+                assert_eq!(raster.first_failure, None);
+                read_texture_rgba8(renderer, &raster.color)
+            };
+
+            // 1. Bilinear wrapping 8-wide texrect at 4x: texel 0 is bright green,
+            //    texel 7 is black. Rightmost 4x column (x=31) must NOT wrap to green!
+            let wrap_rect = make_rect(
+                tmem_wrap,
+                false,
+                crate::PresentationSpriteFilter::Off,
+                3,
+                0,
+                0.0,
+                8.0,
+                4.0,
+            );
+            let wrap_px = render_4x(&mut renderer, &wrap_rect);
+            let right_col = &wrap_px[(8 * 32 + 31) * 4..(8 * 32 + 32) * 4];
+            assert_eq!(
+                right_col[1], 0,
+                "4x bilinear wrapping texrect must not wrap texel 0 onto right edge: {right_col:?}"
+            );
+
+            // 2. Point-sampled 4x2 white sub-atlas [0..4)x[0..2) surrounded by a
+            //    magenta staircase: bottom-right corner subpixel (x=15, y=7) must
+            //    stay pure white (G=255) under both Smooth and EdgeSmooth.
+            for filter in [
+                crate::PresentationSpriteFilter::Smooth,
+                crate::PresentationSpriteFilter::EdgeSmooth,
+            ] {
+                let atlas_rect = make_rect(tmem_atlas, true, filter, 0, 1, 0.0, 4.0, 2.0);
+                let atlas_px = render_4x(&mut renderer, &atlas_rect);
+                let corner = &atlas_px[(7 * 32 + 15) * 4..(7 * 32 + 16) * 4];
+                assert_eq!(
+                    &corner[..3],
+                    &[255, 255, 255],
+                    "4x {filter:?} texrect must not bleed magenta staircase outside 4x2 sub-atlas: {corner:?}"
+                );
+            }
+
+            // 3. Half-texel shifted wrapping point texrect (S_ul=0.5, mask_s=3)
+            //    at 4x under Smooth: rightmost subpixel (x=31, S=7.75) must clamp
+            //    tap 8 back to texel 7 (black) instead of wrapping to texel 0 (green).
+            let shifted_wrap = make_rect(
+                tmem_wrap,
+                true,
+                crate::PresentationSpriteFilter::Smooth,
+                3,
+                0,
+                0.5,
+                8.0,
+                4.0,
+            );
+            let shifted_px = render_4x(&mut renderer, &shifted_wrap);
+            let shifted_right = &shifted_px[(8 * 32 + 31) * 4..(8 * 32 + 32) * 4];
+            assert_eq!(
+                shifted_right[1], 0,
+                "4x Smooth half-texel shifted wrapping texrect must not pull texel 0 across seam: {shifted_right:?}"
+            );
+
+            // 4. Multi-row unmasked tile with SetTileSize width exceeding line_words
+            //    (9 texels with line_words=2 = 8 RGBA16 texels/row, mirroring
+            //    gDPLoadTextureTile_4b): texel 8 overflows into row 1 (bright green).
+            //    1x single-sample control MUST still read bright green; 4x presentation
+            //    MUST clamp to row 0 texel 7 (black).
+            let mut overflow_4x = make_rect(
+                tmem_overflow,
+                false,
+                crate::PresentationSpriteFilter::Off,
+                0,
+                1,
+                0.0,
+                8.0,
+                4.0,
+            )[0];
+            overflow_4x.tile_binding.high_s = 8 << 2; // 9 texels > 8 texels/row!
+            overflow_4x.is_rect = false;
+            overflow_4x.raster_params = TriangleRasterParams {
+                resolution: [32.0, 16.0],
+                screen_scale: [1.0, 1.0],
+                screen_offset: [0.0, 0.0],
+            };
+            overflow_4x.vertices = [
+                RasterVertex { position: [0.0, 0.0, 0.0, 1.0], uv: [256.0, 0.0], color: [1.0; 4] },
+                RasterVertex { position: [32.0, 0.0, 0.0, 1.0], uv: [256.0, 0.0], color: [1.0; 4] },
+                RasterVertex { position: [0.0, 16.0, 0.0, 1.0], uv: [256.0, 0.0], color: [1.0; 4] },
+            ];
+            let mut overflow_1x = overflow_4x;
+            overflow_1x.extent = TriangleTargetExtent { width: 8, height: 4 };
+            overflow_1x.raster_params.resolution = [8.0, 4.0];
+            overflow_1x.vertices = [
+                RasterVertex { position: [0.0, 0.0, 0.0, 1.0], uv: [256.0, 0.0], color: [1.0; 4] },
+                RasterVertex { position: [8.0, 0.0, 0.0, 1.0], uv: [256.0, 0.0], color: [1.0; 4] },
+                RasterVertex { position: [0.0, 4.0, 0.0, 1.0], uv: [256.0, 0.0], color: [1.0; 4] },
+            ];
+            let native_out = renderer
+                .submit_triangle(overflow_1x)
+                .unwrap()
+                .read_attachments()
+                .unwrap();
+            let native_px = &native_out.color_rgba8[(1 * 8 + 1) * 4..(1 * 8 + 2) * 4];
+            assert!(
+                native_px[1] > 200,
+                "1x single-sample control must preserve exact hardware TMEM overflow (green): {native_px:?}"
+            );
+            let overflow_px = render_4x(&mut renderer, &[overflow_4x]);
+            let px = &overflow_px[(2 * 32 + 2) * 4..(2 * 32 + 3) * 4];
+            assert_eq!(
+                px[1], 0,
+                "4x presentation must clamp s_rel=8 to row 0 texel 7 instead of row 1 byte 0: {px:?}"
+            );
         }
 
         fn cpu_combiner_reference_with_params(

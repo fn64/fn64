@@ -59,6 +59,14 @@ struct FragmentCombineParams {
     high: u32,
     texture_referenced: u32,
     sampling_flags: u32,
+    // Presentation-only UV clamp bounds (min_u, min_v, max_u, max_v) in raw
+    // S10.5 units when `sampling_flags` bit 4 (`RECT_UV_BOUNDS`) is set.
+    uv_bounds: vec4<f32>,
+    // Attachment-to-guest scale for centering bilinear `G_TEXRECT`s on guest
+    // pixel centers at 2x/4x/8x.
+    rect_scale: vec2<f32>,
+    _pad0: f32,
+    _pad1: f32,
 }
 
 @group(0) @binding(1)
@@ -258,8 +266,16 @@ fn sprite_texel_position(coord: vec2<f32>) -> vec2<f32> {
 
 // The raw S/T whose shifted value is the smallest that lands in `texel`
 // (plus half a texel when the shift loses no resolution), so the point
-// sampler reads exactly `texel`.
-fn sprite_tap(texel: vec2<i32>) -> TmemSampleResult {
+// sampler reads exactly `texel`. For `G_TEXRECT`s with presentation UV bounds,
+// clamps neighbor taps to the rectangle's sampled texel span so filters never
+// bleed adjacent atlas sprites or wrap across non-clamped tile seams.
+fn sprite_tap(texel_in: vec2<i32>) -> TmemSampleResult {
+    var texel = texel_in;
+    if (fragment_combine_params.sampling_flags & 16u) != 0u {
+        let min_texel = vec2<i32>(floor(sprite_texel_position(fragment_combine_params.uv_bounds.xy)));
+        let max_texel = vec2<i32>(floor(sprite_texel_position(fragment_combine_params.uv_bounds.zw)));
+        texel = clamp(texel, min(min_texel, max_texel), max(min_texel, max_texel));
+    }
     let scale = sprite_scale();
     let centre = select(vec2<f32>(0.0), vec2<f32>(0.5), scale <= vec2<f32>(1.0));
     let shifted = (vec2<f32>(texel) + centre) * f32(TEXEL_FRACTION_SCALE) + sprite_origin();
@@ -464,22 +480,54 @@ fn fs_main(
     var sample: TmemSampleResult;
     if fragment_combine_params.texture_referenced != 0u {
         var coord = uv;
-        // Texrect endpoints refer to the leading pixel corner (TexrectDraw::coordinates_at).
-        // Offset by a half *attachment* pixel so this also traverses new samples at 2x/4x.
-        if (fragment_combine_params.sampling_flags & 2u) != 0u {
-            coord -= 0.5 * (dpdx(uv) + dpdy(uv));
+        let is_point = (fragment_combine_params.sampling_flags & 1u) != 0u;
+        let is_rect = (fragment_combine_params.sampling_flags & 2u) != 0u;
+        let sprite_filter = (fragment_combine_params.sampling_flags >> 2u) & 3u;
+        let has_rect_bounds = (fragment_combine_params.sampling_flags & 16u) != 0u;
+        // Derivatives stay in uniform control flow: every branch below depends
+        // only on uniforms.
+        let duv_dx = dpdx(uv);
+        let duv_dy = dpdy(uv);
+        if is_rect {
+            if has_rect_bounds && !is_point {
+                // Center bilinear texrects on guest pixel centers so 2x/4x/8x
+                // stay registered with 1x and adjacent clamped strips with
+                // 1-texel overlap stay seamless; clamp any wrapping axis to
+                // the 1x sampled span so subpixels never wrap into texel 0.
+                coord -= 0.5 * (
+                    fragment_combine_params.rect_scale.x * duv_dx
+                    + fragment_combine_params.rect_scale.y * duv_dy
+                );
+                let wrap_s = tmem_tile_binding.mask_s != 0u && tmem_tile_binding.mode_s_clamp == 0u;
+                let wrap_t = tmem_tile_binding.mask_t != 0u && tmem_tile_binding.mode_t_clamp == 0u;
+                if wrap_s {
+                    coord.x = clamp(
+                        coord.x,
+                        fragment_combine_params.uv_bounds.x,
+                        fragment_combine_params.uv_bounds.z,
+                    );
+                }
+                if wrap_t {
+                    coord.y = clamp(
+                        coord.y,
+                        fragment_combine_params.uv_bounds.y,
+                        fragment_combine_params.uv_bounds.w,
+                    );
+                }
+            } else {
+                // Texrect endpoints refer to the leading pixel corner (TexrectDraw::coordinates_at).
+                // Offset by a half *attachment* pixel so this also traverses new samples at 2x/4x.
+                coord -= 0.5 * (duv_dx + duv_dy);
+            }
         }
         let raw = vec2<i32>(floor(coord));
-        let sprite_filter = (fragment_combine_params.sampling_flags >> 2u) & 3u;
-        // Derivatives stay in uniform control flow: the branch above and the
-        // filter selection below depend only on uniforms.
         let texel = sprite_texel_position(coord);
         let ramp = max(length(fwidth(texel)), 1.0e-4);
         if sprite_filter == SPRITE_FILTER_SMOOTH {
             sample = sprite_bilinear(texel, color);
         } else if sprite_filter == SPRITE_FILTER_EDGE {
             sample = sprite_edge(texel, ramp, color);
-        } else if (fragment_combine_params.sampling_flags & 1u) != 0u {
+        } else if is_point {
             sample = sample_committed_rgba16_point_bound(raw.x, raw.y);
         } else {
             sample = sample_committed_rgba16_three_nearest_bound(raw.x, raw.y);

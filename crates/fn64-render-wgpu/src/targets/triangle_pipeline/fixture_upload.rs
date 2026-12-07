@@ -83,6 +83,16 @@ impl FixtureLayout {
         } else {
             crate::PresentationSpriteFilter::Off
         };
+        let rect_bounds = if allow_sprite_filter {
+            rect_presentation_uv_bounds(f)
+        } else {
+            None
+        };
+        let tile_binding = if allow_sprite_filter {
+            f.tile_binding.with_presentation_row_stride_clamp()
+        } else {
+            f.tile_binding
+        };
         put(0, &raster_params_bytes(f.raster_params, f.is_rect));
         put(
             1,
@@ -91,9 +101,10 @@ impl FixtureLayout {
                 f.point_sampling,
                 f.is_rect,
                 sprite_filter,
+                rect_bounds,
             ),
         );
-        put(4, &f.tile_binding.to_bytes());
+        put(4, &tile_binding.to_bytes());
         put(
             5,
             &fragment_alpha_compare_params_bytes(f.alpha_compare_mode, f.blend_color),

@@ -193,7 +193,7 @@ const PRESENTATION_SAMPLE_COUNT: u32 = 4;
 const PRESENTATION_STATUS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const RASTER_PARAMS_BYTES: u64 = 32;
-const COMBINE_PARAMS_BYTES: u64 = 16;
+const COMBINE_PARAMS_BYTES: u64 = 48;
 const ALPHA_COMPARE_PARAMS_BYTES: u64 = 16;
 const COVERAGE_PARAMS_BYTES: u64 = 32;
 const MATERIAL_PARAMS_BYTES: u64 = 48;
@@ -281,20 +281,115 @@ fn bytemuck_f32x2(values: [f32; 2]) -> [u8; 8] {
     bytes
 }
 
+/// Presentation-only UV domain and attachment-to-guest pixel scale for a
+/// `TextureRectangle` draw at `scale > 1`:
+/// - `uv_bounds` holds `[min_u, min_v, max_u, max_v]` in raw S10.5 units.
+///   For bilinear rectangles this is the exact `1x` sampled span (preventing
+///   subpixel extrapolation across wrapping tile seams); for point-sampled
+///   rectangles with a sprite filter it is the exact subpixel span (preventing
+///   filter neighbor taps from crossing into adjacent atlas sprites or
+///   wrapping across tile seams).
+/// - `rect_scale` holds `[scale_x, scale_y]` so bilinear rectangles center on
+///   guest pixel centers (`-0.5 * scale * dUV`) instead of shifting left/up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RectPresentationBounds {
+    uv_bounds: [f32; 4],
+    rect_scale: [f32; 2],
+}
+
+fn rect_presentation_uv_bounds(f: &TriangleFixture) -> Option<RectPresentationBounds> {
+    if !f.is_rect {
+        return None;
+    }
+    let res_x = f.raster_params.resolution[0];
+    let res_y = f.raster_params.resolution[1];
+    if !res_x.is_finite() || !res_y.is_finite() || res_x <= 0.0 || res_y <= 0.0 {
+        return None;
+    }
+    let scale_x = f.extent.width as f32 / res_x;
+    let scale_y = f.extent.height as f32 / res_y;
+    if !scale_x.is_finite()
+        || !scale_y.is_finite()
+        || scale_x <= 0.0
+        || scale_y <= 0.0
+        || (scale_x <= 1.0 && scale_y <= 1.0)
+    {
+        return None;
+    }
+    let guest_w = (f.raster_params.screen_scale[0] * res_x).abs();
+    let guest_h = (f.raster_params.screen_scale[1] * res_y).abs();
+    if !guest_w.is_finite() || !guest_h.is_finite() || guest_w <= 0.0 || guest_h <= 0.0 {
+        return None;
+    }
+    // Each triangle of an axis-aligned NDC rectangle (corners in {-1, +1}) has
+    // one horizontal edge (|dx| == 2, dy == 0) and one vertical edge
+    // (dx == 0, |dy| == 2).
+    let mut duv_dx_guest: Option<[f32; 2]> = None;
+    let mut duv_dy_guest: Option<[f32; 2]> = None;
+    for i in 0..3 {
+        let a = f.vertices[i];
+        let b = f.vertices[(i + 1) % 3];
+        let dx = b.position[0] - a.position[0];
+        let dy = b.position[1] - a.position[1];
+        if dx.abs() > 1.0 && dy.abs() < 1e-4 {
+            let sign = dx.signum();
+            duv_dx_guest = Some([
+                sign * (b.uv[0] - a.uv[0]) / guest_w,
+                sign * (b.uv[1] - a.uv[1]) / guest_w,
+            ]);
+        } else if dy.abs() > 1.0 && dx.abs() < 1e-4 {
+            // NDC Y points up (+1 = top, -1 = bottom), so +guest_y is -dy.
+            let sign = -dy.signum();
+            duv_dy_guest = Some([
+                sign * (b.uv[0] - a.uv[0]) / guest_h,
+                sign * (b.uv[1] - a.uv[1]) / guest_h,
+            ]);
+        }
+    }
+    let (duv_dx, duv_dy) = (duv_dx_guest?, duv_dy_guest?);
+    let v0 = f.vertices[0];
+    let fx0 = (v0.position[0] + 1.0) * 0.5;
+    let fy0 = (1.0 - v0.position[1]) * 0.5;
+    let uv_ul = [
+        v0.uv[0] - fx0 * guest_w * duv_dx[0] - fy0 * guest_h * duv_dy[0],
+        v0.uv[1] - fx0 * guest_w * duv_dx[1] - fy0 * guest_h * duv_dy[1],
+    ];
+    let span_x = (guest_w - 1.0).max(0.0);
+    let span_y = (guest_h - 1.0).max(0.0);
+    let uv_lr = [
+        uv_ul[0] + span_x * duv_dx[0] + span_y * duv_dy[0],
+        uv_ul[1] + span_x * duv_dx[1] + span_y * duv_dy[1],
+    ];
+    let uv_bounds = [
+        uv_ul[0].min(uv_lr[0]),
+        uv_ul[1].min(uv_lr[1]),
+        uv_ul[0].max(uv_lr[0]),
+        uv_ul[1].max(uv_lr[1]),
+    ];
+    if !uv_bounds.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(RectPresentationBounds {
+        uv_bounds,
+        rect_scale: [scale_x, scale_y],
+    })
+}
+
 /// Serializes the fragment shader's `FragmentCombineParams` uniform
 /// (`shaders/triangle_pipeline_fragment.wgsl`): `low`/`high` at bytes 0..8
 /// (the raw `SetCombine` wire split, `CombineParams::low`/`high`),
 /// `texture_referenced` at bytes 8..12 (SHADE-only-triangle repair --
-/// `CombineParams::references_texels_in_first_cycle`'s own doc), and bytes
+/// `CombineParams::references_texels_in_first_cycle`'s own doc), bytes
 /// 12..16 select point filtering (bit 0), rectangle sample origin (bit 1),
-/// and the presentation sprite filter (bits 2..4). The sprite filter applies
-/// only to point-sampled draws: a draw the game bilinear-filters keeps the
-/// hardware three-nearest filter.
+/// the presentation sprite filter (bits 2..4), and presentation rectangle UV
+/// clamping/centering (bit 4), bytes 16..32 hold `uv_bounds` (`vec4<f32>`),
+/// and bytes 32..40 hold `rect_scale` (`vec2<f32>`, padded to 48 bytes).
 fn fragment_combine_params_bytes(
     combine_params: CombineParams,
     point: bool,
     is_rect: bool,
     sprite_filter: crate::PresentationSpriteFilter,
+    rect_bounds: Option<RectPresentationBounds>,
 ) -> [u8; COMBINE_PARAMS_BYTES as usize] {
     let mut bytes = [0u8; COMBINE_PARAMS_BYTES as usize];
     bytes[0..4].copy_from_slice(&combine_params.low().to_le_bytes());
@@ -302,8 +397,17 @@ fn fragment_combine_params_bytes(
     let texture_referenced: u32 = combine_params.references_texels_in_first_cycle().into();
     bytes[8..12].copy_from_slice(&texture_referenced.to_le_bytes());
     let sprite = if point { sprite_filter as u32 } else { 0 };
-    let flags = u32::from(point) | u32::from(is_rect) << 1 | sprite << 2;
+    let bounds_flag = u32::from(is_rect && rect_bounds.is_some());
+    let flags = u32::from(point) | u32::from(is_rect) << 1 | sprite << 2 | bounds_flag << 4;
     bytes[12..16].copy_from_slice(&flags.to_le_bytes());
+    if let Some(bounds) = rect_bounds.filter(|_| is_rect) {
+        for (slot, value) in bounds.uv_bounds.iter().enumerate() {
+            let offset = 16 + slot * 4;
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[32..36].copy_from_slice(&bounds.rect_scale[0].to_le_bytes());
+        bytes[36..40].copy_from_slice(&bounds.rect_scale[1].to_le_bytes());
+    }
     bytes
 }
 

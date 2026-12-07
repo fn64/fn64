@@ -277,6 +277,51 @@ impl TileBindingParams {
         self
     }
 
+    /// Presentation-only cap for multi-row unmasked tiles (`mask_s == 0`,
+    /// `high_t_int > low_t_int`) whose `SetTileSize` width exceeds one TMEM
+    /// row (`line_words * texels_per_word`), such as tiles built by the N64
+    /// SDK's `gDPLoadTextureTile_4b` macro for odd widths (`(65 >> 1) = 32 ->
+    /// line = 4`, leaving `s_rel = 64` clobbered by row `t + 1`'s byte 0).
+    /// Single-sample `1x` paths never call this; `2x/4x/8x` presentation calls
+    /// it so rightmost subpixels clamp to row `t`'s last loaded texel instead
+    /// of bleeding row `t + 1`. Masked tiles (`mask_s != 0`, which clamp
+    /// before masking and may repeat/mirror inside a wider clamp box),
+    /// single-row tiles (`high_t_int <= low_t_int`, including `LoadBlock` with
+    /// `dxt == 0`), `line_words == 0`, and reversed clamp extents (`high_s <
+    /// low_s`) are left untouched.
+    #[must_use]
+    pub const fn with_presentation_row_stride_clamp(mut self) -> Self {
+        let low_t_int = self.low_t >> 2;
+        let high_t_int = self.high_t >> 2;
+        if self.bound == 0
+            || self.mask_s != 0
+            || self.line_words == 0
+            || high_t_int <= low_t_int
+        {
+            return self;
+        }
+        let texels_per_word = match self.pixel_size {
+            0 => 16u32,
+            1 => 8u32,
+            // RGBA32 splits 16-bit halves across low/high TMEM banks, so one
+            // 64-bit word per bank still holds 4 texels (`tmem/read.rs`).
+            2 | 3 => 4u32,
+            _ => return self,
+        };
+        let row_texels = self.line_words.saturating_mul(texels_per_word);
+        let low_int = self.low_s >> 2;
+        let high_int = self.high_s >> 2;
+        if high_int < low_int {
+            return self;
+        }
+        let dimension = high_int - low_int + 1;
+        if dimension > row_texels {
+            let clamped_high_int = low_int + row_texels - 1;
+            self.high_s = (clamped_high_int << 2) | (self.high_s & 3);
+        }
+        self
+    }
+
     /// Whether `tmem_sample.wgsl`'s direct (non-palettized) arm accepts this
     /// binding's `(format, size)` pair. The shader ports the RGBA16 direct
     /// decode only, so every other direct pair is
@@ -709,5 +754,113 @@ mod tests {
         let params = TileBindingParams::unbound();
         assert_eq!(params.to_bytes(), [0u8; TILE_BINDING_PARAMS_BYTES as usize]);
         assert_eq!(params.bound, 0);
+    }
+
+    #[test]
+    fn presentation_row_stride_clamp_caps_4b_odd_width_and_preserves_wrapping_and_reversed() {
+        // Exact WM2000 PRESS START / gDPLoadTextureTile_4b shape: 4-bit tile,
+        // line=4 (64 texels/row), clamped, SetTileSize 63..127 (65 texels).
+        let press_start = TileBindingParams {
+            tmem_word_address: 0,
+            line_words: 4,
+            mask_s: 0,
+            shift_s: 0,
+            mode_s_mirror: 0,
+            mode_s_clamp: 1,
+            mask_t: 0,
+            shift_t: 0,
+            mode_t_mirror: 0,
+            mode_t_clamp: 1,
+            low_s: 63 << 2,
+            low_t: 0,
+            high_s: 127 << 2,
+            high_t: 31 << 2,
+            bound: 1,
+            format: 3,
+            pixel_size: 0,
+            palette: 0,
+            lut_mode: TLUT_MODE_RGBA16,
+            reserved_zero: 0,
+        };
+        let clamped = press_start.with_presentation_row_stride_clamp();
+        assert_eq!(clamped.high_s >> 2, 126, "65 texels capped to 64 (63..126)");
+        assert_eq!(clamped.low_s, press_start.low_s);
+
+        // Exact-fit 64-texel tile stays untouched.
+        let exact = TileBindingParams {
+            high_s: 126 << 2,
+            ..press_start
+        };
+        assert_eq!(exact.with_presentation_row_stride_clamp(), exact);
+
+        // Wrapping and clamped+masked repeating tiles (`mask_s != 0`) stay
+        // untouched because the RDP clamps before masking/mirroring.
+        let wrapping = TileBindingParams {
+            mask_s: 6,
+            mode_s_clamp: 0,
+            ..press_start
+        };
+        assert_eq!(wrapping.with_presentation_row_stride_clamp(), wrapping);
+        let clamped_masked_repeat = TileBindingParams {
+            mask_s: 6,
+            mode_s_clamp: 1,
+            low_s: 0,
+            high_s: 255 << 2,
+            ..press_start
+        };
+        assert_eq!(
+            clamped_masked_repeat.with_presentation_row_stride_clamp(),
+            clamped_masked_repeat
+        );
+
+        // Single-row `LoadBlock` (`high_t == low_t`, e.g. `dxt == 0`, 8
+        // contiguous RGBA16 texels with `line_words == 1`) stays untouched.
+        let load_block_single_row = TileBindingParams {
+            line_words: 1,
+            pixel_size: 2,
+            low_s: 0,
+            high_s: 7 << 2,
+            low_t: 0,
+            high_t: 0,
+            ..press_start
+        };
+        assert_eq!(
+            load_block_single_row.with_presentation_row_stride_clamp(),
+            load_block_single_row
+        );
+
+        // RGBA32 (`pixel_size == 3`) holds 4 texels per 64-bit word per bank.
+        let rgba32_multi_row = TileBindingParams {
+            line_words: 2,
+            pixel_size: 3,
+            low_s: 0,
+            high_s: 8 << 2,
+            low_t: 0,
+            high_t: 1 << 2,
+            ..press_start
+        };
+        assert_eq!(
+            rgba32_multi_row.with_presentation_row_stride_clamp().high_s >> 2,
+            7
+        );
+
+        // Reversed clamp extent stays untouched so the shader still rejects it loudly.
+        let reversed = TileBindingParams {
+            low_s: 127 << 2,
+            high_s: 63 << 2,
+            ..press_start
+        };
+        assert_eq!(reversed.with_presentation_row_stride_clamp(), reversed);
+
+        // Zero-stride (`line_words == 0`) and unbound tiles stay untouched.
+        let zero_stride = TileBindingParams {
+            line_words: 0,
+            ..press_start
+        };
+        assert_eq!(zero_stride.with_presentation_row_stride_clamp(), zero_stride);
+        assert_eq!(
+            TileBindingParams::unbound().with_presentation_row_stride_clamp(),
+            TileBindingParams::unbound()
+        );
     }
 }

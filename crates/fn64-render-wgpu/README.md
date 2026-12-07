@@ -2356,13 +2356,16 @@ treating C as an unconditional reference the same as A/B/D would report
 "texture referenced" for every one of those fixtures and reproduce this
 exact bug.
 
-**Wiring.** The predicate is host-serialized into the existing 16-byte
+**Wiring.** The predicate is host-serialized into the 48-byte
 `FragmentCombineParams` uniform (`targets/triangle_pipeline.rs`'s
 `fragment_combine_params_bytes`, no new binding): bytes 0..8 unchanged
 (`low`/`high`, the raw `SetCombine` wire split), bytes 8..12 the
-predicate's result as a `u32` (`texture_referenced`), bytes 12..16 left
-zero (`reserved_zero`, matching `tmem_sample.wgsl`'s own
-`TileBindingParams::reserved_zero` convention). `fs_main` only calls
+predicate's result as a `u32` (`texture_referenced`), bytes 12..16
+`sampling_flags` (point-sampling bit 0, `is_rect` bit 1, presentation
+sprite filter bits 2..4, presentation rectangle UV bounds bit 4), bytes
+16..32 `uv_bounds` (`vec4<f32>`), and bytes 32..40 `rect_scale`
+(`vec2<f32>`, padded to 48 bytes; bytes 16..48 stay zero when bit 4 is
+clear). `fs_main` only calls
 `sample_committed_rgba16_three_nearest_bound` when `texture_referenced !=
 0u`; when the gate is closed, `tex_val0`/`tex_val1` are the fixed zero
 color and the reported status is `TMEM_SAMPLE_STATUS_OK` — sampling is

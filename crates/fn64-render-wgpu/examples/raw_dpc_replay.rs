@@ -52,7 +52,8 @@
 //! and the write transcript do not depend on it.
 //! The text file contains the decimal retrace cycle followed by all 14
 //! decimal VI register words in hardware order (whitespace-separated).
-//! The native RGBA readback must match the supplied live field byte for byte.
+//! The native RGBA readback must match the supplied live field byte for byte,
+//! unless `<native-postvi.rgba>` is `-` to skip that check for fresh captures.
 //! `FN64_RAW_DPC_REPLAY_PRESENT_REPEAT=<n>` then re-presents the same retrace
 //! n more times and prints per-repeat worker wait and host readback times.
 //! Unless `FN64_RAW_DPC_REPLAY_PRESENT_REUSE=1`, every repeat rasterizes again
@@ -225,17 +226,23 @@ impl FieldReplay {
         else {
             panic!("post-VI delivery unavailable")
         };
-        let expected = std::fs::read(&self.native_path).expect("read captured native RGBA field");
         let native_sha = Sha256::digest(field.rgba8());
+        let native_check = if self.native_path == "-" {
+            "skipped"
+        } else {
+            let expected =
+                std::fs::read(&self.native_path).expect("read captured native RGBA field");
+            assert!(
+                field.rgba8() == expected,
+                "native post-VI field differs from captured RGBA (expected SHA-256 {:x})",
+                Sha256::digest(&expected)
+            );
+            "verified"
+        };
         println!(
-            "post_vi_native={}x{} rgba8_sha256={native_sha:x}",
+            "post_vi_native={}x{} rgba8_sha256={native_sha:x} native_check={native_check}",
             field.width(),
             field.height()
-        );
-        assert!(
-            field.rgba8() == expected,
-            "native post-VI field differs from captured RGBA (expected SHA-256 {:x})",
-            Sha256::digest(&expected)
         );
         let wait_started = Instant::now();
         let field = backend
