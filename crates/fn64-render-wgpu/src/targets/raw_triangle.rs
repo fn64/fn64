@@ -341,7 +341,7 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
     // triangle has no S/T/W planes to evaluate. Both are refused by this
     // one equality rather than tolerated in either direction.
     let textured = triangle.flags().textured();
-    if textured != texture.is_some() {
+    if !textured && texture.is_some() {
         return Err(
             TexrectExecutionError::TriangleTextureBindingDisagreesWithOpcode {
                 opcode_textured: textured,
@@ -349,8 +349,19 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
             },
         );
     }
+    let texel_available = textured && texture.is_some();
     let base_inputs = shading
-        .validate_combiner_program_for(cycles, triangle.flags().shaded(), textured)?
+        .validate_combiner_program_for(cycles, triangle.flags().shaded(), texel_available)
+        .map_err(|err| {
+            if textured && !texel_available {
+                TexrectExecutionError::TriangleTextureBindingDisagreesWithOpcode {
+                    opcode_textured: true,
+                    binding_present: false,
+                }
+            } else {
+                err
+            }
+        })?
         .base_inputs();
     let blend_state = blend_registers.mode_state(other_mode);
     require_blendable_mode(blend_state)?;
@@ -479,7 +490,9 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
     // fixed-point layout. `None` exactly when the wire opcode has no
     // texture bit, which the equality above already proved matches
     // `texture`.
-    let texture_planes = triangle.texture().map(triangle_span::texture_planes);
+    let texture_planes = texel_available
+        .then(|| triangle.texture().map(triangle_span::texture_planes))
+        .flatten();
 
     let draw_census_start = draw_census::enabled().then(std::time::Instant::now);
     let draw_census_key = draw_census_start.map(|_| draw_census::Key {
@@ -496,7 +509,7 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
             ColorTargetFormat::Rgba16 => 16,
             ColorTargetFormat::Rgba32 => 32,
         },
-        textured,
+        textured: texel_available,
         perspective: other_mode.texture_perspective(),
         depth: depth.is_some(),
     });

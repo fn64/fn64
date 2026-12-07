@@ -27,7 +27,9 @@ pub(super) fn require_safe_fill_cycle_bypass(other_mode: OtherMode, primitive: &
 /// and column the same threshold sum for use with the VI dither filter.
 pub(super) fn ordered_rgb_dither_threshold(mode: RgbDither, x: i32, y: i32) -> u8 {
     const MAGIC_SQUARE: [[u8; 4]; 4] = [[0, 6, 1, 7], [4, 2, 5, 3], [3, 5, 2, 4], [7, 1, 6, 0]];
-    const BAYER: [[u8; 4]; 4] = [[0, 4, 1, 5], [6, 2, 7, 3], [1, 5, 0, 4], [7, 3, 6, 2]];
+    // Hardware 4x4 RDP Bayer matrix (verified against paraLLEl-RDP [MIT],
+    // ares [ISC], n64brew.dev RDP docs, and RT64 [MIT]).
+    const BAYER: [[u8; 4]; 4] = [[0, 4, 1, 5], [4, 0, 5, 1], [3, 7, 2, 6], [7, 3, 6, 2]];
     let row = y.rem_euclid(4) as usize;
     let column = x.rem_euclid(4) as usize;
     match mode {

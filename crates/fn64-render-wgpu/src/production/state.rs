@@ -171,6 +171,17 @@ impl RdpDrawState {
             _ => {}
         }
     }
+
+    /// Mirrors `TmemState::commit_load`'s hardware 10.2 tile-size write on
+    /// `LoadTile`/`LoadTlut` so commands later in the same packet observe the
+    /// same tile bounds as a cross-packet carry-in.
+    pub(super) fn apply_tmem_load(&mut self, load: &fn64_render::TmemLoadSemantics) {
+        if let Some(size) = crate::raw_dpc::tmem_load_tile_size(load) {
+            if let Some(slot) = self.tiles.get_mut(usize::from(load.tile_index())) {
+                slot.1 = Some(size);
+            }
+        }
+    }
 }
 
 impl Default for RdpDrawState {

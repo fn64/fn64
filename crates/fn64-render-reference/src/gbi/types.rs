@@ -325,6 +325,28 @@ impl CombinerMode {
                     .any(|source| matches!(source, AlphaSource::Texel1))
         })
     }
+
+    pub(crate) fn uses_any_texel(self, cycle_type: CycleType) -> bool {
+        let cycle_count = match cycle_type {
+            CycleType::OneCycle => 1,
+            CycleType::TwoCycle => 2,
+            CycleType::Copy | CycleType::Fill => 0,
+        };
+        self.cycles.iter().take(cycle_count).any(|cycle| {
+            cycle.rgb.iter().any(|source| {
+                matches!(
+                    source,
+                    ColorSource::Texel0
+                        | ColorSource::Texel1
+                        | ColorSource::Texel0Alpha
+                        | ColorSource::Texel1Alpha
+                )
+            }) || cycle
+                .alpha
+                .iter()
+                .any(|source| matches!(source, AlphaSource::Texel0 | AlphaSource::Texel1))
+        })
+    }
 }
 
 impl Default for CombinerMode {

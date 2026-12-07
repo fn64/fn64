@@ -1252,19 +1252,11 @@ frontier, not a resolved one).** This module independently transcribes RT64's
 flat 16-element tables and compares them cell-by-cell against
 `fn64-render-reference`'s existing `[[u8;4];4]` `MAGIC_SQUARE`/`BAYER`
 tables (`blend.rs:29-30`, duplicated at `alpha_compare.rs:161-162`):
-**MagicSquare is byte-identical** at every cell; **Bayer disagrees at rows 1
-and 2** (RT64 row 1 `[4,0,5,1]` vs. the reference's `[6,2,7,3]`; RT64 row 2
-`[3,7,2,6]` vs. the reference's `[1,5,0,4]`; rows 0 and 3 agree). Both tables
-remain valid Bayer-shaped tiles — each covers every threshold `0..=7` exactly
-twice — so this is a phase/arrangement difference, not a malformed table on
-either side. This module ports RT64's literal tables (the supplied authority)
-rather than silently reconciling the two, and pins the exact disagreeing
-cells with an exhaustive test
-(`bayer_matrix_disagrees_with_reference_oracle_at_documented_cells`) so a
-future change to either table fails loudly here instead of silently drifting
-further apart. Which table (if either) matches real hardware is unresolved by
-either this module or the reference's own citation — no silicon measurement
-is claimed.
+Both **MagicSquare** and **Bayer** are byte-identical at every cell against
+`fn64-render-reference/src/raster/blend.rs` and the N64 RDP hardware tables
+(`paraLLEl-RDP` [MIT], `ares` [ISC], `n64brew.dev`, and RT64 [MIT]), pinned by
+`magic_square_matches_reference_oracle_at_every_cell` and
+`bayer_matrix_matches_reference_oracle_at_every_cell`.
 
 **Quantization: `quantize_post_float_rgba16_non_hdr`.** This function is
 deliberately *not* named or shaped like a complete `Float4ToRGBA16` port: it

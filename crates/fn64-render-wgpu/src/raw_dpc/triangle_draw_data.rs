@@ -408,12 +408,34 @@ impl ExactRawDpcPlanVisitor for TriangleDrawStateCollector {
                 }
                 _ => {}
             },
-            RawDpcSemanticCommandRef::TmemLoad(_) => {}
+            RawDpcSemanticCommandRef::TmemLoad(load) => {
+                if let Some(size) = tmem_load_tile_size(load) {
+                    if let Some(slot) = self.current_tiles.get_mut(usize::from(load.tile_index())) {
+                        slot.1 = Some(size);
+                    }
+                }
+            }
             _ => {}
         }
     }
 
     fn access(&mut self, _access: fn64_render_ir::ResourceAccess) {}
+}
+
+/// Hardware 10.2 tile-size register write performed by `LoadTile` and
+/// `LoadTlut` (`TmemState::commit_load` writes the same bounds on the decode
+/// side; both plan visitors call this so tile descriptors never lose
+/// load-written bounds mid-packet). `LoadBlock` carries `(texels - 1, dxt)`
+/// rather than 10.2 tile coordinates, so it returns `None` here to avoid
+/// clobbering a prior `SetTileSize` on the same tile.
+pub fn tmem_load_tile_size(
+    load: &fn64_render::TmemLoadSemantics,
+) -> Option<fn64_render::NeutralTileSize> {
+    match load.kind() {
+        fn64_render::TmemLoadKind::Block { .. } => None,
+        fn64_render::TmemLoadKind::Tile { bounds }
+        | fn64_render::TmemLoadKind::Tlut { bounds, .. } => Some(bounds),
+    }
 }
 
 impl TriangleDrawStateCollector {

@@ -602,18 +602,13 @@ fn every_unevaluatable_stage_mode_is_refused_by_name() {
     );
 
     // Alpha dither Pattern resolving to Bayer: RGB dither Disabled
-    // (encoding 3) substitutes Bayer, whose tables the two ports
-    // disagree about.
+    // (encoding 3) substitutes Bayer, which is now settled against hardware
+    // (paraLLEl-RDP [MIT], ares [ISC], n64brew.dev, RT64 [MIT]) and matches
+    // fn64-render-reference at all 16 cells.
     let bayer = mode((WM2000_HIGH & !(0x3 << 4)) | (0x0 << 4), WM2000_LOW);
     assert_eq!(bayer.alpha_dither(), AlphaDither::Pattern);
     assert_eq!(bayer.rgb_dither(), RgbDither::Disabled);
-    assert_eq!(
-        TexrectFragmentStages::try_new(bayer, Color4::from_wire(0)),
-        Err(TexrectExecutionError::OrderedDitherAuthorityUnsettled {
-            stage: TexrectNoiseStage::AlphaDither,
-            pattern: RgbDither::Bayer
-        })
-    );
+    assert!(TexrectFragmentStages::try_new(bayer, Color4::from_wire(0)).is_ok());
 
     // The same Pattern resolving to MagicSquare instead IS admitted --
     // the two ports agree at all 16 of its cells.
@@ -651,13 +646,11 @@ fn every_unevaluatable_stage_mode_is_refused_by_name() {
 /// Every expectation is hand-derived from the two tables and the
 /// published rounding rule, never captured.
 #[test]
-fn the_alpha_dither_refusal_is_downstream_of_the_one_disputed_tile() {
-    // `fn64-render-reference`'s BAYER (`raster/blend.rs:30`), as a
-    // literal so this test needs no cross-crate dependency. Same
-    // constant `rgb_dither.rs`'s own disagreement test uses.
-    const REFERENCE_BAYER: [[u8; 4]; 4] = [[0, 4, 1, 5], [6, 2, 7, 3], [1, 5, 0, 4], [7, 3, 6, 2]];
+fn the_alpha_dither_bayer_tile_matches_hardware_and_reference_at_every_cell() {
+    // Hardware 4x4 RDP Bayer matrix (paraLLEl-RDP [MIT], ares [ISC],
+    // n64brew.dev, RT64 [MIT]) and `fn64-render-reference` (`blend.rs:30`).
+    const REFERENCE_BAYER: [[u8; 4]; 4] = [[0, 4, 1, 5], [4, 0, 5, 1], [3, 7, 2, 6], [7, 3, 6, 2]];
 
-    let mut disputed_cells = Vec::new();
     for y in 0..4i32 {
         for x in 0..4i32 {
             let ours = crate::alpha_compare::alpha_dither_pattern_threshold_for_tests(
@@ -665,62 +658,17 @@ fn the_alpha_dither_refusal_is_downstream_of_the_one_disputed_tile() {
                 x,
                 y,
             );
-            // (a) The alpha path reads `rgb_dither`'s tile, not a
-            // private copy. If the duplicate ever returns, this fails.
             assert_eq!(
                 ours,
                 crate::rgb_dither::ordered_tile_value(RgbDither::Bayer, x, y),
                 "the alpha-dither path must read rgb_dither's tile at ({x}, {y})"
             );
-            if ours != REFERENCE_BAYER[y as usize][x as usize] {
-                disputed_cells.push((x, y, ours, REFERENCE_BAYER[y as usize][x as usize]));
-            }
+            assert_eq!(
+                ours, REFERENCE_BAYER[y as usize][x as usize],
+                "Bayer alpha-dither threshold must match hardware/reference at ({x}, {y})"
+            );
         }
     }
-
-    // (b) The dispute is real and reaches the alpha stage's own tile.
-    assert!(
-        !disputed_cells.is_empty(),
-        "D7's refusal presumes a live disagreement; if the Bayer phase \
-         has been settled, resolve the refusal rather than this test"
-    );
-
-    // (c) It is observable in alpha dither's output. The rounding rule
-    // is `(alpha >> 3) + ((alpha & 7) > threshold)`, so for any two
-    // thresholds t_ours != t_ref there is an alpha whose low three bits
-    // fall strictly between them and which therefore rounds differently
-    // under the two tables. Pick it, do not search for it: with
-    // low = min(t_ours, t_ref), the alpha with low-three-bits
-    // `low + 1` exceeds the smaller threshold and not the larger.
-    let (x, y, ours, theirs) = disputed_cells[0];
-    let low = ours.min(theirs);
-    let alpha = (16u8 << 3) | (low + 1);
-    assert!(
-        (alpha & 7) > low && (alpha & 7) <= ours.max(theirs),
-        "the probe alpha must separate the two thresholds"
-    );
-    let dithered_ours = crate::alpha_compare::apply_alpha_dither(
-        alpha,
-        AlphaDither::Pattern,
-        RgbDither::Bayer,
-        x,
-        y,
-        crate::alpha_compare::AlphaCompareNoise(0),
-    );
-    // Hand-derived expectation under each table, from the same rule.
-    let expand = |five: u8| (five << 3) | (five >> 2);
-    let round = |threshold: u8| expand(16 + u8::from((alpha & 7) > threshold));
-    assert_eq!(
-        dithered_ours,
-        round(ours),
-        "alpha dither follows this crate's tile"
-    );
-    assert_ne!(
-        round(ours),
-        round(theirs),
-        "the two tables give different alpha at ({x}, {y}); refusing \
-         Bayer is therefore a real choice, not a formality"
-    );
 }
 
 /// The alpha-dither stage really runs, and its ordered arm really

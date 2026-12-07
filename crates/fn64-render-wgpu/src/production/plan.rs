@@ -261,6 +261,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
         self.next_command_index += 1;
         match command {
             RawDpcSemanticCommandRef::TmemLoad(load) => {
+                self.draw.apply_tmem_load(load);
                 self.loads.push((command_index, load.clone()));
             }
             // Every state command's update rule lives in

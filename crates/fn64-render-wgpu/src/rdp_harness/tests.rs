@@ -1329,7 +1329,7 @@ fn cross_backend_differential_primitive_boundary_matrix() {
         configure_extent(&mut wgpu_backend, W, H);
         let mut wgpu_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
         for (i, &b) in texture_bytes.iter().enumerate() {
-            wgpu_rdram[(TEXTURE_ADDRESS as usize + i) ^ 3] = b;
+            wgpu_rdram[TEXTURE_ADDRESS as usize + i] = b;
         }
         let request = session.plan_request(capture(words.to_vec()));
         let planned = wgpu_backend
@@ -1465,6 +1465,98 @@ fn cross_backend_differential_primitive_boundary_matrix() {
             "degenerate-reversed-fractional-scissored-primitives",
             &words,
             &tex.source_bytes(),
+            &[CBUF_ADDR],
+        );
+    }
+
+    // Case 3: SetTile + LoadTile (no explicit SetTileSize) -> TextureRectangle sampling that tile.
+    // Hardware LoadTile/LoadBlock/LoadTlut write the tile's uls/ult/lrs/lrt registers directly.
+    {
+        let texels: [u16; 4] = [0xF801, 0x07C1, 0x003F, 0xFFFF];
+        let mut tex_bytes = Vec::with_capacity(8);
+        for t in texels {
+            tex_bytes.extend_from_slice(&t.to_be_bytes());
+        }
+        let mut words = Vec::new();
+        // SetTextureImage: RGBA16 (fmt=0, siz=2), width=4 (wire width-1 = 3), addr=TEXTURE_ADDRESS
+        words.extend([(0x3D << 24) | (0 << 21) | (2 << 19) | 3, TEXTURE_ADDRESS]);
+        // SetTile: tile=2, RGBA16, line=1 (8 bytes/row), tmem=0
+        words.extend([(0x35 << 24) | (0 << 21) | (2 << 19) | (1 << 9), 2 << 24]);
+        // LoadSync
+        words.extend([0x26 << 24, 0]);
+        // LoadTile: tile=2, uls=0, ult=0, lrs=3*4=12, lrt=0 (NO SetTileSize!)
+        words.extend([0x34 << 24, (2 << 24) | (12 << 12)]);
+        // Clear color buffer
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend(set_other_mode(3, 0)); // Fill cycle
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x1085_1085));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        // Copy-cycle TextureRectangle at (2, 1)..=(5, 1) sampling tile=2
+        words.extend([0x3C << 24, 0]); // SetCombine
+        words.extend(set_other_mode(2, 0)); // Copy cycle
+        let ulx = 2u32 * 4;
+        let uly = 1u32 * 4;
+        let lrx = 5u32 * 4;
+        let lry = 1u32 * 4;
+        words.extend([
+            (0x24 << 24) | (lrx << 12) | lry,
+            (2 << 24) | (ulx << 12) | uly,
+            0,                   // s=0, t=0
+            (4096u32 << 16) | 1024, // dsdx=4.0 (Copy cycle 4 texels/clock -> 1 texel/pixel), dtdy=1.0
+        ]);
+        run_both(
+            "load-tile-sets-tile-size-without-set-tile-size",
+            &words,
+            &tex_bytes,
+            &[CBUF_ADDR],
+        );
+    }
+
+    // Case 4: Textured raw-triangle opcode (0x0A) with NO bound tile + non-textured
+    // OneCycle PRIMITIVE combiner + Bayer alpha dither (AlphaDither::Pattern with
+    // RgbDither::Disabled -> hardware Bayer matrix).
+    {
+        let mut words = Vec::new();
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend(set_other_mode(3, 0)); // Fill cycle
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x1085_1085));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        // OneCycle (cycle=0), RgbDither::Disabled (bits 7:6 = 3), AlphaDither::Pattern (bits 5:4 = 0) -> Bayer!
+        // Low word: G_RM_OPA_SURF (0x0F0A_4000 — CLR_IN * 0 + CLR_IN * 1, no framebuffer read).
+        words.extend([
+            (0x2F << 24) | (3 << 6), // OtherMode high: OneCycle + RgbDither::Disabled + AlphaDither::Pattern
+            0x0F0A_4000,             // OtherMode low: G_RM_OPA_SURF
+        ]);
+        // SetPrimColor: RGBA(240, 80, 32, 132) — alpha low 3 bits = 4 exercises Bayer thresholds 0..7!
+        words.extend([0x3A << 24, (240u32 << 24) | (80u32 << 16) | (32u32 << 8) | 132u32]);
+        // SetCombine: G_CC_PRIMITIVE in BOTH cycle 0 and cycle 1 (standard N64 OneCycle encoding):
+        // (0 - 0) * 0 + PRIMITIVE (color & alpha), no TEX0/TEX1 reads!
+        words.extend([(0x3C << 24) | 0x00FF_FFFF, 0xFFFD_F6DB]);
+        // Textured triangle opcode 0x0A (left-major, tile=0, NEVER bound!), rows 1..4, x in [2, 6):
+        // Edge coefficients (8 words) + Texture coefficients (16 words = 0).
+        let yh: u32 = 1 << 2;
+        let ym: u32 = 4 << 2;
+        let yl: u32 = 4 << 2;
+        let xl: u32 = 2 << 16;
+        let xh: u32 = 2 << 16;
+        let xm: u32 = 6 << 16;
+        words.extend([
+            (0x0A << 24) | (1 << 23) | yl, // left-major, tile=0, yl
+            (ym << 16) | yh,               // ym, yh
+            xl,
+            0, // dxl/dy = 0
+            xh,
+            0, // dxh/dy = 0
+            xm,
+            0, // dxm/dy = 0
+        ]);
+        words.extend([0u32; 16]); // texture S/T/W block (ignored by non-textured combiner)
+        run_both(
+            "textured-tri-nontextured-combiner-and-bayer-alpha-dither",
+            &words,
+            &[],
             &[CBUF_ADDR],
         );
     }

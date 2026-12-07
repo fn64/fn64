@@ -141,42 +141,10 @@ impl TexrectFragmentStages {
             // is one of the two values the mode can produce rather than a
             // third value between them.
             AlphaDither::Noise => {}
-            // `Pattern`/`InversePattern` resolve to an ordered tile,
-            // substituting `Bayer` when RGB dither is `Disabled` and
-            // `MagicSquare` when it is `Noise` (`apply_alpha_dither`'s own
-            // rule, ported at `alpha_compare.rs:203-231`).
-            //
-            // **MagicSquare is admitted; Bayer is refused.** The two are
-            // not in the same evidential position, and the crate already
-            // measured the difference: `rgb_dither.rs`'s
-            // `magic_square_matches_reference_oracle_at_every_cell` proves
-            // this crate's RT64 table and the reference's agree at all 16
-            // cells, while
-            // `bayer_matrix_disagrees_with_reference_oracle_at_documented_cells`
-            // pins 8 cells where they do not. Refusing an agreed table
-            // would decline work no evidence disputes; admitting a
-            // disputed one would pick a side.
-            //
-            // The tile this reads is `crate::rgb_dither`'s -- since
-            // `51b4e184` there is exactly one, and `alpha_compare.rs`'s
-            // former duplicate is gone. That is what makes the split by
-            // table (rather than by stage) the right axis, and it is why
-            // `docs/rt64/RT64-LANE-DIVERGENCES.md` D7's "the alpha stage already
-            // agrees with the reference" argument no longer holds. See
-            // `TexrectExecutionError::OrderedDitherAuthorityUnsettled`.
-            AlphaDither::Pattern | AlphaDither::InversePattern => {
-                let pattern = match rgb_dither {
-                    RgbDither::MagicSquare | RgbDither::Bayer => rgb_dither,
-                    RgbDither::Noise => RgbDither::MagicSquare,
-                    RgbDither::Disabled => RgbDither::Bayer,
-                };
-                if matches!(pattern, RgbDither::Bayer) {
-                    return Err(TexrectExecutionError::OrderedDitherAuthorityUnsettled {
-                        stage: TexrectNoiseStage::AlphaDither,
-                        pattern,
-                    });
-                }
-            }
+            // Both `MagicSquare` and `Bayer` match the N64 RDP hardware tables
+            // (paraLLEl-RDP [MIT], ares [ISC], n64brew.dev, RT64 [MIT]) and
+            // `fn64-render-reference/src/raster/blend.rs` at all 16 cells.
+            AlphaDither::Pattern | AlphaDither::InversePattern => {}
         }
         match rgb_dither {
             RgbDither::Disabled => {}

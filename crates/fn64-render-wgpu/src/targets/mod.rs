@@ -60,7 +60,8 @@ pub use raw_triangle::{execute_raw_triangle, DepthCell, RawTriangleDepth, RawTri
 pub(crate) use texrect::execute_texture_rectangle_owned;
 pub use texrect::{
     execute_texture_rectangle, RdpScissorRect, TexrectAxis, TexrectBlendRegisters,
-    TexrectConstantRegister, TexrectDraw, TexrectExecutionError, TexrectShading,
+    CombinerProgramCycles, TexrectConstantRegister, TexrectDraw, TexrectExecutionError,
+    TexrectShading,
     TexrectTileBinding,
 };
 pub(crate) use triangle_pipeline::{

@@ -328,7 +328,7 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
             .validated_cycles()
             .expect("Copy cycle was refused above, and Fill by admitted_cycle_evaluation");
         let textured = triangle.flags().textured();
-        if textured != texture.is_some() {
+        if !textured && texture.is_some() {
             return Err(
                 TexrectExecutionError::TriangleTextureBindingDisagreesWithOpcode {
                     opcode_textured: textured,
@@ -336,8 +336,19 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
                 },
             );
         }
+        let texel_available = textured && texture.is_some();
         let base_inputs = shading
-            .validate_combiner_program_for(cycles, triangle.flags().shaded(), textured)?
+            .validate_combiner_program_for(cycles, triangle.flags().shaded(), texel_available)
+            .map_err(|err| {
+                if textured && !texel_available {
+                    TexrectExecutionError::TriangleTextureBindingDisagreesWithOpcode {
+                        opcode_textured: true,
+                        binding_present: false,
+                    }
+                } else {
+                    err
+                }
+            })?
             .base_inputs();
         let blend_state = blend_registers.mode_state(other_mode);
         require_blendable_mode(blend_state)?;
@@ -452,7 +463,9 @@ impl<'a, S: TmemByteSource + ?Sized> PreparedRawTriangleRaster<'a, S> {
             shading,
             base_inputs,
             shade: triangle.shade().map(triangle_span::shade_planes),
-            texture_planes: triangle.texture().map(triangle_span::texture_planes),
+            texture_planes: texel_available
+                .then(|| triangle.texture().map(triangle_span::texture_planes))
+                .flatten(),
             texture: texture.map(|binding| (binding.tile, binding.tmem, binding.lut_mode)),
             perspective: other_mode.texture_perspective(),
             blend_state,

@@ -1486,7 +1486,7 @@ fn dither_alpha_compare_produces_reproducible_stipple_without_ordered_bayer() {
 #[test]
 fn ordered_rgb_dither_tables_are_screen_registered() {
     let magic = [[0, 6, 1, 7], [4, 2, 5, 3], [3, 5, 2, 4], [7, 1, 6, 0]];
-    let bayer = [[0, 4, 1, 5], [6, 2, 7, 3], [1, 5, 0, 4], [7, 3, 6, 2]];
+    let bayer = [[0, 4, 1, 5], [4, 0, 5, 1], [3, 7, 2, 6], [7, 3, 6, 2]];
     for y in 0..8 {
         for x in 0..8 {
             assert_eq!(

@@ -374,7 +374,12 @@ pub(super) fn decode_stream_impl(
                     })
                     .flatten();
                 assert!(
-                    opcode & 2 == 0 || texture.is_some(),
+                    opcode & 2 == 0
+                        || texture.is_some()
+                        || !state
+                            .combiner
+                            .mode
+                            .uses_any_texel(state.other_mode.cycle_type()),
                     "raw RDP textured triangle references tile {} without a decoded G_LOADBLOCK/G_LOADTILE image",
                     coefficients.tile
                 );

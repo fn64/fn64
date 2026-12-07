@@ -347,47 +347,60 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
     // `SetTileSize` was staged for that index at this position: refused by
     // name, never defaulted to a zeroed tile that would silently sample TMEM
     // word zero.
-    let texture = if triangle.flags().textured() {
-        let tile_index = usize::from(triangle.tile().get());
-        let (Some(descriptor), Some(size)) =
-            collector.plan.triangles[triangle_index].neutral_tiles[tile_index]
-        else {
-            return Err(WgpuRawDpcExecutionError::TexrectUnboundTile {
-                triangle_index: triangle_index.get(),
-            });
-        };
-        let tile = crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size).map_err(
-            |_| WgpuRawDpcExecutionError::TexrectUnboundTile {
-                triangle_index: triangle_index.get(),
-            },
-        )?;
-        // High bit 15 is `en_tlut`, bit 14 `tlut_type`; with the enable bit
-        // clear fn64 treats the TLUT as off. Pinned RT64 likewise maps only
-        // the exact `G_TT_RGBA16` and `G_TT_IA16` values to a TLUT and maps
-        // every other value to `None`
-        // (`src/hle/rt64_rdp_tmem.cpp:176-185`, commit `f0728a2`).
-        let lut_mode = draw_state.other_mode.texture_lut_mode();
-        // The image this call was handed must answer the identity its CALLER
-        // selected: a pending post-image answers `Proposed`, durable state
-        // answers `Committed`. Checked here rather than trusted, exactly as
-        // `execute_scheduled_texrect` checks it and for the same reason --
-        // both variants inhabit one enum, so a wrong `snapshot()` impl
-        // compiles.
-        verify_tmem_identity(tmem, expect_proposed, triangle_index.get())?;
-        Some(crate::targets::RawTriangleTexture {
-            tile,
-            tmem,
-            lut_mode,
-        })
-    } else {
-        None
-    };
-
     let shading = crate::targets::TexrectShading::new(
         draw_state.combine_params,
         draw_state.env_color,
         draw_state.prim_color,
     );
+    let texture = if triangle.flags().textured() {
+        let tile_index = usize::from(triangle.tile().get());
+        match collector.plan.triangles[triangle_index].neutral_tiles[tile_index] {
+            (Some(descriptor), Some(size)) => {
+                let tile = crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size)
+                    .map_err(|_| WgpuRawDpcExecutionError::TexrectUnboundTile {
+                        triangle_index: triangle_index.get(),
+                    })?;
+                let lut_mode = draw_state.other_mode.texture_lut_mode();
+                verify_tmem_identity(tmem, expect_proposed, triangle_index.get())?;
+                Some(crate::targets::RawTriangleTexture {
+                    tile,
+                    tmem,
+                    lut_mode,
+                })
+            }
+            _ => {
+                // RSP microcode (Fast3D/F3DEX) emits textured triangle opcodes whenever
+                // G_TEXTURE is enabled, even for non-textured combiners (e.g. SHADE or
+                // PRIMITIVE). On hardware and in fn64-render-reference, TMEM and tile
+                // descriptors are never read unless the combiner actually references
+                // TEX0/TEX1. Only refuse TexrectUnboundTile when the combiner needs a texel.
+                let cycles = match draw_state.other_mode.cycle_type() {
+                    crate::CycleType::OneCycle => {
+                        Some(crate::targets::CombinerProgramCycles::OnlySecondSlice)
+                    }
+                    crate::CycleType::TwoCycle => {
+                        Some(crate::targets::CombinerProgramCycles::BothSlices)
+                    }
+                    _ => None,
+                };
+                let combiner_ignores_texture = cycles.is_some_and(|c| {
+                    shading
+                        .validate_combiner_program_for(c, triangle.flags().shaded(), false)
+                        .is_ok()
+                });
+                if combiner_ignores_texture {
+                    None
+                } else {
+                    return Err(WgpuRawDpcExecutionError::TexrectUnboundTile {
+                        triangle_index: triangle_index.get(),
+                    });
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     let blend_registers =
         crate::targets::TexrectBlendRegisters::new(draw_state.blend_color, draw_state.fog_color);
     // **The z-buffer wiring, present only when a depth accumulator was

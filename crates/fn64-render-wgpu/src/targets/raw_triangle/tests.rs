@@ -984,11 +984,17 @@ fn a_textured_triangle_without_a_tmem_binding_is_refused_by_name() {
     let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let candidate = registry.begin_candidate(key).unwrap();
     let declared = declared_accesses(key, &triangle, Some(3));
+    // Combine: (0 - 0) * 0 + TEX0 in cycle 1 (OneCycle reads the second slice: d1 = 1 = TEX0).
+    let texel0_shading = TexrectShading::new(
+        CombineParams::from_wire(0x00FF_FFFF, 0xFFFF_FC41),
+        Color4::from_wire(0),
+        PrimColor::from_wire(0, 0),
+    );
     let result = execute_raw_triangle(
         &candidate,
         one_cycle_other_mode(),
         &triangle,
-        flat_shading(),
+        texel0_shading,
         TexrectBlendRegisters::default(),
         &vec![0u8; (8 * 4 * 2) as usize],
         &declared,

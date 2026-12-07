@@ -894,8 +894,9 @@ impl Framebuffer {
                         value as u8
                     })
                 });
-                let (texel0, texel1, lod_fraction) =
-                    if let Some(coefficients) = triangle.texture_coefficients {
+                let (texel0, texel1, lod_fraction) = if let (Some(coefficients), Some(texture)) =
+                    (triangle.texture_coefficients, triangle.texture.as_ref())
+                {
                         let stw = std::array::from_fn::<_, 3, _>(|component| {
                             plane(
                                 coefficients.stw[component],
@@ -957,10 +958,7 @@ impl Framebuffer {
                         });
                         let (sx, tx) = corrected(next_x);
                         let (sy, ty) = corrected(next_y);
-                        triangle
-                            .texture
-                            .as_ref()
-                            .expect("validated raw RDP texture disappeared before rasterization")
+                        texture
                             .sample_rdp_pair(
                                 None,
                                 TextureSampleRequest {

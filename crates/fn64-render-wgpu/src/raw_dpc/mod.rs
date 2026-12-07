@@ -26,6 +26,7 @@ pub use triangle::{
 };
 pub use triangle_draw_data::{
     bound_tile_index, neutral_vertex_to_raster_vertex, retrieve_triangle_draws,
+    tmem_load_tile_size,
     MissingTriangleDrawState, RetrievedTriangleDraw, TriangleDrawStateCollector,
 };
 pub use triangle_vertices::{decode_triangle_vertices, TriangleVertex, TriangleVertices};

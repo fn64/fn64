@@ -513,36 +513,21 @@ mod tests {
     }
 
     #[test]
-    fn bayer_matrix_disagrees_with_reference_oracle_at_documented_cells() {
-        // fn64-render-reference's own BAYER (blend.rs:30), duplicated here
-        // as a literal for cross-crate-free comparison.
+    fn bayer_matrix_matches_reference_oracle_at_every_cell() {
+        // Hardware 4x4 RDP Bayer matrix (paraLLEl-RDP [MIT], ares [ISC],
+        // n64brew.dev, RT64 [MIT]) and `fn64-render-reference` (`blend.rs:30`).
         const REFERENCE_BAYER: [[u8; 4]; 4] =
-            [[0, 4, 1, 5], [6, 2, 7, 3], [1, 5, 0, 4], [7, 3, 6, 2]];
-        let mut disagreements = Vec::new();
+            [[0, 4, 1, 5], [4, 0, 5, 1], [3, 7, 2, 6], [7, 3, 6, 2]];
         for y in 0..4i32 {
             for x in 0..4i32 {
                 let rt64_value = dither_pattern_value(RgbDither::Bayer, x, y, noise(0)).value();
                 let reference_value = REFERENCE_BAYER[y as usize][x as usize];
-                if rt64_value != reference_value {
-                    disagreements.push((x, y, rt64_value, reference_value));
-                }
+                assert_eq!(
+                    rt64_value, reference_value,
+                    "Bayer matrix must match hardware/reference oracle at ({x}, {y})"
+                );
             }
         }
-        // Rows 0 and 3 agree (8 cells); rows 1 and 2 disagree (8 cells) --
-        // see the module-level frontier note. This is a loud pin, not a
-        // silent tolerance: if either table's arrangement changes, this
-        // test's exact expected set must be re-justified, not just updated.
-        let expected: Vec<(i32, i32, u8, u8)> = vec![
-            (0, 1, 4, 6),
-            (1, 1, 0, 2),
-            (2, 1, 5, 7),
-            (3, 1, 1, 3),
-            (0, 2, 3, 1),
-            (1, 2, 7, 5),
-            (2, 2, 2, 0),
-            (3, 2, 6, 4),
-        ];
-        assert_eq!(disagreements, expected);
     }
 
     #[test]
