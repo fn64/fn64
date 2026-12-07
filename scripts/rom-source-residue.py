@@ -75,7 +75,7 @@ def source_paths(rom_bytes):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rom-dir", default="/Users/jer/Code/roms/n64")
+    parser.add_argument("--rom-dir", default=os.environ.get("FN64_ROM_DIR", ""))
     parser.add_argument("--top", type=int, default=15)
     arguments = parser.parse_args()
 

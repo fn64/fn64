@@ -21,7 +21,7 @@ This document tests each hypothesis against reference sources and classifies it.
 > correct -- several were acted on and are covered by tests -- but their stated
 > reasons need replacing with allowed evidence or with measurement.
 
-1. **RT64 pinned C++**, `/Users/jer/Code/no-mercy-recompiled/third_party/rt64`
+1. **RT64 pinned C++**, `<RT64_DIR>`
    (MIT, pinned) — GPU HLE. An ALLOWED source. It shows what an accepted
    implementation does; it rarely states a hardware rule in prose, so cite it
    as "RT64 implements X", not "hardware requires X".

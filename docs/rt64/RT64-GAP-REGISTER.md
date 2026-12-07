@@ -4,7 +4,7 @@ Purpose: fn64 will port RT64's N64 RDP renderer to Rust (wgpu). This register ca
 RT64 is **known-incomplete or approximate**, so the port **closes** those gaps rather than
 faithfully reproducing them. Read-only research; no code changed.
 
-- **Checkout:** `/Users/jer/Code/no-mercy-recompiled/third_party/rt64` @ `f0728a2`.
+- **Checkout:** `<RT64_DIR>` @ `f0728a2`.
 - **Upstream drift:** `f0728a2` is the **tip of `origin/main`** (0 commits behind, `git rev-list --count f0728a2..origin/main == 0`). No missed merged accuracy fixes. **Pin recommendation: keep `f0728a2`.** All open fixes live in open PRs, not in unmerged main commits (see PR section).
 - Sources: in-source markers (~92 in src/hle,render,shared,gbi), open issues (`gh`, authed jeremyw), open PRs.
 

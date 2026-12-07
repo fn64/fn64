@@ -30,7 +30,7 @@ last good config, at most once per 250 ms. A failed attempt stays armed. A
 playing stream's start gate carries over, so a DMA queued before the loss
 still starts.
 
-Evidence (receipts under `/Volumes/External/artifacts/fn64/perf-structural/phase3/`,
+Evidence (receipts under `<external-artifacts>/fn64/perf-structural/phase3/`,
 locked console, window occluded): the 4,300-pump 4× record matches Phase 2
 on `logical_digest=cd4687d3c5189a6a`, 1,521 controller reads, final swap
 1980, zero underrun and dropped sample slots, and exits through
@@ -73,7 +73,7 @@ In eight loaded matches the different-image queue prevented overwrite of
 distinct rasters, but both settings had overlapping estimated unique-image
 counts. That estimate used raster identity and can miss compositing changes.
 The queue remains private. See the Studio receipt in
-`/Volumes/External/fn64-geom-ordered/RECEIPT.md`.
+`<external-volume>/fn64-geom-ordered/RECEIPT.md`.
 
 The 60-swap heartbeat is too coarse to diagnose imminent ring starvation.
 In the callback-timestamped failure (`fn64-offcpu-early/run1`), swap 1560
@@ -209,7 +209,7 @@ rose from 31.95 to 79.05 ms by pump 4177. Scheduler tracing had already
 ended, and heartbeat granularity leaves the exact underrun pump unknown.
 
 The Studio rolling System Trace helper and receipts are under
-`/Volumes/External/fn64-retro-capture/`. Replaying the heartbeat trigger
+`<external-volume>/fn64-retro-capture/`. Replaying the heartbeat trigger
 offline flagged all four retained failing full runs. In the validation
 match the final counters showed zero audio loss and peak debt was 7.35 ms.
 The target exited normally. The earliest retained clock marker preceded
@@ -241,7 +241,7 @@ check, 128 raw-renderer batch finish reads (`[raw-dpc-slow-batch]`, ordinals
 spare. A one-pump shift of the anchor in either direction violates all 128
 rows, while ±100 µs violates none. So this check rules out pump-scale errors
 but cannot resolve the anchor's sub-millisecond width. It was not compared
-against a System Trace. Receipt: `/Volumes/External/fn64-clock-anchor-capture/`.
+against a System Trace. Receipt: `<external-volume>/fn64-clock-anchor-capture/`.
 
 For the earlier of the two contention failures, a 300-pump capture covers
 the first slow audio-task start (pump 155), debt exceeding 100 ms (pump
@@ -1148,7 +1148,7 @@ shows the raster as it is, including its known difference from the guest
 image: textured draws whose transparent texels the 1× guest image skips
 are opaque black in the raster (WM2000 HUD panels and crowd sprites, about
 4.2–4.7% of guest pixels on frozen fields f164/f170). Evidence lives in
-`/Volumes/External/artifacts/fn64/perf-structural/crisp-4x-hd/NOTES.md`.
+`<external-artifacts>/fn64/perf-structural/crisp-4x-hd/NOTES.md`.
 
 ### Reproduce and grade
 

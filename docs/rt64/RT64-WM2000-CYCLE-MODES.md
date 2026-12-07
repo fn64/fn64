@@ -145,7 +145,7 @@ ROM="$HOME/Code/aki-recomp/games/NWXE/wm2000.z64" \
   ./target/release/wm2000-census
 ```
 
-**The ROM.** `/Users/jer/Code/aki-recomp/games/NWXE/wm2000.z64`. Its SHA-1 was
+**The ROM.** `<legacy-aki-recomp>/games/NWXE/wm2000.z64`. Its SHA-1 was
 verified with `shasum -a 1` to match the `rom_sha1` recorded at
 `aki-recomp/games/NWXE/profile.toml:14` — the same check and the same ROM the
 opcode census used. This doc does not restate the digest, since no test here

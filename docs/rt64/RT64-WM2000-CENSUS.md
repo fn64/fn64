@@ -136,7 +136,7 @@ ROM="$HOME/Code/aki-recomp/games/NWXE/wm2000.z64" \
 which is what §5's per-frame analysis is computed from. It is a separate knob
 because the snapshot vector grows without bound.
 
-**The ROM.** `/Users/jer/Code/aki-recomp/games/NWXE/wm2000.z64`, SHA-1
+**The ROM.** `<legacy-aki-recomp>/games/NWXE/wm2000.z64`, SHA-1
 matching the `rom_sha1` recorded at `aki-recomp/games/NWXE/profile.toml:14`
 (verified with `shasum -a 1`; this doc does not restate the digest, since no
 test here gates it).

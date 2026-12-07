@@ -568,7 +568,7 @@ fn every_unevaluatable_stage_mode_is_refused_by_name() {
     // G_AC wire encoding 2 is NOT refused: pinned RT64 branches only for
     // `G_AC_DITHER` and `G_AC_THRESHOLD`, so encoding 2 performs no
     // compare
-    // (`/Users/jer/Code/no-mercy-recompiled/third_party/rt64/src/shaders/RasterPS.hlsl:203-213`).
+    // (`rt64/src/shaders/RasterPS.hlsl:203-213`).
     // Retargeted from the assertion that
     // this encoding raised `ReservedAlphaCompare`; see
     // `docs/rt64/RT64-GUARD-AUDIT.md` finding A3.

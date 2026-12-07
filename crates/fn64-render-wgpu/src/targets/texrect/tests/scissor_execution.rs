@@ -207,7 +207,7 @@ fn owned_and_borrowed_resident_inputs_produce_identical_texrect_bytes() {
 /// 4, `lrx = lry = 48` quarter-pixels is pixel 12 exclusive. Public
 /// libultra's `gDPSetScissor` encodes all four coordinates multiplied by
 /// four into twelve-bit fields
-/// (`/Users/jer/Code/aki-recomp/refs/oot-decomp/include/ultra64/gbi.h:4794-4804`).
+/// (`ultra64/gbi.h:4794-4804`).
 ///
 /// The scissor is strictly inside the 16x16 target on all four edges,
 /// so a clip that consulted the target extent instead would write the
@@ -263,7 +263,7 @@ fn the_claimed_rectangle_is_the_clipped_rectangle() {
 /// rectangle would write pixels the RDP never covers." Pinned RT64
 /// intersects the scissor and draw rectangles and keeps a non-empty
 /// intersection instead of rejecting it
-/// (`/Users/jer/Code/no-mercy-recompiled/third_party/rt64/src/hle/rt64_rdp.cpp:1214-1223`),
+/// (`rt64/src/hle/rt64_rdp.cpp:1214-1223`),
 /// and fn64's own reference renderer does the
 /// same at `fn64-render-reference/src/raster/draw.rs:197-203`.
 ///

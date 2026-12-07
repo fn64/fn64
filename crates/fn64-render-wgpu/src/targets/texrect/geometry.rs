@@ -156,7 +156,7 @@ fn step_axis(start: i16, end: i16, index: u32, span: u32) -> i16 {
 ///
 /// Public libultra's `gDPSetScissor` macro encodes each coordinate multiplied
 /// by four into one of four twelve-bit fields
-/// (`/Users/jer/Code/aki-recomp/refs/oot-decomp/include/ultra64/gbi.h:4794-4804`),
+/// (`ultra64/gbi.h:4794-4804`),
 /// while `gDPSetScissorFrac` places already-fractional values in those same
 /// fields (`:4807-4817`). The command therefore carries all four bounds in
 /// quarter-pixel units.
@@ -308,7 +308,7 @@ impl ClippedTexrectExtent {
 /// Both are applied, and neither substitutes for the other. Pinned RT64
 /// intersects its scissor rectangle with the draw rectangle before recording
 /// the surviving colour/depth extent
-/// (`/Users/jer/Code/no-mercy-recompiled/third_party/rt64/src/hle/rt64_rdp.cpp:1214-1223`),
+/// (`rt64/src/hle/rt64_rdp.cpp:1214-1223`),
 /// so a tighter scissor suppresses pixels the draw rectangle otherwise covers.
 /// Separately, no span may name
 /// memory outside the target, which is this executor's own invariant and not

@@ -10,7 +10,7 @@ its failure discriminator so a run can be judged without guessing.
 
 ## The ROM, bound by digest
 
-    path    /Users/jer/Code/roms/n64/Virtual Pro Wrestling 2 - Oudou Keishou (Japan).z64
+    path    <ROM_DIR>/Virtual Pro Wrestling 2 - Oudou Keishou (Japan).z64
     sha256  358e9a345438155c6bd57da4bbf0f7a9fa1b4f7d5b1b726e8076c38f0f987e52
     size    33,554,432 (32 MiB)
     cart id NA2J   region byte 0x4a ('J', Japan — NTSC, so no PAL timing concern)
@@ -31,7 +31,7 @@ shard pack, no boot example, no captures, and (per
 
 Add to `.claude/local.env` alongside the existing NW4E/NWXE/OOT entries:
 
-    export FN64_DISCOVER_NA2J_ROM="/Users/jer/Code/roms/n64/Virtual Pro Wrestling 2 - Oudou Keishou (Japan).z64"
+    export FN64_DISCOVER_NA2J_ROM="<ROM_DIR>/Virtual Pro Wrestling 2 - Oudou Keishou (Japan).z64"
 
 A `_DUMP` entry (symbol dump) exists for the other titles but is not required to
 boot — WM2000's and No Mercy's dumps come from the aki-recomp checkout, and VPW2

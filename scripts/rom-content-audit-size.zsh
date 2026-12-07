@@ -4,7 +4,7 @@
 # CALCULATION in docs/plans/rom-content-in-shipped-artifact.md with a measurement.
 
 set -uo pipefail
-REPO=/Users/jer/Code/fn64/.claude/worktrees/rom-corpus-catalog
+REPO="${REPO:-$(git rev-parse --show-toplevel)}"
 cd "$REPO" || exit 1
 
 ON="$REPO/target-audit-verifyon/release/wm2000-block-boot"

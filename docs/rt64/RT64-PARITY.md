@@ -443,7 +443,7 @@ byte-identical JSON document.
 # RT64's C++ build needs its MIT source tree. The crate default resolves
 # relative to the crate manifest and does NOT resolve from a /private/tmp
 # worktree; this is a worktree-location fact, not a missing dependency.
-export FN64_RT64_DIR=/Users/jer/Code/no-mercy-recompiled/third_party/rt64
+export FN64_RT64_DIR=<RT64_DIR>
 export CARGO_TARGET_DIR=/private/tmp/fn64-parity-target   # keep out of the repo
 
 cargo build -p fn64-render-conformance --features parity-runner \

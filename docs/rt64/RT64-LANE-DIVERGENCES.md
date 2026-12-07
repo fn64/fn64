@@ -738,7 +738,7 @@ unreachable today or blocked behind another row.
   observation rather than a distinct real format; that RGBA/I aliasing at 4/8
   bit is out of scope here."* Verified against upstream in this audit: RT64's
   `sampleTMEM4b`
-  (`/Users/jer/Code/no-mercy-recompiled/third_party/rt64/src/shaders/TextureDecoder.hlsli:51-52`)
+  (`rt64/src/shaders/TextureDecoder.hlsli:51-52`)
   falls `G_IM_FMT_RGBA` through to `sampleTMEMI4` under its own comment
   *"Not a real format. Replicated by observing hardware behavior."* The
   reference cites the same lines **and** an observed OoT 250-swap C-boot trace
@@ -1094,7 +1094,7 @@ gated behind an unresolved authority question or another row's refusal.
 - **reference** `crates/fn64-render-reference/src/raster/blend.rs:30`.
 - **Disagreement, verified against upstream in this audit.** RT64's
   `DitherPatternBayer`
-  (`/Users/jer/Code/no-mercy-recompiled/third_party/rt64/src/shaders/Formats.hlsli:9-14`)
+  (`rt64/src/shaders/Formats.hlsli:9-14`)
   is `[[0,4,1,5],[4,0,5,1],[3,7,2,6],[7,3,6,2]]`; the reference's `BAYER` is
   `[[0,4,1,5],[6,2,7,3],[1,5,0,4],[7,3,6,2]]`. Rows 0 and 3 agree, rows 1 and 2
   differ. Both tiles contain every threshold `0..=7` exactly twice, so this is a
@@ -1104,7 +1104,7 @@ gated behind an unresolved authority question or another row's refusal.
   a real anomaly rather than two unrelated transcriptions.
 - **Which lane is right: UNKNOWN.** Checked in this audit and found to settle
   nothing: libultra `gbi.h`
-  (`/Users/jer/Code/sm64-decomp/include/PR/gbi.h:661-671`) defines only the
+  (`PR/gbi.h:661-671`) defines only the
   `G_CD_MAGICSQ`/`G_CD_BAYER` *selector bits* and publishes no table. No
   parallel-RDP checkout exists on this machine to consult as a third opinion.
   No hardware measurement exists. The wgpu lane's decision to refuse rather

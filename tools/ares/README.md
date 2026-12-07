@@ -19,7 +19,7 @@ at run time.
   `origin=Developer ID Application: Giovanni Bajo (L4BF7MF6UH)`. License:
   ISC (root `LICENSE`; combined manifest also covers vendored BSD/Apache/
   MPL/public-domain thirdparty code, no GPL component found -- see prior
-  verification in `/Users/jer/.claude/jobs/9e110870/tmp/license-report.md`).
+  verification in `<local-job-tmp>/9e110870/tmp/license-report.md`).
 - **n64-systemtest**: repo `github.com/lemmy-64/n64-systemtest` (not
   `lschmierer/n64-systemtest` -- that path 404s). MIT license (`LICENSE`,
   copyright lemmy-64 2021). `Cargo.toml` version `2.1.0`. No GitHub Releases
@@ -300,13 +300,13 @@ unverified lead for closing that gap without patching ares itself.
 Not attempted. Blocked by the same Gatekeeper wall documented above --
 without a working ares launch, there was nothing to boot NW4E against or
 screenshot. No comparison to the existing Mupen64Plus captures
-(`/Users/jer/.claude/jobs/9e110870/tmp/mupen-debug`,
-`/Users/jer/.claude/jobs/9e110870/tmp/shots`) was possible this pass.
+(`<local-job-tmp>/9e110870/tmp/mupen-debug`,
+`<local-job-tmp>/9e110870/tmp/shots`) was possible this pass.
 
 ## Update 2026-07-20: GDB stub is the automation surface; socket driver is ready
 
 Two earlier assumptions were wrong. Resolved by reading the ares source
-(`/Users/jer/.claude/jobs/9e110870/tmp/ares-src`) and testing:
+(`<local-job-tmp>/9e110870/tmp/ares-src`) and testing:
 
 - **settings.bml pre-seeding does NOT enable the instruction tracer.** Its
   `file`/`terminal` flags live on the runtime `emulator->root` node

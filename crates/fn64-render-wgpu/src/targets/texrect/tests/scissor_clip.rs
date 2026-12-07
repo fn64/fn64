@@ -39,7 +39,7 @@ fn clip(
 /// Hand-derived from the wire layout, not from the code under test.
 /// Public libultra's `gDPSetScissor` encodes each coordinate multiplied
 /// by four into one of four twelve-bit fields
-/// (`/Users/jer/Code/aki-recomp/refs/oot-decomp/include/ultra64/gbi.h:4794-4804`),
+/// (`ultra64/gbi.h:4794-4804`),
 /// so a pixel bound is the quarter value divided by four:
 ///
 /// - `ulx = 40` quarter-pixels -> first column `40 / 4 = 10`
@@ -75,7 +75,7 @@ fn exact_scissor() -> RdpScissorRect {
 ///
 /// Pinned RT64 intersects the scissor and draw rectangles and retains a
 /// non-empty intersection rather than rejecting the primitive
-/// (`/Users/jer/Code/no-mercy-recompiled/third_party/rt64/src/hle/rt64_rdp.cpp:1214-1223`).
+/// (`rt64/src/hle/rt64_rdp.cpp:1214-1223`).
 /// fn64's own reference renderer clamps identically at
 /// `fn64-render-reference/src/raster/draw.rs:197-203`.
 #[test]

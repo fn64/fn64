@@ -1,5 +1,9 @@
 fn main() {
-    let bytes = std::fs::read("/Users/jer/Code/aki-recomp/donors/wcw-nwo-revenge.z64").unwrap();
+    let rom_path = std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("ROM").ok())
+        .expect("pass ROM path as argv[1] or ROM env var");
+    let bytes = std::fs::read(&rom_path).unwrap();
     for (name, s, e, d) in [
         ("ovl_a", 0x3c770u32, 0x834a0u32, 0x80090000u32),
         ("ovl_b", 0x834a0, 0xdac50, 0x80090000),

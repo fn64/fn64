@@ -127,7 +127,7 @@ pub enum TexrectExecutionError {
     /// backwards: clipping is precisely what the scissor does. Pinned RT64
     /// intersects the scissor and draw rectangles and keeps a non-empty
     /// intersection rather than rejecting an overhanging primitive
-    /// (`/Users/jer/Code/no-mercy-recompiled/third_party/rt64/src/hle/rt64_rdp.cpp:1214-1223`),
+    /// (`rt64/src/hle/rt64_rdp.cpp:1214-1223`),
     /// and fn64's own reference renderer clamps the same way
     /// at `fn64-render-reference/src/raster/draw.rs:197-203`. The texrect
     /// path now clips through [`clip_texrect_extent`] and refuses only the

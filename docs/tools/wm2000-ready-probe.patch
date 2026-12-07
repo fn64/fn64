@@ -1,4 +1,4 @@
---- /Users/jer/Code/recomps/wm2000/packages/wm2000-boot/src/main.rs	2026-08-19 15:08:28
+--- <wm2000-recomp>/packages/wm2000-boot/src/main.rs	2026-08-19 15:08:28
 +++ /tmp/probe-main.rs	2026-08-19 16:07:12
 @@ -852,9 +852,41 @@
                  e.from, e.to, e.buttons, e.stick_x, e.stick_y

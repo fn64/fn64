@@ -358,7 +358,7 @@ pub(crate) fn wgpu_outcome(commands: &[(u32, u32)]) -> Result<Vec<u8>, String> {
 /// only as an external process; nothing from it is linked or vendored, and
 /// this runner never depends on it at build time. If the binary is absent the
 /// leg is skipped (fail-open), never a build or test failure.
-pub(crate) const ANGRYLION_ORACLE_DEFAULT: &str = "/Users/jer/Code/angrylion-oracle/oracle";
+pub(crate) const ANGRYLION_ORACLE_DEFAULT: &str = "";
 pub(crate) const ANGRYLION_ORACLE_ENV: &str = "FN64_ANGRYLION_ORACLE";
 
 /// Sentinel a skipped angrylion leg returns instead of an error, so a missing

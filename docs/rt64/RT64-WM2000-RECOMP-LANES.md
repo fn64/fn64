@@ -102,7 +102,7 @@ each needing a vram→adapter row. The rs lane resolves host functions by
 `recomps/wm2000` depends on `fn64-recomp-rs` / `fn64-recomp-rs-codegen`, which
 `20c3f7c3` renamed to `fn64-cpu-runtime`. That rename is an ancestor of this
 commit but **not** of the main checkout's `HEAD` (`f2549cbc`), so the harness
-repo resolves against `/Users/jer/Code/fn64` and would not build against this
+repo resolves against `<fn64-repo>` and would not build against this
 worktree without a rename sweep.
 
 ### 2.2 The ROM question is NOT a blocker

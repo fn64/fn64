@@ -57,11 +57,11 @@ python3 scripts/lint-docs.py    # 1 known error at RT64-WM2000-VALIDATION.md:360
 
 ## 2b. Resuming in a new session
 
-From `/Users/jer/Code/fn64`, start a session and paste:
+From `<fn64-repo>`, start a session and paste:
 
 > Read `docs/rt64/RT64-HANDOFF.md` on branch `port/rt64-conveyor` and continue from
 > section 4. The integration worktree is `/private/tmp/fn64-rt64-main-integration`.
-> Do not work in `/Users/jer/Code/fn64` -- it is dirty. One ROM run at a time.
+> Do not work in `<fn64-repo>` -- it is dirty. One ROM run at a time.
 
 That is enough: the handoff carries the state, the priorities, and the
 operational rules. If the worktrees are gone (they live in `/private/tmp` and
@@ -227,7 +227,7 @@ The reasoning is in `docs/rt64/RT64-ENGINEERING-LOOP.md`; the short form:
      `De = 0` each half's `base` must be the S of its OWN H edge. Authored
      that way, at the hardware scale, **RT64 reproduces the key exactly**.
    - The hardware scale, derived from angrylion (now cloned durably at
-     `/Users/jer/Code/angrylion-rdp-plus`): `ss = s >> 16` to S10.5
+     `<angrylion-rdp-plus>`): `ss = s >> 16` to S10.5
      (`rasterizer.c:479`), `tcdiv_nopersp` applies NO scale
      (`tcoord.c:1024`), `*S = locs >> 5` to texels (`tcoord.c:143`). One
      texel = `2^21` plane units.

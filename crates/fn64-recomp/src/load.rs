@@ -538,13 +538,10 @@ text = "{ ctx.r4 = 0; }"
     fn loads_real_oot_symbols_when_present() {
         reject_legacy_env();
 
-        let candidates = [
-            std::env::var("FN64_CONFIG").ok().map(PathBuf::from),
-            Some(PathBuf::from(
-                "/Users/jer/Code/aki-recomp/games/OOTU/oot.toml",
-            )),
-        ];
-        let config_path = candidates.into_iter().flatten().find(|p| p.exists());
+        let config_path = std::env::var("FN64_CONFIG")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.exists());
         let Some(config_path) = config_path else {
             eprintln!("skipping real-OoT load test: oot.toml not found (out-of-tree game content)");
             return;

@@ -115,7 +115,7 @@ impl TexrectFragmentStages {
             // Pinned RT64 implements alpha compare only for `G_AC_DITHER`
             // and `G_AC_THRESHOLD`; encoding 2 falls through without a
             // compare
-            // (`/Users/jer/Code/no-mercy-recompiled/third_party/rt64/src/shaders/RasterPS.hlsl:203-213`).
+            // (`rt64/src/shaders/RasterPS.hlsl:203-213`).
             // It therefore arrives here already decoded as `None`.
             // See `docs/rt64/RT64-GUARD-AUDIT.md` finding A3.
             AlphaCompare::None | AlphaCompare::Threshold => {}

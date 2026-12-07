@@ -64,7 +64,7 @@ set FN64_RT64_DIR to its MIT source tree
 export the path the panic already names:
 
 ```
-FN64_RT64_DIR=/Users/jer/Code/no-mercy-recompiled/third_party/rt64
+FN64_RT64_DIR=<RT64_DIR>
 ```
 
 That checkout is at `f0728a2520d5aa735886240de3fee75cc805f6d6` — the
@@ -319,7 +319,7 @@ seam"). That refusal was left intact; the comparison uses
 ## 6. Reproducing
 
 ```sh
-FN64_RT64_DIR=/Users/jer/Code/no-mercy-recompiled/third_party/rt64 \
+FN64_RT64_DIR=<RT64_DIR> \
 FN64_WM2000_PACKET_TSV=<packet.tsv> \
 cargo run -p fn64-render-rt64 --features rt64 --example rt64_wm2000_three_way
 ```

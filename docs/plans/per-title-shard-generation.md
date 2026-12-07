@@ -238,7 +238,7 @@ The generation step itself is one command (`producer.rs:66-121`):
 
 ```sh
 cargo run --release -p fn64-wm-prepared-shard-producer --bin fn64-wm-prepared-shard-producer -- \
-    --rom      /Users/jer/Code/aki-recomp/games/NW4E/nomercy.z64 \
+    --rom      <legacy-aki-recomp>/games/NW4E/nomercy.z64 \
     --output   /absolute/new/private/nw4e-prepared-tree \
     --generator-source-sha256 <sha256 of recomps/wm2000/packages/wm2000-block-shards/build.rs> \
     --discovery-source-sha256 <sha256 of the discovery source set> \
@@ -255,7 +255,7 @@ Writes, per package, a `runner.rs` + `metadata.rs` + `identity.v1` sidecar under
 Then the boot lane consumes it:
 
 ```sh
-ROM=/Users/jer/Code/aki-recomp/games/NW4E/nomercy.z64 \
+ROM=<legacy-aki-recomp>/games/NW4E/nomercy.z64 \
 FN64_BOOT_CONTEXT=/absolute/nw4e-boot-context.json \
 FN64_EXECUTABLE_IMAGE_GROUPS=NW4E_GROUP_A,NW4E_GROUP_B,NW4E_GROUP_C \
 FN64_WM_PREPARED_SHARD_ROOT=/absolute/new/private/nw4e-prepared-tree \

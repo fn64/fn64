@@ -356,7 +356,7 @@ Both are real, both are narrow, and neither is likely to be the noise cause.
 **Re-run the parity corpus and resolve the two textured cases.** Precisely:
 
 ```sh
-export FN64_RT64_DIR=/Users/jer/Code/no-mercy-recompiled/third_party/rt64
+export FN64_RT64_DIR=<RT64_DIR>
 export CARGO_TARGET_DIR=/private/tmp/fn64-parity-target
 cargo build -p fn64-render-conformance --features parity-runner \
   --bin fn64-render-conformance-parity-runner
@@ -681,7 +681,7 @@ tree concurrently.
 
 # The hardware derivation, from angrylion
 
-angrylion-rdp-plus is cloned at `/Users/jer/Code/angrylion-rdp-plus`
+angrylion-rdp-plus is cloned at `<angrylion-rdp-plus>`
 (durable, not `/private/tmp` -- the previous checkout was lost to a reboot).
 Everything below is read from that source.
 

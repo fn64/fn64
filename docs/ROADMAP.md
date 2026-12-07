@@ -1086,7 +1086,7 @@ and deterministic output traces.
 
 ## Phase H — cut the aki-recomp tether (blocks going public)
 
-`/Users/jer/Code/aki-recomp` is a **legacy project** (user, 2026-07-17), yet
+`<legacy-aki-recomp>` is a **legacy project** (user, 2026-07-17), yet
 fn64 cannot boot OoT without it. Everything the toolchain needs should live in
 fn64. This phase is not "declare the dependency" — it is delete it.
 

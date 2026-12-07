@@ -164,5 +164,5 @@ guards that pin an incidental encoding when they mean a property.
 **`FN64_RT64_DIR` is required to build the parity runner even for wgpu-only
 questions.** `--features parity-runner` pulls `fn64-render-rt64/rt64`, whose
 build script panics without it. Set it to
-`/Users/jer/Code/no-mercy-recompiled/third_party/rt64`. Unset, the failure
+`<RT64_DIR>`. Unset, the failure
 looks like a broken build, not a missing env var.

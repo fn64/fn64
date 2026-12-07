@@ -212,7 +212,7 @@ This is the empirical proof that Half A cannot land without Half B.
 ## The lft/right_major bit has no RT64 ground truth
 
 Checked the pinned oracle checkout
-(/Users/jer/Code/no-mercy-recompiled/third_party/rt64 @ f0728a2): RT64 does not
+(<RT64_DIR> @ f0728a2): RT64 does not
 decode raw RDP triangle edge coefficients at all. It is an HLE renderer -- its
 `drawRect`/`drawTexRect` `flip` parameter is the TEXRECT flip bit (rt64_rdp.cpp:1159,
 1316), a different field entirely. Grep for bit-23 triangle decode across

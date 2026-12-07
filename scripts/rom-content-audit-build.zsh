@@ -15,7 +15,7 @@
 
 set -uo pipefail
 
-REPO=/Users/jer/Code/fn64/.claude/worktrees/rom-corpus-catalog
+REPO="${REPO:-$(git rev-parse --show-toplevel)}"
 cd "$REPO" || exit 1
 
 source "$REPO/.claude/local.env"

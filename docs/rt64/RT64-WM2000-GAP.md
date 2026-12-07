@@ -31,7 +31,7 @@ delegates its `Start` step straight to `process_task`
 
 Independent corroboration that this is WM2000's real path: the preserved crash
 log from a live WM2000 run at
-`/Users/jer/Code/wm2000-run/last-run.log` shows `_osSpTaskStartGo_recomp` on
+`<wm2000-run>/last-run.log` shows `_osSpTaskStartGo_recomp` on
 the stack directly above `_func_80001024`, i.e. the guest reaching the
 gfx-task shim in production.
 
@@ -141,7 +141,7 @@ the capture mechanism was added:
 
 - No file in the repository matches `*wm2000*` (case-insensitive) outside
   generic corpus/build plumbing; no `xbus-*.bin` exists anywhere under
-  `/Users/jer`, `/tmp`, or `/private/tmp`.
+  `$HOME`, `/tmp`, or `/private/tmp`.
 - `crates/fn64-render-conformance`'s own `README.md` states "No such RT64 or
   Rust-port runner is registered yet, so every backend row stays open," and the
   crate contains zero WM2000-derived fixtures — every `ConformanceFixture` in
@@ -168,14 +168,14 @@ big-endian command words and source/range metadata at the owned-submission
 boundary before planning consumes it.
 
 **What used to block a fresh capture.** It was not the ROM.
-`/Users/jer/Code/aki-recomp/games/NWXE/wm2000.z64` exists and is
-byte-identical to `/Users/jer/Downloads/WWF WrestleMania 2000 (USA).z64`
+`<legacy-aki-recomp>/games/NWXE/wm2000.z64` exists and is
+byte-identical to `<downloads>/WWF WrestleMania 2000 (USA).z64`
 (verified with `cmp`; both files' SHA-1 also matches the `rom_sha1` recorded at
 `aki-recomp/games/NWXE/profile.toml:14`, which is the authority for that
 digest -- this doc deliberately does not restate the hash, since no test here
 gates it).
 
-The standalone runner at `/Users/jer/Code/wm2000-run/run.sh` was pinned to an
+The standalone runner at `<wm2000-run>/run.sh` was pinned to an
 fn64 checkout 291 commits behind current HEAD, and its recorded run aborted at
 `RSP task exceeded deterministic 67108864-instruction admission bound at PC
 0x1128`. That bound is `MAX_TASK_STEPS` and the identical `panic!` still exists
@@ -194,7 +194,7 @@ exists.
 
 **WM2000 demonstrably renders today — through RT64, not through triangles.**
 This is the most consequential thing the preserved evidence shows, and it
-sharpens the whole gap analysis. `/Users/jer/Code/wm2000-run/artifacts/match4/`
+sharpens the whole gap analysis. `<wm2000-run>/artifacts/match4/`
 holds 10,045 captured PNG frames, 9,937 of them hash-distinct; named milestone
 captures walk the game from the title screen through menu flow to a fully
 textured "Steve Austin vs Mankind" VS screen with 3D wrestler models. So the
