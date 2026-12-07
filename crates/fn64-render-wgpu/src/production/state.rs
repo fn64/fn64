@@ -3047,6 +3047,7 @@ impl RawDpcBackend for WgpuBackend {
                     .iter()
                     .map(|r| (r.key(), r.generation().get())),
             );
+            committed.set_hidden_coverage(registry.hidden_coverage());
             if exact_physical_coverage {
                 PublishedVisualTargetMarker::Exact(target_key)
             } else {

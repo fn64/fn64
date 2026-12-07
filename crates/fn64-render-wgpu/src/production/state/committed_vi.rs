@@ -11,6 +11,7 @@
 
 use super::PresentedFieldDelivery;
 use crate::production::presentation_geometry::CommittedGeometry;
+use crate::targets::RdramHiddenCoverage;
 use fn64_render::{
     ConcurrentViPresentation, PresentedPostViFieldAvailability, PresentedSourceFieldAvailability,
     RenderError,
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub(in crate::production) struct CommittedViState {
     delivery: PresentedFieldDelivery,
     pub(in crate::production) geometry: CommittedGeometry,
+    hidden_coverage: Option<Arc<RdramHiddenCoverage>>,
 }
 
 /// One retrace's output, before it is routed to the idle backend's
@@ -37,6 +39,10 @@ impl CommittedViState {
 
     pub(in crate::production) fn select_delivery(&mut self, delivery: PresentedFieldDelivery) {
         self.delivery = delivery;
+    }
+
+    pub(in crate::production) fn set_hidden_coverage(&mut self, hidden: Arc<RdramHiddenCoverage>) {
+        self.hidden_coverage = Some(hidden);
     }
 
     /// The single VI scanout implementation behind both
@@ -66,7 +72,11 @@ impl CommittedViState {
                 crate::vi_scanout::scan_out_rgba5551_source_field(vi, &memory)?,
             ),
             PresentedFieldDelivery::PostVi => {
-                let field = crate::vi_scanout::scan_out_guest_rdram(vi, &memory)?;
+                let field = crate::vi_scanout::scan_out_guest_rdram_with_hidden_coverage(
+                    vi,
+                    &memory,
+                    self.hidden_coverage.as_deref(),
+                )?;
                 let mut post_vi = fn64_render::PresentedPostViField::rgba8888(
                     field.presentation,
                     field.width,
@@ -79,7 +89,11 @@ impl CommittedViState {
                 ScannedField::PostVi(post_vi)
             }
             PresentedFieldDelivery::ConcreteDiagnostic => {
-                ScannedField::Concrete(crate::vi_scanout::scan_out_guest_rdram(vi, &memory)?)
+                ScannedField::Concrete(crate::vi_scanout::scan_out_guest_rdram_with_hidden_coverage(
+                    vi,
+                    &memory,
+                    self.hidden_coverage.as_deref(),
+                )?)
             }
         })
     }
@@ -94,6 +108,7 @@ impl CommittedVi {
         Self(Arc::new(Mutex::new(CommittedViState {
             delivery: PresentedFieldDelivery::ConcreteDiagnostic,
             geometry,
+            hidden_coverage: None,
         })))
     }
 

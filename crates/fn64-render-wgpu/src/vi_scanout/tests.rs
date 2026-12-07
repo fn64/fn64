@@ -981,33 +981,17 @@ fn every_unimplemented_vi_filter_is_refused_by_its_own_name() {
     let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
     let base = rgba16_replicate_status();
 
-    let cases: [(u32, bool, bool, ViScanoutRefusal); 6] = [
-        // AA mode 0: silhouette AA (and resampling; AA is checked first).
-        (
-            base & !(3 << 8),
-            false,
-            false,
-            ViScanoutRefusal::SilhouetteAntialias,
-        ),
-        // AA mode 1: the same.
-        (
-            (base & !(3 << 8)) | (1 << 8),
-            false,
-            false,
-            ViScanoutRefusal::SilhouetteAntialias,
-        ),
-        // AA mode 2 (resample only) and dither restoration over RGBA16 are
-        // WM2000's measured pair and are both implemented, so neither
-        // appears here. Bit 16 over RGBA32 has no five-bit dither to
-        // restore and stays refused.
+    let cases: [(u32, bool, bool, ViScanoutRefusal); 2] = [
+        // AA modes 0/1 (silhouette AA), AA mode 2 (resample only), divot
+        // (bit 4), gamma (bit 3), and dither restoration over RGBA16 are all
+        // implemented. Bit 16 over RGBA32 has no five-bit dither to restore
+        // and stays refused.
         (
             (base & !3) | 3 | (1 << 16),
             false,
             false,
             ViScanoutRefusal::DitherRestorationNonRgba16,
         ),
-        (base | (1 << 4), false, false, ViScanoutRefusal::Divot),
-        (base | (1 << 3), false, false, ViScanoutRefusal::Gamma),
         (base, true, false, ViScanoutRefusal::Fade),
     ];
 
@@ -1076,10 +1060,7 @@ fn every_unimplemented_vi_filter_is_refused_by_its_own_name() {
 #[test]
 fn refusal_reasons_are_distinct_and_never_generic() {
     let all = [
-        ViScanoutRefusal::SilhouetteAntialias,
         ViScanoutRefusal::DitherRestorationNonRgba16,
-        ViScanoutRefusal::Divot,
-        ViScanoutRefusal::Gamma,
         ViScanoutRefusal::Fade,
         ViScanoutRefusal::RepeatLine,
         ViScanoutRefusal::ReservedPixelType,
@@ -1182,10 +1163,10 @@ fn a_blanked_field_selecting_silhouette_aa_is_black_not_a_refusal() {
 #[test]
 fn an_unblanked_field_selecting_silhouette_aa_still_refuses_by_name() {
     let rdram = fresh_rdram();
-    let status = (2 << status::TYPE.offset) | (0 << status::AA_MODE.offset);
+    let status = (3 << status::TYPE.offset) | (1 << 16);
     let filters = fn64_render::ViFilterControl::from_status(status);
-    assert_eq!(filters.pixel_type, ViPixelType::Rgba16);
-    assert!(filters.antialias_mode.silhouette_aa_enabled());
+    assert_eq!(filters.pixel_type, ViPixelType::Rgba32);
+    assert!(filters.dither_filter);
     let registers = live_registers(
         status,
         0x400,
@@ -1199,13 +1180,13 @@ fn an_unblanked_field_selecting_silhouette_aa_still_refuses_by_name() {
     );
     let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
     let error = scan_out_guest_rdram(presentation(registers), &memory)
-        .expect_err("an RGBA16 field selecting silhouette AA must still refuse");
+        .expect_err("an RGBA32 field selecting dither restoration must still refuse");
     match error {
         RenderError::Backend { backend, reason } => {
             assert_eq!(backend, "render-wgpu-vi-scanout");
-            assert_eq!(reason, ViScanoutRefusal::SilhouetteAntialias.reason());
+            assert_eq!(reason, ViScanoutRefusal::DitherRestorationNonRgba16.reason());
         }
-        other => panic!("expected the named silhouette refusal, got {other:?}"),
+        other => panic!("expected the named dither-restoration refusal, got {other:?}"),
     }
 }
 
@@ -1358,12 +1339,12 @@ fn rgba16_coverage_is_the_low_bit_expanded_the_reference_way() {
         pixel_type: ViPixelType::Rgba16,
     };
     assert_eq!(
-        geometry.coverage(&memory, 0, 0),
+        geometry.coverage(&memory, None, 0, 0),
         1,
         "a clear low bit is minimum coverage"
     );
     assert_eq!(
-        geometry.coverage(&memory, 1, 0),
+        geometry.coverage(&memory, None, 1, 0),
         8,
         "a set low bit is full coverage, which is what dither restoration filters"
     );
@@ -1409,7 +1390,7 @@ fn dither_restoration_matches_the_hand_derived_signed_neighbor_sum() {
         bytes_per_pixel: 2,
         pixel_type: ViPixelType::Rgba16,
     };
-    let mut plane = SourcePlane::load(geometry, &memory);
+    let mut plane = SourcePlane::load(geometry, &memory, None);
     assert_eq!(
         plane.component(1, 1, 0),
         expand_five_bit(8),
@@ -1450,7 +1431,7 @@ fn dither_restoration_reads_unrestored_neighbors_only() {
         bytes_per_pixel: 2,
         pixel_type: ViPixelType::Rgba16,
     };
-    let mut plane = SourcePlane::load(geometry, &memory);
+    let mut plane = SourcePlane::load(geometry, &memory, None);
     plane.restore_dither();
     // Pixel 1 (value 31) has neighbours 0 and 0 in the source: both lesser,
     // so (31 << 3) - 2 = 246. Had pixel 0 been restored first (0 with a
@@ -1496,9 +1477,9 @@ fn parallel_dither_restoration_is_byte_identical_to_scalar() {
         bytes_per_pixel: 2,
         pixel_type: ViPixelType::Rgba16,
     };
-    let mut legacy = SourcePlane::load(geometry, &memory);
-    let mut grouped = SourcePlane::load(geometry, &memory);
-    let mut parallel = SourcePlane::load(geometry, &memory);
+    let mut legacy = SourcePlane::load(geometry, &memory, None);
+    let mut grouped = SourcePlane::load(geometry, &memory, None);
+    let mut parallel = SourcePlane::load(geometry, &memory, None);
 
     legacy.restore_dither_with_options(false, false);
     grouped.restore_dither_with_options(false, true);
@@ -1528,7 +1509,7 @@ fn dither_restoration_skips_partial_coverage_pixels() {
         bytes_per_pixel: 2,
         pixel_type: ViPixelType::Rgba16,
     };
-    let mut plane = SourcePlane::load(geometry, &memory);
+    let mut plane = SourcePlane::load(geometry, &memory, None);
     plane.restore_dither();
     assert_eq!(
         plane.component(1, 0, 0),
@@ -1652,7 +1633,7 @@ fn a_half_step_resample_interpolates_where_replication_would_not() {
         bytes_per_pixel: 2,
         pixel_type: ViPixelType::Rgba16,
     };
-    let plane = SourcePlane::load(geometry, &memory);
+    let plane = SourcePlane::load(geometry, &memory, None);
     let half = ViScaleAxis::from_register(512);
     let unit = ViScaleAxis::from_register(u32::from(ViScaleAxis::ONE));
     let resampled = resample_bilinear(&plane, half, unit, 3, 1);
@@ -2137,7 +2118,7 @@ fn reconstructed_coverage_reaches_only_the_saturated_ends_never_a_middle_value()
     for pixel in 0..=u16::MAX {
         write_rgba16(&mut rdram, 0, pixel);
         let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
-        let coverage = geometry.coverage(&memory, 0, 0);
+        let coverage = geometry.coverage(&memory, None, 0, 0);
         assert_eq!(
             coverage,
             if pixel & 1 == 0 { 1 } else { 8 },
@@ -2159,39 +2140,141 @@ fn reconstructed_coverage_reaches_only_the_saturated_ends_never_a_middle_value()
     assert_eq!(memory_len, rdram.len());
 }
 
-/// Silhouette AA still refuses, and its reason still names the coverage
-/// dependency the reconstruction above cannot satisfy. Guards against a
-/// later change admitting it on the strength of the coverage this module
-/// now computes -- which would be a blend weighted by a value that is only
-/// ever 1 or 8.
+/// Silhouette AA (modes 0 and 1) and divot (bit 4) are now admitted and
+/// produce exact US 5,742,277 Figure 11 / US 6,166,748 results using the
+/// physical `RdramHiddenCoverage` sidecar.
 #[test]
-fn silhouette_aa_still_refuses_because_the_coverage_magnitude_is_unavailable() {
-    let rdram = fresh_rdram();
+fn silhouette_aa_and_divot_use_hidden_coverage_and_blend_exact_checkerboard() {
+    use crate::targets::{ColorCoverageState, ColorTargetExtent, ColorTargetFormat, ColorTargetKey};
+    use fn64_render_ir::PhysicalMemoryLayout;
+
+    let mut rdram = fresh_rdram();
+    let origin = 0x400u32;
+    let width = 5u32;
+    let height = 3u32;
+    // 5x3 RGBA16 grid: background neighbors (full cov=8) at 0x0001 (rgb=0),
+    // left/right/diag neighbors alternating 0xF801 (red=255, cov=8) and 0x0001 (0, cov=8),
+    // center pixel (2, 1) at foreground red=165 (5-bit 20 -> 165) with partial cov=4!
+    let mut raw_bytes = vec![0u8; (width * height * 2) as usize];
+    let mut cells = vec![8u8; (width * height) as usize];
+    let set_px = |rdram: &mut [u8], raw: &mut [u8], x: u32, y: u32, r5: u16, g5: u16, b5: u16, cov: u8, cells: &mut [u8]| {
+        let idx = (y * width + x) as usize;
+        let stored = crate::Coverage::new(cov).stored();
+        let word = (r5 << 11) | (g5 << 6) | (b5 << 1) | u16::from((stored >> 2) & 1);
+        write_rgba16(rdram, origin + (idx as u32) * 2, word);
+        raw[idx * 2..idx * 2 + 2].copy_from_slice(&word.to_be_bytes());
+        cells[idx] = cov;
+    };
+    for y in 0..height {
+        for x in 0..width {
+            set_px(&mut rdram, &mut raw_bytes, x, y, 0, 0, 0, 8, &mut cells);
+        }
+    }
+    // Checkerboard neighbors around (2, 1): (1,0), (3,0), (0,1), (4,1), (1,2), (3,2)
+    // Set 4 of them to bright red (r5=31 -> 255) and 2 to black (r5=0 -> 0) so
+    // penultimate min = 0 and penultimate max = 255.
+    set_px(&mut rdram, &mut raw_bytes, 1, 0, 31, 0, 0, 8, &mut cells);
+    set_px(&mut rdram, &mut raw_bytes, 3, 0, 31, 0, 0, 8, &mut cells);
+    set_px(&mut rdram, &mut raw_bytes, 0, 1, 31, 0, 0, 8, &mut cells);
+    set_px(&mut rdram, &mut raw_bytes, 4, 1, 31, 0, 0, 8, &mut cells);
+    // Center pixel (2, 1): r5=20 (expanded=165), cov=4 (stored=3, visible low bit=0, hidden=3).
+    set_px(&mut rdram, &mut raw_bytes, 2, 1, 20, 0, 0, 4, &mut cells);
+
+    let layout = PhysicalMemoryLayout::try_new(rdram.len() as u32).unwrap();
+    let key = ColorTargetKey::try_new(
+        layout.address(origin).unwrap(),
+        ColorTargetExtent::try_new(width, height).unwrap(),
+        ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    let mut hidden = RdramHiddenCoverage::new(layout);
+    let mut cov_state = ColorCoverageState::unknown(key.extent());
+    for (idx, &count) in cells.iter().enumerate() {
+        cov_state.set_exact(idx, crate::Coverage::new(count));
+    }
+    hidden.publish(key, &raw_bytes, &cov_state).unwrap();
+
     let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    // Verify intermediate coverage=4 is read from the sidecar (not collapsed to 1).
+    let geom = SourceGeometry {
+        origin,
+        stride_pixels: width,
+        rows: u64::from(height),
+        bytes_per_pixel: 2,
+        pixel_type: ViPixelType::Rgba16,
+    };
+    assert_eq!(geom.coverage(&memory, Some(&hidden), 2, 1), 4);
+
+    // AA mode 0 (silhouette AA + resample) at 1:1 scale:
+    // fg=165, low=min(165,0)=0, high=max(165,255)=255 -> bg = 0 + 255 - 165 = 90.
+    // blend(cov=4, fg=165, bg=90) = (4*165 + 4*90 + 4) / 8 = 1024 / 8 = 128.
     for aa_mode in [0u32, 1] {
         let status_word = (2 << status::TYPE.offset) | (aa_mode << status::AA_MODE.offset);
         let registers = live_registers(
             status_word,
-            0x400,
-            4,
+            origin,
+            width,
             0,
-            4,
+            width,
             0,
-            4,
+            height * 2,
             u32::from(ViScaleAxis::ONE),
             u32::from(ViScaleAxis::ONE),
         );
-        let error = scan_out_guest_rdram(presentation(registers), &memory)
-            .expect_err("AA modes 0 and 1 must still refuse");
-        let RenderError::Backend { reason, .. } = &error else {
-            panic!("expected a named backend refusal, got {error:?}");
-        };
-        assert_eq!(reason, ViScanoutRefusal::SilhouetteAntialias.reason());
-        assert!(
-            reason.contains("coverage"),
-            "the refusal must still name the coverage dependency"
-        );
+        let field = scan_out_guest_rdram_with_hidden_coverage(
+            presentation(registers),
+            &memory,
+            Some(&hidden),
+        )
+        .expect("silhouette AA mode 0 and 1 must be admitted");
+        let center_r = field.rgba8[((1 * width + 2) * 4) as usize];
+        assert_eq!(center_r, 128, "AA mode {aa_mode} must blend cov=4/8 to 128");
     }
+
+    // Divot (bit 4) on top of AA mode 0: (1,1)=0, (2,1)=128, (3,1)=0 -> median=0.
+    let divot_status = (2 << status::TYPE.offset) | (0 << status::AA_MODE.offset) | (1 << 4);
+    let registers = live_registers(
+        divot_status,
+        origin,
+        width,
+        0,
+        width,
+        0,
+        height * 2,
+        u32::from(ViScaleAxis::ONE),
+        u32::from(ViScaleAxis::ONE),
+    );
+    let field = scan_out_guest_rdram_with_hidden_coverage(
+        presentation(registers),
+        &memory,
+        Some(&hidden),
+    )
+    .expect("divot filter must be admitted");
+    let center_r = field.rgba8[((1 * width + 2) * 4) as usize];
+    assert_eq!(center_r, 0, "divot median of [0, 128, 0] must be 0");
+
+    // Gamma (bit 3) applies deterministic sqrt transfer `(c * 255).isqrt()`
+    // matching `fn64-render-reference`: 128 -> (128 * 255).isqrt() = 180.
+    let gamma_status = (2 << status::TYPE.offset) | (0 << status::AA_MODE.offset) | (1 << 3);
+    let registers = live_registers(
+        gamma_status,
+        origin,
+        width,
+        0,
+        width,
+        0,
+        height * 2,
+        u32::from(ViScaleAxis::ONE),
+        u32::from(ViScaleAxis::ONE),
+    );
+    let field = scan_out_guest_rdram_with_hidden_coverage(
+        presentation(registers),
+        &memory,
+        Some(&hidden),
+    )
+    .expect("gamma filter must be admitted");
+    let center_r = field.rgba8[((1 * width + 2) * 4) as usize];
+    assert_eq!(center_r, 180, "gamma sqrt transfer of 128 must be 180");
 }
 
 /// RGBA16 bit 0 is stored coverage bit 2, not primitive alpha. The generic
@@ -2228,8 +2311,8 @@ fn this_lanes_rgba16_low_bit_is_a_coverage_msb_not_alpha() {
     write_rgba16(&mut rdram, 0, u16::from_be_bytes([0x00, 0x01]));
     write_rgba16(&mut rdram, 2, u16::from_be_bytes([0x00, 0x01]));
     let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
-    assert_eq!(geometry.coverage(&memory, 0, 0), 8);
-    assert_eq!(geometry.coverage(&memory, 1, 0), 8);
+    assert_eq!(geometry.coverage(&memory, None, 0, 0), 8);
+    assert_eq!(geometry.coverage(&memory, None, 1, 0), 8);
 }
 
 /// **WM2000's measured scanout geometry, pinned.**

@@ -1422,6 +1422,10 @@ impl ColorTargetRegistry {
         self.layout
     }
 
+    pub(crate) fn hidden_coverage(&self) -> Arc<RdramHiddenCoverage> {
+        Arc::clone(&self.hidden_coverage)
+    }
+
     // Not called anywhere today; delegates to hidden_coverage.rs's
     // RdramHiddenCoverage::project (see that module for its own retention
     // status).

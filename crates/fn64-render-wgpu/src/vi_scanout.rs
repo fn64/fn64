@@ -51,6 +51,7 @@
 //! Interface chapter name the registers; US 6,166,748 Figures 35M/35N
 //! establish the U2.10 scale/offset split.
 
+use crate::targets::RdramHiddenCoverage;
 use fn64_render::{
     vi_public_filters::{
         gamma_dither_quantize_bounded_v1, reference_noise_bit_v1,
@@ -72,41 +73,6 @@ use std::sync::OnceLock;
 /// unfiltered image anyway would be a silent wrong answer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ViScanoutRefusal {
-    /// VI STATUS AA mode 0 or 1: the coverage-driven silhouette filter of
-    /// US 5,742,277 Figure 11. Needs the per-pixel coverage *magnitude*,
-    /// which guest RDRAM RGBA16 carries across its visible low bit and two
-    /// hidden bits -- state this backend does not track.
-    ///
-    /// **Sized, not merely asserted.** `docs/rt64/RT64-LANE-DIVERGENCES.md` D1
-    /// names this the table's highest-priority row and attributes it to one
-    /// missing datum, `fn64-render-reference`'s 195-line `RdramHiddenBits`
-    /// sidecar. Two things about that sizing are worth having written down
-    /// before the next lane attempts it, because only one of them is in the
-    /// audit:
-    ///
-    /// 1. **The sidecar is genuinely required, and the shortfall is not
-    ///    small.** [`SourcePlane::coverage`]'s reconstruction can express
-    ///    only 8 or 1 -- never 2..=7 -- and silhouette AA consumes the
-    ///    magnitude as the blend weight `coverage/8`
-    ///    (`fn64-render-reference/src/vi.rs:281-291`). A pixel the RDP
-    ///    wrote at coverage 4 would blend 1/8 foreground against 7/8
-    ///    estimated background: a confidently wrong pixel, not a slightly
-    ///    wrong one. Dither restoration is admitted precisely because it
-    ///    reads coverage only as the boolean `== 8`.
-    /// 2. **The visible encoding is fixed, but geometric coverage remains a
-    ///    separate frontier.** Target packers now store destination
-    ///    `Coverage::stored()[2]`; this lands the one visible bit. The two
-    ///    hidden bits still need a sidecar, and `docs/rt64/RT64-GUARD-AUDIT.md`
-    ///    records that RT64 does not model a true sample-mask count. Texrects
-    ///    deliberately supply `Coverage::FULL`, so this change proves encoding
-    ///    and full-pixel propagation, not geometric edge coverage.
-    ///
-    /// The remaining work is therefore two independent pieces: retain all
-    /// three destination-coverage bits through RDRAM publication, and supply
-    /// authoritative geometric counts for primitives that can partially cover
-    /// a pixel. Until both exist, silhouette AA cannot consume a trustworthy
-    /// magnitude and continues to refuse by name.
-    SilhouetteAntialias,
     /// VI STATUS bit 16 **with a coverage-bearing pixel that this backend
     /// cannot classify**: dither restoration is implemented (see
     /// [`restore_dither`]), but only for RGBA16. Bit 16 over an RGBA32
@@ -115,13 +81,6 @@ pub(crate) enum ViScanoutRefusal {
     /// (`crates/fn64-render-reference/src/vi.rs`'s "VI dither restoration
     /// requires an RGBA16 scanout image").
     DitherRestorationNonRgba16,
-    /// VI STATUS bit 4: the divot median filter over three horizontal
-    /// post-filter samples.
-    Divot,
-    /// VI STATUS bit 3: the gamma curve. The silicon gamma ROM is not
-    /// publicly specified; emitting a linear image while STATUS asks for
-    /// gamma would be a wrong image, not a partial one.
-    Gamma,
     /// `osViFade`'s two-row interpolation.
     Fade,
     /// `osViRepeatLine`.
@@ -134,22 +93,9 @@ impl ViScanoutRefusal {
     /// The exact reason text carried into `RenderError::Backend`.
     pub(crate) const fn reason(self) -> &'static str {
         match self {
-            Self::SilhouetteAntialias => {
-                "VI STATUS selects coverage silhouette antialiasing (AA mode 0 or 1); this \
-                 scanout implements only AA mode 3 (replicate) because it tracks no per-pixel \
-                 coverage"
-            }
             Self::DitherRestorationNonRgba16 => {
                 "VI STATUS bit 16 selects the dither-restoration filter over a non-RGBA16 \
                  scanout image; there is no five-bit dither in an RGBA32 source to restore"
-            }
-            Self::Divot => {
-                "VI STATUS bit 4 selects the divot median filter; this scanout implements no \
-                 post-filter neighborhood pass"
-            }
-            Self::Gamma => {
-                "VI STATUS bit 3 selects the gamma curve; the silicon gamma ROM is not \
-                 publicly specified and emitting a linear field instead would be a wrong image"
             }
             Self::Fade => {
                 "osViFade programmed a two-row interpolation factor; this scanout implements \
@@ -339,14 +285,10 @@ fn source_rows(registers: ViScanoutRegisters, output_height: u32, filters: ViFil
 /// `divot`, `fade`, `repeat_line` all clear. Exactly two of the eight named
 /// refusals were reachable, and both are now implemented: dither
 /// restoration ([`restore_dither`]) and resampling ([`resample_bilinear`]).
-/// Silhouette AA, divot, gamma, fade and repeat-line stay refusing by name
-/// because WM2000 never selects them and this module still cannot produce
-/// them. **Gamma dither is no longer among them**: its refusal claimed a
-/// missing "retrace-seeded noise generator" that was already public in
-/// `fn64_render::vi_public_filters`, which this module imports from, so it
-/// is implemented rather than refused (see [`apply_gamma_dither`]). WM2000
-/// still does not select it; the refusal was removed because it was false,
-/// not because the census reached it.
+/// Silhouette AA (AA modes 0/1) and divot (bit 4) are now implemented using
+/// the physical `RdramHiddenCoverage` sidecar published by `ColorTargetRegistry`
+/// alongside the visible RGBA16 low bit. Gamma, fade, and repeat-line stay
+/// refusing by name.
 fn admitted_filters(vi: ViPresentation) -> Result<(), ViScanoutRefusal> {
     let filters = vi.scanout.filters();
     if filters.pixel_type == ViPixelType::Reserved {
@@ -361,17 +303,8 @@ fn admitted_filters(vi: ViPresentation) -> Result<(), ViScanoutRefusal> {
     if vi.repeat_line {
         return Err(ViScanoutRefusal::RepeatLine);
     }
-    if filters.antialias_mode.silhouette_aa_enabled() {
-        return Err(ViScanoutRefusal::SilhouetteAntialias);
-    }
     if filters.dither_filter && filters.pixel_type != ViPixelType::Rgba16 {
         return Err(ViScanoutRefusal::DitherRestorationNonRgba16);
-    }
-    if filters.divot {
-        return Err(ViScanoutRefusal::Divot);
-    }
-    if filters.gamma {
-        return Err(ViScanoutRefusal::Gamma);
     }
     Ok(())
 }
@@ -478,46 +411,45 @@ impl SourceGeometry {
 
     /// Coverage count in `1..=8` for one source pixel.
     ///
-    /// This is the reference backend's sidecar-miss branch, reproduced
-    /// exactly: `load_vi_source` synthesizes `bits = if pixel & 1 == 0 { 0 }
-    /// else { 3 }`, packs `stored = ((pixel & 1) << 2) | bits`, and
-    /// `Coverage::from_stored` returns `(stored & 7) + 1`. So the RGBA16 low
-    /// bit alone decides: set means 8 (full), clear means 1 (partial). See
-    /// [`SourcePlane::coverage`] for the deviation this backend is choosing
-    /// by having no sidecar to hit.
-    ///
-    /// The bit is now produced from stored destination coverage, so this
-    /// sidecar-miss reconstruction is exact for the full-versus-partial
-    /// predicate used by restoration. It remains unsafe as a silhouette-AA
-    /// blend weight because intermediate counts 2..=7 still require the two
-    /// hidden bits; see [`ViScanoutRefusal::SilhouetteAntialias`].
+    /// For RGBA16, when a physical `RdramHiddenCoverage` sidecar is supplied,
+    /// reads the full 3-bit coverage (visible low bit + two hidden bits, with
+    /// hardware coherence fallback on sidecar miss or visible mismatch). When
+    /// no sidecar is present, takes the sidecar-miss branch (visible low bit
+    /// alone: 8 if set, 1 if clear).
     ///
     /// RGBA32 carries coverage in the top three bits of its fourth byte,
     /// which the reference reads the same way.
     fn coverage(
         self,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        hidden_coverage: Option<&RdramHiddenCoverage>,
         source_x: u64,
         source_y: u64,
     ) -> u8 {
         let address = self.pixel_address(source_x, source_y);
-        let stored = match self.pixel_type {
+        match self.pixel_type {
             ViPixelType::Rgba16 => {
-                let low_bit = (memory.read_u16(address) & 1) as u8;
-                (low_bit << 2) | if low_bit == 0 { 0 } else { 3 }
+                let visible = memory.read_u16(address);
+                if let Some(hidden) = hidden_coverage {
+                    hidden.rgba16_coverage(address.offset(), visible).count()
+                } else {
+                    let low_bit = (visible & 1) as u8;
+                    let stored = (low_bit << 2) | if low_bit == 0 { 0 } else { 3 };
+                    (stored & 7) + 1
+                }
             }
             ViPixelType::Rgba32 => {
-                memory.read_u8(
+                let stored = memory.read_u8(
                     address
                         .checked_add(3)
                         .expect("VI RGBA32 coverage address overflow"),
-                ) >> 5
+                ) >> 5;
+                (stored & 7) + 1
             }
             ViPixelType::Blank | ViPixelType::Reserved | ViPixelType::Unspecified => {
                 unreachable!("SourceGeometry::derive admits only Rgba16 and Rgba32")
             }
-        };
-        (stored & 7) + 1
+        }
     }
 
     /// The lane-mapped physical address of one source pixel.
@@ -664,9 +596,18 @@ pub(crate) fn scan_out_rgba5551_source_field(
     fn64_render::PresentedSourceField::rgba5551(vi, origin, stride, height, rgba8).map(Some)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scan_out_guest_rdram(
     vi: ViPresentation,
     memory: &fn64_runtime::PhysicalRdramRead<'_>,
+) -> Result<PresentedField, RenderError> {
+    scan_out_guest_rdram_with_hidden_coverage(vi, memory, None)
+}
+
+pub(crate) fn scan_out_guest_rdram_with_hidden_coverage(
+    vi: ViPresentation,
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+    hidden_coverage: Option<&RdramHiddenCoverage>,
 ) -> Result<PresentedField, RenderError> {
     let Some(registers) = vi.scanout.registers() else {
         return Err(RenderError::Backend {
@@ -704,19 +645,35 @@ pub(crate) fn scan_out_guest_rdram(
 
     geometry.validate(memory.len())?;
 
-    let ViResampleControl { x, y, .. } = registers.resample();
+    let ViResampleControl { x, y, field } = registers.resample();
     let filters = vi.scanout.filters();
-    let mut plane = SourcePlane::load(geometry, memory);
+    let silhouette_aa = filters.antialias_mode.silhouette_aa_enabled();
+    let mut plane = SourcePlane::load(geometry, memory, hidden_coverage);
     let row_stream = vi_row_stream_enabled()
         && grouped_vi_dither_enabled()
         && typed_vi_dither_enabled()
         && filters.dither_filter
-        && filters.antialias_mode.resampling_enabled();
-    if filters.dither_filter && !row_stream {
+        && filters.antialias_mode.resampling_enabled()
+        && !silhouette_aa
+        && !filters.divot;
+    if silhouette_aa {
+        let original = plane.rgba8.clone();
+        if filters.dither_filter {
+            plane.restore_dither_from_snapshot(
+                &original,
+                parallel_vi_dither_enabled(),
+                grouped_vi_dither_enabled(),
+            );
+        }
+        plane.apply_silhouette_aa_from_snapshot(&original, field.interlaced());
+    } else if filters.dither_filter && !row_stream {
         // `admitted_filters` proved `pixel_type == Rgba16` before this point;
         // bit 16 over any other source is refused by
         // `DitherRestorationNonRgba16`.
         plane.restore_dither();
+    }
+    if filters.divot {
+        plane.apply_divot();
     }
     let mut rgba8 = if row_stream {
         resample_bilinear_restored_row_stream_with_parallel(
@@ -732,6 +689,9 @@ pub(crate) fn scan_out_guest_rdram(
     } else {
         replicate(&plane, x, y, output_width, output_height)
     };
+    if filters.gamma {
+        apply_gamma(&mut rgba8);
+    }
     if filters.gamma_dither {
         apply_gamma_dither(&mut rgba8, vi.noise_seed);
     }
@@ -813,6 +773,18 @@ fn parse_vi_row_stream_selector(value: Option<String>) -> bool {
 /// reachable here in its two-filter form; the relative order is recorded so
 /// that a later gamma implementation inserts itself before this call rather
 /// than after.
+/// VI STATUS bit 3: deterministic integer square-root gamma transfer matching
+/// `fn64-render-reference/src/vi.rs`'s `apply_gamma` (`(u32::from(c) * 255).isqrt()`).
+/// Like `apply_gamma_dither`, this is fn64's declared cross-backend policy rather
+/// than a claim about the unpublished silicon gamma ROM.
+fn apply_gamma(rgba8: &mut [u8]) {
+    for pixel in rgba8.chunks_exact_mut(4) {
+        for channel in &mut pixel[..3] {
+            *channel = (u32::from(*channel) * 255).isqrt() as u8;
+        }
+    }
+}
+
 fn apply_gamma_dither(rgba8: &mut [u8], seed: u64) {
     for (pixel_index, pixel) in rgba8.chunks_exact_mut(4).enumerate() {
         for (channel_index, channel) in pixel[..3].iter_mut().enumerate() {
@@ -923,7 +895,11 @@ struct SourcePlane {
 }
 
 impl SourcePlane {
-    fn load(geometry: SourceGeometry, memory: &fn64_runtime::PhysicalRdramRead<'_>) -> Self {
+    fn load(
+        geometry: SourceGeometry,
+        memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        hidden_coverage: Option<&RdramHiddenCoverage>,
+    ) -> Self {
         let width = geometry.stride_pixels as usize;
         let height = usize::try_from(geometry.rows).expect("validated VI source rows exceed usize");
         let mut rgba8 = Vec::with_capacity(width * height * 4);
@@ -931,7 +907,7 @@ impl SourcePlane {
         for source_y in 0..height as u64 {
             for source_x in 0..width as u64 {
                 rgba8.extend_from_slice(&geometry.sample(memory, source_x, source_y));
-                coverage.push(geometry.coverage(memory, source_x, source_y));
+                coverage.push(geometry.coverage(memory, hidden_coverage, source_x, source_y));
             }
         }
         Self {
@@ -965,6 +941,10 @@ impl SourcePlane {
 
     fn restore_dither_with_options(&mut self, parallel: bool, grouped_rgb: bool) {
         let original = self.rgba8.clone();
+        self.restore_dither_from_snapshot(&original, parallel, grouped_rgb);
+    }
+
+    fn restore_dither_from_snapshot(&mut self, original: &[u8], parallel: bool, grouped_rgb: bool) {
         let row_bytes = self.width * 4;
         if parallel {
             let width = self.width;
@@ -976,7 +956,7 @@ impl SourcePlane {
                     .par_chunks_mut(row_bytes)
                     .enumerate()
                     .for_each(|(y, row)| {
-                        restore_dither_row(row, y, width, height, &original, coverage, grouped_rgb);
+                        restore_dither_row(row, y, width, height, original, coverage, grouped_rgb);
                     });
             });
         } else {
@@ -986,10 +966,98 @@ impl SourcePlane {
                     y,
                     self.width,
                     self.height,
-                    &original,
+                    original,
                     &self.coverage,
                     grouped_rgb,
                 );
+            }
+        }
+    }
+
+    /// US 5,742,277 Figure 11 coverage silhouette antialiasing (VI STATUS AA
+    /// modes 0 and 1), matching `fn64-render-reference/src/vi.rs`'s
+    /// `filter_scanout` bit-for-bit.
+    fn apply_silhouette_aa_from_snapshot(&mut self, original: &[u8], interlaced: bool) {
+        const NEIGHBORS: [(isize, isize); 6] =
+            [(-1, -1), (1, -1), (-2, 0), (2, 0), (-1, 1), (1, 1)];
+        let width = self.width;
+        let height = self.height;
+        for y in 0..height {
+            for x in 0..width {
+                let pixel = y * width + x;
+                let cov = self.coverage[pixel];
+                if cov >= 8 {
+                    continue;
+                }
+                let mut colors = [[0u8; 3]; 6];
+                let mut len = 0usize;
+                for (offset_x, mut offset_y) in NEIGHBORS {
+                    if interlaced {
+                        offset_y *= 2;
+                    }
+                    let Some(nx) = x.checked_add_signed(offset_x) else {
+                        continue;
+                    };
+                    let Some(ny) = y.checked_add_signed(offset_y) else {
+                        continue;
+                    };
+                    if nx >= width || ny >= height {
+                        continue;
+                    }
+                    let neighbor = ny * width + nx;
+                    if self.coverage[neighbor] != 8 {
+                        continue;
+                    }
+                    let base = neighbor * 4;
+                    colors[len] = [original[base], original[base + 1], original[base + 2]];
+                    len += 1;
+                }
+                if len < 3 {
+                    continue;
+                }
+                let fg_base = pixel * 4;
+                let fg_weight = u16::from(cov);
+                let bg_weight = 8 - fg_weight;
+                for channel in 0..3 {
+                    let fg = original[fg_base + channel];
+                    let mut components = [0u8; 6];
+                    for index in 0..len {
+                        components[index] = colors[index][channel];
+                    }
+                    components[..len].sort_unstable();
+                    let low = fg.min(components[1]);
+                    let high = fg.max(components[len - 2]);
+                    let bg = (i16::from(low) + i16::from(high) - i16::from(fg)).clamp(0, 255) as u8;
+                    let weighted = fg_weight * u16::from(fg) + bg_weight * u16::from(bg);
+                    self.rgba8[fg_base + channel] = ((weighted + 4) / 8) as u8;
+                }
+            }
+        }
+    }
+
+    /// US 6,166,748 Video Interface divot median filter (VI STATUS bit 4),
+    /// matching `fn64-render-reference/src/vi.rs`'s `apply_divot` bit-for-bit.
+    fn apply_divot(&mut self) {
+        if self.width < 3 {
+            return;
+        }
+        let original = self.rgba8.clone();
+        let width = self.width;
+        for y in 0..self.height {
+            for x in 1..width - 1 {
+                let pixel = y * width + x;
+                if (pixel - 1..=pixel + 1).all(|sample| self.coverage[sample] == 8) {
+                    continue;
+                }
+                for channel in 0..3 {
+                    let mut samples = [
+                        original[(pixel - 1) * 4 + channel],
+                        original[pixel * 4 + channel],
+                        original[(pixel + 1) * 4 + channel],
+                    ];
+                    samples.sort_unstable();
+                    self.rgba8[pixel * 4 + channel] = samples[1];
+                }
             }
         }
     }
