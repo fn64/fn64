@@ -37,10 +37,10 @@ LOCAL_TEST_ENTRYPOINTS = (
 # Auditing fewer than all three silently narrows a rule's domain instead of
 # failing loudly -- omitting `tests/part1.rs` made the `Some("2048")` clause
 # dead code against the real tree. A future split must move all three entries.
-GENERATED_BUILD = "crates/fn64-boot-harness/src/generated_runner_build/mod.rs"
-GENERATED_BUILD_COMMANDS = "crates/fn64-boot-harness/src/generated_runner_build/build.rs"
+GENERATED_BUILD = "crates/fn64-release-harness/src/generated_runner_build/mod.rs"
+GENERATED_BUILD_COMMANDS = "crates/fn64-release-harness/src/generated_runner_build/build.rs"
 GENERATED_BUILD_EXPECTATIONS = (
-    "crates/fn64-boot-harness/src/generated_runner_build/tests/part1.rs"
+    "crates/fn64-release-harness/src/generated_runner_build/tests/part1.rs"
 )
 GENERATED_BUILD_PARTS = (
     GENERATED_BUILD,

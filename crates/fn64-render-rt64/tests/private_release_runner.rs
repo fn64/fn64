@@ -8,19 +8,19 @@ extern crate fn64_render_rt64 as _fn64_render_rt64;
 #[path = "../examples/synthetic_fixed_cycle_release.rs"]
 mod synthetic_fixed_cycle_release;
 
-use fn64_boot_harness::{
+use fn64_release_harness::{
     parse_unsupported_journal, ClosurePathStatus, ExecutionDestinationSource, ReleaseGateReport,
     RspRdpObservationKindEvidence, PRIVATE_RELEASE_SERIES_COUNT,
     REPOSITORY_SYNTHETIC_RELEASE_CYCLE,
 };
 #[cfg(not(feature = "synthetic-native-archive-evidence"))]
-use fn64_boot_harness::{run_private_release_series, verify_private_release_series};
+use fn64_release_harness::{run_private_release_series, verify_private_release_series};
 #[cfg(all(
     feature = "synthetic-native-archive-evidence",
     target_os = "macos",
     target_arch = "aarch64"
 ))]
-use fn64_boot_harness::{
+use fn64_release_harness::{
     run_synthetic_native_private_release_series, verify_release_matrix, ArtifactDigest,
     CertificationProfileIdentity, CertificationRequirementClass, ClosurePath,
     ExecutionDestinationEvidence, ReleaseMatrixManifest, ReleaseMatrixScenario,
@@ -28,10 +28,10 @@ use fn64_boot_harness::{
     RELEASE_MATRIX_SCHEMA, REPOSITORY_SYNTHETIC_NATIVE_RELEASE_SCENARIO,
 };
 #[cfg(not(feature = "synthetic-native-archive-evidence"))]
-use fn64_boot_harness::{
+use fn64_release_harness::{
     verify_repository_synthetic_private_release_run_contract, REPOSITORY_SYNTHETIC_RELEASE_SCENARIO,
 };
-use fn64_boot_harness::{
+use fn64_release_harness::{
     PrivateArtifactIdentity, PrivateChildCommand, PrivateEnvironmentEntry, PrivateFileIdentity,
     PrivateReleaseRunContract, ReleaseRomClass, PRIVATE_RELEASE_RUN_CONTRACT_SCHEMA,
     REPOSITORY_SYNTHETIC_RELEASE_INPUT_BYTES, REPOSITORY_SYNTHETIC_RELEASE_MANIFEST_BYTES,
@@ -282,7 +282,7 @@ fn load_xbus_evidence(
     output: &Path,
 ) -> Vec<(
     ReleaseGateReport,
-    fn64_boot_harness::ParsedUnsupportedJournal,
+    fn64_release_harness::ParsedUnsupportedJournal,
 )> {
     (1..=PRIVATE_RELEASE_SERIES_COUNT)
         .map(|ordinal| {

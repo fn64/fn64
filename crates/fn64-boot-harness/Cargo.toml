@@ -17,25 +17,10 @@ fn64-audio = { path = "../fn64-audio" }
 fn64-runtime = { path = "../fn64-runtime" }
 fn64-title = { path = "../fn64-title" }
 fn64-cpu-runtime = { path = "../fn64-cpu-runtime", optional = true, default-features = false, features = ["aot-runtime"] }
-getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-] }
-
 [dev-dependencies]
-fn64-cpu-runtime-codegen = { path = "../fn64-cpu-runtime-codegen" }
 fn64-render = { path = "../fn64-render" }
-
-[build-dependencies]
-sha2 = "0.10"

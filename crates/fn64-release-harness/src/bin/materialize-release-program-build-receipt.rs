@@ -1,4 +1,4 @@
-use fn64_boot_harness::{
+use fn64_release_harness::{
     materialize_release_program_build_receipt, NativeArchiveReceiptInput,
     ReleaseProgramBuildReceiptInput,
 };

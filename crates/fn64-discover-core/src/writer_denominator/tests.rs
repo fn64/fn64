@@ -9,7 +9,7 @@
     ) -> SiDmaCompletionAuthorityV2 {
         SiDmaCompletionAuthorityV2 {
             evidence_valid,
-            validator_schema: fn64_boot_harness::VERIFIED_GENERATED_RUNNER_SI_SERIES_SCHEMA_V1
+            validator_schema: fn64_release_harness::VERIFIED_GENERATED_RUNNER_SI_SERIES_SCHEMA_V1
                 .to_owned(),
             program_model_sha256: program_model_sha256.to_owned(),
             series_authority_sha256:
@@ -24,7 +24,7 @@
     ) -> SpDmaCompletionAuthorityV2 {
         SpDmaCompletionAuthorityV2 {
             evidence_valid,
-            validator_schema: fn64_boot_harness::VERIFIED_GENERATED_RUNNER_SP_SERIES_SCHEMA_V1
+            validator_schema: fn64_release_harness::VERIFIED_GENERATED_RUNNER_SP_SERIES_SCHEMA_V1
                 .to_owned(),
             program_model_sha256: program_model_sha256.to_owned(),
             series_authority_sha256:
@@ -39,42 +39,42 @@
     ) -> WriterAuditBundleCompletionAuthorityV2 {
         let completions = [
             (
-                fn64_boot_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1,
                 WriterChannelV2::BootstrapOrImport,
                 "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
             ),
             (
-                fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1,
                 WriterChannelV2::CpuInstructionStore,
                 "34567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12",
             ),
             (
-                fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
                 WriterChannelV2::HostAbi,
                 "567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234",
             ),
             (
-                fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1,
                 WriterChannelV2::PiDma,
                 "4567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef123",
             ),
             (
-                fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
                 WriterChannelV2::RdpRenderer,
                 "67890abcdef1234567890abcdef1234567890abcdef1234567890abcdef12345",
             ),
             (
-                fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
                 WriterChannelV2::RspExecutionOrHleWriteback,
                 "7890abcdef1234567890abcdef1234567890abcdef1234567890abcdef123456",
             ),
             (
-                fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
                 WriterChannelV2::SiDma,
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             ),
             (
-                fn64_boot_harness::WRITER_AUDIT_SP_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_SP_COMPLETED_V1,
                 WriterChannelV2::SpDma,
                 "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
             ),
@@ -91,7 +91,7 @@
         WriterAuditBundleCompletionAuthorityV2 {
             evidence_valid: true,
             validator_schema:
-                fn64_boot_harness::VERIFIED_GENERATED_RUNNER_WRITER_AUDIT_BUNDLE_SCHEMA_V1
+                fn64_release_harness::VERIFIED_GENERATED_RUNNER_WRITER_AUDIT_BUNDLE_SCHEMA_V1
                     .to_owned(),
             bundle_authority_sha256:
                 "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_owned(),
@@ -266,7 +266,7 @@
     fn writer_audit_bundle_api_requires_the_move_only_bundle_capability() {
         let _: fn(
             WriterChannelDenominatorV2,
-            fn64_boot_harness::VerifiedGeneratedRunnerWriterAuditBundleV1,
+            fn64_release_harness::VerifiedGeneratedRunnerWriterAuditBundleV1,
         ) -> Result<WriterChannelDenominatorV2, WriterChannelDenominatorErrorV2> =
             WriterChannelDenominatorV2::complete_writer_audit_bundle;
     }
@@ -274,14 +274,14 @@
     #[cfg(feature = "writer-runtime-authority")]
     #[test]
     fn writer_audit_bundle_closes_exactly_its_represented_rows() {
-        let completed = fn64_boot_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_SP_COMPLETED_V1;
+        let completed = fn64_release_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_SP_COMPLETED_V1;
         let denominator = WriterChannelDenominatorV2::new_open(channel_input())
             .unwrap()
             .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
@@ -323,7 +323,7 @@
             assert_eq!(row["receipt"]["validator"], "writer_audit_bundle");
             assert_eq!(
                 row["receipt"]["receipt"]["bundle_validator_schema"],
-                fn64_boot_harness::VERIFIED_GENERATED_RUNNER_WRITER_AUDIT_BUNDLE_SCHEMA_V1
+                fn64_release_harness::VERIFIED_GENERATED_RUNNER_WRITER_AUDIT_BUNDLE_SCHEMA_V1
             );
             let receipt = row["receipt"]["receipt"].as_object().unwrap();
             assert_eq!(receipt.len(), 3);
@@ -338,7 +338,7 @@
         let denominator = WriterChannelDenominatorV2::new_open(channel_input())
             .unwrap()
             .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
                 MODEL_SHA,
             ))
             .unwrap();
@@ -359,8 +359,8 @@
     #[cfg(feature = "writer-runtime-authority")]
     #[test]
     fn writer_audit_bundle_preflights_models_and_rows_before_any_completion() {
-        let completed = fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1;
+        let completed = fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1;
         let denominator = WriterChannelDenominatorV2::new_open(channel_input()).unwrap();
         assert_eq!(
             denominator
@@ -377,8 +377,8 @@
         );
 
         let mut pi_model_mismatch = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                | fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                | fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1,
             MODEL_SHA,
         );
         pi_model_mismatch
@@ -400,8 +400,8 @@
         );
 
         let mut host_abi_model_mismatch = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                | fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                | fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
             MODEL_SHA,
         );
         host_abi_model_mismatch
@@ -423,8 +423,8 @@
         );
 
         let mut rdp_renderer_model_mismatch = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                | fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                | fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
             MODEL_SHA,
         );
         rdp_renderer_model_mismatch
@@ -446,8 +446,8 @@
         );
 
         let mut rsp_model_mismatch = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                | fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                | fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
             MODEL_SHA,
         );
         rsp_model_mismatch
@@ -488,7 +488,7 @@
     #[test]
     fn writer_audit_bundle_rejects_malformed_shape_before_row_mutation() {
         let mut malformed = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1,
             MODEL_SHA,
         );
         malformed.completed_channels |= 0x80;
@@ -501,7 +501,7 @@
         );
 
         let mut invalid_evidence = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1,
             MODEL_SHA,
         );
         invalid_evidence.evidence_valid = false;
@@ -514,7 +514,7 @@
         );
 
         let mut missing_cpu = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1,
             MODEL_SHA,
         );
         missing_cpu.completions.clear();
@@ -527,7 +527,7 @@
         );
 
         let mut missing_pi = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1,
             MODEL_SHA,
         );
         missing_pi.completions.clear();
@@ -540,7 +540,7 @@
         );
 
         let mut missing_host_abi = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
             MODEL_SHA,
         );
         missing_host_abi.completions.clear();
@@ -553,7 +553,7 @@
         );
 
         let mut missing_rdp_renderer = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
             MODEL_SHA,
         );
         missing_rdp_renderer.completions.clear();
@@ -566,7 +566,7 @@
         );
 
         let mut missing_rsp = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
             MODEL_SHA,
         );
         missing_rsp.completions.clear();
@@ -579,7 +579,7 @@
         );
 
         let mut pi_bitmap_mismatch = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1,
             MODEL_SHA,
         );
         pi_bitmap_mismatch.completions[0].channel = WriterChannelV2::CpuInstructionStore;
@@ -592,7 +592,7 @@
         );
 
         let mut host_abi_bitmap_mismatch = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
             MODEL_SHA,
         );
         host_abi_bitmap_mismatch.completions[0].channel = WriterChannelV2::CpuInstructionStore;
@@ -605,7 +605,7 @@
         );
 
         let mut rdp_renderer_bitmap_mismatch = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
             MODEL_SHA,
         );
         rdp_renderer_bitmap_mismatch.completions[0].channel = WriterChannelV2::CpuInstructionStore;
@@ -618,7 +618,7 @@
         );
 
         let mut rsp_bitmap_mismatch = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
             MODEL_SHA,
         );
         rsp_bitmap_mismatch.completions[0].channel = WriterChannelV2::CpuInstructionStore;
@@ -631,8 +631,8 @@
         );
 
         let mut duplicate_cpu = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                | fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                | fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
             MODEL_SHA,
         );
         duplicate_cpu.completions[1] = duplicate_cpu.completions[0].clone();
@@ -645,8 +645,8 @@
         );
 
         let mut duplicate_pi = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                | fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                | fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1,
             MODEL_SHA,
         );
         duplicate_pi.completions[0] = duplicate_pi.completions[1].clone();
@@ -659,8 +659,8 @@
         );
 
         let mut duplicate_host_abi = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                | fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                | fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
             MODEL_SHA,
         );
         duplicate_host_abi.completions[0] = duplicate_host_abi.completions[1].clone();
@@ -673,8 +673,8 @@
         );
 
         let mut duplicate_rdp_renderer = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                | fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                | fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
             MODEL_SHA,
         );
         duplicate_rdp_renderer.completions[0] = duplicate_rdp_renderer.completions[1].clone();
@@ -687,8 +687,8 @@
         );
 
         let mut duplicate_rsp = writer_audit_bundle_authority(
-            fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                | fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
+            fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                | fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
             MODEL_SHA,
         );
         duplicate_rsp.completions[0] = duplicate_rsp.completions[1].clone();
@@ -707,15 +707,15 @@
         let denominator = WriterChannelDenominatorV2::new_open(channel_input())
             .unwrap()
             .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1,
                 MODEL_SHA,
             ))
             .unwrap();
         assert_eq!(
             denominator
                 .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                    fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-                        | fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+                    fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                        | fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
                     MODEL_SHA,
                 ))
                 .unwrap_err(),
@@ -731,15 +731,15 @@
         let denominator = WriterChannelDenominatorV2::new_open(channel_input())
             .unwrap()
             .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1,
                 MODEL_SHA,
             ))
             .unwrap();
         assert_eq!(
             denominator
                 .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                    fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1
-                        | fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+                    fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1
+                        | fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
                     MODEL_SHA,
                 ))
                 .unwrap_err(),
@@ -755,15 +755,15 @@
         let denominator = WriterChannelDenominatorV2::new_open(channel_input())
             .unwrap()
             .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
                 MODEL_SHA,
             ))
             .unwrap();
         assert_eq!(
             denominator
                 .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                    fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1
-                        | fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+                    fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1
+                        | fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
                     MODEL_SHA,
                 ))
                 .unwrap_err(),
@@ -779,15 +779,15 @@
         let denominator = WriterChannelDenominatorV2::new_open(channel_input())
             .unwrap()
             .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
                 MODEL_SHA,
             ))
             .unwrap();
         assert_eq!(
             denominator
                 .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                    fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1
-                        | fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+                    fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1
+                        | fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
                     MODEL_SHA,
                 ))
                 .unwrap_err(),
@@ -803,15 +803,15 @@
         let denominator = WriterChannelDenominatorV2::new_open(channel_input())
             .unwrap()
             .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
+                fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
                 MODEL_SHA,
             ))
             .unwrap();
         assert_eq!(
             denominator
                 .complete_writer_audit_bundle_authority(writer_audit_bundle_authority(
-                    fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1
-                        | fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+                    fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1
+                        | fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
                     MODEL_SHA,
                 ))
                 .unwrap_err(),
@@ -826,7 +826,7 @@
     fn si_completion_api_requires_the_move_only_series_capability() {
         let _: fn(
             WriterChannelDenominatorV2,
-            fn64_boot_harness::VerifiedGeneratedRunnerSiRuntimeSeriesV1,
+            fn64_release_harness::VerifiedGeneratedRunnerSiRuntimeSeriesV1,
         ) -> Result<WriterChannelDenominatorV2, WriterChannelDenominatorErrorV2> =
             WriterChannelDenominatorV2::complete_si;
     }
@@ -856,7 +856,7 @@
         assert_eq!(si["receipt"]["validator"], "si_dma");
         assert_eq!(
             si["receipt"]["receipt"]["validator_schema"],
-            fn64_boot_harness::VERIFIED_GENERATED_RUNNER_SI_SERIES_SCHEMA_V1
+            fn64_release_harness::VERIFIED_GENERATED_RUNNER_SI_SERIES_SCHEMA_V1
         );
         assert_eq!(
             si["receipt"]["receipt"]["series_authority_sha256"],
@@ -916,7 +916,7 @@
     fn sp_completion_api_requires_the_move_only_series_capability() {
         let _: fn(
             WriterChannelDenominatorV2,
-            fn64_boot_harness::VerifiedGeneratedRunnerSpRuntimeSeriesV1,
+            fn64_release_harness::VerifiedGeneratedRunnerSpRuntimeSeriesV1,
         ) -> Result<WriterChannelDenominatorV2, WriterChannelDenominatorErrorV2> =
             WriterChannelDenominatorV2::complete_sp;
     }
@@ -949,7 +949,7 @@
         assert_eq!(sp["receipt"]["validator"], "sp_dma");
         assert_eq!(
             sp["receipt"]["receipt"]["validator_schema"],
-            fn64_boot_harness::VERIFIED_GENERATED_RUNNER_SP_SERIES_SCHEMA_V1
+            fn64_release_harness::VERIFIED_GENERATED_RUNNER_SP_SERIES_SCHEMA_V1
         );
         assert_eq!(
             sp["receipt"]["receipt"]["series_authority_sha256"],

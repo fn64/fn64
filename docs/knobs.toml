@@ -483,7 +483,7 @@ note = "Points at the local RT64 checkout for platform-certification's build; a 
 
 [FN64_SHARD_ROOT]
 class = "user"
-note = "Points at the extracted game-package shard root fn64-boot-harness's build.rs consumes; documented in lint-docs.py's GAME_HARNESS_ENV rationale as the entry point to the game repo."
+note = "Points at the extracted game-package shard root fn64-release-harness's build.rs consumes; documented in lint-docs.py's GAME_HARNESS_ENV rationale as the entry point to the game repo."
 
 [FN64_WM_PREPARED_MATERIALIZER_SOURCE_SHA256]
 class = "diagnostic"

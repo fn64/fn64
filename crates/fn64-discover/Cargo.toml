@@ -9,12 +9,12 @@ autobins = false
 
 [features]
 default = []
-writer-runtime-authority = ["dep:fn64-boot-harness", "fn64-discover-core/writer-runtime-authority"]
+writer-runtime-authority = ["dep:fn64-release-harness", "fn64-discover-core/writer-runtime-authority"]
 transform-invocation-certificate = ["fn64-discover-core/transform-invocation-certificate"]
 
 [dependencies]
 fn64-discover-core = { path = "../fn64-discover-core" }
-fn64-boot-harness = { path = "../fn64-boot-harness", optional = true, default-features = false, features = ["recomp-rs"] }
+fn64-release-harness = { path = "../fn64-release-harness", optional = true, default-features = false, features = ["recomp-rs"] }
 fn64-cpu-runtime = { path = "../fn64-cpu-runtime", default-features = false, features = ["aot-runtime"] }
 fn64-cpu-runtime-codegen = { path = "../fn64-cpu-runtime-codegen" }
 fn64-runtime = { path = "../fn64-runtime" }

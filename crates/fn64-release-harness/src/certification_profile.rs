@@ -158,7 +158,7 @@ impl CertificationRequirementClass {
 /// fixed profile but cannot manufacture a requirement with an arbitrary ID.
 ///
 /// ```compile_fail
-/// use fn64_boot_harness::{CertificationRequirement, CertificationRequirementClass};
+/// use fn64_release_harness::{CertificationRequirement, CertificationRequirementClass};
 /// let _ = CertificationRequirement {
 ///     class: CertificationRequirementClass::Save,
 ///     id: "only-my-game".to_owned(),
@@ -194,12 +194,12 @@ impl CertificationRequirement {
 /// counts, order, and every immutable requirement ID below.
 ///
 /// ```compile_fail
-/// use fn64_boot_harness::FullParityV1;
+/// use fn64_release_harness::FullParityV1;
 /// let _ = FullParityV1 { _private: () };
 /// ```
 ///
 /// ```compile_fail
-/// use fn64_boot_harness::FullParityV1;
+/// use fn64_release_harness::FullParityV1;
 /// let _: FullParityV1 = serde_json::from_str("{}").unwrap();
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

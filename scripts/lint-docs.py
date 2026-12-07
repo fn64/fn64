@@ -285,7 +285,7 @@ def check_env_vars() -> None:
     # extracted repo when it is present keeps the drift rule honest instead of
     # flagging 61 live variables as absent.
     #
-    # `FN64_SHARD_ROOT` points at the game packages (see fn64-boot-harness's
+    # `FN64_SHARD_ROOT` points at the game packages (see fn64-release-harness's
     # build.rs). Unset or missing, this is a no-op: an absent game repo simply
     # means those citations cannot be checked, not that they are wrong.
     shard_root = os.environ.get("FN64_SHARD_ROOT")

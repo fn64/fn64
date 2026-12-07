@@ -502,7 +502,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         recreated_observation.selection.source_texture_identity,
         recreated_observation.sha256,
     );
-    fn64_boot_harness::emit_rt64_platform_child_identity(
+    fn64_release_harness::emit_rt64_platform_child_identity(
         source.source_id,
         source.is_source_authoritative(),
         source.adapter_source_sha256,

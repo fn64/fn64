@@ -4,8 +4,8 @@
 extern crate fn64_render_rt64 as _fn64_render_rt64;
 
 #[cfg(feature = "synthetic-native-archive-evidence")]
-use fn64_boot_harness::NativeProgramArtifactIdentity;
-use fn64_boot_harness::{
+use fn64_release_harness::NativeProgramArtifactIdentity;
+use fn64_release_harness::{
     commit_scheduled_vi_boundary_with_program, parse_unsupported_journal,
     verify_release_report_journal, LiveReferenceFramebufferEvidence, LiveReleaseGate,
     LiveReleaseGateObservationExt as _, ReleaseProgramDescriptor,
@@ -82,7 +82,7 @@ fn main() {
 
 pub(crate) fn run() -> Result<(), Box<dyn Error>> {
     const USAGE: &str = "usage: set FN64_RELEASE_GATE_CYCLE, FN64_RELEASE_REPORT, and FN64_RELEASE_RUN_EVENT_SHA256, or pass REPORT.json JOURNAL.jsonl RUN_EVENT_SHA256";
-    let release_environment = fn64_boot_harness::release_run_environment_from_process()?;
+    let release_environment = fn64_release_harness::release_run_environment_from_process()?;
     let mut arguments = env::args_os().skip(1);
     let invocation = if release_environment.is_some() {
         if arguments.next().is_some() {
@@ -124,7 +124,7 @@ pub(crate) fn run() -> Result<(), Box<dyn Error>> {
 /// private-series runner. The normal example path rejects all process
 /// arguments in runner mode, while the test harness necessarily has its own.
 pub(crate) fn run_from_release_environment() -> Result<(), Box<dyn Error>> {
-    let environment = fn64_boot_harness::release_run_environment_from_process()?
+    let environment = fn64_release_harness::release_run_environment_from_process()?
         .ok_or_else(|| io::Error::other("FN64_RELEASE_* runner environment is absent"))?;
     run_invocation(ReleaseInvocation::from_environment(environment))
 }
@@ -137,7 +137,7 @@ struct ReleaseInvocation {
 }
 
 impl ReleaseInvocation {
-    fn from_environment(environment: fn64_boot_harness::ReleaseRunEnvironment) -> Self {
+    fn from_environment(environment: fn64_release_harness::ReleaseRunEnvironment) -> Self {
         Self {
             report_path: environment.report_path.clone(),
             journal_path: environment.journal_path(),
@@ -281,7 +281,7 @@ fn release_program() -> Result<(ReleaseProgramDescriptor, &'static str), Box<dyn
         ]
     };
     let observed = NativeProgramArtifactIdentity::new(
-        fn64_boot_harness::native_program_archives_sha256(entries()),
+        fn64_release_harness::native_program_archives_sha256(entries()),
     );
     if observed != declared {
         return Err(io::Error::other(
@@ -298,7 +298,7 @@ fn release_program() -> Result<(ReleaseProgramDescriptor, &'static str), Box<dyn
         let mutation_index = bytes.len() / 2;
         bytes[mutation_index] ^= 1;
         let mutated_identity = NativeProgramArtifactIdentity::new(
-            fn64_boot_harness::native_program_archives_sha256(mutated),
+            fn64_release_harness::native_program_archives_sha256(mutated),
         );
         if mutated_identity == declared {
             return Err(io::Error::other(format!(

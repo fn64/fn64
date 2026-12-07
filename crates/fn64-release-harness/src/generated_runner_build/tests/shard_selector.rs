@@ -46,7 +46,7 @@ fn main() {
 "#;
 
 fn rustc_path() -> PathBuf {
-    // `fn64-boot-harness`'s own build.rs already resolves and pins this
+    // `fn64-release-harness`'s own build.rs already resolves and pins this
     // exact toolchain's rustc for platform certification
     // (`env!("FN64_BUILD_CARGO_PATH")`); reuse that resolution instead of
     // trusting a bare `rustc` on PATH to be the same toolchain.

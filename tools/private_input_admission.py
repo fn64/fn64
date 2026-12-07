@@ -2322,7 +2322,7 @@ def validate_private_admission_corpus_document(corpus: dict) -> list[dict]:
 
 def load_private_admission_corpus(root: Path) -> list[dict]:
     corpus_path = (
-        root / "crates" / "fn64-boot-harness" / "tests" / "fixtures"
+        root / "crates" / "fn64-release-harness" / "tests" / "fixtures"
         / "private-admission-corpus-v1.json"
     )
     return validate_private_admission_corpus_document(load_json(corpus_path))

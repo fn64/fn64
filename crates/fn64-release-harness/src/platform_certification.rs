@@ -965,6 +965,7 @@ fn certification_source_sha256(
     let mut files = vec![workspace.join("Cargo.lock")];
     for relative in [
         "crates/fn64-boot-harness",
+        "crates/fn64-release-harness",
         "crates/fn64-certification",
         "crates/fn64-runtime",
     ] {

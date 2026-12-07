@@ -126,7 +126,7 @@ fn main() {
     let bytes = fs::read(&inventory).unwrap_or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             println!(
-                "cargo:warning=fn64-boot-harness: no shard inventory at {} -- \
+                "cargo:warning=fn64-release-harness: no shard inventory at {} -- \
                  building with an EMPTY shard set. Set FN64_SHARD_ROOT to a \
                  directory containing the game packages to build against one.",
                 inventory.display()

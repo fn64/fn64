@@ -11,7 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::PathBuf;
 
-use fn64_boot_harness::load_private_f3dzex2_characterization_input;
+use fn64_release_harness::load_private_f3dzex2_characterization_input;
 use fn64_certification::f3dzex2_point_light::{
     CharacterizationSuite, InstalledVector, RequiredCase, VectorCase, DISPLAY_LIST_ADDRESS, HEIGHT,
     OUTPUT_ADDRESS, RDRAM_BYTES, WIDTH,

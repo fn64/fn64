@@ -1,4 +1,4 @@
-use fn64_boot_harness::{
+use fn64_release_harness::{
     load_private_release_run_contract, parse_unsupported_journal, run_rt64_platform_case_series,
     verify_private_release_series_with_runner, verify_release_matrix,
     verify_release_matrix_with_platform_series,
@@ -262,7 +262,7 @@ fn verify_matrix_without_platform_authority(
     manifest: &ReleaseMatrixManifest,
     evidence: &[(ReleaseGateReport, ParsedUnsupportedJournal)],
     private_series: &[&VerifiedPrivateReleaseSeries],
-) -> Result<ReleaseMatrixVerification, fn64_boot_harness::ReleaseMatrixError> {
+) -> Result<ReleaseMatrixVerification, fn64_release_harness::ReleaseMatrixError> {
     if private_series.is_empty() {
         verify_release_matrix(manifest, evidence)
     } else {
@@ -486,7 +486,7 @@ fn verify_retained_json(bytes: &[u8]) -> Result<VerifiedReleaseMatrix, String> {
 
     let schema = serde_json::from_slice::<RetainedSchema>(bytes)
         .map_err(|error| format!("parse retained release-matrix schema: {error}"))?;
-    if schema.schema != fn64_boot_harness::VERIFIED_RELEASE_MATRIX_SCHEMA {
+    if schema.schema != fn64_release_harness::VERIFIED_RELEASE_MATRIX_SCHEMA {
         return Err(format!(
             "unsupported verified release-matrix schema {:?}",
             schema.schema
@@ -526,8 +526,8 @@ mod tests {
             "schema": schema,
             "manifest_sha256": "11".repeat(32),
             "profile": {
-                "schema": fn64_boot_harness::FULL_PARITY_V1_SCHEMA,
-                "definition_sha256": fn64_boot_harness::FULL_PARITY_V1_DEFINITION_SHA256
+                "schema": fn64_release_harness::FULL_PARITY_V1_SCHEMA,
+                "definition_sha256": fn64_release_harness::FULL_PARITY_V1_DEFINITION_SHA256
             },
             "total_reports": 0,
             "scenarios": [],
@@ -567,7 +567,7 @@ mod tests {
     #[test]
     fn retained_cli_rejects_empty_current_schema_before_digest() {
         let error = verify_retained_json(&empty_retained(
-            fn64_boot_harness::VERIFIED_RELEASE_MATRIX_SCHEMA,
+            fn64_release_harness::VERIFIED_RELEASE_MATRIX_SCHEMA,
             &"00".repeat(32),
         ))
         .unwrap_err();

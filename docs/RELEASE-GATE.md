@@ -3,7 +3,7 @@
 Status: live minimum-scenario gate wired into `recomps/wm2000/packages/oot-boot`; no
 zero-unsupported full-ROM claim has been made.
 
-`fn64-boot-harness` exposes two layers:
+`fn64-release-harness` (layered over the `fn64-boot-harness` runtime boot seam) exposes two layers:
 
 - `FixedCycleDigestGate` is the generic five-channel digest builder:
   framebuffer, pre-resample AI PCM, a declared memory image, the typed
@@ -646,7 +646,7 @@ even though the generic report type can represent narrower scenario ledgers.
 Every report argument is immediately followed by its journal:
 
 ```text
-cargo run -p fn64-boot-harness --bin verify-release-evidence-series -- \
+cargo run -p fn64-release-harness --bin verify-release-evidence-series -- \
   --program-lane typed_observed_function \
   /private/path/report-01.json /private/path/report-01.unsupported.jsonl \
   ... \
@@ -860,7 +860,7 @@ representative banked-accessory execution.
 
 ## Representative release matrix
 
-`fn64-boot-harness` accepts a bounded `fn64.release-matrix.v5` evidence
+`fn64-release-harness` accepts a bounded `fn64.release-matrix.v5` evidence
 manifest. V5 removes the caller-authored `required` denominator and every
 scenario `coverage` label. Instead, the manifest must name the exact
 project-owned `fn64.certification-profile.full-parity.v1` schema and its golden
@@ -996,14 +996,14 @@ A minimal two-scenario shape is:
 ```
 
 Replace the profile placeholder with the exact
-`FULL_PARITY_V1_DEFINITION_SHA256` exported by `fn64-boot-harness`; manifest
+`FULL_PARITY_V1_DEFINITION_SHA256` exported by `fn64-release-harness`; manifest
 verification rejects every other value.
 
 While preparing a manifest, compute each canonical declaration digest (the
 stored value is excluded from its own digest) with:
 
 ```text
-cargo run -p fn64-boot-harness --bin verify-release-matrix -- \
+cargo run -p fn64-release-harness --bin verify-release-matrix -- \
   --print-declaration-digests /private/path/matrix.json
 ```
 
@@ -1019,7 +1019,7 @@ verification time; supply each report and journal together, in execution order.
 The report's validated `scenario` field performs the assignment:
 
 ```text
-cargo run -p fn64-boot-harness --bin verify-release-matrix -- \
+cargo run -p fn64-release-harness --bin verify-release-matrix -- \
   --private-series /private/path/game-a-contract.json /private/path/game-a-series /private/path/game-a-series/receipt.json /private/path/run-private-release-series \
   --private-series /private/path/game-b-contract.json /private/path/game-b-series /private/path/game-b-series/receipt.json /private/path/run-private-release-series \
   --rt64-platform-case macos-metal:resolution-downsample /absolute/path/to/clean/pinned/rt64 2 \
@@ -1134,7 +1134,7 @@ Keep populated results private when their scenario names or hashes disclose
 game identity:
 
 ```text
-cargo run -p fn64-boot-harness --bin verify-release-matrix -- \
+cargo run -p fn64-release-harness --bin verify-release-matrix -- \
   --json \
   --private-series /private/path/game-a-contract.json /private/path/game-a-series /private/path/game-a-series/receipt.json /private/path/run-private-release-series \
   --private-series /private/path/game-b-contract.json /private/path/game-b-series /private/path/game-b-series/receipt.json /private/path/run-private-release-series \
@@ -1143,7 +1143,7 @@ cargo run -p fn64-boot-harness --bin verify-release-matrix -- \
   ... \
   > /private/tmp/verified-matrix.json
 
-cargo run -p fn64-boot-harness --bin verify-release-matrix -- \
+cargo run -p fn64-release-harness --bin verify-release-matrix -- \
   --verify-json /private/tmp/verified-matrix.json
 ```
 

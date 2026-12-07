@@ -250,7 +250,7 @@ What this would need, and what each part risks:
    value moves". It would perturb any expected-closure value sensitive to
    *when* a device event landed, and `charged_instructions` is per-slice and
    part of the publication digest
-   (`crates/fn64-boot-harness/src/release_gate/publication.rs:297-340`), so
+   (`crates/fn64-release-harness/src/release_gate/publication.rs:297-340`), so
    publication digests do change. Whether the run's *observable outcome*
    changes is an empirical question this investigation did not answer, and it
    is the question any implementation attempt must answer first — with the

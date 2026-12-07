@@ -248,7 +248,7 @@ fn usage() -> String {
 #[cfg(feature = "writer-runtime-authority")]
 mod production {
     use super::*;
-    use fn64_boot_harness::{
+    use fn64_release_harness::{
         build_generated_runner_v1, GeneratedRunnerWriterAuditSessionV1,
         ExecutableImageGroupV1, GeneratedRunnerBuildInputsV1,
         WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1, WRITER_AUDIT_CPU_COMPLETED_V1,
@@ -282,7 +282,7 @@ mod production {
     }
 
     impl WriterAuditSession for GeneratedRunnerWriterAuditSessionV1 {
-        type Bundle = fn64_boot_harness::VerifiedGeneratedRunnerWriterAuditBundleV1;
+        type Bundle = fn64_release_harness::VerifiedGeneratedRunnerWriterAuditBundleV1;
 
         fn run_series(&mut self, series: AuditSeries) -> Result<(), String> {
             let result = match series {
@@ -565,8 +565,8 @@ mod production {
 
     fn write_partial_outputs(
         output: &Path,
-        build: &fn64_boot_harness::GeneratedRunnerBuildEvidenceV1,
-        bundle: Option<fn64_boot_harness::VerifiedGeneratedRunnerWriterAuditBundleV1>,
+        build: &fn64_release_harness::GeneratedRunnerBuildEvidenceV1,
+        bundle: Option<fn64_release_harness::VerifiedGeneratedRunnerWriterAuditBundleV1>,
         failures: &[PartialFailureDiagnosticV1],
     ) -> Result<(), String> {
         let mut completed_channel_bitmap = 0;
@@ -646,7 +646,7 @@ mod production {
     }
 
     fn writer_bundle_program_model(
-        evidence: &fn64_boot_harness::GeneratedRunnerWriterAuditBundleEvidenceV1,
+        evidence: &fn64_release_harness::GeneratedRunnerWriterAuditBundleEvidenceV1,
     ) -> Option<String> {
         first_program_model([
             evidence

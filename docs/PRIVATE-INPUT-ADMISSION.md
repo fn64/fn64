@@ -478,7 +478,7 @@ with create-new semantics, file-syncs the result, and reloads it through the
 same verifier used by admission:
 
 ```sh
-cargo run -p fn64-boot-harness \
+cargo run -p fn64-release-harness \
   --bin materialize-release-program-build-receipt -- \
   native-archives \
   --output /private/tmp/program-build-receipt.json \
@@ -486,7 +486,7 @@ cargo run -p fn64-boot-harness \
   --archive generated-code /private/tmp/librecompiled.a \
   --archive section-bridge /private/tmp/libsection_bridge.a
 
-cargo run -p fn64-boot-harness \
+cargo run -p fn64-release-harness \
   --bin materialize-release-program-build-receipt -- \
   typed-block \
   --output /private/tmp/program-build-receipt.json \
@@ -509,7 +509,7 @@ FN64_RECOMP=rs FN64_RS_EXECUTION=function \
   recomps/wm2000/packages/oot-boot/oot identity-wire \
   /private/tmp/oot-function-identity.wire
 
-cargo run -p fn64-boot-harness \
+cargo run -p fn64-release-harness \
   --bin materialize-release-program-build-receipt -- \
   typed-observed-function \
   --output /private/tmp/program-build-receipt.json \
@@ -565,8 +565,8 @@ tracked repository files, symlinks, and report overwrite:
 python3 tools/private_input_admission.py --check
 python3 tools/private_input_admission.py --selftest
 python3 tools/private_input_admission.py --corpus-snapshot
-cargo test -p fn64-boot-harness shared_content_free_corpus_matches_rust_policy
-cargo test -p fn64-boot-harness typed_characterization_loader
+cargo test -p fn64-release-harness shared_content_free_corpus_matches_rust_policy
+cargo test -p fn64-release-harness typed_characterization_loader
 cargo test -p fn64-render-rt64 --test private_release_runner
 ```
 

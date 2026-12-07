@@ -560,7 +560,7 @@ impl WriterChannelDenominatorV2 {
     #[cfg(feature = "writer-runtime-authority")]
     pub fn complete_writer_audit_bundle(
         self,
-        bundle: fn64_boot_harness::VerifiedGeneratedRunnerWriterAuditBundleV1,
+        bundle: fn64_release_harness::VerifiedGeneratedRunnerWriterAuditBundleV1,
     ) -> Result<Self, WriterChannelDenominatorErrorV2> {
         let evidence = bundle.evidence();
         let authority =
@@ -571,7 +571,7 @@ impl WriterChannelDenominatorV2 {
                 completed_channels: evidence.completed_channels,
                 completions: [
                     (
-                        fn64_boot_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1,
+                        fn64_release_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1,
                         WriterChannelV2::BootstrapOrImport,
                         evidence.bootstrap.as_ref().map(|series| {
                             WriterAuditBundleRowCompletionV2 {
@@ -582,7 +582,7 @@ impl WriterChannelDenominatorV2 {
                         }),
                     ),
                     (
-                        fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1,
+                        fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1,
                         WriterChannelV2::CpuInstructionStore,
                         evidence
                             .cpu
@@ -594,7 +594,7 @@ impl WriterChannelDenominatorV2 {
                             }),
                     ),
                     (
-                        fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
+                        fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
                         WriterChannelV2::HostAbi,
                         evidence
                             .host_abi
@@ -606,7 +606,7 @@ impl WriterChannelDenominatorV2 {
                             }),
                     ),
                     (
-                        fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1,
+                        fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1,
                         WriterChannelV2::PiDma,
                         evidence
                             .pi
@@ -618,7 +618,7 @@ impl WriterChannelDenominatorV2 {
                             }),
                     ),
                     (
-                        fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
+                        fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1,
                         WriterChannelV2::RdpRenderer,
                         evidence.rdp_renderer.as_ref().map(|series| {
                             WriterAuditBundleRowCompletionV2 {
@@ -629,7 +629,7 @@ impl WriterChannelDenominatorV2 {
                         }),
                     ),
                     (
-                        fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
+                        fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1,
                         WriterChannelV2::RspExecutionOrHleWriteback,
                         evidence
                             .rsp
@@ -641,7 +641,7 @@ impl WriterChannelDenominatorV2 {
                             }),
                     ),
                     (
-                        fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+                        fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
                         WriterChannelV2::SiDma,
                         evidence
                             .si
@@ -653,7 +653,7 @@ impl WriterChannelDenominatorV2 {
                             }),
                     ),
                     (
-                        fn64_boot_harness::WRITER_AUDIT_SP_COMPLETED_V1,
+                        fn64_release_harness::WRITER_AUDIT_SP_COMPLETED_V1,
                         WriterChannelV2::SpDma,
                         evidence
                             .sp
@@ -681,17 +681,17 @@ impl WriterChannelDenominatorV2 {
         mut self,
         authority: WriterAuditBundleCompletionAuthorityV2,
     ) -> Result<Self, WriterChannelDenominatorErrorV2> {
-        let known_mask = fn64_boot_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1
-            | fn64_boot_harness::WRITER_AUDIT_SP_COMPLETED_V1;
+        let known_mask = fn64_release_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1
+            | fn64_release_harness::WRITER_AUDIT_SP_COMPLETED_V1;
         if !authority.evidence_valid
             || authority.validator_schema
-                != fn64_boot_harness::VERIFIED_GENERATED_RUNNER_WRITER_AUDIT_BUNDLE_SCHEMA_V1
+                != fn64_release_harness::VERIFIED_GENERATED_RUNNER_WRITER_AUDIT_BUNDLE_SCHEMA_V1
             || !is_sha256(&authority.bundle_authority_sha256)
             || authority.completed_channels == 0
             || authority.completed_channels & !known_mask != 0
@@ -702,21 +702,21 @@ impl WriterChannelDenominatorV2 {
         for completion in &authority.completions {
             let expected_bit = match completion.channel {
                 WriterChannelV2::BootstrapOrImport => {
-                    fn64_boot_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1
+                    fn64_release_harness::WRITER_AUDIT_BOOTSTRAP_COMPLETED_V1
                 }
                 WriterChannelV2::CpuInstructionStore => {
-                    fn64_boot_harness::WRITER_AUDIT_CPU_COMPLETED_V1
+                    fn64_release_harness::WRITER_AUDIT_CPU_COMPLETED_V1
                 }
-                WriterChannelV2::HostAbi => fn64_boot_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
-                WriterChannelV2::PiDma => fn64_boot_harness::WRITER_AUDIT_PI_COMPLETED_V1,
+                WriterChannelV2::HostAbi => fn64_release_harness::WRITER_AUDIT_HOST_ABI_COMPLETED_V1,
+                WriterChannelV2::PiDma => fn64_release_harness::WRITER_AUDIT_PI_COMPLETED_V1,
                 WriterChannelV2::RdpRenderer => {
-                    fn64_boot_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1
+                    fn64_release_harness::WRITER_AUDIT_RDP_RENDERER_COMPLETED_V1
                 }
                 WriterChannelV2::RspExecutionOrHleWriteback => {
-                    fn64_boot_harness::WRITER_AUDIT_RSP_COMPLETED_V1
+                    fn64_release_harness::WRITER_AUDIT_RSP_COMPLETED_V1
                 }
-                WriterChannelV2::SiDma => fn64_boot_harness::WRITER_AUDIT_SI_COMPLETED_V1,
-                WriterChannelV2::SpDma => fn64_boot_harness::WRITER_AUDIT_SP_COMPLETED_V1,
+                WriterChannelV2::SiDma => fn64_release_harness::WRITER_AUDIT_SI_COMPLETED_V1,
+                WriterChannelV2::SpDma => fn64_release_harness::WRITER_AUDIT_SP_COMPLETED_V1,
             };
             if authority.completed_channels & expected_bit == 0
                 || !is_sha256(&completion.program_model_sha256)
@@ -784,7 +784,7 @@ impl WriterChannelDenominatorV2 {
     #[cfg(feature = "writer-runtime-authority")]
     pub fn complete_si(
         self,
-        series: fn64_boot_harness::VerifiedGeneratedRunnerSiRuntimeSeriesV1,
+        series: fn64_release_harness::VerifiedGeneratedRunnerSiRuntimeSeriesV1,
     ) -> Result<Self, WriterChannelDenominatorErrorV2> {
         let authority = SiDmaCompletionAuthorityV2 {
             evidence_valid: series.has_valid_evidence_hash(),
@@ -803,7 +803,7 @@ impl WriterChannelDenominatorV2 {
         if !authority.evidence_valid
             || !is_sha256(&authority.series_authority_sha256)
             || authority.validator_schema
-                != fn64_boot_harness::VERIFIED_GENERATED_RUNNER_SI_SERIES_SCHEMA_V1
+                != fn64_release_harness::VERIFIED_GENERATED_RUNNER_SI_SERIES_SCHEMA_V1
         {
             return Err(WriterChannelDenominatorErrorV2::InvalidSiAuthority);
         }
@@ -838,7 +838,7 @@ impl WriterChannelDenominatorV2 {
     #[cfg(feature = "writer-runtime-authority")]
     pub fn complete_sp(
         self,
-        series: fn64_boot_harness::VerifiedGeneratedRunnerSpRuntimeSeriesV1,
+        series: fn64_release_harness::VerifiedGeneratedRunnerSpRuntimeSeriesV1,
     ) -> Result<Self, WriterChannelDenominatorErrorV2> {
         let authority = SpDmaCompletionAuthorityV2 {
             evidence_valid: series.has_valid_evidence_hash(),
@@ -857,7 +857,7 @@ impl WriterChannelDenominatorV2 {
         if !authority.evidence_valid
             || !is_sha256(&authority.series_authority_sha256)
             || authority.validator_schema
-                != fn64_boot_harness::VERIFIED_GENERATED_RUNNER_SP_SERIES_SCHEMA_V1
+                != fn64_release_harness::VERIFIED_GENERATED_RUNNER_SP_SERIES_SCHEMA_V1
         {
             return Err(WriterChannelDenominatorErrorV2::InvalidSpAuthority);
         }

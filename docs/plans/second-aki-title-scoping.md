@@ -112,7 +112,7 @@ Generating 38 of these for No Mercy is templating, not design.
 `SHARD_COUNT` is a compile-time constant derived from the length of
 `shard_inventory.in`, and `PREPARED_PACKAGES` / `SHARD_MANIFEST_DIRS` are
 `[&str; SHARD_COUNT]` fixed-size arrays built in `const` blocks
-(`crates/fn64-boot-harness/src/generated_runner_build/mod.rs:142-162`).
+(`crates/fn64-release-harness/src/generated_runner_build/mod.rs:142-162`).
 
 This is the one genuinely structural item. A second title has a *different
 number* of shards (No Mercy 38 vs WM2000 32), so the boot harness cannot express

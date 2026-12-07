@@ -41,7 +41,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 fn64-abi = { path = "../fn64-abi" }
-fn64-boot-harness = { path = "../fn64-boot-harness" }
+fn64-release-harness = { path = "../fn64-release-harness" }
 fn64-render-reference = { path = "../fn64-render-reference" }
 # The three-way WM2000 frame-0 comparison drives the wgpu port, the
 # reference oracle and RT64 over one captured packet in one process.

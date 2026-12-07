@@ -1,4 +1,4 @@
-use fn64_boot_harness::{
+use fn64_release_harness::{
     parse_unsupported_journal, verify_release_evidence_series, ExecutionDestinationSource,
     ParsedUnsupportedJournal, ReleaseGateReport,
 };

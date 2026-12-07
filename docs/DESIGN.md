@@ -14,6 +14,7 @@ libultra manual. No GPL runtime implementation code was read to write this.
 fn64-runtime   core: scheduler, OSMesgQueue, timers, PI/SI/VI/AI plumbing, rdram model, overlays
 fn64-abi       the extern "C" surface recompiled code links against
 fn64-boot-harness shared generated-section bridge/registration and ABI-sized rdram allocation
+fn64-release-harness release-gate, certification, private-series, and generated-runner build machinery over fn64-boot-harness
 fn64-shell     the executable: window, input, audio out, ROM/RecompiledFuncs intake
 fn64-render-ir GPU/runtime-independent render semantics, bounded replay records, and move-only effect ownership
 fn64-render-conformance Rust-decoded replay fixtures and private-authority evaluation
@@ -47,7 +48,8 @@ fn64-shell ──depends on──> fn64-abi ──depends on──> fn64-runtime
     ├──depends on──> fn64-render-rt64 ────────depends on──> fn64-render
     └──depends on──> fn64-timing-trace ───────depends on──> fn64-runtime
 fn64-render-wgpu ──depends on──> fn64-render-ir + wgpu
-fn64-certification ──depends on──> fn64-render + fn64-render-reference + fn64-render-rt64 + fn64-runtime
+fn64-certification ──depends on──> fn64-render + fn64-render-reference + fn64-render-rt64 + fn64-runtime + fn64-release-harness
+fn64-release-harness ──depends on──> fn64-boot-harness (never the reverse)
 fn64-render-ir (GPU/runtime independent; has no workspace dependencies)
 fn64-render-conformance ──depends on──> fn64-render-ir
 ```
@@ -1391,7 +1393,7 @@ It is not callable semantics authority: safe Rust cannot prove that an opaque
 function pointer from a separately compiled crate came from those source
 bytes, and the public fields can be paired with another callable. Therefore
 the generic and source-attested catalog constructors expose no receipt that SI
-completion may consume. `fn64-boot-harness` now owns the separate frozen Cargo
+completion may consume. `fn64-release-harness` now owns the separate frozen Cargo
 build and exact compiler-artifact selection. Its selected WM child has one
 fixed identity argument which constructs the canonical block program without
 installing devices or starting guest execution, emits one deny-unknown
@@ -1545,7 +1547,7 @@ the admitted guest can populate that fresh trace; the child retries transient
 pending/no-transition/no-RSP-to-RDRAM states, but traps malformed transition
 order or any other invariant failure. After the real writeback lifecycle and
 all SP device/task/ABI owners drain, it consumes the ABI receipt once and emits
-one nonce-bound deny-unknown report. The boot-harness parent consumes the
+one nonce-bound deny-unknown report. The release-harness parent consumes the
 selected-build capability and reuses SI's environment-cleared, staged-input,
 bounded-output, watchdog, and pre/post-validation process mechanism. Ten
 distinct OS-random nonces with identical nonce-excluded semantics mint a

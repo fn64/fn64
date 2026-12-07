@@ -1109,7 +1109,7 @@ pass from a broken one.
 `wm2000-block-boot` has a build-provenance mode entered by one CLI argument
 (`runner_reports.rs:2-16`). It deliberately does not load a ROM
 (`main.rs:742-744`) and its launcher runs the child with **`.env_clear()`**
-(`fn64-boot-harness/src/generated_runner_build/build.rs:1874`), so no `ROM`
+(`fn64-release-harness/src/generated_runner_build/build.rs:1863`), so no `ROM`
 variable exists. It nevertheless reaches `construct_catalog_program`, because
 the identity early-return sits *after* the call (`main.rs:951` constructs,
 `:985` returns). With geometry-sourced words that mode now **panics** in

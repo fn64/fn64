@@ -1,4 +1,4 @@
-use fn64_boot_harness::{
+use fn64_release_harness::{
     load_private_release_run_contract, run_private_release_series, verify_private_release_series,
     PrivateReleaseRunContract, PrivateReleaseSeriesReceipt,
 };

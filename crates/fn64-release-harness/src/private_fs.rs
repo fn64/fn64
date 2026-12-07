@@ -1197,12 +1197,12 @@ mod tests {
         let repository = PrivateRepository::discover().unwrap();
         let tracked = repository
             .root()
-            .join("crates/fn64-boot-harness/Cargo.toml");
+            .join("crates/fn64-release-harness/Cargo.toml");
         assert_eq!(
             repository
                 .filesystem_relative_to(&tracked, "tracked fixture")
                 .unwrap(),
-            Some(PathBuf::from("crates/fn64-boot-harness/Cargo.toml"))
+            Some(PathBuf::from("crates/fn64-release-harness/Cargo.toml"))
         );
         assert!(repository
             .require_outside_or_gitignored(&tracked, "tracked fixture")

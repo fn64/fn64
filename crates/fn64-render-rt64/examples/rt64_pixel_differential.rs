@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::io;
 
-use fn64_boot_harness::{LiveRenderEvidence, RenderPixelFormat};
+use fn64_release_harness::{LiveRenderEvidence, RenderPixelFormat};
 use fn64_render::{
     AspectTarget, FrameStatus, OsTask, ReleaseCaptureFormat, RenderAspectRatio, RenderBackend,
     RenderConfig, RenderEmulatorSettings, RenderEnhancementSettings, RenderFiltering,

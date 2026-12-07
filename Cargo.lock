@@ -914,24 +914,20 @@ dependencies = [
  "fn64-abi",
  "fn64-audio",
  "fn64-cpu-runtime",
- "fn64-cpu-runtime-codegen",
  "fn64-render",
  "fn64-runtime",
  "fn64-title",
- "getrandom 0.3.4",
- "rustix 1.1.4",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.18",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "fn64-certification"
 version = "0.0.0"
 dependencies = [
- "fn64-boot-harness",
+ "fn64-release-harness",
  "fn64-render",
  "fn64-render-reference",
  "fn64-render-rt64",
@@ -976,10 +972,10 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "flate2",
- "fn64-boot-harness",
  "fn64-cpu-runtime",
  "fn64-cpu-runtime-codegen",
  "fn64-discover-core",
+ "fn64-release-harness",
  "fn64-runtime",
  "libc",
  "serde",
@@ -994,9 +990,9 @@ version = "0.0.0"
 dependencies = [
  "csv",
  "flate2",
- "fn64-boot-harness",
  "fn64-cpu-runtime",
  "fn64-cpu-runtime-codegen",
+ "fn64-release-harness",
  "fn64-timing-trace",
  "libc",
  "md-5",
@@ -1015,6 +1011,26 @@ dependencies = [
  "serde",
  "thiserror 2.0.18",
  "toml",
+]
+
+[[package]]
+name = "fn64-release-harness"
+version = "0.0.0"
+dependencies = [
+ "fn64-abi",
+ "fn64-audio",
+ "fn64-boot-harness",
+ "fn64-cpu-runtime",
+ "fn64-cpu-runtime-codegen",
+ "fn64-render",
+ "fn64-runtime",
+ "getrandom 0.3.4",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1070,7 +1086,7 @@ version = "0.0.0"
 dependencies = [
  "cc",
  "fn64-abi",
- "fn64-boot-harness",
+ "fn64-release-harness",
  "fn64-render",
  "fn64-render-reference",
  "fn64-render-wgpu",
