@@ -13,10 +13,41 @@ use crate::ContInput;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::num::NonZeroU16;
 
-const MAX_TRANSMISSIONS: u8 = 12;
+const DEFAULT_MAX_TRANSMISSIONS: u16 = 12;
 // Read the full UDP payload even on platforms that error on a truncated recv.
 const UDP_RECEIVE_CAPACITY: usize = 65_536;
+
+/// Bounded retransmission counts for handshake offers and post-handshake
+/// reliable datagrams. Defaults match Stage 4's 12-attempt policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpRetryPolicy {
+    pub handshake_max_transmissions: NonZeroU16,
+    pub data_max_transmissions: NonZeroU16,
+}
+
+impl UdpRetryPolicy {
+    pub const fn new(
+        handshake_max_transmissions: NonZeroU16,
+        data_max_transmissions: NonZeroU16,
+    ) -> Self {
+        Self {
+            handshake_max_transmissions,
+            data_max_transmissions,
+        }
+    }
+}
+
+impl Default for UdpRetryPolicy {
+    fn default() -> Self {
+        let default = NonZeroU16::new(DEFAULT_MAX_TRANSMISSIONS).expect("nonzero default");
+        Self {
+            handshake_max_transmissions: default,
+            data_max_transmissions: default,
+        }
+    }
+}
 
 type DeliveryKey = (ReliableDatagramKind, ControllerPollOrdinal);
 
@@ -101,7 +132,7 @@ pub enum UdpTransportError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandshakeState {
-    Pending { attempts: u8 },
+    Pending { attempts: u16 },
     Established,
     Closed,
 }
@@ -115,7 +146,7 @@ struct PollInputs {
 
 struct PendingSend {
     datagram: WireDatagram,
-    attempts: u8,
+    attempts: u16,
 }
 
 /// The sole producer of a network session's input mailbox. Drive `tick` at
@@ -125,6 +156,7 @@ pub struct LoopbackUdpTransport {
     socket: UdpSocket,
     receive_buffer: Box<[u8]>,
     config: HandshakeConfig,
+    retry_policy: UdpRetryPolicy,
     peer: NetplayPeer,
     handshake: HandshakeState,
     ingress: InputIngress,
@@ -143,6 +175,22 @@ impl LoopbackUdpTransport {
         remote_address: SocketAddr,
         peer: NetplayPeer,
         config: HandshakeConfig,
+    ) -> Result<(Self, BrokeredInputSource), UdpTransportError> {
+        Self::connect_with_retry_policy(
+            socket,
+            remote_address,
+            peer,
+            config,
+            UdpRetryPolicy::default(),
+        )
+    }
+
+    pub fn connect_with_retry_policy(
+        socket: UdpSocket,
+        remote_address: SocketAddr,
+        peer: NetplayPeer,
+        config: HandshakeConfig,
+        retry_policy: UdpRetryPolicy,
     ) -> Result<(Self, BrokeredInputSource), UdpTransportError> {
         config
             .validate_shape()
@@ -164,6 +212,7 @@ impl LoopbackUdpTransport {
                 socket,
                 receive_buffer: vec![0; UDP_RECEIVE_CAPACITY].into_boxed_slice(),
                 config,
+                retry_policy,
                 peer,
                 handshake: HandshakeState::Pending { attempts: 0 },
                 ingress,
@@ -261,9 +310,9 @@ impl LoopbackUdpTransport {
     pub fn tick(&mut self) -> Result<(), UdpTransportError> {
         match self.handshake {
             HandshakeState::Closed => return Err(UdpTransportError::Closed),
-            HandshakeState::Pending {
-                attempts: MAX_TRANSMISSIONS,
-            } => {
+            HandshakeState::Pending { attempts }
+                if attempts >= self.retry_policy.handshake_max_transmissions.get() =>
+            {
                 return self.close(
                     UdpTransportError::HandshakeTimeout,
                     DisconnectReason::RetryLimit,
@@ -287,10 +336,11 @@ impl LoopbackUdpTransport {
             HandshakeState::Established => {}
         }
 
+        let max_data = self.retry_policy.data_max_transmissions.get();
         if let Some((&(kind, ordinal), _)) = self
             .pending
             .iter()
-            .find(|(_, send)| send.attempts == MAX_TRANSMISSIONS)
+            .find(|(_, send)| send.attempts >= max_data)
         {
             return self.close(
                 UdpTransportError::RetryLimit { kind, ordinal },
@@ -1217,7 +1267,7 @@ mod tests {
     #[test]
     fn loopback_retransmission_is_bounded_for_handshake_and_reliable_data() {
         let mut lab = LoopbackLab::new(config());
-        for _ in 0..MAX_TRANSMISSIONS {
+        for _ in 0..DEFAULT_MAX_TRANSMISSIONS {
             lab.nodes[0].transport.tick().unwrap();
         }
         assert!(matches!(
@@ -1226,12 +1276,12 @@ mod tests {
         ));
         assert_eq!(
             lab.nodes[0].transport.stats().sent,
-            u64::from(MAX_TRANSMISSIONS) + 1
+            u64::from(DEFAULT_MAX_TRANSMISSIONS) + 1
         );
 
         let mut lab = LoopbackLab::new(config());
         lab.start();
-        for _ in 0..MAX_TRANSMISSIONS {
+        for _ in 0..DEFAULT_MAX_TRANSMISSIONS {
             lab.nodes[0].transport.tick().unwrap();
         }
         assert!(matches!(
@@ -1294,6 +1344,74 @@ mod tests {
                 kind: ReliableDatagramKind::Digest,
                 ordinal,
             }) if ordinal == poll1
+        ));
+    }
+
+    #[test]
+    fn custom_retry_policy_honors_extended_handshake_and_data_budgets() {
+        let host_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer_socket.local_addr().unwrap();
+        let policy = UdpRetryPolicy::new(
+            NonZeroU16::new(20).unwrap(),
+            NonZeroU16::new(15).unwrap(),
+        );
+        let (mut transport, _source) = LoopbackUdpTransport::connect_with_retry_policy(
+            host_socket,
+            peer_addr,
+            NetplayPeer::Host,
+            config(),
+            policy,
+        )
+        .unwrap();
+        for _ in 0..20 {
+            transport.tick().unwrap();
+        }
+        assert!(matches!(
+            transport.tick(),
+            Err(UdpTransportError::HandshakeTimeout)
+        ));
+        assert_eq!(transport.stats().sent, 21);
+
+        // Verify custom data retry budget exceeds the default 12 attempts.
+        let host_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let guest_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_addr = host_socket.local_addr().unwrap();
+        let guest_addr = guest_socket.local_addr().unwrap();
+        let (mut host, _hs) = LoopbackUdpTransport::connect_with_retry_policy(
+            host_socket,
+            guest_addr,
+            NetplayPeer::Host,
+            config(),
+            policy,
+        )
+        .unwrap();
+        let (mut guest, _gs) = LoopbackUdpTransport::connect_with_retry_policy(
+            guest_socket,
+            host_addr,
+            NetplayPeer::Guest,
+            config(),
+            policy,
+        )
+        .unwrap();
+        while !host.is_established() || !guest.is_established() {
+            host.tick().unwrap();
+            guest.tick().unwrap();
+            while host.receive().unwrap() != UdpTransportEvent::Idle {}
+            while guest.receive().unwrap() != UdpTransportEvent::Idle {}
+        }
+        host.queue_input(contribution(config(), NetplayPeer::Host, ControllerPollOrdinal::ZERO))
+            .unwrap();
+        // Drop peer ACKs by not calling guest.receive(); 15 ticks succeed, 16th fails.
+        for _ in 0..15 {
+            host.tick().unwrap();
+        }
+        assert!(matches!(
+            host.tick(),
+            Err(UdpTransportError::RetryLimit {
+                kind: ReliableDatagramKind::Input,
+                ordinal: ControllerPollOrdinal::ZERO,
+            })
         ));
     }
 }

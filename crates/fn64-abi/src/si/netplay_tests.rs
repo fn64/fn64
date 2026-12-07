@@ -1829,4 +1829,84 @@ mod lockstep {
             })
         );
     }
+
+    #[test]
+    fn resume_held_controller_time_target_matches_ready_peer_past_si_deadline() {
+        // Peer A has poll 0 ready when a commit crosses an SI poll at D < T;
+        // Peer B misses poll 0 at D (holding T), then resumes via
+        // `resume_held_controller_time_target()` once poll 0 arrives. Both must
+        // land at exact time T with `held_target == None` and identical digests.
+        let run = |deliver_before_commit: bool| -> (u64, SimulationStateDigest) {
+            reset();
+            let mut rdram = physical_rdram();
+            register_rdram(&mut rdram);
+            let queue = register_si_queue();
+            let ports = ControllerPortSet::from_ports([ControllerPort::PORT_1]);
+            let (ingress, source) =
+                bounded_input_loopback(SESSION, ports, NonZeroUsize::new(4).unwrap(), ordinal(0))
+                    .unwrap();
+            let guard =
+                AuthoritativeControllerInput::install(Box::new(source), SESSION, ports, ordinal(0))
+                    .unwrap();
+            let bundle = InputBundle::try_new(
+                SESSION,
+                ordinal(0),
+                [(
+                    ControllerPort::PORT_1,
+                    ContInput {
+                        button: 0x8000,
+                        stick_x: 12,
+                        stick_y: -34,
+                    },
+                )],
+            )
+            .unwrap();
+            if deliver_before_commit {
+                ingress.try_submit(bundle).unwrap();
+            }
+
+            initialize_controller_manager_for_test_channels(1);
+            start_controller_poll(queue, ControllerPollKind::Read, 1).unwrap();
+            let d = crate::next_device_deadline().unwrap();
+            let t = d + 250;
+            let first = crate::advance_virtual_time(t);
+            if deliver_before_commit {
+                assert_eq!(first.controller_input_wait(), None);
+            } else {
+                let wait = first
+                    .controller_input_wait()
+                    .expect("late peer must hold on missing poll 0");
+                assert_eq!(wait.ordinal, ordinal(0));
+                assert_eq!(crate::sim_time(), 0);
+                assert_eq!(
+                    simulation_state_digest(),
+                    Err(SimulationStateDigestError::Waiting(wait))
+                );
+                // Retrying while still missing leaves time and wait unchanged.
+                assert_eq!(
+                    crate::resume_held_controller_time_target().controller_input_wait(),
+                    Some(wait)
+                );
+                assert_eq!(crate::sim_time(), 0);
+
+                ingress.try_submit(bundle).unwrap();
+                let resumed = crate::resume_held_controller_time_target();
+                assert_eq!(resumed.controller_input_wait(), None);
+            }
+
+            let committed = last_committed_controller_poll().expect("poll 0 committed");
+            assert_eq!(committed.ordinal, ordinal(0));
+            assert_eq!(committed.at.get(), d);
+            assert_eq!(crate::sim_time(), t);
+            assert_eq!(crate::si::held_controller_time_target(), None);
+            let digest = simulation_state_digest().expect("digest must succeed at T > D");
+            drop(guard);
+            reset();
+            (crate::sim_time(), digest)
+        };
+
+        let (_, ready_digest) = run(true);
+        let (_, late_digest) = run(false);
+        assert_eq!(ready_digest, late_digest);
+    }
 }

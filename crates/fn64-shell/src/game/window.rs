@@ -71,6 +71,9 @@ impl WindowApp {
     pub(super) fn new(session: EmuSession, ready: ReadyInfo, settings: bool) -> Self {
         let sent_video = video_key(&ready.video);
         let mut overlay = Overlay::new();
+        if ready.netplay_active {
+            overlay.lock_simulation_settings();
+        }
         if settings {
             overlay.before_game = true;
             overlay.open = true;

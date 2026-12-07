@@ -272,6 +272,43 @@ pub fn advance_virtual_time(now: u64) -> VirtualTimeAdvance {
     }
 }
 
+/// Complete a time target that a prior `run_one_step` held on a missing
+/// authoritative controller poll, without running another guest step or
+/// stepping an HLE render chunk.
+///
+/// A ready peer's `run_one_step` runs `commit_time_target(T)` straight through
+/// the SI poll at `D <= T` to `T` and returns to the host. When a late peer's
+/// `run_one_step` stops at `D` with `held_target = Some(T)`, calling this once
+/// input arrives finishes the exact same `commit_time_target(T)` and leaves
+/// both peers at identical `(T, held_target = None)` before the next guest step.
+pub fn resume_held_controller_time_target() -> VirtualTimeAdvance {
+    if let Some(wait) = crate::si::recheck_held_controller_wait() {
+        return VirtualTimeAdvance {
+            vi_retrace_ticks: 0,
+            controller_input_wait: Some(wait),
+        };
+    }
+    let Some(held_target) = crate::si::held_controller_time_target() else {
+        assert!(
+            crate::si::controller_input_wait().is_none(),
+            "controller input wait must own a held time target"
+        );
+        return VirtualTimeAdvance {
+            vi_retrace_ticks: 0,
+            controller_input_wait: None,
+        };
+    };
+    let hle_stepped = crate::si::take_hle_stepped_before_wait();
+    let vi_retrace_ticks = commit_time_target(held_target);
+    if hle_stepped && crate::si::controller_input_wait().is_some() {
+        crate::si::mark_hle_stepped_before_wait();
+    }
+    VirtualTimeAdvance {
+        vi_retrace_ticks,
+        controller_input_wait: crate::si::controller_input_wait(),
+    }
+}
+
 /// Next pending hardware-device or OS-timer deadline, or an immediately
 /// runnable HLE renderer continuation, if any.
 /// Guest slices charge little or no virtual time in the C lane, so a DMA

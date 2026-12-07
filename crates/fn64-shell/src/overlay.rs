@@ -21,7 +21,11 @@ pub use fn64_ui::{Capture, HudReadout, Tab};
 /// Shell-side wrapper around [`fn64_ui::Overlay`], keeping one source of truth
 /// for overlay state while providing shell-specific `render_over` and capture
 /// helpers.
-pub struct Overlay(fn64_ui::Overlay, bool);
+pub struct Overlay {
+    inner: fn64_ui::Overlay,
+    restart_requested: bool,
+    simulation_locked: bool,
+}
 
 impl Default for Overlay {
     fn default() -> Self {
@@ -33,29 +37,39 @@ impl Deref for Overlay {
     type Target = fn64_ui::Overlay;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.inner
     }
 }
 
 impl DerefMut for Overlay {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.inner
     }
 }
 
 impl Overlay {
     pub fn new() -> Self {
-        Self(fn64_ui::Overlay::new(), false)
+        Self {
+            inner: fn64_ui::Overlay::new(),
+            restart_requested: false,
+            simulation_locked: false,
+        }
+    }
+
+    /// Prevent mid-session edits to simulation-scoped settings and restarts
+    /// while a lockstep netplay session is active.
+    pub fn lock_simulation_settings(&mut self) {
+        self.simulation_locked = true;
     }
 
     /// True if the player clicked "Restart now" on the pending-restart banner.
     pub fn take_restart_requested(&mut self) -> bool {
-        std::mem::replace(&mut self.1, false)
+        std::mem::replace(&mut self.restart_requested, false)
     }
 
     /// Create the egui GPU pipeline while the window is still being set up.
     pub fn prepare(&mut self, presenter: &Presenter) {
-        self.0
+        self.inner
             .prepare_wgpu(presenter.device(), presenter.surface_texture_format());
     }
 
@@ -63,7 +77,7 @@ impl Overlay {
     /// takes the plain blit path when this is false, so a run with both
     /// surfaces closed pays exactly what it paid before.
     pub fn active(&self, video: &VideoConfig) -> bool {
-        self.0.active(video.hud_visible())
+        self.inner.active(video.hud_visible())
     }
 
     /// A keyboard key arrived while a capture was armed. Delete/Backspace
@@ -71,7 +85,7 @@ impl Overlay {
     /// Returns true when the event changed the active capture.
     pub fn apply_key_capture(&mut self, config: &mut InputConfig, key: KeyCode) -> bool {
         let clear = matches!(key, KeyCode::Delete | KeyCode::Backspace);
-        let Some(resolution) = self.0.resolve_key_capture(clear) else {
+        let Some(resolution) = self.inner.resolve_key_capture(clear) else {
             return false;
         };
         match resolution {
@@ -96,7 +110,7 @@ impl Overlay {
 
     /// A gamepad button arrived while a gamepad capture was armed.
     pub fn apply_pad_capture(&mut self, config: &mut InputConfig, button: gilrs::Button) {
-        let Some(target) = self.0.resolve_pad_capture() else {
+        let Some(target) = self.inner.resolve_pad_capture() else {
             return;
         };
         config.bind_pad(n64_button_from_ui(target), button);
@@ -126,9 +140,10 @@ impl Overlay {
         let scale_factor = window.scale_factor() as f32;
 
         let active_pad_name = gamepads.active_name();
-        let restart_pending = title_settings
-            .as_deref()
-            .is_some_and(crate::title::TitleSettingsState::restart_pending);
+        let restart_pending = !self.simulation_locked
+            && title_settings
+                .as_deref()
+                .is_some_and(crate::title::TitleSettingsState::restart_pending);
         let title_entries = title_settings
             .as_deref()
             .map(crate::title::TitleSettingsState::entries)
@@ -153,9 +168,11 @@ impl Overlay {
             &title_entries,
             restart_pending,
         );
-        let frame = self.0.run_frame((width, height), scale_factor, &snapshot);
+        let frame = self
+            .inner
+            .run_frame((width, height), scale_factor, &snapshot);
         drop(title_entries);
-        if apply_commands(
+        if apply_commands_with_lock(
             &frame.commands,
             config,
             video,
@@ -163,8 +180,9 @@ impl Overlay {
             audio_controls,
             window_focused,
             title_settings,
+            self.simulation_locked,
         ) {
-            self.1 = true;
+            self.restart_requested = true;
         }
 
         if frame.needs_immediate_repaint {
@@ -192,7 +210,7 @@ impl Overlay {
         }
         let viewport =
             crate::zoom_fill::presentation_viewport((width, height), video.frame_shape());
-        let prepared = self.0.prepare_gpu_frame(
+        let prepared = self.inner.prepare_gpu_frame(
             presenter.device(),
             presenter.queue(),
             presenter.surface_texture_format(),
@@ -209,10 +227,10 @@ impl Overlay {
                 display_filter,
                 anti_aliasing,
             );
-            self.0
+            self.inner
                 .encode_gpu_frame(device, queue, encoder, target, &prepared);
         });
-        self.0.finish_gpu_frame(prepared);
+        self.inner.finish_gpu_frame(prepared);
         outcome
     }
 }
@@ -304,7 +322,30 @@ pub fn apply_commands(
     audio: &mut crate::audio_config::AudioConfig,
     audio_controls: Option<&fn64_audio::AudioPresentationControls>,
     window_focused: bool,
+    title_settings: Option<&mut crate::title::TitleSettingsState>,
+) -> bool {
+    apply_commands_with_lock(
+        commands,
+        config,
+        video,
+        audio,
+        audio_controls,
+        window_focused,
+        title_settings,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_commands_with_lock(
+    commands: &[fn64_ui::UiCommand],
+    config: &mut InputConfig,
+    video: &mut VideoConfig,
+    audio: &mut crate::audio_config::AudioConfig,
+    audio_controls: Option<&fn64_audio::AudioPresentationControls>,
+    window_focused: bool,
     mut title_settings: Option<&mut crate::title::TitleSettingsState>,
+    simulation_locked: bool,
 ) -> bool {
     let mut input_dirty = false;
     let mut video_dirty = false;
@@ -329,6 +370,12 @@ pub fn apply_commands(
                 video_dirty = true;
             }
             fn64_ui::UiCommand::SetGameCamera { profile_id, aspect } => {
+                if simulation_locked {
+                    eprintln!(
+                        "[fn64-netplay] ignoring mid-session game camera change while netplay is active"
+                    );
+                    continue;
+                }
                 let aspect = aspect_from_ui(*aspect);
                 video.game_cameras.insert(profile_id.clone(), aspect);
                 if let Some(ts) = title_settings.as_deref_mut() {
@@ -408,12 +455,24 @@ pub fn apply_commands(
                         "fn64: UiCommand::SetTitleSetting({key:?}) emitted with no active TitlePlugin"
                     )
                 });
+                if simulation_locked && ts.is_simulation_scoped(key) {
+                    eprintln!(
+                        "[fn64-netplay] ignoring mid-session simulation setting `{key}` while netplay is active"
+                    );
+                    continue;
+                }
                 ts.set_and_apply(key, value.clone(), video, true);
                 if key == "camera" {
                     video_dirty = true;
                 }
             }
             fn64_ui::UiCommand::RestartNow => {
+                if simulation_locked {
+                    eprintln!(
+                        "[fn64-netplay] ignoring mid-session restart request while netplay is active"
+                    );
+                    continue;
+                }
                 restart_requested = true;
             }
             fn64_ui::UiCommand::CloseOverlay => {
@@ -786,5 +845,64 @@ mod tests {
             Some(&CameraAspect::Widescreen)
         );
         crate::widescreen::request(CameraAspect::Original);
+    }
+
+    #[test]
+    fn simulation_locked_blocks_simulation_settings_camera_and_restart() {
+        const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        static INPUTS: [fn64_boot_harness::AcceptedRomInput; 1] =
+            [fn64_boot_harness::AcceptedRomInput {
+                normalized_sha256: SHA,
+                transform: fn64_boot_harness::RomTransform::Identity,
+            }];
+        static MANIFEST: fn64_boot_harness::TitleManifest = fn64_boot_harness::TitleManifest {
+            title: "Netplay Lock Test",
+            normalized_rom_sha256: SHA,
+            boot_context_sha256: None,
+            video_profile_id: Some(SHA),
+            save_chip: fn64_boot_harness::CartridgeSaveChip::SramBanked,
+            cart_handle_vram: None,
+            resident_sections: None,
+            tv_standard: fn64_boot_harness::TvType::Ntsc,
+            port_count: 4,
+            accepted_inputs: &INPUTS,
+        };
+        let mut config = scratch_config();
+        let mut audio = scratch_audio();
+        let mut video = VideoConfig {
+            persist: false,
+            ..VideoConfig::default()
+        };
+        let plugin = Box::new(crate::title::LinkedTitlePlugin::new(&MANIFEST));
+        let mut title_settings =
+            crate::title::TitleSettingsState::new(plugin, None, SHA.to_owned());
+        let before = title_settings.simulation_digest();
+        crate::widescreen::request(CameraAspect::Original);
+
+        let restart = apply_commands_with_lock(
+            &[
+                fn64_ui::UiCommand::SetGameCamera {
+                    profile_id: SHA.into(),
+                    aspect: fn64_ui::CameraAspect::Widescreen,
+                },
+                fn64_ui::UiCommand::SetTitleSetting {
+                    key: "camera".into(),
+                    value: fn64_ui::SettingValue::Enum("widescreen".into()),
+                },
+                fn64_ui::UiCommand::RestartNow,
+                fn64_ui::UiCommand::SetHudVisible(true),
+            ],
+            &mut config,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            Some(&mut title_settings),
+            true,
+        );
+        assert!(!restart);
+        assert_eq!(title_settings.simulation_digest(), before);
+        assert!(!crate::widescreen::enabled());
+        assert!(video.hud_visible());
     }
 }

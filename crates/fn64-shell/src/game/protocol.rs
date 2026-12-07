@@ -26,6 +26,9 @@ pub(super) struct ReadyInfo {
     /// Every completed field must be observed (frame trip/dump, traces), so
     /// redraw suppression and nonblocking acquisition stay off.
     pub needs_every_presentation: bool,
+    /// True while lockstep netplay is active: locks simulation-scoped overlay
+    /// settings and disables in-place restart.
+    pub netplay_active: bool,
 }
 
 /// What the window must stage into its presenter before rendering.

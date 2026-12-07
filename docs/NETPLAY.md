@@ -4,7 +4,10 @@ The authoritative SI/PIF poll gate, simulation-state digest, delayed-lockstep
 coordinator, and two-peer loopback UDP adapter are implemented. ROM-free ABI
 tests exercise two independent simulations. Separate runtime tests exercise
 real UDP sockets through a fault-injecting relay with deterministic inputs and
-fixture digests. Shell integration and internet sessions remain future stages.
+fixture digests. The interactive shell wires the netplay CLI, handshake, and
+lockstep pump on top of those primitives, and a ROM-free test runs the shell's
+session module against real SI/PIF and RDRAM in two OS processes. Live
+linked-game netplay playback (both C and rs lanes) has not yet been executed.
 
 ## Scope
 
@@ -324,22 +327,120 @@ at its exact ordinal. The relay and both endpoints are in one test process.
 This evidence covers the runtime transport and broker seam. The independent
 ABI loopback test covers guest digest capture.
 
-## Remaining integration
+## Interactive shell
 
-- The shell does not install the gate or check `controller_input_wait()`. A
-  pump that treats `run_one_step() == false` as idle and calls
-  `advance_virtual_time` will spin on the wait without progress until input
-  arrives. The shell pump still needs to install the source, suspend guest
-  advancement on a wait, and choose its wall-clock policy.
-- Guest-initiated time advances (for example the EEPROM busy-wait shims) cannot
-  wait. If one reaches a poll whose input has not arrived, it traps. The
-  session layer must keep input ahead of the guest's poll cadence.
-- The bundle carries button and stick state only. The session creator still
-  needs to construct and verify the program and policy fingerprints from
-  the actual runtime, game program, and accessory setup.
-- The ABI gate retains only the most recently committed poll as evidence
-  (`last_committed_controller_poll()`). The loopback coordinator retains
-  digests only while they await comparison within its bounded window.
+Run two copies of the same linked executable with the same normalized ROM and
+matching boot settings. Supply complementary roles, each peer's loopback UDP
+address, and a fresh 32-hex-digit session ID shared by both peers. For example:
+
+```sh
+fn64 --netplay-role host --netplay-bind 127.0.0.1:7000 --netplay-peer 127.0.0.1:7001 --netplay-session 0123456789abcdef0123456789abcdef
+fn64 --netplay-role guest --netplay-bind 127.0.0.1:7001 --netplay-peer 127.0.0.1:7000 --netplay-session 0123456789abcdef0123456789abcdef
+```
+
+By default the host owns P1, the guest owns P2, and inputs are delayed two
+polls. `--netplay-host-ports` and `--netplay-guest-ports` accept comma-separated
+physical ports `1..=4` or `none`. Use the same assignments on both peers.
+`--netplay-delay` and `--netplay-capacity` control the delayed-input window.
+The capacity defaults to the larger of eight or twice the delay plus two.
+`--netplay-retry-ms` defaults to 25 ms and
+`--netplay-handshake-timeout-ms` defaults to 10 seconds. The shell configures
+the transport's `UdpRetryPolicy` from those intervals (`ceil(timeout / retry)`,
+at least 12 offers; and a 5-second post-handshake data retry budget, at least
+12 attempts) so default two-command launches have the full 10-second handshake
+window and brief shader/prewarm pauses do not exhaust retries. `--print-config`
+emits the resolved `[netplay]` table, which the shell can also read from
+`fn64.toml`. Netplay is an interactive gameplay mode and excludes controller
+replay, demo, settings-only launch, input probe, scripted capture, and identity
+export. Each peer maps its owned physical ports in ascending order onto its
+local pad slots (0 = keyboard + first gamepad, 1 = second gamepad, ...), so a
+guest owning only P2 drives P2 with its primary keyboard/gamepad out of the
+box. While netplay is active, simulation-scoped overlay settings (such as
+widescreen camera) and in-place restart are locked.
+
+The handshake uses the normalized ROM SHA-256 and a versioned build
+fingerprint over the shell package version, the compiled lane, a SHA-256 of
+the running executable (which contains the linked program and manifest), and
+the resolved renderer and its wgpu options when applicable. Executables built
+separately may differ byte-for-byte and reject each other. A separate
+versioned simulation-policy digest covers the applied title settings,
+active ports, whether P1 has a Controller Pak, cartridge save chip, TV
+standard, boot handles, resident-section setting, and the identity-checked IPL3
+boot context on the rs lane. Host-local presentation resolution is excluded
+from the simulation policy. The committed-state digest covers the installed
+save and accessory bytes. Use isolated profiles with matching starting save and
+Pak images when running both peers on one machine.
+
+The emulation thread installs the authoritative input gate and fixes PIF port
+presence (`StandardControllerNoPak` for active ports, `Absent` otherwise; ports
+above the linked manifest's `port_count` are rejected) before the first pump.
+The session sends explicit neutral startup contributions, then samples each
+owned port once at each poll opening. Boot and paced gameplay service UDP
+independently of VI, including during a held SI target or outbound
+backpressure. A suspended field retains its current VI or sub-field target and
+drain state; a wait raised by the post-step time commit inside `run_one_step`
+is completed via `fn64_abi::resume_held_controller_time_target` without running
+an extra guest step or stepping an HLE render chunk, so ready and late peers
+meet at the exact same committed time target. (A pre-resume host-kernel
+deadline commit inside `run_one_step` that also crosses an SI poll is an
+unverified edge case that would still diverge loudly if hit.) A completed advance is checked for the next
+contiguous committed poll before any further shell advancement. The shell
+captures its digest and queues the report before flushing the next local input
+contribution. Resuming from a network stall re-anchors an already-established
+VI wall clock so elapsed wall time during the stall does not schedule a burst
+of fields. A terminal protocol or digest error ends the session with nonzero
+status. Desync diagnostics carry the ordinal and both hex digests.
+
+### Two-process evidence
+
+`cargo test -p fn64-shell --test netplay_two_process_soak` launches two
+independent OS processes with actual loopback UDP sockets and separate ABI
+executors and 8 MiB RDRAM allocations. Both children keep their ephemeral
+sockets bound while handing their addresses to the other child. The guest
+waits for the host's first offer and then delays its handshake by 360 ms
+(exceeding the default 12-offer 300 ms ceiling). On macOS and Linux, it
+reserves its port with a connected UDP source filter during that delay. A host
+offer to the filtered socket can receive an ICMP port-unreachable reply while
+the guest still owns the port. A local macOS socket probe observed
+`ConnectionRefused` during the filter interval and delivery after reconnecting
+to the host.
+
+The success case drives 64 two-port Joybus `0x01` polls with a delay of two.
+It forces an authoritative SI wait, mutates each RDRAM from both Joybus
+responses, and adds different unused live pad values on each peer. The
+parent compares all 64 committed digests and the final digest with zero
+differences. A second case rejects incompatible policy on both peers before
+the first poll. A third flips one RDRAM bit on the guest after committing poll
+20 and before capture. Both peers report poll 20 and the same two differing
+digests from opposite perspectives. That fixture stops scheduling additional
+polls at the injection point so it can check both reports at that boundary.
+An additional eight-poll case uses zero delay, the minimum two-slot window,
+and a guest that owns no ports. All eight digests and the final digest match.
+
+## Remaining integration and explicit nonclaims
+
+- **No linked-game netplay run yet:** The two-process soak covers
+  `NetplaySession` and the raw SI/PIF + 8 MiB RDRAM path, and `fn64-abi` unit
+  tests cover `resume_held_controller_time_target` across `D < T` commits. The
+  `#[cfg(fn64_game_linked)]` shell pump (`pump_field`, `boot_step`, `emu_pump`,
+  `schedule`) has no automated linked-ROM test yet, and no two-process session
+  has been run on a linked C-lane or rs-lane title.
+- **In-flight renderer at SI boundary:** In a linked game an SI completion
+  during asynchronous DPC work can return `RendererInFlight` from digest
+  capture. The shell reports that error and stops loudly, without skipping or
+  recapturing the poll.
+- **Guest-initiated time advances:** Guest-initiated advances (for example,
+  EEPROM busy-wait shims) still trap if they reach a poll whose input has not
+  arrived.
+- **Transport scope:** Non-loopback LAN sockets, a lobby or netplay settings
+  overlay, peer discovery, NAT traversal, relays, authentication, and bounded
+  duplicate-receipt history remain future stages.
+- **Send latency:** Queued inputs and digests are transmitted on the next
+  transport `tick()` (up to `retry-ms` later), which is unmeasured on live
+  60 Hz games.
+- **Bounded history:** The ABI retains only the most recently committed poll,
+  the coordinator compares within a bounded window, and the UDP adapter's
+  duplicate receipt history still grows with session length.
 
 ## Record/replay role
 
@@ -379,18 +480,16 @@ this input queue.
 
 ## Staged path
 
-1. Done: `ControllerInputSource` is integrated at authoritative SI read
-   admission, with local record/replay identity proven. The shell and a
-   second-process consumer are not wired.
-2. Done. The ABI produces a fail-closed simulation digest at a committed
-   boundary.
-3. Done. The socket-free loopback coordinator exchanges delayed input
-   bundles and compares committed per-poll digests.
-4. Implemented and verified at the runtime seam with versioned datagrams,
-   a strict handshake, and two real loopback endpoints under injected faults.
-   A separate-process game run and LAN integration still need host wiring.
-5. Pending. Add shell and UI integration, real-game session evidence, internet
-   sessions, authentication, peer discovery, relays, and NAT traversal.
+1. **Done:** Authoritative SI read admission with local record/replay identity.
+2. **Done:** Fail-closed ABI simulation digest at a committed boundary.
+3. **Done:** Socket-free delayed-bundle exchange and per-poll digest comparison.
+4. **Done:** Versioned loopback UDP, strict handshake, configurable retry
+   policy, and two real endpoints under relay-injected faults.
+5. **Partial (wiring + synthetic two-process soak done; linked-game playback
+   and LAN sockets pending):** Interactive shell CLI/pump wiring and a
+   ROM-free, separate-process loopback differential with real SI/PIF polls and
+   digest comparison. Real linked-game two-process session evidence (including
+   rendering and VI pacing) and non-loopback LAN support remain open.
 
 None of those stages should couple renderer presentation or audio-device
 delivery to simulation advancement. Render and host audio are consumers of

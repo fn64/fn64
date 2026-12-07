@@ -106,7 +106,8 @@ pub use multiplayer::{
     SimulationStateDigest, SubmitDisposition,
 };
 pub use multiplayer::transport::{
-    DatagramDiscard, LoopbackUdpTransport, UdpTransportError, UdpTransportEvent, UdpTransportStats,
+    DatagramDiscard, LoopbackUdpTransport, UdpRetryPolicy, UdpTransportError, UdpTransportEvent,
+    UdpTransportStats,
 };
 pub use multiplayer::wire::{
     DisconnectReason, HandshakeConfig, HandshakeMismatch, InputBundleDatagram, NetplayPeer,

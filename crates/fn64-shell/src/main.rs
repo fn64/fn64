@@ -131,6 +131,8 @@ mod input_map;
 /// the hotkey hint. Pure string construction, pinned by unit tests.
 #[allow(dead_code)]
 mod intake;
+#[cfg_attr(not(fn64_game_linked), allow(dead_code))]
+mod netplay;
 #[allow(dead_code)]
 mod overlay;
 /// The window presentation surface: one wgpu surface, one texture upload per
@@ -181,6 +183,12 @@ mod zoom_fill;
 
 fn launch_knobs() -> Option<cli::Knobs> {
     let knobs = cli::Knobs::from_process();
+    if knobs.netplay.is_some() {
+        if let Err(conflict) = knobs.check_launch_mode() {
+            eprintln!("[fn64-shell] {conflict}");
+            std::process::exit(2);
+        }
+    }
     if let Some(output) = &knobs.export_app_identity {
         let export_res = if let Some(rom) = &knobs.rom {
             app_identity::export(rom, output)
@@ -235,6 +243,13 @@ fn main() {
     if knobs.controller_replay.is_some() {
         eprintln!(
             "[fn64-shell] --controller-replay requires a linked game; {}",
+            intake::contract_notice()
+        );
+        std::process::exit(2);
+    }
+    if knobs.netplay.is_some() {
+        eprintln!(
+            "[fn64-shell] --netplay-* requires a linked game; {}",
             intake::contract_notice()
         );
         std::process::exit(2);
@@ -467,11 +482,13 @@ mod game {
         GuestCheckpoint, HeartbeatCadence,
     };
     use crate::input_map::{InputConfig, PadState};
+    use crate::netplay::{AdvanceDisposition, NetplayError, NetplaySession, NetplayStatus};
     use crate::pump_census::CallbackPhase;
     use crate::timing::{
         subfield_device_deadline, vi_field_wall_duration, DrainDecision, RetraceDrain,
         RetraceOutcome, TimingWindow, VideoSyncLandmark, VideoSyncProbe,
     };
+    use fn64_runtime::multiplayer::wire::DisconnectReason;
     use protocol::{
         EmuCommand, ExitReport, FramePayload, PresentReport, PresentResult, ReadyInfo, Stage,
         UiState,
@@ -552,6 +569,12 @@ mod game {
         }
     }
 
+    struct InFlightFieldPump {
+        drain: RetraceDrain,
+        retrace: Option<u64>,
+        held_advance: Option<u64>,
+    }
+
     /// Everything the guest side of a session owns: the booted game, guest
     /// RDRAM, pacing, and every diagnostic sink. Lives on `fn64-emu` (or on
     /// the calling thread for the headless entrypoints); the window side is
@@ -562,6 +585,10 @@ mod game {
         controller_pak_file: std::rc::Weak<crate::save_file::ControllerPakFile>,
         controller_pak_flush_failed: bool,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
+        netplay: Option<NetplaySession>,
+        in_flight_field: Option<InFlightFieldPump>,
+        boot_held_advance: Option<u64>,
+        netplay_was_stalled: bool,
         rdram: Vec<u8>,
         /// The controller level the window last published.
         pad_latch: PadLatch,
@@ -861,6 +888,9 @@ mod game {
                 .game_settings(identity.id())
                 .cloned()
                 .unwrap_or_default();
+            let flash_handle_setting = raw_title_settings
+                .get("flash-handle-vram")
+                .and_then(toml::Value::as_integer);
             let flash_handle = crate::title::FlashHandleVram::take_from(&mut raw_title_settings);
             let plugin = crate::title::LinkedTitlePlugin::linked()
                 .expect("fn64-shell: linked build must declare a title manifest");
@@ -870,7 +900,12 @@ mod game {
                 identity.id().to_owned(),
             );
             let enable_controller_pak = title_settings.effective("controller-pak")
-                == Some(fn64_ui::SettingValue::Bool(true));
+                == Some(fn64_ui::SettingValue::Bool(true))
+                && knobs.netplay.is_none_or(|config| {
+                    config
+                        .ports()
+                        .contains(fn64_runtime::ControllerPort::PORT_1)
+                });
             if let Some(id) = crate::widescreen::profile_id() {
                 let setting_camera = title_settings.effective("camera").and_then(|v| match v {
                     fn64_ui::SettingValue::Enum(s) if s == "widescreen" => {
@@ -919,6 +954,19 @@ mod game {
                 .map_or(fn64_boot_harness::CartridgeSaveChip::SramBanked, |m| {
                     m.save_chip
                 });
+            let mut netplay_boot_policy = Vec::new();
+            if knobs.netplay.is_some() {
+                netplay_boot_policy.extend(
+                    knobs
+                        .boot
+                        .effective_cart_handle_vram(manifest)
+                        .to_le_bytes(),
+                );
+                netplay_boot_policy.extend(
+                    (knobs.boot.effective_resident_sections(manifest) as u64).to_le_bytes(),
+                );
+                netplay_boot_policy.extend(flash_handle_setting.unwrap_or_default().to_le_bytes());
+            }
             let mut rdram = fn64_boot_harness::new_rdram(tv_type);
             fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
             fn64_abi::load_rom(rom_bytes.clone());
@@ -1051,6 +1099,10 @@ mod game {
                                 "fn64-shell: compiled title manifest rejected boot context: {err}"
                             )
                         });
+                }
+                if knobs.netplay.is_some() {
+                    use sha2::Digest as _;
+                    netplay_boot_policy.extend(sha2::Sha256::digest(&bc_bytes));
                 }
                 println!(
                     "[fn64-shell] restored identity-checked IPL3 CPU context from {}",
@@ -1338,7 +1390,55 @@ mod game {
             let port_count = manifest
                 .map_or(4, |m| usize::from(m.port_count))
                 .clamp(1, 4);
-            let applied_port_mask = if controller_replay.is_none() {
+            let netplay = knobs.netplay.map(|config| {
+                if let Some(excess) = config
+                    .ports()
+                    .iter()
+                    .find(|port| port.index() >= port_count)
+                {
+                    eprintln!(
+                        "[fn64-netplay] setup failed: port {} exceeds linked title port_count={port_count}",
+                        excess.index() + 1
+                    );
+                    std::process::exit(2);
+                }
+                use sha2::Digest as _;
+                let install = || -> Result<NetplaySession, NetplayError> {
+                    let path = std::env::current_exe()?;
+                    let mut executable = std::fs::File::open(path)?;
+                    let mut program_hash = sha2::Sha256::new();
+                    std::io::copy(&mut executable, &mut program_hash)?;
+                    let program_hash = program_hash.finalize();
+                    let renderer = if active_renderer == "wgpu" {
+                        format!("{active_renderer}:{:?}", knobs.render.wgpu)
+                    } else {
+                        active_renderer.to_owned()
+                    };
+                    let runtime_build = crate::netplay::runtime_fingerprint(
+                        knobs.recomp.as_str(),
+                        &program_hash,
+                        &renderer,
+                    );
+                    let policy = crate::netplay::simulation_policy(
+                        Some(digest),
+                        config.ports(),
+                        enable_controller_pak,
+                        save_chip,
+                        tv_type,
+                        &netplay_boot_policy,
+                    );
+                    let rom_sha256 = crate::netplay::parse_hex(identity.id())
+                        .expect("validated game identity is a SHA-256");
+                    let handshake = config.handshake(rom_sha256, runtime_build, policy, tv_type);
+                    NetplaySession::install(config, handshake)
+                };
+                install().unwrap_or_else(|error| {
+                    eprintln!("[fn64-netplay] setup failed: {error}");
+                    std::process::exit(1);
+                })
+            });
+
+            let applied_port_mask = if controller_replay.is_none() && netplay.is_none() {
                 sync_pif_ports(
                     0,
                     port_mask.load_mask(),
@@ -1356,6 +1456,10 @@ mod game {
 
             let shell = BootedShell::new(Shell {
                 controller_replay,
+                netplay,
+                in_flight_field: None,
+                boot_held_advance: None,
+                netplay_was_stalled: knobs.netplay.is_some(),
                 identity,
                 title_settings: Some(title_settings),
                 controller_pak_file: controller_pak_file
@@ -1442,59 +1546,129 @@ mod game {
             (shell, abi)
         }
 
-        /// Advance one VI retrace and drive every runnable non-idle guest
-        /// thread to quiescence. Reports whether that retrace swapped.
         fn pump_one_frame(&mut self) -> RetraceOutcome {
-            if self.controller_replay.is_none() {
-                self.applied_port_mask = sync_pif_ports(
-                    self.applied_port_mask,
-                    self.port_mask.load_mask(),
-                    self.port_count,
-                    fn64_abi::set_controller_port_state,
-                );
-            }
-            let start_swaps = fn64_abi::vi_swap_count();
-            let mut drain = RetraceDrain::new(start_swaps);
+            self.pump_field()
+                .expect("headless field pump has no netplay session")
+                .expect("headless field pump cannot stall on netplay")
+        }
 
-            // Advance the guest clock to the exact armed retrace FIRST,
-            // unconditionally, because the caller only enters here when the
-            // 16.67 ms wall deadline is due (`emu_pump`'s schedule). One
-            // pump == one field == one retrace, whatever happens below.
-            //
-            // Doing it at the TOP is load-bearing: retrace must not depend on
-            // whether the game happens to finish a frame during this pump.
-            // Use the fabric's exact edge rather than `sim_time + interval`:
-            // this pump may have serviced sub-field device deadlines since the
-            // preceding edge, and adding a field to that later time would drift
-            // the independent VI schedule.
-            let tick =
-                fn64_abi::next_vi_deadline().expect("typed television standard must keep VI armed");
-            {
+        fn sample_netplay_pad(
+            config: crate::netplay::NetplayConfig,
+            latch: &PadLatch,
+            port: fn64_runtime::ControllerPort,
+        ) -> fn64_runtime::ContInput {
+            let slot = config
+                .local_pad_slot(port)
+                .expect("sampled port must belong to local peer");
+            let (button, stick_x, stick_y) = latch.load_port(slot);
+            fn64_runtime::ContInput {
+                button,
+                stick_x,
+                stick_y,
+            }
+        }
+
+        fn after_advance(&mut self) -> Result<AdvanceDisposition, NetplayError> {
+            match &mut self.netplay {
+                Some(netplay) => {
+                    let config = *netplay.config();
+                    netplay.on_after_advance(|port| {
+                        Self::sample_netplay_pad(config, &self.pad_latch, port)
+                    })
+                }
+                None => Ok(AdvanceDisposition::Ready),
+            }
+        }
+
+        fn advance_device(
+            &mut self,
+            target: u64,
+        ) -> Result<(bool, AdvanceDisposition), NetplayError> {
+            let advance = {
                 let _phase =
                     fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::DeviceAdvance);
-                fn64_abi::advance_virtual_time(tick);
-            }
+                fn64_abi::advance_virtual_time(target)
+            };
+            Ok((
+                advance.controller_input_wait().is_none(),
+                self.after_advance()?,
+            ))
+        }
+
+        /// Complete an ABI-held time target raised inside a prior `run_one_step`
+        /// without executing another guest step or stepping an HLE render chunk.
+        fn resume_held_step_wait(&mut self) -> Result<AdvanceDisposition, NetplayError> {
+            let _advance = {
+                let _phase =
+                    fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::DeviceAdvance);
+                fn64_abi::resume_held_controller_time_target()
+            };
+            self.after_advance()
+        }
+
+        /// At most one VI edge per field. A wait may interrupt either the
+        /// advance to that edge or the sub-field work it wakes.
+        fn pump_field(&mut self) -> Result<Option<RetraceOutcome>, NetplayError> {
+            let mut field = self.in_flight_field.take().unwrap_or_else(|| {
+                if self.controller_replay.is_none() && self.netplay.is_none() {
+                    self.applied_port_mask = sync_pif_ports(
+                        self.applied_port_mask,
+                        self.port_mask.load_mask(),
+                        self.port_count,
+                        fn64_abi::set_controller_port_state,
+                    );
+                }
+                InFlightFieldPump {
+                    drain: RetraceDrain::new(fn64_abi::vi_swap_count()),
+                    retrace: Some(
+                        fn64_abi::next_vi_deadline()
+                            .expect("typed television standard must keep VI armed"),
+                    ),
+                    held_advance: None,
+                }
+            });
 
             loop {
-                let next_priority = fn64_abi::next_runnable_priority();
-                if drain.before_step(next_priority) == DrainDecision::Quiescent {
-                    // The guest can block after scheduling an event only one
-                    // cycle away (raw FullSync -> DP is the live WM2000 case).
-                    // Ending the pump here rounds that event up to the next VI
-                    // edge and inserts an entire field of latency. Service
-                    // every exact non-VI deadline first, then resume whatever
-                    // it wakes; the following VI edge still belongs to the
-                    // next wall-paced pump.
+                let subfield = || {
                     let current = fn64_abi::sim_time();
                     let next_vi = fn64_abi::next_vi_deadline()
                         .expect("typed television standard must keep VI armed");
-                    if let Some(deadline) =
-                        subfield_device_deadline(current, fn64_abi::next_device_deadline(), next_vi)
+                    subfield_device_deadline(current, fn64_abi::next_device_deadline(), next_vi)
+                };
+                if let Some(target) = field.held_advance {
+                    if self.advance_field_target(&mut field, target)? == AdvanceDisposition::Stalled
                     {
-                        let _phase = fn64_abi::host_execution_phase(
-                            fn64_audio::HostExecutionPhase::DeviceAdvance,
-                        );
-                        fn64_abi::advance_virtual_time(deadline);
+                        self.in_flight_field = Some(field);
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if self.netplay.is_some() && fn64_abi::controller_input_wait().is_some() {
+                    if self.resume_held_step_wait()? == AdvanceDisposition::Stalled {
+                        self.in_flight_field = Some(field);
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if let Some(tick) = field.retrace {
+                    if self.advance_field_target(&mut field, tick)? == AdvanceDisposition::Stalled {
+                        self.in_flight_field = Some(field);
+                        return Ok(None);
+                    }
+                    continue;
+                }
+
+                let next_priority = fn64_abi::next_runnable_priority();
+                if field.drain.before_step(next_priority) == DrainDecision::Quiescent {
+                    // Work awakened by VI can in turn schedule a sub-field
+                    // device completion. Keep the next VI edge wall-paced.
+                    if let Some(target) = subfield() {
+                        if self.advance_field_target(&mut field, target)?
+                            == AdvanceDisposition::Stalled
+                        {
+                            self.in_flight_field = Some(field);
+                            return Ok(None);
+                        }
                         continue;
                     }
                     // Exact closed loop: after retrace work blocks, OoT's
@@ -1509,17 +1683,16 @@ mod game {
                     break;
                 }
                 assert!(
-                    drain.steps() < STEPS_PER_PUMP,
+                    field.drain.steps() < STEPS_PER_PUMP,
                     "fn64-shell: non-idle guest work exceeded {STEPS_PER_PUMP} scheduling steps in one retrace pump"
                 );
-                // Feed changed controller levels (P1-P4) before the game polls
-                // controllers this step, skipping unchanged ports to avoid
-                // redundant per-step TLS executor locks.
-                for port in 0..4 {
-                    let state = self.pad_latch.load_port(port);
-                    if state != self.last_pushed_pads[port] {
-                        self.last_pushed_pads[port] = state;
-                        fn64_abi::set_controller_state(port, state.0, state.1, state.2);
+                if self.netplay.is_none() {
+                    for port in 0..4 {
+                        let state = self.pad_latch.load_port(port);
+                        if state != self.last_pushed_pads[port] {
+                            self.last_pushed_pads[port] = state;
+                            fn64_abi::set_controller_state(port, state.0, state.1, state.2);
+                        }
                     }
                 }
 
@@ -1528,7 +1701,14 @@ mod game {
                         fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::GuestStep);
                     fn64_abi::run_one_step()
                 };
-                drain.record_step(next_priority.expect("drain authorized a step without work"));
+                let priority = next_priority.expect("drain authorized a step without work");
+                if stepped || fn64_abi::controller_input_wait().is_none() {
+                    field.drain.record_step(priority);
+                }
+                if self.after_advance()? == AdvanceDisposition::Stalled {
+                    self.in_flight_field = Some(field);
+                    return Ok(None);
+                }
                 // A VI swap is an observation, not a scheduling boundary.
                 // Returning here used to leave AudioMgr's same-retrace work
                 // runnable. The next pump advanced VI first, so a new retrace
@@ -1559,7 +1739,20 @@ mod game {
             // retrace, so that over-produced ~2:1, pegged the ring at its cap,
             // and drop-oldest skipped playback = the static; the same
             // over-delivery advanced game logic too fast = the over-speed.
-            drain.finish(fn64_abi::vi_swap_count())
+            Ok(Some(field.drain.finish(fn64_abi::vi_swap_count())))
+        }
+
+        fn advance_field_target(
+            &mut self,
+            field: &mut InFlightFieldPump,
+            target: u64,
+        ) -> Result<AdvanceDisposition, NetplayError> {
+            let (reached, disposition) = self.advance_device(target)?;
+            field.held_advance = (!reached).then_some(target);
+            if reached && field.retrace == Some(target) {
+                field.retrace = None;
+            }
+            Ok(disposition)
         }
 
         fn invalidate_present_cache(&mut self) {
@@ -2565,60 +2758,132 @@ mod game {
             Flow::Exit
         }
 
-        /// Pre-VI boot work: before the first VI mode there is no
-        /// hardware-derived wall deadline, so continue guest/device boot
-        /// without inventing a nominal field.
-        fn boot_step(&mut self) {
+        /// Before programming VI, boot can only pace against guest work and
+        /// exact device deadlines.
+        fn boot_step(&mut self) -> Result<AdvanceDisposition, NetplayError> {
+            if let Some(target) = self.boot_held_advance {
+                let (reached, disposition) = self.advance_device(target)?;
+                self.boot_held_advance = (!reached).then_some(target);
+                return Ok(disposition);
+            }
+            if self.netplay.is_some() && fn64_abi::controller_input_wait().is_some() {
+                return self.resume_held_step_wait();
+            }
             let stepped = {
                 let _phase =
                     fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::GuestStep);
                 fn64_abi::run_one_step()
             };
-            if !stepped {
-                let current = fn64_abi::sim_time();
-                let next = fn64_abi::next_device_deadline().unwrap_or_else(|| {
-                    panic!(
-                        "guest and devices quiesced at cycle {current} before VI H_SYNC/V_SYNC were programmed"
-                    )
-                });
-                assert!(
-                    next >= current,
-                    "pre-VI device deadline regressed from {current} to {next}"
-                );
-                let _phase =
-                    fn64_abi::host_execution_phase(fn64_audio::HostExecutionPhase::DeviceAdvance);
-                fn64_abi::advance_virtual_time(next);
+            let disposition = self.after_advance()?;
+            if stepped || disposition == AdvanceDisposition::Stalled {
+                return Ok(disposition);
+            }
+            let current = fn64_abi::sim_time();
+            let next = fn64_abi::next_device_deadline().unwrap_or_else(|| {
+                panic!(
+                    "guest and devices quiesced at cycle {current} before VI H_SYNC/V_SYNC were programmed"
+                )
+            });
+            assert!(
+                next >= current,
+                "pre-VI device deadline regressed from {current} to {next}"
+            );
+            let (reached, disposition) = self.advance_device(next)?;
+            self.boot_held_advance = (!reached).then_some(next);
+            Ok(disposition)
+        }
+
+        fn exit_netplay(&mut self, error: NetplayError) -> Flow {
+            eprintln!("[fn64-netplay] session failed: {error}");
+            if let Some(netplay) = &mut self.netplay {
+                netplay.shutdown(error.disconnect_reason());
+            }
+            self.exit_path = "netplay-error";
+            self.exit_code = Some(1);
+            Flow::Exit
+        }
+
+        fn resume_netplay_clock(&mut self, now: std::time::Instant) {
+            if std::mem::take(&mut self.netplay_was_stalled) {
+                // Only re-anchor an already-established VI wall epoch; before
+                // VI is programmed, `schedule()` owns creating the epoch on
+                // the first paced field.
+                if let Some(clock) = &mut self.emulated_wall_clock {
+                    *clock = crate::timing::EmulatedWallClock::new(fn64_abi::emulated_now(), now);
+                }
             }
         }
 
-        /// One real-time VI pump: advance the guest one field when its
-        /// hardware-derived wall deadline is due, then publish the field.
+        /// One real-time VI pump: drive UDP even when the next VI edge is
+        /// still in the future, then advance or resume one field.
         fn emu_pump(&mut self, endpoint: &Endpoint) -> Flow {
-            if fn64_abi::vi_field_interval().is_none() {
-                self.boot_step();
-                return Flow::Continue;
-            }
             let now_t = std::time::Instant::now();
-            let wall_clock = self
-                .emulated_wall_clock
-                .expect("schedule establishes the wall epoch before a paced pump");
+            if let Some(netplay) = &mut self.netplay {
+                let config = *netplay.config();
+                match netplay.poll_network(now_t, |port| {
+                    Self::sample_netplay_pad(config, &self.pad_latch, port)
+                }) {
+                    Ok(NetplayStatus::Ready) => {}
+                    Ok(NetplayStatus::Handshaking | NetplayStatus::Stalled) => {
+                        self.netplay_was_stalled = true;
+                        return Flow::Continue;
+                    }
+                    Err(error) => return self.exit_netplay(error),
+                }
+                if fn64_abi::controller_input_wait().is_none() {
+                    self.resume_netplay_clock(now_t);
+                }
+            }
+
+            if fn64_abi::vi_field_interval().is_none()
+                || self.boot_held_advance.is_some()
+                || (self.in_flight_field.is_none() && fn64_abi::controller_input_wait().is_some())
+            {
+                return match self.boot_step() {
+                    Ok(AdvanceDisposition::Ready) => {
+                        self.resume_netplay_clock(now_t);
+                        Flow::Continue
+                    }
+                    Ok(AdvanceDisposition::Stalled) => {
+                        self.netplay_was_stalled = true;
+                        Flow::Continue
+                    }
+                    Err(error) => self.exit_netplay(error),
+                };
+            }
+
+            let wall_clock = *self.emulated_wall_clock.get_or_insert_with(|| {
+                crate::timing::EmulatedWallClock::new(fn64_abi::emulated_now(), now_t)
+            });
             let scheduled_deadline = wall_clock.deadline(
                 fn64_abi::next_vi_instant()
                     .expect("programmed VI interval must own a pending edge"),
             );
-            if now_t < scheduled_deadline {
+            if self.in_flight_field.is_none() && now_t < scheduled_deadline {
                 return Flow::Continue;
             }
-            // Held rather than recorded here: the HUD pairs each pump's COST
-            // with the interval that preceded it.
+            if self.in_flight_field.is_none() {
+                self.pump_census.before_pump(now_t, scheduled_deadline);
+            }
+            let outcome = match self.pump_field() {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => {
+                    self.netplay_was_stalled = true;
+                    return Flow::Continue;
+                }
+                Err(error) => return self.exit_netplay(error),
+            };
+            self.resume_netplay_clock(std::time::Instant::now());
+            let wall_clock = self
+                .emulated_wall_clock
+                .expect("a paced field has a wall epoch");
+            // The HUD pairs each completed pump's cost with the preceding interval.
             let mut hud_interval = None;
             if let Some(previous) = self.last_pump_started.replace(now_t) {
                 let elapsed = now_t.duration_since(previous);
                 self.frame_intervals.record(elapsed);
                 hud_interval = Some(elapsed);
             }
-            self.pump_census.before_pump(now_t, scheduled_deadline);
-            let outcome = self.pump_one_frame();
             // Scanout production is independent of presentation: drain every
             // pump so suppression cannot retain unbounded observations.
             self.drain_vi_scanout_trace();
@@ -2807,6 +3072,7 @@ mod game {
                 ),
                 census_armed: self.pump_census.armed(),
                 needs_every_presentation: self.needs_every_presentation(),
+                netplay_active: self.netplay.is_some(),
             }
         }
     }
@@ -2818,19 +3084,30 @@ mod game {
             if !self.started {
                 return Schedule::Idle;
             }
-            if fn64_abi::vi_field_interval().is_none() {
+            let now = std::time::Instant::now();
+            let network_deadline = self
+                .netplay
+                .as_ref()
+                .map(|netplay| netplay.next_poll_deadline(now));
+            if let Some(netplay) = &self.netplay {
+                if netplay.is_stalled() {
+                    return Schedule::At(netplay.next_poll_deadline(now));
+                }
+            }
+            if fn64_abi::vi_field_interval().is_none()
+                || self.in_flight_field.is_some()
+                || self.boot_held_advance.is_some()
+            {
                 return Schedule::Now;
             }
             let current = fn64_abi::emulated_now();
             let next_vi = fn64_abi::next_vi_instant()
                 .expect("programmed VI interval must own a pending edge");
-            // The immutable emulated/host wall epoch, fixed at the first
-            // programmed field after `Start` -- i.e. after the window's
-            // presentation path was prewarmed.
-            let wall_clock = *self.emulated_wall_clock.get_or_insert_with(|| {
-                crate::timing::EmulatedWallClock::new(current, std::time::Instant::now())
-            });
-            Schedule::At(wall_clock.deadline(next_vi))
+            let wall_clock = *self
+                .emulated_wall_clock
+                .get_or_insert_with(|| crate::timing::EmulatedWallClock::new(current, now));
+            let deadline = wall_clock.deadline(next_vi);
+            Schedule::At(network_deadline.map_or(deadline, |network| deadline.min(network)))
         }
 
         fn pump(&mut self, endpoint: &Endpoint) -> Flow {
@@ -3148,11 +3425,13 @@ mod game {
             "{}",
             crate::stack::banner(&effective_knobs, Some(app.active_renderer()))
         );
-        let exit_code = app
-            .exit_code()
-            .or_else(|| report.as_ref().and_then(|report| report.exit_code))
+        let emulation_code = report.as_ref().and_then(|report| report.exit_code);
+        let exit_code = emulation_code
+            .filter(|&code| effective_knobs.netplay.is_some() && code != 0)
+            .or_else(|| app.exit_code())
+            .or(emulation_code)
             .unwrap_or(0);
-        if app.restart_requested() && exit_code == 0 {
+        if app.restart_requested() && exit_code == 0 && effective_knobs.netplay.is_none() {
             let err = crate::relaunch::relaunch_process(effective_knobs.rom.as_deref());
             eprintln!("[fn64-shell] FATAL: clean restart failed: {err}");
             std::process::exit(1);
@@ -3198,6 +3477,19 @@ mod game {
         // Stop the measurement at the last guest field. Formatting a long census can
         // outlast the device's remaining audio and introduce a teardown-only underrun.
         shell.pump_census.report_once(shell.active_renderer);
+        if let Some(mut netplay) = shell.netplay.take() {
+            netplay.shutdown(DisconnectReason::Finished);
+            let stats = netplay.stats();
+            let last_digest = netplay.last_local_digest().map_or_else(
+                || "none".to_owned(),
+                |digest| crate::netplay::hex(digest.as_bytes()),
+            );
+            eprintln!(
+                "[fn64-netplay] role={:?} committed={} matched={} last_digest={last_digest} sent={} duplicates={} discarded={}",
+                netplay.config().role(), netplay.committed_polls(), netplay.matched_polls(),
+                stats.sent, stats.duplicates, stats.discarded,
+            );
+        }
         drop(shell.controller_replay.take());
         let stats = shell.present_cache.stats();
         println!(

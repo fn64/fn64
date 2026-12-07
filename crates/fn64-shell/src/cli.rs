@@ -41,6 +41,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::netplay::{NetplayCliRaw as NetplayKnobs, NetplayConfig, NetplayConfigError};
 use crate::video_config::{
     AntiAliasing, CameraAspect, DisplayFilter, RenderResolution, SpriteFilter, UpscaleStyle,
 };
@@ -67,6 +68,7 @@ pub fn process_env_os(name: &str) -> Option<std::ffi::OsString> {
 pub enum LaunchConflict {
     CaptureWithDemo,
     CaptureWithInputProbe,
+    NetplayWith(&'static str),
 }
 
 impl std::fmt::Display for LaunchConflict {
@@ -74,6 +76,9 @@ impl std::fmt::Display for LaunchConflict {
         let other = match self {
             Self::CaptureWithDemo => "--demo",
             Self::CaptureWithInputProbe => "--input-probe (FN64_INPUT_PROBE / input-probe)",
+            Self::NetplayWith(other) => {
+                return write!(f, "--netplay-* cannot be combined with {other}")
+            }
         };
         write!(
             f,
@@ -277,6 +282,9 @@ pub struct Cli {
     #[arg(long, value_name = "PATH", conflicts_with_all = ["demo", "input_probe", "print_config", "export_app_identity"])]
     pub controller_replay: Option<PathBuf>,
 
+    #[command(flatten)]
+    pub netplay: NetplayKnobs,
+
     /// Headless input-seam self-test: drive ONE press of this key through the
     /// real PadState path, assert the game-facing state is non-neutral, and
     /// exit. Proves keyboard -> controller wiring without a keyboard.
@@ -334,6 +342,8 @@ pub struct FileConfig {
     pub boot: FileBoot,
     #[serde(default)]
     pub diagnostics: FileDiagnostics,
+    #[serde(default)]
+    pub netplay: Option<NetplayKnobs>,
     #[serde(default)]
     pub wgpu: FileWgpu,
     /// Optional legacy-imported input configuration (`[input]`).
@@ -503,6 +513,7 @@ pub struct Knobs {
     /// Print the resolved configuration as TOML and exit.
     pub print_config: bool,
     pub controller_replay: Option<PathBuf>,
+    pub netplay: Option<NetplayConfig>,
     pub export_app_identity: Option<PathBuf>,
     /// Isolated profile root (`--profile-dir <DIR>`).
     pub profile_dir: Option<PathBuf>,
@@ -536,6 +547,7 @@ impl PartialEq for Knobs {
             && self.demo == other.demo
             && self.print_config == other.print_config
             && self.controller_replay == other.controller_replay
+            && self.netplay == other.netplay
             && self.export_app_identity == other.export_app_identity
             && self.profile_dir == other.profile_dir
             && self.games == other.games
@@ -776,6 +788,7 @@ impl Default for Knobs {
             demo: false,
             print_config: false,
             controller_replay: None,
+            netplay: None,
             export_app_identity: None,
             profile_dir: None,
             games: BTreeMap::new(),
@@ -825,7 +838,18 @@ impl Knobs {
         env: impl Fn(&str) -> Option<String>,
         env_os: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Self {
+        Self::try_resolve_with_os_env(cli, file, env, env_os)
+            .unwrap_or_else(|error| panic!("invalid netplay configuration: {error}"))
+    }
+
+    fn try_resolve_with_os_env(
+        cli: Cli,
+        file: Option<FileConfig>,
+        env: impl Fn(&str) -> Option<String>,
+        env_os: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Self, NetplayConfigError> {
         let file = file.unwrap_or_default();
+        let netplay = cli.netplay.resolve(file.netplay)?;
         let default = Knobs::default();
 
         // One helper per shape. Each reads exactly the precedence the module
@@ -1188,7 +1212,7 @@ impl Knobs {
         }
         games.retain(|_, entry| !entry.is_empty());
 
-        Knobs {
+        Ok(Knobs {
             rom,
             shard_root,
             boot_context,
@@ -1232,6 +1256,7 @@ impl Knobs {
             demo: cli.demo,
             print_config: cli.print_config,
             controller_replay: cli.controller_replay,
+            netplay,
             export_app_identity: cli.export_app_identity,
             profile_dir: cli.profile_dir,
             games,
@@ -1246,7 +1271,7 @@ impl Knobs {
                 screenshot_dir: cli_screenshot_dir,
             },
             config_source_path: None,
-        }
+        })
     }
 
     /// Resolve effective video knobs for a specific ROM SHA-256, applying
@@ -1387,7 +1412,11 @@ impl Knobs {
             cli.profile_dir.as_deref(),
             shard_root_hint.as_deref(),
         );
-        let mut knobs = Knobs::resolve_with_os_env(cli, file, process_env, process_env_os);
+        let mut knobs = Knobs::try_resolve_with_os_env(cli, file, process_env, process_env_os)
+            .unwrap_or_else(|error| {
+                eprintln!("[fn64-shell] {error}");
+                std::process::exit(2);
+            });
         knobs.config_source_path = source_path;
         knobs
     }
@@ -1395,6 +1424,23 @@ impl Knobs {
     /// Reject alternate launch modes that resolved together from any mix of
     /// flag, `fn64.toml` and environment.
     pub fn check_launch_mode(&self) -> Result<(), LaunchConflict> {
+        if self.netplay.is_some() {
+            for (enabled, flag) in [
+                (self.controller_replay.is_some(), "--controller-replay"),
+                (self.demo, "--demo"),
+                (self.settings, "--settings"),
+                (self.diagnostics.input_probe.is_some(), "--input-probe"),
+                (
+                    self.diagnostics.wm2000_capture_dir.is_some(),
+                    "--wm2000-capture-dir",
+                ),
+                (self.export_app_identity.is_some(), "--export-app-identity"),
+            ] {
+                if enabled {
+                    return Err(LaunchConflict::NetplayWith(flag));
+                }
+            }
+        }
         if self.diagnostics.wm2000_capture_dir.is_none() {
             return Ok(());
         }
@@ -1518,6 +1564,10 @@ impl Knobs {
             "wm2000-capture-dir",
             &self.diagnostics.wm2000_capture_dir,
         ));
+        if let Some(netplay) = self.netplay {
+            out.push_str("\n[netplay]\n");
+            out.push_str(&netplay.to_toml());
+        }
         for (sha, game) in &self.games {
             out.push_str(&format!("\n[game.{sha:?}]\n"));
             if let Some(camera) = game.camera {

@@ -270,6 +270,14 @@ impl TitleSettingsState {
             .map(|decl| self.store.effective(decl))
     }
 
+    pub fn is_simulation_scoped(&self, key: &str) -> bool {
+        self.plugin
+            .settings()
+            .iter()
+            .find(|d| d.key == key)
+            .is_some_and(|decl| decl.scope == SettingScope::Simulation)
+    }
+
     /// Validate, store, dispatch, and persist one setting update from the UI
     /// or boot resolution path. Panics loudly on unknown keys or invalid values.
     pub fn set_and_apply(
