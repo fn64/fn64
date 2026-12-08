@@ -30,6 +30,15 @@
 //! faults on, and re-arms. At a boundary the guard then compares only the
 //! faulted pages against the baseline instead of the whole region.
 //!
+//! Two refinements keep the fault storm down without touching that argument.
+//! Protection follows the WATCHED RANGES THEMSELVES: disjoint watched spans
+//! are each protected on their own page-aligned bounds, and the gap pages
+//! between them -- mutable RAM the guard does not watch -- stay writable and
+//! never fault. And a page that faults in most boundaries (a hot `.data` page
+//! inside a watched bank) is PROMOTED after a measured threshold: it stays
+//! writable, so it stops faulting, but `take_dirty` still reports it at every
+//! boundary, so the compared byte set never shrinks below the writable set.
+//!
 //! # The correctness argument, stated once
 //!
 //! The barrier must never let a mutation through that the scan would catch.
@@ -399,7 +408,8 @@ mod syscalls {
     /// `take_dirty` -- unprotect the whole span at a boundary. Since the
     /// selective re-protect this is only the overflow and teardown fallback.
     pub static DISARM: Site = Site::new();
-    /// `take_dirty` -- re-protect one faulted page, keeping the window open.
+    /// `take_dirty` -- re-protect one page: a newly faulted non-hot page
+    /// (keeping the window open), or a hot page at its periodic re-arm.
     pub static REPROTECT: Site = Site::new();
     /// The fault handler -- unprotect one page so the store can retire.
     pub static FAULT: Site = Site::new();
@@ -502,6 +512,15 @@ unsafe fn timed_mprotect(site: &syscalls::Site, addr: *mut u8, len: usize, prot:
 /// harmless: it costs the scan that would have run anyway.
 const MAX_DIRTY_PAGES: usize = 512;
 
+/// Largest number of disjoint protected spans the barrier tracks at once.
+///
+/// Watched ranges that page-align into more than this many disjoint spans are
+/// coalesced into their bounding span, so a complex watched layout can never
+/// fail the barrier -- it falls back to protecting the gaps too, which is the
+/// pre-change behaviour and is always sound (the gaps only cost spurious
+/// faults, never a missed write).
+const MAX_PROTECTED_SPANS: usize = 16;
+
 /// The armed barrier's state, reachable from a signal handler.
 ///
 /// Every field is an atomic, and the dirty set is a fixed-size preallocated
@@ -511,10 +530,18 @@ const MAX_DIRTY_PAGES: usize = 512;
 struct BarrierState {
     /// Whether a fault should be handled rather than forwarded.
     armed: AtomicBool,
-    /// Inclusive-exclusive byte bounds of the protected span, page-aligned.
-    protected_start: AtomicUsize,
-    protected_end: AtomicUsize,
-    /// Page index (relative to `protected_start`) per dirty slot.
+    /// Base of the RDRAM allocation. Dirty page indices are relative to this,
+    /// so one index space covers every protected span.
+    rdram_base: AtomicUsize,
+    /// Number of protected spans in `span_starts`/`span_ends`.
+    span_count: AtomicUsize,
+    /// Host addresses of the protected spans, ascending and disjoint. A fault
+    /// is owned by the span whose `[start, end)` contains it; a fault in a gap
+    /// between spans is not owned and cannot happen, because gaps are not
+    /// protected.
+    span_starts: [AtomicUsize; MAX_PROTECTED_SPANS],
+    span_ends: [AtomicUsize; MAX_PROTECTED_SPANS],
+    /// Page index (relative to `rdram_base`) per dirty slot.
     dirty: [AtomicU64; MAX_DIRTY_PAGES],
     /// Number of slots used. Saturates at `MAX_DIRTY_PAGES`, and a value of
     /// `MAX_DIRTY_PAGES` means "overflowed, assume everything dirty".
@@ -527,11 +554,15 @@ struct BarrierState {
 
 #[allow(clippy::declare_interior_mutable_const)]
 const DIRTY_INIT: AtomicU64 = AtomicU64::new(0);
+#[allow(clippy::declare_interior_mutable_const)]
+const SPAN_INIT: AtomicUsize = AtomicUsize::new(0);
 
 static STATE: BarrierState = BarrierState {
     armed: AtomicBool::new(false),
-    protected_start: AtomicUsize::new(0),
-    protected_end: AtomicUsize::new(0),
+    rdram_base: AtomicUsize::new(0),
+    span_count: AtomicUsize::new(0),
+    span_starts: [SPAN_INIT; MAX_PROTECTED_SPANS],
+    span_ends: [SPAN_INIT; MAX_PROTECTED_SPANS],
     dirty: [DIRTY_INIT; MAX_DIRTY_PAGES],
     dirty_len: AtomicUsize::new(0),
     poisoned: AtomicBool::new(false),
@@ -592,14 +623,27 @@ fn handle_fault(info: *mut SigInfo) -> bool {
     // SAFETY: the kernel hands a valid `siginfo_t` with `SA_SIGINFO`, and only
     // the `si_addr` prefix is read.
     let addr = unsafe { (*info).addr } as usize;
-    let start = STATE.protected_start.load(Ordering::Relaxed);
-    let end = STATE.protected_end.load(Ordering::Relaxed);
-    if addr < start || addr >= end {
+    let page = page_size();
+    // The fault is owned by the span containing it. A fault in a gap between
+    // spans is not owned -- gaps are deliberately unprotected -- and is
+    // forwarded like any foreign fault.
+    // bounded-n: at most MAX_PROTECTED_SPANS (16) disjoint spans.
+    let span_count = STATE.span_count.load(Ordering::Acquire).min(MAX_PROTECTED_SPANS);
+    let mut owned = false;
+    for i in 0..span_count {
+        let start = STATE.span_starts[i].load(Ordering::Relaxed);
+        let end = STATE.span_ends[i].load(Ordering::Relaxed);
+        if addr >= start && addr < end {
+            owned = true;
+            break;
+        }
+    }
+    if !owned {
         return false;
     }
-    let page = page_size();
     let page_base = addr & !(page - 1);
-    let index = ((page_base - start) / page) as u64;
+    let base = STATE.rdram_base.load(Ordering::Relaxed);
+    let index = ((page_base - base) / page) as u64;
 
     // Record the page. A linear scan over the used slots: the measured
     // distribution is 0.68 pages per boundary and 98.7% of boundaries are at
@@ -696,21 +740,137 @@ fn install_handler() -> bool {
     })
 }
 
+/// Boundaries over which per-page fault counts are accumulated before a page
+/// can be promoted to the hot set.
+const HOT_WINDOW_BOUNDARIES: u32 = 64;
+
+/// Faults in one window that promote a page to the hot set.
+///
+/// 6 of 64 boundaries is a ~9.4% fault rate -- above the ~6-7% break-even
+/// where a 16 KiB `memcmp` costs less than SIGBUS plus two `mprotect` calls,
+/// and safely above the two writes the existing re-protect test makes.
+const HOT_FAULT_THRESHOLD: u16 = 6;
+
+/// Largest number of pages kept writable as hot at once.
+///
+/// Caps the extra clean-boundary direct comparison at `MAX_HOT_PAGES` pages
+/// (<= 128 KiB at a 16 KiB page).
+const MAX_HOT_PAGES: usize = 8;
+
+/// Boundaries between periodic re-arms of the hot set.
+///
+/// A promoted page stays writable until this many boundaries have passed, so
+/// a transient boot/DMA burst that briefly looked hot goes back to zero-cost
+/// `PROT_READ` rather than staying writable for the rest of the run.
+const HOT_REARM_INTERVAL: u32 = 8192;
+
+/// Which pages stay writable to stop the fault storm, and why.
+///
+/// A page inside a watched span that the guest writes in most boundaries -- a
+/// hot `.data` page -- faults, gets re-protected, and faults again every
+/// single boundary: one SIGBUS plus two `mprotect` syscalls per boundary for a
+/// page that legitimately changes. Promotion keeps such a page WRITABLE so it
+/// stops faulting. The soundness invariant this must never violate: the
+/// promoted page is still reported by [`Barrier::take_dirty`] at EVERY
+/// boundary, so the byte-compared set stays a superset of the writable set.
+///
+/// All of this state lives in the `Barrier`, behind a `RefCell` -- entirely
+/// OUTSIDE the signal handler, which only ever records page indices and
+/// re-arms the faulted page.
+#[derive(Default)]
+struct HotPageTracker {
+    /// `(page_index, faults_this_window)` per distinct faulted page. Bounded
+    /// by `MAX_DIRTY_PAGES` entries and cleared every `HOT_WINDOW_BOUNDARIES`
+    /// boundaries.
+    counts: Vec<(u64, u16)>,
+    /// Promoted page indices, sorted and deduplicated, at most
+    /// `MAX_HOT_PAGES` of them.
+    hot_pages: Vec<u64>,
+    /// Boundaries elapsed in the current counting window.
+    window_boundaries: u32,
+    /// Boundaries since the last promotion reset or re-arm.
+    boundaries_since_rearm: u32,
+}
+
+impl HotPageTracker {
+    /// One boundary elapsed: advance the counting window and the re-arm
+    /// counter. The window's per-page counts reset every
+    /// `HOT_WINDOW_BOUNDARIES` boundaries.
+    fn note_boundary(&mut self) {
+        self.window_boundaries += 1;
+        if self.window_boundaries >= HOT_WINDOW_BOUNDARIES {
+            self.window_boundaries = 0;
+            self.counts.clear();
+        }
+        self.boundaries_since_rearm = self.boundaries_since_rearm.saturating_add(1);
+    }
+
+    /// Record that `index` faulted this boundary. Returns whether the page was
+    /// promoted to the hot set by this fault.
+    fn note_fault(&mut self, index: u64) -> bool {
+        // bounded-n: `counts` holds at most MAX_DIRTY_PAGES (512) distinct
+        // pages per window and is cleared every HOT_WINDOW_BOUNDARIES.
+        let position = self
+            .counts
+            .iter()
+            .position(|&(page_index, _)| page_index == index);
+        let count = match position {
+            Some(pos) => {
+                let entry = &mut self.counts[pos];
+                entry.1 = entry.1.saturating_add(1);
+                entry.1
+            }
+            None => {
+                self.counts.push((index, 1));
+                1
+            }
+        };
+        if count >= HOT_FAULT_THRESHOLD
+            && !self.hot_pages.contains(&index)
+            && self.hot_pages.len() < MAX_HOT_PAGES
+        {
+            self.hot_pages.push(index);
+            self.hot_pages.sort_unstable();
+            // The re-arm window starts from the promotion, not from whatever
+            // the counter had accumulated before the set existed.
+            self.boundaries_since_rearm = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Whether the hot set is due for its periodic re-arm.
+    fn needs_rearm(&self) -> bool {
+        !self.hot_pages.is_empty() && self.boundaries_since_rearm >= HOT_REARM_INTERVAL
+    }
+
+    /// Clear all promotion state: the fresh-arm, overflow, `force_disarm`, and
+    /// re-arm paths all return the tracker to this exact shape.
+    fn reset(&mut self) {
+        self.counts.clear();
+        self.hot_pages.clear();
+        self.window_boundaries = 0;
+        self.boundaries_since_rearm = 0;
+    }
+}
+
 /// The barrier over one process RDRAM allocation.
 ///
 /// Construction installs the handler and records the region; it does not
 /// protect anything. [`Self::arm`] protects, [`Self::take_dirty`] reads back
 /// and unprotects.
 pub struct Barrier {
-    /// Page-aligned bounds of the protected span, as host addresses.
-    start: usize,
-    end: usize,
-    /// The same span as RDRAM storage offsets, for translating dirty pages
-    /// back into physical byte ranges.
-    offset_start: usize,
+    /// Page-aligned host-address bounds `[start, end)` of each protected span,
+    /// ascending and disjoint.
+    spans: Vec<(usize, usize)>,
+    /// Base of the allocation. Dirty page indices are relative to this, so a
+    /// dirty page's physical byte range is `index * page_size()`.
+    base: usize,
     /// Whether the region ever got protected. `false` disables every operation
     /// and leaves the caller on the scan.
     usable: bool,
+    /// Hot-page promotion state, entirely outside the signal handler.
+    hot: std::cell::RefCell<HotPageTracker>,
 }
 
 /// What a boundary learned from the barrier.
@@ -734,6 +894,56 @@ pub enum Dirty {
     Pages(Vec<(u32, u32)>),
 }
 
+/// Normalize watched ranges into sorted, coalesced, page-aligned spans.
+///
+/// Each range `[start, end)` is widened outward to page boundaries -- the
+/// widening can only add EXTRA faults for writes just outside the watched
+/// region, never miss one inside it. Spans that overlap or touch after
+/// alignment coalesce; the result is ascending and disjoint.
+///
+/// Returns `None` when the barrier must refuse: an empty or reversed range, a
+/// range past the allocation, or an aligned span past the allocation (only
+/// possible if the allocation is not a whole number of pages, which
+/// [`PageAlignedRdram`] rules out -- but refusing is cheaper than reasoning
+/// about it). More than [`MAX_PROTECTED_SPANS`] disjoint spans coalesce to the
+/// bounding span rather than failing.
+fn normalize_watched_spans(
+    page: usize,
+    allocation_len: usize,
+    watched: &[(u32, u32)],
+) -> Option<Vec<(usize, usize)>> {
+    if watched.is_empty() {
+        return None;
+    }
+    let mut aligned: Vec<(usize, usize)> = Vec::with_capacity(watched.len());
+    for &(start, end) in watched {
+        let (start, end) = (start as usize, end as usize);
+        if end > allocation_len || start >= end {
+            return None;
+        }
+        let aligned_start = start & !(page - 1);
+        let aligned_end = end.div_ceil(page) * page;
+        if aligned_end > allocation_len {
+            return None;
+        }
+        aligned.push((aligned_start, aligned_end));
+    }
+    aligned.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(aligned.len());
+    for (lo, hi) in aligned {
+        match merged.last_mut() {
+            Some((_, end)) if *end >= lo => *end = (*end).max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    if merged.len() > MAX_PROTECTED_SPANS {
+        let lo = merged.first().map_or(0, |&(lo, _)| lo);
+        let hi = merged.last().map_or(0, |&(_, hi)| hi);
+        merged = vec![(lo, hi)];
+    }
+    Some(merged)
+}
+
 impl Barrier {
     /// Prepare a barrier over `[offset_start, offset_end)` of the allocation at
     /// `base`.
@@ -748,11 +958,32 @@ impl Barrier {
     /// `base` must be page-aligned and the allocation must cover
     /// `offset_end` -- both guaranteed by [`PageAlignedRdram`].
     pub fn new(base: *mut u8, allocation_len: usize, offset_start: u32, offset_end: u32) -> Self {
+        Self::new_ranges(base, allocation_len, &[(offset_start, offset_end)])
+    }
+
+    /// Prepare a barrier over the exact watched ranges of the allocation at
+    /// `base`.
+    ///
+    /// Each watched range is widened outward to page boundaries and protected
+    /// on its own; the gap pages between disjoint watched ranges stay writable
+    /// and never fault. Combined with adaptive hot-page promotion for mutable
+    /// `.data` pages inside a watched bank, this addresses the repeated
+    /// write-fault/reprotect storm measured on World Tour (126,127 faults per
+    /// 600 VI fields).
+    ///
+    /// Ranges are sorted, coalesced where they overlap or touch after
+    /// alignment, and capped at [`MAX_PROTECTED_SPANS`]: beyond that the spans
+    /// coalesce to their bounding span, so a complex layout degrades to the
+    /// pre-change behaviour instead of failing.
+    ///
+    /// `base` must be page-aligned and the allocation must cover every range --
+    /// both guaranteed by [`PageAlignedRdram`].
+    pub fn new_ranges(base: *mut u8, allocation_len: usize, watched: &[(u32, u32)]) -> Self {
         let unusable = Self {
-            start: 0,
-            end: 0,
-            offset_start: 0,
+            spans: Vec::new(),
+            base: 0,
             usable: false,
+            hot: std::cell::RefCell::new(HotPageTracker::default()),
         };
         if !requested() {
             return unusable;
@@ -763,31 +994,28 @@ impl Barrier {
             // shares its edge pages, so refuse and stay on the scan.
             return unusable;
         }
-        let (start_offset, end_offset) = (offset_start as usize, offset_end as usize);
-        if end_offset > allocation_len || start_offset >= end_offset {
+        let Some(offset_spans) = normalize_watched_spans(page, allocation_len, watched) else {
             return unusable;
-        }
-        let aligned_start = start_offset & !(page - 1);
-        let aligned_end = end_offset.div_ceil(page) * page;
-        if aligned_end > allocation_len {
-            // The watched region's last page runs past the allocation. Only
-            // possible if the allocation itself is not a whole number of pages,
-            // which `PageAlignedRdram` rules out -- but refusing is cheaper
-            // than reasoning about it.
-            return unusable;
-        }
+        };
         if !install_handler() {
             return unusable;
         }
-        let start = base as usize + aligned_start;
-        let end = base as usize + aligned_end;
-        STATE.protected_start.store(start, Ordering::Relaxed);
-        STATE.protected_end.store(end, Ordering::Relaxed);
+        STATE.rdram_base.store(base as usize, Ordering::Relaxed);
+        let mut spans = Vec::with_capacity(offset_spans.len());
+        for (index, &(lo, hi)) in offset_spans.iter().enumerate() {
+            let start = base as usize + lo;
+            let end = base as usize + hi;
+            STATE.span_starts[index].store(start, Ordering::Relaxed);
+            STATE.span_ends[index].store(end, Ordering::Relaxed);
+            spans.push((start, end));
+        }
+        // Publish span bounds before exposing `span_count` to the handler.
+        STATE.span_count.store(offset_spans.len(), Ordering::Release);
         Self {
-            start,
-            end,
-            offset_start: aligned_start,
+            spans,
+            base: base as usize,
             usable: true,
+            hot: std::cell::RefCell::new(HotPageTracker::default()),
         }
     }
 
@@ -826,20 +1054,34 @@ impl Barrier {
             // were absorbed into the baseline by the caller that just proved
             // the region clean, so carrying them into the next window would
             // re-report absorbed writes as changes.
+            //
+            // The hot set is deliberately left intact: its pages stay writable
+            // and [`Self::take_dirty`] keeps reporting them, so a no-op arm
+            // neither re-faults them nor drops them from the compared set.
             return;
         }
+        // A genuine arm: the region was torn down (overflow, `force_disarm`,
+        // poison-free fallback) or faults went unconsumed. Drop any hot-page
+        // state -- the caller has just proved the region equals its baseline,
+        // so every page goes back to `PROT_READ` and promotion restarts from
+        // zero -- then protect each span.
+        self.hot.borrow_mut().reset();
         STATE.dirty_len.store(0, Ordering::Relaxed);
-        // SAFETY: our own page-aligned mapping.
-        let ok = unsafe {
-            timed_mprotect(
-                &syscalls::ARM,
-                self.start as *mut u8,
-                self.end - self.start,
-                PROT_READ,
-            )
-        } == 0;
+        let mut ok = true;
+        for &(start, end) in &self.spans {
+            // SAFETY: our own page-aligned mapping.
+            let res = unsafe {
+                timed_mprotect(&syscalls::ARM, start as *mut u8, end - start, PROT_READ)
+            };
+            if res != 0 {
+                ok = false;
+                break;
+            }
+        }
         if !ok {
-            STATE.poisoned.store(true, Ordering::Relaxed);
+            // Partial arm may have already protected earlier spans; restore
+            // write permission over every span so nothing is left stranded.
+            poison();
             return;
         }
         STATE.armed.store(true, Ordering::SeqCst);
@@ -848,8 +1090,12 @@ impl Barrier {
     /// Stop recording, restore write permission, and report the dirty pages.
     ///
     /// The returned ranges are physical RDRAM byte offsets, ascending and
-    /// disjoint, covering every page that took a fault since [`Self::arm`].
-    /// [`Dirty::Unknown`] means the caller must scan.
+    /// disjoint, covering every page that took a fault since [`Self::arm`] PLUS
+    /// every page promoted to the hot set -- a promoted page is writable and may
+    /// have been written without faulting, so it is reported unconditionally.
+    /// The reported set is therefore always a SUPERSET of the writable pages,
+    /// which is the invariant the byte comparison rests on. [`Dirty::Unknown`]
+    /// means the caller must scan.
     ///
     /// # The boundary never unprotects the span, and that is the optimisation
     ///
@@ -920,56 +1166,121 @@ impl Barrier {
             // wipe the first read's pages.
             return Dirty::AlreadyDisarmed;
         }
-        if STATE.dirty_len.load(Ordering::Relaxed) == 0 {
-            // Nothing faulted. The region is already exactly as `arm` would
-            // leave it, so leave it -- armed, protected, and recording. Read
-            // AFTER the `armed` check and BEFORE clearing anything, so the
-            // ordinary path below is reached with the count unchanged.
-            //
-            // Returning an empty page list rather than `AlreadyDisarmed` is
-            // what makes this an optimisation rather than a behaviour change:
-            // the caller learns "no page changed", which is what the disarming
-            // version told it too.
-            return Dirty::Pages(Vec::new());
-        }
         let used = STATE.dirty_len.load(Ordering::Relaxed);
+        let mut hot = self.hot.borrow_mut();
         if used >= MAX_DIRTY_PAGES {
             // Overflowed: the barrier does not know which pages are writable,
-            // so it cannot re-protect selectively. Fall back to the whole-span
-            // restore and hand the caller the scan.
+            // so it cannot re-protect selectively. Drop the hot set, restore
+            // write permission over every span, and hand the caller the scan.
+            hot.reset();
+            drop(hot);
             STATE.armed.store(false, Ordering::SeqCst);
-            // SAFETY: our own page-aligned mapping.
-            let ok = unsafe {
-                timed_mprotect(
-                    &syscalls::DISARM,
-                    self.start as *mut u8,
-                    self.end - self.start,
-                    PROT_READ | PROT_WRITE,
-                )
-            } == 0;
+            let mut ok = true;
+            for &(start, end) in &self.spans {
+                // SAFETY: our own page-aligned mapping.
+                let res = unsafe {
+                    timed_mprotect(
+                        &syscalls::DISARM,
+                        start as *mut u8,
+                        end - start,
+                        PROT_READ | PROT_WRITE,
+                    )
+                };
+                if res != 0 {
+                    ok = false;
+                }
+            }
             if !ok {
                 STATE.poisoned.store(true, Ordering::Relaxed);
             }
             return Dirty::Unknown;
         }
+        hot.note_boundary();
+        if used == 0 && hot.hot_pages.is_empty() {
+            // Nothing faulted and nothing is hot. The region is already exactly
+            // as `arm` would leave it, so leave it -- armed, protected, and
+            // recording. Read AFTER the `armed` check and BEFORE clearing
+            // anything, so the ordinary path below is reached with the count
+            // unchanged.
+            //
+            // Returning an empty page list rather than `AlreadyDisarmed` is
+            // what makes this an optimisation rather than a behaviour change:
+            // the caller learns "no page changed", which is what the disarming
+            // version told it too.
+            //
+            // The fast path requires the hot set to be EMPTY as well: a promoted
+            // page is writable and may have been written without faulting, so a
+            // boundary with zero faults can still have changes to report.
+            return Dirty::Pages(Vec::new());
+        }
         let page = page_size();
+        let coalesce_pages = |indices: &[u64]| -> Vec<(u32, u32)> {
+            let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(indices.len());
+            for &index in indices {
+                let lo = index as usize * page;
+                let hi = lo + page;
+                let (lo, hi) = (lo as u32, hi as u32);
+                // Coalesce adjacent pages so the byte comparison sees one span
+                // rather than a run of 16 KiB pieces.
+                match ranges.last_mut() {
+                    Some((_, end)) if *end == lo => *end = hi,
+                    _ => ranges.push((lo, hi)),
+                }
+            }
+            ranges
+        };
+
+        // Common steady-state fast path when hot pages are active and no
+        // non-hot page faulted: skip dirty collection and sorting entirely.
+        if used == 0 {
+            let ranges = coalesce_pages(&hot.hot_pages);
+            if hot.needs_rearm() {
+                for &index in &hot.hot_pages {
+                    let page_base = self.base + index as usize * page;
+                    // SAFETY: a page inside our own mapping.
+                    let ok = unsafe {
+                        timed_mprotect(&syscalls::REPROTECT, page_base as *mut u8, page, PROT_READ)
+                    } == 0;
+                    if !ok {
+                        hot.reset();
+                        poison();
+                        return Dirty::Unknown;
+                    }
+                }
+                hot.reset();
+            }
+            return Dirty::Pages(ranges);
+        }
+
         let mut pages: Vec<u64> = (0..used)
             .map(|slot| STATE.dirty[slot].load(Ordering::Relaxed))
             .collect();
         pages.sort_unstable();
         pages.dedup();
 
-        // Re-protect ONLY the pages that faulted, and stay armed.
+        // Count each faulted page against the promotion window and promote the
+        // ones that fault in most boundaries. A promoted page is left WRITABLE
+        // so it stops faulting; it is reported at every boundary regardless, so
+        // the compared set never shrinks below the writable set.
+        for &index in &pages {
+            if hot.note_fault(index) {
+                guard::stats::note_hot_promotion();
+            }
+        }
+
+        // Re-protect ONLY the pages that faulted and are NOT hot, and stay
+        // armed.
         //
         // # Why the whole-span pair is not needed here either
         //
         // The faulted pages are, by construction, the ONLY pages of the span
-        // that are writable: `arm` protected all of them and the handler
-        // unprotects exactly one page per fault. So the whole-span unprotect
-        // this used to do, followed by the whole-span re-protect in the next
-        // `arm`, differed from "re-protect the faulted pages" only in the
-        // window between them -- and that window is precisely where the clean
-        // boundary already stopped unprotecting, for the reasons given above.
+        // that are writable besides the promoted hot set: `arm` protected all
+        // of them and the handler unprotects exactly one page per fault. So the
+        // whole-span unprotect this used to do, followed by the whole-span
+        // re-protect in the next `arm`, differed from "re-protect the non-hot
+        // faulted pages" only in the window between them -- and that window is
+        // precisely where the clean boundary already stopped unprotecting, for
+        // the reasons given above.
         //
         // The same soundness argument applies unchanged, and applies MORE
         // strongly: staying protected can only cause a write to be recorded
@@ -977,45 +1288,66 @@ impl Barrier {
         // a superset of the changed-byte set by construction, and this can only
         // enlarge the superset, never puncture it.
         //
-        // The count is 0.2532 dirty pages per served boundary against a
-        // 1.44 MiB span, so this replaces a ~1.3us whole-span call with a
-        // ~0.37us single-page one on the ~25% of boundaries that are dirty --
-        // and replaces the next `arm`'s whole-span call with nothing.
-        //
         // Clearing the dirty set here rather than in `arm` is what lets the
         // window continue: the caller is about to absorb these pages into the
         // baseline, and the window that continues starts from clean.
         //
         // If any re-protect fails the barrier's picture of which pages are
         // writable is no longer complete, which is exactly what `poison` means.
-        // Poisoning restores write permission over the whole span, so the
-        // failure is a fallback to the scan rather than a stuck page.
+        // Poisoning restores write permission over every span, so the failure
+        // is a fallback to the scan rather than a stuck page.
         for &index in &pages {
-            let page_base = self.start + index as usize * page;
+            if hot.hot_pages.contains(&index) {
+                // Promoted: it stays writable, and `take_dirty` reports it at
+                // every boundary, so leaving it writable cannot lose a write.
+                continue;
+            }
+            let page_base = self.base + index as usize * page;
             // SAFETY: a page inside our own mapping, from an index the handler
-            // derived from this same span.
+            // derived from this same allocation.
             let ok = unsafe {
                 timed_mprotect(&syscalls::REPROTECT, page_base as *mut u8, page, PROT_READ)
             } == 0;
             if !ok {
+                hot.reset();
                 poison();
                 return Dirty::Unknown;
             }
         }
         STATE.dirty_len.store(0, Ordering::Relaxed);
-        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(pages.len());
-        for index in pages {
-            let lo = self.offset_start + index as usize * page;
-            let hi = lo + page;
-            let (lo, hi) = (lo as u32, hi as u32);
-            // Coalesce adjacent pages so the byte comparison sees one span
-            // rather than a run of 16 KiB pieces.
-            match ranges.last_mut() {
-                Some((_, end)) if *end == lo => *end = hi,
-                _ => ranges.push((lo, hi)),
-            }
+
+        // The reported set is the union of the faulted pages and the hot pages.
+        // EVERY hot page is in it: a hot page is writable, so it may have been
+        // written this window without faulting, and the byte comparison must
+        // still see every writable page.
+        let mut all_pages = pages;
+        if !hot.hot_pages.is_empty() {
+            all_pages.extend_from_slice(&hot.hot_pages);
+            all_pages.sort_unstable();
+            all_pages.dedup();
         }
-        Dirty::Pages(ranges)
+
+        // Periodic re-arm: after HOT_REARM_INTERVAL boundaries a transient
+        // burst that briefly looked hot goes back to `PROT_READ`. The pages
+        // re-protected here are ALREADY in `all_pages` for the boundary that is
+        // closing, because they were writable during the window that just ended.
+        if hot.needs_rearm() {
+            for &index in &hot.hot_pages {
+                let page_base = self.base + index as usize * page;
+                // SAFETY: a page inside our own mapping.
+                let ok = unsafe {
+                    timed_mprotect(&syscalls::REPROTECT, page_base as *mut u8, page, PROT_READ)
+                } == 0;
+                if !ok {
+                    hot.reset();
+                    poison();
+                    return Dirty::Unknown;
+                }
+            }
+            hot.reset();
+        }
+
+        Dirty::Pages(coalesce_pages(&all_pages))
     }
 
     /// Unprotect unconditionally and stop recording, discarding the dirty set.
@@ -1033,17 +1365,27 @@ impl Barrier {
         if !self.usable() {
             return;
         }
+        // Drop the hot set before the region becomes ordinary memory: a promoted
+        // page is writable, and after this call every page is, so the promotion
+        // state no longer describes anything.
+        self.hot.borrow_mut().reset();
         STATE.armed.store(false, Ordering::SeqCst);
         STATE.dirty_len.store(0, Ordering::Relaxed);
-        // SAFETY: our own page-aligned mapping.
-        let ok = unsafe {
-            timed_mprotect(
-                &syscalls::DISARM,
-                self.start as *mut u8,
-                self.end - self.start,
-                PROT_READ | PROT_WRITE,
-            )
-        } == 0;
+        let mut ok = true;
+        for &(start, end) in &self.spans {
+            // SAFETY: our own page-aligned mapping.
+            let res = unsafe {
+                timed_mprotect(
+                    &syscalls::DISARM,
+                    start as *mut u8,
+                    end - start,
+                    PROT_READ | PROT_WRITE,
+                )
+            };
+            if res != 0 {
+                ok = false;
+            }
+        }
         if !ok {
             STATE.poisoned.store(true, Ordering::Relaxed);
         }
@@ -1067,13 +1409,17 @@ impl Barrier {
 /// Best-effort by construction: if the `mprotect` fails there is nothing left
 /// to escalate to, and the flags are already latched.
 pub fn poison() {
-    let start = STATE.protected_start.load(Ordering::Relaxed);
-    let end = STATE.protected_end.load(Ordering::Relaxed);
     STATE.poisoned.store(true, Ordering::Relaxed);
     STATE.armed.store(false, Ordering::SeqCst);
-    if start != 0 && end > start {
-        // SAFETY: the span the barrier recorded, inside our own mapping.
-        unsafe { mprotect(start as *mut u8, end - start, PROT_READ | PROT_WRITE) };
+    // bounded-n: at most MAX_PROTECTED_SPANS (16) disjoint spans.
+    let span_count = STATE.span_count.load(Ordering::Acquire).min(MAX_PROTECTED_SPANS);
+    for i in 0..span_count {
+        let start = STATE.span_starts[i].load(Ordering::Relaxed);
+        let end = STATE.span_ends[i].load(Ordering::Relaxed);
+        if start != 0 && end > start {
+            // SAFETY: the span the barrier recorded, inside our own mapping.
+            unsafe { mprotect(start as *mut u8, end - start, PROT_READ | PROT_WRITE) };
+        }
     }
 }
 
@@ -1117,19 +1463,20 @@ pub mod guard {
         if !requested() {
             return;
         }
-        let (Some(first), Some(last)) = (watched.first(), watched.last()) else {
+        if watched.is_empty() {
             return;
-        };
+        }
         BARRIER.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot.is_some() {
                 return;
             }
-            // Protect the whole span from the first watched byte to the last.
-            // Watched ranges are ascending and, on the routes that matter, a
-            // single contiguous bank; covering any gap between them only adds
-            // spurious faults, which cost a re-arm and never a missed write.
-            *slot = Some(Barrier::new(base, allocation_len, first.0, last.1));
+            // Protect each watched range on its own page-aligned bounds. The
+            // gap pages between disjoint watched ranges stay writable and never
+            // fault -- covering them only added spurious faults (the World Tour
+            // storm this replaced), which cost a re-arm and never a missed
+            // write either way.
+            *slot = Some(Barrier::new_ranges(base, allocation_len, watched));
         });
     }
 
@@ -1351,6 +1698,7 @@ pub mod guard {
         static FELL_BACK: AtomicU64 = AtomicU64::new(0);
         static DIRTY_PAGES: AtomicU64 = AtomicU64::new(0);
         static CLEAN_BOUNDARIES: AtomicU64 = AtomicU64::new(0);
+        static HOT_PROMOTIONS: AtomicU64 = AtomicU64::new(0);
 
         pub fn enabled() -> bool {
             static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1371,6 +1719,16 @@ pub mod guard {
                 DIRTY_PAGES.load(Ordering::Relaxed),
                 CLEAN_BOUNDARIES.load(Ordering::Relaxed),
             )
+        }
+
+        /// Record one hot-page promotion. Gated on the census like [`note`]:
+        /// the counter is only ever observed through the exit line, which the
+        /// same gate prints.
+        pub fn note_hot_promotion() {
+            if !enabled() {
+                return;
+            }
+            HOT_PROMOTIONS.fetch_add(1, Ordering::Relaxed);
         }
 
         /// Record the outcome of one boundary's ask.
@@ -1412,6 +1770,7 @@ pub mod guard {
                 let total = served + fell_back;
                 let pages = DIRTY_PAGES.load(Ordering::Relaxed);
                 let clean = CLEAN_BOUNDARIES.load(Ordering::Relaxed);
+                let hot_promotions = HOT_PROMOTIONS.load(Ordering::Relaxed);
                 let share = |n: u64| {
                     if total == 0 {
                         0.0
@@ -1427,7 +1786,8 @@ pub mod guard {
                 println!(
                     "[mprotect-barrier] boundaries={total} served={served} ({:.2}%) \
                      fell_back={fell_back} ({:.2}%) clean={clean} ({:.2}%) \
-                     mean_dirty_pages_per_served={mean:.4}",
+                     mean_dirty_pages_per_served={mean:.4} \
+                     hot_promotions={hot_promotions}",
                     share(served),
                     share(fell_back),
                     share(clean),
@@ -1665,5 +2025,287 @@ mod tests {
             matches!(barrier.take_dirty(), Dirty::AlreadyDisarmed),
             "force_disarm must leave the barrier disarmed"
         );
+    }
+
+    /// Disjoint watched ranges keep their gaps unprotected.
+    ///
+    /// The fault-storm fix in pure form: collapsing the ranges into one
+    /// bounding span protected mutable RAM in the gaps, and every write there
+    /// faulted. This pins the normalization -- sorted, coalesced, page-aligned,
+    /// capped -- without a barrier or an environment variable, so it runs
+    /// unconditionally.
+    #[test]
+    fn coalesce_watched_spans_keeps_disjoint_gaps_unprotected() {
+        let page = 4096;
+        // Two ranges that stay disjoint after alignment: the gap [0x2000,
+        // 0x8000) is left writable.
+        let watched = [(0x1000u32, 0x2000u32), (0x8000, 0x9000)];
+        let spans = normalize_watched_spans(page, 0x10000, &watched).expect("valid");
+        assert_eq!(spans, vec![(0x1000, 0x2000), (0x8000, 0x9000)]);
+
+        // Ranges that align into the same page coalesce.
+        let watched = [(0x0000u32, 0x1000u32), (0x1000, 0x2000)];
+        let spans = normalize_watched_spans(page, 0x10000, &watched).expect("valid");
+        assert_eq!(spans, vec![(0x0000, 0x2000)]);
+
+        // Unsorted input is sorted.
+        let watched = [(0x8000u32, 0x9000u32), (0x1000, 0x2000)];
+        let spans = normalize_watched_spans(page, 0x10000, &watched).expect("valid");
+        assert_eq!(spans, vec![(0x1000, 0x2000), (0x8000, 0x9000)]);
+
+        // A partial-page range is widened outward to whole pages.
+        let watched = [(0x0800u32, 0x1800u32)];
+        let spans = normalize_watched_spans(page, 0x10000, &watched).expect("valid");
+        assert_eq!(spans, vec![(0x0000, 0x2000)]);
+
+        // More than MAX_PROTECTED_SPANS disjoint spans coalesce to the bounding
+        // span rather than failing: 20 one-page spans at an 8 KiB stride.
+        let watched: Vec<(u32, u32)> = (0..20u32)
+            .map(|i| (i * 0x2000, i * 0x2000 + 0x1000))
+            .collect();
+        let spans = normalize_watched_spans(page, 0x40000, &watched).expect("valid");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0], (0x0000, 0x27000));
+
+        // Invalid shapes are refused: reversed, past the allocation, empty.
+        assert!(normalize_watched_spans(page, 0x10000, &[(0x2000, 0x1000)]).is_none());
+        assert!(normalize_watched_spans(page, 0x10000, &[(0x8000, 0x18000)]).is_none());
+        assert!(normalize_watched_spans(page, 0x10000, &[]).is_none());
+    }
+
+    /// The hot-page tracker promotes at the threshold, caps at `MAX_HOT_PAGES`,
+    /// and resets on re-arm.
+    ///
+    /// Pure unit test of the tracker's API -- no barrier, no environment
+    /// variable, runs unconditionally. Each page's faults are held inside one
+    /// counting window by pinning `window_boundaries`, so the window reset
+    /// cadence does not decide the outcome being pinned here.
+    #[test]
+    fn hot_page_tracker_promotes_at_threshold_caps_at_max_and_resets_on_rearm() {
+        let page = 3u64;
+        let mut tracker = HotPageTracker::default();
+
+        // `HOT_FAULT_THRESHOLD - 1` faults: below the threshold, not promoted.
+        for _ in 0..(HOT_FAULT_THRESHOLD - 1) {
+            tracker.note_boundary();
+            assert!(!tracker.note_fault(page));
+        }
+        // The fault that reaches the threshold promotes and restarts the
+        // re-arm window.
+        tracker.note_boundary();
+        assert!(tracker.note_fault(page));
+        assert!(tracker.hot_pages.contains(&page));
+        assert_eq!(tracker.boundaries_since_rearm, 0);
+
+        // A page already in the hot set is never re-promoted.
+        tracker.window_boundaries = 0;
+        tracker.note_boundary();
+        assert!(!tracker.note_fault(page));
+
+        // Promote `MAX_HOT_PAGES - 1` more pages, filling the set.
+        for extra in 0..(MAX_HOT_PAGES as u64 - 1) {
+            tracker.window_boundaries = 0;
+            for _ in 0..HOT_FAULT_THRESHOLD {
+                tracker.note_boundary();
+                tracker.note_fault(extra + 100);
+            }
+        }
+        assert_eq!(tracker.hot_pages.len(), MAX_HOT_PAGES);
+
+        // A further page reaches the threshold but the set is full: refused.
+        tracker.window_boundaries = 0;
+        for _ in 0..HOT_FAULT_THRESHOLD {
+            tracker.note_boundary();
+            tracker.note_fault(500);
+        }
+        assert_eq!(tracker.hot_pages.len(), MAX_HOT_PAGES);
+        assert!(!tracker.hot_pages.contains(&500));
+
+        // Re-arm is due after `HOT_REARM_INTERVAL` boundaries over a non-empty
+        // hot set, and `reset` clears everything.
+        tracker.boundaries_since_rearm = HOT_REARM_INTERVAL - 1;
+        tracker.note_boundary();
+        assert!(tracker.needs_rearm());
+        tracker.reset();
+        assert!(tracker.hot_pages.is_empty());
+        assert!(!tracker.needs_rearm());
+    }
+
+    /// Disjoint watched spans leave the gap page writable and unreported.
+    ///
+    /// The live counterpart to the fault-storm fix: a write to a gap page
+    /// between two watched spans must not fault (so it is not recorded) and
+    /// must not appear in the reported set, while a write to a watched page
+    /// must be reported.
+    #[test]
+    fn disjoint_spans_leave_gap_page_writable_and_unreported() {
+        if !requested() {
+            return;
+        }
+        let page = page_size();
+        let mut rdram = PageAlignedRdram::new(page * 8).expect("mmap");
+        let base = rdram.as_ptr();
+        // Watch pages 0-1 and 3-4; page 2 is the gap.
+        let watched = [
+            (0u32, (page * 2) as u32),
+            ((page * 3) as u32, (page * 5) as u32),
+        ];
+        let barrier = Barrier::new_ranges(base, rdram.len(), &watched);
+        if !barrier.usable() {
+            return;
+        }
+        barrier.arm();
+
+        // A write to the gap page is not reported: it never faulted, because
+        // the gap is deliberately unprotected. Had the page been protected,
+        // the fault would have been recorded and reported.
+        rdram[page * 2 + 5] = 0xa5;
+        let Dirty::Pages(ranges) = barrier.take_dirty() else {
+            panic!("barrier returned Unknown for a gap-only write");
+        };
+        assert!(
+            ranges.is_empty(),
+            "a gap write must not fault or be reported: {ranges:?}"
+        );
+        assert_eq!(rdram[page * 2 + 5], 0xa5);
+
+        // A write to the first watched span is reported.
+        rdram[5] = 0x5a;
+        let Dirty::Pages(ranges) = barrier.take_dirty() else {
+            panic!("barrier returned Unknown for a watched write");
+        };
+        assert_eq!(ranges, vec![(0u32, page as u32)]);
+        assert_eq!(rdram[5], 0x5a);
+
+        // A write to the second watched span is reported.
+        rdram[page * 3 + 1] = 0xc3;
+        let Dirty::Pages(ranges) = barrier.take_dirty() else {
+            panic!("barrier returned Unknown for a second-span write");
+        };
+        assert_eq!(ranges, vec![((page * 3) as u32, (page * 4) as u32)]);
+        assert_eq!(rdram[page * 3 + 1], 0xc3);
+    }
+
+    /// A hot page is promoted, stops faulting, stays reported, and re-arms.
+    ///
+    /// The live counterpart to the hot-page promotion: a page that faults in
+    /// most boundaries is promoted to writable so it stops faulting, but
+    /// `take_dirty` keeps reporting it at EVERY boundary -- including a
+    /// write-free one -- so the compared set never shrinks below the writable
+    /// set. After `HOT_REARM_INTERVAL` boundaries the page goes back to
+    /// `PROT_READ` and faults again.
+    #[test]
+    fn hot_page_promotes_eliminates_faults_stays_reported_and_rearms_after_interval() {
+        if !requested() {
+            return;
+        }
+        let page = page_size();
+        let mut rdram = PageAlignedRdram::new(page * 8).expect("mmap");
+        let base = rdram.as_ptr();
+        let barrier = Barrier::new_ranges(base, rdram.len(), &[(0, (page * 8) as u32)]);
+        if !barrier.usable() {
+            return;
+        }
+        barrier.arm();
+
+        let hot_index = 3u64;
+        let hot_lo = (hot_index as usize * page) as u32;
+        let hot_hi = ((hot_index + 1) as usize * page) as u32;
+        let hot_range = vec![(hot_lo, hot_hi)];
+
+        // Phase 1: drive page 3 to the promotion threshold. Each boundary
+        // writes the page (it faults) and `take_dirty` reports it.
+        for boundary in 1..=HOT_FAULT_THRESHOLD as u32 {
+            rdram[hot_lo as usize + 1] = boundary as u8;
+            let Dirty::Pages(ranges) = barrier.take_dirty() else {
+                panic!("barrier returned Unknown during the promotion phase");
+            };
+            assert_eq!(ranges, hot_range);
+            barrier.arm();
+        }
+        assert!(
+            barrier.hot.borrow().hot_pages.contains(&hot_index),
+            "page must be promoted after {HOT_FAULT_THRESHOLD} faults"
+        );
+
+        // Phase 2: a write-free boundary must STILL report the promoted page
+        // (it is writable, so it may have been written without faulting), and
+        // no new FAULT or REPROTECT syscall may be issued for it.
+        let faults_before = syscalls::FAULT.calls.load(Ordering::Relaxed);
+        let reprots_before = syscalls::REPROTECT.calls.load(Ordering::Relaxed);
+        let Dirty::Pages(ranges) = barrier.take_dirty() else {
+            panic!("barrier returned Unknown for a write-free boundary");
+        };
+        assert_eq!(
+            ranges, hot_range,
+            "a promoted page must be reported even on a write-free boundary"
+        );
+        barrier.arm();
+        assert_eq!(
+            syscalls::FAULT.calls.load(Ordering::Relaxed),
+            faults_before,
+            "a promoted page must not fault"
+        );
+        assert_eq!(
+            syscalls::REPROTECT.calls.load(Ordering::Relaxed),
+            reprots_before,
+            "a promoted page must not be re-protected"
+        );
+
+        // The promoted page is writable: a write lands without faulting and is
+        // still reported at the next boundary.
+        rdram[hot_lo as usize + 2] = 0x99;
+        let Dirty::Pages(ranges) = barrier.take_dirty() else {
+            panic!("barrier returned Unknown for a hot-page write");
+        };
+        assert_eq!(ranges, hot_range);
+        assert_eq!(rdram[hot_lo as usize + 2], 0x99);
+        assert_eq!(
+            syscalls::FAULT.calls.load(Ordering::Relaxed),
+            faults_before,
+            "writing a promoted hot page must take zero faults"
+        );
+        assert_eq!(
+            syscalls::REPROTECT.calls.load(Ordering::Relaxed),
+            reprots_before,
+            "writing a promoted hot page must take zero re-protects"
+        );
+        barrier.arm();
+
+        // Phase 3: after `HOT_REARM_INTERVAL` boundaries the hot set is
+        // re-armed: the page goes back to `PROT_READ` and faults on the next
+        // write. Run boundaries until the reported set goes empty -- the
+        // boundary right after the re-arm -- which proves the re-arm happened.
+        let mut rearm_seen = false;
+        for _ in 0..(HOT_REARM_INTERVAL + 16) {
+            let Dirty::Pages(ranges) = barrier.take_dirty() else {
+                panic!("barrier returned Unknown during the re-arm phase");
+            };
+            if ranges.is_empty() {
+                rearm_seen = true;
+                break;
+            }
+            assert_eq!(ranges, hot_range);
+            barrier.arm();
+        }
+        assert!(
+            rearm_seen,
+            "the hot set must be re-armed after {HOT_REARM_INTERVAL} boundaries"
+        );
+        assert!(
+            barrier.hot.borrow().hot_pages.is_empty(),
+            "the hot set must be cleared by the re-arm"
+        );
+
+        // The page is protected again: a write faults and is reported.
+        rdram[hot_lo as usize + 3] = 0x42;
+        let Dirty::Pages(ranges) = barrier.take_dirty() else {
+            panic!("barrier returned Unknown for a post-re-arm write");
+        };
+        assert_eq!(
+            ranges, hot_range,
+            "a re-armed page must fault and be reported again"
+        );
+        assert_eq!(rdram[hot_lo as usize + 3], 0x42);
     }
 }
