@@ -2205,26 +2205,51 @@ fn with_legacy_recomp_context<R>(ctx: &mut RecompContext, f: impl FnOnce() -> R)
 /// single `with_active_yielder` call (inside the coroutine body) already
 /// handles correctly by itself.
 fn with_rearmed_context<R>(thread_id: ThreadId, f: impl FnOnce() -> R) -> R {
+    struct RestoreContext {
+        yielder: Option<*const Yielder<Resume, Yield>>,
+        id: Option<ThreadId>,
+        rdram: *mut u8,
+        legacy_context: Option<*mut RecompContext>,
+    }
+
+    impl Drop for RestoreContext {
+        fn drop(&mut self) {
+            ACTIVE_YIELDER.with(|cell| cell.set(self.yielder));
+            ACTIVE_THREAD_ID.with(|cell| cell.set(self.id));
+            ACTIVE_RDRAM.with(|cell| cell.set(self.rdram));
+            ACTIVE_LEGACY_RECOMP_CONTEXT.with(|cell| cell.set(self.legacy_context));
+        }
+    }
+
+    // Exact interleaving closed here: on a thread's first resume `THREAD_CONTEXTS`
+    // has no entry yet; its body enters `with_active_yielder`, installs
+    // `ACTIVE_YIELDER`/`ACTIVE_THREAD_ID`/`ACTIVE_RDRAM`, and suspends before
+    // `with_active_yielder`'s epilogue runs. Always bracketing the resume with
+    // `RestoreContext` ensures none of those thread-locals leak into host context
+    // after suspension (which previously caused `simulation_state_digest()` to
+    // fail with `UncommittedBoundary` on any booted coroutine).
     let registered = THREAD_CONTEXTS.with(|cell| cell.borrow().get(&thread_id).copied());
-    let Some(registered) = registered else {
-        return f();
+    let _restore = match registered {
+        Some(registered) => RestoreContext {
+            yielder: ACTIVE_YIELDER.with(|cell| cell.replace(Some(registered.yielder))),
+            id: ACTIVE_THREAD_ID.with(|cell| cell.replace(Some(thread_id))),
+            rdram: ACTIVE_RDRAM.with(|cell| cell.replace(registered.rdram)),
+            legacy_context: ACTIVE_LEGACY_RECOMP_CONTEXT
+                .with(|cell| cell.replace(registered.legacy_recomp_context)),
+        },
+        None => RestoreContext {
+            yielder: ACTIVE_YIELDER.with(|cell| cell.replace(None)),
+            id: ACTIVE_THREAD_ID.with(|cell| cell.replace(None)),
+            rdram: ACTIVE_RDRAM.with(|cell| cell.replace(std::ptr::null_mut())),
+            legacy_context: ACTIVE_LEGACY_RECOMP_CONTEXT.with(|cell| cell.replace(None)),
+        },
     };
-    let previous_yielder = ACTIVE_YIELDER.with(|cell| cell.replace(Some(registered.yielder)));
-    let previous_id = ACTIVE_THREAD_ID.with(|cell| cell.replace(Some(thread_id)));
-    let previous_rdram = ACTIVE_RDRAM.with(|cell| cell.replace(registered.rdram));
-    let previous_legacy_context =
-        ACTIVE_LEGACY_RECOMP_CONTEXT.with(|cell| cell.replace(registered.legacy_recomp_context));
     // Fresh back-edge stall budget for this scheduling slice: the forced-
     // checkpoint threshold (`fn64_c_backedge`) bounds a spin *within one
     // resume*, so it must start from zero on every resume, not accumulate
     // across a thread's whole lifetime.
     reset_backedge_budget();
-    let result = f();
-    ACTIVE_YIELDER.with(|cell| cell.set(previous_yielder));
-    ACTIVE_THREAD_ID.with(|cell| cell.set(previous_id));
-    ACTIVE_RDRAM.with(|cell| cell.set(previous_rdram));
-    ACTIVE_LEGACY_RECOMP_CONTEXT.with(|cell| cell.set(previous_legacy_context));
-    result
+    f()
 }
 
 /// Sample one retained HostKernel-owned RCP occurrence at a legacy-C

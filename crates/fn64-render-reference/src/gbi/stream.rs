@@ -22,6 +22,7 @@ pub(super) fn decode_stream(
         dl_addr,
         state,
         false,
+        None,
         rsp_memory,
         ucode_catalog,
         family,
@@ -235,6 +236,7 @@ pub(super) fn decode_stream_impl(
     dl_addr: u32,
     state: &mut DecodeState,
     raw_rdp: bool,
+    raw_rdp_end: Option<usize>,
     mut rsp_memory: Option<&mut fn64_runtime::RspMemory>,
     ucode_catalog: Option<&F3dex2UcodeCatalog>,
     family: &mut GeometryWireFamily,
@@ -247,6 +249,15 @@ pub(super) fn decode_stream_impl(
     let mut pc = resolve_addr(&state.segments, dl_addr);
 
     loop {
+        if let Some(end) = raw_rdp_end {
+            if pc >= end {
+                assert_eq!(
+                    pc, end,
+                    "raw RDP command stream overran end boundary {end:#010x} (landed at {pc:#010x})"
+                );
+                return;
+            }
+        }
         let command_end = pc.checked_add(8).unwrap_or_else(|| {
             panic!(
                 "{} display-list PC {pc:#010x} overflows the host address space",

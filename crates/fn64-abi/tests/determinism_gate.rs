@@ -1,0 +1,958 @@
+//! Stage 4b content-free synthetic CI guest and dual-run determinism gate.
+//!
+//! Boots a real content-free synthetic N64 guest thread via `fn64_abi::boot_thread0`
+//! executing genuine `libultra` ABI shims (`osInitialize`, `osCreateMesgQueue`,
+//! `osSetEventMesg`, `osViSetMode`, `osAiSetFrequency`, `osContInit`,
+//! `osContStartReadData`, `osContGetReadData`, `osAiSetNextBuffer`,
+//! `osViSwapBuffer`, `osRecvMesg(OS_MESG_BLOCK)`) and raw DPC MMIO fills.
+//!
+//! Proves that varying presentation-only configuration — render backend
+//! (`ReferenceBackend` vs `WgpuBackend` raw-DPC coordinator), presentation
+//! resolution scale (1× / 2× / 4× / 8×) and sprite/compose filters, host audio
+//! backend & `AudioPresentationControls` (volume, mute, limiter), host wall-clock
+//! jitter, `ControllerInputWait` retries, reordered `InputIngress` delivery, and
+//! unused live pad noise — leaves `fn64_abi::simulation_state_digest()`
+//! byte-identical at every committed frame and at session end.
+//!
+//! Negative controls verify that a 1-bit authoritative input flip or a
+//! `Simulation`-scoped setting change (a guest projection parameter write)
+//! diverges `SimulationStateDigest` at the exact poll where it takes effect.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use fn64_abi::{
+    advance_virtual_time, boot_thread0, clear_raw_dpc_session, configure_tv_type,
+    fn64_c_mmio_write_w, last_committed_controller_poll, next_device_deadline,
+    osAiSetFrequency_recomp, osAiSetNextBuffer_recomp, osContGetReadData_recomp, osContInit_recomp,
+    osContStartReadData_recomp, osCreateMesgQueue_recomp, osInitialize_recomp, osRecvMesg_recomp,
+    osSetEventMesg_recomp, osViSetMode_recomp, osViSwapBuffer_recomp, run_one_step,
+    set_audio_backend, set_controller_port_state, set_controller_state, set_raw_dpc_session,
+    set_render_backend, sim_time, simulation_state_digest, AuthoritativeControllerInput,
+    RecompContext, SimulationStateDigest,
+};
+use fn64_audio::{
+    AudioBackend, AudioConfig, AudioError, AudioPresentationControls, GuestPcm16,
+    GuestSampleRateHz, HostFrameCount,
+};
+use fn64_render::{RenderBackend, RenderConfig};
+use fn64_render_reference::ReferenceBackend;
+use fn64_render_wgpu::{
+    PresentationComposeMode, PresentationGeometryScale, PresentationSpriteFilter, WgpuBackend,
+};
+use fn64_runtime::{
+    bounded_input_loopback, rdram::DEFAULT_RDRAM_SIZE, ContInput, ControllerInputSource,
+    ControllerPollOrdinal, ControllerPort, ControllerPortSet, InputBundle, InputPollRequest,
+    InputRecording, InputSourceError, NetplaySessionId, PortState, RdramAddr, RdramView,
+    RdramViewMut, RecordingInputSource, ReplayInputSource, TvType,
+};
+
+// Public libultra OS_EVENT_* numbers (ultra64.h).
+const OS_EVENT_SI: u32 = 5;
+const OS_EVENT_AI: u32 = 6;
+const OS_EVENT_VI: u32 = fn64_runtime::executor::OS_EVENT_VI;
+const OS_EVENT_DP: u32 = 9;
+const OS_MESG_BLOCK: u64 = 1;
+
+const SESSION: NetplaySessionId = NetplaySessionId::from_bytes([
+    0x46, 0x4E, 0x36, 0x34, 0x44, 0x45, 0x54, 0x47, 0x41, 0x54, 0x45, 0x56, 0x31, 0x00, 0x00, 0x01,
+]);
+
+const POLL_COUNT: u64 = 8;
+
+// Layout inside 8 MiB physical RDRAM (all 8-byte / 16-byte aligned, disjoint).
+const SI_QUEUE_ADDR: u32 = 0x0000_1000;
+const SI_BUF_ADDR: u32 = 0x0000_1100;
+const DP_QUEUE_ADDR: u32 = 0x0000_1200;
+const DP_BUF_ADDR: u32 = 0x0000_1300;
+const VI_QUEUE_ADDR: u32 = 0x0000_1400;
+const VI_BUF_ADDR: u32 = 0x0000_1500;
+const AI_QUEUE_ADDR: u32 = 0x0000_1600;
+const AI_BUF_ADDR: u32 = 0x0000_1700;
+const CONT_STATUS_ADDR: u32 = 0x0000_1800;
+const CONT_BITPATTERN_ADDR: u32 = 0x0000_1880;
+const CONT_PAD_ADDR: u32 = 0x0000_1900;
+const VI_MODE_ADDR: u32 = 0x0000_1A00;
+const SIM_STATE_ADDR: u32 = 0x0000_2000;
+const PROJECTION_ASPECT_ADDR: u32 = 0x0000_2040;
+const DPC_CMD_ADDR: u32 = 0x0000_4000;
+const AUDIO_PCM_ADDR: u32 = 0x0000_8000;
+const AUDIO_PCM_BYTES: u32 = 256; // 64 stereo i16 frames, 8-byte aligned
+
+// Color image: 32×16 RGBA16 (1024 bytes) — admitted by both ReferenceBackend
+// and WgpuBackend raw-DPC fills without requiring a GPU device.
+const FB_WIDTH: u32 = 32;
+const FB_HEIGHT: u32 = 16;
+const FB_ADDR_A: u32 = 0x0010_0000;
+const FB_ADDR_B: u32 = 0x0010_4000;
+
+// Raw RDP opcodes (64-bit big-endian command words).
+const RDP_SET_OTHER_MODE: u8 = 0x2F;
+const RDP_SET_FILL_COLOR: u8 = 0x37;
+const RDP_FILL_RECTANGLE: u8 = 0x36;
+const RDP_SET_COLOR_IMAGE: u8 = 0x3F;
+const RDP_FULL_SYNC: u8 = 0x29;
+
+// Raw DPC MMIO registers (KSEG1).
+const DPC_START_REG: u64 = 0xA410_0000;
+const DPC_END_REG: u64 = 0xA410_0004;
+
+thread_local! {
+    /// Per-thread `Simulation`-scoped override for the negative-control test.
+    static SIM_WIDESCREEN_FROM_POLL: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Per-thread count of frames completed by the synthetic guest coroutine.
+    static GUEST_FRAMES_DONE: Cell<u64> = const { Cell::new(0) };
+}
+
+fn session_ports() -> ControllerPortSet {
+    ControllerPortSet::from_ports([
+        ControllerPort::PORT_1,
+        ControllerPort::PORT_2,
+        ControllerPort::PORT_3,
+    ])
+}
+
+fn kseg0(offset: u32) -> u64 {
+    0x8000_0000 | u64::from(offset)
+}
+
+fn ctx_zeroed() -> RecompContext {
+    // SAFETY: RecompContext is a plain repr(C) register struct where all-zero
+    // bits represent zeroed GPRs/FPRs and null f_odd.
+    unsafe { std::mem::zeroed() }
+}
+
+fn scripted_input(poll: u64, port: ControllerPort) -> ContInput {
+    let lane = port.wire_index();
+    ContInput {
+        button: (((poll as u16) + 1) << 3) ^ (u16::from(lane) << 11) ^ 0x8001,
+        stick_x: ((poll as i8).wrapping_mul(17)).wrapping_add((lane as i8) * 11),
+        stick_y: ((poll as i8).wrapping_mul(-9)).wrapping_sub((lane as i8) * 7),
+    }
+}
+
+fn scripted_bundle(poll: u64) -> InputBundle {
+    InputBundle::try_new(
+        SESSION,
+        ControllerPollOrdinal::new(poll),
+        session_ports()
+            .iter()
+            .map(|port| (port, scripted_input(poll, port))),
+    )
+    .expect("non-empty unique port set")
+}
+
+/// Shared wrapper so baseline runs can recover their `RecordingInputSource`
+/// after the `AuthoritativeControllerInput` guard drops.
+struct SharedSource<S>(Rc<RefCell<S>>);
+
+impl<S: ControllerInputSource> ControllerInputSource for SharedSource<S> {
+    fn take_for_poll(
+        &mut self,
+        request: InputPollRequest,
+    ) -> Result<InputBundle, InputSourceError> {
+        self.0.borrow_mut().take_for_poll(request)
+    }
+}
+
+/// Silent audio backend that accepts buffers without processing.
+struct NullAudioBackend;
+
+impl AudioBackend for NullAudioBackend {
+    fn create(&mut self, _cfg: &AudioConfig) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    fn queue_samples(&mut self, _pcm: GuestPcm16<'_>) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    fn frames_remaining(&self) -> Result<HostFrameCount, AudioError> {
+        Ok(HostFrameCount::new(0))
+    }
+
+    fn set_frequency(&mut self, _hz: GuestSampleRateHz) {}
+}
+
+/// Audio backend that runs every queued DMA buffer through
+/// `AudioPresentationControls` (volume, mute, soft peak limiter) and tracks
+/// received frames to prove host audio presentation runs without touching guest
+/// simulation state.
+struct PresentingAudioBackend {
+    controls: AudioPresentationControls,
+    samples_processed: Arc<AtomicU64>,
+}
+
+impl AudioBackend for PresentingAudioBackend {
+    fn create(&mut self, _cfg: &AudioConfig) -> Result<(), AudioError> {
+        Ok(())
+    }
+
+    fn queue_samples(&mut self, pcm: GuestPcm16<'_>) -> Result<(), AudioError> {
+        let mut float_buf: Vec<f32> = pcm
+            .samples()
+            .iter()
+            .map(|&s| f32::from(s) / 32768.0)
+            .collect();
+        self.controls.process_buffer_in_place(&mut float_buf);
+        self.samples_processed
+            .fetch_add(float_buf.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn frames_remaining(&self) -> Result<HostFrameCount, AudioError> {
+        Ok(HostFrameCount::new(0))
+    }
+
+    fn set_frequency(&mut self, _hz: GuestSampleRateHz) {}
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RendererVariant {
+    Reference,
+    Wgpu {
+        scale: Option<PresentationGeometryScale>,
+        compose: PresentationComposeMode,
+        sprite_filter: PresentationSpriteFilter,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AudioVariant {
+    Null,
+    Presenting {
+        volume: f32,
+        muted: bool,
+        limiter: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct RunProfile {
+    label: &'static str,
+    renderer: RendererVariant,
+    audio: AudioVariant,
+    host_jitter_ms: u64,
+    inject_waits_and_reorder: bool,
+    live_pad_noise: bool,
+    /// Optional `Simulation`-scoped override: writes a different projection
+    /// aspect float at `PROJECTION_ASPECT_ADDR` starting at this poll.
+    widescreen_sim_override_from_poll: Option<u64>,
+}
+
+#[derive(Debug)]
+struct RunOutcome {
+    per_poll_digests: Vec<SimulationStateDigest>,
+    final_digest: SimulationStateDigest,
+    fb_nonzero_bytes: usize,
+    waits_observed: u32,
+    audio_samples_processed: u64,
+}
+
+fn rdp_word(opcode: u8, payload: u32) -> u32 {
+    (u32::from(opcode) << 24) | payload
+}
+
+fn build_fill_dpc_stream(target_addr: u32, fill_color: u32) -> Vec<u32> {
+    let mut words = Vec::with_capacity(10);
+    // SetOtherMode: cycle_type = 3 (Fill) at bits 53:52 (bit 20 of w0).
+    words.extend([rdp_word(RDP_SET_OTHER_MODE, 3 << 20), 0]);
+    // SetColorImage: RGBA (0), 16b (2), width - 1.
+    words.extend([
+        rdp_word(RDP_SET_COLOR_IMAGE, (2 << 19) | (FB_WIDTH - 1)),
+        target_addr,
+    ]);
+    // SetFillColor: packed 2×RGBA5551 pixel word.
+    words.extend([rdp_word(RDP_SET_FILL_COLOR, 0), fill_color]);
+    // FillRectangle covering the entire target (10.2 fixed point).
+    let lrx = (FB_WIDTH - 1) << 2;
+    let lry = (FB_HEIGHT - 1) << 2;
+    words.extend([rdp_word(RDP_FILL_RECTANGLE, (lrx << 12) | lry), 0]);
+    // FullSync so DP interrupt fires at deterministic retirement.
+    words.extend([rdp_word(RDP_FULL_SYNC, 0), 0]);
+    words
+}
+
+unsafe fn write_dpc_words(rdram: *mut u8, addr: u32, words: &[u32]) -> u32 {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let dst = std::slice::from_raw_parts_mut(rdram.add(addr as usize), bytes.len());
+    dst.copy_from_slice(&bytes);
+    addr + bytes.len() as u32
+}
+
+unsafe fn write_vi_mode_ntsc_lan1(rdram: *mut u8) {
+    let slice = std::slice::from_raw_parts_mut(rdram, DEFAULT_RDRAM_SIZE);
+    let mut view = RdramViewMut::from_storage(slice);
+    let words: [(u32, u32); 15] = [
+        (0x00, 2),
+        (0x04, 0x0000_320E),
+        (0x08, FB_WIDTH),
+        (0x0C, 0x03E5_2239),
+        (0x10, 0x0000_020D),
+        (0x14, 0x0000_0C15),
+        (0x18, 0x0C15_0C15),
+        (0x1C, 0x006C_02EC),
+        (0x20, 0x0000_0200),
+        (0x24, 0x0000_0000),
+        (0x28, FB_WIDTH * 2),
+        (0x2C, 0x0000_0400),
+        (0x30, 0x0025_01FF),
+        (0x34, 0x000E_0204),
+        (0x38, 0x0000_0200),
+    ];
+    for (off, val) in words {
+        view.write_u32(RdramAddr::from_offset(VI_MODE_ADDR + off), val);
+    }
+}
+
+unsafe fn guest_create_queue(rdram: *mut u8, queue_addr: u32, buf_addr: u32, count: u32) {
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = kseg0(queue_addr);
+    ctx.r5 = kseg0(buf_addr);
+    ctx.r6 = u64::from(count);
+    osCreateMesgQueue_recomp(rdram, &mut ctx);
+}
+
+unsafe fn guest_bind_event(rdram: *mut u8, event: u32, queue_addr: u32, msg: u32) {
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = u64::from(event);
+    ctx.r5 = kseg0(queue_addr);
+    ctx.r6 = u64::from(msg);
+    osSetEventMesg_recomp(rdram, &mut ctx);
+}
+
+unsafe fn guest_recv_blocking(rdram: *mut u8, queue_addr: u32) {
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = kseg0(queue_addr);
+    ctx.r5 = 0;
+    ctx.r6 = OS_MESG_BLOCK;
+    osRecvMesg_recomp(rdram, &mut ctx);
+}
+
+/// Content-free synthetic N64 guest thread booted via `fn64_abi::boot_thread0`.
+///
+/// Exercises real SI controller polls, deterministic RDRAM state mutation, raw
+/// DPC framebuffer fills, AI DMA audio submission, and VI buffer swaps across
+/// `POLL_COUNT` frames.
+unsafe extern "C" fn synthetic_guest_entry(rdram: *mut u8, _ctx: *mut RecompContext) {
+    let mut ctx = ctx_zeroed();
+    osInitialize_recomp(rdram, &mut ctx);
+
+    guest_create_queue(rdram, SI_QUEUE_ADDR, SI_BUF_ADDR, 4);
+    guest_create_queue(rdram, DP_QUEUE_ADDR, DP_BUF_ADDR, 4);
+    guest_create_queue(rdram, VI_QUEUE_ADDR, VI_BUF_ADDR, 4);
+    guest_create_queue(rdram, AI_QUEUE_ADDR, AI_BUF_ADDR, 4);
+    guest_bind_event(rdram, OS_EVENT_SI, SI_QUEUE_ADDR, 0x5100);
+    guest_bind_event(rdram, OS_EVENT_DP, DP_QUEUE_ADDR, 0xD900);
+    guest_bind_event(rdram, OS_EVENT_VI, VI_QUEUE_ADDR, 0x7100);
+    guest_bind_event(rdram, OS_EVENT_AI, AI_QUEUE_ADDR, 0xA100);
+
+    write_vi_mode_ntsc_lan1(rdram);
+    let mut vi_ctx = ctx_zeroed();
+    vi_ctx.r4 = kseg0(VI_MODE_ADDR);
+    osViSetMode_recomp(rdram, &mut vi_ctx);
+
+    let mut ai_freq = ctx_zeroed();
+    ai_freq.r4 = 32_000;
+    osAiSetFrequency_recomp(rdram, &mut ai_freq);
+
+    // osContInit(si_queue, &bitpattern, status) — yields on OS_EVENT_SI.
+    let mut cont_init = ctx_zeroed();
+    cont_init.r4 = kseg0(SI_QUEUE_ADDR);
+    cont_init.r5 = kseg0(CONT_BITPATTERN_ADDR);
+    cont_init.r6 = kseg0(CONT_STATUS_ADDR);
+    osContInit_recomp(rdram, &mut cont_init);
+
+    let widescreen_from = SIM_WIDESCREEN_FROM_POLL.get();
+    let mut state_acc: u32 = 0x1357_9BDF;
+
+    for poll in 0..POLL_COUNT {
+        // 1. Poll controllers through the authoritative SI gate.
+        let mut start_read = ctx_zeroed();
+        start_read.r4 = kseg0(SI_QUEUE_ADDR);
+        osContStartReadData_recomp(rdram, &mut start_read);
+        guest_recv_blocking(rdram, SI_QUEUE_ADDR);
+
+        let mut get_read = ctx_zeroed();
+        get_read.r4 = kseg0(CONT_PAD_ADDR);
+        osContGetReadData_recomp(rdram, &mut get_read);
+
+        // 2. Deterministic simulation state update from polled pads.
+        let read_pad_word = |view: &RdramView<'_>, base: u32| -> u32 {
+            let btn = u32::from(view.read_u16(RdramAddr::from_offset(base)));
+            let sx = u32::from(view.read_u8(RdramAddr::from_offset(base + 2)));
+            let sy = u32::from(view.read_u8(RdramAddr::from_offset(base + 3)));
+            (btn << 16) | (sx << 8) | sy
+        };
+        let (p0_word, p1_word, p2_word) = {
+            let slice = std::slice::from_raw_parts(rdram, DEFAULT_RDRAM_SIZE);
+            let view = RdramView::from_storage(slice);
+            (
+                read_pad_word(&view, CONT_PAD_ADDR),
+                read_pad_word(&view, CONT_PAD_ADDR + 6),
+                read_pad_word(&view, CONT_PAD_ADDR + 12),
+            )
+        };
+        state_acc = state_acc
+            .wrapping_mul(1_664_525)
+            .wrapping_add(p0_word ^ p1_word.rotate_left(7) ^ p2_word.rotate_right(5));
+        let aspect_bits: u32 = match widescreen_from {
+            Some(from) if poll >= from => (16.0f32 / 9.0).to_bits(),
+            _ => (4.0f32 / 3.0).to_bits(),
+        };
+        {
+            let slice = std::slice::from_raw_parts_mut(rdram, DEFAULT_RDRAM_SIZE);
+            let mut view = RdramViewMut::from_storage(slice);
+            view.write_u32(RdramAddr::from_offset(SIM_STATE_ADDR), state_acc);
+            view.write_u32(RdramAddr::from_offset(SIM_STATE_ADDR + 4), poll as u32);
+            view.write_u32(RdramAddr::from_offset(PROJECTION_ASPECT_ADDR), aspect_bits);
+
+            for i in 0..(AUDIO_PCM_BYTES / 4) {
+                let sample_l = ((state_acc.wrapping_add(i * 257)) >> 16) as i16;
+                let sample_r = ((state_acc.wrapping_sub(i * 131)) >> 16) as i16;
+                let packed = (u32::from(sample_l as u16) << 16) | u32::from(sample_r as u16);
+                view.write_u32(RdramAddr::from_offset(AUDIO_PCM_ADDR + i * 4), packed);
+            }
+        }
+
+        // 3. Submit raw-DPC FillRectangle + FullSync into alternating framebuffers.
+        let fb_addr = if poll % 2 == 0 { FB_ADDR_A } else { FB_ADDR_B };
+        let px16 = ((state_acc as u16) | 0x0001) as u32;
+        let fill_color = (px16 << 16) | px16;
+        let dpc_words = build_fill_dpc_stream(fb_addr, fill_color);
+        let dpc_end = write_dpc_words(rdram, DPC_CMD_ADDR, &dpc_words);
+        fn64_c_mmio_write_w(DPC_START_REG, DPC_CMD_ADDR);
+        fn64_c_mmio_write_w(DPC_END_REG, dpc_end);
+        guest_recv_blocking(rdram, DP_QUEUE_ADDR);
+
+        // 4. Submit audio DMA buffer to registered AudioBackend.
+        let mut ai_next = ctx_zeroed();
+        ai_next.r4 = kseg0(AUDIO_PCM_ADDR);
+        ai_next.r5 = u64::from(AUDIO_PCM_BYTES);
+        osAiSetNextBuffer_recomp(rdram, &mut ai_next);
+
+        // 5. Swap VI buffer and wait for the VI retrace boundary.
+        let mut swap = ctx_zeroed();
+        swap.r4 = kseg0(fb_addr);
+        osViSwapBuffer_recomp(rdram, &mut swap);
+
+        GUEST_FRAMES_DONE.set(poll + 1);
+        guest_recv_blocking(rdram, VI_QUEUE_ADDR);
+    }
+}
+
+fn run_synthetic_guest(
+    profile: RunProfile,
+    recording_in: Option<InputRecording>,
+) -> (RunOutcome, Option<InputRecording>) {
+    // Run on a dedicated thread so every run gets pristine `fn64-abi` TLS state.
+    std::thread::spawn(move || {
+        SIM_WIDESCREEN_FROM_POLL.set(profile.widescreen_sim_override_from_poll);
+        GUEST_FRAMES_DONE.set(0);
+
+        let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE];
+        configure_tv_type(TvType::Ntsc);
+
+        // Configure renderer variant.
+        let render_cfg = RenderConfig {
+            width: FB_WIDTH,
+            height: FB_HEIGHT,
+            tv_type: TvType::Ntsc,
+        };
+        match profile.renderer {
+            RendererVariant::Reference => {
+                let mut backend = ReferenceBackend::new();
+                backend
+                    .create(&render_cfg)
+                    .expect("ReferenceBackend::create");
+                set_render_backend(Box::new(backend), rdram.len());
+            }
+            RendererVariant::Wgpu {
+                scale,
+                compose,
+                sprite_filter,
+            } => {
+                let (mut backend, session) =
+                    WgpuBackend::try_new().expect("WgpuBackend::try_new");
+                let control = backend.presentation_geometry_control();
+                control.set_compose_mode(compose);
+                control.set_sprite_filter(sprite_filter);
+                control.set_scale(scale);
+                let _ = backend.create(&render_cfg);
+                set_render_backend(Box::new(backend), rdram.len());
+                set_raw_dpc_session(session);
+            }
+        }
+
+        // Configure audio backend variant.
+        let audio_samples_processed = Arc::new(AtomicU64::new(0));
+        match profile.audio {
+            AudioVariant::Null => {
+                set_audio_backend(Box::new(NullAudioBackend), rdram.len());
+            }
+            AudioVariant::Presenting {
+                volume,
+                muted,
+                limiter,
+            } => {
+                let controls = AudioPresentationControls::new();
+                controls.set_volume(volume);
+                controls.set_muted(muted);
+                controls.set_limiter_enabled(limiter);
+                set_audio_backend(
+                    Box::new(PresentingAudioBackend {
+                        controls,
+                        samples_processed: Arc::clone(&audio_samples_processed),
+                    }),
+                    rdram.len(),
+                );
+            }
+        }
+
+        // Configure 3 physical controllers matching `session_ports()`.
+        for port in [0usize, 1, 2] {
+            set_controller_port_state(port, PortState::StandardControllerNoPak);
+        }
+        set_controller_port_state(3, PortState::Absent);
+
+        // Install authoritative controller input source.
+        let mut recorder_handle: Option<Rc<RefCell<RecordingInputSource<_>>>> = None;
+        let mut pending_ingress = None;
+        let mut queued_bundles: BTreeMap<u64, InputBundle> = BTreeMap::new();
+
+        let gate = match (recording_in, profile.inject_waits_and_reorder) {
+            (None, _) => {
+                let (ingress, broker) = bounded_input_loopback(
+                    SESSION,
+                    session_ports(),
+                    NonZeroUsize::new(16).unwrap(),
+                    ControllerPollOrdinal::ZERO,
+                )
+                .unwrap();
+                for poll in 0..POLL_COUNT {
+                    ingress.try_submit(scripted_bundle(poll)).unwrap();
+                }
+                let shared = Rc::new(RefCell::new(
+                    RecordingInputSource::new(
+                        broker,
+                        SESSION,
+                        session_ports(),
+                        ControllerPollOrdinal::ZERO,
+                    )
+                    .unwrap(),
+                ));
+                recorder_handle = Some(Rc::clone(&shared));
+                AuthoritativeControllerInput::install(
+                    Box::new(SharedSource(shared)),
+                    SESSION,
+                    session_ports(),
+                    ControllerPollOrdinal::ZERO,
+                )
+                .unwrap()
+            }
+            (Some(recording), false) => {
+                let replay = ReplayInputSource::new(recording);
+                AuthoritativeControllerInput::install(
+                    Box::new(replay),
+                    SESSION,
+                    session_ports(),
+                    ControllerPollOrdinal::ZERO,
+                )
+                .unwrap()
+            }
+            (Some(recording), true) => {
+                let (ingress, broker) = bounded_input_loopback(
+                    SESSION,
+                    session_ports(),
+                    NonZeroUsize::new(16).unwrap(),
+                    ControllerPollOrdinal::ZERO,
+                )
+                .unwrap();
+                for bundle in recording.bundles() {
+                    queued_bundles.insert(bundle.poll_ordinal().get(), *bundle);
+                }
+                pending_ingress = Some(ingress);
+                AuthoritativeControllerInput::install(
+                    Box::new(broker),
+                    SESSION,
+                    session_ports(),
+                    ControllerPollOrdinal::ZERO,
+                )
+                .unwrap()
+            }
+        };
+
+        // Boot thread 0 running our synthetic N64 guest coroutine.
+        // SAFETY: `rdram` stays pinned on this thread until the coroutine
+        // completes and all backends are dropped before thread exit.
+        unsafe {
+            boot_thread0(
+                rdram.as_mut_ptr(),
+                rdram.len(),
+                synthetic_guest_entry,
+                1,
+                10,
+            );
+        }
+
+        let mut per_poll_digests = Vec::with_capacity(POLL_COUNT as usize);
+        let mut waits_observed = 0u32;
+        let mut captured_frames = 0u64;
+        let mut delivered_up_to: Option<u64> = None;
+
+        // Host pump loop: mirrors `fn64-shell`'s pump contract while capturing
+        // fail-closed `SimulationStateDigest` at every committed frame boundary.
+        for _step in 0..100_000 {
+            if profile.live_pad_noise {
+                let noise = captured_frames as u16;
+                set_controller_state(0, 0xFFFF ^ noise, 127, -128);
+                set_controller_state(1, 0xAAAA ^ noise, -64, 64);
+                set_controller_state(2, 0x5555 ^ noise, 42, -42);
+            }
+
+            // Deliver next bundle for the wait+reorder variant (holding back
+            // polls 2, 4, 6 so `ControllerInputWait` fires and poll+1 arrives first).
+            if let Some(ingress) = pending_ingress.as_mut() {
+                let next_needed = last_committed_controller_poll()
+                    .map_or(0, |c| c.ordinal.get() + 1);
+                if next_needed < POLL_COUNT && delivered_up_to != Some(next_needed) {
+                    let late = matches!(next_needed, 2 | 4 | 6);
+                    if !late {
+                        if let Some(bundle) = queued_bundles.remove(&next_needed) {
+                            ingress.try_submit(bundle).unwrap();
+                        }
+                    } else if let Some(next_bundle) = queued_bundles.remove(&(next_needed + 1)) {
+                        // Queue poll+1 ahead of poll to exercise reorder buffer.
+                        ingress.try_submit(next_bundle).unwrap();
+                    }
+                    delivered_up_to = Some(next_needed);
+                }
+            }
+
+            if run_one_step() {
+                continue;
+            }
+
+            // Guest is quiescent (blocked on SI, DP, or VI queue, or exited).
+            let done_now = GUEST_FRAMES_DONE.get();
+            if done_now > captured_frames {
+                if profile.host_jitter_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(
+                        (done_now % 3) + 1 + (profile.host_jitter_ms % 2),
+                    ));
+                }
+                assert_eq!(
+                    advance_virtual_time(sim_time()).controller_input_wait(),
+                    None
+                );
+                let digest = simulation_state_digest().unwrap_or_else(|err| {
+                    let exec = fn64_abi::executor_control_evidence_snapshot();
+                    let dev = fn64_abi::device_snapshot();
+                    panic!(
+                        "profile `{}` frame {done_now}: simulation_state_digest failed: {err:?} (sim_time={}, dev_now={}, running={:?}, last_poll={:?}, vi_swaps={})",
+                        profile.label,
+                        exec.sim_time,
+                        dev.now.get(),
+                        exec.running,
+                        last_committed_controller_poll(),
+                        fn64_abi::vi_swap_count(),
+                    )
+                });
+                per_poll_digests.push(digest);
+                captured_frames = done_now;
+                if captured_frames == POLL_COUNT {
+                    // Drain final VI wake so thread 0 returns cleanly before TLS drop.
+                    if let Some(vi_deadline) = fn64_abi::next_vi_deadline() {
+                        assert_eq!(
+                            advance_virtual_time(vi_deadline).controller_input_wait(),
+                            None
+                        );
+                    }
+                    while run_one_step() {}
+                    break;
+                }
+            }
+
+            let deadline = next_device_deadline().expect("guest blocked with no device deadline");
+            let adv = advance_virtual_time(deadline);
+            if let Some(wait) = adv.controller_input_wait() {
+                waits_observed += 1;
+                // Retry once while still missing to prove pure-query invariance
+                // and verify `run_one_step()` stays false while waiting.
+                assert!(!run_one_step(), "guest must not step while input is missing");
+                let retry = advance_virtual_time(deadline);
+                assert_eq!(retry.controller_input_wait(), Some(wait));
+                waits_observed += 1;
+
+                let ingress = pending_ingress
+                    .as_mut()
+                    .expect("wait only expected in wait+reorder variant");
+                let bundle = queued_bundles
+                    .remove(&wait.ordinal.get())
+                    .expect("late bundle must exist in queue");
+                ingress.try_submit(bundle).unwrap();
+
+                let resumed = advance_virtual_time(deadline);
+                assert_eq!(resumed.controller_input_wait(), None);
+            }
+        }
+
+        assert_eq!(
+            captured_frames, POLL_COUNT,
+            "profile `{}` did not complete all {POLL_COUNT} frames",
+            profile.label
+        );
+
+        // Advance one final tick and capture end-of-session digest.
+        assert_eq!(
+            advance_virtual_time(sim_time() + 1).controller_input_wait(),
+            None
+        );
+        let final_digest = simulation_state_digest().expect("final simulation_state_digest");
+
+        let fb_nonzero_bytes = rdram
+            [FB_ADDR_A as usize..(FB_ADDR_A as usize + (FB_WIDTH * FB_HEIGHT * 2) as usize)]
+            .iter()
+            .filter(|&&b| b != 0)
+            .count();
+
+        drop(gate);
+        let recorded = recorder_handle.map(|rc| rc.borrow().recording().clone());
+        clear_raw_dpc_session();
+
+        (
+            RunOutcome {
+                per_poll_digests,
+                final_digest,
+                fb_nonzero_bytes,
+                waits_observed,
+                audio_samples_processed: audio_samples_processed.load(Ordering::Relaxed),
+            },
+            recorded,
+        )
+    })
+    .join()
+    .expect("synthetic guest thread panicked")
+}
+
+#[test]
+fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load() {
+    let (baseline, recording) = run_synthetic_guest(
+        RunProfile {
+            label: "baseline-reference-1x-null-audio",
+            renderer: RendererVariant::Reference,
+            audio: AudioVariant::Null,
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: false,
+            widescreen_sim_override_from_poll: None,
+        },
+        None,
+    );
+    let recording = recording.expect("baseline produced recording");
+    assert_eq!(recording.bundles().len(), POLL_COUNT as usize);
+    assert!(
+        baseline.fb_nonzero_bytes > 0,
+        "synthetic guest must actually render non-zero framebuffer pixels into RDRAM"
+    );
+
+    let variants = [
+        RunProfile {
+            label: "wgpu-1x-direct",
+            renderer: RendererVariant::Wgpu {
+                scale: None,
+                compose: PresentationComposeMode::Direct,
+                sprite_filter: PresentationSpriteFilter::Off,
+            },
+            audio: AudioVariant::Null,
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: false,
+            widescreen_sim_override_from_poll: None,
+        },
+        RunProfile {
+            label: "wgpu-2x-native-mean-smooth",
+            renderer: RendererVariant::Wgpu {
+                scale: Some(PresentationGeometryScale::X2),
+                compose: PresentationComposeMode::NativeMean,
+                sprite_filter: PresentationSpriteFilter::Smooth,
+            },
+            audio: AudioVariant::Presenting {
+                volume: 0.5,
+                muted: false,
+                limiter: true,
+            },
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: true,
+            widescreen_sim_override_from_poll: None,
+        },
+        RunProfile {
+            label: "wgpu-4x-direct-edge-smooth-muted",
+            renderer: RendererVariant::Wgpu {
+                scale: Some(PresentationGeometryScale::X4),
+                compose: PresentationComposeMode::Direct,
+                sprite_filter: PresentationSpriteFilter::EdgeSmooth,
+            },
+            audio: AudioVariant::Presenting {
+                volume: 0.0,
+                muted: true,
+                limiter: false,
+            },
+            host_jitter_ms: 2,
+            inject_waits_and_reorder: true,
+            live_pad_noise: true,
+            widescreen_sim_override_from_poll: None,
+        },
+        RunProfile {
+            label: "wgpu-8x-direct-jitter-and-waits",
+            renderer: RendererVariant::Wgpu {
+                scale: Some(PresentationGeometryScale::X8),
+                compose: PresentationComposeMode::Direct,
+                sprite_filter: PresentationSpriteFilter::EdgeSmooth,
+            },
+            audio: AudioVariant::Presenting {
+                volume: 0.9,
+                muted: false,
+                limiter: true,
+            },
+            host_jitter_ms: 3,
+            inject_waits_and_reorder: true,
+            live_pad_noise: true,
+            widescreen_sim_override_from_poll: None,
+        },
+        RunProfile {
+            label: "reference-presenting-audio-jitter",
+            renderer: RendererVariant::Reference,
+            audio: AudioVariant::Presenting {
+                volume: 0.25,
+                muted: false,
+                limiter: true,
+            },
+            host_jitter_ms: 1,
+            inject_waits_and_reorder: true,
+            live_pad_noise: true,
+            widescreen_sim_override_from_poll: None,
+        },
+    ];
+
+    for variant in variants {
+        let label = variant.label;
+        let expect_waits = variant.inject_waits_and_reorder;
+        let expect_audio = matches!(variant.audio, AudioVariant::Presenting { .. });
+        let (outcome, _) = run_synthetic_guest(variant, Some(recording.clone()));
+
+        assert_eq!(
+            outcome.per_poll_digests, baseline.per_poll_digests,
+            "variant `{label}` diverged from baseline per-poll SimulationStateDigest"
+        );
+        assert_eq!(
+            outcome.final_digest, baseline.final_digest,
+            "variant `{label}` diverged from baseline final SimulationStateDigest"
+        );
+        assert_eq!(
+            outcome.fb_nonzero_bytes, baseline.fb_nonzero_bytes,
+            "variant `{label}` produced different rendered framebuffer occupancy"
+        );
+        if expect_waits {
+            assert_eq!(
+                outcome.waits_observed, 6,
+                "variant `{label}` should observe 2 wait retries on each of polls 2, 4, 6"
+            );
+        }
+        if expect_audio {
+            assert!(
+                outcome.audio_samples_processed > 0,
+                "variant `{label}` audio presentation path must actually run"
+            );
+        }
+    }
+}
+
+#[test]
+fn determinism_gate_negative_controls_detect_input_and_simulation_setting_divergence() {
+    let (baseline, recording) = run_synthetic_guest(
+        RunProfile {
+            label: "baseline",
+            renderer: RendererVariant::Reference,
+            audio: AudioVariant::Null,
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: false,
+            widescreen_sim_override_from_poll: None,
+        },
+        None,
+    );
+    let recording = recording.expect("baseline produced recording");
+
+    // Negative control 1: flip 1 bit of Port 2's button mask at poll 3.
+    let mut mutated_bundles: Vec<InputBundle> = recording.bundles().to_vec();
+    let orig = mutated_bundles[3];
+    let flipped = InputBundle::try_new(
+        orig.session(),
+        orig.poll_ordinal(),
+        orig.inputs().map(|(port, mut input)| {
+            if port == ControllerPort::PORT_2 {
+                input.button ^= 0x0001;
+            }
+            (port, input)
+        }),
+    )
+    .unwrap();
+    mutated_bundles[3] = flipped;
+    let mut mutated_recording =
+        InputRecording::new(SESSION, session_ports(), ControllerPollOrdinal::ZERO).unwrap();
+    for bundle in mutated_bundles {
+        mutated_recording.append(bundle).unwrap();
+    }
+
+    let (flipped_run, _) = run_synthetic_guest(
+        RunProfile {
+            label: "neg-control-1bit-input-flip",
+            renderer: RendererVariant::Reference,
+            audio: AudioVariant::Null,
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: false,
+            widescreen_sim_override_from_poll: None,
+        },
+        Some(mutated_recording),
+    );
+    assert_eq!(
+        flipped_run.per_poll_digests[..3],
+        baseline.per_poll_digests[..3]
+    );
+    assert_ne!(
+        flipped_run.per_poll_digests[3], baseline.per_poll_digests[3],
+        "1-bit input flip at poll 3 must diverge digest at poll 3"
+    );
+    assert_ne!(flipped_run.final_digest, baseline.final_digest);
+
+    // Negative control 2: toggle Simulation-scoped setting (projection aspect) at poll 4.
+    let (widescreen_run, _) = run_synthetic_guest(
+        RunProfile {
+            label: "neg-control-simulation-setting",
+            renderer: RendererVariant::Reference,
+            audio: AudioVariant::Null,
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: false,
+            widescreen_sim_override_from_poll: Some(4),
+        },
+        Some(recording),
+    );
+    assert_eq!(
+        widescreen_run.per_poll_digests[..4],
+        baseline.per_poll_digests[..4]
+    );
+    assert_ne!(
+        widescreen_run.per_poll_digests[4], baseline.per_poll_digests[4],
+        "Simulation-scoped setting change at poll 4 must diverge digest at poll 4"
+    );
+    assert_ne!(widescreen_run.final_digest, baseline.final_digest);
+}

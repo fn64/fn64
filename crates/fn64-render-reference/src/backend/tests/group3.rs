@@ -1213,3 +1213,43 @@ fn fill_cycle_texture_rectangle_still_rejects_an_unsafe_blender_contract() {
     assert!(text.contains("G_TEXRECT"), "must name the command: {text}");
     assert!(text.contains("Fill cycle retains unsafe"), "{text}");
 }
+
+#[test]
+fn raw_rdp_process_commands_preserves_guest_bytes_after_end() {
+    use fn64_render::RawDpcBackend as _;
+
+    let mut rdram = vec![0u8; 0x4000];
+    let start: usize = 0x100;
+    let fb_addr: u32 = 0x1000;
+    let words: [u32; 10] = [
+        (0x2Fu32 << 24) | (3 << 20),
+        0,
+        (0x3Fu32 << 24) | (2 << 19) | 7,
+        fb_addr,
+        0x37u32 << 24,
+        0xF801_F801,
+        (0x36u32 << 24) | ((7 << 2) << 12) | (3 << 2),
+        0,
+        0x29u32 << 24,
+        0,
+    ];
+    for (idx, word) in words.iter().enumerate() {
+        let off = start + idx * 4;
+        rdram[off..off + 4].copy_from_slice(&word.to_ne_bytes());
+    }
+    let end = start + words.len() * 4;
+    let sentinel = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    rdram[end..end + 8].copy_from_slice(&sentinel);
+
+    let mut backend = ReferenceBackend::new();
+    backend.create(&RenderConfig::ntsc(8, 4)).unwrap();
+    let status = backend
+        .process_rdp_commands(&mut rdram, start as u32, end as u32, fb_addr, true)
+        .unwrap();
+    assert_eq!(status, FrameStatus::Complete);
+    assert_eq!(
+        &rdram[end..end + 8],
+        &sentinel,
+        "process_rdp_commands must not clobber guest RDRAM immediately after DPC_END"
+    );
+}

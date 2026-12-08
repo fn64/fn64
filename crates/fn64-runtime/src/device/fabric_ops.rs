@@ -1455,8 +1455,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     /// 5. required status: `DPC_STATUS_END_VALID | DPC_STATUS_CMD_BUSY` and,
     ///    unless immutable worker handoff completed DMA, `DPC_STATUS_DMA_BUSY`
     ///    are all set in `self.dpc.status`;
-    /// 6. complete rollback consistency: the rollback image's own `start <=
-    ///    end` and `current` within `[start, end]`.
+    /// 6. complete rollback consistency: when `DPC_STATUS_START_VALID` is clear
+    ///    in `rollback.status`, `rollback.start <= rollback.end` and
+    ///    `rollback.current` is within `[rollback.start, rollback.end]`; when
+    ///    `DPC_STATUS_START_VALID` is set (`DPC_START_REG` latched a fresh
+    ///    pending start ahead of the prior stream's `current`/`end`),
+    ///    `rollback.current <= rollback.end` and both `start` and `end` stay
+    ///    within `DPC_ADDR_MASK`.
     ///
     /// Checks 3-6 above are each individually reachability-audited, not
     /// assumed unreachable as a group:
@@ -1659,10 +1664,22 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             });
         }
         let rollback = pending.rollback;
-        if rollback.start > rollback.end
-            || rollback.current < rollback.start
-            || rollback.current > rollback.end
-        {
+        // When `DPC_START_REG` latched a fresh pending start address before
+        // `DPC_END_REG`, `rollback.status` has `DPC_STATUS_START_VALID` set:
+        // `rollback.start` belongs to the newly-latched stream while
+        // `rollback.current` and `rollback.end` still belong to the previous
+        // stream (e.g. boot `0..0` or a lower prior buffer), so `start > end`
+        // and `current < start` are legitimate hardware states.
+        let rollback_inconsistent = if rollback.status & DPC_STATUS_START_VALID != 0 {
+            rollback.current > rollback.end
+                || (rollback.start & !DPC_ADDR_MASK) != 0
+                || (rollback.end & !DPC_ADDR_MASK) != 0
+        } else {
+            rollback.start > rollback.end
+                || rollback.current < rollback.start
+                || rollback.current > rollback.end
+        };
+        if rollback_inconsistent {
             self.pending_dpc = Some(pending);
             return Err(DeviceFault::StaleDpcSubmission {
                 pending_token: submission.token,
@@ -2188,6 +2205,44 @@ mod ready_dpc_fabric_commit_tests {
         // `LiveDpcTransaction::drop` makes.
         assert!(fabric.cancel_dpc_submission(submission.token).is_ok());
         assert!(fabric.pending_dpc_submission().is_none());
+    }
+
+    #[test]
+    fn prepare_accepts_mmio_start_then_end_submission_with_start_valid_rollback() {
+        let mut fabric = fabric();
+        assert_eq!(
+            fabric.write_mmio(DPC_START_REG, 0x2000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        let submission = match fabric.write_mmio(DPC_END_REG, 0x2028).unwrap() {
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => submission,
+            other => panic!("expected DpcSubmissionRequested, got {other:?}"),
+        };
+        let ready = fabric.prepare_dpc_commit(submission.token).unwrap();
+        ready.commit();
+        assert_eq!(fabric.dpc.start, 0x2000);
+        assert_eq!(fabric.dpc.current, 0x2028);
+        assert_eq!(fabric.dpc.end, 0x2028);
+
+        // Second stream at a higher buffer address: START_VALID is set again
+        // with start (0x3000) > prior end (0x2028). Dropping the ready guard
+        // must roll back cleanly to the latched START_VALID image.
+        assert_eq!(
+            fabric.write_mmio(DPC_START_REG, 0x3000).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        let second = match fabric.write_mmio(DPC_END_REG, 0x3028).unwrap() {
+            DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => submission,
+            other => panic!("expected DpcSubmissionRequested, got {other:?}"),
+        };
+        {
+            let ready = fabric.prepare_dpc_commit(second.token).unwrap();
+            drop(ready);
+        }
+        assert_eq!(fabric.dpc.start, 0x3000);
+        assert_eq!(fabric.dpc.current, 0x2028);
+        assert_eq!(fabric.dpc.end, 0x2028);
+        assert_ne!(fabric.dpc.status & DPC_STATUS_START_VALID, 0);
     }
 
     #[test]

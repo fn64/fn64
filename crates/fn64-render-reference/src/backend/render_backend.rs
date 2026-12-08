@@ -220,24 +220,15 @@ impl RawDpcBackend for ReferenceBackend {
         // ignored silently -- it is a named parameter) and always honored
         // as `true` per the trait's documented fallback.
         gbi::validate_raw_rdp_command_range(rdram, start, end)?;
-        let terminated_len = (end as usize)
-            .checked_add(8)
-            .ok_or_else(|| RenderError::Backend {
-                backend: "reference",
-                reason: "raw RDP terminator address overflow".to_string(),
-            })?;
-        // Reuse the scratch buffer's allocation across the ~18,838 raw-RDP
-        // tasks/route instead of `rdram.to_vec()`ing a fresh 8 MiB copy every
-        // call. `take` leaves an empty Vec in `self` for the duration of this
-        // call (nothing else reads it -- it holds no state between calls,
-        // see the field doc) and the used buffer is put back at the end so
-        // the next call inherits its capacity.
+        // Reuse the scratch buffer's allocation across raw-RDP tasks so failed
+        // tasks leave caller RDRAM untouched without allocating 8 MiB per call.
+        // The stream boundary `end` is carried via `OsTask::data_size` rather
+        // than writing a synthetic `G_ENDDL` at `image[end..end + 8]`, which
+        // previously clobbered 8 bytes of guest RDRAM immediately after DRAM
+        // DPC buffers on copyback.
         let mut image = std::mem::take(&mut self.raw_rdp_scratch);
         image.clear();
         image.extend_from_slice(rdram);
-        image.resize(terminated_len.max(image.len()), 0);
-        image[end as usize..end as usize + 4].copy_from_slice(&0xdf00_0000u32.to_ne_bytes());
-        image[end as usize + 4..end as usize + 8].copy_from_slice(&0u32.to_ne_bytes());
 
         let previous_mode = self.decode_mode;
         self.decode_mode = DecodeMode::RawRdp;
@@ -247,6 +238,7 @@ impl RawDpcBackend for ReferenceBackend {
             &OsTask {
                 task_type: fn64_render::M_GFXTASK,
                 data_ptr: start,
+                data_size: end - start,
                 ..OsTask::default()
             },
             0,

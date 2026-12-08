@@ -370,11 +370,28 @@ impl ReferenceBackend {
                 self.rdp_decode_state = speculative_rdp;
                 operations
             }
-            DecodeMode::RawRdp => gbi::decode_raw_rdp_ops_with_state(
-                rdram,
-                task.data_ptr,
-                &mut self.rdp_decode_state,
-            )?,
+            DecodeMode::RawRdp => {
+                if task.data_size > 0 {
+                    let end = task.data_ptr.checked_add(task.data_size).ok_or_else(|| {
+                        RenderError::Backend {
+                            backend: "reference",
+                            reason: "raw RDP command range overflow".to_string(),
+                        }
+                    })?;
+                    gbi::decode_raw_rdp_range_with_state(
+                        rdram,
+                        task.data_ptr,
+                        end,
+                        &mut self.rdp_decode_state,
+                    )?
+                } else {
+                    gbi::decode_raw_rdp_ops_with_state(
+                        rdram,
+                        task.data_ptr,
+                        &mut self.rdp_decode_state,
+                    )?
+                }
+            }
         };
         let tri_count = operations
             .iter()

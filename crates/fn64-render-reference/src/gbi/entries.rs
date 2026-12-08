@@ -254,6 +254,7 @@ pub fn decode_raw_rdp_ops(rdram: &[u8], start: u32) -> Result<Vec<RenderOp>, Ren
         true,
         None,
         None,
+        None,
         &mut family,
     );
     Ok(state.ops)
@@ -277,7 +278,32 @@ pub(crate) fn decode_raw_rdp_ops_with_state(
     // guest RDRAM on every task. Measured live with `sample` on WM2000
     // (100% raw-RDP/XBUS submission, ~18,838 tasks/route): this clone alone
     // was ~4.5% of a 10s in-process capture during heavy rasterization.
-    decode_stream_impl(rdram, start, &mut state, true, None, None, &mut family);
+    decode_stream_impl(rdram, start, &mut state, true, None, None, None, &mut family);
+    rdp_state.commit_task(&state);
+    Ok(state.ops)
+}
+
+/// Decode a bounded raw-RDP command stream `[start, end)` without requiring
+/// or writing a synthetic `G_ENDDL` terminator into guest RDRAM.
+pub(crate) fn decode_raw_rdp_range_with_state(
+    rdram: &mut [u8],
+    start: u32,
+    end: u32,
+    rdp_state: &mut RdpDecodeState,
+) -> Result<Vec<RenderOp>, RenderError> {
+    let mut state = rdp_state.begin_task();
+    super::census::note_decode_entry();
+    let mut family = GeometryWireFamily::F3dex2;
+    decode_stream_impl(
+        rdram,
+        start,
+        &mut state,
+        true,
+        Some(end as usize),
+        None,
+        None,
+        &mut family,
+    );
     rdp_state.commit_task(&state);
     Ok(state.ops)
 }
