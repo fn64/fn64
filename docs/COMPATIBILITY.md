@@ -16,7 +16,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | Tracked titles | **33** |
 | Without shipped external recomp/decomp | **26** |
 | Cold `gate-rom-recompile` pass rate (of tested) | **21/32 (66%)** |
-| Live `fn64-render-wgpu` VI/playable | **8** |
+| Live `fn64-render-wgpu` VI/playable | **9** |
 
 ### Cold Discovery Blocker Breakdown
 
@@ -65,7 +65,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 
 | Cart | Title | Engine / uCode | External Ecosystem | fn64 Discover | fn64 Boot | fn64 wgpu | Blocker / Notes |
 |---|---|---|---|---|---|---|---|
-| `NJFE` | Jet Force Gemini | Rare / `F3DEX2` | Decomp WIP (early decomp) | Pass | Blocked | Untested | osCreateThread host-binding recognizer missing (14/15 bound; osStartThread hits unregistered handle) |
+| `NJFE` | Jet Force Gemini | Rare / `F3DEX2` | Decomp WIP (early decomp) | Pass | Blocked | Untested | osCreateThread host-binding recognizer missing (17/18 bound; osStartThread hits unregistered handle) |
 | `NFUE` | Conker's Bad Fur Day | Rare / `F3DEX2` | Decomp WIP (mkst/conker (decomp WIP)) | Pass | Blocked | Untested | Early guest MemoryFault after 820 instructions (unmapped boot-stub memory access) |
 | `NDOE` | Donkey Kong 64 | Rare / `F3DEX2` | Decomp WIP (dk64 decomp) | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x805fb300 (Expansion Pak high-RAM overlay) |
 | `NHVE` | Hybrid Heaven | Konami / `F3DEX2` | None | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8012xxxx-0x8013xxxx (unrecovered Konami overlays) |
@@ -75,11 +75,11 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 
 | Cart | Title | Engine / uCode | External Ecosystem | fn64 Discover | fn64 Boot | fn64 wgpu | Blocker / Notes |
 |---|---|---|---|---|---|---|---|
-| `NGEE` | GoldenEye 007 | Rare / `Fast3D` | Decomp complete (n64decomp/007) | Pass | Blocked | Untested | Early guest MemoryFault after 1,787 instructions (plus OsSpTaskLoad recognizer missing) |
+| `NGEE` | GoldenEye 007 | Rare / `Fast3D` | Decomp complete (n64decomp/007) | Pass | Blocked | Untested | Early guest MemoryFault after 1,787 instructions |
 | `NPDE` | Perfect Dark | Rare / `F3DEX2` | Decomp complete (fgsfdsfgs/perfect_dark (PC port)) | Pass | Blocked | Untested | Rare libultra host-binding recognizers missing (0/15 bound in boot bank) |
 | `NB7E` | Banjo-Tooie | Rare / `F3DEX2` | Decomp WIP (banjo-tooie decomp) | Pass | Blocked | Untested | Pending MI Si interrupt level collision during early boot (plus OsSpTaskLoad recognizer missing) |
 | `NBKE` | Banjo-Kazooie | Rare / `F3DEX` | Recomp shipped (BanjoRecomp (N64Recomp)) | Fail (OutsideAllMappings) | Blocked | Untested | Rare compressed overlay table not yet recovered (boot stub only: 2,124 words) |
-| `NSME` | Super Mario 64 | Nintendo EAD / `Fast3D` | Decomp complete (n64decomp/sm64 + sm64ex) | Pass | Blocked | Blocked | Early libultra osSpTaskLoad/osSpTaskStartGo host-binding recognizers missing (0 gfx tasks) |
+| `NSME` | Super Mario 64 | Nintendo EAD / `Fast3D` | Decomp complete (n64decomp/sm64 + sm64ex) | Pass | Logos | Live VI | 3D Mario head geometry not yet visible on the Press Start screen (2D title wallpaper, star wipe, copyright, and live PCM audio render) |
 | `CZLE` | The Legend of Zelda: Ocarina of Time | Nintendo EAD / `F3DEX2` | Decomp complete (zeldaret/oot + Ship of Harkinian) | Pass | Blocked | Blocked | osSpTaskLoad/osSpTaskStartGo host-binding recognizers missing (0 gfx tasks) |
 | `NZSE` | The Legend of Zelda: Majora's Mask | Nintendo EAD / `F3DEX2` | Recomp shipped (Zelda64Recomp (N64Recomp)) | Pass | Blocked | Blocked | 0 gfx tasks / 0 VI advances through 170 VI fields (early boot wait loop uninvestigated) |
 | `NFXE` | Star Fox 64 | Nintendo EAD / `F3DEX` | Recomp shipped (Starfox64Recomp (N64Recomp) + Starship) | Untested | Untested | Untested | Reference external recomp/decomp benchmark (ROM not in local sweep dir). |
