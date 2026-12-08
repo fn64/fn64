@@ -220,6 +220,18 @@ fn launch_knobs() -> Option<cli::Knobs> {
         eprintln!("[fn64-shell] {conflict}");
         std::process::exit(2);
     }
+    if knobs.debug.record_flight.is_some() {
+        eprintln!(
+            "[fn64-shell] --record-flight is not yet wired to capture live controller polls in the interactive shell"
+        );
+        std::process::exit(2);
+    }
+    if knobs.debug.replay_flight.is_some() {
+        eprintln!(
+            "[fn64-shell] --replay-flight is not yet wired to drive the interactive shell emulation pump"
+        );
+        std::process::exit(2);
+    }
     Some(knobs)
 }
 
@@ -3215,7 +3227,9 @@ mod game {
                     if let Some(fr) = self.flight_recorder.as_mut() {
                         match cmd {
                             crate::overlay::DebugCommand::ToggleFlightRecording => {
-                                fr.toggle_recording();
+                                let msg = "Live controller poll capture is not yet wired to the shell pump";
+                                eprintln!("[fn64-shell] {msg}");
+                                fr.set_status_message(msg);
                             }
                             crate::overlay::DebugCommand::CaptureStateDigest => {
                                 let poll = fn64_abi::last_committed_controller_poll()
@@ -3229,10 +3243,15 @@ mod game {
                             }
                             crate::overlay::DebugCommand::ExportBugReportBundle => {
                                 if let Err(err) = fr.export_bundle() {
+                                    eprintln!("[fn64-shell] flight bundle export failed: {err}");
                                     fr.set_status_message(format!("Export failed: {err}"));
                                 }
                             }
                         }
+                    } else {
+                        eprintln!(
+                            "[fn64-shell] ignoring {cmd:?}: flight recorder session is not initialized (pass --debug-ui)"
+                        );
                     }
                 }
                 EmuCommand::Shutdown { path, exit_code } => {

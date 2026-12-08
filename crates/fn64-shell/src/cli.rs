@@ -328,11 +328,13 @@ pub struct Cli {
     #[arg(long)]
     pub debug_ui: bool,
 
-    /// Record an `fn64.flight-recorder.v1` deterministic bug-report bundle to PATH.
+    /// Reserved: record an `fn64.flight-recorder.v1` bundle to PATH (live shell
+    /// capture wiring is pending; exits loudly on launch).
     #[arg(long, value_name = "PATH", conflicts_with = "replay_flight")]
     pub record_flight: Option<PathBuf>,
 
-    /// Replay an `fn64.flight-recorder.v1` deterministic bundle from PATH.
+    /// Reserved: replay an `fn64.flight-recorder.v1` bundle from PATH (live shell
+    /// replay wiring is pending; exits loudly on launch).
     #[arg(long, value_name = "PATH", conflicts_with = "record_flight")]
     pub replay_flight: Option<PathBuf>,
 
@@ -1513,6 +1515,7 @@ impl Knobs {
         if self.netplay.is_some() {
             for (enabled, flag) in [
                 (self.controller_replay.is_some(), "--controller-replay"),
+                (self.debug.ui, "--debug-ui"),
                 (self.debug.record_flight.is_some(), "--record-flight"),
                 (self.debug.replay_flight.is_some(), "--replay-flight"),
                 (self.demo, "--demo"),

@@ -51,6 +51,7 @@ pub struct NetplayLobbyState {
     pub spectator_replay: bool,
     pub desync_ordinal: Option<u64>,
     pub status_detail: Option<String>,
+    pub cli_session_active: bool,
 }
 
 impl NetplayLobbyState {
@@ -67,8 +68,21 @@ impl NetplayLobbyState {
             host_owns_p1: true,
             spectator_replay: false,
             desync_ordinal: None,
-            status_detail: Some("Configure room code or direct LAN address to begin.".to_owned()),
+            status_detail: Some(
+                "Overlay relay/LAN transport is not wired to the live shell pump yet; start lockstep sessions with --netplay-* CLI flags."
+                    .to_owned(),
+            ),
+            cli_session_active: false,
         }
+    }
+
+    pub fn mark_cli_session_active(&mut self) {
+        self.cli_session_active = true;
+        self.status = NetplayStatus::Connected;
+        self.status_detail = Some(
+            "CLI --netplay-* lockstep session active; overlay lobby controls are locked."
+                .to_owned(),
+        );
     }
 
     pub fn snapshot(&self) -> NetplaySnapshot<'_> {
@@ -85,11 +99,25 @@ impl NetplayLobbyState {
             spectator_replay: self.spectator_replay,
             desync_ordinal: self.desync_ordinal,
             status_detail: self.status_detail.as_deref(),
+            locked: self.cli_session_active,
         }
     }
 
     pub fn apply_ui_command(&mut self, cmd: &fn64_ui::UiCommand) {
+        let locked_msg =
+            "CLI --netplay-* lockstep session active; overlay lobby controls are locked.";
         match cmd {
+            fn64_ui::UiCommand::NetplaySetMode(_)
+            | fn64_ui::UiCommand::NetplaySetRoomCode(_)
+            | fn64_ui::UiCommand::NetplaySetDirectAddr(_)
+            | fn64_ui::UiCommand::NetplaySetRelayUrl(_)
+            | fn64_ui::UiCommand::NetplaySetDelayPolls(_)
+            | fn64_ui::UiCommand::NetplaySetSpectatorReplay(_)
+                if self.cli_session_active =>
+            {
+                eprintln!("[fn64-netplay] ignoring {cmd:?}: {locked_msg}");
+                self.status_detail = Some(locked_msg.to_owned());
+            }
             fn64_ui::UiCommand::NetplaySetMode(mode) => self.mode = *mode,
             fn64_ui::UiCommand::NetplaySetRoomCode(code) => self.room_code = code.clone(),
             fn64_ui::UiCommand::NetplaySetDirectAddr(addr) => self.direct_addr = addr.clone(),
@@ -100,75 +128,26 @@ impl NetplayLobbyState {
             fn64_ui::UiCommand::NetplaySetSpectatorReplay(enabled) => {
                 self.spectator_replay = *enabled;
             }
-            fn64_ui::UiCommand::NetplayHost => {
-                if self.mode == NetplayMode::RelayRoom && !is_valid_room_code(&self.room_code) {
+            fn64_ui::UiCommand::NetplayHost
+            | fn64_ui::UiCommand::NetplayJoin
+            | fn64_ui::UiCommand::NetplayDisconnect
+            | fn64_ui::UiCommand::NetplaySwapPortOwnership
+            | fn64_ui::UiCommand::NetplayExportDesyncReplay => {
+                if self.cli_session_active {
+                    eprintln!("[fn64-netplay] ignoring {cmd:?}: {locked_msg}");
+                    self.status_detail = Some(locked_msg.to_owned());
+                } else {
+                    let msg = "Overlay relay/LAN transport is not yet wired to the live shell pump; start lockstep sessions with --netplay-* CLI flags.";
+                    eprintln!("[fn64-netplay] refusing {cmd:?}: {msg}");
                     self.status = NetplayStatus::Error;
-                    self.status_detail =
-                        Some("Invalid room code (use 6 chars in [2-9A-HJ-NP-Z]).".to_owned());
-                } else {
-                    self.status = NetplayStatus::Hosting;
-                    self.desync_ordinal = None;
-                    self.status_detail = Some(match self.mode {
-                        NetplayMode::RelayRoom => format!(
-                            "Hosting room {} via {}",
-                            self.room_code, self.relay_url
-                        ),
-                        NetplayMode::DirectLan => {
-                            format!("Listening for Direct LAN peer on {}", self.direct_addr)
-                        }
-                    });
+                    self.peer_count = 0;
+                    self.rtt_ms = None;
+                    self.status_detail = Some(msg.to_owned());
                 }
-            }
-            fn64_ui::UiCommand::NetplayJoin => {
-                if self.mode == NetplayMode::RelayRoom && !is_valid_room_code(&self.room_code) {
-                    self.status = NetplayStatus::Error;
-                    self.status_detail =
-                        Some("Invalid room code (use 6 chars in [2-9A-HJ-NP-Z]).".to_owned());
-                } else {
-                    self.status = NetplayStatus::Connecting;
-                    self.desync_ordinal = None;
-                    self.status_detail = Some(match self.mode {
-                        NetplayMode::RelayRoom => format!(
-                            "Joining room {} via {}",
-                            self.room_code, self.relay_url
-                        ),
-                        NetplayMode::DirectLan => {
-                            format!("Connecting Direct LAN peer at {}", self.direct_addr)
-                        }
-                    });
-                }
-            }
-            fn64_ui::UiCommand::NetplayDisconnect => {
-                self.status = NetplayStatus::Idle;
-                self.peer_count = 0;
-                self.rtt_ms = None;
-                self.desync_ordinal = None;
-                self.status_detail = Some("Disconnected from netplay session.".to_owned());
-            }
-            fn64_ui::UiCommand::NetplaySwapPortOwnership => {
-                self.host_owns_p1 = !self.host_owns_p1;
-                self.status_detail = Some(if self.host_owns_p1 {
-                    "Scheduled mid-match port handoff: Host=P1, Guest=P2.".to_owned()
-                } else {
-                    "Scheduled mid-match port handoff: Host=P2, Guest=P1.".to_owned()
-                });
-            }
-            fn64_ui::UiCommand::NetplayExportDesyncReplay => {
-                self.status_detail = Some("Desync replay export requested.".to_owned());
             }
             _ => {}
         }
     }
-}
-
-fn is_valid_room_code(code: &str) -> bool {
-    code.len() == 6
-        && code.bytes().all(|b| {
-            matches!(
-                b,
-                b'2'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z'
-            )
-        })
 }
 
 /// Opt-in Debug tab actions forwarded from the UI layer to the host / emulation
@@ -230,6 +209,7 @@ impl Overlay {
     /// while a lockstep netplay session is active.
     pub fn lock_simulation_settings(&mut self) {
         self.simulation_locked = true;
+        self.netplay_lobby.mark_cli_session_active();
     }
 
     /// True if the player clicked "Restart now" on the pending-restart banner.
@@ -361,8 +341,7 @@ impl Overlay {
                 fn64_ui::UiCommand::CaptureStateDigest => {
                     self.debug_commands.push(DebugCommand::CaptureStateDigest);
                 }
-                fn64_ui::UiCommand::ExportBugReportBundle
-                | fn64_ui::UiCommand::NetplayExportDesyncReplay => {
+                fn64_ui::UiCommand::ExportBugReportBundle => {
                     self.debug_commands.push(DebugCommand::ExportBugReportBundle);
                 }
                 _ => {}
@@ -1142,5 +1121,50 @@ mod tests {
             resolve_shell_key(PhysicalKey::Code(KeyCode::KeyA), &Key::Named(NamedKey::F1)),
             Some(KeyCode::KeyA)
         );
+    }
+
+    #[test]
+    fn netplay_lobby_fails_closed_without_faking_transport_and_locks_under_cli_session() {
+        let mut lobby = NetplayLobbyState::new("ws://127.0.0.1:8787".to_owned());
+        assert_eq!(lobby.status, NetplayStatus::Idle);
+        assert!(lobby.host_owns_p1);
+
+        for cmd in [
+            fn64_ui::UiCommand::NetplayHost,
+            fn64_ui::UiCommand::NetplayJoin,
+            fn64_ui::UiCommand::NetplayDisconnect,
+            fn64_ui::UiCommand::NetplaySwapPortOwnership,
+            fn64_ui::UiCommand::NetplayExportDesyncReplay,
+        ] {
+            lobby.apply_ui_command(&cmd);
+            assert_eq!(lobby.status, NetplayStatus::Error);
+            assert!(lobby.host_owns_p1);
+            assert!(lobby
+                .status_detail
+                .as_deref()
+                .unwrap()
+                .contains("not yet wired"));
+        }
+
+        lobby.mark_cli_session_active();
+        assert!(lobby.snapshot().locked);
+        assert_eq!(lobby.status, NetplayStatus::Connected);
+        let original_mode = lobby.mode;
+        let original_delay = lobby.input_delay_polls;
+        for cmd in [
+            fn64_ui::UiCommand::NetplayHost,
+            fn64_ui::UiCommand::NetplaySwapPortOwnership,
+            fn64_ui::UiCommand::NetplaySetMode(NetplayMode::DirectLan),
+            fn64_ui::UiCommand::NetplaySetDelayPolls(7),
+            fn64_ui::UiCommand::NetplaySetRoomCode("ZZZZZZ".to_owned()),
+        ] {
+            lobby.status_detail = None;
+            lobby.apply_ui_command(&cmd);
+            assert_eq!(lobby.status, NetplayStatus::Connected);
+            assert_eq!(lobby.mode, original_mode);
+            assert_eq!(lobby.input_delay_polls, original_delay);
+            assert!(lobby.host_owns_p1);
+            assert!(lobby.status_detail.as_deref().unwrap().contains("locked"));
+        }
     }
 }

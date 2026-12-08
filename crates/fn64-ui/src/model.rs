@@ -358,6 +358,9 @@ pub struct NetplaySnapshot<'a> {
     pub spectator_replay: bool,
     pub desync_ordinal: Option<u64>,
     pub status_detail: Option<&'a str>,
+    /// True while a CLI `--netplay-*` session owns lockstep netplay: hides
+    /// lobby defaults and disables all interactive overlay lobby controls.
+    pub locked: bool,
 }
 
 impl Default for NetplaySnapshot<'_> {
@@ -375,6 +378,7 @@ impl Default for NetplaySnapshot<'_> {
             spectator_replay: false,
             desync_ordinal: None,
             status_detail: None,
+            locked: false,
         }
     }
 }

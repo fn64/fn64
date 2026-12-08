@@ -1215,6 +1215,21 @@ fn draw_netplay_tab(
     );
     ui.add_space(4.0);
 
+    if netplay.locked {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(0x1C, 0x24, 0x2C))
+            .stroke(Stroke::new(1.0, A_BLUE))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                let msg = netplay.status_detail.unwrap_or(
+                    "CLI --netplay-* lockstep session active; overlay lobby controls are locked.",
+                );
+                ui.label(RichText::new(msg).color(INK).small());
+            });
+        return;
+    }
+
     // Waiting-for-peer / Desynced status banners.
     match netplay.status {
         NetplayStatus::WaitingForPeer => {
@@ -2112,6 +2127,7 @@ mod tests {
                 spectator_replay: false,
                 desync_ordinal: None,
                 status_detail: Some("Ready"),
+                locked: false,
             },
             ..UiSnapshot::default()
         };
@@ -2170,5 +2186,28 @@ mod tests {
             after_export.commands,
             vec![UiCommand::NetplayExportDesyncReplay]
         );
+
+        // Locked CLI session hides lobby defaults/controls and shows locked notice.
+        let locked_snap = UiSnapshot {
+            netplay: NetplaySnapshot {
+                locked: true,
+                status_detail: Some(
+                    "CLI --netplay-* lockstep session active; overlay lobby controls are locked.",
+                ),
+                ..idle_snap.netplay
+            },
+            ..UiSnapshot::default()
+        };
+        let mut l1 = overlay.run_frame((800, 640), 1.0, &locked_snap);
+        l1.full_output.textures_delta.clear();
+        let mut l2 = overlay.run_frame((800, 640), 1.0, &locked_snap);
+        l2.full_output.textures_delta.clear();
+        assert!(label_center(
+            &l2.full_output,
+            "CLI --netplay-* lockstep session active; overlay lobby controls are locked."
+        )
+        .is_some());
+        assert!(label_center(&l2.full_output, "Host Match").is_none());
+        assert!(label_center(&l2.full_output, "RTT: measuring…").is_none());
     }
 }

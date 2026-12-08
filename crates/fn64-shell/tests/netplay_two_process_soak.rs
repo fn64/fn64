@@ -558,6 +558,9 @@ fn netplay_cli_rejects_partial_configuration() {
 fn netplay_cli_rejects_alternate_launch_modes() {
     for other in [
         &["--controller-replay", "foo"][..],
+        &["--debug-ui"],
+        &["--record-flight", "flight.json"],
+        &["--replay-flight", "flight.json"],
         &["--demo"],
         &["--settings"],
         &["--input-probe", "Enter"],
@@ -569,6 +572,18 @@ fn netplay_cli_rejects_alternate_launch_modes() {
             &format!("cannot be combined with {}", other[0]),
         );
     }
+}
+
+#[test]
+fn flight_cli_flags_fail_loudly_until_live_shell_pump_is_wired() {
+    assert_cli_rejected(
+        &["--record-flight", "flight.json"],
+        "--record-flight is not yet wired",
+    );
+    assert_cli_rejected(
+        &["--replay-flight", "flight.json"],
+        "--replay-flight is not yet wired",
+    );
 }
 
 #[test]

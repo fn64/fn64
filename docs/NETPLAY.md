@@ -350,16 +350,17 @@ at least 12 offers; and a 5-second post-handshake data retry budget, at least
 12 attempts) so default two-command launches have the full 10-second handshake
 window and brief shader/prewarm pauses do not exhaust retries. `--print-config`
 emits one resolved `[netplay]` table in reusable TOML on stdout and reports
-the loaded configuration path on stderr. The table includes the Netplay tab's relay URL
-(`relay-url`, default `ws://127.0.0.1:8787`, overridden by `--relay-url`).
-A table with only `relay-url` leaves the loopback session disabled.
-Netplay is an interactive gameplay mode and excludes controller
-replay, flight recording and replay, demo, settings-only launch, input probe,
-scripted capture, and identity export. Each peer maps its owned physical ports in ascending order onto its
-local pad slots (0 = keyboard + first gamepad, 1 = second gamepad, ...), so a
-guest owning only P2 drives P2 with its primary keyboard/gamepad out of the
-box. While netplay is active, simulation-scoped overlay settings (such as
-widescreen camera) and in-place restart are locked.
+the loaded configuration path on stderr. The table includes the Netplay tab's
+relay URL (`relay-url`, default `ws://127.0.0.1:8787`, overridden by
+`--relay-url`). A table with only `relay-url` leaves the loopback session
+disabled. Netplay is an interactive gameplay mode and excludes controller
+replay, the debug UI, flight recording and replay, demo, settings-only launch,
+input probe, scripted capture, and identity export. Each peer maps its owned
+physical ports in ascending order onto its local pad slots (0 = keyboard +
+first gamepad, 1 = second gamepad, ...), so a guest owning only P2 drives P2
+with its primary keyboard/gamepad out of the box. While netplay is active,
+simulation-scoped overlay settings (such as widescreen camera) and in-place
+restart are locked.
 
 The handshake uses the normalized ROM SHA-256 and a versioned build
 fingerprint over the shell package version, the compiled lane, a SHA-256 of
@@ -436,10 +437,13 @@ and a guest that owns no ports. All eight digests and the final digest match.
   EEPROM busy-wait shims) still trap if they reach a poll whose input has not
   arrived.
 - **Transport scope:** The shell's lockstep pump uses loopback UDP. The
-  Netplay tab manages lobby state, and `fn64-relay-local` implements and tests
-  WebSocket relay and Direct LAN transports separately. Connecting those
-  transports to the shell pump, peer discovery, NAT traversal, and bounded
-  duplicate-receipt history remain future stages.
+  Netplay tab displays lobby defaults and refuses unwired Host/Join/Swap/Export
+  actions until the relay/LAN transport is connected to the shell pump (and
+  displays a locked notice during an active CLI `--netplay-*` session).
+  `fn64-relay-local` implements and tests WebSocket relay and Direct LAN
+  transports separately; connecting those transports to the shell pump, peer
+  discovery, NAT traversal, and bounded duplicate-receipt history remain future
+  stages.
 - **Send latency:** Queued inputs and digests are transmitted on the next
   transport `tick()` (up to `retry-ms` later), which is unmeasured on live
   60 Hz games.
