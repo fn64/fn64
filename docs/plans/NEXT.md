@@ -1,5 +1,12 @@
 # fn64: position and plan (2026-08-09, updated after the predecode fix)
 
+> **SUPERSEDED (2026-12-06): historical plan.** Written 2026-08-09 for the
+> RT64 `wm2000-shell` block lane. WM2000 now runs on the all-Rust
+> `fn64-shell` + `fn64-render-wgpu` stack (README "Play WM2000"); the current
+> performance resume point is `docs/plans/WM2000-TIMING-PERFORMANCE-CLOSURE.md`
+> and launch order is `keel/`. Numbers below are as measured then; re-measure
+> rather than quote them.
+
 **Goal: all five AKI titles 100% playable through fn64, discovery → runtime →
 render. Position: 1 of 5 playable — and that title is now PAST its 30fps
 floor: 32.1 fps measured with 6.5% margin. Revenge boots and renders; a

@@ -108,13 +108,13 @@ One workspace, separate crates, each publishable alone:
 | `fn64-title` | Lightweight per-title manifest, accepted-ROM identity, and controller-input schedule types; `fn64-runtime` is its only workspace dependency |
 | `fn64-rom-intake` | Clean-room ROM normalization (`.z64`/`.v64`/`.n64`), bounded archive extraction (`.zip`/`.gz`), Shift-JIS + NFKC header decoding, and canonical ROM cache |
 | `fn64-ui` | Host-neutral in-game settings overlay, HUD, and typed `UiSnapshot`/`UiCommand` UI state machine (`egui` 0.36) |
-| `fn64-shell` | The executable: window, input, audio out, ROM intake |
+| `fn64-shell` | The executable: window, input, audio out, ROM intake, and guest emulation on a dedicated `fn64-emu` thread |
 | `fn64-render-ir` | GPU/runtime-independent render semantics: bounded command streams, resource effects, replay records, and move-only completion ownership |
 | `fn64-render-conformance` | Rust-decoded replay fixtures, verifier-private authority evaluation, and the fail-closed RT64/Rust parity denominator |
 | `fn64-render` | Backend-neutral render seam, content-addressed ordered microcode admission, and raw-DPC completion inspection |
 | `fn64-render-reference` | Deterministic pure-Rust `ReferenceBackend`, geometry/object decoders, software rasterizer, and VI reference path |
 | `fn64-render-rt64` | FFI bridge to [RT64](https://github.com/rt64/rt64) (MIT, C++); the parity oracle, quarantining all C++ interop; the nightly CI gate is being brought up on Lavapipe (38/39 cases execute; see `docs/rt64/RT64-PARITY.md` §7.1) |
-| `fn64-render-wgpu` | The production renderer: an exact CPU rasterizer as the oracle and fallback, plus an exact compute-raster path for admitted program keys; the RGBA8 triangle render pipeline is diagnostic-only |
+| `fn64-render-wgpu` | The production renderer: exact CPU raster for guest RDRAM, opt-in exact compute raster for admitted program keys, and a host-GPU triangle pipeline for 2× and 4× presentation |
 | `fn64-rt64-characterization` | The inert RT64 literal-port portfolio: parity evidence only. It depends on `fn64-render-wgpu` and nothing depends on it, so no port here can reach a rendered frame; excluded from workspace `default-members` (included via `--workspace` or `-p fn64-rt64-characterization`) |
 | `fn64-certification` | Executable cross-backend and native RT64 behavioral evidence gates |
 | `fn64-cpu-runtime` | Linked typed execution runtime for generated VR4300 Rust runners |
@@ -140,15 +140,22 @@ boots OoT. See `docs/DESIGN.md` §1.1 for the two lanes it introduces.
 That builds and launches the interactive shell on fn64's own recompiler
 (`fn64-cpu-runtime`) driving fn64's own renderer (`fn64-render-wgpu`) — no
 N64Recomp C bodies, no RT64 C++ adapter, and **no `--features rt64`.**
-The WGPU raw-DPC executor runs on one persistent dedicated owned worker: guest
-execution, audio production, RDRAM publication, and device/VI ordering remain
-on the single emulation thread.
-Keyboard works out of the box; a gamepad is picked up by hotplug, before or
-after launch. In the window: **F1** settings (including gamepad rebinding),
-**F2** saves the game viewport at its displayed pixel size, camera aspect and
-filter, without the settings overlay, HUD from F3 or surrounding black bars.
-The game's own HUD stays in the picture. **F3** shows stack/fps, **F11**
-toggles fullscreen and **Esc** exits. `--frame-dump` archives the raw VI
+Guest execution, audio production, RDRAM publication, and device/VI ordering
+run on the dedicated `fn64-emu` thread. The main thread owns the window,
+presenter, settings overlay, and input. RDP command lists execute on a
+persistent `fn64-rdp` worker while the committed VI field remains available
+for presentation. Four `fn64-rdp-band-N` workers help rasterize large
+depth-free triangles.
+
+Keyboard and hot-plugged gamepads work out of the box. **F1** opens settings,
+including gamepad rebinding. **F2** saves the game viewport at its displayed
+pixel size, camera aspect, and filter. The screenshot includes the game's
+HUD and excludes the settings overlay, shell HUD, and surrounding black
+bars. **F3** toggles the stack/FPS HUD. With that HUD visible on the supported
+NWXE cartridge using wgpu, **F4** cycles Native, 2×, and 4× when F4 is
+unbound in the game keymap. **F11** toggles fullscreen and **Esc** exits.
+In settings, **F1**/**F2**/**F3** select Input/Video/Audio, and **Esc**
+cancels a key capture or closes settings. `--frame-dump` archives raw VI
 samples for renderer comparisons.
 
 Run `./scripts/play-wm2000.sh --settings` to open the Video tab before
@@ -159,15 +166,16 @@ edges and **Smooth** blends adjacent pixels when the image is enlarged. When
 the image is larger than the window, both filters average every source pixel
 that a window pixel covers. The selection is saved for the
 next launch. **3D resolution** controls how densely the GPU draws supported
-geometry. Choose **Native**, **2×**, **4×**, or **8×** for NWXE. Menus and fields that
+geometry. Choose **Native**, **2×**, or **4×** for NWXE. Menus and fields that
 cannot be reconstructed use the game's own VI image. A single launch accepts
-`--render-scale 1x|2x|4x|8x`. The same values work for `render-scale` under
-`[video]` in `fn64.toml`. **Upscale style** chooses how that image is shown.
+`--render-scale 1x|2x|4x`. The same values work for `render-scale` under
+`[video]` in `fn64.toml`. A saved `8x` setting loads as 4×.
+**Upscale style** chooses how that image is shown.
 **Crisp HD** (the default) shows the GPU image directly. **Native Match** keeps
 each original pixel's average color, at 2× and 4× only. A single launch accepts
 `--upscale-style crisp-hd|native-match`, or `upscale-style` under `[video]`.
 **2D HUD filter** changes how the game's pixel-art HUD and sprites look at
-2×, 4× and 8×. **Edge Smooth** (the default) rounds stair-step diagonals while
+2× and 4×. **Edge Smooth** (the default) rounds stair-step diagonals while
 straight strokes stay sharp, **Smooth** blends neighboring pixels, and **Off**
 keeps the console's square pixels. It changes only the picture, never the game's
 memory. **Anti-aliasing** defaults to **FXAA**, which softens jagged edges
@@ -249,11 +257,12 @@ The app includes your ROM, its boot context and the linked runtime. You can
 move it to another folder. Finder and the Dock use the game's generated icon
 and title. The ROM keeps its filename so the app opens the same saves as the
 terminal launcher. Double-click the app to open Video settings, then choose
-**Play**. During a match, **F1** reopens settings. The WM2000 packaging recipe
-sets the bundle's `FN64RawRaster` metadata to `inline` (applying
-`FN64_PARALLEL_RASTER=0` on ordinary launches while preserving an explicit
-runtime `FN64_PARALLEL_RASTER` override); generic `scripts/package-macos-game.py` packaging omits `FN64RawRaster` unless
-`--raw-raster` is passed so other titles keep the renderer default; pass
+**Play**. During a match, **F1** reopens settings. The WM2000 recipe and
+generic macOS packager both inherit the default banded rasterizer
+(`FN64_PARALLEL_RASTER=1`). Pass `--raw-raster inline` or
+`--raw-raster parallel` to `scripts/package-macos-game.py` to set the
+bundle's `FN64RawRaster` metadata. An explicit runtime
+`FN64_PARALLEL_RASTER` takes precedence. Pass
 `--romless` (plus `--audit-rom <ref.z64>`) to produce a distributable
 zero-ROM-byte bundle that links the user's own ROM via the pre-boot ROM Linker.
 For cross-platform standalone bundles (`macos`, `linux`, `windows`), use
@@ -336,20 +345,25 @@ render = "wgpu"
 [audio]
 enabled = true
 priority = true
-# priority-join-budget-ms = 0   (unset: the ABI default)
-# volume = 1.0                  (host presentation master volume, 0.0..=1.0)
-# muted = false                 (host presentation mute)
-# mute-on-unfocus = false       (mute while the window is unfocused)
-# limiter = false               (optional 0.85-knee soft peak compression)
+# priority-join-budget-ms = 0   (ignored: no host join budget)
 
 [video]
 hud = true
 # overscan = 0   (unset: the persisted video config wins)
+# camera = "original"   (unset: use the saved camera)
 # screenshot-dir = "..."   (unset)
 
 [boot]
 cart-handle-vram = "0x80009ea0"
 resident-sections = 3
+
+[debug]
+ui = false
+# record-flight = "..."   (unset)
+# replay-flight = "..."   (unset)
+
+[netplay]
+relay-url = "ws://127.0.0.1:8787"
 
 [diagnostics]
 # present-cache = "..."   (unset)
@@ -357,12 +371,15 @@ resident-sections = 3
 # demo-frames = 0   (unset: run until closed)
 demo-zoom-fill = false
 # input-probe = "Enter"   (unset)
+# wm2000-capture-dir = "..."   (unset)
 ```
 
-Every setting appears even at its default, deliberately: a dump whose defaults
-are invisible does not answer "what is this run actually doing?", which is the
-question `--print-config` exists to answer. Commented-out lines are the unset
-ones — uncomment and fill in the ones you want.
+Commented-out settings are unset. The dump includes `render-scale`,
+`upscale-style`, `sprite-filter`, and `anti-aliasing` only when set on the
+command line or in `fn64.toml`. Otherwise the saved video settings apply.
+For example, `--render-scale 2x` adds `render-scale = "2x"` under `[video]`.
+The same rule applies to the host audio overrides `volume` (0.0–1.0),
+`muted`, `mute-on-unfocus`, and `limiter` (0.85-knee soft peak compression).
 
 Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
 gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /
@@ -385,11 +402,12 @@ against. (The original proving ground was a WM2000/No Mercy port effort on the
 AKI engine; that lineage is why `aki-recomp` appears in older docs. It is a
 legacy checkout fn64 is cutting loose — see ROADMAP Phase H.)
 
-fn64 and the reference runtime link the *identical* recompiled code, so every
-fn64 behavior gets A/B'd against reality before the swap. The boot ladder is
-the test suite; it does not grade on a curve. What is NOT done is tracked
-honestly in `docs/ROADMAP.md` — audio is still broken (R5) and the outdoor
-gameplay eye-gate is unmet (R3b).
+The original runtime-level A/B design depended on an instruction-exact
+savestate transplant. Generated functions are the smallest resumable unit,
+which rules out that transplant (see [the design record](docs/DESIGN.md)).
+The boot ladder and the [available differential checks](docs/PARITY-METHOD.md#differential-mechanisms)
+grade behavior. [Keel](keel/) tracks launch blockers. The roadmap still tracks
+by-ear audio validation (R5) and the outdoor gameplay eye-gate (R3b).
 
 The renderer target includes RT64's modern host features, not only stock N64
 pixels. `docs/rt64/RT64-PUBLIC-FEATURE-INVENTORY.md` is the machine-generated
@@ -409,8 +427,10 @@ renderer driving the [all-Rust WM2000 shell](#play-wm2000-in-a-window-on-the-all
 an exact CPU rasterizer as the oracle and fallback, plus an exact
 compute-raster path for admitted program keys (opt-in via
 `FN64_RAW_DPC_TASK_COMPUTE`, default off; see `docs/RUNTIME-KNOBS.md`), both
-writing guest RDRAM. The RGBA8 triangle render pipeline in the same crate is
-diagnostic-only. `fn64-render-rt64` is the parity oracle against it; its
+writing guest RDRAM. At 2× and 4×, `TrianglePipelineRenderer` redraws
+admitted geometry into a multisampled host-resolution image for presentation.
+It reads guest RDRAM and leaves guest-visible writes to the exact rasterizers.
+`fn64-render-rt64` is the parity oracle against `fn64-render-wgpu`. Its
 nightly/dispatch CI gate is being brought up on Lavapipe — 38 of 39 corpus
 cases now execute, faulting on the last inside Lavapipe's JIT-compiled
 rasterizer, so no Lavapipe parity measurement exists yet
@@ -593,4 +613,5 @@ protocol — allowed sources, disallowed sources, citation rules — lives in
 
 ## License
 
-MIT OR Apache-2.0, at your option.
+fn64 is dual-licensed under the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.

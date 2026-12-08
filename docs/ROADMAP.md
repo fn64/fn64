@@ -1,15 +1,17 @@
 # Roadmap — full Rust decomp/recomp pipeline + runtime
 
 Decided 2026-07-16 (user + session). Three phases; R and D run as **parallel
-wave tracks** (disjoint crates). Render endgame, updated 2026-09-06:
+wave tracks** (disjoint crates). Renderer status at main `fe3f320c`:
 **`fn64-render-wgpu` is the production renderer** — an exact CPU rasterizer
 as the oracle and fallback, plus an exact compute-raster path for admitted
 program keys (opt-in via `FN64_RAW_DPC_TASK_COMPUTE`, default off; CPU color
 batching is on by default via `FN64_RAW_DPC_TASK_CPU_COLOR_BATCH`, see
-`docs/RUNTIME-KNOBS.md`), both writing guest RDRAM; the RGBA8 triangle
-render pipeline is diagnostic-only. **`fn64-render-rt64` is the parity
-oracle**; its nightly/dispatch CI gate is being brought up on Lavapipe — the
-job now reaches and executes 38 of 39 corpus cases and faults inside
+`docs/RUNTIME-KNOBS.md`), both writing guest RDRAM. At 2× and 4×, the
+host-GPU triangle pipeline draws admitted geometry into an HD presentation
+image and leaves guest RDRAM writes to the exact rasterizers. See the
+[current runtime and presentation model](DESIGN.md#current-runtime-and-presentation-model).
+**`fn64-render-rt64` is the parity oracle.** Its nightly/dispatch CI gate
+executes 38 of 39 corpus cases on Lavapipe and faults inside
 Lavapipe's JIT-compiled rasterizer on the last one, so no Lavapipe parity
 measurement exists yet (`docs/rt64/RT64-PARITY.md` §7 and §7.1; Task 1.4b landed
 the fixes so far, Task 1.4c decides the next step). Executor mix:
@@ -129,13 +131,12 @@ and scope limits that make an open item meaningful.
   To close: make the capture route deliberately trigger and verify an exterior
   transition, then re-gate. Evidence: `FN64_GFX_TASK_DUMP`, `OOT_STATE_TRACE`
   (see FAST-LOOP.md).
-- [ ] **R4 branch hygiene — do NOT blanket-prune.** Checked 2026-07-17:
-  `fix/render-combiner`, `fix/render-blend`, `fix/render-othermode`, and
-  `fix/render-texfmt` are fully merged to main (0 unmerged commits — safe to
-  delete). But **`fix/render-scissor` still has 1 commit not in main**; triage
-  it before deleting anything. `scripts/wt.sh prune` is the safe tool (it
-  refuses unmerged/dirty/live-job worktrees). ~35 remote branches exist total;
-  most predate the rename.
+- [ ] **R4 branch hygiene.** The four merged render fix branches
+  (`fix/render-combiner`, `fix/render-blend`, `fix/render-othermode`, and
+  `fix/render-texfmt`) have been retired. At `fe3f320c`,
+  `git cherry main <branch>` reports one unlanded patch each on
+  `fix/render-scissor` (`5f3758bf`) and `fix/render-artifact`
+  (`3e045b7b`). Keel task K01 tracks branch and stash disposition.
 - [ ] **R5 audio out — implementation and deterministic bar complete; by-ear
   validation still open.** Status 2026-07-17. Three coupled runtime defects
   were measured:

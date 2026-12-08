@@ -1,6 +1,9 @@
 # fn64 design
 
-Status: pre-alpha, design phase. This document is the load-bearing spec
+Status: pre-alpha. fn64 boots OoT on RT64 and plays WM2000 on the all-Rust
+stack (see README). The crate layout and runtime summary reflect main
+`fe3f320c`. Later sections retain dated design records and their evidence.
+This document is the load-bearing spec
 `AGENTS.md` requires agents read before touching code. Every claim below
 cites its source per the clean-room protocol: our own boot-ladder evidence
 (`aki-recomp/docs/BOOT-LADDER-PLAYBOOK.md`, `aki-recomp/games/NWXE/profile.toml`
@@ -15,13 +18,17 @@ fn64-runtime   core: scheduler, OSMesgQueue, timers, PI/SI/VI/AI plumbing, rdram
 fn64-abi       the extern "C" surface recompiled code links against
 fn64-boot-harness shared generated-section bridge/registration and ABI-sized rdram allocation
 fn64-release-harness release-gate, certification, private-series, and generated-runner build machinery over fn64-boot-harness
-fn64-shell     the executable: window, input, audio out, ROM/RecompiledFuncs intake
+fn64-title     per-title manifests, ROM identities, and controller-input schedules
+fn64-rom-intake ROM normalization, bounded archive extraction, header decoding, and canonical cache
+fn64-ui        host-neutral settings overlay, HUD, and typed UiSnapshot/UiCommand state machine
+fn64-shell     window, input, audio out, ROM intake, and dedicated guest emulation
 fn64-render-ir GPU/runtime-independent render semantics, bounded replay records, and move-only effect ownership
 fn64-render-conformance Rust-decoded replay fixtures and private-authority evaluation
 fn64-render    backend-neutral render seam, exact microcode admission, and diagnostic raw-DPC inspection
 fn64-render-reference deterministic pure-Rust ReferenceBackend
 fn64-render-rt64 FFI bridge to RT64 (C++)
-fn64-render-wgpu pure-Rust renderer with CPU raster and admitted wgpu compute
+fn64-render-wgpu pure-Rust production renderer with exact CPU raster, opt-in compute raster, and host-GPU HD presentation
+fn64-rt64-characterization inert RT64 literal-port portfolio for parity evidence
 fn64-certification executable behavioral evidence gates over the public renderer seams
 fn64-cpu-runtime  linked typed execution runtime for generated VR4300 Rust runners
 fn64-cpu-runtime-codegen  build-side Rust emitter and whole-ROM driver (§1.1's `rs` lane)
@@ -31,28 +38,88 @@ fn64-diff      the first-divergence comparator, pure/no-I/O (§4's comparator la
 fn64-timing-trace producer-neutral typed device-timing wire and DeviceFabric capture adapter
 fn64-discover-core ROM discovery library: symbol/section metadata without a decomp (Phase D)
 fn64-discover  ROM discovery CLI; re-exports fn64-discover-core so `fn64_discover::*` paths are stable
+fn64-inspect   headless CLI and library for deterministic display-list, TMEM, RDRAM, and hook inspection
+fn64-relay-local self-hostable WebSocket relay, WS/Direct LAN lockstep transport, and test proxy
 ```
 
 (`fn64-rt64` is this doc's older name for `fn64-render-rt64`; the crate is
 `fn64-render-rt64` and §1's later prose still uses the short form.)
 
-Dependency direction is strictly one-way:
+The workspace's normal dependency graph is one-way. Edges come from
+`cargo metadata --no-deps` at `fe3f320c`. The asterisk marks optional
+dependencies.
 
 ```
-fn64-shell ──depends on──> fn64-abi ──depends on──> fn64-runtime
-    │                                                    ^
-    └──────────────────depends on───────────────────────┘
-    └──depends on──> fn64-boot-harness ──depends on──> fn64-abi + fn64-runtime + fn64-title
-    ├──depends on──> fn64-rom-intake ──depends on──> fn64-title ──depends on──> fn64-runtime
-    ├──depends on──> fn64-render-reference ──depends on──> fn64-render ──depends on──> fn64-runtime + fn64-render-ir
-    ├──depends on──> fn64-render-rt64 ────────depends on──> fn64-render
-    └──depends on──> fn64-timing-trace ───────depends on──> fn64-runtime
-fn64-render-wgpu ──depends on──> fn64-render-ir + wgpu
-fn64-certification ──depends on──> fn64-render + fn64-render-reference + fn64-render-rt64 + fn64-runtime + fn64-release-harness
-fn64-release-harness ──depends on──> fn64-boot-harness (never the reverse)
-fn64-render-ir (GPU/runtime independent; has no workspace dependencies)
-fn64-render-conformance ──depends on──> fn64-render-ir
+fn64-shell ──> fn64-abi, fn64-audio, fn64-boot-harness, fn64-render,
+               fn64-render-reference, fn64-render-rt64, fn64-render-wgpu,
+               fn64-rom-intake, fn64-runtime, fn64-timing-trace, fn64-ui
+fn64-boot-harness ──> fn64-abi, fn64-audio, fn64-cpu-runtime*, fn64-runtime, fn64-title
+fn64-release-harness ──> fn64-abi, fn64-audio, fn64-boot-harness, fn64-cpu-runtime*, fn64-runtime
+fn64-title ──> fn64-runtime
+fn64-rom-intake ──> fn64-title
+fn64-abi ──> fn64-audio, fn64-cpu-runtime*, fn64-render, fn64-runtime
+fn64-audio ──> fn64-runtime
+fn64-render-reference ──> fn64-render, fn64-runtime
+fn64-render-rt64 ──> fn64-render, fn64-runtime
+fn64-render-wgpu ──> fn64-render, fn64-render-ir, fn64-runtime
+fn64-render ──> fn64-render-ir, fn64-runtime
+fn64-rt64-characterization ──> fn64-render-ir, fn64-render-wgpu
+fn64-render-conformance ──> fn64-render*, fn64-render-ir, fn64-render-reference*,
+                            fn64-render-rt64*, fn64-render-wgpu*, fn64-runtime*
+fn64-certification ──> fn64-release-harness, fn64-render, fn64-render-rt64, fn64-runtime
+fn64-discover ──> fn64-cpu-runtime, fn64-cpu-runtime-codegen, fn64-discover-core,
+                   fn64-release-harness*, fn64-runtime
+fn64-discover-core ──> fn64-cpu-runtime, fn64-cpu-runtime-codegen,
+                        fn64-release-harness*, fn64-timing-trace
+fn64-cpu-runtime-codegen ──> fn64-cpu-runtime, fn64-recomp
+fn64-timing-trace ──> fn64-runtime
+fn64-inspect ──> fn64-runtime
+fn64-relay-local ──> fn64-runtime
+fn64-runtime, fn64-render-ir, fn64-cpu-runtime, fn64-recomp, fn64-diff, fn64-ui
+               have no normal workspace dependencies
 ```
+
+### Current runtime and presentation model
+
+The runtime admits one runnable guest thread at a time. The windowed host
+runs emulation and RDP execution on dedicated threads and presents on the
+main thread.
+Measurements live in the
+[WM2000 timing and performance closure plan](plans/WM2000-TIMING-PERFORMANCE-CLOSURE.md).
+
+- **Emulation thread.** The shell runs guest boot, the VI-deadline pump,
+  and ABI teardown on `fn64-emu`, which owns the thread-local ABI state
+  (`crates/fn64-shell/src/emulation_session.rs`). The AppKit/winit main
+  thread owns the window, presenter, overlay, and input. The threads use
+  a pad latch, a bounded command channel, and a latest-wins frame mailbox.
+  Headless capture and `--input-probe` run emulation on the calling thread.
+- **RDP worker and concurrent VI.** A persistent `fn64-rdp` worker
+  executes RDP command lists
+  (`crates/fn64-abi/src/task_dispatch/lifecycle.rs`). Backends implementing
+  `ConcurrentViPresenter` can present committed VI fields during that work
+  (`e4cb3a30`). Both `fn64-emu` and `fn64-rdp` request
+  `QOS_CLASS_USER_INITIATED` on macOS.
+- **Banded raster.** The exact CPU rasterizer splits eligible depth-free
+  triangles spanning at least 16 rows and 8,192 covered-range pixels into
+  eight-row bands. The calling thread shares the work with four
+  `fn64-rdp-band-N` workers
+  (`crates/fn64-render-wgpu/src/targets/raw_triangle/band_pool.rs`).
+  `FN64_PARALLEL_RASTER=0` runs every draw inline as a same-binary control.
+- **HD presentation.** At 2× and 4×, `TrianglePipelineRenderer` redraws
+  admitted geometry into a 4× MSAA host-resolution image
+  (`crates/fn64-render-wgpu/src/production/presentation_geometry.rs`).
+  The exact CPU raster or opt-in compute raster still owns guest-visible
+  writes. **Crisp HD** uses `PresentationComposeMode::Direct` to resample
+  along the VI scanout. **Native Match** uses `NativeMean` to preserve
+  each native pixel's mean color. The renderer still accepts
+  `PresentationGeometryScale::X8` for offline replay (`56d42d09`).
+- **Presentation filters.** `PresentationSpriteFilter` controls
+  point-sampled 2D art in the HD raster. The shell defaults to Edge Smooth
+  and the renderer defaults to Off. The shell also supports luma-edge
+  FXAA before window scaling (`crates/fn64-shell/src/zoom_fill.rs`).
+  Both filters affect only the displayed image.
+
+### Render integration design
 
 The first render-IR consumer is intentionally a synthetic raw-DPC integration
 test, not a replacement for production DPC dispatch. After the ABI-side test

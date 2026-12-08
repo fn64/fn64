@@ -1,5 +1,11 @@
 # Shell frontend gaps: controller UI, ROM loading, display options
 
+> **SUPERSEDED (2026-12-06): historical gap list.** Raised 2026-08-08.
+> Since then `fn64-shell` runs WM2000, presents through wgpu (no `pixels`),
+> and has widescreen camera, 3D resolution (Native/2×/4×), upscale style, 2D
+> HUD filter and FXAA settings (README "Play WM2000"). Kept below as the
+> record of what was missing then.
+
 Raised 2026-08-08 after a play session. Three questions, three answers, and one
 structural problem underneath all of them.
 

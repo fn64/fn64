@@ -1,11 +1,46 @@
 # WM2000 timing and performance closure
 
-Status: active execution plan, updated 2026-12-06. This document is the authoritative
+Status: active execution plan, updated against main `fe3f320c`. This document is the authoritative
 resume point for the current WM2000 timing/performance closure. Historical
 measurements and implementation narratives remain in
 `WM2000-30HZ-OPTIMIZATION-LOOP.md`, `WM2000-COMPUTE-RASTER.md`, and
 `perf-method.md`; when they disagree with this document's current frontier,
 re-measure rather than carrying a quoted number forward.
+
+## December 6 landings on main
+
+The results below come from the measurements recorded in each commit.
+
+- `2582ca97` makes **Direct (Crisp HD)** the default compose and adds the
+  `CVG_X_ALPHA` zero-coverage discard in `triangle_pipeline_fragment.wgsl`.
+  At 4×, black-hole pixels fell from 3,647 to 239 on frozen field f164 and
+  from 3,391 to 345 on f170. All 16 frozen-field `.ram` and `.writes`
+  outputs were byte-identical.
+- `2512fc5d` specializes six intro/Brood fragment programs into exact span
+  programs and replaces Rayon with a four-worker `USER_INITIATED` band
+  pool that the calling thread also drains. `FN64_PARALLEL_RASTER` defaults
+  to on and `play-wm2000.sh --package-app` inherits it. On the idle
+  intro route (5,400 pumps), peak pump time fell from 60.5 to 24.0 ms and
+  audio underruns fell from 351k to zero.
+- `4e6a0b28` adds a bounded 2,000-iteration spin before the pool workers
+  park. The 4× Crisp HD intro ran at 59.77 Hz, with max start debt down
+  from 218.1 to 52.7 ms and audio underruns down from 13,044 to zero.
+- `a77b6cf7` adds a presentation sprite filter (Edge Smooth by default in
+  the shell) and presenter FXAA (on by default). All 12 frozen-field outputs
+  were byte-identical. Warm 1:1 FXAA cost about 0.2–0.3 ms.
+- `194c2185` enlarges the F1 settings and F3 HUD text.
+- `0e415fa8` clamps upscaled TMEM row overflow and sprite-filter taps at
+  texture-rectangle edges, removing the line at the right of PRESS START
+  at 4×. The 1× path was unchanged and all 12 frozen-field outputs were
+  byte-identical.
+- `56d42d09` removes 8× from the shell UI, `--render-scale`, and the F4
+  cycle. The 51.7 ms median 8× raster time exceeded the 33.3 ms two-field
+  window, so every field fell back to native. A saved `8x` loads as 4×.
+  The renderer keeps `PresentationGeometryScale::X8` for offline replay.
+
+The release `.app` still needs the idle and contended verification described
+in `2512fc5d`, plus visible-window presentation timing. Keel B5 tracks the
+matched performance baseline and B1 tracks hosted CI evidence.
 
 ## December 6 shell emulation thread and audio device recovery
 
@@ -1139,15 +1174,17 @@ gain and matching pixels. The legacy RT64 game adapter also copies a full
 physical RDRAM image to and from scratch in `rsp_commit/scheduled.rs`;
 the 600-pump boot check is a compatibility result only.
 
-Since 2026-12-06 the enhanced path's default compose is
-`PresentationComposeMode::Direct` (`presentation_direct_compose.wgsl`): it
-bilinearly resamples the 4× MSAA raster along the exact VI scanout taps
-instead of holding each native pixel's mean, and it also serves 8×. The
-native-mean compose above remains as `NativeMean` (2× and 4× only). Direct
-shows the raster as it is, including its known difference from the guest
-image: textured draws whose transparent texels the 1× guest image skips
-are opaque black in the raster (WM2000 HUD panels and crowd sprites, about
-4.2–4.7% of guest pixels on frozen fields f164/f170). Evidence lives in
+Since 2026-12-06 the enhanced path defaults to
+`PresentationComposeMode::Direct` (`presentation_direct_compose.wgsl`).
+It bilinearly resamples the 4× MSAA raster along the exact VI scanout taps.
+`NativeMean` preserves each native pixel's mean at 2× and 4×. The renderer
+supports 8× in offline replay (`56d42d09`).
+
+The first Direct measurement found opaque black pixels in WM2000 HUD
+panels and crowd sprites where the 1× guest image skipped transparent
+texels (about 4.2–4.7% of guest pixels on frozen fields f164 and f170).
+The zero-coverage discard in `2582ca97` reduced those counts. The remaining
+pixels are still unexplained. See the December 6 measurements above and
 `<external-artifacts>/fn64/perf-structural/crisp-4x-hd/NOTES.md`.
 
 ### Reproduce and grade

@@ -103,7 +103,7 @@ PORT_STATES = {"ported", "not-started", "refused", "authority-gated"}
 # geometry batch, 10 from the VI-registers batch, 2 from the
 # workload-geometry batch, all 10 the GUI batch refused); nothing else may be
 # added without a new landed assessment.
-COMMON_ASSESSMENT_COMMIT = "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85"
+COMMON_ASSESSMENT_COMMIT = "1788ff8d194bb508d3899d5bdffcd12721c187ee"
 COMMON_ASSESSMENT_SUBJECT = "cite the RT64 configuration digests settings.rs already implements"
 COMMON_ASSESSMENT_EVIDENCE = "crates/fn64-render/src/settings.rs"
 RENDER_ASSESSMENT_COMMIT = "2e915940693019ae4fee9fcae93976d18d401371"

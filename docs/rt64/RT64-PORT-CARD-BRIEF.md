@@ -27,7 +27,7 @@ question; it may not state its answer.
 |---|---|---|
 | **Test baselines** | Concurrent lanes move the crate count between writing the brief and running it. | Measure the crate and workspace counts in the target worktree before touching anything; report before/after, never a quoted figure. Landed cards say "baseline measured not quoted" for exactly this reason. |
 | **Lint-docs count** | Worktrees lag the branch, so the branch's count is not the worktree's. Briefed counts were wrong twice in one day, with different numbers. | `git stash && python3 scripts/lint-docs.py && git stash pop` in the *target worktree*. A pre-existing error is a baseline to preserve, not a regression to fix. `ac3a5f49` shipped with "1 error before and after, unchanged"; `35be4241` records that the briefed "clean at 981 refs" did not match its checkout at all. |
-| **Whether a module is already ported** | Ports land outside `fn64-render-wgpu` too, and digest-less modules read as `not-started` in the inventory. | `grep` for the symbol and for the source path across all crates before claiming a gap. `f4850c00` found four "not-started" sources fully implemented in `crates/fn64-render/src/settings.rs`; a batch card refused 21 of 21 `src/common` files, and had they been dispatched as ports they would have built competing duplicates. |
+| **Whether a module is already ported** | Ports land outside `fn64-render-wgpu` too, and digest-less modules read as `not-started` in the inventory. | `grep` for the symbol and for the source path across all crates before claiming a gap. `1788ff8d` found four "not-started" sources fully implemented in `crates/fn64-render/src/settings.rs`; a batch card refused 21 of 21 `src/common` files, and had they been dispatched as ports they would have built competing duplicates. |
 | **Whether a claimed blocker exists** | Prose describing an *un-ported* dependency's requirements parses as the *module's* requirements. | Read `lib.rs` for the `mod` line and run the tests before describing anything as blocked. `5f70326f`: five modules totalling 4,499 lines — `rt64_frame_compatibility`, `rt64_framebuffer_geometry`, `rt64_framebuffer_storage`, `rt64_render_target_geometry`, `rt64_upload_geometry`, all declared in `crates/fn64-render-wgpu/src/lib.rs` — were described as sharing one blocker. All five were landed, compiled and tested. (Grep the `mod` line by name: that commit's own line numbers have already gone stale.) |
 | **Whether a digest re-freeze is needed** | The parity ledger is frozen in two independent digests, not one. | `tools/check_rt64_port_parity.py:739` freezes `{id, authority, observable_layers, earliest_observable}` against `CONTRACT_DIGEST`; **`:740-741` separately freezes the whole `{id, states}` ledger** against `STATE_DIGEST`, refusing with "row state ledger drifted; closure or reopening requires an explicit reviewed ledger update". Any state change needs both reviewed. |
 
@@ -209,7 +209,7 @@ your module is a port signal**, regardless of the prose around it.
 - **Verify drift past the fail-fast, not by the printed count.** The checker uses
   `require()`, which raises on the *first* failure, so one reported line proves
   nothing about the rest. Run its own `ported_as_for` logic over every entry and
-  report the exact set that moved (`f4850c00`: 4 of 276, all intended, zero
+  report the exact set that moved (`1788ff8d`: 4 of 276, all intended, zero
   collateral).
 - Compute each digest yourself with `shasum -a 256` against the pinned checkout
   **and** cross-check it against `docs/rt64/rt64-port-inventory.json`'s
@@ -280,7 +280,7 @@ A refusal with evidence is a delivered card. Landed examples:
 | `85aa0799` | `rt64_shader_compiler.{cpp,h}`: **168 of 168 lines refused**, read in full, ported not at all — Windows DXC/COM glue. (~30 of `rt64_buffer_uploader.cpp`'s 175 lines ported alongside it.) |
 | `bf8f527c` | Lights.hlsli: ~45 of 279 lines ported, **~234 refused** — most of a raytracing shader has no CPU meaning. |
 | `4c2f803e` | RSPProcessCS.hlsl: 31 of 134 ported, **103 refused**. |
-| `f4850c00` | 21 `src/common` files, **21 of 21 refused** — 17 unportable plumbing, 4 already fully owned. |
+| `1788ff8d` | 21 `src/common` files, **21 of 21 refused** — 17 unportable plumbing, 4 already fully owned. |
 | `2e915940` | `src/render` batch, 2,303 lines: one four-line port, **28 of 29 files refused** with evidence. |
 
 **A batch card must state in its brief that a near-total refusal is the expected

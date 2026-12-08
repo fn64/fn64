@@ -248,7 +248,8 @@
 //! in `fn64-render-wgpu` calls it. No parity or performance claim -- this is
 //! a CPU-only characterization of the comparison/matching logic, not a
 //! validated match against real RT64 runtime output. Explicitly NOT ported,
-//! per the M8.9 ticket:
+//! per the M8.9 ticket (`PresetDrawCallLibraryInspector`, the JSON I/O, and
+//! key hashing with everything keyed by it):
 //! - `DrawCallKey::hash()` (`XXH3_64bits(this, sizeof(DrawCallKey))`) --
 //!   pulling in `xxHash` is a dependency decision the ticket calls out as a
 //!   standing reject for a mechanical port card; `PresetDrawCallLibrary`'s

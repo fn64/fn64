@@ -22,8 +22,9 @@ at) — not a tracker label. Updated 2026-07-19.
   reachable in the rs lane).
 - Clean-room libultra shim layer (public headers/manuals only), DMA
   word-swizzle, OSTask dispatch, thread/queue model.
-- Windowed harness (`fn64-shell`, winit+pixels+cpal): live framebuffer per
-  swap, keyboard→controller, audio-out wired.
+- Windowed harness (`fn64-shell`, winit+wgpu+egui+cpal; `pixels` was
+  removed after this map was written): live framebuffer per swap,
+  keyboard→controller, audio-out wired.
 - Fast loop: `--release` + `OOT_MAX_SWAPS` early-exit (~250x), `./oot` runner,
   observability flags (`OOT_RENDER_DUMP_START`, `FN64_DUMP_PROJ`, `FN64_NO_DEPTH`,
   `FN64_AUDIO_UCODE_TIMING`, `FN64_SKIP_AUDIO_UCODE`, `OOT_STOP_ON_FRAME`).

@@ -1,5 +1,13 @@
 # fn64 cleanup, fix, and land-on-main plan (2026-09)
 
+> **SUPERSEDED (2026-12-06): executed plan, kept as the record.** Three
+> items remain open here. Task 1.4b Step 3 tracks the RT64 oracle gate on
+> Lavapipe. Task 4.7 Step 3 tracks turning the unsafe-comment lint from
+> advisory to blocking. Task 8.1 tracks `cite-symbol`. Task 6.2 Steps 2–3
+> became moot after `d757227e` found no actionable joins and `fc9763d9`
+> replaced those joins with retirement deadlines. Tasks 3.3 and 3.4
+> retain their withdrawn proposals. Launch order now lives in `keel/`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development
 > (recommended) or superpowers:executing-plans to implement this plan task-by-task.
 > Steps use checkbox (`- [ ]`) syntax for tracking. Each task is one PR. Read
@@ -616,12 +624,12 @@ with a proven 24-bit bound. `rt64_rdp_state.rs:378`
 `mask_address(address: u32, extend_rdram: bool)` is a free function anyone
 can forget to call.
 
-- [ ] `mask_address` becomes `PhysicalAddress::masked(raw: u32, ext: RdramExtension) -> PhysicalAddress`
+- `mask_address` becomes `PhysicalAddress::masked(raw: u32, ext: RdramExtension) -> PhysicalAddress`
   where `enum RdramExtension { Standard, Expanded }` replaces the bool.
-- [ ] `rt64_framebuffer_storage.rs:311,337` (`store`/`get`),
+- `rt64_framebuffer_storage.rs:311,337` (`store`/`get`),
   `rt64_rsp_segment.rs:306` (`set_segment`) take `PhysicalAddress`. ~60
   call sites.
-- [ ] Commit: `types: PhysicalAddress in wgpu framebuffer/segment`.
+- Commit: `types: PhysicalAddress in wgpu framebuffer/segment`.
 
 ### Task 3.4: Withdrawn — measured (2026-09-06)
 
@@ -650,14 +658,14 @@ blend enums are typed, but `other_mode_h`/`other_mode_l` still travel as raw
 `u32` and are decoded at ~25 sites (`targets/compute_batch.rs:42-43`,
 `rt64_preset_draw_call_match.rs:293-294`, `rt64_hle_geometry.rs:1013`).
 
-- [ ] Add `struct OtherModeH(u32)` and `struct OtherModeL(u32)` in
+- Add `struct OtherModeH(u32)` and `struct OtherModeL(u32)` in
   `crates/fn64-render-wgpu/src/state.rs` with accessors returning the
   existing enums (`cycle_type()`, `alpha_compare()`, `dither_pattern()`,
   ...). The raw word is exposed only through `.bits()` for the GPU-uniform
   boundary in `compute_batch`.
-- [ ] Each decode site calls the accessor; decoding logic exists once.
-- [ ] Property test (also counts toward Task 5.2): for all `u32`, `OtherModeH(x).cycle_type()` equals the current free-function decode.
-- [ ] Commit: `types: OtherModeH/OtherModeL newtypes`.
+- Each decode site calls the accessor; decoding logic exists once.
+- Property test (also counts toward Task 5.2): for all `u32`, `OtherModeH(x).cycle_type()` equals the current free-function decode.
+- Commit: `types: OtherModeH/OtherModeL newtypes`.
 
 ### Task 3.5: Named structs for tuple returns
 
@@ -1027,12 +1035,12 @@ consumer. One instrumented answer serves both.
   and any `LoadBlock`/`LoadTile` source ranges; count overlaps versus
   non-overlaps over the 3,000-pump lane. If fewer than half the joins are
   non-overlapping, stop here and record the number.
-- [ ] **Step 2:** If the count justifies it, skip the join when ranges are
+- [-] **Step 2 (moot, see banner):** If the count justifies it, skip the join when ranges are
   disjoint, keeping the existing join otherwise. Name the interleaving this
   closes in a comment at the site, per `AGENTS.md`.
-- [ ] **Step 3:** Frame tripwire 120/120 byte-identical; audio underruns 0;
+- [-] **Step 3 (moot, see banner):** Frame tripwire 120/120 byte-identical; audio underruns 0;
   interleaved four-run table.
-- [ ] Commit: `abi: skip render join for disjoint task inputs (measured: ...)`.
+- [-] Commit: `abi: skip render join for disjoint task inputs (measured: ...)`.
 
 ---
 

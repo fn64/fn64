@@ -20,3 +20,6 @@ evidence:
 - workspace excluding two environment/private-input tests: 8,866/8,866 passed
 - remaining local exclusions are the stale out-of-tree OoT symbol oracle and
   Ghidra's fail-closed process-table memory guard; neither is a hermetic CI gate
+- The initial repairs are patch-equivalent on main, and CI passed on the tree
+  of `a4471838`. Local workspace Clippy and nextest are now green at
+  `fe3f320c` (9,531 passed, 0 failed). B1 tracks hosted T1 confirmation.

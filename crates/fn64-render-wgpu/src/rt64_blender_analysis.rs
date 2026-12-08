@@ -294,9 +294,10 @@
 //! (ticket M4.5) ports both, which is that module's own declared scope.
 //! This module also does not
 //! port `inputToString` (lines 273-316,
-//! debug-only string formatting, not analysis), or
-//! `fromInputPM`/`fromInputA`/`fromInputB`/`runCycle`/`run` (lines
-//! 324-505, the runtime evaluation half `blend.rs` already owns).
+//! debug-only string formatting, not analysis). The runtime evaluation half
+//! (lines 324-505: `fromInputPM`, `fromInputA`, `fromInputB`, `runCycle`,
+//! `run`) lives in `blend.rs`, whose `blend_fragment`
+//! cites `rt64_blender.h:366-504`.
 //! `docs/rt64/rt64-port-inventory.json`'s `port_state` for this file may still
 //! read `not-started`/`ported_as: []` after this change lands (the
 //! inventory's `writable_paths` for this task card names

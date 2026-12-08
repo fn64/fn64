@@ -618,7 +618,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Host dynamic-loader shim (dlopen/LoadLibrary); no CPU-side behavior to own."
       }
@@ -682,7 +682,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Declarations for the host dynamic-loader shim; no arithmetic."
       }
@@ -1272,7 +1272,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Abstract filesystem interface; pure virtual declarations, no behavior."
       }
@@ -1368,7 +1368,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "std::filesystem directory-walk adapter; host I/O plumbing."
       }
@@ -1546,7 +1546,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "miniz and zstd FFI archive reader over a mapped file; a vendored-library binding, not portable behavior."
       }
@@ -1642,7 +1642,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Declarations over the miniz/zstd FFI archive reader."
       }
@@ -1692,7 +1692,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Third-party hlslpp include/pragma shim; 13 lines, no fn64-owned content."
       }
@@ -1764,7 +1764,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "nlohmann to_json/from_json for the LoadTile and LoadTexture PODs; 38 of 60 lines are one-to-one field copies and there is no arithmetic to own."
       }
@@ -1880,7 +1880,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "POD field declarations for the above, over a vendored nlohmann json typedef."
       }
@@ -1976,7 +1976,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "mmap / CreateFileMappingW host memory mapping; platform syscalls, not behavior."
       }
@@ -2036,7 +2036,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Declarations for the host memory-mapping wrapper."
       }
@@ -2458,7 +2458,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "docs/rt64/RT64-M6-M7-SCOPING.md",
         "reason": "Five-line include of RT64's plume RHI, which the port plan refuses to transliterate."
       }
@@ -3100,7 +3100,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Wine/Sommelier host detection; compiles to nothing on macOS."
       }
@@ -3188,7 +3188,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "pthread_setname_np / SetThreadDescription thread naming; host threading only."
       }
@@ -3256,7 +3256,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Declarations for the host thread-naming helper."
       }
@@ -3905,7 +3905,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Per-platform user/config directory discovery; host path policy, not RT64 behavior."
       }
@@ -3965,7 +3965,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "f4850c0032fbb7b266bcb80d2c0cfa0178f31d85",
+        "commit": "1788ff8d194bb508d3899d5bdffcd12721c187ee",
         "evidence": "crates/fn64-render/src/settings.rs",
         "reason": "Declarations for per-platform user-path discovery."
       }

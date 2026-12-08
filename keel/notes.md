@@ -9,3 +9,6 @@
 - WIP disposition vocabulary: `land`, `superseded`, `archive`, `discard`.
 - No dirty worktree or stash may be removed before its tracked diff and
   untracked inventory are proven duplicated, landed, or recoverably archived.
+- Retired 2026-12-06: K04, K05, K06 and K07. They planned to extract landing
+  units from the performance tip, which had already landed whole as
+  `92c4f076` on 2026-09-06 (B2).
