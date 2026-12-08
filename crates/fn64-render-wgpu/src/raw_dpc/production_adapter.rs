@@ -1220,9 +1220,8 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 // disagreement and remains a loud rejection here.
                 let (span, accesses) = match resource_plan.bind_fill_rectangle(command_index) {
                     Ok(bound) => bound,
-                    // `plan_fill` proved this fill clipped to 0 pixels (reversed
-                    // or scissored away) and declared no accesses — valid 0-pixel
-                    // hardware draw, emit nothing.
+                    // `plan_fill` declared no accesses for an empty, scissored,
+                    // or target-clipped fill. It has no color effect to emit.
                     Err(crate::raw_dpc::FillAccessSpanError::FillNotDeclared { .. }) => continue,
                     Err(error) => return Err(PushDecodedRawDpcError::FillAccessSpan(error)),
                 };

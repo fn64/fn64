@@ -93,6 +93,13 @@ has completed. This lifecycle support does not itself enable a new raster
 route; CPU row-bin admission and non-RDP writers require their own typed
 integration and differential evidence.
 
+The CPU fragment terminal uses the per-pixel coverage count to resolve
+`FORCE_BL=0`, `AA_EN=1`, `IM_RD=1`, `B=FramebufferAlpha`, and `CVG_DST_SAVE`
+on combined fills, texture rectangles, and raw triangles. The diagnostic
+GPU triangle pipeline still refuses `FramebufferAlpha`. Fill row planning
+intersects the scissor with the configured positive target height, matching
+the framebuffer bounds in `fn64-render-reference/src/raster/draw.rs`.
+
 The rs + wgpu launcher uses transactional raw-DPC task batching by default.
 The task-scoped compute raster remains an explicit diagnostic selected with
 `FN64_RAW_DPC_TASK_COMPUTE=1`: its continuous attribute evaluator does not yet

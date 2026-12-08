@@ -1522,6 +1522,7 @@ impl WgpuBackend {
         let extents = self
             .configured_target_extent
             .zip(self.triangle_target_extent);
+        // Validate retrieved draw state and projection counts on both paths.
         let fixtures = Self::collect_geometry_fixtures(
             triangles,
             per_triangle,
@@ -1543,21 +1544,6 @@ impl WgpuBackend {
             return Ok(());
         }
 
-        // **Everything above this line is admission validation and always runs.**
-        //
-        // An earlier version of this gate sat at the CALL SITE and skipped
-        // this whole function on the play path. That was wrong: this is not
-        // a pure output-populating draw, it is a fallible validation
-        // boundary. Skipping it returned `Ok(())` for packets that should
-        // have been refused -- `TriangleDrawBeforeCreate`,
-        // `TmemProjectionCountMismatch`, `MissingTriangleDrawState`,
-        // `BlendRequiresFramebuffer` above all
-        // stopped firing. Found by an independent audit, which also showed
-        // `TriangleDrawBeforeCreate` is narrower: it belongs to the optional
-        // GPU diagnostic draw and is checked only when that draw is enabled.
-        //
-        // Only the GPU submission below is skipped. Its output belongs to
-        // diagnostics, including offline geometry spans. VI reads guest pixels.
         let pipeline = self
             .triangle_pipeline
             .as_mut()
@@ -1683,6 +1669,9 @@ impl WgpuBackend {
         let mut fixtures = Vec::with_capacity(triangles.len());
         for (triangle_index, draw) in triangles.into_iter().enumerate() {
             let draw = draw.map_err(WgpuRawDpcExecutionError::MissingTriangleDrawState)?;
+            let Some((guest, extent)) = extents else {
+                continue;
+            };
             // **`tlut_en` is a `SetOtherModes` bit, not a `SetTile` field.**
             // Neither `TileBindingParams` constructor can know it, so the
             // TLUT mode is stamped here from the SAME `RetrievedTriangleDraw`
@@ -1729,15 +1718,6 @@ impl WgpuBackend {
                 reads_framebuffer_color,
             };
 
-            // Everything above is renderer-neutral admission and always
-            // runs. Extent, TMEM projection, and pipeline construction below
-            // belong only to the optional diagnostic GPU draw. Requiring
-            // `RenderBackend::create` for them when that draw is disabled
-            // would reject the authoritative CPU raster path in adapterless
-            // ABI consumers.
-            let Some((guest, extent)) = extents else {
-                continue;
-            };
             // Per-triangle, not loop-invariant: a `TextureRectangle`-sourced
             // draw's `screen_scale`/`screen_offset` come from its own
             // `viewport` override (RT64's `convertViewportRect`,

@@ -380,18 +380,8 @@ pub enum WgpuRawDpcExecutionError {
         tile_pixel_size: u32,
         tile_lut_mode: u32,
     },
-    /// A triangle's resolved blend cycle selected
-    /// [`crate::blend::BlendBInput::FramebufferAlpha`] on an active cycle
-    /// (`ResolvedBlendCycle::requires_framebuffer_alpha`) -- the
-    /// coverage-count half of the framebuffer-memory dependency, which this
-    /// crate still does not implement (no coverage-count GPU write exists
-    /// anywhere in this crate; see `crates/fn64-render-wgpu/README.md`'s
-    /// blend-wiring sections). A cycle selecting only
-    /// [`crate::blend::BlendColorInput::Framebuffer`] on `P`/`M` is no
-    /// longer rejected here -- that destination-*color* subset is admitted
-    /// and rendered via the framebuffer-color snapshot path. Rejected before
-    /// GPU submission, never silently rendered opaque and never given a
-    /// manufactured coverage count.
+    /// The GPU triangle pipeline cannot supply the destination coverage count
+    /// for an active [`crate::blend::BlendBInput::FramebufferAlpha`] selector.
     BlendRequiresFramebuffer {
         triangle_index: usize,
     },
@@ -710,9 +700,8 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
             ),
             Self::BlendRequiresFramebuffer { triangle_index } => write!(
                 formatter,
-                "triangle #{triangle_index} (plan order) selected a blend-cycle input that reads \
-                 the framebuffer alpha (coverage count); this crate does not yet implement \
-                 framebuffer-alpha-dependent blending"
+                "triangle #{triangle_index} (plan order) selects FramebufferAlpha, which \
+                 requires a destination coverage count unavailable to the GPU triangle pipeline"
             ),
             Self::NoStagedColorImage => formatter.write_str(
                 "a color-target command reached execution with no SetColorImage current at its \

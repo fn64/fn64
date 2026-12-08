@@ -59,12 +59,8 @@ impl core::fmt::Display for TexrectNoiseStage {
 /// The four pipeline stages between the combiner and the framebuffer write,
 /// resolved once per rectangle from the latched other-mode word.
 ///
-/// Assembled by [`Self::try_new`], which refuses every mode this executor
-/// cannot evaluate **exactly** before any pixel is produced. The refusals
-/// are not "not implemented yet": each names a quantity this crate has no
-/// authority for (an unpublished noise sequence, a dither tile its two
-/// ports disagree about) or does not store (the destination coverage
-/// count's two hidden bits).
+/// [`Self::try_new`] resolves the latched mode before rasterization.
+/// Coverage accumulation uses the destination sidecar when the draw supplies it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TexrectFragmentStages {
     alpha_compare: AlphaCompare,
@@ -95,17 +91,14 @@ impl TexrectFragmentStages {
     ///   exactly the `>> 3` truncation [`write_pixel`] already performs
     ///   (`fn64-render-reference/src/backend/framebuffer_io.rs:117-122`:
     ///   "disabled dither remains exact `>> 3` truncation").
-    /// - Coverage: `CVG_X_ALPHA`/`ALPHA_CVG_SEL` in every combination, and
-    ///   `cvg_dst` in the subset that does not consult the destination
-    ///   count.
+    /// - Coverage uses `CVG_X_ALPHA`, `ALPHA_CVG_SEL`, and `cvg_dst`.
+    ///   [`Self::coverage_for`] checks the coverage-less fallback per fragment.
     ///
     /// **Refused, each for a missing authority rather than missing work:**
     /// `G_AC_DITHER`, alpha dither `Noise`, RGB dither `Noise`
     /// ([`TexrectExecutionError::NoiseThresholdUnavailable`]); the ordered
     /// `Pattern`/`InversePattern`/`MagicSquare`/`Bayer` tiles
-    /// ([`TexrectExecutionError::OrderedDitherAuthorityUnsettled`]); and every mode
-    /// reading the destination coverage count
-    /// ([`TexrectExecutionError::DestinationCoverageUnavailable`]).
+    /// ([`TexrectExecutionError::OrderedDitherAuthorityUnsettled`]).
     pub fn try_new(
         other_mode: OtherMode,
         blend_color: Color4,
@@ -204,9 +197,8 @@ impl TexrectFragmentStages {
     /// **The destination coverage count is only partly recoverable, and
     /// this function refuses exactly the cases where the missing part is
     /// observable.** RGBA16 stores the count as 3 bits, 2 of them in a
-    /// hidden sidecar `fn64-render-wgpu` does not maintain (the oracle does,
-    /// as `RdramHiddenBits`). What saves the common case is the pixel
-    /// coverage: a texrect covers whole pixels, so `pixel.count() == 8`.
+    /// hidden sidecar this fallback does not receive. An unmodified texrect
+    /// fragment covers a whole pixel, so `pixel.count() == 8`.
     ///
     /// Derived, not assumed. `Coverage::from_stored` is `(stored & 7) + 1`,
     /// so a stored destination count is always in `1..=8` -- never zero.
@@ -255,55 +247,27 @@ impl TexrectFragmentStages {
     }
 }
 
-/// Admits exactly the blender states this executor can evaluate exactly,
-/// refusing every other by name before any pixel is produced.
-///
-/// Three refusals, each for a term this executor genuinely cannot supply
-/// rather than for one it has merely not written yet:
-///
-/// - **`FORCE_BL` clear with `AA_EN` set and `IM_RD` set.** The reference
-///   derives `blend_enabled` as
-///   `force_blend() || (antialias_enabled() && !wraps)`
-///   (`fn64-render-reference/src/raster/coverage.rs:68-69`). `wraps` is
-///   `image_read && pixel_coverage + memory_coverage > 8`, and this
-///   executor maintains no coverage count on either side. Three of the four
-///   `FORCE_BL`-clear cases settle exactly without any coverage count:
-///   `AA_EN` clear makes the conjunction `false` outright, and — the second
-///   narrowing — a clear `IM_RD` makes `wraps` `false` **by the reference's
-///   own definition**, since `wraps` is a conjunction whose first term is
-///   `image_read`. With `wraps` pinned `false`, `blend_enabled` reduces to
-///   `antialias_enabled()`, which is `true`, and no coverage count is
-///   consulted. Only `FORCE_BL` clear **and** `AA_EN` set **and** `IM_RD`
-///   set leaves the value resting on the sum, and that one is refused
-///   rather than blended under a guess.
-/// - **`A = Shade`.** No vertex-interpolated color exists here, matching
-///   the combiner's own `Shade` refusal.
-/// - **`B = FramebufferAlpha`.** The destination coverage *count*, which
-///   RGBA16's single stored bit cannot express.
-///
-/// Copy cycle is admitted unconditionally: [`BlendModeState::cycle_count`]
-/// returns 0 for it and [`blend_fragment`] then returns the source
-/// unchanged, which is the RDP's own blender bypass in that mode, not an
-/// approximation.
+#[cfg(test)]
 pub(in crate::targets) fn require_blendable_mode(
     state: BlendModeState,
+) -> Result<(), TexrectExecutionError> {
+    require_blendable_mode_with_coverage(state, false)
+}
+
+/// Admits framebuffer alpha and coverage-dependent blending when the draw
+/// carries the destination coverage sidecar. The CPU fragment terminal
+/// uses its count for both `blend_enabled` and `B = FramebufferAlpha`.
+pub(in crate::targets) fn require_blendable_mode_with_coverage(
+    state: BlendModeState,
+    has_exact_coverage: bool,
 ) -> Result<(), TexrectExecutionError> {
     let cycle_count = state.cycle_count();
     if cycle_count == 0 {
         return Ok(());
     }
-    // `blend_enabled = force_blend() || (antialias_enabled() && !wraps)`
-    // with `wraps = image_read_enabled() && sum > 8`
-    // (`fn64-render-reference/src/raster/coverage.rs:68-69`). Only one case
-    // consults the sum: `force_blend()` short-circuits the disjunction to
-    // `true`; a clear `AA_EN` short-circuits the conjunction to `false`;
-    // and a clear `IM_RD` short-circuits `wraps` itself to `false`, leaving
-    // `blend_enabled = antialias_enabled() = true` with no coverage count
-    // read. Refusing every `FORCE_BL`-clear mode instead of only the one
-    // that rests on the sum was measured wrong -- three composed one-cycle
-    // fixtures latch other-mode low `0`, where `AA_EN` is clear and
-    // `blend_enabled` is exactly `false` with no coverage count needed.
-    if !state.other_mode.force_blend()
+    // Only this combination makes blend_enabled depend on the coverage sum.
+    if !has_exact_coverage
+        && !state.other_mode.force_blend()
         && state.other_mode.antialias_enabled()
         && state.other_mode.image_read_enabled()
     {
@@ -314,7 +278,7 @@ pub(in crate::targets) fn require_blendable_mode(
         if matches!(cycle.a, crate::blend::BlendAlphaInput::Shade) {
             return Err(TexrectExecutionError::UnsupportedBlendShadeAlpha);
         }
-        if cycle.requires_framebuffer_alpha() {
+        if !has_exact_coverage && cycle.requires_framebuffer_alpha() {
             return Err(TexrectExecutionError::UnsupportedBlendFramebufferAlpha);
         }
     }
@@ -334,11 +298,8 @@ pub(in crate::targets) fn require_blendable_mode(
 /// states the same for the oracle's own packing), so it expands to a full or
 /// empty coverage count rather than to an alpha byte.
 ///
-/// The returned [`BlendFramebufferSample::rgba`]'s alpha channel is the
-/// coverage-derived value the same bit encodes; this executor's admitted
-/// modes never select [`crate::blend::BlendBInput::FramebufferAlpha`] (see
-/// [`blend_texrect_fragment`]'s own refusal), so no admitted program reads
-/// it as a blend term.
+/// The exact fragment terminal supplies the destination coverage count
+/// from the sidecar before evaluating the blender.
 #[inline]
 pub(super) fn read_pixel(format: ColorTargetFormat, source: &[u8]) -> BlendFramebufferSample {
     match format {
@@ -366,56 +327,11 @@ pub(super) fn read_pixel(format: ColorTargetFormat, source: &[u8]) -> BlendFrame
     }
 }
 
-/// Runs the RDP blender over one combined fragment against the destination
-/// pixel already stored in the target.
+/// Runs the blender for draws without a destination coverage sidecar.
 ///
-/// This is the stage this executor's header previously declared it did not
-/// run. It is not a second blender: [`blend_fragment`] is `crate::blend`'s
-/// already-landed literal port of the reference rasterizer's
-/// `blend_fragment` (`crates/fn64-render-reference/src/raster/blend.rs:157-240`),
-/// reached here rather than reimplemented, so a disagreement between this
-/// executor and that port is unrepresentable rather than merely tested for.
-///
-/// **`blend_enabled` is the reference's own formula with `wraps` pinned
-/// `false`, which is exact on every admitted mode.** The reference computes
-/// it as
-///
-/// ```text
-/// wraps         = image_read_enabled && pixel_coverage + memory_coverage > 8
-/// blend_enabled = force_blend || (antialias_enabled && !wraps)
-/// ```
-///
-/// (`raster/coverage.rs:68-69`), where the sum needs the destination
-/// coverage *count* this executor does not maintain -- RGBA16 stores one
-/// coverage bit, not the three the count needs, and the executor declares no
-/// coverage stage. [`require_blendable_mode`] admits only the modes on which
-/// the disjunction settles **without evaluating that sum**, and on each of
-/// them `wraps` is provably `false`:
-///
-/// - `FORCE_BL` set: the disjunction is `true` regardless, so `wraps` is
-///   never read.
-/// - `AA_EN` clear: the conjunction is `false` regardless, so `wraps` is
-///   never read.
-/// - `FORCE_BL` clear, `AA_EN` set, `IM_RD` clear: `wraps` is a conjunction
-///   whose first term is `image_read`, so it is `false` outright and
-///   `blend_enabled` is `antialias_enabled()`, i.e. `true`.
-///
-/// Substituting `wraps = false` therefore reproduces the reference exactly
-/// on the admitted set rather than approximating it, and the one mode where
-/// that substitution would be a guess -- `FORCE_BL` clear, `AA_EN` set,
-/// `IM_RD` set -- is refused as
-/// [`TexrectExecutionError::BlendEnabledNotDerivable`] before any pixel is
-/// produced. So no admitted fragment reaches the blender with a
-/// `blend_enabled` this executor guessed.
-///
-/// Writing `force_blend()` alone here was correct only while the admitted
-/// set was the first two bullets; the third makes `false || (true && !false)`
-/// a case where the two expressions disagree, and the blender would have
-/// been bypassed on a mode the RDP runs it for.
-///
-/// # Errors
-/// [`TexrectExecutionError::Blend`] when the blender selects a framebuffer
-/// term with `IM_RD` disabled -- propagated, never substituted.
+/// The admission gate guarantees that `force_blend || aa_en` agrees with
+/// `force_blend || (aa_en && !wraps)` for these draws. The exact fragment
+/// terminal supplies the wrap-dependent decision for draws with a sidecar.
 #[inline]
 pub(super) fn blend_texrect_fragment(
     combined: [u8; 4],
@@ -425,25 +341,7 @@ pub(super) fn blend_texrect_fragment(
     row: u32,
 ) -> Result<[u8; 4], TexrectExecutionError> {
     let memory = state.other_mode.image_read_enabled().then_some(destination);
-    // `shade_alpha` is zero, and it is never read: a blender cycle whose `A`
-    // selects `Shade` is refused by name before any pixel is produced (see
-    // `require_blendable_mode`/`UnsupportedBlendShadeAlpha`).
-    //
-    // The refusal, not the absence of a value, is what makes the zero safe.
-    // This mattered when the shaded raw-triangle executor landed: that
-    // executor DOES interpolate a per-pixel shade colour, so the old reason
-    // given here ("this executor has no vertex-interpolated color") stopped
-    // being true for one of its two callers while the conclusion stayed
-    // correct. Threading the triangle's real shade alpha through is the
-    // right widening when a blender program that reads it is admitted; until
-    // then the refusal above is the one that holds.
-    // Exact on the admitted set, not a stand-in: see this function's own
-    // doc. A hardcoded `true` would be wrong for the `AA_EN`-clear modes
-    // `require_blendable_mode` admits, where the RDP bypasses the last
-    // cycle; a hardcoded `force_blend()` would be wrong for the
-    // `IM_RD`-clear ones, where the RDP runs it. This is the reference's
-    // disjunction with `wraps` pinned `false` -- provably its exact value on
-    // every mode `require_blendable_mode` lets through.
+    // The admission gate refuses A = Shade for both fragment terminals.
     let blend_enabled = state.other_mode.force_blend() || state.other_mode.antialias_enabled();
     let BlendedFragment { rgba } = blend_fragment(combined, memory, 0, state, blend_enabled)
         .map_err(|source| TexrectExecutionError::Blend {

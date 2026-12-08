@@ -119,7 +119,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // target rather than a half-drawn one. Copy cycle passes through with
     // `cycle_count() == 0`, which is the RDP's own blender bypass.
     let blend_state = blend_registers.mode_state(other_mode);
-    require_blendable_mode(blend_state)?;
+    require_blendable_mode_with_coverage(blend_state, coverage.is_some())?;
     // The other three post-combiner stages, admitted at the same point and
     // for the same reason: a mode this executor cannot evaluate exactly
     // refuses with an untouched target rather than a half-drawn one.
@@ -133,6 +133,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             other_mode.texture_filter()
         }
     };
+    // Rank one specializes sampling. Both samplers use the same fragment terminal.
     let rank_one = (texture_filter == TextureFilter::Point)
         .then(|| {
             RankOneCi4Rgba16::admit(shading.combine(), other_mode, format, lut_mode, tile, draw)

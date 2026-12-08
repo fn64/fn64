@@ -73,14 +73,14 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
-#[cfg(test)]
-use super::fragment::blend_and_write_pixel_with_coverage;
 use super::fragment::{
     admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage_outcome,
-    combine_one_texel, combine_one_texel_prepared_two_cycle, require_blendable_mode,
+    combine_one_texel, combine_one_texel_prepared_two_cycle, require_blendable_mode_with_coverage,
     TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,
     TexrectShading, TexrectTileBinding,
 };
+#[cfg(test)]
+use super::fragment::{blend_and_write_pixel_with_coverage, require_blendable_mode};
 use super::{
     CandidateColorTarget, ColorCoverageState, ColorTargetFormat, CompletedColorTargetWrite,
     DeviceColorBytes, TargetError, TargetRectangle,
@@ -368,7 +368,7 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
         })?
         .base_inputs();
     let blend_state = blend_registers.mode_state(other_mode);
-    require_blendable_mode(blend_state)?;
+    require_blendable_mode_with_coverage(blend_state, coverage.is_some())?;
     let stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color())?;
 
     let key = candidate.key();

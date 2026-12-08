@@ -237,22 +237,11 @@ pub enum TexrectExecutionError {
     /// its combiner refuses a `Shade`-reading program. Named rather than
     /// combined against a zero this executor invented.
     UnsupportedBlendShadeAlpha,
-    /// A blender cycle selects `B = FramebufferAlpha`, the destination
-    /// *coverage count*. RGBA16 stores one coverage bit, not the three a
-    /// count needs, and this executor runs no coverage stage, so the term
-    /// cannot be resolved. Refused rather than approximated from the bit.
+    /// A blender cycle selects `B = FramebufferAlpha` without an exact
+    /// destination coverage sidecar.
     UnsupportedBlendFramebufferAlpha,
-    /// `FORCE_BL` is clear **and** `AA_EN` is set, so the reference's
-    /// `blend_enabled` reduces to `!wraps`, and `wraps` needs the
-    /// destination coverage count this executor does not maintain
-    /// (`fn64-render-reference/src/raster/coverage.rs:68-69`). Refused
-    /// rather than guessed in either direction, since guessing `true` runs
-    /// a blender the RDP bypasses and guessing `false` bypasses one it
-    /// runs.
-    ///
-    /// The other two `FORCE_BL`-clear cases are **not** refused, because
-    /// the disjunction settles without `wraps`: with `AA_EN` clear it is
-    /// `false` outright, and with `FORCE_BL` set it is `true` outright.
+    /// `FORCE_BL` is clear, `AA_EN` and `IM_RD` are set, and computing
+    /// `blend_enabled` requires the unavailable destination coverage count.
     BlendEnabledNotDerivable,
     /// The blender selected a framebuffer term while `IM_RD` is disabled,
     /// so no destination sample legally exists. Propagated by name from
@@ -451,14 +440,11 @@ impl core::fmt::Display for TexrectExecutionError {
                  vertex-interpolated shade alpha to resolve it with",
             ),
             Self::UnsupportedBlendFramebufferAlpha => formatter.write_str(
-                "the blender cycle selects B = FramebufferAlpha (destination coverage count), \
-                 and execute_texture_rectangle maintains no coverage count; RGBA16 stores one \
-                 coverage bit, not the three a count needs",
+                "the blender cycle selects B = FramebufferAlpha and requires exact destination coverage",
             ),
             Self::BlendEnabledNotDerivable => formatter.write_str(
-                "FORCE_BL is clear and AA_EN is set, so blend_enabled reduces to !wraps, which \
-                 needs the destination coverage count execute_texture_rectangle does not \
-                 maintain",
+                "FORCE_BL is clear and AA_EN and IM_RD are set, so blend_enabled requires exact \
+                 destination coverage to determine wrapping",
             ),
             Self::Blend {
                 column,

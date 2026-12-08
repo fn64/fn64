@@ -2786,8 +2786,8 @@ fn plan_collector_binds_tile_zero_when_a_raw_triangle_s_wire_word_names_it() {
 /// resolved blend cycle selects `BlendBInput::FramebufferAlpha` on an
 /// active cycle must still be rejected before GPU submission with a
 /// named `BlendRequiresFramebuffer` error -- the coverage-count half of
-/// the framebuffer-memory dependency, which this crate still does not
-/// implement. A plain `BlendColorInput::Framebuffer` selector on `P`/`M`
+/// the framebuffer-memory dependency, which the diagnostic GPU pipeline
+/// cannot supply. A plain `BlendColorInput::Framebuffer` selector on `P`/`M`
 /// alone (the destination-*color* half) is no longer this test's
 /// fixture, since that subset is now admitted and rendered -- see
 /// `draw_admitted_triangles_admits_a_framebuffer_color_only_blend_cycle`
@@ -2797,15 +2797,18 @@ fn plan_collector_binds_tile_zero_when_a_raw_triangle_s_wire_word_names_it() {
 #[cfg(feature = "host-gpu-tests")]
 #[test]
 fn draw_admitted_triangles_rejects_a_blend_cycle_that_reads_the_framebuffer() {
-    let (mut backend, _session) = WgpuBackend::try_new().unwrap();
+    let (mut backend, _session) = WgpuBackend::try_new_with_knobs(&crate::WgpuKnobs {
+        gpu_triangle_draw: true,
+        ..crate::WgpuKnobs::default()
+    })
+    .unwrap();
     backend
         .create_inner(&test_render_config())
         .expect("create() must succeed on a real adapter");
 
     // OneCycle (high bits 20:21 == 0, the default) with cycle 1's `B`
     // selector (`blender_cycle_1().alpha_b`, low bits 18:19) = 1
-    // (FramebufferAlpha, `BlendBInput::from_wire`): the coverage-count
-    // sub-case this crate still does not implement.
+    // (FramebufferAlpha, `BlendBInput::from_wire`).
     let framebuffer_alpha_blend_other_mode = OtherMode::from_wire(0, 1 << 18);
     let triangle = RetrievedTriangleDraw {
         vertices: [

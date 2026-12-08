@@ -67,8 +67,8 @@ use crate::state::{CycleType, FillColor, OtherMode};
 
 use super::fragment::{
     admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage,
-    combine_one_texel, require_blendable_mode, TexrectBlendRegisters, TexrectExecutionError,
-    TexrectFragmentStages, TexrectShading,
+    combine_one_texel, require_blendable_mode_with_coverage, TexrectBlendRegisters,
+    TexrectExecutionError, TexrectFragmentStages, TexrectShading,
 };
 use super::{
     CandidateColorTarget, ColorTargetFormat, ColorTargetKey, CompletedColorTargetWrite,
@@ -201,18 +201,22 @@ pub fn resolve_fill_pixel_rectangle(
     super::PrimitiveClip::Visible(FillPixelRectangle { x0, y0, x1, y1 })
 }
 
-/// Clips one resolved fill rectangle against the scissor, returning
+/// Clips one resolved fill rectangle against the scissor and target extent, returning
 /// [`super::PrimitiveClip::Empty`] when no pixel survives the intersection.
 fn clip_fill_rectangle(
     rectangle: FillPixelRectangle,
     scissor: RdpScissorRect,
     key: ColorTargetKey,
 ) -> super::PrimitiveClip<FillPixelRectangle> {
-    let _ = key.extent();
+    let extent = key.extent();
     let first_x = rectangle.x0().max(scissor.first_column());
-    let limit_x = (rectangle.x1() + 1).min(scissor.column_limit());
+    let limit_x = (rectangle.x1() + 1)
+        .min(scissor.column_limit())
+        .min(extent.width());
     let first_y = rectangle.y0().max(scissor.first_row());
-    let limit_y = (rectangle.y1() + 1).min(scissor.row_limit());
+    let limit_y = (rectangle.y1() + 1)
+        .min(scissor.row_limit())
+        .min(extent.height());
     if first_x >= limit_x || first_y >= limit_y {
         return super::PrimitiveClip::Empty;
     }
@@ -380,7 +384,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     let base_inputs = shading.base_inputs();
     let blend_registers = TexrectBlendRegisters::new(blend_color, fog_color);
     let blend_state = blend_registers.mode_state(other_mode);
-    require_blendable_mode(blend_state)?;
+    require_blendable_mode_with_coverage(blend_state, coverage.is_some())?;
     let stages = TexrectFragmentStages::try_new(other_mode, blend_color)?;
 
     let super::PrimitiveClip::Visible(decoded) = resolve_fill_pixel_rectangle(

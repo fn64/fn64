@@ -46,10 +46,12 @@ pub(in crate::targets) use combine::{
     admitted_cycle_evaluation, combine_one_texel, combine_one_texel_prepared_two_cycle,
     TexrectCombinerEvaluation,
 };
+#[cfg(test)]
+pub(in crate::targets) use stages::require_blendable_mode;
 pub(in crate::targets) use stages::{
     blend_and_write_pixel, blend_and_write_pixel_with_coverage,
-    blend_and_write_pixel_with_coverage_outcome, require_blendable_mode, TexrectFragmentStages,
-    NOISE_DITHER_THRESHOLD,
+    blend_and_write_pixel_with_coverage_outcome, require_blendable_mode_with_coverage,
+    TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
 };
 
 /// The blender stage this executor runs, checked against hand-derived

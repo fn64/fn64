@@ -177,10 +177,8 @@ impl ResolvedBlendCycle {
     /// Framebuffer`/`cycle.m == Framebuffer`/`blend_b`'s
     /// `FramebufferAlpha` arm) routes through the dual-source composite or
     /// the [`BlendImageReadError`] rejection, rather than the general A/B
-    /// divide. A caller that wants to admit only the memory-independent
-    /// subset of the blender (this crate's current production wiring) uses
-    /// this predicate to reject a triangle before ever calling
-    /// [`blend_fragment`] with `memory: None`.
+    /// divide. Callers can use this predicate to identify cycles that name
+    /// a framebuffer input.
     pub const fn requires_framebuffer_sample(self) -> bool {
         matches!(self.p, BlendColorInput::Framebuffer)
             || matches!(self.m, BlendColorInput::Framebuffer)
@@ -188,14 +186,9 @@ impl ResolvedBlendCycle {
     }
 
     /// `true` exactly when this cycle's `B` selector is
-    /// [`BlendBInput::FramebufferAlpha`] -- the coverage-count half of the
-    /// framebuffer-memory dependency that this crate's production wiring
-    /// still does not implement (no coverage-count GPU write exists yet).
-    /// Narrower than [`Self::requires_framebuffer_sample`], which also
-    /// matches on `P`/`M == Framebuffer` (the destination-*color* half this
-    /// crate's Slice B production wiring does now support); does not change
-    /// or repurpose `requires_framebuffer_sample` itself, which remains the
-    /// correct "needs ANY memory sample" predicate.
+    /// [`BlendBInput::FramebufferAlpha`]. The CPU rasterizer can supply
+    /// the count from its coverage sidecar. The diagnostic GPU pipeline
+    /// uses this predicate to reject cycles that name this selector.
     pub const fn requires_framebuffer_alpha(self) -> bool {
         matches!(self.b, BlendBInput::FramebufferAlpha)
     }

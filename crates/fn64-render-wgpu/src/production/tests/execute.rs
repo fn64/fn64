@@ -91,6 +91,201 @@ fn visual_snapshot_carries_exact_fill_coverage() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CoveragePrimitive {
+    Texrect,
+    Triangle,
+    CombinedFill,
+}
+
+fn assert_coverage_backed_draw(primitive: CoveragePrimitive, mode_low: u32) {
+    use crate::blend::{blend_fragment, BlendFramebufferSample, BlendModeState};
+    use crate::coverage::{coverage_result, Coverage, CoverageModeBits};
+
+    const X: u32 = 4;
+    const Y: u32 = 2;
+    const COUNTS: [u8; 4] = [2, 4, 5, 7];
+    const PRIM: [u8; 4] = [128, 240, 64, 128];
+    const FOG: [u8; 4] = [32, 8, 176, 255];
+    const DITHER_DISABLED: u32 = 0xf0;
+    let end_x = X + COUNTS.len() as u32;
+    let offset = (Y * FILL_TARGET_WIDTH + X) as usize;
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.probes.gpu_triangle_draw_enabled = false;
+    backend.probes.project_gpu_tmem = false;
+    backend.resize(FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT);
+
+    let mut seed = whole_target_fill_words();
+    seed.extend(crate::wire_words::set_other_mode_bits(
+        0,
+        DITHER_DISABLED,
+        1 << 12,
+    ));
+    seed.extend(one_cycle_combine_words(FLAT_PRIM_COLOR, FLAT_PRIM_ALPHA));
+    for (column, count) in (X..end_x).zip(COUNTS) {
+        seed.extend(set_prim_color(0, 0, 0x2040_6000 | u32::from(count * 32)));
+        seed.extend(fill_rectangle(column, Y, column + 1, Y + 1));
+    }
+    let (_, submission) = publish_one_fill_with_submission(&mut backend, &mut session, seed);
+    let before = backend
+        .take_raw_dpc_visual_target_snapshot(submission)
+        .unwrap();
+    assert_eq!(&before.coverage()[offset..offset + COUNTS.len()], &COUNTS);
+
+    let mut words = Vec::new();
+    if matches!(primitive, CoveragePrimitive::Texrect) {
+        words.extend(composed_tmem_load_words());
+    }
+    words.extend(crate::wire_words::set_other_mode_bits(
+        0,
+        DITHER_DISABLED,
+        mode_low,
+    ));
+    words.extend([word(0x38, 0), u32::from_be_bytes(FOG)]); // SetFogColor.
+    words.extend(set_prim_color(0, 0, u32::from_be_bytes(PRIM)));
+    match primitive {
+        CoveragePrimitive::Texrect => words.extend(texrect_words_at(7, X, Y, end_x, Y + 1)),
+        CoveragePrimitive::Triangle => words.extend(
+            crate::wire_words::EdgeWords {
+                lft: true,
+                yl: crate::wire_words::line((Y + 1) as i16),
+                ym: crate::wire_words::line((Y + 1) as i16),
+                yh: crate::wire_words::line(Y as i16),
+                xl: crate::wire_words::px(end_x as i32),
+                xh: crate::wire_words::px(X as i32),
+                xm: crate::wire_words::px(end_x as i32),
+                ..crate::wire_words::EdgeWords::zeroed()
+            }
+            .words(0, RAW_TRIANGLE_BASE_EDGE),
+        ),
+        CoveragePrimitive::CombinedFill => words.extend(fill_rectangle(X, Y, end_x, Y + 1)),
+    }
+
+    let (_, submission) = publish_one_fill_with_submission(&mut backend, &mut session, words);
+    let after = backend
+        .take_raw_dpc_visual_target_snapshot(submission)
+        .unwrap();
+    let mode = OtherMode::from_wire(DITHER_DISABLED, mode_low);
+    let pixel_coverage = if mode.coverage_times_alpha() {
+        Coverage::new(4)
+    } else {
+        Coverage::FULL
+    };
+    let mut expected_bytes = before.target_device_bytes().to_vec();
+    let mut expected_coverage = before.coverage().to_vec();
+    for (pixel, count) in (offset..offset + COUNTS.len()).zip(COUNTS) {
+        let coverage = coverage_result(
+            pixel_coverage,
+            Coverage::new(count),
+            CoverageModeBits {
+                image_read_enabled: true,
+                antialias_enabled: mode.antialias_enabled(),
+                force_blend: mode.force_blend(),
+                coverage_destination: mode.coverage_destination(),
+            },
+        );
+        let rgba = blend_fragment(
+            PRIM,
+            Some(BlendFramebufferSample {
+                rgba: [33, 66, 99, if count > 4 { 255 } else { 0 }],
+                coverage_count: count,
+            }),
+            0,
+            BlendModeState {
+                other_mode: mode,
+                blend_color_register: [0; 4],
+                fog_color: FOG,
+            },
+            coverage.blend_enabled,
+        )
+        .unwrap()
+        .rgba;
+        let packed = (u16::from(rgba[0] >> 3) << 11)
+            | (u16::from(rgba[1] >> 3) << 6)
+            | (u16::from(rgba[2] >> 3) << 1)
+            | u16::from(coverage.destination.count() > 4);
+        expected_bytes[pixel * 2..pixel * 2 + 2].copy_from_slice(&packed.to_be_bytes());
+        expected_coverage[pixel] = coverage.destination.count();
+    }
+    assert_eq!(after.target_device_bytes(), expected_bytes, "{primitive:?}");
+    assert_eq!(after.coverage(), expected_coverage, "{primitive:?}");
+}
+
+#[test]
+fn coverage_backed_texrect_uses_wrap_for_antialias_blending() {
+    // M = Framebuffer, CVG_X_ALPHA, AA_EN and IM_RD. A four-sample
+    // fragment reaches sums 6, 8, 9 and 11 with FORCE_BL clear.
+    assert_coverage_backed_draw(CoveragePrimitive::Texrect, 0x0010_1048);
+}
+
+#[test]
+fn coverage_backed_framebuffer_alpha_matches_the_blender_oracle() {
+    // M = Fog, B = FramebufferAlpha, FORCE_BL and IM_RD.
+    for primitive in [
+        CoveragePrimitive::Triangle,
+        CoveragePrimitive::Texrect,
+        CoveragePrimitive::CombinedFill,
+    ] {
+        assert_coverage_backed_draw(primitive, 0x0034_4040);
+    }
+}
+
+#[test]
+fn coverage_backed_save_preserves_hidden_counts() {
+    // M = Framebuffer, CVG_DST_SAVE, FORCE_BL and IM_RD.
+    for primitive in [CoveragePrimitive::Triangle, CoveragePrimitive::Texrect] {
+        assert_coverage_backed_draw(primitive, 0x0010_4340);
+    }
+}
+
+#[test]
+fn fill_target_extent_bounds_the_production_journal() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.resize(FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT);
+    let mut words = whole_target_fill_words();
+    words.truncate(words.len() - 2);
+    words.extend([word(0x2d, 0), (FILL_TARGET_WIDTH << 14) | (12 << 2)]); // SetScissor.
+    words.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, 11));
+    let (writes, _) = publish_one_fill_with_submission(&mut backend, &mut session, words);
+    let [write] = writes.as_slice() else {
+        panic!("expected one full-width write, got {writes:?}");
+    };
+    assert_eq!(
+        write.byte_count(),
+        FILL_TARGET_WIDTH * FILL_TARGET_HEIGHT * 2
+    );
+
+    let before = backend.color_targets().unwrap().residents()[0]
+        .device_bytes()
+        .device_bytes()
+        .to_vec();
+    let mut below = set_fill_color(u32::MAX).to_vec();
+    below.extend(fill_rectangle(
+        0,
+        FILL_TARGET_HEIGHT,
+        FILL_TARGET_WIDTH - 1,
+        11,
+    ));
+    below.extend(sync_only_words());
+    let plan = backend
+        .plan_raw_dpc(session.plan_request(full_sync_capture(below)))
+        .unwrap();
+    assert!(plan.guest_read_plan().reads().is_empty());
+    let bound = finalize_and_submit_pair(&mut session, plan).unwrap();
+    let submission = bound.submission();
+    backend.execute_raw_dpc(bound).unwrap();
+    assert!(backend
+        .staged_guest_render_target_writes(submission)
+        .is_empty());
+    assert!(!backend.has_pending_fill_publication());
+    assert_eq!(
+        backend.color_targets().unwrap().residents()[0]
+            .device_bytes()
+            .device_bytes(),
+        before
+    );
+}
+
 #[test]
 fn visual_snapshot_refuses_compute_coverage_and_colorless_publications_by_name() {
     let (mut backend, _) = WgpuBackend::try_new().unwrap();

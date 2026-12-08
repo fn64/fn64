@@ -1706,15 +1706,17 @@ fn plan_fill(
     // side. The clip below is then a no-op, so an unscissored stream
     // declares exactly what it declared before this change.
     let full_extent = RenderTargetRectangle { x0, y0, x1, y1 };
-    let Some(rectangle) = clip_fill_rows_to_scissor(full_extent, state.scissor()) else {
-        // Nothing survives the clip, so this command writes no guest byte
-        // and the journal must declare none. Not an error: a fully
-        // scissored-away rectangle is ordinary content (a sprite walked off
-        // the clip window), and the executor names the same case loudly as
-        // `FillExecutionError::ScissoredAway` only when it is asked to
-        // execute one, which it now never is.
+    let Some(mut rectangle) = clip_fill_rows_to_scissor(full_extent, state.scissor()) else {
         return Ok(());
     };
+    // Match the framebuffer height bound in fn64-render-reference's raster/draw.rs.
+    // A configured zero height still reaches ZeroExtent at use.
+    if let Some(height) = state.color_target_height().filter(|&height| height > 0) {
+        if rectangle.y0 >= height {
+            return Ok(());
+        }
+        rectangle.y1 = rectangle.y1.min(height - 1);
+    }
     // **A partial fill declares a READ of the colour image it is patching
     // into, so the pixels it does not paint have a real value.**
     //
@@ -1879,10 +1881,7 @@ pub struct FillSeedRead {
 /// own reading and is not independently confirmed against an allowed
 /// hardware reference.
 ///
-/// The target-extent bound is deliberately NOT applied here: `plan_fill`
-/// has already rejected `x1 >= image.width()` loudly, and the row planner
-/// derives its own ranges from the image, so adding a second extent clamp
-/// would silently admit a rectangle the width check exists to refuse.
+/// `plan_fill` validates the image width and applies the configured height.
 fn clip_fill_rows_to_scissor(
     rectangle: RenderTargetRectangle,
     scissor: Option<crate::targets::RdpScissorRect>,

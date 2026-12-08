@@ -190,6 +190,94 @@ fn inverted_rectangle_clips_empty() {
 }
 
 #[test]
+fn fill_target_extent_matches_reference_with_a_larger_scissor() {
+    use fn64_render_reference::{gbi, raster::Framebuffer};
+
+    const WIDTH: u32 = 320;
+    const HEIGHT: u32 = 237;
+    const COLOR: u32 = 0xf801_003e;
+    let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+    let key = key_at(FIXTURE_START, WIDTH, HEIGHT, ColorTargetFormat::Rgba16);
+    let candidate = registry.begin_candidate(key).unwrap();
+    let scissor = RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 324 * 4, 244 * 4);
+
+    for y0 in [0, HEIGHT] {
+        let mut reference = Framebuffer::new(WIDTH, HEIGHT);
+        reference.clear(0, 255, 0, 255);
+        let seed = [0x07, 0xc1].repeat((WIDTH * HEIGHT) as usize);
+        reference.draw_fill_rectangle(
+            &gbi::FillRectangle {
+                ulx: 0.0,
+                uly: y0 as f32,
+                lrx: 321.0,
+                lry: 239.0,
+                fill_color: COLOR,
+                cycle_type: gbi::CycleType::Fill,
+                scissor: Some(gbi::ScissorRect {
+                    ulx: 0.0,
+                    uly: 0.0,
+                    lrx: 324.0,
+                    lry: 244.0,
+                    field: false,
+                    keep_odd: false,
+                }),
+                other_mode: gbi::OtherMode::default(),
+                combiner: gbi::CombinerState::default(),
+                blender: gbi::BlenderState::default(),
+            },
+            gbi::ColorImage {
+                format: 0,
+                size: 2,
+                width: WIDTH as u16,
+                address: FIXTURE_START,
+            },
+        );
+        let expected = reference
+            .pixels
+            .chunks_exact(4)
+            .flat_map(|rgba| {
+                let packed = (u16::from(rgba[0] >> 3) << 11)
+                    | (u16::from(rgba[1] >> 3) << 6)
+                    | (u16::from(rgba[2] >> 3) << 1)
+                    | u16::from(rgba[3] != 0);
+                packed.to_be_bytes()
+            })
+            .collect::<Vec<_>>();
+
+        let mut resident = Some(seed.clone());
+        let mut coverage = Some(super::super::ColorCoverageState::unknown(key.extent()));
+        let draw = execute_fill_rectangle_owned(
+            &candidate,
+            fill_cycle_other_mode(),
+            FillColor::from_wire(COLOR),
+            rect(0, (y0 * 4) as u16, 321 * 4, 239 * 4),
+            scissor,
+            &mut resident,
+            &mut coverage,
+        )
+        .unwrap();
+        if y0 == HEIGHT {
+            assert_eq!(draw, super::super::PrimitiveClip::Empty);
+            assert_eq!(resident.unwrap(), expected);
+            assert_eq!(expected, seed);
+            assert!(coverage.is_some());
+        } else {
+            let draw = draw.expect_visible("the first 237 rows survive");
+            assert_eq!(
+                draw.rectangle(),
+                TargetRectangle::try_new(0, 0, WIDTH, HEIGHT).unwrap()
+            );
+            assert_eq!(draw.device_bytes().device_bytes(), expected);
+            assert!(draw
+                .coverage()
+                .cells()
+                .chunks_exact(2)
+                .all(|pair| pair == [8, 1]));
+        }
+    }
+}
+
+#[test]
 fn zero_height_degenerate_rectangle_via_equal_y_is_one_row_inclusive() {
     let rect = resolve_fill_pixel_rectangle(40, 40, 40, 40).expect_visible("1x1 rect");
     assert_eq!(rect.width(), 1);
@@ -439,7 +527,7 @@ fn resident_candidate_without_resident_bytes_is_rejected_not_zero_filled() {
 }
 
 #[test]
-fn out_of_bounds_rectangle_is_rejected_without_touching_the_target() {
+fn fill_target_extent_clips_a_staged_write_without_touching_the_resident() {
     let mut registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
     let key = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
     let candidate = registry.begin_candidate(key).unwrap();
@@ -460,12 +548,7 @@ fn out_of_bounds_rectangle_is_rejected_without_touching_the_target() {
         .to_vec();
 
     let candidate2 = registry.begin_candidate(key).unwrap();
-    // upper_left_x raw 0 -> x0 = 0 (in bounds); lower_right_x raw 20 -> x1 =
-    // 5, but target width is only 4 (x in 0..=3) -- partially, not fully,
-    // out of bounds: proves plan_rows rejects a rectangle that starts inside
-    // the target and only later crosses the boundary, not just a rectangle
-    // entirely outside it.
-    let error = execute_fill_rectangle(
+    let draw = execute_fill_rectangle(
         &candidate2,
         fill_cycle_other_mode(),
         FillColor::from_wire(0x0000_0000),
@@ -473,12 +556,14 @@ fn out_of_bounds_rectangle_is_rejected_without_touching_the_target() {
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
         Some(&before),
     )
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        FillExecutionError::Target(TargetError::RectangleOutOfBounds { .. })
-    ));
-    // Nonmutation: resident is untouched (still red, still generation 1).
+    .unwrap()
+    .expect_visible("columns 0 through 3 survive the target clip");
+    assert_eq!(
+        draw.rectangle(),
+        TargetRectangle::try_new(0, 0, 4, 2).unwrap()
+    );
+    assert_eq!(draw.device_bytes().device_bytes(), &[0; 16]);
+    // The resident retains its prior bytes until the candidate is published.
     assert_eq!(
         registry.residents()[0].generation(),
         TargetGeneration::FIRST

@@ -93,7 +93,7 @@
 //!   the **blender** (`crate::blend::blend_fragment`), **alpha compare**
 //!   and **alpha dither** (`crate::alpha_compare`), and **coverage**
 //!   (`crate::coverage`). [`TexrectFragmentStages::try_new`] and
-//!   [`require_blendable_mode`] gate their admitted subsets, refusing
+//!   [`require_blendable_mode_with_coverage`] gate their admitted subsets, refusing
 //!   every other mode **by name** before any pixel is produced.
 //! - **RGB dither is the one stage this executor does NOT run.** It is
 //!   the identity in every mode, exactly as before. Not an oversight: the
@@ -221,9 +221,9 @@ use crate::tmem::{
 use crate::{ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
 
 use super::fragment::{
-    admitted_cycle_evaluation, blend_and_write_pixel, combine_one_texel, require_blendable_mode,
-    TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,
-    TexrectShading, TexrectTileBinding,
+    admitted_cycle_evaluation, blend_and_write_pixel, combine_one_texel,
+    require_blendable_mode_with_coverage, TexrectBlendRegisters, TexrectCombinerEvaluation,
+    TexrectExecutionError, TexrectFragmentStages, TexrectShading, TexrectTileBinding,
 };
 use fn64_render::RectViewportPixels;
 #[cfg(test)]
