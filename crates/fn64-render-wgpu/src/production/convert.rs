@@ -121,6 +121,7 @@ pub(super) fn execute_scheduled_fill(
     candidate: &CandidateColorTarget,
     index: usize,
     accumulated: &mut Option<Vec<u8>>,
+    coverage: &mut Option<ColorCoverageState>,
 ) -> Result<crate::PrimitiveClip<(CompletedColorTargetWrite, Vec<ResourceAccess>)>, WgpuRawDpcExecutionError> {
     let (
         _,
@@ -199,6 +200,17 @@ pub(super) fn execute_scheduled_fill(
     let seed_ref = if accumulated.is_some() {
         accumulated
     } else {
+        if let (Some(seed_bytes), Some(cov), Some(registry)) = (
+            seed_buf.as_deref(),
+            coverage.as_mut(),
+            collector.color_targets.as_ref(),
+        ) {
+            cov.reconcile_unknown_from_hidden(
+                registry.hidden_coverage_ref(),
+                candidate.key(),
+                seed_bytes,
+            );
+        }
         &mut seed_buf
     };
 
@@ -222,6 +234,7 @@ pub(super) fn execute_scheduled_fill(
             rectangle,
             scissor,
             seed_ref,
+            coverage,
         )?,
         CycleType::OneCycle | CycleType::TwoCycle => execute_combined_fill_rectangle_owned(
             candidate,
@@ -236,6 +249,7 @@ pub(super) fn execute_scheduled_fill(
             rectangle,
             scissor,
             seed_ref,
+            coverage,
         )?,
         CycleType::Copy => {
             return Err(WgpuRawDpcExecutionError::FillExecution(
@@ -462,6 +476,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     expect_proposed: bool,
     index: usize,
     resident_bytes: &mut Option<Vec<u8>>,
+    coverage: &mut Option<ColorCoverageState>,
     already_initialized: Option<TargetRectangle>,
 ) -> Result<crate::PrimitiveClip<(CompletedColorTargetWrite, Vec<ResourceAccess>)>, WgpuRawDpcExecutionError> {
     let (span, triangle_index, tile_index, _, flipped_axes, _) =
@@ -618,6 +633,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         blend_registers,
         scissor,
         resident_bytes,
+        coverage,
         already_initialized,
     )? else {
         return Ok(crate::PrimitiveClip::Empty);

@@ -33,7 +33,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
 
 /// One RGBA5551 pixel, N64 layout: `RRRRRGGG GGBBBBB1`.
@@ -184,7 +184,9 @@ impl ApplicationHandler for Demo {
                 if event.repeat || event.state != ElementState::Pressed {
                     return;
                 }
-                let PhysicalKey::Code(code) = event.physical_key else {
+                let Some(code) =
+                    crate::overlay::resolve_shell_key(event.physical_key, &event.logical_key)
+                else {
                     return;
                 };
                 if self.settings_only && self.overlay.open {

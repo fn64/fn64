@@ -19,7 +19,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::KeyCode;
 use winit::window::{Window, WindowId};
 
 pub(super) type EmuSession = EmulationSession<ReadyInfo, FramePayload, EmuCommand, ExitReport>;
@@ -247,6 +247,14 @@ impl WindowApp {
 
     fn invalidate_present_cache(&self) {
         self.send(EmuCommand::InvalidatePresentCache);
+    }
+
+    fn request_redraw_if_visible(&self) {
+        if !self.surface_occluded {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
     }
 
     fn start_game_surface(&mut self, event_loop: &ActiveEventLoop) {
@@ -702,7 +710,9 @@ impl WindowApp {
                 if event.repeat {
                     return;
                 }
-                if let PhysicalKey::Code(code) = event.physical_key {
+                if let Some(code) =
+                    crate::overlay::resolve_shell_key(event.physical_key, &event.logical_key)
+                {
                     self.handle_key(event_loop, code, event.state == ElementState::Pressed);
                 }
             }
@@ -763,6 +773,7 @@ impl WindowApp {
             self.video.set_hud(!self.video.hud_visible());
             self.video.save();
             self.invalidate_present_cache();
+            self.request_redraw_if_visible();
             println!(
                 "[fn64-shell] stack/fps HUD {} (F3)",
                 if self.video.hud_visible() { "on" } else { "off" }
@@ -786,6 +797,7 @@ impl WindowApp {
                     self.video.set_game_resolution(id, next);
                     self.video.save();
                     self.invalidate_present_cache();
+                    self.request_redraw_if_visible();
                 }
                 return;
             }
@@ -793,6 +805,7 @@ impl WindowApp {
         if code == KeyCode::F1 && pressed {
             self.overlay.toggle();
             self.invalidate_present_cache();
+            self.request_redraw_if_visible();
             if self.overlay.open {
                 // Keys held at open would otherwise stay latched into the game.
                 self.pad.clear();
@@ -808,6 +821,7 @@ impl WindowApp {
                 window.set_fullscreen(next);
             }
             self.invalidate_present_cache();
+            self.request_redraw_if_visible();
             return;
         }
         if self.overlay.open {

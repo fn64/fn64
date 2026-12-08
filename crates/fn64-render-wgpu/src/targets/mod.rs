@@ -658,6 +658,7 @@ impl CompletedColorTargetWrite {
     /// consumer of its own; only the schedule's final completion is admitted
     /// for publication, so retaining this buffer's sole owner avoids a
     /// duplicate full-target copy without widening construction authority.
+    #[cfg(test)]
     pub(crate) fn into_device_color_bytes(self) -> DeviceColorBytes {
         self.device_bytes
     }
@@ -1434,6 +1435,10 @@ impl ColorTargetRegistry {
 
     pub(crate) fn hidden_coverage(&self) -> Arc<RdramHiddenCoverage> {
         Arc::clone(&self.hidden_coverage)
+    }
+
+    pub(crate) fn hidden_coverage_ref(&self) -> &RdramHiddenCoverage {
+        &self.hidden_coverage
     }
 
     #[cfg(test)]

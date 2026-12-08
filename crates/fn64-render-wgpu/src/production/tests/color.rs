@@ -3226,3 +3226,397 @@ fn a_staged_write_below_the_target_base_is_refused_not_wrapped() {
 
     let _ = backend.committed_guest_render_target_bytes(submission);
 }
+
+/// Regression test for WCW/nWo Revenge's OS_VI_NTSC_LAN1 text flickering:
+/// a 3D ring edge leaves partial coverage (`cov = 5..7`, visible bit 0 = 1,
+/// hidden bits 0..2) in `RdramHiddenCoverage`, then a 2D HUD `TextureRectangle`
+/// draws opaque black-outlined white text over the exact same pixels.
+///
+/// Before the fix, `cpu_tracks_coverage` was false for `TextureRectangle`, so
+/// the texrect published `ColorCoverageState::unknown` (`EMPTY`), leaving the
+/// stale partial coverage behind the text alive in `RdramHiddenCoverage`. On
+/// `visible = 0x0001` black outline pixels, VI silhouette AA reflected black
+/// against the adjacent white stroke (bright white dots below the outline) and
+/// VI divot erased the 1px-wide white font stroke (`median(0, 255, 0) = 0`).
+#[test]
+fn texrect_over_partial_coverage_triangle_clears_stale_hidden_coverage_for_vi_scanout() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+
+    // Packet 1: clear the 16x8 RGBA16 target to black with full coverage (0x0001).
+    let mut clear_words = Vec::new();
+    clear_words.extend(fill_cycle_other_mode(0));
+    clear_words.extend(set_color_image_rgba16());
+    clear_words.extend(set_fill_color(0x0001_0001));
+    clear_words.extend(fill_rectangle(
+        0,
+        0,
+        FILL_TARGET_WIDTH - 1,
+        FILL_TARGET_HEIGHT - 1,
+    ));
+    publish_one_fill(&mut backend, &mut session, clear_words);
+
+    // Packet 2: a pure RawTriangle whose left edge sits at x = 4.25 (so column 4
+    // has 6/8 subpixel samples covered: stored = 5 = 0b101 -> visible bit 0 = 1,
+    // hidden bits = 0b01 -> cov = 6). Painted black (0x0001) so its visible
+    // halfword collides with the black text outline drawn next.
+    let (combine_low, combine_high) =
+        crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+    let partial_tri = crate::wire_words::EdgeWords {
+        lft: true,
+        yl: crate::wire_words::line(6),
+        ym: crate::wire_words::line(6),
+        yh: crate::wire_words::line(1),
+        xl: crate::wire_words::px(12),
+        xh: crate::wire_words::px(4) + (crate::wire_words::px(1) / 4),
+        xm: crate::wire_words::px(12),
+        ..crate::wire_words::EdgeWords::zeroed()
+    }
+    .words(0, RAW_TRIANGLE_BASE_EDGE);
+    let mut tri_words = Vec::new();
+    tri_words.extend(set_other_mode(0, 0));
+    tri_words.extend(set_combine(combine_low, combine_high));
+    tri_words.extend(set_prim_color(0, 0, 0x0000_00ff));
+    tri_words.extend(set_color_image_rgba16());
+    tri_words.extend(partial_tri);
+    publish_one_fill(&mut backend, &mut session, tri_words);
+
+    // Sanity control: column 4 on row 3 must hold partial coverage (6, not 8)
+    // in RdramHiddenCoverage after the partial-edge RawTriangle.
+    let col4_row3_addr = FILL_TARGET_ADDRESS + (3 * FILL_TARGET_WIDTH + 4) * 2;
+    let hidden_after_tri = backend
+        .color_targets
+        .as_ref()
+        .expect("color target registry exists")
+        .hidden_coverage();
+    assert_eq!(
+        hidden_after_tri.rgba16_coverage(col4_row3_addr, 0x0001).count(),
+        6,
+        "control: partial-edge triangle must record exact 6/8 hidden coverage at (4, 3)"
+    );
+
+    // Packet 3: Load a 16x1 RGBA16 texture containing a 1px white vertical glyph
+    // stroke at x=5 flanked by opaque black outline pixels at x=4 and x=6, then
+    // draw it across rows 1..6 via 1-cycle TextureRectangle (CVG_DST_FULL).
+    //
+    // Texture pixels (8 texels loaded at TMEM 0):
+    //   s=0 (x=4): 0x0001 (black outline)
+    //   s=1 (x=5): 0xffff (white 1px vertical glyph stroke)
+    //   s=2 (x=6): 0x0001 (black outline)
+    //   s=3..7:    0x0001
+    let mut tex_logical = Vec::new();
+    for s in 0..8u32 {
+        let px: u16 = if s == 1 { 0xffff } else { 0x0001 };
+        tex_logical.extend_from_slice(&px.to_be_bytes());
+    }
+
+    let (tex_combine_low, tex_combine_high) =
+        crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_TEXEL0);
+    // One-cycle, CVG_DST_FULL (bits 9:8 = 2 -> 0x0200).
+    let tex_other_mode_low = 2u32 << 8;
+    let mut tex_words = Vec::new();
+    tex_words.extend(set_other_mode(0, tex_other_mode_low));
+    tex_words.extend(set_combine(tex_combine_low, tex_combine_high));
+    tex_words.extend(set_color_image_rgba16());
+    // SetTextureImage: RGBA16 (fmt=0, size=2), width=8, addr=0x2200.
+    tex_words.push((0x3du32 << 24) | (2 << 19) | (8 - 1));
+    tex_words.push(0x2200);
+    // SetTile tile 0: RGBA16, line=2 (16 bytes), tmem=0.
+    tex_words.push((0x35u32 << 24) | (2 << 19) | (2 << 9));
+    tex_words.push(0);
+    // LoadSync + LoadBlock tile 0: 8 RGBA16 texels (lrs = 7, dxt = 1024).
+    tex_words.push(0x26u32 << 24);
+    tex_words.push(0);
+    tex_words.push(0x33u32 << 24);
+    tex_words.push((7 << 12) | 1024);
+    // SetTileSize tile 0: 0..7 x 0..0.
+    tex_words.push(0x32u32 << 24);
+    tex_words.push((7 << 2) << 12);
+    // TextureRectangle covering x=4..=10, y=1..=5 (lrx=11<<2, lry=6<<2), dsdx=1<<10, dtdy=0.
+    tex_words.push((0x24u32 << 24) | ((11 << 2) << 12) | (6 << 2));
+    tex_words.push(((4 << 2) << 12) | (1 << 2));
+    tex_words.push(0);
+    tex_words.push((1 << 10) << 16);
+
+    let request = session.plan_request(capture(tex_words));
+    let planned = backend
+        .plan_raw_dpc(request)
+        .expect("texrect packet plans cleanly");
+    let read_capture = DeferredGuestReadCapture::new(
+        planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                CapturedGuestRead::try_new(*read, tex_logical[..read.range().len() as usize].to_vec())
+                    .expect("texture read capture sized to declared read")
+            })
+            .collect(),
+    );
+    let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+    let submission = bound.submission();
+    let prepared = backend
+        .execute_raw_dpc(bound)
+        .expect("texrect packet executes cleanly");
+    let staged = backend.staged_guest_render_target_writes(submission);
+    let committed = session
+        .commit_guest_render_target_writes(prepared, staged)
+        .unwrap();
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    let capsule = session.seal_publication(committed, ready).unwrap();
+    backend.publish_raw_dpc(capsule);
+
+    // 1) RdramHiddenCoverage MUST now report full coverage (8), NOT stale 6!
+    let hidden_after_tex = backend
+        .color_targets
+        .as_ref()
+        .expect("color target registry exists")
+        .hidden_coverage();
+    assert_eq!(
+        hidden_after_tex.rgba16_coverage(col4_row3_addr, 0x0001).count(),
+        8,
+        "opaque CVG_DST_FULL texrect must overwrite stale partial hidden coverage at (4, 3)"
+    );
+
+    // 2) Scan out under OS_VI_NTSC_LAN1 (AA mode 0 silhouette AA + divot) and verify
+    //    both the black outline at (4, 3) and the 1px white vertical glyph stroke at (5, 3)
+    //    remain completely uncorrupted.
+    let resident_bytes = backend
+        .color_targets
+        .as_ref()
+        .unwrap()
+        .residents()
+        .iter()
+        .find(|r| r.key().address().get() == FILL_TARGET_ADDRESS)
+        .unwrap()
+        .device_bytes()
+        .device_bytes()
+        .to_vec();
+    let mut rdram = vec![0u8; 0x80_0000];
+    {
+        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+        for (i, pair) in resident_bytes.chunks_exact(2).enumerate() {
+            let addr = fn64_runtime::RdramAddr::from_offset(FILL_TARGET_ADDRESS + (i as u32) * 2);
+            view.write_u16(addr, u16::from_be_bytes([pair[0], pair[1]]));
+        }
+    }
+    let mut regs = [0u32; 14];
+    // VI_STATUS: pixel_type=Rgba16 (2), divot=1 (1<<4), AA mode 0 (silhouette AA + resample).
+    regs[0] = 0x0000_0012;
+    regs[1] = FILL_TARGET_ADDRESS;
+    regs[2] = FILL_TARGET_WIDTH;
+    regs[9] = (0 << 16) | FILL_TARGET_WIDTH; // h_start
+    regs[10] = (0 << 16) | (FILL_TARGET_HEIGHT * 2); // v_start (half-lines)
+    regs[12] = 0x0400; // x_scale = 1.0
+    regs[13] = 0x0400; // y_scale = 1.0
+    let vi = fn64_render::ViPresentation {
+        scanout: fn64_render::ViScanoutState::Registers(
+            fn64_render::ViScanoutRegisters::from_words(regs),
+        ),
+        blanked: false,
+        fade: None,
+        repeat_line: false,
+        noise_seed: 0,
+    };
+    let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    let field = crate::vi_scanout::scan_out_guest_rdram_with_hidden_coverage(
+        vi,
+        &memory,
+        Some(hidden_after_tex.as_ref()),
+    )
+    .expect("OS_VI_NTSC_LAN1 scanout succeeds");
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let base = (y * FILL_TARGET_WIDTH as usize + x) * 4;
+        field.rgba8[base..base + 4].try_into().unwrap()
+    };
+    assert_eq!(
+        px(4, 3),
+        [0, 0, 0, 255],
+        "black outline pixel at (4, 3) must not sprout a white silhouette-AA artifact"
+    );
+    assert_eq!(
+        px(5, 3),
+        [255, 255, 255, 255],
+        "1px white font stroke at (5, 3) must not be erased by divot from stale neighbor coverage"
+    );
+}
+
+/// A full-target FillRectangle clear must overwrite stale partial-coverage entries
+/// in RdramHiddenCoverage from earlier frames/passes.
+#[test]
+fn fill_rectangle_clear_overwrites_stale_hidden_coverage_from_prior_frame() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+
+    // Clear target to black (0x0001).
+    let mut clear_words = Vec::new();
+    clear_words.extend(fill_cycle_other_mode(0));
+    clear_words.extend(set_color_image_rgba16());
+    clear_words.extend(set_fill_color(0x0001_0001));
+    clear_words.extend(fill_rectangle(
+        0,
+        0,
+        FILL_TARGET_WIDTH - 1,
+        FILL_TARGET_HEIGHT - 1,
+    ));
+    publish_one_fill(&mut backend, &mut session, clear_words.clone());
+
+    // Partial-coverage triangle leaves cov=6 at (4, 3) with visible=0x0001.
+    let (combine_low, combine_high) =
+        crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+    let partial_tri = crate::wire_words::EdgeWords {
+        lft: true,
+        yl: crate::wire_words::line(6),
+        ym: crate::wire_words::line(6),
+        yh: crate::wire_words::line(1),
+        xl: crate::wire_words::px(12),
+        xh: crate::wire_words::px(4) + (crate::wire_words::px(1) / 4),
+        xm: crate::wire_words::px(12),
+        ..crate::wire_words::EdgeWords::zeroed()
+    }
+    .words(0, RAW_TRIANGLE_BASE_EDGE);
+    let mut tri_words = Vec::new();
+    tri_words.extend(set_other_mode(0, 0));
+    tri_words.extend(set_combine(combine_low, combine_high));
+    tri_words.extend(set_prim_color(0, 0, 0x0000_00ff));
+    tri_words.extend(set_color_image_rgba16());
+    tri_words.extend(partial_tri);
+    publish_one_fill(&mut backend, &mut session, tri_words);
+
+    let col4_row3_addr = FILL_TARGET_ADDRESS + (3 * FILL_TARGET_WIDTH + 4) * 2;
+    assert_eq!(
+        backend
+            .color_targets
+            .as_ref()
+            .unwrap()
+            .hidden_coverage()
+            .rgba16_coverage(col4_row3_addr, 0x0001)
+            .count(),
+        6
+    );
+
+    // Next frame's FillRectangle clear to 0x0001 must reset hidden coverage to 8.
+    publish_one_fill(&mut backend, &mut session, clear_words);
+    assert_eq!(
+        backend
+            .color_targets
+            .as_ref()
+            .unwrap()
+            .hidden_coverage()
+            .rgba16_coverage(col4_row3_addr, 0x0001)
+            .count(),
+        8,
+        "FillRectangle clear must overwrite stale partial coverage in RdramHiddenCoverage"
+    );
+}
+
+/// A mixed packet containing a FillRectangle and a RawTriangle (as well as a
+/// depth-enabled RawTriangle) must still track exact subpixel coverage into
+/// RdramHiddenCoverage rather than dropping coverage tracking for the whole packet.
+#[test]
+fn mixed_fill_and_raw_triangle_packet_tracks_exact_coverage() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+
+    let (combine_low, combine_high) =
+        crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+    let partial_tri = crate::wire_words::EdgeWords {
+        lft: true,
+        yl: crate::wire_words::line(6),
+        ym: crate::wire_words::line(6),
+        yh: crate::wire_words::line(1),
+        xl: crate::wire_words::px(12),
+        xh: crate::wire_words::px(4) + (crate::wire_words::px(1) / 4),
+        xm: crate::wire_words::px(12),
+        ..crate::wire_words::EdgeWords::zeroed()
+    }
+    .words(0, RAW_TRIANGLE_BASE_EDGE);
+
+    // One packet: FillRectangle clear (0x0001) + partial-edge RawTriangle (black).
+    let mut mixed_words = Vec::new();
+    mixed_words.extend(fill_cycle_other_mode(0));
+    mixed_words.extend(set_color_image_rgba16());
+    mixed_words.extend(set_fill_color(0x0001_0001));
+    mixed_words.extend(fill_rectangle(
+        0,
+        0,
+        FILL_TARGET_WIDTH - 1,
+        FILL_TARGET_HEIGHT - 1,
+    ));
+    mixed_words.extend(set_other_mode(0, 0));
+    mixed_words.extend(set_combine(combine_low, combine_high));
+    mixed_words.extend(set_prim_color(0, 0, 0x0000_00ff));
+    mixed_words.extend(partial_tri);
+    publish_one_fill(&mut backend, &mut session, mixed_words);
+
+    let col4_row3_addr = FILL_TARGET_ADDRESS + (3 * FILL_TARGET_WIDTH + 4) * 2;
+    assert_eq!(
+        backend
+            .color_targets
+            .as_ref()
+            .unwrap()
+            .hidden_coverage()
+            .rgba16_coverage(col4_row3_addr, 0x0001)
+            .count(),
+        6,
+        "mixed Fill + RawTriangle packet must preserve exact 6/8 edge coverage"
+    );
+}
+
+/// Depth-enabled (`Z_UPD`) RawTriangle packets must also track exact subpixel
+/// coverage into `RdramHiddenCoverage` rather than dropping to `unknown`.
+#[test]
+fn depth_enabled_raw_triangle_packet_tracks_exact_coverage() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+
+    let mut clear_words = Vec::new();
+    clear_words.extend(fill_cycle_other_mode(0));
+    clear_words.extend(set_color_image_rgba16());
+    clear_words.extend(set_fill_color(0x0001_0001));
+    clear_words.extend(fill_rectangle(
+        0,
+        0,
+        FILL_TARGET_WIDTH - 1,
+        FILL_TARGET_HEIGHT - 1,
+    ));
+    publish_one_fill(&mut backend, &mut session, clear_words);
+
+    let (combine_low, combine_high) =
+        crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+    let partial_tri = crate::wire_words::EdgeWords {
+        lft: true,
+        yl: crate::wire_words::line(6),
+        ym: crate::wire_words::line(6),
+        yh: crate::wire_words::line(1),
+        xl: crate::wire_words::px(12),
+        xh: crate::wire_words::px(4) + (crate::wire_words::px(1) / 4),
+        xm: crate::wire_words::px(12),
+        ..crate::wire_words::EdgeWords::zeroed()
+    }
+    .words(0, RAW_TRIANGLE_BASE_EDGE);
+
+    // Z_UPD (bit 5 = 0x20) triggers `wants_depth == true` in `stage_color_commands`.
+    let mut depth_words = Vec::new();
+    depth_words.extend(set_other_mode(0, 0x0020));
+    depth_words.extend(set_combine(combine_low, combine_high));
+    depth_words.extend(set_prim_color(0, 0, 0x0000_00ff));
+    depth_words.extend(set_color_image_rgba16());
+    depth_words.extend(partial_tri);
+    publish_one_fill(&mut backend, &mut session, depth_words);
+
+    let col4_row3_addr = FILL_TARGET_ADDRESS + (3 * FILL_TARGET_WIDTH + 4) * 2;
+    assert_eq!(
+        backend
+            .color_targets
+            .as_ref()
+            .unwrap()
+            .hidden_coverage()
+            .rgba16_coverage(col4_row3_addr, 0x0001)
+            .count(),
+        6,
+        "depth-enabled RawTriangle packet must preserve exact 6/8 edge coverage"
+    );
+}

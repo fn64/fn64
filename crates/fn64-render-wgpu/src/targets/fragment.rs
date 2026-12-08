@@ -47,8 +47,9 @@ pub(in crate::targets) use combine::{
     TexrectCombinerEvaluation,
 };
 pub(in crate::targets) use stages::{
-    blend_and_write_pixel, blend_and_write_pixel_with_coverage, require_blendable_mode,
-    TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
+    blend_and_write_pixel, blend_and_write_pixel_with_coverage,
+    blend_and_write_pixel_with_coverage_outcome, require_blendable_mode, TexrectFragmentStages,
+    NOISE_DITHER_THRESHOLD,
 };
 
 /// The blender stage this executor runs, checked against hand-derived

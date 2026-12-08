@@ -14,7 +14,25 @@ use crate::video_config::{
     VideoConfig,
 };
 use std::ops::{Deref, DerefMut};
-use winit::keyboard::KeyCode;
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+/// Resolves a winit keyboard event to its `KeyCode`, falling back to
+/// `logical_key` for shell function/control keys when a virtual/remote or
+/// platform keyboard reports `PhysicalKey::Unidentified`.
+pub(crate) fn resolve_shell_key(physical: PhysicalKey, logical: &Key) -> Option<KeyCode> {
+    if let PhysicalKey::Code(code) = physical {
+        return Some(code);
+    }
+    match logical {
+        Key::Named(NamedKey::F1) => Some(KeyCode::F1),
+        Key::Named(NamedKey::F2) => Some(KeyCode::F2),
+        Key::Named(NamedKey::F3) => Some(KeyCode::F3),
+        Key::Named(NamedKey::F4) => Some(KeyCode::F4),
+        Key::Named(NamedKey::F11) => Some(KeyCode::F11),
+        Key::Named(NamedKey::Escape) => Some(KeyCode::Escape),
+        _ => None,
+    }
+}
 
 pub use fn64_ui::{Capture, HudReadout, Tab};
 
@@ -904,5 +922,26 @@ mod tests {
         assert_eq!(title_settings.simulation_digest(), before);
         assert!(!crate::widescreen::enabled());
         assert!(video.hud_visible());
+    }
+
+    #[test]
+    fn resolve_shell_key_recovers_named_function_keys_when_physical_key_is_unidentified() {
+        let unid = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Unidentified);
+        assert_eq!(
+            resolve_shell_key(unid, &Key::Named(NamedKey::F1)),
+            Some(KeyCode::F1)
+        );
+        assert_eq!(
+            resolve_shell_key(unid, &Key::Named(NamedKey::F2)),
+            Some(KeyCode::F2)
+        );
+        assert_eq!(
+            resolve_shell_key(unid, &Key::Named(NamedKey::F3)),
+            Some(KeyCode::F3)
+        );
+        assert_eq!(
+            resolve_shell_key(PhysicalKey::Code(KeyCode::KeyA), &Key::Named(NamedKey::F1)),
+            Some(KeyCode::KeyA)
+        );
     }
 }

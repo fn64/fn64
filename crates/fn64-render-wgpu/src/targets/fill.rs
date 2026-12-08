@@ -66,8 +66,9 @@
 use crate::state::{CycleType, FillColor, OtherMode};
 
 use super::fragment::{
-    admitted_cycle_evaluation, blend_and_write_pixel, combine_one_texel, require_blendable_mode,
-    TexrectBlendRegisters, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
+    admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage,
+    combine_one_texel, require_blendable_mode, TexrectBlendRegisters, TexrectExecutionError,
+    TexrectFragmentStages, TexrectShading,
 };
 use super::{
     CandidateColorTarget, ColorTargetFormat, ColorTargetKey, CompletedColorTargetWrite,
@@ -363,6 +364,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     rectangle: crate::FillRectangle,
     scissor: RdpScissorRect,
     resident_bytes: &mut Option<Vec<u8>>,
+    coverage: &mut Option<super::ColorCoverageState>,
 ) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
     let evaluation = match other_mode.cycle_type() {
         CycleType::OneCycle | CycleType::TwoCycle => {
@@ -441,22 +443,46 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         }
     };
 
+    let mut coverage_state = coverage.take();
+    if let Some(cov) = coverage_state.as_mut() {
+        assert_eq!(cov.len(), extent.pixels() as usize);
+        cov.reconcile_unknown_visible(key, &bytes);
+    }
+
     for row in plan.rows() {
         let y = row.first_pixel() / extent.width();
         let x0 = row.first_pixel() % extent.width();
         for column in 0..row.pixel_count() {
             let x = x0 + column;
+            let pixel_index = row.first_pixel() as usize + column as usize;
             let rgba = combine_one_texel(shading.combine(), base_inputs, [0; 4], evaluation);
-            let offset = (row.first_pixel() as usize + column as usize) * bytes_per_pixel;
-            blend_and_write_pixel(
-                format,
-                &mut bytes[offset..offset + bytes_per_pixel],
-                rgba,
-                blend_state,
-                stages,
-                x,
-                y,
-            )?;
+            let offset = pixel_index * bytes_per_pixel;
+            if let Some(cov) = coverage_state.as_mut() {
+                let cells = cov.cells_mut();
+                let destination = blend_and_write_pixel_with_coverage(
+                    format,
+                    &mut bytes[offset..offset + bytes_per_pixel],
+                    rgba,
+                    blend_state,
+                    stages,
+                    x,
+                    y,
+                    crate::Coverage::FULL,
+                    crate::Coverage::new(cells[pixel_index]),
+                    true,
+                )?;
+                cells[pixel_index] = destination.count();
+            } else {
+                blend_and_write_pixel(
+                    format,
+                    &mut bytes[offset..offset + bytes_per_pixel],
+                    rgba,
+                    blend_state,
+                    stages,
+                    x,
+                    y,
+                )?;
+            }
         }
     }
 
@@ -468,7 +494,7 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
             key.range(),
             claimed,
             device_bytes,
-            None,
+            coverage_state,
         ),
     ))
 }
@@ -514,6 +540,7 @@ pub fn execute_fill_rectangle(
         rectangle,
         scissor,
         &mut owned,
+        &mut None,
     )
 }
 
@@ -527,6 +554,7 @@ pub(crate) fn execute_fill_rectangle_owned(
     rectangle: crate::FillRectangle,
     scissor: RdpScissorRect,
     resident_bytes: &mut Option<Vec<u8>>,
+    coverage: &mut Option<super::ColorCoverageState>,
 ) -> Result<super::PrimitiveClip<CompletedColorTargetWrite>, FillExecutionError> {
     if !matches!(other_mode.cycle_type(), CycleType::Fill) {
         return Err(FillExecutionError::NotFillCycle);
@@ -603,17 +631,47 @@ pub(crate) fn execute_fill_rectangle_owned(
         }
     };
 
+    let mut coverage_state = coverage.take();
+    if let Some(cov) = coverage_state.as_ref() {
+        assert_eq!(cov.len(), extent.pixels() as usize);
+    }
+
     for row in plan.rows() {
         let target_x0 = row.first_pixel() % extent.width();
         for column in 0..row.pixel_count() {
             let target_x = target_x0 + column;
+            let pixel_index = row.first_pixel() as usize + column as usize;
             let pixel = decode_fill_cycle_pixel(fill_color, format, target_x);
-            let byte_offset = (row.first_pixel() as usize + column as usize) * bytes_per_pixel;
+            let byte_offset = pixel_index * bytes_per_pixel;
             write_pixel(
                 format,
                 &mut bytes[byte_offset..byte_offset + bytes_per_pixel],
                 pixel,
             );
+            if let Some(cov) = coverage_state.as_mut() {
+                // Matches `fn64-render-reference/src/raster/draw.rs:159-189`:
+                // Fill cycle writes exact coverage derived from the fill word
+                // (RGBA16 bit 0 -> 8 or 1; RGBA32 top 3 bits of byte 3 -> 1..=8),
+                // overwriting any stale partial coverage in RdramHiddenCoverage.
+                let fill_cov = match format {
+                    ColorTargetFormat::Rgba16 => {
+                        let halfword = if target_x.is_multiple_of(2) {
+                            (fill_color.value() >> 16) as u16
+                        } else {
+                            fill_color.value() as u16
+                        };
+                        if halfword & 1 != 0 {
+                            crate::Coverage::FULL
+                        } else {
+                            crate::Coverage::new(1)
+                        }
+                    }
+                    ColorTargetFormat::Rgba32 => {
+                        crate::Coverage::from_stored(fill_color.rgba32()[3] >> 5)
+                    }
+                };
+                cov.set_exact(pixel_index, fill_cov);
+            }
         }
     }
 
@@ -626,7 +684,7 @@ pub(crate) fn execute_fill_rectangle_owned(
             key.range(),
             rectangle,
             device_bytes,
-            None,
+            coverage_state,
         ),
     ))
 }

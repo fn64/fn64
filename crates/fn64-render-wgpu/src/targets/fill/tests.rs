@@ -312,6 +312,7 @@ fn owned_fill_reuses_the_complete_target_allocation() {
         rect(0, 0, 12, 4),
         crate::targets::RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0xffff, 0xffff),
         &mut resident_slot,
+        &mut None,
     )
     .unwrap()
     .expect_visible("fill visible");

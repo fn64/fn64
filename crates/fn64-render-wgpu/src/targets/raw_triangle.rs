@@ -73,8 +73,10 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
+#[cfg(test)]
+use super::fragment::blend_and_write_pixel_with_coverage;
 use super::fragment::{
-    admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage,
+    admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage_outcome,
     combine_one_texel, combine_one_texel_prepared_two_cycle, require_blendable_mode,
     TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,
     TexrectShading, TexrectTileBinding,
@@ -1882,42 +1884,67 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             }
             let offset =
                 ((row.y - base_y) as usize * width as usize + x as usize) * bytes_per_pixel;
-            if let Some(coverage) = exact_coverage.as_deref_mut() {
-                let destination = match fragment_program {
+            let wrote_color = if let Some(coverage) = exact_coverage.as_deref_mut() {
+                let (destination, wrote) = match fragment_program {
                     RawTriangleFragmentProgram::FullCoverageRgba16(_) => {
                         let combined = combine_full_coverage(inputs, texel);
-                        write_source_over_full_coverage_rgba16(
-                            &mut bytes[offset..offset + bytes_per_pixel],
-                            combined,
+                        (
+                            write_source_over_full_coverage_rgba16(
+                                &mut bytes[offset..offset + bytes_per_pixel],
+                                combined,
+                            ),
+                            true,
                         )
                     }
-                    RawTriangleFragmentProgram::EnvTexelLerpSourceOverRgba16(program) => program
-                        .write_rgba16_with_coverage(
-                            &mut bytes[offset..offset + bytes_per_pixel],
-                            texel,
-                            primitive_coverage.expect("exact coverage destination resolved a mask"),
-                            crate::Coverage::new(coverage[pixel]),
-                        ),
+                    RawTriangleFragmentProgram::EnvTexelLerpSourceOverRgba16(program) => {
+                        let prim_cov =
+                            primitive_coverage.expect("exact coverage destination resolved a mask");
+                        let mem_cov = crate::Coverage::new(coverage[pixel]);
+                        let wrote = match program.coverage {
+                            SourceOverRgba16Coverage::Full => true,
+                            SourceOverRgba16Coverage::WrapClearOnCoverage => {
+                                prim_cov.count() + mem_cov.count() > crate::Coverage::FULL.count()
+                            }
+                        };
+                        (
+                            program.write_rgba16_with_coverage(
+                                &mut bytes[offset..offset + bytes_per_pixel],
+                                texel,
+                                prim_cov,
+                                mem_cov,
+                            ),
+                            wrote,
+                        )
+                    }
                     RawTriangleFragmentProgram::CoverageFogRgba16(_) => {
                         let combined = combine_fog_lerp(inputs, texel);
-                        write_alpha_weighted_rgba16_with_coverage(
-                            &mut bytes[offset..offset + bytes_per_pixel],
-                            combined,
-                            primitive_coverage.expect("exact coverage destination resolved a mask"),
-                            crate::Coverage::new(coverage[pixel]),
+                        let prim_cov =
+                            primitive_coverage.expect("exact coverage destination resolved a mask");
+                        let wrote = prim_cov.times_alpha(combined[3]).count() != 0;
+                        (
+                            write_alpha_weighted_rgba16_with_coverage(
+                                &mut bytes[offset..offset + bytes_per_pixel],
+                                combined,
+                                prim_cov,
+                                crate::Coverage::new(coverage[pixel]),
+                            ),
+                            wrote,
                         )
                     }
                     RawTriangleFragmentProgram::FogNoiseRgba16(program) => {
                         let combined = combine_fog_lerp(inputs, texel);
-                        program.write_rgba16_with_coverage(
-                            &mut bytes[offset..offset + bytes_per_pixel],
-                            combined,
+                        (
+                            program.write_rgba16_with_coverage(
+                                &mut bytes[offset..offset + bytes_per_pixel],
+                                combined,
+                            ),
+                            true,
                         )
                     }
                     RawTriangleFragmentProgram::CoverageFogRgba16GenericTerminal(_)
                     | RawTriangleFragmentProgram::FogNoiseRgba16GenericTerminal(_) => {
                         let combined = combine_fog_lerp(inputs, texel);
-                        blend_and_write_pixel_with_coverage(
+                        let outcome = blend_and_write_pixel_with_coverage_outcome(
                             format,
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
@@ -1928,18 +1955,25 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             primitive_coverage.expect("exact coverage destination resolved a mask"),
                             crate::Coverage::new(coverage[pixel]),
                             true,
-                        )?
+                        )?;
+                        (outcome.destination, outcome.wrote_color)
                     }
                     RawTriangleFragmentProgram::ShadeAlphaRgba16 => {
                         // Both color selectors use the combined fragment. With image read
                         // and dithering disabled, the alpha-weighted coverage is the
                         // only part of the terminal that depends on the primitive.
                         let combined = combine_texel_rgb_times_shade_alpha(inputs, texel);
-                        write_alpha_weighted_rgba16_with_coverage(
-                            &mut bytes[offset..offset + bytes_per_pixel],
-                            combined,
-                            primitive_coverage.expect("exact coverage destination resolved a mask"),
-                            crate::Coverage::new(coverage[pixel]),
+                        let prim_cov =
+                            primitive_coverage.expect("exact coverage destination resolved a mask");
+                        let wrote = prim_cov.times_alpha(combined[3]).count() != 0;
+                        (
+                            write_alpha_weighted_rgba16_with_coverage(
+                                &mut bytes[offset..offset + bytes_per_pixel],
+                                combined,
+                                prim_cov,
+                                crate::Coverage::new(coverage[pixel]),
+                            ),
+                            wrote,
                         )
                     }
                     RawTriangleFragmentProgram::SourceOverRgba16(program) => {
@@ -1949,13 +1983,17 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             inputs.shade_color,
                             texel,
                         );
-                        program.write_with_coverage(
-                            &mut bytes[offset..offset + bytes_per_pixel],
-                            combined,
-                            x,
-                            row.y,
-                            primitive_coverage.expect("exact coverage destination resolved a mask"),
-                            crate::Coverage::new(coverage[pixel]),
+                        (
+                            program.write_with_coverage(
+                                &mut bytes[offset..offset + bytes_per_pixel],
+                                combined,
+                                x,
+                                row.y,
+                                primitive_coverage
+                                    .expect("exact coverage destination resolved a mask"),
+                                crate::Coverage::new(coverage[pixel]),
+                            ),
+                            true,
                         )
                     }
                     RawTriangleFragmentProgram::ShadePassthroughRgba16(program) => {
@@ -1965,17 +2003,21 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             inputs.shade_color,
                             texel,
                         );
-                        program.write_with_coverage(
-                            &mut bytes[offset..offset + bytes_per_pixel],
-                            combined,
-                            primitive_coverage.expect("exact coverage destination resolved a mask"),
-                            crate::Coverage::new(coverage[pixel]),
+                        (
+                            program.write_with_coverage(
+                                &mut bytes[offset..offset + bytes_per_pixel],
+                                combined,
+                                primitive_coverage
+                                    .expect("exact coverage destination resolved a mask"),
+                                crate::Coverage::new(coverage[pixel]),
+                            ),
+                            true,
                         )
                     }
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
                         let combined =
                             combiner.combine(shading.combine(), inputs, texel, evaluation);
-                        blend_and_write_pixel_with_coverage(
+                        let outcome = blend_and_write_pixel_with_coverage_outcome(
                             format,
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
@@ -1986,10 +2028,12 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             primitive_coverage.expect("exact coverage destination resolved a mask"),
                             crate::Coverage::new(coverage[pixel]),
                             true,
-                        )?
+                        )?;
+                        (outcome.destination, outcome.wrote_color)
                     }
                 };
                 coverage[pixel] = destination.count();
+                wrote
             } else {
                 match fragment_program {
                     RawTriangleFragmentProgram::FullCoverageRgba16(_) => {
@@ -2076,18 +2120,20 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         )?;
                     }
                 }
-            }
+                true
+            };
             // Commit depth AFTER the colour write, and only when `Z_UPD` is
-            // set and this draw carries a fragment Z. The stored value is
-            // quantized through the RDP's exponent/mantissa codec so a later
-            // fragment compares against the same value the hardware would
-            // have kept.
-            if let (Some(d), Some((frag_z, frag_dz))) = (depth.as_mut(), fragment_depth) {
-                if d.update {
-                    let quantized = crate::depth_mode::decode_z(crate::depth_mode::encode_z(
-                        frag_z.min(0x3ffff),
-                    ));
-                    d.cells[pixel] = (quantized, crate::depth_mode::encode_delta_z(frag_dz));
+            // set, color actually committed (not rejected by alpha compare,
+            // zero coverage, or non-wrapping CLR_ON_CVG), and this draw carries
+            // a fragment Z.
+            if wrote_color {
+                if let (Some(d), Some((frag_z, frag_dz))) = (depth.as_mut(), fragment_depth) {
+                    if d.update {
+                        let quantized = crate::depth_mode::decode_z(crate::depth_mode::encode_z(
+                            frag_z.min(0x3ffff),
+                        ));
+                        d.cells[pixel] = (quantized, crate::depth_mode::encode_delta_z(frag_dz));
+                    }
                 }
             }
         }

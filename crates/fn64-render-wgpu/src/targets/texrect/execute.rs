@@ -1,6 +1,8 @@
 use super::geometry::clip_texrect_extent;
 use super::rank_one::RankOneCi4Rgba16;
 use super::*;
+use crate::coverage::Coverage;
+use crate::targets::fragment::blend_and_write_pixel_with_coverage;
 
 /// Executes one admitted `TextureRectangle` against `candidate`, sampling
 /// every texel from `tmem` -- any [`TmemByteSource`], which in practice is
@@ -66,6 +68,7 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + Sync + ?Sized>(
         blend_registers,
         scissor,
         &mut owned,
+        &mut None,
         already_initialized,
     )
 }
@@ -82,6 +85,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     blend_registers: TexrectBlendRegisters,
     scissor: RdpScissorRect,
     resident_bytes: &mut Option<Vec<u8>>,
+    coverage: &mut Option<crate::targets::ColorCoverageState>,
     already_initialized: Option<TargetRectangle>,
 ) -> Result<crate::targets::PrimitiveClip<CompletedColorTargetWrite>, TexrectExecutionError> {
     let timing = texrect_timing_census::StartedDraw::if_enabled(
@@ -164,6 +168,11 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     let mut bytes = resident_bytes
         .take()
         .ok_or(TexrectExecutionError::MissingResidentBytes { key })?;
+    let mut coverage_state = coverage.take();
+    if let Some(cov) = coverage_state.as_mut() {
+        assert_eq!(cov.len(), extent.pixels() as usize);
+        cov.reconcile_unknown_visible(key, &bytes);
+    }
     // The rectangle actually written, after clipping -- narrower than
     // `rectangle` whenever the scissor or the target bit into it. This is
     // what the journal is told about, because it is what the pixel loop
@@ -236,12 +245,17 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // so a clipped rectangle samples the same texel at a given screen pixel
     // that an unclipped one would. Rebasing the ramp onto the clipped left
     // edge would slide the texture sideways by the clipped amount.
-    let row_bytes = extent.width() as usize * bytes_per_pixel;
+    let row_pixels = extent.width() as usize;
+    let row_bytes = row_pixels * bytes_per_pixel;
     let first_screen_row = (draw.top() + clipped.first_row) as usize;
     let row_count = (clipped.row_limit - clipped.first_row) as usize;
     let drawn_pixels = u64::from(drawn.width()) * u64::from(drawn.height());
     let screen_slice =
         &mut bytes[first_screen_row * row_bytes..(first_screen_row + row_count) * row_bytes];
+    let mut screen_coverage = coverage_state.as_mut().map(|cov| {
+        &mut cov.cells_mut()
+            [first_screen_row * row_pixels..(first_screen_row + row_count) * row_pixels]
+    });
 
     const MIN_PARALLEL_TEXRECT_PIXELS: u64 = 1_536;
     const MIN_PARALLEL_TEXRECT_ROWS: usize = 8;
@@ -252,43 +266,92 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     if use_parallel {
         let workers = crate::targets::raw_triangle::band_pool::BAND_THREADS + 1;
         let band_rows = row_count.div_ceil(workers).max(1);
-        let bands = screen_slice
-            .chunks_mut(band_rows * row_bytes)
-            .enumerate()
-            .map(|(band_index, band_bytes)| {
-                let row_offset = (band_index * band_rows) as u32;
-                let band_first_row = clipped.first_row + row_offset;
-                let band_row_count = (band_bytes.len() / row_bytes) as u32;
-                (band_first_row, band_first_row + band_row_count, band_bytes)
-            });
-        crate::targets::raw_triangle::band_pool::drain(
-            bands,
-            |(band_first_row, band_row_limit, band_bytes)| {
-                raster_texrect_rows(
-                    band_bytes,
-                    row_bytes,
-                    band_first_row,
-                    band_row_limit,
-                    clipped.first_column,
-                    clipped.column_limit,
-                    draw,
-                    format,
-                    bytes_per_pixel,
-                    first_row_parity,
-                    rank_one,
-                    prepared_sampler,
-                    tmem,
-                    shading,
-                    base_inputs,
-                    evaluation,
-                    blend_state,
-                    stages,
-                )
-            },
-        )?;
+        if let Some(cov_slice) = screen_coverage.as_deref_mut() {
+            let bands = screen_slice
+                .chunks_mut(band_rows * row_bytes)
+                .zip(cov_slice.chunks_mut(band_rows * row_pixels))
+                .enumerate()
+                .map(|(band_index, (band_bytes, band_cov))| {
+                    let row_offset = (band_index * band_rows) as u32;
+                    let band_first_row = clipped.first_row + row_offset;
+                    let band_row_count = (band_bytes.len() / row_bytes) as u32;
+                    (
+                        band_first_row,
+                        band_first_row + band_row_count,
+                        band_bytes,
+                        band_cov,
+                    )
+                });
+            crate::targets::raw_triangle::band_pool::drain(
+                bands,
+                |(band_first_row, band_row_limit, band_bytes, band_cov)| {
+                    raster_texrect_rows(
+                        band_bytes,
+                        Some(band_cov),
+                        row_pixels,
+                        row_bytes,
+                        band_first_row,
+                        band_row_limit,
+                        clipped.first_column,
+                        clipped.column_limit,
+                        draw,
+                        format,
+                        bytes_per_pixel,
+                        first_row_parity,
+                        rank_one,
+                        prepared_sampler,
+                        tmem,
+                        shading,
+                        base_inputs,
+                        evaluation,
+                        blend_state,
+                        stages,
+                    )
+                },
+            )?;
+        } else {
+            let bands = screen_slice
+                .chunks_mut(band_rows * row_bytes)
+                .enumerate()
+                .map(|(band_index, band_bytes)| {
+                    let row_offset = (band_index * band_rows) as u32;
+                    let band_first_row = clipped.first_row + row_offset;
+                    let band_row_count = (band_bytes.len() / row_bytes) as u32;
+                    (band_first_row, band_first_row + band_row_count, band_bytes)
+                });
+            crate::targets::raw_triangle::band_pool::drain(
+                bands,
+                |(band_first_row, band_row_limit, band_bytes)| {
+                    raster_texrect_rows(
+                        band_bytes,
+                        None,
+                        row_pixels,
+                        row_bytes,
+                        band_first_row,
+                        band_row_limit,
+                        clipped.first_column,
+                        clipped.column_limit,
+                        draw,
+                        format,
+                        bytes_per_pixel,
+                        first_row_parity,
+                        rank_one,
+                        prepared_sampler,
+                        tmem,
+                        shading,
+                        base_inputs,
+                        evaluation,
+                        blend_state,
+                        stages,
+                    )
+                },
+            )?;
+        }
     } else {
         raster_texrect_rows(
             screen_slice,
+            screen_coverage.as_deref_mut(),
+            row_pixels,
             row_bytes,
             clipped.first_row,
             clipped.row_limit,
@@ -337,7 +400,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         key.range(),
         claimed,
         device_bytes,
-        None,
+        coverage_state,
     );
     if let Some(timing) = timing {
         timing.finish(u64::from(drawn.width()) * u64::from(drawn.height()));
@@ -348,6 +411,8 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
 #[allow(clippy::too_many_arguments)]
 fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     band_bytes: &mut [u8],
+    mut band_coverage: Option<&mut [u8]>,
+    row_pixels: usize,
     row_bytes: usize,
     first_row: u32,
     row_limit: u32,
@@ -369,6 +434,9 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     let mut bound_sampler = prepared_sampler.map(|sampler| sampler.bind(tmem));
     for (band_row_idx, row) in (first_row..row_limit).enumerate() {
         let row_slice = &mut band_bytes[band_row_idx * row_bytes..(band_row_idx + 1) * row_bytes];
+        let mut row_cov = band_coverage
+            .as_deref_mut()
+            .map(|cov| &mut cov[band_row_idx * row_pixels..(band_row_idx + 1) * row_pixels]);
         for column in first_column..column_limit {
             let (s, t) = draw.coordinates_at(column, row);
             let request = PointSampleRequest::new(
@@ -396,15 +464,31 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
             };
             let pixel_x = (draw.left() + column) as usize;
             let offset = pixel_x * bytes_per_pixel;
-            blend_and_write_pixel(
-                format,
-                &mut row_slice[offset..offset + bytes_per_pixel],
-                rgba,
-                blend_state,
-                stages,
-                column,
-                row,
-            )?;
+            if let Some(cov_row) = row_cov.as_deref_mut() {
+                let destination = blend_and_write_pixel_with_coverage(
+                    format,
+                    &mut row_slice[offset..offset + bytes_per_pixel],
+                    rgba,
+                    blend_state,
+                    stages,
+                    column,
+                    row,
+                    Coverage::FULL,
+                    Coverage::new(cov_row[pixel_x]),
+                    true,
+                )?;
+                cov_row[pixel_x] = destination.count();
+            } else {
+                blend_and_write_pixel(
+                    format,
+                    &mut row_slice[offset..offset + bytes_per_pixel],
+                    rgba,
+                    blend_state,
+                    stages,
+                    column,
+                    row,
+                )?;
+            }
         }
     }
     Ok(())

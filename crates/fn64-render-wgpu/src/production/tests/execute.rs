@@ -70,20 +70,25 @@ fn visual_snapshot_submission_mismatch_consumes_the_stale_marker() {
 }
 
 #[test]
-fn visual_snapshot_refuses_unknown_fill_coverage_by_name() {
+fn visual_snapshot_carries_exact_fill_coverage() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
     let (_, submission) =
         publish_one_fill_with_submission(&mut backend, &mut session, whole_target_fill_words());
 
+    // `whole_target_fill_words` fills RGBA16 with `0x0842_1085`: even pixels have
+    // bit 0 = 0 (cov 1), odd pixels have bit 0 = 1 (cov 8).
+    let snapshot = backend
+        .take_raw_dpc_visual_target_snapshot(submission)
+        .expect("FillRectangle now populates exact coverage");
     assert_eq!(
-        backend.take_raw_dpc_visual_target_snapshot(submission),
-        Err(
-            fn64_render::RawDpcVisualTargetSnapshotRefusal::CoverageUnavailable {
-                unknown_cells: (FILL_TARGET_WIDTH * FILL_TARGET_HEIGHT) as usize,
-            }
-        )
+        snapshot.coverage().len(),
+        (FILL_TARGET_WIDTH * FILL_TARGET_HEIGHT) as usize
     );
+    for (index, &cov) in snapshot.coverage().iter().enumerate() {
+        let expected = if index % 2 == 0 { 1 } else { 8 };
+        assert_eq!(cov, expected, "fill pixel {index} coverage");
+    }
 }
 
 #[test]

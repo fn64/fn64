@@ -555,12 +555,17 @@ pub(super) fn stage_color_commands(
             draw.other_mode.depth_compare_enabled() || draw.other_mode.depth_update_enabled()
         })
     });
-    let cpu_tracks_coverage = !wants_depth
+    // Track exact 3-bit coverage across every CPU color command (Fill, Texrect,
+    // and depth-free or depth-enabled RawTriangle) so `RdramHiddenCoverage`
+    // stays coherent for VI silhouette AA and divot filtering. Keep
+    // `ordered_cpu_eligible` narrowed to the depth-free all-RawTriangle batch
+    // fast path.
+    let ordered_cpu_eligible = !wants_depth
         && schedule
             .iter()
-            .all(|(_, command)| matches!(command, ColorCommandKind::RawTriangle(_)));
-    let ordered_cpu_eligible =
-        cpu_tracks_coverage && !collector.compute_replacement_enabled && prior_targets.is_empty();
+            .all(|(_, command)| matches!(command, ColorCommandKind::RawTriangle(_)))
+        && !collector.compute_replacement_enabled
+        && prior_targets.is_empty();
 
     let mut ordered_seed: Option<(Vec<u8>, ColorCoverageState)> = None;
     let (candidate, task_input) = task_cpu_phase_census::timed(
@@ -659,7 +664,11 @@ pub(super) fn stage_color_commands(
         cpu_phase_attributed,
         task_cpu_phase_census::Phase::CandidateSeedCopy,
         || {
-            if cpu_tracks_coverage && replacement.is_none() {
+            if replacement.is_none() {
+                let registry = collector
+                    .color_targets
+                    .as_ref()
+                    .expect("color_target_key populates the registry");
                 let seed = ordered_seed.or_else(|| {
                     if let Some(prior) = prior_targets
                         .iter()
@@ -674,10 +683,7 @@ pub(super) fn stage_color_commands(
                     if task_input == Some(TaskColorInput::PriorTaskCheckpoint) {
                         None
                     } else {
-                        collector
-                            .color_targets
-                            .as_ref()
-                            .expect("color_target_key populates the registry")
+                        registry
                             .residents()
                             .iter()
                             .find(|resident| resident.key() == key)
@@ -690,7 +696,14 @@ pub(super) fn stage_color_commands(
                     }
                 });
                 match seed {
-                    Some((bytes, coverage)) => (Some(bytes), Some(coverage)),
+                    Some((bytes, mut coverage)) => {
+                        coverage.reconcile_unknown_from_hidden(
+                            registry.hidden_coverage_ref(),
+                            key,
+                            &bytes,
+                        );
+                        (Some(bytes), Some(coverage))
+                    }
                     None => (
                         None,
                         Some(ColorCoverageState::unknown(candidate.key().extent())),
@@ -882,17 +895,20 @@ pub(super) fn stage_color_commands(
                 Ok(match *kind {
                     ColorCommandKind::Fill(index) => {
                         let mut cloned;
-                        let input = if own_command_input {
-                            &mut accumulated
+                        let mut cloned_cov;
+                        let (input, cov_input) = if own_command_input {
+                            (&mut accumulated, &mut ordered_coverage)
                         } else {
                             cloned = accumulated.clone();
-                            &mut cloned
+                            cloned_cov = ordered_coverage.clone();
+                            (&mut cloned, &mut cloned_cov)
                         };
-                        execute_scheduled_fill(collector, &candidate, index, input)?
+                        execute_scheduled_fill(collector, &candidate, index, input, cov_input)?
                     }
                     ColorCommandKind::Texrect(index) => {
                         let mut cloned;
-                        let input = if own_command_input {
+                        let mut cloned_cov;
+                        let (input, cov_input) = if own_command_input {
                             if accumulated.is_none() {
                                 return Err(
                                     crate::targets::TexrectExecutionError::MissingResidentBytes {
@@ -901,7 +917,7 @@ pub(super) fn stage_color_commands(
                                     .into(),
                                 );
                             }
-                            &mut accumulated
+                            (&mut accumulated, &mut ordered_coverage)
                         } else {
                             cloned = Some(
                                 accumulated
@@ -913,7 +929,8 @@ pub(super) fn stage_color_commands(
                                     )?
                                     .clone(),
                             );
-                            &mut cloned
+                            cloned_cov = ordered_coverage.clone();
+                            (&mut cloned, &mut cloned_cov)
                         };
                         let command_index = collector.plan.texrect_commands[index].3;
                         match tmem {
@@ -926,6 +943,7 @@ pub(super) fn stage_color_commands(
                                         true,
                                         index,
                                         input,
+                                        cov_input,
                                         claimed,
                                     )?,
                                     None => execute_scheduled_texrect(
@@ -935,12 +953,14 @@ pub(super) fn stage_color_commands(
                                         false,
                                         index,
                                         input,
+                                        cov_input,
                                         claimed,
                                     )?,
                                 }
                             }
                             TexrectTmemSource::Committed(state) => execute_scheduled_texrect(
-                                collector, &candidate, state, false, index, input, claimed,
+                                collector, &candidate, state, false, index, input, cov_input,
+                                claimed,
                             )?,
                         }
                     }
@@ -948,9 +968,11 @@ pub(super) fn stage_color_commands(
                         let index = CommandIndex::new(index);
                         let resident =
                             color_command_input(&mut accumulated, own_command_input, key)?;
-                        let command_coverage = ordered_coverage
-                            .as_mut()
-                            .map(ColorCoverageState::take_plane);
+                        let command_coverage = if own_command_input {
+                            ordered_coverage.take()
+                        } else {
+                            ordered_coverage.clone()
+                        };
                         let command_index =
                             collector.plan.raw_triangle_commands[index].command_index;
                         let drawn = match tmem {
@@ -1084,23 +1106,14 @@ pub(super) fn stage_color_commands(
         if move_accumulator {
             if schedule_index + 1 == schedule.len() {
                 last_completed = Some(completed);
-            } else if ordered_coverage.is_some() {
+            } else {
                 let (bytes, coverage) = completed.into_task_accumulator();
                 accumulated = Some(bytes);
                 ordered_coverage = Some(coverage);
-            } else {
-                accumulated = Some(
-                    completed
-                        .into_device_color_bytes()
-                        .into_device_bytes()
-                        .into_vec(),
-                );
             }
         } else {
             accumulated = Some(completed.device_bytes().device_bytes().to_vec());
-            if ordered_coverage.is_some() {
-                ordered_coverage = Some(completed.coverage().clone());
-            }
+            ordered_coverage = Some(completed.coverage().clone());
             last_completed = Some(completed);
         }
     }
@@ -1476,30 +1489,52 @@ fn stage_prior_target_run(
             .expect("color_target_key_for_image populates the registry"),
         key,
     )?;
-    let mut accumulated: Option<Vec<u8>> = prior_targets
+    let registry = collector
+        .color_targets
+        .as_ref()
+        .expect("color_target_key_for_image populates the registry");
+    let seed = prior_targets
         .iter()
         .rev()
         .find(|prior| prior.key() == key)
-        .map(|prior| prior.device_bytes().device_bytes().to_vec())
+        .map(|prior| {
+            (
+                prior.device_bytes().device_bytes().to_vec(),
+                prior.coverage().clone(),
+            )
+        })
         .or_else(|| {
-            collector
-                .color_targets
-                .as_ref()
-                .expect("color_target_key_for_image populates the registry")
+            registry
                 .residents()
                 .iter()
                 .find(|resident| resident.key() == key)
-                .map(|resident| resident.device_bytes().device_bytes().to_vec())
+                .map(|resident| {
+                    (
+                        resident.device_bytes().device_bytes().to_vec(),
+                        resident.coverage().clone(),
+                    )
+                })
         });
+    let (mut accumulated, mut ordered_coverage) = match seed {
+        Some((bytes, mut coverage)) => {
+            coverage.reconcile_unknown_from_hidden(registry.hidden_coverage_ref(), key, &bytes);
+            (Some(bytes), Some(coverage))
+        }
+        None => (None, Some(ColorCoverageState::unknown(key.extent()))),
+    };
     let mut claimed: Option<TargetRectangle> = None;
     let mut declared: Vec<ResourceAccess> = Vec::new();
     let mut last_completed: Option<CompletedColorTargetWrite> = None;
 
     for (schedule_index, (_, kind)) in schedule.iter().enumerate() {
         let outcome = match *kind {
-            ColorCommandKind::Fill(index) => {
-                execute_scheduled_fill(collector, &candidate, index, &mut accumulated)?
-            }
+            ColorCommandKind::Fill(index) => execute_scheduled_fill(
+                collector,
+                &candidate,
+                index,
+                &mut accumulated,
+                &mut ordered_coverage,
+            )?,
             ColorCommandKind::Texrect(index) => {
                 if accumulated.is_none() {
                     return Err(
@@ -1517,6 +1552,7 @@ fn stage_prior_target_run(
                                 true,
                                 index,
                                 &mut accumulated,
+                                &mut ordered_coverage,
                                 claimed,
                             )?,
                             None => execute_scheduled_texrect(
@@ -1526,6 +1562,7 @@ fn stage_prior_target_run(
                                 false,
                                 index,
                                 &mut accumulated,
+                                &mut ordered_coverage,
                                 claimed,
                             )?,
                         }
@@ -1537,6 +1574,7 @@ fn stage_prior_target_run(
                         false,
                         index,
                         &mut accumulated,
+                        &mut ordered_coverage,
                         claimed,
                     )?,
                 }
@@ -1544,6 +1582,7 @@ fn stage_prior_target_run(
             ColorCommandKind::RawTriangle(index) => {
                 let index = CommandIndex::new(index);
                 let resident = color_command_input(&mut accumulated, true, key)?;
+                let command_coverage = ordered_coverage.take();
                 let command_index = collector.plan.raw_triangle_commands[index].command_index;
                 let drawn = match tmem {
                     TexrectTmemSource::Pending { pending, prefixes } => {
@@ -1556,7 +1595,7 @@ fn stage_prior_target_run(
                                 &pending.prefix_image(prefix)?,
                                 true,
                                 None,
-                                None,
+                                command_coverage,
                             )?,
                             None => execute_scheduled_raw_triangle(
                                 collector,
@@ -1566,12 +1605,19 @@ fn stage_prior_target_run(
                                 collector.physical,
                                 false,
                                 None,
-                                None,
+                                command_coverage,
                             )?,
                         }
                     }
                     TexrectTmemSource::Committed(state) => execute_scheduled_raw_triangle(
-                        collector, &candidate, index, resident, *state, false, None, None,
+                        collector,
+                        &candidate,
+                        index,
+                        resident,
+                        *state,
+                        false,
+                        None,
+                        command_coverage,
                     )?,
                 };
                 crate::PrimitiveClip::Visible(drawn)
@@ -1585,12 +1631,9 @@ fn stage_prior_target_run(
         if schedule_index + 1 == schedule.len() {
             last_completed = Some(completed);
         } else {
-            accumulated = Some(
-                completed
-                    .into_device_color_bytes()
-                    .into_device_bytes()
-                    .into_vec(),
-            );
+            let (bytes, coverage) = completed.into_task_accumulator();
+            accumulated = Some(bytes);
+            ordered_coverage = Some(coverage);
         }
     }
 
@@ -1613,7 +1656,7 @@ fn stage_prior_target_run(
                 key.range(),
                 final_claimed,
                 device_bytes,
-                None,
+                ordered_coverage,
             )
         }
     };

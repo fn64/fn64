@@ -591,6 +591,15 @@ pub(in crate::targets) fn blend_and_write_pixel(
     Ok(())
 }
 
+/// Outcome of one coverage-tracked fragment: its final destination coverage and
+/// whether color was written (gates `Z_UPD` so alpha-rejected or non-wrapping
+/// `CLR_ON_CVG` fragments do not commit depth).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::targets) struct FragmentWriteOutcome {
+    pub(in crate::targets) destination: Coverage,
+    pub(in crate::targets) wrote_color: bool,
+}
+
 /// Executes one fragment with exact primitive and destination coverage.
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -606,6 +615,54 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage(
     memory_coverage: Coverage,
     exact_memory_coverage: bool,
 ) -> Result<Coverage, TexrectExecutionError> {
+    Ok(blend_and_write_pixel_with_coverage_outcome(
+        format,
+        dest,
+        combined,
+        state,
+        stages,
+        column,
+        row,
+        primitive_coverage,
+        memory_coverage,
+        exact_memory_coverage,
+    )?
+    .destination)
+}
+
+/// Executes one fragment with exact primitive and destination coverage,
+/// returning both the resulting destination coverage and whether color was
+/// written.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
+    format: ColorTargetFormat,
+    dest: &mut [u8],
+    combined: [u8; 4],
+    state: BlendModeState,
+    stages: TexrectFragmentStages,
+    column: u32,
+    row: u32,
+    primitive_coverage: Coverage,
+    memory_coverage: Coverage,
+    exact_memory_coverage: bool,
+) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
+    // Copy cycle bypasses the combiner, blender, and coverage accumulation;
+    // it only gates on alpha compare and writes the texel with full coverage
+    // (`fn64-render-reference/src/raster/draw.rs:402-427`).
+    if state.other_mode.cycle_type() == CycleType::Copy {
+        if !alpha_compare_texrect_fragment(stages, combined[3])? {
+            return Ok(FragmentWriteOutcome {
+                destination: memory_coverage,
+                wrote_color: false,
+            });
+        }
+        write_pixel(format, dest, combined, Coverage::FULL);
+        return Ok(FragmentWriteOutcome {
+            destination: Coverage::FULL,
+            wrote_color: true,
+        });
+    }
     let (combined, pixel_coverage) = apply_coverage_alpha(
         stages.coverage_times_alpha,
         stages.alpha_coverage_select,
@@ -613,7 +670,10 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage(
         primitive_coverage,
     );
     if pixel_coverage.count() == 0 {
-        return Ok(memory_coverage);
+        return Ok(FragmentWriteOutcome {
+            destination: memory_coverage,
+            wrote_color: false,
+        });
     }
     let visible_memory_coverage = match format {
         ColorTargetFormat::Rgba16 => {
@@ -635,7 +695,10 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage(
         stages.coverage_for(pixel_coverage, visible_memory_coverage)?
     };
     if !alpha_compare_texrect_fragment(stages, combined[3])? {
-        return Ok(memory_coverage);
+        return Ok(FragmentWriteOutcome {
+            destination: memory_coverage,
+            wrote_color: false,
+        });
     }
     let coverage_carry = if state.other_mode.image_read_enabled() {
         coverage.wraps
@@ -644,7 +707,10 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage(
     };
     if state.other_mode.clear_on_coverage() && !coverage_carry {
         write_coverage_only(format, dest, coverage.destination);
-        return Ok(coverage.destination);
+        return Ok(FragmentWriteOutcome {
+            destination: coverage.destination,
+            wrote_color: false,
+        });
     }
 
     let mut combined = combined;
@@ -656,11 +722,26 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage(
         row as i32,
         NOISE_DITHER_THRESHOLD,
     );
-    let destination = read_pixel(format, dest);
-    let blended = blend_texrect_fragment(combined, destination, state, column, row)?;
+    let mut destination = read_pixel(format, dest);
+    let blended = if exact_memory_coverage {
+        destination.coverage_count = memory_coverage.count();
+        let memory = state.other_mode.image_read_enabled().then_some(destination);
+        blend_fragment(combined, memory, 0, state, coverage.blend_enabled)
+            .map_err(|source| TexrectExecutionError::Blend {
+                column,
+                row,
+                source,
+            })?
+            .rgba
+    } else {
+        blend_texrect_fragment(combined, destination, state, column, row)?
+    };
     let _ = stages.rgb_dither;
     write_pixel(format, dest, blended, coverage.destination);
-    Ok(coverage.destination)
+    Ok(FragmentWriteOutcome {
+        destination: coverage.destination,
+        wrote_color: true,
+    })
 }
 
 fn write_coverage_only(format: ColorTargetFormat, dest: &mut [u8], coverage: Coverage) {

@@ -579,7 +579,6 @@ impl ColorCoverageState {
         self.unknown_cells
     }
 
-    #[cfg(test)]
     pub(crate) fn set_exact(&mut self, pixel: usize, coverage: Coverage) {
         assert!(
             coverage.count() != 0,
@@ -597,6 +596,39 @@ impl ColorCoverageState {
             "raster mutation requires a fully reconciled coverage plane"
         );
         &mut self.cells
+    }
+
+    /// Reconciles any unknown cells against physical hidden coverage memory,
+    /// preserving exact 3-bit RGBA16 counts across Fill, Texrect, and
+    /// depth-enabled RawTriangle packets.
+    pub(crate) fn reconcile_unknown_from_hidden(
+        &mut self,
+        hidden: &RdramHiddenCoverage,
+        key: ColorTargetKey,
+        bytes: &[u8],
+    ) {
+        assert_eq!(bytes.len(), key.range().len() as usize);
+        if self.unknown_cells == 0 {
+            return;
+        }
+        let base = key.address().get();
+        for (index, cell) in self.cells.iter_mut().enumerate() {
+            if *cell != 0 {
+                continue;
+            }
+            *cell = match key.format() {
+                ColorTargetFormat::Rgba16 => {
+                    let visible = u16::from_be_bytes([bytes[index * 2], bytes[index * 2 + 1]]);
+                    hidden
+                        .rgba16_coverage(base + (index as u32) * 2, visible)
+                        .count()
+                }
+                ColorTargetFormat::Rgba32 => {
+                    Coverage::from_stored(bytes[index * 4 + 3] >> 5).count()
+                }
+            };
+        }
+        self.unknown_cells = 0;
     }
 
     /// Preserves the standalone executor's pre-sidecar behavior while making
