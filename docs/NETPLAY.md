@@ -87,14 +87,14 @@ state machine in `fn64-runtime::multiplayer::AuthoritativeControllerPolls`:
 
 - A *poll* is one SI/PIF transaction that reads at least one standard
   controller (Joybus `0x01`, exact `tx=1 rx=4` shape). It is found by walking
-  the 64-byte PIF block with the same decoder and command-shape rules the
-  executor uses, from either a Controller Manager start (`osContStartReadData`)
-  or a raw DRAM-to-PIF transfer. Queries, accessory traffic, EEPROM, and VRU
-  commands are not polls and consume nothing. If any channel in the packet is
-  malformed or overruns PIF RAM (including a malformed `0x01` or any bad
-  channel preceding a valid `1/4` read), preflight stops immediately without
-  consulting the source or reporting `Missing`, and execution traps loudly on
-  that channel.
+  the 63-byte Joybus command block with the same decoder and command-shape
+  rules the executor uses, from either a Controller Manager start
+  (`osContStartReadData`) or a raw DRAM-to-PIF transfer. Queries, accessory
+  traffic, EEPROM, and VRU commands are not polls and consume nothing. If any
+  channel in the packet is malformed or overruns the 63-byte Joybus command
+  block (including a malformed `0x01` or any bad channel preceding a valid
+  `1/4` read), preflight stops immediately without consulting the source or
+  reporting `Missing`, and execution traps loudly on that channel.
 - The global `ControllerPollOrdinal` advances once per committed poll. It is a
   separate counter from the per-port `ControllerReadOrdinal`s, which the gate
   also keeps; they diverge when a poll reads fewer ports than the session has.

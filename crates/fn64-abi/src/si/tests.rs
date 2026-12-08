@@ -1381,32 +1381,107 @@ fn raw_pif_rx_format_end_after_present_controller_pak_write() {
 }
 
 #[test]
+fn raw_pif_dummy_bytes_fill_joybus_block_without_format_end() {
+    reset_controller_manager();
+    let mut packet = [0xFF; 64];
+    packet[PIF_CONTROLLER_CONTROL] = 0x01;
+    let mut rdram = vec![0; 64];
+    write_logical_bytes(&mut rdram, 0, &packet);
+    raw_si_round_trip(&mut rdram);
+
+    packet[PIF_CONTROLLER_CONTROL] = 0;
+    assert_eq!(read_logical_bytes(&rdram, 0, 64), packet);
+}
+
+#[test]
+fn raw_pif_controller_read_fills_joybus_block() {
+    use fn64_runtime::{ControllerPort, ControllerPortSet, PortState};
+
+    reset_controller_manager();
+    set_controller_port_state(0, PortState::StandardControllerNoPak);
+    let mut packet = [0xFF; 64];
+    packet[56..59].copy_from_slice(&[0x01, 0x04, 0x01]);
+    packet[PIF_CONTROLLER_CONTROL] = 0x01;
+
+    assert_eq!(
+        standard_controller_read_ports(&packet, |_| PortState::StandardControllerNoPak),
+        ControllerPortSet::from_ports([ControllerPort::PORT_1])
+    );
+    let mut rdram = vec![0; 64];
+    write_logical_bytes(&mut rdram, 0, &packet);
+    raw_si_round_trip(&mut rdram);
+
+    packet[59..=PIF_CONTROLLER_CONTROL].fill(0);
+    assert_eq!(read_logical_bytes(&rdram, 0, 64), packet);
+}
+
+#[test]
 fn raw_pif_rx_format_end_at_pif_ram_boundary() {
+    reset_controller_manager();
+    let mut packet = [0xFF; 64];
+    packet[61..63].copy_from_slice(&[0x01, 0xFE]);
+    packet[PIF_CONTROLLER_CONTROL] = 0x01;
+    let mut rdram = vec![0; 64];
+    write_logical_bytes(&mut rdram, 0, &packet);
+    raw_si_round_trip(&mut rdram);
+
+    packet[PIF_CONTROLLER_CONTROL] = 0;
+    assert_eq!(read_logical_bytes(&rdram, 0, 64), packet);
+}
+
+#[test]
+fn raw_pif_header_cannot_use_control_byte() {
     reset_controller_manager();
     load_rom(vec![0; 0x100]);
     for cursor in [61, 62] {
-        // Call the executor directly so byte 63 can be tested as an RX byte
-        // independently of its role as the SI DMA control byte.
         let mut packet = [0xFF; 64];
-        packet[cursor..cursor + 2].copy_from_slice(&[0x01, 0xFE]);
-        crate::pi::with_pi_dma("boundary PIF format end test", |pi_dma| {
-            execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
-        });
-        assert_eq!(packet[cursor], 0x01);
-        assert_eq!(packet[63], 0);
+        packet[cursor..].fill(0x01);
+        assert!(standard_controller_read_ports(&packet, |_| {
+            panic!("preflight consulted a port for a truncated header")
+        })
+        .is_empty());
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::pi::with_pi_dma("truncated PIF header test", |pi_dma| {
+                execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+            });
+        }))
+        .expect_err("the PIF control byte cannot supply a missing header byte");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains(&format!(
+                "SI PIF command header at {cursor:#x} exceeds the 63-byte Joybus command block"
+            )),
+            "{message}"
+        );
+        assert_eq!(packet[PIF_CONTROLLER_CONTROL], 0x01);
     }
 }
 
 #[test]
-#[should_panic(expected = "SI PIF command header at 0x3f exceeds 64-byte PIF RAM")]
-fn raw_pif_rx_format_end_requires_a_present_rx_byte() {
+fn raw_pif_response_cannot_use_control_byte() {
     reset_controller_manager();
     load_rom(vec![0; 0x100]);
+    set_controller_port_state(0, fn64_runtime::PortState::StandardControllerNoPak);
     let mut packet = [0xFF; 64];
-    packet[63] = 0x01;
-    crate::pi::with_pi_dma("truncated PIF header test", |pi_dma| {
-        execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
-    });
+    packet[57..60].copy_from_slice(&[0x01, 0x04, 0x01]);
+    packet[PIF_CONTROLLER_CONTROL] = 0x01;
+
+    assert!(standard_controller_read_ports(&packet, |_| {
+        fn64_runtime::PortState::StandardControllerNoPak
+    })
+    .is_empty());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::pi::with_pi_dma("overrunning PIF response test", |pi_dma| {
+            execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+        });
+    }))
+    .expect_err("the four-byte response would overwrite the PIF control byte");
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(
+        message.contains("SI PIF command at 0x39 overruns the 63-byte Joybus command block"),
+        "{message}"
+    );
+    assert_eq!(packet[PIF_CONTROLLER_CONTROL], 0x01);
 }
 
 #[test]
@@ -1424,7 +1499,9 @@ fn raw_pif_rx_format_end_does_not_mask_receive_overrun() {
         .expect_err("an RX length of 62 with a one-byte TX must overrun PIF RAM");
         let message = panic.downcast_ref::<String>().unwrap();
         assert!(
-            message.contains("command at 0x0 overruns PIF RAM: raw_tx=0x01 tx=1 rx=62"),
+            message.contains(
+                "command at 0x0 overruns the 63-byte Joybus command block: raw_tx=0x01 tx=1 rx=62"
+            ),
             "{message}"
         );
     }

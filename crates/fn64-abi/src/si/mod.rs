@@ -185,9 +185,9 @@ impl PifExecutionObservations {
     }
 }
 
-/// One step of the 64-byte PIF command-block walk. Execution and the
-/// authoritative-poll preflight share this decoder so both agree on exactly
-/// which channel each command belongs to.
+/// One step of the Joybus command-block walk. The final byte of PIF RAM
+/// holds the control bits (n64brew PIF-NUS). Execution and authoritative-poll
+/// preflight share this decoder to identify each command's channel.
 enum PifWalkStep {
     /// `0x00`/`0x80` (skip bit, zero TX) and `0xFD` skip this Joybus channel
     /// without consuming an RX length byte (n64brew PIF-NUS frame format).
@@ -216,38 +216,41 @@ impl PifWalkError {
     fn trap(self, pif_ram: &[u8; 64], cursor: usize) -> ! {
         match self {
             Self::TruncatedHeader => {
-                panic!("SI PIF command header at {cursor:#x} exceeds 64-byte PIF RAM")
+                panic!(
+                    "SI PIF command header at {cursor:#x} exceeds the 63-byte Joybus command block"
+                )
             }
             Self::Overrun { tx_size, rx_size } => {
                 let raw_tx = pif_ram[cursor];
-                panic!("SI PIF command at {cursor:#x} overruns PIF RAM: raw_tx={raw_tx:#04x} tx={tx_size} rx={rx_size} pif_ram={pif_ram:02x?}");
+                panic!("SI PIF command at {cursor:#x} overruns the 63-byte Joybus command block: raw_tx={raw_tx:#04x} tx={tx_size} rx={rx_size} pif_ram={pif_ram:02x?}");
             }
         }
     }
 }
 
 fn decode_pif_step(pif_ram: &[u8; 64], cursor: usize) -> Result<PifWalkStep, PifWalkError> {
-    let raw_tx = pif_ram[cursor];
+    let command_block = &pif_ram[..PIF_CONTROLLER_CONTROL];
+    let raw_tx = command_block[cursor];
     match raw_tx {
         0x00 | 0x80 | 0xFD => return Ok(PifWalkStep::SkipChannel),
         0xFE => return Ok(PifWalkStep::End),
         0xFF => return Ok(PifWalkStep::Dummy),
         _ => {}
     }
-    let raw_rx = *pif_ram
+    let raw_rx = *command_block
         .get(cursor + 1)
         .ok_or(PifWalkError::TruncatedHeader)?;
     if raw_rx == 0xFE {
         return Ok(PifWalkStep::End);
     }
-    let command = *pif_ram
+    let command = *command_block
         .get(cursor + 2)
         .ok_or(PifWalkError::TruncatedHeader)?;
     let tx_size = raw_tx & 0x3F;
     let rx_size = raw_rx & 0x3F;
     let rx_off = cursor + 2 + tx_size as usize;
     let next = rx_off + rx_size as usize;
-    if next > pif_ram.len() {
+    if next > PIF_CONTROLLER_CONTROL {
         return Err(PifWalkError::Overrun { tx_size, rx_size });
     }
     Ok(PifWalkStep::Command(PifCommandHeader {
@@ -311,7 +314,7 @@ fn standard_controller_read_ports(
     let mut reads = fn64_runtime::ControllerPortSet::empty();
     let mut port = 0usize;
     let mut cursor = 0usize;
-    while cursor < pif_ram.len() {
+    while cursor < PIF_CONTROLLER_CONTROL {
         let header = match decode_pif_step(pif_ram, cursor) {
             Ok(PifWalkStep::SkipChannel) => {
                 port += 1;
@@ -357,7 +360,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     let mut executed_reads = fn64_runtime::ControllerPortSet::empty();
     let mut port = 0usize;
     let mut cursor = 0usize;
-    while cursor < pif_ram.len() {
+    while cursor < PIF_CONTROLLER_CONTROL {
         let PifCommandHeader {
             tx_size,
             rx_size,
@@ -759,7 +762,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
     // command block has been processed; hand-rolled joybus code (AKI titles)
     // can poll that byte to confirm completion, and leaving the guest's 0x01
     // in place reads as "PIF still busy" forever.
-    pif_ram[63] = 0;
+    pif_ram[PIF_CONTROLLER_CONTROL] = 0;
     commit_authoritative_poll(executed_reads, now);
 }
 
