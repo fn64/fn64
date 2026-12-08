@@ -1005,6 +1005,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fn64-inspect"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "fn64-runtime",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "fn64-recomp"
 version = "0.0.0"
 dependencies = [
