@@ -3141,6 +3141,7 @@ mod game {
                         status_message: snap.status_message.map(str::to_owned),
                     }
                 }),
+                netplay_relay_url: knobs.netplay_relay_url.clone(),
             }
         }
     }

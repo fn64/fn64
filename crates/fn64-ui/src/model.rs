@@ -149,6 +149,7 @@ pub enum Tab {
     Input,
     Video,
     Audio,
+    Netplay,
     /// Opt-in diagnostics & Flight Recorder tab. Hidden and unreachable unless
     /// the host supplies `UiSnapshot::debug = Some(...)`.
     Debug,
@@ -321,6 +322,63 @@ impl Default for AudioSnapshot {
     }
 }
 
+/// Netplay transport mode shown in the Netplay Host/Join tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NetplayMode {
+    #[default]
+    RelayRoom,
+    DirectLan,
+}
+
+/// Lifecycle state of the active netplay session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NetplayStatus {
+    #[default]
+    Idle,
+    Hosting,
+    Connecting,
+    Connected,
+    WaitingForPeer,
+    Desynced,
+    Error,
+}
+
+/// Immutable netplay lobby & live-session state shown in the Netplay tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetplaySnapshot<'a> {
+    pub mode: NetplayMode,
+    pub status: NetplayStatus,
+    pub room_code: &'a str,
+    pub direct_addr: &'a str,
+    pub relay_url: &'a str,
+    pub input_delay_polls: u8,
+    pub rtt_ms: Option<u32>,
+    pub peer_count: usize,
+    pub host_owns_p1: bool,
+    pub spectator_replay: bool,
+    pub desync_ordinal: Option<u64>,
+    pub status_detail: Option<&'a str>,
+}
+
+impl Default for NetplaySnapshot<'_> {
+    fn default() -> Self {
+        Self {
+            mode: NetplayMode::RelayRoom,
+            status: NetplayStatus::Idle,
+            room_code: "",
+            direct_addr: "127.0.0.1:8788",
+            relay_url: "ws://127.0.0.1:8787",
+            input_delay_polls: 2,
+            rtt_ms: None,
+            peer_count: 0,
+            host_owns_p1: true,
+            spectator_replay: false,
+            desync_ordinal: None,
+            status_detail: None,
+        }
+    }
+}
+
 /// Opt-in diagnostics and Flight Recorder state shown in the Debug tab.
 ///
 /// Only rendered when the host explicitly enables `--debug-ui` / `[debug] ui = true`
@@ -342,6 +400,7 @@ pub struct UiSnapshot<'a> {
     pub input: InputSnapshot<'a>,
     pub video: VideoSnapshot<'a>,
     pub audio: AudioSnapshot,
+    pub netplay: NetplaySnapshot<'a>,
     pub hud: Option<&'a HudReadout>,
     /// Declarative title-owned settings rendered generically in the Video tab.
     pub title_settings: &'a [crate::settings::TitleSettingEntry<'a>],
@@ -403,6 +462,18 @@ pub enum UiCommand {
     CaptureStateDigest,
     /// Export the current Flight Recorder state as a bug-report bundle.
     ExportBugReportBundle,
+    /// Netplay Host/Join tab actions.
+    NetplaySetMode(NetplayMode),
+    NetplaySetRoomCode(String),
+    NetplaySetDirectAddr(String),
+    NetplaySetRelayUrl(String),
+    NetplaySetDelayPolls(u8),
+    NetplaySetSpectatorReplay(bool),
+    NetplayHost,
+    NetplayJoin,
+    NetplayDisconnect,
+    NetplaySwapPortOwnership,
+    NetplayExportDesyncReplay,
     CloseOverlay,
 }
 

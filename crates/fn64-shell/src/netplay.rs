@@ -25,7 +25,7 @@ use fn64_runtime::{
 };
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, Default, clap::Args, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, clap::Args, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct NetplayCliRaw {
     /// Role in a two-peer loopback netplay session.

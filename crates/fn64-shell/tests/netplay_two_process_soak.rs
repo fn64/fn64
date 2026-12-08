@@ -520,6 +520,25 @@ fn netplay_cli_print_config_includes_resolved_netplay() {
     assert_eq!(netplay["handshake-timeout-ms"].as_integer(), Some(10_000));
 }
 
+#[test]
+fn print_config_round_trips_a_relay_only_config_with_or_without_session_flags() {
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().join("fn64.toml");
+    let relay = "wss://relay.example";
+    std::fs::write(&path, format!("[netplay]\nrelay-url = \"{relay}\"\n")).unwrap();
+    let print = ["--config", path.to_str().unwrap(), "--print-config"];
+
+    for (args, session_keys) in [(&[][..], 0), (CLI.as_slice(), 10)] {
+        let output = shell(&[args, print.as_slice()].concat());
+        assert!(output.status.success(), "{output:?}");
+        let printed = std::str::from_utf8(&output.stdout).unwrap();
+        let config: toml::Value = toml::from_str(printed).unwrap();
+        let netplay = config["netplay"].as_table().unwrap();
+        assert_eq!(netplay["relay-url"].as_str(), Some(relay));
+        assert_eq!(netplay.len(), 1 + session_keys);
+    }
+}
+
 fn assert_cli_rejected(args: &[&str], diagnostic: &str) {
     let output = shell(args);
     assert_eq!(output.status.code(), Some(2), "{:?}", output);

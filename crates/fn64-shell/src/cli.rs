@@ -41,7 +41,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::netplay::{NetplayCliRaw as NetplayKnobs, NetplayConfig, NetplayConfigError};
+use crate::netplay::{NetplayCliRaw, NetplayConfig, NetplayConfigError};
 use crate::video_config::{
     AntiAliasing, CameraAspect, DisplayFilter, RenderResolution, SpriteFilter, UpscaleStyle,
 };
@@ -290,7 +290,7 @@ pub struct Cli {
     pub controller_replay: Option<PathBuf>,
 
     #[command(flatten)]
-    pub netplay: NetplayKnobs,
+    pub netplay: NetplayCliRaw,
 
     /// Headless input-seam self-test: drive ONE press of this key through the
     /// real PadState path, assert the game-facing state is non-neutral, and
@@ -335,6 +335,11 @@ pub struct Cli {
     /// Replay an `fn64.flight-recorder.v1` deterministic bundle from PATH.
     #[arg(long, value_name = "PATH", conflicts_with = "record_flight")]
     pub replay_flight: Option<PathBuf>,
+
+    /// WebSocket relay URL for lockstep netplay rooms (e.g. `ws://127.0.0.1:8787`
+    /// or `wss://relay.example.com`). Overrides `[netplay] relay-url` in `fn64.toml`.
+    #[arg(long, value_name = "URL")]
+    pub relay_url: Option<String>,
 }
 
 /// The on-disk `fn64.toml`. Every field is optional: an absent field falls
@@ -362,9 +367,9 @@ pub struct FileConfig {
     #[serde(default)]
     pub diagnostics: FileDiagnostics,
     #[serde(default)]
-    pub netplay: Option<NetplayKnobs>,
-    #[serde(default)]
     pub debug: FileDebug,
+    #[serde(default)]
+    pub netplay: Option<FileNetplay>,
     #[serde(default)]
     pub wgpu: FileWgpu,
     /// Optional legacy-imported input configuration (`[input]`).
@@ -518,6 +523,17 @@ pub struct FileDebug {
     pub replay_flight: Option<PathBuf>,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct FileNetplay {
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(flatten)]
+    pub session: NetplayCliRaw,
+}
+
+pub(crate) const DEFAULT_RELAY_URL: &str = "ws://127.0.0.1:8787";
+
 /// Opt-in Debug tab and Input Flight Recorder configuration (resolved strictly
 /// from CLI > `fn64.toml` > default; zero `FN64_*` environment variables).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -549,6 +565,7 @@ pub struct Knobs {
     pub boot: BootKnobs,
     pub diagnostics: DiagnosticKnobs,
     pub debug: DebugKnobs,
+    pub netplay_relay_url: String,
     pub settings: bool,
     /// Content-free UI demo instead of a game boot.
     pub demo: bool,
@@ -586,6 +603,7 @@ impl PartialEq for Knobs {
             && self.boot == other.boot
             && self.diagnostics == other.diagnostics
             && self.debug == other.debug
+            && self.netplay_relay_url == other.netplay_relay_url
             && self.settings == other.settings
             && self.demo == other.demo
             && self.print_config == other.print_config
@@ -828,6 +846,7 @@ impl Default for Knobs {
                 sinks: SinkKnobs::default(),
             },
             debug: DebugKnobs::default(),
+            netplay_relay_url: DEFAULT_RELAY_URL.to_owned(),
             settings: false,
             demo: false,
             print_config: false,
@@ -892,8 +911,15 @@ impl Knobs {
         env: impl Fn(&str) -> Option<String>,
         env_os: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self, NetplayConfigError> {
-        let file = file.unwrap_or_default();
-        let netplay = cli.netplay.resolve(file.netplay)?;
+        let mut file = file.unwrap_or_default();
+        let relay_url = file
+            .netplay
+            .as_mut()
+            .and_then(|netplay| netplay.relay_url.take());
+        let session = file.netplay.filter(|netplay| {
+            relay_url.is_none() || netplay.session != NetplayCliRaw::default()
+        });
+        let netplay = cli.netplay.resolve(session.map(|netplay| netplay.session))?;
         let default = Knobs::default();
 
         // One helper per shape. Each reads exactly the precedence the module
@@ -1301,6 +1327,10 @@ impl Knobs {
                 record_flight: cli.record_flight.or(file.debug.record_flight),
                 replay_flight: cli.replay_flight.or(file.debug.replay_flight),
             },
+            netplay_relay_url: cli
+                .relay_url
+                .or(relay_url)
+                .unwrap_or(default.netplay_relay_url),
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,
@@ -1461,6 +1491,13 @@ impl Knobs {
             cli.profile_dir.as_deref(),
             shard_root_hint.as_deref(),
         );
+        if let Some(path) = &source_path {
+            if cli.print_config {
+                eprintln!("[fn64-shell] config loaded from {}", path.display());
+            } else {
+                println!("[fn64-shell] config loaded from {}", path.display());
+            }
+        }
         let mut knobs = Knobs::try_resolve_with_os_env(cli, file, process_env, process_env_os)
             .unwrap_or_else(|error| {
                 eprintln!("[fn64-shell] {error}");
@@ -1601,6 +1638,13 @@ impl Knobs {
         out.push_str(&path_line("record-flight", &self.debug.record_flight));
         out.push_str(&path_line("replay-flight", &self.debug.replay_flight));
 
+        out.push_str("\n[netplay]\n");
+        let relay_url = toml::Value::String(self.netplay_relay_url.clone());
+        out.push_str(&format!("relay-url = {relay_url}\n"));
+        if let Some(netplay) = self.netplay {
+            out.push_str(&netplay.to_toml());
+        }
+
         out.push_str("\n[diagnostics]\n");
         match &self.diagnostics.present_cache {
             Some(mode) => out.push_str(&format!("present-cache = {mode:?}\n")),
@@ -1623,10 +1667,6 @@ impl Knobs {
             "wm2000-capture-dir",
             &self.diagnostics.wm2000_capture_dir,
         ));
-        if let Some(netplay) = self.netplay {
-            out.push_str("\n[netplay]\n");
-            out.push_str(&netplay.to_toml());
-        }
         for (sha, game) in &self.games {
             out.push_str(&format!("\n[game.{sha:?}]\n"));
             if let Some(camera) = game.camera {
@@ -1729,7 +1769,6 @@ fn load_file_config_with_profile_and_path(
         let config = toml::from_str(&text).unwrap_or_else(|error| {
             panic!("fn64: --config {} is malformed: {error}", path.display())
         });
-        println!("[fn64-shell] config loaded from {}", path.display());
         return (Some(config), Some(path.to_path_buf()));
     }
     for path in config_search_paths_with_profile(profile_dir, shard_root) {
@@ -1737,10 +1776,7 @@ fn load_file_config_with_profile_and_path(
             continue;
         };
         match toml::from_str(&text) {
-            Ok(config) => {
-                println!("[fn64-shell] config loaded from {}", path.display());
-                return (Some(config), Some(path));
-            }
+            Ok(config) => return (Some(config), Some(path)),
             Err(error) => {
                 panic!(
                     "fn64: config {} is malformed: {error}\n\
@@ -3140,5 +3176,58 @@ session = \"0123456789abcdef0123456789abcdef\"
             let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
             assert_eq!(knobs.check_launch_mode(), Err(LaunchConflict::NetplayWith(flag)));
         }
+    }
+
+    #[test]
+    fn netplay_relay_url_resolves_cli_over_toml_over_default_without_env_vars() {
+        let default_knobs = Knobs::resolve(Cli::parse_from(["fn64"]), None, |k| {
+            (k == "FN64_RELAY_URL").then(|| "ws://env".into())
+        });
+        assert_eq!(default_knobs.netplay_relay_url, "ws://127.0.0.1:8787");
+        assert!(default_knobs.netplay.is_none());
+
+        let file: FileConfig =
+            toml::from_str("[netplay]\nrelay-url = \"wss://relay.fn64.example\"\n").unwrap();
+        let from_file = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert_eq!(from_file.netplay_relay_url, "wss://relay.fn64.example");
+        assert!(from_file.netplay.is_none());
+        assert!(from_file
+            .to_toml()
+            .contains("[netplay]\nrelay-url = \"wss://relay.fn64.example\"\n"));
+
+        let file2: FileConfig =
+            toml::from_str("[netplay]\nrelay-url = \"wss://relay.fn64.example\"\n").unwrap();
+        let from_cli = Knobs::resolve(
+            Cli::parse_from(["fn64", "--relay-url", "ws://10.0.0.5:8787"]),
+            Some(file2),
+            |_| None,
+        );
+        assert_eq!(from_cli.netplay_relay_url, "ws://10.0.0.5:8787");
+    }
+
+    #[test]
+    fn netplay_session_and_relay_round_trip_in_one_table() {
+        let file: FileConfig = toml::from_str(
+            "\
+[netplay]
+role = \"host\"
+bind = \"127.0.0.1:7000\"
+peer = \"127.0.0.1:7001\"
+session = \"0123456789abcdef0123456789abcdef\"
+relay-url = \"wss://relay.fn64.example\"
+",
+        )
+        .unwrap();
+        let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert!(knobs.netplay.is_some());
+        assert_eq!(knobs.netplay_relay_url, "wss://relay.fn64.example");
+        let printed = knobs.to_toml();
+        assert_eq!(printed.matches("[netplay]").count(), 1);
+        let file = toml::from_str(&printed).unwrap();
+        let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert_eq!(roundtrip.netplay, knobs.netplay);
+        assert_eq!(roundtrip.netplay_relay_url, knobs.netplay_relay_url);
+
+        assert!(toml::from_str::<FileConfig>("[netplay]\nrelay-urll = \"ws://local\"").is_err());
     }
 }

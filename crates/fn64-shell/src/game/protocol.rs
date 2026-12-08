@@ -33,6 +33,8 @@ pub(super) struct ReadyInfo {
     pub debug_ui_enabled: bool,
     /// Initial Debug tab telemetry, when `debug_ui_enabled` is true.
     pub debug_telemetry: Option<crate::flight_recorder::DebugUiTelemetry>,
+    /// Configured netplay WebSocket relay URL (`--relay-url` / `[netplay] relay-url`).
+    pub netplay_relay_url: String,
 }
 
 /// What the window must stage into its presenter before rendering.

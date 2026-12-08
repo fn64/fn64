@@ -7,8 +7,8 @@
 use crate::model::{
     apply_deadzone_f, AntiAliasing, AudioSnapshot, BindTarget, CameraAspect, Capture,
     CaptureResolution, DebugSnapshot, DisplayFilter, GamepadNavEvent, HudReadout, InputSnapshot,
-    N64Button, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle,
-    VideoSnapshot,
+    N64Button, NetplayMode, NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter,
+    StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle, VideoSnapshot,
 };
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
@@ -177,7 +177,7 @@ impl Overlay {
     }
 
     fn available_tabs(&self) -> Vec<Tab> {
-        let mut tabs = vec![Tab::Input, Tab::Video, Tab::Audio];
+        let mut tabs = vec![Tab::Input, Tab::Video, Tab::Audio, Tab::Netplay];
         if self.debug_tab_enabled {
             tabs.push(Tab::Debug);
         }
@@ -420,6 +420,7 @@ impl Overlay {
                     &snapshot.input,
                     &snapshot.video,
                     &snapshot.audio,
+                    &snapshot.netplay,
                     snapshot.debug.as_ref(),
                     snapshot.title_settings,
                     snapshot.restart_pending,
@@ -646,6 +647,7 @@ fn draw_ui(
     input: &InputSnapshot<'_>,
     video: &VideoSnapshot<'_>,
     audio: &AudioSnapshot,
+    netplay: &NetplaySnapshot<'_>,
     debug: Option<&DebugSnapshot<'_>>,
     title_settings: &[crate::settings::TitleSettingEntry<'_>],
     restart_pending: bool,
@@ -703,6 +705,13 @@ fn draw_ui(
                     *tab = Tab::Audio;
                     *capture = None;
                 }
+                if ui
+                    .selectable_label(*tab == Tab::Netplay, RichText::new("Netplay").strong())
+                    .clicked()
+                {
+                    *tab = Tab::Netplay;
+                    *capture = None;
+                }
                 if debug.is_some()
                     && ui
                         .selectable_label(*tab == Tab::Debug, RichText::new("Debug").strong())
@@ -732,6 +741,13 @@ fn draw_ui(
                         });
                 }
                 Tab::Audio => draw_audio_tab(ui, audio, commands),
+                Tab::Netplay => {
+                    egui::ScrollArea::vertical()
+                        .max_height(body_max_height)
+                        .show(ui, |ui| {
+                            draw_netplay_tab(ui, netplay, commands);
+                        });
+                }
                 Tab::Debug => {
                     if let Some(dbg) = debug {
                         egui::ScrollArea::vertical()
@@ -1186,6 +1202,188 @@ fn draw_audio_tab(ui: &mut egui::Ui, audio: &AudioSnapshot, commands: &mut Vec<U
     );
 }
 
+fn draw_netplay_tab(
+    ui: &mut egui::Ui,
+    netplay: &NetplaySnapshot<'_>,
+    commands: &mut Vec<UiCommand>,
+) {
+    ui.label(
+        RichText::new("LOCKSTEP NETPLAY")
+            .color(MUTED)
+            .small()
+            .strong(),
+    );
+    ui.add_space(4.0);
+
+    // Waiting-for-peer / Desynced status banners.
+    match netplay.status {
+        NetplayStatus::WaitingForPeer => {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(0x2B, 0x24, 0x12))
+                .stroke(Stroke::new(1.0, C_YELLOW))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Waiting for peer input — simulation paused, host audio faded.",
+                        )
+                        .color(C_YELLOW)
+                        .small(),
+                    );
+                });
+            ui.add_space(4.0);
+        }
+        NetplayStatus::Desynced => {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(0x2A, 0x16, 0x18))
+                .stroke(Stroke::new(1.0, START_RED))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    let msg = match netplay.desync_ordinal {
+                        Some(ord) => format!("Desync detected at poll {ord} — session halted."),
+                        None => "Desync detected — session halted.".to_owned(),
+                    };
+                    ui.label(RichText::new(msg).color(START_RED).strong().small());
+                });
+            ui.add_space(4.0);
+        }
+        _ => {}
+    }
+
+    // Mode toggle: Relay Room vs Direct LAN.
+    ui.horizontal(|ui| {
+        ui.label("Transport");
+        if ui
+            .selectable_label(netplay.mode == NetplayMode::RelayRoom, "Relay Room")
+            .clicked()
+            && netplay.mode != NetplayMode::RelayRoom
+        {
+            commands.push(UiCommand::NetplaySetMode(NetplayMode::RelayRoom));
+        }
+        if ui
+            .selectable_label(netplay.mode == NetplayMode::DirectLan, "Direct LAN")
+            .clicked()
+            && netplay.mode != NetplayMode::DirectLan
+        {
+            commands.push(UiCommand::NetplaySetMode(NetplayMode::DirectLan));
+        }
+    });
+
+    match netplay.mode {
+        NetplayMode::RelayRoom => {
+            let mut relay_url = netplay.relay_url.to_owned();
+            ui.horizontal(|ui| {
+                ui.label("Relay URL");
+                if ui.text_edit_singleline(&mut relay_url).changed() {
+                    commands.push(UiCommand::NetplaySetRelayUrl(relay_url));
+                }
+            });
+            let mut room_code = netplay.room_code.to_owned();
+            ui.horizontal(|ui| {
+                ui.label("Room code");
+                if ui
+                    .add(egui::TextEdit::singleline(&mut room_code).char_limit(6))
+                    .changed()
+                {
+                    commands.push(UiCommand::NetplaySetRoomCode(
+                        room_code.to_ascii_uppercase(),
+                    ));
+                }
+            });
+        }
+        NetplayMode::DirectLan => {
+            let mut addr = netplay.direct_addr.to_owned();
+            ui.horizontal(|ui| {
+                ui.label("Direct IP");
+                if ui.text_edit_singleline(&mut addr).changed() {
+                    commands.push(UiCommand::NetplaySetDirectAddr(addr));
+                }
+            });
+        }
+    }
+
+    // Input delay displayed explicitly in milliseconds (1 NTSC poll ~= 16.67 ms).
+    let mut delay_polls = netplay.input_delay_polls.clamp(1, 10);
+    let delay_ms = f32::from(delay_polls) * (1000.0 / 60.0);
+    ui.horizontal(|ui| {
+        ui.label("Input delay");
+        if ui.add(egui::Slider::new(&mut delay_polls, 1..=10)).changed() {
+            commands.push(UiCommand::NetplaySetDelayPolls(delay_polls));
+        }
+        ui.label(
+            RichText::new(format!("{delay_ms:.1} ms ({delay_polls} polls)"))
+                .monospace()
+                .small(),
+        );
+    });
+
+    let mut spectator = netplay.spectator_replay;
+    if ui
+        .checkbox(&mut spectator, "Boot-from-start replay spectating")
+        .changed()
+    {
+        commands.push(UiCommand::NetplaySetSpectatorReplay(spectator));
+    }
+
+    ui.add_space(4.0);
+    let active = matches!(
+        netplay.status,
+        NetplayStatus::Hosting
+            | NetplayStatus::Connecting
+            | NetplayStatus::Connected
+            | NetplayStatus::WaitingForPeer
+    );
+    ui.horizontal_wrapped(|ui| {
+        if !active {
+            if ui.button("Host Match").clicked() {
+                commands.push(UiCommand::NetplayHost);
+            }
+            if ui.button("Join Match").clicked() {
+                commands.push(UiCommand::NetplayJoin);
+            }
+        } else {
+            if ui.button("Disconnect").clicked() {
+                commands.push(UiCommand::NetplayDisconnect);
+            }
+            if ui.button("Swap P1 / P2 Ports").clicked() {
+                commands.push(UiCommand::NetplaySwapPortOwnership);
+            }
+        }
+        if netplay.status == NetplayStatus::Desynced || active {
+            if ui.button("Export Desync Replay").clicked() {
+                commands.push(UiCommand::NetplayExportDesyncReplay);
+            }
+        }
+    });
+
+    ui.add_space(4.0);
+    let rtt_text = match netplay.rtt_ms {
+        Some(ms) => format!("RTT: {ms} ms"),
+        None => "RTT: measuring…".to_owned(),
+    };
+    let ownership_text = if netplay.host_owns_p1 {
+        "Ports: Host=P1, Guest=P2"
+    } else {
+        "Ports: Host=P2, Guest=P1"
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(rtt_text).monospace().small());
+        ui.separator();
+        ui.label(
+            RichText::new(format!("Peers: {}", netplay.peer_count))
+                .color(MUTED)
+                .small(),
+        );
+        ui.separator();
+        ui.label(RichText::new(ownership_text).color(MUTED).small());
+    });
+    if let Some(detail) = netplay.status_detail {
+        ui.label(RichText::new(detail).color(MUTED).small());
+    }
+}
+
 fn draw_debug_tab(
     ui: &mut egui::Ui,
     debug: &DebugSnapshot<'_>,
@@ -1516,6 +1714,7 @@ mod tests {
             title_settings: &[],
             restart_pending: false,
             audio: AudioSnapshot::default(),
+            netplay: NetplaySnapshot::default(),
             debug: None,
         };
         let mut first = overlay.run_frame((640, 480), 1.0, &snapshot);
@@ -1573,6 +1772,7 @@ mod tests {
                     title_settings: &[],
                     restart_pending: false,
                     audio: AudioSnapshot::default(),
+                    netplay: NetplaySnapshot::default(),
                     debug: None,
                 };
                 let mut frame = overlay.run_frame((640, 480), 1.0, &snapshot);
@@ -1777,14 +1977,14 @@ mod tests {
         let _ = step(&mut overlay);
 
         // Step focus with D-pad Down through the Audio tab controls (skipping
-        // the first 3 top tab-bar buttons) and verify A toggles Mute without
+        // the first 4 top tab-bar buttons) and verify A toggles Mute without
         // touching mouse or keyboard.
         let mut got_mute = false;
-        for step_idx in 0..12 {
+        for step_idx in 0..14 {
             overlay.handle_gamepad_nav(GamepadNavEvent::Down);
             let _ = step(&mut overlay);
-            // Skip the 3 tab bar buttons so we stay on the Audio tab.
-            if step_idx < 3 {
+            // Skip the 4 tab bar buttons (Input, Video, Audio, Netplay) so we stay on Audio.
+            if step_idx < 4 {
                 continue;
             }
             overlay.handle_gamepad_nav(GamepadNavEvent::Activate);
@@ -1891,5 +2091,84 @@ mod tests {
         let mut after_disable = overlay.run_frame((640, 640), 1.0, &disabled);
         after_disable.full_output.textures_delta.clear();
         assert_eq!(overlay.tab(), Tab::Input);
+    }
+
+    #[test]
+    fn netplay_tab_displays_delay_in_ms_banners_and_emits_typed_commands() {
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        overlay.select_tab(Tab::Netplay);
+        let idle_snap = UiSnapshot {
+            netplay: NetplaySnapshot {
+                mode: NetplayMode::RelayRoom,
+                status: NetplayStatus::Idle,
+                room_code: "A2B3C4",
+                direct_addr: "127.0.0.1:8788",
+                relay_url: "ws://127.0.0.1:8787",
+                input_delay_polls: 3,
+                rtt_ms: None,
+                peer_count: 0,
+                host_owns_p1: true,
+                spectator_replay: false,
+                desync_ordinal: None,
+                status_detail: Some("Ready"),
+            },
+            ..UiSnapshot::default()
+        };
+        let mut first = overlay.run_frame((800, 640), 1.0, &idle_snap);
+        first.full_output.textures_delta.clear();
+        let mut layout = overlay.run_frame((800, 640), 1.0, &idle_snap);
+        layout.full_output.textures_delta.clear();
+
+        // Verify delay is displayed in milliseconds (`50.0 ms (3 polls)`).
+        assert!(
+            label_center(&layout.full_output, "50.0 ms (3 polls)").is_some(),
+            "Netplay tab must display input delay in ms"
+        );
+
+        let host_pos = label_center(&layout.full_output, "Host Match").expect("Host Match button");
+        for ev in click(host_pos) {
+            overlay.push_event(ev);
+        }
+        let mut after_host = overlay.run_frame((800, 640), 1.0, &idle_snap);
+        after_host.full_output.textures_delta.clear();
+        assert_eq!(after_host.commands, vec![UiCommand::NetplayHost]);
+
+        // Connected / waiting state exposes Swap P1 / P2 Ports + Export Desync Replay.
+        let waiting_snap = UiSnapshot {
+            netplay: NetplaySnapshot {
+                status: NetplayStatus::WaitingForPeer,
+                rtt_ms: Some(24),
+                peer_count: 1,
+                ..idle_snap.netplay
+            },
+            ..UiSnapshot::default()
+        };
+        let mut w1 = overlay.run_frame((800, 640), 1.0, &waiting_snap);
+        w1.full_output.textures_delta.clear();
+        let mut w2 = overlay.run_frame((800, 640), 1.0, &waiting_snap);
+        w2.full_output.textures_delta.clear();
+        assert!(label_center(&w2.full_output, "RTT: 24 ms").is_some());
+
+        let swap_pos =
+            label_center(&w2.full_output, "Swap P1 / P2 Ports").expect("Swap P1 / P2 Ports button");
+        for ev in click(swap_pos) {
+            overlay.push_event(ev);
+        }
+        let mut after_swap = overlay.run_frame((800, 640), 1.0, &waiting_snap);
+        after_swap.full_output.textures_delta.clear();
+        assert_eq!(after_swap.commands, vec![UiCommand::NetplaySwapPortOwnership]);
+
+        let export_pos = label_center(&after_swap.full_output, "Export Desync Replay")
+            .expect("Export Desync Replay button");
+        for ev in click(export_pos) {
+            overlay.push_event(ev);
+        }
+        let mut after_export = overlay.run_frame((800, 640), 1.0, &waiting_snap);
+        after_export.full_output.textures_delta.clear();
+        assert_eq!(
+            after_export.commands,
+            vec![UiCommand::NetplayExportDesyncReplay]
+        );
     }
 }

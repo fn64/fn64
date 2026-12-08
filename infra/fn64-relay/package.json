@@ -1,0 +1,16 @@
+{
+  "name": "fn64-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dedicated, game-blind WebSocket relay for fn64 deterministic lockstep netplay (Cloudflare Workers + Durable Objects).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251001.0",
+    "typescript": "^5.7.0",
+    "wrangler": "^4.0.0"
+  }
+}

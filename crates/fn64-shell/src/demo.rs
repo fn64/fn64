@@ -413,7 +413,7 @@ pub fn run(knobs: &crate::cli::Knobs) {
         frame_presenter: None,
         settings_only: knobs.settings,
         overlay: {
-            let mut overlay = Overlay::new();
+            let mut overlay = Overlay::with_relay_url(knobs.netplay_relay_url.clone());
             if knobs.settings {
                 overlay.open = true;
                 overlay.select_tab(crate::overlay::Tab::Video);

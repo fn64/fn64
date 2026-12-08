@@ -72,7 +72,7 @@ pub(super) struct WindowApp {
 impl WindowApp {
     pub(super) fn new(session: EmuSession, ready: ReadyInfo, settings: bool) -> Self {
         let sent_video = video_key(&ready.video);
-        let mut overlay = Overlay::new();
+        let mut overlay = Overlay::with_relay_url(ready.netplay_relay_url);
         if ready.netplay_active {
             overlay.lock_simulation_settings();
         }

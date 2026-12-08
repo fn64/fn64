@@ -34,7 +34,142 @@ pub(crate) fn resolve_shell_key(physical: PhysicalKey, logical: &Key) -> Option<
     }
 }
 
-pub use fn64_ui::{Capture, DebugSnapshot, HudReadout, Tab};
+pub use fn64_ui::{Capture, DebugSnapshot, HudReadout, NetplayMode, NetplaySnapshot, NetplayStatus, Tab};
+
+/// Shell-owned editable Netplay Host/Join tab state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetplayLobbyState {
+    pub mode: NetplayMode,
+    pub status: NetplayStatus,
+    pub room_code: String,
+    pub direct_addr: String,
+    pub relay_url: String,
+    pub input_delay_polls: u8,
+    pub rtt_ms: Option<u32>,
+    pub peer_count: usize,
+    pub host_owns_p1: bool,
+    pub spectator_replay: bool,
+    pub desync_ordinal: Option<u64>,
+    pub status_detail: Option<String>,
+}
+
+impl NetplayLobbyState {
+    pub fn new(relay_url: String) -> Self {
+        Self {
+            mode: NetplayMode::RelayRoom,
+            status: NetplayStatus::Idle,
+            room_code: "A2B3C4".to_owned(),
+            direct_addr: "127.0.0.1:8788".to_owned(),
+            relay_url,
+            input_delay_polls: 2,
+            rtt_ms: None,
+            peer_count: 0,
+            host_owns_p1: true,
+            spectator_replay: false,
+            desync_ordinal: None,
+            status_detail: Some("Configure room code or direct LAN address to begin.".to_owned()),
+        }
+    }
+
+    pub fn snapshot(&self) -> NetplaySnapshot<'_> {
+        NetplaySnapshot {
+            mode: self.mode,
+            status: self.status,
+            room_code: &self.room_code,
+            direct_addr: &self.direct_addr,
+            relay_url: &self.relay_url,
+            input_delay_polls: self.input_delay_polls,
+            rtt_ms: self.rtt_ms,
+            peer_count: self.peer_count,
+            host_owns_p1: self.host_owns_p1,
+            spectator_replay: self.spectator_replay,
+            desync_ordinal: self.desync_ordinal,
+            status_detail: self.status_detail.as_deref(),
+        }
+    }
+
+    pub fn apply_ui_command(&mut self, cmd: &fn64_ui::UiCommand) {
+        match cmd {
+            fn64_ui::UiCommand::NetplaySetMode(mode) => self.mode = *mode,
+            fn64_ui::UiCommand::NetplaySetRoomCode(code) => self.room_code = code.clone(),
+            fn64_ui::UiCommand::NetplaySetDirectAddr(addr) => self.direct_addr = addr.clone(),
+            fn64_ui::UiCommand::NetplaySetRelayUrl(url) => self.relay_url = url.clone(),
+            fn64_ui::UiCommand::NetplaySetDelayPolls(polls) => {
+                self.input_delay_polls = (*polls).clamp(1, 10);
+            }
+            fn64_ui::UiCommand::NetplaySetSpectatorReplay(enabled) => {
+                self.spectator_replay = *enabled;
+            }
+            fn64_ui::UiCommand::NetplayHost => {
+                if self.mode == NetplayMode::RelayRoom && !is_valid_room_code(&self.room_code) {
+                    self.status = NetplayStatus::Error;
+                    self.status_detail =
+                        Some("Invalid room code (use 6 chars in [2-9A-HJ-NP-Z]).".to_owned());
+                } else {
+                    self.status = NetplayStatus::Hosting;
+                    self.desync_ordinal = None;
+                    self.status_detail = Some(match self.mode {
+                        NetplayMode::RelayRoom => format!(
+                            "Hosting room {} via {}",
+                            self.room_code, self.relay_url
+                        ),
+                        NetplayMode::DirectLan => {
+                            format!("Listening for Direct LAN peer on {}", self.direct_addr)
+                        }
+                    });
+                }
+            }
+            fn64_ui::UiCommand::NetplayJoin => {
+                if self.mode == NetplayMode::RelayRoom && !is_valid_room_code(&self.room_code) {
+                    self.status = NetplayStatus::Error;
+                    self.status_detail =
+                        Some("Invalid room code (use 6 chars in [2-9A-HJ-NP-Z]).".to_owned());
+                } else {
+                    self.status = NetplayStatus::Connecting;
+                    self.desync_ordinal = None;
+                    self.status_detail = Some(match self.mode {
+                        NetplayMode::RelayRoom => format!(
+                            "Joining room {} via {}",
+                            self.room_code, self.relay_url
+                        ),
+                        NetplayMode::DirectLan => {
+                            format!("Connecting Direct LAN peer at {}", self.direct_addr)
+                        }
+                    });
+                }
+            }
+            fn64_ui::UiCommand::NetplayDisconnect => {
+                self.status = NetplayStatus::Idle;
+                self.peer_count = 0;
+                self.rtt_ms = None;
+                self.desync_ordinal = None;
+                self.status_detail = Some("Disconnected from netplay session.".to_owned());
+            }
+            fn64_ui::UiCommand::NetplaySwapPortOwnership => {
+                self.host_owns_p1 = !self.host_owns_p1;
+                self.status_detail = Some(if self.host_owns_p1 {
+                    "Scheduled mid-match port handoff: Host=P1, Guest=P2.".to_owned()
+                } else {
+                    "Scheduled mid-match port handoff: Host=P2, Guest=P1.".to_owned()
+                });
+            }
+            fn64_ui::UiCommand::NetplayExportDesyncReplay => {
+                self.status_detail = Some("Desync replay export requested.".to_owned());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_valid_room_code(code: &str) -> bool {
+    code.len() == 6
+        && code.bytes().all(|b| {
+            matches!(
+                b,
+                b'2'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z'
+            )
+        })
+}
 
 /// Opt-in Debug tab actions forwarded from the UI layer to the host / emulation
 /// thread.
@@ -53,6 +188,7 @@ pub struct Overlay {
     restart_requested: bool,
     simulation_locked: bool,
     debug_commands: Vec<DebugCommand>,
+    netplay_lobby: NetplayLobbyState,
 }
 
 impl Default for Overlay {
@@ -77,11 +213,16 @@ impl DerefMut for Overlay {
 
 impl Overlay {
     pub fn new() -> Self {
+        Self::with_relay_url(crate::cli::DEFAULT_RELAY_URL.to_owned())
+    }
+
+    pub fn with_relay_url(relay_url: String) -> Self {
         Self {
             inner: fn64_ui::Overlay::new(),
             restart_requested: false,
             simulation_locked: false,
             debug_commands: Vec::new(),
+            netplay_lobby: NetplayLobbyState::new(relay_url),
         }
     }
 
@@ -194,10 +335,12 @@ impl Overlay {
                 fn64_audio::AudioPresentationControls::device_recovery_count,
             ),
         };
+        let netplay_snapshot = self.netplay_lobby.snapshot();
         let snapshot = build_snapshot(
             config,
             video,
             audio_snapshot,
+            netplay_snapshot,
             active_pad_name.as_deref(),
             gamepads.raw_stick(),
             hud,
@@ -210,6 +353,7 @@ impl Overlay {
             .run_frame((width, height), scale_factor, &snapshot);
         drop(title_entries);
         for cmd in &frame.commands {
+            self.netplay_lobby.apply_ui_command(cmd);
             match cmd {
                 fn64_ui::UiCommand::ToggleFlightRecording => {
                     self.debug_commands.push(DebugCommand::ToggleFlightRecording);
@@ -217,7 +361,8 @@ impl Overlay {
                 fn64_ui::UiCommand::CaptureStateDigest => {
                     self.debug_commands.push(DebugCommand::CaptureStateDigest);
                 }
-                fn64_ui::UiCommand::ExportBugReportBundle => {
+                fn64_ui::UiCommand::ExportBugReportBundle
+                | fn64_ui::UiCommand::NetplayExportDesyncReplay => {
                     self.debug_commands.push(DebugCommand::ExportBugReportBundle);
                 }
                 _ => {}
@@ -317,6 +462,7 @@ fn build_snapshot<'a>(
     config: &InputConfig,
     video: &VideoConfig,
     audio: fn64_ui::AudioSnapshot,
+    netplay: fn64_ui::NetplaySnapshot<'a>,
     active_pad_name: Option<&'a str>,
     raw_stick: (f32, f32),
     hud: Option<&'a HudReadout>,
@@ -360,6 +506,7 @@ fn build_snapshot<'a>(
             zoom_fill: video.zoom_fill,
         },
         audio,
+        netplay,
         hud,
         title_settings,
         restart_pending,
@@ -531,8 +678,19 @@ pub fn apply_commands_with_lock(
             }
             fn64_ui::UiCommand::ToggleFlightRecording
             | fn64_ui::UiCommand::CaptureStateDigest
-            | fn64_ui::UiCommand::ExportBugReportBundle => {
-                // Dispatched to the host/emulation thread via `Overlay::take_debug_commands`.
+            | fn64_ui::UiCommand::ExportBugReportBundle
+            | fn64_ui::UiCommand::NetplaySetMode(_)
+            | fn64_ui::UiCommand::NetplaySetRoomCode(_)
+            | fn64_ui::UiCommand::NetplaySetDirectAddr(_)
+            | fn64_ui::UiCommand::NetplaySetRelayUrl(_)
+            | fn64_ui::UiCommand::NetplaySetDelayPolls(_)
+            | fn64_ui::UiCommand::NetplaySetSpectatorReplay(_)
+            | fn64_ui::UiCommand::NetplayHost
+            | fn64_ui::UiCommand::NetplayJoin
+            | fn64_ui::UiCommand::NetplayDisconnect
+            | fn64_ui::UiCommand::NetplaySwapPortOwnership
+            | fn64_ui::UiCommand::NetplayExportDesyncReplay => {
+                // Handled by `Overlay`'s NetplayLobbyState / DebugCommand drain.
             }
             fn64_ui::UiCommand::CloseOverlay => {
                 // `fn64_ui::Overlay::run_frame` already updated `self.open = false`.

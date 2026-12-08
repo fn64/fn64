@@ -1,0 +1,26 @@
+[package]
+name = "fn64-relay-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Self-hostable/CI Rust WebSocket mirror of infra/fn64-relay, unified WS/LAN lockstep transport, session coordinator, and fault-injecting test proxy."
+
+[[bin]]
+name = "fn64-relay-local"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fn64-runtime = { path = "../fn64-runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror.workspace = true
+
+[dev-dependencies]
+fn64-abi = { path = "../fn64-abi" }
+fn64-audio = { path = "../fn64-audio" }
+fn64-render = { path = "../fn64-render" }
+fn64-render-reference = { path = "../fn64-render-reference" }
+tempfile = "3"
