@@ -1,4 +1,197 @@
 use super::*;
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+/// A sorted, deduplicated value set that keeps the zero- and one-element cases
+/// allocation-free: `Empty` and `One` never touch the heap, and `Many` stores
+/// the sorted run behind an `Arc`, so cloning a shared set is a refcount bump.
+///
+/// Invariant: the element run is sorted with no duplicates, and the variant
+/// encodes the length -- `Empty` iff empty, `One` iff exactly one, `Many` iff
+/// two or more. Under that invariant equality and ordering are exactly
+/// `BTreeSet`'s (lexicographic over the sorted elements), so swapping one in
+/// cannot change any derived comparison or iteration order.
+#[derive(Debug, Clone)]
+pub(super) enum SmallSortedSet<T> {
+    Empty,
+    One(T),
+    Many(Arc<[T]>),
+}
+
+impl<T> SmallSortedSet<T> {
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(slice) => slice,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    fn first(&self) -> Option<&T> {
+        self.as_slice().first()
+    }
+
+    /// The sole element, when the set holds exactly one.
+    fn single(&self) -> Option<&T> {
+        match self {
+            Self::One(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn from_one(value: T) -> Self {
+        Self::One(value)
+    }
+
+    /// Wrap an already sorted, deduplicated run; the variant must match the
+    /// length (enforced by every caller path).
+    fn from_sorted_vec(mut values: Vec<T>) -> Self {
+        match values.len() {
+            0 => Self::Empty,
+            1 => Self::One(values.pop().unwrap()),
+            _ => Self::Many(Arc::from(values)),
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+}
+
+impl<T: Copy + Ord> SmallSortedSet<T> {
+    fn from_iter_bounded<I: IntoIterator<Item = T>>(iter: I, max_len: usize) -> Option<Self> {
+        let mut values: Vec<T> = iter.into_iter().collect();
+        values.sort_unstable();
+        values.dedup();
+        if values.len() > max_len {
+            return None;
+        }
+        Some(Self::from_sorted_vec(values))
+    }
+
+    fn from_iter_unbounded<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self::from_iter_bounded(iter, usize::MAX)
+            .expect("unbounded construction never exceeds its bound")
+    }
+
+    /// Sorted two-pointer union, `None` when the merged run exceeds
+    /// `max_len`. Fast-paths the empty, equal, and singleton cases without
+    /// allocating a scratch `Vec`.
+    fn union_bounded(&self, other: &Self, max_len: usize) -> Option<Self> {
+        match (self, other) {
+            (Self::Empty, _) => return (other.len() <= max_len).then(|| Self::clone(other)),
+            (_, Self::Empty) => return (self.len() <= max_len).then(|| Self::clone(self)),
+            _ if self == other => return (self.len() <= max_len).then(|| Self::clone(self)),
+            (Self::One(left), Self::One(right)) => {
+                if max_len < 2 {
+                    return None;
+                }
+                let (lower, higher) = if left <= right {
+                    (*left, *right)
+                } else {
+                    (*right, *left)
+                };
+                return Some(Self::Many(Arc::from(vec![lower, higher])));
+            }
+            _ => {}
+        }
+        let (left, right) = (self.as_slice(), other.as_slice());
+        let mut merged = Vec::with_capacity(left.len() + right.len());
+        let (mut li, mut ri) = (0, 0);
+        while li < left.len() && ri < right.len() {
+            match left[li].cmp(&right[ri]) {
+                Ordering::Less => {
+                    merged.push(left[li]);
+                    li += 1;
+                }
+                Ordering::Greater => {
+                    merged.push(right[ri]);
+                    ri += 1;
+                }
+                Ordering::Equal => {
+                    merged.push(left[li]);
+                    li += 1;
+                    ri += 1;
+                }
+            }
+        }
+        merged.extend_from_slice(&left[li..]);
+        merged.extend_from_slice(&right[ri..]);
+        if merged.len() > max_len {
+            return None;
+        }
+        Some(Self::from_sorted_vec(merged))
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        self.union_bounded(other, usize::MAX)
+            .expect("unbounded union never exceeds its bound")
+    }
+
+    /// Sorted two-pointer intersection of two sets that both satisfy the
+    /// sorted-deduplicated invariant.
+    fn intersect_sorted(&self, other: &Self) -> Self {
+        if self.is_empty() || other.is_empty() {
+            return Self::Empty;
+        }
+        let (left, right) = (self.as_slice(), other.as_slice());
+        let mut merged = Vec::new();
+        let (mut li, mut ri) = (0, 0);
+        while li < left.len() && ri < right.len() {
+            match left[li].cmp(&right[ri]) {
+                Ordering::Less => li += 1,
+                Ordering::Greater => ri += 1,
+                Ordering::Equal => {
+                    merged.push(left[li]);
+                    li += 1;
+                    ri += 1;
+                }
+            }
+        }
+        Self::from_sorted_vec(merged)
+    }
+
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let other = Self::from_iter_unbounded(iter);
+        let joined = self.union(&other);
+        *self = joined;
+    }
+}
+
+impl<T: PartialEq> PartialEq for SmallSortedSet<T> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Many(left), Self::Many(right)) if Arc::ptr_eq(left, right) => true,
+            _ => self.as_slice() == other.as_slice(),
+        }
+    }
+}
+
+impl<T: PartialEq> Eq for SmallSortedSet<T> {}
+
+impl<T: Ord> PartialOrd for SmallSortedSet<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: Ord> Ord for SmallSortedSet<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
 
 /// Set GPR `i`, keeping `$zero` pinned to 0 (a write to `$zero` is discarded
 /// by hardware).
@@ -11,8 +204,8 @@ pub(super) fn set(reg: &mut [Option<u32>; 32], i: u8, v: Option<u32>) {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum AbstractValue {
     Unknown,
-    Concrete(BTreeSet<u32>),
-    Stack { root: u32, offsets: BTreeSet<i32> },
+    Concrete(SmallSortedSet<u32>),
+    Stack { root: u32, offsets: SmallSortedSet<i32> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +213,7 @@ pub(super) struct TrackedValue {
     value: AbstractValue,
     known_zero: u32,
     known_one: u32,
-    memory_sources: BTreeSet<u32>,
+    memory_sources: SmallSortedSet<u32>,
     /// A singleton load-image word copied without arithmetic transformation.
     /// This is deliberately distinct from `memory_sources`: the latter is
     /// data-flow provenance and survives arithmetic for indirect-resolution
@@ -39,18 +232,31 @@ pub(super) struct TrackedValue {
 }
 
 impl TrackedValue {
-    pub(super) fn unknown() -> Self {
+    pub(super) const fn unknown() -> Self {
         Self {
             value: AbstractValue::Unknown,
             known_zero: 0,
             known_one: 0,
-            memory_sources: BTreeSet::new(),
+            memory_sources: SmallSortedSet::Empty,
             unchanged_static_word_source: None,
             bounded_index: false,
             through_memory: false,
             from_static_memory: false,
             sltiu_bound: None,
         }
+    }
+
+    #[inline(always)]
+    fn is_plain_unknown(&self) -> bool {
+        matches!(self.value, AbstractValue::Unknown)
+            && self.known_zero == 0
+            && self.known_one == 0
+            && self.memory_sources.is_empty()
+            && self.unchanged_static_word_source.is_none()
+            && !self.bounded_index
+            && !self.through_memory
+            && !self.from_static_memory
+            && self.sltiu_bound.is_none()
     }
 
     /// The 0/1 abstract result of `sltiu index_reg, upper`. Numerically
@@ -61,7 +267,7 @@ impl TrackedValue {
             value: AbstractValue::Unknown,
             known_zero: 0xffff_fffc,
             known_one: 0,
-            memory_sources: BTreeSet::new(),
+            memory_sources: SmallSortedSet::Empty,
             unchanged_static_word_source: None,
             bounded_index: false,
             through_memory: false,
@@ -71,11 +277,18 @@ impl TrackedValue {
     }
 
     fn constant(value: u32) -> Self {
-        Self::concrete([value])
+        Self::concrete_set(SmallSortedSet::from_one(value))
     }
 
     fn concrete(values: impl IntoIterator<Item = u32>) -> Self {
-        let values: BTreeSet<u32> = values.into_iter().collect();
+        match SmallSortedSet::from_iter_bounded(values, MAX_VALUE_SET) {
+            Some(values) => Self::concrete_set(values),
+            None => Self::unknown(),
+        }
+    }
+
+    /// Build from an already sorted, deduplicated, bounded set.
+    fn concrete_set(values: SmallSortedSet<u32>) -> Self {
         if values.is_empty() || values.len() > MAX_VALUE_SET {
             return Self::unknown();
         }
@@ -94,7 +307,7 @@ impl TrackedValue {
             value: AbstractValue::Concrete(values),
             known_zero,
             known_one,
-            memory_sources: BTreeSet::new(),
+            memory_sources: SmallSortedSet::Empty,
             unchanged_static_word_source: None,
             bounded_index: false,
             through_memory: false,
@@ -107,11 +320,11 @@ impl TrackedValue {
         Self {
             value: AbstractValue::Stack {
                 root,
-                offsets: BTreeSet::from([offset]),
+                offsets: SmallSortedSet::from_one(offset),
             },
             known_zero: 0,
             known_one: 0,
-            memory_sources: BTreeSet::new(),
+            memory_sources: SmallSortedSet::Empty,
             unchanged_static_word_source: None,
             bounded_index: false,
             through_memory: false,
@@ -121,13 +334,19 @@ impl TrackedValue {
     }
 
     fn join(&self, other: &Self) -> Self {
+        // An equal, non-unknown value joins to itself: every field below is
+        // idempotent on equal inputs, and the unknown-value flag reset below
+        // cannot apply. The clone is cheap -- `Many` sets are `Arc` refcount
+        // bumps. An `Unknown` value carrying provenance flags must fall
+        // through so the reset still clears them.
+        if self == other && !matches!(self.value, AbstractValue::Unknown) {
+            return self.clone();
+        }
         let value = match (&self.value, &other.value) {
             (AbstractValue::Concrete(left), AbstractValue::Concrete(right)) => {
-                let union: BTreeSet<u32> = left.union(right).copied().collect();
-                if union.len() <= MAX_VALUE_SET {
-                    AbstractValue::Concrete(union)
-                } else {
-                    AbstractValue::Unknown
+                match left.union_bounded(right, MAX_VALUE_SET) {
+                    Some(union) => AbstractValue::Concrete(union),
+                    None => AbstractValue::Unknown,
                 }
             }
             (
@@ -140,14 +359,12 @@ impl TrackedValue {
                     offsets: right,
                 },
             ) if left_root == right_root => {
-                let union: BTreeSet<i32> = left.union(right).copied().collect();
-                if union.len() <= MAX_VALUE_SET {
-                    AbstractValue::Stack {
+                match left.union_bounded(right, MAX_VALUE_SET) {
+                    Some(union) => AbstractValue::Stack {
                         root: *left_root,
                         offsets: union,
-                    }
-                } else {
-                    AbstractValue::Unknown
+                    },
+                    None => AbstractValue::Unknown,
                 }
             }
             _ => AbstractValue::Unknown,
@@ -156,11 +373,7 @@ impl TrackedValue {
             value,
             known_zero: self.known_zero & other.known_zero,
             known_one: self.known_one & other.known_one,
-            memory_sources: self
-                .memory_sources
-                .union(&other.memory_sources)
-                .copied()
-                .collect(),
+            memory_sources: self.memory_sources.union(&other.memory_sources),
             unchanged_static_word_source: if self.unchanged_static_word_source
                 == other.unchanged_static_word_source
             {
@@ -190,7 +403,28 @@ impl TrackedValue {
         joined
     }
 
-    fn concrete_values(&self) -> Option<&BTreeSet<u32>> {
+    /// Join `other` into `self` in place, returning whether `self` changed.
+    ///
+    /// Fast-paths the two dominant CFG-merge cases without allocating or
+    /// cloning: a plain `Unknown` is an absorbing top element (joining anything
+    /// into it is a no-op), and an equal non-unknown value is idempotent.
+    #[inline]
+    fn join_in_place(&mut self, other: &Self) -> bool {
+        if self.is_plain_unknown() {
+            return false;
+        }
+        if !matches!(self.value, AbstractValue::Unknown) && self == other {
+            return false;
+        }
+        let joined = self.join(other);
+        if *self == joined {
+            return false;
+        }
+        *self = joined;
+        true
+    }
+
+    fn concrete_values(&self) -> Option<&SmallSortedSet<u32>> {
         match &self.value {
             AbstractValue::Concrete(values) => Some(values),
             _ => None,
@@ -226,11 +460,7 @@ impl TrackedValue {
         let mut result = self.binary(other, op);
         result.known_zero = known_zero;
         result.known_one = known_one;
-        result.memory_sources = self
-            .memory_sources
-            .union(&other.memory_sources)
-            .copied()
-            .collect();
+        result.memory_sources = self.memory_sources.union(&other.memory_sources);
         result.unchanged_static_word_source = None;
         result.through_memory = self.through_memory || other.through_memory;
         result.from_static_memory = self.from_static_memory || other.from_static_memory;
@@ -283,14 +513,12 @@ impl TrackedValue {
                 result
             }
             AbstractValue::Stack { root, offsets } => {
-                let offsets: BTreeSet<i32> = offsets
-                    .iter()
-                    .map(|offset| offset.wrapping_add(immediate))
-                    .collect();
-                if offsets.len() > MAX_VALUE_SET {
-                    Self::unknown()
-                } else {
-                    Self {
+                let offsets = SmallSortedSet::from_iter_bounded(
+                    offsets.iter().map(|offset| offset.wrapping_add(immediate)),
+                    MAX_VALUE_SET,
+                );
+                match offsets {
+                    Some(offsets) => Self {
                         value: AbstractValue::Stack {
                             root: *root,
                             offsets,
@@ -303,7 +531,8 @@ impl TrackedValue {
                         through_memory: self.through_memory,
                         from_static_memory: self.from_static_memory,
                         sltiu_bound: None,
-                    }
+                    },
+                    None => Self::unknown(),
                 }
             }
             AbstractValue::Unknown => Self::unknown(),
@@ -321,11 +550,7 @@ impl TrackedValue {
             .iter()
             .flat_map(|left| right.iter().map(|right| op(*left, *right)));
         let mut result = Self::concrete(values);
-        result.memory_sources = self
-            .memory_sources
-            .union(&other.memory_sources)
-            .copied()
-            .collect();
+        result.memory_sources = self.memory_sources.union(&other.memory_sources);
         result.unchanged_static_word_source = None;
         result.bounded_index = self.bounded_index || other.bounded_index;
         result.through_memory = self.through_memory || other.through_memory;
@@ -360,39 +585,65 @@ pub(super) enum MemoryLocation {
     Stack { root: u32, offset: i32 },
 }
 
+const TLB_BLOCKER_UNKNOWN_CALL: u8 = 1 << 0;
+const TLB_BLOCKER_REVISIT_WIDENED: u8 = 1 << 1;
+const TLB_BLOCKER_RANDOM_WRITE: u8 = 1 << 2;
+const TLB_BLOCKER_PATH_DISAGREEMENT: u8 = 1 << 3;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AnalysisState {
     pub(super) registers: [TrackedValue; 32],
+    /// Bit `r` is set iff `registers[r].sltiu_bound.is_some()`. Maintained
+    /// strictly on every register mutation so `set_register` skips scanning
+    /// all 32 slots when no `sltiu` flag is live.
+    sltiu_bound_mask: u32,
     memory: BTreeMap<MemoryLocation, TrackedValue>,
-    staged_tlb: [TrackedValue; 5],
+    /// Lazily boxed when any COP0 TLB register is staged non-unknown, and
+    /// canonicalized back to `None` when all five slots are plain `Unknown`.
+    staged_tlb: Option<Box<[TrackedValue; 5]>>,
     proven_tlb_entries: BTreeMap<u32, TlbWriteProofV1>,
+    /// Compact bitmask for unit `TlbTransferBlockerV1` variants so `clobber_callers`
+    /// and widening never heap-allocate a `BTreeSet` on ordinary non-TLB paths.
+    tlb_blocker_flags: u8,
     tlb_blockers: BTreeSet<TlbTransferBlockerV1>,
 }
 
 impl AnalysisState {
     fn at_root(root: u32) -> Self {
-        let mut registers = std::array::from_fn(|_| TrackedValue::unknown());
+        let mut registers = [const { TrackedValue::unknown() }; 32];
         registers[0] = TrackedValue::constant(0);
         registers[29] = TrackedValue::stack(root, 0);
         Self {
             registers,
+            sltiu_bound_mask: 0,
             memory: BTreeMap::new(),
-            staged_tlb: std::array::from_fn(|_| TrackedValue::unknown()),
+            staged_tlb: None,
             proven_tlb_entries: BTreeMap::new(),
+            tlb_blocker_flags: 0,
             tlb_blockers: BTreeSet::new(),
         }
     }
 
     fn set_register(&mut self, register: u8, value: TrackedValue) {
         if register != 0 {
+            let bit = 1u32 << register;
+            if value.sltiu_bound.is_some() {
+                self.sltiu_bound_mask |= bit;
+            } else {
+                self.sltiu_bound_mask &= !bit;
+            }
             self.registers[register as usize] = value;
             // Any pending `sltiu` flag whose index register is the one we just
             // overwrote no longer proves a bound on the new value. Invalidate
             // it so a dominating branch can never refine a stale index.
-            for slot in &mut self.registers {
-                if let Some((index_reg, _)) = slot.sltiu_bound {
+            let mut mask = self.sltiu_bound_mask;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some((index_reg, _)) = self.registers[idx].sltiu_bound {
                     if index_reg == register {
-                        slot.sltiu_bound = None;
+                        self.registers[idx].sltiu_bound = None;
+                        self.sltiu_bound_mask &= !(1u32 << idx);
                     }
                 }
             }
@@ -401,74 +652,145 @@ impl AnalysisState {
     }
 
     pub(super) fn widened() -> Self {
-        let mut registers = std::array::from_fn(|_| TrackedValue::unknown());
+        let mut registers = [const { TrackedValue::unknown() }; 32];
         registers[0] = TrackedValue::constant(0);
         Self {
             registers,
+            sltiu_bound_mask: 0,
             memory: BTreeMap::new(),
-            staged_tlb: std::array::from_fn(|_| TrackedValue::unknown()),
+            staged_tlb: None,
             proven_tlb_entries: BTreeMap::new(),
-            tlb_blockers: BTreeSet::from([TlbTransferBlockerV1::RevisitWidened]),
+            tlb_blocker_flags: TLB_BLOCKER_REVISIT_WIDENED,
+            tlb_blockers: BTreeSet::new(),
         }
     }
 
     fn widened_preserving_tlb(&self) -> Self {
-        let mut registers = std::array::from_fn(|_| TrackedValue::unknown());
+        let mut registers = [const { TrackedValue::unknown() }; 32];
         registers[0] = TrackedValue::constant(0);
         Self {
             registers,
+            sltiu_bound_mask: 0,
             memory: BTreeMap::new(),
             staged_tlb: self.staged_tlb.clone(),
             proven_tlb_entries: self.proven_tlb_entries.clone(),
+            tlb_blocker_flags: self.tlb_blocker_flags,
             tlb_blockers: self.tlb_blockers.clone(),
         }
     }
 
-    fn join(&self, other: &Self) -> Self {
-        let registers =
-            std::array::from_fn(|index| self.registers[index].join(&other.registers[index]));
-        let memory = self
-            .memory
-            .iter()
-            .filter_map(|(location, left)| {
-                other
-                    .memory
-                    .get(location)
-                    .map(|right| (location.clone(), left.join(right)))
-            })
-            .collect();
-        let staged_tlb =
-            std::array::from_fn(|index| self.staged_tlb[index].join(&other.staged_tlb[index]));
-        let proven_tlb_entries = self
-            .proven_tlb_entries
-            .iter()
-            .filter_map(|(index, left)| {
-                (other.proven_tlb_entries.get(index) == Some(left))
-                    .then_some((*index, left.clone()))
-            })
-            .collect();
-        let mut tlb_blockers = self
-            .tlb_blockers
-            .union(&other.tlb_blockers)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if self.proven_tlb_entries != other.proven_tlb_entries {
-            tlb_blockers.insert(TlbTransferBlockerV1::TlbPathDisagreement);
+    fn canonicalize_staged_tlb(&mut self) {
+        if let Some(slots) = &self.staged_tlb {
+            if slots.iter().all(TrackedValue::is_plain_unknown) {
+                self.staged_tlb = None;
+            }
         }
-        Self {
-            registers,
-            memory,
-            staged_tlb,
-            proven_tlb_entries,
-            tlb_blockers,
+    }
+
+    fn materialize_tlb_blockers(&self) -> BTreeSet<TlbTransferBlockerV1> {
+        let mut blockers = self.tlb_blockers.clone();
+        if self.tlb_blocker_flags & TLB_BLOCKER_UNKNOWN_CALL != 0 {
+            blockers.insert(TlbTransferBlockerV1::UnknownCallEffects);
         }
+        if self.tlb_blocker_flags & TLB_BLOCKER_REVISIT_WIDENED != 0 {
+            blockers.insert(TlbTransferBlockerV1::RevisitWidened);
+        }
+        if self.tlb_blocker_flags & TLB_BLOCKER_RANDOM_WRITE != 0 {
+            blockers.insert(TlbTransferBlockerV1::RandomIndexedWrite);
+        }
+        if self.tlb_blocker_flags & TLB_BLOCKER_PATH_DISAGREEMENT != 0 {
+            blockers.insert(TlbTransferBlockerV1::TlbPathDisagreement);
+        }
+        blockers
+    }
+
+    /// Join `other` into `self` in place, returning whether any field changed.
+    /// Semantically identical to `*self = self.join(other)` while avoiding
+    /// constructing and dropping a fresh `AnalysisState` on converged edges.
+    fn join_in_place(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for index in 0..32 {
+            if self.registers[index].join_in_place(&other.registers[index]) {
+                changed = true;
+                let bit = 1u32 << index;
+                if self.registers[index].sltiu_bound.is_some() {
+                    self.sltiu_bound_mask |= bit;
+                } else {
+                    self.sltiu_bound_mask &= !bit;
+                }
+            }
+        }
+        if !self.memory.is_empty() {
+            if other.memory.is_empty() {
+                self.memory.clear();
+                changed = true;
+            } else {
+                let before_len = self.memory.len();
+                self.memory.retain(|location, left| {
+                    let Some(right) = other.memory.get(location) else {
+                        return false;
+                    };
+                    if left.join_in_place(right) {
+                        changed = true;
+                    }
+                    true
+                });
+                if self.memory.len() != before_len {
+                    changed = true;
+                }
+            }
+        }
+        match (&mut self.staged_tlb, &other.staged_tlb) {
+            (None, _) => {}
+            (Some(_), None) => {
+                // Joining any staged TLB slot with plain `Unknown` degrades it
+                // to plain `Unknown` (all known bits become 0, flags cleared).
+                self.staged_tlb = None;
+                changed = true;
+            }
+            (Some(left_slots), Some(right_slots)) => {
+                for index in 0..5 {
+                    if left_slots[index].join_in_place(&right_slots[index]) {
+                        changed = true;
+                    }
+                }
+                self.canonicalize_staged_tlb();
+            }
+        }
+        let tlb_disagreed = self.proven_tlb_entries != other.proven_tlb_entries;
+        if tlb_disagreed {
+            let before_len = self.proven_tlb_entries.len();
+            self.proven_tlb_entries
+                .retain(|index, left| other.proven_tlb_entries.get(index) == Some(left));
+            if self.proven_tlb_entries.len() != before_len {
+                changed = true;
+            }
+            if self.tlb_blocker_flags & TLB_BLOCKER_PATH_DISAGREEMENT == 0 {
+                self.tlb_blocker_flags |= TLB_BLOCKER_PATH_DISAGREEMENT;
+                changed = true;
+            }
+        }
+        let merged_flags = self.tlb_blocker_flags | other.tlb_blocker_flags;
+        if merged_flags != self.tlb_blocker_flags {
+            self.tlb_blocker_flags = merged_flags;
+            changed = true;
+        }
+        if !other.tlb_blockers.is_empty() {
+            for blocker in &other.tlb_blockers {
+                if self.tlb_blockers.insert(blocker.clone()) {
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn refine_unsigned_upper_bound(&mut self, register: u8, upper: u32) {
         if upper == 0 || upper as usize > MAX_VALUE_SET {
             return;
         }
-        let range: BTreeSet<u32> = (0..upper).collect();
+        let range = SmallSortedSet::from_iter_bounded(0..upper, MAX_VALUE_SET)
+            .expect("upper is checked against MAX_VALUE_SET above");
         let current = &self.registers[register as usize];
         // A `sltiu index,upper` proves only `index < upper` at runtime. When the
         // index's abstract value is a genuine compile-time register constant we
@@ -483,13 +805,11 @@ impl AnalysisState {
         // target if the initial byte selected a different case than runtime.
         // Widening a memory-derived index to the guaranteed range is therefore
         // strictly more sound and recovers the full jump table.
-        let values: BTreeSet<u32> = match current.concrete_values() {
-            Some(existing) if !current.through_memory => {
-                existing.intersection(&range).copied().collect()
-            }
+        let values = match current.concrete_values() {
+            Some(existing) if !current.through_memory => existing.intersect_sorted(&range),
             _ => range,
         };
-        let mut refined = TrackedValue::concrete(values);
+        let mut refined = TrackedValue::concrete_set(values);
         refined.bounded_index = true;
         self.set_register(register, refined);
     }
@@ -504,10 +824,9 @@ impl AnalysisState {
         // or pointer arguments. Keeping pre-call stores would turn a stale
         // value into a fabricated exhaustive target set.
         self.memory.clear();
-        self.staged_tlb = std::array::from_fn(|_| TrackedValue::unknown());
+        self.staged_tlb = None;
         self.proven_tlb_entries.clear();
-        self.tlb_blockers
-            .insert(TlbTransferBlockerV1::UnknownCallEffects);
+        self.tlb_blocker_flags |= TLB_BLOCKER_UNKNOWN_CALL;
     }
 
     fn staged_tlb_slot(cop0d: u8) -> Option<usize> {
@@ -523,28 +842,42 @@ impl AnalysisState {
 
     fn stage_tlb_register(&mut self, cop0d: u8, value: TrackedValue) {
         if let Some(slot) = Self::staged_tlb_slot(cop0d) {
-            self.staged_tlb[slot] = value;
+            if value.is_plain_unknown() {
+                if let Some(slots) = &mut self.staged_tlb {
+                    slots[slot] = TrackedValue::unknown();
+                    self.canonicalize_staged_tlb();
+                }
+            } else {
+                let slots = self
+                    .staged_tlb
+                    .get_or_insert_with(|| Box::new([const { TrackedValue::unknown() }; 5]));
+                slots[slot] = value;
+            }
         }
     }
 
     fn open_staged_tlb_register(&mut self, cop0d: u8) {
         if let Some(slot) = Self::staged_tlb_slot(cop0d) {
-            self.staged_tlb[slot] = TrackedValue::unknown();
+            if let Some(slots) = &mut self.staged_tlb {
+                slots[slot] = TrackedValue::unknown();
+                self.canonicalize_staged_tlb();
+            }
         }
     }
 
     fn record_tlbwi(&mut self, pc: u32) {
-        let exact = self
-            .staged_tlb
+        let empty_tlb = [const { TrackedValue::unknown() }; 5];
+        let staged = self.staged_tlb.as_deref().unwrap_or(&empty_tlb);
+        let exact = staged
             .iter()
             .map(|value| {
                 let values = value.concrete_values()?;
                 (values.len() == 1 && !value.from_static_memory)
-                    .then_some(*values.iter().next().unwrap())
+                    .then_some(*values.first().unwrap())
             })
             .collect::<Option<Vec<_>>>();
         let Some(values) = exact else {
-            for (slot, value) in self.staged_tlb.iter().enumerate() {
+            for (slot, value) in staged.iter().enumerate() {
                 let cop0d = [0, 2, 3, 5, 10][slot];
                 if value.from_static_memory {
                     self.tlb_blockers
@@ -557,8 +890,8 @@ impl AnalysisState {
                         .insert(TlbTransferBlockerV1::TlbSetupOpen { cop0d });
                 }
             }
-            if let Some(index_values) = self.staged_tlb[0].concrete_values() {
-                for index in index_values {
+            if let Some(index_values) = staged[0].concrete_values() {
+                for index in index_values.iter() {
                     self.proven_tlb_entries.remove(&(index & 31));
                 }
             } else {
@@ -687,32 +1020,36 @@ pub(super) fn execute_instruction(
     bank_bytes: &[u8],
     va_start: u32,
 ) {
-    match decode(word) {
-        Instruction::Mtc0 { rt, cop0d } => {
-            state.stage_tlb_register(cop0d, state.registers[rt as usize].clone());
-        }
-        Instruction::Dmtc0 { cop0d, .. } => {
-            if AnalysisState::staged_tlb_slot(cop0d).is_some() {
-                state.open_staged_tlb_register(cop0d);
-                state
-                    .tlb_blockers
-                    .insert(TlbTransferBlockerV1::Dmtc0Unsupported { cop0d });
+    // `Mtc0`, `Dmtc0`, `Tlbwi`, `Tlbwr`, `Tlbp`, and `Tlbr` are the only
+    // decoded instructions this function acts on, and the decoder produces
+    // every one of them solely under COP0's opcode `0x10`; any other opcode
+    // reaches the `_ => {}` arm, so skip the decode entirely.
+    if word >> 26 == 0x10 {
+        match decode(word) {
+            Instruction::Mtc0 { rt, cop0d } => {
+                state.stage_tlb_register(cop0d, state.registers[rt as usize].clone());
             }
-        }
-        Instruction::Tlbwi => state.record_tlbwi(pc),
-        Instruction::Tlbwr => {
-            state.proven_tlb_entries.clear();
-            state
-                .tlb_blockers
-                .insert(TlbTransferBlockerV1::RandomIndexedWrite);
-        }
-        Instruction::Tlbp => state.open_staged_tlb_register(0),
-        Instruction::Tlbr => {
-            for cop0d in [2, 3, 5, 10] {
-                state.open_staged_tlb_register(cop0d);
+            Instruction::Dmtc0 { cop0d, .. } => {
+                if AnalysisState::staged_tlb_slot(cop0d).is_some() {
+                    state.open_staged_tlb_register(cop0d);
+                    state
+                        .tlb_blockers
+                        .insert(TlbTransferBlockerV1::Dmtc0Unsupported { cop0d });
+                }
             }
+            Instruction::Tlbwi => state.record_tlbwi(pc),
+            Instruction::Tlbwr => {
+                state.proven_tlb_entries.clear();
+                state.tlb_blocker_flags |= TLB_BLOCKER_RANDOM_WRITE;
+            }
+            Instruction::Tlbp => state.open_staged_tlb_register(0),
+            Instruction::Tlbr => {
+                for cop0d in [2, 3, 5, 10] {
+                    state.open_staged_tlb_register(cop0d);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
     let opcode = (word >> 26) & 0x3f;
     let rs = ((word >> 21) & 0x1f) as u8;
@@ -1098,9 +1435,29 @@ pub(super) fn compute_entry_argument_seeds(
         }
     }
 
-    // Condition 2: collect every VA that is materialized in the image, either
-    // as an aligned data word or by an address-ordered lui/addiu|ori pair.
-    let mut materialized: BTreeSet<u32> = BTreeSet::new();
+    let root_set: BTreeSet<u32> = analysis_roots.iter().copied().collect();
+    // Only candidate entries present in both `callers` and `root_set` are ever
+    // queried against `materialized`. Testing membership against this sorted
+    // candidate list before inserting avoids 262k+ BTreeSet insertions per 1 MiB
+    // bank while producing the exact same admissibility verdict.
+    let candidate_entries: Vec<u32> = callers
+        .keys()
+        .copied()
+        .filter(|entry| root_set.contains(entry))
+        .collect();
+    if candidate_entries.is_empty() {
+        return EntryArgumentSeeds::new();
+    }
+
+    // Condition 2: collect every candidate entry VA that is materialized in the
+    // image, either as an aligned data word or by an address-ordered
+    // lui/addiu|ori pair.
+    let mut materialized = vec![false; candidate_entries.len()];
+    let mut mark_materialized = |va: u32| {
+        if let Ok(index) = candidate_entries.binary_search(&va) {
+            materialized[index] = true;
+        }
+    };
     let mut lui_imm: [Option<u16>; 32] = [None; 32];
     for chunk_start in (0..bank_bytes.len().saturating_sub(3)).step_by(4) {
         let word = u32::from_be_bytes([
@@ -1109,7 +1466,7 @@ pub(super) fn compute_entry_argument_seeds(
             bank_bytes[chunk_start + 2],
             bank_bytes[chunk_start + 3],
         ]);
-        materialized.insert(word);
+        mark_materialized(word);
         let op = word >> 26;
         let rs = ((word >> 21) & 0x1f) as usize;
         let rt = ((word >> 16) & 0x1f) as usize;
@@ -1119,8 +1476,9 @@ pub(super) fn compute_entry_argument_seeds(
             0x09 => {
                 // addiu: sign-extended low half
                 if let Some(hi) = lui_imm[rs] {
-                    materialized
-                        .insert(((hi as u32) << 16).wrapping_add(imm as i16 as i32 as u32));
+                    mark_materialized(
+                        ((hi as u32) << 16).wrapping_add(imm as i16 as i32 as u32),
+                    );
                 }
                 if rt != rs {
                     lui_imm[rt] = None;
@@ -1129,7 +1487,7 @@ pub(super) fn compute_entry_argument_seeds(
             0x0d => {
                 // ori: zero-extended low half
                 if let Some(hi) = lui_imm[rs] {
-                    materialized.insert(((hi as u32) << 16) | imm as u32);
+                    mark_materialized(((hi as u32) << 16) | imm as u32);
                 }
                 if rt != rs {
                     lui_imm[rt] = None;
@@ -1145,10 +1503,12 @@ pub(super) fn compute_entry_argument_seeds(
         }
     }
 
-    let root_set: BTreeSet<u32> = analysis_roots.iter().copied().collect();
     let mut seeds = EntryArgumentSeeds::new();
     for (entry, proofs) in callers {
-        if !root_set.contains(&entry) || materialized.contains(&entry) {
+        let Ok(candidate_index) = candidate_entries.binary_search(&entry) else {
+            continue;
+        };
+        if materialized[candidate_index] {
             continue;
         }
         let mut slots: [Option<TrackedValue>; 4] = [None, None, None, None];
@@ -1157,6 +1517,7 @@ pub(super) fn compute_entry_argument_seeds(
             let mut merged: Option<BTreeSet<u32>> = None;
             let mut sound = true;
             for proof in &proofs {
+                // bounded-n: at most 4 argument registers ($a0..$a3).
                 let Some(reg_proof) = proof.registers.iter().find(|p| p.register == register)
                 else {
                     sound = false;
@@ -1244,17 +1605,27 @@ pub(super) fn resolve_value_sets_from_roots_observing(
     )>,
     entry_seeds: &EntryArgumentSeeds,
 ) -> Vec<IndirectResolution> {
-    let blocks: BTreeMap<u32, &BasicBlock> = cfg
+    // Index CFG blocks by dense slot so worklist lookups, incoming states, and
+    // visit counts use O(1) Vec indexing instead of repeated BTreeMap lookups.
+    let mut sorted_blocks: Vec<(u32, usize)> = cfg
         .blocks
         .iter()
-        .map(|block| (block.start_va, block))
+        .enumerate()
+        .map(|(index, block)| (block.start_va, index))
         .collect();
-    let mut incoming: BTreeMap<u32, AnalysisState> = BTreeMap::new();
+    sorted_blocks.sort_unstable_by_key(|&(start_va, _)| start_va);
+    let lookup_block = |va: u32| -> Option<usize> {
+        sorted_blocks
+            .binary_search_by_key(&va, |&(start_va, _)| start_va)
+            .ok()
+            .map(|pos| sorted_blocks[pos].1)
+    };
+    let mut incoming: Vec<Option<AnalysisState>> = vec![None; cfg.blocks.len()];
     let mut worklist = VecDeque::new();
     for &root in analysis_roots {
-        if !blocks.contains_key(&root) {
+        let Some(root_idx) = lookup_block(root) else {
             continue;
-        }
+        };
         let mut root_state = AnalysisState::at_root(root);
         // Interprocedural admission happened in compute_entry_argument_seeds;
         // an absent entry leaves every argument register Unknown, identical
@@ -1266,55 +1637,68 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                 }
             }
         }
-        let next = incoming
-            .get(&root)
-            .map_or_else(|| root_state.clone(), |state| state.join(&root_state));
-        if incoming.get(&root) != Some(&next) {
-            incoming.insert(root, next);
-            worklist.push_back(root);
+        let changed = match &mut incoming[root_idx] {
+            Some(existing) => existing.join_in_place(&root_state),
+            slot @ None => {
+                *slot = Some(root_state);
+                true
+            }
+        };
+        if changed {
+            worklist.push_back(root_idx);
         }
     }
 
     let mut resolutions: BTreeMap<u32, IndirectResolution> = BTreeMap::new();
-    let mut visits: BTreeMap<u32, usize> = BTreeMap::new();
-    while let Some(start) = worklist.pop_front() {
-        let Some(block) = blocks.get(&start) else {
+    let mut visits: Vec<usize> = vec![0; cfg.blocks.len()];
+    let mut words: Vec<(u32, u32)> = Vec::new();
+    while let Some(block_idx) = worklist.pop_front() {
+        let block = &cfg.blocks[block_idx];
+        let Some(mut state) = incoming[block_idx].clone() else {
             continue;
         };
-        let Some(mut state) = incoming.get(&start).cloned() else {
-            continue;
-        };
-        let words = read_block_words(block, bank_bytes, va_start);
-        let visit = visits.entry(start).or_default();
-        *visit += 1;
+        words.clear();
+        {
+            let mut pc = block.start_va;
+            while pc < block.end_va {
+                let Some(offset) = pc.checked_sub(va_start).map(|offset| offset as usize) else {
+                    break;
+                };
+                let Some(bytes) = bank_bytes.get(offset..offset.saturating_add(4)) else {
+                    break;
+                };
+                words.push((pc, u32::from_be_bytes(bytes.try_into().unwrap())));
+                pc = pc.wrapping_add(4);
+            }
+        }
+        visits[block_idx] += 1;
         let mut widened_visit = false;
-        if *visit > MAX_BLOCK_REVISITS {
+        if visits[block_idx] > MAX_BLOCK_REVISITS {
             let mut widened = state.widened_preserving_tlb();
             if words.iter().any(|(_, word)| {
-                matches!(
-                    decode(*word),
-                    Instruction::Mtc0 {
-                        cop0d: 0 | 2 | 3 | 5 | 10,
-                        ..
-                    } | Instruction::Dmtc0 {
-                        cop0d: 0 | 2 | 3 | 5 | 10,
-                        ..
-                    } | Instruction::Tlbwi
-                        | Instruction::Tlbwr
-                        | Instruction::Tlbp
-                        | Instruction::Tlbr
-                )
+                *word >> 26 == 0x10
+                    && matches!(
+                        decode(*word),
+                        Instruction::Mtc0 {
+                            cop0d: 0 | 2 | 3 | 5 | 10,
+                            ..
+                        } | Instruction::Dmtc0 {
+                            cop0d: 0 | 2 | 3 | 5 | 10,
+                            ..
+                        } | Instruction::Tlbwi
+                            | Instruction::Tlbwr
+                            | Instruction::Tlbp
+                            | Instruction::Tlbr
+                    )
             }) {
-                widened.staged_tlb = std::array::from_fn(|_| TrackedValue::unknown());
+                widened.staged_tlb = None;
                 widened.proven_tlb_entries.clear();
-                widened
-                    .tlb_blockers
-                    .insert(TlbTransferBlockerV1::RevisitWidened);
+                widened.tlb_blocker_flags |= TLB_BLOCKER_REVISIT_WIDENED;
             }
             if state == widened {
                 continue;
             }
-            incoming.insert(start, widened.clone());
+            incoming[block_idx] = Some(widened.clone());
             state = widened;
             widened_visit = true;
         }
@@ -1322,8 +1706,15 @@ pub(super) fn resolve_value_sets_from_roots_observing(
         let delay_pc = block.end_va.checked_sub(4);
         let mut before_delay = None;
         let mut pending_tlb_transfer = None;
+        // Only `Branch`/`BranchLikely` terminators consult `before_delay` (the
+        // threaded branch bound and the likely-annulment rewrite); every other
+        // terminator shape would clone the state for nothing.
+        let reads_pre_delay = matches!(
+            block.terminator,
+            BlockTerminator::Branch { .. } | BlockTerminator::BranchLikely { .. }
+        );
         for &(pc, word) in &words {
-            if Some(pc) == delay_pc {
+            if reads_pre_delay && Some(pc) == delay_pc {
                 before_delay = Some(state.clone());
             }
             if Some(pc) == transfer_pc {
@@ -1370,10 +1761,13 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                         });
                 }
             }
-            if matches!(
-                decode(word),
-                Instruction::Mtc0 { cop0d: 12, .. } | Instruction::Dmtc0 { cop0d: 12, .. }
-            ) {
+            if status_writes.is_some()
+                && word >> 26 == 0x10
+                && matches!(
+                    decode(word),
+                    Instruction::Mtc0 { cop0d: 12, .. } | Instruction::Dmtc0 { cop0d: 12, .. }
+                )
+            {
                 if let Some(status_writes) = status_writes.as_deref_mut() {
                     let source_register = ((word >> 16) & 0x1f) as usize;
                     let value = &state.registers[source_register];
@@ -1396,11 +1790,17 @@ pub(super) fn resolve_value_sets_from_roots_observing(
         if let (Some(candidate), Some(tlb_transfers)) =
             (pending_tlb_transfer, tlb_transfers.as_deref_mut())
         {
-            let entry_hi = &state.staged_tlb[4];
-            let mut blockers = state.tlb_blockers.clone();
+            let unknown_entry = TrackedValue::unknown();
+            let entry_hi = state
+                .staged_tlb
+                .as_deref()
+                .map_or(&unknown_entry, |slots| &slots[4]);
+            let mut blockers = state.materialize_tlb_blockers();
             let entry_hi_at_transfer = entry_hi.concrete_values().and_then(|values| {
-                (values.len() == 1 && !entry_hi.from_static_memory)
-                    .then(|| u64::from(*values.iter().next().unwrap()))
+                values
+                    .single()
+                    .filter(|_| !entry_hi.from_static_memory)
+                    .map(|value| u64::from(*value))
             });
             if entry_hi_at_transfer.is_none() {
                 if entry_hi.from_static_memory {
@@ -1465,48 +1865,57 @@ pub(super) fn resolve_value_sets_from_roots_observing(
             state.clobber_callers();
         }
         for successor in block_successors(block) {
-            if !blocks.contains_key(&successor) {
+            let Some(succ_idx) = lookup_block(successor) else {
                 continue;
-            }
-            let mut outgoing = state.clone();
-            if let Some((valid_successor, register, upper)) = bound {
-                if successor == valid_successor {
-                    // The branch condition is decided before its delay slot.
-                    // Refine on the selected edge first, then execute the slot
-                    // so a compiler-scheduled `sll index,2` inherits the
-                    // proven finite set instead of remaining open.
-                    if let (Some(mut refined), Some(&(delay_pc, delay_word))) =
-                        (before_delay.clone(), words.last())
-                    {
-                        refined.refine_unsigned_upper_bound(register, upper);
-                        execute_instruction(
-                            &mut refined,
-                            delay_pc,
-                            delay_word,
-                            bank_bytes,
-                            va_start,
-                        );
-                        outgoing = refined;
-                    } else {
-                        outgoing.refine_unsigned_upper_bound(register, upper);
-                    }
-                }
-            }
-            if matches!(
+            };
+            // The state this edge contributes. A not-taken likely branch
+            // annuls its delay slot, so the pre-delay register file is the
+            // outgoing state; a guarded edge refines its proven bound; any
+            // other edge simply carries the block-final `state`, borrowed
+            // rather than cloned when neither applies.
+            let annuls_delay_slot = matches!(
                 block.terminator,
                 BlockTerminator::BranchLikely { fallthrough, .. } if successor == fallthrough
-            ) {
-                // A not-taken likely branch annuls its delay slot.
-                if let Some(pre_delay) = &before_delay {
-                    outgoing = pre_delay.clone();
+            ) && before_delay.is_some();
+            let refined = if annuls_delay_slot {
+                before_delay.clone()
+            } else if let Some((_, register, upper)) =
+                bound.filter(|(valid_successor, _, _)| *valid_successor == successor)
+            {
+                // The branch condition is decided before its delay slot.
+                // Refine on the selected edge first, then execute the slot
+                // so a compiler-scheduled `sll index,2` inherits the
+                // proven finite set instead of remaining open.
+                if let (Some(mut pre_delay), Some(&(delay_pc, delay_word))) =
+                    (before_delay.clone(), words.last())
+                {
+                    pre_delay.refine_unsigned_upper_bound(register, upper);
+                    execute_instruction(
+                        &mut pre_delay,
+                        delay_pc,
+                        delay_word,
+                        bank_bytes,
+                        va_start,
+                    );
+                    Some(pre_delay)
+                } else {
+                    let mut outgoing = state.clone();
+                    outgoing.refine_unsigned_upper_bound(register, upper);
+                    Some(outgoing)
                 }
-            }
-            let next = incoming
-                .get(&successor)
-                .map_or_else(|| outgoing.clone(), |current| current.join(&outgoing));
-            if incoming.get(&successor) != Some(&next) {
-                incoming.insert(successor, next);
-                worklist.push_back(successor);
+            } else {
+                None
+            };
+            let outgoing: &AnalysisState = refined.as_ref().unwrap_or(&state);
+            let changed = match &mut incoming[succ_idx] {
+                Some(existing) => existing.join_in_place(outgoing),
+                slot @ None => {
+                    *slot = Some(outgoing.clone());
+                    true
+                }
+            };
+            if changed {
+                worklist.push_back(succ_idx);
             }
         }
     }
@@ -1528,4 +1937,173 @@ pub(super) fn concrete_values(value: &TrackedValue) -> Option<Vec<u32>> {
     value
         .concrete_values()
         .map(|values| values.iter().copied().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::MAX_VALUE_SET;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn set(values: impl IntoIterator<Item = u32>) -> SmallSortedSet<u32> {
+        SmallSortedSet::from_iter_unbounded(values)
+    }
+
+    #[test]
+    fn small_sorted_set_matches_btree_set_equality_and_ordering() {
+        let mut cases: Vec<Vec<u32>> = vec![
+            vec![],
+            vec![0],
+            vec![7],
+            vec![1, 2, 3],
+            vec![3, 1, 2],
+            vec![0, 255],
+            (0..64).collect(),
+            (0..256).collect(),
+        ];
+        // Deterministic pseudo-random subsets of 0..16 exercise the
+        // Empty/One/Many transitions and every union/intersect branch.
+        let mut seed = 0x9e37_79b9u32;
+        for _ in 0..64 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let mask = seed & 0xffff;
+            cases.push(
+                (0..16u32)
+                    .filter(|value| mask & (1 << *value) != 0)
+                    .collect(),
+            );
+        }
+        for left in &cases {
+            for right in &cases {
+                let left = set(left.clone());
+                let right = set(right.clone());
+                let left_set: BTreeSet<u32> = left.iter().copied().collect();
+                let right_set: BTreeSet<u32> = right.iter().copied().collect();
+                assert_eq!(left.as_slice(), left_set.iter().copied().collect::<Vec<_>>());
+                assert_eq!(left == right, left_set == right_set);
+                assert_eq!(left.cmp(&right), left_set.cmp(&right_set));
+                assert_eq!(
+                    left.union(&right).as_slice(),
+                    left_set.union(&right_set).copied().collect::<Vec<_>>(),
+                );
+                assert_eq!(
+                    left.intersect_sorted(&right).as_slice(),
+                    left_set
+                        .intersection(&right_set)
+                        .copied()
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn small_sorted_set_variant_transitions_and_accessors() {
+        assert!(matches!(set(Vec::new()), SmallSortedSet::Empty));
+        assert!(matches!(set([9u32]), SmallSortedSet::One(9)));
+        // Duplicates collapse before the variant is chosen.
+        assert!(matches!(set([9u32, 9]), SmallSortedSet::One(9)));
+        assert!(matches!(set([9u32, 9, 9]), SmallSortedSet::One(9)));
+        assert_eq!(set([2u32, 1, 2, 1]).as_slice(), &[1, 2]);
+        assert!(matches!(set([2u32, 1, 2, 1]), SmallSortedSet::Many(_)));
+        assert!(matches!(set([1u32, 3, 2]), SmallSortedSet::Many(_)));
+
+        let mut many = set([3u32, 1, 2]);
+        assert_eq!(many.as_slice(), &[1, 2, 3]);
+        many.extend([4u32, 2, 5]);
+        assert_eq!(many.as_slice(), &[1, 2, 3, 4, 5]);
+        assert_eq!(many.first(), Some(&1));
+        assert_eq!(many.single(), None);
+        many.clear();
+        assert!(matches!(many, SmallSortedSet::Empty));
+        assert!(many.is_empty());
+
+        let mut one = set([5u32]);
+        one.extend(Vec::<u32>::new());
+        assert_eq!(one, set([5u32]));
+        assert_eq!(set([5u32]).single(), Some(&5));
+        assert_eq!(SmallSortedSet::<u32>::Empty.single(), None);
+        assert_eq!(SmallSortedSet::<u32>::Empty.first(), None);
+        assert!(SmallSortedSet::<u32>::Empty.is_empty());
+        assert_eq!(SmallSortedSet::<u32>::One(4).len(), 1);
+        assert_eq!(
+            SmallSortedSet::<u32>::Many(Arc::from(vec![1u32, 2])).len(),
+            2
+        );
+        assert_eq!(SmallSortedSet::from_one(6u32), set([6u32]));
+    }
+
+    #[test]
+    fn union_bounded_respects_the_max_value_set_boundary_exactly() {
+        let left = SmallSortedSet::from_iter_bounded(0..128u32, MAX_VALUE_SET).unwrap();
+        let disjoint = SmallSortedSet::from_iter_bounded(128..256u32, MAX_VALUE_SET).unwrap();
+        let union = left.union_bounded(&disjoint, MAX_VALUE_SET).unwrap();
+        assert_eq!(union.len(), MAX_VALUE_SET);
+        assert_eq!(union.as_slice().first(), Some(&0));
+        assert_eq!(union.as_slice().last(), Some(&255));
+
+        // One element past the boundary overflows to `None`.
+        let overlapping =
+            SmallSortedSet::from_iter_bounded(128..=256u32, MAX_VALUE_SET).unwrap();
+        assert!(left.union_bounded(&overlapping, MAX_VALUE_SET).is_none());
+
+        // Construction itself is bounded.
+        assert!(
+            SmallSortedSet::from_iter_bounded(0..=MAX_VALUE_SET as u32, MAX_VALUE_SET).is_none()
+        );
+        assert!(
+            SmallSortedSet::from_iter_bounded(0..MAX_VALUE_SET as u32, MAX_VALUE_SET).is_some()
+        );
+    }
+
+    #[test]
+    fn union_fast_paths_match_btree_set_union() {
+        let empty = set(Vec::new());
+        let one = set([4u32]);
+        let many = set([1u32, 5]);
+        assert_eq!(empty.union(&one), one);
+        assert_eq!(one.union(&empty), one);
+        assert_eq!(one.union(&one), one);
+        assert_eq!(many.union(&many), many);
+        assert_eq!(empty.union(&empty), empty);
+        assert_eq!(one.union(&many).as_slice(), &[1, 4, 5]);
+        assert_eq!(many.union(&one).as_slice(), &[1, 4, 5]);
+    }
+
+    #[test]
+    fn tracked_value_join_is_idempotent_and_preserves_unknown_reset() {
+        let constant = TrackedValue::constant(0x8000_0400);
+        assert!(matches!(
+            constant.value,
+            AbstractValue::Concrete(SmallSortedSet::One(_))
+        ));
+        assert_eq!(constant.join(&constant), constant);
+
+        let concrete = TrackedValue::concrete([1u32, 2, 3]);
+        assert_eq!(concrete.join(&concrete), concrete);
+
+        let stack = TrackedValue::stack(0x8000_0000, -8);
+        assert!(matches!(
+            stack.value,
+            AbstractValue::Stack {
+                offsets: SmallSortedSet::One(_),
+                ..
+            }
+        ));
+        assert_eq!(stack.join(&stack), stack);
+
+        // A join overflowing MAX_VALUE_SET still degrades to Unknown.
+        let left = TrackedValue::concrete((0..128u32).collect::<Vec<_>>());
+        let right = TrackedValue::concrete((128..=256u32).collect::<Vec<_>>());
+        assert_eq!(left.join(&right).value, AbstractValue::Unknown);
+
+        // An Unknown value carrying provenance flags must lose them on join:
+        // the flag reset applies exactly as before the fast-path clone.
+        let mut flagged = TrackedValue::unknown();
+        flagged.through_memory = true;
+        let joined = flagged.join(&flagged);
+        assert!(!joined.through_memory);
+        assert_eq!(joined, TrackedValue::unknown());
+    }
 }
