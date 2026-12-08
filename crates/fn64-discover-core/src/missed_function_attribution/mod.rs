@@ -920,8 +920,8 @@ impl ColdAttributionIndexBuilder {
             }
             for assessment in &bank.owner_proof.assessments {
                 let address = self.addr(assessment.entry())?;
-                let (state, mut blockers) = match assessment {
-                    OwnerAssessment::Proven { .. } => (OwnerStateV1::Proven, Vec::new()),
+                let (state, blockers) = match assessment {
+                    OwnerAssessment::Proven { .. } => (OwnerStateV1::Proven, BTreeSet::new()),
                     OwnerAssessment::Candidate { frontier } => (
                         OwnerStateV1::Candidate,
                         frontier
@@ -939,12 +939,10 @@ impl ColdAttributionIndexBuilder {
                             .collect(),
                     ),
                 };
-                blockers.sort_unstable();
-                blockers.dedup();
                 self.owners.insert(CompactOwner {
                     address,
                     state,
-                    blockers,
+                    blockers: blockers.into_iter().collect(),
                 });
             }
         }

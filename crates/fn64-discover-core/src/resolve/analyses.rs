@@ -793,10 +793,15 @@ pub(super) fn backslice_open_sites(
         if resolution.state != IndirectProofState::Open {
             continue;
         }
-        // Locate the block whose transfer word is this site.
-        let Some(block) = cfg.blocks.iter().find(|block| {
-            resolution.site_pc >= block.start_va && resolution.site_pc < block.end_va
-        }) else {
+        // Locate the block whose transfer word is this site. Blocks are
+        // sorted by unique start_va (canonicalize_blocks), so the largest
+        // start at or below the site is the only candidate that can contain
+        // it -- an O(log N) lookup instead of a linear rescan per site.
+        let Some((_, block)) = blocks
+            .range(..=resolution.site_pc)
+            .next_back()
+            .filter(|(_, block)| resolution.site_pc < block.end_va)
+        else {
             continue;
         };
         // The site must be the block's own indirect transfer word.

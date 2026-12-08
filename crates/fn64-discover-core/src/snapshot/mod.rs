@@ -1331,15 +1331,48 @@ fn integrate_semantic_callable_entry_facts(
     facts: &mut FactDb,
     entries: &BTreeSet<SemanticCallableEntry>,
 ) -> Result<(), SnapshotError> {
+    // Index the claims already in the database by their full identity so
+    // the reuse-or-insert decision is one lookup per entry instead of a
+    // rescan of every fact. `entries` is unique by (target, evidence), so
+    // no two iterations can produce the same claim and the index never
+    // needs updating after an insert.
+    let mut claim_indexes: BTreeMap<
+        (BankAddr, CandidateDetector, FunctionEntryEvidence, ProofState),
+        Vec<usize>,
+    > = BTreeMap::new();
+    for (index, fact) in facts.facts().iter().enumerate() {
+        if let Fact::FunctionEntryClaim {
+            target,
+            detector,
+            evidence,
+            proposed_state,
+        } = fact
+        {
+            claim_indexes
+                .entry((target.clone(), *detector, evidence.clone(), *proposed_state))
+                .or_default()
+                .push(index);
+        }
+    }
     for entry in entries {
+        let target = entry.target.clone();
+        let evidence = entry.evidence.clone();
         let claim = Fact::FunctionEntryClaim {
-            target: entry.target.clone(),
+            target: target.clone(),
             detector: CandidateDetector::SemanticCallableArgument,
-            evidence: entry.evidence.clone(),
+            evidence: evidence.clone(),
             proposed_state: ProofState::Proven,
         };
-        let fact_index = match facts.facts().iter().position(|fact| fact == &claim) {
-            Some(index) => index,
+        let fact_index = match claim_indexes.get(&(
+            target,
+            CandidateDetector::SemanticCallableArgument,
+            evidence,
+            ProofState::Proven,
+        )) {
+            // Buckets are built in ascending fact order and are never
+            // empty, so the first entry is exactly what the former
+            // `position` scan returned.
+            Some(indexes) => indexes[0],
             None => facts.insert(claim),
         };
         let subject = function_entry_subject(&entry.target);

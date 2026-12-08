@@ -61,6 +61,7 @@ CRATES = (
     "fn64-audio",
     "fn64-runtime",
     "fn64-cpu-runtime-codegen",
+    "fn64-discover-core",
 )
 
 FROM_FN_SENSITIVE_CRATES = frozenset(("fn64-render-wgpu", "fn64-audio"))

@@ -51,7 +51,8 @@
 use crate::cfg::{build_cfg_fenced, BasicBlock, BlockTerminator, Cfg, WordClass};
 use fn64_cpu_runtime::decoder::{decode, Instruction};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 
 const MAX_VALUE_SET: usize = 256;
 const COP0_STATUS_BEV: u32 = 1 << 22;
@@ -790,6 +791,16 @@ pub fn build_cfg_value_set_closed_with_claims(
 /// fences (see [`crate::cfg::build_cfg_fenced`]). Fenced VAs stop
 /// straight-line descent so embedded read-only data is never decoded as
 /// instructions; the fence is machine-checked evidence, not a guess.
+/// Canonical in-run digest of one fixed-point state. `DefaultHasher` has
+/// fixed keys and `BTreeMap` hashes its entries in sorted order, so equal
+/// states always produce equal digests; callers must still verify full
+/// equality on a hit because distinct states may collide.
+fn fixed_point_digest(state: &BTreeMap<u32, Vec<u32>>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    state.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub fn build_cfg_value_set_closed_with_claims_fenced(
     bank: &str,
     bank_bytes: &[u8],
@@ -802,6 +813,14 @@ pub fn build_cfg_value_set_closed_with_claims_fenced(
     let va_end = va_start.wrapping_add(bank_bytes.len() as u32);
     let mut exhaustive: BTreeMap<u32, Vec<u32>> = claimed.clone();
     let mut history = vec![exhaustive.clone()];
+    // Cycle detection is indexed by the canonical digest of each retained
+    // state; every digest hit is re-verified by full equality, so a
+    // collision can only cost one extra comparison -- it can never
+    // fabricate or hide a cycle.
+    let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
+    seen.entry(fixed_point_digest(&history[0]))
+        .or_default()
+        .push(0);
 
     loop {
         let root_vec: Vec<u32> = roots.iter().copied().collect();
@@ -831,7 +850,17 @@ pub fn build_cfg_value_set_closed_with_claims_fenced(
                 indirect: resolutions,
             };
         }
-        if let Some(cycle_start) = history.iter().position(|state| state == &next) {
+        let digest = fixed_point_digest(&next);
+        let mut cycle_start = None;
+        if let Some(indices) = seen.get(&digest) {
+            for &index in indices {
+                if history[index] == next {
+                    cycle_start = Some(index);
+                    break;
+                }
+            }
+        }
+        if let Some(cycle_start) = cycle_start {
             // Adding one exhaustive indirect edge can expose a path that
             // invalidates that same edge on the next analysis pass. NWXE's
             // fourth recovered overlay produced the concrete two-cycle
@@ -887,6 +916,7 @@ pub fn build_cfg_value_set_closed_with_claims_fenced(
             }
         }
         history.push(next.clone());
+        seen.entry(digest).or_default().push(history.len() - 1);
         exhaustive = next;
     }
 }

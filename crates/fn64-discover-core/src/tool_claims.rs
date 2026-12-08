@@ -243,9 +243,10 @@ pub fn freeze_tool_claims_v1<'a>(
                 if existing.source_sha256 != source_digest || existing.kind != candidate.kind {
                     return Err(ToolClaimIngestError::ClaimDigestCollision { claim: claim_id });
                 }
+                // Observations accumulate in ingest order; the canonical
+                // sorted/deduped form is applied once at final assembly
+                // instead of re-sorting after every append.
                 existing.observations.push(observation);
-                existing.observations.sort();
-                existing.observations.dedup();
             } else {
                 claims.insert(
                     claim_id,
@@ -266,7 +267,14 @@ pub fn freeze_tool_claims_v1<'a>(
         schema_version: TOOL_CLAIM_SET_SCHEMA_VERSION_V1,
         program_snapshot_sha256: snapshot_digest,
         sources: sources.into_values().collect(),
-        claims: claims.into_values().collect(),
+        claims: claims
+            .into_values()
+            .map(|mut claim| {
+                claim.observations.sort();
+                claim.observations.dedup();
+                claim
+            })
+            .collect(),
     };
     validate_tool_claim_set_v1(snapshot, &set)?;
     Ok(set)

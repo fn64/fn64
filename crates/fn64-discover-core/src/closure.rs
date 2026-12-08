@@ -919,18 +919,16 @@ pub fn dynamic_concrete_destination_audit_v1(
                         if destination_va < *start_va || destination_va >= *end_va {
                             continue;
                         }
-                        let mut blocker_kinds = blockers
+                        let blocker_kinds = blockers
                             .iter()
                             .map(BlockProofBlocker::kind)
                             .map(str::to_owned)
-                            .collect::<Vec<_>>();
-                        blocker_kinds.sort_unstable();
-                        blocker_kinds.dedup();
+                            .collect::<BTreeSet<_>>();
                         block_proof.push(DynamicBlockProofV1 {
                             bank: bank.input.bank.clone(),
                             block_start_va: *start_va,
                             block_end_va: *end_va,
-                            blocker_kinds,
+                            blocker_kinds: blocker_kinds.into_iter().collect(),
                         });
 
                         let mut claimant_roots = bank
@@ -939,7 +937,7 @@ pub fn dynamic_concrete_destination_audit_v1(
                             .iter()
                             .filter(|owner| owner.block_starts.contains(start_va))
                             .map(|owner| owner.root_va)
-                            .collect::<Vec<_>>();
+                            .collect::<BTreeSet<_>>();
                         claimant_roots.extend(
                             bank.partition
                                 .ambiguous
@@ -947,13 +945,8 @@ pub fn dynamic_concrete_destination_audit_v1(
                                 .filter(|block| block.block_start == *start_va)
                                 .flat_map(|block| block.claimants.iter().copied()),
                         );
-                        claimant_roots.sort_unstable();
-                        claimant_roots.dedup();
                         for assessment in &bank.owner_proof.assessments {
-                            if claimant_roots
-                                .binary_search(&assessment.entry().pc)
-                                .is_err()
-                            {
+                            if !claimant_roots.contains(&assessment.entry().pc) {
                                 continue;
                             }
                             let (state, frontier) = match assessment {
@@ -965,19 +958,17 @@ pub fn dynamic_concrete_destination_audit_v1(
                                 }
                                 OwnerAssessment::Proven { .. } => continue,
                             };
-                            let mut blocker_kinds = frontier
+                            let blocker_kinds = frontier
                                 .blockers
                                 .iter()
                                 .map(OwnerBlockerKind::from)
-                                .collect::<Vec<_>>();
-                            blocker_kinds.sort_unstable();
-                            blocker_kinds.dedup();
+                                .collect::<BTreeSet<_>>();
                             owner_proof.push(DynamicOwnerProofV1 {
                                 bank: bank.input.bank.clone(),
                                 entry_va: frontier.entry.pc,
                                 state,
                                 proposed_va_end: frontier.proposed_va_end,
-                                blocker_kinds,
+                                blocker_kinds: blocker_kinds.into_iter().collect(),
                             });
                         }
                     }

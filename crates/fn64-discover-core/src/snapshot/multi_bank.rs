@@ -519,21 +519,39 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
     // semantic authority until a typed activation-compatibility capability
     // selects the generation.
     let mut cross_call_count = 0;
+    // Index catalog capabilities by exact edge identity (plus the ROM digest
+    // they were bound to) so each ambiguous target resolves through one
+    // lookup instead of a rescan of the whole capability list. Buckets keep
+    // catalog order and the first capability whose selected target resolves
+    // wins -- exactly what the former find_map produced.
+    let capabilities_by_edge: BTreeMap<
+        (&str, u32, ExactTransferKindV1, u32),
+        Vec<&CatalogBoundExactTransferV1>,
+    > = capabilities
+        .iter()
+        .filter(|capability| capability.normalized_rom_sha256() == rom.sha256)
+        .fold(BTreeMap::new(), |mut index, capability| {
+            index
+                .entry(capability.exact_edge())
+                .or_default()
+                .push(capability);
+            index
+        });
     loop {
         let mut newly_reachable = BTreeMap::<String, BTreeSet<u32>>::new();
         let mut newly_semantic = BTreeMap::<String, BTreeSet<u32>>::new();
         for source in &prepared {
-            let mut authority_transfers = authority_reachable_direct_calls(source)
-                .into_iter()
-                .map(|(source_pc, target_pc)| {
+            let mut authority_transfers = BTreeSet::new();
+            authority_transfers.extend(authority_reachable_direct_calls(source).into_iter().map(
+                |(source_pc, target_pc)| {
                     (
                         source_pc,
                         target_pc,
                         ExactTransferKindV1::Call,
                         Some(CrossBankAuthoritativeCallKind::Direct),
                     )
-                })
-                .collect::<Vec<_>>();
+                },
+            ));
             authority_transfers.extend(authority_reachable_direct_jumps(source).into_iter().map(
                 |(source_pc, target_pc)| (source_pc, target_pc, ExactTransferKindV1::Jump, None),
             ));
@@ -558,8 +576,6 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
                     )
                 }));
             }
-            authority_transfers.sort_unstable();
-            authority_transfers.dedup();
             for (source_pc, target_pc, transfer_kind, call_kind) in authority_transfers {
                 if !target_pc.is_multiple_of(4)
                     || (source.va_start <= target_pc && target_pc < source.va_end)
@@ -571,22 +587,25 @@ pub(super) fn compose_materialized_banks_catalog_bound_with_limits(
                 let target_index = match target_indices.as_slice() {
                     [target_index] => Some(*target_index),
                     [] => None,
-                    _ => capabilities.iter().find_map(|capability| {
-                        let (cap_source_bank, cap_source_pc, cap_kind, cap_target_pc) =
-                            capability.exact_edge();
-                        (capability.normalized_rom_sha256() == rom.sha256
-                            && cap_source_bank == source.bank
-                            && cap_source_pc == source_pc
-                            && cap_kind == transfer_kind
-                            && cap_target_pc == target_pc)
-                            .then(|| capability.selected_target().0)
-                            .and_then(|target_bank| {
-                                target_indices
+                    _ => {
+                        let mut selected = None;
+                        if let Some(candidates) = capabilities_by_edge
+                            .get(&(source.bank.as_str(), source_pc, transfer_kind, target_pc))
+                        {
+                            for capability in candidates {
+                                let target_bank = capability.selected_target().0;
+                                if let Some(index) = target_indices
                                     .iter()
                                     .copied()
                                     .find(|index| prepared[*index].bank == target_bank)
-                            })
-                    }),
+                                {
+                                    selected = Some(index);
+                                    break;
+                                }
+                            }
+                        }
+                        selected
+                    }
                 };
                 let Some(target_index) = target_index else {
                     continue;

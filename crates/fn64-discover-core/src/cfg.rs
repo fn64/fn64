@@ -1005,13 +1005,13 @@ fn extract_plain_delay_entry_aliases(
     let mut aliases = Vec::new();
     let mut unsupported = Vec::new();
     let mut by_start: BTreeMap<u32, BasicBlock> = BTreeMap::new();
-    let mut control_by_end: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut control_by_end: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     for block in blocks.drain(..) {
         if is_delay_slot_control_terminator(&block.terminator) {
             control_by_end
                 .entry(block.end_va)
                 .or_default()
-                .push(block.start_va);
+                .insert(block.start_va);
         }
         let replaced = by_start.insert(block.start_va, block);
         debug_assert!(
@@ -1052,9 +1052,7 @@ fn extract_plain_delay_entry_aliases(
         let was_control = is_delay_slot_control_terminator(&block.terminator);
         if was_control {
             if let Some(starts) = control_by_end.get_mut(&block.end_va) {
-                if let Some(pos) = starts.iter().position(|&start| start == entry_va) {
-                    starts.swap_remove(pos);
-                }
+                starts.remove(&entry_va);
             }
         }
         if !by_start.contains_key(&continuation_va) && block.end_va > continuation_va {
@@ -1063,7 +1061,7 @@ fn extract_plain_delay_entry_aliases(
                 control_by_end
                     .entry(block.end_va)
                     .or_default()
-                    .push(continuation_va);
+                    .insert(continuation_va);
             }
             by_start.insert(continuation_va, block);
         }

@@ -60,6 +60,13 @@ else
     fail "$(tail -1 /tmp/fn64-review-hotpath.txt)"
 fi
 
+echo "== per-ROM perf + sync + audio gate (self-test)"
+if python3 scripts/check-rom-perf.py --self-test > /tmp/fn64-review-romperf.txt 2>&1; then
+    pass "$(tail -1 /tmp/fn64-review-romperf.txt)"
+else
+    fail "$(tail -1 /tmp/fn64-review-romperf.txt)"
+fi
+
 echo "== fn64-discover-core + fn64-discover tests"
 # nextest colorizes its summary, so strip escapes before matching -- the
 # regex silently missed every line otherwise and reported a phantom failure.

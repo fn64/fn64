@@ -81,10 +81,6 @@ pub fn external_aot_bank_id(normalized_rom_sha256: &str, capture: &ExecutableIma
     u64::from_be_bytes(digest[..8].try_into().unwrap())
 }
 
-fn overlaps(left_start: u32, left_end: u32, right_start: u32, right_end: u32) -> bool {
-    left_start < right_end && right_start < left_end
-}
-
 /// Validate and deterministically order external executable images for AOT.
 ///
 /// `immutable_ranges` must name every ROM-backed code bank installed beside
@@ -223,16 +219,25 @@ pub fn build_external_aot_catalog(
                 .unwrap_or(0),
         });
     }
+    // Index immutable ranges by va_start (sorted once) so each image's
+    // overlap candidates are a prefix of that order; the reported range is
+    // still the first one in catalog order, exactly as a linear find saw it.
+    let mut ranges_by_start: Vec<(u32, u32, usize)> = immutable_ranges
+        .iter()
+        .enumerate()
+        .map(|(index, range)| (range.va_start, range.va_end, index))
+        .collect();
+    ranges_by_start.sort_unstable();
     for image in &images {
         let image_end = image.capture.va_start + image.capture.byte_len;
-        if let Some(range) = immutable_ranges.iter().find(|range| {
-            overlaps(
-                image.capture.va_start,
-                image_end,
-                range.va_start,
-                range.va_end,
-            )
-        }) {
+        let candidate_end =
+            ranges_by_start.partition_point(|(start, _, _)| *start < image_end);
+        if let Some(&(_, _, index)) = ranges_by_start[..candidate_end]
+            .iter()
+            .filter(|(_, end, _)| *end > image.capture.va_start)
+            .min_by_key(|&(_, _, index)| index)
+        {
+            let range = &immutable_ranges[index];
             return Err(ExternalAotCatalogError::OverlapsImmutableRange {
                 image_id: image.capture.image_id.clone(),
                 generation: image.capture.generation,

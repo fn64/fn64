@@ -419,10 +419,8 @@ pub fn prepare_snapshot_banks_with_limits(
                 actual: bytes.len(),
             });
         }
-        let traversal_seeds = traversal_seeds(facts, &bank, va_start, va_end);
-        if let Some(pc) = traversal_seeds.iter().copied().find(|pc| pc % 4 != 0) {
-            return Err(PrepareSnapshotBanksError::UnalignedTraversalSeed { bank, pc });
-        }
+        let traversal_seeds = traversal_seeds(facts, &bank, va_start, va_end)
+            .map_err(|pc| PrepareSnapshotBanksError::UnalignedTraversalSeed { bank: bank.clone(), pc })?;
         prepared.push(PreparedSnapshotBank {
             bank,
             backing,
@@ -436,7 +434,16 @@ pub fn prepare_snapshot_banks_with_limits(
     Ok(PreparedSnapshotBanks { banks: prepared })
 }
 
-fn traversal_seeds(facts: &FactDb, bank: &str, va_start: u32, va_end: u32) -> Vec<u32> {
+/// Build one bank's traversal seeds. The alignment validation lives here so
+/// the seed list can never leave this constructor unvalidated: the returned
+/// `Err` is the first unaligned seed pc, in the same ascending order the
+/// former caller-side scan reported.
+fn traversal_seeds(
+    facts: &FactDb,
+    bank: &str,
+    va_start: u32,
+    va_end: u32,
+) -> Result<Vec<u32>, u32> {
     let mut roots: BTreeSet<u32> = facts.proven_function_entries(bank).into_iter().collect();
     roots.retain(|pc| *pc >= va_start && *pc < va_end);
     for fact in facts.facts() {
@@ -474,5 +481,9 @@ fn traversal_seeds(facts: &FactDb, bank: &str, va_start: u32, va_end: u32) -> Ve
         }
         roots.insert(target.pc);
     }
-    roots.into_iter().collect()
+    let seeds: Vec<u32> = roots.into_iter().collect();
+    if let Some(pc) = seeds.iter().copied().find(|pc| pc % 4 != 0) {
+        return Err(pc);
+    }
+    Ok(seeds)
 }

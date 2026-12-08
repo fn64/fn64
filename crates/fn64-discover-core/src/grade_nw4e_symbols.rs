@@ -158,10 +158,24 @@ pub fn grade_grind_collapse(
     let mut not_recovered = 0;
     let mut per_rung = Vec::new();
 
-    let empty: Vec<Owner> = Vec::new();
+    // First-owner-wins index per bank, keyed by root VA: `or_insert` keeps
+    // the earliest owner for a repeated root exactly as the former linear
+    // `find` did, so grading order and verdicts are unchanged.
+    let owners_by_root: BTreeMap<&Option<String>, BTreeMap<u32, &Owner>> = owners_by_bank
+        .iter()
+        .map(|(bank, owners)| {
+            let by_root = owners.iter().fold(BTreeMap::new(), |mut index, owner| {
+                index.entry(owner.root_va).or_insert(owner);
+                index
+            });
+            (bank, by_root)
+        })
+        .collect();
     for rung in rungs {
-        let owners = owners_by_bank.get(&rung.bank).unwrap_or(&empty);
-        match owners.iter().find(|o| o.root_va == rung.va_start) {
+        match owners_by_root
+            .get(&rung.bank)
+            .and_then(|by_root| by_root.get(&rung.va_start))
+        {
             Some(o) if o.extent_end == rung.va_end() => {
                 recovered += 1;
                 per_rung.push((rung.va_start, RungGrade::Recovered));
