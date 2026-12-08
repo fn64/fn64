@@ -1099,6 +1099,14 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     // early return / `fn64-render-reference/src/raster/draw.rs:460`).
                     continue;
                 };
+                let texrect_accesses = match resource_plan
+                    .bind_texrect_footprint(command_index)
+                    .map_err(PushDecodedRawDpcError::FillAccessSpan)?
+                {
+                    Some(crate::PrimitiveClip::Visible(accesses)) => Some(accesses),
+                    Some(crate::PrimitiveClip::Empty) => Some(&[][..]),
+                    None => None,
+                };
                 // `texture_rectangle_vertices` returns exactly six vertices
                 // forming two triangles, RT64's own two-triangle push order
                 // for one rectangle (`texture_rectangle.rs`'s module doc:
@@ -1137,9 +1145,6 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 // position by position. The slice is the decoder's own,
                 // never re-derived here -- the same contract
                 // `push_fill_rectangle`'s doc states.
-                let texrect_accesses = resource_plan
-                    .bind_texture_rectangle(command_index)
-                    .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
                 // The span is read off the writer's own access list
                 // *before* this command's accesses are appended, exactly as
                 // `push_fill_rectangle`'s caller does: `first_access_index`
@@ -1149,22 +1154,16 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 // re-derived from the rectangle's geometry, which would be
                 // the second independent derivation `finish`'s
                 // access-for-access check exists to catch.
-                //
-                // An empty slice means this texrect declared no destination
-                // write (no staged `SetColorImage`, unsupported format, or
-                // fractional/reversed rectangle -- see
-                // `plan_texture_rectangle`). That is `None`, not a
-                // zero-count span: "declared nothing" and "declared zero
-                // accesses" must not be the same value.
-                let texrect_span = if texrect_accesses.is_empty() {
-                    None
-                } else {
-                    Some(fn64_render::TriangleAccessSpan {
+                // A zero-count span lets execution retire a load-free empty draw.
+                let texrect_span =
+                    texrect_accesses.map(|accesses| fn64_render::TriangleAccessSpan {
                         first_access_index: writer.access_count(),
-                        access_count: texrect_accesses.len() as u32,
-                    })
-                };
-                writer.push_texture_rectangle_accesses(texrect_accesses, location);
+                        access_count: accesses.len() as u32,
+                    });
+                writer.push_texture_rectangle_accesses(
+                    texrect_accesses.unwrap_or_default(),
+                    location,
+                );
                 // Both halves carry the identical span: it describes the
                 // originating wire command, not either half's share. A
                 // consumer must attribute it once per command.

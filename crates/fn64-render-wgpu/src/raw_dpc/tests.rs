@@ -3322,7 +3322,7 @@ fn set_scissor_words(prefix: u8, mode: u32, ulx: u32, uly: u32, lrx: u32, lry: u
 /// declared-but-unpainted row publishes a real digest of whatever the
 /// buffer held and carries it into guest RDRAM.
 ///
-/// Pinned on `clip_fill_rows_to_scissor` directly rather than through a
+/// Pinned on `clip_rectangle_to_scissor` directly rather than through a
 /// decoded packet: `plan_fill` is reached by two decode passes and the
 /// retained plan is not the one a journal probe reports, so a
 /// packet-level fixture asserts the wrong pass. This is the function
@@ -3339,7 +3339,7 @@ fn a_scissored_fill_declares_only_the_rows_that_survive_the_clip() {
     // Rows 0..=1 requested; scissor `lry = 4` admits `ceil(4/4) = 1`
     // row, so only row 0 survives. Full width either way.
     assert_eq!(
-        clip_fill_rows_to_scissor(
+        clip_rectangle_to_scissor(
             rect(0, 0, 3, 1),
             Some(crate::targets::RdpScissorRect::from_wire_quarter_pixels(
                 0, 0, 0, 16, 4
@@ -3352,7 +3352,7 @@ fn a_scissored_fill_declares_only_the_rows_that_survive_the_clip() {
     // absent in X still narrows the rectangle, so one combined case
     // would pass with either axis broken.
     assert_eq!(
-        clip_fill_rows_to_scissor(
+        clip_rectangle_to_scissor(
             rect(0, 0, 3, 1),
             Some(crate::targets::RdpScissorRect::from_wire_quarter_pixels(
                 0, 0, 0, 8, 16
@@ -3363,7 +3363,7 @@ fn a_scissored_fill_declares_only_the_rows_that_survive_the_clip() {
     );
     // Low edges, which a backend clamping only lrx/lry would miss.
     assert_eq!(
-        clip_fill_rows_to_scissor(
+        clip_rectangle_to_scissor(
             rect(0, 0, 3, 3),
             Some(crate::targets::RdpScissorRect::from_wire_quarter_pixels(
                 0, 4, 8, 16, 16
@@ -3375,7 +3375,7 @@ fn a_scissored_fill_declares_only_the_rows_that_survive_the_clip() {
     // Nothing survives: the rectangle sits entirely right of the
     // scissor, which must be `None` rather than a silently empty rect.
     assert_eq!(
-        clip_fill_rows_to_scissor(
+        clip_rectangle_to_scissor(
             rect(2, 0, 3, 1),
             Some(crate::targets::RdpScissorRect::from_wire_quarter_pixels(
                 0, 0, 0, 4, 16
@@ -3387,7 +3387,7 @@ fn a_scissored_fill_declares_only_the_rows_that_survive_the_clip() {
     // No scissor staged: the rectangle passes through untouched, so an
     // unscissored stream declares exactly what it always did.
     assert_eq!(
-        clip_fill_rows_to_scissor(rect(0, 0, 3, 1), None),
+        clip_rectangle_to_scissor(rect(0, 0, 3, 1), None),
         Some(rect(0, 0, 3, 1)),
         "absent scissor is not an empty scissor"
     );

@@ -1254,6 +1254,14 @@ and splits the six returned vertices into two three-vertex
 the same `Copy` `RectViewportPixels` value on both halves, since RT64
 computes `viewportRect` once per draw call, not once per triangle.
 
+The raw-DPC journal intersects an admitted texrect's pixel viewport with the
+staged `SetScissor`, the color-image width, and the configured positive target
+height. The scissor uses the same quarter-pixel ceiling as the CPU texrect
+rasterizer. Both triangle halves retain the original viewport so clipping
+preserves the texture-coordinate origin. A proven-empty intersection completes
+with zero accesses and skips rasterization. A configured zero-height color
+target still reaches the `ZeroExtent` refusal.
+
 Source: the permitted MIT RT64 Rust-port source pinned at commit
 `5473732a822a4423b5696e7cb18fecc425a59875` (`docs/rt64/RT64-PORT-AUTHORITY.md`).
 Wire-field layout comes from `src/gbi/rt64_gbi_rdp.cpp`'s `texrectLLE`/

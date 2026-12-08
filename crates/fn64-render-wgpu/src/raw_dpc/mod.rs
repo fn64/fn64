@@ -329,7 +329,8 @@ pub struct RawDpcResourcePlan {
 /// `count` is `1` for a full-image-width fill and the rectangle's pixel
 /// height otherwise -- a partial-width rectangle's rows occupy disjoint,
 /// width-strided RDRAM ranges, so collapsing them would declare untouched
-/// inter-row bytes as written.
+/// inter-row bytes as written. A zero count records a texrect whose clipped
+/// footprint is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FillAccessSpan {
     command_index: u32,
@@ -499,23 +500,32 @@ impl RawDpcResourcePlan {
     /// a span that no longer describes render-target writes is a loud
     /// rejection rather than a slice handed on unchecked.
     ///
-    /// Differs from the fill binder in exactly one way, deliberately: a
-    /// texrect with **no** recorded span is `Ok(&[])`, not
-    /// `FillNotDeclared`. A texrect legitimately declares no write when its
-    /// destination is not provable at decode time (see
-    /// `plan_texture_rectangle`'s contract), whereas an admitted fill that
-    /// declared none is a decoder bug.
+    /// Both an unplanned footprint and a proven empty intersection return
+    /// `Ok(&[])`. The production texrect adapter uses the bound footprint
+    /// to distinguish those cases.
     pub fn bind_texture_rectangle(
         &self,
         command_index: u32,
     ) -> Result<&[ResourceAccess], FillAccessSpanError> {
+        Ok(match self.bind_texrect_footprint(command_index)? {
+            Some(crate::PrimitiveClip::Visible(accesses)) => accesses,
+            Some(crate::PrimitiveClip::Empty) | None => &[],
+        })
+    }
+
+    /// `None` means no footprint could be planned. `PrimitiveClip::Empty`
+    /// records a proven zero-pixel draw so the adapter can keep its zero-count span.
+    fn bind_texrect_footprint(
+        &self,
+        command_index: u32,
+    ) -> Result<Option<crate::PrimitiveClip<&[ResourceAccess]>>, FillAccessSpanError> {
         let Some(span) = self
             .fill_spans
             .iter()
             .copied()
             .find(|span| span.command_index == command_index)
         else {
-            return Ok(&[]);
+            return Ok(None);
         };
         let start = usize::try_from(span.first_access_index)
             .map_err(|_| FillAccessSpanError::AccessSliceOutOfBounds { command_index })?;
@@ -527,7 +537,7 @@ impl RawDpcResourcePlan {
             .get(start..end)
             .ok_or(FillAccessSpanError::AccessSliceOutOfBounds { command_index })?;
         if accesses.is_empty() {
-            return Err(FillAccessSpanError::AccessSliceOutOfBounds { command_index });
+            return Ok(Some(crate::PrimitiveClip::Empty));
         }
         let exact = accesses.iter().all(|access| {
             access.mode() == AccessMode::Write
@@ -543,7 +553,7 @@ impl RawDpcResourcePlan {
         if !exact {
             return Err(FillAccessSpanError::AccessDescriptorsDiffer { command_index });
         }
-        Ok(accesses)
+        Ok(Some(crate::PrimitiveClip::Visible(accesses)))
     }
 
     pub fn tmem_load_source_accesses(
@@ -1706,7 +1716,7 @@ fn plan_fill(
     // side. The clip below is then a no-op, so an unscissored stream
     // declares exactly what it declared before this change.
     let full_extent = RenderTargetRectangle { x0, y0, x1, y1 };
-    let Some(mut rectangle) = clip_fill_rows_to_scissor(full_extent, state.scissor()) else {
+    let Some(mut rectangle) = clip_rectangle_to_scissor(full_extent, state.scissor()) else {
         return Ok(());
     };
     // Match the framebuffer height bound in fn64-render-reference's raster/draw.rs.
@@ -1870,7 +1880,7 @@ pub struct FillSeedRead {
     access_index: Option<u32>,
 }
 
-/// Intersects one fill's whole-pixel destination rectangle with the staged
+/// Intersects a whole-pixel destination rectangle with the staged
 /// scissor, in the scissor's own quarter-pixel domain, returning `None` when
 /// nothing survives.
 ///
@@ -1880,9 +1890,7 @@ pub struct FillSeedRead {
 /// agreeing-looking copies of `div_ceil`. The `ceil(q / 4)` rule is fn64's
 /// own reading and is not independently confirmed against an allowed
 /// hardware reference.
-///
-/// `plan_fill` validates the image width and applies the configured height.
-fn clip_fill_rows_to_scissor(
+fn clip_rectangle_to_scissor(
     rectangle: RenderTargetRectangle,
     scissor: Option<crate::targets::RdpScissorRect>,
 ) -> Option<RenderTargetRectangle> {
@@ -1908,14 +1916,12 @@ fn clip_fill_rows_to_scissor(
 
 /// Declares the exact ordered `ColorFramebuffer` write accesses one admitted
 /// `TextureRectangle` covers, so the journal carries a write for the
-/// composition layer to order a texrect against -- the gap that previously
-/// made a texrect indistinguishable from a triangle (which declares no write
-/// at all) and forced `MixedFillAndTrianglePacket`.
+/// composition layer to order against other writes to the target.
 ///
 /// **Destination geometry only.** Nothing here reads TMEM, samples a texel,
 /// or claims what the rectangle's *content* will be. The access run is
-/// derived from the rasterized pixel extent and the staged `SetColorImage`
-/// exactly as `plan_fill`'s is, through the same [`plan_render_target_rows`].
+/// derived from the rasterized pixel extent clipped to the staged scissor and
+/// target bounds, then declared through [`plan_render_target_rows`].
 ///
 /// The extent is read off [`texture_rectangle::texture_rectangle_vertices`]
 /// -- this crate's ported RT64 `drawTexRect`/`drawRect` -- rather than
@@ -1924,34 +1930,9 @@ fn clip_fill_rows_to_scissor(
 /// derivation of the same rectangle is exactly the drift
 /// `ExactRawDpcPlanWriter::finish`'s access-for-access check exists to catch.
 ///
-/// # Declaring nothing is not a silent no-op
-///
-/// Several conditions below return without pushing an access. That is a
-/// declaration that this command writes *no* `ColorFramebuffer` range the
-/// journal can name -- not a suppressed error, and not a skipped draw. The
-/// command is still decoded, still admitted, and still rasters through the
-/// triangle path exactly as it did before this planner existed; only the
-/// journal entry is absent, which is precisely the pre-existing behavior for
-/// every texrect. The conditions:
-///
-/// - **No staged `SetColorImage`**, or one outside the RGBA16/RGBA32 subset
-///   `plan_fill` admits: there is no destination image, so there is no range
-///   to name. This crate's own `tmem_then_texrect_words` fixture is such a
-///   stream, and it decoded before this planner existed.
-/// - **No staged `OtherMode`**: `texture_rectangle_vertices` reads
-///   `cycle_type` to decide copy-mode mutation and UL rounding, so the
-///   geometry is undefined. The production adapter already refuses this case
-///   by name (`TextureRectangleBeforeAnyOtherMode`) -- refusing it a second
-///   time here, at a different layer and with a different error, would just
-///   move which message a reader sees.
-/// - **Fractional edges, a degenerate/empty extent, a negative origin, or a
-///   rectangle wider than the staged image**: the exact covered range is not
-///   provable here, and a clamped or rounded guess would declare bytes the
-///   RDP never covers.
-///
-/// A refusal that *must* be loud belongs at the executor, which knows it was
-/// asked to produce content and cannot -- not at the journal, which would be
-/// refusing streams that decode correctly today.
+/// A zero-count span marks a proven empty intersection. Missing or unsupported
+/// target state and fractional edges leave the footprint unplanned so the
+/// downstream admission and refusal paths still handle them.
 fn plan_texture_rectangle(
     location: RawDpcCommandLocation,
     command_index: u32,
@@ -1999,6 +1980,11 @@ fn plan_texture_rectangle(
     {
         return Ok(());
     }
+    let height = state.color_target_height().unwrap_or(u32::MAX);
+    if height == 0 {
+        // The executor reports ZeroExtent when it derives the color target key.
+        return Ok(());
+    }
     if [
         rectangle.ulx(),
         rectangle.uly(),
@@ -2018,36 +2004,49 @@ fn plan_texture_rectangle(
     // catch, and the copy-mode `lrx |= 3`/`lry |= 3` mutation and fill/copy UL
     // rounding live inside that function, not on the wire fields.
     //
-    // `None` is RT64's own `FixedRect::isEmpty()` early return (a reversed or
-    // zero-area rectangle draws nothing); it is a named refusal here rather
-    // than a silently-declared empty write run.
+    // The adapter also drops a reversed or zero-area wire rectangle when
+    // RT64's vertex setup returns None.
     let Some(vertices) = texture_rectangle::texture_rectangle_vertices(rectangle, cycle_type)
     else {
         return Ok(());
     };
     let viewport = vertices.viewport;
-    // `RectViewportPixels` is RT64's own `left`/`top`/`right`/`bottom` pixel
-    // extent, half-open at right/bottom, in signed pixels. A negative origin
-    // would be a scissored rectangle this slice does not clip, so it is
-    // refused by name rather than saturated to zero -- clamping would declare
-    // a write run for pixels the RDP never covers.
-    if viewport.left < 0 || viewport.top < 0 {
-        return Ok(());
-    }
-    if viewport.right <= viewport.left || viewport.bottom <= viewport.top {
+    // The viewport is half-open at right and bottom, in signed pixels.
+    if viewport.left < 0
+        || viewport.top < 0
+        || viewport.right <= viewport.left
+        || viewport.bottom <= viewport.top
+    {
         return Ok(());
     }
     let x0 = viewport.left as u32;
     let y0 = viewport.top as u32;
-    let x1 = viewport.right as u32 - 1;
-    let y1 = viewport.bottom as u32 - 1;
-    if x1 >= image.width() {
+    let limit_x = (viewport.right as u32).min(image.width());
+    let limit_y = (viewport.bottom as u32).min(height);
+    let rectangle = (x0 < limit_x && y0 < limit_y)
+        .then(|| RenderTargetRectangle {
+            x0,
+            y0,
+            x1: limit_x - 1,
+            y1: limit_y - 1,
+        })
+        .and_then(|rectangle| clip_rectangle_to_scissor(rectangle, state.scissor()));
+    let Some(rectangle) = rectangle else {
+        let first_access_index =
+            u32::try_from(planned.len()).map_err(|_| RawDpcDecodeError::ResourcePlanOverflow {
+                workload: location.workload,
+            })?;
+        fill_spans.push(FillAccessSpan {
+            command_index,
+            first_access_index,
+            count: 0,
+        });
         return Ok(());
-    }
+    };
     plan_render_target_rows(
         location,
         command_index,
-        RenderTargetRectangle { x0, y0, x1, y1 },
+        rectangle,
         image,
         layout,
         planned,

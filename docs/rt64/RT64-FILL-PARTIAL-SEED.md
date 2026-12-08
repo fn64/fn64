@@ -190,7 +190,7 @@ X/Y-asymmetry finding above:
 | unseeded partial fill zero-filled (guard deleted) | killed (1) |
 | empty-clip refusal replaced by a silent no-op | killed (1) |
 | seed never declared | killed (2) |
-| `clip_fill_rows_to_scissor` drops its row limit | killed (1) |
+| `clip_rectangle_to_scissor` drops its row limit | killed (1) |
 | **clip bypassed at its CALL SITE in `plan_fill`** | **SURVIVED** |
 
 Why two of these hid from the sweep is worth keeping, because both are the
@@ -205,7 +205,7 @@ fixture-coincidence trap in its exact documented form:
 
 ## The one survivor, stated plainly
 
-Bypassing `clip_fill_rows_to_scissor` at its **call site** in `plan_fill`
+Bypassing `clip_rectangle_to_scissor` at its **call site** in `plan_fill`
 survives the whole suite. Mutating the clip *function* is killed, so the
 function and its contract are covered; what is not covered is that
 `plan_fill` actually calls it.

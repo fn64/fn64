@@ -1249,6 +1249,7 @@ fn a_triangle_taller_than_its_target_does_not_declare_rows_past_the_targets_end(
 /// packets through BOTH `fn64_render_reference::ReferenceBackend` and
 /// `WgpuBackend` and asserts 100% byte-for-byte RDRAM parity across:
 /// - reversed/empty `TextureRectangle` (0-pixel hardware no-op),
+/// - texrects clipped by the target width, height, or scissor,
 /// - reversed `FillRectangle` (`x0 > x1` / `y0 > y1`),
 /// - fractional 10.2 `FillRectangle` edges,
 /// - fully scissored-away and partially scissored `FillRectangle`,
@@ -1294,7 +1295,11 @@ fn cross_backend_differential_primitive_boundary_matrix() {
         ]
     }
 
-    let run_both = |name: &str, words: &[u32], texture_bytes: &[u8], watch_addrs: &[u32]| {
+    let run_both = |name: &str,
+                    words: &[u32],
+                    texture_bytes: &[u8],
+                    watch_addrs: &[u32],
+                    texrect_ranges: Option<&[(u32, u32)]>| {
         // 1. Run on ReferenceBackend (native RDRAM word-swapped storage).
         let mut ref_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
         for (i, &w) in words.iter().enumerate() {
@@ -1335,6 +1340,7 @@ fn cross_backend_differential_primitive_boundary_matrix() {
         let planned = wgpu_backend
             .plan_raw_dpc(request)
             .unwrap_or_else(|e| panic!("[{name}] wgpu plan failed: {e}"));
+        let declared_color_bytes = planned.declared_color_write_bytes();
         let read_capture = DeferredGuestReadCapture::new(
             planned
                 .guest_read_plan()
@@ -1366,6 +1372,36 @@ fn cross_backend_differential_primitive_boundary_matrix() {
                 range
             })
             .collect();
+        if let Some(texrect_ranges) = texrect_ranges {
+            assert_eq!(
+                declared_color_bytes,
+                TARGET_BYTES as u64
+                    + texrect_ranges
+                        .iter()
+                        .map(|&(_, len)| u64::from(len))
+                        .sum::<u64>(),
+                "[{name}] the plan must declare the clear and only the surviving texrect pixels"
+            );
+            assert_eq!(
+                staged_ranges
+                    .iter()
+                    .skip(1)
+                    .map(|range| (range.start().get(), range.len()))
+                    .collect::<Vec<_>>(),
+                texrect_ranges,
+                "[{name}] texrect write ranges after the full-target clear"
+            );
+            let unchanged = ref_logical(CBUF_ADDR)
+                .chunks_exact(2)
+                .filter(|pixel| *pixel == CLEAR_COLOR_RGBA16.to_be_bytes())
+                .count();
+            let drawn_bytes: u32 = texrect_ranges.iter().map(|&(_, len)| len).sum();
+            assert_eq!(
+                unchanged,
+                (TARGET_BYTES - drawn_bytes as usize) / 2,
+                "[{name}] reference must change exactly the pixels covered by the clipped draw"
+            );
+        }
         let committed = session
             .commit_guest_render_target_writes(prepared, staged)
             .unwrap();
@@ -1429,6 +1465,7 @@ fn cross_backend_differential_primitive_boundary_matrix() {
             &words,
             &[],
             &[ZBUF_ADDR, CBUF_ADDR],
+            None,
         );
     }
 
@@ -1466,6 +1503,7 @@ fn cross_backend_differential_primitive_boundary_matrix() {
             &words,
             &tex.source_bytes(),
             &[CBUF_ADDR],
+            None,
         );
     }
 
@@ -1510,6 +1548,7 @@ fn cross_backend_differential_primitive_boundary_matrix() {
             &words,
             &tex_bytes,
             &[CBUF_ADDR],
+            None,
         );
     }
 
@@ -1558,6 +1597,89 @@ fn cross_backend_differential_primitive_boundary_matrix() {
             &words,
             &[],
             &[CBUF_ADDR],
+            None,
         );
     }
+
+    let mut setup = Rdp::new(W, H)
+        // Same point-sampled TEXEL0 passthrough as the conformance fixture.
+        .combine((0x88_7f10, 0x88fc_f279))
+        .texture(0, 4, 1, vec![0xF801, 0x07C1, 0x003F, 0xFFFF]);
+    // G_TC_FILT passes RGBA through, with point sampling and dithering disabled.
+    setup.other_mode_high = (6 << 9) | 0xf0;
+    let texture = setup.textures[0].source_bytes();
+    let mut words = setup.clear_words();
+    let mut draw = setup.draw_words();
+    // Use the one-row LoadTile from the copy-mode case above.
+    draw.truncate(draw.len() - 2);
+    draw.extend([word(0x34, 0), 12 << 12]);
+    words.extend(draw);
+    for (name, bounds, scissor, ranges) in [
+        (
+            "texrect over target height",
+            [0, 0, 16, 11],
+            None,
+            vec![(CBUF_ADDR, 256)],
+        ),
+        // The ceil of each .75 scissor edge gives x in 3..7 and y in 2..5.
+        (
+            "texrect cut by fractional scissor",
+            [1, 0, 9, 7],
+            Some([11, 7, 27, 19]),
+            vec![
+                (CBUF_ADDR + 70, 8),
+                (CBUF_ADDR + 102, 8),
+                (CBUF_ADDR + 134, 8),
+            ],
+        ),
+        (
+            "texrect over target width",
+            [14, 1, 19, 3],
+            None,
+            vec![(CBUF_ADDR + 60, 4), (CBUF_ADDR + 92, 4)],
+        ),
+        ("texrect below target", [1, 8, 9, 11], None, vec![]),
+        ("texrect right of target", [16, 1, 19, 3], None, vec![]),
+        (
+            "texrect outside scissor",
+            [1, 4, 9, 7],
+            Some([0, 0, 64, 16]),
+            vec![],
+        ),
+    ] {
+        let mut packet = words.clone();
+        if let Some([left, top, right, bottom]) = scissor {
+            packet.extend(set_scissor_words(left, top, right, bottom));
+        }
+        let [left, top, right, bottom] = bounds.map(|pixel| pixel * 4);
+        packet.extend([
+            word(0x24, (right << 12) | bottom),
+            (left << 12) | top,
+            0,
+            1024 << 16,
+        ]);
+        run_both(name, &packet, &texture, &[CBUF_ADDR], Some(&ranges));
+    }
+}
+
+#[test]
+fn texrect_clipping_without_loads_preserves_the_zero_height_refusal() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_extent(&mut backend, 16, 8);
+    let mut words = Rdp::new(16, 8).draw_words();
+    words.extend([word(0x2d, 0), (64 << 12) | 4]);
+    // Two rows starting at y = 2, entirely below the scissor.
+    words.extend([word(0x24, (16 << 12) | 16), 8, 0, 1024 << 16]);
+
+    let writes = publish_packet(&mut backend, &mut session, words.clone(), &[])
+        .expect("a scissored-away texrect needs neither a bound tile nor a seeded target");
+    assert!(writes.is_empty());
+
+    backend.resize(16, 0);
+    let error = publish_packet(&mut backend, &mut session, words, &[])
+        .expect_err("a texrect targeting a zero-height color image must be refused");
+    assert!(
+        error.ends_with("color-target extent is empty: 16x0"),
+        "{error}"
+    );
 }

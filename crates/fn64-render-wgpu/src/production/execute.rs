@@ -252,8 +252,7 @@ pub enum WgpuRawDpcExecutionError {
     MissingCapturedSourceAccess {
         access_index: u32,
     },
-    /// A plan with zero TMEM loads AND zero admitted triangles reached
-    /// execution -- there is nothing for this backend to do with it.
+    /// A plan with no completable color draw, TMEM load, or full sync.
     NoCompletedLoads,
     Physical(PhysicalTmemError),
     Effect(ValidationError),
@@ -451,13 +450,8 @@ pub enum WgpuRawDpcExecutionError {
     TexrectMissingViewport {
         triangle_index: usize,
     },
-    /// This packet composes a `TextureRectangle` with TMEM loads, but the
-    /// texrect declared no journal write access (no staged `SetColorImage`,
-    /// an unsupported color format, a fractional or reversed rectangle, or
-    /// flip -- see `raw_dpc::mod`'s `plan_texture_rectangle`). Executing it
-    /// anyway would write bytes the journal never declared, which
-    /// `merged_fill_and_tmem_writes` would then reject less specifically as
-    /// `MergedWriteUndeclared`. Named here instead.
+    /// A scheduled `TextureRectangle` has no usable journal write span.
+    /// The plan collector omits texrects with a proven empty footprint from the schedule.
     TexrectDeclaredNoWrite {
         triangle_index: usize,
     },
@@ -1814,8 +1808,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
 /// `into_physical_successor` (T3 Phase A) candidate. Returns
 /// `StagedOutcome::NoPhysicalSuccessor` instead of staging anything when
 /// the plan has zero TMEM loads but still carries a completable command --
-/// an admitted triangle (§1c) or a `SYNC_FULL` site -- and
-/// `NoCompletedLoads` only when the plan carries none of the three.
+/// an admitted triangle, a clipped-away texrect, or a `SYNC_FULL` site.
 pub(super) fn stage_and_report(
     collector: &mut ExecutionCollector<'_>,
     packet: &WorkloadPacket,
@@ -2112,21 +2105,18 @@ pub(super) fn stage_and_report(
     // load-free texrect packet down the transaction path, where
     // `into_pending` has nothing to seal.
     //
-    // **Only a texrect that DECLARED a write counts.** The decoder emits no
-    // `ColorFramebuffer` access for a texrect with no staged
-    // `SetColorImage` (`raw_dpc::plan_texture_rectangle` returns early), and
-    // such a packet has no color target to compose into at all -- it
-    // rasters through the GPU triangle path and nothing else. Routing it
-    // here on the mere presence of a texrect would ask `color_target_key`
-    // for a key that cannot exist and refuse a packet the decoder
-    // deliberately admitted. Read off the decoder's own recorded span, not
-    // re-derived.
-    let writing_texrect_count = collector
+    // Load-free texrects with a declared write compose into the color target.
+    // Texrects without a staged SetColorImage keep their GPU triangle path.
+    // A staged zero-height target reaches target-key validation so it reports
+    // ZeroExtent even without a write span.
+    let zero_height = collector
+        .configured_target_extent
+        .is_some_and(|extent| extent.height == 0);
+    let has_color_texrect = collector
         .plan
         .texrect_commands
         .iter()
-        .filter(|(span, _, _, _, _, _)| span.is_some())
-        .count();
+        .any(|(span, _, _, _, _, image)| span.is_some() || (zero_height && image.is_some()));
     // **A flat raw triangle that declared a write is a colour-target
     // command, and routes exactly like a texrect that declared one.**
     //
@@ -2144,9 +2134,7 @@ pub(super) fn stage_and_report(
     let writing_raw_triangle_count = collector.plan.raw_triangle_commands.len();
     let cpu_phase_attributed = collector.task_cpu_phase_census.is_some()
         && ordered_depth_free_acff_triangle_member(collector);
-    if (!collector.plan.fills.is_empty()
-        || writing_texrect_count > 0
-        || writing_raw_triangle_count > 0)
+    if (!collector.plan.fills.is_empty() || has_color_texrect || writing_raw_triangle_count > 0)
         && collector.plan.loads.is_empty()
     {
         return stage_fills_and_report(collector, packet);
@@ -2355,11 +2343,11 @@ pub(super) fn stage_and_report(
             // real journal, rejecting any write-bearing packet with
             // `EffectCountMismatch` regardless of how it got routed.
             //
-            // A plan carrying literally nothing -- no load, no triangle, no
-            // sync -- is still `NoCompletedLoads`: there is no command whose
-            // completion this backend could account for.
+            // A clipped texrect also completes with no writes, even when
+            // the packet stages no load and carries no other draw.
             return if collector.plan.triangles.is_empty()
                 && collector.plan.full_sync_sites.is_empty()
+                && !collector.plan.has_empty_texrect
             {
                 Err(WgpuRawDpcExecutionError::NoCompletedLoads)
             } else {
