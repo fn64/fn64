@@ -67,10 +67,10 @@ fn is_sp_task_load_register_resident(words: &[u32]) -> bool {
         && is_addiu(words[130], 29, 29, -imm(words[0]))
 }
 
-/// Return `(busy, set_status)` only after proving the complete `osSpTaskLoad`
-/// dataflow.  The 1998 build keeps the prepared task pointer in saved
-/// registers; the 1997 build spills both the input and helper result and
-/// reloads them at every use.
+/// Recognize the spilled-task form of the public Functions Reference
+/// `osSpTaskLoad` contract (see also docs/DESIGN.md, "Threading model").
+/// Early libultra has the yielded-bit handling and both DMAs. The
+/// `OS_TASK_LOADABLE` test is specific to later builds.
 fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum V {
@@ -79,17 +79,32 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
         Task,
         Flags,
         Cleared,
+        CallResult(u32),
         Field8,
         Field12,
         One,
         MinusTwo,
         SixtyFour,
         Status,
+        SpMemoryBase,
         Addr1000,
         AddrFc0,
     }
 
-    if words.len() < 96 || !is_addiu(words[0], 29, 29, imm(words[0])) || imm(words[0]) >= 0 {
+    fn immediate_value(word: u32, regs: &[V; 32]) -> V {
+        match (rs(word), imm(word)) {
+            (0, 1) => V::One,
+            (0, -2) if op(word) == 0x09 => V::MinusTwo,
+            (0, 0x40) => V::SixtyFour,
+            (0, 0x2b00) => V::Status,
+            (r, 0x1000) if regs[r as usize] == V::SpMemoryBase => V::Addr1000,
+            (r, 0x0fc0) if regs[r as usize] == V::SpMemoryBase => V::AddrFc0,
+            _ => V::Unknown,
+        }
+    }
+
+    // Allow the 87-word early form. The lower bound is a scan prefilter.
+    if words.len() < 80 || !is_addiu(words[0], 29, 29, imm(words[0])) || imm(words[0]) >= 0 {
         return None;
     }
     let mut regs = [V::Unknown; 32];
@@ -98,11 +113,9 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
     let mut first_call = true;
     let mut set_status = None;
     let mut busy = None;
-    let mut last_call = None;
     let mut saw_bit_one = false;
-    let mut saw_bit_four = false;
     let mut cleared_bit_zero = false;
-    let mut task_dma = false;
+    let mut task_dma = None;
     let mut boot_dma = false;
     let mut returned = false;
 
@@ -118,14 +131,7 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
                 match op(slot) {
                     0x09 | 0x0d => {
                         if rt(slot) != 0 {
-                            regs[rt(slot) as usize] = match (rs(slot), imm(slot)) {
-                                (0, 1) => V::One,
-                                (0, 0x40) => V::SixtyFour,
-                                (0, 0x2b00) => V::Status,
-                                (r, 0x1000) if regs[r as usize] == V::Addr1000 => V::Addr1000,
-                                (r, 0x0fc0) if regs[r as usize] == V::Addr1000 => V::AddrFc0,
-                                _ => V::Unknown,
-                            };
+                            regs[rt(slot) as usize] = immediate_value(slot, &regs);
                         }
                     }
                     0x23 => {
@@ -163,11 +169,15 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
             if regs[4] == V::Status {
                 set_status = Some(target);
             }
-            task_dma |= regs[4] == V::One
+            if regs[4] == V::One
                 && regs[5] == V::AddrFc0
                 && regs[6] == V::Task
-                && regs[7] == V::SixtyFour;
-            boot_dma |= regs[4] == V::One
+                && regs[7] == V::SixtyFour
+            {
+                task_dma = Some(target);
+            }
+            boot_dma |= task_dma == Some(target)
+                && regs[4] == V::One
                 && regs[5] == V::Addr1000
                 && regs[6] == V::Field8
                 && regs[7] == V::Field12;
@@ -178,9 +188,8 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
                 first_call = false;
                 V::Task
             } else {
-                V::Unknown
+                V::CallResult(target)
             };
-            last_call = Some(target);
             index += 2;
             continue;
         }
@@ -200,15 +209,13 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
                 if rt(word) != 0 {
                     regs[rt(word) as usize] = if rs(word) == 29 {
                         spill.get(&imm(word)).copied().unwrap_or(V::Unknown)
-                    } else if matches!(regs[rs(word) as usize], V::Input | V::Task) {
-                        match imm(word) {
-                            4 => V::Flags,
-                            8 => V::Field8,
-                            12 => V::Field12,
+                    } else {
+                        match (regs[rs(word) as usize], imm(word)) {
+                            (V::Input | V::Task, 4) => V::Flags,
+                            (V::Task, 8) => V::Field8,
+                            (V::Task, 12) => V::Field12,
                             _ => V::Unknown,
                         }
-                    } else {
-                        V::Unknown
                     };
                 }
             }
@@ -217,16 +224,13 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
                     if regs[rs(word) as usize] == V::Flags && imm(word) == 1 {
                         saw_bit_one = true;
                     }
-                    if regs[rs(word) as usize] == V::Flags && imm(word) == 4 {
-                        saw_bit_four = true;
-                    }
                     regs[rt(word) as usize] = V::Unknown;
                 }
             }
             0x0f => {
                 if rt(word) != 0 {
-                    regs[rt(word) as usize] = if words[index] as u16 == 0x0400 {
-                        V::Addr1000
+                    regs[rt(word) as usize] = if word as u16 == 0x0400 {
+                        V::SpMemoryBase
                     } else {
                         V::Unknown
                     };
@@ -234,23 +238,20 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
             }
             0x09 | 0x0d => {
                 if rt(word) != 0 {
-                    regs[rt(word) as usize] = match (rs(word), imm(word)) {
-                        (0, 1) => V::One,
-                        (0, -2) => V::MinusTwo,
-                        (0, 0x40) => V::SixtyFour,
-                        (0, 0x2b00) => V::Status,
-                        (r, 0x1000) if regs[r as usize] == V::Addr1000 => V::Addr1000,
-                        (r, 0x0fc0) if regs[r as usize] == V::Addr1000 => V::AddrFc0,
-                        _ => V::Unknown,
-                    };
+                    regs[rt(word) as usize] = immediate_value(word, &regs);
                 }
             }
             0x04 | 0x05 => {
-                if (rs(word) == 2 && rt(word) == 0) || (rs(word) == 0 && rt(word) == 2) {
-                    if let Some(target) = last_call {
-                        if Some(target) != set_status {
-                            busy = Some(target);
-                        }
+                // The ready poll is between the transfers. PC and DMA calls
+                // also branch on v0 to retry their operations.
+                if let V::CallResult(target) = regs[2] {
+                    if task_dma.is_some()
+                        && !boot_dma
+                        && Some(target) != task_dma
+                        && Some(target) != set_status
+                        && ((rs(word) == 2 && rt(word) == 0) || (rs(word) == 0 && rt(word) == 2))
+                    {
+                        busy = Some(target);
                     }
                 }
             }
@@ -297,8 +298,7 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
         }
         index += 1;
     }
-    (returned && saw_bit_one && saw_bit_four && cleared_bit_zero && task_dma && boot_dma)
-        .then_some((busy?, set_status?))
+    (returned && saw_bit_one && cleared_bit_zero && boot_dma).then_some((busy?, set_status?))
 }
 
 pub(super) fn extract_sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {

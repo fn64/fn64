@@ -566,6 +566,167 @@
         0x0c00_0000 | (target >> 2 & 0x03ff_ffff)
     }
 
+    const EARLY_SP_BASE: u32 = 0x8000_1000;
+    const EARLY_SP_DMA: u32 = 0x8000_1820;
+    const EARLY_SP_BUSY: u32 = 0x8000_1830;
+    const EARLY_SP_STATUS: u32 = 0x8000_1840;
+
+    fn early_sp_task_load() -> [u32; 87] {
+        let call = |target| jal(EARLY_SP_BASE, target);
+        let mut words = [0; 87];
+        // Synthetic o32 encoding of the task flow documented in the public
+        // Functions Reference (osSpTaskLoad, OSTask) and docs/DESIGN.md.
+        words[..28].copy_from_slice(&[
+            0x27bd_ffe0,       // addiu sp, sp, -0x20
+            0xafbf_0018,       // sw ra, 0x18(sp)
+            0xafa4_0020,       // sw a0, 0x20(sp)
+            call(0x8000_1800), // prepare physical task
+            0x8fa4_0020,       // lw a0, 0x20(sp)
+            0xafa2_001c,       // sw v0, 0x1c(sp)
+            0x8faa_0020,       // lw t2, 0x20(sp)
+            0x8d4b_0004,       // lw t3, 4(t2)
+            0x316c_0001,       // andi t4, t3, OS_TASK_YIELDED
+            0x1180_0008,       // beqz t4, clear_yielded
+            0,
+            0x8fad_001c,       // lw t5, 0x1c(sp)
+            0x8dae_0038,       // lw t6, 0x38(t5)
+            0x8daf_003c,       // lw t7, 0x3c(t5)
+            0xadae_0018,       // sw t6, 0x18(t5)
+            0xadaf_001c,       // sw t7, 0x1c(t5)
+            0,
+            0,
+            0x8faa_0020,       // clear_yielded: lw t2, 0x20(sp)
+            0x8d4b_0004,       // lw t3, 4(t2)
+            0x2401_fffe,       // addiu at, zero, -2
+            0x0161_6024,       // and t4, t3, at
+            0xad4c_0004,       // sw t4, 4(t2)
+            0x8fa4_001c,       // lw a0, 0x1c(sp)
+            call(0x8000_1804), // write back task header
+            0x2405_0040,       // addiu a1, zero, 0x40
+            call(EARLY_SP_STATUS),
+            0x2404_2b00,       // addiu a0, zero, 0x2b00
+        ]);
+        words[50..80].copy_from_slice(&[
+            0x3c04_0400,       // retry_pc: lui a0, 0x0400
+            call(0x8000_1808), // set SP PC
+            0x3484_1000,       // ori a0, a0, 0x1000
+            0x1440_fffc,       // bnez v0, retry_pc
+            0,
+            0x2404_0001,       // retry_header: addiu a0, zero, 1
+            0x3c05_0400,       // lui a1, 0x0400
+            0x34a5_0fc0,       // ori a1, a1, 0x0fc0
+            0x8fa6_001c,       // lw a2, 0x1c(sp)
+            call(EARLY_SP_DMA),
+            0x2407_0040,       // addiu a3, zero, 0x40
+            0x1440_fff9,       // bnez v0, retry_header
+            0,
+            call(EARLY_SP_BUSY),
+            0,
+            0x1040_0005,       // beqz v0, retry_boot
+            0,
+            call(EARLY_SP_BUSY), // poll_busy
+            0,
+            0x1440_fffd,       // bnez v0, poll_busy
+            0,
+            0x8fad_001c,       // retry_boot: lw t5, 0x1c(sp)
+            0x2404_0001,       // addiu a0, zero, 1
+            0x3c05_0400,       // lui a1, 0x0400
+            0x34a5_1000,       // ori a1, a1, 0x1000
+            0x8da6_0008,       // lw a2, 8(t5)
+            call(EARLY_SP_DMA),
+            0x8da7_000c,       // lw a3, 12(t5)
+            0x1440_fff8,       // bnez v0, retry_boot
+            0,
+        ]);
+        words[84..].copy_from_slice(&[0x8fbf_0018, 0x03e0_0008, 0x27bd_0020]);
+        words
+    }
+
+    #[test]
+    fn early_sp_task_load_resolves_load_start_go_and_yield() {
+        let load = early_sp_task_load();
+        let start_go = [
+            0x27bd_ffe8,
+            0xafbf_0014,
+            jal(EARLY_SP_BASE, EARLY_SP_BUSY),
+            0xafa4_0018,
+            0x1040_0005, // beqz v0, start
+            0,
+            jal(EARLY_SP_BASE, EARLY_SP_BUSY),
+            0,
+            0x1440_fffd, // bnez v0, poll
+            0,
+            jal(EARLY_SP_BASE, EARLY_SP_STATUS),
+            0x2404_0125,
+            0x8fbf_0014,
+            0x03e0_0008,
+            0x27bd_0018,
+        ];
+        let task_yield = [
+            0x27bd_ffe8,
+            0xafbf_0014,
+            jal(EARLY_SP_BASE, EARLY_SP_STATUS),
+            0x2404_0400,
+            0x8fbf_0014,
+            0x03e0_0008,
+            0x27bd_0018,
+        ];
+        // The probe scans full windows, including the words after each return.
+        let mut words = [load.as_slice(), &start_go, &task_yield].concat();
+        words.resize(131, 0);
+        let start_go_vram = EARLY_SP_BASE + load.len() as u32 * 4;
+        let yield_vram = start_go_vram + start_go.len() as u32 * 4;
+        let outcomes = probe_wm_block_runtime_host_bindings(&words, EARLY_SP_BASE);
+        for (symbol, vram) in [
+            (HostBindingSymbol::OsSpTaskLoad, EARLY_SP_BASE),
+            (HostBindingSymbol::OsSpTaskStartGo, start_go_vram),
+            (HostBindingSymbol::OsSpTaskYield, yield_vram),
+        ] {
+            assert_eq!(
+                outcomes.iter().find(|(candidate, _)| *candidate == symbol),
+                Some(&(symbol, HostBindingProbeOutcome::Resolved { vram })),
+                "{symbol:?}"
+            );
+        }
+        assert!(is_sp_task_load(&load));
+    }
+
+    #[test]
+    fn early_sp_task_load_matches_dma_addresses_in_call_delay_slots() {
+        let mut load = early_sp_task_load();
+        load.swap(57, 60);
+        load.swap(74, 77);
+        assert!(is_sp_task_load(&load));
+    }
+
+    #[test]
+    fn early_sp_task_load_rejects_missing_semantic_steps() {
+        let load = early_sp_task_load();
+        assert!(is_sp_task_load(&load));
+        for (step, index, instruction) in [
+            ("yielded flag test", 8, 0),
+            ("yielded flag clear", 21, 0),
+            ("yielded flag store", 22, 0),
+            ("status command", 27, 0x2404_2b01),
+            ("header DMA destination", 57, 0x34a5_0fc8),
+            ("header DMA size", 60, 0x2407_0048),
+            ("boot DMA destination", 74, 0x34a5_1008),
+            ("missing boot DMA address low half", 74, 0),
+            ("DMA helper identity", 76, jal(EARLY_SP_BASE, 0x8000_1824)),
+            ("boot DMA size in the call delay slot", 77, 0x8da7_0010),
+            ("return", 85, 0),
+        ] {
+            let mut broken = load;
+            broken[index] = instruction;
+            assert!(!is_sp_task_load(&broken), "matched without {step}");
+        }
+
+        let mut without_busy = load;
+        without_busy[65] = 0;
+        without_busy[69] = 0;
+        assert!(!is_sp_task_load(&without_busy), "matched without busy poll");
+    }
+
     fn create_thread_fixture(pc: u32) -> [u32; 42] {
         let mut words = [0; 42];
         words[0] = 0x27bd_ffe8;
