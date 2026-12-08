@@ -1251,6 +1251,56 @@ fn netplay_shorter_advance_never_erases_a_held_time_target() {
     drain_si_completion(queue);
 }
 
+#[test]
+fn netplay_pif_rx_format_end_admits_only_the_preceding_read() {
+    reset();
+    let (ports, ingress, _guard) = two_port_session();
+    ingress.try_submit(session_bundle(ports, 0)).unwrap();
+
+    let mut block = raw_read_packet(1);
+    block[7..9].copy_from_slice(&[0x01, 0xFE]);
+    block[9..16].copy_from_slice(&raw_read_packet(1)[..7]);
+    block[16] = 0xFE;
+    let mut rdram = vec![0u8; 0x100];
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    write_logical_bytes(&mut rdram, 0, &block);
+    start_raw_si_dram_to_pif(&mut rdram, 0);
+    let deadline = crate::next_device_deadline().unwrap();
+
+    assert_eq!(
+        crate::advance_virtual_time(deadline).controller_input_wait(),
+        None
+    );
+    let committed = last_committed_controller_poll().expect("the poll committed");
+    assert_eq!(
+        committed.ports_read,
+        ControllerPortSet::from_ports([ControllerPort::PORT_1])
+    );
+    assert_eq!(authoritative_controller_poll_ordinal(), Some(ordinal(1)));
+    let pif = with_host(|host| *host.device_fabric.pif_ram());
+    assert_eq!(
+        &pif[3..7],
+        &scripted_input(0, ControllerPort::PORT_1).read_data_response()
+    );
+    assert_eq!(&pif[7..17], &block[7..17]);
+}
+
+#[test]
+fn netplay_pif_preflight_continues_after_tx_channel_reset() {
+    let mut block = raw_read_packet(1);
+    block.copy_within(..8, 1);
+    block[0] = 0xFD;
+
+    let reads = standard_controller_read_ports(&block, |port| {
+        assert_eq!(port, 1);
+        fn64_runtime::PortState::StandardControllerNoPak
+    });
+    assert_eq!(
+        reads,
+        ControllerPortSet::from_ports([ControllerPort::PORT_2])
+    );
+}
+
 /// A malformed `0x01` command (here `tx=1 rx=3`) is not a controller read: the
 /// preflight neither consumes a bundle nor reports `Missing`, and execution
 /// traps loudly on the shape without ever touching the source.

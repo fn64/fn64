@@ -194,7 +194,7 @@ enum PifWalkStep {
     SkipChannel,
     /// `0xFF` dummy byte.
     Dummy,
-    /// `0xFE` format end.
+    /// `0xFE` format end in either length slot.
     End,
     Command(PifCommandHeader),
 }
@@ -207,35 +207,56 @@ struct PifCommandHeader {
     next: usize,
 }
 
-fn decode_pif_step(pif_ram: &[u8; 64], cursor: usize) -> PifWalkStep {
-    let tx_size = pif_ram[cursor];
-    match tx_size {
-        0x00 | 0x80 | 0xFD => return PifWalkStep::SkipChannel,
-        0xFE => return PifWalkStep::End,
-        0xFF => return PifWalkStep::Dummy,
+enum PifWalkError {
+    TruncatedHeader,
+    Overrun { tx_size: u8, rx_size: u8 },
+}
+
+impl PifWalkError {
+    fn trap(self, pif_ram: &[u8; 64], cursor: usize) -> ! {
+        match self {
+            Self::TruncatedHeader => {
+                panic!("SI PIF command header at {cursor:#x} exceeds 64-byte PIF RAM")
+            }
+            Self::Overrun { tx_size, rx_size } => {
+                let raw_tx = pif_ram[cursor];
+                panic!("SI PIF command at {cursor:#x} overruns PIF RAM: raw_tx={raw_tx:#04x} tx={tx_size} rx={rx_size} pif_ram={pif_ram:02x?}");
+            }
+        }
+    }
+}
+
+fn decode_pif_step(pif_ram: &[u8; 64], cursor: usize) -> Result<PifWalkStep, PifWalkError> {
+    let raw_tx = pif_ram[cursor];
+    match raw_tx {
+        0x00 | 0x80 | 0xFD => return Ok(PifWalkStep::SkipChannel),
+        0xFE => return Ok(PifWalkStep::End),
+        0xFF => return Ok(PifWalkStep::Dummy),
         _ => {}
     }
-    assert!(
-        cursor + 2 < pif_ram.len(),
-        "SI PIF command header at {cursor:#x} exceeds 64-byte PIF RAM"
-    );
-    let raw_tx = tx_size;
-    let tx_size = tx_size & 0x3F;
-    let rx_size = pif_ram[cursor + 1] & 0x3F;
-    let command = pif_ram[cursor + 2];
+    let raw_rx = *pif_ram
+        .get(cursor + 1)
+        .ok_or(PifWalkError::TruncatedHeader)?;
+    if raw_rx == 0xFE {
+        return Ok(PifWalkStep::End);
+    }
+    let command = *pif_ram
+        .get(cursor + 2)
+        .ok_or(PifWalkError::TruncatedHeader)?;
+    let tx_size = raw_tx & 0x3F;
+    let rx_size = raw_rx & 0x3F;
     let rx_off = cursor + 2 + tx_size as usize;
     let next = rx_off + rx_size as usize;
-    assert!(
-        next <= pif_ram.len(),
-        "SI PIF command at {cursor:#x} overruns PIF RAM: raw_tx={raw_tx:#04x} tx={tx_size} rx={rx_size} pif_ram={pif_ram:02x?}"
-    );
-    PifWalkStep::Command(PifCommandHeader {
+    if next > pif_ram.len() {
+        return Err(PifWalkError::Overrun { tx_size, rx_size });
+    }
+    Ok(PifWalkStep::Command(PifCommandHeader {
         tx_size,
         rx_size,
         command,
         rx_off,
         next,
-    })
+    }))
 }
 
 fn is_standard_controller(state: fn64_runtime::PortState) -> bool {
@@ -281,9 +302,8 @@ fn preflight_command_shape_valid(
 
 /// Physical ports whose standard-controller read command (`0x01`) the PIF
 /// block will answer with live input. Mirrors [`execute_pif_commands`] over
-/// the same decoder; if any channel is malformed or overruns PIF RAM before
-/// reaching later channels, returns empty so execution traps without ever
-/// consulting or stalling on the authoritative input source.
+/// the same decoder. A malformed channel returns an empty set so execution
+/// traps without consulting or stalling on the authoritative input source.
 fn standard_controller_read_ports(
     pif_ram: &[u8; 64],
     port_state: impl Fn(usize) -> fn64_runtime::PortState,
@@ -292,36 +312,19 @@ fn standard_controller_read_ports(
     let mut port = 0usize;
     let mut cursor = 0usize;
     while cursor < pif_ram.len() {
-        let tx_raw = pif_ram[cursor];
-        match tx_raw {
-            0x00 | 0x80 => {
+        let header = match decode_pif_step(pif_ram, cursor) {
+            Ok(PifWalkStep::SkipChannel) => {
                 port += 1;
                 cursor += 1;
                 continue;
             }
-            0xFD | 0xFE => break,
-            0xFF => {
+            Ok(PifWalkStep::Dummy) => {
                 cursor += 1;
                 continue;
             }
-            _ => {}
-        }
-        if cursor + 2 >= pif_ram.len() {
-            return fn64_runtime::ControllerPortSet::empty();
-        }
-        let tx_size = tx_raw & 0x3F;
-        let rx_size = pif_ram[cursor + 1] & 0x3F;
-        let rx_off = cursor + 2 + tx_size as usize;
-        let next = rx_off + rx_size as usize;
-        if next > pif_ram.len() {
-            return fn64_runtime::ControllerPortSet::empty();
-        }
-        let header = PifCommandHeader {
-            tx_size,
-            rx_size,
-            command: pif_ram[cursor + 2],
-            rx_off,
-            next,
+            Ok(PifWalkStep::End) => break,
+            Ok(PifWalkStep::Command(header)) => header,
+            Err(_) => return fn64_runtime::ControllerPortSet::empty(),
         };
         let state = if port < EEPROM_CHANNEL {
             port_state(port)
@@ -362,7 +365,7 @@ fn execute_pif_commands<R: fn64_runtime::RomStorage>(
             rx_off,
             next,
             ..
-        } = match decode_pif_step(pif_ram, cursor) {
+        } = match decode_pif_step(pif_ram, cursor).unwrap_or_else(|err| err.trap(pif_ram, cursor)) {
             PifWalkStep::SkipChannel => {
                 port += 1;
                 cursor += 1;
@@ -802,17 +805,13 @@ pub unsafe extern "C" fn __osSiDeviceBusy_recomp(_rdram: *mut u8, ctx: *mut Reco
 /// A real call site (`funcs_15.c` asm 0x80036040-0x80036064, the function
 /// this milestone's evidence shows builds a controller-probe PIF block)
 /// writes a standard libultra PIF-RAM command block into the buffer before
-/// calling this: byte 0 = tx-size (`0xFF` = end-of-block marker observed at
-/// offsets 0x26/final), each channel's header is
-/// `[tx_size, rx_size, cmd, ...tx_bytes]` followed by `rx_size` response
-/// bytes to fill in -- the public PIF-RAM format
-/// protocol (`osContStartQuery`'s `0x01,0x03` 3-byte-tx-then-3-byte-rx
-/// status-query shape, `osContStartReadData`'s 1-byte-tx/4-byte-rx
-/// read-data shape). This function walks channels 0-3 in that documented
-/// format when the DRAM-to-PIF DMA reaches its deadline. `0x00`/`0x80`, `0xFD`,
-/// `0xFE`, and `0xFF` retain their documented skip, reset, format-end, and
-/// dummy meanings. Controller query/read responses come from `PifModel`;
-/// unsupported command bytes trap with channel context.
+/// calling this. Each channel has TX and RX length bytes, the TX payload
+/// including the command, and space for the RX payload. Execution and
+/// authoritative input preflight check for `0xFE` in either length slot before
+/// masking the lengths or reading the command. This lets a frame end when a
+/// padding byte immediately precedes `0xFE`. A TX skip, reset, or dummy byte
+/// consumes only itself. Controller query and read responses come from
+/// `PifModel`. Unsupported commands trap with channel context.
 ///
 /// Each direction is a separate scheduled 64-byte transfer. SI BUSY stays set
 /// until the fabric deadline; only then are bytes committed, MI SI raised,
@@ -1488,13 +1487,26 @@ fn completed_controller_channels(
     );
     let mut channels = Vec::new();
     let mut cursor = 0usize;
-    while packet[cursor] != 0xFE {
+    loop {
+        let PifCommandHeader {
+            tx_size: tx,
+            rx_size: rx,
+            command,
+            rx_off,
+            next,
+        } = match decode_pif_step(packet, cursor).unwrap_or_else(|err| err.trap(packet, cursor)) {
+            PifWalkStep::End => break,
+            PifWalkStep::Command(header) => header,
+            PifWalkStep::SkipChannel | PifWalkStep::Dummy => {
+                panic!(
+                    "completed Controller Manager packet has an unexpected escape at {cursor:#x}"
+                )
+            }
+        };
         assert!(
             channels.len() < MAXCONTROLLERS,
             "completed Controller Manager packet exceeds MAXCONTROLLERS (4)"
         );
-        let tx = packet[cursor] & 0x3F;
-        let rx = packet[cursor + 1] & 0x3F;
         assert_eq!(tx, 1, "completed Controller Manager packet has tx={tx}");
         assert_eq!(
             usize::from(rx),
@@ -1503,20 +1515,18 @@ fn completed_controller_channels(
             kind
         );
         assert_eq!(
-            packet[cursor + 2],
+            command,
             kind.command(),
             "completed PIF packet is not the paired Controller Manager {:?} transaction",
             kind
         );
-        let response_offset = cursor + 3;
         let mut response = [0u8; 4];
-        response[..kind.response_len()]
-            .copy_from_slice(&packet[response_offset..response_offset + kind.response_len()]);
+        response[..kind.response_len()].copy_from_slice(&packet[rx_off..next]);
         channels.push(CompletedControllerChannel {
             error: (packet[cursor + 1] & 0xC0) >> 4,
             response,
         });
-        cursor = response_offset + kind.response_len();
+        cursor = next;
         assert!(
             cursor < PIF_CONTROLLER_CONTROL,
             "completed Controller Manager packet lacks a format terminator"

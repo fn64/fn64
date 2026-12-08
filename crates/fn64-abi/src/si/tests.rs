@@ -1341,6 +1341,111 @@ fn raw_rumble_probe_and_write_share_the_high_level_motor_latch() {
     );
 }
 
+fn padded_channel_one_pak_write() -> [u8; 64] {
+    let mut packet = [0; 64];
+    packet[..7].copy_from_slice(&[0x00, 0xFF, 0x23, 0x01, 0x03, 0x80, 0x01]);
+    packet[7..0x27].fill(0xFE);
+    // CRC response slot, struct tail padding, and frame terminator.
+    packet[0x27..0x2A].copy_from_slice(&[0xFF, 0x01, 0xFE]);
+    packet[PIF_CONTROLLER_CONTROL] = 1;
+    packet
+}
+
+#[test]
+fn raw_pif_rx_format_end_after_absent_controller_pak_write() {
+    reset_controller_manager();
+    set_controller_port_state(1, fn64_runtime::PortState::Absent);
+    let mut rdram = vec![0; 64];
+    write_logical_bytes(&mut rdram, 0, &padded_channel_one_pak_write());
+    raw_si_round_trip(&mut rdram);
+
+    assert_eq!(read_logical_bytes(&rdram, 0x03, 1), [0x81]);
+    assert_eq!(read_logical_bytes(&rdram, 0x27, 3), [0xFF, 0x01, 0xFE]);
+    assert_eq!(read_logical_bytes(&rdram, 63, 1), [0]);
+}
+
+#[test]
+fn raw_pif_rx_format_end_after_present_controller_pak_write() {
+    reset_controller_manager();
+    set_controller_port_state(1, fn64_runtime::PortState::StandardControllerControllerPak);
+    set_controller_pak_bank_count(1, fn64_runtime::ControllerPakBankCount::new(4).unwrap());
+    let mut rdram = vec![0; 64];
+    write_logical_bytes(&mut rdram, 0, &padded_channel_one_pak_write());
+    raw_si_round_trip(&mut rdram);
+
+    assert_eq!(read_logical_bytes(&rdram, 0x03, 1), [0x01]);
+    let crc = accessory_data_crc(&[0xFE; ACCESSORY_BLOCK_BYTES]);
+    assert_eq!(read_logical_bytes(&rdram, 0x27, 3), [crc, 0x01, 0xFE]);
+    assert_eq!(read_logical_bytes(&rdram, 63, 1), [0]);
+    with_executor(|executor| assert_eq!(executor.controller_pak(1).unwrap().active_bank(), 2));
+}
+
+#[test]
+fn raw_pif_rx_format_end_at_pif_ram_boundary() {
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    for cursor in [61, 62] {
+        // Call the executor directly so byte 63 can be tested as an RX byte
+        // independently of its role as the SI DMA control byte.
+        let mut packet = [0xFF; 64];
+        packet[cursor..cursor + 2].copy_from_slice(&[0x01, 0xFE]);
+        crate::pi::with_pi_dma("boundary PIF format end test", |pi_dma| {
+            execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+        });
+        assert_eq!(packet[cursor], 0x01);
+        assert_eq!(packet[63], 0);
+    }
+}
+
+#[test]
+#[should_panic(expected = "SI PIF command header at 0x3f exceeds 64-byte PIF RAM")]
+fn raw_pif_rx_format_end_requires_a_present_rx_byte() {
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    let mut packet = [0xFF; 64];
+    packet[63] = 0x01;
+    crate::pi::with_pi_dma("truncated PIF header test", |pi_dma| {
+        execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+    });
+}
+
+#[test]
+fn raw_pif_rx_format_end_does_not_mask_receive_overrun() {
+    reset_controller_manager();
+    load_rom(vec![0; 0x100]);
+    for rx in [0x3E, 0x7E] {
+        let mut packet = [0; 64];
+        packet[..3].copy_from_slice(&[0x01, rx, 0x01]);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::pi::with_pi_dma("overrunning PIF frame test", |pi_dma| {
+                execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+            });
+        }))
+        .expect_err("an RX length of 62 with a one-byte TX must overrun PIF RAM");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("command at 0x0 overruns PIF RAM: raw_tx=0x01 tx=1 rx=62"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn completed_controller_packet_accepts_pif_rx_format_end() {
+    let mut packet = controller_pif_command(ControllerPollKind::Read, 1);
+    packet[PIF_CONTROLLER_CONTROL] = 0;
+    packet[1] = 0x84;
+    packet[7..9].copy_from_slice(&[0x01, 0xFE]);
+
+    assert_eq!(
+        completed_controller_channels(&packet, ControllerPollKind::Read),
+        [CompletedControllerChannel {
+            error: 8,
+            response: [0; 4],
+        }]
+    );
+}
+
 #[test]
 fn raw_controller_pak_blocks_and_high_level_files_share_data_pages() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
