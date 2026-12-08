@@ -29,6 +29,10 @@ pub(super) struct ReadyInfo {
     /// True while lockstep netplay is active: locks simulation-scoped overlay
     /// settings and disables in-place restart.
     pub netplay_active: bool,
+    /// Opt-in Debug tab enabled (`--debug-ui` or `[debug] ui = true`).
+    pub debug_ui_enabled: bool,
+    /// Initial Debug tab telemetry, when `debug_ui_enabled` is true.
+    pub debug_telemetry: Option<crate::flight_recorder::DebugUiTelemetry>,
 }
 
 /// What the window must stage into its presenter before rendering.
@@ -71,6 +75,8 @@ pub(super) struct FramePayload {
     /// returned in the [`PresentReport`] of its first presentation. A
     /// superseded frame drops its record with it.
     pub record: super::PreparedRecord,
+    /// Latest opt-in Debug tab telemetry, when `--debug-ui` is active.
+    pub debug_telemetry: Option<crate::flight_recorder::DebugUiTelemetry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +119,7 @@ pub(super) enum EmuCommand {
     Video(Box<VideoConfig>),
     InvalidatePresentCache,
     Presented(PresentReport),
+    Debug(crate::overlay::DebugCommand),
     Shutdown {
         path: &'static str,
         exit_code: Option<i32>,

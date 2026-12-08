@@ -69,6 +69,7 @@ pub enum LaunchConflict {
     CaptureWithDemo,
     CaptureWithInputProbe,
     NetplayWith(&'static str),
+    RecordAndReplayFlight,
 }
 
 impl std::fmt::Display for LaunchConflict {
@@ -78,6 +79,12 @@ impl std::fmt::Display for LaunchConflict {
             Self::CaptureWithInputProbe => "--input-probe (FN64_INPUT_PROBE / input-probe)",
             Self::NetplayWith(other) => {
                 return write!(f, "--netplay-* cannot be combined with {other}")
+            }
+            Self::RecordAndReplayFlight => {
+                return write!(
+                    f,
+                    "--record-flight and --replay-flight cannot both be active in the same session"
+                );
             }
         };
         write!(
@@ -316,6 +323,18 @@ pub struct Cli {
     /// Export the cartridge's application metadata and 1024px icon, then exit.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["demo", "settings", "print_config"])]
     pub export_app_identity: Option<PathBuf>,
+
+    /// Opt-in: enable the Debug & Flight Recorder tab in the Settings overlay.
+    #[arg(long)]
+    pub debug_ui: bool,
+
+    /// Record an `fn64.flight-recorder.v1` deterministic bug-report bundle to PATH.
+    #[arg(long, value_name = "PATH", conflicts_with = "replay_flight")]
+    pub record_flight: Option<PathBuf>,
+
+    /// Replay an `fn64.flight-recorder.v1` deterministic bundle from PATH.
+    #[arg(long, value_name = "PATH", conflicts_with = "record_flight")]
+    pub replay_flight: Option<PathBuf>,
 }
 
 /// The on-disk `fn64.toml`. Every field is optional: an absent field falls
@@ -344,6 +363,8 @@ pub struct FileConfig {
     pub diagnostics: FileDiagnostics,
     #[serde(default)]
     pub netplay: Option<NetplayKnobs>,
+    #[serde(default)]
+    pub debug: FileDebug,
     #[serde(default)]
     pub wgpu: FileWgpu,
     /// Optional legacy-imported input configuration (`[input]`).
@@ -486,6 +507,26 @@ pub struct FileWgpu {
     pub raw_dpc_task_cpu_color_batch: Option<bool>,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct FileDebug {
+    #[serde(default)]
+    pub ui: Option<bool>,
+    #[serde(default)]
+    pub record_flight: Option<PathBuf>,
+    #[serde(default)]
+    pub replay_flight: Option<PathBuf>,
+}
+
+/// Opt-in Debug tab and Input Flight Recorder configuration (resolved strictly
+/// from CLI > `fn64.toml` > default; zero `FN64_*` environment variables).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DebugKnobs {
+    pub ui: bool,
+    pub record_flight: Option<PathBuf>,
+    pub replay_flight: Option<PathBuf>,
+}
+
 /// Everything the shell's boot path used to read out of the environment,
 /// resolved exactly once.
 ///
@@ -507,6 +548,7 @@ pub struct Knobs {
     pub video: VideoKnobs,
     pub boot: BootKnobs,
     pub diagnostics: DiagnosticKnobs,
+    pub debug: DebugKnobs,
     pub settings: bool,
     /// Content-free UI demo instead of a game boot.
     pub demo: bool,
@@ -543,6 +585,7 @@ impl PartialEq for Knobs {
             && self.video == other.video
             && self.boot == other.boot
             && self.diagnostics == other.diagnostics
+            && self.debug == other.debug
             && self.settings == other.settings
             && self.demo == other.demo
             && self.print_config == other.print_config
@@ -784,6 +827,7 @@ impl Default for Knobs {
                 wm2000_capture_dir: None,
                 sinks: SinkKnobs::default(),
             },
+            debug: DebugKnobs::default(),
             settings: false,
             demo: false,
             print_config: false,
@@ -1252,6 +1296,11 @@ impl Knobs {
                 wm2000_capture_dir,
                 sinks,
             },
+            debug: DebugKnobs {
+                ui: cli.debug_ui || file.debug.ui.unwrap_or(default.debug.ui),
+                record_flight: cli.record_flight.or(file.debug.record_flight),
+                replay_flight: cli.replay_flight.or(file.debug.replay_flight),
+            },
             settings: cli.settings,
             demo: cli.demo,
             print_config: cli.print_config,
@@ -1427,6 +1476,8 @@ impl Knobs {
         if self.netplay.is_some() {
             for (enabled, flag) in [
                 (self.controller_replay.is_some(), "--controller-replay"),
+                (self.debug.record_flight.is_some(), "--record-flight"),
+                (self.debug.replay_flight.is_some(), "--replay-flight"),
                 (self.demo, "--demo"),
                 (self.settings, "--settings"),
                 (self.diagnostics.input_probe.is_some(), "--input-probe"),
@@ -1440,6 +1491,9 @@ impl Knobs {
                     return Err(LaunchConflict::NetplayWith(flag));
                 }
             }
+        }
+        if self.debug.record_flight.is_some() && self.debug.replay_flight.is_some() {
+            return Err(LaunchConflict::RecordAndReplayFlight);
         }
         if self.diagnostics.wm2000_capture_dir.is_none() {
             return Ok(());
@@ -1541,6 +1595,11 @@ impl Knobs {
             "resident-sections = {}\n",
             self.boot.resident_sections
         ));
+
+        out.push_str("\n[debug]\n");
+        out.push_str(&format!("ui = {}\n", self.debug.ui));
+        out.push_str(&path_line("record-flight", &self.debug.record_flight));
+        out.push_str(&path_line("replay-flight", &self.debug.replay_flight));
 
         out.push_str("\n[diagnostics]\n");
         match &self.diagnostics.present_cache {
@@ -3021,5 +3080,65 @@ mod tests {
             knobs.session_audio_overrides(Some(&profile_dir)),
             crate::audio_config::AudioOverrides::default()
         );
+    }
+
+    #[test]
+    fn debug_knobs_resolve_from_cli_and_toml_without_env_vars_and_reject_record_plus_replay() {
+        let defaults = Knobs::resolve(Cli::parse_from(["fn64"]), None, |_| Some("1".into()));
+        assert!(!defaults.debug.ui);
+        assert_eq!(defaults.debug.record_flight, None);
+        assert_eq!(defaults.debug.replay_flight, None);
+
+        let file: FileConfig = toml::from_str(
+            "[debug]\nui = true\nrecord-flight = \"/tmp/a.json\"\n",
+        )
+        .expect("parse [debug]");
+        let from_file = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert!(from_file.debug.ui);
+        assert_eq!(
+            from_file.debug.record_flight,
+            Some(PathBuf::from("/tmp/a.json"))
+        );
+        assert_eq!(from_file.check_launch_mode(), Ok(()));
+        let printed = from_file.to_toml();
+        assert!(printed.contains("[debug]\nui = true\n"), "printed:\n{printed}");
+
+        // CLI record-flight overrides file; CLI replay-flight + file record-flight conflicts loudly.
+        let file2: FileConfig =
+            toml::from_str("[debug]\nrecord-flight = \"/tmp/a.json\"\n").unwrap();
+        let conflict = Knobs::resolve(
+            Cli::parse_from(["fn64", "--replay-flight", "/tmp/b.json"]),
+            Some(file2),
+            |_| None,
+        );
+        assert_eq!(
+            conflict.check_launch_mode(),
+            Err(LaunchConflict::RecordAndReplayFlight)
+        );
+    }
+
+    #[test]
+    fn netplay_rejects_flight_recording_and_replay_from_cli_or_toml() {
+        let netplay = "\
+[netplay]
+role = \"host\"
+bind = \"127.0.0.1:7000\"
+peer = \"127.0.0.1:7001\"
+session = \"0123456789abcdef0123456789abcdef\"
+";
+        for (flag, key) in [
+            ("--record-flight", "record-flight"),
+            ("--replay-flight", "replay-flight"),
+        ] {
+            let file = toml::from_str(netplay).unwrap();
+            let cli = Cli::parse_from(["fn64", flag, "flight.json"]);
+            let knobs = Knobs::resolve(cli, Some(file), |_| None);
+            assert_eq!(knobs.check_launch_mode(), Err(LaunchConflict::NetplayWith(flag)));
+
+            let file =
+                toml::from_str(&format!("{netplay}\n[debug]\n{key} = \"flight.json\"")).unwrap();
+            let knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+            assert_eq!(knobs.check_launch_mode(), Err(LaunchConflict::NetplayWith(flag)));
+        }
     }
 }

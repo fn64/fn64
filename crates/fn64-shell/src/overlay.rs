@@ -34,7 +34,16 @@ pub(crate) fn resolve_shell_key(physical: PhysicalKey, logical: &Key) -> Option<
     }
 }
 
-pub use fn64_ui::{Capture, HudReadout, Tab};
+pub use fn64_ui::{Capture, DebugSnapshot, HudReadout, Tab};
+
+/// Opt-in Debug tab actions forwarded from the UI layer to the host / emulation
+/// thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugCommand {
+    ToggleFlightRecording,
+    CaptureStateDigest,
+    ExportBugReportBundle,
+}
 
 /// Shell-side wrapper around [`fn64_ui::Overlay`], keeping one source of truth
 /// for overlay state while providing shell-specific `render_over` and capture
@@ -43,6 +52,7 @@ pub struct Overlay {
     inner: fn64_ui::Overlay,
     restart_requested: bool,
     simulation_locked: bool,
+    debug_commands: Vec<DebugCommand>,
 }
 
 impl Default for Overlay {
@@ -71,6 +81,7 @@ impl Overlay {
             inner: fn64_ui::Overlay::new(),
             restart_requested: false,
             simulation_locked: false,
+            debug_commands: Vec::new(),
         }
     }
 
@@ -83,6 +94,11 @@ impl Overlay {
     /// True if the player clicked "Restart now" on the pending-restart banner.
     pub fn take_restart_requested(&mut self) -> bool {
         std::mem::replace(&mut self.restart_requested, false)
+    }
+
+    /// Drain any Debug tab actions emitted during the last frame.
+    pub fn take_debug_commands(&mut self) -> Vec<DebugCommand> {
+        std::mem::take(&mut self.debug_commands)
     }
 
     /// Create the egui GPU pipeline while the window is still being set up.
@@ -138,6 +154,7 @@ impl Overlay {
 
     /// Run the UI and paint it over the just-blitted framebuffer. Call from
     /// `Shell::present` INSTEAD of the plain blit path when open.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_over(
         &mut self,
         presenter: &mut Presenter,
@@ -150,6 +167,7 @@ impl Overlay {
         gamepads: &Gamepads,
         hud: Option<&HudReadout>,
         title_settings: Option<&mut crate::title::TitleSettingsState>,
+        debug: Option<DebugSnapshot<'_>>,
         frame_presenter: &mut crate::zoom_fill::FramePresenter,
     ) -> Result<PresentOutcome, PresentError> {
         let size = window.inner_size();
@@ -185,11 +203,26 @@ impl Overlay {
             hud,
             &title_entries,
             restart_pending,
+            debug,
         );
         let frame = self
             .inner
             .run_frame((width, height), scale_factor, &snapshot);
         drop(title_entries);
+        for cmd in &frame.commands {
+            match cmd {
+                fn64_ui::UiCommand::ToggleFlightRecording => {
+                    self.debug_commands.push(DebugCommand::ToggleFlightRecording);
+                }
+                fn64_ui::UiCommand::CaptureStateDigest => {
+                    self.debug_commands.push(DebugCommand::CaptureStateDigest);
+                }
+                fn64_ui::UiCommand::ExportBugReportBundle => {
+                    self.debug_commands.push(DebugCommand::ExportBugReportBundle);
+                }
+                _ => {}
+            }
+        }
         if apply_commands_with_lock(
             &frame.commands,
             config,
@@ -279,6 +312,7 @@ fn key_label(key: KeyCode) -> String {
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_snapshot<'a>(
     config: &InputConfig,
     video: &VideoConfig,
@@ -288,6 +322,7 @@ fn build_snapshot<'a>(
     hud: Option<&'a HudReadout>,
     title_settings: &'a [fn64_ui::TitleSettingEntry<'a>],
     restart_pending: bool,
+    debug: Option<DebugSnapshot<'a>>,
 ) -> fn64_ui::UiSnapshot<'a> {
     let key_stick_labels = std::array::from_fn(|i| {
         let dir = stick_dir_from_ui(fn64_ui::StickDir::ALL[i]);
@@ -328,6 +363,7 @@ fn build_snapshot<'a>(
         hud,
         title_settings,
         restart_pending,
+        debug,
     }
 }
 
@@ -492,6 +528,11 @@ pub fn apply_commands_with_lock(
                     continue;
                 }
                 restart_requested = true;
+            }
+            fn64_ui::UiCommand::ToggleFlightRecording
+            | fn64_ui::UiCommand::CaptureStateDigest
+            | fn64_ui::UiCommand::ExportBugReportBundle => {
+                // Dispatched to the host/emulation thread via `Overlay::take_debug_commands`.
             }
             fn64_ui::UiCommand::CloseOverlay => {
                 // `fn64_ui::Overlay::run_frame` already updated `self.open = false`.

@@ -79,6 +79,13 @@ impl ProfilePaths {
     pub fn roms_dir(&self) -> &Path {
         &self.roms_dir
     }
+
+    pub fn bug_reports_dir(&self) -> PathBuf {
+        self.saves_dir
+            .parent()
+            .unwrap_or(&self.saves_dir)
+            .join("bug-reports")
+    }
 }
 
 #[cfg(test)]

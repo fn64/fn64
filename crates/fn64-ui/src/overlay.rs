@@ -6,8 +6,8 @@
 
 use crate::model::{
     apply_deadzone_f, AntiAliasing, AudioSnapshot, BindTarget, CameraAspect, Capture,
-    CaptureResolution, DisplayFilter, GamepadNavEvent, HudReadout, InputSnapshot, N64Button,
-    RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle,
+    CaptureResolution, DebugSnapshot, DisplayFilter, GamepadNavEvent, HudReadout, InputSnapshot,
+    N64Button, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle,
     VideoSnapshot,
 };
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
@@ -103,6 +103,8 @@ pub struct Overlay {
     /// Reset is deliberately two-step: a stray click must not replace every
     /// binding in a persistent user config.
     reset_armed: bool,
+    /// Whether the opt-in Debug tab is enabled by the host (`UiSnapshot::debug`).
+    debug_tab_enabled: bool,
 }
 
 impl Default for Overlay {
@@ -161,7 +163,25 @@ impl Overlay {
             winit_input: crate::winit_input::WinitInputTranslator::new(),
             started: std::time::Instant::now(),
             reset_armed: false,
+            debug_tab_enabled: false,
         }
+    }
+
+    /// Explicitly configure whether the opt-in Debug tab is reachable.
+    /// [`Self::run_frame`] also synchronizes this from `snapshot.debug.is_some()`.
+    pub fn set_debug_tab_enabled(&mut self, enabled: bool) {
+        self.debug_tab_enabled = enabled;
+        if !enabled && self.tab == Tab::Debug {
+            self.tab = Tab::Input;
+        }
+    }
+
+    fn available_tabs(&self) -> Vec<Tab> {
+        let mut tabs = vec![Tab::Input, Tab::Video, Tab::Audio];
+        if self.debug_tab_enabled {
+            tabs.push(Tab::Debug);
+        }
+        tabs
     }
 
     /// Expose the underlying `egui::Context` for callers inspecting style or
@@ -201,8 +221,12 @@ impl Overlay {
     }
 
     /// Jump to a tab (F1/F2/F3 while the panel is open). Drops any pending
-    /// capture slot so switching tabs abandons an armed rebind.
+    /// capture slot so switching tabs abandons an armed rebind. Selecting
+    /// [`Tab::Debug`] while the opt-in Debug tab is disabled is ignored.
     pub fn select_tab(&mut self, tab: Tab) {
+        if tab == Tab::Debug && !self.debug_tab_enabled {
+            return;
+        }
         self.tab = tab;
         self.capture = None;
     }
@@ -224,20 +248,16 @@ impl Overlay {
                 true
             }
             GamepadNavEvent::PrevTab if self.open && self.capture.is_none() => {
-                self.tab = match self.tab {
-                    Tab::Input => Tab::Audio,
-                    Tab::Video => Tab::Input,
-                    Tab::Audio => Tab::Video,
-                };
+                let tabs = self.available_tabs();
+                let idx = tabs.iter().position(|&t| t == self.tab).unwrap_or(0);
+                self.tab = tabs[(idx + tabs.len() - 1) % tabs.len()];
                 self.reset_armed = false;
                 true
             }
             GamepadNavEvent::NextTab if self.open && self.capture.is_none() => {
-                self.tab = match self.tab {
-                    Tab::Input => Tab::Video,
-                    Tab::Video => Tab::Audio,
-                    Tab::Audio => Tab::Input,
-                };
+                let tabs = self.available_tabs();
+                let idx = tabs.iter().position(|&t| t == self.tab).unwrap_or(0);
+                self.tab = tabs[(idx + 1) % tabs.len()];
                 self.reset_armed = false;
                 true
             }
@@ -380,6 +400,8 @@ impl Overlay {
             .or_default()
             .native_pixels_per_point = Some(scale);
 
+        self.set_debug_tab_enabled(snapshot.debug.is_some());
+
         let mut capture = self.capture;
         let mut reset_armed = self.reset_armed;
         let mut tab = self.tab;
@@ -398,6 +420,7 @@ impl Overlay {
                     &snapshot.input,
                     &snapshot.video,
                     &snapshot.audio,
+                    snapshot.debug.as_ref(),
                     snapshot.title_settings,
                     snapshot.restart_pending,
                     &mut tab,
@@ -623,6 +646,7 @@ fn draw_ui(
     input: &InputSnapshot<'_>,
     video: &VideoSnapshot<'_>,
     audio: &AudioSnapshot,
+    debug: Option<&DebugSnapshot<'_>>,
     title_settings: &[crate::settings::TitleSettingEntry<'_>],
     restart_pending: bool,
     tab: &mut Tab,
@@ -679,6 +703,14 @@ fn draw_ui(
                     *tab = Tab::Audio;
                     *capture = None;
                 }
+                if debug.is_some()
+                    && ui
+                        .selectable_label(*tab == Tab::Debug, RichText::new("Debug").strong())
+                        .clicked()
+                {
+                    *tab = Tab::Debug;
+                    *capture = None;
+                }
             });
             ui.separator();
             ui.add_space(4.0);
@@ -700,6 +732,15 @@ fn draw_ui(
                         });
                 }
                 Tab::Audio => draw_audio_tab(ui, audio, commands),
+                Tab::Debug => {
+                    if let Some(dbg) = debug {
+                        egui::ScrollArea::vertical()
+                            .max_height(body_max_height)
+                            .show(ui, |ui| {
+                                draw_debug_tab(ui, dbg, commands);
+                            });
+                    }
+                }
             }
 
             ui.add_space(6.0);
@@ -1145,6 +1186,79 @@ fn draw_audio_tab(ui: &mut egui::Ui, audio: &AudioSnapshot, commands: &mut Vec<U
     );
 }
 
+fn draw_debug_tab(
+    ui: &mut egui::Ui,
+    debug: &DebugSnapshot<'_>,
+    commands: &mut Vec<UiCommand>,
+) {
+    ui.label(
+        RichText::new("DEBUG & FLIGHT RECORDER")
+            .color(MUTED)
+            .small()
+            .strong(),
+    );
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Renderer").color(MUTED).small());
+        ui.label(RichText::new(debug.active_renderer).monospace().small());
+    });
+    if let Some(policy_hex) = debug.simulation_policy_digest_hex {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Sim policy").color(MUTED).small());
+            ui.label(RichText::new(policy_hex).monospace().small());
+        });
+    }
+
+    ui.add_space(6.0);
+    let rec_status = if debug.recording_active {
+        format!("Recording active ({} polls)", debug.recorded_polls)
+    } else {
+        format!("Idle ({} recorded polls)", debug.recorded_polls)
+    };
+    ui.label(
+        RichText::new(rec_status)
+            .color(if debug.recording_active { B_GREEN } else { INK })
+            .strong(),
+    );
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        let toggle_label = if debug.recording_active {
+            "Stop Flight Recording"
+        } else {
+            "Start Flight Recording"
+        };
+        if ui.button(toggle_label).clicked() {
+            commands.push(UiCommand::ToggleFlightRecording);
+        }
+        if ui.button("Capture State Digest").clicked() {
+            commands.push(UiCommand::CaptureStateDigest);
+        }
+        if ui.button("Export Bug-Report Bundle").clicked() {
+            commands.push(UiCommand::ExportBugReportBundle);
+        }
+    });
+
+    if let Some(digest_hex) = debug.last_state_digest_hex {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Last digest").color(MUTED).small());
+            ui.label(RichText::new(digest_hex).monospace().small());
+        });
+    }
+    if let Some(path) = debug.last_export_path {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Last bundle").color(MUTED).small());
+            ui.label(RichText::new(path).monospace().small());
+        });
+    }
+    if let Some(status) = debug.status_message {
+        ui.add_space(4.0);
+        ui.label(RichText::new(status).color(MUTED).small());
+    }
+}
+
 fn bindings_grid(ui: &mut egui::Ui, input: &InputSnapshot<'_>, capture: &mut Option<Capture>) {
     let sections: [(&str, &[N64Button]); 4] = [
         ("FACE", &[N64Button::A, N64Button::B, N64Button::Start]),
@@ -1402,6 +1516,7 @@ mod tests {
             title_settings: &[],
             restart_pending: false,
             audio: AudioSnapshot::default(),
+            debug: None,
         };
         let mut first = overlay.run_frame((640, 480), 1.0, &snapshot);
         first.full_output.textures_delta.clear();
@@ -1458,6 +1573,7 @@ mod tests {
                     title_settings: &[],
                     restart_pending: false,
                     audio: AudioSnapshot::default(),
+                    debug: None,
                 };
                 let mut frame = overlay.run_frame((640, 480), 1.0, &snapshot);
                 frame.full_output.textures_delta.clear();
@@ -1686,5 +1802,94 @@ mod tests {
         // B closes the overlay.
         assert!(overlay.handle_gamepad_nav(GamepadNavEvent::Back));
         assert!(!overlay.open);
+    }
+
+    #[test]
+    fn debug_tab_is_hidden_and_unreachable_when_debug_snapshot_is_none() {
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        let snapshot = UiSnapshot::default();
+        let mut frame = overlay.run_frame((640, 640), 1.0, &snapshot);
+        frame.full_output.textures_delta.clear();
+        assert!(
+            label_center(&frame.full_output, "Debug").is_none(),
+            "Debug tab must not render when UiSnapshot::debug is None"
+        );
+
+        // Explicit select_tab(Tab::Debug) is ignored when disabled.
+        overlay.select_tab(Tab::Debug);
+        assert_eq!(overlay.tab(), Tab::Input);
+
+        // Full L1/R1 cycle never visits Tab::Debug.
+        for _ in 0..8 {
+            overlay.handle_gamepad_nav(GamepadNavEvent::NextTab);
+            assert_ne!(overlay.tab(), Tab::Debug);
+        }
+        for _ in 0..8 {
+            overlay.handle_gamepad_nav(GamepadNavEvent::PrevTab);
+            assert_ne!(overlay.tab(), Tab::Debug);
+        }
+    }
+
+    #[test]
+    fn debug_tab_is_opt_in_reachable_and_emits_flight_recorder_commands() {
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        let snapshot = UiSnapshot {
+            debug: Some(DebugSnapshot {
+                active_renderer: "wgpu",
+                simulation_policy_digest_hex: Some("deadbeef"),
+                recording_active: false,
+                recorded_polls: 12,
+                last_state_digest_hex: Some("0123456789abcdef"),
+                last_export_path: None,
+                status_message: Some("Ready"),
+            }),
+            ..UiSnapshot::default()
+        };
+        let mut first = overlay.run_frame((640, 640), 1.0, &snapshot);
+        first.full_output.textures_delta.clear();
+
+        // L1/R1 reaches Tab::Debug once enabled.
+        overlay.handle_gamepad_nav(GamepadNavEvent::PrevTab);
+        assert_eq!(overlay.tab(), Tab::Debug);
+
+        let mut layout = overlay.run_frame((800, 640), 1.0, &snapshot);
+        layout.full_output.textures_delta.clear();
+        let mut layout = overlay.run_frame((800, 640), 1.0, &snapshot);
+        layout.full_output.textures_delta.clear();
+
+        let toggle_pos = label_center(&layout.full_output, "Start Flight Recording")
+            .expect("Start Flight Recording button");
+        for ev in click(toggle_pos) {
+            overlay.push_event(ev);
+        }
+        let mut after_toggle = overlay.run_frame((800, 640), 1.0, &snapshot);
+        after_toggle.full_output.textures_delta.clear();
+        assert_eq!(after_toggle.commands, vec![UiCommand::ToggleFlightRecording]);
+
+        let digest_pos = label_center(&after_toggle.full_output, "Capture State Digest")
+            .expect("Capture State Digest button");
+        for ev in click(digest_pos) {
+            overlay.push_event(ev);
+        }
+        let mut after_digest = overlay.run_frame((800, 640), 1.0, &snapshot);
+        after_digest.full_output.textures_delta.clear();
+        assert_eq!(after_digest.commands, vec![UiCommand::CaptureStateDigest]);
+
+        let export_pos = label_center(&after_digest.full_output, "Export Bug-Report Bundle")
+            .expect("Export Bug-Report Bundle button");
+        for ev in click(export_pos) {
+            overlay.push_event(ev);
+        }
+        let mut after_export = overlay.run_frame((800, 640), 1.0, &snapshot);
+        after_export.full_output.textures_delta.clear();
+        assert_eq!(after_export.commands, vec![UiCommand::ExportBugReportBundle]);
+
+        // Disabling debug snaps back to Tab::Input.
+        let disabled = UiSnapshot::default();
+        let mut after_disable = overlay.run_frame((640, 640), 1.0, &disabled);
+        after_disable.full_output.textures_delta.clear();
+        assert_eq!(overlay.tab(), Tab::Input);
     }
 }

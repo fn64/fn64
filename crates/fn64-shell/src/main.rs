@@ -108,6 +108,8 @@ mod device_timing_trace;
 #[cfg(any(fn64_game_linked, test))]
 mod emulation_session;
 #[allow(dead_code)]
+mod flight_recorder;
+#[allow(dead_code)]
 mod frame_trip;
 #[allow(dead_code)]
 mod framebuffer;
@@ -582,6 +584,7 @@ mod game {
     struct Shell {
         identity: crate::game_identity::GameIdentity,
         title_settings: Option<crate::title::TitleSettingsState>,
+        flight_recorder: Option<crate::flight_recorder::FlightRecorderSession>,
         controller_pak_file: std::rc::Weak<crate::save_file::ControllerPakFile>,
         controller_pak_flush_failed: bool,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
@@ -1454,6 +1457,44 @@ mod game {
                 fn64_abi::attach_controller_pak(0, pak);
             }
 
+            let flight_recorder = if knobs.debug.ui || knobs.debug.record_flight.is_some() {
+                let profile_paths = knobs.profile_paths();
+                let export_dir = profile_paths.bug_reports_dir();
+                let sim_digest =
+                    crate::flight_recorder::encode_hex(&title_settings.simulation_digest());
+                let manifest = crate::flight_recorder::FlightManifest {
+                    title_id: identity.display_title().to_owned(),
+                    normalized_rom_sha256: identity.id().to_owned(),
+                    boot_context_sha256: None,
+                    save_type: "cartridge".to_owned(),
+                    tv_type: "ntsc".to_owned(),
+                };
+                let policies = crate::flight_recorder::FlightPolicyIds {
+                    rdp_retirement_policy: "raw-dpc-deterministic-v1".to_owned(),
+                    audio_policy: if knobs.audio.enabled {
+                        "lle-deterministic-v1".to_owned()
+                    } else {
+                        "disabled".to_owned()
+                    },
+                    simulation_settings_digest_sha256: sim_digest,
+                    widescreen_profile_id: crate::widescreen::profile_id().map(str::to_owned),
+                };
+                Some(crate::flight_recorder::FlightRecorderSession::new(
+                    manifest,
+                    policies,
+                    None,
+                    fn64_runtime::NetplaySessionId::from_bytes(*b"FN64SHELLFLIGHT1"),
+                    fn64_runtime::ControllerPortSet::from_ports([
+                        fn64_runtime::ControllerPort::PORT_1,
+                    ]),
+                    export_dir,
+                    knobs.debug.record_flight.clone(),
+                    knobs.debug.record_flight.is_some(),
+                ))
+            } else {
+                None
+            };
+
             let shell = BootedShell::new(Shell {
                 controller_replay,
                 netplay,
@@ -1462,6 +1503,7 @@ mod game {
                 netplay_was_stalled: knobs.netplay.is_some(),
                 identity,
                 title_settings: Some(title_settings),
+                flight_recorder,
                 controller_pak_file: controller_pak_file
                     .as_ref()
                     .map(std::rc::Rc::downgrade)
@@ -2348,6 +2390,17 @@ mod game {
                 present_cache_generation: self.present_cache.generation(),
                 census_origin: self.pump_census.present_origin(),
             };
+            let debug_telemetry = self.flight_recorder.as_ref().map(|fr| {
+                let snap = fr.debug_snapshot(self.active_renderer);
+                crate::flight_recorder::DebugUiTelemetry {
+                    simulation_policy_digest_hex: snap.simulation_policy_digest_hex.map(str::to_owned),
+                    recording_active: snap.recording_active,
+                    recorded_polls: snap.recorded_polls,
+                    last_state_digest_hex: snap.last_state_digest_hex.map(str::to_owned),
+                    last_export_path: snap.last_export_path.map(str::to_owned),
+                    status_message: snap.status_message.map(str::to_owned),
+                }
+            });
             Some(FramePayload {
                 seq,
                 stage,
@@ -2356,6 +2409,7 @@ mod game {
                 hud_line: hud_line.flatten(),
                 heartbeat_due,
                 record,
+                debug_telemetry,
             })
         }
 
@@ -3073,6 +3127,20 @@ mod game {
                 census_armed: self.pump_census.armed(),
                 needs_every_presentation: self.needs_every_presentation(),
                 netplay_active: self.netplay.is_some(),
+                debug_ui_enabled: knobs.debug.ui,
+                debug_telemetry: self.flight_recorder.as_ref().map(|fr| {
+                    let snap = fr.debug_snapshot(self.active_renderer);
+                    crate::flight_recorder::DebugUiTelemetry {
+                        simulation_policy_digest_hex: snap
+                            .simulation_policy_digest_hex
+                            .map(str::to_owned),
+                        recording_active: snap.recording_active,
+                        recorded_polls: snap.recorded_polls,
+                        last_state_digest_hex: snap.last_state_digest_hex.map(str::to_owned),
+                        last_export_path: snap.last_export_path.map(str::to_owned),
+                        status_message: snap.status_message.map(str::to_owned),
+                    }
+                }),
             }
         }
     }
@@ -3142,6 +3210,30 @@ mod game {
                 }
                 EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),
                 EmuCommand::Presented(report) => self.on_present_report(report),
+                EmuCommand::Debug(cmd) => {
+                    if let Some(fr) = self.flight_recorder.as_mut() {
+                        match cmd {
+                            crate::overlay::DebugCommand::ToggleFlightRecording => {
+                                fr.toggle_recording();
+                            }
+                            crate::overlay::DebugCommand::CaptureStateDigest => {
+                                let poll = fn64_abi::last_committed_controller_poll()
+                                    .map_or(0, |c| c.ordinal.get());
+                                match fn64_abi::simulation_state_digest() {
+                                    Ok(digest) => fr.record_state_digest(poll, digest),
+                                    Err(err) => fr.set_status_message(format!(
+                                        "State digest unavailable: {err:?}"
+                                    )),
+                                }
+                            }
+                            crate::overlay::DebugCommand::ExportBugReportBundle => {
+                                if let Err(err) = fr.export_bundle() {
+                                    fr.set_status_message(format!("Export failed: {err}"));
+                                }
+                            }
+                        }
+                    }
+                }
                 EmuCommand::Shutdown { path, exit_code } => {
                     self.exit_path = path;
                     if exit_code.is_some() {
@@ -3262,6 +3354,10 @@ mod game {
                     }
                     EmuCommand::Ui(ui) => {
                         self.ui = ui;
+                        false
+                    }
+                    command @ EmuCommand::Debug(_) => {
+                        self.command(endpoint, command);
                         false
                     }
                     EmuCommand::Start { .. }

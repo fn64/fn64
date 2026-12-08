@@ -351,8 +351,8 @@ at least 12 offers; and a 5-second post-handshake data retry budget, at least
 window and brief shader/prewarm pauses do not exhaust retries. `--print-config`
 emits the resolved `[netplay]` table, which the shell can also read from
 `fn64.toml`. Netplay is an interactive gameplay mode and excludes controller
-replay, demo, settings-only launch, input probe, scripted capture, and identity
-export. Each peer maps its owned physical ports in ascending order onto its
+replay, flight recording and replay, demo, settings-only launch, input probe,
+scripted capture, and identity export. Each peer maps its owned physical ports in ascending order onto its
 local pad slots (0 = keyboard + first gamepad, 1 = second gamepad, ...), so a
 guest owning only P2 drives P2 with its primary keyboard/gamepad out of the
 box. While netplay is active, simulation-scoped overlay settings (such as

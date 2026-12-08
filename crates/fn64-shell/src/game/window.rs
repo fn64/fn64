@@ -43,6 +43,8 @@ pub(super) struct WindowApp {
     audio_controls: Option<fn64_audio::AudioPresentationControls>,
     window_focused: bool,
     title_settings: Option<crate::title::TitleSettingsState>,
+    debug_ui_enabled: bool,
+    debug_telemetry: Option<crate::flight_recorder::DebugUiTelemetry>,
     gamepads: Gamepads,
     overlay: Overlay,
     window: Option<Arc<Window>>,
@@ -98,6 +100,8 @@ impl WindowApp {
             audio_controls: ready.audio_controls,
             window_focused: true,
             title_settings: ready.title_settings,
+            debug_ui_enabled: ready.debug_ui_enabled,
+            debug_telemetry: ready.debug_telemetry,
             gamepads: Gamepads::new(),
             overlay,
             window: None,
@@ -362,6 +366,9 @@ impl WindowApp {
             self.staged_render_scale = frame.staged_render_scale;
             self.staged_heartbeat_due = frame.heartbeat_due;
             self.hud_line = frame.hud_line;
+            if let Some(telemetry) = frame.debug_telemetry {
+                self.debug_telemetry = Some(telemetry);
+            }
         } else {
             self.staged_heartbeat_due = false;
         }
@@ -410,6 +417,15 @@ impl WindowApp {
                     alarm: self.active_renderer == "reference-fallback",
                 }
             });
+            let debug = self.debug_ui_enabled.then(|| {
+                self.debug_telemetry
+                    .as_ref()
+                    .map(|t| t.as_ui_snapshot(self.active_renderer))
+                    .unwrap_or_else(|| fn64_ui::DebugSnapshot {
+                        active_renderer: self.active_renderer,
+                        ..fn64_ui::DebugSnapshot::default()
+                    })
+            });
             let res = self.overlay.render_over(
                 self.presenter.as_mut().expect("checked above"),
                 window,
@@ -421,8 +437,12 @@ impl WindowApp {
                 &self.gamepads,
                 hud.as_ref(),
                 self.title_settings.as_mut(),
+                debug,
                 frame_presenter,
             );
+            for cmd in self.overlay.take_debug_commands() {
+                self.send(EmuCommand::Debug(cmd));
+            }
             if self.overlay.take_restart_requested() {
                 self.restart_requested = true;
                 self.shutdown(event_loop, "user-restart-now", Some(0));
@@ -721,6 +741,15 @@ impl WindowApp {
                 if let (Some(window), Some(presenter), Some(frame)) =
                     (&self.window, &mut self.presenter, &mut self.frame_presenter)
                 {
+                    let debug = self.debug_ui_enabled.then(|| {
+                        self.debug_telemetry
+                            .as_ref()
+                            .map(|t| t.as_ui_snapshot(self.active_renderer))
+                            .unwrap_or_else(|| fn64_ui::DebugSnapshot {
+                                active_renderer: self.active_renderer,
+                                ..fn64_ui::DebugSnapshot::default()
+                            })
+                    });
                     if let Err(error) = self.overlay.render_over(
                         presenter,
                         window,
@@ -732,12 +761,18 @@ impl WindowApp {
                         &self.gamepads,
                         None,
                         self.title_settings.as_mut(),
+                        debug,
                         frame,
                     ) {
                         self.fail_presentation(event_loop, "settings-presentation-failed", error);
-                    } else if self.overlay.take_restart_requested() {
-                        self.restart_requested = true;
-                        self.shutdown(event_loop, "user-restart-now", Some(0));
+                    } else {
+                        for cmd in self.overlay.take_debug_commands() {
+                            self.send(EmuCommand::Debug(cmd));
+                        }
+                        if self.overlay.take_restart_requested() {
+                            self.restart_requested = true;
+                            self.shutdown(event_loop, "user-restart-now", Some(0));
+                        }
                     }
                 }
             }

@@ -109,6 +109,8 @@ struct Demo {
     /// The overlay's rebind UI reads live pad state; empty without a
     /// controller, which is a valid state rather than a special demo case.
     gamepads: Gamepads,
+    /// Opt-in Flight Recorder session when `--debug-ui` or `--record-flight` is active.
+    flight_recorder: Option<crate::flight_recorder::FlightRecorderSession>,
     rdram: Vec<u8>,
     rgba: Vec<u8>,
     frame: u64,
@@ -257,7 +259,11 @@ impl ApplicationHandler for Demo {
                         .window
                         .as_ref()
                         .expect("window exists with a presenter");
-                    self.overlay.render_over(
+                    let debug = self
+                        .flight_recorder
+                        .as_ref()
+                        .map(|fr| fr.debug_snapshot("demo-synthetic"));
+                    let res = self.overlay.render_over(
                         self.presenter.as_mut().expect("checked above"),
                         window,
                         &mut self.config,
@@ -271,8 +277,29 @@ impl ApplicationHandler for Demo {
                         // and no framerate that would mean anything.
                         None,
                         None,
+                        debug,
                         frame_presenter,
-                    )
+                    );
+                    if let Some(fr) = self.flight_recorder.as_mut() {
+                        for cmd in self.overlay.take_debug_commands() {
+                            match cmd {
+                                crate::overlay::DebugCommand::ToggleFlightRecording => {
+                                    fr.toggle_recording();
+                                }
+                                crate::overlay::DebugCommand::CaptureStateDigest => {
+                                    fr.set_status_message(
+                                        "Demo mode has no live N64 guest runtime for state digests.",
+                                    );
+                                }
+                                crate::overlay::DebugCommand::ExportBugReportBundle => {
+                                    if let Err(err) = fr.export_bundle() {
+                                        fr.set_status_message(format!("Export failed: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    res
                 } else {
                     let window = self
                         .window
@@ -429,6 +456,33 @@ pub fn run(knobs: &crate::cli::Knobs) {
             }
         },
         gamepads: Gamepads::new(),
+        flight_recorder: if knobs.debug.ui || knobs.debug.record_flight.is_some() {
+            let profile = knobs.profile_paths();
+            let export_dir = profile.bug_reports_dir();
+            Some(crate::flight_recorder::FlightRecorderSession::new(
+                crate::flight_recorder::FlightManifest {
+                    title_id: "fn64-demo".to_owned(),
+                    normalized_rom_sha256: "0".repeat(64),
+                    boot_context_sha256: None,
+                    save_type: "none".to_owned(),
+                    tv_type: "ntsc".to_owned(),
+                },
+                crate::flight_recorder::FlightPolicyIds {
+                    rdp_retirement_policy: "demo-synthetic".to_owned(),
+                    audio_policy: "disabled".to_owned(),
+                    simulation_settings_digest_sha256: "0".repeat(64),
+                    widescreen_profile_id: None,
+                },
+                None,
+                fn64_runtime::NetplaySessionId::from_bytes(*b"FN64DEMOFLIGHT01"),
+                fn64_runtime::ControllerPortSet::from_ports([fn64_runtime::ControllerPort::PORT_1]),
+                export_dir,
+                knobs.debug.record_flight.clone(),
+                knobs.debug.record_flight.is_some(),
+            ))
+        } else {
+            None
+        },
         rdram: vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE],
         rgba: vec![0; FB_WIDTH * FB_HEIGHT * 4],
         frame: 0,

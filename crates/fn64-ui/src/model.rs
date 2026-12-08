@@ -149,6 +149,9 @@ pub enum Tab {
     Input,
     Video,
     Audio,
+    /// Opt-in diagnostics & Flight Recorder tab. Hidden and unreachable unless
+    /// the host supplies `UiSnapshot::debug = Some(...)`.
+    Debug,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -318,6 +321,21 @@ impl Default for AudioSnapshot {
     }
 }
 
+/// Opt-in diagnostics and Flight Recorder state shown in the Debug tab.
+///
+/// Only rendered when the host explicitly enables `--debug-ui` / `[debug] ui = true`
+/// and passes `Some(DebugSnapshot { .. })` in [`UiSnapshot::debug`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DebugSnapshot<'a> {
+    pub active_renderer: &'a str,
+    pub simulation_policy_digest_hex: Option<&'a str>,
+    pub recording_active: bool,
+    pub recorded_polls: u64,
+    pub last_state_digest_hex: Option<&'a str>,
+    pub last_export_path: Option<&'a str>,
+    pub status_message: Option<&'a str>,
+}
+
 /// Read-only snapshot handed to [`crate::Overlay::run_frame`] each frame.
 #[derive(Debug, Clone, Default)]
 pub struct UiSnapshot<'a> {
@@ -330,6 +348,9 @@ pub struct UiSnapshot<'a> {
     /// True when a `requires_restart` setting has been modified and a clean
     /// process relaunch is pending.
     pub restart_pending: bool,
+    /// Opt-in Debug tab state. When `None`, the Debug tab is hidden and
+    /// unreachable via L1/R1 gamepad navigation.
+    pub debug: Option<DebugSnapshot<'a>>,
 }
 
 /// Typed player-initiated commands returned by [`crate::Overlay::run_frame`].
@@ -376,6 +397,12 @@ pub enum UiCommand {
     },
     /// Flush state cleanly and relaunch the process (for `requires_restart` settings).
     RestartNow,
+    /// Toggle Input Flight Recorder capture in the opt-in Debug tab.
+    ToggleFlightRecording,
+    /// Capture an on-demand `SimulationStateDigest` checkpoint in the Debug tab.
+    CaptureStateDigest,
+    /// Export the current Flight Recorder state as a bug-report bundle.
+    ExportBugReportBundle,
     CloseOverlay,
 }
 
