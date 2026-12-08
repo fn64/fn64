@@ -465,60 +465,64 @@ impl SourceGeometry {
         fn64_runtime::RdramAddr::from_offset(logical)
     }
 
-    /// Read one source pixel and its coverage count (`1..=8`) in a single
-    /// lane-mapped pass over physical RDRAM, avoiding duplicate reads per pixel.
+    /// Decode one RGBA16 source pixel and its coverage count (`1..=8`) from an
+    /// already lane-mapped address. Split out of the former per-pixel
+    /// `sample_and_coverage` match arm -- the decode is unchanged -- so
+    /// [`SourcePlane::load`] can hoist the pixel-type branch out of its row
+    /// loops instead of re-matching every pixel.
     #[inline]
-    fn sample_and_coverage(
+    fn sample_rgba16_and_coverage(
         self,
         memory: &fn64_runtime::PhysicalRdramRead<'_>,
         hidden_coverage: Option<&RdramHiddenCoverage>,
-        source_x: u64,
-        source_y: u64,
+        address: fn64_runtime::RdramAddr,
     ) -> ([u8; 4], u8) {
-        let address = self.pixel_address(source_x, source_y);
-        match self.pixel_type {
-            ViPixelType::Rgba16 => {
-                let pixel = memory.read_u16(address);
-                let rgba = [
-                    expand_five_bit(((pixel >> 11) & 0x1f) as u8),
-                    expand_five_bit(((pixel >> 6) & 0x1f) as u8),
-                    expand_five_bit(((pixel >> 1) & 0x1f) as u8),
-                    255,
-                ];
-                let cov = if let Some(hidden) = hidden_coverage {
-                    hidden.rgba16_coverage(address.offset(), pixel).count()
-                } else {
-                    let low_bit = (pixel & 1) as u8;
-                    let stored = (low_bit << 2) | if low_bit == 0 { 0 } else { 3 };
-                    (stored & 7) + 1
-                };
-                (rgba, cov)
-            }
-            ViPixelType::Rgba32 => {
-                let red = memory.read_u8(address);
-                let green = memory.read_u8(
-                    address
-                        .checked_add(1)
-                        .expect("VI RGBA32 green address overflow"),
-                );
-                let blue = memory.read_u8(
-                    address
-                        .checked_add(2)
-                        .expect("VI RGBA32 blue address overflow"),
-                );
-                let alpha_coverage = memory.read_u8(
-                    address
-                        .checked_add(3)
-                        .expect("VI RGBA32 alpha address overflow"),
-                );
-                let alpha5 = alpha_coverage & 0x1f;
-                let cov = ((alpha_coverage >> 5) & 7) + 1;
-                ([red, green, blue, (alpha5 << 3) | (alpha5 >> 2)], cov)
-            }
-            ViPixelType::Blank | ViPixelType::Reserved | ViPixelType::Unspecified => {
-                unreachable!("SourceGeometry::derive admits only Rgba16 and Rgba32")
-            }
-        }
+        let pixel = memory.read_u16(address);
+        let rgba = [
+            expand_five_bit(((pixel >> 11) & 0x1f) as u8),
+            expand_five_bit(((pixel >> 6) & 0x1f) as u8),
+            expand_five_bit(((pixel >> 1) & 0x1f) as u8),
+            255,
+        ];
+        let cov = if let Some(hidden) = hidden_coverage {
+            hidden.rgba16_coverage(address.offset(), pixel).count()
+        } else {
+            let low_bit = (pixel & 1) as u8;
+            let stored = (low_bit << 2) | if low_bit == 0 { 0 } else { 3 };
+            (stored & 7) + 1
+        };
+        (rgba, cov)
+    }
+
+    /// Decode one RGBA32 source pixel and its coverage count (`1..=8`) from an
+    /// already lane-mapped address; the RGBA32 sibling of
+    /// [`Self::sample_rgba16_and_coverage`], unchanged from the former
+    /// per-pixel match arm.
+    #[inline]
+    fn sample_rgba32_and_coverage(
+        self,
+        memory: &fn64_runtime::PhysicalRdramRead<'_>,
+        address: fn64_runtime::RdramAddr,
+    ) -> ([u8; 4], u8) {
+        let red = memory.read_u8(address);
+        let green = memory.read_u8(
+            address
+                .checked_add(1)
+                .expect("VI RGBA32 green address overflow"),
+        );
+        let blue = memory.read_u8(
+            address
+                .checked_add(2)
+                .expect("VI RGBA32 blue address overflow"),
+        );
+        let alpha_coverage = memory.read_u8(
+            address
+                .checked_add(3)
+                .expect("VI RGBA32 alpha address overflow"),
+        );
+        let alpha5 = alpha_coverage & 0x1f;
+        let cov = ((alpha_coverage >> 5) & 7) + 1;
+        ([red, green, blue, (alpha5 << 3) | (alpha5 >> 2)], cov)
     }
 
     /// Byte-level hull in native-word-swizzled RDRAM storage covering every byte
@@ -1041,14 +1045,41 @@ impl SourcePlane {
     ) -> Self {
         let width = geometry.stride_pixels as usize;
         let height = usize::try_from(geometry.rows).expect("validated VI source rows exceed usize");
-        let mut rgba8 = Vec::with_capacity(width * height * 4);
-        let mut coverage = Vec::with_capacity(width * height);
-        for source_y in 0..height as u64 {
-            for source_x in 0..width as u64 {
-                let (pixel, cov) =
-                    geometry.sample_and_coverage(memory, hidden_coverage, source_x, source_y);
-                rgba8.extend_from_slice(&pixel);
-                coverage.push(cov);
+        let mut rgba8 = vec![0u8; width * height * 4];
+        let mut coverage = vec![0u8; width * height];
+        // The pixel-type branch is loop-invariant, so it is resolved once here
+        // rather than re-matched per pixel; each arm keeps its decode verbatim.
+        match geometry.pixel_type {
+            ViPixelType::Rgba16 => {
+                for source_y in 0..height as u64 {
+                    let row_base = source_y * width as u64;
+                    for source_x in 0..width as u64 {
+                        let address = geometry.pixel_address(source_x, source_y);
+                        let (pixel, cov) = geometry.sample_rgba16_and_coverage(
+                            memory,
+                            hidden_coverage,
+                            address,
+                        );
+                        let pixel_index = (row_base + source_x) as usize;
+                        rgba8[pixel_index * 4..pixel_index * 4 + 4].copy_from_slice(&pixel);
+                        coverage[pixel_index] = cov;
+                    }
+                }
+            }
+            ViPixelType::Rgba32 => {
+                for source_y in 0..height as u64 {
+                    let row_base = source_y * width as u64;
+                    for source_x in 0..width as u64 {
+                        let address = geometry.pixel_address(source_x, source_y);
+                        let (pixel, cov) = geometry.sample_rgba32_and_coverage(memory, address);
+                        let pixel_index = (row_base + source_x) as usize;
+                        rgba8[pixel_index * 4..pixel_index * 4 + 4].copy_from_slice(&pixel);
+                        coverage[pixel_index] = cov;
+                    }
+                }
+            }
+            ViPixelType::Blank | ViPixelType::Reserved | ViPixelType::Unspecified => {
+                unreachable!("SourceGeometry::derive admits only Rgba16 and Rgba32")
             }
         }
         Self {
@@ -1132,79 +1163,170 @@ impl SourcePlane {
             (1, dy_signed),
         ];
         let row_dy = dy * width;
-        for y in 0..height {
-            let row_start = y * width;
-            let interior_y = y >= dy && y + dy < height;
-            for x in 0..width {
-                let pixel = row_start + x;
-                let cov = self.coverage[pixel];
-                if cov >= 8 {
-                    continue;
-                }
-                let mut len = 0usize;
-                let mut min1 = [255u8; 3];
-                let mut min2 = [255u8; 3];
-                let mut max1 = [0u8; 3];
-                let mut max2 = [0u8; 3];
-                let mut push_neighbor = |neighbor: usize| {
-                    if self.coverage[neighbor] != 8 {
-                        return;
+
+        // Interior pixels form a rectangle with full above/below neighbor rows
+        // and full left/right neighbors, so their six neighbors need no bounds
+        // checks. Every pixel is independent -- each reads `original` and
+        // `coverage` and writes only its own `rgba8` -- so resolving the
+        // interior rectangle first and the border afterward yields the same
+        // image as a single scan.
+        if height > 2 * dy && width > 4 {
+            for y in dy..(height - dy) {
+                for x in 2..(width - 2) {
+                    let pixel = y * width + x;
+                    let cov = self.coverage[pixel];
+                    if cov >= 8 {
+                        continue;
                     }
-                    let base = neighbor * 4;
-                    len += 1;
-                    for channel in 0..3 {
-                        let v = original[base + channel];
-                        if v <= min1[channel] {
-                            min2[channel] = min1[channel];
-                            min1[channel] = v;
-                        } else if v < min2[channel] {
-                            min2[channel] = v;
-                        }
-                        if v >= max1[channel] {
-                            max2[channel] = max1[channel];
-                            max1[channel] = v;
-                        } else if v > max2[channel] {
-                            max2[channel] = v;
-                        }
-                    }
-                };
-                if interior_y && x >= 2 && x + 2 < width {
-                    push_neighbor(pixel - row_dy - 1);
-                    push_neighbor(pixel - row_dy + 1);
-                    push_neighbor(pixel - 2);
-                    push_neighbor(pixel + 2);
-                    push_neighbor(pixel + row_dy - 1);
-                    push_neighbor(pixel + row_dy + 1);
-                } else {
-                    for (offset_x, offset_y) in neighbors_signed {
-                        let Some(nx) = x.checked_add_signed(offset_x) else {
-                            continue;
-                        };
-                        let Some(ny) = y.checked_add_signed(offset_y) else {
-                            continue;
-                        };
-                        if nx >= width || ny >= height {
-                            continue;
-                        }
-                        push_neighbor(ny * width + nx);
-                    }
-                }
-                if len < 3 {
-                    continue;
-                }
-                let fg_base = pixel * 4;
-                let fg_weight = u16::from(cov);
-                let bg_weight = 8 - fg_weight;
-                for channel in 0..3 {
-                    let fg = original[fg_base + channel];
-                    let low = fg.min(min2[channel]);
-                    let high = fg.max(max2[channel]);
-                    let bg = (i16::from(low) + i16::from(high) - i16::from(fg)).clamp(0, 255) as u8;
-                    let weighted = fg_weight * u16::from(fg) + bg_weight * u16::from(bg);
-                    self.rgba8[fg_base + channel] = ((weighted + 4) / 8) as u8;
+                    let neighbors = [
+                        pixel - row_dy - 1,
+                        pixel - row_dy + 1,
+                        pixel - 2,
+                        pixel + 2,
+                        pixel + row_dy - 1,
+                        pixel + row_dy + 1,
+                    ];
+                    self.blend_silhouette_pixel(original, pixel, cov, &neighbors);
                 }
             }
         }
+        // Border pixels: everything outside the interior rectangle, using the
+        // bounds-checked neighbor walk.
+        let handle_border_pixel = |this: &mut Self, x: usize, y: usize| {
+            let pixel = y * width + x;
+            let cov = this.coverage[pixel];
+            if cov >= 8 {
+                return;
+            }
+            let mut neighbors = [0usize; 6];
+            let mut count = 0;
+            for (offset_x, offset_y) in neighbors_signed {
+                let Some(nx) = x.checked_add_signed(offset_x) else {
+                    continue;
+                };
+                let Some(ny) = y.checked_add_signed(offset_y) else {
+                    continue;
+                };
+                if nx >= width || ny >= height {
+                    continue;
+                }
+                neighbors[count] = ny * width + nx;
+                count += 1;
+            }
+            this.blend_silhouette_pixel(original, pixel, cov, &neighbors[..count]);
+        };
+        for y in 0..height {
+            if width > 4 && y >= dy && y + dy < height {
+                for x in 0..2 {
+                    handle_border_pixel(self, x, y);
+                }
+                for x in (width - 2)..width {
+                    handle_border_pixel(self, x, y);
+                }
+            } else {
+                for x in 0..width {
+                    handle_border_pixel(self, x, y);
+                }
+            }
+        }
+    }
+
+    /// One pixel's silhouette-AA blend. Counts the full-coverage neighbors and
+    /// tracks their per-channel penultimate min/max as named scalars -- the
+    /// former per-pixel closure with its inner `channel` loop unrolled -- then
+    /// blends when at least three neighbors qualify. The arithmetic is the
+    /// former `apply_silhouette_aa_from_snapshot` body verbatim.
+    #[inline]
+    fn blend_silhouette_pixel(
+        &mut self,
+        original: &[u8],
+        pixel: usize,
+        cov: u8,
+        neighbors: &[usize],
+    ) {
+        let mut len = 0usize;
+        let mut min1_r = 255u8;
+        let mut min1_g = 255u8;
+        let mut min1_b = 255u8;
+        let mut min2_r = 255u8;
+        let mut min2_g = 255u8;
+        let mut min2_b = 255u8;
+        let mut max1_r = 0u8;
+        let mut max1_g = 0u8;
+        let mut max1_b = 0u8;
+        let mut max2_r = 0u8;
+        let mut max2_g = 0u8;
+        let mut max2_b = 0u8;
+        for &neighbor in neighbors {
+            if self.coverage[neighbor] != 8 {
+                continue;
+            }
+            let base = neighbor * 4;
+            len += 1;
+            let v = original[base];
+            if v <= min1_r {
+                min2_r = min1_r;
+                min1_r = v;
+            } else if v < min2_r {
+                min2_r = v;
+            }
+            if v >= max1_r {
+                max2_r = max1_r;
+                max1_r = v;
+            } else if v > max2_r {
+                max2_r = v;
+            }
+            let v = original[base + 1];
+            if v <= min1_g {
+                min2_g = min1_g;
+                min1_g = v;
+            } else if v < min2_g {
+                min2_g = v;
+            }
+            if v >= max1_g {
+                max2_g = max1_g;
+                max1_g = v;
+            } else if v > max2_g {
+                max2_g = v;
+            }
+            let v = original[base + 2];
+            if v <= min1_b {
+                min2_b = min1_b;
+                min1_b = v;
+            } else if v < min2_b {
+                min2_b = v;
+            }
+            if v >= max1_b {
+                max2_b = max1_b;
+                max1_b = v;
+            } else if v > max2_b {
+                max2_b = v;
+            }
+        }
+        if len < 3 {
+            return;
+        }
+        let fg_base = pixel * 4;
+        let fg_weight = u16::from(cov);
+        let bg_weight = 8 - fg_weight;
+        let fg = original[fg_base];
+        let low = fg.min(min2_r);
+        let high = fg.max(max2_r);
+        let bg = (i16::from(low) + i16::from(high) - i16::from(fg)).clamp(0, 255) as u8;
+        let weighted = fg_weight * u16::from(fg) + bg_weight * u16::from(bg);
+        self.rgba8[fg_base] = ((weighted + 4) / 8) as u8;
+        let fg = original[fg_base + 1];
+        let low = fg.min(min2_g);
+        let high = fg.max(max2_g);
+        let bg = (i16::from(low) + i16::from(high) - i16::from(fg)).clamp(0, 255) as u8;
+        let weighted = fg_weight * u16::from(fg) + bg_weight * u16::from(bg);
+        self.rgba8[fg_base + 1] = ((weighted + 4) / 8) as u8;
+        let fg = original[fg_base + 2];
+        let low = fg.min(min2_b);
+        let high = fg.max(max2_b);
+        let bg = (i16::from(low) + i16::from(high) - i16::from(fg)).clamp(0, 255) as u8;
+        let weighted = fg_weight * u16::from(fg) + bg_weight * u16::from(bg);
+        self.rgba8[fg_base + 2] = ((weighted + 4) / 8) as u8;
     }
 
     /// US 6,166,748 Video Interface divot median filter (VI STATUS bit 4),
@@ -1586,12 +1708,35 @@ fn resample_bilinear(
                     let upper = sample.upper * 4;
                     let upper_weight = u32::from(sample.fraction_u0_10);
                     let lower_weight = u32::from(ViScaleAxis::ONE) - upper_weight;
-                    for channel in 0..4 {
-                        dst[channel] = ((u32::from(source_row[lower + channel]) * lower_weight
-                            + u32::from(source_row[upper + channel]) * upper_weight
-                            + u32::from(ViScaleAxis::ONE / 2))
-                            >> ViScaleAxis::FRACTION_BITS) as u8;
-                    }
+                    let round = u32::from(ViScaleAxis::ONE / 2);
+                    let lo = [
+                        source_row[lower],
+                        source_row[lower + 1],
+                        source_row[lower + 2],
+                        source_row[lower + 3],
+                    ];
+                    let hi = [
+                        source_row[upper],
+                        source_row[upper + 1],
+                        source_row[upper + 2],
+                        source_row[upper + 3],
+                    ];
+                    dst[0] = ((u32::from(lo[0]) * lower_weight
+                        + u32::from(hi[0]) * upper_weight
+                        + round)
+                        >> ViScaleAxis::FRACTION_BITS) as u8;
+                    dst[1] = ((u32::from(lo[1]) * lower_weight
+                        + u32::from(hi[1]) * upper_weight
+                        + round)
+                        >> ViScaleAxis::FRACTION_BITS) as u8;
+                    dst[2] = ((u32::from(lo[2]) * lower_weight
+                        + u32::from(hi[2]) * upper_weight
+                        + round)
+                        >> ViScaleAxis::FRACTION_BITS) as u8;
+                    dst[3] = ((u32::from(lo[3]) * lower_weight
+                        + u32::from(hi[3]) * upper_weight
+                        + round)
+                        >> ViScaleAxis::FRACTION_BITS) as u8;
                 }
             }
         }

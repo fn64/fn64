@@ -7,7 +7,7 @@
 //! First-row parity remains caller-owned: the available authorities do not
 //! settle its derivation when load and render tiles differ.
 
-use core::{fmt, num::NonZeroU64};
+use core::fmt;
 
 use crate::{TextureFilter, TextureLutMode};
 
@@ -24,41 +24,59 @@ const TEXEL_FRACTION_BITS: u32 = 5;
 const TEXEL_FRACTION_SCALE: i64 = 1 << TEXEL_FRACTION_BITS;
 const TILE_TO_TEXEL_FRACTION_SCALE: i64 = TEXEL_FRACTION_SCALE / 4;
 // Each small triangle, and each parallel row band, binds a fresh sampler.
-// Keep that short-lived zeroed state cache-local. The packed key is injective
+// Keep that short-lived zeroed state cache-local. The packed tag is injective
 // over the complete addressed texel, while the value is only the RGBA result
 // this private sampler returns; collision can only reread, never alias.
-const PREPARED_TEXEL_CACHE_AXIS_BITS: usize = 3;
-const PREPARED_TEXEL_CACHE_LEN: usize = 1 << (PREPARED_TEXEL_CACHE_AXIS_BITS * 2);
+//
+// `address_axis_texel` returns a column/row that always fits in 15 bits --
+// mask <= 15 caps `low_mask` at 0x7fff and a clamped dimension is at most
+// 1024 -- so one u32 packs `column | row << 15 | parity << 30`, plus one so
+// the all-zero packing stays reserved as the empty sentinel. A texel above
+// the limit bypasses the cache instead of risking a tag collision.
+const PREPARED_TEXEL_CACHE_ROW_BITS: usize = 3;
+const PREPARED_TEXEL_CACHE_COLUMN_BITS: usize = 4;
+const PREPARED_TEXEL_CACHE_LEN: usize =
+    1 << (PREPARED_TEXEL_CACHE_ROW_BITS + PREPARED_TEXEL_CACHE_COLUMN_BITS);
+const PREPARED_TEXEL_CACHE_ROW_MASK: u16 = (1 << PREPARED_TEXEL_CACHE_ROW_BITS) - 1;
+const PREPARED_TEXEL_CACHE_COLUMN_MASK: u16 = (1 << PREPARED_TEXEL_CACHE_COLUMN_BITS) - 1;
+/// Largest column/row the addressing path can produce.
+const PREPARED_TEXEL_CACHE_AXIS_LIMIT: u16 = 0x7fff;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PreparedTexelCacheKey(NonZeroU64);
-
-impl PreparedTexelCacheKey {
-    #[inline(always)]
-    fn new(addressed: AddressedTmemTexel) -> Self {
-        let parity = match addressed.first_row_parity() {
-            TmemFirstRowParity::Even => 0,
-            TmemFirstRowParity::Odd => 1,
-        };
-        let packed =
-            u64::from(addressed.column()) | (u64::from(addressed.row()) << 16) | (parity << 32);
-        Self(NonZeroU64::new(packed + 1).expect("a 33-bit cache key plus one is nonzero"))
+/// Packed cache identity of one addressed texel, or `None` when the texel sits
+/// above the 15-bit axis limit and must bypass the cache.
+#[inline(always)]
+fn prepared_texel_cache_tag(addressed: AddressedTmemTexel) -> Option<u32> {
+    let column = addressed.column();
+    let row = addressed.row();
+    if column > PREPARED_TEXEL_CACHE_AXIS_LIMIT || row > PREPARED_TEXEL_CACHE_AXIS_LIMIT {
+        return None;
     }
+    let parity = match addressed.first_row_parity() {
+        TmemFirstRowParity::Even => 0u32,
+        TmemFirstRowParity::Odd => 1u32,
+    };
+    let packed = u32::from(column) | (u32::from(row) << 15) | (parity << 30);
+    Some(packed + 1)
+}
 
-    #[inline(always)]
-    fn index(self) -> usize {
-        let packed = self.0.get() - 1;
-        let axis_mask = (1 << PREPARED_TEXEL_CACHE_AXIS_BITS) - 1;
-        (((packed as usize >> 16) & axis_mask) << PREPARED_TEXEL_CACHE_AXIS_BITS)
-            | (packed as usize & axis_mask)
-    }
+/// Cache slot for one addressed texel: 3 row bits x 4 column bits.
+#[inline(always)]
+fn prepared_texel_cache_index(addressed: AddressedTmemTexel) -> usize {
+    let row = usize::from(addressed.row() & PREPARED_TEXEL_CACHE_ROW_MASK);
+    let column = usize::from(addressed.column() & PREPARED_TEXEL_CACHE_COLUMN_MASK);
+    (row << PREPARED_TEXEL_CACHE_COLUMN_BITS) | column
 }
 
 #[derive(Clone, Copy)]
 struct PreparedTexelCacheEntry {
-    key: PreparedTexelCacheKey,
+    tag: u32,
     rgba8888: [u8; 4],
 }
+
+const EMPTY_PREPARED_TEXEL_CACHE_ENTRY: PreparedTexelCacheEntry = PreparedTexelCacheEntry {
+    tag: 0,
+    rgba8888: [0; 4],
+};
 
 /// One signed RDP texture coordinate with five fractional bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -281,7 +299,17 @@ pub enum TextureSampleError {
 ///
 /// This does not infer first-row parity, select a texture filter, convert a
 /// floating-point or perspective coordinate, or read TMEM.
+///
+/// Kept bit-identical as the differential oracle the `#[cfg(test)]` sampler
+/// tests compare `PreparedTextureSampler` against. The production sampler now
+/// addresses through precomputed [`PreparedAxisAddress`], so nothing in the
+/// lib build calls this; the tests do.
 #[inline]
+#[allow(
+    dead_code,
+    reason = "reference addressing path retained as the test oracle; the \
+              production sampler addresses via PreparedAxisAddress"
+)]
 pub fn address_point_texel(
     tile: TileDescriptor,
     size: TileSize,
@@ -317,7 +345,17 @@ pub fn address_point_texel(
 ///
 /// This exposes the exact post-shift, post-origin five-bit fractions but does
 /// not select a texture filter or decide which corners a filter consumes.
+///
+/// Kept bit-identical as the differential oracle the `#[cfg(test)]` sampler
+/// tests compare `PreparedTextureSampler` against; the production sampler
+/// addresses through precomputed [`PreparedAxisAddress`], so only the tests
+/// call this in a lib build.
 #[inline]
+#[allow(
+    dead_code,
+    reason = "reference addressing path retained as the test oracle; the \
+              production sampler addresses via PreparedAxisAddress"
+)]
 pub fn address_texture_cell(
     tile: TileDescriptor,
     size: TileSize,
@@ -467,10 +505,109 @@ pub fn sample_texture<S: TmemByteSource + ?Sized>(
     }
 }
 
+/// Per-axis addressing parameters resolved once at sampler construction, so
+/// the per-sample point path is pure arithmetic. The reversed-clamp error is
+/// precomputed as `reversed` and surfaced by [`Self::address`] at exactly the
+/// point the per-sample addressing path surfaces it today.
+#[derive(Clone, Copy)]
+struct PreparedAxisAddress {
+    shift: u8,
+    origin: i64,
+    clamps: bool,
+    clamp_max: i64,
+    reversed: Option<PointAddressError>,
+    mask: u8,
+    low_mask: i64,
+    mirror_bit: i64,
+    mirror: bool,
+}
+
+impl PreparedAxisAddress {
+    fn new(
+        axis: TextureAxis,
+        shift: u8,
+        low: TileCoordinate,
+        high: TileCoordinate,
+        mode: TileAddressMode,
+        mask: u8,
+    ) -> Self {
+        debug_assert!(shift <= 15);
+        debug_assert!(mask <= 15);
+        let clamps = mask == 0 || mode.clamp();
+        let reversed_extent = clamps && high.integer() < low.integer();
+        let reversed = reversed_extent.then(|| PointAddressError::ReversedClampExtent {
+            axis,
+            low_raw: low.raw(),
+            high_raw: high.raw(),
+        });
+        // Only read on the clamped, non-reversed arm; the subtraction would
+        // underflow on the reversed arm and is unused when not clamping.
+        let clamp_max = if clamps && !reversed_extent {
+            i64::from(high.integer() - low.integer())
+        } else {
+            0
+        };
+        Self {
+            shift,
+            origin: i64::from(low.raw()) * TILE_TO_TEXEL_FRACTION_SCALE,
+            clamps,
+            clamp_max,
+            reversed,
+            mask,
+            low_mask: (1_i64 << mask) - 1,
+            mirror_bit: 1_i64 << mask,
+            mirror: mode.mirror(),
+        }
+    }
+
+    /// Post-shift, post-origin coordinate split into base texel and five-bit
+    /// fraction. `>> 5` is floor division and `& 31` the nonnegative remainder
+    /// for the positive divisor 32, matching `div_euclid`/`rem_euclid` over
+    /// every i64 (pinned by `prepared_relative_fraction_replaces_euclidean_division_exactly`).
+    #[inline(always)]
+    fn relative(&self, coordinate: TextureCoordinateS10_5) -> (i64, u8) {
+        let raw = i64::from(coordinate.raw());
+        let shifted = match self.shift {
+            0 => raw,
+            1..=10 => raw >> self.shift,
+            11..=15 => raw * (1_i64 << (16 - self.shift)),
+            _ => unreachable!("G_SETTILE shift is a four-bit field"),
+        };
+        let relative = shifted - self.origin;
+        (
+            relative >> TEXEL_FRACTION_BITS,
+            (relative & (TEXEL_FRACTION_SCALE - 1)) as u8,
+        )
+    }
+
+    /// Clamp, then mirror/mask, one base texel; mirrors `address_axis_texel`
+    /// with the per-axis parameters precomputed.
+    #[inline(always)]
+    fn address(&self, coordinate: i64) -> Result<u16, PointAddressError> {
+        if let Some(error) = self.reversed {
+            return Err(error);
+        }
+        let coordinate = if self.clamps {
+            coordinate.clamp(0, self.clamp_max)
+        } else {
+            coordinate
+        };
+        if self.mask == 0 {
+            return Ok(coordinate as u16);
+        }
+        let addressed = if self.mirror && coordinate & self.mirror_bit != 0 {
+            (!coordinate) & self.low_mask
+        } else {
+            coordinate & self.low_mask
+        };
+        Ok(addressed as u16)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct PreparedTextureSampler {
-    tile: TileDescriptor,
-    size: TileSize,
+    s_axis: PreparedAxisAddress,
+    t_axis: PreparedAxisAddress,
     filter: TextureFilter,
     reader: PreparedTexelReader,
 }
@@ -486,8 +623,22 @@ impl PreparedTextureSampler {
             return Err(TextureSampleError::ReservedFilter);
         }
         Ok(Self {
-            tile,
-            size,
+            s_axis: PreparedAxisAddress::new(
+                TextureAxis::S,
+                tile.shift_s(),
+                size.low_s(),
+                size.high_s(),
+                tile.s_mode(),
+                tile.mask_s(),
+            ),
+            t_axis: PreparedAxisAddress::new(
+                TextureAxis::T,
+                tile.shift_t(),
+                size.low_t(),
+                size.high_t(),
+                tile.t_mode(),
+                tile.mask_t(),
+            ),
             filter,
             reader: PreparedTexelReader::try_new(tile, lut_mode).map_err(PointSampleError::from)?,
         })
@@ -498,34 +649,35 @@ impl PreparedTextureSampler {
         state: &S,
     ) -> BoundPreparedTextureSampler<'_, S> {
         BoundPreparedTextureSampler {
-            tile: self.tile,
-            size: self.size,
+            s_axis: self.s_axis,
+            t_axis: self.t_axis,
             filter: self.filter,
             reader: self.reader.bind(state),
-            texel_cache: [None; PREPARED_TEXEL_CACHE_LEN],
+            texel_cache: [EMPTY_PREPARED_TEXEL_CACHE_ENTRY; PREPARED_TEXEL_CACHE_LEN],
         }
     }
 }
 
 pub(crate) struct BoundPreparedTextureSampler<'a, S: TmemByteSource + ?Sized> {
-    tile: TileDescriptor,
-    size: TileSize,
+    s_axis: PreparedAxisAddress,
+    t_axis: PreparedAxisAddress,
     filter: TextureFilter,
     reader: super::BoundPreparedTexelReader<'a, S>,
-    texel_cache: [Option<PreparedTexelCacheEntry>; PREPARED_TEXEL_CACHE_LEN],
+    texel_cache: [PreparedTexelCacheEntry; PREPARED_TEXEL_CACHE_LEN],
 }
 
 impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
     #[inline(always)]
     fn read(&mut self, addressed: AddressedTmemTexel) -> Result<[u8; 4], PhysicalTexelReadError> {
-        let key = PreparedTexelCacheKey::new(addressed);
-        let index = key.index();
-        if let Some(cached) = self.texel_cache[index] {
-            if cached.key == key {
-                return Ok(cached.rgba8888);
-            }
+        let Some(tag) = prepared_texel_cache_tag(addressed) else {
+            return self.read_miss(addressed, None);
+        };
+        let index = prepared_texel_cache_index(addressed);
+        let cached = self.texel_cache[index];
+        if cached.tag == tag {
+            return Ok(cached.rgba8888);
         }
-        self.read_miss(addressed, key, index)
+        self.read_miss(addressed, Some((tag, index)))
     }
 
     #[cold]
@@ -533,18 +685,61 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
     fn read_miss(
         &mut self,
         addressed: AddressedTmemTexel,
-        key: PreparedTexelCacheKey,
-        index: usize,
+        slot: Option<(u32, usize)>,
     ) -> Result<[u8; 4], PhysicalTexelReadError> {
         let rgba8888 = self.reader.read(addressed)?.texel().rgba8888();
-        self.texel_cache[index] = Some(PreparedTexelCacheEntry { key, rgba8888 });
+        if let Some((tag, index)) = slot {
+            self.texel_cache[index] = PreparedTexelCacheEntry { tag, rgba8888 };
+        }
         Ok(rgba8888)
+    }
+
+    #[inline]
+    fn address_point(
+        &self,
+        request: PointSampleRequest,
+    ) -> Result<AddressedTmemTexel, PointAddressError> {
+        let coordinates = request.coordinates();
+        let s = self.s_axis.relative(coordinates.s());
+        let column = self.s_axis.address(s.0)?;
+        let t = self.t_axis.relative(coordinates.t());
+        let row = self.t_axis.address(t.0)?;
+        Ok(AddressedTmemTexel::new(
+            column,
+            row,
+            request.first_row_parity(),
+        ))
+    }
+
+    #[inline]
+    fn address_cell(
+        &self,
+        request: PointSampleRequest,
+    ) -> Result<AddressedTextureCell, PointAddressError> {
+        let coordinates = request.coordinates();
+        let s = self.s_axis.relative(coordinates.s());
+        let t = self.t_axis.relative(coordinates.t());
+        let s0 = self.s_axis.address(s.0)?;
+        let s1 = self.s_axis.address(s.0 + 1)?;
+        let t0 = self.t_axis.address(t.0)?;
+        let t1 = self.t_axis.address(t.0 + 1)?;
+        let parity = request.first_row_parity();
+        Ok(AddressedTextureCell {
+            fractions: TextureCellFractions { s: s.1, t: t.1 },
+            corners: [
+                AddressedTmemTexel::new(s0, t0, parity),
+                AddressedTmemTexel::new(s0, t1, parity),
+                AddressedTmemTexel::new(s1, t0, parity),
+                AddressedTmemTexel::new(s1, t1, parity),
+            ],
+        })
     }
 
     #[inline]
     pub fn sample(&mut self, request: PointSampleRequest) -> Result<[u8; 4], TextureSampleError> {
         if self.filter == TextureFilter::Point {
-            let addressed = address_point_texel(self.tile, self.size, request)
+            let addressed = self
+                .address_point(request)
                 .map_err(PointSampleError::from)?;
             return self
                 .read(addressed)
@@ -552,7 +747,8 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTextureSampler<'_, S> {
                 .map_err(Into::into);
         }
 
-        let addressed = address_texture_cell(self.tile, self.size, request)
+        let addressed = self
+            .address_cell(request)
             .map_err(TextureCellSampleError::Address)?;
         if self.filter == TextureFilter::Bilinear {
             let fractions = addressed.fractions();
@@ -1119,23 +1315,113 @@ mod tests {
     }
 
     #[test]
-    fn prepared_sampler_cache_key_preserves_every_address_field() {
+    fn prepared_sampler_cache_tag_preserves_every_address_field() {
+        // The addressing path never produces a column/row above the 15-bit
+        // limit, so every in-range texel gets a tag that distinguishes each
+        // field and a hit is never a false alias.
         let base = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even);
-        let column = AddressedTmemTexel::new(u16::MAX, 0, TmemFirstRowParity::Even);
-        let row = AddressedTmemTexel::new(0, u16::MAX, TmemFirstRowParity::Even);
+        let column = AddressedTmemTexel::new(1, 0, TmemFirstRowParity::Even);
+        let row = AddressedTmemTexel::new(0, 1, TmemFirstRowParity::Even);
         let parity = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Odd);
 
-        let base_key = PreparedTexelCacheKey::new(base);
-        assert_ne!(base_key, PreparedTexelCacheKey::new(column));
-        assert_ne!(base_key, PreparedTexelCacheKey::new(row));
-        assert_ne!(base_key, PreparedTexelCacheKey::new(parity));
-
-        let colliding = AddressedTmemTexel::new(8, 8, TmemFirstRowParity::Even);
-        assert_eq!(
-            base_key.index(),
-            PreparedTexelCacheKey::new(colliding).index()
+        let base_tag = prepared_texel_cache_tag(base).expect("in-range texel");
+        assert_ne!(
+            base_tag,
+            prepared_texel_cache_tag(column).expect("in-range texel")
         );
-        assert_ne!(base_key, PreparedTexelCacheKey::new(colliding));
+        assert_ne!(
+            base_tag,
+            prepared_texel_cache_tag(row).expect("in-range texel")
+        );
+        assert_ne!(
+            base_tag,
+            prepared_texel_cache_tag(parity).expect("in-range texel")
+        );
+
+        // A genuine slot collision (column 16 folds onto the base slot) must
+        // carry a different tag: collision can only reread, never alias.
+        let colliding = AddressedTmemTexel::new(16, 0, TmemFirstRowParity::Even);
+        assert_eq!(
+            prepared_texel_cache_index(base),
+            prepared_texel_cache_index(colliding)
+        );
+        assert_ne!(
+            base_tag,
+            prepared_texel_cache_tag(colliding).expect("in-range texel")
+        );
+
+        // An out-of-range texel bypasses the cache instead of risking a tag
+        // collision, and never panics.
+        assert_eq!(
+            prepared_texel_cache_tag(AddressedTmemTexel::new(
+                PREPARED_TEXEL_CACHE_AXIS_LIMIT + 1,
+                0,
+                TmemFirstRowParity::Even
+            )),
+            None
+        );
+        assert_eq!(
+            prepared_texel_cache_tag(AddressedTmemTexel::new(
+                0,
+                PREPARED_TEXEL_CACHE_AXIS_LIMIT + 1,
+                TmemFirstRowParity::Even
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn prepared_texel_cache_entry_is_eight_bytes() {
+        assert_eq!(std::mem::size_of::<PreparedTexelCacheEntry>(), 8);
+    }
+
+    #[test]
+    fn prepared_relative_fraction_replaces_euclidean_division_exactly() {
+        // `>> 5` is floor division and `& 31` the nonnegative remainder for the
+        // positive divisor 32, so they equal `div_euclid`/`rem_euclid` over
+        // every i64. Pin that across the sign, zero, magnitude, and type edges
+        // plus a dense sweep of the reachable post-shift range.
+        for relative in [
+            0i64,
+            1,
+            -1,
+            31,
+            32,
+            33,
+            -31,
+            -32,
+            -33,
+            63,
+            64,
+            65,
+            -63,
+            -64,
+            -65,
+            i64::from(i16::MIN),
+            i64::from(i16::MAX),
+            i64::MIN,
+            i64::MAX,
+            -1_081_336,
+            1_048_544,
+        ] {
+            assert_eq!(
+                relative >> TEXEL_FRACTION_BITS,
+                relative.div_euclid(TEXEL_FRACTION_SCALE),
+                "base texel at {relative}"
+            );
+            assert_eq!(
+                (relative & (TEXEL_FRACTION_SCALE - 1)) as u8,
+                relative.rem_euclid(TEXEL_FRACTION_SCALE) as u8,
+                "fraction at {relative}"
+            );
+        }
+        for relative in -1_100_000i64..=1_100_000 {
+            assert_eq!(relative >> TEXEL_FRACTION_BITS, relative.div_euclid(TEXEL_FRACTION_SCALE));
+            assert_eq!(
+                (relative & (TEXEL_FRACTION_SCALE - 1)) as u8,
+                relative.rem_euclid(TEXEL_FRACTION_SCALE) as u8
+            );
+        }
     }
 
     fn corner_coordinates(cell: AddressedTextureCell) -> [(u16, u16); 4] {
