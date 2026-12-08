@@ -2,6 +2,31 @@
 <!-- Classification source of truth: docs/knobs.toml -->
 # Runtime knob registry
 
+## Shell debug and netplay options
+
+These options resolve from the CLI, then `fn64.toml`, then defaults. They have no environment-variable overrides.
+
+| CLI flag | TOML table | Key |
+|---|---|---|
+| `--debug-ui` | `[debug]` | `ui` |
+| `--record-flight` | `[debug]` | `record-flight` |
+| `--replay-flight` | `[debug]` | `replay-flight` |
+| `--relay-url` | `[netplay]` | `relay-url` |
+| `--netplay-role` | `[netplay]` | `role` |
+| `--netplay-bind` | `[netplay]` | `bind` |
+| `--netplay-peer` | `[netplay]` | `peer` |
+| `--netplay-session` | `[netplay]` | `session` |
+| `--netplay-delay` | `[netplay]` | `delay` |
+| `--netplay-capacity` | `[netplay]` | `capacity` |
+| `--netplay-host-ports` | `[netplay]` | `host-ports` |
+| `--netplay-guest-ports` | `[netplay]` | `guest-ports` |
+| `--netplay-retry-ms` | `[netplay]` | `retry-ms` |
+| `--netplay-handshake-timeout-ms` | `[netplay]` | `handshake-timeout-ms` |
+
+A `[netplay]` table containing only `relay-url` configures the lobby without starting a loopback session. See [Interactive shell](NETPLAY.md#interactive-shell).
+
+## Environment variables
+
 289 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |

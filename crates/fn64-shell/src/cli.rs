@@ -3180,8 +3180,12 @@ session = \"0123456789abcdef0123456789abcdef\"
 
     #[test]
     fn netplay_relay_url_resolves_cli_over_toml_over_default_without_env_vars() {
-        let default_knobs = Knobs::resolve(Cli::parse_from(["fn64"]), None, |k| {
-            (k == "FN64_RELAY_URL").then(|| "ws://env".into())
+        let default_knobs = Knobs::resolve(Cli::parse_from(["fn64"]), None, |name| {
+            assert!(
+                !name.contains("RELAY"),
+                "netplay relay-url must not read any environment variable (saw {name})"
+            );
+            None
         });
         assert_eq!(default_knobs.netplay_relay_url, "ws://127.0.0.1:8787");
         assert!(default_knobs.netplay.is_none());
