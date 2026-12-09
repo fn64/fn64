@@ -210,6 +210,7 @@ pub(super) struct ScheduledRawTriangle {
     pub(super) triangle_index: TriangleIndex,
     pub(super) command_index: u32,
     pub(super) color_image: Option<ColorImage>,
+    pub(super) z_image_address: Option<u32>,
     pub(super) decoded: Result<crate::raw_dpc::RawTriangle, ScheduledRawTriangleDecodeError>,
 }
 
@@ -440,6 +441,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                             triangle_index: TriangleIndex::new(triangle_index),
                             command_index,
                             color_image: self.draw.color_image,
+                            z_image_address: self.draw.z_image_address,
                             decoded,
                         });
                     }

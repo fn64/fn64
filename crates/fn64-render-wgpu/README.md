@@ -100,6 +100,46 @@ GPU triangle pipeline still refuses `FramebufferAlpha`. Fill row planning
 intersects the scissor with the configured positive target height, matching
 the framebuffer bounds in `fn64-render-reference/src/raster/draw.rs`.
 
+### Depth-buffered raw triangles and durable `SetZImage`
+
+The production CPU raw-triangle path admits all eight RDP triangle opcodes
+(`0x08..=0x0f`), including the four depth-bearing forms (`0x09`, `0x0b`,
+`0x0d`, `0x0f`), and tracks `SetZImage` (`0x3e`) durably across raw-DPC
+packets and task batches via `RdpState` and `RdpStateCommand::SetZImage`.
+Per-pixel `G_ZS_PIXEL` depth evaluates the Q16.16 `(z, dzdx, dzde, dzdy)`
+plane through `AttributeSpanRow` into the 18-bit unsigned 15.3 working Z
+domain alongside `DeltaZ = |dzdx| + |dzdy|`, while `G_ZS_PRIM` uses staged
+`SetPrimDepth`. Depth comparison dispatches through
+`depth_mode::depth_mode_decision` across all four `ZMODE_*` modes
+(`Opaque`, `Interpenetrating`, `Translucent`, `Decal`) with `IM_RD`
+coverage-wrap awareness; passing `Z_UPD` fragments quantize and store
+`(encode_z, encode_delta_z)` into a page-local, copy-on-write
+`RdramDepthBuffers` sidecar on `ColorTargetRegistry`.
+
+The depth sidecar stays coherent with `FillRectangle` and color writes that
+target the `SetZImage` physical address (unpacking 16-bit big-endian RDRAM
+depth halfwords via `decode_z` + 2-bit stored DeltaZ exponent, including
+partial-rectangle clears and in-packet `prior_targets` clears) and
+propagates across multi-run `execute_raw_dpc_task_batch` segments as well as
+`publish_raw_dpc`.
+
+**Explicit nonclaims:**
+- `Z_UPD` writes update the renderer-owned `RdramDepthBuffers` sidecar and
+  are not yet declared as `ResourceJournal` guest RDRAM writes, so guest CPU
+  readback of Z-buffer RDRAM bytes after `Z_UPD` — and seeding non-zero Z
+  buffers initialized solely by guest CPU/DMA rather than an RDP fill — are
+  not wired.
+- `DepthMode::Interpenetrating` with `IM_RD` coverage wrap is an explicit
+  lane gap pending hardware silicon capture (`docs/RDP-SILICON-VECTORS.md`):
+  the CPU raw-triangle path emits a loud one-time stderr diagnostic,
+  increments `ZMODE_INTER_WRAP_FALLBACK_COUNT`, and evaluates strict
+  `relations.in_front` so `ZMODE_INTER` opaque geometry (such as Super Mario
+  64's 3D Mario head) renders without back-face z-bleed; `fn64-render-reference`
+  keeps its named refusal unchanged.
+- `Z_CMP`/`Z_UPD` draws without a bound `SetZImage` (`0x3e`) fail loudly with
+  `DepthDrawWithoutZImage`, and conflicting framebuffer extents targeting the
+  same `SetZImage` address in one packet fail with `DepthTargetExtentMismatch`.
+
 The rs + wgpu launcher uses transactional raw-DPC task batching by default.
 The task-scoped compute raster remains an explicit diagnostic selected with
 `FN64_RAW_DPC_TASK_COMPUTE=1`: its continuous attribute evaluator does not yet

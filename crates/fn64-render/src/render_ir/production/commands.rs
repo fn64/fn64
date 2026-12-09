@@ -133,6 +133,15 @@ pub enum RdpStateCommand {
         before: Option<RdpStateIdentity>,
         after: RdpStateIdentity,
     },
+    /// RDP opcode `0xfe` (`SetZImage`) / `0x3e` (`SetMaskImage`), carrying the
+    /// physical RDRAM base address of the 16-bit depth buffer.
+    SetZImage {
+        location: RawDpcCommandLocation,
+        raw_words: Box<[u32]>,
+        address: u32,
+        before: Option<RdpStateIdentity>,
+        after: RdpStateIdentity,
+    },
 }
 
 /// Neutral mirror of one decoded triangle vertex (RT64's

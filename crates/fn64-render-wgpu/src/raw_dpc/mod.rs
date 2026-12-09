@@ -249,14 +249,13 @@ pub(crate) enum RawDpcCommandKind {
     /// submits several packets under it.
     SetScissor(crate::rt64_gbi_rdp_decode::SetScissorDecoded),
     SetColorImage(ColorImage),
-    /// `G_SETZIMG` (`0xfe`) or its `G_SETMASKIMG` (`0x3e`) alias -- binds
-    /// the depth buffer. Admitted as **tracked-only** at the neutral-IR
-    /// seam (like [`RawDpcCommandKind::SetScissor`]): its presence is what
-    /// makes a z-compared/z-updated draw legal, but the depth test in the
-    /// wgpu CPU raster path reads the per-draw `OtherMode` z bits and the
-    /// staged `SetPrimDepth`, not this address, because the test corpus's
-    /// z-buffer is the zeroed RDRAM region and is never read back through a
-    /// second guest image. See `stage_color_commands`' depth accumulator.
+    /// `G_SETZIMG` (`0xfe`) or its `G_SETMASKIMG` (`0x3e`) alias -- durably
+    /// binds the RDRAM depth-buffer address across packets and task-batch runs.
+    /// `stage_color_commands` seeds and persists per-pixel `(working_z, delta_z)`
+    /// state keyed by this address in `ColorTargetRegistry`'s `RdramDepthBuffers`
+    /// sidecar, keeping it coherent with `FillRectangle` and color writes that
+    /// target or overlap the Z-image range. A `Z_CMP`/`Z_UPD` raw triangle
+    /// without a bound `SetZImage` is refused by name (`DepthDrawWithoutZImage`).
     SetZImage(ZImage),
     SetFillColor(FillColor),
     SetEnvColor(Color4),
@@ -1261,16 +1260,11 @@ fn decode_stream(
             }
             SET_Z_IMAGE => {
                 // Both `G_SETZIMG` (`0xfe`) and `G_SETMASKIMG` (`0x3e`)
-                // funnel here (both mask to `0x3e`), byte-identically:
-                // angrylion's `zb_address = args[1] & 0x00ffffff`. The Z
-                // image is not staged into `RdpState` (there is no neutral
-                // field for it and no wgpu consumer reads the address); this
-                // arm exists so a z-buffered stream is ADMITTED rather than
-                // refused as `UnsupportedCommand`, which is the entire fn64
-                // gap the six `gen-zbuffer-*` parity cases probe. The
-                // address is masked and range-checked exactly as
-                // `SetColorImage` does, so a malformed binding is a named
-                // refusal rather than a silently swallowed one.
+                // funnel here (both mask to `0x3e`). The physical RDRAM
+                // address is masked to 24 bits, range-checked against
+                // installed RDRAM (matching `SetColorImage`), and applied
+                // durably to `RdpState` so subsequent packets and task-batch
+                // runs inherit the bound depth surface.
                 let address = w1 & 0x00ff_ffff;
                 let address =
                     layout
@@ -1279,7 +1273,10 @@ fn decode_stream(
                             location,
                             reason: "SetZImage address is outside installed RDRAM",
                         })?;
-                RawDpcCommandKind::SetZImage(ZImage::from_wire(address))
+                let value = ZImage::from_wire(address);
+                delta.set_z_image(value);
+                state.apply(delta);
+                RawDpcCommandKind::SetZImage(value)
             }
             SET_FILL_COLOR => {
                 let value = FillColor::from_wire(w1);
@@ -2054,38 +2051,12 @@ fn plan_texture_rectangle(
     )
 }
 
-/// The raw triangles this backend can produce guest bytes for, and
-/// therefore the only ones it declares a write for: **opaque, with no depth
-/// plane** -- shaded or not, textured or not.
-///
-/// Shaded was admitted after the executor gained per-pixel shade plane
-/// interpolation; TEXTURED after it gained per-pixel S/T/W plane
-/// interpolation, the perspective divide and the TMEM fetch -- each time in
-/// that order. Widening this predicate first would declare rows the executor
-/// cannot fill.
-///
-/// Admitting the texture bit is what makes WM2000's geometry reachable at
-/// all: every one of the 1,314,648 raw triangles measured on the real ROM is
-/// opcode 0x0e, shaded AND textured, and this predicate refused all of them.
-///
-/// Depth (bit 0) stays out. It is not a rung this predicate can widen alone:
-/// it needs a depth image, its own journal declaration and the RDP's Z
-/// encoding, none of which exist here.
-///
-/// This is an *admission*, not an approximation. A triangle outside the
-/// subset declares nothing and behaves exactly as it did before this
-/// planner existed -- it still decodes, still pushes its command, still
-/// reaches the GPU triangle path. Declaring a write the CPU executor cannot
-/// fill would be strictly worse than declaring none: `fill_completed_writes`
-/// slices the full-extent buffer for every declared range without checking
-/// the raster touched it, so a declared-but-undrawn row yields a real digest
-/// of STALE bytes that passes `validate_effects` and reaches guest RDRAM.
-/// Convincing garbage beats a loud error nowhere.
-///
-/// The subset widens by widening the executor first, then this predicate --
-/// never the other way round.
-fn raw_triangle_is_executable(triangle: &triangle::RawTriangle) -> bool {
-    !triangle.flags().depth()
+/// All eight raw RDP triangle opcodes (`0x08..=0x0f`: shaded/unshaded,
+/// textured/untextured, depth/non-depth) are now executable by the CPU
+/// rasterizer once `SetOtherMode`, `SetColorImage`, and target height are
+/// staged.
+fn raw_triangle_is_executable(_triangle: &triangle::RawTriangle) -> bool {
+    true
 }
 
 /// **Diagnostic-only.** Counts, per named reason, every raw triangle
@@ -2098,7 +2069,9 @@ fn raw_triangle_is_executable(triangle: &triangle::RawTriangle) -> bool {
 pub mod raw_triangle_drop_stats {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// The named arms of `plan_raw_triangle`, in source order.
+    /// The named arms of `plan_raw_triangle`, in source order. Index 0
+    /// (`depth_bit_set`) is retained at 0 for backward-compatible index layout
+    /// now that all eight opcodes `0x08..=0x0f` are executable.
     pub const REASONS: [&str; 9] = [
         "depth_bit_set",
         "no_other_mode",

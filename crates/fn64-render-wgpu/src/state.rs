@@ -489,7 +489,6 @@ impl ZImage {
         Self { address }
     }
 
-    #[cfg(test)]
     pub const fn address(self) -> PhysicalAddress {
         self.address
     }
@@ -823,6 +822,7 @@ impl SetKeyGbState {
 pub struct RdpState {
     other_mode: Option<OtherMode>,
     color_image: Option<ColorImage>,
+    z_image: Option<ZImage>,
     fill_color: Option<FillColor>,
     /// The four RDP constant-color registers are **not** `Option`: they are
     /// registers with a defined power-on value, not state that can be
@@ -920,6 +920,10 @@ impl RdpState {
         self.color_image
     }
 
+    pub const fn z_image(&self) -> Option<ZImage> {
+        self.z_image
+    }
+
     pub const fn fill_color(&self) -> Option<FillColor> {
         self.fill_color
     }
@@ -983,6 +987,7 @@ impl RdpState {
             scissor: self.scissor,
             other_mode: self.other_mode,
             color_image: self.color_image,
+            z_image: self.z_image,
             fill_color: self.fill_color,
             env_color: self.env_color,
             prim_color: self.prim_color,
@@ -1007,6 +1012,9 @@ impl RdpState {
         }
         if let Some(value) = delta.color_image {
             self.color_image = Some(value);
+        }
+        if let Some(value) = delta.z_image {
+            self.z_image = Some(value);
         }
         if let Some(value) = delta.fill_color {
             self.fill_color = Some(value);
@@ -1051,6 +1059,7 @@ impl RdpState {
 pub struct RdpStateDelta {
     other_mode: Option<OtherMode>,
     color_image: Option<ColorImage>,
+    z_image: Option<ZImage>,
     fill_color: Option<FillColor>,
     env_color: Option<Color4>,
     prim_color: Option<PrimColor>,
@@ -1109,6 +1118,10 @@ impl RdpStateDelta {
 
     pub(crate) fn set_color_image(&mut self, value: ColorImage) {
         self.color_image = Some(value);
+    }
+
+    pub(crate) fn set_z_image(&mut self, value: ZImage) {
+        self.z_image = Some(value);
     }
 
     pub(crate) fn set_fill_color(&mut self, value: FillColor) {

@@ -4229,33 +4229,23 @@ fn declared_access_count_for_opcode(opcode: u8) -> usize {
     // here BECAUSE the footprint is a function of the edges alone, which
     // is the very claim this helper's callers assert.
     //
-    // A depth-bearing opcode declares none of them, so it is submitted
-    // with an empty journal instead.
-    let expected: &[(u32, u32)] = if opcode & 0x1 != 0 {
-        &[]
-    } else {
-        &[(4, 12), (20, 28), (36, 44)]
-    };
+    let expected: &[(u32, u32)] = &[(4, 12), (20, 28), (36, 44)];
     let submitted = submit(packet(7, words, expected));
     let decoded = decode_raw_dpc(submitted, &triangle_state()).unwrap();
     decoded.resource_plan().accesses().len()
 }
 
 #[test]
-fn a_depth_bearing_triangle_declares_no_write() {
-    // Depth is still outside the executor's subset -- there is no depth
-    // image, no depth journal declaration and no Z encoding -- so a
-    // depth-bearing triangle must declare nothing. Declaring a row the
-    // executor cannot fill would digest stale resident bytes into guest
-    // RDRAM.
-    //
-    // Opcodes: bit 0 = depth, bit 1 = textured, bit 2 = shaded. The
-    // refused set is now exactly the four with bit 0 set.
+fn a_depth_bearing_triangle_declares_per_row_writes() {
+    // All four depth-bearing opcodes (0x09, 0x0b, 0x0d, 0x0f) now declare
+    // their exact per-row color writes (1 command decode + 3 covered rows = 4),
+    // matching the depth-free opcodes once the CPU rasterizer gained per-pixel
+    // Z-plane interpolation and durable SetZImage depth-buffer state.
     for opcode in [0x09u8, 0x0b, 0x0d, 0x0f] {
         assert_eq!(
             declared_access_count_for_opcode(opcode),
-            1,
-            "opcode {opcode:#04x} carries a depth plane and declared a write it cannot fill"
+            4,
+            "opcode {opcode:#04x} must declare 1 decode + 3 covered-row writes"
         );
     }
 }

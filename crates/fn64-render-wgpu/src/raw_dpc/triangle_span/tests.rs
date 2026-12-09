@@ -858,3 +858,76 @@ fn texture_plane_step_vs_full_isolation() {
     );
     assert_eq!(acc_full, acc_step, "the two paths must agree bit-for-bit");
 }
+
+#[test]
+fn depth_span_interpolation_clamps_near_far_plane_without_i32_wrap() {
+    use super::{AttributePlane, AttributeSpanRow};
+    use crate::raw_dpc::triangle::RawTriangle;
+
+    // Left-major box triangle covering x in [2, 10), y in [0, 4).
+    let words: [u32; 12] = [
+        (0x09 << 24) | (1 << 23) | (4 << 2),
+        (4 << 18) | 0,
+        10 << 16,
+        0,
+        2 << 16,
+        0,
+        10 << 16,
+        0,
+        0x7fff_0000,
+        0x0200_0000,
+        0,
+        0,
+    ];
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        bytes.extend_from_slice(&w.to_be_bytes());
+    }
+    let triangle = RawTriangle::decode(0x09, &bytes).expect("valid depth triangle");
+    let row = AttributeSpanRow::new(&triangle, 0);
+    let plane = AttributePlane {
+        base: 0x7fff_0000u32 as i32,
+        dx: 0x0200_0000,
+        de: 0,
+        dy: 0,
+    };
+
+    // Stepping past i32::MAX must stay positive in i64 and clamp to 0x3ffff (far),
+    // never wrapping negative into working_z = 0 (nearest).
+    let mut val = row.interpolate_depth(plane, 2);
+    for col in 2..10 {
+        let interp = row.interpolate_depth(plane, col);
+        assert_eq!(val, interp, "step_depth must match interpolate_depth at x={col}");
+        let wz = AttributeSpanRow::depth_working_z(plane, val, 0);
+        let expected = if col == 2 { 0x3fff8 } else { 0x3ffff };
+        assert_eq!(
+            wz, expected,
+            "near-far-plane Z at x={col} must stay at {expected:#x}, never wrap to 0"
+        );
+        val = AttributeSpanRow::step_depth(plane, val);
+    }
+
+    // Negative Z clamps to 0.
+    let neg_plane = AttributePlane {
+        base: -0x0100_0000,
+        dx: -0x0010_0000,
+        de: 0,
+        dy: 0,
+    };
+    let neg_val = row.interpolate_depth(neg_plane, 4);
+    assert_eq!(AttributeSpanRow::depth_working_z(neg_plane, neg_val, 0), 0);
+
+    // Mid-range Z matches reference 15.3 working Z formula exactly:
+    // base = 0x2000.0, dx = +0x0400.0 => at x=5 (delta=3): z = 0x2c00 -> working_z = 0x16000.
+    let mid_plane = AttributePlane {
+        base: 0x2000 << 16,
+        dx: 0x0400 << 16,
+        de: 0,
+        dy: 0,
+    };
+    let mid_val = row.interpolate_depth(mid_plane, 5);
+    assert_eq!(
+        AttributeSpanRow::depth_working_z(mid_plane, mid_val, 0),
+        0x16000
+    );
+}

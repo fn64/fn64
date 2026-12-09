@@ -471,6 +471,7 @@ pub(super) fn stage_color_commands(
     let mut prior_targets: Vec<InitializedCandidateColorTarget> = Vec::new();
     let mut prior_target_write_counts: Vec<usize> = Vec::new();
     let mut prior_guest_writes = Vec::new();
+    let mut depth_workspace = PacketDepthWorkspace::default();
     let mut packet_prior_batch = (!runs.is_empty()).then(ColorTargetExecutionBatch::new);
     for (run_image, run_schedule) in runs {
         let batch = packet_prior_batch
@@ -484,7 +485,15 @@ pub(super) fn stage_color_commands(
             &run_schedule,
             batch,
             &prior_targets,
+            &prior_target_write_counts,
+            &prior_guest_writes,
+            &mut depth_workspace,
         )? {
+            depth_workspace.sync_color_write(
+                initialized.key(),
+                initialized.device_bytes().device_bytes(),
+                &guest_writes,
+            );
             prior_target_write_counts.push(guest_writes.len());
             prior_targets.push(initialized);
             prior_guest_writes.extend(guest_writes);
@@ -736,22 +745,6 @@ pub(super) fn stage_color_commands(
         },
     );
 
-    // **The depth accumulator, one RDP depth-memory cell per target pixel,
-    // persisting across every draw in this packet's schedule.** It is the
-    // z-buffer: a later draw's fragment sees the depth an earlier draw
-    // committed, which is what makes overlapping triangles at different
-    // depths resolve. Allocated (seeded to `(0, 0)` -- the value a zeroed
-    // guest z-image decodes to) only when some raw triangle in this packet
-    // actually requests a depth compare or update; a packet with no z-wired
-    // draw keeps it `None` and every draw resolves by painter's order,
-    // exactly as before. The z-image binding (`SetZImage`/`SetMaskImage`) is
-    // what legalises those OtherMode z bits in the admitted subset -- they
-    // are only ever set in a packet that also bound a z-image -- so keying
-    // the accumulator off the z bits is equivalent here to keying it off the
-    // binding, without threading the address through the neutral IR.
-    let mut depth_accum: Option<Vec<crate::targets::DepthCell>> =
-        wants_depth.then(|| vec![(0u32, 0u8); key.extent().pixels() as usize]);
-
     if let Some((plan, target_pixels, admission_elapsed)) = replacement {
         let initial = accumulated
             .take()
@@ -832,12 +825,18 @@ pub(super) fn stage_color_commands(
             device_bytes,
             None,
         );
-        let mut guest_writes = prior_guest_writes;
-        guest_writes.extend(fill_completed_writes(
+        let final_writes = fill_completed_writes(
             key,
             completed.device_bytes(),
             &plan.declared,
-        )?);
+        )?;
+        depth_workspace.sync_color_write(
+            key,
+            completed.device_bytes().device_bytes(),
+            &final_writes,
+        );
+        let mut guest_writes = prior_guest_writes;
+        guest_writes.extend(final_writes);
         let initialized = candidate.admit_completed_initialization(completed)?;
         let effects_elapsed = effects_started.elapsed();
         collector.compute_replacement_receipt = Some(ComputeRasterProbeReceipt {
@@ -852,6 +851,7 @@ pub(super) fn stage_color_commands(
         return Ok(Some(StagedFill {
             prior_targets,
             prior_target_write_counts,
+            staged_depths: depth_workspace.into_staged(),
             initialized,
             guest_writes,
             prepared_sparse_checkpoint: None,
@@ -973,8 +973,37 @@ pub(super) fn stage_color_commands(
                         } else {
                             ordered_coverage.clone()
                         };
-                        let command_index =
-                            collector.plan.raw_triangle_commands[index].command_index;
+                        let scheduled = &collector.plan.raw_triangle_commands[index];
+                        let command_index = scheduled.command_index;
+                        let triangle_z_addr = scheduled.z_image_address;
+                        let triangle_wants_depth = collector.plan.triangles[scheduled.triangle_index]
+                            .draw
+                            .as_ref()
+                            .is_ok_and(|draw| {
+                                draw.other_mode.depth_compare_enabled()
+                                    || draw.other_mode.depth_update_enabled()
+                            });
+                        let depth_cells = if triangle_wants_depth {
+                            let z_addr = triangle_z_addr.ok_or(
+                                WgpuRawDpcExecutionError::DepthDrawWithoutZImage {
+                                    triangle_index: scheduled.triangle_index.get(),
+                                },
+                            )?;
+                            let registry = collector
+                                .color_targets
+                                .as_ref()
+                                .expect("color_target_key populates the registry");
+                            Some(depth_workspace.cells_mut(
+                                z_addr,
+                                key.extent(),
+                                registry,
+                                &prior_targets,
+                                &prior_target_write_counts,
+                                &prior_guest_writes,
+                            )?)
+                        } else {
+                            None
+                        };
                         let drawn = match tmem {
                             TexrectTmemSource::Pending { pending, prefixes } => {
                                 match prefix_before(prefixes, command_index) {
@@ -1004,7 +1033,7 @@ pub(super) fn stage_color_commands(
                                             resident,
                                             &image,
                                             true,
-                                            depth_accum.as_deref_mut(),
+                                            depth_cells,
                                             command_coverage,
                                         )?
                                     }
@@ -1039,7 +1068,7 @@ pub(super) fn stage_color_commands(
                                             resident,
                                             collector.physical,
                                             false,
-                                            depth_accum.as_deref_mut(),
+                                            depth_cells,
                                             command_coverage,
                                         )?
                                     }
@@ -1070,7 +1099,7 @@ pub(super) fn stage_color_commands(
                                     resident,
                                     state,
                                     false,
-                                    depth_accum.as_deref_mut(),
+                                    depth_cells,
                                     command_coverage,
                                 )?
                             }
@@ -1130,6 +1159,7 @@ pub(super) fn stage_color_commands(
                 return Ok(Some(StagedFill {
                     prior_targets,
                     prior_target_write_counts,
+                    staged_depths: depth_workspace.into_staged(),
                     initialized: last_prior,
                     guest_writes: prior_guest_writes,
                     prepared_sparse_checkpoint: None,
@@ -1191,11 +1221,17 @@ pub(super) fn stage_color_commands(
                     None,
                 )
             };
+            depth_workspace.sync_color_write(
+                key,
+                initialized.device_bytes().device_bytes(),
+                &final_guest_writes,
+            );
             let mut guest_writes = prior_guest_writes;
             guest_writes.extend(final_guest_writes);
             Ok(Some(StagedFill {
                 prior_targets,
                 prior_target_write_counts,
+                staged_depths: depth_workspace.into_staged(),
                 initialized,
                 guest_writes,
                 prepared_sparse_checkpoint,
@@ -1469,8 +1505,195 @@ fn command_color_image(plan: &PlanCollector, kind: ColorCommandKind) -> Option<C
     }
 }
 
+struct PacketDepthEntry {
+    address: u32,
+    extent: crate::targets::ColorTargetExtent,
+    cells: Vec<crate::targets::DepthCell>,
+}
+
+#[derive(Default)]
+struct PacketDepthWorkspace {
+    entries: Vec<PacketDepthEntry>,
+}
+
+impl PacketDepthWorkspace {
+    fn cells_mut(
+        &mut self,
+        z_addr: u32,
+        extent: crate::targets::ColorTargetExtent,
+        registry: &ColorTargetRegistry,
+        prior_targets: &[InitializedCandidateColorTarget],
+        prior_target_write_counts: &[usize],
+        prior_guest_writes: &[CompletedWrite],
+    ) -> Result<&mut [crate::targets::DepthCell], WgpuRawDpcExecutionError> {
+        if let Some(pos) = self.entries.iter().position(|entry| entry.address == z_addr) {
+            if self.entries[pos].extent != extent {
+                return Err(WgpuRawDpcExecutionError::DepthTargetExtentMismatch {
+                    address: z_addr,
+                    existing: self.entries[pos].extent,
+                    requested: extent,
+                });
+            }
+            return Ok(&mut self.entries[pos].cells);
+        }
+        let cells = seed_depth_cells(
+            z_addr,
+            extent,
+            registry,
+            prior_targets,
+            prior_target_write_counts,
+            prior_guest_writes,
+        );
+        self.entries.push(PacketDepthEntry {
+            address: z_addr,
+            extent,
+            cells,
+        });
+        Ok(&mut self
+            .entries
+            .last_mut()
+            .expect("just pushed depth entry")
+            .cells)
+    }
+
+    fn sync_color_write(
+        &mut self,
+        key: ColorTargetKey,
+        bytes: &[u8],
+        writes: &[CompletedWrite],
+    ) {
+        let base = key.address().get();
+        let write_ranges: Vec<(u32, u32)> = writes
+            .iter()
+            .filter_map(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    return None;
+                };
+                Some((range.start().get(), range.len()))
+            })
+            .collect();
+        if write_ranges.is_empty() {
+            return;
+        }
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            let entry_addr = self.entries[idx].address;
+            let entry_end = entry_addr.saturating_add(self.entries[idx].extent.pixels().saturating_mul(2));
+            let overlaps_any = write_ranges.iter().any(|&(start, len)| {
+                let end = start.saturating_add(len);
+                entry_addr < end && start < entry_end
+            });
+            if !overlaps_any {
+                idx += 1;
+                continue;
+            }
+            if entry_addr == base
+                && key.format() == ColorTargetFormat::Rgba16
+                && self.entries[idx].extent == key.extent()
+            {
+                let cells = &mut self.entries[idx].cells;
+                for &(start, len) in &write_ranges {
+                    let offset = (start - base) as usize;
+                    let len = len as usize;
+                    crate::targets::overlay_fill_depth_bytes(
+                        cells,
+                        offset,
+                        &bytes[offset..offset + len],
+                    );
+                }
+                idx += 1;
+            } else {
+                // Overlapping color write at a different base address, format,
+                // or extent invalidates the cached depth surface (matching
+                // `RdramDepthBuffers::sync_on_color_write_rect`).
+                self.entries.remove(idx);
+            }
+        }
+    }
+
+    fn into_staged(self) -> Vec<crate::targets::StagedDepthSurface> {
+        self.entries
+            .into_iter()
+            .map(|entry| crate::targets::StagedDepthSurface {
+                address: entry.address,
+                extent: entry.extent,
+                cells: std::sync::Arc::new(entry.cells),
+            })
+            .collect()
+    }
+}
+
+/// Seeds a packet-local depth surface from durable `RdramDepthBuffers`,
+/// a matching resident RGBA16 target, and any in-packet `prior_targets`
+/// writes targeting `addr`. If no RDP write has ever touched `addr`, starts
+/// from `(0, 0)` (matching uninitialized/zeroed RDRAM and `fn64-render-reference`'s
+/// zero depth default; CPU/DMA-initialized non-zero Z buffers without an RDP
+/// fill remain an explicit nonclaim).
+fn seed_depth_cells(
+    addr: u32,
+    extent: crate::targets::ColorTargetExtent,
+    registry: &ColorTargetRegistry,
+    prior_targets: &[InitializedCandidateColorTarget],
+    prior_target_write_counts: &[usize],
+    prior_guest_writes: &[CompletedWrite],
+) -> Vec<crate::targets::DepthCell> {
+    let pixels = extent.pixels() as usize;
+    let mut cells = if let Some(durable) = registry.depth_surface(addr, extent) {
+        durable.to_vec()
+    } else if let Some(resident) = registry.residents().iter().find(|r| {
+        r.key().address().get() == addr
+            && r.key().format() == ColorTargetFormat::Rgba16
+            && r.key().extent() == extent
+    }) {
+        crate::targets::unpack_fill_depth_bytes(resident.device_bytes().device_bytes())
+    } else {
+        vec![(0u32, 0u8); pixels]
+    };
+    let mut write_cursor = 0usize;
+    for (prior, &write_count) in prior_targets.iter().zip(prior_target_write_counts.iter()) {
+        let prior_writes = &prior_guest_writes[write_cursor..write_cursor + write_count];
+        write_cursor += write_count;
+        if prior.key().address().get() == addr
+            && prior.key().format() == ColorTargetFormat::Rgba16
+            && prior.key().extent() == extent
+        {
+            let prior_bytes = prior.device_bytes().device_bytes();
+            for write in prior_writes {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    continue;
+                };
+                let offset = (range.start().get() - addr) as usize;
+                let len = range.len() as usize;
+                crate::targets::overlay_fill_depth_bytes(
+                    &mut cells,
+                    offset,
+                    &prior_bytes[offset..offset + len],
+                );
+            }
+        } else {
+            let z_end = addr.saturating_add(extent.pixels().saturating_mul(2));
+            let overlaps = prior_writes.iter().any(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    return false;
+                };
+                let r_start = range.start().get();
+                let r_end = r_start.saturating_add(range.len());
+                addr < r_end && r_start < z_end
+            });
+            if overlaps {
+                cells.fill((0u32, 0u8));
+            }
+        }
+    }
+    cells
+}
+
 /// Executes an earlier target run in a multi-`SetColorImage` packet (e.g. a
 /// Z-buffer clear preceding the main color-buffer clear/draws).
+#[allow(clippy::too_many_arguments)]
 fn stage_prior_target_run(
     collector: &mut ExecutionCollector<'_>,
     packet: &WorkloadPacket,
@@ -1479,6 +1702,9 @@ fn stage_prior_target_run(
     schedule: &[(u32, ColorCommandKind)],
     prior_batch: &mut ColorTargetExecutionBatch,
     prior_targets: &[InitializedCandidateColorTarget],
+    prior_target_write_counts: &[usize],
+    prior_guest_writes: &[CompletedWrite],
+    depth_workspace: &mut PacketDepthWorkspace,
 ) -> Result<Option<(InitializedCandidateColorTarget, Vec<CompletedWrite>)>, WgpuRawDpcExecutionError> {
     let key = color_target_key_for_image(collector, packet, image)?;
     let mut trial_batch = prior_batch.clone();
@@ -1583,7 +1809,37 @@ fn stage_prior_target_run(
                 let index = CommandIndex::new(index);
                 let resident = color_command_input(&mut accumulated, true, key)?;
                 let command_coverage = ordered_coverage.take();
-                let command_index = collector.plan.raw_triangle_commands[index].command_index;
+                let scheduled = &collector.plan.raw_triangle_commands[index];
+                let command_index = scheduled.command_index;
+                let triangle_z_addr = scheduled.z_image_address;
+                let triangle_wants_depth = collector.plan.triangles[scheduled.triangle_index]
+                    .draw
+                    .as_ref()
+                    .is_ok_and(|draw| {
+                        draw.other_mode.depth_compare_enabled()
+                            || draw.other_mode.depth_update_enabled()
+                    });
+                let depth_cells = if triangle_wants_depth {
+                    let z_addr = triangle_z_addr.ok_or(
+                        WgpuRawDpcExecutionError::DepthDrawWithoutZImage {
+                            triangle_index: scheduled.triangle_index.get(),
+                        },
+                    )?;
+                    let registry = collector
+                        .color_targets
+                        .as_ref()
+                        .expect("color_target_key_for_image populates the registry");
+                    Some(depth_workspace.cells_mut(
+                        z_addr,
+                        key.extent(),
+                        registry,
+                        prior_targets,
+                        prior_target_write_counts,
+                        prior_guest_writes,
+                    )?)
+                } else {
+                    None
+                };
                 let drawn = match tmem {
                     TexrectTmemSource::Pending { pending, prefixes } => {
                         match prefix_before(prefixes, command_index) {
@@ -1594,7 +1850,7 @@ fn stage_prior_target_run(
                                 resident,
                                 &pending.prefix_image(prefix)?,
                                 true,
-                                None,
+                                depth_cells,
                                 command_coverage,
                             )?,
                             None => execute_scheduled_raw_triangle(
@@ -1604,7 +1860,7 @@ fn stage_prior_target_run(
                                 resident,
                                 collector.physical,
                                 false,
-                                None,
+                                depth_cells,
                                 command_coverage,
                             )?,
                         }
@@ -1616,7 +1872,7 @@ fn stage_prior_target_run(
                         resident,
                         *state,
                         false,
-                        None,
+                        depth_cells,
                         command_coverage,
                     )?,
                 };

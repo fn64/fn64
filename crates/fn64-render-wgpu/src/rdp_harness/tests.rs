@@ -1683,3 +1683,628 @@ fn texrect_clipping_without_loads_preserves_the_zero_height_refusal() {
         "{error}"
     );
 }
+
+/// Cross-backend differential Z-buffer matrix: drives identical multi-packet
+/// and single-packet depth-buffered raw-DPC triangle streams (`0x09` `TRI_Z`)
+/// through BOTH `fn64_render_reference::ReferenceBackend` and `WgpuBackend`
+/// and asserts 100% byte-for-byte color framebuffer parity across:
+/// - in-packet `SetColorImage(ZBUF)` + `FillRectangle(0xfffcfffc)` Z-clear
+///   followed by `G_ZS_PIXEL` near-over-far and far-over-near draws,
+/// - per-pixel `dzdx` Z-plane gradient split against a straddling flat draw,
+/// - multi-packet durable `SetZImage` persistence across a 2-run frame and
+///   next-frame Z-clear invalidation (both single-packet and `execute_raw_dpc_task_batch`),
+/// - partial-rectangle `FillRectangle` Z-clear coherence (`sync_on_color_write_rect`), and
+/// - `ZMODE_OPA`, `ZMODE_INTER` (non-wrapping), `ZMODE_XLU`, and `ZMODE_DEC`.
+#[test]
+fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 16;
+    const H: u32 = 8;
+    const ZBUF_ADDR: u32 = 0x1800;
+    const CBUF_ADDR: u32 = TARGET_ADDRESS; // 0x2000
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+    const BG_RGBA16: u16 = 0x0001; // black with alpha=1
+    const RED_RGBA8: u32 = 0xf800_00ff;
+    const GREEN_RGBA8: u32 = 0x00f8_00ff;
+    const BLUE_RGBA8: u32 = 0x0000_f8ff;
+
+    fn set_color_image_words(addr: u32, width: u32) -> [u32; 2] {
+        [
+            (0x3fu32 << 24) | (0 << 21) | (2 << 19) | (width - 1),
+            addr,
+        ]
+    }
+    fn set_z_image_words(addr: u32) -> [u32; 2] {
+        [0x3eu32 << 24, addr]
+    }
+    fn set_fill_color_words(color: u32) -> [u32; 2] {
+        [0x37u32 << 24, color]
+    }
+    fn set_prim_color_words(rgba8: u32) -> [u32; 2] {
+        [0x3au32 << 24, rgba8]
+    }
+    fn set_combine_primitive() -> [u32; 2] {
+        // 1-cycle G_CC_PRIMITIVE in both cycle slots: (0 - 0) * 0 + PRIMITIVE (color & alpha).
+        [(0x3Cu32 << 24) | 0x00FF_FFFF, 0xFFFD_F6DB]
+    }
+    fn set_other_modes_fill() -> [u32; 2] {
+        // CycleType::Fill (bits 53:52 = 3 => high 0x0030_0000)
+        [0x2f30_0000, 0x0000_0000]
+    }
+    fn set_other_modes_1cycle_z(z_cmp: bool, z_upd: bool, z_mode: u32, im_rd: bool) -> [u32; 2] {
+        // Standard opaque blender cycle (G_RM_OPA_SURF / G_RM_ZB_OPA_SURF) + requested Z mode.
+        let mut lo = 0x0F0A_0000 | ((z_mode & 3) << 10);
+        if z_cmp {
+            lo |= 1 << 4;
+        }
+        if z_upd {
+            lo |= 1 << 5;
+        }
+        if im_rd {
+            // Hardware opaque IM_RD modes (G_RM_ZB_OPA_SURF / G_RM_AA_ZB_OPA_SURF)
+            // set ALPHA_CVG_SEL (bit 13) alongside IM_RD (bit 6).
+            lo |= (1 << 6) | (1 << 13);
+        }
+        // 1-cycle, G_ZS_PIXEL (bit 2 = 0), no force blend.
+        [0x2f00_0000, lo]
+    }
+    fn set_scissor_words(w: u32, h: u32) -> [u32; 2] {
+        [0x2du32 << 24, ((w * 4) << 12) | (h * 4)]
+    }
+    fn fill_full_words(w: u32, h: u32) -> [u32; 2] {
+        let lrx = (w - 1) * 4;
+        let lry = (h - 1) * 4;
+        [(0x36u32 << 24) | (lrx << 12) | lry, 0]
+    }
+    fn tri_z_box(x0: u32, x1: u32, y0: u32, y1: u32, z: i32, dzdx: i32, dzde: i32, dzdy: i32) -> Vec<u32> {
+        let yh = y0 * 4;
+        let yl = y1 * 4;
+        // Two right-angled triangles covering [x0, x1) x [y0, y1) with left-major edge at x0.
+        let mut out = Vec::with_capacity(24);
+        // Upper-left half: left-major xh=x0, xm=x1, dxmdy=0, ym=yl, xl=x1
+        out.extend([
+            (0x09u32 << 24) | (1 << 23) | yl,
+            (yl << 16) | yh,
+            x1 << 16,
+            0,
+            x0 << 16,
+            0,
+            x1 << 16,
+            0,
+            z as u32,
+            dzdx as u32,
+            dzde as u32,
+            dzdy as u32,
+        ]);
+        out
+    }
+
+    let run_sequence = |name: &str, packets: &[Vec<u32>]| -> Vec<Vec<u8>> {
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        wgpu_backend.disable_gpu_triangle_draw_for_test();
+        configure_extent(&mut wgpu_backend, W, H);
+        let mut wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let mut ref_frames = Vec::with_capacity(packets.len());
+
+        for (packet_index, words) in packets.iter().enumerate() {
+            // Reference lane
+            let start = COMMAND_START;
+            let end = start + (words.len() * 4) as u32;
+            for (i, &w) in words.iter().enumerate() {
+                let off = start as usize + i * 4;
+                ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+            }
+            ref_backend
+                .process_rdp_commands(&mut ref_rdram, start, end, CBUF_ADDR, true)
+                .unwrap_or_else(|e| panic!("[{name} pkt#{packet_index}] reference failed: {e}"));
+            let ref_color: Vec<u8> = (0..TARGET_BYTES)
+                .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+                .collect();
+
+            // Wgpu lane
+            let request = session.plan_request(capture(words.clone()));
+            let planned = wgpu_backend
+                .plan_raw_dpc(request)
+                .unwrap_or_else(|e| panic!("[{name} pkt#{packet_index}] wgpu plan failed: {e}"));
+            let read_capture = DeferredGuestReadCapture::new(
+                planned
+                    .guest_read_plan()
+                    .reads()
+                    .iter()
+                    .map(|read| {
+                        let s = read.range().start().get() as usize;
+                        let l = read.range().len() as usize;
+                        CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                    })
+                    .collect(),
+            );
+            let bound = session
+                .finalize_and_submit(planned, read_capture)
+                .unwrap();
+            let submission = bound.submission();
+            let prepared = wgpu_backend
+                .execute_raw_dpc(bound)
+                .unwrap_or_else(|e| panic!("[{name} pkt#{packet_index}] wgpu execute failed: {e}"));
+            let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+            let staged_ranges: Vec<_> = staged
+                .iter()
+                .map(|write| {
+                    let fn64_render_ir::ResourceRegion::Rdram { range, .. } =
+                        write.access().region()
+                    else {
+                        panic!("expected RDRAM write");
+                    };
+                    range
+                })
+                .collect();
+            let committed = session
+                .commit_guest_render_target_writes(prepared, staged)
+                .unwrap();
+            let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+            for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+                let s = range.start().get() as usize;
+                let l = range.len() as usize;
+                wgpu_rdram[s..s + l].copy_from_slice(bytes);
+            }
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            let capsule = session.seal_publication(committed, ready).unwrap();
+            let _ = wgpu_backend.publish_raw_dpc(capsule);
+
+            let wgpu_color = &wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES];
+            assert_eq!(
+                wgpu_color,
+                &ref_color[..],
+                "[{name} pkt#{packet_index}] WgpuBackend color buffer diverged from ReferenceBackend"
+            );
+            ref_frames.push(ref_color);
+        }
+        ref_frames
+    };
+
+    // Case 1: In-packet FillRectangle Z-clear (0xfffcfffc) + G_ZS_PIXEL near-over-far and far-over-near.
+    {
+        let mut p = Vec::new();
+        p.extend(set_scissor_words(W, H));
+        p.extend(set_z_image_words(ZBUF_ADDR));
+        p.extend(set_other_modes_fill());
+        p.extend(set_color_image_words(ZBUF_ADDR, W));
+        p.extend(set_fill_color_words(0xfffc_fffc));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_color_image_words(CBUF_ADDR, W));
+        p.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_combine_primitive());
+        p.extend(set_other_modes_1cycle_z(true, true, 0, true));
+        // Far red box [2..14, 1..7] at z=0x5000
+        p.extend(set_prim_color_words(RED_RGBA8));
+        p.extend(tri_z_box(2, 14, 1, 7, 0x5000 << 16, 0, 0, 0));
+        // Nearer green box [4..10, 2..6] at z=0x2000 -> must overwrite red
+        p.extend(set_prim_color_words(GREEN_RGBA8));
+        p.extend(tri_z_box(4, 10, 2, 6, 0x2000 << 16, 0, 0, 0));
+        // Farther blue box [4..12, 2..6] at z=0x6000 -> rejected over both green and red
+        p.extend(set_prim_color_words(BLUE_RGBA8));
+        p.extend(tri_z_box(4, 12, 2, 6, 0x6000 << 16, 0, 0, 0));
+        let frames = run_sequence("zclear-near-far-opaque", &[p]);
+        // Non-vacuity: pixel (3, 2) is red (0xf801), pixel (5, 3) is green (0x07c1), pixel (0, 0) is bg.
+        let px = |x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([frames[0][off], frames[0][off + 1]])
+        };
+        assert_eq!(px(0, 0), BG_RGBA16);
+        assert_eq!(px(3, 2), 0xf801);
+        assert_eq!(px(5, 3), 0x07c1);
+    }
+
+    // Case 2: Per-pixel Z-plane gradient split (dzdx != 0) overlapped by a straddling flat Z.
+    {
+        let mut p = Vec::new();
+        p.extend(set_scissor_words(W, H));
+        p.extend(set_z_image_words(ZBUF_ADDR));
+        p.extend(set_other_modes_fill());
+        p.extend(set_color_image_words(ZBUF_ADDR, W));
+        p.extend(set_fill_color_words(0xfffc_fffc));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_color_image_words(CBUF_ADDR, W));
+        p.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_combine_primitive());
+        p.extend(set_other_modes_1cycle_z(true, true, 0, false));
+        // Sloped green box [2..12, 1..7]: starts at z=0x2000, increases +0x0400 per pixel.
+        p.extend(set_prim_color_words(GREEN_RGBA8));
+        p.extend(tri_z_box(2, 12, 1, 7, 0x2000 << 16, 0x0400 << 16, 0, 0));
+        // Flat red box [2..12, 1..7] at z=0x3300 (with ZMODE_OPA delta_z=0x2000):
+        // loses on x=2..5, wins on x=6..11 across both top-left and center sample points.
+        p.extend(set_prim_color_words(RED_RGBA8));
+        p.extend(tri_z_box(2, 12, 1, 7, 0x3300 << 16, 0, 0, 0));
+        let frames = run_sequence("pixel-zplane-gradient-split", &[p]);
+        let px = |x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([frames[0][off], frames[0][off + 1]])
+        };
+        assert_eq!(px(3, 3), 0x07c1, "left side of gradient must keep green");
+        assert_eq!(px(9, 3), 0xf801, "right side of gradient must take red");
+    }
+
+    // Case 3: Multi-packet durable SetZImage persistence + next-frame Z-clear (SM64 2-run FIFO).
+    {
+        // Packet 1: clear Z + clear color + draw mid-depth green box at z=0x3000 (no FullSync needed, but ends cleanly).
+        let mut p1 = Vec::new();
+        p1.extend(set_scissor_words(W, H));
+        p1.extend(set_z_image_words(ZBUF_ADDR));
+        p1.extend(set_other_modes_fill());
+        p1.extend(set_color_image_words(ZBUF_ADDR, W));
+        p1.extend(set_fill_color_words(0xfffc_fffc));
+        p1.extend(fill_full_words(W, H));
+        p1.extend(set_color_image_words(CBUF_ADDR, W));
+        p1.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p1.extend(fill_full_words(W, H));
+        p1.extend(set_combine_primitive());
+        p1.extend(set_other_modes_1cycle_z(true, true, 0, true));
+        p1.extend(set_prim_color_words(GREEN_RGBA8));
+        p1.extend(tri_z_box(2, 14, 1, 7, 0x3000 << 16, 0, 0, 0));
+
+        // Packet 2: inherits durable SetZImage + SetColorImage + persisted Z from Packet 1.
+        let mut p2 = Vec::new();
+        // Farther red at z=0x5000 must be rejected across the packet boundary.
+        p2.extend(set_prim_color_words(RED_RGBA8));
+        p2.extend(tri_z_box(2, 14, 1, 7, 0x5000 << 16, 0, 0, 0));
+        // Nearer blue at z=0x1000 on [6..10, 2..6] must win.
+        p2.extend(set_prim_color_words(BLUE_RGBA8));
+        p2.extend(tri_z_box(6, 10, 2, 6, 0x1000 << 16, 0, 0, 0));
+
+        // Packet 3 (next frame): re-clears ZBUF to 0xfffc, then draws far red at z=0x5000 -> must now win!
+        let mut p3 = Vec::new();
+        p3.extend(set_other_modes_fill());
+        p3.extend(set_color_image_words(ZBUF_ADDR, W));
+        p3.extend(set_fill_color_words(0xfffc_fffc));
+        p3.extend(fill_full_words(W, H));
+        p3.extend(set_color_image_words(CBUF_ADDR, W));
+        p3.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p3.extend(fill_full_words(W, H));
+        p3.extend(set_combine_primitive());
+        p3.extend(set_other_modes_1cycle_z(true, true, 0, true));
+        p3.extend(set_prim_color_words(RED_RGBA8));
+        p3.extend(tri_z_box(2, 14, 1, 7, 0x5000 << 16, 0, 0, 0));
+
+        let frames = run_sequence("multi-packet-z-persistence-and-reclear", &[p1, p2, p3]);
+        let px = |frame: usize, x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([frames[frame][off], frames[frame][off + 1]])
+        };
+        assert_eq!(px(1, 3, 3), 0x07c1, "pkt2 far red must not overwrite pkt1 green");
+        assert_eq!(px(1, 7, 3), 0x003f, "pkt2 near blue must overwrite pkt1 green");
+        assert_eq!(px(2, 7, 3), 0xf801, "pkt3 Z-clear must let far red pass");
+    }
+
+    // Case 4: DepthMode dispatch (ZMODE_DEC, ZMODE_XLU, ZMODE_INTER non-wrapping).
+    {
+        let mut p = Vec::new();
+        p.extend(set_scissor_words(W, H));
+        p.extend(set_z_image_words(ZBUF_ADDR));
+        p.extend(set_other_modes_fill());
+        p.extend(set_color_image_words(ZBUF_ADDR, W));
+        p.extend(set_fill_color_words(0xfffc_fffc));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_color_image_words(CBUF_ADDR, W));
+        p.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_combine_primitive());
+        // Base green on [2..10, 1..7] at z=0x3000 (ZMODE_OPA, IM_RD=0).
+        p.extend(set_other_modes_1cycle_z(true, true, 0, false));
+        p.extend(set_prim_color_words(GREEN_RGBA8));
+        p.extend(tri_z_box(2, 10, 1, 7, 0x3000 << 16, 0, 0, 0));
+        // ZMODE_XLU (mode 2) tied at z=0x3000 on [2..6, 1..7]: strict in_front rejects tie.
+        p.extend(set_other_modes_1cycle_z(true, false, 2, false));
+        p.extend(set_prim_color_words(RED_RGBA8));
+        p.extend(tri_z_box(2, 6, 1, 7, 0x3000 << 16, 0, 0, 0));
+        // ZMODE_DEC (mode 3) coplanar at z=0x3000 on [6..14, 1..7]: passes over green [6..10], rejects over clear [10..14].
+        p.extend(set_other_modes_1cycle_z(true, false, 3, false));
+        p.extend(set_prim_color_words(BLUE_RGBA8));
+        p.extend(tri_z_box(6, 14, 1, 7, 0x3000 << 16, 0, 0, 0));
+        // ZMODE_INTER (mode 1, IM_RD=0) tied at z=0x3000 on [2..5, 1..4]: nearer passes tie.
+        p.extend(set_other_modes_1cycle_z(true, false, 1, false));
+        p.extend(set_prim_color_words(RED_RGBA8));
+        p.extend(tri_z_box(2, 5, 1, 4, 0x3000 << 16, 0, 0, 0));
+        let frames = run_sequence("zmode-opa-xlu-dec-inter", &[p]);
+        let px = |x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([frames[0][off], frames[0][off + 1]])
+        };
+        assert_eq!(px(3, 5), 0x07c1, "ZMODE_XLU tie must reject (keep green)");
+        assert_eq!(px(7, 3), 0x003f, "ZMODE_DEC coplanar over surface must pass (blue)");
+        assert_eq!(px(11, 3), BG_RGBA16, "ZMODE_DEC over cleared max-Z must reject (bg)");
+        assert_eq!(px(3, 2), 0xf801, "ZMODE_INTER non-wrapping tie must pass (red)");
+    }
+
+    // Case 5: Partial-rectangle Z-clear invalidates only the cleared sub-rect and preserves the rest.
+    {
+        let mut p1 = Vec::new();
+        p1.extend(set_scissor_words(W, H));
+        p1.extend(set_z_image_words(ZBUF_ADDR));
+        p1.extend(set_other_modes_fill());
+        p1.extend(set_color_image_words(ZBUF_ADDR, W));
+        p1.extend(set_fill_color_words(0xfffc_fffc));
+        p1.extend(fill_full_words(W, H));
+        p1.extend(set_color_image_words(CBUF_ADDR, W));
+        p1.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p1.extend(fill_full_words(W, H));
+        p1.extend(set_combine_primitive());
+        p1.extend(set_other_modes_1cycle_z(true, true, 0, true));
+        // Near green across [2..14, 1..7] at z=0x2000.
+        p1.extend(set_prim_color_words(GREEN_RGBA8));
+        p1.extend(tri_z_box(2, 14, 1, 7, 0x2000 << 16, 0, 0, 0));
+
+        // Packet 2: FillRectangle clears ONLY [8..13, 2..5] of ZBUF back to 0xfffc, then draws far red at z=0x5000.
+        // Red must overwrite ONLY inside [8..14, 2..6] and remain rejected on [2..8, 1..7].
+        let mut p2 = Vec::new();
+        p2.extend(set_other_modes_fill());
+        p2.extend(set_color_image_words(ZBUF_ADDR, W));
+        p2.extend(set_fill_color_words(0xfffc_fffc));
+        p2.extend([
+            (0x36u32 << 24) | ((13 * 4) << 12) | (5 * 4),
+            ((8 * 4) << 12) | (2 * 4),
+        ]);
+        p2.extend(set_color_image_words(CBUF_ADDR, W));
+        p2.extend(set_combine_primitive());
+        p2.extend(set_other_modes_1cycle_z(true, true, 0, true));
+        p2.extend(set_prim_color_words(RED_RGBA8));
+        p2.extend(tri_z_box(2, 14, 1, 7, 0x5000 << 16, 0, 0, 0));
+
+        let frames = run_sequence("partial-rect-z-clear-coherence", &[p1, p2]);
+        let px = |x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([frames[1][off], frames[1][off + 1]])
+        };
+        assert_eq!(px(4, 3), 0x07c1, "uncleared left region must retain near green");
+        assert_eq!(px(10, 3), 0xf801, "partially Z-cleared right region must accept far red");
+    }
+
+    // Case 6: 2-run single `execute_raw_dpc_task_batch` (SM64's exact 2-run frame FIFO path).
+    {
+        let mut p1 = Vec::new();
+        p1.extend(set_scissor_words(W, H));
+        p1.extend(set_z_image_words(ZBUF_ADDR));
+        p1.extend(set_other_modes_fill());
+        p1.extend(set_color_image_words(ZBUF_ADDR, W));
+        p1.extend(set_fill_color_words(0xfffc_fffc));
+        p1.extend(fill_full_words(W, H));
+        p1.extend(set_color_image_words(CBUF_ADDR, W));
+        p1.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p1.extend(fill_full_words(W, H));
+        p1.extend(set_combine_primitive());
+        p1.extend(set_other_modes_1cycle_z(true, true, 0, true));
+        p1.extend(set_prim_color_words(GREEN_RGBA8));
+        p1.extend(tri_z_box(2, 14, 1, 7, 0x3000 << 16, 0, 0, 0));
+
+        // Run 2 in the SAME task batch: inherits Z buffer from Run 1 via shadow registry.
+        let mut p2 = Vec::new();
+        p2.extend(set_prim_color_words(RED_RGBA8));
+        p2.extend(tri_z_box(2, 14, 1, 7, 0x5000 << 16, 0, 0, 0));
+        p2.extend(set_prim_color_words(BLUE_RGBA8));
+        p2.extend(tri_z_box(6, 10, 2, 6, 0x1000 << 16, 0, 0, 0));
+
+        // Reference lane
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        for words in [&p1, &p2] {
+            let start = COMMAND_START;
+            let end = start + (words.len() * 4) as u32;
+            for (i, &w) in words.iter().enumerate() {
+                let off = start as usize + i * 4;
+                ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+            }
+            ref_backend
+                .process_rdp_commands(&mut ref_rdram, start, end, CBUF_ADDR, true)
+                .unwrap();
+        }
+        let ref_color: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+            .collect();
+
+        // Wgpu task-batch lane
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        wgpu_backend.disable_gpu_triangle_draw_for_test();
+        configure_extent(&mut wgpu_backend, W, H);
+        let mut wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let requests = vec![session.plan_request(capture(p1)), session.plan_request(capture(p2))];
+        let planned = wgpu_backend.plan_raw_dpc_task_batch(requests).unwrap();
+        let mut bounds = Vec::with_capacity(planned.len());
+        let mut submissions = Vec::with_capacity(planned.len());
+        for member in planned {
+            let read_capture = DeferredGuestReadCapture::new(
+                member
+                    .guest_read_plan()
+                    .reads()
+                    .iter()
+                    .map(|read| {
+                        let s = read.range().start().get() as usize;
+                        let l = read.range().len() as usize;
+                        CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                    })
+                    .collect(),
+            );
+            let bound = session.finalize_and_submit(member, read_capture).unwrap();
+            submissions.push(bound.submission());
+            bounds.push(bound);
+        }
+        let prepared = wgpu_backend.execute_raw_dpc_task_batch(bounds).unwrap();
+        for (idx, member) in prepared.into_iter().enumerate() {
+            let submission = submissions[idx];
+            let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+            let staged_ranges: Vec<_> = staged
+                .iter()
+                .map(|write| {
+                    let fn64_render_ir::ResourceRegion::Rdram { range, .. } =
+                        write.access().region()
+                    else {
+                        panic!("expected RDRAM write");
+                    };
+                    range
+                })
+                .collect();
+            let committed = session
+                .commit_guest_render_target_writes(member, staged)
+                .unwrap();
+            let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+            for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+                let s = range.start().get() as usize;
+                let l = range.len() as usize;
+                wgpu_rdram[s..s + l].copy_from_slice(bytes);
+            }
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            let capsule = session.seal_publication(committed, ready).unwrap();
+            let _ = wgpu_backend.publish_raw_dpc(capsule);
+        }
+        let wgpu_color = &wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES];
+        assert_eq!(
+            wgpu_color,
+            &ref_color[..],
+            "[task-batch-2run-z-persistence] WgpuBackend task batch diverged from ReferenceBackend"
+        );
+        let px = |x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([ref_color[off], ref_color[off + 1]])
+        };
+        assert_eq!(px(3, 3), 0x07c1, "task-batch run 2 far red must not overwrite run 1 green");
+        assert_eq!(px(7, 3), 0x003f, "task-batch run 2 near blue must overwrite run 1 green");
+    }
+
+    // Case 7: Final-run Z-clear in the same packet AFTER depth draws must NOT be overwritten
+    // by stale pre-clear `depth_workspace` cells during publication.
+    {
+        let mut p1 = Vec::new();
+        p1.extend(set_scissor_words(W, H));
+        p1.extend(set_z_image_words(ZBUF_ADDR));
+        p1.extend(set_other_modes_fill());
+        p1.extend(set_color_image_words(ZBUF_ADDR, W));
+        p1.extend(set_fill_color_words(0xfffc_fffc));
+        p1.extend(fill_full_words(W, H));
+        p1.extend(set_color_image_words(CBUF_ADDR, W));
+        p1.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p1.extend(fill_full_words(W, H));
+        p1.extend(set_combine_primitive());
+        p1.extend(set_other_modes_1cycle_z(true, true, 0, true));
+        // Draw near green at z=0x2000 into CBUF (updates ZBUF in depth_workspace).
+        p1.extend(set_prim_color_words(GREEN_RGBA8));
+        p1.extend(tri_z_box(2, 14, 1, 7, 0x2000 << 16, 0, 0, 0));
+        // NOW clear ZBUF back to 0xfffc as the FINAL run of the SAME packet!
+        p1.extend(set_other_modes_fill());
+        p1.extend(set_color_image_words(ZBUF_ADDR, W));
+        p1.extend(set_fill_color_words(0xfffc_fffc));
+        p1.extend(fill_full_words(W, H));
+
+        // Packet 2 switches back to CBUF and draws far red at z=0x5000.
+        // Because Packet 1's final run cleared ZBUF to 0xfffc, far red MUST win!
+        let mut p2 = Vec::new();
+        p2.extend(set_color_image_words(CBUF_ADDR, W));
+        p2.extend(set_combine_primitive());
+        p2.extend(set_other_modes_1cycle_z(true, true, 0, true));
+        p2.extend(set_prim_color_words(RED_RGBA8));
+        p2.extend(tri_z_box(2, 14, 1, 7, 0x5000 << 16, 0, 0, 0));
+
+        let frames = run_sequence("final-run-z-clear-does-not-resurrect-stale-depth", &[p1, p2]);
+        let px = |frame: usize, x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([frames[frame][off], frames[frame][off + 1]])
+        };
+        assert_eq!(px(0, 5, 3), 0x07c1, "pkt1 must draw near green into CBUF");
+        assert_eq!(
+            px(1, 5, 3),
+            0xf801,
+            "pkt1 final-run Z-clear must survive publication so pkt2 far red wins"
+        );
+    }
+
+    // Case 8: Depth-compared/updated triangle without SetZImage must refuse by name on both lanes.
+    {
+        let mut p = Vec::new();
+        p.extend(set_scissor_words(W, H));
+        p.extend(set_other_modes_fill());
+        p.extend(set_color_image_words(CBUF_ADDR, W));
+        p.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_combine_primitive());
+        p.extend(set_other_modes_1cycle_z(true, true, 0, false));
+        p.extend(set_prim_color_words(RED_RGBA8));
+        p.extend(tri_z_box(2, 14, 1, 7, 0x3000 << 16, 0, 0, 0));
+
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let start = COMMAND_START;
+        let end = start + (p.len() * 4) as u32;
+        for (i, &w) in p.iter().enumerate() {
+            let off = start as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        assert!(
+            ref_backend
+                .process_rdp_commands(&mut ref_rdram, start, end, CBUF_ADDR, true)
+                .is_err(),
+            "ReferenceBackend must refuse Z_CMP/Z_UPD without SetZImage"
+        );
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        wgpu_backend.disable_gpu_triangle_draw_for_test();
+        configure_extent(&mut wgpu_backend, W, H);
+        let request = session.plan_request(capture(p));
+        let planned = wgpu_backend.plan_raw_dpc(request).unwrap();
+        let bound = session
+            .finalize_and_submit(planned, DeferredGuestReadCapture::new(Vec::new()))
+            .unwrap();
+        let err = wgpu_backend
+            .execute_raw_dpc(bound)
+            .expect_err("WgpuBackend must refuse Z_CMP/Z_UPD without SetZImage");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SetZImage"),
+            "expected named SetZImage refusal, got: {msg}"
+        );
+    }
+}

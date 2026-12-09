@@ -38,7 +38,6 @@
 //! per the Claude lane protocol) -- this module only decides pass/reject,
 //! never a byte write.
 
-#[cfg(test)]
 use crate::state::DepthMode;
 
 /// The four public Z-comparison signals, Programming Manual Chapter 15
@@ -155,7 +154,6 @@ pub fn relations(
 /// !relations.memory_is_max`). Every valid `DepthMode` variant is handled;
 /// there is no default/fallthrough arm, so a future fifth mode fails to
 /// compile here rather than silently reusing an existing arm's semantics.
-#[cfg(test)]
 pub fn mode_passes(mode: DepthMode, relations: DepthRelations) -> bool {
     match mode {
         DepthMode::Opaque | DepthMode::Interpenetrating => relations.nearer,
@@ -172,7 +170,6 @@ pub fn mode_passes(mode: DepthMode, relations: DepthRelations) -> bool {
 /// is a first-class variant, not an error swallowed into `Reject` --
 /// callers must handle it explicitly (AGENTS.md "loud traps, no silent
 /// shrugs").
-#[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DepthModeDecision {
     Pass,
@@ -191,7 +188,6 @@ pub enum DepthModeDecision {
 /// `Translucent`/`Decal` with `coverage_wraps=true` (the reference
 /// implementation applies no wrap-specific override to those two modes, so
 /// this port does not invent one).
-#[cfg(test)]
 pub fn depth_mode_decision(
     mode: DepthMode,
     relations: DepthRelations,

@@ -417,14 +417,12 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
 
     let blend_registers =
         crate::targets::TexrectBlendRegisters::new(draw_state.blend_color, draw_state.fog_color);
-    // **The z-buffer wiring, present only when a depth accumulator was
-    // threaded (i.e. this packet bound a z-image).** The compare/update
-    // gates and the z source are read from THIS draw's own snapshotted
-    // `OtherMode`, and the primitive depth from its snapshotted
-    // `SetPrimDepth` -- both the same command-time-snapshot values every
-    // other register on `draw_state` uses. Absent depth cells means no
-    // z-image was bound, so the draw resolves by painter's order exactly
-    // as before this change.
+    // **The z-buffer wiring, present when this draw enables `Z_CMP` or `Z_UPD`
+    // against a bound `SetZImage` (`DepthDrawWithoutZImage` is refused upstream
+    // in `stage_color_commands`).** The compare/update/mode/source gates come
+    // from THIS draw's snapshotted `OtherMode`, and primitive depth comes from
+    // its snapshotted `SetPrimDepth`. When `depth_cells` is `None`, neither
+    // `Z_CMP` nor `Z_UPD` is enabled and the draw resolves by painter's order.
     let depth = depth_cells.map(|cells| crate::targets::RawTriangleDepth {
         cells,
         compare: draw_state.other_mode.depth_compare_enabled(),

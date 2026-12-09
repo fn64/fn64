@@ -426,6 +426,72 @@ impl AttributeSpanRow {
         let signed_nine = (biased << 23) >> 23;
         signed_nine.wrapping_add(0x80).clamp(0, 255) as u8
     }
+
+    /// Non-wrapping `i64` depth-plane latch for one pixel column.
+    ///
+    /// Uses the same row/step alignment masks as `interpolate` (MIT
+    /// paraLLEl-RDP `span_setup.comp`/`interpolation.h`: row latch clears bits
+    /// `0..9`, `dx` clears bits `0..4`), but accumulates in `i64` instead of
+    /// wrapping `i32` so a far-plane Z near `0x7fff_xxxx` with positive `dzdx`
+    /// clamps cleanly to `0x3ffff` in [`Self::depth_working_z`] instead of
+    /// wrapping negative into Z=0 (nearest).
+    pub(crate) fn interpolate_depth(self, plane: AttributePlane, x: i32) -> i64 {
+        let mut derivative_correction = 0i64;
+        if self.do_offset {
+            let de_high = i64::from(plane.de & !0x1ff);
+            let dy_high = i64::from(plane.dy & !0x1ff);
+            derivative_correction = de_high - (de_high >> 2) - dy_high + (dy_high >> 2);
+        }
+        let x_fraction_correction = i64::from(self.x_fraction) * i64::from((plane.dx >> 8) & !1);
+        let row_base = i64::from(plane.base) + i64::from(plane.de) * i64::from(self.y_delta);
+        let latched = ((row_base & !0x1ff) + derivative_correction - x_fraction_correction) & !0x3ff;
+        let x_step = i64::from(plane.dx & !0x1f) * i64::from(x.wrapping_sub(self.base_x));
+        latched + x_step
+    }
+
+    #[inline]
+    pub(crate) fn step_depth(plane: AttributePlane, value: i64) -> i64 {
+        value + i64::from(plane.dx & !0x1f)
+    }
+
+    /// Evaluates the RDP's unsigned 15.3 (18-bit) working Z at one covered
+    /// pixel from its latched Q16.16 Z span value and the first set
+    /// checkerboard coverage bit.
+    pub(crate) fn depth_working_z(
+        plane: AttributePlane,
+        span_value: i64,
+        first_coverage_bit: u32,
+    ) -> u32 {
+        assert!(first_coverage_bit < 8);
+        let y_offset = i64::from(first_coverage_bit >> 1);
+        let x_offset = i64::from(((first_coverage_bit & 1) << 1) + ((first_coverage_bit >> 1) & 1));
+        let sample_q16 = span_value
+            + ((x_offset * i64::from(plane.dx) + y_offset * i64::from(plane.dy)) >> 2);
+        if sample_q16 <= 0 {
+            return 0;
+        }
+        let rounded = (i128::from(sample_q16) * 8 + i128::from(Q16_ONE) / 2) / i128::from(Q16_ONE);
+        rounded.clamp(0, 0x3ffff) as u32
+    }
+}
+
+/// Decodes the Q16.16 depth plane `(z, dzdx, dzde, dzdy)` from a raw RDP
+/// triangle's two depth coefficient words (`RawTriangle::depth`).
+pub(crate) const fn depth_plane(words: &super::triangle::DepthWords) -> AttributePlane {
+    AttributePlane {
+        base: words[0].w0() as i32,
+        dx: words[0].w1() as i32,
+        de: words[1].w0() as i32,
+        dy: words[1].w1() as i32,
+    }
+}
+
+/// Computes `DeltaZpix = |dZ/dx| + |dZ/dy|` in the RDP's 15.3 working Z
+/// domain (Nintendo 64 Programming Manual, Chapter 16, Equation 4).
+pub(crate) fn depth_delta_z(plane: AttributePlane) -> u16 {
+    let sum = i128::from(plane.dx).abs() + i128::from(plane.dy).abs();
+    let rounded = (sum * 8 + i128::from(Q16_ONE) / 2) / i128::from(Q16_ONE);
+    rounded.clamp(0, i128::from(u16::MAX)) as u16
 }
 
 /// Reassembles one Q16.16 coefficient from the split integer and fraction

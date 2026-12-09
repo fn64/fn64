@@ -1136,19 +1136,137 @@ fn z_compare_nearer_wins_and_farther_loses_over_a_committed_depth() {
 
 #[test]
 fn z_compare_against_a_zeroed_z_image_rejects_every_fragment() {
-    // The angrylion-matching corpus behaviour: a z-compared draw over a
-    // freshly-bound (zeroed) z-image draws nothing, because a zeroed cell
-    // decodes to working Z 0 -- the nearest representable -- and no fragment
-    // is strictly nearer. `prim_z = 0` is itself the nearest; `0 < 0` is
-    // false, so even it is rejected.
+    // Against a freshly-bound (zeroed) z-image (working Z 0, stored deltaZ
+    // exponent 0 -> decoded delta 1):
+    // - Any positive prim_z (even 0x0001 -> working Z 8) fails ZMODE_OPA
+    //   `relations.nearer` (`8 - 1 <= 0` is false) and keeps the resident byte.
+    // - `prim_z = 0x0000` (working Z 0) ties memory Z 0: non-wrapping
+    //   ZMODE_OPA (`IM_RD=0`) passes via `relations.nearer` (`0 <= 0`, matching
+    //   `fn64-render-reference::depth::mode_passes`), whereas wrapping
+    //   ZMODE_OPA (`IM_RD=1` on a full-coverage pixel) tightens to strict
+    //   `relations.in_front` (`0 < 0` is false) and rejects even `prim_z = 0`.
     let key = key_at(8, 4);
     let mut cells = vec![(0u32, 0u8); key.extent().pixels() as usize];
     let resident = sentinel_resident(key);
-    let drawn = run_z(key, &resident, true, true, 0x0000, &mut cells);
+    let positive_z = run_z(key, &resident, true, true, 0x0001, &mut cells);
     assert_eq!(
-        pixel_at(&drawn, 3, 1),
+        pixel_at(&positive_z, 3, 1),
         [0x5A, 0x5A],
-        "z-compare against a zeroed z-image must reject the fragment and keep the resident byte"
+        "positive prim_z against a zeroed z-image must reject and keep the resident byte"
+    );
+
+    let triangle = box_triangle();
+    let declared = declared_accesses(key, &triangle, Some(3));
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    // ZMODE_OPA + G_ZS_PRIM + Z_CMP + Z_UPD + IM_RD (bit 6): full coverage wraps -> strict in_front.
+    let im_rd_mode = OtherMode::from_wire(0, (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6));
+    let wrapped_zero = execute_raw_triangle(
+        &candidate,
+        im_rd_mode,
+        &triangle,
+        flat_shading(),
+        TexrectBlendRegisters::default(),
+        &resident,
+        &declared,
+        NO_TEXTURE,
+        Some(RawTriangleDepth {
+            cells: &mut cells,
+            compare: im_rd_mode.depth_compare_enabled(),
+            update: im_rd_mode.depth_update_enabled(),
+            mode: im_rd_mode.depth_mode(),
+            source_is_primitive: im_rd_mode.primitive_depth_source(),
+            prim_depth: Some(crate::state::PrimDepth::from_wire(0)),
+        }),
+    )
+    .expect("a z-wired flat triangle rasterizes")
+    .device_bytes()
+    .device_bytes()
+    .to_vec();
+    assert_eq!(
+        pixel_at(&wrapped_zero, 3, 1),
+        [0x5A, 0x5A],
+        "IM_RD-wrapping ZMODE_OPA with prim_z=0 against a zeroed z-image must reject via strict in_front"
+    );
+}
+
+#[test]
+fn zmode_inter_im_rd_wrap_pins_lane_gap_fallback_and_increments_diagnostic_counter() {
+    // Pins the documented wgpu lane gap for `ZMODE_INTER` + `IM_RD` coverage
+    // wrap (`UnsupportedInterpenetratingCoverageAdjustment`): uses strict
+    // `relations.in_front` and increments `zmode_inter_wrap_fallback_count()`.
+    let key = key_at(8, 4);
+    let mut cells = vec![(0x10000u32, 0u8); key.extent().pixels() as usize];
+    let resident = sentinel_resident(key);
+    let triangle = box_triangle();
+    let declared = declared_accesses(key, &triangle, Some(3));
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    // ZMODE_INTER (1 << 10) + G_ZS_PRIM (1 << 2) + Z_CMP (1 << 4) + Z_UPD (1 << 5) + IM_RD (1 << 6)
+    let inter_wrap_mode = OtherMode::from_wire(0, (1 << 10) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6));
+
+    let before = super::zmode_inter_wrap_fallback_count();
+    // Tied depth (prim_z = 0x2000 -> working_z = 0x10000 == mem_z): strict in_front rejects.
+    let tied = execute_raw_triangle(
+        &candidate,
+        inter_wrap_mode,
+        &triangle,
+        flat_shading(),
+        TexrectBlendRegisters::default(),
+        &resident,
+        &declared,
+        NO_TEXTURE,
+        Some(RawTriangleDepth {
+            cells: &mut cells,
+            compare: true,
+            update: true,
+            mode: inter_wrap_mode.depth_mode(),
+            source_is_primitive: true,
+            prim_depth: Some(crate::state::PrimDepth::from_wire(0x2000 << 16)),
+        }),
+    )
+    .expect("ZMODE_INTER + IM_RD wrap executes via documented lane gap")
+    .device_bytes()
+    .device_bytes()
+    .to_vec();
+    let after = super::zmode_inter_wrap_fallback_count();
+    assert!(
+        after > before,
+        "ZMODE_INTER + IM_RD wrap must increment the lane-gap diagnostic counter"
+    );
+    assert_eq!(
+        pixel_at(&tied, 3, 1),
+        [0x5A, 0x5A],
+        "ZMODE_INTER + IM_RD wrap tie must reject under strict relations.in_front"
+    );
+
+    // Strictly nearer (prim_z = 0x1000 -> working_z = 0x08000 < 0x10000): passes.
+    let nearer = execute_raw_triangle(
+        &candidate,
+        inter_wrap_mode,
+        &triangle,
+        flat_shading(),
+        TexrectBlendRegisters::default(),
+        &resident,
+        &declared,
+        NO_TEXTURE,
+        Some(RawTriangleDepth {
+            cells: &mut cells,
+            compare: true,
+            update: true,
+            mode: inter_wrap_mode.depth_mode(),
+            source_is_primitive: true,
+            prim_depth: Some(crate::state::PrimDepth::from_wire(0x1000 << 16)),
+        }),
+    )
+    .expect("ZMODE_INTER + IM_RD wrap nearer passes")
+    .device_bytes()
+    .device_bytes()
+    .to_vec();
+    assert_eq!(
+        pixel_at(&nearer, 3, 1),
+        PRIM_RGBA16,
+        "ZMODE_INTER + IM_RD wrap strictly nearer fragment must pass"
     );
 }
 

@@ -54,6 +54,8 @@ pub(super) struct RdpDrawState {
     /// packet of 14 texrects, 4 TMEM loads and **zero** fills, whose
     /// texrects every one declared a real four-access write run.
     pub(super) color_image: Option<ColorImage>,
+    /// `G_SETZIMG` / `G_SETMASKIMG` physical RDRAM address current at this stream position.
+    pub(super) z_image_address: Option<u32>,
     /// Every tile's `SetTile`/`SetTileSize` current at this stream position,
     /// indexed by the RDP's own 0..=7 tile index.
     ///
@@ -88,6 +90,7 @@ impl RdpDrawState {
             scissor: state.scissor(),
             prim_depth: state.prim_depth(),
             color_image: state.color_image(),
+            z_image_address: state.z_image().map(|z| z.address().get()),
             tiles: durable_neutral_tiles(state),
         }
     }
@@ -150,6 +153,9 @@ impl RdpDrawState {
                     image.width,
                     image.address,
                 ));
+            }
+            RdpStateCommand::SetZImage { address, .. } => {
+                self.z_image_address = Some(*address);
             }
             RdpStateCommand::SetTile {
                 tile_index,
@@ -761,6 +767,7 @@ pub(super) struct PendingFillPublication {
     /// Exact count of leading `guest_writes` contributed by each `prior_targets`
     /// entry in order; the remaining `guest_writes` belong to `color`.
     pub(super) prior_target_write_counts: Vec<usize>,
+    pub(super) staged_depths: Vec<crate::targets::StagedDepthSurface>,
     pub(super) color: PendingColorPublication,
     /// Sparse publication already sealed from the same final accumulator
     /// that produced `guest_writes`. Present only while an ordered CPU member
@@ -1198,6 +1205,16 @@ impl WgpuBackend {
             "an adapterless fallback cannot discard a live triangle pipeline"
         );
         self.probes.gpu_triangle_draw_enabled = false;
+    }
+
+    /// Match the production play-path default (`WgpuKnobs::default()` has
+    /// `gpu_triangle_draw = false`) in tests that exercise authoritative CPU
+    /// raster modes (`IM_RD=1`, `CVG_DST_SAVE`, etc.) that the diagnostic GPU
+    /// triangle pipeline intentionally refuses.
+    #[cfg(test)]
+    pub(crate) fn disable_gpu_triangle_draw_for_test(&mut self) {
+        self.probes.gpu_triangle_draw_enabled = false;
+        self.probes.project_gpu_tmem = false;
     }
 
     pub(crate) fn create_inner(&mut self, cfg: &RenderConfig) -> Result<(), WgpuCreateError> {
@@ -2728,6 +2745,9 @@ impl RawDpcBackend for WgpuBackend {
                             })
                             .map_err(WgpuRawDpcExecutionError::Target)
                             .map_err(RenderError::from)?;
+                            for depth in &pending.staged_depths {
+                                shadow_registry.publish_depth_surface(depth);
+                            }
                         }
                         pending_publications.push_back(pending);
                     } else {
@@ -3027,6 +3047,9 @@ impl RawDpcBackend for WgpuBackend {
                         started,
                     );
                 }
+            }
+            for depth in &pending.staged_depths {
+                registry.publish_depth_surface(depth);
             }
             let mut committed = self.committed_vi.lock();
             if self.geometry.requested().is_some() {

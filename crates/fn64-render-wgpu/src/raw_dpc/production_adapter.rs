@@ -669,6 +669,7 @@ struct StateIdentityTracker {
     /// still owns one global slot whose `before`/`after` chain threads
     /// through this plan, even though no consumer reads the value.
     scissor: Option<RdpStateIdentity>,
+    z_image: Option<RdpStateIdentity>,
 }
 
 fn tile_slot(index: TileIndex) -> usize {
@@ -1184,17 +1185,18 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     texrect_accesses: texrect_span,
                 });
             }
-            RawDpcCommandKind::SetZImage(_) => {
-                // Admitted, and deliberately NOT pushed to the neutral
-                // writer. The neutral `RdpStateCommand` has no `SetZImage`
-                // variant, and adding one would ripple through every
-                // exhaustive match in `fn64-render-reference` for a value
-                // the wgpu depth path does not consult (it reads the z bits
-                // off each draw's `OtherMode` and the staged `SetPrimDepth`;
-                // see `RawDpcCommandKind::SetZImage`'s own doc). Swallowing
-                // it here is what turns the six `gen-zbuffer-*` cases from
-                // `UnsupportedCommand` refusals into admitted, depth-tested
-                // draws, without inventing a channel nothing reads.
+            RawDpcCommandKind::SetZImage(z_image) => {
+                let address = z_image.address().get();
+                let after = RdpStateIdentity::of_z_image(address);
+                let before = tracker.z_image;
+                tracker.z_image = Some(after);
+                writer.push_state(RdpStateCommand::SetZImage {
+                    location,
+                    raw_words: raw_words.into_boxed_slice(),
+                    address,
+                    before,
+                    after,
+                });
             }
             RawDpcCommandKind::NoOp { .. } => {}
             RawDpcCommandKind::FillRectangle(rectangle) => {
@@ -3042,6 +3044,7 @@ mod tests {
             | RdpStateCommand::SetPrimDepth { before, after, .. }
             | RdpStateCommand::SetCombine { before, after, .. }
             | RdpStateCommand::SetScissor { before, after, .. }
+            | RdpStateCommand::SetZImage { before, after, .. }
             | RdpStateCommand::SetTile { before, after, .. }
             | RdpStateCommand::SetTileSize { before, after, .. }
             | RdpStateCommand::SetTextureImage { before, after, .. } => Some((*before, *after)),
@@ -3068,6 +3071,7 @@ mod tests {
             RdpStateCommand::SetPrimDepth { depth, .. } => format!("{depth:?}"),
             RdpStateCommand::SetCombine { combine, .. } => format!("{combine:?}"),
             RdpStateCommand::SetScissor { scissor, .. } => format!("{scissor:?}"),
+            RdpStateCommand::SetZImage { address, .. } => format!("{address:?}"),
             RdpStateCommand::SetTile {
                 tile_index,
                 descriptor,

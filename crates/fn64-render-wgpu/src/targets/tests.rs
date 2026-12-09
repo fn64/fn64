@@ -574,6 +574,7 @@ fn exhausted_generation_rejects_a_successor_candidate() {
             coverage: ColorCoverageState::unknown(key.extent()),
         }],
         hidden_coverage: Arc::new(RdramHiddenCoverage::new(layout())),
+        depth_buffers: Arc::new(RdramDepthBuffers::default()),
     };
     assert!(matches!(
         registry.begin_candidate(key),

@@ -483,6 +483,13 @@ impl RdpStateIdentity {
         ))
     }
 
+    pub fn of_z_image(address: u32) -> Self {
+        Self(fn64_render_ir::ContentDigest::hash(
+            b"fn64.render.rdp-state-z-image.v1\0",
+            &[&address.to_be_bytes()],
+        ))
+    }
+
     pub const fn digest(self) -> fn64_render_ir::ContentDigest {
         self.0
     }

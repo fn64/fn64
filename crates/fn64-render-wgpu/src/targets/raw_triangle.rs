@@ -41,21 +41,17 @@
 //!
 //! # What this executor is, and is not
 //!
-//! It executes opcodes 0x08 (flat) and 0x0c (shaded) -- no texture plane,
-//! no depth plane on the wire -- in non-Fill cycle, drawn through the
-//! latched combiner and blender. Shade planes ARE interpolated per pixel.
+//! It executes all eight raw RDP triangle opcodes (`0x08..=0x0f`: flat,
+//! shaded, textured, and depth-bearing combinations) in non-Fill cycle, drawn
+//! through the latched combiner, blender, and depth mode. Shade, perspective
+//! or affine texture S/T/W, and pixel Z planes are interpolated per pixel
+//! through [`triangle_span::AttributeSpanRow`].
 //!
-//! It is **not** a general triangle rasterizer. There is no s/t/w
-//! perspective divide, no LOD, and no depth test -- which is why it draws
-//! nothing in WM2000, whose 826,056 attract-loop triangles are all 0x0e
-//! (shaded AND textured). The texture rung is the one that remains; see
-//! `docs/rt64/RT64-TRIANGLE-WRITEBACK.md`.
 //! `crate::raw_dpc::raw_triangle_is_executable` is the decoder-side twin of
-//! that admission, and the two must widen together in that order: the
-//! executor first, the declaration second. Declaring a row this executor
-//! cannot fill is worse than declaring none, because `fill_completed_writes`
-//! slices the full-extent buffer for every declared range without checking
-//! the raster touched it.
+//! that admission, and the two must stay aligned: declaring a row this
+//! executor cannot fill is worse than declaring none, because
+//! `fill_completed_writes` slices the full-extent buffer for every declared
+//! range without checking the raster touched it.
 //!
 //! # Coverage is a superset in exactly one direction
 //!
@@ -71,7 +67,28 @@
 //! `a_declared_pixel_with_no_subpixel_coverage_is_not_painted`.
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Once, OnceLock};
+
+static ZMODE_INTER_WRAP_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
+static ZMODE_INTER_WRAP_FALLBACK_NOTICE: Once = Once::new();
+
+#[inline]
+fn record_zmode_inter_wrap_fallback() {
+    ZMODE_INTER_WRAP_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
+    ZMODE_INTER_WRAP_FALLBACK_NOTICE.call_once(|| {
+        eprintln!(
+            "[fn64-render-wgpu] lane-gap: ZMODE_INTER with IM_RD coverage wrap used strict \
+             relations.in_front (interpenetration coverage adjustment unimplemented; \
+             fn64-render-reference traps at render.reference.raster.interpenetration-coverage-adjustment)"
+        );
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn zmode_inter_wrap_fallback_count() -> u64 {
+    ZMODE_INTER_WRAP_FALLBACK_COUNT.load(Ordering::Relaxed)
+}
 
 use super::fragment::{
     admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage_outcome,
@@ -119,28 +136,29 @@ pub(crate) use prepared::{
 
 /// One RDP depth-memory cell of the CPU raster path's depth accumulator: the
 /// 18-bit working Z and the stored four-bit DeltaZ exponent, exactly the pair
-/// [`crate::depth_mode::relations`] compares against. Seeded to `(0, 0)` --
-/// the value a zeroed guest z-image decodes to -- for every pixel of the
-/// target when the packet's first z-compared or z-updated draw appears.
+/// [`crate::depth_mode::relations`] compares against. Seeded from durable
+/// [`crate::targets::RdramDepthBuffers`] or resident/in-packet color fills
+/// targeting the bound `SetZImage` address (defaulting to `(0, 0)` only when
+/// no RDP target has written that address yet).
 pub type DepthCell = (u32, u8);
 
 /// The z-buffer wiring one raw-triangle draw carries into the raster loop.
 ///
-/// This is the guest-visible seam's answer to the depth test the RDP does in
-/// hardware and that RT64/angrylion both model: overlapping triangles at
-/// different depths resolve per `SetOtherMode`'s `z_compare_en` /
-/// `z_update_en` / `z_source_sel` bits and the staged `SetPrimDepth`. The
-/// depth cells persist across every draw in one packet's schedule (owned by
-/// `stage_color_commands`), so a later draw's fragment sees the depth an
-/// earlier draw committed -- which is the whole point of the buffer.
+/// Overlapping triangles at different depths resolve per `SetOtherMode`'s
+/// `z_compare_en` / `z_update_en` / `z_mode` / `z_source_sel` bits, using
+/// either the triangle's interpolated Q16.16 Z plane (`G_ZS_PIXEL`) or staged
+/// `SetPrimDepth` (`G_ZS_PRIM`). Depth cells persist across draws in one
+/// packet's schedule and across packets/task-batch runs via
+/// `ColorTargetRegistry`'s copy-on-write `RdramDepthBuffers` sidecar.
 ///
-/// **Compare is a strict less-than**, matching fn64's own documented RDP
-/// convention on the GPU pipeline path (`targets::triangle_pipeline`: "the
-/// RDP's z-buffer is a non-inclusive less-than compare op", `Less`), and the
-/// zeroed-z-image seed makes that observable: with memory Z at 0 (the nearest
-/// representable), no `z_compare_en` fragment is strictly nearer, so a
-/// z-compared draw over a freshly-bound (unfilled) z-image draws nothing --
-/// exactly what angrylion produces for the five `gen-zbuffer-*` compare cases.
+/// Comparison dispatches through [`crate::depth_mode::depth_mode_decision`]
+/// across all four `DepthMode` variants (`Opaque`, `Interpenetrating`,
+/// `Translucent`, `Decal`) with `IM_RD` coverage-wrap awareness. One explicit
+/// lane gap remains: `ZMODE_INTER` with `IM_RD` coverage wrap logs a loud
+/// one-time stderr diagnostic and increments `ZMODE_INTER_WRAP_FALLBACK_COUNT`
+/// while applying strict `relations.in_front` (pending silicon capture in
+/// `docs/RDP-SILICON-VECTORS.md`; `fn64-render-reference` keeps its named
+/// refusal).
 pub struct RawTriangleDepth<'a> {
     /// The per-pixel depth accumulator, `target.extent().pixels()` long and
     /// indexed by `row.y * width + x` -- the same index the colour write
@@ -160,30 +178,32 @@ pub struct RawTriangleDepth<'a> {
     pub prim_depth: Option<PrimDepth>,
 }
 
+#[derive(Clone, Copy)]
+enum TriangleDepthSource {
+    Primitive(u32, u16),
+    PixelPlane {
+        plane: triangle_span::AttributePlane,
+        delta_z: u16,
+    },
+}
+
 impl RawTriangleDepth<'_> {
-    /// The fragment's 18-bit working Z for this draw.
-    ///
-    /// Under `G_ZS_PRIM` the RDP uses the primitive depth register: RT64 and
-    /// the fn64 reference both take `(z & 0x7fff) << 3` (15-bit primitive z
-    /// widened to the 18-bit working range). Under `G_ZS_PIXEL` the depth
-    /// comes from the triangle's own coefficient block; the admitted subset's
-    /// only `G_ZS_PIXEL` case carries a *flat* Z (all deltas zero), so the
-    /// integer part of the coefficient's base Z is the whole-triangle
-    /// fragment Z -- a deliberately narrow reading, documented as such,
-    /// rather than a full per-pixel plane interpolation this corpus never
-    /// exercises.
-    fn fragment_z(&self, triangle: &RawTriangle) -> Option<(u32, u16)> {
+    /// Resolves this draw's depth source once per triangle: either `G_ZS_PRIM`
+    /// (`SetPrimDepth`'s 15-bit Z widened to 18-bit 15.3 working Z plus its
+    /// primitive DeltaZ) or `G_ZS_PIXEL` (the triangle's Q16.16 Z plane and
+    /// `DeltaZpix = |dZ/dx| + |dZ/dy|` in 15.3 working units).
+    fn source(&self, triangle: &RawTriangle) -> Option<TriangleDepthSource> {
         if self.source_is_primitive {
             let prim = self.prim_depth?;
-            Some((u32::from(prim.z() & 0x7fff) << 3, prim.dz()))
+            Some(TriangleDepthSource::Primitive(
+                u32::from(prim.z() & 0x7fff) << 3,
+                prim.dz(),
+            ))
         } else {
             let words = triangle.depth()?;
-            // The depth block's first wire word carries the base Z in s15.16
-            // (`w0` = z: high 16 integer, low 16 fraction); its integer part
-            // is the working Z. The remaining fields (`w1` = dzdx, and the
-            // second `RawWord`'s dzde/dzdy) are the per-pixel gradient,
-            // unused for the flat-Z admitted case (DeltaZ 0).
-            Some((words[0].w0() >> 16, 0))
+            let plane = triangle_span::depth_plane(words);
+            let delta_z = triangle_span::depth_delta_z(plane);
+            Some(TriangleDepthSource::PixelPlane { plane, delta_z })
         }
     }
 }
@@ -1616,18 +1636,11 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             unreachable!("a prepared sampler is admitted only with a texture binding")
         }
     };
-    // The fragment's whole-triangle Z and DeltaZ, resolved once per draw:
-    // under `G_ZS_PRIM` from the staged `SetPrimDepth`, under `G_ZS_PIXEL`
-    // from this triangle's own (flat, in the admitted subset) depth block.
-    // `None` when no depth wiring is present at all, in which case the loop
-    // below writes every covered pixel unconditionally -- the pre-z-buffer
-    // painter's-order behaviour, unchanged for non-z draws.
-    //
-    // Resolved outside the loop deliberately: it is constant across the
-    // whole draw here (flat prim/pixel Z), and a live lane measures frame
-    // rate, so it stays out of the per-pixel path. A future per-pixel Z
-    // plane would move this inside; the admitted subset has none.
-    let fragment_depth: Option<(u32, u16)> = depth.as_ref().and_then(|d| d.fragment_z(triangle));
+    let depth_source: Option<TriangleDepthSource> = depth.as_ref().and_then(|d| d.source(triangle));
+    let depth_plane_only = match depth_source {
+        Some(TriangleDepthSource::PixelPlane { plane, .. }) => Some(plane),
+        _ => None,
+    };
     // Hoisted out of the pixel loop: this is the per-PIXEL path, and a live
     // lane is measuring frame rate. `enabled()` is itself a `OnceLock` read,
     // but binding it here keeps even that out of the inner loop.
@@ -1673,11 +1686,13 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
         let mut previous_x: Option<u32> = None;
         let mut shade_span_values: Option<[i64; 4]> = None;
         let mut texture_values: Option<[i64; 3]> = None;
+        let mut depth_span_value: Option<i64> = None;
         for x in row.x0..row.x1 {
             let Some(coverage_mask) = attribute_samples.coverage_mask(x as i32) else {
                 previous_x = None;
                 shade_span_values = None;
                 texture_values = None;
+                depth_span_value = None;
                 continue;
             };
             let primitive_coverage = exact_coverage.as_ref().map(|_| coverage_mask.coverage());
@@ -1719,6 +1734,13 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                 }
             } else {
                 None
+            };
+            depth_span_value = match (depth_plane_only, depth_span_value, continues_run) {
+                (Some(plane), Some(value), true) => {
+                    Some(triangle_span::AttributeSpanRow::step_depth(plane, value))
+                }
+                (Some(plane), _, _) => Some(attribute_span.interpolate_depth(plane, x as i32)),
+                (None, _, _) => None,
             };
             previous_x = Some(x);
             let inputs = match shade {
@@ -1847,6 +1869,20 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             // and the draw falls back to painter's order rather than
             // fabricating a depth -- a documented, loud-by-absence fallback.
             let pixel = (row.y - base_y) as usize * width as usize + x as usize;
+            let fragment_depth: Option<(u32, u16)> = match depth_source {
+                Some(TriangleDepthSource::Primitive(z, dz)) => Some((z, dz)),
+                Some(TriangleDepthSource::PixelPlane { plane, delta_z }) => {
+                    let span_value =
+                        depth_span_value.expect("a pixel-Z triangle carries a span-latched Z");
+                    let working_z = triangle_span::AttributeSpanRow::depth_working_z(
+                        plane,
+                        span_value,
+                        coverage_mask.0.trailing_zeros(),
+                    );
+                    Some((working_z, delta_z))
+                }
+                None => None,
+            };
             let passes_depth = match (depth.as_ref(), fragment_depth) {
                 (Some(d), Some((frag_z, frag_dz))) if d.compare => {
                     let (mem_z, mem_delta) = d.cells[pixel];
@@ -1856,24 +1892,33 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         mem_z,
                         mem_delta,
                     );
-                    // **Strict less-than (`in_front`).** This matches fn64's
-                    // own documented RDP convention on the GPU pipeline path
-                    // (`targets::triangle_pipeline`: the depth test is a
-                    // "non-inclusive less-than compare op", `Less`), and it
-                    // is the relation angrylion produces on this corpus: with
-                    // the zeroed-z-image seed the memory Z is 0 (the nearest
-                    // representable), so no `Z_CMP` fragment is strictly
-                    // nearer and a z-compared draw over a freshly-bound,
-                    // unfilled z-image draws nothing -- exactly angrylion's
-                    // output for the five compare cases. The four `ZMODE`
-                    // relations (`mode_passes`) are deliberately NOT
-                    // dispatched here: the admitted subset carries only
-                    // `ZMODE_OPAQUE`, and picking a per-mode relation this
-                    // corpus cannot exercise would be an unverified guess.
-                    // `d.mode` is retained so a future ZMODE-bearing case
-                    // widens this by name rather than silently.
-                    let _ = d.mode;
-                    relations.in_front
+                    let im_rd = blend_state.other_mode.image_read_enabled();
+                    let im_rd_wraps = if im_rd {
+                        match (primitive_coverage, exact_coverage.as_deref()) {
+                            (Some(prim_cov), Some(cov_buf)) => {
+                                prim_cov.count() + crate::Coverage::new(cov_buf[pixel]).count()
+                                    > crate::Coverage::FULL.count()
+                            }
+                            _ => coverage_mask == crate::CoverageMask::FULL,
+                        }
+                    } else {
+                        false
+                    };
+                    match crate::depth_mode::depth_mode_decision(d.mode, relations, im_rd_wraps) {
+                        crate::depth_mode::DepthModeDecision::Pass => true,
+                        crate::depth_mode::DepthModeDecision::Reject => false,
+                        crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment => {
+                            // Explicit lane gap (pending silicon capture in
+                            // `docs/RDP-SILICON-VECTORS.md`): emit a one-time
+                            // loud diagnostic and count every occurrence while
+                            // applying strict `relations.in_front` so ZMODE_INTER
+                            // opaque geometry (e.g. SM64's 3D Mario head) renders
+                            // without back-face z-bleed. `fn64-render-reference`
+                            // retains its named refusal unchanged.
+                            record_zmode_inter_wrap_fallback();
+                            relations.in_front
+                        }
+                    }
                 }
                 // No compare requested (or no fragment Z): the fragment is
                 // admitted by depth and resolves by draw order.

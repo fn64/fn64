@@ -162,6 +162,7 @@ pub(super) struct DeferredComputeColor {
 pub(super) struct StagedFill {
     pub(super) prior_targets: Vec<InitializedCandidateColorTarget>,
     pub(super) prior_target_write_counts: Vec<usize>,
+    pub(super) staged_depths: Vec<crate::targets::StagedDepthSurface>,
     pub(super) initialized: InitializedCandidateColorTarget,
     pub(super) guest_writes: Vec<CompletedWrite>,
     pub(super) prepared_sparse_checkpoint: Option<SparseInitializedColorCheckpoint>,
@@ -383,6 +384,19 @@ pub enum WgpuRawDpcExecutionError {
     /// for an active [`crate::blend::BlendBInput::FramebufferAlpha`] selector.
     BlendRequiresFramebuffer {
         triangle_index: usize,
+    },
+    /// A depth-compared or depth-updated raw triangle reached execution with no
+    /// `SetZImage` (`0x3e`) bound in this packet or durable state, matching
+    /// `fn64-render-reference`'s refusal on missing `G_SETZIMG`.
+    DepthDrawWithoutZImage {
+        triangle_index: usize,
+    },
+    /// Two depth draws in the same packet targeted the same `SetZImage`
+    /// physical address under different framebuffer extents.
+    DepthTargetExtentMismatch {
+        address: u32,
+        existing: crate::targets::ColorTargetExtent,
+        requested: crate::targets::ColorTargetExtent,
     },
     /// An admitted `FillRectangle` reached execution with no prior
     /// `RenderBackend::create` call, so this backend has no color-image
@@ -701,6 +715,23 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
                 "a color-target command reached execution with no SetColorImage current at its \
                  stream position, in this packet or durable from an earlier one, so there is no \
                  destination image to compose into",
+            ),
+            Self::DepthDrawWithoutZImage { triangle_index } => write!(
+                formatter,
+                "raw triangle #{triangle_index} enables Z compare/update without a bound SetZImage target"
+            ),
+            Self::DepthTargetExtentMismatch {
+                address,
+                existing,
+                requested,
+            } => write!(
+                formatter,
+                "SetZImage address 0x{address:08x} targeted with conflicting extents in one packet: \
+                 existing {}x{}, requested {}x{}",
+                existing.width(),
+                existing.height(),
+                requested.width(),
+                requested.height(),
             ),
             Self::NoColorTargetHeight => formatter.write_str(
                 "an admitted FillRectangle reached execution before any RenderBackend::create \
@@ -1356,6 +1387,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         submission,
                         prior_targets: staged.prior_targets,
                         prior_target_write_counts: staged.prior_target_write_counts,
+                        staged_depths: staged.staged_depths,
                         color: PendingColorPublication::Full(staged.initialized),
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
@@ -1387,6 +1419,7 @@ pub(super) fn complete_staged_raw_dpc_member<C: PhysicalExecutionCoordinator>(
                         submission,
                         prior_targets: staged.prior_targets,
                         prior_target_write_counts: staged.prior_target_write_counts,
+                        staged_depths: staged.staged_depths,
                         color: PendingColorPublication::Full(staged.initialized),
                         prepared_sparse_checkpoint: staged.prepared_sparse_checkpoint,
                         guest_writes: staged.guest_writes,
@@ -1766,6 +1799,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                 StagedFill {
                     prior_targets: Vec::new(),
                     prior_target_write_counts: Vec::new(),
+                    staged_depths: Vec::new(),
                     initialized,
                     guest_writes,
                     prepared_sparse_checkpoint: None,
@@ -1778,6 +1812,7 @@ pub(super) fn complete_deferred_compute_segment<C: PhysicalExecutionCoordinator>
                 StagedFill {
                     prior_targets: Vec::new(),
                     prior_target_write_counts: Vec::new(),
+                    staged_depths: Vec::new(),
                     initialized,
                     guest_writes,
                     prepared_sparse_checkpoint: None,

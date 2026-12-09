@@ -32,6 +32,7 @@ fn command_index_round_trips_and_indexes_scheduled_raw_triangles() {
             triangle_index: super::TriangleIndex::new(0),
             command_index: 0,
             color_image: None,
+            z_image_address: None,
             decoded: Err(super::ScheduledRawTriangleDecodeError::MissingOpcode),
         },
         super::ScheduledRawTriangle {
@@ -42,6 +43,7 @@ fn command_index_round_trips_and_indexes_scheduled_raw_triangles() {
             triangle_index: super::TriangleIndex::new(1),
             command_index: 7,
             color_image: None,
+            z_image_address: None,
             decoded: Err(super::ScheduledRawTriangleDecodeError::MissingOpcode),
         },
     ];

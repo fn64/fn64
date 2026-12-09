@@ -199,6 +199,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
             fog_color: Color4::from_wire(0),
             scissor: None,
             color_image: None,
+            z_image_address: None,
             tiles: [(None, None); 8],
             prim_depth: None,
         },
@@ -217,6 +218,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
                 fog_color: Color4::from_wire(0),
                 scissor: None,
                 color_image: None,
+                z_image_address: None,
                 tiles: [(None, None); 8],
                 prim_depth: None,
             },
@@ -3077,6 +3079,7 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
                 fog_color: Color4::default(),
                 scissor: None,
                 color_image: None,
+                z_image_address: None,
                 tiles: [(None, None); 8],
                 prim_depth: None,
             },
@@ -3600,6 +3603,7 @@ fn depth_enabled_raw_triangle_packet_tracks_exact_coverage() {
 
     // Z_UPD (bit 5 = 0x20) triggers `wants_depth == true` in `stage_color_commands`.
     let mut depth_words = Vec::new();
+    depth_words.extend([0x3e00_0000, 0x0000_0400]); // SetZImage
     depth_words.extend(set_other_mode(0, 0x0020));
     depth_words.extend(set_combine(combine_low, combine_high));
     depth_words.extend(set_prim_color(0, 0, 0x0000_00ff));
