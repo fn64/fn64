@@ -129,13 +129,13 @@ propagates across multi-run `execute_raw_dpc_task_batch` segments as well as
   readback of Z-buffer RDRAM bytes after `Z_UPD` — and seeding non-zero Z
   buffers initialized solely by guest CPU/DMA rather than an RDP fill — are
   not wired.
-- `DepthMode::Interpenetrating` with `IM_RD` coverage wrap is an explicit
-  lane gap pending hardware silicon capture (`docs/RDP-SILICON-VECTORS.md`):
-  the CPU raw-triangle path emits a loud one-time stderr diagnostic,
-  increments `ZMODE_INTER_WRAP_FALLBACK_COUNT`, and evaluates strict
-  `relations.in_front` so `ZMODE_INTER` opaque geometry (such as Super Mario
-  64's 3D Mario head) renders without back-face z-bleed; `fn64-render-reference`
-  keeps its named refusal unchanged.
+- `DepthMode::Interpenetrating` (`ZMODE_INTER`) with `IM_RD` coverage wrap
+  fails loudly with
+  `TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment`
+  rather than substituting an unverified formula, matching
+  `fn64-render-reference`'s `render.reference.raster.interpenetration-coverage-adjustment`
+  refusal pending physical hardware silicon capture
+  (`docs/RDP-SILICON-VECTORS.md`).
 - `Z_CMP`/`Z_UPD` draws without a bound `SetZImage` (`0x3e`) fail loudly with
   `DepthDrawWithoutZImage`, and conflicting framebuffer extents targeting the
   same `SetZImage` address in one packet fail with `DepthTargetExtentMismatch`.

@@ -2307,4 +2307,65 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
             "expected named SetZImage refusal, got: {msg}"
         );
     }
+
+    // Case 9: ZMODE_INTER with IM_RD coverage wrap must refuse loudly on BOTH lanes.
+    {
+        let mut p = Vec::new();
+        p.extend(set_scissor_words(W, H));
+        p.extend(set_z_image_words(ZBUF_ADDR));
+        p.extend(set_other_modes_fill());
+        p.extend(set_color_image_words(ZBUF_ADDR, W));
+        p.extend(set_fill_color_words(0xfffc_fffc));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_color_image_words(CBUF_ADDR, W));
+        p.extend(set_fill_color_words(
+            (u32::from(BG_RGBA16) << 16) | u32::from(BG_RGBA16),
+        ));
+        p.extend(fill_full_words(W, H));
+        p.extend(set_combine_primitive());
+        // ZMODE_INTER (mode 1) + IM_RD=1 over full-coverage cleared background wraps coverage.
+        p.extend(set_other_modes_1cycle_z(true, true, 1, true));
+        p.extend(set_prim_color_words(RED_RGBA8));
+        p.extend(tri_z_box(2, 14, 1, 7, 0x3000 << 16, 0, 0, 0));
+
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let start = COMMAND_START;
+        let end = start + (p.len() * 4) as u32;
+        for (i, &w) in p.iter().enumerate() {
+            let off = start as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        let ref_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ref_backend.process_rdp_commands(&mut ref_rdram, start, end, CBUF_ADDR, true);
+        }));
+        assert!(
+            ref_panic.is_err(),
+            "ReferenceBackend must trap on ZMODE_INTER + IM_RD coverage wrap"
+        );
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        wgpu_backend.disable_gpu_triangle_draw_for_test();
+        configure_extent(&mut wgpu_backend, W, H);
+        let request = session.plan_request(capture(p));
+        let planned = wgpu_backend.plan_raw_dpc(request).unwrap();
+        let bound = session
+            .finalize_and_submit(planned, DeferredGuestReadCapture::new(Vec::new()))
+            .unwrap();
+        let err = wgpu_backend
+            .execute_raw_dpc(bound)
+            .expect_err("WgpuBackend must refuse ZMODE_INTER + IM_RD coverage wrap");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("interpenetration coverage adjustment"),
+            "expected named ZMODE_INTER refusal, got: {msg}"
+        );
+    }
 }

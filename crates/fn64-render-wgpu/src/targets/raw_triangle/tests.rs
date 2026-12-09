@@ -1191,10 +1191,10 @@ fn z_compare_against_a_zeroed_z_image_rejects_every_fragment() {
 }
 
 #[test]
-fn zmode_inter_im_rd_wrap_pins_lane_gap_fallback_and_increments_diagnostic_counter() {
-    // Pins the documented wgpu lane gap for `ZMODE_INTER` + `IM_RD` coverage
-    // wrap (`UnsupportedInterpenetratingCoverageAdjustment`): uses strict
-    // `relations.in_front` and increments `zmode_inter_wrap_fallback_count()`.
+fn zmode_inter_im_rd_wrap_refuses_with_named_error() {
+    // Both fn64-render-wgpu and fn64-render-reference refuse `ZMODE_INTER`
+    // with `IM_RD` coverage wrap loudly pending physical hardware silicon
+    // capture (`docs/RDP-SILICON-VECTORS.md`).
     let key = key_at(8, 4);
     let mut cells = vec![(0x10000u32, 0u8); key.extent().pixels() as usize];
     let resident = sentinel_resident(key);
@@ -1205,43 +1205,7 @@ fn zmode_inter_im_rd_wrap_pins_lane_gap_fallback_and_increments_diagnostic_count
     // ZMODE_INTER (1 << 10) + G_ZS_PRIM (1 << 2) + Z_CMP (1 << 4) + Z_UPD (1 << 5) + IM_RD (1 << 6)
     let inter_wrap_mode = OtherMode::from_wire(0, (1 << 10) | (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6));
 
-    let before = super::zmode_inter_wrap_fallback_count();
-    // Tied depth (prim_z = 0x2000 -> working_z = 0x10000 == mem_z): strict in_front rejects.
-    let tied = execute_raw_triangle(
-        &candidate,
-        inter_wrap_mode,
-        &triangle,
-        flat_shading(),
-        TexrectBlendRegisters::default(),
-        &resident,
-        &declared,
-        NO_TEXTURE,
-        Some(RawTriangleDepth {
-            cells: &mut cells,
-            compare: true,
-            update: true,
-            mode: inter_wrap_mode.depth_mode(),
-            source_is_primitive: true,
-            prim_depth: Some(crate::state::PrimDepth::from_wire(0x2000 << 16)),
-        }),
-    )
-    .expect("ZMODE_INTER + IM_RD wrap executes via documented lane gap")
-    .device_bytes()
-    .device_bytes()
-    .to_vec();
-    let after = super::zmode_inter_wrap_fallback_count();
-    assert!(
-        after > before,
-        "ZMODE_INTER + IM_RD wrap must increment the lane-gap diagnostic counter"
-    );
-    assert_eq!(
-        pixel_at(&tied, 3, 1),
-        [0x5A, 0x5A],
-        "ZMODE_INTER + IM_RD wrap tie must reject under strict relations.in_front"
-    );
-
-    // Strictly nearer (prim_z = 0x1000 -> working_z = 0x08000 < 0x10000): passes.
-    let nearer = execute_raw_triangle(
+    let err = execute_raw_triangle(
         &candidate,
         inter_wrap_mode,
         &triangle,
@@ -1259,14 +1223,13 @@ fn zmode_inter_im_rd_wrap_pins_lane_gap_fallback_and_increments_diagnostic_count
             prim_depth: Some(crate::state::PrimDepth::from_wire(0x1000 << 16)),
         }),
     )
-    .expect("ZMODE_INTER + IM_RD wrap nearer passes")
-    .device_bytes()
-    .device_bytes()
-    .to_vec();
-    assert_eq!(
-        pixel_at(&nearer, 3, 1),
-        PRIM_RGBA16,
-        "ZMODE_INTER + IM_RD wrap strictly nearer fragment must pass"
+    .expect_err("ZMODE_INTER + IM_RD wrap must refuse loudly by name");
+    assert!(
+        matches!(
+            err,
+            TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment { .. }
+        ),
+        "expected UnsupportedInterpenetratingCoverageAdjustment, got: {err:?}"
     );
 }
 

@@ -67,28 +67,7 @@
 //! `a_declared_pixel_with_no_subpixel_coverage_is_not_painted`.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
-
-static ZMODE_INTER_WRAP_FALLBACK_COUNT: AtomicU64 = AtomicU64::new(0);
-static ZMODE_INTER_WRAP_FALLBACK_NOTICE: Once = Once::new();
-
-#[inline]
-fn record_zmode_inter_wrap_fallback() {
-    ZMODE_INTER_WRAP_FALLBACK_COUNT.fetch_add(1, Ordering::Relaxed);
-    ZMODE_INTER_WRAP_FALLBACK_NOTICE.call_once(|| {
-        eprintln!(
-            "[fn64-render-wgpu] lane-gap: ZMODE_INTER with IM_RD coverage wrap used strict \
-             relations.in_front (interpenetration coverage adjustment unimplemented; \
-             fn64-render-reference traps at render.reference.raster.interpenetration-coverage-adjustment)"
-        );
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn zmode_inter_wrap_fallback_count() -> u64 {
-    ZMODE_INTER_WRAP_FALLBACK_COUNT.load(Ordering::Relaxed)
-}
+use std::sync::OnceLock;
 
 use super::fragment::{
     admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage_outcome,
@@ -153,12 +132,11 @@ pub type DepthCell = (u32, u8);
 ///
 /// Comparison dispatches through [`crate::depth_mode::depth_mode_decision`]
 /// across all four `DepthMode` variants (`Opaque`, `Interpenetrating`,
-/// `Translucent`, `Decal`) with `IM_RD` coverage-wrap awareness. One explicit
-/// lane gap remains: `ZMODE_INTER` with `IM_RD` coverage wrap logs a loud
-/// one-time stderr diagnostic and increments `ZMODE_INTER_WRAP_FALLBACK_COUNT`
-/// while applying strict `relations.in_front` (pending silicon capture in
-/// `docs/RDP-SILICON-VECTORS.md`; `fn64-render-reference` keeps its named
-/// refusal).
+/// `Translucent`, `Decal`) with `IM_RD` coverage-wrap awareness. `ZMODE_INTER`
+/// with `IM_RD` coverage wrap returns
+/// [`TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment`]
+/// rather than substituting a formula, matching `fn64-render-reference`'s named
+/// refusal pending hardware silicon capture (`docs/RDP-SILICON-VECTORS.md`).
 pub struct RawTriangleDepth<'a> {
     /// The per-pixel depth accumulator, `target.extent().pixels()` long and
     /// indexed by `row.y * width + x` -- the same index the colour write
@@ -1908,15 +1886,16 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         crate::depth_mode::DepthModeDecision::Pass => true,
                         crate::depth_mode::DepthModeDecision::Reject => false,
                         crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment => {
-                            // Explicit lane gap (pending silicon capture in
-                            // `docs/RDP-SILICON-VECTORS.md`): emit a one-time
-                            // loud diagnostic and count every occurrence while
-                            // applying strict `relations.in_front` so ZMODE_INTER
-                            // opaque geometry (e.g. SM64's 3D Mario head) renders
-                            // without back-face z-bleed. `fn64-render-reference`
-                            // retains its named refusal unchanged.
-                            record_zmode_inter_wrap_fallback();
-                            relations.in_front
+                            return Err(
+                                TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment {
+                                    column: x,
+                                    row: row.y,
+                                    pixel_coverage: coverage_mask.coverage().count(),
+                                    memory_coverage: exact_coverage
+                                        .as_deref()
+                                        .map(|cov_buf| crate::Coverage::new(cov_buf[pixel]).count()),
+                                },
+                            );
                         }
                     }
                 }

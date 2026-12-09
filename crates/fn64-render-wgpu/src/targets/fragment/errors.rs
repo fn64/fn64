@@ -309,6 +309,18 @@ pub enum TexrectExecutionError {
         opcode_textured: bool,
         binding_present: bool,
     },
+    /// `ZMODE_INTER` (`DepthMode::Interpenetrating`) encountered an `IM_RD`
+    /// coverage wrap, which requires the unpublished hardware interpenetration
+    /// coverage adjustment (`docs/RDP-SILICON-VECTORS.md`). Refused loudly by
+    /// name rather than silently substituting `relations.in_front`, matching
+    /// `fn64-render-reference`'s `render.reference.raster.interpenetration-coverage-adjustment`
+    /// refusal.
+    UnsupportedInterpenetratingCoverageAdjustment {
+        column: u32,
+        row: u32,
+        pixel_coverage: u8,
+        memory_coverage: Option<u8>,
+    },
     Target(TargetError),
 }
 
@@ -453,6 +465,19 @@ impl core::fmt::Display for TexrectExecutionError {
             } => write!(
                 formatter,
                 "texture rectangle blender refused at pixel ({column}, {row}): {source}"
+            ),
+            Self::UnsupportedInterpenetratingCoverageAdjustment {
+                column,
+                row,
+                pixel_coverage,
+                memory_coverage,
+            } => write!(
+                formatter,
+                "ZMODE_INTER coverage wrap at pixel ({column}, {row}) requires unsupported \
+                 interpenetration coverage adjustment (pixel_coverage={pixel_coverage}, \
+                 memory_coverage={memory_coverage:?}); matches \
+                 render.reference.raster.interpenetration-coverage-adjustment pending hardware \
+                 silicon capture (docs/RDP-SILICON-VECTORS.md)"
             ),
             Self::Target(error) => write!(formatter, "{error}"),
         }
