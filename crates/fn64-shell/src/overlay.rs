@@ -157,6 +157,7 @@ pub enum DebugCommand {
     ToggleFlightRecording,
     CaptureStateDigest,
     ExportBugReportBundle,
+    ToggleTextureDump,
 }
 
 /// Shell-side wrapper around [`fn64_ui::Overlay`], keeping one source of truth
@@ -361,6 +362,9 @@ impl Overlay {
                 }
                 fn64_ui::UiCommand::ExportBugReportBundle => {
                     self.debug_commands.push(DebugCommand::ExportBugReportBundle);
+                }
+                fn64_ui::UiCommand::ToggleTextureDump => {
+                    self.debug_commands.push(DebugCommand::ToggleTextureDump);
                 }
                 _ => {}
             }
@@ -713,6 +717,7 @@ pub fn apply_commands_with_lock(
             fn64_ui::UiCommand::ToggleFlightRecording
             | fn64_ui::UiCommand::CaptureStateDigest
             | fn64_ui::UiCommand::ExportBugReportBundle
+            | fn64_ui::UiCommand::ToggleTextureDump
             | fn64_ui::UiCommand::NetplaySetMode(_)
             | fn64_ui::UiCommand::NetplaySetRoomCode(_)
             | fn64_ui::UiCommand::NetplaySetDirectAddr(_)

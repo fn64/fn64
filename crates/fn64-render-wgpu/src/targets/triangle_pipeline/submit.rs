@@ -109,6 +109,9 @@ pub(super) struct FixtureRunTargets<'a> {
     pub(super) depth_view: &'a wgpu::TextureView,
     pub(super) status_view: &'a wgpu::TextureView,
     pub(super) pipeline_kind: FixturePipelineKind,
+    /// Presentation-only `@group(1)` HD texture override bind groups (1:1 with
+    /// `fixtures`), `None` for exact single-sample guest draws.
+    pub(super) hd_bind_groups: Option<&'a [wgpu::BindGroup]>,
     pub(super) snapshot: Option<&'a wgpu::Buffer>,
     pub(super) padded_bytes_per_row: u32,
     pub(super) clear_color: bool,
@@ -438,6 +441,9 @@ impl TrianglePipelineRenderer {
                 );
                 pass.set_pipeline(&pipelines[pipeline]);
                 pass.set_bind_group(0, &bind_groups[index], &[]);
+                if let Some(hd_groups) = targets.hd_bind_groups {
+                    pass.set_bind_group(1, &hd_groups[index], &[]);
+                }
                 pass.set_vertex_buffer(0, self.fixture_upload.vertices(layout, index));
                 pass.draw(0..3, 0..1);
             }

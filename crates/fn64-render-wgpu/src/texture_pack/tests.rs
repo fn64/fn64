@@ -1,0 +1,1081 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use flate2::{write::ZlibEncoder, Compression};
+
+use super::*;
+use crate::shader_manifest::presentation_triangle_fragment_wgsl;
+use crate::state::{ImageFormat, PixelSize, TextureLutMode};
+use crate::tmem::{
+    TileBindingParams, TmemGpuProjection, TLUT_MODE_DISABLED, TLUT_MODE_IA16, TLUT_MODE_RGBA16,
+    TMEM_VALIDITY_WORDS,
+};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "fn64-texture-pack-{prefix}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn empty_tmem() -> TmemGpuProjection {
+    TmemGpuProjection {
+        bytes: [0u8; 4096],
+        validity_words: [0u32; TMEM_VALIDITY_WORDS],
+    }
+}
+
+fn write_tmem_byte(tmem: &mut TmemGpuProjection, addr: usize, val: u8) {
+    let addr = addr & 0x0FFF;
+    tmem.bytes[addr] = val;
+    tmem.validity_words[addr / 32] |= 1u32 << (addr % 32);
+}
+
+fn write_tmem_row_bytes(
+    tmem: &mut TmemGpuProjection,
+    base_word: u32,
+    line_words: u32,
+    row: u32,
+    row_bytes: &[u8],
+    low_half_only: bool,
+) {
+    let row_base = base_word as usize * 8 + row as usize * line_words as usize * 8;
+    let mask = if low_half_only { 0x07FF } else { 0x0FFF };
+    for (i, &b) in row_bytes.iter().enumerate() {
+        let linear = row_base + i;
+        let phys = if (row & 1) != 0 { linear ^ 4 } else { linear } & mask;
+        write_tmem_byte(tmem, phys, b);
+    }
+}
+
+fn write_tmem_tlut_entry(tmem: &mut TmemGpuProjection, index: u8, entry: u16) {
+    let base = 0x0800 + usize::from(index) * 8;
+    let [hi, lo] = entry.to_be_bytes();
+    for lane in 0..4 {
+        write_tmem_byte(tmem, base + lane * 2, hi);
+        write_tmem_byte(tmem, base + lane * 2 + 1, lo);
+    }
+}
+
+fn make_tile_binding(
+    tmem_word_address: u32,
+    line_words: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    pixel_size: u32,
+    palette: u32,
+    lut_mode: u32,
+) -> TileBindingParams {
+    TileBindingParams {
+        tmem_word_address,
+        line_words,
+        mask_s: 0,
+        shift_s: 0,
+        mode_s_mirror: 0,
+        mode_s_clamp: 1,
+        mask_t: 0,
+        shift_t: 0,
+        mode_t_mirror: 0,
+        mode_t_clamp: 1,
+        low_s: 0,
+        low_t: 0,
+        high_s: (width - 1) << 2,
+        high_t: (height - 1) << 2,
+        bound: 1,
+        format,
+        pixel_size,
+        palette,
+        lut_mode,
+        reserved_zero: 0,
+    }
+}
+
+fn png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut h = crc32fast::Hasher::new();
+    h.update(tag);
+    h.update(data);
+    out.extend_from_slice(&h.finalize().to_be_bytes());
+}
+
+fn make_raw_png(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    plte: Option<&[u8]>,
+    trns: Option<&[u8]>,
+    raw_scanlines: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = bit_depth;
+    ihdr[9] = color_type;
+    ihdr[12] = interlace;
+    png_chunk(&mut out, b"IHDR", &ihdr);
+    if let Some(p) = plte {
+        png_chunk(&mut out, b"PLTE", p);
+    }
+    if let Some(t) = trns {
+        png_chunk(&mut out, b"tRNS", t);
+    }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(raw_scanlines).unwrap();
+    let idat = enc.finish().unwrap();
+    png_chunk(&mut out, b"IDAT", &idat);
+    png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[test]
+fn rom_sha256_and_directory_layout_reject_path_traversal_and_resolve_canonical_paths() {
+    let valid = "a".repeat(64);
+    let sha = RomSha256::try_new(&valid).expect("valid 64-hex sha");
+    assert_eq!(sha.as_str(), valid);
+
+    for bad in [
+        "",
+        "../etc/passwd",
+        &"A".repeat(64),
+        &"g".repeat(64),
+        &"a".repeat(63),
+        &format!("{}/x", "a".repeat(62)),
+    ] {
+        assert!(
+            RomSha256::try_new(bad).is_err(),
+            "expected invalid ROM SHA-256 to be rejected: {bad:?}"
+        );
+    }
+
+    let root = textures_root_dir(Some(Path::new("/data")));
+    assert_eq!(root, Path::new("/data/fn64/textures"));
+    assert_eq!(
+        rom_textures_dir(&root, &sha),
+        Path::new("/data/fn64/textures").join(&valid)
+    );
+    assert_eq!(
+        rom_texture_dumps_dir(&root, &sha),
+        Path::new("/data/fn64/textures").join(&valid).join("dumps")
+    );
+    assert_eq!(textures_root_dir(None), Path::new(".fn64/textures"));
+}
+
+#[test]
+fn tmem_and_rdram_decoders_produce_identical_hashes_across_direct_and_tlut_formats() {
+    // 1. RGBA16 4x4 (2 words/row -> exercises odd-row XOR4 exchange).
+    let mut rgba16_rdram = Vec::new();
+    let mut tmem = empty_tmem();
+    for row in 0..4u32 {
+        let mut row_bytes = Vec::new();
+        for col in 0..4u32 {
+            let r5 = (col * 8 + row) & 0x1F;
+            let g5 = (row * 7 + 3) & 0x1F;
+            let b5 = ((col + row) * 4) & 0x1F;
+            let a1 = (col + row) & 1;
+            let word = ((r5 << 11) | (g5 << 6) | (b5 << 1) | a1) as u16;
+            row_bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        rgba16_rdram.extend_from_slice(&row_bytes);
+        write_tmem_row_bytes(&mut tmem, 0, 1, row, &row_bytes, false);
+    }
+    let tile_at_0 = make_tile_binding(0, 1, 4, 4, 0, 2, 0, TLUT_MODE_DISABLED);
+    let (from_tmem, geom) = decode_tmem_tile(&tmem, tile_at_0).expect("decode RGBA16 from TMEM");
+    assert_eq!((geom.width, geom.height), (4, 4));
+    let from_rdram = decode_rdram_texture(
+        &rgba16_rdram,
+        ImageFormat::Rgba,
+        PixelSize::Bits16,
+        4,
+        4,
+        8,
+        None,
+        0,
+    )
+    .expect("decode RGBA16 from RDRAM");
+    assert_eq!(from_tmem, from_rdram);
+    assert_eq!(from_tmem.hash(), from_rdram.hash());
+
+    // Moving the same texture to a different TMEM word address must keep the hash identical.
+    let mut tmem_shifted = empty_tmem();
+    for row in 0..4u32 {
+        write_tmem_row_bytes(
+            &mut tmem_shifted,
+            16,
+            1,
+            row,
+            &rgba16_rdram[row as usize * 8..(row as usize + 1) * 8],
+            false,
+        );
+    }
+    let tile_at_16 = make_tile_binding(16, 1, 4, 4, 0, 2, 0, TLUT_MODE_DISABLED);
+    let (from_shifted, _) = decode_tmem_tile(&tmem_shifted, tile_at_16).expect("shifted TMEM");
+    assert_eq!(from_shifted.hash(), from_tmem.hash());
+
+    // 2. CI4 8x2 with RGBA16 TLUT (palette swap must produce distinct hash).
+    let mut ci4_tmem = empty_tmem();
+    let ci4_rdram: [u8; 8] = [0x01, 0x23, 0x45, 0x67, 0x76, 0x54, 0x32, 0x10];
+    write_tmem_row_bytes(&mut ci4_tmem, 0, 1, 0, &ci4_rdram[0..4], true);
+    write_tmem_row_bytes(&mut ci4_tmem, 0, 1, 1, &ci4_rdram[4..8], true);
+    let mut tlut = [0u16; 256];
+    for i in 0..16u8 {
+        let entry = ((u16::from(i) * 2) << 11) | ((u16::from(15 - i) * 2) << 6) | 1;
+        let idx = (2u8 << 4) | i; // palette 2
+        tlut[usize::from(idx)] = entry;
+        write_tmem_tlut_entry(&mut ci4_tmem, idx, entry);
+    }
+    let ci4_tile = make_tile_binding(0, 1, 8, 2, 2, 0, 2, TLUT_MODE_RGBA16);
+    let (ci4_from_tmem, _) = decode_tmem_tile(&ci4_tmem, ci4_tile).expect("CI4 TMEM decode");
+    let ci4_from_rdram = decode_rdram_texture(
+        &ci4_rdram,
+        ImageFormat::ColorIndex,
+        PixelSize::Bits4,
+        8,
+        2,
+        4,
+        Some((TextureLutMode::Rgba16, &tlut)),
+        2,
+    )
+    .expect("CI4 RDRAM decode");
+    assert_eq!(ci4_from_tmem, ci4_from_rdram);
+    assert_eq!(ci4_from_tmem.hash(), ci4_from_rdram.hash());
+
+    // Palette swap changes one entry -> hash must change.
+    let mut swapped_tmem = ci4_tmem;
+    write_tmem_tlut_entry(&mut swapped_tmem, (2u8 << 4) | 3, 0x003F);
+    let (ci4_swapped, _) = decode_tmem_tile(&swapped_tmem, ci4_tile).expect("swapped CI4 decode");
+    assert_ne!(ci4_swapped.hash(), ci4_from_tmem.hash());
+
+    // 3. CI8 with IA16 TLUT.
+    let mut ci8_tmem = empty_tmem();
+    let ci8_rdram: [u8; 8] = [0, 1, 2, 3, 3, 2, 1, 0];
+    write_tmem_row_bytes(&mut ci8_tmem, 0, 1, 0, &ci8_rdram[0..4], true);
+    write_tmem_row_bytes(&mut ci8_tmem, 0, 1, 1, &ci8_rdram[4..8], true);
+    let mut ia_tlut = [0u16; 256];
+    for (idx, val) in [(0u8, 0xFF80u16), (1, 0x80FF), (2, 0x40C0), (3, 0x0000)] {
+        ia_tlut[usize::from(idx)] = val;
+        write_tmem_tlut_entry(&mut ci8_tmem, idx, val);
+    }
+    let ci8_tile = make_tile_binding(0, 1, 4, 2, 2, 1, 0, TLUT_MODE_IA16);
+    let (ci8_from_tmem, _) = decode_tmem_tile(&ci8_tmem, ci8_tile).expect("CI8 IA16 decode");
+    let ci8_from_rdram = decode_rdram_texture(
+        &ci8_rdram,
+        ImageFormat::ColorIndex,
+        PixelSize::Bits8,
+        4,
+        2,
+        4,
+        Some((TextureLutMode::Ia16, &ia_tlut)),
+        0,
+    )
+    .expect("CI8 IA16 RDRAM decode");
+    assert_eq!(ci8_from_tmem, ci8_from_rdram);
+
+    // 4. RGBA32 2x2 split low/high 2 KiB banks.
+    let mut rgba32_tmem = empty_tmem();
+    let rgba32_rdram: [u8; 16] = [
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
+        0xFF,
+    ];
+    for row in 0..2u32 {
+        for col in 0..2u32 {
+            let src = (row as usize * 2 + col as usize) * 4;
+            let linear = row as usize * 8 + col as usize * 2;
+            let rg0 = if (row & 1) != 0 { linear ^ 4 } else { linear } & 0x07FF;
+            let rg1 = if (row & 1) != 0 {
+                (linear + 1) ^ 4
+            } else {
+                linear + 1
+            } & 0x07FF;
+            write_tmem_byte(&mut rgba32_tmem, rg0, rgba32_rdram[src]);
+            write_tmem_byte(&mut rgba32_tmem, rg1, rgba32_rdram[src + 1]);
+            write_tmem_byte(&mut rgba32_tmem, 0x0800 | rg0, rgba32_rdram[src + 2]);
+            write_tmem_byte(&mut rgba32_tmem, 0x0800 | rg1, rgba32_rdram[src + 3]);
+        }
+    }
+    let rgba32_tile = make_tile_binding(0, 1, 2, 2, 0, 3, 0, TLUT_MODE_DISABLED);
+    let (r32_tmem, _) = decode_tmem_tile(&rgba32_tmem, rgba32_tile).expect("RGBA32 TMEM");
+    let r32_rdram = decode_rdram_texture(
+        &rgba32_rdram,
+        ImageFormat::Rgba,
+        PixelSize::Bits32,
+        2,
+        2,
+        8,
+        None,
+        0,
+    )
+    .expect("RGBA32 RDRAM");
+    assert_eq!(r32_tmem, r32_rdram);
+
+    // 5. Invalid/unwritten TMEM byte must fail loudly (never invent zero bytes).
+    let mut bad_tmem = tmem;
+    bad_tmem.validity_words[0] &= !(1u32 << 2);
+    let err = decode_tmem_tile(&bad_tmem, tile_at_0).expect_err("unwritten byte must fail");
+    assert!(matches!(
+        err,
+        TexturePackError::InvalidTmemByte { address: 2 }
+    ));
+
+    // 6. RGBA32 base address outside low-half TMEM (>= 0x0800) must fail
+    // loudly with `Rgba32BaseOutsideLowHalf`, matching `tmem::PreparedTexelReader`.
+    let bad_rgba32_tile = make_tile_binding(256, 1, 2, 2, 0, 3, 0, TLUT_MODE_DISABLED);
+    let err = decode_tmem_tile(&rgba32_tmem, bad_rgba32_tile)
+        .expect_err("RGBA32 base outside low half must fail");
+    assert!(matches!(
+        err,
+        TexturePackError::Rgba32BaseOutsideLowHalf {
+            byte_address: 0x0800
+        }
+    ));
+}
+
+#[test]
+fn png_codec_round_trips_rgba8_and_decodes_all_filter_types_rgb_gray_palette_and_trns() {
+    // RGBA8 encode -> decode round-trip.
+    let pixels: Vec<u8> = (0..(6 * 5 * 4))
+        .map(|i| ((i * 37 + 11) % 256) as u8)
+        .collect();
+    let encoded = encode_rgba8_png(6, 5, &pixels).expect("encode PNG");
+    let decoded = decode_png(&encoded).expect("decode PNG");
+    assert_eq!((decoded.width(), decoded.height()), (6, 5));
+    assert_eq!(decoded.rgba8(), pixels.as_slice());
+
+    // Test all 5 scanline filters (None, Sub, Up, Average, Paeth) on a 3x5 RGBA image.
+    let expected_rows: [[u8; 12]; 5] = [
+        [10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255],
+        [15, 25, 35, 255, 45, 55, 65, 255, 75, 85, 95, 255],
+        [20, 30, 40, 200, 50, 60, 70, 180, 80, 90, 100, 160],
+        [25, 35, 45, 128, 60, 70, 80, 64, 95, 105, 115, 32],
+        [30, 40, 50, 255, 10, 90, 20, 255, 200, 150, 100, 255],
+    ];
+    let mut filtered = Vec::new();
+    for y in 0..5usize {
+        let filter = y as u8;
+        filtered.push(filter);
+        let cur = &expected_rows[y];
+        let prev = if y == 0 {
+            &[0u8; 12]
+        } else {
+            &expected_rows[y - 1]
+        };
+        for i in 0..12usize {
+            let left = if i >= 4 { cur[i - 4] } else { 0 };
+            let up = prev[i];
+            let up_left = if i >= 4 { prev[i - 4] } else { 0 };
+            let fbyte = match filter {
+                0 => cur[i],
+                1 => cur[i].wrapping_sub(left),
+                2 => cur[i].wrapping_sub(up),
+                3 => cur[i].wrapping_sub(((u16::from(left) + u16::from(up)) >> 1) as u8),
+                4 => {
+                    let p = i32::from(left) + i32::from(up) - i32::from(up_left);
+                    let pa = (p - i32::from(left)).abs();
+                    let pb = (p - i32::from(up)).abs();
+                    let pc = (p - i32::from(up_left)).abs();
+                    let pred = if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        up_left
+                    };
+                    cur[i].wrapping_sub(pred)
+                }
+                _ => unreachable!(),
+            };
+            filtered.push(fbyte);
+        }
+    }
+    let filtered_png = make_raw_png(3, 5, 8, 6, 0, None, None, &filtered);
+    let decoded_filtered = decode_png(&filtered_png).expect("decode all 5 PNG filters");
+    let flat_expected: Vec<u8> = expected_rows.iter().flatten().copied().collect();
+    assert_eq!(decoded_filtered.rgba8(), flat_expected.as_slice());
+
+    // RGB8 + tRNS color-key transparency.
+    let rgb_png = make_raw_png(
+        2,
+        1,
+        8,
+        2,
+        0,
+        None,
+        Some(&[0, 255, 0, 0, 0, 255]), // magenta key
+        &[0, 255, 0, 255, 10, 20, 30],
+    );
+    let dec_rgb = decode_png(&rgb_png).expect("decode RGB+tRNS");
+    assert_eq!(dec_rgb.rgba8(), &[255, 0, 255, 0, 10, 20, 30, 255]);
+
+    // Indexed 4-bit PLTE + tRNS.
+    let plte = [255, 0, 0, 0, 255, 0];
+    let trns = [128];
+    let pal_png = make_raw_png(2, 1, 4, 3, 0, Some(&plte), Some(&trns), &[0, 0x01]);
+    let dec_pal = decode_png(&pal_png).expect("decode PLTE+tRNS");
+    assert_eq!(dec_pal.rgba8(), &[255, 0, 0, 128, 0, 255, 0, 255]);
+
+    // Corrupt CRC fails loudly.
+    let mut bad_crc = encoded.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xFF;
+    assert!(matches!(
+        decode_png(&bad_crc),
+        Err(TexturePackError::PngCodec(_))
+    ));
+
+    // Interlaced PNG fails loudly.
+    let interlaced = make_raw_png(1, 1, 8, 6, 1, None, None, &[0, 1, 2, 3, 4]);
+    assert!(matches!(
+        decode_png(&interlaced),
+        Err(TexturePackError::PngCodec(_))
+    ));
+}
+
+#[test]
+fn ktx2_codec_round_trips_uncompressed_and_zlib_mip_chains_and_bgra_swizzle() {
+    let mip0: Vec<u8> = (0..(4 * 4 * 4))
+        .map(|i| ((i * 19 + 5) % 256) as u8)
+        .collect();
+    let mip1: Vec<u8> = (0..(2 * 2 * 4))
+        .map(|i| ((i * 41 + 9) % 256) as u8)
+        .collect();
+    let mip2: Vec<u8> = vec![11, 22, 33, 255];
+
+    for zlib in [false, true] {
+        let encoded = encode_ktx2_rgba8(4, 4, &[&mip0, &mip1, &mip2], zlib).expect("encode KTX2");
+        // Verify spec-compliant Khronos Basic DFD header fields (92 bytes).
+        let dfd_offset = u32::from_le_bytes(encoded[48..52].try_into().unwrap()) as usize;
+        let dfd_len = u32::from_le_bytes(encoded[52..56].try_into().unwrap()) as usize;
+        assert_eq!(dfd_offset, 80 + 3 * 24);
+        assert_eq!(dfd_len, ktx2_codec::KTX2_RGBA8_UNORM_DFD_BYTES);
+        let dfd_total_size =
+            u32::from_le_bytes(encoded[dfd_offset..dfd_offset + 4].try_into().unwrap()) as usize;
+        assert_eq!(dfd_total_size, dfd_len);
+        let decoded = decode_ktx2(&encoded).expect("decode KTX2");
+        assert_eq!((decoded.width(), decoded.height()), (4, 4));
+        assert_eq!(decoded.mip_level_count(), 3);
+        assert_eq!(decoded.mip_levels()[0], mip0);
+        assert_eq!(decoded.mip_levels()[1], mip1);
+        assert_eq!(decoded.mip_levels()[2], mip2);
+    }
+
+    // BGRA8 swizzle check.
+    let bgra_px = vec![10u8, 20, 30, 255];
+    let mut bgra_ktx2 = encode_ktx2_rgba8(1, 1, &[&bgra_px], false).expect("encode 1x1");
+    bgra_ktx2[12..16].copy_from_slice(&VK_FORMAT_B8G8R8A8_UNORM.to_le_bytes());
+    let swizzled = decode_ktx2(&bgra_ktx2).expect("decode BGRA8 KTX2");
+    assert_eq!(swizzled.mip_levels()[0], vec![30, 20, 10, 255]);
+
+    // Unsupported supercompression (2 = Zstandard) fails loudly.
+    let mut zstd_ktx2 = encode_ktx2_rgba8(1, 1, &[&bgra_px], false).unwrap();
+    zstd_ktx2[44..48].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        decode_ktx2(&zstd_ktx2),
+        Err(TexturePackError::Ktx2Codec(_))
+    ));
+}
+
+#[test]
+fn override_index_prefers_ktx2_over_png_and_async_dumper_round_trips_with_dedup() {
+    let dir = TempDir::new("roundtrip");
+    let rom_sha = RomSha256::try_new("b".repeat(64)).unwrap();
+    let mut cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    cfg.dump_enabled = true;
+
+    let control = TexturePackControl::new();
+    // Enabling dump before configuring a dump_dir must fail loudly.
+    assert!(matches!(
+        control.set_dump_enabled(true),
+        Err(TexturePackError::DumpDirNotConfigured)
+    ));
+    assert!(!control.dump_enabled());
+    assert_eq!(control.configure(cfg.clone()).expect("configure empty"), 0);
+
+    // Build two distinct textures: one decoded, one raw TMEM tile.
+    let tex_a = DecodedTexture::try_new(
+        2,
+        2,
+        vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ],
+    )
+    .unwrap();
+    let hash_a = tex_a.hash();
+
+    let mut tmem_b = empty_tmem();
+    let blue_rgba16 = 0x003Fu16.to_be_bytes();
+    let row_b = [
+        blue_rgba16[0],
+        blue_rgba16[1],
+        blue_rgba16[0],
+        blue_rgba16[1],
+    ];
+    write_tmem_row_bytes(&mut tmem_b, 0, 1, 0, &row_b, false);
+    write_tmem_row_bytes(&mut tmem_b, 0, 1, 1, &row_b, false);
+    let tile_b = make_tile_binding(0, 1, 2, 2, 0, 2, 0, TLUT_MODE_DISABLED);
+    let (tex_b, _) = decode_tmem_tile(&tmem_b, tile_b).unwrap();
+    let hash_b = tex_b.hash();
+    assert_ne!(hash_a, hash_b);
+
+    // Enqueue duplicates many times; dumper must deduplicate and write off-thread.
+    assert_eq!(
+        control.enqueue_decoded_for_dump(hash_a, tex_a.clone()),
+        DumpEnqueueStatus::Queued
+    );
+    for _ in 0..4 {
+        assert_eq!(
+            control.enqueue_decoded_for_dump(hash_a, tex_a.clone()),
+            DumpEnqueueStatus::AlreadySeen
+        );
+    }
+    assert_eq!(
+        control.enqueue_raw_tile_for_dump(&tmem_b, tile_b),
+        DumpEnqueueStatus::Queued
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            control.enqueue_raw_tile_for_dump(&tmem_b, tile_b),
+            DumpEnqueueStatus::AlreadySeen
+        );
+    }
+    // Enqueue an invalid raw tile (unwritten TMEM) and verify decode_error_count increments.
+    let bad_tmem = empty_tmem();
+    assert_eq!(
+        control.enqueue_raw_tile_for_dump(&bad_tmem, tile_b),
+        DumpEnqueueStatus::Queued
+    );
+    assert!(control.flush_dumps(Duration::from_secs(5)));
+
+    let stats = control.stats();
+    assert_eq!(stats.dumped_count, 2);
+    assert_eq!(stats.decode_error_count, 1);
+    assert_eq!(stats.error_count, 0);
+
+    // Verify dumped PNG files exist, decode cleanly, and re-hash identically.
+    let dump_a = cfg.dump_dir.join(format!("{hash_a}.png"));
+    let dump_b = cfg.dump_dir.join(format!("{hash_b}.png"));
+    assert!(dump_a.is_file());
+    assert!(dump_b.is_file());
+    let decoded_dump_a = decode_png(&fs::read(&dump_a).unwrap()).unwrap();
+    assert_eq!(decoded_dump_a, tex_a);
+    assert_eq!(decoded_dump_a.hash(), hash_a);
+    let decoded_dump_b = decode_png(&fs::read(&dump_b).unwrap()).unwrap();
+    assert_eq!(decoded_dump_b, tex_b);
+    assert_eq!(decoded_dump_b.hash(), hash_b);
+
+    // No leftover .tmp files in dump_dir.
+    for entry in fs::read_dir(&cfg.dump_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".tmp"), "stray temp file {name}");
+    }
+
+    // Second dumper instance against the same directory skips existing files on disk.
+    let second = AsyncTextureDumper::spawn(cfg.dump_dir.clone()).unwrap();
+    assert_eq!(
+        second.enqueue_decoded(hash_a, tex_a.clone()),
+        DumpEnqueueStatus::Queued
+    );
+    assert!(second.flush(Duration::from_secs(5)));
+    let second_stats = second.stats();
+    assert_eq!(second_stats.dumped_count, 0);
+    assert_eq!(second_stats.skipped_existing_count, 1);
+
+    // Author HD overrides: PNG for hash_b, both PNG + KTX2 for hash_a (KTX2 wins).
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+    let hd_png_a = vec![10u8; 4 * 4 * 4];
+    let hd_ktx2_a = vec![200u8; 4 * 4 * 4];
+    let hd_png_b = vec![77u8; 4 * 4 * 4];
+    fs::write(
+        cfg.override_dir.join(format!("{hash_a}.png")),
+        encode_rgba8_png(4, 4, &hd_png_a).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.override_dir.join(format!("{hash_a}.ktx2")),
+        encode_ktx2_rgba8(4, 4, &[&hd_ktx2_a], true).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        cfg.override_dir.join(format!("{hash_b}.png")),
+        encode_rgba8_png(4, 4, &hd_png_b).unwrap(),
+    )
+    .unwrap();
+    fs::write(cfg.override_dir.join("README.txt"), b"ignored").unwrap();
+
+    assert_eq!(control.reload_overrides().expect("reload"), 2);
+    let loaded_a = control.load_override(&hash_a).unwrap().unwrap();
+    assert_eq!(loaded_a.mip_levels()[0], hd_ktx2_a);
+    // PNG overrides automatically generate a full 2x2 mipmap chain (4x4 -> 2x2 -> 1x1).
+    let loaded_b = control.load_override(&hash_b).unwrap().unwrap();
+    assert_eq!(loaded_b.mip_levels()[0], hd_png_b);
+    assert_eq!(loaded_b.mip_level_count(), 3);
+
+    // Toggling dump_enabled bumps dump_generation without bumping overrides_generation.
+    let ov_gen_before = control.overrides_generation();
+    let dump_gen_before = control.dump_generation();
+    control.set_dump_enabled(false).unwrap();
+    assert_eq!(control.overrides_generation(), ov_gen_before);
+    assert_ne!(control.dump_generation(), dump_gen_before);
+
+    // Asynchronous override loader decodes off-thread and invokes callback.
+    let callback_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cb_clone = std::sync::Arc::clone(&callback_hits);
+    control.set_on_override_ready(move || {
+        cb_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+    assert!(matches!(
+        control.poll_or_request_override(&hash_a),
+        OverrideLoadStatus::Pending
+    ));
+    assert!(control.wait_for_pending_overrides(Duration::from_secs(5)));
+    assert_eq!(callback_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    match control.poll_or_request_override(&hash_a) {
+        OverrideLoadStatus::Ready(img) => assert_eq!(img.mip_levels()[0], hd_ktx2_a),
+        other => panic!("expected Ready override after wait, got {other:?}"),
+    }
+
+    // Disabling overrides returns None without deleting the index.
+    control.set_overrides_enabled(false);
+    assert!(control.load_override(&hash_a).is_none());
+    control.set_overrides_enabled(true);
+    assert!(control.load_override(&hash_a).is_some());
+}
+
+#[test]
+fn presentation_triangle_fragment_wgsl_passes_naga_validation() {
+    let source = presentation_triangle_fragment_wgsl();
+    let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|err| {
+        panic!(
+            "presentation_triangle_fragment_wgsl parse failed:\n{}",
+            err.emit_to_string(&source)
+        )
+    });
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator
+        .validate(&module)
+        .expect("presentation_triangle_fragment_wgsl must pass Naga validation");
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn presentation_gpu_hd_texture_dump_and_override_round_trip() {
+    use crate::state::{AlphaCompare, Color4, CoverageDestination, PrimColor};
+    use crate::targets::{
+        ColorTargetExtent, ColorTargetFormat, ColorTargetKey, GeometrySpanSeed, RasterVertex,
+        ResolvedFragmentBlendParams, TriangleFixture, TrianglePipelineDeviceOutcome,
+        TrianglePipelineRenderer, TriangleRasterParams, TriangleTargetExtent,
+        UninitializedTrianglePipeline,
+    };
+    use crate::{CombineParams, HeadlessBackend, PresentationMsaa, PresentationSpriteFilter};
+
+    let outcome = pollster::block_on(
+        UninitializedTrianglePipeline::new(HeadlessBackend::default()).request(),
+    )
+    .expect("request GPU pipeline");
+    let TrianglePipelineDeviceOutcome::Ready(mut pipeline) = outcome else {
+        panic!("host-gpu-tests requires an available GPU adapter");
+    };
+
+    // Build a 4x4 solid native RED RGBA16 TMEM texture.
+    let mut tmem = empty_tmem();
+    let red_rgba16 = 0xF801u16.to_be_bytes(); // R=31, G=0, B=0, A=1 -> [255, 0, 0, 255]
+    let mut red_row = Vec::new();
+    for _ in 0..4 {
+        red_row.extend_from_slice(&red_rgba16);
+    }
+    for row in 0..4u32 {
+        write_tmem_row_bytes(&mut tmem, 0, 1, row, &red_row, false);
+    }
+    let tile_binding = make_tile_binding(0, 1, 4, 4, 0, 2, 0, TLUT_MODE_DISABLED);
+    let (native_decoded, _) = decode_tmem_tile(&tmem, tile_binding).expect("decode native red");
+    let native_hash = native_decoded.hash();
+
+    // Two triangles forming a full-screen 8x8 quad (2x scale of a 4x4 guest target).
+    let extent = TriangleTargetExtent {
+        width: 8,
+        height: 8,
+    };
+    // CombineParams::from_wire(w0, w1) for canonical N64 G_CC_DECALRGBA: (0 - 0) * 0 + TEXEL0.
+    let combine_decal_rgba = CombineParams::from_wire(0x00FF_FFFF, 0xFFFC_F279);
+    assert!(combine_decal_rgba.references_texels_in_first_cycle());
+
+    let make_tri = |verts: [([f32; 4], [f32; 2]); 3]| TriangleFixture {
+        vertices: verts.map(|(position, uv)| RasterVertex {
+            position,
+            uv,
+            color: [1.0, 1.0, 1.0, 1.0],
+        }),
+        raster_params: TriangleRasterParams {
+            resolution: [8.0, 8.0],
+            screen_scale: [1.0, 1.0],
+            screen_offset: [0.0, 0.0],
+        },
+        combine_params: combine_decal_rgba,
+        extent,
+        tmem,
+        tile_binding,
+        point_sampling: true,
+        is_rect: false,
+        sprite_filter: PresentationSpriteFilter::Off,
+        depth_compare_enabled: false,
+        depth_update_enabled: false,
+        alpha_compare_mode: AlphaCompare::None,
+        blend_color: Color4::from_wire(0),
+        env_color: Color4::from_wire(0xFFFF_FFFF),
+        prim_color: PrimColor::from_wire(0, 0xFFFF_FFFF),
+        coverage_destination: CoverageDestination::Full,
+        image_read_enabled: false,
+        force_blend: false,
+        antialias_enabled: false,
+        coverage_times_alpha: false,
+        alpha_coverage_select: false,
+        blend_params: ResolvedFragmentBlendParams::NO_OP,
+    };
+
+    // Screen-space quad covering [0..8] x [0..8], UVs covering [0..4] in S10.5 (0.0..128.0).
+    let fixtures = [
+        make_tri([
+            ([0.0, 0.0, 0.5, 1.0], [0.0, 0.0]),
+            ([8.0, 0.0, 0.5, 1.0], [128.0, 0.0]),
+            ([0.0, 8.0, 0.5, 1.0], [0.0, 128.0]),
+        ]),
+        make_tri([
+            ([8.0, 0.0, 0.5, 1.0], [128.0, 0.0]),
+            ([8.0, 8.0, 0.5, 1.0], [128.0, 128.0]),
+            ([0.0, 8.0, 0.5, 1.0], [0.0, 128.0]),
+        ]),
+    ];
+
+    let read_presentation_with = |pipe: &mut TrianglePipelineRenderer,
+                                  draws: &[TriangleFixture],
+                                  msaa: PresentationMsaa,
+                                  pack: Option<&TexturePackControl>|
+     -> Vec<u8> {
+        let key = ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalMemoryLayout::try_new(0x10_0000)
+                .unwrap()
+                .address(0x1000)
+                .unwrap(),
+            ColorTargetExtent::try_new(8, 8).unwrap(),
+            ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+        pipe.begin_geometry_span(key, extent, GeometrySpanSeed::Uniform([0, 0, 0, 255]));
+        let padded_bpr = (extent.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = pipe.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hd-texture-test-readback"),
+            size: u64::from(padded_bpr) * u64::from(extent.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let raster = pipe
+            .draw_presentation_resident_with_options(draws, msaa, pack, |encoder, color| {
+                encoder.copy_texture_to_buffer(
+                    color.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &readback,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(extent.height),
+                        },
+                    },
+                    color.size(),
+                );
+            })
+            .expect("presentation draw");
+        pipe.reset_geometry_span();
+        assert_eq!(raster.first_failure, None);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        pipe.device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(5)),
+            })
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let mut rgba = Vec::with_capacity(8 * 8 * 4);
+        for row in 0..8usize {
+            let start = row * padded_bpr as usize;
+            rgba.extend_from_slice(&mapped[start..start + 8 * 4]);
+        }
+        drop(mapped);
+        readback.unmap();
+        rgba
+    };
+
+    let read_presentation =
+        |pipe: &mut TrianglePipelineRenderer, pack: Option<&TexturePackControl>| -> Vec<u8> {
+            read_presentation_with(pipe, &fixtures, PresentationMsaa::Off, pack)
+        };
+
+    let dir = TempDir::new("gpu-roundtrip");
+    let rom_sha = RomSha256::try_new("c".repeat(64)).unwrap();
+    let mut cfg = TexturePackConfig::for_rom(dir.path(), &rom_sha);
+    cfg.dump_enabled = true;
+    let pack = TexturePackControl::new();
+    assert_eq!(pack.configure(cfg.clone()).unwrap(), 0);
+
+    // Step A: Render with dump_enabled=true and NO override -> native RED + async PNG dump.
+    let native_pixels = read_presentation(&mut pipeline, Some(&pack));
+    for px in native_pixels.chunks_exact(4) {
+        assert_eq!(px, &[255, 0, 0, 255], "native TMEM draw must be solid red");
+    }
+    assert!(pack.flush_dumps(Duration::from_secs(5)));
+    let dumped_path = cfg.dump_dir.join(format!("{native_hash}.png"));
+    assert!(
+        dumped_path.is_file(),
+        "async dumper must write {dumped_path:?}"
+    );
+    let dumped_img = decode_png(&fs::read(&dumped_path).unwrap()).unwrap();
+    assert_eq!(dumped_img.hash(), native_hash);
+
+    // Step B: Install 2x (8x8) HD PNG override with a unique per-texel coordinate
+    // encoding `(x * 32, y * 32, 128, 255)` to pin exact UV centering with zero
+    // half-texel shift.
+    fs::create_dir_all(&cfg.override_dir).unwrap();
+    let mut hd_png_rgba = Vec::with_capacity(8 * 8 * 4);
+    for y in 0..8u8 {
+        for x in 0..8u8 {
+            hd_png_rgba.extend_from_slice(&[x * 32, y * 32, 128, 255]);
+        }
+    }
+    fs::write(
+        cfg.override_dir.join(format!("{native_hash}.png")),
+        encode_rgba8_png(8, 8, &hd_png_rgba).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pack.reload_overrides().unwrap(), 1);
+
+    // First draw schedules async decode off-thread and renders native red without stalling.
+    let first_frame = read_presentation(&mut pipeline, Some(&pack));
+    for px in first_frame.chunks_exact(4) {
+        assert_eq!(
+            px,
+            &[255, 0, 0, 255],
+            "initial frame while override decodes asynchronously must render native red"
+        );
+    }
+    assert!(pack.wait_for_pending_overrides(Duration::from_secs(5)));
+
+    // Next draw uploads and binds the decoded HD PNG override with exact per-texel UVs.
+    let hd_pixels = read_presentation(&mut pipeline, Some(&pack));
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let px = &hd_pixels[(y * 8 + x) * 4..(y * 8 + x + 1) * 4];
+            let expected = [(x as u8) * 32, (y as u8) * 32, 128, 255];
+            assert_eq!(
+                px, &expected,
+                "pixel ({x},{y}) must match exact HD texel without half-texel shift"
+            );
+        }
+    }
+
+    // Step C: Install multi-mip KTX2 override (YELLOW) -> KTX2 supersedes PNG on GPU.
+    let yellow_mip0 = [255u8, 255, 0, 255].repeat(8 * 8);
+    let yellow_mip1 = [255u8, 255, 0, 255].repeat(4 * 4);
+    fs::write(
+        cfg.override_dir.join(format!("{native_hash}.ktx2")),
+        encode_ktx2_rgba8(8, 8, &[&yellow_mip0, &yellow_mip1], true).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pack.reload_overrides().unwrap(), 1);
+    let _ = read_presentation(&mut pipeline, Some(&pack));
+    assert!(pack.wait_for_pending_overrides(Duration::from_secs(5)));
+    let ktx2_pixels = read_presentation(&mut pipeline, Some(&pack));
+    for px in ktx2_pixels.chunks_exact(4) {
+        assert_eq!(
+            px,
+            &[255, 255, 0, 255],
+            "KTX2 override must produce solid yellow"
+        );
+    }
+
+    // Step D: Disable overrides -> presentation immediately reverts to native RED.
+    pack.set_overrides_enabled(false);
+    let reverted_pixels = read_presentation(&mut pipeline, Some(&pack));
+    for px in reverted_pixels.chunks_exact(4) {
+        assert_eq!(
+            px,
+            &[255, 0, 0, 255],
+            "disabling overrides must revert to native red"
+        );
+    }
+
+    // Step E: Exact single-sample guest path is structurally immune to HD overrides.
+    pack.set_overrides_enabled(true);
+    let _ = read_presentation(&mut pipeline, Some(&pack));
+    assert!(pack.wait_for_pending_overrides(Duration::from_secs(5)));
+    let exact_output = pipeline
+        .submit_triangles(&fixtures)
+        .expect("exact submit")
+        .complete()
+        .expect("exact readback");
+    for px in exact_output.color_rgba8.chunks_exact(4) {
+        assert_eq!(
+            px,
+            &[255, 0, 0, 255],
+            "exact guest-RDRAM triangle pipeline must never sample HD overrides"
+        );
+    }
+
+    // Step F: Bilinear (3D) 4x MSAA sampling with HD KTX2 override renders cleanly.
+    let mut bilinear_fixtures = fixtures;
+    for f in &mut bilinear_fixtures {
+        f.point_sampling = false;
+    }
+    let bilinear_pixels = read_presentation_with(
+        &mut pipeline,
+        &bilinear_fixtures,
+        PresentationMsaa::X4,
+        Some(&pack),
+    );
+    for px in bilinear_pixels.chunks_exact(4) {
+        assert_eq!(
+            px,
+            &[255, 255, 0, 255],
+            "bilinear 4x MSAA KTX2 override must produce solid yellow"
+        );
+    }
+
+    // Step G: Pin wrap, mirror, and repeat-then-clamp (`clamp_dim > base_dim`)
+    // addressing in `hd_axis_uv` using an 8x8 HD override (left half GREEN,
+    // right half BLUE) across S = 0..16 native texels (4 tile widths).
+    let _ = fs::remove_file(cfg.override_dir.join(format!("{native_hash}.ktx2")));
+    let mut split_rgba = Vec::with_capacity(8 * 8 * 4);
+    for _y in 0..8 {
+        for x in 0..8 {
+            if x < 4 {
+                split_rgba.extend_from_slice(&[0, 255, 0, 255]);
+            } else {
+                split_rgba.extend_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+    fs::write(
+        cfg.override_dir.join(format!("{native_hash}.png")),
+        encode_rgba8_png(8, 8, &split_rgba).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pack.reload_overrides().unwrap(), 1);
+    let _ = read_presentation(&mut pipeline, Some(&pack));
+    assert!(pack.wait_for_pending_overrides(Duration::from_secs(5)));
+
+    let green = [0u8, 255, 0, 255];
+    let blue = [0u8, 0, 255, 255];
+    let make_uv_span_fixtures = |mode_s_clamp: u32, mode_s_mirror: u32, high_s: u32| {
+        let mut tile = tile_binding;
+        tile.mask_s = 2; // base_dim = 4 native texels
+        tile.mode_s_clamp = mode_s_clamp;
+        tile.mode_s_mirror = mode_s_mirror;
+        tile.high_s = high_s;
+        let mut tris = [
+            make_tri([
+                ([0.0, 0.0, 0.5, 1.0], [0.0, 0.0]),
+                ([8.0, 0.0, 0.5, 1.0], [512.0, 0.0]), // 16.0 texels in S10.5
+                ([0.0, 8.0, 0.5, 1.0], [0.0, 128.0]),
+            ]),
+            make_tri([
+                ([8.0, 0.0, 0.5, 1.0], [512.0, 0.0]),
+                ([8.0, 8.0, 0.5, 1.0], [512.0, 128.0]),
+                ([0.0, 8.0, 0.5, 1.0], [0.0, 128.0]),
+            ]),
+        ];
+        for tri in &mut tris {
+            tri.tile_binding = tile;
+        }
+        tris
+    };
+
+    // G1: Pure wrap (mask_s=2, clamp=0, mirror=0) -> G, B, G, B, G, B, G, B.
+    let wrap_tris = make_uv_span_fixtures(0, 0, 3 << 2);
+    let wrap_px = read_presentation_with(
+        &mut pipeline,
+        &wrap_tris,
+        PresentationMsaa::Off,
+        Some(&pack),
+    );
+    let expected_wrap = [green, blue, green, blue, green, blue, green, blue];
+    for x in 0..8usize {
+        assert_eq!(
+            &wrap_px[x * 4..(x + 1) * 4],
+            &expected_wrap[x],
+            "wrap mode mismatch at column {x}"
+        );
+    }
+
+    // G2: Mirror (mask_s=2, clamp=0, mirror=1) -> G, B, B, G, G, B, B, G.
+    let mirror_tris = make_uv_span_fixtures(0, 1, 3 << 2);
+    let mirror_px = read_presentation_with(
+        &mut pipeline,
+        &mirror_tris,
+        PresentationMsaa::Off,
+        Some(&pack),
+    );
+    let expected_mirror = [green, blue, blue, green, green, blue, blue, green];
+    for x in 0..8usize {
+        assert_eq!(
+            &mirror_px[x * 4..(x + 1) * 4],
+            &expected_mirror[x],
+            "mirror mode mismatch at column {x}"
+        );
+    }
+
+    // G3: Repeat-then-clamp (mask_s=2, clamp=1, high_s=7<<2 => clamp_dim=8 > base_dim=4):
+    // S in [0..8) wraps G, B, G, B; S >= 8 clamps to 7.5 (2nd repeat right half = BLUE).
+    let clamp_repeat_tris = make_uv_span_fixtures(1, 0, 7 << 2);
+    let clamp_repeat_px = read_presentation_with(
+        &mut pipeline,
+        &clamp_repeat_tris,
+        PresentationMsaa::Off,
+        Some(&pack),
+    );
+    let expected_clamp_repeat = [green, blue, green, blue, blue, blue, blue, blue];
+    for x in 0..8usize {
+        assert_eq!(
+            &clamp_repeat_px[x * 4..(x + 1) * 4],
+            &expected_clamp_repeat[x],
+            "repeat-then-clamp mode mismatch at column {x}"
+        );
+    }
+}

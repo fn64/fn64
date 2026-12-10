@@ -158,6 +158,107 @@ pub fn triangle_pipeline_fragment_wgsl() -> String {
     )
 }
 
+const PRESENTATION_HD_TEXTURE_DECLS_WGSL: &str = r#"
+// Stage 6c Presentation-only HD texture replacement bindings (@group(1)).
+// Present ONLY in `PresentationPipelines` (2x/4x/8x host presentation), never
+// in the exact guest-RDRAM triangle or compute pipelines.
+struct HdTextureParams {
+    enabled: u32,
+    base_width: f32,
+    base_height: f32,
+    clamp_width: f32,
+    clamp_height: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+@group(1) @binding(0)
+var hd_override_texture: texture_2d<f32>;
+@group(1) @binding(1)
+var hd_override_sampler: sampler;
+@group(1) @binding(2)
+var<uniform> hd_texture_params: HdTextureParams;
+
+fn hd_axis_uv(
+    tex_pos: f32,
+    base_dim: f32,
+    clamp_dim: f32,
+    clamp_bit: bool,
+    mask: u32,
+    is_point: bool,
+) -> f32 {
+    var pos = tex_pos;
+    if !is_point {
+        if mask == 0u || (clamp_bit && clamp_dim > 0.0) {
+            let max_texel = max(clamp_dim - 1.0, 0.0);
+            pos = clamp(pos, 0.0, max_texel);
+        }
+        return (pos + 0.5) / base_dim;
+    }
+    if mask == 0u || (clamp_bit && clamp_dim > 0.0) {
+        let upper = select(clamp_dim, max(clamp_dim - 1.0e-4, 0.0), mask != 0u && clamp_dim > base_dim);
+        pos = clamp(pos, 0.0, upper);
+    }
+    return pos / base_dim;
+}
+
+struct FragmentOutput {"#;
+
+const PRESENTATION_HD_SAMPLE_BRANCH_WGSL: &str = r#"        if hd_texture_params.enabled != 0u {
+            let hd_scale = sprite_scale();
+            let hd_origin = sprite_origin();
+            let hd_tex_pos = (coord * hd_scale - hd_origin) / f32(TEXEL_FRACTION_SCALE);
+            let hd_u = hd_axis_uv(
+                hd_tex_pos.x,
+                hd_texture_params.base_width,
+                hd_texture_params.clamp_width,
+                tmem_tile_binding.mode_s_clamp != 0u,
+                tmem_tile_binding.mask_s,
+                is_point,
+            );
+            let hd_v = hd_axis_uv(
+                hd_tex_pos.y,
+                hd_texture_params.base_height,
+                hd_texture_params.clamp_height,
+                tmem_tile_binding.mode_t_clamp != 0u,
+                tmem_tile_binding.mask_t,
+                is_point,
+            );
+            sample.color = textureSample(
+                hd_override_texture,
+                hd_override_sampler,
+                vec2<f32>(hd_u, hd_v),
+            );
+            sample.status = TMEM_SAMPLE_STATUS_OK;
+        } else if sprite_filter == SPRITE_FILTER_SMOOTH {"#;
+
+/// Presentation-only triangle fragment shader: extends
+/// [`triangle_pipeline_fragment_wgsl`] with `@group(1)` HD texture replacement
+/// bindings while leaving the frozen exact guest-RDRAM fragment shader source
+/// completely untouched.
+pub fn presentation_triangle_fragment_wgsl() -> String {
+    fn replace_once(source: String, from: &str, to: &str) -> String {
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "presentation HD texture seam {from:?} must occur exactly once"
+        );
+        source.replacen(from, to, 1)
+    }
+
+    let source = replace_once(
+        triangle_pipeline_fragment_wgsl(),
+        "struct FragmentOutput {",
+        PRESENTATION_HD_TEXTURE_DECLS_WGSL,
+    );
+    replace_once(
+        source,
+        "        if sprite_filter == SPRITE_FILTER_SMOOTH {",
+        PRESENTATION_HD_SAMPLE_BRANCH_WGSL,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

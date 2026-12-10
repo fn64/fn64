@@ -296,6 +296,11 @@ impl ApplicationHandler for Demo {
                                         fr.set_status_message(format!("Export failed: {err}"));
                                     }
                                 }
+                                crate::overlay::DebugCommand::ToggleTextureDump => {
+                                    fr.set_status_message(
+                                        "Demo mode has no live TMEM textures to dump.",
+                                    );
+                                }
                             }
                         }
                     }

@@ -164,6 +164,7 @@ pub(crate) mod rt64_vi_registers;
 mod shader_manifest;
 mod state;
 mod targets;
+pub mod texture_pack;
 mod tmem;
 mod vi_scanout;
 #[cfg(test)]
@@ -337,6 +338,10 @@ pub(crate) use targets::{
 };
 #[cfg(test)]
 pub(crate) use targets::{TexrectDraw, TexrectTileBinding};
+pub use texture_pack::{
+    DecodedTexture, RomSha256, TextureHash, TextureOverrideFormat, TextureOverrideImage,
+    TexturePackConfig, TexturePackControl, TexturePackError, TexturePackIndex, TexturePackStats,
+};
 pub use tmem::{
     decode_direct_texel, DecodedTexel, DirectTexelDecodeError, RawTexel, RawTexelError,
 };

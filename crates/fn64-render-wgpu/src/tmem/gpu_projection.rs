@@ -104,7 +104,7 @@ const fn neutral_size_code(size: fn64_render::NeutralPixelSize) -> u32 {
 /// "missing `TileDescriptor`" is a named condition, propagated to WGSL as
 /// `bound = 0`, never silently defaulted to some other tile's data) --
 /// [`TileBindingParams::unbound`] is the only way to construct that case.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TileBindingParams {
     pub tmem_word_address: u32,
     pub line_words: u32,

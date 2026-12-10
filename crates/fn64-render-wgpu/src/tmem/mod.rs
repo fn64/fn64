@@ -51,8 +51,7 @@ mod texel;
 mod types;
 mod wire;
 
-#[cfg(test)]
-pub(crate) use gpu_projection::TLUT_MODE_DISABLED;
+pub(crate) use gpu_projection::{TLUT_MODE_DISABLED, TLUT_MODE_IA16, TLUT_MODE_RGBA16};
 pub use gpu_projection::{
     project_committed_tmem, project_tmem, TileBindingParams, TmemGpuProjection,
     TILE_BINDING_PARAMS_BYTES, TMEM_BYTE_WORDS, TMEM_VALIDITY_WORDS,

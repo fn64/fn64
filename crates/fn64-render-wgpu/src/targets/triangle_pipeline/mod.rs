@@ -124,6 +124,7 @@ mod compute;
 mod device;
 mod error;
 mod fixture_upload;
+mod hd_textures;
 mod params;
 mod presentation;
 mod readback;
@@ -191,7 +192,6 @@ pub struct TrianglePipelineRenderer {
     presentation_status_reduce_1x_pipeline: wgpu::ComputePipeline,
     /// Built with the first presentation raster; guest draws never need them.
     presentation_pipelines: Option<PresentationPipelines>,
-    pipeline_layout: wgpu::PipelineLayout,
     /// `None` when the device was supplied by its owner, such as the shell's presenter.
     _instance: Option<wgpu::Instance>,
     gpu: GpuDevice,

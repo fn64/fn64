@@ -1,5 +1,6 @@
 use super::device::create_triangle_pipelines;
 use super::fixture_upload::FixtureLayout;
+use super::hd_textures::HdTextureGpuCache;
 use super::params::validate_triangle_extent;
 use super::readback::{map_and_read, POLL_TIMEOUT};
 use super::submit::{FixturePipelineKind, FixtureRunTargets};
@@ -8,9 +9,10 @@ use super::{
     TrianglePipelineRenderer, TriangleTargetExtent, COLOR_FORMAT, DEPTH_FORMAT,
 };
 use crate::shader_manifest::{
-    triangle_pipeline_fragment_wgsl, PRESENTATION_MSAA_SEED_WGSL, TRIANGLE_PIPELINE_VERTEX_WGSL,
+    presentation_triangle_fragment_wgsl, PRESENTATION_MSAA_SEED_WGSL, TRIANGLE_PIPELINE_VERTEX_WGSL,
 };
 use crate::targets::ColorTargetKey;
+use crate::texture_pack::TexturePackControl;
 
 /// Presentation rasters resolve multisampled silhouettes into the
 /// single-sample geometry color. Guest-memory draws stay single-sampled.
@@ -159,11 +161,13 @@ pub(super) struct PresentationRasterResources {
     reduce_bind_group: wgpu::BindGroup,
 }
 
-/// 4× multisampled and 1× single-sample presentation triangle variants plus
-/// the pass that replicates a single-sample seed into every 4× sample.
+/// 4× multisampled and 1× single-sample presentation triangle variants, the
+/// presentation-only `@group(1)` HD texture cache, and the pass that
+/// replicates a single-sample seed into every 4× sample.
 pub(super) struct PresentationPipelines {
     pub(super) triangles_4x: [wgpu::RenderPipeline; 4],
     pub(super) triangles_1x: [wgpu::RenderPipeline; 4],
+    pub(super) hd_textures: HdTextureGpuCache,
     seed: wgpu::RenderPipeline,
 }
 
@@ -305,13 +309,29 @@ impl TrianglePipelineRenderer {
         fixtures: &[TriangleFixture],
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
-        self.draw_presentation_resident_with_msaa(fixtures, crate::PresentationMsaa::X4, append)
+        self.draw_presentation_resident_with_options(
+            fixtures,
+            crate::PresentationMsaa::X4,
+            None,
+            append,
+        )
     }
 
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) fn draw_presentation_resident_with_msaa(
         &mut self,
         fixtures: &[TriangleFixture],
         msaa: crate::PresentationMsaa,
+        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+    ) -> Result<PresentationRaster, TrianglePipelineError> {
+        self.draw_presentation_resident_with_options(fixtures, msaa, None, append)
+    }
+
+    pub(crate) fn draw_presentation_resident_with_options(
+        &mut self,
+        fixtures: &[TriangleFixture],
+        msaa: crate::PresentationMsaa,
+        texture_pack: Option<&TexturePackControl>,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         assert!(
@@ -363,6 +383,27 @@ impl TrianglePipelineRenderer {
         self.fixture_upload
             .upload(&layout, &self.gpu, fixtures, padded_bytes_per_row / 4, true);
         self.ensure_presentation_resources(extent, msaa, padded_bytes_per_row);
+        let hd_bind_groups: Vec<wgpu::BindGroup> = {
+            let hd_cache = &mut self
+                .presentation_pipelines
+                .as_mut()
+                .expect("presentation pipelines were just ensured")
+                .hd_textures;
+            fixtures
+                .iter()
+                .enumerate()
+                .map(|(index, fixture)| {
+                    let pool_key = self.fixture_upload.entry_key(index);
+                    hd_cache.resolve_for_draw(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        texture_pack,
+                        pool_key,
+                        fixture,
+                    )
+                })
+                .collect()
+        };
         let resources = self
             .presentation_resources
             .as_ref()
@@ -417,6 +458,7 @@ impl TrianglePipelineRenderer {
                     depth_view: msaa_depth,
                     status_view: &status_view,
                     pipeline_kind: FixturePipelineKind::Presentation4x,
+                    hd_bind_groups: Some(&hd_bind_groups),
                     snapshot: Some(&snapshot),
                     padded_bytes_per_row,
                     clear_color: false,
@@ -436,6 +478,7 @@ impl TrianglePipelineRenderer {
                     depth_view: &span_depth_view,
                     status_view: &status_view,
                     pipeline_kind: FixturePipelineKind::Presentation1x,
+                    hd_bind_groups: Some(&hd_bind_groups),
                     snapshot: Some(&snapshot),
                     padded_bytes_per_row,
                     clear_color: false,
@@ -488,6 +531,18 @@ impl TrianglePipelineRenderer {
     }
 
     fn create_presentation_pipelines(&self) -> PresentationPipelines {
+        let hd_textures = HdTextureGpuCache::new(&self.gpu.device, &self.gpu.queue);
+        let presentation_pipeline_layout =
+            self.gpu
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("fn64-presentation-triangle-pipeline-layout"),
+                    bind_group_layouts: &[
+                        Some(&self.bind_group_layout),
+                        Some(&hd_textures.bind_group_layout),
+                    ],
+                    immediate_size: 0,
+                });
         let vertex_shader = self
             .gpu
             .device
@@ -503,12 +558,12 @@ impl TrianglePipelineRenderer {
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("fn64-presentation-triangle-fragment"),
                 source: wgpu::ShaderSource::Wgsl(
-                    centroid_varyings(&triangle_pipeline_fragment_wgsl()).into(),
+                    centroid_varyings(&presentation_triangle_fragment_wgsl()).into(),
                 ),
             });
         let triangles_4x = create_triangle_pipelines(
             &self.gpu.device,
-            &self.pipeline_layout,
+            &presentation_pipeline_layout,
             &vertex_shader,
             &fragment_shader,
             PRESENTATION_SAMPLE_COUNT,
@@ -516,7 +571,7 @@ impl TrianglePipelineRenderer {
         );
         let triangles_1x = create_triangle_pipelines(
             &self.gpu.device,
-            &self.pipeline_layout,
+            &presentation_pipeline_layout,
             &vertex_shader,
             &fragment_shader,
             1,
@@ -563,6 +618,7 @@ impl TrianglePipelineRenderer {
         PresentationPipelines {
             triangles_4x,
             triangles_1x,
+            hd_textures,
             seed,
         }
     }

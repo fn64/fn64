@@ -386,6 +386,7 @@ impl TrianglePipelineRenderer {
                 depth_view: &depth_view,
                 status_view: &status_view,
                 pipeline_kind: FixturePipelineKind::ExactSingleSample,
+                hd_bind_groups: None,
                 snapshot: snapshot.as_ref(),
                 padded_bytes_per_row,
                 clear_color: !seeded_color,

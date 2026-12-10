@@ -320,6 +320,34 @@ enum PreparedReadKind {
     Ci8Rgba16,
 }
 
+/// Private validity-gated byte view shared between durable/pending
+/// [`TmemByteSource`] images and already-projected [`super::TmemGpuProjection`]
+/// snapshots without manufacturing a fake [`TmemSnapshotIdentity`].
+trait RawTmemBytes {
+    fn valid_byte(&self, address: u16) -> Option<u8>;
+}
+
+struct ByteSourceAdapter<'a, S: TmemByteSource + ?Sized>(&'a S);
+
+impl<S: TmemByteSource + ?Sized> RawTmemBytes for ByteSourceAdapter<'_, S> {
+    #[inline]
+    fn valid_byte(&self, address: u16) -> Option<u8> {
+        self.0.valid_byte(address)
+    }
+}
+
+impl RawTmemBytes for super::TmemGpuProjection {
+    #[inline]
+    fn valid_byte(&self, address: u16) -> Option<u8> {
+        let addr = usize::from(address);
+        if addr >= self.bytes.len() {
+            return None;
+        }
+        let word = self.validity_words[addr / 32];
+        ((word & (1u32 << (addr % 32))) != 0).then(|| self.bytes[addr])
+    }
+}
+
 impl PreparedTexelReader {
     pub fn try_new(
         tile: TileDescriptor,
@@ -362,6 +390,21 @@ impl PreparedTexelReader {
         }
     }
 
+    /// Bind this prepared reader to a projected [`super::TmemGpuProjection`]
+    /// for Presentation-only texture hashing and dumping. Shares the exact
+    /// addressing, XOR4, RGBA32 split-bank, and TLUT logic without forging a
+    /// [`TmemSnapshotIdentity`].
+    pub(crate) fn bind_projection<'a>(
+        self,
+        projection: &'a super::TmemGpuProjection,
+    ) -> BoundProjectedTexelReader<'a> {
+        BoundProjectedTexelReader {
+            reader: self,
+            projection,
+            cache: TlutDecodeCache::new(),
+        }
+    }
+
     fn read_cached<S: TmemByteSource + ?Sized>(
         self,
         state: &S,
@@ -369,6 +412,16 @@ impl PreparedTexelReader {
         cache: &mut TlutDecodeCache,
     ) -> Result<DecodedPhysicalTexel, PhysicalTexelReadError> {
         let snapshot = state.snapshot();
+        let texel = self.read_cached_raw(&ByteSourceAdapter(state), addressed, cache)?;
+        Ok(DecodedPhysicalTexel { snapshot, texel })
+    }
+
+    fn read_cached_raw<B: RawTmemBytes + ?Sized>(
+        self,
+        state: &B,
+        addressed: AddressedTmemTexel,
+        cache: &mut TlutDecodeCache,
+    ) -> Result<DecodedTexel, PhysicalTexelReadError> {
         let texel = match self.kind {
             PreparedReadKind::General(ReadKind::Direct) => {
                 let raw = read_raw_texel(state, self.tile, addressed, self.scope)?;
@@ -425,7 +478,26 @@ impl PreparedTexelReader {
                 read_cached_rgba16(state, index, cache)?
             }
         };
-        Ok(DecodedPhysicalTexel { snapshot, texel })
+        Ok(texel)
+    }
+}
+
+/// A prepared reader bound to a [`super::TmemGpuProjection`] snapshot (no
+/// durable snapshot identity is minted or claimed).
+pub(crate) struct BoundProjectedTexelReader<'a> {
+    reader: PreparedTexelReader,
+    projection: &'a super::TmemGpuProjection,
+    cache: TlutDecodeCache,
+}
+
+impl BoundProjectedTexelReader<'_> {
+    #[inline]
+    pub(crate) fn read(
+        &mut self,
+        addressed: AddressedTmemTexel,
+    ) -> Result<DecodedTexel, PhysicalTexelReadError> {
+        self.reader
+            .read_cached_raw(self.projection, addressed, &mut self.cache)
     }
 }
 
@@ -448,8 +520,8 @@ impl<S: TmemByteSource + ?Sized> BoundPreparedTexelReader<'_, S> {
 }
 
 #[inline]
-fn read_cached_rgba16<S: TmemByteSource + ?Sized>(
-    state: &S,
+fn read_cached_rgba16<B: RawTmemBytes + ?Sized>(
+    state: &B,
     index: u8,
     cache: &mut TlutDecodeCache,
 ) -> Result<DecodedTexel, PhysicalTexelReadError> {
@@ -463,8 +535,8 @@ fn read_cached_rgba16<S: TmemByteSource + ?Sized>(
 }
 
 #[inline]
-fn read_cached_ia16<S: TmemByteSource + ?Sized>(
-    state: &S,
+fn read_cached_ia16<B: RawTmemBytes + ?Sized>(
+    state: &B,
     index: u8,
     cache: &mut TlutDecodeCache,
 ) -> Result<DecodedTexel, PhysicalTexelReadError> {
@@ -614,17 +686,18 @@ pub fn read_texel<S: TmemByteSource + ?Sized>(
     validate_address_scope(tile, kind)?;
     let scope = AddressScope::of(tile, kind);
     let snapshot = state.snapshot();
+    let bytes = ByteSourceAdapter(state);
     let texel = match kind {
         ReadKind::Direct => {
-            let raw = read_raw_texel(state, tile, addressed, scope)?;
+            let raw = read_raw_texel(&bytes, tile, addressed, scope)?;
             decode_direct_texel(tile.format(), raw)?
         }
         ReadKind::Indexed { palette } => {
-            let raw_index = read_raw_texel(state, tile, addressed, scope)?;
+            let raw_index = read_raw_texel(&bytes, tile, addressed, scope)?;
             match resolve_indexed_texel(tile.format(), raw_index, palette, lut_mode)? {
                 ResolvedIndexedTexel::Direct(texel) => texel,
                 ResolvedIndexedTexel::Tlut(lookup) => {
-                    let entry = read_tlut_entry(state, lookup.byte_address())?;
+                    let entry = read_tlut_entry(&bytes, lookup.byte_address())?;
                     decode_tlut_entry(lookup, entry)?
                 }
             }
@@ -721,8 +794,8 @@ impl AddressScope {
     }
 }
 
-fn read_raw_texel<S: TmemByteSource + ?Sized>(
-    state: &S,
+fn read_raw_texel<B: RawTmemBytes + ?Sized>(
+    state: &B,
     tile: TileDescriptor,
     addressed: AddressedTmemTexel,
     scope: AddressScope,
@@ -752,7 +825,7 @@ fn read_raw_texel<S: TmemByteSource + ?Sized>(
         )
         .map_err(Into::into),
         PixelSize::Bits16 => {
-            let bytes = read_linear_bytes::<2, S>(state, tile, addressed, scope)?;
+            let bytes = read_linear_bytes::<2, B>(state, tile, addressed, scope)?;
             RawTexel::try_new(PixelSize::Bits16, u32::from(u16::from_be_bytes(bytes)))
                 .map_err(Into::into)
         }
@@ -769,8 +842,8 @@ fn read_raw_texel<S: TmemByteSource + ?Sized>(
     }
 }
 
-fn read_linear_bytes<const N: usize, S: TmemByteSource + ?Sized>(
-    state: &S,
+fn read_linear_bytes<const N: usize, B: RawTmemBytes + ?Sized>(
+    state: &B,
     tile: TileDescriptor,
     addressed: AddressedTmemTexel,
     scope: AddressScope,
@@ -786,8 +859,8 @@ fn read_linear_bytes<const N: usize, S: TmemByteSource + ?Sized>(
     Ok(bytes)
 }
 
-fn read_valid_byte<S: TmemByteSource + ?Sized>(
-    state: &S,
+fn read_valid_byte<B: RawTmemBytes + ?Sized>(
+    state: &B,
     address: u16,
 ) -> Result<u8, PhysicalTexelReadError> {
     state
@@ -831,8 +904,8 @@ fn read_valid_byte<S: TmemByteSource + ?Sized>(
 /// two bytes are still required, and a missing one still raises
 /// [`PhysicalTexelReadError::InvalidTexelByte`] naming the exact address,
 /// rather than being invented as zero.
-fn read_tlut_entry<S: TmemByteSource + ?Sized>(
-    state: &S,
+fn read_tlut_entry<B: RawTmemBytes + ?Sized>(
+    state: &B,
     byte_address: u16,
 ) -> Result<RawTexel, PhysicalTexelReadError> {
     let high = read_valid_byte(state, byte_address)?;

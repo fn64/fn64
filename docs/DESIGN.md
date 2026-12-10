@@ -133,6 +133,32 @@ Measurements live in the
   `PresentationSpriteFilter` controls point-sampled 2D art in the HD
   raster (shell default Edge Smooth; renderer default Off). None of these
   knobs affect guest memory or `SimulationStateDigest`.
+- **HD texture replacement & async texture dumper.** `texture_pack`
+  (`crates/fn64-render-wgpu/src/texture_pack/`) decodes committed TMEM tiles
+  through `tmem::PreparedTexelReader` into canonical RGBA8888 images and hashes
+  them with a domain-tagged 128-bit SHA-256 prefix (`TextureHash`); a matching
+  `decode_rdram_texture` helper is provided for authoring and parity checks (not
+  invoked on a live offline RDRAM scan path). Presentation-only overrides are
+  indexed from `<data_dir>/fn64/textures/<rom_sha>/<hash>.{ktx2,png}` (`.ktx2`
+  takes precedence over `.png`; clean-room PNG with auto-generated 2×2 mipmaps
+  and Khronos KTX2 v2.0 decoders with strict dimension/CRC/size limits), loaded
+  and decoded asynchronously off the presentation thread on
+  `fn64-texture-loader` (rendering the native tile until ready), and bound
+  exclusively through `@group(1)` on `PresentationPipelines`
+  (`presentation_triangle_fragment_wgsl` + `HdTextureGpuCache`), leaving the
+  frozen exact single-sample and compute guest-RDRAM pipelines structurally
+  unable to sample HD overrides. Override replacement currently applies only to
+  `CycleType::OneCycle` draws admitted to `PresentationPipelines`
+  (`CycleType::Copy` and `CycleType::TwoCycle` draws render natively, while
+  Copy-cycle textures are still dumped via the native dump path).
+  `AsyncTextureDumper` runs off the render thread on a dedicated
+  `fn64-texture-dumper` worker behind a bounded non-blocking channel,
+  deduplicating in memory and on disk and writing atomically to
+  `<data_dir>/fn64/textures/<rom_sha>/dumps/<hash>.png` (complete per-draw
+  coverage in 1× native mode; best-effort during `resolve_for_draw` when
+  2×/4×/8× presentation geometry is active, skipping superseded pending frames
+  and reused cached rasters). Toggled from the opt-in Debug tab
+  (`UiCommand::ToggleTextureDump`) or `--dump-textures`.
 
 ### Render integration design
 

@@ -199,6 +199,13 @@ A single launch accepts `--sprite-filter off|smooth|edge-smooth`,
 `--msaa off|4x`, `--anti-aliasing off|fxaa`, `--vi-deblur true|false`,
 `--crt off|scanlines|aperture-grille`, `--integer-scale true|false`, and
 `--hdr off|auto`, or the matching keys under `[video]` in `fn64.toml`.
+Presentation-only **HD texture overrides** load automatically from
+`<data_dir>/fn64/textures/<rom_sha>/<hash>.{ktx2,png}` (`.ktx2` takes
+precedence over `.png`) during 2× and 4× GPU presentation (`--hd-textures false`
+disables them). Pass `--debug-ui` and toggle **Dump Textures** in the Debug
+tab (or pass `--dump-textures`) to save deduplicated decoded TMEM textures as
+PNGs under `<data_dir>/fn64/textures/<rom_sha>/dumps/` off the render thread;
+neither feature alters guest RDRAM or simulation digests.
 
 On the supported NWXE cartridge revision, choose **Widescreen 16:9** or
 **Ultrawide 21:9** in Video settings to widen the native fn64 match camera

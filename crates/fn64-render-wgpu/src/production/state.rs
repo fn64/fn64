@@ -1589,15 +1589,62 @@ impl WgpuBackend {
         pipeline: &mut TrianglePipelineRenderer,
         fixtures: &[crate::targets::TriangleFixture],
         msaa: crate::PresentationMsaa,
+        texture_pack: Option<&crate::texture_pack::TexturePackControl>,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<wgpu::Texture, WgpuRawDpcExecutionError> {
         let raster = pipeline
-            .draw_presentation_resident_with_msaa(fixtures, msaa, append)
+            .draw_presentation_resident_with_options(fixtures, msaa, texture_pack, append)
             .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
         if let Some(failure) = raster.first_failure {
             Self::report_geometry_status(fixtures, failure.status)?;
         }
         Ok(raster.color)
+    }
+
+    /// Off-render-thread Debug texture dump enqueue for 1x native packets when
+    /// presentation geometry is inactive. Never touches guest RDRAM or blocks.
+    fn enqueue_native_draws_for_texture_dump(
+        pack: &crate::texture_pack::TexturePackControl,
+        triangles: &[Result<RetrievedTriangleDraw, MissingTriangleDrawState>],
+        tmem: Option<&[TmemGpuProjection]>,
+        fallback_physical: &crate::PhysicalTmemState,
+    ) {
+        if triangles.is_empty() || !pack.dump_enabled() {
+            return;
+        }
+        let fallback = tmem.is_none().then(|| project_committed_tmem(fallback_physical));
+        let mut last_key: Option<(usize, crate::tmem::TileBindingParams)> = None;
+        for (idx, draw) in triangles.iter().enumerate() {
+            let Ok(draw) = draw else {
+                continue;
+            };
+            let uses_texture = draw.other_mode.cycle_type() == crate::CycleType::Copy
+                || draw.combine_params.references_texels_in_first_cycle();
+            if !uses_texture || draw.tile_binding.bound == 0 {
+                continue;
+            }
+            let tile = draw
+                .tile_binding
+                .with_lut_mode(draw.other_mode.texture_lut_mode());
+            let current_tmem = tmem
+                .and_then(|slice| slice.get(idx))
+                .or(fallback.as_ref());
+            let Some(current_tmem) = current_tmem else {
+                continue;
+            };
+            let same_as_prev = last_key.is_some_and(|(prev_idx, prev_tile)| {
+                prev_tile == tile
+                    && tmem
+                        .and_then(|slice| slice.get(prev_idx))
+                        .or(fallback.as_ref())
+                        .is_some_and(|prev| prev == current_tmem)
+            });
+            if same_as_prev {
+                continue;
+            }
+            last_key = Some((idx, tile));
+            pack.enqueue_raw_tile_for_dump(current_tmem, tile);
+        }
     }
 
     fn check_geometry_status(
@@ -2213,6 +2260,8 @@ impl RawDpcBackend for WgpuBackend {
     ) -> Result<BackendPreparedRawDpc, RenderError> {
         let geometry = self.geometry.single.take();
         let project_geometry = geometry.is_some_and(|plan| plan.draws());
+        let dump_native_textures =
+            !project_geometry && self.geometry.control().texture_dump_enabled();
         let replacement_pipeline = if self.probes.compute_raster_replace_enabled {
             self.triangle_pipeline.as_deref_mut()
         } else {
@@ -2226,7 +2275,7 @@ impl RawDpcBackend for WgpuBackend {
                     .unwrap_or_else(|| RawDpcCarryIn::capture(&self.rdp_state)),
                 &mut self.color_targets,
                 self.configured_target_extent,
-                self.probes.project_gpu_tmem || project_geometry,
+                self.probes.project_gpu_tmem || project_geometry || dump_native_textures,
                 self.probes.compute_raster_probe_enabled,
                 self.probes.compute_raster_replace_enabled,
                 replacement_pipeline,
@@ -2236,6 +2285,14 @@ impl RawDpcBackend for WgpuBackend {
             )
             .map_err(RenderError::from)?;
 
+        if dump_native_textures {
+            Self::enqueue_native_draws_for_texture_dump(
+                &self.geometry.control().texture_pack(),
+                &triangles,
+                draw_tmem.as_deref(),
+                self.coordinator.physical(),
+            );
+        }
         if geometry.is_some() {
             let fallback = (project_geometry && draw_tmem.is_none()).then(|| {
                 vec![project_committed_tmem(self.coordinator.physical()); triangles.len()]
@@ -2525,8 +2582,10 @@ impl RawDpcBackend for WgpuBackend {
                                 _ => None,
                             })
                             .unwrap_or_else(|| batch.physical());
-                        let project_geometry =
-                            geometry_for(bound.submission()).is_some_and(|plan| plan.draws());
+                        let geometry_plan = geometry_for(bound.submission());
+                        let project_geometry = geometry_plan.is_some_and(|plan| plan.draws());
+                        let dump_native_textures = !project_geometry
+                            && self.geometry.control().texture_dump_enabled();
                         let disposition = admit_task_compute_member(
                             &batch,
                             Some(physical),
@@ -2534,7 +2593,7 @@ impl RawDpcBackend for WgpuBackend {
                             carry_in,
                             &mut private_color_targets,
                             self.configured_target_extent,
-                            project_geometry,
+                            project_geometry || dump_native_textures,
                             &mut color_batch,
                             &mut guest_read_pool,
                         )
@@ -2629,12 +2688,25 @@ impl RawDpcBackend for WgpuBackend {
                     for completed in completed_segment {
                         let submission = completed.prepared.submission();
                         if let Some((triangles, tmem)) = completed.presentation_draws {
-                            prepared_geometry.extend(self.geometry.prepare(
-                                geometry_for(submission),
-                                submission,
-                                Cow::Owned(triangles),
-                                Some(Cow::Owned(tmem)),
-                            ));
+                            let geometry_plan = geometry_for(submission);
+                            let project_geometry =
+                                geometry_plan.is_some_and(|plan| plan.draws());
+                            if !project_geometry && self.geometry.control().texture_dump_enabled() {
+                                Self::enqueue_native_draws_for_texture_dump(
+                                    &self.geometry.control().texture_pack(),
+                                    &triangles,
+                                    Some(&tmem),
+                                    batch.physical(),
+                                );
+                            }
+                            if project_geometry {
+                                prepared_geometry.extend(self.geometry.prepare(
+                                    geometry_plan,
+                                    submission,
+                                    Cow::Owned(triangles),
+                                    Some(Cow::Owned(tmem)),
+                                ));
+                            }
                         }
                         pending_publications.push_back(completed.pending);
                         // The compute checkpoint already rasterized this member.
@@ -2660,13 +2732,15 @@ impl RawDpcBackend for WgpuBackend {
                         .then_some(&mut ordered_cpu_color_batch);
                     let geometry = geometry_for(bound.submission());
                     let project_geometry = geometry.is_some_and(|plan| plan.draws());
+                    let dump_native_textures =
+                        !project_geometry && self.geometry.control().texture_dump_enabled();
                     let (member, triangles, pending, mut draw_tmem, _, _) = execute_raw_dpc_inner(
                         &mut batch,
                         bound,
                         carry_in,
                         &mut private_color_targets,
                         self.configured_target_extent,
-                        self.probes.project_gpu_tmem || project_geometry,
+                        self.probes.project_gpu_tmem || project_geometry || dump_native_textures,
                         false,
                         false,
                         None,
@@ -2675,6 +2749,14 @@ impl RawDpcBackend for WgpuBackend {
                         task_cpu_phase_census.as_mut(),
                     )
                     .map_err(RenderError::from)?;
+                    if dump_native_textures {
+                        Self::enqueue_native_draws_for_texture_dump(
+                            &self.geometry.control().texture_pack(),
+                            &triangles,
+                            draw_tmem.as_deref(),
+                            batch.physical(),
+                        );
+                    }
                     if geometry.is_some() {
                         let tmem = if self.probes.project_gpu_tmem {
                             draw_tmem.as_deref().map(Cow::Borrowed)

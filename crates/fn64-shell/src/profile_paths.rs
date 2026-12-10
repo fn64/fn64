@@ -86,6 +86,15 @@ impl ProfilePaths {
             .unwrap_or(&self.saves_dir)
             .join("bug-reports")
     }
+
+    /// Root directory for Presentation-only HD texture packs and dumps:
+    /// `<data_dir>/fn64/textures` (or `<profile_dir>/textures` when isolated).
+    pub fn textures_dir(&self) -> PathBuf {
+        self.saves_dir
+            .parent()
+            .unwrap_or(&self.saves_dir)
+            .join("textures")
+    }
 }
 
 #[cfg(test)]
@@ -115,6 +124,7 @@ mod tests {
         );
         assert_eq!(paths.saves_dir(), Path::new("/tmp/peer-a/saves"));
         assert_eq!(paths.roms_dir(), Path::new("/tmp/peer-a/roms"));
+        assert_eq!(paths.textures_dir(), Path::new("/tmp/peer-a/textures"));
     }
 
     #[test]
@@ -137,10 +147,15 @@ mod tests {
             std_paths.roms_dir(),
             Path::new("/home/p/.local/share/fn64/roms")
         );
+        assert_eq!(
+            std_paths.textures_dir(),
+            Path::new("/home/p/.local/share/fn64/textures")
+        );
 
         let headless = ProfilePaths::resolve_with_platform_dirs(None, None, None);
         assert_eq!(headless.config_dir(), None);
         assert_eq!(headless.saves_dir(), Path::new(".fn64/saves"));
         assert_eq!(headless.roms_dir(), Path::new(".fn64/roms"));
+        assert_eq!(headless.textures_dir(), Path::new(".fn64/textures"));
     }
 }

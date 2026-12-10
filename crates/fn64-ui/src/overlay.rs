@@ -1594,6 +1594,50 @@ fn draw_debug_tab(
         ui.add_space(4.0);
         ui.label(RichText::new(status).color(MUTED).small());
     }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new("HD TEXTURES & TEXTURE DUMP")
+            .color(MUTED)
+            .small()
+            .strong(),
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("HD overrides").color(MUTED).small());
+        ui.label(
+            RichText::new(format!("{} available", debug.texture_overrides_indexed))
+                .monospace()
+                .small(),
+        );
+    });
+    let dump_status = if debug.texture_dump_enabled {
+        format!("Saving textures ({} written)", debug.textures_dumped)
+    } else {
+        format!("Texture dump off ({} saved)", debug.textures_dumped)
+    };
+    ui.label(
+        RichText::new(dump_status)
+            .color(if debug.texture_dump_enabled { B_GREEN } else { INK })
+            .strong(),
+    );
+    if let Some(dir) = debug.texture_dump_dir {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Dump dir").color(MUTED).small());
+            ui.label(RichText::new(dir).monospace().small());
+        });
+    }
+    ui.add_space(4.0);
+    let dump_label = if debug.texture_dump_enabled {
+        "Stop Dumping Textures"
+    } else {
+        "Dump Textures"
+    };
+    if ui.button(dump_label).clicked() {
+        commands.push(UiCommand::ToggleTextureDump);
+    }
 }
 
 fn bindings_grid(ui: &mut egui::Ui, input: &InputSnapshot<'_>, capture: &mut Option<Capture>) {
@@ -2187,6 +2231,10 @@ mod tests {
                 last_state_digest_hex: Some("0123456789abcdef"),
                 last_export_path: None,
                 status_message: Some("Ready"),
+                texture_dump_enabled: false,
+                textures_dumped: 3,
+                texture_overrides_indexed: 2,
+                texture_dump_dir: Some("/tmp/textures/dumps"),
             }),
             ..UiSnapshot::default()
         };
@@ -2228,6 +2276,15 @@ mod tests {
         let mut after_export = overlay.run_frame((800, 640), 1.0, &snapshot);
         after_export.full_output.textures_delta.clear();
         assert_eq!(after_export.commands, vec![UiCommand::ExportBugReportBundle]);
+
+        let dump_pos =
+            label_center(&after_export.full_output, "Dump Textures").expect("Dump Textures button");
+        for ev in click(dump_pos) {
+            overlay.push_event(ev);
+        }
+        let mut after_dump = overlay.run_frame((800, 640), 1.0, &snapshot);
+        after_dump.full_output.textures_delta.clear();
+        assert_eq!(after_dump.commands, vec![UiCommand::ToggleTextureDump]);
 
         // Disabling debug snaps back to Tab::Input.
         let disabled = UiSnapshot::default();

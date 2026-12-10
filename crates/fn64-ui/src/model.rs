@@ -434,6 +434,14 @@ pub struct DebugSnapshot<'a> {
     pub last_state_digest_hex: Option<&'a str>,
     pub last_export_path: Option<&'a str>,
     pub status_message: Option<&'a str>,
+    /// True when Debug-mode async texture dumping is currently enabled.
+    pub texture_dump_enabled: bool,
+    /// Number of unique textures written to disk by the async dumper.
+    pub textures_dumped: u64,
+    /// Number of HD replacement textures indexed for the active ROM.
+    pub texture_overrides_indexed: usize,
+    /// Output directory where dumped PNG textures are saved, when configured.
+    pub texture_dump_dir: Option<&'a str>,
 }
 
 /// Read-only snapshot handed to [`crate::Overlay::run_frame`] each frame.
@@ -509,6 +517,8 @@ pub enum UiCommand {
     CaptureStateDigest,
     /// Export the current Flight Recorder state as a bug-report bundle.
     ExportBugReportBundle,
+    /// Toggle Debug-mode asynchronous texture dumping in `fn64-render-wgpu`.
+    ToggleTextureDump,
     /// Netplay Host/Join tab actions.
     NetplaySetMode(NetplayMode),
     NetplaySetRoomCode(String),

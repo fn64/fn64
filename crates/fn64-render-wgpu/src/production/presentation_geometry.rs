@@ -138,8 +138,21 @@ const STAMP_SETTINGS_MASK: u64 =
 const STAMP_GENERATION: u64 = STAMP_SETTINGS_MASK + 1;
 const _: () = assert!(STAMP_SETTINGS_MASK == 0b111_1111);
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PresentationGeometryControl(Arc<worker::Shared>);
+
+impl Default for PresentationGeometryControl {
+    fn default() -> Self {
+        let shared = Arc::new(worker::Shared::default());
+        let weak = Arc::downgrade(&shared);
+        shared.texture_pack.set_on_override_ready(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.stamp.fetch_add(STAMP_GENERATION, Ordering::AcqRel);
+            }
+        });
+        Self(shared)
+    }
+}
 
 impl std::fmt::Debug for PresentationGeometryControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -259,6 +272,76 @@ impl PresentationGeometryControl {
 
     pub fn vi_deblur(&self) -> bool {
         stamp_vi_deblur(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    /// Presentation-only HD texture pack and async texture dumper handle.
+    pub fn texture_pack(&self) -> crate::texture_pack::TexturePackControl {
+        self.0.texture_pack.clone()
+    }
+
+    /// Configure HD texture override & dump directories, index overrides, and
+    /// invalidate cached presentation rasters.
+    pub fn configure_texture_pack(
+        &self,
+        config: crate::texture_pack::TexturePackConfig,
+    ) -> Result<usize, crate::texture_pack::TexturePackError> {
+        let count = self.0.texture_pack.configure(config)?;
+        self.bump_generation();
+        Ok(count)
+    }
+
+    /// Enable or disable Presentation-only HD texture replacement, invalidating
+    /// cached presentation rasters when the state changes.
+    pub fn set_texture_overrides_enabled(&self, enabled: bool) {
+        if self.0.texture_pack.overrides_enabled() != enabled {
+            self.0.texture_pack.set_overrides_enabled(enabled);
+            self.bump_generation();
+        }
+    }
+
+    pub fn texture_overrides_enabled(&self) -> bool {
+        self.0.texture_pack.overrides_enabled()
+    }
+
+    /// Toggle Debug-mode asynchronous texture dumping off the render thread.
+    pub fn set_texture_dump_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<(), crate::texture_pack::TexturePackError> {
+        let prev = self.0.texture_pack.dump_enabled();
+        self.0.texture_pack.set_dump_enabled(enabled)?;
+        if prev != enabled {
+            self.bump_generation();
+        }
+        Ok(())
+    }
+
+    pub fn texture_dump_enabled(&self) -> bool {
+        self.0.texture_pack.dump_enabled()
+    }
+
+    /// Re-scan the configured override directory and invalidate cached GPU
+    /// textures and presentation rasters.
+    pub fn reload_texture_pack(&self) -> Result<usize, crate::texture_pack::TexturePackError> {
+        let count = self.0.texture_pack.reload_overrides()?;
+        self.bump_generation();
+        Ok(count)
+    }
+
+    pub fn texture_pack_stats(&self) -> crate::texture_pack::TexturePackStats {
+        self.0.texture_pack.stats()
+    }
+
+    pub fn flush_texture_dumps(&self, timeout: std::time::Duration) -> bool {
+        self.0.texture_pack.flush_dumps(timeout)
+    }
+
+    pub fn wait_for_pending_texture_overrides(&self, timeout: std::time::Duration) -> bool {
+        self.0.texture_pack.wait_for_pending_overrides(timeout)
+    }
+
+    fn bump_generation(&self) {
+        self.0.stamp.fetch_add(STAMP_GENERATION, Ordering::AcqRel);
     }
 
     fn update_settings(&self, mask: u64, code: u64) {
@@ -1084,6 +1167,7 @@ fn worker_renderer(
                     pipeline,
                     &fixtures,
                     msaa,
+                    Some(&shared.texture_pack),
                     |encoder, color| composer.encode(encoder, color, &prepared),
                 );
                 pipeline.reset_geometry_span();

@@ -160,6 +160,7 @@ impl FixtureLayout {
 struct PoolEntry {
     image: Box<TmemGpuProjection>,
     hash: u64,
+    generation: u64,
     last_field: u64,
     live: bool,
 }
@@ -170,6 +171,7 @@ pub(super) struct TmemPool {
     free: Vec<u32>,
     mirror: Vec<u8>,
     field: u64,
+    next_generation: u64,
     hash: fn(&TmemGpuProjection) -> u64,
     buffers: Vec<wgpu::Buffer>,
     dirty_pages: std::collections::BTreeMap<usize, std::ops::Range<usize>>,
@@ -197,6 +199,7 @@ impl TmemPool {
             free: Vec::new(),
             mirror: Vec::new(),
             field: 0,
+            next_generation: 1,
             hash,
             buffers: Vec::new(),
             dirty_pages: Default::default(),
@@ -228,9 +231,12 @@ impl TmemPool {
             self.entries[index as usize].last_field = self.field;
             return index;
         }
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
         let entry = PoolEntry {
             image: Box::new(*image),
             hash,
+            generation,
             last_field: self.field,
             live: true,
         };
@@ -418,6 +424,14 @@ impl FixtureUpload {
                 group
             }
         }
+    }
+
+    pub(super) fn entry_key(&self, index: usize) -> (u32, u64) {
+        let page = &self.pages[index / DRAWS_PER_PAGE];
+        let slot = index % DRAWS_PER_PAGE;
+        let entry = page.entries[slot];
+        let generation = self.pool.entries[entry as usize].generation;
+        (entry, generation)
     }
 
     pub(super) fn vertices(&self, layout: &FixtureLayout, index: usize) -> wgpu::BufferSlice<'_> {

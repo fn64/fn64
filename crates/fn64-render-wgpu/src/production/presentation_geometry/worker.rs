@@ -41,6 +41,7 @@ pub(super) struct Shared {
     thread: OnceLock<thread::Thread>,
     pub raster_reuse_disabled: AtomicBool,
     pub shared_device: Mutex<super::DeviceSlot>,
+    pub texture_pack: crate::texture_pack::TexturePackControl,
 }
 
 impl Shared {

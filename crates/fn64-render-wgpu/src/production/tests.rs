@@ -3137,3 +3137,110 @@ fn triangle_draws(
         .map(|triangle| triangle.draw)
         .collect()
 }
+
+#[test]
+fn texture_pack_native_1x_dumper_writes_exact_png_and_preserves_guest_rdram_bytes() {
+    let build_words = || {
+        let mut words = whole_target_fill_words();
+        // Load 64 RGBA16 texels (8x8 = 128 bytes) into tile 7 with line_words=2 (8 texels/row).
+        words.extend(set_texture_image(0, 2, 8, 0x200));
+        words.extend(set_tile(7, 2, 0));
+        words.extend(load_sync());
+        words.extend([word(LOAD_BLOCK, 0), (7 << 24) | (63 << 12)]);
+        words.extend(set_tile_size_words(7, 7 << 2, 7 << 2));
+        words.extend(set_other_mode(2, 0));
+        words.extend(set_combine(0, 0));
+        words.extend(texrect_words_in_target_stepping(7));
+        words
+    };
+
+    let run_once = |dump_dir: Option<std::path::PathBuf>,
+                    scale: Option<crate::PresentationGeometryScale>|
+     -> (Vec<u8>, Option<crate::TexturePackStats>) {
+        let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_fill_target_height(&mut backend);
+        let control = backend.presentation_geometry_control();
+        control.set_scale(scale);
+        if let Some(dir) = dump_dir {
+            let rom_sha = crate::RomSha256::try_new("e".repeat(64)).unwrap();
+            let mut cfg = crate::TexturePackConfig::for_rom(&dir, &rom_sha);
+            cfg.overrides_enabled = true;
+            cfg.dump_enabled = true;
+            control.configure_texture_pack(cfg).unwrap();
+        }
+        let (planned, source_bytes) =
+            plan_with_deterministic_reads(&mut backend, &mut session, build_words());
+        let read_capture = guest_read_capture(&planned, &source_bytes);
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let submission = bound.submission();
+        let prepared = backend.execute_raw_dpc(bound).unwrap();
+        let staged = backend.staged_guest_render_target_writes(submission);
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        let capsule = session.seal_publication(committed, ready).unwrap();
+        backend.publish_raw_dpc(capsule);
+        let target_bytes = published_target_bytes(&backend);
+        let stats = if control.texture_dump_enabled() {
+            assert!(control.flush_texture_dumps(std::time::Duration::from_secs(5)));
+            Some(control.texture_pack_stats())
+        } else {
+            None
+        };
+        (target_bytes, stats)
+    };
+
+    let (baseline_fb, _) = run_once(None, None);
+    let temp = std::env::temp_dir().join(format!(
+        "fn64-native-1x-texdump-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    let (dumped_fb, stats) = run_once(Some(temp.clone()), None);
+    let stats = stats.expect("dumper stats");
+
+    assert_eq!(
+        dumped_fb, baseline_fb,
+        "enabling async texture dumper must keep guest RDRAM framebuffer byte-identical"
+    );
+    assert_eq!(stats.dumped_count, 1, "1x native texrect draw must dump 1 unique PNG");
+    assert_eq!(stats.error_count, 0);
+    let dump_dir = stats.dump_dir.expect("dump_dir configured");
+    let pngs: Vec<_> = std::fs::read_dir(&dump_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
+        .collect();
+    assert_eq!(pngs.len(), 1);
+    let decoded = crate::texture_pack::decode_png(&std::fs::read(&pngs[0]).unwrap()).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (8, 8));
+    let expected_stem = decoded.hash().to_hex();
+    assert_eq!(
+        pngs[0].file_stem().and_then(|s| s.to_str()),
+        Some(expected_stem.as_str())
+    );
+    let _ = std::fs::remove_dir_all(&temp);
+
+    // Copy-cycle packets are non-geometry (`!project_geometry`) even when 2x
+    // presentation scale is active and must still dump via the native path.
+    let temp_2x = std::env::temp_dir().join(format!(
+        "fn64-native-2x-copy-texdump-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp_2x);
+    std::fs::create_dir_all(&temp_2x).unwrap();
+    let (dumped_fb_2x, stats_2x) =
+        run_once(Some(temp_2x.clone()), Some(crate::PresentationGeometryScale::X2));
+    let stats_2x = stats_2x.expect("2x copy-cycle dumper stats");
+    assert_eq!(dumped_fb_2x, baseline_fb);
+    assert_eq!(
+        stats_2x.dumped_count, 1,
+        "Copy-cycle packet under 2x presentation scale must still dump its texture"
+    );
+    assert_eq!(stats_2x.error_count, 0);
+    let _ = std::fs::remove_dir_all(&temp_2x);
+}

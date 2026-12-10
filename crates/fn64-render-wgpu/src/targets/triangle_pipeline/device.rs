@@ -591,7 +591,6 @@ impl TrianglePipelineRenderer {
             presentation_status_reduce_pipeline,
             presentation_status_reduce_1x_pipeline,
             presentation_pipelines: None,
-            pipeline_layout,
             fixture_upload: FixtureUpload::new(),
             compute_hot_color_buffers: Vec::new(),
             compute_hot_color_chain_status_readback: None,

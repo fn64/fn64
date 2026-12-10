@@ -429,6 +429,7 @@ impl FlightRecorderSession {
             last_state_digest_hex: self.last_state_digest_hex.as_deref(),
             last_export_path: self.last_export_path.as_deref(),
             status_message: self.status_message.as_deref(),
+            ..fn64_ui::DebugSnapshot::default()
         }
     }
 }
@@ -442,6 +443,10 @@ pub struct DebugUiTelemetry {
     pub last_state_digest_hex: Option<String>,
     pub last_export_path: Option<String>,
     pub status_message: Option<String>,
+    pub texture_dump_enabled: bool,
+    pub textures_dumped: u64,
+    pub texture_overrides_indexed: usize,
+    pub texture_dump_dir: Option<String>,
 }
 
 impl DebugUiTelemetry {
@@ -454,6 +459,10 @@ impl DebugUiTelemetry {
             last_state_digest_hex: self.last_state_digest_hex.as_deref(),
             last_export_path: self.last_export_path.as_deref(),
             status_message: self.status_message.as_deref(),
+            texture_dump_enabled: self.texture_dump_enabled,
+            textures_dumped: self.textures_dumped,
+            texture_overrides_indexed: self.texture_overrides_indexed,
+            texture_dump_dir: self.texture_dump_dir.as_deref(),
         }
     }
 }

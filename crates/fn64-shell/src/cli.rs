@@ -350,6 +350,17 @@ pub struct Cli {
     #[arg(long)]
     pub debug_ui: bool,
 
+    /// Debug-mode Presentation-only async texture dumper: write deduplicated
+    /// decoded TMEM textures as PNGs under `<data_dir>/fn64/textures/<rom_sha>/dumps/`.
+    #[arg(long)]
+    pub dump_textures: bool,
+
+    /// Presentation-only HD texture overrides from `<data_dir>/fn64/textures/<rom_sha>/`.
+    /// Defaults to `true` when override files are present; pass `--hd-textures false`
+    /// to disable replacement textures for this launch.
+    #[arg(long, value_name = "BOOL")]
+    pub hd_textures: Option<bool>,
+
     /// Reserved: record an `fn64.flight-recorder.v1` bundle to PATH (live shell
     /// capture wiring is pending; exits loudly on launch).
     #[arg(long, value_name = "PATH", conflicts_with = "replay_flight")]
@@ -567,6 +578,10 @@ pub struct FileDebug {
     #[serde(default)]
     pub ui: Option<bool>,
     #[serde(default)]
+    pub dump_textures: Option<bool>,
+    #[serde(default)]
+    pub hd_textures: Option<bool>,
+    #[serde(default)]
     pub record_flight: Option<PathBuf>,
     #[serde(default)]
     pub replay_flight: Option<PathBuf>,
@@ -585,11 +600,25 @@ pub(crate) const DEFAULT_RELAY_URL: &str = "ws://127.0.0.1:8787";
 
 /// Opt-in Debug tab and Input Flight Recorder configuration (resolved strictly
 /// from CLI > `fn64.toml` > default; zero `FN64_*` environment variables).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugKnobs {
     pub ui: bool,
+    pub dump_textures: bool,
+    pub hd_textures: bool,
     pub record_flight: Option<PathBuf>,
     pub replay_flight: Option<PathBuf>,
+}
+
+impl Default for DebugKnobs {
+    fn default() -> Self {
+        Self {
+            ui: false,
+            dump_textures: false,
+            hd_textures: true,
+            record_flight: None,
+            replay_flight: None,
+        }
+    }
 }
 
 /// Everything the shell's boot path used to read out of the environment,
@@ -1415,6 +1444,12 @@ impl Knobs {
             },
             debug: DebugKnobs {
                 ui: cli.debug_ui || file.debug.ui.unwrap_or(default.debug.ui),
+                dump_textures: cli.dump_textures
+                    || file.debug.dump_textures.unwrap_or(default.debug.dump_textures),
+                hd_textures: cli
+                    .hd_textures
+                    .or(file.debug.hd_textures)
+                    .unwrap_or(default.debug.hd_textures),
                 record_flight: cli.record_flight.or(file.debug.record_flight),
                 replay_flight: cli.replay_flight.or(file.debug.replay_flight),
             },
@@ -1764,6 +1799,12 @@ impl Knobs {
 
         out.push_str("\n[debug]\n");
         out.push_str(&format!("ui = {}\n", self.debug.ui));
+        if self.debug.dump_textures {
+            out.push_str("dump-textures = true\n");
+        }
+        if !self.debug.hd_textures {
+            out.push_str("hd-textures = false\n");
+        }
         out.push_str(&path_line("record-flight", &self.debug.record_flight));
         out.push_str(&path_line("replay-flight", &self.debug.replay_flight));
 
@@ -3286,15 +3327,19 @@ mod tests {
     fn debug_knobs_resolve_from_cli_and_toml_without_env_vars_and_reject_record_plus_replay() {
         let defaults = Knobs::resolve(Cli::parse_from(["fn64"]), None, |_| Some("1".into()));
         assert!(!defaults.debug.ui);
+        assert!(!defaults.debug.dump_textures);
+        assert!(defaults.debug.hd_textures);
         assert_eq!(defaults.debug.record_flight, None);
         assert_eq!(defaults.debug.replay_flight, None);
 
         let file: FileConfig = toml::from_str(
-            "[debug]\nui = true\nrecord-flight = \"/tmp/a.json\"\n",
+            "[debug]\nui = true\ndump-textures = true\nhd-textures = false\nrecord-flight = \"/tmp/a.json\"\n",
         )
         .expect("parse [debug]");
         let from_file = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
         assert!(from_file.debug.ui);
+        assert!(from_file.debug.dump_textures);
+        assert!(!from_file.debug.hd_textures);
         assert_eq!(
             from_file.debug.record_flight,
             Some(PathBuf::from("/tmp/a.json"))
@@ -3302,6 +3347,22 @@ mod tests {
         assert_eq!(from_file.check_launch_mode(), Ok(()));
         let printed = from_file.to_toml();
         assert!(printed.contains("[debug]\nui = true\n"), "printed:\n{printed}");
+        assert!(
+            printed.contains("dump-textures = true\n"),
+            "printed:\n{printed}"
+        );
+        assert!(
+            printed.contains("hd-textures = false\n"),
+            "printed:\n{printed}"
+        );
+
+        let cli_override = Knobs::resolve(
+            Cli::parse_from(["fn64", "--dump-textures", "--hd-textures", "false"]),
+            None,
+            |_| None,
+        );
+        assert!(cli_override.debug.dump_textures);
+        assert!(!cli_override.debug.hd_textures);
 
         // CLI record-flight overrides file; CLI replay-flight + file record-flight conflicts loudly.
         let file2: FileConfig =

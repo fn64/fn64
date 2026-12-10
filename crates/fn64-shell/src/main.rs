@@ -599,6 +599,9 @@ mod game {
         identity: crate::game_identity::GameIdentity,
         title_settings: Option<crate::title::TitleSettingsState>,
         flight_recorder: Option<crate::flight_recorder::FlightRecorderSession>,
+        /// Presentation-only wgpu geometry/texture-pack control handle (present
+        /// whenever `WgpuBackend` is active, independent of widescreen support).
+        wgpu_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
         controller_pak_file: std::rc::Weak<crate::save_file::ControllerPakFile>,
         controller_pak_flush_failed: bool,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
@@ -1171,6 +1174,7 @@ mod game {
             // same setup step" is a pairing-provenance rule, honored here by
             // taking both halves from one `try_new`.
             let mut raw_dpc_session: Option<fn64_render::RawDpcAbiSession> = None;
+            let mut wgpu_control: Option<fn64_render_wgpu::PresentationGeometryControl> = None;
             enum RenderBackendRegistration {
                 Local(Box<dyn fn64_render::FullBackend>),
                 Threaded(Box<dyn fn64_render::FullBackend + Send>),
@@ -1190,11 +1194,45 @@ mod game {
                                 tv_type,
                             )) {
                                 Ok(()) => {
+                                    let control = backend.presentation_geometry_control();
+                                    match fn64_render_wgpu::RomSha256::try_new(identity.id()) {
+                                        Ok(rom_sha) => {
+                                            let textures_root =
+                                                knobs.profile_paths().textures_dir();
+                                            let mut tex_cfg =
+                                                fn64_render_wgpu::TexturePackConfig::for_rom(
+                                                    &textures_root,
+                                                    &rom_sha,
+                                                );
+                                            tex_cfg.overrides_enabled = knobs.debug.hd_textures;
+                                            tex_cfg.dump_enabled = knobs.debug.dump_textures;
+                                            match control.configure_texture_pack(tex_cfg) {
+                                                Ok(indexed) if indexed > 0 => {
+                                                    eprintln!(
+                                                        "[fn64-shell] indexed {indexed} HD texture override(s) for {}",
+                                                        rom_sha.as_str()
+                                                    );
+                                                }
+                                                Ok(_) => {}
+                                                Err(err) => {
+                                                    eprintln!(
+                                                        "[fn64-shell] WARNING: texture pack setup failed: {err}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[fn64-shell] WARNING: cannot configure texture pack for ROM id {:?}: {err}",
+                                                identity.id()
+                                            );
+                                        }
+                                    }
                                     if crate::widescreen::profile_id().is_some() {
-                                        video.geometry_control =
-                                            Some(backend.presentation_geometry_control());
+                                        video.geometry_control = Some(control.clone());
                                         video.apply_resolution();
                                     }
+                                    wgpu_control = Some(control);
                                     raw_dpc_session = Some(session);
                                     (
                                         RenderBackendRegistration::Threaded(Box::new(backend)),
@@ -1522,6 +1560,7 @@ mod game {
                 identity,
                 title_settings: Some(title_settings),
                 flight_recorder,
+                wgpu_control,
                 controller_pak_file: controller_pak_file
                     .as_ref()
                     .map(std::rc::Rc::downgrade)
@@ -2408,17 +2447,7 @@ mod game {
                 present_cache_generation: self.present_cache.generation(),
                 census_origin: self.pump_census.present_origin(),
             };
-            let debug_telemetry = self.flight_recorder.as_ref().map(|fr| {
-                let snap = fr.debug_snapshot(self.active_renderer);
-                crate::flight_recorder::DebugUiTelemetry {
-                    simulation_policy_digest_hex: snap.simulation_policy_digest_hex.map(str::to_owned),
-                    recording_active: snap.recording_active,
-                    recorded_polls: snap.recorded_polls,
-                    last_state_digest_hex: snap.last_state_digest_hex.map(str::to_owned),
-                    last_export_path: snap.last_export_path.map(str::to_owned),
-                    status_message: snap.status_message.map(str::to_owned),
-                }
-            });
+            let debug_telemetry = self.build_debug_telemetry();
             Some(FramePayload {
                 seq,
                 stage,
@@ -3121,6 +3150,28 @@ mod game {
             }
         }
 
+        fn build_debug_telemetry(&self) -> Option<crate::flight_recorder::DebugUiTelemetry> {
+            let fr = self.flight_recorder.as_ref()?;
+            let snap = fr.debug_snapshot(self.active_renderer);
+            let tex = self
+                .wgpu_control
+                .as_ref()
+                .map(|c| c.texture_pack_stats())
+                .unwrap_or_default();
+            Some(crate::flight_recorder::DebugUiTelemetry {
+                simulation_policy_digest_hex: snap.simulation_policy_digest_hex.map(str::to_owned),
+                recording_active: snap.recording_active,
+                recorded_polls: snap.recorded_polls,
+                last_state_digest_hex: snap.last_state_digest_hex.map(str::to_owned),
+                last_export_path: snap.last_export_path.map(str::to_owned),
+                status_message: snap.status_message.map(str::to_owned),
+                texture_dump_enabled: tex.dump_enabled,
+                textures_dumped: tex.dumped_count,
+                texture_overrides_indexed: tex.indexed_overrides,
+                texture_dump_dir: tex.dump_dir.map(|p| p.display().to_string()),
+            })
+        }
+
         fn ready_info(&mut self, knobs: &crate::cli::Knobs) -> ReadyInfo {
             let profile_paths = knobs.profile_paths();
             ReadyInfo {
@@ -3146,19 +3197,7 @@ mod game {
                 needs_every_presentation: self.needs_every_presentation(),
                 netplay_active: self.netplay.is_some(),
                 debug_ui_enabled: knobs.debug.ui,
-                debug_telemetry: self.flight_recorder.as_ref().map(|fr| {
-                    let snap = fr.debug_snapshot(self.active_renderer);
-                    crate::flight_recorder::DebugUiTelemetry {
-                        simulation_policy_digest_hex: snap
-                            .simulation_policy_digest_hex
-                            .map(str::to_owned),
-                        recording_active: snap.recording_active,
-                        recorded_polls: snap.recorded_polls,
-                        last_state_digest_hex: snap.last_state_digest_hex.map(str::to_owned),
-                        last_export_path: snap.last_export_path.map(str::to_owned),
-                        status_message: snap.status_message.map(str::to_owned),
-                    }
-                }),
+                debug_telemetry: self.build_debug_telemetry(),
                 netplay_relay_url: knobs.netplay_relay_url.clone(),
             }
         }
@@ -3251,6 +3290,33 @@ mod game {
                                 if let Err(err) = fr.export_bundle() {
                                     eprintln!("[fn64-shell] flight bundle export failed: {err}");
                                     fr.set_status_message(format!("Export failed: {err}"));
+                                }
+                            }
+                            crate::overlay::DebugCommand::ToggleTextureDump => {
+                                if let Some(ctrl) = &self.wgpu_control {
+                                    let next = !ctrl.texture_dump_enabled();
+                                    match ctrl.set_texture_dump_enabled(next) {
+                                        Ok(()) => {
+                                            let msg = if next {
+                                                "Saving textures to disk"
+                                            } else {
+                                                "Texture dump paused"
+                                            };
+                                            fr.set_status_message(msg);
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[fn64-shell] texture dump toggle failed: {err}"
+                                            );
+                                            fr.set_status_message(format!(
+                                                "Texture dump failed: {err}"
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    fr.set_status_message(
+                                        "Texture dumping requires the wgpu renderer backend",
+                                    );
                                 }
                             }
                         }

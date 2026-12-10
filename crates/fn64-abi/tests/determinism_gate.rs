@@ -44,7 +44,7 @@ use fn64_render::{RenderBackend, RenderConfig};
 use fn64_render_reference::ReferenceBackend;
 use fn64_render_wgpu::{
     PresentationComposeMode, PresentationGeometryScale, PresentationMsaa, PresentationSpriteFilter,
-    WgpuBackend,
+    RomSha256, TextureHash, TexturePackConfig, WgpuBackend,
 };
 use fn64_runtime::{
     bounded_input_loopback, rdram::DEFAULT_RDRAM_SIZE, ContInput, ControllerInputSource,
@@ -84,20 +84,32 @@ const PROJECTION_ASPECT_ADDR: u32 = 0x0000_2040;
 const DPC_CMD_ADDR: u32 = 0x0000_4000;
 const AUDIO_PCM_ADDR: u32 = 0x0000_8000;
 const AUDIO_PCM_BYTES: u32 = 256; // 64 stereo i16 frames, 8-byte aligned
+const TEX_SRC_ADDR: u32 = 0x0000_9000;
+const TEX_WIDTH: u32 = 8;
+const TEX_HEIGHT: u32 = 8;
 
 // Color image: 32×16 RGBA16 (1024 bytes) — admitted by both ReferenceBackend
-// and WgpuBackend raw-DPC fills without requiring a GPU device.
+// and WgpuBackend raw-DPC fills/texrects without requiring a GPU device.
 const FB_WIDTH: u32 = 32;
 const FB_HEIGHT: u32 = 16;
 const FB_ADDR_A: u32 = 0x0010_0000;
 const FB_ADDR_B: u32 = 0x0010_4000;
 
 // Raw RDP opcodes (64-bit big-endian command words).
-const RDP_SET_OTHER_MODE: u8 = 0x2F;
-const RDP_SET_FILL_COLOR: u8 = 0x37;
-const RDP_FILL_RECTANGLE: u8 = 0x36;
-const RDP_SET_COLOR_IMAGE: u8 = 0x3F;
+const RDP_TEXTURE_RECTANGLE: u8 = 0x24;
+const RDP_LOAD_SYNC: u8 = 0x26;
+const RDP_PIPE_SYNC: u8 = 0x27;
 const RDP_FULL_SYNC: u8 = 0x29;
+const RDP_SET_SCISSOR: u8 = 0x2D;
+const RDP_SET_OTHER_MODE: u8 = 0x2F;
+const RDP_SET_TILE_SIZE: u8 = 0x32;
+const RDP_LOAD_BLOCK: u8 = 0x33;
+const RDP_SET_TILE: u8 = 0x35;
+const RDP_FILL_RECTANGLE: u8 = 0x36;
+const RDP_SET_FILL_COLOR: u8 = 0x37;
+const RDP_SET_COMBINE: u8 = 0x3C;
+const RDP_SET_TEXTURE_IMAGE: u8 = 0x3D;
+const RDP_SET_COLOR_IMAGE: u8 = 0x3F;
 
 // Raw DPC MMIO registers (KSEG1).
 const DPC_START_REG: u64 = 0xA410_0000;
@@ -224,11 +236,18 @@ enum RendererVariant {
         msaa: PresentationMsaa,
         vi_deblur: bool,
         /// When true, actively toggles `PresentationGeometryControl` knobs
-        /// (`msaa`, `vi_deblur`, `sprite_filter`) on every guest frame to
-        /// prove live presentation-control toggles never perturb simulation
-        /// state. (The WGSL `PostProcessChain` executes downstream of guest
-        /// RDRAM and is not invoked in this headless ABI gate.)
+        /// (`msaa`, `vi_deblur`, `sprite_filter`, HD texture overrides, and
+        /// Debug async texture dumping) on every guest frame to prove live
+        /// presentation-control toggles never perturb simulation state.
         live_toggle_presentation_controls: bool,
+        /// When true, configures a Presentation-only HD texture pack with an
+        /// indexed PNG override matching the guest texture's hash and an
+        /// enabled async texture dumper. Because the synthetic guest emits a
+        /// Copy-cycle `TextureRectangle`, this exercises real guest TMEM
+        /// decode/hash/dump and override control-plane toggles across 1x/2x/8x;
+        /// GPU `@group(1)` OneCycle HD override sampling is verified separately
+        /// on Metal in `fn64-render-wgpu::texture_pack::tests`.
+        enable_texture_pack_and_dumper: bool,
     },
 }
 
@@ -262,14 +281,42 @@ struct RunOutcome {
     fb_nonzero_bytes: usize,
     waits_observed: u32,
     audio_samples_processed: u64,
+    textures_dumped: u64,
+    dumped_guest_texture_matched: bool,
 }
 
 fn rdp_word(opcode: u8, payload: u32) -> u32 {
     (u32::from(opcode) << 24) | payload
 }
 
-fn build_fill_dpc_stream(target_addr: u32, fill_color: u32) -> Vec<u32> {
-    let mut words = Vec::with_capacity(10);
+/// Deterministic 8×8 RGBA5551 guest texture written to `TEX_SRC_ADDR` and its
+/// canonical RGBA8888 decoding + [`TextureHash`].
+fn guest_rgba16_texture() -> (Vec<u8>, Vec<u8>, TextureHash) {
+    let mut rdram_bytes = Vec::with_capacity((TEX_WIDTH * TEX_HEIGHT * 2) as usize);
+    let mut rgba8 = Vec::with_capacity((TEX_WIDTH * TEX_HEIGHT * 4) as usize);
+    for y in 0..TEX_HEIGHT {
+        for x in 0..TEX_WIDTH {
+            let r5 = ((x * 4 + y) & 0x1F) as u16;
+            let g5 = ((y * 4 + 3) & 0x1F) as u16;
+            let b5 = (((x ^ y) * 3) & 0x1F) as u16;
+            let a1 = 1u16;
+            let word = (r5 << 11) | (g5 << 6) | (b5 << 1) | a1;
+            rdram_bytes.extend_from_slice(&word.to_be_bytes());
+            let expand5 = |v: u16| -> u8 { ((v << 3) | (v >> 2)) as u8 };
+            rgba8.extend_from_slice(&[expand5(r5), expand5(g5), expand5(b5), 255]);
+        }
+    }
+    let hash = TextureHash::from_rgba8(TEX_WIDTH, TEX_HEIGHT, &rgba8).expect("valid 8x8 hash");
+    (rdram_bytes, rgba8, hash)
+}
+
+fn build_fill_and_texrect_dpc_stream(target_addr: u32, fill_color: u32) -> Vec<u32> {
+    let mut words = Vec::with_capacity(32);
+    // SetScissor covering the entire 32×16 color target (10.2 fixed point).
+    words.extend([
+        rdp_word(RDP_SET_SCISSOR, 0),
+        ((FB_WIDTH << 2) << 12) | (FB_HEIGHT << 2),
+    ]);
     // SetOtherMode: cycle_type = 3 (Fill) at bits 53:52 (bit 20 of w0).
     words.extend([rdp_word(RDP_SET_OTHER_MODE, 3 << 20), 0]);
     // SetColorImage: RGBA (0), 16b (2), width - 1.
@@ -283,6 +330,47 @@ fn build_fill_dpc_stream(target_addr: u32, fill_color: u32) -> Vec<u32> {
     let lrx = (FB_WIDTH - 1) << 2;
     let lry = (FB_HEIGHT - 1) << 2;
     words.extend([rdp_word(RDP_FILL_RECTANGLE, (lrx << 12) | lry), 0]);
+    // PipeSync before texture load.
+    words.extend([rdp_word(RDP_PIPE_SYNC, 0), 0]);
+    // SetTextureImage: RGBA (0), 16b (2), width = 8 (encoded as width - 1).
+    words.extend([
+        rdp_word(RDP_SET_TEXTURE_IMAGE, (2 << 19) | (TEX_WIDTH - 1)),
+        TEX_SRC_ADDR,
+    ]);
+    // SetTile (load tile 7): RGBA16 (format=0, size=2), line=0 (required for LoadBlock), tmem=0.
+    words.extend([rdp_word(RDP_SET_TILE, 2 << 19), 7 << 24]);
+    // LoadSync + LoadBlock (64 RGBA16 texels; dxt = 1024 so odd rows apply N64 XOR4 swizzle).
+    words.extend([rdp_word(RDP_LOAD_SYNC, 0), 0]);
+    words.extend([
+        rdp_word(RDP_LOAD_BLOCK, 0),
+        (7 << 24) | ((TEX_WIDTH * TEX_HEIGHT - 1) << 12) | 1024,
+    ]);
+    // PipeSync + SetTile (render tile 0): RGBA16, line=2 (8 texels/row), tmem=0, clamp S/T.
+    words.extend([rdp_word(RDP_PIPE_SYNC, 0), 0]);
+    words.extend([
+        rdp_word(RDP_SET_TILE, (2 << 19) | (2 << 9)),
+        (1 << 19) | (1 << 9),
+    ]);
+    // SetTileSize: render tile 0, (0,0)..(7,7) in 10.2 fixed point.
+    words.extend([
+        rdp_word(RDP_SET_TILE_SIZE, 0),
+        (((TEX_WIDTH - 1) << 2) << 12) | ((TEX_HEIGHT - 1) << 2),
+    ]);
+    // SetOtherMode: cycle_type = 2 (Copy), point-sampled.
+    words.extend([rdp_word(RDP_SET_OTHER_MODE, 2 << 20), 0]);
+    // SetCombine: canonical N64 G_CC_DECALRGBA = (0 - 0) * 0 + TEXEL0 (color and alpha).
+    words.extend([rdp_word(RDP_SET_COMBINE, 0x00FF_FFFF), 0xFFFC_F279]);
+    // TextureRectangle in Copy cycle: inclusive lrx/lry, dsdx = 4.0 (0x1000 -> 1 texel/px after Copy >> 2), dtdy = 1.0 (0x0400).
+    let ulx = 4 << 2;
+    let uly = 2 << 2;
+    let tex_lrx = (4 + TEX_WIDTH - 1) << 2;
+    let tex_lry = (2 + TEX_HEIGHT - 1) << 2;
+    words.extend([
+        rdp_word(RDP_TEXTURE_RECTANGLE, (tex_lrx << 12) | tex_lry),
+        (ulx << 12) | uly,
+        0,
+        (0x1000 << 16) | 0x0400,
+    ]);
     // FullSync so DP interrupt fires at deterministic retirement.
     words.extend([rdp_word(RDP_FULL_SYNC, 0), 0]);
     words
@@ -430,11 +518,22 @@ unsafe extern "C" fn synthetic_guest_entry(rdram: *mut u8, _ctx: *mut RecompCont
             }
         }
 
-        // 3. Submit raw-DPC FillRectangle + FullSync into alternating framebuffers.
+        // Populate deterministic 8×8 RGBA16 guest texture in RDRAM using N64
+        // logical addressing (`RdramViewMut` handles XOR-3 host word swizzle).
+        let (tex_rdram, _, _) = guest_rgba16_texture();
+        {
+            let slice = std::slice::from_raw_parts_mut(rdram, DEFAULT_RDRAM_SIZE);
+            let mut view = RdramViewMut::from_storage(slice);
+            for (i, &byte) in tex_rdram.iter().enumerate() {
+                view.write_u8(RdramAddr::from_offset(TEX_SRC_ADDR + i as u32), byte);
+            }
+        }
+
+        // 3. Submit raw-DPC FillRectangle + LoadBlock + TextureRectangle + FullSync.
         let fb_addr = if poll % 2 == 0 { FB_ADDR_A } else { FB_ADDR_B };
         let px16 = ((state_acc as u16) | 0x0001) as u32;
         let fill_color = (px16 << 16) | px16;
-        let dpc_words = build_fill_dpc_stream(fb_addr, fill_color);
+        let dpc_words = build_fill_and_texrect_dpc_stream(fb_addr, fill_color);
         let dpc_end = write_dpc_words(rdram, DPC_CMD_ADDR, &dpc_words);
         fn64_c_mmio_write_w(DPC_START_REG, DPC_CMD_ADDR);
         fn64_c_mmio_write_w(DPC_END_REG, dpc_end);
@@ -476,6 +575,15 @@ fn run_synthetic_guest(
         };
         let mut wgpu_control = None;
         let mut live_toggle_presentation_controls = false;
+        struct TempDirGuard(Option<std::path::PathBuf>);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+        let mut _texpack_temp_guard = TempDirGuard(None);
         match profile.renderer {
             RendererVariant::Reference => {
                 let mut backend = ReferenceBackend::new();
@@ -491,6 +599,7 @@ fn run_synthetic_guest(
                 msaa,
                 vi_deblur,
                 live_toggle_presentation_controls: live_toggle,
+                enable_texture_pack_and_dumper,
             } => {
                 let (mut backend, session) =
                     WgpuBackend::try_new().expect("WgpuBackend::try_new");
@@ -500,6 +609,33 @@ fn run_synthetic_guest(
                 control.set_msaa(msaa);
                 control.set_vi_deblur(vi_deblur);
                 control.set_scale(scale);
+                if enable_texture_pack_and_dumper {
+                    let temp_root = std::env::temp_dir().join(format!(
+                        "fn64-det-gate-texpack-{}-{}",
+                        std::process::id(),
+                        profile.label
+                    ));
+                    let rom_sha = RomSha256::try_new("d".repeat(64)).unwrap();
+                    let mut cfg = TexturePackConfig::for_rom(&temp_root, &rom_sha);
+                    cfg.overrides_enabled = true;
+                    cfg.dump_enabled = true;
+                    std::fs::create_dir_all(&cfg.override_dir).unwrap();
+                    let (_, _, guest_hash) = guest_rgba16_texture();
+                    let hd_override_rgba = [0x11u8, 0xEE, 0x33, 0xFF].repeat(16 * 16);
+                    let png = fn64_render_wgpu::texture_pack::encode_rgba8_png(
+                        16,
+                        16,
+                        &hd_override_rgba,
+                    )
+                    .unwrap();
+                    std::fs::write(cfg.override_dir.join(format!("{guest_hash}.png")), png)
+                        .unwrap();
+                    let indexed = control
+                        .configure_texture_pack(cfg)
+                        .expect("configure_texture_pack");
+                    assert_eq!(indexed, 1, "guest HD override must be indexed");
+                    _texpack_temp_guard = TempDirGuard(Some(temp_root));
+                }
                 let _ = backend.create(&render_cfg);
                 wgpu_control = Some(control);
                 live_toggle_presentation_controls = live_toggle;
@@ -669,6 +805,10 @@ fn run_synthetic_guest(
                             PresentationMsaa::X4
                         });
                         control.set_vi_deblur(toggle);
+                        control.set_texture_overrides_enabled(toggle);
+                        control
+                            .set_texture_dump_enabled(!toggle)
+                            .expect("toggle async texture dump");
                         control.set_sprite_filter(match done_now % 3 {
                             0 => PresentationSpriteFilter::Off,
                             1 => PresentationSpriteFilter::Smooth,
@@ -758,6 +898,28 @@ fn run_synthetic_guest(
 
         drop(gate);
         let recorded = recorder_handle.map(|rc| rc.borrow().recording().clone());
+        let mut textures_dumped = 0u64;
+        let mut dumped_guest_texture_matched = false;
+        if let Some(control) = wgpu_control.take() {
+            assert!(control.wait_for_pending_texture_overrides(Duration::from_secs(5)));
+            assert!(control.flush_texture_dumps(Duration::from_secs(5)));
+            let stats = control.texture_pack_stats();
+            textures_dumped = stats.dumped_count;
+            if let Some(dump_dir) = stats.dump_dir {
+                let (_, expected_rgba, guest_hash) = guest_rgba16_texture();
+                let dumped_path = dump_dir.join(format!("{guest_hash}.png"));
+                if dumped_path.is_file() {
+                    let decoded = fn64_render_wgpu::texture_pack::decode_png(
+                        &std::fs::read(&dumped_path).expect("read dumped guest PNG"),
+                    )
+                    .expect("decode dumped guest PNG");
+                    dumped_guest_texture_matched = decoded.width() == TEX_WIDTH
+                        && decoded.height() == TEX_HEIGHT
+                        && decoded.rgba8() == expected_rgba.as_slice()
+                        && decoded.hash() == guest_hash;
+                }
+            }
+        }
         clear_raw_dpc_session();
 
         (
@@ -767,6 +929,8 @@ fn run_synthetic_guest(
                 fb_nonzero_bytes,
                 waits_observed,
                 audio_samples_processed: audio_samples_processed.load(Ordering::Relaxed),
+                textures_dumped,
+                dumped_guest_texture_matched,
             },
             recorded,
         )
@@ -806,6 +970,24 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 msaa: PresentationMsaa::X4,
                 vi_deblur: false,
                 live_toggle_presentation_controls: false,
+                enable_texture_pack_and_dumper: false,
+            },
+            audio: AudioVariant::Null,
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: false,
+            widescreen_sim_override_from_poll: None,
+        },
+        RunProfile {
+            label: "wgpu-1x-texture-pack-and-dumper",
+            renderer: RendererVariant::Wgpu {
+                scale: None,
+                compose: PresentationComposeMode::Direct,
+                sprite_filter: PresentationSpriteFilter::Off,
+                msaa: PresentationMsaa::Off,
+                vi_deblur: false,
+                live_toggle_presentation_controls: false,
+                enable_texture_pack_and_dumper: true,
             },
             audio: AudioVariant::Null,
             host_jitter_ms: 0,
@@ -822,6 +1004,7 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 msaa: PresentationMsaa::Off,
                 vi_deblur: true,
                 live_toggle_presentation_controls: false,
+                enable_texture_pack_and_dumper: true,
             },
             audio: AudioVariant::Presenting {
                 volume: 0.5,
@@ -842,6 +1025,7 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 msaa: PresentationMsaa::X4,
                 vi_deblur: false,
                 live_toggle_presentation_controls: false,
+                enable_texture_pack_and_dumper: false,
             },
             audio: AudioVariant::Presenting {
                 volume: 0.0,
@@ -862,6 +1046,7 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 msaa: PresentationMsaa::Off,
                 vi_deblur: true,
                 live_toggle_presentation_controls: true,
+                enable_texture_pack_and_dumper: true,
             },
             audio: AudioVariant::Presenting {
                 volume: 0.9,
@@ -892,6 +1077,13 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
         let label = variant.label;
         let expect_waits = variant.inject_waits_and_reorder;
         let expect_audio = matches!(variant.audio, AudioVariant::Presenting { .. });
+        let expect_dump = matches!(
+            variant.renderer,
+            RendererVariant::Wgpu {
+                enable_texture_pack_and_dumper: true,
+                ..
+            }
+        );
         let (outcome, _) = run_synthetic_guest(variant, Some(recording.clone()));
 
         assert_eq!(
@@ -906,6 +1098,16 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
             outcome.fb_nonzero_bytes, baseline.fb_nonzero_bytes,
             "variant `{label}` produced different rendered framebuffer occupancy"
         );
+        if expect_dump {
+            assert_eq!(
+                outcome.textures_dumped, 1,
+                "variant `{label}` must decode, hash, and dump the live guest 8×8 texture"
+            );
+            assert!(
+                outcome.dumped_guest_texture_matched,
+                "variant `{label}` dumped PNG must match the exact guest 8×8 RGBA16 texture and hash"
+            );
+        }
         if expect_waits {
             assert_eq!(
                 outcome.waits_observed, 6,

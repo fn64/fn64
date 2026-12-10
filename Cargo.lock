@@ -1131,6 +1131,8 @@ dependencies = [
 name = "fn64-render-wgpu"
 version = "0.0.0"
 dependencies = [
+ "crc32fast",
+ "flate2",
  "fn64-render",
  "fn64-render-ir",
  "fn64-render-reference",
