@@ -13,7 +13,8 @@ use super::mesg::{
 };
 use super::sp_task::{
     extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
-    is_sp_task_yielded,
+    is_sp_task_yielded, sp_task_load_window, SP_TASK_LOAD_MAX_WORDS, SP_TASK_START_GO_MAX_WORDS,
+    SP_TASK_YIELDED_MAX_WORDS, SP_TASK_YIELD_MAX_WORDS,
 };
 use super::thread::{
     is_get_thread_pri, is_set_thread_pri, is_start_thread, is_stop_thread,
@@ -677,38 +678,38 @@ pub fn discover_rsp_task_host_bindings(
         )
         .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
 
-    let load = unique_match(
+    let load = unique_entry_match(
         words,
         va_start,
-        131,
+        SP_TASK_LOAD_MAX_WORDS,
         HostBindingSymbol::OsSpTaskLoad,
-        is_sp_task_load,
+        |body, _| is_sp_task_load(body),
     )?;
-    let load_index = usize::try_from((load - va_start) / 4).expect("load index fits usize");
-    let load_words = &words[load_index..load_index + 131];
+    let load_words =
+        sp_task_load_window(words, va_start, load).expect("resolved load address lies in image");
     let (busy, set_status) =
         extract_sp_task_load_helpers(load_words).expect("load recognizer proved helper calls");
 
-    let start_go = unique_match(
+    let start_go = unique_entry_match(
         words,
         va_start,
-        16,
+        SP_TASK_START_GO_MAX_WORDS,
         HostBindingSymbol::OsSpTaskStartGo,
-        |candidate| is_sp_task_start_go(candidate, busy, set_status),
+        |candidate, _| is_sp_task_start_go(candidate, busy, set_status),
     )?;
-    let task_yield = unique_match(
+    let task_yield = unique_entry_match(
         words,
         va_start,
-        8,
+        SP_TASK_YIELD_MAX_WORDS,
         HostBindingSymbol::OsSpTaskYield,
-        |candidate| is_sp_task_yield(candidate, set_status),
+        |candidate, _| is_sp_task_yield(candidate, set_status),
     )?;
-    let task_yielded = unique_match(
+    let task_yielded = unique_entry_match(
         words,
         va_start,
-        32,
+        SP_TASK_YIELDED_MAX_WORDS,
         HostBindingSymbol::OsSpTaskYielded,
-        is_sp_task_yielded,
+        |body, _| is_sp_task_yielded(body),
     )?;
 
     Ok(vec![

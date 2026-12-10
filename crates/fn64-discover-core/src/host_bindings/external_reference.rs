@@ -10,7 +10,8 @@ use super::probe::{
 };
 use super::sp_task::{
     extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
-    is_sp_task_yielded,
+    is_sp_task_yielded, sp_task_load_window, SP_TASK_LOAD_MAX_WORDS, SP_TASK_START_GO_MAX_WORDS,
+    SP_TASK_YIELDED_MAX_WORDS, SP_TASK_YIELD_MAX_WORDS,
 };
 use super::thread::{is_create_thread, is_get_thread_pri, is_set_thread_pri, is_start_thread};
 use super::timer::is_set_timer;
@@ -137,10 +138,10 @@ fn shape_sanity_at(
         HostBindingSymbol::OsCreateThread => 96,
         HostBindingSymbol::OsSetTimer => 100,
         HostBindingSymbol::OsSiDeviceBusy => 11,
-        HostBindingSymbol::OsSpTaskLoad => 131,
-        HostBindingSymbol::OsSpTaskYielded => 32,
-        HostBindingSymbol::OsSpTaskStartGo => 16,
-        HostBindingSymbol::OsSpTaskYield => 8,
+        HostBindingSymbol::OsSpTaskLoad => SP_TASK_LOAD_MAX_WORDS,
+        HostBindingSymbol::OsSpTaskYielded => SP_TASK_YIELDED_MAX_WORDS,
+        HostBindingSymbol::OsSpTaskStartGo => SP_TASK_START_GO_MAX_WORDS,
+        HostBindingSymbol::OsSpTaskYield => SP_TASK_YIELD_MAX_WORDS,
         // A fallback osRecvMesg reference requires overlay call-chain evidence.
         HostBindingSymbol::OsRecvMesg => 1,
         HostBindingSymbol::OsDriveRomInit
@@ -273,10 +274,10 @@ pub fn discover_wm_block_runtime_host_bindings_with_external_reference(
         (Some(create), Some(epi)) => Some((create, epi)),
         _ => None,
     };
-    let sp_helpers = resolved_of(HostBindingSymbol::OsSpTaskLoad).and_then(|load| {
-        let index = ((load - va_start) / 4) as usize;
-        let load_words = words.get(index..index + 131)?;
-        extract_sp_task_load_helpers(load_words)
+    let sp_helpers = resolved_of(HostBindingSymbol::OsSpTaskLoad).map(|load| {
+        let load_words = sp_task_load_window(words, va_start, load)
+            .expect("resolved load address lies in image");
+        extract_sp_task_load_helpers(load_words).expect("load recognizer proved helper calls")
     });
     let context = DerivedShapeContext {
         overlay_recv,

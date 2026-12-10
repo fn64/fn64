@@ -3,7 +3,8 @@
 //! discovery on a single unresolved role.
 
 use super::core::{
-    unique_match, HostBindingDiscoveryError, HostBindingSymbol, WM_BLOCK_RUNTIME_HOST_SYMBOLS,
+    unique_entry_match, unique_match, HostBindingDiscoveryError, HostBindingSymbol,
+    WM_BLOCK_RUNTIME_HOST_SYMBOLS,
 };
 use super::io::{
     discover_recv_mesg, is_si_device_busy, overlay_recv_call_chains, overlay_recv_targets,
@@ -11,7 +12,8 @@ use super::io::{
 use super::mesg::{is_create_mesg_queue, is_epi_start_dma, is_send_mesg, is_set_event_mesg};
 use super::sp_task::{
     extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
-    is_sp_task_yielded,
+    is_sp_task_yielded, sp_task_load_window, SP_TASK_LOAD_MAX_WORDS, SP_TASK_START_GO_MAX_WORDS,
+    SP_TASK_YIELDED_MAX_WORDS, SP_TASK_YIELD_MAX_WORDS,
 };
 use super::thread::{
     is_get_thread_pri, is_set_thread_pri, is_start_thread, unique_create_thread_match,
@@ -131,21 +133,41 @@ pub fn probe_wm_block_runtime_host_bindings(
 
     // The RSP task group. Load and Yielded stand alone; StartGo and Yield are
     // matched against helper addresses that only exist once Load resolves.
-    let load = unique(131, Symbol::OsSpTaskLoad, &is_sp_task_load);
-    let task_yielded = unique(32, Symbol::OsSpTaskYielded, &is_sp_task_yielded);
+    let load = Outcome::from_unique(unique_entry_match(
+        words,
+        va_start,
+        SP_TASK_LOAD_MAX_WORDS,
+        Symbol::OsSpTaskLoad,
+        |body, _| is_sp_task_load(body),
+    ));
+    let task_yielded = Outcome::from_unique(unique_entry_match(
+        words,
+        va_start,
+        SP_TASK_YIELDED_MAX_WORDS,
+        Symbol::OsSpTaskYielded,
+        |body, _| is_sp_task_yielded(body),
+    ));
     let (start_go, task_yield) = match &load {
         Outcome::Resolved { vram } => {
-            let index = ((vram - va_start) / 4) as usize;
-            let load_words = &words[index..index + 131];
+            let load_words = sp_task_load_window(words, va_start, *vram)
+                .expect("resolved load address lies in image");
             let (busy, set_status) = extract_sp_task_load_helpers(load_words)
                 .expect("load recognizer proved helper calls");
             (
-                unique(16, Symbol::OsSpTaskStartGo, &|candidate: &[u32]| {
-                    is_sp_task_start_go(candidate, busy, set_status)
-                }),
-                unique(8, Symbol::OsSpTaskYield, &|candidate: &[u32]| {
-                    is_sp_task_yield(candidate, set_status)
-                }),
+                Outcome::from_unique(unique_entry_match(
+                    words,
+                    va_start,
+                    SP_TASK_START_GO_MAX_WORDS,
+                    Symbol::OsSpTaskStartGo,
+                    |candidate, _| is_sp_task_start_go(candidate, busy, set_status),
+                )),
+                Outcome::from_unique(unique_entry_match(
+                    words,
+                    va_start,
+                    SP_TASK_YIELD_MAX_WORDS,
+                    Symbol::OsSpTaskYield,
+                    |candidate, _| is_sp_task_yield(candidate, set_status),
+                )),
             )
         }
         _ => (

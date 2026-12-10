@@ -72,25 +72,28 @@ pub(super) fn is_set_timer(words: &[u32]) -> bool {
     // Every value observed written to each `OSTimer` word, across all paths.
     let mut fields: BTreeMap<i16, BTreeSet<V>> = BTreeMap::new();
     let mut saw_return = false;
-    let mut frame_restored = false;
+    let mut frame_restored_at: Option<usize> = None;
     let mut post_init_call = false;
 
     let mut index = 1;
     while index < words.len() {
         let word = words[index];
         if is_jr_ra(word) {
-            saw_return = frame_restored
+            // Require a pre-return frame restore within 2 words of `jr $ra` so
+            // a corrupted return cannot bleed across a following leaf function
+            // (a 1-2 word leaf stub immediately after the restore still fits).
+            saw_return = frame_restored_at.is_some_and(|at| index - at <= 2)
                 || words
                     .get(index + 1)
                     .is_some_and(|&slot| is_addiu(slot, 29, 29, imm(words[0]).wrapping_neg()));
             break;
         }
         if is_addiu(word, 29, 29, imm(words[0]).wrapping_neg()) {
-            frame_restored = true;
+            frame_restored_at = Some(index);
             index += 1;
             continue;
         }
-        if frame_restored && rs(word) == 29 && matches!(op(word), 0x23 | 0x2b) {
+        if frame_restored_at.is_some() && rs(word) == 29 && matches!(op(word), 0x23 | 0x2b) {
             return false;
         }
         if jal_field(word).is_some() {

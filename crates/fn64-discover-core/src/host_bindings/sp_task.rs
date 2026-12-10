@@ -6,12 +6,34 @@ use super::core::{
 };
 use std::collections::BTreeMap;
 
+pub(super) const SP_TASK_LOAD_MAX_WORDS: usize = 131;
+pub(super) const SP_TASK_START_GO_MAX_WORDS: usize = 16;
+pub(super) const SP_TASK_YIELD_MAX_WORDS: usize = 8;
+pub(super) const SP_TASK_YIELDED_MAX_WORDS: usize = 32;
+
+pub(super) fn sp_task_load_window(words: &[u32], va_start: u32, vram: u32) -> Option<&[u32]> {
+    let byte_offset = vram.checked_sub(va_start)?;
+    if !byte_offset.is_multiple_of(4) {
+        return None;
+    }
+    let index = usize::try_from(byte_offset / 4).ok()?;
+    if index >= words.len() {
+        return None;
+    }
+    Some(
+        &words[index
+            ..index
+                .saturating_add(SP_TASK_LOAD_MAX_WORDS)
+                .min(words.len())],
+    )
+}
+
 pub(super) fn is_sp_task_load(words: &[u32]) -> bool {
     sp_task_load_helpers(words).is_some() || is_sp_task_load_register_resident(words)
 }
 
 fn is_sp_task_load_register_resident(words: &[u32]) -> bool {
-    words.len() >= 131
+    words.len() >= SP_TASK_LOAD_MAX_WORDS
         && is_addiu(words[0], 29, 29, imm(words[0]))
         && imm(words[0]) < 0
         && is_move_addu(words[2], 16, 4)

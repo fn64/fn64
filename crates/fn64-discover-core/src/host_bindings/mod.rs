@@ -91,7 +91,7 @@ use mesg::{
     DEFAULT_PI_SHAPE_LIMITS,
 };
 #[cfg(test)]
-use sp_task::is_sp_task_load;
+use sp_task::{extract_sp_task_load_helpers, is_sp_task_load};
 #[cfg(test)]
 use std::collections::BTreeMap;
 

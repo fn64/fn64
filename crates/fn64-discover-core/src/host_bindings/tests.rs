@@ -645,35 +645,8 @@
     #[test]
     fn early_sp_task_load_resolves_load_start_go_and_yield() {
         let load = early_sp_task_load();
-        let start_go = [
-            0x27bd_ffe8,
-            0xafbf_0014,
-            jal(EARLY_SP_BASE, EARLY_SP_BUSY),
-            0xafa4_0018,
-            0x1040_0005, // beqz v0, start
-            0,
-            jal(EARLY_SP_BASE, EARLY_SP_BUSY),
-            0,
-            0x1440_fffd, // bnez v0, poll
-            0,
-            jal(EARLY_SP_BASE, EARLY_SP_STATUS),
-            0x2404_0125,
-            0x8fbf_0014,
-            0x03e0_0008,
-            0x27bd_0018,
-        ];
-        let task_yield = [
-            0x27bd_ffe8,
-            0xafbf_0014,
-            jal(EARLY_SP_BASE, EARLY_SP_STATUS),
-            0x2404_0400,
-            0x8fbf_0014,
-            0x03e0_0008,
-            0x27bd_0018,
-        ];
-        // The probe scans full windows, including the words after each return.
-        let mut words = [load.as_slice(), &start_go, &task_yield].concat();
-        words.resize(131, 0);
+        let (start_go, task_yield, _) = early_sp_siblings();
+        let words = [load.as_slice(), &start_go, &task_yield].concat();
         let start_go_vram = EARLY_SP_BASE + load.len() as u32 * 4;
         let yield_vram = start_go_vram + start_go.len() as u32 * 4;
         let outcomes = probe_wm_block_runtime_host_bindings(&words, EARLY_SP_BASE);
@@ -725,6 +698,461 @@
         without_busy[65] = 0;
         without_busy[69] = 0;
         assert!(!is_sp_task_load(&without_busy), "matched without busy poll");
+    }
+
+    fn later_sp_task_load() -> [u32; 104] {
+        let call = |target| jal(EARLY_SP_BASE, target);
+        let mut words = [0; 104];
+        // Synthetic o32 encoding of the later spilled `osSpTaskLoad` from the
+        // public Functions Reference (`osSpTaskLoad`, `OSTask`) and
+        // `docs/DESIGN.md`: adds the `OS_TASK_LOADABLE` (`0x4`) branch inside
+        // the yielded path and `== -1` retry loops around `__osSpSetPc` and
+        // both `__osSpRawStartDma` calls.
+        words[..37].copy_from_slice(&[
+            0x27bd_ffe0,       // addiu sp, sp, -0x20
+            0xafbf_0018,       // sw ra, 0x18(sp)
+            0xafa4_0020,       // sw a0, 0x20(sp)
+            call(0x8000_1800), // prepare physical task
+            0x8fa4_0020,       // lw a0, 0x20(sp)
+            0xafa2_001c,       // sw v0, 0x1c(sp)
+            0x8faa_0020,       // lw t2, 0x20(sp)
+            0x8d4b_0004,       // lw t3, 4(t2)
+            0x316c_0001,       // andi t4, t3, OS_TASK_YIELDED
+            0x1180_0016,       // beqz t4, writeback
+            0,
+            0x8fad_001c,       // lw t5, 0x1c(sp)
+            0x8dae_0038,       // lw t6, 0x38(t5)
+            0x8daf_003c,       // lw t7, 0x3c(t5)
+            0xadae_0018,       // sw t6, 0x18(t5)
+            0xadaf_001c,       // sw t7, 0x1c(t5)
+            0,
+            0,
+            0x8faa_0020,       // clear_yielded: lw t2, 0x20(sp)
+            0x8d4b_0004,       // lw t3, 4(t2)
+            0x2401_fffe,       // addiu at, zero, -2
+            0x0161_6024,       // and t4, t3, at
+            0xad4c_0004,       // sw t4, 4(t2)
+            0x8faa_0020,       // lw t2, 0x20(sp)
+            0x8d4b_0004,       // lw t3, 4(t2)
+            0x316c_0004,       // andi t4, t3, OS_TASK_LOADABLE
+            0x1180_0005,       // beqz t4, writeback
+            0,
+            0x8fad_001c,       // lw t5, 0x1c(sp)
+            0x8dae_0038,       // lw t6, 0x38(t5)
+            0x25ce_0bf8,       // addiu t6, t6, 0x0bf8
+            0xadae_0010,       // sw t6, 0x10(t5)
+            0x8fa4_001c,       // writeback: lw a0, 0x1c(sp)
+            call(0x8000_1804), // write back task header
+            0x2405_0040,       // addiu a1, zero, 0x40
+            call(EARLY_SP_STATUS),
+            0x2404_2b00,       // addiu a0, zero, 0x2b00
+        ]);
+        words[58..91].copy_from_slice(&[
+            0x3c04_0400,       // retry_pc: lui a0, 0x0400
+            call(0x8000_1808), // set SP PC
+            0x3484_1000,       // ori a0, a0, 0x1000
+            0x2401_ffff,       // addiu at, zero, -1
+            0x1041_fffb,       // beq v0, at, retry_pc
+            0,
+            0x2404_0001,       // retry_header: addiu a0, zero, 1
+            0x3c05_0400,       // lui a1, 0x0400
+            0x34a5_0fc0,       // ori a1, a1, 0x0fc0
+            0x8fa6_001c,       // lw a2, 0x1c(sp)
+            call(EARLY_SP_DMA),
+            0x2407_0040,       // addiu a3, zero, 0x40
+            0x2401_ffff,       // addiu at, zero, -1
+            0x1041_fff8,       // beq v0, at, retry_header
+            0,
+            call(EARLY_SP_BUSY),
+            0,
+            0x1040_0005,       // beqz v0, retry_boot
+            0,
+            call(EARLY_SP_BUSY), // poll_busy
+            0,
+            0x1440_fffd,       // bnez v0, poll_busy
+            0,
+            0x8fad_001c,       // retry_boot: lw t5, 0x1c(sp)
+            0x2404_0001,       // addiu a0, zero, 1
+            0x3c05_0400,       // lui a1, 0x0400
+            0x34a5_1000,       // ori a1, a1, 0x1000
+            0x8da6_0008,       // lw a2, 8(t5)
+            call(EARLY_SP_DMA),
+            0x8da7_000c,       // lw a3, 12(t5)
+            0x2401_ffff,       // addiu at, zero, -1
+            0x1041_fff7,       // beq v0, at, retry_boot
+            0,
+        ]);
+        words[101..].copy_from_slice(&[0x8fbf_0018, 0x03e0_0008, 0x27bd_0020]);
+        words
+    }
+
+    fn early_sp_siblings() -> ([u32; 15], [u32; 7], [u32; 19]) {
+        let start_go = [
+            0x27bd_ffe8,
+            0xafbf_0014,
+            jal(EARLY_SP_BASE, EARLY_SP_BUSY),
+            0xafa4_0018,
+            0x1040_0005, // beqz v0, start
+            0,
+            jal(EARLY_SP_BASE, EARLY_SP_BUSY),
+            0,
+            0x1440_fffd, // bnez v0, poll
+            0,
+            jal(EARLY_SP_BASE, EARLY_SP_STATUS),
+            0x2404_0125,
+            0x8fbf_0014,
+            0x03e0_0008,
+            0x27bd_0018,
+        ];
+        let task_yield = [
+            0x27bd_ffe8,
+            0xafbf_0014,
+            jal(EARLY_SP_BASE, EARLY_SP_STATUS),
+            0x2404_0400,
+            0x8fbf_0014,
+            0x03e0_0008,
+            0x27bd_0018,
+        ];
+        let task_yielded = [
+            0x27bd_ffe8,
+            0xafb0_0010,
+            0xafbf_0014,
+            jal(EARLY_SP_BASE, 0x8000_1850),
+            0x0080_8021,
+            0x0002_2202,
+            0x3042_0080,
+            0x1040_0006,
+            0x3084_0001,
+            0x8e02_0004,
+            0x2403_fffd,
+            0x0044_1025,
+            0x0043_1024,
+            0xae02_0004,
+            0x0080_1021,
+            0x8fbf_0014,
+            0x8fb0_0010,
+            0x03e0_0008,
+            0x27bd_0018,
+        ];
+        (start_go, task_yield, task_yielded)
+    }
+
+    #[test]
+    fn later_sp_task_load_resolves_load_start_go_yield_and_yielded() {
+        let load = later_sp_task_load();
+        let (start_go, task_yield, task_yielded) = early_sp_siblings();
+        let expected_helpers = (
+            jal_field(jal(EARLY_SP_BASE, EARLY_SP_BUSY)).unwrap(),
+            jal_field(jal(EARLY_SP_BASE, EARLY_SP_STATUS)).unwrap(),
+        );
+        assert!(is_sp_task_load(&load));
+        assert_eq!(extract_sp_task_load_helpers(&load), Some(expected_helpers));
+
+        let mut swapped = load;
+        swapped.swap(66, 69);
+        swapped.swap(84, 87);
+        assert!(is_sp_task_load(&swapped));
+        assert_eq!(
+            extract_sp_task_load_helpers(&swapped),
+            Some(expected_helpers)
+        );
+
+        let words = [
+            load.as_slice(),
+            &start_go,
+            &task_yield,
+            &task_yielded,
+        ]
+        .concat();
+        let start_go_vram = EARLY_SP_BASE + load.len() as u32 * 4;
+        let yield_vram = start_go_vram + start_go.len() as u32 * 4;
+        let yielded_vram = yield_vram + task_yield.len() as u32 * 4;
+        let expected = vec![
+            HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskLoad,
+                vram: EARLY_SP_BASE,
+            },
+            HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskStartGo,
+                vram: start_go_vram,
+            },
+            HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskYield,
+                vram: yield_vram,
+            },
+            HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskYielded,
+                vram: yielded_vram,
+            },
+        ];
+        assert_eq!(
+            discover_rsp_task_host_bindings(&words, EARLY_SP_BASE).unwrap(),
+            expected
+        );
+        let outcomes = probe_wm_block_runtime_host_bindings(&words, EARLY_SP_BASE);
+        for binding in &expected {
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .find(|(candidate, _)| *candidate == binding.symbol),
+                Some(&(
+                    binding.symbol,
+                    HostBindingProbeOutcome::Resolved { vram: binding.vram }
+                )),
+                "{:?}",
+                binding.symbol
+            );
+        }
+    }
+
+    #[test]
+    fn later_sp_task_load_rejects_missing_semantic_steps() {
+        let load = later_sp_task_load();
+        assert!(is_sp_task_load(&load));
+        for (step, index, instruction) in [
+            ("yielded flag test", 8, 0),
+            ("yielded flag clear", 21, 0),
+            ("yielded flag store", 22, 0),
+            ("status command", 36, 0x2404_2b01),
+            ("header DMA destination", 66, 0x34a5_0fc8),
+            ("header DMA size", 69, 0x2407_0048),
+            ("boot DMA destination", 84, 0x34a5_1008),
+            ("missing boot DMA address low half", 84, 0),
+            ("DMA helper identity", 86, jal(EARLY_SP_BASE, 0x8000_1824)),
+            ("boot DMA size in the call delay slot", 87, 0x8da7_0010),
+            ("return", 102, 0),
+        ] {
+            let mut broken = load;
+            broken[index] = instruction;
+            assert!(!is_sp_task_load(&broken), "matched without {step}");
+        }
+
+        // Removing the busy poll leaves only the `== -1` retry loops around
+        // set-PC and both DMAs; none of them may spoof the busy helper.
+        let mut without_busy = load;
+        without_busy[75] = 0;
+        without_busy[79] = 0;
+        assert!(!is_sp_task_load(&without_busy), "matched without busy poll");
+    }
+
+    #[test]
+    fn sp_task_load_resolves_in_final_130_words_of_image() {
+        let early = early_sp_task_load();
+        let later = later_sp_task_load();
+        let (start_go, task_yield, task_yielded) = early_sp_siblings();
+
+        // 1. Exact 87-word image with zero trailing padding: probe resolves
+        //    OsSpTaskLoad and extracts helpers without panicking on a <131 tail.
+        let solo_outcomes = probe_wm_block_runtime_host_bindings(&early, EARLY_SP_BASE);
+        assert_eq!(
+            solo_outcomes
+                .iter()
+                .find(|(symbol, _)| *symbol == HostBindingSymbol::OsSpTaskLoad),
+            Some(&(
+                HostBindingSymbol::OsSpTaskLoad,
+                HostBindingProbeOutcome::Resolved {
+                    vram: EARLY_SP_BASE,
+                }
+            ))
+        );
+        for derived in [
+            HostBindingSymbol::OsSpTaskStartGo,
+            HostBindingSymbol::OsSpTaskYield,
+        ] {
+            assert_eq!(
+                solo_outcomes
+                    .iter()
+                    .find(|(symbol, _)| *symbol == derived),
+                Some(&(derived, HostBindingProbeOutcome::Absent)),
+                "{derived:?} should be evaluated (Absent), not NotReached"
+            );
+        }
+
+        // 2. Siblings precede an 87-word tail-aligned early osSpTaskLoad (the
+        //    load sits strictly within the final 87 words, < 131 from end).
+        let tail_early = [
+            start_go.as_slice(),
+            &task_yield,
+            &task_yielded,
+            &early,
+        ]
+        .concat();
+        let yield_vram = EARLY_SP_BASE + start_go.len() as u32 * 4;
+        let yielded_vram = yield_vram + task_yield.len() as u32 * 4;
+        let load_vram = yielded_vram + task_yielded.len() as u32 * 4;
+        let expected_tail_early = vec![
+            HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskLoad,
+                vram: load_vram,
+            },
+            HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskStartGo,
+                vram: EARLY_SP_BASE,
+            },
+            HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskYield,
+                vram: yield_vram,
+            },
+            HostBinding {
+                symbol: HostBindingSymbol::OsSpTaskYielded,
+                vram: yielded_vram,
+            },
+        ];
+        assert_eq!(
+            discover_rsp_task_host_bindings(&tail_early, EARLY_SP_BASE).unwrap(),
+            expected_tail_early
+        );
+        let probe_tail_early = probe_wm_block_runtime_host_bindings(&tail_early, EARLY_SP_BASE);
+        for binding in &expected_tail_early {
+            assert_eq!(
+                probe_tail_early
+                    .iter()
+                    .find(|(symbol, _)| *symbol == binding.symbol),
+                Some(&(
+                    binding.symbol,
+                    HostBindingProbeOutcome::Resolved { vram: binding.vram }
+                )),
+                "tail early probe {:?}",
+                binding.symbol
+            );
+        }
+
+        // 3. Tight 109-word image with zero trailing padding: early load at 0,
+        //    start_go in the middle, and 7-word task_yield at the very tail.
+        let tight = [early.as_slice(), &start_go, &task_yield].concat();
+        assert_eq!(tight.len(), 109);
+        let tight_start_vram = EARLY_SP_BASE + early.len() as u32 * 4;
+        let tight_yield_vram = tight_start_vram + start_go.len() as u32 * 4;
+        let tight_outcomes = probe_wm_block_runtime_host_bindings(&tight, EARLY_SP_BASE);
+        for (symbol, vram) in [
+            (HostBindingSymbol::OsSpTaskLoad, EARLY_SP_BASE),
+            (HostBindingSymbol::OsSpTaskStartGo, tight_start_vram),
+            (HostBindingSymbol::OsSpTaskYield, tight_yield_vram),
+        ] {
+            assert_eq!(
+                tight_outcomes
+                    .iter()
+                    .find(|(candidate, _)| *candidate == symbol),
+                Some(&(symbol, HostBindingProbeOutcome::Resolved { vram })),
+                "tight 109-word probe {symbol:?}"
+            );
+        }
+
+        // 4. Tail-aligned 104-word later-build spilled osSpTaskLoad (< 131 from end).
+        let tail_later = [
+            start_go.as_slice(),
+            &task_yield,
+            &task_yielded,
+            &later,
+        ]
+        .concat();
+        assert_eq!(
+            discover_rsp_task_host_bindings(&tail_later, EARLY_SP_BASE).unwrap(),
+            expected_tail_early
+        );
+
+        // 5. External-reference helper extraction also succeeds when osSpTaskLoad
+        //    lies within the final 130 words (duplicated start_go forces the
+        //    validated-external path to use `context.sp_helpers`).
+        let mut ext_image = [start_go.as_slice(), &[0; 4], &start_go, &early].concat();
+        let ext_load_vram = EARLY_SP_BASE + (start_go.len() * 2 + 4) as u32 * 4;
+        let ext_load_index = ((ext_load_vram - EARLY_SP_BASE) / 4) as usize;
+        assert!(ext_image.len() - ext_load_index < 131);
+        let external = ExternalSymbolTable::new("test/tail-load")
+            .with(HostBindingSymbol::OsSpTaskStartGo, EARLY_SP_BASE);
+        let resolved = discover_wm_block_runtime_host_bindings_with_external_reference(
+            &ext_image,
+            EARLY_SP_BASE,
+            &external,
+        )
+        .unwrap();
+        assert!(resolved.contains(&ResolvedHostBinding {
+            symbol: HostBindingSymbol::OsSpTaskLoad,
+            vram: ext_load_vram,
+            provenance: ResolutionProvenance::ByRecognizer,
+        }));
+        assert!(resolved.contains(&ResolvedHostBinding {
+            symbol: HostBindingSymbol::OsSpTaskStartGo,
+            vram: EARLY_SP_BASE,
+            provenance: ResolutionProvenance::ExternalReferenceValidated {
+                source: "test/tail-load".to_string(),
+            },
+        }));
+
+        // 6. A truncated tail missing `jr $ra` is still rejected.
+        ext_image.truncate(ext_image.len() - 2);
+        let truncated_outcomes =
+            probe_wm_block_runtime_host_bindings(&ext_image, EARLY_SP_BASE);
+        assert_eq!(
+            truncated_outcomes
+                .iter()
+                .find(|(symbol, _)| *symbol == HostBindingSymbol::OsSpTaskLoad),
+            Some(&(
+                HostBindingSymbol::OsSpTaskLoad,
+                HostBindingProbeOutcome::Absent
+            ))
+        );
+    }
+
+    #[test]
+    fn set_timer_does_not_bleed_into_following_leaf_return() {
+        let base = 0x8000_2000;
+        let mut words = vec![0u32; 100];
+        words[0] = 0x27bd_ffe0; // addiu sp, sp, -32
+        words[1] = 0x8fa2_0030; // lw v0, 48(sp) (countdown hi)
+        words[2] = 0x8fa3_0034; // lw v1, 52(sp) (countdown lo)
+        words[4] = 0x0080_8021; // move s0, a0
+        words[8] = 0xae00_0000; // sw zero, 0(s0)
+        words[9] = 0xae00_0004; // sw zero, 4(s0)
+        words[10] = 0xae06_0010; // sw a2, 16(s0)
+        words[11] = 0xae07_0014; // sw a3, 20(s0)
+        words[12] = 0xae02_0008; // sw v0, 8(s0)
+        words[13] = 0xae03_000c; // sw v1, 12(s0)
+        words[14] = 0x8fa4_0038; // lw a0, 56(sp) (queue)
+        words[15] = 0x8fa5_003c; // lw a1, 60(sp) (mesg)
+        words[17] = 0xae04_0018; // sw a0, 24(s0)
+        words[20] = 0xae02_0010; // sw v0, 16(s0) (one-shot reload)
+        words[21] = 0xae03_0014; // sw v1, 20(s0)
+        words[24] = 0xae05_001c; // sw a1, 28(s0)
+        words[58] = jal(base + 58 * 4, base + 0x1000);
+        words[59] = 0x0200_2021; // move a0, s0
+        words[73] = 0x03e0_0008; // jr ra
+        words[74] = 0x27bd_0020; // addiu sp, sp, 32
+        // Following leaf function with no stack references and its own `jr ra`.
+        words[95] = 0x03e0_0008;
+
+        assert_eq!(
+            discover_timer_host_bindings(&words, base).unwrap(),
+            vec![HostBinding {
+                symbol: HostBindingSymbol::OsSetTimer,
+                vram: base,
+            }]
+        );
+
+        // Pre-return frame restore with an intervening return-value move also matches.
+        let mut pre_return = words.clone();
+        pre_return[72] = 0x27bd_0020; // addiu sp, sp, 32
+        pre_return[73] = 0x0000_1025; // move v0, zero
+        pre_return[74] = 0x03e0_0008; // jr ra
+        assert_eq!(
+            discover_timer_host_bindings(&pre_return, base).unwrap(),
+            vec![HostBinding {
+                symbol: HostBindingSymbol::OsSetTimer,
+                vram: base,
+            }]
+        );
+
+        // Corrupting `jr ra` leaves the frame restore orphaned 21 words before
+        // the next leaf function's `jr ra`, which must be rejected.
+        let mut broken = words;
+        broken[73] ^= 1;
+        assert!(matches!(
+            discover_timer_host_bindings(&broken, base),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                symbol: HostBindingSymbol::OsSetTimer,
+                candidates,
+            }) if candidates.is_empty()
+        ));
     }
 
     fn create_thread_fixture(pc: u32) -> [u32; 42] {
@@ -1307,16 +1735,22 @@
                 }) if candidates.is_empty()
             ));
         }
-        for offset in [2usize, 4, 6, 7] {
+        // Word 4 is `bne v0, zero, -3`; flipping bit 0 only shifts the branch
+        // displacement while keeping the v0/zero comparison valid. Flip bit 16
+        // (`rt`: zero -> at) to break the busy-poll check.
+        for (offset, mask) in [(2usize, 1u32), (4, 1 << 16), (6, 1), (7, 1)] {
             let mut broken = words.clone();
-            broken[start_index + offset] ^= 1;
-            assert!(matches!(
-                discover_rsp_task_host_bindings(&broken, base),
-                Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
-                    symbol: HostBindingSymbol::OsSpTaskStartGo,
-                    candidates,
-                }) if candidates.is_empty()
-            ));
+            broken[start_index + offset] ^= mask;
+            assert!(
+                matches!(
+                    discover_rsp_task_host_bindings(&broken, base),
+                    Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                        symbol: HostBindingSymbol::OsSpTaskStartGo,
+                        candidates,
+                    }) if candidates.is_empty()
+                ),
+                "mutated osSpTaskStartGo invariant at word {offset}"
+            );
         }
 
         let mut duplicate_load = words.clone();
@@ -1352,13 +1786,16 @@
         ] {
             let mut broken = words.clone();
             broken[timer_index + offset] ^= 1;
-            assert!(matches!(
-                discover_timer_host_bindings(&broken, base),
-                Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
-                    symbol: HostBindingSymbol::OsSetTimer,
-                    candidates,
-                }) if candidates.is_empty()
-            ));
+            assert!(
+                matches!(
+                    discover_timer_host_bindings(&broken, base),
+                    Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                        symbol: HostBindingSymbol::OsSetTimer,
+                        candidates,
+                    }) if candidates.is_empty()
+                ),
+                "mutated osSetTimer invariant at word {offset}"
+            );
         }
         let mut duplicate_timer = words.clone();
         duplicate_timer.extend_from_slice(&words[timer_index..timer_index + 100]);
