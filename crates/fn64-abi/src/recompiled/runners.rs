@@ -2084,7 +2084,13 @@ pub(super) fn abi_host_shim_callable(shim: AbiHostShimV1) -> RecompFunc {
         AbiHostShimV1::OsEPiWriteIo => os_epi_write_io,
         AbiHostShimV1::OsEPiReadIo => os_epi_read_io,
         AbiHostShimV1::OsFlashInit => os_flash_init,
+        AbiHostShimV1::OsFlashReadId => os_flash_read_id,
+        AbiHostShimV1::OsFlashReadStatus => os_flash_read_status,
+        AbiHostShimV1::OsFlashClearStatus => os_flash_clear_status,
+        AbiHostShimV1::OsFlashAllErase => os_flash_all_erase,
         AbiHostShimV1::OsFlashSectorErase => os_flash_sector_erase,
+        AbiHostShimV1::OsFlashWriteBuffer => os_flash_write_buffer,
+        AbiHostShimV1::OsFlashWriteArray => os_flash_write_array,
         AbiHostShimV1::OsFlashReadArray => os_flash_read_array,
     }
 }
@@ -2114,12 +2120,29 @@ pub(super) fn abi_host_shim_writer_effects(shim: AbiHostShimV1) -> Vec<WriterCha
         | AbiHostShimV1::OsEPiWriteIo
         | AbiHostShimV1::OsEPiReadIo
         // The FlashRAM API commits to the same PI-backed save store, and
-        // `osFlashReadArray` additionally writes the caller's guest buffer.
+        // `osFlashInit`/`osFlashReadId`/`osFlashReadArray` additionally write
+        // caller-supplied or handle guest memory without advancing virtual time.
         | AbiHostShimV1::OsFlashInit
-        | AbiHostShimV1::OsFlashSectorErase
+        | AbiHostShimV1::OsFlashReadId
+        | AbiHostShimV1::OsFlashClearStatus
+        | AbiHostShimV1::OsFlashWriteBuffer
         | AbiHostShimV1::OsFlashReadArray => {
             vec![WriterChannel::PiDma, WriterChannel::HostAbi]
         }
+        // FlashRAM shims that advance virtual time (`run_flash_operation` /
+        // `poll_flash_status`) can synchronously step HLE render tasks and
+        // commit matured PI/SI/SP device-fabric completions while polling.
+        AbiHostShimV1::OsFlashReadStatus
+        | AbiHostShimV1::OsFlashAllErase
+        | AbiHostShimV1::OsFlashSectorErase
+        | AbiHostShimV1::OsFlashWriteArray => vec![
+            WriterChannel::PiDma,
+            WriterChannel::SiDma,
+            WriterChannel::SpDma,
+            WriterChannel::RspExecutionOrHleWriteback,
+            WriterChannel::RdpRenderer,
+            WriterChannel::HostAbi,
+        ],
         AbiHostShimV1::OsRecvMesg
         | AbiHostShimV1::OsSendMesg
         | AbiHostShimV1::OsStartThread

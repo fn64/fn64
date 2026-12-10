@@ -19,10 +19,11 @@
 use fn64_discover::banks::{discover_boot_bank, BootBankDiscovery, BOOT_BANK};
 use fn64_discover::facts::{Fact, FactDb};
 use fn64_discover::host_bindings::{
-    discover_pi_start_dma_host_binding, discover_stop_thread_host_binding,
+    discover_flash_host_bindings, discover_pi_start_dma_host_binding,
+    discover_programmed_io_host_bindings, discover_stop_thread_host_binding,
     probe_wm_block_runtime_host_bindings, HostBinding, HostBindingDiscoveryError,
-    HostBindingProbeOutcome, HostBindingSymbol, LEGACY_PI_HOST_SYMBOLS,
-    WM_BLOCK_RUNTIME_HOST_SYMBOLS,
+    HostBindingProbeOutcome, HostBindingSymbol, FLASH_HOST_SYMBOLS, LEGACY_PI_HOST_SYMBOLS,
+    PROGRAMMED_IO_HOST_SYMBOLS, WM_BLOCK_RUNTIME_HOST_SYMBOLS,
 };
 
 /// The nine roles the earlier published matrix scored, kept as a named subset
@@ -62,7 +63,13 @@ fn symbol_name(symbol: HostBindingSymbol) -> &'static str {
         HostBindingSymbol::OsEPiWriteIo => "osEPiWriteIo",
         HostBindingSymbol::OsEPiReadIo => "osEPiReadIo",
         HostBindingSymbol::OsFlashInit => "osFlashInit",
+        HostBindingSymbol::OsFlashReadId => "osFlashReadId",
+        HostBindingSymbol::OsFlashReadStatus => "osFlashReadStatus",
+        HostBindingSymbol::OsFlashClearStatus => "osFlashClearStatus",
+        HostBindingSymbol::OsFlashAllErase => "osFlashAllErase",
         HostBindingSymbol::OsFlashSectorErase => "osFlashSectorErase",
+        HostBindingSymbol::OsFlashWriteBuffer => "osFlashWriteBuffer",
+        HostBindingSymbol::OsFlashWriteArray => "osFlashWriteArray",
         HostBindingSymbol::OsFlashReadArray => "osFlashReadArray",
     }
 }
@@ -84,7 +91,27 @@ struct ProbedRom {
     va_start: u32,
     pi: HostBindingProbeOutcome,
     stop_thread: HostBindingProbeOutcome,
+    programmed_io: Vec<(HostBindingSymbol, HostBindingProbeOutcome)>,
+    flash: Vec<(HostBindingSymbol, HostBindingProbeOutcome)>,
     outcomes: Vec<(HostBindingSymbol, HostBindingProbeOutcome)>,
+}
+
+fn binding_outcomes(
+    symbols: &[HostBindingSymbol],
+    bindings: &[HostBinding],
+) -> Vec<(HostBindingSymbol, HostBindingProbeOutcome)> {
+    symbols
+        .iter()
+        .map(|&symbol| {
+            let outcome = bindings
+                .iter()
+                .find(|binding| binding.symbol == symbol)
+                .map_or(HostBindingProbeOutcome::Absent, |binding| {
+                    HostBindingProbeOutcome::Resolved { vram: binding.vram }
+                });
+            (symbol, outcome)
+        })
+        .collect()
 }
 
 fn optional_outcome(
@@ -147,11 +174,15 @@ fn main() {
             .map(|word| u32::from_be_bytes(word.try_into().expect("four bytes")))
             .collect::<Vec<_>>();
         let outcomes = probe_wm_block_runtime_host_bindings(&words, va_start);
+        let pio_bindings = discover_programmed_io_host_bindings(&words, va_start);
+        let flash_bindings = discover_flash_host_bindings(&words, va_start, &pio_bindings);
         probed.push(ProbedRom {
             label,
             va_start,
             pi: optional_outcome(discover_pi_start_dma_host_binding(&words, va_start)),
             stop_thread: optional_outcome(discover_stop_thread_host_binding(&words, va_start)),
+            programmed_io: binding_outcomes(&PROGRAMMED_IO_HOST_SYMBOLS, &pio_bindings),
+            flash: binding_outcomes(&FLASH_HOST_SYMBOLS, &flash_bindings),
             outcomes,
         });
     }
@@ -172,6 +203,20 @@ fn main() {
         ] {
             println!("  {:<18} {} (optional)", symbol_name(symbol), cell(outcome));
         }
+        for (symbol, outcome) in rom.programmed_io.iter().chain(&rom.flash) {
+            println!("  {:<18} {} (optional)", symbol_name(*symbol), cell(outcome));
+        }
+        let flash_resolved = rom.flash.iter().filter(|(_, o)| o.is_resolved()).count();
+        let total_optional_resolved = [(&rom.pi), (&rom.stop_thread)]
+            .into_iter()
+            .filter(|o| o.is_resolved())
+            .count()
+            + rom
+                .programmed_io
+                .iter()
+                .chain(&rom.flash)
+                .filter(|(_, o)| o.is_resolved())
+                .count();
         let all = WM_BLOCK_RUNTIME_HOST_SYMBOLS.len();
         let evaluated = rom
             .outcomes
@@ -193,8 +238,12 @@ fn main() {
         println!(
             "  -> resolved {resolved}/{all} of all roles; \
              {resolved}/{evaluated} of roles actually evaluated; \
-             {legacy_resolved}/{} on the legacy nine",
-            LEGACY_NINE.len()
+             {legacy_resolved}/{} on the legacy nine; \
+             {flash_resolved}/{} FlashRAM; \
+             {} total bound (incl. optional)",
+            LEGACY_NINE.len(),
+            FLASH_HOST_SYMBOLS.len(),
+            resolved + total_optional_resolved,
         );
         println!(
             "     (not-reached: {} -- never evaluated, NOT counted as absent)",
@@ -216,6 +265,8 @@ fn main() {
         .into_iter()
         .chain(LEGACY_PI_HOST_SYMBOLS)
         .chain([HostBindingSymbol::OsStopThread])
+        .chain(PROGRAMMED_IO_HOST_SYMBOLS)
+        .chain(FLASH_HOST_SYMBOLS)
     {
         print!("{:<18}", symbol_name(symbol));
         for rom in &probed {
@@ -227,6 +278,8 @@ fn main() {
                     (HostBindingSymbol::OsPiStartDma, &rom.pi),
                     (HostBindingSymbol::OsStopThread, &rom.stop_thread),
                 ])
+                .chain(rom.programmed_io.iter().map(|(s, o)| (*s, o)))
+                .chain(rom.flash.iter().map(|(s, o)| (*s, o)))
                 .find(|(candidate, _)| *candidate == symbol)
                 .map(|(_, outcome)| match outcome {
                     HostBindingProbeOutcome::Resolved { .. } => "1",

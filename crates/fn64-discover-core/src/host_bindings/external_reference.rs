@@ -148,7 +148,13 @@ fn shape_sanity_at(
         | HostBindingSymbol::OsEPiWriteIo
         | HostBindingSymbol::OsEPiReadIo
         | HostBindingSymbol::OsFlashInit
+        | HostBindingSymbol::OsFlashReadId
+        | HostBindingSymbol::OsFlashReadStatus
+        | HostBindingSymbol::OsFlashClearStatus
+        | HostBindingSymbol::OsFlashAllErase
         | HostBindingSymbol::OsFlashSectorErase
+        | HostBindingSymbol::OsFlashWriteBuffer
+        | HostBindingSymbol::OsFlashWriteArray
         | HostBindingSymbol::OsPiStartDma
         | HostBindingSymbol::OsStopThread
         | HostBindingSymbol::OsFlashReadArray => 1,
@@ -211,7 +217,13 @@ fn shape_sanity_at(
         | HostBindingSymbol::OsEPiWriteIo
         | HostBindingSymbol::OsEPiReadIo
         | HostBindingSymbol::OsFlashInit
+        | HostBindingSymbol::OsFlashReadId
+        | HostBindingSymbol::OsFlashReadStatus
+        | HostBindingSymbol::OsFlashClearStatus
+        | HostBindingSymbol::OsFlashAllErase
         | HostBindingSymbol::OsFlashSectorErase
+        | HostBindingSymbol::OsFlashWriteBuffer
+        | HostBindingSymbol::OsFlashWriteArray
         | HostBindingSymbol::OsPiStartDma
         | HostBindingSymbol::OsStopThread
         | HostBindingSymbol::OsFlashReadArray => false,

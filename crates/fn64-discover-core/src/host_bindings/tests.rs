@@ -2341,8 +2341,148 @@ mod per_symbol_probe_agrees_with_the_chain {
             ]
         }
 
+        /// Enter Silicon ID mode with 0xE1, then DMA-read the 8-byte ID.
+        fn read_id() -> Vec<u32> {
+            let helper = BASE + 0x980;
+            vec![
+                0x27bd_ffc8,             // addiu $sp, $sp, -56
+                jal_to(helper),          // status check
+                0x0000_0000,
+                lui(6, 0xe100),          // Silicon ID command
+                jal_to(EPI_WRITE),       // jal   osEPiWriteIo
+                0x0000_0000,
+                li(2, 8),                // 8-byte ID transfer
+                jal_to(helper),          // osInvalDCache
+                0x0000_0000,
+                jal_to(helper),          // osEPiStartDma
+                0x0000_0000,
+                jal_to(helper),          // osRecvMesg
+                0x0000_0000,
+                0x03e0_0008,             // jr    $ra
+                0x27bd_0038,
+            ]
+        }
+
+        /// Select status mode with 0xD2, read back, and store the status byte.
+        fn read_status() -> Vec<u32> {
+            vec![
+                0x27bd_ffd8,             // addiu $sp, $sp, -40
+                lui(6, 0xd200),          // status mode command
+                jal_to(EPI_WRITE),       // jal   osEPiWriteIo
+                0x0000_0000,
+                jal_to(EPI_READ),        // jal   osEPiReadIo
+                0x27a6_0010,
+                lui(6, 0xd200),
+                jal_to(EPI_WRITE),
+                0x0000_0000,
+                jal_to(EPI_READ),
+                0x27a6_0010,
+                0x8fa2_0010,             // lw    $v0, 0x10($sp)
+                0xa242_0000,             // sb    $v0, 0($s2)
+                0x03e0_0008,             // jr    $ra
+                0x27bd_0028,
+            ]
+        }
+
+        /// Select status mode with 0xD2, then write zero through osEPiWriteIo.
+        fn clear_status() -> Vec<u32> {
+            vec![
+                0x27bd_ffe8,             // addiu $sp, $sp, -24
+                lui(6, 0xd200),          // status mode command
+                jal_to(EPI_WRITE),       // jal   osEPiWriteIo
+                0x0000_0000,
+                jal_to(EPI_WRITE),       // clear status (0)
+                0x0000_3021,             // move  $a2, $zero
+                0x03e0_0008,             // jr    $ra
+                0x27bd_0018,
+            ]
+        }
+
+        /// Chip-wide erase: 0x3C then 0x78, then poll status until ready.
+        fn all_erase() -> Vec<u32> {
+            vec![
+                0x27bd_ff88,             // addiu $sp, $sp, -120
+                lui(6, 0x3c00),          // all-erase command
+                jal_to(EPI_WRITE),       // jal   osEPiWriteIo
+                0x0000_0000,
+                lui(6, 0x7800),          // erase execute command
+                jal_to(EPI_WRITE),       // jal   osEPiWriteIo
+                0x0000_0000,
+                jal_to(EPI_READ),        // jal   osEPiReadIo  (status)
+                0x27a6_005c,
+                0x8fa2_005c,             // lw    $v0, 0x5c($sp)
+                0x3042_0002,             // andi  $v0, $v0, 2   (busy bit)
+                0x1440_fff9,             // bnez  $v0, poll     (backward)
+                0x0000_0000,
+                0x03e0_0008,             // jr    $ra
+                0x27bd_0078,
+            ]
+        }
+
+        /// Non-blocking chip-wide erase (`osFlashAllEraseThrough`): issues
+        /// 0x3C + 0x78 without polling `osEPiReadIo`.
+        fn all_erase_through() -> Vec<u32> {
+            vec![
+                0x27bd_ffe8,             // addiu $sp, $sp, -24
+                lui(6, 0x3c00),          // all-erase command
+                jal_to(EPI_WRITE),       // jal   osEPiWriteIo
+                0x0000_0000,
+                lui(6, 0x7800),          // erase execute command
+                jal_to(EPI_WRITE),       // jal   osEPiWriteIo
+                0x0000_0000,
+                0x03e0_0008,             // jr    $ra
+                0x27bd_0018,
+            ]
+        }
+
+        /// Stage one 128-byte page with command 0xB4 and PI DMA.
+        fn write_buffer() -> Vec<u32> {
+            let dma = BASE + 0x9c0;
+            vec![
+                0x27bd_ffd8,             // addiu $sp, $sp, -40
+                lui(6, 0xb400),          // write-buffer command
+                jal_to(EPI_WRITE),       // jal   osEPiWriteIo
+                0x0000_0000,
+                li(2, 0x80),             // 128-byte Flash page size
+                jal_to(dma),             // jal   osEPiStartDma
+                0x0000_0000,
+                0x03e0_0008,             // jr    $ra
+                0x27bd_0028,
+            ]
+        }
+
+        /// Program staged page with 0xA5 (optionally preceded by 0xB4 and
+        /// compiler-hoisted version load before `addiu $sp, $sp, -N`).
+        fn write_array(include_b4: bool, hoisted_prologue: bool) -> Vec<u32> {
+            let mut body = Vec::new();
+            if hoisted_prologue {
+                body.push(lui(3, 0x8009));       // lui   $v1, %hi(__osFlashVersion)
+                body.push(0x8c63_0b90);          // lw    $v1, %lo(__osFlashVersion)($v1)
+            }
+            body.push(0x27bd_ff90);              // addiu $sp, $sp, -112
+            if include_b4 {
+                body.push(lui(6, 0xb400));       // old-flash buffer command
+                body.push(jal_to(EPI_WRITE));
+                body.push(0x0000_0000);
+            }
+            body.extend([
+                lui(6, 0xa500),          // program-page command
+                jal_to(EPI_WRITE),       // jal   osEPiWriteIo
+                0x0000_0000,
+                jal_to(EPI_READ),        // jal   osEPiReadIo  (status)
+                0x27a6_005c,
+                0x8fa2_005c,             // lw    $v0, 0x5c($sp)
+                0x3042_0001,             // andi  $v0, $v0, 1   (program busy)
+                0x1440_fff9,             // bnez  $v0, poll     (backward)
+                0x0000_0000,
+                0x03e0_0008,             // jr    $ra
+                0x27bd_0070,
+            ]);
+            body
+        }
+
         fn image() -> Vec<u32> {
-            let mut words = vec![0u32; 0x400];
+            let mut words = vec![0u32; 0x800];
             let mut place = |vram: u32, body: &[u32]| {
                 let index = ((vram - BASE) / 4) as usize;
                 words[index..index + body.len()].copy_from_slice(body);
@@ -2350,6 +2490,12 @@ mod per_symbol_probe_agrees_with_the_chain {
             place(BASE + 0x100, &flash_init());
             place(BASE + 0x200, &sector_erase());
             place(BASE + 0x300, &read_array());
+            place(BASE + 0x400, &read_id());
+            place(BASE + 0x500, &read_status());
+            place(BASE + 0x600, &clear_status());
+            place(BASE + 0x700, &all_erase());
+            place(BASE + 0x800, &write_buffer());
+            place(BASE + 0x900, &write_array(true, true));
             words
         }
 
@@ -2367,7 +2513,7 @@ mod per_symbol_probe_agrees_with_the_chain {
         }
 
         #[test]
-        fn all_three_flash_roles_resolve_at_their_own_addresses() {
+        fn all_nine_flash_roles_resolve_at_their_own_addresses() {
             let found = discover_flash_host_bindings(&image(), BASE, &anchors());
             let mut rendered = found
                 .iter()
@@ -2380,6 +2526,86 @@ mod per_symbol_probe_agrees_with_the_chain {
                     (HostBindingSymbol::OsFlashInit, BASE + 0x100),
                     (HostBindingSymbol::OsFlashSectorErase, BASE + 0x200),
                     (HostBindingSymbol::OsFlashReadArray, BASE + 0x300),
+                    (HostBindingSymbol::OsFlashReadId, BASE + 0x400),
+                    (HostBindingSymbol::OsFlashReadStatus, BASE + 0x500),
+                    (HostBindingSymbol::OsFlashClearStatus, BASE + 0x600),
+                    (HostBindingSymbol::OsFlashAllErase, BASE + 0x700),
+                    (HostBindingSymbol::OsFlashWriteBuffer, BASE + 0x800),
+                    (HostBindingSymbol::OsFlashWriteArray, BASE + 0x900),
+                ]
+            );
+        }
+
+        /// Older libultra `osFlashWriteArray` issues only 0xA5 (no 0xB4) and
+        /// starts directly at `addiu $sp, $sp, -N`.
+        #[test]
+        fn old_libultra_write_array_without_b4_or_hoisted_prologue_resolves() {
+            let mut words = vec![0u32; 0x400];
+            let body = write_array(false, false);
+            let index = (0x100 / 4) as usize;
+            words[index..index + body.len()].copy_from_slice(&body);
+            let found = discover_flash_host_bindings(&words, BASE, &anchors());
+            assert_eq!(
+                found,
+                vec![HostBinding {
+                    symbol: HostBindingSymbol::OsFlashWriteArray,
+                    vram: BASE + 0x100,
+                }]
+            );
+        }
+
+        /// Compiler-hoisted global-address loads ahead of `addiu $sp, $sp, -N`
+        /// resolve to the true entry, while a preceding routine's `jr $ra` or
+        /// `j` delay slot is never absorbed.
+        #[test]
+        fn scheduled_prologue_recovers_entry_without_absorbing_delay_slots() {
+            let mut words = vec![0u32; 0x400];
+            // Case 1: hoisted `lui` + `addiu` + `lw` before `addiu $sp, $sp, -24`.
+            let clear_entry = 0x100 / 4;
+            words[clear_entry] = lui(4, 0x8010);
+            words[clear_entry + 1] = 0x2484_4ee0; // addiu $a0, $a0, 0x4ee0
+            words[clear_entry + 2] = 0x8c85_000c; // lw    $a1, 12($a0)
+            let clear = clear_status();
+            words[clear_entry + 3..clear_entry + 3 + clear.len()].copy_from_slice(&clear);
+
+            // Case 2: preceding leaf function ends in `jr $ra; lui $v0, 0x8001`
+            // immediately before `write_buffer` with zero `nop` padding.
+            let wb_entry = 0x200 / 4;
+            words[wb_entry - 2] = 0x03e0_0008; // jr    $ra
+            words[wb_entry - 1] = lui(2, 0x8001); // delay slot of preceding jr $ra
+            let wb = write_buffer();
+            words[wb_entry..wb_entry + wb.len()].copy_from_slice(&wb);
+
+            // Case 3: preceding data words that decode as `lui`/`lw` must NOT
+            // be absorbed when a direct `jal` targets the `addiu $sp` entry.
+            let id_entry = 0x300 / 4;
+            words[id_entry - 2] = lui(3, 0x8009);
+            words[id_entry - 1] = 0x8c63_0b90;
+            let id = read_id();
+            words[id_entry..id_entry + id.len()].copy_from_slice(&id);
+            words[0x380 / 4] = jal_to(BASE + 0x300);
+
+            // Case 4: compiler hoists an arbitrary non-`$sp` instruction (e.g.
+            // `sll $a0, $a0, 1`) ahead of `addiu $sp`, confirmed by `jal`.
+            let arr_entry = 0x3a0 / 4;
+            words[arr_entry] = 0x0004_2040; // sll $a0, $a0, 1
+            let arr = write_array(false, false);
+            words[arr_entry + 1..arr_entry + 1 + arr.len()].copy_from_slice(&arr);
+            words[0x3e0 / 4] = jal_to(BASE + 0x3a0);
+
+            let found = discover_flash_host_bindings(&words, BASE, &anchors());
+            let mut rendered = found
+                .iter()
+                .map(|binding| (binding.symbol, binding.vram))
+                .collect::<Vec<_>>();
+            rendered.sort_by_key(|entry| entry.1);
+            assert_eq!(
+                rendered,
+                vec![
+                    (HostBindingSymbol::OsFlashClearStatus, BASE + 0x100),
+                    (HostBindingSymbol::OsFlashWriteBuffer, BASE + 0x200),
+                    (HostBindingSymbol::OsFlashReadId, BASE + 0x300),
+                    (HostBindingSymbol::OsFlashWriteArray, BASE + 0x3a0),
                 ]
             );
         }
@@ -2401,26 +2627,247 @@ mod per_symbol_probe_agrees_with_the_chain {
             );
         }
 
-        /// Erase is 0x4B then 0x78. Dropping either published command word
-        /// must stop the match.
+        /// Erase is 0x4B/0x3C then 0x78. Dropping either published command word
+        /// must stop the match, and non-blocking `osFlashAllEraseThrough`
+        /// (0x3C + 0x78 with no status poll) must not match `OsFlashAllErase`.
         #[test]
         fn both_documented_erase_commands_are_load_bearing() {
-            for immediate in [0x4b00u16, 0x7800] {
-                let mut words = image();
-                let index = ((BASE + 0x200 - BASE) / 4) as usize;
-                for word in words[index..index + 16].iter_mut() {
-                    if op(*word) == 0x0f && (*word as u16) == immediate {
-                        *word = 0;
+            for (symbol, offset, immediates) in [
+                (
+                    HostBindingSymbol::OsFlashSectorErase,
+                    0x200usize,
+                    [0x4b00u16, 0x7800],
+                ),
+                (
+                    HostBindingSymbol::OsFlashAllErase,
+                    0x700usize,
+                    [0x3c00u16, 0x7800],
+                ),
+            ] {
+                for immediate in immediates {
+                    let mut words = image();
+                    let index = offset / 4;
+                    for word in words[index..index + 16].iter_mut() {
+                        if op(*word) == 0x0f && (*word as u16) == immediate {
+                            *word = 0;
+                        }
                     }
+                    let found = discover_flash_host_bindings(&words, BASE, &anchors());
+                    assert!(
+                        !found.iter().any(|b| b.symbol == symbol),
+                        "{symbol:?}: command {immediate:#06x} must be required"
+                    );
+                }
+            }
+
+            // Adding `osFlashAllEraseThrough` beside `osFlashAllErase` must not
+            // create ambiguity or misclassify the through-erase routine.
+            let mut words = image();
+            let through = all_erase_through();
+            let idx = 0xa00 / 4;
+            words[idx..idx + through.len()].copy_from_slice(&through);
+            let found = discover_flash_host_bindings(&words, BASE, &anchors());
+            assert_eq!(
+                found
+                    .iter()
+                    .find(|b| b.symbol == HostBindingSymbol::OsFlashAllErase)
+                    .map(|b| b.vram),
+                Some(BASE + 0x700)
+            );
+        }
+
+        /// Negative checks for ReadId, WriteBuffer, WriteArray, ReadStatus, and
+        /// ClearStatus: removing load-bearing protocol constants or adding
+        /// forbidden features must reject each role cleanly.
+        #[test]
+        fn remaining_flash_command_clauses_are_load_bearing() {
+            // ReadId requires 0xE1 and the 8-byte DMA length.
+            for (label, mutate) in [
+                (
+                    "drop 0xE1",
+                    (|w: &mut u32| {
+                        if op(*w) == 0x0f && (*w as u16) == 0xe100 {
+                            *w = 0;
+                        }
+                    }) as fn(&mut u32),
+                ),
+                (
+                    "drop li 8",
+                    (|w: &mut u32| {
+                        if op(*w) == 0x09 && rs(*w) == 0 && (*w as u16) == 8 {
+                            *w = 0;
+                        }
+                    }) as fn(&mut u32),
+                ),
+            ] {
+                let mut words = image();
+                for word in words[0x400 / 4..0x400 / 4 + 16].iter_mut() {
+                    mutate(word);
                 }
                 let found = discover_flash_host_bindings(&words, BASE, &anchors());
                 assert!(
                     !found
                         .iter()
-                        .any(|b| b.symbol == HostBindingSymbol::OsFlashSectorErase),
-                    "command {immediate:#06x} must be required"
+                        .any(|b| b.symbol == HostBindingSymbol::OsFlashReadId),
+                    "OsFlashReadId must reject when {label}"
                 );
             }
+
+            // WriteBuffer requires 0xB4 and 0x80, and must reject 0xA5.
+            for (label, mutate) in [
+                (
+                    "drop 0xB4",
+                    (|w: &mut u32| {
+                        if op(*w) == 0x0f && (*w as u16) == 0xb400 {
+                            *w = 0;
+                        }
+                    }) as fn(&mut u32),
+                ),
+                (
+                    "drop li 0x80",
+                    (|w: &mut u32| {
+                        if op(*w) == 0x09 && rs(*w) == 0 && (*w as u16) == 0x80 {
+                            *w = 0;
+                        }
+                    }) as fn(&mut u32),
+                ),
+            ] {
+                let mut words = image();
+                for word in words[0x800 / 4..0x800 / 4 + 10].iter_mut() {
+                    mutate(word);
+                }
+                let found = discover_flash_host_bindings(&words, BASE, &anchors());
+                assert!(
+                    !found
+                        .iter()
+                        .any(|b| b.symbol == HostBindingSymbol::OsFlashWriteBuffer),
+                    "OsFlashWriteBuffer must reject when {label}"
+                );
+            }
+
+            // WriteArray requires 0xA5 and a status-poll backward branch.
+            for (label, mutate) in [
+                (
+                    "drop 0xA5",
+                    (|w: &mut u32| {
+                        if op(*w) == 0x0f && (*w as u16) == 0xa500 {
+                            *w = 0;
+                        }
+                    }) as fn(&mut u32),
+                ),
+                (
+                    "drop backward branch",
+                    (|w: &mut u32| {
+                        if matches!(op(*w), 4 | 5) && imm(*w) < 0 {
+                            *w = 0;
+                        }
+                    }) as fn(&mut u32),
+                ),
+            ] {
+                let mut words = image();
+                for word in words[0x900 / 4..0x900 / 4 + 20].iter_mut() {
+                    mutate(word);
+                }
+                let found = discover_flash_host_bindings(&words, BASE, &anchors());
+                assert!(
+                    !found
+                        .iter()
+                        .any(|b| b.symbol == HostBindingSymbol::OsFlashWriteArray),
+                    "OsFlashWriteArray must reject when {label}"
+                );
+            }
+
+            // ReadStatus requires `sb` and rejects backward branches.
+            let mut words = image();
+            for word in words[0x500 / 4..0x500 / 4 + 16].iter_mut() {
+                if op(*word) == 0x28 {
+                    *word = 0;
+                }
+            }
+            let found = discover_flash_host_bindings(&words, BASE, &anchors());
+            assert!(
+                !found
+                    .iter()
+                    .any(|b| b.symbol == HostBindingSymbol::OsFlashReadStatus),
+                "OsFlashReadStatus must require sb"
+            );
+
+            let mut words = image();
+            let mut status_with_loop = read_status();
+            // Insert a backward `bnez` before `jr $ra` while preserving all
+            // other ReadStatus clauses (`0xD2`, `epi_write`, `epi_read`, `sb`).
+            let ret_pos = status_with_loop.len() - 2;
+            status_with_loop.insert(ret_pos, 0x1440_fffb);
+            let status_idx = 0x500 / 4;
+            words[status_idx..status_idx + status_with_loop.len()]
+                .copy_from_slice(&status_with_loop);
+            let found = discover_flash_host_bindings(&words, BASE, &anchors());
+            assert!(
+                !found
+                    .iter()
+                    .any(|b| b.symbol == HostBindingSymbol::OsFlashReadStatus),
+                "OsFlashReadStatus must reject a backward branch"
+            );
+
+            // ClearStatus requires `epi_read` to be absent even when both
+            // `epi_write` calls remain intact.
+            let mut words = image();
+            let mut clear_with_read = clear_status();
+            let clear_ret = clear_with_read.len() - 2;
+            clear_with_read.splice(clear_ret..clear_ret, [jal_to(EPI_READ), 0]);
+            let clear_idx = 0x600 / 4;
+            words[clear_idx..clear_idx + clear_with_read.len()].copy_from_slice(&clear_with_read);
+            let found = discover_flash_host_bindings(&words, BASE, &anchors());
+            assert!(
+                !found
+                    .iter()
+                    .any(|b| b.symbol == HostBindingSymbol::OsFlashClearStatus),
+                "OsFlashClearStatus must reject epi_read with >=2 epi_write intact"
+            );
+
+            // Symmetric command exclusions: mixing 0x3C into SectorErase or
+            // 0x4B into AllErase must reject the mutated role.
+            let mut words = image();
+            let mut mixed_sector = sector_erase();
+            mixed_sector.insert(1, lui(7, 0x3c00));
+            words[0x200 / 4..0x200 / 4 + mixed_sector.len()].copy_from_slice(&mixed_sector);
+            let found = discover_flash_host_bindings(&words, BASE, &anchors());
+            assert!(
+                !found
+                    .iter()
+                    .any(|b| b.symbol == HostBindingSymbol::OsFlashSectorErase),
+                "OsFlashSectorErase must reject 0x3C"
+            );
+
+            let mut words = image();
+            let mut mixed_all = all_erase();
+            mixed_all.insert(1, lui(7, 0x4b00));
+            words[0x700 / 4..0x700 / 4 + mixed_all.len()].copy_from_slice(&mixed_all);
+            let found = discover_flash_host_bindings(&words, BASE, &anchors());
+            assert!(
+                !found
+                    .iter()
+                    .any(|b| b.symbol == HostBindingSymbol::OsFlashAllErase),
+                "OsFlashAllErase must reject 0x4B"
+            );
+        }
+
+        /// Duplicate matches for one Flash role are dropped as ambiguous
+        /// without suppressing the other unique roles.
+        #[test]
+        fn duplicate_flash_role_is_omitted_without_poisoning_siblings() {
+            let mut words = image();
+            let dup = all_erase();
+            let idx = 0xa00 / 4;
+            words[idx..idx + dup.len()].copy_from_slice(&dup);
+            let found = discover_flash_host_bindings(&words, BASE, &anchors());
+            assert!(
+                !found
+                    .iter()
+                    .any(|b| b.symbol == HostBindingSymbol::OsFlashAllErase),
+                "ambiguous OsFlashAllErase must be dropped"
+            );
+            assert_eq!(found.len(), 8, "all 8 other Flash roles remain unique");
         }
 
         /// Every published handle field is load-bearing for init.

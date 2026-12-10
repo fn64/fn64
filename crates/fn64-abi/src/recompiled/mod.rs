@@ -1598,6 +1598,18 @@ pub enum AbiHostShimV1 {
     /// Legacy seven-argument PI DMA.
     OsPiStartDma,
     OsStopThread,
+    /// `osFlashReadId(u32 *flash_type, u32 *flash_maker)`.
+    OsFlashReadId,
+    /// `osFlashReadStatus(u8 *flash_status)`.
+    OsFlashReadStatus,
+    /// `osFlashClearStatus(void)`.
+    OsFlashClearStatus,
+    /// `osFlashAllErase(void) -> s32`.
+    OsFlashAllErase,
+    /// `osFlashWriteBuffer(OSIoMesg *, s32, void *, OSMesgQueue *) -> s32`.
+    OsFlashWriteBuffer,
+    /// `osFlashWriteArray(u32 page_num) -> s32`.
+    OsFlashWriteArray,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

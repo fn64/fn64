@@ -83,11 +83,11 @@ priority = "p0"
 external_status = "none"
 external_project = ""
 fn64_discover = "pass"
-fn64_boot = "blocked"
-fn64_wgpu = "blocked"
-blocker = "osEPiWriteIo_recomp rejects DEVICE_TYPE_FLASH (8) on __osFlashHandler (with FN64_ABSENT_N64DD=1)"
-last_verified = "2026-12-07"
-notes = "20/20 cold host bindings (incl. FlashRAM); clears 0x06000000 probe with FN64_ABSENT_N64DD=1 and traps at osEPiWriteIo_recomp device_type=8."
+fn64_boot = "boot_logos"
+fn64_wgpu = "live_vi"
+blocker = ""
+last_verified = "2026-12-10"
+notes = "26/26 cold host bindings (incl. 9/9 FlashRAM: osFlashInit/ReadId/ReadStatus/ClearStatus/AllErase/SectorErase/WriteBuffer/WriteArray/ReadArray); clears osEPiWriteIo device_type=8 and renders 600 live 640x237 VI frames (475 non-black, 70 unique, 239 gfx, 551 audio tasks (silent), 0 traps) through the WWF copyright, THQ, and JAKKS Interactive logos on fn64-render-wgpu (with FN64_ABSENT_N64DD=1, --save-type flash)."
 
 [[title]]
 id = "NA2J"
@@ -431,7 +431,7 @@ fn64_boot = "boot_logos"
 fn64_wgpu = "live_vi"
 blocker = ""
 last_verified = "2026-12-07"
-notes = "22/22 cold host bindings (incl. FlashRAM); 77 live 640x237 VI frames (25 non-black, 15 unique, 23 gfx, 24 audio) rendering the Licensed by Nintendo boot screen on fn64-render-wgpu."
+notes = "28/28 cold host bindings (incl. 9/9 FlashRAM); 77 live 640x237 VI frames (25 non-black, 15 unique, 23 gfx, 24 audio) rendering the Licensed by Nintendo boot screen on fn64-render-wgpu (2026-12-07 baseline; 2026-12-10 A/B with the 6 added FlashRAM shims matched pre-panic behavior identically)."
 
 # =============================================================================
 # Ecosystem Benchmarks (External Recomp / Decomp Already Exists)

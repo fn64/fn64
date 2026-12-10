@@ -40,6 +40,18 @@ pub enum HostBindingSymbol {
     OsPiStartDma,
     /// Optional `osStopThread(OSThread *)`.
     OsStopThread,
+    /// `osFlashReadId(u32 *flash_type, u32 *flash_maker)`.
+    OsFlashReadId,
+    /// `osFlashReadStatus(u8 *flash_status)`.
+    OsFlashReadStatus,
+    /// `osFlashClearStatus(void)`.
+    OsFlashClearStatus,
+    /// `osFlashAllErase(void) -> s32`.
+    OsFlashAllErase,
+    /// `osFlashWriteBuffer(OSIoMesg *, s32, void *, OSMesgQueue *) -> s32`.
+    OsFlashWriteBuffer,
+    /// `osFlashWriteArray(u32 page_num) -> s32`.
+    OsFlashWriteArray,
 }
 
 /// Optional legacy PI DMA, discovered independently of the WM catalog.
@@ -68,9 +80,15 @@ pub const PROGRAMMED_IO_HOST_SYMBOLS: [HostBindingSymbol; 2] = [
 /// over teaching the PI layer device type 8: `PiDeviceAddress` carries only a
 /// byte offset for domain 2, so a command word routed through it would be
 /// written into the save image rather than interpreted.
-pub const FLASH_HOST_SYMBOLS: [HostBindingSymbol; 3] = [
+pub const FLASH_HOST_SYMBOLS: [HostBindingSymbol; 9] = [
     HostBindingSymbol::OsFlashInit,
+    HostBindingSymbol::OsFlashReadId,
+    HostBindingSymbol::OsFlashReadStatus,
+    HostBindingSymbol::OsFlashClearStatus,
+    HostBindingSymbol::OsFlashAllErase,
     HostBindingSymbol::OsFlashSectorErase,
+    HostBindingSymbol::OsFlashWriteBuffer,
+    HostBindingSymbol::OsFlashWriteArray,
     HostBindingSymbol::OsFlashReadArray,
 ];
 
@@ -135,7 +153,13 @@ impl HostBindingSymbol {
             | Self::OsEPiWriteIo
             | Self::OsEPiReadIo
             | Self::OsFlashInit
+            | Self::OsFlashReadId
+            | Self::OsFlashReadStatus
+            | Self::OsFlashClearStatus
+            | Self::OsFlashAllErase
             | Self::OsFlashSectorErase
+            | Self::OsFlashWriteBuffer
+            | Self::OsFlashWriteArray
             | Self::OsFlashReadArray => HostCurrentStatusEffect::CBridgeRuntimeEnforcedPreservesBev,
         }
     }
@@ -163,7 +187,13 @@ impl HostBindingSymbol {
             | Self::OsEPiWriteIo
             | Self::OsEPiReadIo
             | Self::OsFlashInit
+            | Self::OsFlashReadId
+            | Self::OsFlashReadStatus
+            | Self::OsFlashClearStatus
+            | Self::OsFlashAllErase
             | Self::OsFlashSectorErase
+            | Self::OsFlashWriteBuffer
+            | Self::OsFlashWriteArray
             | Self::OsFlashReadArray => HostSpawnedStatusEffect::None,
         }
     }

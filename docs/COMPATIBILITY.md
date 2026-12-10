@@ -16,7 +16,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | Tracked titles | **33** |
 | Without shipped external recomp/decomp | **26** |
 | Cold `gate-rom-recompile` pass rate (of tested) | **21/32 (66%)** |
-| Live `fn64-render-wgpu` VI/playable | **9** |
+| Live `fn64-render-wgpu` VI/playable | **10** |
 
 ### Cold Discovery Blocker Breakdown
 
@@ -38,7 +38,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 |---|---|---|---|---|---|---|---|
 | `NWNE` | WCW vs. nWo: World Tour | AKI / `F3DEX` | None | Pass | 3D Attract | Live VI | 106 live 640x237 VI frames on wgpu (45s clean); crosses both overlay generations into 3D ring attract demo. |
 | `NW2E` | WCW/nWo Revenge | AKI / `F3DEX2` | None | Pass | 3D Attract | Live VI | Retail USA exception-image capture pending (Starrcade v1.01 ran 132 VI frames cleanly) |
-| `NW4E` | WWF No Mercy | AKI / `F3DEX2` | None | Pass | Blocked | Blocked | osEPiWriteIo_recomp rejects DEVICE_TYPE_FLASH (8) on __osFlashHandler (with FN64_ABSENT_N64DD=1) |
+| `NW4E` | WWF No Mercy | AKI / `F3DEX2` | None | Pass | Logos | Live VI | 26/26 cold host bindings (incl. 9/9 FlashRAM: osFlashInit/ReadId/ReadStatus/ClearStatus/AllErase/SectorErase/WriteBuffer/WriteArray/ReadArray); clears osEPiWriteIo device_type=8 and renders 600 live 640x237 VI frames (475 non-black, 70 unique, 239 gfx, 551 audio tasks (silent), 0 traps) through the WWF copyright, THQ, and JAKKS Interactive logos on fn64-render-wgpu (with FN64_ABSENT_N64DD=1, --save-type flash). |
 | `NTEA` | 1080 Snowboarding | Nintendo EAD / `F3DEX` | None | Pass | Blocked | Untested | Early Nintendo EAD libultra host-binding recognizers missing (osPiStartDma, osSetTimer, osSpTaskLoad, osSpTaskYielded) |
 | `NWRE` | Wave Race 64 | Nintendo EAD / `Fast3D` | Decomp WIP (lloyd/waverace64 (early decomp)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings: 9 unmapped ordinary RDRAM targets (0x801dd85c..0x801eb180) after resident-topology fix |
 | `CFZE` | F-Zero X | Nintendo EAD / `F3DEX2` | Decomp WIP (blazpl/fzerox (decomp WIP)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8040xxxx (Expansion Pak / 64DD high-RAM region) |
@@ -69,7 +69,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NFUE` | Conker's Bad Fur Day | Rare / `F3DEX2` | Decomp WIP (mkst/conker (decomp WIP)) | Pass | Blocked | Untested | Early guest MemoryFault after 820 instructions (unmapped boot-stub memory access) |
 | `NDOE` | Donkey Kong 64 | Rare / `F3DEX2` | Decomp WIP (dk64 decomp) | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x805fb300 (Expansion Pak high-RAM overlay) |
 | `NHVE` | Hybrid Heaven | Konami / `F3DEX2` | None | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8012xxxx-0x8013xxxx (unrecovered Konami overlays) |
-| `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Pass | Logos | Live VI | 22/22 cold host bindings (incl. FlashRAM); 77 live 640x237 VI frames (25 non-black, 15 unique, 23 gfx, 24 audio) rendering the Licensed by Nintendo boot screen on fn64-render-wgpu. |
+| `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Pass | Logos | Live VI | 28/28 cold host bindings (incl. 9/9 FlashRAM); 77 live 640x237 VI frames (25 non-black, 15 unique, 23 gfx, 24 audio) rendering the Licensed by Nintendo boot screen on fn64-render-wgpu (2026-12-07 baseline; 2026-12-10 A/B with the 6 added FlashRAM shims matched pre-panic behavior identically). |
 
 ## Ecosystem Benchmarks (External Recomp/Decomp Exists)
 

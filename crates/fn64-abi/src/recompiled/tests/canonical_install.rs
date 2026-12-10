@@ -472,6 +472,117 @@ fn abi_issued_catalog_resolves_os_stop_thread_with_scheduler_writer_effects() {
 }
 
 #[test]
+fn abi_issued_catalog_resolves_all_flash_shims_with_pi_writer_effects() {
+    // Existing repr(u8) discriminants must not shift when appending new Flash
+    // shims because catalog receipts hash `shim as u8`. Pin existing tail and
+    // newly appended discriminants explicitly.
+    assert_eq!(AbiHostShimV1::OsFlashReadArray as u8, 19);
+    assert_eq!(AbiHostShimV1::OsPiStartDma as u8, 20);
+    assert_eq!(AbiHostShimV1::OsStopThread as u8, 21);
+    assert_eq!(AbiHostShimV1::OsFlashReadId as u8, 22);
+    assert_eq!(AbiHostShimV1::OsFlashReadStatus as u8, 23);
+    assert_eq!(AbiHostShimV1::OsFlashClearStatus as u8, 24);
+    assert_eq!(AbiHostShimV1::OsFlashAllErase as u8, 25);
+    assert_eq!(AbiHostShimV1::OsFlashWriteBuffer as u8, 26);
+    assert_eq!(AbiHostShimV1::OsFlashWriteArray as u8, 27);
+
+    let immediate_effects = vec![WriterChannel::PiDma, WriterChannel::HostAbi];
+    let time_advancing_effects = vec![
+        WriterChannel::PiDma,
+        WriterChannel::SiDma,
+        WriterChannel::SpDma,
+        WriterChannel::RspExecutionOrHleWriteback,
+        WriterChannel::RdpRenderer,
+        WriterChannel::HostAbi,
+    ];
+    let cases: [(u32, AbiHostShimV1, RecompFunc, Vec<WriterChannel>); 9] = [
+        (
+            0x8000_8000,
+            AbiHostShimV1::OsFlashInit,
+            os_flash_init,
+            immediate_effects.clone(),
+        ),
+        (
+            0x8000_8100,
+            AbiHostShimV1::OsFlashReadId,
+            os_flash_read_id,
+            immediate_effects.clone(),
+        ),
+        (
+            0x8000_8200,
+            AbiHostShimV1::OsFlashReadStatus,
+            os_flash_read_status,
+            time_advancing_effects.clone(),
+        ),
+        (
+            0x8000_8300,
+            AbiHostShimV1::OsFlashClearStatus,
+            os_flash_clear_status,
+            immediate_effects.clone(),
+        ),
+        (
+            0x8000_8400,
+            AbiHostShimV1::OsFlashAllErase,
+            os_flash_all_erase,
+            time_advancing_effects.clone(),
+        ),
+        (
+            0x8000_8500,
+            AbiHostShimV1::OsFlashSectorErase,
+            os_flash_sector_erase,
+            time_advancing_effects.clone(),
+        ),
+        (
+            0x8000_8600,
+            AbiHostShimV1::OsFlashWriteBuffer,
+            os_flash_write_buffer,
+            immediate_effects.clone(),
+        ),
+        (
+            0x8000_8700,
+            AbiHostShimV1::OsFlashWriteArray,
+            os_flash_write_array,
+            time_advancing_effects,
+        ),
+        (
+            0x8000_8800,
+            AbiHostShimV1::OsFlashReadArray,
+            os_flash_read_array,
+            immediate_effects,
+        ),
+    ];
+    let authority = issue_abi_host_function_catalog_v1(
+        cases
+            .iter()
+            .map(|&(target_pc, shim, _, _)| AbiHostShimBindingV1 { target_pc, shim })
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(
+        authority.evidence().bindings,
+        cases
+            .iter()
+            .map(|(target_pc, shim, _, writer_effects)| AbiHostShimBindingEvidenceV1 {
+                target_pc: *target_pc,
+                shim: *shim,
+                writer_effects: writer_effects.clone(),
+            })
+            .collect::<Vec<_>>()
+    );
+    let install = CatalogResolverInstallV1::new_with_abi_host_catalog(
+        install_test_program(BankId::new(0xca74), 0x44),
+        authority,
+        ProgramArtifactIdentity::new([0xd4; 32]),
+    );
+    for (target_pc, _, expected_fn, _) in cases {
+        assert!(std::ptr::fn_addr_eq(
+            install.resolve_host(target_pc).unwrap(),
+            expected_fn,
+        ));
+    }
+}
+
+#[test]
 fn abi_issued_host_catalog_rejects_invalid_target_geometry() {
     assert!(matches!(
         issue_abi_host_function_catalog_v1(vec![AbiHostShimBindingV1 {
