@@ -186,6 +186,33 @@ Measurements live in the
   reloads tracks if device recovery changes the host sample rate.
   `LinkedTitlePlugin` defaults all four hooks to `None` until individual title
   profiles opt in (no renderer Presentation fog-uniform pass is wired yet).
+- **60 / 120 Hz transform interpolation (`FrameRateTarget`).**
+  `crates/fn64-render-wgpu/src/interpolation/` exposes Presentation-only
+  `FrameRateTarget::{Native, Hz60, Hz120}`, an exact integer-rational
+  `SubframeScheduler` (drift-free across 20/25/30/50/60 Hz guest cadences),
+  TRS + shortest-arc quaternion SLERP math over `fn64_render_ir::{Vec3, Vec4, Mat4}`
+  (preserving mirrored negative-scale animations and snapping on camera cuts,
+  projection-mode switches, teleports, or reflection parity flips, including
+  column-3 jump checks on non-TRS fallback matrices), HUD transform
+  interpolation with shortest-arc 2D rotation wrapping and spin-jump snapping,
+  8-byte-aligned public libultra S15.16 `Mtx` readers, and presentation-only
+  `TriangleFixture` HUD-pivot/screen-offset helpers. 3D camera/model
+  interpolation produces interpolated view/projection/model matrices for
+  guest-matrix consumers rather than reprojecting post-viewport RDP triangles.
+  Per-title `TransformInterpolationHook` implementations (exposed optionally on
+  `TitlePlugin::interpolation_hook`) receive only a read-only `&[u8]` RDRAM
+  slice, preventing guest memory mutation by construction.
+  `PresentationInterpolationControl` is the single owner of `FrameRateTarget`
+  and hook state inside `PresentationGeometryControl` (updating it does not
+  gratuitously invalidate cached presentation rasters). `fn64-ui` gates its
+  Video tab Frame rate selector behind `VideoSnapshot::interpolation_supported`
+  (currently `false` in `fn64-shell` so no no-op toggle appears), while
+  `fn64-shell` persists `--frame-rate` and `[video] frame-rate` /
+  `[game.<sha256>] frame-rate`. Current nonclaims: `LinkedTitlePlugin` defaults
+  `interpolation_hook()` to `None`, the interactive window swapchain loop still
+  submits at guest VI cadence (no visible 60/120 Hz output in the window yet),
+  and `Shell::pump` captures after `emu_pump` on `vi_swap_count()` increments
+  (coalescing multi-swap pumps and using fixed `guest_tick_hz`).
 
 ### Render integration design
 

@@ -42,6 +42,7 @@ pub(super) struct Shared {
     pub raster_reuse_disabled: AtomicBool,
     pub shared_device: Mutex<super::DeviceSlot>,
     pub texture_pack: crate::texture_pack::TexturePackControl,
+    pub interpolation: crate::interpolation::PresentationInterpolationControl,
 }
 
 impl Shared {

@@ -28,9 +28,9 @@ pub mod winit_input;
 pub use model::{
     apply_deadzone_f, camera_readout, geometry_readout, AntiAliasing, AudioSnapshot, BindTarget,
     CameraAspect, Capture, CaptureResolution, CrtMode, DebugSnapshot, DisplayFilter,
-    GamepadNavEvent, HdrMode, HudReadout, InputSnapshot, MsaaMode, N64Button, NetplayMode,
-    NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand,
-    UiSnapshot, UpscaleStyle, VideoSnapshot,
+    FrameRateTarget, GamepadNavEvent, HdrMode, HudReadout, InputSnapshot, MsaaMode, N64Button,
+    NetplayMode, NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab,
+    UiCommand, UiSnapshot, UpscaleStyle, VideoSnapshot,
 };
 pub use overlay::{Overlay, UiFrame};
 pub use rom_linker::{RomLinker, RomLinkerCommand, RomLinkerFrame, RomLinkerSnapshot};

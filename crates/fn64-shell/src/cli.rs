@@ -43,8 +43,8 @@ use std::path::{Path, PathBuf};
 
 use crate::netplay::{NetplayCliRaw, NetplayConfig, NetplayConfigError};
 use crate::video_config::{
-    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, HdrMode, MsaaMode, RenderResolution,
-    SpriteFilter, UpscaleStyle,
+    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode, MsaaMode,
+    RenderResolution, SpriteFilter, UpscaleStyle,
 };
 use clap::Parser;
 
@@ -266,6 +266,13 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "MODE")]
     pub hdr: Option<HdrMode>,
 
+    /// Presentation-only frame rate target (`native`, `60hz`, or `120hz`) for
+    /// transform interpolation hooks. Currently has no visible effect in the
+    /// interactive window until a title supplies a hook and high-refresh
+    /// presentation is wired.
+    #[arg(long, value_enum, value_name = "TARGET")]
+    pub frame_rate: Option<FrameRateTarget>,
+
     /// Where F2 screenshots land. (`FN64_SCREENSHOT_DIR`)
     #[arg(long, value_name = "DIR")]
     pub screenshot_dir: Option<PathBuf>,
@@ -441,6 +448,8 @@ pub struct FileGameConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr: Option<HdrMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_rate: Option<FrameRateTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overscan: Option<u32>,
     /// Declarative per-title `SettingDecl` overrides (`key = value`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -459,6 +468,7 @@ impl FileGameConfig {
             && self.crt.is_none()
             && self.integer_scale.is_none()
             && self.hdr.is_none()
+            && self.frame_rate.is_none()
             && self.overscan.is_none()
             && self.settings.is_empty()
     }
@@ -520,6 +530,8 @@ pub struct FileVideo {
     pub integer_scale: Option<bool>,
     #[serde(default)]
     pub hdr: Option<HdrMode>,
+    #[serde(default)]
+    pub frame_rate: Option<FrameRateTarget>,
     #[serde(default)]
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -778,6 +790,8 @@ pub struct VideoKnobs {
     pub integer_scale: Option<bool>,
     /// A session override for the saved HDR output mode.
     pub hdr: Option<HdrMode>,
+    /// A session override for the saved Presentation-only frame rate target.
+    pub frame_rate: Option<FrameRateTarget>,
     /// `None` means `screenshot::resolve_dir`'s own default.
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -944,6 +958,7 @@ impl Default for Knobs {
                 crt: None,
                 integer_scale: None,
                 hdr: None,
+                frame_rate: None,
                 screenshot_dir: None,
             },
             boot: BootKnobs {
@@ -984,6 +999,7 @@ impl Default for Knobs {
                 crt: None,
                 integer_scale: None,
                 hdr: None,
+                frame_rate: None,
                 screenshot_dir: None,
             },
             config_source_path: None,
@@ -1419,6 +1435,9 @@ impl Knobs {
             if cli.hdr.is_some() {
                 entry.hdr = None;
             }
+            if cli.frame_rate.is_some() {
+                entry.frame_rate = None;
+            }
             if cli.overscan.is_some() {
                 entry.overscan = None;
             }
@@ -1456,6 +1475,7 @@ impl Knobs {
                 crt: cli.crt.or(file.video.crt),
                 integer_scale: cli.integer_scale.or(file.video.integer_scale),
                 hdr: cli.hdr.or(file.video.hdr),
+                frame_rate: cli.frame_rate.or(file.video.frame_rate),
                 screenshot_dir,
             },
             boot: BootKnobs {
@@ -1509,6 +1529,7 @@ impl Knobs {
                 crt: cli.crt,
                 integer_scale: cli.integer_scale,
                 hdr: cli.hdr,
+                frame_rate: cli.frame_rate,
                 screenshot_dir: cli_screenshot_dir,
             },
             config_source_path: None,
@@ -1534,6 +1555,7 @@ impl Knobs {
             crt: game.crt.or(self.video.crt),
             integer_scale: game.integer_scale.or(self.video.integer_scale),
             hdr: game.hdr.or(self.video.hdr),
+            frame_rate: game.frame_rate.or(self.video.frame_rate),
             screenshot_dir: self.video.screenshot_dir.clone(),
         }
     }
@@ -1576,6 +1598,7 @@ impl Knobs {
                 overrides.crt = overrides.crt.or(game.crt);
                 overrides.integer_scale = overrides.integer_scale.or(game.integer_scale);
                 overrides.hdr = overrides.hdr.or(game.hdr);
+                overrides.frame_rate = overrides.frame_rate.or(game.frame_rate);
                 overrides.overscan = overrides.overscan.or(game.overscan);
             }
             overrides
@@ -1828,6 +1851,10 @@ impl Knobs {
             let hdr = toml::Value::try_from(hdr).expect("serialize hdr");
             out.push_str(&format!("hdr = {hdr}\n"));
         }
+        if let Some(frame_rate) = self.video.frame_rate {
+            let frame_rate = toml::Value::try_from(frame_rate).expect("serialize frame-rate");
+            out.push_str(&format!("frame-rate = {frame_rate}\n"));
+        }
         out.push_str(&path_line("screenshot-dir", &self.video.screenshot_dir));
 
         out.push_str("\n[boot]\n");
@@ -1918,6 +1945,10 @@ impl Knobs {
             if let Some(hdr) = game.hdr {
                 let v = toml::Value::try_from(hdr).expect("serialize game hdr");
                 out.push_str(&format!("hdr = {v}\n"));
+            }
+            if let Some(frame_rate) = game.frame_rate {
+                let v = toml::Value::try_from(frame_rate).expect("serialize game frame-rate");
+                out.push_str(&format!("frame-rate = {v}\n"));
             }
             if let Some(px) = game.overscan {
                 out.push_str(&format!("overscan = {px}\n"));
@@ -2128,6 +2159,10 @@ pub fn import_legacy_configs_once_checked(
         v.insert(
             "hdr".into(),
             toml::Value::try_from(legacy.hdr).expect("serialize hdr"),
+        );
+        v.insert(
+            "frame-rate".into(),
+            toml::Value::try_from(legacy.frame_rate).expect("serialize frame-rate"),
         );
         root.insert("video".into(), toml::Value::Table(v));
         for (sha, cam) in legacy.game_cameras {
@@ -3520,10 +3555,12 @@ vi-deblur = true
 crt = \"scanlines\"
 integer-scale = true
 hdr = \"auto\"
+frame-rate = \"60hz\"
 
 [game.{sha}]
 crt = \"aperture-grille\"
 hdr = \"off\"
+frame-rate = \"120hz\"
 "
         );
         let file: FileConfig = toml::from_str(&toml_src).unwrap();
@@ -3538,6 +3575,7 @@ hdr = \"off\"
         assert_eq!(game_video.crt, Some(CrtMode::ApertureGrille));
         assert_eq!(game_video.integer_scale, Some(true));
         assert_eq!(game_video.hdr, Some(HdrMode::Off));
+        assert_eq!(game_video.frame_rate, Some(FrameRateTarget::Hz120));
 
         let printed = knobs.to_toml();
         assert!(printed.contains("msaa = \"4x\""), "{printed}");
@@ -3545,6 +3583,7 @@ hdr = \"off\"
         assert!(printed.contains("crt = \"scanlines\""), "{printed}");
         assert!(printed.contains("integer-scale = true"), "{printed}");
         assert!(printed.contains("hdr = \"auto\""), "{printed}");
+        assert!(printed.contains("frame-rate = \"60hz\""), "{printed}");
         let reparsed: FileConfig = toml::from_str(&printed).unwrap();
         let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
         assert_eq!(roundtrip.video_for_game(&sha), game_video);

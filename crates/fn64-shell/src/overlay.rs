@@ -10,8 +10,8 @@ use crate::gamepad::Gamepads;
 use crate::input_map::{BindTarget, InputConfig, N64Button, StickDir};
 use crate::present::{PresentError, PresentOutcome, Presenter};
 use crate::video_config::{
-    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, HdrMode, MsaaMode, RenderResolution,
-    SpriteFilter, UpscaleStyle, VideoConfig,
+    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, FrameRateTarget, HdrMode, MsaaMode,
+    RenderResolution, SpriteFilter, UpscaleStyle, VideoConfig,
 };
 use std::ops::{Deref, DerefMut};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
@@ -537,6 +537,11 @@ fn build_snapshot<'a>(
             integer_scale: video.effective_integer_scale(),
             hdr_mode: hdr_mode_to_ui(video.effective_hdr()),
             hdr_active,
+            // Kept false until a linked title opts into `TransformInterpolationHook`
+            // AND the interactive window presenter drives high-refresh sub-frames,
+            // so the settings UI never exposes a no-op frame-rate control.
+            interpolation_supported: false,
+            frame_rate_target: frame_rate_to_ui(video.effective_frame_rate()),
             overscan: video.editable_overscan(),
             zoom_fill: video.zoom_fill,
         },
@@ -667,6 +672,10 @@ pub fn apply_commands_with_lock(
             }
             fn64_ui::UiCommand::SetHdrMode(hdr) => {
                 video.set_hdr(hdr_mode_from_ui(*hdr));
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetFrameRateTarget(target) => {
+                video.set_frame_rate(frame_rate_from_ui(*target));
                 video_dirty = true;
             }
             fn64_ui::UiCommand::SetOverscan(overscan) => {
@@ -956,6 +965,22 @@ fn hdr_mode_from_ui(mode: fn64_ui::HdrMode) -> HdrMode {
     match mode {
         fn64_ui::HdrMode::Off => HdrMode::Off,
         fn64_ui::HdrMode::Auto => HdrMode::Auto,
+    }
+}
+
+fn frame_rate_to_ui(target: FrameRateTarget) -> fn64_ui::FrameRateTarget {
+    match target {
+        FrameRateTarget::Native => fn64_ui::FrameRateTarget::Native,
+        FrameRateTarget::Hz60 => fn64_ui::FrameRateTarget::Hz60,
+        FrameRateTarget::Hz120 => fn64_ui::FrameRateTarget::Hz120,
+    }
+}
+
+fn frame_rate_from_ui(target: fn64_ui::FrameRateTarget) -> FrameRateTarget {
+    match target {
+        fn64_ui::FrameRateTarget::Native => FrameRateTarget::Native,
+        fn64_ui::FrameRateTarget::Hz60 => FrameRateTarget::Hz60,
+        fn64_ui::FrameRateTarget::Hz120 => FrameRateTarget::Hz120,
     }
 }
 

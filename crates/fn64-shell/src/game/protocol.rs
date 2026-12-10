@@ -144,6 +144,7 @@ pub(super) type VideoKey = (
     crate::video_config::UpscaleStyle,
     crate::video_config::SpriteFilter,
     crate::video_config::AntiAliasing,
+    crate::video_config::FrameRateTarget,
 );
 
 pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
@@ -156,5 +157,6 @@ pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
         video.effective_upscale_style(),
         video.effective_sprite_filter(),
         video.effective_anti_aliasing(),
+        video.effective_frame_rate(),
     )
 }

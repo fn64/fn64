@@ -602,6 +602,8 @@ mod game {
         /// Presentation-only wgpu geometry/texture-pack control handle (present
         /// whenever `WgpuBackend` is active, independent of widescreen support).
         wgpu_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
+        last_interp_swap_count: u64,
+        interp_capture_error_logged: bool,
         controller_pak_file: std::rc::Weak<crate::save_file::ControllerPakFile>,
         controller_pak_flush_failed: bool,
         controller_replay: Option<crate::controller_replay::InstalledReplay>,
@@ -911,6 +913,7 @@ mod game {
             video.crt_override = session_video.crt;
             video.integer_scale_override = session_video.integer_scale;
             video.hdr_override = session_video.hdr;
+            video.frame_rate_override = session_video.frame_rate;
             crate::widescreen::initialize(identity.id());
             let mut raw_title_settings = knobs
                 .game_settings(identity.id())
@@ -1228,6 +1231,17 @@ mod game {
                                             eprintln!(
                                                 "[fn64-shell] WARNING: cannot configure texture pack for ROM id {:?}: {err}",
                                                 identity.id()
+                                            );
+                                        }
+                                    }
+                                    control.set_frame_rate_target(
+                                        video.effective_frame_rate().presentation(),
+                                    );
+                                    if let Some(hook) = title_settings.interpolation_hook() {
+                                        if let Err(err) = control.set_interpolation_hook(Some(hook))
+                                        {
+                                            eprintln!(
+                                                "[fn64-shell] WARNING: transform interpolation hook setup failed: {err}"
                                             );
                                         }
                                     }
@@ -1595,6 +1609,8 @@ mod game {
                 title_settings: Some(title_settings),
                 flight_recorder,
                 wgpu_control,
+                last_interp_swap_count: 0,
+                interp_capture_error_logged: false,
                 controller_pak_file: controller_pak_file
                     .as_ref()
                     .map(std::rc::Rc::downgrade)
@@ -3276,6 +3292,28 @@ mod game {
             if let Some(driver) = self.audio_pack_driver.as_mut() {
                 driver.poll(&self.rdram);
             }
+            if let Some(ctrl) = &self.wgpu_control {
+                if ctrl.interpolation().has_hook() {
+                    let swap_count = fn64_abi::vi_swap_count();
+                    if swap_count < self.last_interp_swap_count {
+                        self.last_interp_swap_count = 0;
+                        ctrl.interpolation().reset_history();
+                    }
+                    if swap_count > self.last_interp_swap_count {
+                        self.last_interp_swap_count = swap_count;
+                        match ctrl.capture_guest_tick_transforms(&self.rdram, swap_count) {
+                            Ok(_) => self.interp_capture_error_logged = false,
+                            Err(err) if !self.interp_capture_error_logged => {
+                                self.interp_capture_error_logged = true;
+                                eprintln!(
+                                    "[fn64-shell] ERROR: transform interpolation capture failed at swap {swap_count}: {err}"
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
             if let Some(file) = self.controller_pak_file.upgrade() {
                 let flush = file.flush_port_one();
                 if !self.controller_pak_flush_failed {
@@ -3303,6 +3341,11 @@ mod game {
                     let field_camera = self.video.field_camera;
                     self.video = *video;
                     self.video.field_camera = field_camera;
+                    if let Some(ctrl) = &self.wgpu_control {
+                        ctrl.set_frame_rate_target(
+                            self.video.effective_frame_rate().presentation(),
+                        );
+                    }
                 }
                 EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),
                 EmuCommand::Presented(report) => self.on_present_report(report),

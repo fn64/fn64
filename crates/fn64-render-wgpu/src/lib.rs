@@ -151,6 +151,7 @@ mod depth_mode;
 mod depth_strict_less;
 mod device;
 mod diag_env;
+pub mod interpolation;
 mod knobs;
 pub mod post_process;
 mod production;
@@ -277,6 +278,15 @@ pub(crate) use combiner::{CombineParams, CombinerInputs};
 pub(crate) use coverage::{coverage_result, CoverageModeBits};
 pub(crate) use coverage::{Coverage, CoverageMask};
 pub(crate) use device::{adapter_selection::NoAdapter, HeadlessBackend};
+pub use interpolation::{
+    apply_hud_transform_delta_to_rect_fixture, apply_screen_offset_to_triangle_fixture,
+    decode_n64_mtx_as_column_transform, decode_n64_mtx_row_vector, mat4_identity, mat4_inverse,
+    mat4_mul, mat4_transpose, read_f32_mat4_from_rdram, read_n64_mtx_from_rdram, CameraTransform,
+    EntityId, FrameRateTarget, GuestTransformSnapshot, HudElementId, HudTransform,
+    InterpolatedFrameTransforms, InterpolationAlpha, InterpolationError, InterpolationStats,
+    ModelTransform, PresentationInterpolationControl, Quat, SubframeScheduler, Transform3D,
+    TransformInterpolationHook, TransformInterpolationPolicy, TransformInterpolator,
+};
 pub use knobs::WgpuKnobs;
 pub use post_process::{
     presentation_viewport, presentation_viewport_for_config, select_surface_config,

@@ -279,6 +279,32 @@ impl HdrMode {
     }
 }
 
+/// Presentation-only target frame rate for camera/model/HUD transform
+/// interpolation between guest ticks (`Native`, `60 Hz`, `120 Hz`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum FrameRateTarget {
+    #[default]
+    #[serde(rename = "native")]
+    #[value(name = "native")]
+    Native,
+    #[serde(rename = "60hz")]
+    #[value(name = "60hz")]
+    Hz60,
+    #[serde(rename = "120hz")]
+    #[value(name = "120hz")]
+    Hz120,
+}
+
+impl FrameRateTarget {
+    pub fn presentation(self) -> fn64_render_wgpu::FrameRateTarget {
+        match self {
+            Self::Native => fn64_render_wgpu::FrameRateTarget::Native,
+            Self::Hz60 => fn64_render_wgpu::FrameRateTarget::Hz60,
+            Self::Hz120 => fn64_render_wgpu::FrameRateTarget::Hz120,
+        }
+    }
+}
+
 // `OVERSCAN_ENV` (the `FN64_OVERSCAN` name and its `std::env::var` read) lived
 // here. The name still works, but `cli.rs` owns it now: `--overscan <px>`,
 // `[video] overscan` in `fn64.toml`, and the variable all resolve there, and
@@ -316,6 +342,7 @@ pub struct VideoConfig {
     pub crt: CrtMode,
     pub integer_scale: bool,
     pub hdr: HdrMode,
+    pub frame_rate: FrameRateTarget,
     #[serde(skip)]
     pub geometry_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
     #[serde(skip)]
@@ -344,6 +371,9 @@ pub struct VideoConfig {
     /// Session override for `hdr`; never saved.
     #[serde(skip)]
     pub hdr_override: Option<HdrMode>,
+    /// Session override for `frame_rate`; never saved.
+    #[serde(skip)]
+    pub frame_rate_override: Option<FrameRateTarget>,
     #[serde(skip)]
     pub field_camera: CameraAspect,
     /// Render scale of the currently staged field (`1`, `2`, or `4`), synced
@@ -384,6 +414,7 @@ impl Default for VideoConfig {
             crt: CrtMode::Off,
             integer_scale: false,
             hdr: HdrMode::Off,
+            frame_rate: FrameRateTarget::Native,
             geometry_control: None,
             resolution_override: None,
             upscale_style_override: None,
@@ -394,6 +425,7 @@ impl Default for VideoConfig {
             crt_override: None,
             integer_scale_override: None,
             hdr_override: None,
+            frame_rate_override: None,
             field_camera: CameraAspect::Original,
             staged_render_scale: 1,
             persist: true,
@@ -505,6 +537,16 @@ impl VideoConfig {
         self.hdr = hdr;
     }
 
+    pub fn effective_frame_rate(&self) -> FrameRateTarget {
+        self.frame_rate_override.unwrap_or(self.frame_rate)
+    }
+
+    pub fn set_frame_rate(&mut self, target: FrameRateTarget) {
+        self.frame_rate_override = None;
+        self.frame_rate = target;
+        self.apply_resolution();
+    }
+
     pub fn post_process_config(&self) -> fn64_render_wgpu::PostProcessConfig {
         // Run at most one VI de-blur mechanism and never sharpen 2x/4x
         // MSAA-resolved edges: when `WgpuBackend` attaches `geometry_control`
@@ -533,6 +575,7 @@ impl VideoConfig {
             control.set_sprite_filter(self.effective_sprite_filter().presentation());
             control.set_msaa(self.effective_msaa().presentation());
             control.set_vi_deblur(self.effective_vi_deblur());
+            control.set_frame_rate_target(self.effective_frame_rate().presentation());
             control.set_scale(match self.game_resolution() {
                 RenderResolution::Native => None,
                 RenderResolution::Double => Some(PresentationGeometryScale::X2),
@@ -655,6 +698,9 @@ impl VideoConfig {
                         }
                         if let Some(hdr) = file.video.hdr {
                             config.hdr = hdr;
+                        }
+                        if let Some(frame_rate) = file.video.frame_rate {
+                            config.frame_rate = frame_rate;
                         }
                         for (sha, game) in file.game {
                             if let Some(cam) = game.camera {
@@ -789,6 +835,10 @@ impl VideoConfig {
         video_table.insert(
             "hdr".into(),
             toml::Value::try_from(self.hdr).expect("serialize hdr"),
+        );
+        video_table.insert(
+            "frame-rate".into(),
+            toml::Value::try_from(self.frame_rate).expect("serialize frame_rate"),
         );
 
         let has_valid_game_entries = self
@@ -993,6 +1043,7 @@ mod tests {
             crt: CrtMode::ApertureGrille,
             integer_scale: true,
             hdr: HdrMode::Auto,
+            frame_rate: FrameRateTarget::Hz120,
             geometry_control: None,
             resolution_override: None,
             upscale_style_override: None,
@@ -1003,6 +1054,7 @@ mod tests {
             crt_override: None,
             integer_scale_override: None,
             hdr_override: None,
+            frame_rate_override: None,
             persist: true,
             config_dir_override: None,
         };
@@ -1025,6 +1077,7 @@ mod tests {
         assert_eq!(back.crt, CrtMode::ApertureGrille);
         assert!(back.integer_scale);
         assert_eq!(back.hdr, HdrMode::Auto);
+        assert_eq!(back.frame_rate, FrameRateTarget::Hz120);
         assert!(text.contains("sprite_filter = \"edge-smooth\""), "{text}");
         assert!(text.contains("msaa = \"off\""), "{text}");
         assert!(text.contains("anti_aliasing = \"fxaa\""), "{text}");
@@ -1032,6 +1085,7 @@ mod tests {
         assert!(text.contains("crt = \"aperture-grille\""), "{text}");
         assert!(text.contains("integer_scale = true"), "{text}");
         assert!(text.contains("hdr = \"auto\""), "{text}");
+        assert!(text.contains("frame_rate = \"120hz\""), "{text}");
         let legacy: VideoConfig = toml::from_str("[game_resolutions]\ntest-game = \"8x\"\n")
             .expect("legacy 8x config downgrades cleanly to 4x");
         assert_eq!(

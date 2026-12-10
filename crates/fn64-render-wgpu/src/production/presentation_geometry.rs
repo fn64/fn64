@@ -274,6 +274,46 @@ impl PresentationGeometryControl {
         stamp_vi_deblur(self.0.stamp.load(Ordering::Acquire))
     }
 
+    /// Presentation-only target frame rate (`Native`, `60 Hz`, `120 Hz`) for
+    /// camera/model/HUD transform interpolation between guest ticks.
+    ///
+    /// Owned exclusively by `PresentationInterpolationControl` (does not
+    /// invalidate cached presentation rasters and never affects guest tick
+    /// cadence, RDRAM, or `SimulationStateDigest`).
+    pub fn set_frame_rate_target(&self, target: crate::interpolation::FrameRateTarget) {
+        self.0.interpolation.set_frame_rate_target(target);
+    }
+
+    pub fn frame_rate_target(&self) -> crate::interpolation::FrameRateTarget {
+        self.0.interpolation.frame_rate_target()
+    }
+
+    /// Presentation-only camera/model/HUD transform interpolation control.
+    pub fn interpolation(&self) -> crate::interpolation::PresentationInterpolationControl {
+        self.0.interpolation.clone()
+    }
+
+    /// Install or clear the active title's read-only transform interpolation hook.
+    pub fn set_interpolation_hook(
+        &self,
+        hook: Option<Arc<dyn crate::interpolation::TransformInterpolationHook>>,
+    ) -> Result<(), crate::interpolation::InterpolationError> {
+        self.0.interpolation.set_hook(hook)
+    }
+
+    /// Capture camera, model, and HUD transforms from read-only guest RDRAM at
+    /// committed guest tick `tick_ordinal` via any installed title hook.
+    pub fn capture_guest_tick_transforms(
+        &self,
+        rdram: &[u8],
+        tick_ordinal: u64,
+    ) -> Result<
+        Vec<crate::interpolation::InterpolationAlpha>,
+        crate::interpolation::InterpolationError,
+    > {
+        self.0.interpolation.capture_guest_tick(rdram, tick_ordinal)
+    }
+
     /// Presentation-only HD texture pack and async texture dumper handle.
     pub fn texture_pack(&self) -> crate::texture_pack::TexturePackControl {
         self.0.texture_pack.clone()
@@ -1285,6 +1325,18 @@ mod tests {
             s0, s3,
             "toggling MSAA/VI de-blur away and back bumps generation"
         );
+        // FrameRateTarget lives on PresentationInterpolationControl and must
+        // not gratuitously invalidate cached presentation rasters.
+        assert_eq!(control.frame_rate_target(), crate::FrameRateTarget::Native);
+        control.set_frame_rate_target(crate::FrameRateTarget::Hz60);
+        assert_eq!(control.frame_rate_target(), crate::FrameRateTarget::Hz60);
+        assert_eq!(state.requested().unwrap().0, s3);
+        control.set_frame_rate_target(crate::FrameRateTarget::Hz120);
+        assert_eq!(control.frame_rate_target(), crate::FrameRateTarget::Hz120);
+        assert_eq!(state.requested().unwrap().0, s3);
+        control.set_frame_rate_target(crate::FrameRateTarget::Native);
+        assert_eq!(control.frame_rate_target(), crate::FrameRateTarget::Native);
+        assert_eq!(state.requested().unwrap().0, s3);
     }
 
     /// The concurrent presenter and the idle `present` run one committed

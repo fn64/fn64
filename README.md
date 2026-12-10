@@ -199,6 +199,11 @@ A single launch accepts `--sprite-filter off|smooth|edge-smooth`,
 `--msaa off|4x`, `--anti-aliasing off|fxaa`, `--vi-deblur true|false`,
 `--crt off|scanlines|aperture-grille`, `--integer-scale true|false`, and
 `--hdr off|auto`, or the matching keys under `[video]` in `fn64.toml`.
+`--frame-rate native|60hz|120hz` (or `[video] frame-rate`) configures the
+presentation-only `FrameRateTarget` transform-interpolation hook target in
+`fn64-render-wgpu`; no linked title supplies a `TransformInterpolationHook` and
+the interactive window still submits at guest VI cadence, so the Video tab hides
+the selector and the flag has no visible window effect yet.
 Presentation-only **HD texture overrides** load automatically from
 `<data_dir>/fn64/textures/<rom_sha>/<hash>.{ktx2,png}` (`.ktx2` takes
 precedence over `.png`) during 2× and 4× GPU presentation (`--hd-textures false`
@@ -402,7 +407,8 @@ demo-zoom-fill = false
 
 Commented-out settings are unset. The dump includes `render-scale`,
 `upscale-style`, `sprite-filter`, `msaa`, `anti-aliasing`, `vi-deblur`, `crt`,
-`integer-scale`, and `hdr` only when set on the command line or in `fn64.toml`.
+`integer-scale`, `hdr`, and `frame-rate` only when set on the command line or in
+`fn64.toml`.
 Otherwise the saved video settings apply.
 For example, `--render-scale 2x` adds `render-scale = "2x"` under `[video]`.
 The same rule applies to the host audio overrides `volume`, `music-volume`,

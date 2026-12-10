@@ -186,6 +186,14 @@ pub trait TitlePlugin: Send + Sync {
         None
     }
 
+    /// Optional Presentation-only 60 / 120 Hz camera, model, and HUD transform
+    /// interpolation hook (receives read-only `&[u8]` guest RDRAM).
+    fn interpolation_hook(
+        &self,
+    ) -> Option<Arc<dyn fn64_render_wgpu::TransformInterpolationHook>> {
+        None
+    }
+
     /// Apply a validated declarative setting update to title-local hooks.
     fn on_setting_changed(&self, _key: &str, _value: &SettingValue) {}
 }
@@ -539,6 +547,15 @@ impl TitleSettingsState {
     /// the emulation thread can poll read-only RDRAM without borrowing `self`.
     pub fn audio_pack_hook(&self) -> Option<Arc<dyn AudioPackHook>> {
         self.plugin.audio_pack_hook()
+    }
+
+    /// Return the plugin's optional Presentation-only transform interpolation
+    /// hook so `fn64-render-wgpu` can capture read-only RDRAM transforms on
+    /// committed guest ticks.
+    pub fn interpolation_hook(
+        &self,
+    ) -> Option<Arc<dyn fn64_render_wgpu::TransformInterpolationHook>> {
+        self.plugin.interpolation_hook()
     }
 
     /// Observe read-only guest RDRAM via the plugin's optional Presentation-only

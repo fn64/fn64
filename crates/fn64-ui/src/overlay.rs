@@ -6,10 +6,10 @@
 
 use crate::model::{
     apply_deadzone_f, AntiAliasing, AudioSnapshot, BindTarget, CameraAspect, Capture,
-    CaptureResolution, CrtMode, DebugSnapshot, DisplayFilter, GamepadNavEvent, HdrMode, HudReadout,
-    InputSnapshot, MsaaMode, N64Button, NetplayMode, NetplaySnapshot, NetplayStatus,
-    RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle,
-    VideoSnapshot,
+    CaptureResolution, CrtMode, DebugSnapshot, DisplayFilter, FrameRateTarget, GamepadNavEvent,
+    HdrMode, HudReadout, InputSnapshot, MsaaMode, N64Button, NetplayMode, NetplaySnapshot,
+    NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot,
+    UpscaleStyle, VideoSnapshot,
 };
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
@@ -1136,6 +1136,25 @@ fn draw_video_tab(
             "This display does not support HDR; using SDR."
         };
         ui.label(RichText::new(status).color(MUTED).small());
+    }
+    if video.interpolation_supported {
+        ui.horizontal(|ui| {
+            use FrameRateTarget::{Hz120, Hz60, Native};
+            ui.label("Frame rate");
+            let mut target = video.frame_rate_target;
+            for (value, name) in [(Native, "Native"), (Hz60, "60 Hz"), (Hz120, "120 Hz")] {
+                if ui.selectable_value(&mut target, value, name).changed() {
+                    commands.push(UiCommand::SetFrameRateTarget(value));
+                }
+            }
+        });
+        if video.frame_rate_target != FrameRateTarget::Native {
+            ui.label(
+                RichText::new("Smooths motion in supported games. Game speed is unchanged.")
+                    .color(MUTED)
+                    .small(),
+            );
+        }
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -2530,6 +2549,27 @@ mod tests {
         video.hdr_active = true;
         let hdr_active_status = step(&mut overlay, &video, Vec::new());
         assert!(label_center(&hdr_active_status.full_output, "HDR is on.").is_some());
+
+        // Frame rate selector stays hidden when interpolation is unsupported.
+        assert!(label_center(&hdr_active_status.full_output, "60 Hz").is_none());
+
+        // When supported, Frame rate selector renders and emits typed commands.
+        video.interpolation_supported = true;
+        let interp_ready = step(&mut overlay, &video, Vec::new());
+        let hz60_pos = label_center(&interp_ready.full_output, "60 Hz").expect("60 Hz");
+        let after = step(&mut overlay, &video, click(hz60_pos));
+        assert_eq!(
+            after.commands,
+            vec![UiCommand::SetFrameRateTarget(FrameRateTarget::Hz60)]
+        );
+        video.frame_rate_target = FrameRateTarget::Hz60;
+
+        let hz120_pos = label_center(&after.full_output, "120 Hz").expect("120 Hz");
+        let after = step(&mut overlay, &video, click(hz120_pos));
+        assert_eq!(
+            after.commands,
+            vec![UiCommand::SetFrameRateTarget(FrameRateTarget::Hz120)]
+        );
     }
 
     #[test]

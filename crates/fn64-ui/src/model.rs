@@ -232,6 +232,14 @@ pub enum HdrMode {
     Auto,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FrameRateTarget {
+    #[default]
+    Native,
+    Hz60,
+    Hz120,
+}
+
 /// Identity, staged image, and timing for the field being presented.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HudReadout {
@@ -284,6 +292,10 @@ pub struct VideoSnapshot<'a> {
     pub hdr_mode: HdrMode,
     /// True when the active presentation surface actually negotiated HDR.
     pub hdr_active: bool,
+    /// True only when an active title hook and high-refresh presentation path
+    /// consume `FrameRateTarget` so the selector has a real visible effect.
+    pub interpolation_supported: bool,
+    pub frame_rate_target: FrameRateTarget,
     /// Editable overscan crop (the persisted value, ignoring any one-shot CLI override).
     pub overscan: u32,
     pub zoom_fill: bool,
@@ -308,6 +320,8 @@ impl Default for VideoSnapshot<'_> {
             integer_scale: false,
             hdr_mode: HdrMode::Off,
             hdr_active: false,
+            interpolation_supported: false,
+            frame_rate_target: FrameRateTarget::Native,
             overscan: 1,
             zoom_fill: false,
         }
@@ -508,6 +522,7 @@ pub enum UiCommand {
     SetDisplayFilter(DisplayFilter),
     SetIntegerScale(bool),
     SetHdrMode(HdrMode),
+    SetFrameRateTarget(FrameRateTarget),
     SetOverscan(u32),
     SetZoomFill(bool),
     /// Update host presentation master volume (`0.0..=1.0`); `commit` marks

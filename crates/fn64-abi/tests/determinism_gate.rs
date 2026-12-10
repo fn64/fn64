@@ -48,6 +48,11 @@ use fn64_ui::{
 };
 use fn64_render::{RenderBackend, RenderConfig};
 use fn64_render_reference::ReferenceBackend;
+use fn64_render_wgpu::interpolation::{
+    mat4_identity, CameraTransform, EntityId, FrameRateTarget, GuestTransformSnapshot,
+    HudElementId, HudTransform, InterpolatedFrameTransforms, InterpolationAlpha, ModelTransform,
+    Quat, Transform3D, TransformInterpolationHook, Vec3,
+};
 use fn64_render_wgpu::{
     PresentationComposeMode, PresentationGeometryScale, PresentationMsaa, PresentationSpriteFilter,
     RomSha256, TextureHash, TexturePackConfig, WgpuBackend,
@@ -88,6 +93,7 @@ const VI_MODE_ADDR: u32 = 0x0000_1A00;
 const SIM_STATE_ADDR: u32 = 0x0000_2000;
 const PROJECTION_ASPECT_ADDR: u32 = 0x0000_2040;
 const LOD_THRESHOLD_ADDR: u32 = 0x0000_2044;
+const INTERP_TRANSFORM_ADDR: u32 = 0x0000_2100;
 const NATIVE_LOD_Z_RAW: u32 = 1024;
 const DPC_CMD_ADDR: u32 = 0x0000_4000;
 const AUDIO_PCM_ADDR: u32 = 0x0000_8000;
@@ -259,7 +265,78 @@ enum RendererVariant {
         /// GPU `@group(1)` OneCycle HD override sampling is verified separately
         /// on Metal in `fn64-render-wgpu::texture_pack::tests`.
         enable_texture_pack_and_dumper: bool,
+        /// Presentation-only target frame rate (`Native`, `Hz60`, `Hz120`).
+        frame_rate_target: FrameRateTarget,
+        /// When true, installs a read-only `TransformInterpolationHook` that
+        /// snapshots guest camera/model/HUD transforms from RDRAM on every tick
+        /// and evaluates scheduled presentation sub-frames.
+        enable_interpolation_hook: bool,
     },
+}
+
+/// Read-only per-title transform hook for the synthetic determinism-gate guest
+/// (30 Hz logic cadence). Reads strictly from `&[u8]` RDRAM at
+/// `INTERP_TRANSFORM_ADDR`.
+struct SyntheticTransformHook;
+
+impl TransformInterpolationHook for SyntheticTransformHook {
+    fn guest_tick_hz(&self) -> u32 {
+        30
+    }
+
+    fn capture_transforms(
+        &self,
+        rdram: &[u8],
+        tick_ordinal: u64,
+    ) -> Option<GuestTransformSnapshot> {
+        let view = RdramView::from_storage(rdram);
+        let read_f32 = |idx: u32| {
+            f32::from_bits(view.read_u32(RdramAddr::from_offset(
+                INTERP_TRANSFORM_ADDR + idx * 4,
+            )))
+        };
+        let cam_x = read_f32(0);
+        let cam_yaw = read_f32(1);
+        let model_x = read_f32(2);
+        let model_rot = read_f32(3);
+        let hud_x = read_f32(4);
+        let hud_y = read_f32(5);
+
+        let cam_view = Transform3D {
+            translation: Vec3::new(cam_x, 8.0, -40.0),
+            rotation: Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), cam_yaw).ok()?,
+            scale: Vec3::splat(1.0),
+        }
+        .to_mat4();
+        let model_mat = Transform3D {
+            translation: Vec3::new(model_x, 2.0, 0.0),
+            rotation: Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), model_rot).ok()?,
+            scale: Vec3::splat(1.0),
+        }
+        .to_mat4();
+
+        Some(GuestTransformSnapshot {
+            tick_ordinal,
+            camera: Some(CameraTransform {
+                view: cam_view,
+                projection: mat4_identity(),
+                cut: false,
+            }),
+            models: vec![ModelTransform {
+                id: EntityId::new(1),
+                matrix: model_mat,
+                discontinuous: false,
+            }],
+            hud: vec![HudTransform {
+                id: HudElementId::new(1),
+                position: [hud_x, hud_y],
+                scale: [1.0, 1.0],
+                rotation_rad: 0.0,
+                opacity: 1.0,
+                discontinuous: false,
+            }],
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -302,6 +379,7 @@ struct RunOutcome {
     music_frames_mixed: u64,
     textures_dumped: u64,
     dumped_guest_texture_matched: bool,
+    interpolated_subframes: Vec<InterpolatedFrameTransforms>,
 }
 
 // 100%-synthetic 22,050 Hz stereo mathematical sine wave (440 Hz L / 880 Hz R,
@@ -583,6 +661,24 @@ unsafe extern "C" fn synthetic_guest_entry(rdram: *mut u8, _ctx: *mut RecompCont
             view.write_u32(RdramAddr::from_offset(SIM_STATE_ADDR + 4), poll as u32);
             view.write_u32(RdramAddr::from_offset(PROJECTION_ASPECT_ADDR), aspect_bits);
             view.write_u32(RdramAddr::from_offset(LOD_THRESHOLD_ADDR), lod_z_threshold);
+            // Smoothly advancing camera/model/HUD transforms in RDRAM for the
+            // read-only Stage 6e interpolation hook (written identically on
+            // baseline and every variant).
+            let p = poll as f32;
+            let interp_floats: [f32; 6] = [
+                p * 12.0,
+                p * 0.25,
+                p * 4.0,
+                p * 0.4,
+                32.0 + p * 8.0,
+                16.0 + p * 2.0,
+            ];
+            for (idx, val) in interp_floats.into_iter().enumerate() {
+                view.write_u32(
+                    RdramAddr::from_offset(INTERP_TRANSFORM_ADDR + (idx as u32) * 4),
+                    val.to_bits(),
+                );
+            }
 
             for i in 0..(AUDIO_PCM_BYTES / 4) {
                 let sample_l = ((state_acc.wrapping_add(i * 257)) >> 16) as i16;
@@ -650,6 +746,8 @@ fn run_synthetic_guest(
         };
         let mut wgpu_control = None;
         let mut live_toggle_presentation_controls = false;
+        let mut interpolation_hook_enabled = false;
+        let mut interpolated_subframes: Vec<InterpolatedFrameTransforms> = Vec::new();
         struct TempDirGuard(Option<std::path::PathBuf>);
         impl Drop for TempDirGuard {
             fn drop(&mut self) {
@@ -675,6 +773,8 @@ fn run_synthetic_guest(
                 vi_deblur,
                 live_toggle_presentation_controls: live_toggle,
                 enable_texture_pack_and_dumper,
+                frame_rate_target,
+                enable_interpolation_hook,
             } => {
                 let (mut backend, session) =
                     WgpuBackend::try_new().expect("WgpuBackend::try_new");
@@ -683,7 +783,14 @@ fn run_synthetic_guest(
                 control.set_sprite_filter(sprite_filter);
                 control.set_msaa(msaa);
                 control.set_vi_deblur(vi_deblur);
+                control.set_frame_rate_target(frame_rate_target);
                 control.set_scale(scale);
+                if enable_interpolation_hook {
+                    control
+                        .set_interpolation_hook(Some(Arc::new(SyntheticTransformHook)))
+                        .expect("install SyntheticTransformHook");
+                    interpolation_hook_enabled = true;
+                }
                 if enable_texture_pack_and_dumper {
                     let temp_root = std::env::temp_dir().join(format!(
                         "fn64-det-gate-texpack-{}-{}",
@@ -946,6 +1053,24 @@ fn run_synthetic_guest(
                             1 => PresentationSpriteFilter::Smooth,
                             _ => PresentationSpriteFilter::EdgeSmooth,
                         });
+                        control.set_frame_rate_target(match done_now % 3 {
+                            0 => FrameRateTarget::Native,
+                            1 => FrameRateTarget::Hz60,
+                            _ => FrameRateTarget::Hz120,
+                        });
+                    }
+                }
+                if interpolation_hook_enabled {
+                    if let Some(control) = &wgpu_control {
+                        control
+                            .capture_guest_tick_transforms(&rdram, done_now)
+                            .expect("capture_guest_tick_transforms");
+                        interpolated_subframes.extend(
+                            control
+                                .interpolation()
+                                .evaluate_last_tick_subframes()
+                                .expect("evaluate_last_tick_subframes"),
+                        );
                     }
                 }
                 if profile.host_jitter_ms > 0 {
@@ -1068,6 +1193,7 @@ fn run_synthetic_guest(
                 music_frames_mixed,
                 textures_dumped,
                 dumped_guest_texture_matched,
+                interpolated_subframes,
             },
             recorded,
         )
@@ -1109,6 +1235,8 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 vi_deblur: false,
                 live_toggle_presentation_controls: false,
                 enable_texture_pack_and_dumper: false,
+                frame_rate_target: FrameRateTarget::Native,
+                enable_interpolation_hook: false,
             },
             audio: AudioVariant::Null,
             host_jitter_ms: 0,
@@ -1127,6 +1255,8 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 vi_deblur: false,
                 live_toggle_presentation_controls: false,
                 enable_texture_pack_and_dumper: true,
+                frame_rate_target: FrameRateTarget::Native,
+                enable_interpolation_hook: false,
             },
             audio: AudioVariant::Null,
             host_jitter_ms: 0,
@@ -1145,6 +1275,8 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 vi_deblur: true,
                 live_toggle_presentation_controls: false,
                 enable_texture_pack_and_dumper: true,
+                frame_rate_target: FrameRateTarget::Hz60,
+                enable_interpolation_hook: true,
             },
             audio: AudioVariant::Presenting {
                 volume: 0.5,
@@ -1171,6 +1303,8 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 vi_deblur: false,
                 live_toggle_presentation_controls: false,
                 enable_texture_pack_and_dumper: false,
+                frame_rate_target: FrameRateTarget::Hz120,
+                enable_interpolation_hook: true,
             },
             audio: AudioVariant::Presenting {
                 volume: 0.0,
@@ -1197,6 +1331,8 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 vi_deblur: true,
                 live_toggle_presentation_controls: true,
                 enable_texture_pack_and_dumper: true,
+                frame_rate_target: FrameRateTarget::Hz60,
+                enable_interpolation_hook: true,
             },
             audio: AudioVariant::Presenting {
                 volume: 0.9,
@@ -1504,4 +1640,125 @@ fn scene_hooks_fold_simulation_lod_into_policy_digest_and_exclude_presentation_o
         simulation_settings_digest(SIM_FOG_DECLS, &sim_fog),
         fog_baseline
     );
+}
+
+#[test]
+fn frame_rate_target_interpolation_preserves_simulation_digest_and_produces_smooth_transforms() {
+    let (baseline, recording) = run_synthetic_guest(
+        RunProfile {
+            label: "interp-baseline-reference",
+            renderer: RendererVariant::Reference,
+            audio: AudioVariant::Null,
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: false,
+            widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
+        },
+        None,
+    );
+    let recording = recording.expect("baseline recording");
+
+    let run_target = |label: &'static str, target: FrameRateTarget| {
+        run_synthetic_guest(
+            RunProfile {
+                label,
+                renderer: RendererVariant::Wgpu {
+                    scale: Some(PresentationGeometryScale::X2),
+                    compose: PresentationComposeMode::Direct,
+                    sprite_filter: PresentationSpriteFilter::Off,
+                    msaa: PresentationMsaa::X4,
+                    vi_deblur: false,
+                    live_toggle_presentation_controls: false,
+                    enable_texture_pack_and_dumper: false,
+                    frame_rate_target: target,
+                    enable_interpolation_hook: true,
+                },
+                audio: AudioVariant::Null,
+                host_jitter_ms: 0,
+                inject_waits_and_reorder: false,
+                live_pad_noise: false,
+                widescreen_sim_override_from_poll: None,
+                lod_sim_override_from_poll: None,
+            },
+            Some(recording.clone()),
+        )
+        .0
+    };
+
+    let native = run_target("wgpu-native", FrameRateTarget::Native);
+    let hz60 = run_target("wgpu-60hz", FrameRateTarget::Hz60);
+    let hz120 = run_target("wgpu-120hz", FrameRateTarget::Hz120);
+
+    // 1. Native, 60 Hz, and 120 Hz must produce byte-identical SimulationStateDigest
+    //    at every committed poll and at session end.
+    for (name, run) in [("Native", &native), ("Hz60", &hz60), ("Hz120", &hz120)] {
+        assert_eq!(
+            run.per_poll_digests, baseline.per_poll_digests,
+            "{name} diverged from baseline per-poll SimulationStateDigest"
+        );
+        assert_eq!(
+            run.final_digest, baseline.final_digest,
+            "{name} diverged from baseline final SimulationStateDigest"
+        );
+        assert_eq!(run.fb_nonzero_bytes, baseline.fb_nonzero_bytes);
+    }
+
+    // 2. Native emits 1 presentation frame per guest tick (always alpha = 1.0).
+    assert_eq!(native.interpolated_subframes.len(), POLL_COUNT as usize);
+    assert!(native
+        .interpolated_subframes
+        .iter()
+        .all(|f| f.alpha == InterpolationAlpha::ONE));
+
+    // 3. 60 Hz on 30 Hz guest emits 1 initial tick + 2 sub-frames for each subsequent
+    //    tick (alpha = 0.5, 1.0) with smooth midpoint camera/model/HUD transforms.
+    assert_eq!(
+        hz60.interpolated_subframes.len(),
+        1 + 2 * (POLL_COUNT as usize - 1)
+    );
+    let tick3_hz60: Vec<&InterpolatedFrameTransforms> = hz60
+        .interpolated_subframes
+        .iter()
+        .filter(|f| f.tick_ordinal == 3)
+        .collect();
+    assert_eq!(tick3_hz60.len(), 2);
+    assert!((tick3_hz60[0].alpha.get() - 0.5).abs() < 1e-6);
+    assert_eq!(tick3_hz60[1].alpha, InterpolationAlpha::ONE);
+    // Tick ordinal 2 -> poll 1 (cam_x = 12, model_x = 4, hud = [40, 18]);
+    // Tick ordinal 3 -> poll 2 (cam_x = 24, model_x = 8, hud = [48, 20]).
+    // Midpoint at alpha = 0.5 must land at cam_x = 18, model_x = 6, hud = [44, 19].
+    let mid60 = tick3_hz60[0];
+    assert!(!mid60.camera_snapped);
+    let cam60 = Transform3D::from_mat4(mid60.camera.unwrap().view).unwrap();
+    assert!((cam60.translation.x - 18.0).abs() < 1e-3);
+    let model60 = Transform3D::from_mat4(mid60.model(EntityId::new(1)).unwrap().matrix).unwrap();
+    assert!((model60.translation.x - 6.0).abs() < 1e-3);
+    let hud60 = mid60.hud_element(HudElementId::new(1)).unwrap();
+    assert!((hud60.position[0] - 44.0).abs() < 1e-3);
+    assert!((hud60.position[1] - 19.0).abs() < 1e-3);
+
+    // 4. 120 Hz on 30 Hz guest emits 1 initial tick + 4 sub-frames per subsequent tick
+    //    (alpha = 0.25, 0.5, 0.75, 1.0) with strictly monotonic smooth transforms.
+    assert_eq!(
+        hz120.interpolated_subframes.len(),
+        1 + 4 * (POLL_COUNT as usize - 1)
+    );
+    let tick3_hz120: Vec<&InterpolatedFrameTransforms> = hz120
+        .interpolated_subframes
+        .iter()
+        .filter(|f| f.tick_ordinal == 3)
+        .collect();
+    assert_eq!(tick3_hz120.len(), 4);
+    for (idx, frame) in tick3_hz120.iter().enumerate() {
+        let t = (idx + 1) as f32 * 0.25;
+        assert!((frame.alpha.get() - t).abs() < 1e-6);
+        let cam = Transform3D::from_mat4(frame.camera.unwrap().view).unwrap();
+        assert!((cam.translation.x - (12.0 + 12.0 * t)).abs() < 1e-3);
+        let mdl = Transform3D::from_mat4(frame.model(EntityId::new(1)).unwrap().matrix).unwrap();
+        assert!((mdl.translation.x - (4.0 + 4.0 * t)).abs() < 1e-3);
+        let hud = frame.hud_element(HudElementId::new(1)).unwrap();
+        assert!((hud.position[0] - (40.0 + 8.0 * t)).abs() < 1e-3);
+        assert!((hud.position[1] - (18.0 + 2.0 * t)).abs() < 1e-3);
+    }
 }
