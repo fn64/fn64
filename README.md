@@ -405,8 +405,14 @@ Commented-out settings are unset. The dump includes `render-scale`,
 `integer-scale`, and `hdr` only when set on the command line or in `fn64.toml`.
 Otherwise the saved video settings apply.
 For example, `--render-scale 2x` adds `render-scale = "2x"` under `[video]`.
-The same rule applies to the host audio overrides `volume` (0.0–1.0),
-`muted`, `mute-on-unfocus`, and `limiter` (0.85-knee soft peak compression).
+The same rule applies to the host audio overrides `volume`, `music-volume`,
+and `sfx-volume` (0.0–1.0), `muted`, `mute-on-unfocus`, `limiter` (0.85-knee
+soft peak compression), and `audio-pack` (custom soundtrack packs indexed from
+`<data_dir>/fn64/audio/<rom_sha>/<track_id>.{flac,wav,ogg}`, with optional
+`pack.json` loop points). Custom audio packs require a title plugin's
+`AudioPackHook` to select active tracks (no linked title opts in yet). Both
+custom audio packs and Music/Game-audio balance run on the host side only and
+never alter guest AI timing or simulation digests.
 
 Controller bindings live in `<config_dir>/fn64/input.toml`, supporting P1–P4
 gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /

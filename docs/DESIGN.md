@@ -159,6 +159,33 @@ Measurements live in the
   2×/4×/8× presentation geometry is active, skipping superseded pending frames
   and reused cached rasters). Toggled from the opt-in Debug tab
   (`UiCommand::ToggleTextureDump`) or `--dump-textures`.
+- **Per-title scene hooks and custom audio packs.** `crates/fn64-ui/src/scene_hooks.rs`
+  and `crates/fn64-shell/src/title.rs` define optional typed hooks on
+  `TitlePlugin` for draw distance (`DrawDistanceHook`), LOD switch thresholds
+  (`LodHook`), fog start/end planes (`FogHook`, validated in public libultra
+  `gSPFogPosition` `0 <= start < end <= 1000` units), and custom soundtrack
+  selection (`AudioPackHook`, receiving a read-only `&[u8]` RDRAM slice).
+  Each scene hook declares `SceneHookScope::{GuestSimulation, PresentationUniform}`.
+  `validate_plugin_hooks` cross-checks that a plugin's `settings()` table
+  includes matching `SettingDecl` scopes and kinds for every exposed hook
+  (honest `GuestSimulation` vs `PresentationUniform` classification remains
+  audited by the determinism gate). `crates/fn64-audio/src/audio_pack/` indexes
+  `<data_dir>/fn64/audio/<rom_sha>/<track_id>.{flac,wav,ogg}` (`FLAC > WAV >
+  OGG` precedence plus optional `pack.json` manifest `fn64.audio-pack.v1`),
+  decodes via permissive pure-Rust codecs (`claxon` FLAC, `lewton` Ogg Vorbis,
+  clean-room WAV) under a 20-minute source duration cap and a 57,600,000-frame
+  post-resample cap (20 minutes at 48 kHz, scaling proportionally to 10 minutes
+  at 96 kHz or 5 minutes at 192 kHz), and
+  resamples via 4-tap Catmull-Rom to the live host stream rate on
+  `fn64-audio-pack-loader`. `AudioPresentationControls` mixes active tracks
+  with separate Music and Game-audio/SFX balance, crossfading on track switch
+  and fading out on stop or host sample-rate change; retired buffers return via
+  a bounded 16-slot lock-free reclaim queue drained on shell pump and UI ticks
+  so the realtime cpal callback avoids deallocation under normal operation.
+  `Shell::pump` polls `AudioPackDriver` against read-only RDRAM each tick and
+  reloads tracks if device recovery changes the host sample rate.
+  `LinkedTitlePlugin` defaults all four hooks to `None` until individual title
+  profiles opt in (no renderer Presentation fog-uniform pass is wired yet).
 
 ### Render integration design
 

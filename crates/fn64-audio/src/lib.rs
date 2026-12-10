@@ -42,6 +42,7 @@
 //! path and its immutable-RDRAM/returned-PCM shape is not suitable for HLE.
 #![forbid(unsafe_code)]
 
+pub mod audio_pack;
 pub mod characterize;
 pub mod compact_abi;
 pub mod compact_dsp_abi;
@@ -70,6 +71,12 @@ pub mod task_capture;
 mod units;
 pub mod whole_task;
 
+pub use audio_pack::{
+    decode_audio_bytes, decode_flac, decode_ogg_vorbis, decode_wav, resample_stereo_to_host,
+    AudioFormat, AudioPackConfig, AudioPackEntry, AudioPackError, AudioPackIndex, AudioPackLoader,
+    AudioPackManifest, AudioPackTrackMetadata, AudioTrackId, AudioTrackRequest, DecodedAudioTrack,
+    PreparedMusicTrack, AUDIO_PACK_MANIFEST_SCHEMA_V1,
+};
 pub use units::{
     ChannelCount, GuestDmaByteCount, GuestPcm16, GuestSampleRateHz, GuestSampleSlotCount,
     HostFrameCount, HostSampleRateHz, HostSampleSlotCount,
@@ -1797,22 +1804,98 @@ struct BuiltHostStream {
 /// Lock-free host-presentation audio controls applied strictly at the final
 /// cpal `f32` output boundary (zero guest AI timing or ring-buffer impact).
 ///
-/// Shared between the UI/window thread (which adjusts volume, mute, focus-mute,
-/// and limiter toggles) and the realtime host audio callback (which reads
-/// atomics once per callback without locks or allocations).
+/// Shared between the UI/window/loader threads (which adjust master/music/SFX
+/// volume, mute, focus-mute, limiter, and Presentation-only custom music track
+/// overrides) and the realtime host audio callback (which reads atomics and a
+/// lock-free command queue without blocking locks or allocations).
 #[derive(Clone, Debug)]
 pub struct AudioPresentationControls {
     inner: Arc<AudioPresentationControlsInner>,
 }
 
+const MUSIC_COMMAND_QUEUE_CAPACITY: usize = 16;
+
+#[derive(Debug)]
+enum MusicPlaybackCommand {
+    Play {
+        track: Arc<audio_pack::PreparedMusicTrack>,
+        generation: u64,
+    },
+    Stop,
+}
+
+#[derive(Debug)]
+struct FadingOutTrack {
+    track: Arc<audio_pack::PreparedMusicTrack>,
+    cursor_frame: usize,
+    start_gain: f32,
+}
+
+#[derive(Debug)]
+struct MusicMixerState {
+    active_track: Option<Arc<audio_pack::PreparedMusicTrack>>,
+    active_generation: u64,
+    cursor_frame: usize,
+    /// Outgoing track linearly faded from `start_gain` to `0.0` over one
+    /// callback buffer on `Stop`, track switch, or rate-change retirement so
+    /// transitions never step-discontinuity click.
+    fading_out: Option<FadingOutTrack>,
+    last_master_gain: f32,
+    last_guest_gain: f32,
+    last_music_gain: f32,
+}
+
+impl Default for MusicMixerState {
+    fn default() -> Self {
+        Self {
+            active_track: None,
+            active_generation: 0,
+            cursor_frame: 0,
+            fading_out: None,
+            last_master_gain: 1.0,
+            last_guest_gain: 1.0,
+            last_music_gain: 0.0,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct AudioPresentationControlsInner {
     volume_bits: std::sync::atomic::AtomicU32,
+    music_volume_bits: std::sync::atomic::AtomicU32,
+    sfx_volume_bits: std::sync::atomic::AtomicU32,
     muted: AtomicBool,
     unfocused_muted: AtomicBool,
     limiter_enabled: AtomicBool,
-    last_applied_gain_bits: std::sync::atomic::AtomicU32,
+    custom_audio_pack_enabled: AtomicBool,
+    audio_pack_tracks_indexed: std::sync::atomic::AtomicUsize,
     device_recovery_count: AtomicU64,
+    host_sample_rate_hz: std::sync::atomic::AtomicU32,
+    music_frames_mixed: AtomicU64,
+    /// Monotonic generation stamped on each `Play` command so EOF or rate-
+    /// mismatch retirement of an older track can never clear a newer track's
+    /// UI label if the callback finishes the old track concurrently.
+    play_generation: AtomicU64,
+    /// Generation of the most recently retired track (non-looping EOF or host
+    /// sample-rate mismatch), written by the realtime callback without locking
+    /// `ui_active_track`.
+    ended_generation: AtomicU64,
+    /// Set by the realtime callback when `active_track.sample_rate_hz()` no
+    /// longer matches `host_sample_rate_hz` (e.g. after audio device recovery
+    /// negotiates a different rate), signaling the shell driver to reload.
+    rate_mismatch_flag: AtomicBool,
+    /// UI/control-side `(play_generation, track_id)`; NEVER locked by the
+    /// realtime callback.
+    ui_active_track: Mutex<Option<(u64, String)>>,
+    /// Lock-free command queue from loader/control threads -> realtime callback.
+    music_commands: ArrayQueue<MusicPlaybackCommand>,
+    /// Bounded lock-free reclaim queue from realtime callback -> control/loader
+    /// threads so retired `PreparedMusicTrack` PCM buffers are normally freed
+    /// off the realtime audio thread (drained on every control/VI tick).
+    reclaim_tracks: ArrayQueue<Arc<audio_pack::PreparedMusicTrack>>,
+    /// Realtime-callback-exclusive mixer cursor and gain ramp state; ONLY
+    /// touched via `try_lock()` inside `process_buffer_in_place`.
+    mixer: Mutex<MusicMixerState>,
 }
 
 impl Default for AudioPresentationControls {
@@ -1856,11 +1939,23 @@ impl AudioPresentationControls {
         Self {
             inner: Arc::new(AudioPresentationControlsInner {
                 volume_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
+                music_volume_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
+                sfx_volume_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
                 muted: AtomicBool::new(false),
                 unfocused_muted: AtomicBool::new(false),
                 limiter_enabled: AtomicBool::new(false),
-                last_applied_gain_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
+                custom_audio_pack_enabled: AtomicBool::new(true),
+                audio_pack_tracks_indexed: std::sync::atomic::AtomicUsize::new(0),
                 device_recovery_count: AtomicU64::new(0),
+                host_sample_rate_hz: std::sync::atomic::AtomicU32::new(48_000),
+                music_frames_mixed: AtomicU64::new(0),
+                play_generation: AtomicU64::new(0),
+                ended_generation: AtomicU64::new(0),
+                rate_mismatch_flag: AtomicBool::new(false),
+                ui_active_track: Mutex::new(None),
+                music_commands: ArrayQueue::new(MUSIC_COMMAND_QUEUE_CAPACITY),
+                reclaim_tracks: ArrayQueue::new(MUSIC_COMMAND_QUEUE_CAPACITY),
+                mixer: Mutex::new(MusicMixerState::default()),
             }),
         }
     }
@@ -1877,6 +1972,39 @@ impl AudioPresentationControls {
         let clamped = volume.clamp(0.0, 1.0);
         self.inner
             .volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Host-presentation volume (`0.0..=1.0`) for active custom audio pack
+    /// soundtrack tracks.
+    pub fn music_volume(&self) -> f32 {
+        f32::from_bits(self.inner.music_volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    pub fn set_music_volume(&self, volume: f32) {
+        if !volume.is_finite() {
+            eprintln!("[fn64-audio] ignoring non-finite presentation music volume {volume:?}");
+            return;
+        }
+        let clamped = volume.clamp(0.0, 1.0);
+        self.inner
+            .music_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Host-presentation volume (`0.0..=1.0`) for guest SFX / AI DMA audio.
+    pub fn sfx_volume(&self) -> f32 {
+        f32::from_bits(self.inner.sfx_volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    pub fn set_sfx_volume(&self, volume: f32) {
+        if !volume.is_finite() {
+            eprintln!("[fn64-audio] ignoring non-finite presentation sfx volume {volume:?}");
+            return;
+        }
+        let clamped = volume.clamp(0.0, 1.0);
+        self.inner
+            .sfx_volume_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
     }
 
@@ -1904,8 +2032,148 @@ impl AudioPresentationControls {
         self.inner.limiter_enabled.store(enabled, Ordering::Relaxed);
     }
 
+    pub fn custom_audio_pack_enabled(&self) -> bool {
+        self.inner.custom_audio_pack_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_custom_audio_pack_enabled(&self, enabled: bool) {
+        self.inner
+            .custom_audio_pack_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn audio_pack_tracks_indexed(&self) -> usize {
+        self.inner.audio_pack_tracks_indexed.load(Ordering::Relaxed)
+    }
+
+    pub fn set_audio_pack_tracks_indexed(&self, count: usize) {
+        self.inner
+            .audio_pack_tracks_indexed
+            .store(count, Ordering::Relaxed);
+    }
+
+    /// Total stereo frames mixed from Presentation-only custom audio pack tracks.
+    pub fn music_frames_mixed(&self) -> u64 {
+        self.inner.music_frames_mixed.load(Ordering::Relaxed)
+    }
+
+    /// Currently active custom soundtrack track ID, if any (UI/control side only).
+    pub fn active_music_track(&self) -> Option<String> {
+        let mut guard = self
+            .inner
+            .ui_active_track
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((gen_id, _)) = guard.as_ref() {
+            if self.inner.ended_generation.load(Ordering::Acquire) == *gen_id {
+                *guard = None;
+            }
+        }
+        guard.as_ref().map(|(_, id)| id.clone())
+    }
+
+    /// Drain reclaimed old `PreparedMusicTrack` buffers on a non-realtime thread.
+    pub fn reclaim_retired_tracks(&self) {
+        while self.inner.reclaim_tracks.pop().is_some() {}
+    }
+
+    /// Queue a host-rate resampled custom music track for lock-free playback in
+    /// the realtime audio callback. Presentation-only. Fails loudly if the
+    /// prepared track's sample rate does not match `self.host_sample_rate_hz()`.
+    pub fn try_play_prepared_music_track(
+        &self,
+        track: Arc<audio_pack::PreparedMusicTrack>,
+    ) -> Result<(), audio_pack::AudioPackError> {
+        let host_rate = self.host_sample_rate_hz();
+        if track.sample_rate_hz() != host_rate {
+            return Err(audio_pack::AudioPackError::SampleRateMismatch {
+                track_rate_hz: track.sample_rate_hz().get(),
+                host_rate_hz: host_rate.get(),
+            });
+        }
+        self.reclaim_retired_tracks();
+        let generation = {
+            let mut guard = self
+                .inner
+                .ui_active_track
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let next_gen = self
+                .inner
+                .play_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            let generation = if next_gen == 0 {
+                self.inner
+                    .play_generation
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1)
+            } else {
+                next_gen
+            };
+            *guard = Some((generation, track.track_id().as_str().to_owned()));
+            self.inner.rate_mismatch_flag.store(false, Ordering::Release);
+            generation
+        };
+        self.push_music_command(MusicPlaybackCommand::Play { track, generation });
+        Ok(())
+    }
+
+    /// Convenience wrapper around [`Self::try_play_prepared_music_track`] that
+    /// panics loudly on host sample-rate mismatch.
+    pub fn play_prepared_music_track(&self, track: Arc<audio_pack::PreparedMusicTrack>) {
+        self.try_play_prepared_music_track(track)
+            .unwrap_or_else(|err| panic!("play_prepared_music_track: {err}"));
+    }
+
+    /// Returns `true` (and clears the latch) if the realtime mixer retired a
+    /// playing custom track because the host output sample rate changed.
+    pub fn take_rate_mismatch(&self) -> bool {
+        self.inner.rate_mismatch_flag.swap(false, Ordering::AcqRel)
+    }
+
+    /// Stop custom soundtrack playback cleanly on the next audio callback.
+    pub fn stop_music_track(&self) {
+        self.reclaim_retired_tracks();
+        {
+            let mut guard = self
+                .inner
+                .ui_active_track
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = self.inner.play_generation.fetch_add(1, Ordering::AcqRel);
+            *guard = None;
+        }
+        self.push_music_command(MusicPlaybackCommand::Stop);
+    }
+
+    fn push_music_command(&self, mut cmd: MusicPlaybackCommand) {
+        // Bounded latest-wins push: if the callback has not drained yet, drop
+        // the oldest stale command on this non-realtime thread so the latest
+        // track selection always reaches the mixer.
+        for _ in 0..=MUSIC_COMMAND_QUEUE_CAPACITY {
+            match self.inner.music_commands.push(cmd) {
+                Ok(()) => return,
+                Err(returned) => {
+                    let _ = self.inner.music_commands.pop();
+                    cmd = returned;
+                }
+            }
+        }
+    }
+
     pub fn device_recovery_count(&self) -> u64 {
         self.inner.device_recovery_count.load(Ordering::Relaxed)
+    }
+
+    pub fn host_sample_rate_hz(&self) -> HostSampleRateHz {
+        HostSampleRateHz::new(self.inner.host_sample_rate_hz.load(Ordering::Acquire))
+    }
+
+    pub fn set_host_sample_rate_hz(&self, rate: HostSampleRateHz) {
+        self.inner
+            .host_sample_rate_hz
+            .store(rate.get(), Ordering::Release);
     }
 
     pub(crate) fn record_device_recovery(&self) {
@@ -1915,46 +2183,283 @@ impl AudioPresentationControls {
     }
 
     /// Transform one host output callback buffer in place. Zero allocations,
-    /// zero locks, safe on realtime audio threads. Applies a short linear gain
-    /// ramp across the callback buffer when volume or mute changes so slider
-    /// drags and mute toggles never zipper or click.
+    /// zero blocking locks, safe on realtime audio threads. Applies smooth
+    /// per-frame linear gain ramps across master volume, SFX volume, custom
+    /// music track volume, and mute transitions so slider drags and track
+    /// changes never zipper or click.
     pub fn process_buffer_in_place(&self, samples: &mut [f32]) {
         if samples.is_empty() {
             return;
         }
         let effectively_muted = self.muted() || self.unfocused_muted();
-        let target_gain = if effectively_muted {
+        let target_master = if effectively_muted {
             0.0
         } else {
             self.volume()
         };
-        let prev_gain = f32::from_bits(self.inner.last_applied_gain_bits.load(Ordering::Relaxed));
+        let target_sfx = self.sfx_volume();
+        let target_music_vol = self.music_volume();
+        let pack_enabled = self.custom_audio_pack_enabled();
         let limiter_enabled = self.limiter_enabled();
 
-        let ramping = (target_gain - prev_gain).abs() > 1e-6;
-        if !ramping {
-            if target_gain == 0.0 {
+        let Ok(mut mixer_guard) = self.inner.mixer.try_lock() else {
+            // Unreachable under single-callback ownership; fail-safe without blocking.
+            let combined = target_master * target_sfx;
+            for sample in samples.iter_mut() {
+                *sample = apply_presentation_sample(*sample, combined, false, limiter_enabled);
+            }
+            return;
+        };
+        let mixer = &mut *mixer_guard;
+
+        // Drain lock-free track commands. When an audible track is stopped or
+        // replaced, keep it in `fading_out` for this callback buffer so it
+        // ramps smoothly to 0.0 (crossfading with any incoming track) rather
+        // than cutting with a step discontinuity.
+        while let Some(cmd) = self.inner.music_commands.pop() {
+            match cmd {
+                MusicPlaybackCommand::Play { track, generation } => {
+                    if let Some(prev) = mixer.active_track.replace(track) {
+                        if mixer.last_music_gain > 1e-6 {
+                            if let Some(old_fade) = mixer.fading_out.replace(FadingOutTrack {
+                                track: prev,
+                                cursor_frame: mixer.cursor_frame,
+                                start_gain: mixer.last_music_gain,
+                            }) {
+                                let _ = self.inner.reclaim_tracks.push(old_fade.track);
+                            }
+                        } else {
+                            let _ = self.inner.reclaim_tracks.push(prev);
+                        }
+                    }
+                    mixer.active_generation = generation;
+                    mixer.cursor_frame = 0;
+                    // Incoming track ramps in from 0.0 while outgoing track fades out.
+                    mixer.last_music_gain = 0.0;
+                }
+                MusicPlaybackCommand::Stop => {
+                    if let Some(prev) = mixer.active_track.take() {
+                        if mixer.last_music_gain > 1e-6 {
+                            if let Some(old_fade) = mixer.fading_out.replace(FadingOutTrack {
+                                track: prev,
+                                cursor_frame: mixer.cursor_frame,
+                                start_gain: mixer.last_music_gain,
+                            }) {
+                                let _ = self.inner.reclaim_tracks.push(old_fade.track);
+                            }
+                        } else {
+                            let _ = self.inner.reclaim_tracks.push(prev);
+                        }
+                    }
+                    mixer.active_generation = 0;
+                    mixer.cursor_frame = 0;
+                    mixer.last_music_gain = 0.0;
+                }
+            }
+        }
+
+        // Guard against a host sample-rate change (e.g. device-loss recovery
+        // opening a 44.1 kHz stream while a 48 kHz track was playing): fade
+        // out and retire the mismatched track instead of playing off-pitch.
+        let live_host_rate = self.host_sample_rate_hz();
+        if let Some(ref track) = mixer.active_track {
+            if track.sample_rate_hz() != live_host_rate {
+                if let Some(prev) = mixer.active_track.take() {
+                    if mixer.last_music_gain > 1e-6 {
+                        if let Some(old_fade) = mixer.fading_out.replace(FadingOutTrack {
+                            track: prev,
+                            cursor_frame: mixer.cursor_frame,
+                            start_gain: mixer.last_music_gain,
+                        }) {
+                            let _ = self.inner.reclaim_tracks.push(old_fade.track);
+                        }
+                    } else {
+                        let _ = self.inner.reclaim_tracks.push(prev);
+                    }
+                }
+                let retired_gen = mixer.active_generation;
+                mixer.active_generation = 0;
+                mixer.cursor_frame = 0;
+                mixer.last_music_gain = 0.0;
+                if retired_gen != 0 {
+                    self.inner
+                        .ended_generation
+                        .store(retired_gen, Ordering::Release);
+                }
+                self.inner.rate_mismatch_flag.store(true, Ordering::Release);
+            }
+        }
+
+        let has_track = mixer.active_track.is_some();
+        let has_fading = mixer.fading_out.is_some();
+        let active_guest_duck = if pack_enabled {
+            mixer
+                .active_track
+                .as_ref()
+                .map_or(1.0, |t| t.guest_duck_gain())
+        } else {
+            1.0
+        };
+        let active_track_gain = if pack_enabled {
+            mixer.active_track.as_ref().map_or(0.0, |t| t.track_gain())
+        } else {
+            0.0
+        };
+
+        let target_guest = target_sfx * active_guest_duck;
+        let target_music = if pack_enabled && has_track {
+            target_music_vol * active_track_gain
+        } else {
+            0.0
+        };
+
+        let prev_master = mixer.last_master_gain;
+        let prev_guest = mixer.last_guest_gain;
+        let prev_music = mixer.last_music_gain;
+
+        let master_ramping = (target_master - prev_master).abs() > 1e-6;
+        let guest_ramping = (target_guest - prev_guest).abs() > 1e-6;
+        let music_ramping = (target_music - prev_music).abs() > 1e-6;
+        let any_ramping = master_ramping || guest_ramping || music_ramping;
+
+        // Fast path: no active or fading custom music track and no ramping.
+        if !has_track && !has_fading && !any_ramping {
+            if target_master == 0.0 || target_guest == 0.0 {
                 samples.fill(0.0);
                 return;
             }
-            if (target_gain - 1.0).abs() <= f32::EPSILON && !limiter_enabled {
+            let combined = target_master * target_guest;
+            if (combined - 1.0).abs() <= f32::EPSILON && !limiter_enabled {
                 return;
             }
             for sample in samples.iter_mut() {
-                *sample = apply_presentation_sample(*sample, target_gain, false, limiter_enabled);
+                *sample = apply_presentation_sample(*sample, combined, false, limiter_enabled);
             }
             return;
         }
 
-        let denom = samples.len() as f32;
-        for (idx, sample) in samples.iter_mut().enumerate() {
-            let t = (idx + 1) as f32 / denom;
-            let gain = prev_gain + (target_gain - prev_gain) * t;
-            *sample = apply_presentation_sample(*sample, gain, false, limiter_enabled);
+        let stereo_frames = samples.len() / 2;
+        let has_odd_tail = (samples.len() & 1) == 1;
+        let steps = (stereo_frames + usize::from(has_odd_tail)).max(1) as f32;
+        let mut mixed_music_frames = 0u64;
+        let mut finished_track = false;
+
+        let sample_track_frame = |track: &audio_pack::PreparedMusicTrack,
+                                  cursor: &mut usize|
+         -> (f32, f32, bool) {
+            let end_limit = if track.loop_track() {
+                track.loop_end_frame()
+            } else {
+                track.frame_count()
+            };
+            let cur = *cursor;
+            if cur < end_limit {
+                let pcm = track.stereo_samples();
+                let off = cur * 2;
+                let pair = (pcm[off], pcm[off + 1]);
+                let next_cur = cur + 1;
+                if next_cur >= end_limit {
+                    if track.loop_track() {
+                        *cursor = track.loop_start_frame();
+                        (pair.0, pair.1, false)
+                    } else {
+                        *cursor = next_cur;
+                        (pair.0, pair.1, true)
+                    }
+                } else {
+                    *cursor = next_cur;
+                    (pair.0, pair.1, false)
+                }
+            } else {
+                (0.0, 0.0, true)
+            }
+        };
+
+        for frame_idx in 0..stereo_frames {
+            let t = (frame_idx + 1) as f32 / steps;
+            let master_g = if master_ramping {
+                prev_master + (target_master - prev_master) * t
+            } else {
+                target_master
+            };
+            let guest_g = if guest_ramping {
+                prev_guest + (target_guest - prev_guest) * t
+            } else {
+                target_guest
+            };
+            let music_g = if music_ramping {
+                prev_music + (target_music - prev_music) * t
+            } else {
+                target_music
+            };
+
+            let (mut ml, mut mr) = if let Some(track) = mixer.active_track.as_ref() {
+                let (l, r, ended) = sample_track_frame(track, &mut mixer.cursor_frame);
+                finished_track = ended;
+                if music_g > 0.0 {
+                    mixed_music_frames += 1;
+                }
+                (l * music_g, r * music_g)
+            } else {
+                (0.0, 0.0)
+            };
+
+            if let Some(fading) = mixer.fading_out.as_mut() {
+                let fade_g = fading.start_gain * (1.0 - t);
+                let (fl, fr, _ended) = sample_track_frame(&fading.track, &mut fading.cursor_frame);
+                ml += fl * fade_g;
+                mr += fr * fade_g;
+            }
+
+            if finished_track {
+                if let Some(prev) = mixer.active_track.take() {
+                    let _ = self.inner.reclaim_tracks.push(prev);
+                }
+                let retired_gen = mixer.active_generation;
+                mixer.active_generation = 0;
+                mixer.cursor_frame = 0;
+                if retired_gen != 0 {
+                    self.inner
+                        .ended_generation
+                        .store(retired_gen, Ordering::Release);
+                }
+                finished_track = false;
+            }
+
+            let base = frame_idx * 2;
+            let gl = samples[base];
+            let gr = samples[base + 1];
+            let mix_l = if gl.is_finite() { gl * guest_g } else { 0.0 } + ml;
+            let mix_r = if gr.is_finite() { gr * guest_g } else { 0.0 } + mr;
+            samples[base] = apply_presentation_sample(mix_l, master_g, false, limiter_enabled);
+            samples[base + 1] = apply_presentation_sample(mix_r, master_g, false, limiter_enabled);
         }
-        self.inner
-            .last_applied_gain_bits
-            .store(target_gain.to_bits(), Ordering::Relaxed);
+
+        if let Some(done_fade) = mixer.fading_out.take() {
+            let _ = self.inner.reclaim_tracks.push(done_fade.track);
+        }
+
+        if has_odd_tail {
+            let last_idx = samples.len() - 1;
+            let g = samples[last_idx];
+            let mixed = if g.is_finite() { g * target_guest } else { 0.0 };
+            samples[last_idx] =
+                apply_presentation_sample(mixed, target_master, false, limiter_enabled);
+        }
+
+        if mixed_music_frames > 0 {
+            self.inner
+                .music_frames_mixed
+                .fetch_add(mixed_music_frames, Ordering::Relaxed);
+        }
+
+        mixer.last_master_gain = target_master;
+        mixer.last_guest_gain = target_guest;
+        mixer.last_music_gain = if mixer.active_track.is_some() {
+            target_music
+        } else {
+            0.0
+        };
     }
 }
 
@@ -2128,6 +2633,8 @@ impl CpalBackend {
         self.first_callback_ns_plus_one = wiring.first_callback_ns_plus_one;
         self.ring = built.ring;
         self.stream_rate_hz = Some(built.stream_rate_hz);
+        self.output_controls
+            .set_host_sample_rate_hz(built.stream_rate_hz);
         self.resampler = BandlimitedResampler::new();
         self.stream = Some(built.stream);
         self.device_recovery.install_stream(*cfg, built.error_flag);
@@ -3030,6 +3537,8 @@ impl AudioBackend for CpalBackend {
         self.ring = built.ring;
         self.channels = cfg.channels;
         self.stream_rate_hz = Some(built.stream_rate_hz);
+        self.output_controls
+            .set_host_sample_rate_hz(built.stream_rate_hz);
         self.guest_rate_hz = Some(cfg.sample_rate_hz);
         self.guest_sample_period = Some(AiSamplePeriod::new(cfg.sample_rate_hz.get(), 1));
         self.resampler = BandlimitedResampler::new();

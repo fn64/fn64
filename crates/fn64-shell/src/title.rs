@@ -8,17 +8,152 @@
 //! overridable trait method with a default `0` return.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::hud_anchor::{camera_aspect_setting_decl, hud_anchoring_setting_decl, HudHookScope};
 use crate::video_config::CameraAspect;
+use fn64_audio::{
+    AudioPackLoader, AudioPresentationControls, AudioTrackRequest, HostSampleRateHz,
+};
 use fn64_boot_harness::{CartridgeSaveChip, TitleManifest};
 use fn64_runtime::SaveStorage;
 use fn64_ui::{
-    simulation_settings_digest, SettingDecl, SettingDefault, SettingKind, SettingScope,
-    SettingStore, SettingValue,
+    simulation_settings_digest, DrawDistanceOverride, FogPlanes, LodThresholdOverride,
+    SceneHookScope, SettingDecl, SettingDefault, SettingKind, SettingScope, SettingStore,
+    SettingValue, DRAW_DISTANCE_SETTING_KEY, FOG_END_SETTING_KEY, FOG_START_SETTING_KEY,
+    LOD_DISTANCE_SETTING_KEY,
 };
 
 include!(concat!(env!("OUT_DIR"), "/title_manifest.rs"));
+
+/// Typed optional per-title draw-distance / far-clip hook.
+///
+/// Declares whether the hook mutates guest geometry/cull state
+/// ([`SceneHookScope::GuestSimulation`]) or only overrides host presentation
+/// uniforms ([`SceneHookScope::PresentationUniform`]); [`validate_plugin_hooks`]
+/// verifies that the title's `draw-distance` [`SettingDecl`] carries the exact
+/// matching [`SettingScope`].
+pub trait DrawDistanceHook: Send + Sync {
+    fn scope(&self) -> SceneHookScope;
+    fn apply_draw_distance(&self, value: DrawDistanceOverride);
+}
+
+/// Typed optional per-title LOD switch-threshold hook.
+///
+/// Declares its [`SceneHookScope`] so guest LOD mutations (`gSPBranchLessZ*` or
+/// guest distance tables) are mechanically folded into [`simulation_digest`].
+pub trait LodHook: Send + Sync {
+    fn scope(&self) -> SceneHookScope;
+    fn apply_lod_threshold(&self, value: LodThresholdOverride);
+}
+
+/// Typed optional per-title fog start/end plane hook (`gSPFogPosition` units).
+///
+/// Declares [`SceneHookScope::GuestSimulation`] when mutating guest fog
+/// commands/tables or [`SceneHookScope::PresentationUniform`] when overriding
+/// host presentation fog uniforms only.
+pub trait FogHook: Send + Sync {
+    fn scope(&self) -> SceneHookScope;
+    fn default_planes(&self) -> FogPlanes {
+        FogPlanes::DEFAULT
+    }
+    fn apply_fog_planes(&self, planes: FogPlanes);
+}
+
+/// Typed optional per-title custom soundtrack / music pack override hook.
+///
+/// Presentation-only: receives only a read-only `&[u8]` slice of guest RDRAM so
+/// guest memory cannot be mutated through the hook argument.
+pub trait AudioPackHook: Send + Sync {
+    fn active_track(&self, rdram: &[u8]) -> Option<AudioTrackRequest>;
+}
+
+/// Emulation-thread driver that polls an optional per-title [`AudioPackHook`]
+/// against read-only guest RDRAM on each committed pump tick, forwards track
+/// changes and host sample-rate reloads to [`AudioPackLoader`], and reclaims
+/// retired track buffers off the realtime audio thread.
+pub struct AudioPackDriver {
+    loader: AudioPackLoader,
+    controls: AudioPresentationControls,
+    hook: Option<Arc<dyn AudioPackHook>>,
+    last_requested: Option<AudioTrackRequest>,
+    last_host_rate: HostSampleRateHz,
+}
+
+impl AudioPackDriver {
+    pub fn new(
+        loader: AudioPackLoader,
+        controls: AudioPresentationControls,
+        hook: Option<Arc<dyn AudioPackHook>>,
+    ) -> Self {
+        let last_host_rate = controls.host_sample_rate_hz();
+        Self {
+            loader,
+            controls,
+            hook,
+            last_requested: None,
+            last_host_rate,
+        }
+    }
+
+    pub fn tracks_indexed(&self) -> usize {
+        self.loader.tracks_indexed()
+    }
+
+    pub fn pack_dir(&self) -> &std::path::Path {
+        self.loader.index().pack_dir()
+    }
+
+    /// Reclaim retired track buffers and sync the title's [`AudioPackHook`]
+    /// (if any) with [`AudioPackLoader`]. Strictly read-only on `rdram`.
+    pub fn poll(&mut self, rdram: &[u8]) {
+        self.controls.reclaim_retired_tracks();
+
+        let live_rate = self.controls.host_sample_rate_hz();
+        let rate_changed = self.controls.take_rate_mismatch() || live_rate != self.last_host_rate;
+        if rate_changed {
+            self.last_host_rate = live_rate;
+        }
+
+        let Some(hook) = self.hook.as_deref() else {
+            return;
+        };
+        let desired = if self.controls.custom_audio_pack_enabled() {
+            hook.active_track(rdram)
+        } else {
+            None
+        };
+
+        if desired != self.last_requested || (rate_changed && desired.is_some()) {
+            match desired.clone() {
+                Some(req) => {
+                    if self.loader.index().get(&req.track_id).is_none() {
+                        // Track ID is absent from the pack: stop any previous
+                        // custom soundtrack so the game's own audio plays
+                        // un-ducked, and advance `last_requested` so we don't
+                        // spam `stop_track()` every tick for the same scene.
+                        self.loader.stop_track();
+                        self.last_requested = desired;
+                    } else if self.loader.request_track(req) {
+                        self.last_requested = desired;
+                    }
+                    // If `request_track` returned `false` for an indexed track
+                    // (bounded loader channel temporarily full), leave
+                    // `last_requested` unchanged so the next poll retries.
+                }
+                None => {
+                    self.loader.stop_track();
+                    self.last_requested = None;
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_pending(&self, timeout: std::time::Duration) -> bool {
+        self.loader.wait_for_pending(timeout)
+    }
+}
 
 /// Declarative per-title plugin contract shared by standalone single-title
 /// builds and future multi-title Library builds.
@@ -31,8 +166,98 @@ pub trait TitlePlugin: Send + Sync {
     /// [`SettingScope::Simulation`] entry mechanically.
     fn settings(&self) -> &'static [SettingDecl];
 
+    /// Optional typed draw-distance hook (`draw-distance` setting).
+    fn draw_distance_hook(&self) -> Option<&dyn DrawDistanceHook> {
+        None
+    }
+
+    /// Optional typed LOD switch-threshold hook (`lod-distance` setting).
+    fn lod_hook(&self) -> Option<&dyn LodHook> {
+        None
+    }
+
+    /// Optional typed fog start/end plane hook (`fog-start`, `fog-end` settings).
+    fn fog_hook(&self) -> Option<&dyn FogHook> {
+        None
+    }
+
+    /// Optional Presentation-only custom soundtrack / audio pack hook.
+    fn audio_pack_hook(&self) -> Option<Arc<dyn AudioPackHook>> {
+        None
+    }
+
     /// Apply a validated declarative setting update to title-local hooks.
     fn on_setting_changed(&self, _key: &str, _value: &SettingValue) {}
+}
+
+/// Check that every scene hook exposed by `plugin` has matching [`SettingDecl`]
+/// entries whose [`SettingScope`] and [`SettingKind`] match the hook's declared
+/// scope and value domain.
+///
+/// Panics loudly on omission, scope mismatch, or kind mismatch. Note: this
+/// cross-checks a plugin's hook declarations against its own `settings()` table;
+/// honest `GuestSimulation` vs `PresentationUniform` classification remains the
+/// plugin author's responsibility (audited by the determinism gate).
+pub fn validate_plugin_hooks(plugin: &dyn TitlePlugin) {
+    let decls = plugin.settings();
+    let require_decl = |key: &str,
+                        expected_scope: SettingScope,
+                        kind_matches: fn(SettingKind) -> bool,
+                        expected_kind: &str,
+                        hook_name: &str| {
+        let decl = decls.iter().find(|d| d.key == key).unwrap_or_else(|| {
+            panic!(
+                "fn64: TitlePlugin {:?} exposes `{hook_name}` without declaring `{key}` in settings()",
+                plugin.manifest().title
+            )
+        });
+        assert_eq!(
+            decl.scope, expected_scope,
+            "fn64: TitlePlugin {:?} setting `{key}` scope {:?} contradicts `{hook_name}` scope {:?}",
+            plugin.manifest().title, decl.scope, expected_scope
+        );
+        assert!(
+            kind_matches(decl.kind),
+            "fn64: TitlePlugin {:?} setting `{key}` kind {:?} must be {expected_kind} for `{hook_name}`",
+            plugin.manifest().title, decl.kind
+        );
+    };
+
+    if let Some(hook) = plugin.draw_distance_hook() {
+        require_decl(
+            DRAW_DISTANCE_SETTING_KEY,
+            hook.scope().setting_scope(),
+            |k| matches!(k, SettingKind::FloatRange { .. }),
+            "FloatRange",
+            "draw_distance_hook",
+        );
+    }
+    if let Some(hook) = plugin.lod_hook() {
+        require_decl(
+            LOD_DISTANCE_SETTING_KEY,
+            hook.scope().setting_scope(),
+            |k| matches!(k, SettingKind::FloatRange { .. }),
+            "FloatRange",
+            "lod_hook",
+        );
+    }
+    if let Some(hook) = plugin.fog_hook() {
+        let expected = hook.scope().setting_scope();
+        require_decl(
+            FOG_START_SETTING_KEY,
+            expected,
+            |k| matches!(k, SettingKind::IntRange { .. }),
+            "IntRange",
+            "fog_hook",
+        );
+        require_decl(
+            FOG_END_SETTING_KEY,
+            expected,
+            |k| matches!(k, SettingKind::IntRange { .. }),
+            "IntRange",
+            "fog_hook",
+        );
+    }
 }
 
 /// Mechanically compute the SHA-256 simulation settings digest for `plugin`.
@@ -40,6 +265,7 @@ pub trait TitlePlugin: Send + Sync {
 /// Deliberately a free function rather than a trait method so no `TitlePlugin`
 /// can accidentally override it to return zero.
 pub fn simulation_digest(plugin: &dyn TitlePlugin, store: &SettingStore) -> [u8; 32] {
+    validate_plugin_hooks(plugin);
     simulation_settings_digest(plugin.settings(), store)
 }
 
@@ -211,6 +437,7 @@ impl TitleSettingsState {
         raw_settings: Option<&BTreeMap<String, toml::Value>>,
         rom_sha256: String,
     ) -> Self {
+        validate_plugin_hooks(plugin.as_ref());
         let store = match raw_settings {
             Some(raw) => load_validated_title_settings(plugin.settings(), raw),
             None => {
@@ -220,6 +447,14 @@ impl TitleSettingsState {
                 SettingStore::new()
             }
         };
+        if plugin.fog_hook().is_some() {
+            let _ = Self::resolve_fog_planes(plugin.as_ref(), &store).unwrap_or_else(|err| {
+                panic!(
+                    "fn64: invalid fog planes for {:?}: {err}",
+                    plugin.manifest().title
+                )
+            });
+        }
         let mut boot_values = BTreeMap::new();
         for decl in plugin.settings() {
             if decl.requires_restart {
@@ -232,6 +467,84 @@ impl TitleSettingsState {
             boot_values,
             rom_sha256,
         }
+    }
+
+    fn resolve_fog_planes(
+        plugin: &dyn TitlePlugin,
+        store: &SettingStore,
+    ) -> Result<FogPlanes, fn64_ui::SceneHookError> {
+        let start_decl = plugin
+            .settings()
+            .iter()
+            .find(|d| d.key == FOG_START_SETTING_KEY)
+            .expect("validated fog-start decl");
+        let end_decl = plugin
+            .settings()
+            .iter()
+            .find(|d| d.key == FOG_END_SETTING_KEY)
+            .expect("validated fog-end decl");
+        let start = match store.effective(start_decl) {
+            SettingValue::Int(v) => v as i32,
+            _ => {
+                return Err(fn64_ui::SceneHookError::WrongSettingValueType {
+                    key: FOG_START_SETTING_KEY,
+                    expected: "integer",
+                });
+            }
+        };
+        let end = match store.effective(end_decl) {
+            SettingValue::Int(v) => v as i32,
+            _ => {
+                return Err(fn64_ui::SceneHookError::WrongSettingValueType {
+                    key: FOG_END_SETTING_KEY,
+                    expected: "integer",
+                });
+            }
+        };
+        FogPlanes::try_new(start, end)
+    }
+
+    fn dispatch_typed_hooks(&self, key: &str, value: &SettingValue) {
+        match key {
+            DRAW_DISTANCE_SETTING_KEY => {
+                if let Some(hook) = self.plugin.draw_distance_hook() {
+                    let parsed = DrawDistanceOverride::from_setting_value(value).unwrap_or_else(
+                        |err| panic!("fn64: invalid `draw-distance` setting value: {err}"),
+                    );
+                    hook.apply_draw_distance(parsed);
+                }
+            }
+            LOD_DISTANCE_SETTING_KEY => {
+                if let Some(hook) = self.plugin.lod_hook() {
+                    let parsed = LodThresholdOverride::from_setting_value(value).unwrap_or_else(
+                        |err| panic!("fn64: invalid `lod-distance` setting value: {err}"),
+                    );
+                    hook.apply_lod_threshold(parsed);
+                }
+            }
+            FOG_START_SETTING_KEY | FOG_END_SETTING_KEY => {
+                if let Some(hook) = self.plugin.fog_hook() {
+                    let planes = Self::resolve_fog_planes(self.plugin.as_ref(), &self.store)
+                        .unwrap_or_else(|err| {
+                            panic!("fn64: invalid fog planes while applying `{key}`: {err}")
+                        });
+                    hook.apply_fog_planes(planes);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Return the plugin's optional Presentation-only custom audio pack hook so
+    /// the emulation thread can poll read-only RDRAM without borrowing `self`.
+    pub fn audio_pack_hook(&self) -> Option<Arc<dyn AudioPackHook>> {
+        self.plugin.audio_pack_hook()
+    }
+
+    /// Observe read-only guest RDRAM via the plugin's optional Presentation-only
+    /// custom soundtrack hook (`None` when the title defines no audio pack hook).
+    pub fn resolve_audio_pack_track(&self, rdram: &[u8]) -> Option<AudioTrackRequest> {
+        self.plugin.audio_pack_hook()?.active_track(rdram)
     }
 
     /// True iff any `requires_restart` setting currently differs from its
@@ -248,8 +561,17 @@ impl TitleSettingsState {
 
     /// Apply every currently effective setting to the title plugin's hooks.
     pub fn apply_all(&self) {
+        let mut applied_fog = false;
         for decl in self.plugin.settings() {
             let value = self.store.effective(decl);
+            if matches!(decl.key, FOG_START_SETTING_KEY | FOG_END_SETTING_KEY) {
+                if !applied_fog {
+                    self.dispatch_typed_hooks(decl.key, &value);
+                    applied_fog = true;
+                }
+            } else {
+                self.dispatch_typed_hooks(decl.key, &value);
+            }
             self.plugin.on_setting_changed(decl.key, &value);
         }
     }
@@ -294,9 +616,24 @@ impl TitleSettingsState {
                     self.plugin.manifest().title
                 )
             });
+        // Guard paired fog-start / fog-end updates before mutating live store so
+        // dragging fog-start past fog-end never stores an inverted plane pair.
+        if self.plugin.fog_hook().is_some()
+            && matches!(key, FOG_START_SETTING_KEY | FOG_END_SETTING_KEY)
+        {
+            let mut candidate = self.store.clone();
+            candidate.set(decl, value.clone()).unwrap_or_else(|err| {
+                panic!("fn64: TitleSettingsState rejected value for `{key}`: {err}")
+            });
+            if let Err(err) = Self::resolve_fog_planes(self.plugin.as_ref(), &candidate) {
+                eprintln!("[fn64-shell] rejecting invalid `{key}` update: {err}");
+                return;
+            }
+        }
         self.store.set(decl, value.clone()).unwrap_or_else(|err| {
             panic!("fn64: TitleSettingsState rejected value for `{key}`: {err}")
         });
+        self.dispatch_typed_hooks(key, &value);
         self.plugin.on_setting_changed(key, &value);
         if key == "camera" {
             if let SettingValue::Enum(ref mode) = value {
@@ -561,5 +898,282 @@ mod tests {
         let mut raw = BTreeMap::new();
         raw.insert("draw-distance".to_owned(), toml::Value::Integer(2));
         let _ = load_validated_title_settings(WIDESCREEN_CAMERA_SETTINGS, &raw);
+    }
+
+    #[test]
+    fn typed_draw_distance_lod_fog_and_audio_pack_hooks_dispatch_and_respect_scope() {
+        use fn64_audio::AudioTrackId;
+        use fn64_ui::{
+            draw_distance_setting_decl, fog_end_setting_decl, fog_start_setting_decl,
+            lod_distance_setting_decl,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingHooks {
+            draw_distance: Arc<Mutex<Option<DrawDistanceOverride>>>,
+            lod: Arc<Mutex<Option<LodThresholdOverride>>>,
+            fog: Arc<Mutex<Option<FogPlanes>>>,
+        }
+
+        impl DrawDistanceHook for RecordingHooks {
+            fn scope(&self) -> SceneHookScope {
+                SceneHookScope::GuestSimulation
+            }
+            fn apply_draw_distance(&self, value: DrawDistanceOverride) {
+                *self.draw_distance.lock().unwrap() = Some(value);
+            }
+        }
+
+        impl LodHook for RecordingHooks {
+            fn scope(&self) -> SceneHookScope {
+                SceneHookScope::GuestSimulation
+            }
+            fn apply_lod_threshold(&self, value: LodThresholdOverride) {
+                *self.lod.lock().unwrap() = Some(value);
+            }
+        }
+
+        impl FogHook for RecordingHooks {
+            fn scope(&self) -> SceneHookScope {
+                SceneHookScope::PresentationUniform
+            }
+            fn apply_fog_planes(&self, planes: FogPlanes) {
+                *self.fog.lock().unwrap() = Some(planes);
+            }
+        }
+
+        struct TestAudioHook;
+        impl AudioPackHook for TestAudioHook {
+            fn active_track(&self, rdram: &[u8]) -> Option<AudioTrackRequest> {
+                match rdram.first().copied() {
+                    Some(0x42) => Some(AudioTrackRequest::looping(
+                        AudioTrackId::try_new("stage_theme").unwrap(),
+                    )),
+                    _ => None,
+                }
+            }
+        }
+
+        static HOOK_DECLS: &[SettingDecl] = &[
+            draw_distance_setting_decl(SceneHookScope::GuestSimulation),
+            lod_distance_setting_decl(SceneHookScope::GuestSimulation),
+            fog_start_setting_decl(SceneHookScope::PresentationUniform, 960),
+            fog_end_setting_decl(SceneHookScope::PresentationUniform, 1000),
+        ];
+
+        struct HookedPlugin(RecordingHooks);
+        impl TitlePlugin for HookedPlugin {
+            fn manifest(&self) -> &'static TitleManifest {
+                &TEST_MANIFEST_PLAIN
+            }
+            fn settings(&self) -> &'static [SettingDecl] {
+                HOOK_DECLS
+            }
+            fn draw_distance_hook(&self) -> Option<&dyn DrawDistanceHook> {
+                Some(&self.0)
+            }
+            fn lod_hook(&self) -> Option<&dyn LodHook> {
+                Some(&self.0)
+            }
+            fn fog_hook(&self) -> Option<&dyn FogHook> {
+                Some(&self.0)
+            }
+            fn audio_pack_hook(&self) -> Option<Arc<dyn AudioPackHook>> {
+                Some(Arc::new(TestAudioHook))
+            }
+        }
+
+        let draw_seen = Arc::new(Mutex::new(None));
+        let lod_seen = Arc::new(Mutex::new(None));
+        let fog_seen = Arc::new(Mutex::new(None));
+        let plugin = HookedPlugin(RecordingHooks {
+            draw_distance: Arc::clone(&draw_seen),
+            lod: Arc::clone(&lod_seen),
+            fog: Arc::clone(&fog_seen),
+        });
+
+        let mut state = TitleSettingsState::new(Box::new(plugin), None, SHA_TEST.to_owned());
+        state.apply_all();
+        assert_eq!(*draw_seen.lock().unwrap(), Some(DrawDistanceOverride::NATIVE));
+        assert_eq!(*lod_seen.lock().unwrap(), Some(LodThresholdOverride::NATIVE));
+        assert_eq!(
+            *fog_seen.lock().unwrap(),
+            Some(FogPlanes::try_new(960, 1000).unwrap())
+        );
+
+        // Read-only AudioPackHook resolves tracks from immutable RDRAM bytes.
+        assert_eq!(state.resolve_audio_pack_track(&[0x00]), None);
+        assert_eq!(
+            state
+                .resolve_audio_pack_track(&[0x42])
+                .map(|r| r.track_id.as_str().to_owned()),
+            Some("stage_theme".to_owned())
+        );
+
+        let mut video = crate::video_config::VideoConfig::default();
+        let baseline_digest = state.simulation_digest();
+
+        // Presentation-scoped fog leaves policy digest unchanged.
+        state.set_and_apply("fog-start", SettingValue::Int(850), &mut video, false);
+        state.set_and_apply("fog-end", SettingValue::Int(990), &mut video, false);
+        assert_eq!(
+            *fog_seen.lock().unwrap(),
+            Some(FogPlanes::try_new(850, 990).unwrap())
+        );
+        assert_eq!(state.simulation_digest(), baseline_digest);
+
+        // Inverted fog-start >= fog-end is rejected without mutating stored planes.
+        state.set_and_apply("fog-start", SettingValue::Int(995), &mut video, false);
+        assert_eq!(state.effective("fog-start"), Some(SettingValue::Int(850)));
+        assert_eq!(
+            *fog_seen.lock().unwrap(),
+            Some(FogPlanes::try_new(850, 990).unwrap())
+        );
+
+        // Simulation-scoped draw-distance and LOD hooks fold into policy digest.
+        state.set_and_apply("draw-distance", SettingValue::Float(2.0), &mut video, false);
+        assert_eq!(
+            *draw_seen.lock().unwrap(),
+            Some(DrawDistanceOverride::try_new(2.0).unwrap())
+        );
+        let after_draw = state.simulation_digest();
+        assert_ne!(after_draw, baseline_digest);
+
+        state.set_and_apply("lod-distance", SettingValue::Float(3.5), &mut video, false);
+        assert_eq!(
+            *lod_seen.lock().unwrap(),
+            Some(LodThresholdOverride::try_new(3.5).unwrap())
+        );
+        let after_lod = state.simulation_digest();
+        assert_ne!(after_lod, after_draw);
+        assert_ne!(after_lod, baseline_digest);
+    }
+
+    #[test]
+    #[should_panic(expected = "contradicts `lod_hook` scope")]
+    fn misclassified_simulation_lod_hook_panics_loudly() {
+        use fn64_ui::lod_distance_setting_decl;
+
+        struct BadLodHook;
+        impl LodHook for BadLodHook {
+            fn scope(&self) -> SceneHookScope {
+                SceneHookScope::GuestSimulation
+            }
+            fn apply_lod_threshold(&self, _value: LodThresholdOverride) {}
+        }
+
+        // Lies by declaring Presentation on a GuestSimulation hook.
+        static BAD_DECLS: &[SettingDecl] =
+            &[lod_distance_setting_decl(SceneHookScope::PresentationUniform)];
+
+        struct BadPlugin(BadLodHook);
+        impl TitlePlugin for BadPlugin {
+            fn manifest(&self) -> &'static TitleManifest {
+                &TEST_MANIFEST_PLAIN
+            }
+            fn settings(&self) -> &'static [SettingDecl] {
+                BAD_DECLS
+            }
+            fn lod_hook(&self) -> Option<&dyn LodHook> {
+                Some(&self.0)
+            }
+        }
+
+        let _ = TitleSettingsState::new(
+            Box::new(BadPlugin(BadLodHook)),
+            None,
+            SHA_TEST.to_owned(),
+        );
+    }
+
+    #[test]
+    fn audio_pack_driver_polls_hook_reloads_on_rate_change_and_stops_on_disable() {
+        use fn64_audio::{AudioPackConfig, AudioTrackId};
+        use std::time::Duration;
+
+        struct ByteTrackHook;
+        impl AudioPackHook for ByteTrackHook {
+            fn active_track(&self, rdram: &[u8]) -> Option<AudioTrackRequest> {
+                match rdram.first().copied() {
+                    Some(1) => Some(AudioTrackRequest::looping(
+                        AudioTrackId::try_new("arena").unwrap(),
+                    )),
+                    Some(2) => Some(AudioTrackRequest::looping(
+                        AudioTrackId::try_new("missing_boss").unwrap(),
+                    )),
+                    _ => None,
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data = [16_384i16, -16_384].repeat(32);
+        let mut wav = Vec::new();
+        let pcm_bytes: Vec<u8> = data.iter().flat_map(|s| s.to_le_bytes()).collect();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + pcm_bytes.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm_bytes.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm_bytes);
+        std::fs::write(tmp.path().join("arena.wav"), &wav).unwrap();
+
+        let controls = AudioPresentationControls::new();
+        controls.set_host_sample_rate_hz(HostSampleRateHz::new(48_000));
+        let loader = AudioPackLoader::start(
+            AudioPackConfig {
+                pack_dir: tmp.path().to_path_buf(),
+                enabled: true,
+            },
+            controls.clone(),
+        )
+        .unwrap();
+        let mut driver = AudioPackDriver::new(loader, controls.clone(), Some(Arc::new(ByteTrackHook)));
+
+        // RDRAM byte 0 -> no track.
+        driver.poll(&[0u8; 4]);
+        assert_eq!(controls.active_music_track(), None);
+
+        // RDRAM byte 1 -> loads and plays `arena`.
+        driver.poll(&[1u8; 4]);
+        assert!(driver.wait_for_pending(Duration::from_secs(5)));
+        assert_eq!(controls.active_music_track().as_deref(), Some("arena"));
+        let mut mix = [0.0f32; 32];
+        controls.process_buffer_in_place(&mut mix);
+        assert!(mix.iter().any(|&s| s.abs() > 0.1));
+
+        // Simulate host sample-rate change (48 kHz -> 44.1 kHz): callback retires
+        // old track and driver automatically reloads `arena` at 44.1 kHz!
+        controls.set_host_sample_rate_hz(HostSampleRateHz::new(44_100));
+        let mut fade = [0.0f32; 32];
+        controls.process_buffer_in_place(&mut fade);
+        driver.poll(&[1u8; 4]);
+        assert!(driver.wait_for_pending(Duration::from_secs(5)));
+        assert_eq!(controls.active_music_track().as_deref(), Some("arena"));
+
+        // Switching from an indexed track (`arena`) to a track missing from
+        // the pack (`missing_boss`) stops `arena` so game audio plays un-ducked.
+        driver.poll(&[2u8; 4]);
+        assert_eq!(controls.active_music_track(), None);
+        let mut fade_missing = [0.0f32; 32];
+        controls.process_buffer_in_place(&mut fade_missing);
+        let mut steady_missing = [0.0f32; 16];
+        controls.process_buffer_in_place(&mut steady_missing);
+        assert!(steady_missing.iter().all(|&s| s == 0.0));
+
+        // Returning to `arena` resumes playback, and toggling pack off stops it.
+        driver.poll(&[1u8; 4]);
+        assert!(driver.wait_for_pending(Duration::from_secs(5)));
+        assert_eq!(controls.active_music_track().as_deref(), Some("arena"));
+        controls.set_custom_audio_pack_enabled(false);
+        driver.poll(&[1u8; 4]);
+        assert_eq!(controls.active_music_track(), None);
     }
 }

@@ -7,9 +7,14 @@ repository.workspace = true
 description = "N64 host-audio delivery, clean-room RSP LLE, and exact-family audio HLE substrate"
 
 [dependencies]
+# Pure-Rust permissive (Apache-2.0) FLAC decoder for Presentation-only custom audio packs.
+claxon = "0.4"
 cpal = "0.18"
 crossbeam-queue = "0.3"
 fn64-runtime = { path = "../fn64-runtime" }
+# Pure-Rust permissive (MIT OR Apache-2.0; ogg BSD-3-Clause) Ogg Vorbis decoder
+# for Presentation-only custom audio packs.
+lewton = "0.10"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

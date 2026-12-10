@@ -37,8 +37,14 @@ use fn64_abi::{
     RecompContext, SimulationStateDigest,
 };
 use fn64_audio::{
-    AudioBackend, AudioConfig, AudioError, AudioPresentationControls, GuestPcm16,
-    GuestSampleRateHz, HostFrameCount,
+    AudioBackend, AudioConfig, AudioError, AudioPackConfig, AudioPackLoader,
+    AudioPresentationControls, AudioTrackId, AudioTrackRequest, GuestPcm16, GuestSampleRateHz,
+    HostFrameCount,
+};
+use fn64_ui::{
+    draw_distance_setting_decl, fog_end_setting_decl, fog_start_setting_decl,
+    lod_distance_setting_decl, simulation_settings_digest, LodThresholdOverride, SceneHookScope,
+    SettingDecl, SettingStore, SettingValue,
 };
 use fn64_render::{RenderBackend, RenderConfig};
 use fn64_render_reference::ReferenceBackend;
@@ -81,6 +87,8 @@ const CONT_PAD_ADDR: u32 = 0x0000_1900;
 const VI_MODE_ADDR: u32 = 0x0000_1A00;
 const SIM_STATE_ADDR: u32 = 0x0000_2000;
 const PROJECTION_ASPECT_ADDR: u32 = 0x0000_2040;
+const LOD_THRESHOLD_ADDR: u32 = 0x0000_2044;
+const NATIVE_LOD_Z_RAW: u32 = 1024;
 const DPC_CMD_ADDR: u32 = 0x0000_4000;
 const AUDIO_PCM_ADDR: u32 = 0x0000_8000;
 const AUDIO_PCM_BYTES: u32 = 256; // 64 stereo i16 frames, 8-byte aligned
@@ -119,6 +127,9 @@ thread_local! {
     /// Per-thread `Simulation`-scoped override `(from_poll, aspect_ratio)` for
     /// the negative-control test (16:9 widescreen or 21:9 ultrawide guest write).
     static SIM_WIDESCREEN_FROM_POLL: Cell<Option<(u64, f32)>> = const { Cell::new(None) };
+    /// Per-thread `Simulation`-scoped LOD switch-threshold override
+    /// `(from_poll, LodThresholdOverride)` for the LOD negative-control test.
+    static SIM_LOD_FROM_POLL: Cell<Option<(u64, LodThresholdOverride)>> = const { Cell::new(None) };
     /// Per-thread count of frames completed by the synthetic guest coroutine.
     static GUEST_FRAMES_DONE: Cell<u64> = const { Cell::new(0) };
 }
@@ -256,8 +267,12 @@ enum AudioVariant {
     Null,
     Presenting {
         volume: f32,
+        music_volume: f32,
+        sfx_volume: f32,
         muted: bool,
         limiter: bool,
+        enable_audio_pack: bool,
+        live_toggle_audio_controls: bool,
     },
 }
 
@@ -272,6 +287,9 @@ struct RunProfile {
     /// Optional `Simulation`-scoped override: writes a different projection
     /// aspect float `(poll, aspect_f32)` at `PROJECTION_ASPECT_ADDR` starting at `poll`.
     widescreen_sim_override_from_poll: Option<(u64, f32)>,
+    /// Optional `Simulation`-scoped LOD hook override: scales guest LOD Z
+    /// threshold written at `LOD_THRESHOLD_ADDR` starting at `poll`.
+    lod_sim_override_from_poll: Option<(u64, LodThresholdOverride)>,
 }
 
 #[derive(Debug)]
@@ -281,8 +299,56 @@ struct RunOutcome {
     fb_nonzero_bytes: usize,
     waits_observed: u32,
     audio_samples_processed: u64,
+    music_frames_mixed: u64,
     textures_dumped: u64,
     dumped_guest_texture_matched: bool,
+}
+
+// 100%-synthetic 22,050 Hz stereo mathematical sine wave (440 Hz L / 880 Hz R,
+// 128 frames, reference `flac -8 --no-padding`). Zero copyrighted content.
+const SYNTHETIC_GATE_FLAC: &[u8] = &[
+    0x66, 0x4C, 0x61, 0x43, 0x00, 0x00, 0x00, 0x22, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x81, 0x00,
+    0x00, 0x81, 0x05, 0x62, 0x22, 0xF0, 0x00, 0x00, 0x00, 0x80, 0x42, 0x91, 0x58, 0x24, 0xB5, 0xFB,
+    0x1D, 0x54, 0x8B, 0xE5, 0x8D, 0xA1, 0x26, 0x49, 0x0F, 0x66, 0x03, 0x00, 0x00, 0x12, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+    0x84, 0x00, 0x00, 0x28, 0x20, 0x00, 0x00, 0x00, 0x72, 0x65, 0x66, 0x65, 0x72, 0x65, 0x6E, 0x63,
+    0x65, 0x20, 0x6C, 0x69, 0x62, 0x46, 0x4C, 0x41, 0x43, 0x20, 0x31, 0x2E, 0x35, 0x2E, 0x30, 0x20,
+    0x32, 0x30, 0x32, 0x35, 0x30, 0x32, 0x31, 0x31, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xF8, 0x66, 0x18,
+    0x00, 0x7F, 0x17, 0x18, 0x00, 0x00, 0x08, 0x01, 0x0F, 0xE1, 0x17, 0x82, 0x00, 0xB9, 0x23, 0x33,
+    0x11, 0x98, 0xC4, 0x32, 0x10, 0x4C, 0xC2, 0x72, 0x11, 0xC9, 0x3D, 0xC5, 0xBD, 0xD4, 0xB4, 0x5E,
+    0x57, 0xE2, 0xC3, 0xD7, 0xC5, 0xDD, 0x39, 0x39, 0x11, 0x90, 0x84, 0x40, 0x90, 0xC6, 0x63, 0x63,
+    0x13, 0x84, 0x72, 0x6B, 0x64, 0x3B, 0x0E, 0x82, 0xAA, 0xA9, 0xD4, 0xBC, 0xF4, 0xAB, 0x0B, 0x3E,
+    0xFB, 0x26, 0x64, 0x62, 0x31, 0x08, 0x46, 0x1A, 0x0D, 0x88, 0x6A, 0x4C, 0x92, 0x21, 0x00, 0x00,
+    0x03, 0xF8, 0xDA, 0x9F, 0x03, 0x00, 0x00, 0x09, 0x97, 0x39, 0x28, 0x64, 0xC3, 0x0E, 0x72, 0xCE,
+    0x52, 0x68, 0x4C, 0x24, 0x98, 0x67, 0x32, 0xE6, 0x93, 0x32, 0x13, 0x02, 0x93, 0x3E, 0x6C, 0xE6,
+    0x66, 0x49, 0x24, 0xA4, 0xD2, 0x52, 0xE6, 0x66, 0x64, 0x98, 0x53, 0x93, 0x7A,
+];
+
+fn synthetic_gate_wav() -> Vec<u8> {
+    let frames = 64usize;
+    let mut data = Vec::with_capacity(frames * 4);
+    for i in 0..frames {
+        let l: i16 = if (i & 1) == 0 { 12_000 } else { -12_000 };
+        let r: i16 = if (i & 2) == 0 { 8_000 } else { -8_000 };
+        data.extend_from_slice(&l.to_le_bytes());
+        data.extend_from_slice(&r.to_le_bytes());
+    }
+    let mut out = Vec::with_capacity(44 + data.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&32_000u32.to_le_bytes());
+    out.extend_from_slice(&(32_000u32 * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
+    out
 }
 
 fn rdp_word(opcode: u8, payload: u32) -> u32 {
@@ -467,6 +533,7 @@ unsafe extern "C" fn synthetic_guest_entry(rdram: *mut u8, _ctx: *mut RecompCont
     osContInit_recomp(rdram, &mut cont_init);
 
     let widescreen_from = SIM_WIDESCREEN_FROM_POLL.get();
+    let lod_from = SIM_LOD_FROM_POLL.get();
     let mut state_acc: u32 = 0x1357_9BDF;
 
     for poll in 0..POLL_COUNT {
@@ -503,12 +570,19 @@ unsafe extern "C" fn synthetic_guest_entry(rdram: *mut u8, _ctx: *mut RecompCont
             Some((from, ratio)) if poll >= from => ratio.to_bits(),
             _ => (4.0f32 / 3.0).to_bits(),
         };
+        let lod_z_threshold: u32 = match lod_from {
+            Some((from, lod_override)) if poll >= from => {
+                lod_override.scale_z_raw(NATIVE_LOD_Z_RAW)
+            }
+            _ => NATIVE_LOD_Z_RAW,
+        };
         {
             let slice = std::slice::from_raw_parts_mut(rdram, DEFAULT_RDRAM_SIZE);
             let mut view = RdramViewMut::from_storage(slice);
             view.write_u32(RdramAddr::from_offset(SIM_STATE_ADDR), state_acc);
             view.write_u32(RdramAddr::from_offset(SIM_STATE_ADDR + 4), poll as u32);
             view.write_u32(RdramAddr::from_offset(PROJECTION_ASPECT_ADDR), aspect_bits);
+            view.write_u32(RdramAddr::from_offset(LOD_THRESHOLD_ADDR), lod_z_threshold);
 
             for i in 0..(AUDIO_PCM_BYTES / 4) {
                 let sample_l = ((state_acc.wrapping_add(i * 257)) >> 16) as i16;
@@ -562,6 +636,7 @@ fn run_synthetic_guest(
     // Run on a dedicated thread so every run gets pristine `fn64-abi` TLS state.
     std::thread::spawn(move || {
         SIM_WIDESCREEN_FROM_POLL.set(profile.widescreen_sim_override_from_poll);
+        SIM_LOD_FROM_POLL.set(profile.lod_sim_override_from_poll);
         GUEST_FRAMES_DONE.set(0);
 
         let mut rdram = vec![0u8; DEFAULT_RDRAM_SIZE];
@@ -646,19 +721,60 @@ fn run_synthetic_guest(
 
         // Configure audio backend variant.
         let audio_samples_processed = Arc::new(AtomicU64::new(0));
+        let mut _audiopack_temp_guard = TempDirGuard(None);
+        let mut audio_controls_handle: Option<AudioPresentationControls> = None;
+        let mut audio_pack_loader: Option<AudioPackLoader> = None;
+        let mut live_toggle_audio_controls = false;
         match profile.audio {
             AudioVariant::Null => {
                 set_audio_backend(Box::new(NullAudioBackend), rdram.len());
             }
             AudioVariant::Presenting {
                 volume,
+                music_volume,
+                sfx_volume,
                 muted,
                 limiter,
+                enable_audio_pack,
+                live_toggle_audio_controls: live_audio_toggle,
             } => {
                 let controls = AudioPresentationControls::new();
                 controls.set_volume(volume);
+                controls.set_music_volume(music_volume);
+                controls.set_sfx_volume(sfx_volume);
                 controls.set_muted(muted);
                 controls.set_limiter_enabled(limiter);
+                controls.set_custom_audio_pack_enabled(enable_audio_pack);
+                if enable_audio_pack {
+                    let temp_root = std::env::temp_dir().join(format!(
+                        "fn64-det-gate-audiopack-{}-{}",
+                        std::process::id(),
+                        profile.label
+                    ));
+                    std::fs::create_dir_all(&temp_root).unwrap();
+                    _audiopack_temp_guard = TempDirGuard(Some(temp_root.clone()));
+                    let rom_sha = "e".repeat(64);
+                    let cfg = AudioPackConfig::for_rom(&temp_root, &rom_sha);
+                    std::fs::create_dir_all(&cfg.pack_dir).unwrap();
+                    std::fs::write(cfg.pack_dir.join("stage_a.wav"), synthetic_gate_wav()).unwrap();
+                    std::fs::write(cfg.pack_dir.join("stage_b.flac"), SYNTHETIC_GATE_FLAC).unwrap();
+                    let loader = AudioPackLoader::start(cfg, controls.clone())
+                        .expect("start AudioPackLoader");
+                    assert_eq!(loader.tracks_indexed(), 2);
+                    assert!(loader.request_track(
+                        AudioTrackRequest::try_new(
+                            AudioTrackId::try_new("stage_a").unwrap(),
+                            true,
+                            0.4,
+                        )
+                        .unwrap()
+                    ));
+                    assert!(loader.wait_for_pending(Duration::from_secs(5)));
+                    assert_eq!(loader.last_error(), None);
+                    audio_pack_loader = Some(loader);
+                }
+                audio_controls_handle = Some(controls.clone());
+                live_toggle_audio_controls = live_audio_toggle;
                 set_audio_backend(
                     Box::new(PresentingAudioBackend {
                         controls,
@@ -796,6 +912,22 @@ fn run_synthetic_guest(
             // Guest is quiescent (blocked on SI, DP, or VI queue, or exited).
             let done_now = GUEST_FRAMES_DONE.get();
             if done_now > captured_frames {
+                if live_toggle_audio_controls {
+                    if let Some(controls) = &audio_controls_handle {
+                        let toggle = done_now % 2 == 1;
+                        controls.set_music_volume(if toggle { 0.35 } else { 0.85 });
+                        controls.set_sfx_volume(if toggle { 0.9 } else { 0.5 });
+                        controls.set_custom_audio_pack_enabled(true);
+                        if done_now == 3 {
+                            if let Some(loader) = &audio_pack_loader {
+                                assert!(loader.request_track(AudioTrackRequest::looping(
+                                    AudioTrackId::try_new("stage_b").unwrap()
+                                )));
+                                assert!(loader.wait_for_pending(Duration::from_secs(5)));
+                            }
+                        }
+                    }
+                }
                 if live_toggle_presentation_controls {
                     if let Some(control) = &wgpu_control {
                         let toggle = done_now % 2 == 1;
@@ -920,6 +1052,10 @@ fn run_synthetic_guest(
                 }
             }
         }
+        let music_frames_mixed = audio_controls_handle
+            .as_ref()
+            .map_or(0, AudioPresentationControls::music_frames_mixed);
+        drop(audio_pack_loader);
         clear_raw_dpc_session();
 
         (
@@ -929,6 +1065,7 @@ fn run_synthetic_guest(
                 fb_nonzero_bytes,
                 waits_observed,
                 audio_samples_processed: audio_samples_processed.load(Ordering::Relaxed),
+                music_frames_mixed,
                 textures_dumped,
                 dumped_guest_texture_matched,
             },
@@ -950,6 +1087,7 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
             inject_waits_and_reorder: false,
             live_pad_noise: false,
             widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
         },
         None,
     );
@@ -977,6 +1115,7 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
             inject_waits_and_reorder: false,
             live_pad_noise: false,
             widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
         },
         RunProfile {
             label: "wgpu-1x-texture-pack-and-dumper",
@@ -994,9 +1133,10 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
             inject_waits_and_reorder: false,
             live_pad_noise: false,
             widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
         },
         RunProfile {
-            label: "wgpu-2x-native-mean-smooth-msaa-off-vi-deblur",
+            label: "wgpu-2x-native-mean-smooth-msaa-off-vi-deblur-audio-pack",
             renderer: RendererVariant::Wgpu {
                 scale: Some(PresentationGeometryScale::X2),
                 compose: PresentationComposeMode::NativeMean,
@@ -1008,13 +1148,18 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
             },
             audio: AudioVariant::Presenting {
                 volume: 0.5,
+                music_volume: 0.75,
+                sfx_volume: 0.6,
                 muted: false,
                 limiter: true,
+                enable_audio_pack: true,
+                live_toggle_audio_controls: false,
             },
             host_jitter_ms: 0,
             inject_waits_and_reorder: false,
             live_pad_noise: true,
             widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
         },
         RunProfile {
             label: "wgpu-4x-direct-edge-smooth-muted",
@@ -1029,13 +1174,18 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
             },
             audio: AudioVariant::Presenting {
                 volume: 0.0,
+                music_volume: 1.0,
+                sfx_volume: 1.0,
                 muted: true,
                 limiter: false,
+                enable_audio_pack: false,
+                live_toggle_audio_controls: false,
             },
             host_jitter_ms: 2,
             inject_waits_and_reorder: true,
             live_pad_noise: true,
             widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
         },
         RunProfile {
             label: "wgpu-8x-direct-jitter-waits-and-presentation-toggles",
@@ -1050,26 +1200,36 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
             },
             audio: AudioVariant::Presenting {
                 volume: 0.9,
+                music_volume: 0.8,
+                sfx_volume: 0.7,
                 muted: false,
                 limiter: true,
+                enable_audio_pack: true,
+                live_toggle_audio_controls: true,
             },
             host_jitter_ms: 3,
             inject_waits_and_reorder: true,
             live_pad_noise: true,
             widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
         },
         RunProfile {
-            label: "reference-presenting-audio-jitter",
+            label: "reference-presenting-audio-pack-and-jitter",
             renderer: RendererVariant::Reference,
             audio: AudioVariant::Presenting {
                 volume: 0.25,
+                music_volume: 0.9,
+                sfx_volume: 0.4,
                 muted: false,
                 limiter: true,
+                enable_audio_pack: true,
+                live_toggle_audio_controls: true,
             },
             host_jitter_ms: 1,
             inject_waits_and_reorder: true,
             live_pad_noise: true,
             widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
         },
     ];
 
@@ -1077,6 +1237,13 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
         let label = variant.label;
         let expect_waits = variant.inject_waits_and_reorder;
         let expect_audio = matches!(variant.audio, AudioVariant::Presenting { .. });
+        let expect_audio_pack = matches!(
+            variant.audio,
+            AudioVariant::Presenting {
+                enable_audio_pack: true,
+                ..
+            }
+        );
         let expect_dump = matches!(
             variant.renderer,
             RendererVariant::Wgpu {
@@ -1120,6 +1287,12 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 "variant `{label}` audio presentation path must actually run"
             );
         }
+        if expect_audio_pack {
+            assert!(
+                outcome.music_frames_mixed > 0,
+                "variant `{label}` custom audio pack must decode and mix frames into host output"
+            );
+        }
     }
 }
 
@@ -1134,6 +1307,7 @@ fn determinism_gate_negative_controls_detect_input_and_simulation_setting_diverg
             inject_waits_and_reorder: false,
             live_pad_noise: false,
             widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
         },
         None,
     );
@@ -1169,6 +1343,7 @@ fn determinism_gate_negative_controls_detect_input_and_simulation_setting_diverg
             inject_waits_and_reorder: false,
             live_pad_noise: false,
             widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: None,
         },
         Some(mutated_recording),
     );
@@ -1193,6 +1368,7 @@ fn determinism_gate_negative_controls_detect_input_and_simulation_setting_diverg
             inject_waits_and_reorder: false,
             live_pad_noise: false,
             widescreen_sim_override_from_poll: Some((4, 16.0 / 9.0)),
+            lod_sim_override_from_poll: None,
         },
         Some(recording.clone()),
     );
@@ -1215,8 +1391,9 @@ fn determinism_gate_negative_controls_detect_input_and_simulation_setting_diverg
             inject_waits_and_reorder: false,
             live_pad_noise: false,
             widescreen_sim_override_from_poll: Some((4, 21.0 / 9.0)),
+            lod_sim_override_from_poll: None,
         },
-        Some(recording),
+        Some(recording.clone()),
     );
     assert_eq!(
         ultrawide_run.per_poll_digests[..4],
@@ -1231,4 +1408,100 @@ fn determinism_gate_negative_controls_detect_input_and_simulation_setting_diverg
         "Simulation-scoped 21:9 and 16:9 guest mutations must produce distinct digests"
     );
     assert_ne!(ultrawide_run.final_digest, baseline.final_digest);
+
+    // Negative control 3: drive a Simulation-scoped LOD override from the same
+    // declarative `SettingStore` that feeds `simulation_settings_digest`,
+    // proving the setting changes both the policy digest and live guest RDRAM.
+    const LOD_DECLS: &[SettingDecl] = &[lod_distance_setting_decl(SceneHookScope::GuestSimulation)];
+    let base_lod_store = SettingStore::new();
+    let mut lod_store = base_lod_store.clone();
+    lod_store
+        .set(&LOD_DECLS[0], SettingValue::Float(3.0))
+        .expect("valid lod-distance setting");
+    assert_ne!(
+        simulation_settings_digest(LOD_DECLS, &lod_store),
+        simulation_settings_digest(LOD_DECLS, &base_lod_store),
+        "Simulation LOD setting must alter the mechanical policy digest"
+    );
+    let lod_override =
+        LodThresholdOverride::from_setting_value(&lod_store.effective(&LOD_DECLS[0]))
+            .expect("parse LodThresholdOverride from SettingStore");
+    let (lod_run, _) = run_synthetic_guest(
+        RunProfile {
+            label: "neg-control-simulation-lod-hook-3x",
+            renderer: RendererVariant::Reference,
+            audio: AudioVariant::Null,
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: false,
+            widescreen_sim_override_from_poll: None,
+            lod_sim_override_from_poll: Some((5, lod_override)),
+        },
+        Some(recording),
+    );
+    assert_eq!(lod_run.per_poll_digests[..5], baseline.per_poll_digests[..5]);
+    assert_ne!(
+        lod_run.per_poll_digests[5], baseline.per_poll_digests[5],
+        "Simulation-scoped LOD threshold mutation at poll 5 must diverge digest at poll 5"
+    );
+    assert_ne!(lod_run.final_digest, baseline.final_digest);
+}
+
+#[test]
+fn scene_hooks_fold_simulation_lod_into_policy_digest_and_exclude_presentation_overrides() {
+    const MIXED_DECLS: &[SettingDecl] = &[
+        draw_distance_setting_decl(SceneHookScope::GuestSimulation),
+        lod_distance_setting_decl(SceneHookScope::GuestSimulation),
+        fog_start_setting_decl(SceneHookScope::PresentationUniform, 960),
+        fog_end_setting_decl(SceneHookScope::PresentationUniform, 1000),
+    ];
+
+    let baseline_store = SettingStore::new();
+    let baseline_policy = simulation_settings_digest(MIXED_DECLS, &baseline_store);
+
+    // Presentation-only fog uniform changes must leave the mechanical
+    // simulation policy digest byte-identical.
+    let mut presentation_only = baseline_store.clone();
+    presentation_only
+        .set(&MIXED_DECLS[2], SettingValue::Int(840))
+        .unwrap();
+    presentation_only
+        .set(&MIXED_DECLS[3], SettingValue::Int(990))
+        .unwrap();
+    assert_eq!(
+        simulation_settings_digest(MIXED_DECLS, &presentation_only),
+        baseline_policy,
+        "Presentation fog overrides must not perturb policy digest"
+    );
+
+    // Simulation-scoped draw-distance and LOD hooks MUST fold into policy digest.
+    let mut sim_draw = baseline_store.clone();
+    sim_draw
+        .set(&MIXED_DECLS[0], SettingValue::Float(2.0))
+        .unwrap();
+    let draw_policy = simulation_settings_digest(MIXED_DECLS, &sim_draw);
+    assert_ne!(draw_policy, baseline_policy);
+
+    let mut sim_lod = baseline_store.clone();
+    sim_lod
+        .set(&MIXED_DECLS[1], SettingValue::Float(3.0))
+        .unwrap();
+    let lod_policy = simulation_settings_digest(MIXED_DECLS, &sim_lod);
+    assert_ne!(lod_policy, baseline_policy);
+    assert_ne!(lod_policy, draw_policy);
+
+    // Simulation-scoped fog planes also fold into policy digest.
+    const SIM_FOG_DECLS: &[SettingDecl] = &[
+        fog_start_setting_decl(SceneHookScope::GuestSimulation, 960),
+        fog_end_setting_decl(SceneHookScope::GuestSimulation, 1000),
+    ];
+    let fog_baseline = simulation_settings_digest(SIM_FOG_DECLS, &SettingStore::new());
+    let mut sim_fog = SettingStore::new();
+    sim_fog
+        .set(&SIM_FOG_DECLS[0], SettingValue::Int(880))
+        .unwrap();
+    assert_ne!(
+        simulation_settings_digest(SIM_FOG_DECLS, &sim_fog),
+        fog_baseline
+    );
 }

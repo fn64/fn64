@@ -723,7 +723,7 @@ fn draw_ui(
     ctx: &egui::Context,
     input: &InputSnapshot<'_>,
     video: &VideoSnapshot<'_>,
-    audio: &AudioSnapshot,
+    audio: &AudioSnapshot<'_>,
     netplay: &NetplaySnapshot<'_>,
     debug: Option<&DebugSnapshot<'_>>,
     title_settings: &[crate::settings::TitleSettingEntry<'_>],
@@ -808,11 +808,19 @@ fn draw_ui(
                 Tab::Video => {
                     egui::ScrollArea::vertical()
                         .max_height(body_max_height)
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             draw_video_tab(ui, video, title_settings, commands);
                         });
                 }
-                Tab::Audio => draw_audio_tab(ui, audio, commands),
+                Tab::Audio => {
+                    egui::ScrollArea::vertical()
+                        .max_height(body_max_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            draw_audio_tab(ui, audio, commands);
+                        });
+                }
                 Tab::Netplay => {
                     egui::ScrollArea::vertical()
                         .max_height(body_max_height)
@@ -1270,7 +1278,7 @@ fn draw_title_settings(
     }
 }
 
-fn draw_audio_tab(ui: &mut egui::Ui, audio: &AudioSnapshot, commands: &mut Vec<UiCommand>) {
+fn draw_audio_tab(ui: &mut egui::Ui, audio: &AudioSnapshot<'_>, commands: &mut Vec<UiCommand>) {
     ui.label(RichText::new("AUDIO").color(MUTED).small().strong());
     ui.add_space(4.0);
 
@@ -1285,6 +1293,69 @@ fn draw_audio_tab(ui: &mut egui::Ui, audio: &AudioSnapshot, commands: &mut Vec<U
         }
     });
 
+    let mut music_pct = (audio.music_volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+    ui.horizontal(|ui| {
+        ui.label("Music volume");
+        let resp = ui.add(egui::Slider::new(&mut music_pct, 0..=100).suffix("%"));
+        if resp.changed() || resp.drag_stopped() {
+            let volume = (music_pct as f32 / 100.0).clamp(0.0, 1.0);
+            let commit = resp.drag_stopped() || (resp.changed() && !resp.dragged());
+            commands.push(UiCommand::SetMusicVolume { volume, commit });
+        }
+    });
+
+    let mut sfx_pct = (audio.sfx_volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+    ui.horizontal(|ui| {
+        ui.label("Game audio / SFX");
+        let resp = ui.add(egui::Slider::new(&mut sfx_pct, 0..=100).suffix("%"));
+        if resp.changed() || resp.drag_stopped() {
+            let volume = (sfx_pct as f32 / 100.0).clamp(0.0, 1.0);
+            let commit = resp.drag_stopped() || (resp.changed() && !resp.dragged());
+            commands.push(UiCommand::SetSfxVolume { volume, commit });
+        }
+    });
+
+    ui.label(
+        RichText::new("Music controls custom soundtrack tracks; Game audio / SFX controls the game's audio stream.")
+            .color(MUTED)
+            .small(),
+    );
+
+    ui.add_space(4.0);
+    let mut custom_pack = audio.custom_audio_pack_enabled;
+    if ui
+        .checkbox(&mut custom_pack, "Custom audio pack (OGG/FLAC/WAV)")
+        .changed()
+    {
+        commands.push(UiCommand::SetCustomAudioPackEnabled(custom_pack));
+    }
+    let track_count_label = |n: usize| {
+        if n == 1 {
+            "1 track".to_owned()
+        } else {
+            format!("{n} tracks")
+        }
+    };
+    let pack_status = if !audio.custom_audio_pack_enabled {
+        format!(
+            "Custom audio pack: off ({} indexed).",
+            track_count_label(audio.audio_pack_tracks_indexed)
+        )
+    } else {
+        match (audio.audio_pack_tracks_indexed, audio.active_music_track) {
+            (0, None) => "Custom audio pack: no tracks indexed for this ROM.".to_owned(),
+            (n, None) => format!("Custom audio pack: {} indexed.", track_count_label(n)),
+            (n, Some(track)) => {
+                format!(
+                    "Custom audio pack: playing `{track}` ({} indexed).",
+                    track_count_label(n)
+                )
+            }
+        }
+    };
+    ui.label(RichText::new(pack_status).color(MUTED).small());
+
+    ui.add_space(4.0);
     let mut muted = audio.muted;
     if ui.checkbox(&mut muted, "Mute audio").changed() {
         commands.push(UiCommand::SetMuted(muted));
@@ -1320,7 +1391,7 @@ fn draw_audio_tab(ui: &mut egui::Ui, audio: &AudioSnapshot, commands: &mut Vec<U
     };
     ui.label(RichText::new(recovery_line).color(MUTED).small());
     ui.label(
-        RichText::new("Host presentation only — guest audio timing is unaffected.")
+        RichText::new("Host presentation only; guest audio timing is unaffected.")
             .color(MUTED)
             .small(),
     );
@@ -2459,5 +2530,123 @@ mod tests {
         video.hdr_active = true;
         let hdr_active_status = step(&mut overlay, &video, Vec::new());
         assert!(label_center(&hdr_active_status.full_output, "HDR is on.").is_some());
+    }
+
+    #[test]
+    fn audio_tab_exposes_music_sfx_balance_and_custom_audio_pack_toggle() {
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        overlay.select_tab(Tab::Audio);
+
+        let mut audio = AudioSnapshot {
+            master_volume: 0.8,
+            music_volume: 0.65,
+            sfx_volume: 0.9,
+            custom_audio_pack_enabled: true,
+            audio_pack_tracks_indexed: 4,
+            active_music_track: Some("arena_theme"),
+            ..AudioSnapshot::default()
+        };
+
+        let step = |overlay: &mut Overlay, audio: &AudioSnapshot<'_>, events: Vec<egui::Event>| {
+            for ev in events {
+                overlay.push_event(ev);
+            }
+            let snapshot = UiSnapshot {
+                audio: *audio,
+                ..UiSnapshot::default()
+            };
+            let mut frame = overlay.run_frame((800, 700), 1.0, &snapshot);
+            frame.full_output.textures_delta.clear();
+            frame
+        };
+
+        let _ = step(&mut overlay, &audio, Vec::new());
+        let layout = step(&mut overlay, &audio, Vec::new());
+        assert!(label_center(&layout.full_output, "Music volume").is_some());
+        assert!(label_center(&layout.full_output, "Game audio / SFX").is_some());
+        assert!(label_center(
+            &layout.full_output,
+            "Custom audio pack: playing `arena_theme` (4 tracks indexed)."
+        )
+        .is_some());
+
+        let pack_toggle = label_center(
+            &layout.full_output,
+            "Custom audio pack (OGG/FLAC/WAV)",
+        )
+        .expect("custom audio pack checkbox");
+        let after = step(&mut overlay, &audio, click(pack_toggle));
+        assert_eq!(
+            after.commands,
+            vec![UiCommand::SetCustomAudioPackEnabled(false)]
+        );
+        audio.custom_audio_pack_enabled = false;
+        let disabled_frame = step(&mut overlay, &audio, Vec::new());
+        assert!(label_center(
+            &disabled_frame.full_output,
+            "Custom audio pack: off (4 tracks indexed)."
+        )
+        .is_some());
+
+        // Disabled with no active track still reports off rather than indexed.
+        audio.active_music_track = None;
+        let disabled_idle = step(&mut overlay, &audio, Vec::new());
+        assert!(label_center(
+            &disabled_idle.full_output,
+            "Custom audio pack: off (4 tracks indexed)."
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn video_tab_renders_declarative_draw_distance_lod_and_fog_scene_hooks() {
+        use crate::scene_hooks::{
+            draw_distance_setting_decl, fog_end_setting_decl, fog_start_setting_decl,
+            lod_distance_setting_decl, SceneHookScope,
+        };
+        use crate::settings::{SettingDecl, SettingStore};
+
+        const DECLS: &[SettingDecl] = &[
+            draw_distance_setting_decl(SceneHookScope::GuestSimulation),
+            lod_distance_setting_decl(SceneHookScope::GuestSimulation),
+            fog_start_setting_decl(SceneHookScope::PresentationUniform, 960),
+            fog_end_setting_decl(SceneHookScope::PresentationUniform, 1000),
+        ];
+
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        overlay.select_tab(Tab::Video);
+        let store = SettingStore::new();
+        let entries = store.entries(DECLS);
+        let snapshot = UiSnapshot {
+            title_settings: &entries,
+            ..UiSnapshot::default()
+        };
+        let mut frame = overlay.run_frame((800, 1600), 1.0, &snapshot);
+        frame.full_output.textures_delta.clear();
+        for _ in 0..3 {
+            frame = overlay.run_frame((800, 1600), 1.0, &snapshot);
+            frame.full_output.textures_delta.clear();
+        }
+        assert!(label_center(&frame.full_output, "Draw distance").is_some());
+        assert!(label_center(&frame.full_output, "LOD distance").is_some());
+        let fog_start_pos =
+            label_center(&frame.full_output, "Fog start plane").expect("Fog start plane");
+        assert!(label_center(&frame.full_output, "SYNCED").is_some());
+
+        // Scroll inside the Video tab ScrollArea to verify the last declarative row renders too.
+        overlay.push_event(egui::Event::PointerMoved(fog_start_pos));
+        overlay.push_event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, -300.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut scrolled = overlay.run_frame((800, 1600), 1.0, &snapshot);
+        scrolled.full_output.textures_delta.clear();
+        let mut scrolled = overlay.run_frame((800, 1600), 1.0, &snapshot);
+        scrolled.full_output.textures_delta.clear();
+        assert!(label_center(&scrolled.full_output, "Fog end plane").is_some());
     }
 }

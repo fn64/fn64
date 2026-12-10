@@ -67,3 +67,8 @@ fn64-cpu-runtime = { path = "../fn64-cpu-runtime", features = ["dev-interpreter"
 # raw-DPC seam is pure Rust (`RawDpcCoordinator`/`PhysicalTmemState`, no GPU
 # device), so no `host-gpu-tests` feature or real adapter is needed here.
 fn64-render-wgpu = { path = "../fn64-render-wgpu" }
+# Only for `determinism_gate` tests verifying declarative `SettingDecl` scopes
+# and mechanical `simulation_settings_digest` folding for Simulation LOD/fog
+# hooks vs Presentation-only fog/audio packs (`default-features = false` avoids
+# pulling winit/wgpu into dev-deps).
+fn64-ui = { path = "../fn64-ui", default-features = false }

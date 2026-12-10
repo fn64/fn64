@@ -476,11 +476,17 @@ pub struct FileAudio {
     #[serde(default)]
     pub volume: Option<f32>,
     #[serde(default)]
+    pub music_volume: Option<f32>,
+    #[serde(default)]
+    pub sfx_volume: Option<f32>,
+    #[serde(default)]
     pub muted: Option<bool>,
     #[serde(default)]
     pub mute_on_unfocus: Option<bool>,
     #[serde(default)]
     pub limiter: Option<bool>,
+    #[serde(default)]
+    pub audio_pack: Option<bool>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -719,17 +725,31 @@ pub struct AudioKnobs {
     pub priority_join_budget_ms: Option<u32>,
     /// Optional master volume (`0..=1000` permille) from `fn64.toml` `[audio]`.
     pub volume_milli: Option<u16>,
+    /// Optional custom soundtrack / music volume (`0..=1000` permille) from `fn64.toml` `[audio]`.
+    pub music_volume_milli: Option<u16>,
+    /// Optional SFX / guest audio volume (`0..=1000` permille) from `fn64.toml` `[audio]`.
+    pub sfx_volume_milli: Option<u16>,
     /// Optional mute state from `fn64.toml` `[audio]`.
     pub muted: Option<bool>,
     /// Optional mute-on-unfocus setting from `fn64.toml` `[audio]`.
     pub mute_on_unfocus: Option<bool>,
     /// Optional soft peak compression setting from `fn64.toml` `[audio]`.
     pub limiter: Option<bool>,
+    /// Optional Presentation-only custom audio pack toggle from `fn64.toml` `[audio]`.
+    pub audio_pack: Option<bool>,
 }
 
 impl AudioKnobs {
     pub fn volume(&self) -> Option<f32> {
         self.volume_milli.map(|m| f32::from(m) / 1000.0)
+    }
+
+    pub fn music_volume(&self) -> Option<f32> {
+        self.music_volume_milli.map(|m| f32::from(m) / 1000.0)
+    }
+
+    pub fn sfx_volume(&self) -> Option<f32> {
+        self.sfx_volume_milli.map(|m| f32::from(m) / 1000.0)
     }
 }
 
@@ -904,9 +924,12 @@ impl Default for Knobs {
                 priority: true,
                 priority_join_budget_ms: None,
                 volume_milli: None,
+                music_volume_milli: None,
+                sfx_volume_milli: None,
                 muted: None,
                 mute_on_unfocus: None,
                 limiter: None,
+                audio_pack: None,
             },
             video: VideoKnobs {
                 hud: None,
@@ -1135,14 +1158,19 @@ impl Knobs {
             })
             .or(default.audio.priority_join_budget_ms);
 
-        let audio_volume_milli = file.audio.volume.and_then(|v| {
-            if v.is_finite() {
-                Some((v.clamp(0.0, 1.0) * 1000.0).round() as u16)
-            } else {
-                eprintln!("[fn64-shell] ignoring non-finite [audio].volume ({v:?}) in fn64.toml");
-                None
-            }
-        });
+        let parse_unit_milli = |raw: Option<f32>, key: &str| -> Option<u16> {
+            raw.and_then(|v| {
+                if v.is_finite() {
+                    Some((v.clamp(0.0, 1.0) * 1000.0).round() as u16)
+                } else {
+                    eprintln!("[fn64-shell] ignoring non-finite [audio].{key} ({v:?}) in fn64.toml");
+                    None
+                }
+            })
+        };
+        let audio_volume_milli = parse_unit_milli(file.audio.volume, "volume");
+        let audio_music_volume_milli = parse_unit_milli(file.audio.music_volume, "music-volume");
+        let audio_sfx_volume_milli = parse_unit_milli(file.audio.sfx_volume, "sfx-volume");
 
         let cli_hud = if cli.hud {
             Some(true)
@@ -1408,9 +1436,12 @@ impl Knobs {
                 priority: audio_priority,
                 priority_join_budget_ms: audio_priority_join_budget_ms,
                 volume_milli: audio_volume_milli,
+                music_volume_milli: audio_music_volume_milli,
+                sfx_volume_milli: audio_sfx_volume_milli,
                 muted: file.audio.muted,
                 mute_on_unfocus: file.audio.mute_on_unfocus,
                 limiter: file.audio.limiter,
+                audio_pack: file.audio.audio_pack,
             },
             video: VideoKnobs {
                 hud,
@@ -1576,9 +1607,12 @@ impl Knobs {
         } else {
             crate::audio_config::AudioOverrides {
                 volume: self.audio.volume(),
+                music_volume: self.audio.music_volume(),
+                sfx_volume: self.audio.sfx_volume(),
                 muted: self.audio.muted,
                 mute_on_unfocus: self.audio.mute_on_unfocus,
                 limiter: self.audio.limiter,
+                audio_pack: self.audio.audio_pack,
             }
         }
     }
@@ -1726,6 +1760,12 @@ impl Knobs {
         if let Some(milli) = self.audio.volume_milli {
             out.push_str(&format!("volume = {:.3}\n", f64::from(milli) / 1000.0));
         }
+        if let Some(milli) = self.audio.music_volume_milli {
+            out.push_str(&format!("music-volume = {:.3}\n", f64::from(milli) / 1000.0));
+        }
+        if let Some(milli) = self.audio.sfx_volume_milli {
+            out.push_str(&format!("sfx-volume = {:.3}\n", f64::from(milli) / 1000.0));
+        }
         if let Some(muted) = self.audio.muted {
             out.push_str(&format!("muted = {muted}\n"));
         }
@@ -1734,6 +1774,9 @@ impl Knobs {
         }
         if let Some(limiter) = self.audio.limiter {
             out.push_str(&format!("limiter = {limiter}\n"));
+        }
+        if let Some(audio_pack) = self.audio.audio_pack {
+            out.push_str(&format!("audio-pack = {audio_pack}\n"));
         }
 
         out.push_str("\n[video]\n");
@@ -3296,7 +3339,7 @@ mod tests {
         let external_path = tmp.path().join("external.toml");
         let profile_dir = tmp.path().join("profile");
         let file: FileConfig = toml::from_str(
-            "[audio]\nvolume = 0.35\nmuted = true\nmute-on-unfocus = true\nlimiter = true\n",
+            "[audio]\nvolume = 0.35\nmusic-volume = 0.5\nsfx-volume = 0.8\nmuted = true\nmute-on-unfocus = true\nlimiter = true\naudio-pack = false\n",
         )
         .expect("parse [audio]");
         let mut knobs = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
@@ -3304,15 +3347,21 @@ mod tests {
 
         let printed = knobs.to_toml();
         assert!(printed.contains("volume = 0.350"), "printed:\n{printed}");
+        assert!(printed.contains("music-volume = 0.500"), "printed:\n{printed}");
+        assert!(printed.contains("sfx-volume = 0.800"), "printed:\n{printed}");
         assert!(printed.contains("muted = true"), "printed:\n{printed}");
         assert!(printed.contains("mute-on-unfocus = true"), "printed:\n{printed}");
         assert!(printed.contains("limiter = true"), "printed:\n{printed}");
+        assert!(printed.contains("audio-pack = false"), "printed:\n{printed}");
 
         let overrides = knobs.session_audio_overrides(Some(&profile_dir));
         assert_eq!(overrides.volume, Some(0.35));
+        assert_eq!(overrides.music_volume, Some(0.5));
+        assert_eq!(overrides.sfx_volume, Some(0.8));
         assert_eq!(overrides.muted, Some(true));
         assert_eq!(overrides.mute_on_unfocus, Some(true));
         assert_eq!(overrides.limiter, Some(true));
+        assert_eq!(overrides.audio_pack, Some(false));
 
         // When loaded from the user's own profile fn64.toml, session overrides stay empty
         // so in-app edits in Settings persist cleanly instead of freezing.

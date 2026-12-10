@@ -323,11 +323,24 @@ impl Overlay {
             .as_deref()
             .map(crate::title::TitleSettingsState::entries)
             .unwrap_or_default();
+        if let Some(controls) = audio_controls {
+            controls.reclaim_retired_tracks();
+        }
+        let active_music_track = audio_controls
+            .and_then(fn64_audio::AudioPresentationControls::active_music_track);
         let audio_snapshot = fn64_ui::AudioSnapshot {
             master_volume: audio.master_volume,
+            music_volume: audio.music_volume,
+            sfx_volume: audio.sfx_volume,
             muted: audio.muted,
             mute_on_unfocus: audio.mute_on_unfocus,
             limiter_enabled: audio.limiter_enabled,
+            custom_audio_pack_enabled: audio.custom_audio_pack_enabled,
+            audio_pack_tracks_indexed: audio_controls.map_or(
+                0,
+                fn64_audio::AudioPresentationControls::audio_pack_tracks_indexed,
+            ),
+            active_music_track: active_music_track.as_deref(),
             device_recovery_count: audio_controls.map_or(
                 0,
                 fn64_audio::AudioPresentationControls::device_recovery_count,
@@ -476,7 +489,7 @@ fn build_snapshot<'a>(
     config: &InputConfig,
     video: &VideoConfig,
     hdr_active: bool,
-    audio: fn64_ui::AudioSnapshot,
+    audio: fn64_ui::AudioSnapshot<'a>,
     netplay: fn64_ui::NetplaySnapshot<'a>,
     active_pad_name: Option<&'a str>,
     raw_stick: (f32, f32),
@@ -673,6 +686,24 @@ pub fn apply_commands_with_lock(
                     audio_dirty = true;
                 }
             }
+            fn64_ui::UiCommand::SetMusicVolume { volume, commit } => {
+                if volume.is_finite() {
+                    audio.music_volume = volume.clamp(0.0, 1.0);
+                    audio_changed = true;
+                }
+                if *commit {
+                    audio_dirty = true;
+                }
+            }
+            fn64_ui::UiCommand::SetSfxVolume { volume, commit } => {
+                if volume.is_finite() {
+                    audio.sfx_volume = volume.clamp(0.0, 1.0);
+                    audio_changed = true;
+                }
+                if *commit {
+                    audio_dirty = true;
+                }
+            }
             fn64_ui::UiCommand::SetMuted(muted) => {
                 audio.muted = *muted;
                 audio_changed = true;
@@ -685,6 +716,11 @@ pub fn apply_commands_with_lock(
             }
             fn64_ui::UiCommand::SetAudioLimiter(enabled) => {
                 audio.limiter_enabled = *enabled;
+                audio_changed = true;
+                audio_dirty = true;
+            }
+            fn64_ui::UiCommand::SetCustomAudioPackEnabled(enabled) => {
+                audio.custom_audio_pack_enabled = *enabled;
                 audio_changed = true;
                 audio_dirty = true;
             }
@@ -1071,6 +1107,15 @@ mod tests {
                     volume: 0.4,
                     commit: true,
                 },
+                fn64_ui::UiCommand::SetMusicVolume {
+                    volume: 0.65,
+                    commit: true,
+                },
+                fn64_ui::UiCommand::SetSfxVolume {
+                    volume: 0.75,
+                    commit: true,
+                },
+                fn64_ui::UiCommand::SetCustomAudioPackEnabled(false),
                 fn64_ui::UiCommand::SetMuteOnUnfocus(true),
                 fn64_ui::UiCommand::SetAudioLimiter(false),
             ],
@@ -1082,6 +1127,9 @@ mod tests {
             None,
         );
         assert!((controls.volume() - 0.4).abs() < 1e-6);
+        assert!((controls.music_volume() - 0.65).abs() < 1e-6);
+        assert!((controls.sfx_volume() - 0.75).abs() < 1e-6);
+        assert!(!controls.custom_audio_pack_enabled());
         assert!(controls.unfocused_muted());
         assert!(!controls.limiter_enabled());
 

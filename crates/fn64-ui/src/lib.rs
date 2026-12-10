@@ -20,6 +20,7 @@
 pub mod model;
 pub mod overlay;
 pub mod rom_linker;
+pub mod scene_hooks;
 pub mod settings;
 #[cfg(feature = "winit")]
 pub mod winit_input;
@@ -33,6 +34,14 @@ pub use model::{
 };
 pub use overlay::{Overlay, UiFrame};
 pub use rom_linker::{RomLinker, RomLinkerCommand, RomLinkerFrame, RomLinkerSnapshot};
+pub use scene_hooks::{
+    draw_distance_setting_decl, fog_end_setting_decl, fog_start_setting_decl,
+    lod_distance_setting_decl, DrawDistanceOverride, FogPlanes, LodThresholdOverride,
+    SceneHookError, SceneHookScope, DRAW_DISTANCE_MAX_SCALE, DRAW_DISTANCE_MIN_SCALE,
+    DRAW_DISTANCE_SETTING_KEY, FOG_END_SETTING_KEY, FOG_START_SETTING_KEY,
+    LOD_DISTANCE_MAX_SCALE, LOD_DISTANCE_MIN_SCALE, LOD_DISTANCE_SETTING_KEY, N64_FOG_PLANE_MAX,
+    N64_FOG_PLANE_MIN,
+};
 pub use settings::{
     simulation_settings_digest, SettingDecl, SettingDefault, SettingKind, SettingScope,
     SettingStore, SettingValidationError, SettingValue, TitleSettingEntry,

@@ -626,6 +626,9 @@ mod game {
         audio: crate::audio_config::AudioConfig,
         /// Lock-free host audio presentation controls shared with the window/UI.
         audio_controls: Option<fn64_audio::AudioPresentationControls>,
+        /// Emulation-thread driver polling any per-title Presentation-only
+        /// `AudioPackHook` against read-only guest RDRAM.
+        audio_pack_driver: Option<crate::title::AudioPackDriver>,
         /// Display settings: the window's copy is authoritative (and edited
         /// live by the Video tab); this one follows it, except `field_camera`,
         /// which this side derives per field.
@@ -1336,6 +1339,37 @@ mod game {
                 audio_underrun_seq.is_enabled(),
                 &audio,
             );
+            let audio_pack_hook = title_settings.audio_pack_hook();
+            let audio_pack_driver = audio_controls.as_ref().and_then(|controls| {
+                let mut pack_cfg = fn64_audio::AudioPackConfig::for_rom(
+                    &profile_paths.audio_packs_dir(),
+                    identity.id(),
+                );
+                pack_cfg.enabled = audio.custom_audio_pack_enabled;
+                match fn64_audio::AudioPackLoader::start(pack_cfg, controls.clone()) {
+                    Ok(loader) => {
+                        let driver = crate::title::AudioPackDriver::new(
+                            loader,
+                            controls.clone(),
+                            audio_pack_hook,
+                        );
+                        if driver.tracks_indexed() > 0 {
+                            println!(
+                                "[fn64-shell] custom audio pack indexed {} track(s) from {}",
+                                driver.tracks_indexed(),
+                                driver.pack_dir().display()
+                            );
+                        }
+                        Some(driver)
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[fn64-shell] custom audio pack unavailable ({err}) -- continuing with native game audio"
+                        );
+                        None
+                    }
+                }
+            });
 
             configure_audio_tasks();
 
@@ -1575,6 +1609,7 @@ mod game {
                 rumble_latch,
                 audio,
                 audio_controls,
+                audio_pack_driver,
                 video,
                 ui: UiState::default(),
                 started: false,
@@ -3238,6 +3273,9 @@ mod game {
 
         fn pump(&mut self, endpoint: &Endpoint) -> Flow {
             let flow = self.emu_pump(endpoint);
+            if let Some(driver) = self.audio_pack_driver.as_mut() {
+                driver.poll(&self.rdram);
+            }
             if let Some(file) = self.controller_pak_file.upgrade() {
                 let flush = file.flush_port_one();
                 if !self.controller_pak_flush_failed {

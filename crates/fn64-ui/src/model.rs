@@ -339,22 +339,37 @@ pub enum GamepadNavEvent {
 
 /// Immutable host audio presentation state shown in the Audio settings tab.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AudioSnapshot {
+pub struct AudioSnapshot<'a> {
     pub master_volume: f32,
+    /// Volume (`0.0..=1.0`) for active Presentation-only custom soundtrack tracks.
+    pub music_volume: f32,
+    /// Volume (`0.0..=1.0`) for guest SFX / AI DMA audio.
+    pub sfx_volume: f32,
     pub muted: bool,
     pub mute_on_unfocus: bool,
     pub limiter_enabled: bool,
+    /// Whether Presentation-only custom audio packs (OGG/FLAC/WAV) are enabled.
+    pub custom_audio_pack_enabled: bool,
+    /// Number of custom tracks indexed for the active ROM.
+    pub audio_pack_tracks_indexed: usize,
+    /// Currently playing custom track ID, if any.
+    pub active_music_track: Option<&'a str>,
     /// Count of successful automatic host audio device-loss recoveries.
     pub device_recovery_count: u64,
 }
 
-impl Default for AudioSnapshot {
+impl Default for AudioSnapshot<'_> {
     fn default() -> Self {
         Self {
             master_volume: 1.0,
+            music_volume: 1.0,
+            sfx_volume: 1.0,
             muted: false,
             mute_on_unfocus: false,
             limiter_enabled: false,
+            custom_audio_pack_enabled: true,
+            audio_pack_tracks_indexed: 0,
+            active_music_track: None,
             device_recovery_count: 0,
         }
     }
@@ -449,7 +464,7 @@ pub struct DebugSnapshot<'a> {
 pub struct UiSnapshot<'a> {
     pub input: InputSnapshot<'a>,
     pub video: VideoSnapshot<'a>,
-    pub audio: AudioSnapshot,
+    pub audio: AudioSnapshot<'a>,
     pub netplay: NetplaySnapshot<'a>,
     pub hud: Option<&'a HudReadout>,
     /// Declarative title-owned settings rendered generically in the Video tab.
@@ -501,9 +516,21 @@ pub enum UiCommand {
         volume: f32,
         commit: bool,
     },
+    /// Update Presentation-only custom soundtrack / music volume (`0.0..=1.0`).
+    SetMusicVolume {
+        volume: f32,
+        commit: bool,
+    },
+    /// Update host presentation SFX / guest audio volume (`0.0..=1.0`).
+    SetSfxVolume {
+        volume: f32,
+        commit: bool,
+    },
     SetMuted(bool),
     SetMuteOnUnfocus(bool),
     SetAudioLimiter(bool),
+    /// Enable or disable Presentation-only custom audio packs (OGG/FLAC/WAV).
+    SetCustomAudioPackEnabled(bool),
     /// Update one declarative title setting declared via [`crate::SettingDecl`].
     SetTitleSetting {
         key: String,

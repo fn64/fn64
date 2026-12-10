@@ -95,6 +95,15 @@ impl ProfilePaths {
             .unwrap_or(&self.saves_dir)
             .join("textures")
     }
+
+    /// Root directory for Presentation-only custom audio packs (OGG/FLAC/WAV):
+    /// `<data_dir>/fn64/audio` (or `<profile_dir>/audio` when isolated).
+    pub fn audio_packs_dir(&self) -> PathBuf {
+        self.saves_dir
+            .parent()
+            .unwrap_or(&self.saves_dir)
+            .join("audio")
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +134,7 @@ mod tests {
         assert_eq!(paths.saves_dir(), Path::new("/tmp/peer-a/saves"));
         assert_eq!(paths.roms_dir(), Path::new("/tmp/peer-a/roms"));
         assert_eq!(paths.textures_dir(), Path::new("/tmp/peer-a/textures"));
+        assert_eq!(paths.audio_packs_dir(), Path::new("/tmp/peer-a/audio"));
     }
 
     #[test]
@@ -151,11 +161,16 @@ mod tests {
             std_paths.textures_dir(),
             Path::new("/home/p/.local/share/fn64/textures")
         );
+        assert_eq!(
+            std_paths.audio_packs_dir(),
+            Path::new("/home/p/.local/share/fn64/audio")
+        );
 
         let headless = ProfilePaths::resolve_with_platform_dirs(None, None, None);
         assert_eq!(headless.config_dir(), None);
         assert_eq!(headless.saves_dir(), Path::new(".fn64/saves"));
         assert_eq!(headless.roms_dir(), Path::new(".fn64/roms"));
         assert_eq!(headless.textures_dir(), Path::new(".fn64/textures"));
+        assert_eq!(headless.audio_packs_dir(), Path::new(".fn64/audio"));
     }
 }
