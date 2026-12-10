@@ -552,6 +552,7 @@ struct ViScanoutCacheEntry {
     fade: Option<u16>,
     repeat_line: bool,
     scanout: fn64_render::ViScanoutState,
+    deblur: bool,
     hidden_coverage: Option<std::sync::Arc<RdramHiddenCoverage>>,
     storage_start: usize,
     raw_storage: Vec<u8>,
@@ -664,35 +665,49 @@ pub(crate) fn scan_out_guest_rdram(
     scan_out_guest_rdram_with_hidden_coverage(vi, memory, None)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_out_guest_rdram_cached(
     vi: ViPresentation,
     memory: &fn64_runtime::PhysicalRdramRead<'_>,
     hidden_coverage: Option<&std::sync::Arc<RdramHiddenCoverage>>,
     cache: &mut ViScanoutCache,
 ) -> Result<PresentedField, RenderError> {
+    scan_out_guest_rdram_cached_with_deblur(vi, memory, hidden_coverage, cache, false)
+}
+
+pub(crate) fn scan_out_guest_rdram_cached_with_deblur(
+    vi: ViPresentation,
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+    hidden_coverage: Option<&std::sync::Arc<RdramHiddenCoverage>>,
+    cache: &mut ViScanoutCache,
+    deblur: bool,
+) -> Result<PresentedField, RenderError> {
     let Some(registers) = vi.scanout.registers() else {
-        return scan_out_guest_rdram_with_hidden_coverage(
+        return scan_out_guest_rdram_with_options(
             vi,
             memory,
             hidden_coverage.map(std::sync::Arc::as_ref),
+            deblur,
         );
     };
     admitted_filters(vi).map_err(ViScanoutRefusal::into_error)?;
     let filters = vi.scanout.filters();
     if filters.gamma_dither {
         cache.entry = None;
-        return scan_out_guest_rdram_with_hidden_coverage(
+        return scan_out_guest_rdram_with_options(
             vi,
             memory,
             hidden_coverage.map(std::sync::Arc::as_ref),
+            deblur,
         );
     }
     let Some((geometry, output_width, output_height)) = SourceGeometry::derive(vi, registers)?
     else {
-        return scan_out_guest_rdram_with_hidden_coverage(
+        return scan_out_guest_rdram_with_options(
             vi,
             memory,
             hidden_coverage.map(std::sync::Arc::as_ref),
+            deblur,
         );
     };
     geometry.validate(memory.len())?;
@@ -703,6 +718,7 @@ pub(crate) fn scan_out_guest_rdram_cached(
             && entry.fade == vi.fade
             && entry.repeat_line == vi.repeat_line
             && entry.scanout == vi.scanout
+            && entry.deblur == deblur
             && entry.width == output_width
             && entry.height == output_height
             && entry.storage_start == storage_start
@@ -716,15 +732,16 @@ pub(crate) fn scan_out_guest_rdram_cached(
                 rgba8: entry.rgba8.clone(),
                 presentation: vi,
             };
-            report_field(&field, filters);
+            report_field(&field, filters, deblur);
             return Ok(field);
         }
     }
 
-    let field = scan_out_guest_rdram_with_hidden_coverage(
+    let field = scan_out_guest_rdram_with_options(
         vi,
         memory,
         hidden_coverage.map(std::sync::Arc::as_ref),
+        deblur,
     )?;
     let mut raw_storage = cache
         .entry
@@ -737,6 +754,7 @@ pub(crate) fn scan_out_guest_rdram_cached(
         fade: vi.fade,
         repeat_line: vi.repeat_line,
         scanout: vi.scanout,
+        deblur,
         hidden_coverage: hidden_coverage.cloned(),
         storage_start,
         raw_storage,
@@ -747,10 +765,20 @@ pub(crate) fn scan_out_guest_rdram_cached(
     Ok(field)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_out_guest_rdram_with_hidden_coverage(
     vi: ViPresentation,
     memory: &fn64_runtime::PhysicalRdramRead<'_>,
     hidden_coverage: Option<&RdramHiddenCoverage>,
+) -> Result<PresentedField, RenderError> {
+    scan_out_guest_rdram_with_options(vi, memory, hidden_coverage, false)
+}
+
+pub(crate) fn scan_out_guest_rdram_with_options(
+    vi: ViPresentation,
+    memory: &fn64_runtime::PhysicalRdramRead<'_>,
+    hidden_coverage: Option<&RdramHiddenCoverage>,
+    deblur: bool,
 ) -> Result<PresentedField, RenderError> {
     let Some(registers) = vi.scanout.registers() else {
         return Err(RenderError::Backend {
@@ -782,7 +810,7 @@ pub(crate) fn scan_out_guest_rdram_with_hidden_coverage(
             rgba8,
             presentation: vi,
         };
-        report_field(&field, vi.scanout.filters());
+        report_field(&field, vi.scanout.filters(), false);
         return Ok(field);
     };
 
@@ -790,35 +818,42 @@ pub(crate) fn scan_out_guest_rdram_with_hidden_coverage(
 
     let ViResampleControl { x, y, field } = registers.resample();
     let filters = vi.scanout.filters();
-    let silhouette_aa = filters.antialias_mode.silhouette_aa_enabled();
+    let silhouette_aa = !deblur && filters.antialias_mode.silhouette_aa_enabled();
     let mut plane = SourcePlane::load(geometry, memory, hidden_coverage);
-    let row_stream = vi_row_stream_enabled()
+    let row_stream = !deblur
+        && vi_row_stream_enabled()
         && grouped_vi_dither_enabled()
         && typed_vi_dither_enabled()
         && filters.dither_filter
         && filters.antialias_mode.resampling_enabled()
         && !silhouette_aa
         && !filters.divot;
-    if silhouette_aa {
-        let original = plane.rgba8.clone();
-        if filters.dither_filter {
-            plane.restore_dither_from_snapshot(
-                &original,
-                parallel_vi_dither_enabled(),
-                grouped_vi_dither_enabled(),
-            );
+    if !deblur {
+        if silhouette_aa {
+            let original = plane.rgba8.clone();
+            if filters.dither_filter {
+                plane.restore_dither_from_snapshot(
+                    &original,
+                    parallel_vi_dither_enabled(),
+                    grouped_vi_dither_enabled(),
+                );
+            }
+            plane.apply_silhouette_aa_from_snapshot(&original, field.interlaced());
+        } else if filters.dither_filter && !row_stream {
+            // `admitted_filters` proved `pixel_type == Rgba16` before this point;
+            // bit 16 over any other source is refused by
+            // `DitherRestorationNonRgba16`.
+            plane.restore_dither();
         }
-        plane.apply_silhouette_aa_from_snapshot(&original, field.interlaced());
-    } else if filters.dither_filter && !row_stream {
-        // `admitted_filters` proved `pixel_type == Rgba16` before this point;
-        // bit 16 over any other source is refused by
-        // `DitherRestorationNonRgba16`.
-        plane.restore_dither();
+        if filters.divot {
+            plane.apply_divot();
+        }
     }
-    if filters.divot {
-        plane.apply_divot();
-    }
-    let mut rgba8 = if row_stream {
+    let mut rgba8 = if deblur {
+        // Presentation-only VI de-blur: skip horizontal/vertical VI bilinear
+        // resampling and softening filters, presenting crisp source pixels.
+        replicate(&plane, x, y, output_width, output_height)
+    } else if row_stream {
         resample_bilinear_restored_row_stream_with_parallel(
             &plane,
             x,
@@ -845,7 +880,7 @@ pub(crate) fn scan_out_guest_rdram_with_hidden_coverage(
         rgba8,
         presentation: vi,
     };
-    report_field(&field, filters);
+    report_field(&field, filters, deblur);
     Ok(field)
 }
 
@@ -950,7 +985,7 @@ fn apply_gamma_dither(rgba8: &mut [u8], seed: u64) {
 ///
 /// The digest is FNV-1a over the presented bytes. It is a comparison key
 /// for "did this field change / is it uniform", never a correctness claim.
-fn report_field(field: &PresentedField, filters: ViFilterControl) {
+fn report_field(field: &PresentedField, filters: ViFilterControl, deblur: bool) {
     if !crate::diag_env::diag_env_present("FN64_VI_FIELD_DIGEST") {
         return;
     }
@@ -969,7 +1004,7 @@ fn report_field(field: &PresentedField, filters: ViFilterControl) {
         .all(|pixel| pixel == first.as_slice());
     eprintln!(
         "[fn64-vi-scanout] field {ordinal}: {}x{} pixel_type={:?} aa={:?} dither_filter={} \
-         uniform={uniform} first={first:?} digest={digest:#018x}",
+         deblur={deblur} uniform={uniform} first={first:?} digest={digest:#018x}",
         field.width,
         field.height,
         filters.pixel_type,

@@ -43,7 +43,8 @@ use fn64_audio::{
 use fn64_render::{RenderBackend, RenderConfig};
 use fn64_render_reference::ReferenceBackend;
 use fn64_render_wgpu::{
-    PresentationComposeMode, PresentationGeometryScale, PresentationSpriteFilter, WgpuBackend,
+    PresentationComposeMode, PresentationGeometryScale, PresentationMsaa, PresentationSpriteFilter,
+    WgpuBackend,
 };
 use fn64_runtime::{
     bounded_input_loopback, rdram::DEFAULT_RDRAM_SIZE, ContInput, ControllerInputSource,
@@ -220,6 +221,14 @@ enum RendererVariant {
         scale: Option<PresentationGeometryScale>,
         compose: PresentationComposeMode,
         sprite_filter: PresentationSpriteFilter,
+        msaa: PresentationMsaa,
+        vi_deblur: bool,
+        /// When true, actively toggles `PresentationGeometryControl` knobs
+        /// (`msaa`, `vi_deblur`, `sprite_filter`) on every guest frame to
+        /// prove live presentation-control toggles never perturb simulation
+        /// state. (The WGSL `PostProcessChain` executes downstream of guest
+        /// RDRAM and is not invoked in this headless ABI gate.)
+        live_toggle_presentation_controls: bool,
     },
 }
 
@@ -465,6 +474,8 @@ fn run_synthetic_guest(
             height: FB_HEIGHT,
             tv_type: TvType::Ntsc,
         };
+        let mut wgpu_control = None;
+        let mut live_toggle_presentation_controls = false;
         match profile.renderer {
             RendererVariant::Reference => {
                 let mut backend = ReferenceBackend::new();
@@ -477,14 +488,21 @@ fn run_synthetic_guest(
                 scale,
                 compose,
                 sprite_filter,
+                msaa,
+                vi_deblur,
+                live_toggle_presentation_controls: live_toggle,
             } => {
                 let (mut backend, session) =
                     WgpuBackend::try_new().expect("WgpuBackend::try_new");
                 let control = backend.presentation_geometry_control();
                 control.set_compose_mode(compose);
                 control.set_sprite_filter(sprite_filter);
+                control.set_msaa(msaa);
+                control.set_vi_deblur(vi_deblur);
                 control.set_scale(scale);
                 let _ = backend.create(&render_cfg);
+                wgpu_control = Some(control);
+                live_toggle_presentation_controls = live_toggle;
                 set_render_backend(Box::new(backend), rdram.len());
                 set_raw_dpc_session(session);
             }
@@ -642,6 +660,22 @@ fn run_synthetic_guest(
             // Guest is quiescent (blocked on SI, DP, or VI queue, or exited).
             let done_now = GUEST_FRAMES_DONE.get();
             if done_now > captured_frames {
+                if live_toggle_presentation_controls {
+                    if let Some(control) = &wgpu_control {
+                        let toggle = done_now % 2 == 1;
+                        control.set_msaa(if toggle {
+                            PresentationMsaa::Off
+                        } else {
+                            PresentationMsaa::X4
+                        });
+                        control.set_vi_deblur(toggle);
+                        control.set_sprite_filter(match done_now % 3 {
+                            0 => PresentationSpriteFilter::Off,
+                            1 => PresentationSpriteFilter::Smooth,
+                            _ => PresentationSpriteFilter::EdgeSmooth,
+                        });
+                    }
+                }
                 if profile.host_jitter_ms > 0 {
                     std::thread::sleep(Duration::from_millis(
                         (done_now % 3) + 1 + (profile.host_jitter_ms % 2),
@@ -769,6 +803,9 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 scale: None,
                 compose: PresentationComposeMode::Direct,
                 sprite_filter: PresentationSpriteFilter::Off,
+                msaa: PresentationMsaa::X4,
+                vi_deblur: false,
+                live_toggle_presentation_controls: false,
             },
             audio: AudioVariant::Null,
             host_jitter_ms: 0,
@@ -777,11 +814,14 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
             widescreen_sim_override_from_poll: None,
         },
         RunProfile {
-            label: "wgpu-2x-native-mean-smooth",
+            label: "wgpu-2x-native-mean-smooth-msaa-off-vi-deblur",
             renderer: RendererVariant::Wgpu {
                 scale: Some(PresentationGeometryScale::X2),
                 compose: PresentationComposeMode::NativeMean,
                 sprite_filter: PresentationSpriteFilter::Smooth,
+                msaa: PresentationMsaa::Off,
+                vi_deblur: true,
+                live_toggle_presentation_controls: false,
             },
             audio: AudioVariant::Presenting {
                 volume: 0.5,
@@ -799,6 +839,9 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
                 scale: Some(PresentationGeometryScale::X4),
                 compose: PresentationComposeMode::Direct,
                 sprite_filter: PresentationSpriteFilter::EdgeSmooth,
+                msaa: PresentationMsaa::X4,
+                vi_deblur: false,
+                live_toggle_presentation_controls: false,
             },
             audio: AudioVariant::Presenting {
                 volume: 0.0,
@@ -811,11 +854,14 @@ fn dual_run_determinism_gate_matches_across_renderer_scale_audio_and_host_load()
             widescreen_sim_override_from_poll: None,
         },
         RunProfile {
-            label: "wgpu-8x-direct-jitter-and-waits",
+            label: "wgpu-8x-direct-jitter-waits-and-presentation-toggles",
             renderer: RendererVariant::Wgpu {
                 scale: Some(PresentationGeometryScale::X8),
                 compose: PresentationComposeMode::Direct,
                 sprite_filter: PresentationSpriteFilter::EdgeSmooth,
+                msaa: PresentationMsaa::Off,
+                vi_deblur: true,
+                live_toggle_presentation_controls: true,
             },
             audio: AudioVariant::Presenting {
                 volume: 0.9,

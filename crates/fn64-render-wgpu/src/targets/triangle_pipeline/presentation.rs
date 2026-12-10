@@ -2,7 +2,7 @@ use super::device::create_triangle_pipelines;
 use super::fixture_upload::FixtureLayout;
 use super::params::validate_triangle_extent;
 use super::readback::{map_and_read, POLL_TIMEOUT};
-use super::submit::FixtureRunTargets;
+use super::submit::{FixturePipelineKind, FixtureRunTargets};
 use super::{
     PresentationRaster, PresentationStatusFailure, TriangleFixture, TrianglePipelineError,
     TrianglePipelineRenderer, TriangleTargetExtent, COLOR_FORMAT, DEPTH_FORMAT,
@@ -120,6 +120,9 @@ pub(super) struct GeometrySpanTargets {
     /// A uniform seed is cleared by the span's first submission instead of uploaded.
     pub(super) pending_clear: Option<wgpu::Color>,
     pub(super) draws: usize,
+    /// True once a presentation raster draw has run in this span; prevents
+    /// mixing exact single-sample draws and presentation draws in either order.
+    pub(super) presentation: bool,
     /// The presentation multisample attachments, not `depth`, hold this span's
     /// current samples and depth.
     pub(super) multisampled: bool,
@@ -141,13 +144,14 @@ pub(super) struct RetainedSpanTargets {
     depth: wgpu::Texture,
 }
 
-/// Presentation-raster resources retained for one extent: the multisampled
-/// color, depth and status attachments, the framebuffer-read snapshot, and
-/// the four-byte status reduction.
+/// Presentation-raster resources retained for one `(extent, msaa)` pair:
+/// optional 4× multisampled color/depth attachments, sample-matched status
+/// attachment, the framebuffer-read snapshot, and the four-byte status reduction.
 pub(super) struct PresentationRasterResources {
     extent: TriangleTargetExtent,
-    color_view: wgpu::TextureView,
-    depth_view: wgpu::TextureView,
+    msaa: crate::PresentationMsaa,
+    color_view: Option<wgpu::TextureView>,
+    depth_view: Option<wgpu::TextureView>,
     status_view: wgpu::TextureView,
     snapshot: wgpu::Buffer,
     first_failure: wgpu::Buffer,
@@ -155,10 +159,11 @@ pub(super) struct PresentationRasterResources {
     reduce_bind_group: wgpu::BindGroup,
 }
 
-/// Multisampled triangle variants plus the pass that replicates a
-/// single-sample seed into every sample.
+/// 4× multisampled and 1× single-sample presentation triangle variants plus
+/// the pass that replicates a single-sample seed into every 4× sample.
 pub(super) struct PresentationPipelines {
-    pub(super) triangles: [wgpu::RenderPipeline; 4],
+    pub(super) triangles_4x: [wgpu::RenderPipeline; 4],
+    pub(super) triangles_1x: [wgpu::RenderPipeline; 4],
     seed: wgpu::RenderPipeline,
 }
 
@@ -257,6 +262,7 @@ impl TrianglePipelineRenderer {
             depth,
             pending_clear,
             draws: 0,
+            presentation: false,
             multisampled: false,
         });
     }
@@ -293,9 +299,19 @@ impl TrianglePipelineRenderer {
     ///
     /// # Panics
     /// If no geometry span is open or `fixtures` is empty.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
     pub(crate) fn draw_presentation_resident(
         &mut self,
         fixtures: &[TriangleFixture],
+        append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
+    ) -> Result<PresentationRaster, TrianglePipelineError> {
+        self.draw_presentation_resident_with_msaa(fixtures, crate::PresentationMsaa::X4, append)
+    }
+
+    pub(crate) fn draw_presentation_resident_with_msaa(
+        &mut self,
+        fixtures: &[TriangleFixture],
+        msaa: crate::PresentationMsaa,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<PresentationRaster, TrianglePipelineError> {
         assert!(
@@ -309,15 +325,22 @@ impl TrianglePipelineRenderer {
             .geometry_span
             .as_ref()
             .expect("presentation raster requires an open geometry span");
-        let (extent, color_texture, retained_depth, seeded) = (
+        let (extent, color_texture, span_depth_texture, retained_depth, span_presentation, seeded) = (
             span.extent,
             span.color.clone(),
+            span.depth.clone(),
             span.draws > 0,
+            span.presentation,
             span.multisampled,
         );
+        let want_msaa = msaa == crate::PresentationMsaa::X4;
         assert!(
-            seeded || !retained_depth,
-            "a presentation raster cannot follow single-sample draws in one geometry span"
+            !retained_depth || span_presentation,
+            "presentation draws cannot follow exact single-sample draws in one geometry span"
+        );
+        assert!(
+            !retained_depth || seeded == want_msaa,
+            "cannot mix 1x and 4x MSAA presentation draws in one geometry span"
         );
         for fixture in fixtures {
             validate_triangle_extent(fixture.extent)?;
@@ -339,14 +362,14 @@ impl TrianglePipelineRenderer {
         let layout = FixtureLayout::new(&self.gpu.device.limits());
         self.fixture_upload
             .upload(&layout, &self.gpu, fixtures, padded_bytes_per_row / 4, true);
-        self.ensure_presentation_resources(extent, padded_bytes_per_row);
+        self.ensure_presentation_resources(extent, msaa, padded_bytes_per_row);
         let resources = self
             .presentation_resources
             .as_ref()
             .expect("presentation resources were just ensured");
         let (
             multisample_view,
-            depth_view,
+            msaa_depth_view,
             status_view,
             snapshot,
             first_failure,
@@ -362,6 +385,8 @@ impl TrianglePipelineRenderer {
             resources.reduce_bind_group.clone(),
         );
         let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let span_depth_view =
+            span_depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.gpu
             .queue
             .write_buffer(&first_failure, 0, &PRESENTATION_STATUS_ALL_OK.to_le_bytes());
@@ -371,31 +396,63 @@ impl TrianglePipelineRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fn64-presentation-raster"),
             });
-        if !seeded {
-            self.encode_presentation_seed(&mut encoder, &color_view, &multisample_view);
+        if want_msaa {
+            let msaa_color = multisample_view
+                .as_ref()
+                .expect("4x MSAA presentation resources include color view");
+            let msaa_depth = msaa_depth_view
+                .as_ref()
+                .expect("4x MSAA presentation resources include depth view");
+            if !seeded {
+                self.encode_presentation_seed(&mut encoder, &color_view, msaa_color);
+            }
+            let _bind_groups = self.encode_fixture_runs(
+                &mut encoder,
+                fixtures,
+                &layout,
+                FixtureRunTargets {
+                    color_texture: &color_texture,
+                    color_view: msaa_color,
+                    resolve_view: Some(&color_view),
+                    depth_view: msaa_depth,
+                    status_view: &status_view,
+                    pipeline_kind: FixturePipelineKind::Presentation4x,
+                    snapshot: Some(&snapshot),
+                    padded_bytes_per_row,
+                    clear_color: false,
+                    clear_depth: !retained_depth,
+                },
+            );
+        } else {
+            self.encode_pending_span_clear(&mut encoder, &color_view);
+            let _bind_groups = self.encode_fixture_runs(
+                &mut encoder,
+                fixtures,
+                &layout,
+                FixtureRunTargets {
+                    color_texture: &color_texture,
+                    color_view: &color_view,
+                    resolve_view: None,
+                    depth_view: &span_depth_view,
+                    status_view: &status_view,
+                    pipeline_kind: FixturePipelineKind::Presentation1x,
+                    snapshot: Some(&snapshot),
+                    padded_bytes_per_row,
+                    clear_color: false,
+                    clear_depth: !retained_depth,
+                },
+            );
         }
-        let _bind_groups = self.encode_fixture_runs(
-            &mut encoder,
-            fixtures,
-            &layout,
-            FixtureRunTargets {
-                color_texture: &color_texture,
-                color_view: &multisample_view,
-                resolve_view: Some(&color_view),
-                depth_view: &depth_view,
-                status_view: &status_view,
-                snapshot: Some(&snapshot),
-                padded_bytes_per_row,
-                clear_color: false,
-                clear_depth: !retained_depth,
-            },
-        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("fn64-presentation-status-reduce"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.presentation_status_reduce_pipeline);
+            pass.set_pipeline(if want_msaa {
+                &self.presentation_status_reduce_pipeline
+            } else {
+                &self.presentation_status_reduce_1x_pipeline
+            });
             pass.set_bind_group(0, &reduce_bind_group, &[]);
             pass.dispatch_workgroups(extent.width.div_ceil(8), extent.height.div_ceil(8), 1);
         }
@@ -404,7 +461,8 @@ impl TrianglePipelineRenderer {
         let submission = self.gpu.queue.submit([encoder.finish()]);
         if let Some(span) = &mut self.geometry_span {
             span.draws += fixtures.len();
-            span.multisampled = true;
+            span.presentation = true;
+            span.multisampled = want_msaa;
         }
         self.gpu
             .device
@@ -448,12 +506,20 @@ impl TrianglePipelineRenderer {
                     centroid_varyings(&triangle_pipeline_fragment_wgsl()).into(),
                 ),
             });
-        let triangles = create_triangle_pipelines(
+        let triangles_4x = create_triangle_pipelines(
             &self.gpu.device,
             &self.pipeline_layout,
             &vertex_shader,
             &fragment_shader,
             PRESENTATION_SAMPLE_COUNT,
+            PRESENTATION_STATUS_FORMAT,
+        );
+        let triangles_1x = create_triangle_pipelines(
+            &self.gpu.device,
+            &self.pipeline_layout,
+            &vertex_shader,
+            &fragment_shader,
+            1,
             PRESENTATION_STATUS_FORMAT,
         );
         let seed_shader = self
@@ -494,7 +560,11 @@ impl TrianglePipelineRenderer {
                 multiview_mask: None,
                 cache: None,
             });
-        PresentationPipelines { triangles, seed }
+        PresentationPipelines {
+            triangles_4x,
+            triangles_1x,
+            seed,
+        }
     }
 
     /// Replicate the span's single-sample seed into every multisample before
@@ -568,6 +638,7 @@ impl TrianglePipelineRenderer {
     fn ensure_presentation_resources(
         &mut self,
         extent: TriangleTargetExtent,
+        msaa: crate::PresentationMsaa,
         padded_bytes_per_row: u32,
     ) {
         if self.presentation_pipelines.is_none() {
@@ -576,11 +647,12 @@ impl TrianglePipelineRenderer {
         if self
             .presentation_resources
             .as_ref()
-            .is_some_and(|resources| resources.extent == extent)
+            .is_some_and(|resources| resources.extent == extent && resources.msaa == msaa)
         {
             return;
         }
-        let multisampled = |label, format, usage| {
+        let sample_count = msaa.sample_count();
+        let make_attachment = |label, format, usage| {
             self.gpu
                 .device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -591,7 +663,7 @@ impl TrianglePipelineRenderer {
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
-                    sample_count: PRESENTATION_SAMPLE_COUNT,
+                    sample_count,
                     dimension: wgpu::TextureDimension::D2,
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
@@ -599,17 +671,23 @@ impl TrianglePipelineRenderer {
                 })
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
-        let color_view = multisampled(
-            "fn64-presentation-multisample-color",
-            COLOR_FORMAT,
-            wgpu::TextureUsages::empty(),
-        );
-        let depth_view = multisampled(
-            "fn64-presentation-multisample-depth",
-            DEPTH_FORMAT,
-            wgpu::TextureUsages::empty(),
-        );
-        let status_view = multisampled(
+        let (color_view, depth_view) = if msaa == crate::PresentationMsaa::X4 {
+            (
+                Some(make_attachment(
+                    "fn64-presentation-multisample-color",
+                    COLOR_FORMAT,
+                    wgpu::TextureUsages::empty(),
+                )),
+                Some(make_attachment(
+                    "fn64-presentation-multisample-depth",
+                    DEPTH_FORMAT,
+                    wgpu::TextureUsages::empty(),
+                )),
+            )
+        } else {
+            (None, None)
+        };
+        let status_view = make_attachment(
             "fn64-presentation-tmem-sample-status",
             PRESENTATION_STATUS_FORMAT,
             wgpu::TextureUsages::TEXTURE_BINDING,
@@ -634,14 +712,17 @@ impl TrianglePipelineRenderer {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let reduce_pipeline = if msaa == crate::PresentationMsaa::X4 {
+            &self.presentation_status_reduce_pipeline
+        } else {
+            &self.presentation_status_reduce_1x_pipeline
+        };
         let reduce_bind_group = self
             .gpu
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("fn64-presentation-status-reduce"),
-                layout: &self
-                    .presentation_status_reduce_pipeline
-                    .get_bind_group_layout(0),
+                layout: &reduce_pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -655,6 +736,7 @@ impl TrianglePipelineRenderer {
             });
         self.presentation_resources = Some(PresentationRasterResources {
             extent,
+            msaa,
             color_view,
             depth_view,
             status_view,

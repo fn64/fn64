@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use super::fixture_upload::FixtureLayout;
 use super::params::validate_triangle_extent;
-use super::submit::FixtureRunTargets;
+use super::submit::{FixturePipelineKind, FixtureRunTargets};
 use super::{
     TriangleFixture, TrianglePipelineError, TrianglePipelineRenderer, TriangleTargetExtent,
     COLOR_FORMAT, DEPTH_FORMAT, STATUS_FORMAT,
@@ -276,7 +276,7 @@ impl TrianglePipelineRenderer {
         {
             Some(target) => {
                 assert!(
-                    !target.multisampled,
+                    !target.presentation,
                     "single-sample draws cannot follow a presentation raster in one geometry span"
                 );
                 if target.extent != extent {
@@ -385,6 +385,7 @@ impl TrianglePipelineRenderer {
                 resolve_view: None,
                 depth_view: &depth_view,
                 status_view: &status_view,
+                pipeline_kind: FixturePipelineKind::ExactSingleSample,
                 snapshot: snapshot.as_ref(),
                 padded_bytes_per_row,
                 clear_color: !seeded_color,

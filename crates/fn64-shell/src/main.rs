@@ -899,7 +899,12 @@ mod game {
                 .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
             video.upscale_style_override = session_video.upscale_style;
             video.sprite_filter_override = session_video.sprite_filter;
+            video.msaa_override = session_video.msaa;
             video.anti_aliasing_override = session_video.anti_aliasing;
+            video.vi_deblur_override = session_video.vi_deblur;
+            video.crt_override = session_video.crt;
+            video.integer_scale_override = session_video.integer_scale;
+            video.hdr_override = session_video.hdr;
             crate::widescreen::initialize(identity.id());
             let mut raw_title_settings = knobs
                 .game_settings(identity.id())

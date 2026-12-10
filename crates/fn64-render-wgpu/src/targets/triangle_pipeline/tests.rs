@@ -3973,6 +3973,84 @@ mod host_gpu_tests {
     }
 
     #[test]
+    fn required_host_presentation_msaa_off_matches_single_sample_color_and_status() {
+        let mut renderer = tlut_renderer();
+        let near = covering_triangle_fixture();
+        let far = uniform_yellow_at(0.75);
+        let mut invalid = near;
+        invalid.combine_params = texel0_passthrough_combine_params();
+        invalid.tile_binding.bound = 1;
+        invalid.tile_binding.format = 7;
+        invalid.tile_binding.lut_mode = 0;
+        invalid.depth_compare_enabled = false;
+        let key = crate::ColorTargetKey::try_new(
+            fn64_render_ir::PhysicalAddress::try_new(0x2000).unwrap(),
+            crate::ColorTargetExtent::try_new(EXTENT.width, EXTENT.height).unwrap(),
+            crate::ColorTargetFormat::Rgba16,
+        )
+        .unwrap();
+
+        for (last, expected_status) in [
+            (far, TMEM_SAMPLE_STATUS_OK),
+            (invalid, TMEM_SAMPLE_STATUS_UNSUPPORTED_FORMAT),
+        ] {
+            let fixtures = [near, last];
+            let full = renderer
+                .submit_triangles(&fixtures)
+                .unwrap()
+                .complete()
+                .unwrap();
+
+            // 1x (MSAA Off) produces exact single-sample color and first failure.
+            renderer.begin_geometry_span(key, EXTENT, super::GeometrySpanSeed::Uniform([0; 4]));
+            let raster_1x = renderer
+                .draw_presentation_resident_with_msaa(
+                    &fixtures,
+                    crate::PresentationMsaa::Off,
+                    |_, _| {},
+                )
+                .unwrap();
+            renderer.reset_geometry_span();
+            let color_1x = read_texture_rgba8(&renderer, &raster_1x.color);
+            assert_eq!(
+                color_1x, full.color_rgba8,
+                "MSAA Off presentation raster must match exact single-sample color"
+            );
+            let first = full
+                .tmem_sample_status
+                .iter()
+                .position(|&status| status != TMEM_SAMPLE_STATUS_OK);
+            match (raster_1x.first_failure, first) {
+                (None, None) => {}
+                (Some(failure), Some(pixel)) => {
+                    assert_eq!(failure.pixel, pixel);
+                    assert_eq!(failure.status, expected_status);
+                }
+                (got, expected) => panic!("MSAA Off failure {got:?}, expected pixel {expected:?}"),
+            }
+
+            // Switching directly from 1x to 4x on the same renderer rebuilds
+            // presentation resources cleanly without validation errors.
+            renderer.begin_geometry_span(key, EXTENT, super::GeometrySpanSeed::Uniform([0; 4]));
+            let raster_4x = renderer
+                .draw_presentation_resident_with_msaa(
+                    &fixtures,
+                    crate::PresentationMsaa::X4,
+                    |_, _| {},
+                )
+                .unwrap();
+            renderer.reset_geometry_span();
+            let color_4x = read_texture_rgba8(&renderer, &raster_4x.color);
+            if expected_status == TMEM_SAMPLE_STATUS_OK {
+                assert_ne!(
+                    color_1x, color_4x,
+                    "4x MSAA must differ from 1x on partially covered triangle edges"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn required_host_geometry_span_retains_hardware_depth_across_separate_submissions() {
         let TrianglePipelineDeviceOutcome::Ready(mut renderer) =
             block_on(UninitializedTrianglePipeline::new(HeadlessBackend::AnyNative).request())

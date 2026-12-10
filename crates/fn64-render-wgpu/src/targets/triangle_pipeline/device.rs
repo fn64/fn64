@@ -12,6 +12,7 @@ use super::{
 };
 use crate::shader_manifest::{
     triangle_pipeline_fragment_wgsl, COMPUTE_TRIANGLE_HOT_COLOR_ENTRY_POINT,
+    PRESENTATION_STATUS_REDUCE_1X_ENTRY_POINT, PRESENTATION_STATUS_REDUCE_1X_WGSL,
     PRESENTATION_STATUS_REDUCE_ENTRY_POINT, PRESENTATION_STATUS_REDUCE_WGSL,
     TRIANGLE_PIPELINE_FRAGMENT_ENTRY_POINT, TRIANGLE_PIPELINE_VERTEX_ENTRY_POINT,
     TRIANGLE_PIPELINE_VERTEX_WGSL,
@@ -222,6 +223,20 @@ impl TrianglePipelineRenderer {
                 layout: None,
                 module: &presentation_status_reduce_shader,
                 entry_point: Some(PRESENTATION_STATUS_REDUCE_ENTRY_POINT),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let presentation_status_reduce_1x_shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("fn64-presentation-status-reduce-1x"),
+                source: wgpu::ShaderSource::Wgsl(PRESENTATION_STATUS_REDUCE_1X_WGSL.into()),
+            });
+        let presentation_status_reduce_1x_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("fn64-presentation-status-reduce-1x"),
+                layout: None,
+                module: &presentation_status_reduce_1x_shader,
+                entry_point: Some(PRESENTATION_STATUS_REDUCE_1X_ENTRY_POINT),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
@@ -574,6 +589,7 @@ impl TrianglePipelineRenderer {
             retained_span_targets: None,
             presentation_resources: None,
             presentation_status_reduce_pipeline,
+            presentation_status_reduce_1x_pipeline,
             presentation_pipelines: None,
             pipeline_layout,
             fixture_upload: FixtureUpload::new(),

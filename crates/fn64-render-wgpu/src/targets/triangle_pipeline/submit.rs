@@ -92,6 +92,13 @@ pub(super) fn split_fixture_runs(reads_framebuffer_color: &[bool]) -> Vec<(usize
     runs
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FixturePipelineKind {
+    ExactSingleSample,
+    Presentation1x,
+    Presentation4x,
+}
+
 pub(super) struct FixtureRunTargets<'a> {
     /// The single-sample color a framebuffer-reading draw snapshots.
     pub(super) color_texture: &'a wgpu::Texture,
@@ -101,6 +108,7 @@ pub(super) struct FixtureRunTargets<'a> {
     pub(super) resolve_view: Option<&'a wgpu::TextureView>,
     pub(super) depth_view: &'a wgpu::TextureView,
     pub(super) status_view: &'a wgpu::TextureView,
+    pub(super) pipeline_kind: FixturePipelineKind,
     pub(super) snapshot: Option<&'a wgpu::Buffer>,
     pub(super) padded_bytes_per_row: u32,
     pub(super) clear_color: bool,
@@ -405,15 +413,22 @@ impl TrianglePipelineRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let pipelines = match targets.resolve_view {
-                Some(_) => {
+            let pipelines = match targets.pipeline_kind {
+                FixturePipelineKind::Presentation4x => {
                     &self
                         .presentation_pipelines
                         .as_ref()
                         .expect("presentation resources build their pipelines")
-                        .triangles
+                        .triangles_4x
                 }
-                None => &self.pipelines,
+                FixturePipelineKind::Presentation1x => {
+                    &self
+                        .presentation_pipelines
+                        .as_ref()
+                        .expect("presentation resources build their pipelines")
+                        .triangles_1x
+                }
+                FixturePipelineKind::ExactSingleSample => &self.pipelines,
             };
             for index in start..end {
                 let fixture = &fixtures[index];

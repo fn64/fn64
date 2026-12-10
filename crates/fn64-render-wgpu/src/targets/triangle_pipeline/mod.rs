@@ -188,6 +188,7 @@ pub struct TrianglePipelineRenderer {
     retained_span_targets: Option<RetainedSpanTargets>,
     presentation_resources: Option<PresentationRasterResources>,
     presentation_status_reduce_pipeline: wgpu::ComputePipeline,
+    presentation_status_reduce_1x_pipeline: wgpu::ComputePipeline,
     /// Built with the first presentation raster; guest draws never need them.
     presentation_pipelines: Option<PresentationPipelines>,
     pipeline_layout: wgpu::PipelineLayout,

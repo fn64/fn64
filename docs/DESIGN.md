@@ -106,18 +106,33 @@ Measurements live in the
   (`crates/fn64-render-wgpu/src/targets/raw_triangle/band_pool.rs`).
   `FN64_PARALLEL_RASTER=0` runs every draw inline as a same-binary control.
 - **HD presentation.** At 2× and 4×, `TrianglePipelineRenderer` redraws
-  admitted geometry into a 4× MSAA host-resolution image
-  (`crates/fn64-render-wgpu/src/production/presentation_geometry.rs`).
+  admitted geometry into a host-resolution image with configurable MSAA
+  (`PresentationMsaa::X4` by default, or `PresentationMsaa::Off` for
+  single-sample; `crates/fn64-render-wgpu/src/production/presentation_geometry.rs`).
   The exact CPU raster or opt-in compute raster still owns guest-visible
   writes. **Crisp HD** uses `PresentationComposeMode::Direct` to resample
   along the VI scanout. **Native Match** uses `NativeMean` to preserve
   each native pixel's mean color. The renderer still accepts
   `PresentationGeometryScale::X8` for offline replay (`56d42d09`).
-- **Presentation filters.** `PresentationSpriteFilter` controls
-  point-sampled 2D art in the HD raster. The shell defaults to Edge Smooth
-  and the renderer defaults to Off. The shell also supports luma-edge
-  FXAA before window scaling (`crates/fn64-shell/src/zoom_fill.rs`).
-  Both filters affect only the displayed image.
+- **Composable WGSL post-processing chain.** `PostProcessChain`
+  (`crates/fn64-render-wgpu/src/post_process.rs`, driven by
+  `crates/fn64-shell/src/zoom_fill.rs`) composes Presentation-only host
+  stages downstream of guest RDRAM and VI scanout: optional VI de-blur
+  (CPU VI filter/resampling bypass — which also skips dither restore, divot,
+  and VI AA — on live `WgpuBackend` native 1× scanout when
+  `PresentationGeometryControl` is attached, never applied on
+  `ConcreteDiagnostic` delivery; clamped sRGB horizontal deconvolution in
+  `post_vi_deblur.wgsl` on native 1× fields without CPU bypass so 2×/4×
+  MSAA edges are never re-sharpened), luma-edge FXAA
+  (`post_fxaa.wgsl`), analytic-box / Sharp / Smooth viewport resampling
+  with optional integer scaling (`post_present.wgsl`), optional CRT
+  scanlines / aperture-grille phosphor mask (`post_crt.wgsl`), and SDR/HDR
+  surface output transfer (scRGB linear, BT.2100 PQ, or extended sRGB,
+  with linear-light offscreen sRGB UI composition in `post_hdr_overlay.wgsl`
+  and 1.5× game highlight lift while UI white stays at SDR reference).
+  `PresentationSpriteFilter` controls point-sampled 2D art in the HD
+  raster (shell default Edge Smooth; renderer default Off). None of these
+  knobs affect guest memory or `SimulationStateDigest`.
 
 ### Render integration design
 

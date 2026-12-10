@@ -2784,3 +2784,62 @@ fn cached_vi_scanout_reuses_identical_field_and_invalidates_on_rdram_or_coverage
         assert_eq!(after_cov.rgba8, reference.rgba8);
     }
 }
+
+#[test]
+fn vi_deblur_bypasses_bilinear_blur_and_invalidates_scanout_cache() {
+    let origin = 0x1000u32;
+    let src_width = 4u32;
+    let out_width = 8u32;
+    let height = 2u32;
+    let mut rdram = fresh_rdram();
+    // Alternating black and white source columns: bilinear 2x scanout blurs the
+    // odd output columns to mid-gray, while de-blur keeps sharp 0/255 columns.
+    for y in 0..height {
+        for x in 0..src_width {
+            let packed = if x % 2 == 0 { 0x0001u16 } else { 0xffffu16 };
+            write_rgba16(&mut rdram, origin + (y * src_width + x) * 2, packed);
+        }
+    }
+    // AA mode 2 (ResampleOnly), RGBA16, x_scale = 0x200 (0.5 source step per output px).
+    let status = (2 << status::TYPE.offset) | (2 << status::AA_MODE.offset);
+    let registers = live_registers(
+        status,
+        origin,
+        src_width,
+        0,
+        out_width,
+        0,
+        height * 2,
+        0x200,
+        u32::from(ViScaleAxis::ONE),
+    );
+    let vi = presentation(registers);
+    let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+    let mut cache = ViScanoutCache::default();
+
+    let blurred = scan_out_guest_rdram_cached_with_deblur(vi, &memory, None, &mut cache, false)
+        .expect("standard bilinear scanout succeeds");
+    let deblurred = scan_out_guest_rdram_cached_with_deblur(vi, &memory, None, &mut cache, true)
+        .expect("de-blurred scanout invalidates cache and succeeds");
+
+    // Standard bilinear resampling produces blended intermediate values.
+    assert!(
+        blurred.pixel(1, 0).unwrap()[0] > 0 && blurred.pixel(1, 0).unwrap()[0] < 255,
+        "expected bilinear mid-gray at col 1, got {:?}",
+        blurred.pixel(1, 0)
+    );
+    // De-blur replicates exact source samples without horizontal blur.
+    for x in 0..out_width {
+        let r = deblurred.pixel(x, 0).unwrap()[0];
+        assert!(
+            r == 0 || r == 255,
+            "de-blur col {x} must remain crisp 0 or 255, got {r}"
+        );
+    }
+    assert_ne!(blurred.rgba8, deblurred.rgba8);
+
+    // Toggling back off invalidates cache again and restores exact standard output.
+    let restored = scan_out_guest_rdram_cached_with_deblur(vi, &memory, None, &mut cache, false)
+        .expect("restoring deblur=false invalidates cache");
+    assert_eq!(restored.rgba8, blurred.rgba8);
+}

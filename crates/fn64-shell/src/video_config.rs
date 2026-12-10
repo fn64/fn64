@@ -98,6 +98,17 @@ pub enum FrameShape {
     Stretch,
 }
 
+impl FrameShape {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationFrameShape {
+        match self {
+            Self::Original => fn64_render_wgpu::PresentationFrameShape::Original,
+            Self::Widescreen => fn64_render_wgpu::PresentationFrameShape::Widescreen,
+            Self::Ultrawide => fn64_render_wgpu::PresentationFrameShape::Ultrawide,
+            Self::Stretch => fn64_render_wgpu::PresentationFrameShape::Stretch,
+        }
+    }
+}
+
 /// The default right-edge crop: exactly the one uncovered overscan column on
 /// the standard 480-active NTSC framebuffer (WM2000's col 479). Small enough
 /// to never eat real content, enough to hide the stale column.
@@ -110,6 +121,15 @@ pub enum DisplayFilter {
     #[default]
     Sharp,
     Smooth,
+}
+
+impl DisplayFilter {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationDisplayFilter {
+        match self {
+            Self::Sharp => fn64_render_wgpu::PresentationDisplayFilter::Sharp,
+            Self::Smooth => fn64_render_wgpu::PresentationDisplayFilter::Smooth,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -191,6 +211,74 @@ pub enum AntiAliasing {
     Fxaa,
 }
 
+impl AntiAliasing {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationAntiAliasing {
+        match self {
+            Self::Off => fn64_render_wgpu::PresentationAntiAliasing::Off,
+            Self::Fxaa => fn64_render_wgpu::PresentationAntiAliasing::Fxaa,
+        }
+    }
+}
+
+/// Hardware MSAA sample count for 2×/4× 3D presentation geometry rasters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub enum MsaaMode {
+    #[serde(rename = "off")]
+    #[value(name = "off")]
+    Off,
+    #[default]
+    #[serde(rename = "4x")]
+    #[value(name = "4x")]
+    X4,
+}
+
+impl MsaaMode {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationMsaa {
+        match self {
+            Self::Off => fn64_render_wgpu::PresentationMsaa::Off,
+            Self::X4 => fn64_render_wgpu::PresentationMsaa::X4,
+        }
+    }
+}
+
+/// Optional CRT scanline / aperture-grille presentation shader.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrtMode {
+    #[default]
+    Off,
+    Scanlines,
+    ApertureGrille,
+}
+
+impl CrtMode {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationCrtMode {
+        match self {
+            Self::Off => fn64_render_wgpu::PresentationCrtMode::Off,
+            Self::Scanlines => fn64_render_wgpu::PresentationCrtMode::Scanlines,
+            Self::ApertureGrille => fn64_render_wgpu::PresentationCrtMode::ApertureGrille,
+        }
+    }
+}
+
+/// HDR swapchain output negotiation policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum HdrMode {
+    #[default]
+    Off,
+    Auto,
+}
+
+impl HdrMode {
+    pub fn presentation(self) -> fn64_render_wgpu::PresentationHdrMode {
+        match self {
+            Self::Off => fn64_render_wgpu::PresentationHdrMode::Off,
+            Self::Auto => fn64_render_wgpu::PresentationHdrMode::Auto,
+        }
+    }
+}
+
 // `OVERSCAN_ENV` (the `FN64_OVERSCAN` name and its `std::env::var` read) lived
 // here. The name still works, but `cli.rs` owns it now: `--overscan <px>`,
 // `[video] overscan` in `fn64.toml`, and the variable all resolve there, and
@@ -222,7 +310,12 @@ pub struct VideoConfig {
     pub game_resolutions: BTreeMap<String, RenderResolution>,
     pub upscale_style: UpscaleStyle,
     pub sprite_filter: SpriteFilter,
+    pub msaa: MsaaMode,
     pub anti_aliasing: AntiAliasing,
+    pub vi_deblur: bool,
+    pub crt: CrtMode,
+    pub integer_scale: bool,
+    pub hdr: HdrMode,
     #[serde(skip)]
     pub geometry_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
     #[serde(skip)]
@@ -233,11 +326,31 @@ pub struct VideoConfig {
     /// Session override for `sprite_filter`; never saved.
     #[serde(skip)]
     pub sprite_filter_override: Option<SpriteFilter>,
+    /// Session override for `msaa`; never saved.
+    #[serde(skip)]
+    pub msaa_override: Option<MsaaMode>,
     /// Session override for `anti_aliasing`; never saved.
     #[serde(skip)]
     pub anti_aliasing_override: Option<AntiAliasing>,
+    /// Session override for `vi_deblur`; never saved.
+    #[serde(skip)]
+    pub vi_deblur_override: Option<bool>,
+    /// Session override for `crt`; never saved.
+    #[serde(skip)]
+    pub crt_override: Option<CrtMode>,
+    /// Session override for `integer_scale`; never saved.
+    #[serde(skip)]
+    pub integer_scale_override: Option<bool>,
+    /// Session override for `hdr`; never saved.
+    #[serde(skip)]
+    pub hdr_override: Option<HdrMode>,
     #[serde(skip)]
     pub field_camera: CameraAspect,
+    /// Render scale of the currently staged field (`1`, `2`, or `4`), synced
+    /// by the window presenter so WGSL VI de-blur never runs over 2×/4×
+    /// MSAA-resolved enhanced geometry.
+    #[serde(skip)]
+    pub staged_render_scale: u32,
     /// When false, [`VideoConfig::save`] is a no-op -- a property of this
     /// in-memory copy (e.g. the `--demo` throwaway), not of the user's file.
     #[serde(skip, default = "persist_default")]
@@ -265,13 +378,24 @@ impl Default for VideoConfig {
             game_resolutions: BTreeMap::new(),
             upscale_style: UpscaleStyle::CrispHd,
             sprite_filter: SpriteFilter::EdgeSmooth,
+            msaa: MsaaMode::X4,
             anti_aliasing: AntiAliasing::Fxaa,
+            vi_deblur: false,
+            crt: CrtMode::Off,
+            integer_scale: false,
+            hdr: HdrMode::Off,
             geometry_control: None,
             resolution_override: None,
             upscale_style_override: None,
             sprite_filter_override: None,
+            msaa_override: None,
             anti_aliasing_override: None,
+            vi_deblur_override: None,
+            crt_override: None,
+            integer_scale_override: None,
+            hdr_override: None,
             field_camera: CameraAspect::Original,
+            staged_render_scale: 1,
             persist: true,
             config_dir_override: None,
         }
@@ -334,11 +458,81 @@ impl VideoConfig {
         self.anti_aliasing = anti_aliasing;
     }
 
+    pub fn effective_msaa(&self) -> MsaaMode {
+        self.msaa_override.unwrap_or(self.msaa)
+    }
+
+    pub fn set_msaa(&mut self, msaa: MsaaMode) {
+        self.msaa_override = None;
+        self.msaa = msaa;
+        self.apply_resolution();
+    }
+
+    pub fn effective_vi_deblur(&self) -> bool {
+        self.vi_deblur_override.unwrap_or(self.vi_deblur)
+    }
+
+    pub fn set_vi_deblur(&mut self, enabled: bool) {
+        self.vi_deblur_override = None;
+        self.vi_deblur = enabled;
+        self.apply_resolution();
+    }
+
+    pub fn effective_crt(&self) -> CrtMode {
+        self.crt_override.unwrap_or(self.crt)
+    }
+
+    pub fn set_crt(&mut self, crt: CrtMode) {
+        self.crt_override = None;
+        self.crt = crt;
+    }
+
+    pub fn effective_integer_scale(&self) -> bool {
+        self.integer_scale_override.unwrap_or(self.integer_scale)
+    }
+
+    pub fn set_integer_scale(&mut self, enabled: bool) {
+        self.integer_scale_override = None;
+        self.integer_scale = enabled;
+    }
+
+    pub fn effective_hdr(&self) -> HdrMode {
+        self.hdr_override.unwrap_or(self.hdr)
+    }
+
+    pub fn set_hdr(&mut self, hdr: HdrMode) {
+        self.hdr_override = None;
+        self.hdr = hdr;
+    }
+
+    pub fn post_process_config(&self) -> fn64_render_wgpu::PostProcessConfig {
+        // Run at most one VI de-blur mechanism and never sharpen 2x/4x
+        // MSAA-resolved edges: when `WgpuBackend` attaches `geometry_control`
+        // (titles with a widescreen/geometry profile), its CPU VI scanout
+        // bypasses VI resampling, dither restore, divot, and VI AA on native
+        // 1x fields. On native 1x fields without `geometry_control` (unprofiled
+        // titles, `ReferenceBackend`, or `--demo`), WGSL `post_vi_deblur.wgsl`
+        // sharpens blurred horizontal transitions instead.
+        let wgsl_vi_deblur = self.effective_vi_deblur()
+            && self.geometry_control.is_none()
+            && self.staged_render_scale <= 1;
+        fn64_render_wgpu::PostProcessConfig {
+            display_filter: self.display_filter.presentation(),
+            anti_aliasing: self.effective_anti_aliasing().presentation(),
+            vi_deblur: wgsl_vi_deblur,
+            crt: self.effective_crt().presentation(),
+            integer_scale: self.effective_integer_scale(),
+            hdr: self.effective_hdr().presentation(),
+        }
+    }
+
     pub fn apply_resolution(&self) {
         if let Some(control) = &self.geometry_control {
             use fn64_render_wgpu::PresentationGeometryScale;
             control.set_compose_mode(self.effective_upscale_style().compose_mode());
             control.set_sprite_filter(self.effective_sprite_filter().presentation());
+            control.set_msaa(self.effective_msaa().presentation());
+            control.set_vi_deblur(self.effective_vi_deblur());
             control.set_scale(match self.game_resolution() {
                 RenderResolution::Native => None,
                 RenderResolution::Double => Some(PresentationGeometryScale::X2),
@@ -444,8 +638,23 @@ impl VideoConfig {
                         if let Some(filter) = file.video.sprite_filter {
                             config.sprite_filter = filter;
                         }
+                        if let Some(msaa) = file.video.msaa {
+                            config.msaa = msaa;
+                        }
                         if let Some(aa) = file.video.anti_aliasing {
                             config.anti_aliasing = aa;
+                        }
+                        if let Some(vi_deblur) = file.video.vi_deblur {
+                            config.vi_deblur = vi_deblur;
+                        }
+                        if let Some(crt) = file.video.crt {
+                            config.crt = crt;
+                        }
+                        if let Some(integer_scale) = file.video.integer_scale {
+                            config.integer_scale = integer_scale;
+                        }
+                        if let Some(hdr) = file.video.hdr {
+                            config.hdr = hdr;
                         }
                         for (sha, game) in file.game {
                             if let Some(cam) = game.camera {
@@ -561,8 +770,25 @@ impl VideoConfig {
             toml::Value::try_from(self.sprite_filter).expect("serialize sprite_filter"),
         );
         video_table.insert(
+            "msaa".into(),
+            toml::Value::try_from(self.msaa).expect("serialize msaa"),
+        );
+        video_table.insert(
             "anti-aliasing".into(),
             toml::Value::try_from(self.anti_aliasing).expect("serialize anti_aliasing"),
+        );
+        video_table.insert("vi-deblur".into(), toml::Value::Boolean(self.vi_deblur));
+        video_table.insert(
+            "crt".into(),
+            toml::Value::try_from(self.crt).expect("serialize crt"),
+        );
+        video_table.insert(
+            "integer-scale".into(),
+            toml::Value::Boolean(self.integer_scale),
+        );
+        video_table.insert(
+            "hdr".into(),
+            toml::Value::try_from(self.hdr).expect("serialize hdr"),
         );
 
         let has_valid_game_entries = self
@@ -756,16 +982,27 @@ mod tests {
             hud: true,
             hud_override: Some(false),
             field_camera: CameraAspect::Original,
+            staged_render_scale: 1,
             game_cameras: BTreeMap::from([("test-game".into(), CameraAspect::Widescreen)]),
             game_resolutions: BTreeMap::from([("test-game".into(), RenderResolution::Quadruple)]),
             upscale_style: UpscaleStyle::NativeMatch,
             sprite_filter: SpriteFilter::EdgeSmooth,
+            msaa: MsaaMode::Off,
             anti_aliasing: AntiAliasing::Fxaa,
+            vi_deblur: true,
+            crt: CrtMode::ApertureGrille,
+            integer_scale: true,
+            hdr: HdrMode::Auto,
             geometry_control: None,
             resolution_override: None,
             upscale_style_override: None,
             sprite_filter_override: None,
+            msaa_override: None,
             anti_aliasing_override: None,
+            vi_deblur_override: None,
+            crt_override: None,
+            integer_scale_override: None,
+            hdr_override: None,
             persist: true,
             config_dir_override: None,
         };
@@ -782,9 +1019,19 @@ mod tests {
         assert!(text.contains("upscale_style = \"native-match\""), "{text}");
         assert!(text.contains("\"4x\""), "{text}");
         assert_eq!(back.sprite_filter, SpriteFilter::EdgeSmooth);
+        assert_eq!(back.msaa, MsaaMode::Off);
         assert_eq!(back.anti_aliasing, AntiAliasing::Fxaa);
+        assert!(back.vi_deblur);
+        assert_eq!(back.crt, CrtMode::ApertureGrille);
+        assert!(back.integer_scale);
+        assert_eq!(back.hdr, HdrMode::Auto);
         assert!(text.contains("sprite_filter = \"edge-smooth\""), "{text}");
+        assert!(text.contains("msaa = \"off\""), "{text}");
         assert!(text.contains("anti_aliasing = \"fxaa\""), "{text}");
+        assert!(text.contains("vi_deblur = true"), "{text}");
+        assert!(text.contains("crt = \"aperture-grille\""), "{text}");
+        assert!(text.contains("integer_scale = true"), "{text}");
+        assert!(text.contains("hdr = \"auto\""), "{text}");
         let legacy: VideoConfig = toml::from_str("[game_resolutions]\ntest-game = \"8x\"\n")
             .expect("legacy 8x config downgrades cleanly to 4x");
         assert_eq!(
@@ -895,5 +1142,42 @@ mod tests {
         assert_eq!(back.upscale_style, UpscaleStyle::CrispHd);
         assert_eq!(back.sprite_filter, SpriteFilter::EdgeSmooth);
         assert_eq!(back.anti_aliasing, AntiAliasing::Fxaa);
+    }
+
+    #[test]
+    fn vi_deblur_runs_exactly_one_mechanism_and_preserves_hd_msaa() {
+        // 1) WgpuBackend (`geometry_control = Some`) at native 1x: CPU VI
+        //    scanout bypasses blur; WGSL de-blur stays off (no double sharpen).
+        let control = fn64_render_wgpu::PresentationGeometryControl::default();
+        let mut video = VideoConfig {
+            vi_deblur: true,
+            geometry_control: Some(control.clone()),
+            staged_render_scale: 1,
+            ..VideoConfig::default()
+        };
+        video.apply_resolution();
+        assert!(control.vi_deblur());
+        assert!(
+            !video.post_process_config().vi_deblur,
+            "wgpu native 1x must not stack WGSL de-blur on top of CPU VI bypass"
+        );
+
+        // 2) Enhanced 2x/4x geometry (with or without geometry_control): WGSL
+        //    de-blur stays off so MSAA-resolved edges are never re-sharpened.
+        video.staged_render_scale = 2;
+        assert!(!video.post_process_config().vi_deblur);
+        video.geometry_control = None;
+        assert!(
+            !video.post_process_config().vi_deblur,
+            "2x enhanced fields must skip WGSL VI de-blur to preserve MSAA"
+        );
+
+        // 3) Backends without CPU VI bypass (`ReferenceBackend` / `--demo`) at
+        //    native 1x: WGSL de-blur runs as the sole de-blur mechanism.
+        video.staged_render_scale = 1;
+        assert!(
+            video.post_process_config().vi_deblur,
+            "native 1x field without CPU VI bypass must enable WGSL VI de-blur"
+        );
     }
 }

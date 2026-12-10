@@ -210,6 +210,28 @@ pub enum AntiAliasing {
     Fxaa,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MsaaMode {
+    Off,
+    #[default]
+    X4,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CrtMode {
+    #[default]
+    Off,
+    Scanlines,
+    ApertureGrille,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HdrMode {
+    #[default]
+    Off,
+    Auto,
+}
+
 /// Identity, staged image, and timing for the field being presented.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HudReadout {
@@ -253,8 +275,15 @@ pub struct VideoSnapshot<'a> {
     pub game_resolution: RenderResolution,
     pub upscale_style: UpscaleStyle,
     pub sprite_filter: SpriteFilter,
+    pub msaa: MsaaMode,
     pub anti_aliasing: AntiAliasing,
+    pub vi_deblur: bool,
+    pub crt_mode: CrtMode,
     pub display_filter: DisplayFilter,
+    pub integer_scale: bool,
+    pub hdr_mode: HdrMode,
+    /// True when the active presentation surface actually negotiated HDR.
+    pub hdr_active: bool,
     /// Editable overscan crop (the persisted value, ignoring any one-shot CLI override).
     pub overscan: u32,
     pub zoom_fill: bool,
@@ -271,8 +300,14 @@ impl Default for VideoSnapshot<'_> {
             game_resolution: RenderResolution::Native,
             upscale_style: UpscaleStyle::CrispHd,
             sprite_filter: SpriteFilter::EdgeSmooth,
+            msaa: MsaaMode::X4,
             anti_aliasing: AntiAliasing::Fxaa,
+            vi_deblur: false,
+            crt_mode: CrtMode::Off,
             display_filter: DisplayFilter::Sharp,
+            integer_scale: false,
+            hdr_mode: HdrMode::Off,
+            hdr_active: false,
             overscan: 1,
             zoom_fill: false,
         }
@@ -443,8 +478,13 @@ pub enum UiCommand {
     },
     SetUpscaleStyle(UpscaleStyle),
     SetSpriteFilter(SpriteFilter),
+    SetMsaa(MsaaMode),
     SetAntiAliasing(AntiAliasing),
+    SetViDeblur(bool),
+    SetCrtMode(CrtMode),
     SetDisplayFilter(DisplayFilter),
+    SetIntegerScale(bool),
+    SetHdrMode(HdrMode),
     SetOverscan(u32),
     SetZoomFill(bool),
     /// Update host presentation master volume (`0.0..=1.0`); `commit` marks

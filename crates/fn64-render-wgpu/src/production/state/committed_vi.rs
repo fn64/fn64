@@ -73,11 +73,13 @@ impl CommittedViState {
                 crate::vi_scanout::scan_out_rgba5551_source_field(vi, &memory)?,
             ),
             PresentedFieldDelivery::PostVi => {
-                let field = crate::vi_scanout::scan_out_guest_rdram_cached(
+                let vi_deblur = self.geometry.vi_deblur();
+                let field = crate::vi_scanout::scan_out_guest_rdram_cached_with_deblur(
                     vi,
                     &memory,
                     self.hidden_coverage.as_ref(),
                     &mut self.scanout_cache,
+                    vi_deblur,
                 )?;
                 let mut post_vi = fn64_render::PresentedPostViField::rgba8888(
                     field.presentation,
@@ -91,11 +93,15 @@ impl CommittedViState {
                 ScannedField::PostVi(post_vi)
             }
             PresentedFieldDelivery::ConcreteDiagnostic => {
-                ScannedField::Concrete(crate::vi_scanout::scan_out_guest_rdram_cached(
+                // Diagnostic delivery always preserves reference VI filter
+                // semantics; presentation-only VI de-blur applies only to live
+                // PostVi presentation delivery.
+                ScannedField::Concrete(crate::vi_scanout::scan_out_guest_rdram_cached_with_deblur(
                     vi,
                     &memory,
                     self.hidden_coverage.as_ref(),
                     &mut self.scanout_cache,
+                    false,
                 )?)
             }
         })

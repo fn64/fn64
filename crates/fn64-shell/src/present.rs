@@ -100,6 +100,12 @@ pub struct Presenter {
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_format: wgpu::TextureFormat,
+    surface_color_space: wgpu::SurfaceColorSpace,
+    output_encoding: fn64_render_wgpu::PostOutputEncoding,
+    hdr_mode: fn64_render_wgpu::PresentationHdrMode,
+    hdr_active: bool,
+    surface_formats: Vec<wgpu::TextureFormat>,
+    surface_format_caps: Vec<wgpu::SurfaceFormatCapabilities>,
     surface_size: (u32, u32),
     occluded: bool,
     /// The staging texture the guest field is uploaded into. Its extent is
@@ -139,6 +145,7 @@ enum Staged {
 /// deliberate: a surface offering no sRGB format at all is a configuration
 /// this shell has never seen, and presenting slightly wrong beats refusing
 /// to open a window.
+#[cfg(test)]
 fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
     let chosen = formats
         .iter()
@@ -284,17 +291,25 @@ impl Presenter {
         .map_err(|e| PresentError::Setup(format!("request_device: {e}")))?;
 
         let capabilities = surface.get_capabilities(&adapter);
-        let surface_format = select_surface_format(&capabilities.formats)
-            .ok_or_else(|| PresentError::Setup("surface reports no supported format".into()))?;
+        let initial_hdr_mode = fn64_render_wgpu::PresentationHdrMode::Off;
+        let selected = fn64_render_wgpu::select_surface_config(
+            &capabilities.formats,
+            &capabilities.format_capabilities,
+            initial_hdr_mode,
+        )
+        .ok_or_else(|| PresentError::Setup("surface reports no supported format".into()))?;
+        let surface_format = selected.format;
         // Printed because the gamma defect this guards against is invisible
         // to every automated gate the shell has (see the module doc): the
         // frame tripwire hashes the CPU field above the GPU entirely. A
         // reader with a darkened picture can check this one line instead of
         // bisecting.
         println!(
-            "[fn64-shell] presentation surface format: {surface_format:?} (srgb={}) \
+            "[fn64-shell] presentation surface format: {surface_format:?} (srgb={}, color_space={:?}, hdr={}) \
              from {} offered",
             surface_format.is_srgb(),
+            selected.color_space,
+            selected.hdr_active,
             capabilities.formats.len()
         );
         if !geometry_device {
@@ -318,6 +333,12 @@ impl Presenter {
             device,
             queue,
             surface_format,
+            surface_color_space: selected.color_space,
+            output_encoding: selected.output_encoding,
+            hdr_mode: initial_hdr_mode,
+            hdr_active: selected.hdr_active,
+            surface_formats: capabilities.formats,
+            surface_format_caps: capabilities.format_capabilities,
             surface_size: (surface_width, surface_height),
             occluded: false,
             texture,
@@ -354,7 +375,7 @@ impl Presenter {
             width: self.surface_size.0,
             height: self.surface_size.1,
             present_mode: wgpu::PresentMode::Fifo,
-            color_space: wgpu::SurfaceColorSpace::Srgb,
+            color_space: self.surface_color_space,
             desired_maximum_frame_latency: 2,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: vec![],
@@ -371,7 +392,11 @@ impl Presenter {
                 *needs_reconfigure =
                     !acquisition::configure_surface(surface, &self.device, &config);
             }
-            SurfaceAccess::Nonblocking(worker) => worker.reconfigure(self.surface_size),
+            SurfaceAccess::Nonblocking(worker) => worker.reconfigure(
+                self.surface_size,
+                self.surface_format,
+                self.surface_color_space,
+            ),
         }
     }
 
@@ -390,10 +415,16 @@ impl Presenter {
         let device = self.device.clone();
         let mut config = self.surface_config();
         let mut generation = (!*needs_reconfigure).then_some(0);
-        let worker =
-            acquisition::Acquisition::new(self.surface_size, self.occluded, move |request| {
+        let worker = acquisition::Acquisition::new(
+            self.surface_size,
+            self.surface_format,
+            self.surface_color_space,
+            self.occluded,
+            move |request| {
                 if generation != Some(request.generation) {
                     (config.width, config.height) = request.size;
+                    config.format = request.format;
+                    config.color_space = request.color_space;
                     if !acquisition::configure_surface(&surface, &device, &config) {
                         return wgpu::CurrentSurfaceTexture::Timeout;
                     }
@@ -433,6 +464,49 @@ impl Presenter {
     /// rendering into it must declare as its colour target.
     pub fn surface_texture_format(&self) -> wgpu::TextureFormat {
         self.surface_format
+    }
+
+    /// The transfer encoding matching the active swapchain color space.
+    pub fn output_encoding(&self) -> fn64_render_wgpu::PostOutputEncoding {
+        self.output_encoding
+    }
+
+    /// Whether the active presentation surface actually negotiated HDR output.
+    pub fn hdr_active(&self) -> bool {
+        self.hdr_active
+    }
+
+    /// Negotiate SDR vs HDR swapchain formatting from the surface's reported
+    /// capabilities and reconfigure the swapchain if the format or color space
+    /// changed. Returns `true` when the swapchain configuration changed.
+    pub fn set_hdr_mode(&mut self, hdr_mode: fn64_render_wgpu::PresentationHdrMode) -> bool {
+        if self.hdr_mode == hdr_mode {
+            return false;
+        }
+        self.hdr_mode = hdr_mode;
+        let Some(selected) = fn64_render_wgpu::select_surface_config(
+            &self.surface_formats,
+            &self.surface_format_caps,
+            hdr_mode,
+        ) else {
+            return false;
+        };
+        let changed = selected.format != self.surface_format
+            || selected.color_space != self.surface_color_space
+            || selected.output_encoding != self.output_encoding
+            || selected.hdr_active != self.hdr_active;
+        if changed {
+            self.surface_format = selected.format;
+            self.surface_color_space = selected.color_space;
+            self.output_encoding = selected.output_encoding;
+            self.hdr_active = selected.hdr_active;
+            println!(
+                "[fn64-shell] presentation surface reconfigured: {:?} (color_space={:?}, hdr={})",
+                self.surface_format, self.surface_color_space, self.hdr_active
+            );
+            self.configure_surface();
+        }
+        changed
     }
 
     /// The device presentation geometry should compose on, or `None` when

@@ -6,9 +6,10 @@
 
 use crate::model::{
     apply_deadzone_f, AntiAliasing, AudioSnapshot, BindTarget, CameraAspect, Capture,
-    CaptureResolution, DebugSnapshot, DisplayFilter, GamepadNavEvent, HudReadout, InputSnapshot,
-    N64Button, NetplayMode, NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter,
-    StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle, VideoSnapshot,
+    CaptureResolution, CrtMode, DebugSnapshot, DisplayFilter, GamepadNavEvent, HdrMode, HudReadout,
+    InputSnapshot, MsaaMode, N64Button, NetplayMode, NetplaySnapshot, NetplayStatus,
+    RenderResolution, SpriteFilter, StickDir, Tab, UiCommand, UiSnapshot, UpscaleStyle,
+    VideoSnapshot,
 };
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Vec2};
 
@@ -95,6 +96,15 @@ pub struct Overlay {
     ctx: egui::Context,
     #[cfg(feature = "wgpu-renderer")]
     renderer: Option<egui_wgpu::Renderer>,
+    #[cfg(feature = "wgpu-renderer")]
+    renderer_format: Option<wgpu::TextureFormat>,
+    /// Retained texture deltas so rebuilding `egui_wgpu::Renderer` for a new
+    /// target format replays fonts and registered images without resetting
+    /// `self.ctx` (preserving focus, scroll positions, and widget memory).
+    #[cfg(feature = "wgpu-renderer")]
+    retained_textures: std::collections::HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
+    #[cfg(feature = "wgpu-renderer")]
+    needs_texture_replay: bool,
     /// Pending egui events drained each frame.
     events: Vec<egui::Event>,
     #[cfg(feature = "winit")]
@@ -158,6 +168,12 @@ impl Overlay {
             ctx,
             #[cfg(feature = "wgpu-renderer")]
             renderer: None,
+            #[cfg(feature = "wgpu-renderer")]
+            renderer_format: None,
+            #[cfg(feature = "wgpu-renderer")]
+            retained_textures: std::collections::HashMap::new(),
+            #[cfg(feature = "wgpu-renderer")]
+            needs_texture_replay: false,
             events: Vec::new(),
             #[cfg(feature = "winit")]
             winit_input: crate::winit_input::WinitInputTranslator::new(),
@@ -453,21 +469,28 @@ impl Overlay {
         }
     }
 
-    /// Create the egui GPU pipeline while the window is still being set up so
-    /// opening settings never pays shader/pipeline creation on its first frame.
+    /// Create or rebuild the egui GPU pipeline for `surface_format`.
+    ///
+    /// Preserves `egui::Context` state (focus, scroll offsets, widget memory)
+    /// across target-format transitions (e.g. toggling HDR live) and replays
+    /// retained font/image textures into the rebuilt renderer on the next
+    /// [`Self::prepare_gpu_frame`].
     #[cfg(feature = "wgpu-renderer")]
     pub fn prepare_wgpu(&mut self, device: &wgpu::Device, surface_format: wgpu::TextureFormat) {
-        self.renderer.get_or_insert_with(|| {
-            egui_wgpu::Renderer::new(
-                device,
-                surface_format,
-                egui_wgpu::RendererOptions {
-                    msaa_samples: 1,
-                    depth_stencil_format: None,
-                    ..Default::default()
-                },
-            )
-        });
+        if self.renderer_format == Some(surface_format) && self.renderer.is_some() {
+            return;
+        }
+        self.renderer = Some(egui_wgpu::Renderer::new(
+            device,
+            surface_format,
+            egui_wgpu::RendererOptions {
+                msaa_samples: 1,
+                depth_stencil_format: None,
+                ..Default::default()
+            },
+        ));
+        self.renderer_format = Some(surface_format);
+        self.needs_texture_replay = true;
     }
 
     /// Upload font/image texture deltas and tessellate shapes BEFORE acquiring
@@ -493,9 +516,21 @@ impl Overlay {
             .renderer
             .as_mut()
             .expect("prepare_wgpu initializes renderer");
+        if std::mem::take(&mut self.needs_texture_replay) {
+            for (id, deltas) in &self.retained_textures {
+                for delta in deltas {
+                    renderer.update_texture(device, queue, *id, delta);
+                }
+            }
+        }
         for (id, deltas) in full_output.textures_delta.set.drain() {
+            let history = self.retained_textures.entry(id).or_default();
             for delta in deltas {
                 renderer.update_texture(device, queue, id, &delta);
+                if delta.is_whole() {
+                    history.clear();
+                }
+                history.push(delta);
             }
         }
         PreparedOverlayPaint {
@@ -516,6 +551,47 @@ impl Overlay {
         target: &wgpu::TextureView,
         prepared: &PreparedOverlayPaint,
     ) {
+        self.encode_gpu_frame_with_load(
+            device,
+            queue,
+            encoder,
+            target,
+            prepared,
+            wgpu::LoadOp::Load,
+        );
+    }
+
+    /// Encode the overlay into a dedicated offscreen `Rgba8UnormSrgb` target
+    /// cleared to transparent, for linear-light compositing over an HDR scene.
+    #[cfg(feature = "wgpu-renderer")]
+    pub fn encode_gpu_frame_cleared(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        prepared: &PreparedOverlayPaint,
+    ) {
+        self.encode_gpu_frame_with_load(
+            device,
+            queue,
+            encoder,
+            target,
+            prepared,
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
+    }
+
+    #[cfg(feature = "wgpu-renderer")]
+    fn encode_gpu_frame_with_load(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        prepared: &PreparedOverlayPaint,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) {
         let renderer = self
             .renderer
             .as_mut()
@@ -535,7 +611,7 @@ impl Overlay {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -558,6 +634,7 @@ impl Overlay {
         if let Some(renderer) = self.renderer.as_mut() {
             for id in free_ids {
                 renderer.free_texture(&id);
+                self.retained_textures.remove(&id);
             }
         }
     }
@@ -725,14 +802,9 @@ fn draw_ui(
             ui.add_space(4.0);
 
             match *tab {
-                Tab::Input => draw_input_tab(
-                    ui,
-                    input,
-                    capture,
-                    reset_armed,
-                    body_max_height,
-                    commands,
-                ),
+                Tab::Input => {
+                    draw_input_tab(ui, input, capture, reset_armed, body_max_height, commands)
+                }
                 Tab::Video => {
                     egui::ScrollArea::vertical()
                         .max_height(body_max_height)
@@ -943,9 +1015,19 @@ fn resolution_selector(
             }
         }
     });
+    ui.horizontal(|ui| {
+        use MsaaMode::{Off, X4};
+        ui.label("MSAA");
+        let mut msaa = video.msaa;
+        for (value, name) in [(Off, "Off"), (X4, "4×")] {
+            if ui.selectable_value(&mut msaa, value, name).changed() {
+                commands.push(UiCommand::SetMsaa(value));
+            }
+        }
+    });
     if video.game_resolution == RenderResolution::Native {
         ui.label(
-            RichText::new("The 2D HUD filter applies at 2× and 4×.")
+            RichText::new("2D HUD filter and MSAA apply at 2× and 4×.")
                 .color(MUTED)
                 .small(),
         );
@@ -1005,7 +1087,49 @@ fn draw_video_tab(
             }
         }
     });
-    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let mut vi_deblur = video.vi_deblur;
+        if ui.checkbox(&mut vi_deblur, "VI de-blur").changed() {
+            commands.push(UiCommand::SetViDeblur(vi_deblur));
+        }
+        let mut integer_scale = video.integer_scale;
+        if ui.checkbox(&mut integer_scale, "Integer scaling").changed() {
+            commands.push(UiCommand::SetIntegerScale(integer_scale));
+        }
+    });
+    ui.horizontal(|ui| {
+        use CrtMode::{ApertureGrille, Off, Scanlines};
+        ui.label("CRT shader");
+        let mut mode = video.crt_mode;
+        for (value, name) in [
+            (Off, "Off"),
+            (Scanlines, "Scanlines"),
+            (ApertureGrille, "Aperture Grille"),
+        ] {
+            if ui.selectable_value(&mut mode, value, name).changed() {
+                commands.push(UiCommand::SetCrtMode(value));
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        use HdrMode::{Auto, Off};
+        ui.label("HDR output");
+        let mut mode = video.hdr_mode;
+        for (value, name) in [(Off, "Off"), (Auto, "Auto")] {
+            if ui.selectable_value(&mut mode, value, name).changed() {
+                commands.push(UiCommand::SetHdrMode(value));
+            }
+        }
+    });
+    if video.hdr_mode == HdrMode::Auto {
+        let status = if video.hdr_active {
+            "HDR is on."
+        } else {
+            "This display does not support HDR; using SDR."
+        };
+        ui.label(RichText::new(status).color(MUTED).small());
+    }
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label("Overscan crop");
         let mut overscan = video.overscan;
@@ -1025,7 +1149,7 @@ fn draw_video_tab(
         .small(),
     );
 
-    ui.add_space(8.0);
+    ui.add_space(4.0);
     if video.widescreen_profile_id.is_none() {
         let mut zoom_fill = video.zoom_fill;
         if ui
@@ -1045,7 +1169,7 @@ fn draw_video_tab(
     }
 
     if !title_settings.is_empty() {
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         ui.separator();
         ui.add_space(4.0);
         ui.label(RichText::new("TITLE SETTINGS").color(MUTED).small().strong());
@@ -2213,5 +2337,70 @@ mod tests {
         .is_some());
         assert!(label_center(&l2.full_output, "Host Match").is_none());
         assert!(label_center(&l2.full_output, "RTT: measuring…").is_none());
+    }
+
+    #[test]
+    fn video_tab_exposes_composable_post_processing_controls() {
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        overlay.select_tab(Tab::Video);
+        let mut video = VideoSnapshot {
+            widescreen_profile_id: Some("wm2000"),
+            geometry_supported: true,
+            game_resolution: RenderResolution::Double,
+            ..VideoSnapshot::default()
+        };
+        let step = |overlay: &mut Overlay, video: &VideoSnapshot<'_>, events: Vec<egui::Event>| {
+            for ev in events {
+                overlay.push_event(ev);
+            }
+            let snapshot = UiSnapshot {
+                video: *video,
+                ..UiSnapshot::default()
+            };
+            let mut frame = overlay.run_frame((800, 900), 1.0, &snapshot);
+            frame.full_output.textures_delta.clear();
+            frame
+        };
+
+        let _ = step(&mut overlay, &video, Vec::new());
+        let layout = step(&mut overlay, &video, Vec::new());
+
+        // VI de-blur toggle
+        let deblur_pos = label_center(&layout.full_output, "VI de-blur").expect("VI de-blur");
+        let after = step(&mut overlay, &video, click(deblur_pos));
+        assert_eq!(after.commands, vec![UiCommand::SetViDeblur(true)]);
+        video.vi_deblur = true;
+
+        // CRT shader selector
+        let crt_pos = label_center(&after.full_output, "Aperture Grille").expect("Aperture Grille");
+        let after = step(&mut overlay, &video, click(crt_pos));
+        assert_eq!(
+            after.commands,
+            vec![UiCommand::SetCrtMode(CrtMode::ApertureGrille)]
+        );
+        video.crt_mode = CrtMode::ApertureGrille;
+
+        // Integer scaling toggle
+        let int_pos = label_center(&after.full_output, "Integer scaling").expect("Integer scaling");
+        let after = step(&mut overlay, &video, click(int_pos));
+        assert_eq!(after.commands, vec![UiCommand::SetIntegerScale(true)]);
+        video.integer_scale = true;
+
+        // HDR output selector
+        let hdr_pos = label_center(&after.full_output, "Auto").expect("HDR Auto");
+        let after = step(&mut overlay, &video, click(hdr_pos));
+        assert_eq!(after.commands, vec![UiCommand::SetHdrMode(HdrMode::Auto)]);
+        video.hdr_mode = HdrMode::Auto;
+        video.hdr_active = false;
+        let hdr_status = step(&mut overlay, &video, Vec::new());
+        assert!(label_center(
+            &hdr_status.full_output,
+            "This display does not support HDR; using SDR."
+        )
+        .is_some());
+        video.hdr_active = true;
+        let hdr_active_status = step(&mut overlay, &video, Vec::new());
+        assert!(label_center(&hdr_active_status.full_output, "HDR is on.").is_some());
     }
 }

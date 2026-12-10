@@ -10,8 +10,8 @@ use crate::gamepad::Gamepads;
 use crate::input_map::{BindTarget, InputConfig, N64Button, StickDir};
 use crate::present::{PresentError, PresentOutcome, Presenter};
 use crate::video_config::{
-    AntiAliasing, CameraAspect, DisplayFilter, RenderResolution, SpriteFilter, UpscaleStyle,
-    VideoConfig,
+    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, HdrMode, MsaaMode, RenderResolution,
+    SpriteFilter, UpscaleStyle, VideoConfig,
 };
 use std::ops::{Deref, DerefMut};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
@@ -222,10 +222,21 @@ impl Overlay {
         std::mem::take(&mut self.debug_commands)
     }
 
+    /// Target texture format egui renders into: always sRGB (`Rgba8UnormSrgb`
+    /// offscreen when HDR is active so `egui-wgpu` uses its linear-framebuffer
+    /// shader; the live sRGB swapchain format directly in SDR).
+    fn overlay_target_format(presenter: &Presenter) -> wgpu::TextureFormat {
+        if presenter.hdr_active() {
+            fn64_render_wgpu::HDR_OVERLAY_TARGET_FORMAT
+        } else {
+            presenter.surface_texture_format()
+        }
+    }
+
     /// Create the egui GPU pipeline while the window is still being set up.
     pub fn prepare(&mut self, presenter: &Presenter) {
         self.inner
-            .prepare_wgpu(presenter.device(), presenter.surface_texture_format());
+            .prepare_wgpu(presenter.device(), Self::overlay_target_format(presenter));
     }
 
     /// Whether anything at all needs the egui pass this frame. `present()`
@@ -291,6 +302,12 @@ impl Overlay {
         debug: Option<DebugSnapshot<'_>>,
         frame_presenter: &mut crate::zoom_fill::FramePresenter,
     ) -> Result<PresentOutcome, PresentError> {
+        // Synchronize HDR surface format & egui renderer BEFORE `run_frame`.
+        let hdr_before = video.effective_hdr();
+        presenter.set_hdr_mode(hdr_before.presentation());
+        let overlay_format = Self::overlay_target_format(presenter);
+        self.inner.prepare_wgpu(presenter.device(), overlay_format);
+
         let size = window.inner_size();
         let was_aspect = crate::widescreen::requested_aspect();
         let (width, height) = (size.width.max(1), size.height.max(1));
@@ -319,6 +336,7 @@ impl Overlay {
         let snapshot = build_snapshot(
             config,
             video,
+            presenter.hdr_active(),
             audio_snapshot,
             netplay_snapshot,
             active_pad_name.as_deref(),
@@ -360,7 +378,7 @@ impl Overlay {
             self.restart_requested = true;
         }
 
-        if frame.needs_immediate_repaint {
+        if frame.needs_immediate_repaint || video.effective_hdr() != hdr_before {
             window.request_redraw();
         }
 
@@ -379,27 +397,44 @@ impl Overlay {
                 target_height.max(1),
             ));
         }
-        let viewport =
-            crate::zoom_fill::presentation_viewport((width, height), video.frame_shape());
+        let viewport = crate::zoom_fill::presentation_viewport_for_video(
+            (width, height),
+            frame_presenter.source_size(),
+            video,
+        );
         let prepared = self.inner.prepare_gpu_frame(
             presenter.device(),
             presenter.queue(),
-            presenter.surface_texture_format(),
+            overlay_format,
             frame.full_output,
             (width, height),
         );
-        let display_filter = video.display_filter;
-        let anti_aliasing = video.effective_anti_aliasing();
+        let post_config = video.post_process_config();
+        let output_encoding = presenter.output_encoding();
+        let hdr_active = presenter.hdr_active();
         let outcome = presenter.render_with(|encoder, target, device, queue| {
-            frame_presenter.encode_styled(
-                encoder,
-                target,
-                viewport,
-                display_filter,
-                anti_aliasing,
-            );
-            self.inner
-                .encode_gpu_frame(device, queue, encoder, target, &prepared);
+            if hdr_active {
+                let overlay_view =
+                    frame_presenter.encode_hdr_scene(encoder, (width, height), viewport, post_config);
+                self.inner.encode_gpu_frame_cleared(
+                    device,
+                    queue,
+                    encoder,
+                    &overlay_view,
+                    &prepared,
+                );
+                frame_presenter.composite_hdr_overlay(encoder, target, output_encoding);
+            } else {
+                frame_presenter.encode_chain(
+                    encoder,
+                    target,
+                    viewport,
+                    post_config,
+                    output_encoding,
+                );
+                self.inner
+                    .encode_gpu_frame(device, queue, encoder, target, &prepared);
+            }
         });
         self.inner.finish_gpu_frame(prepared);
         outcome
@@ -436,6 +471,7 @@ fn key_label(key: KeyCode) -> String {
 fn build_snapshot<'a>(
     config: &InputConfig,
     video: &VideoConfig,
+    hdr_active: bool,
     audio: fn64_ui::AudioSnapshot,
     netplay: fn64_ui::NetplaySnapshot<'a>,
     active_pad_name: Option<&'a str>,
@@ -476,8 +512,14 @@ fn build_snapshot<'a>(
             game_resolution: resolution_to_ui(video.game_resolution()),
             upscale_style: upscale_style_to_ui(video.effective_upscale_style()),
             sprite_filter: sprite_filter_to_ui(video.effective_sprite_filter()),
+            msaa: msaa_to_ui(video.effective_msaa()),
             anti_aliasing: anti_aliasing_to_ui(video.effective_anti_aliasing()),
+            vi_deblur: video.effective_vi_deblur(),
+            crt_mode: crt_mode_to_ui(video.effective_crt()),
             display_filter: display_filter_to_ui(video.display_filter),
+            integer_scale: video.effective_integer_scale(),
+            hdr_mode: hdr_mode_to_ui(video.effective_hdr()),
+            hdr_active,
             overscan: video.editable_overscan(),
             zoom_fill: video.zoom_fill,
         },
@@ -582,12 +624,32 @@ pub fn apply_commands_with_lock(
                 video.set_sprite_filter(sprite_filter_from_ui(*filter));
                 video_dirty = true;
             }
+            fn64_ui::UiCommand::SetMsaa(msaa) => {
+                video.set_msaa(msaa_from_ui(*msaa));
+                video_dirty = true;
+            }
             fn64_ui::UiCommand::SetAntiAliasing(mode) => {
                 video.set_anti_aliasing(anti_aliasing_from_ui(*mode));
                 video_dirty = true;
             }
+            fn64_ui::UiCommand::SetViDeblur(enabled) => {
+                video.set_vi_deblur(*enabled);
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetCrtMode(crt) => {
+                video.set_crt(crt_mode_from_ui(*crt));
+                video_dirty = true;
+            }
             fn64_ui::UiCommand::SetDisplayFilter(filter) => {
                 video.display_filter = display_filter_from_ui(*filter);
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetIntegerScale(enabled) => {
+                video.set_integer_scale(*enabled);
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetHdrMode(hdr) => {
+                video.set_hdr(hdr_mode_from_ui(*hdr));
                 video_dirty = true;
             }
             fn64_ui::UiCommand::SetOverscan(overscan) => {
@@ -809,6 +871,50 @@ fn anti_aliasing_from_ui(mode: fn64_ui::AntiAliasing) -> AntiAliasing {
     match mode {
         fn64_ui::AntiAliasing::Off => AntiAliasing::Off,
         fn64_ui::AntiAliasing::Fxaa => AntiAliasing::Fxaa,
+    }
+}
+
+fn msaa_to_ui(mode: MsaaMode) -> fn64_ui::MsaaMode {
+    match mode {
+        MsaaMode::Off => fn64_ui::MsaaMode::Off,
+        MsaaMode::X4 => fn64_ui::MsaaMode::X4,
+    }
+}
+
+fn msaa_from_ui(mode: fn64_ui::MsaaMode) -> MsaaMode {
+    match mode {
+        fn64_ui::MsaaMode::Off => MsaaMode::Off,
+        fn64_ui::MsaaMode::X4 => MsaaMode::X4,
+    }
+}
+
+fn crt_mode_to_ui(mode: CrtMode) -> fn64_ui::CrtMode {
+    match mode {
+        CrtMode::Off => fn64_ui::CrtMode::Off,
+        CrtMode::Scanlines => fn64_ui::CrtMode::Scanlines,
+        CrtMode::ApertureGrille => fn64_ui::CrtMode::ApertureGrille,
+    }
+}
+
+fn crt_mode_from_ui(mode: fn64_ui::CrtMode) -> CrtMode {
+    match mode {
+        fn64_ui::CrtMode::Off => CrtMode::Off,
+        fn64_ui::CrtMode::Scanlines => CrtMode::Scanlines,
+        fn64_ui::CrtMode::ApertureGrille => CrtMode::ApertureGrille,
+    }
+}
+
+fn hdr_mode_to_ui(mode: HdrMode) -> fn64_ui::HdrMode {
+    match mode {
+        HdrMode::Off => fn64_ui::HdrMode::Off,
+        HdrMode::Auto => fn64_ui::HdrMode::Auto,
+    }
+}
+
+fn hdr_mode_from_ui(mode: fn64_ui::HdrMode) -> HdrMode {
+    match mode {
+        fn64_ui::HdrMode::Off => HdrMode::Off,
+        fn64_ui::HdrMode::Auto => HdrMode::Auto,
     }
 }
 

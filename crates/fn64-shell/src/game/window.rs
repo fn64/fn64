@@ -363,6 +363,7 @@ impl WindowApp {
             Self::stage(presenter, frame.stage);
             self.staged_seq = Some(frame.seq);
             self.video.field_camera = frame.field_camera;
+            self.video.staged_render_scale = frame.staged_render_scale;
             self.staged_render_scale = frame.staged_render_scale;
             self.staged_heartbeat_due = frame.heartbeat_due;
             self.hud_line = frame.hud_line;

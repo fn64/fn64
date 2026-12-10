@@ -37,6 +37,8 @@ pub(super) fn acquire_surface(
 #[derive(Clone, Copy)]
 pub(super) struct SurfaceRequest {
     pub(super) size: (u32, u32),
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) color_space: wgpu::SurfaceColorSpace,
     pub(super) generation: u64,
 }
 
@@ -75,6 +77,8 @@ pub(super) struct Acquisition<T> {
 impl<T: Send + 'static> Acquisition<T> {
     pub(super) fn new(
         size: (u32, u32),
+        format: wgpu::TextureFormat,
+        color_space: wgpu::SurfaceColorSpace,
         occluded: bool,
         mut acquire: impl FnMut(SurfaceRequest) -> T + Send + 'static,
     ) -> Result<Self, PresentError> {
@@ -82,6 +86,8 @@ impl<T: Send + 'static> Acquisition<T> {
             Mutex::new(State {
                 request: SurfaceRequest {
                     size,
+                    format,
+                    color_space,
                     generation: 0,
                 },
                 occluded,
@@ -172,10 +178,17 @@ impl<T: Send + 'static> Acquisition<T> {
         }
     }
 
-    pub(super) fn reconfigure(&self, size: (u32, u32)) {
+    pub(super) fn reconfigure(
+        &self,
+        size: (u32, u32),
+        format: wgpu::TextureFormat,
+        color_space: wgpu::SurfaceColorSpace,
+    ) {
         let (lock, signal) = &*self.shared;
         let mut state = lock.lock().unwrap();
         state.request.size = size;
+        state.request.format = format;
+        state.request.color_space = color_space;
         state.request.generation += 1;
         state.invalidate();
         signal.notify_one();
@@ -229,16 +242,30 @@ mod tests {
         let (started, requests) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         let (retired, drops) = mpsc::channel();
-        let worker = Acquisition::new((10, 20), false, move |request| {
-            started.send((request.generation, request.size)).unwrap();
-            gate.recv().unwrap();
-            Frame(request.generation, retired.clone())
-        })
+        let worker = Acquisition::new(
+            (10, 20),
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::SurfaceColorSpace::Srgb,
+            false,
+            move |request| {
+                started.send((request.generation, request.size)).unwrap();
+                gate.recv().unwrap();
+                Frame(request.generation, retired.clone())
+            },
+        )
         .unwrap();
         worker.prefetch();
         assert_eq!(requests.recv_timeout(TIMEOUT).unwrap(), (0, (10, 20)));
-        worker.reconfigure((30, 40));
-        worker.reconfigure((50, 60));
+        worker.reconfigure(
+            (30, 40),
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::SurfaceColorSpace::Srgb,
+        );
+        worker.reconfigure(
+            (50, 60),
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+        );
         for _ in 0..20 {
             assert!(worker.take_or_request().unwrap().is_none());
             worker.prefetch();
@@ -262,10 +289,16 @@ mod tests {
     fn occlusion_releases_a_ready_drawable_and_waits_for_visible_demand() {
         let (started, requests) = mpsc::channel();
         let (retired, drops) = mpsc::channel();
-        let worker = Acquisition::new((10, 20), true, move |r| {
-            started.send(r.generation).unwrap();
-            Frame(r.generation, retired.clone())
-        })
+        let worker = Acquisition::new(
+            (10, 20),
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::SurfaceColorSpace::Srgb,
+            true,
+            move |r| {
+                started.send(r.generation).unwrap();
+                Frame(r.generation, retired.clone())
+            },
+        )
         .unwrap();
         worker.prefetch();
         assert!(worker.take_or_request().unwrap().is_none());
@@ -289,11 +322,17 @@ mod tests {
         let (started, requests) = mpsc::channel();
         let (release, gate) = mpsc::channel();
         let (retired, drops) = mpsc::channel();
-        let worker = Acquisition::new((10, 20), false, move |r| {
-            started.send(r.generation).unwrap();
-            gate.recv().unwrap();
-            Frame(r.generation, retired.clone())
-        })
+        let worker = Acquisition::new(
+            (10, 20),
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::SurfaceColorSpace::Srgb,
+            false,
+            move |r| {
+                started.send(r.generation).unwrap();
+                gate.recv().unwrap();
+                Frame(r.generation, retired.clone())
+            },
+        )
         .unwrap();
         worker.prefetch();
         assert_eq!(requests.recv_timeout(TIMEOUT).unwrap(), 0);
@@ -314,9 +353,13 @@ mod tests {
 
     #[test]
     fn acquisition_worker_failure_is_reported_to_the_caller() {
-        let worker = Acquisition::new((10, 20), false, |_| -> () {
-            panic!("injected acquisition failure")
-        })
+        let worker = Acquisition::new(
+            (10, 20),
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::SurfaceColorSpace::Srgb,
+            false,
+            |_| -> () { panic!("injected acquisition failure") },
+        )
         .unwrap();
         worker.prefetch();
         wait_until(&worker, |s| s.closed);

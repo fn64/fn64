@@ -152,6 +152,7 @@ mod depth_strict_less;
 mod device;
 mod diag_env;
 mod knobs;
+pub mod post_process;
 mod production;
 mod raw_dpc;
 #[cfg(test)]
@@ -276,10 +277,18 @@ pub(crate) use coverage::{coverage_result, CoverageModeBits};
 pub(crate) use coverage::{Coverage, CoverageMask};
 pub(crate) use device::{adapter_selection::NoAdapter, HeadlessBackend};
 pub use knobs::WgpuKnobs;
+pub use post_process::{
+    presentation_viewport, presentation_viewport_for_config, select_surface_config,
+    PostOutputEncoding, PostPassKind, PostProcessChain, PostProcessConfig, PostProcessPlan,
+    PresentationAntiAliasing, PresentationCrtMode, PresentationDisplayFilter,
+    PresentationFrameShape, PresentationHdrMode, PresentationSurfaceConfig, PresentationViewport,
+    HDR_OVERLAY_TARGET_FORMAT,
+};
 pub use production::{
     task_cpu_phase_running_totals, GeometryTraceSelect, GpuComposedImage, PresentationComposeMode,
-    PresentationGeometryControl, PresentationGeometryScale, PresentationSpriteFilter,
-    TaskCpuPhaseRunningTotals, WgpuBackend, WgpuBackendConstructionError,
+    PresentationGeometryControl, PresentationGeometryScale, PresentationMsaa,
+    PresentationSpriteFilter, TaskCpuPhaseRunningTotals, WgpuBackend,
+    WgpuBackendConstructionError,
 };
 #[cfg(test)]
 pub(crate) use raw_dpc::{

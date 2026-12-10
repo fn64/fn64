@@ -60,6 +60,12 @@ pub struct PresentPolicy {
     display_filter: crate::video_config::DisplayFilter,
     frame_shape: crate::video_config::FrameShape,
     resolution: crate::video_config::RenderResolution,
+    msaa: crate::video_config::MsaaMode,
+    anti_aliasing: crate::video_config::AntiAliasing,
+    vi_deblur: bool,
+    crt: crate::video_config::CrtMode,
+    integer_scale: bool,
+    hdr: crate::video_config::HdrMode,
 }
 
 /// Why one pump cannot form the same exact framebuffer dependency that a
@@ -186,6 +192,12 @@ impl PresentPolicy {
             } else {
                 crate::video_config::FrameShape::Original
             },
+            msaa: crate::video_config::MsaaMode::X4,
+            anti_aliasing: crate::video_config::AntiAliasing::Fxaa,
+            vi_deblur: false,
+            crt: crate::video_config::CrtMode::Off,
+            integer_scale: false,
+            hdr: crate::video_config::HdrMode::Off,
         }
     }
 
@@ -196,6 +208,12 @@ impl PresentPolicy {
             display_filter: video.display_filter,
             frame_shape: video.frame_shape(),
             resolution: video.game_resolution(),
+            msaa: video.effective_msaa(),
+            anti_aliasing: video.effective_anti_aliasing(),
+            vi_deblur: video.effective_vi_deblur(),
+            crt: video.effective_crt(),
+            integer_scale: video.effective_integer_scale(),
+            hdr: video.effective_hdr(),
         }
     }
 
@@ -1313,6 +1331,27 @@ mod tests {
         video.display_filter = crate::video_config::DisplayFilter::Smooth;
         cache.synchronize_policy(PresentPolicy::from_video(&video));
         assert!(!cache.is_current(&rdram, 0, 8, 8, 2, false));
+    }
+
+    #[test]
+    fn toggling_any_post_process_setting_invalidates_present_cache() {
+        let rdram = vec![0x5a; 64];
+        let mut cache = PresentCache::default();
+        let mut video = crate::video_config::VideoConfig::default();
+        let mut check_invalidates = |mutate: &dyn Fn(&mut crate::video_config::VideoConfig)| {
+            cache.synchronize_policy(PresentPolicy::from_video(&video));
+            install_test_present(&mut cache, &rdram);
+            assert!(cache.is_current(&rdram, 0, 8, 8, 2, false));
+            mutate(&mut video);
+            cache.synchronize_policy(PresentPolicy::from_video(&video));
+            assert!(!cache.is_current(&rdram, 0, 8, 8, 2, false));
+        };
+        check_invalidates(&|v| v.set_msaa(crate::video_config::MsaaMode::Off));
+        check_invalidates(&|v| v.set_anti_aliasing(crate::video_config::AntiAliasing::Off));
+        check_invalidates(&|v| v.set_vi_deblur(true));
+        check_invalidates(&|v| v.set_crt(crate::video_config::CrtMode::ApertureGrille));
+        check_invalidates(&|v| v.set_integer_scale(true));
+        check_invalidates(&|v| v.set_hdr(crate::video_config::HdrMode::Auto));
     }
 
     #[test]

@@ -88,18 +88,55 @@ impl PresentationSpriteFilter {
     }
 }
 
+/// Multisampling mode for the optional host-resolution (2×/4×/8×) 3D
+/// presentation geometry raster. Guest RDRAM rasterization always stays
+/// single-sampled and exact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PresentationMsaa {
+    /// Single-sample (1×) host-resolution geometry raster (no hardware MSAA).
+    Off = 1,
+    /// 4× hardware multisample anti-aliasing resolved into the single-sample
+    /// geometry color target.
+    #[default]
+    X4 = 0,
+}
+
+impl PresentationMsaa {
+    pub const fn sample_count(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::X4 => 4,
+        }
+    }
+
+    const fn from_code(code: u64) -> Self {
+        if code != 0 {
+            Self::Off
+        } else {
+            Self::X4
+        }
+    }
+}
+
 // Stamp layout: bits 0..2 scale code (0 = off), bit 2 compose mode, bits 3..5
-// sprite filter, and a generation counter above. Any setting change bumps the
+// sprite filter, bit 5 MSAA (0 = 4x, 1 = off), bit 6 VI de-blur (0 = off,
+// 1 = on), and a generation counter above. Any setting change bumps the
 // generation, so a value that toggles away and back never equals a stamp
 // captured before.
-const STAMP_SCALE_MASK: u64 = 0b0_0011;
+const STAMP_SCALE_MASK: u64 = 0b000_0011;
 const STAMP_MODE_SHIFT: u32 = 2;
 const STAMP_MODE_MASK: u64 = 1 << STAMP_MODE_SHIFT;
 const STAMP_SPRITE_SHIFT: u32 = 3;
 const STAMP_SPRITE_MASK: u64 = 0b11 << STAMP_SPRITE_SHIFT;
-const STAMP_SETTINGS_MASK: u64 = STAMP_SCALE_MASK | STAMP_MODE_MASK | STAMP_SPRITE_MASK;
+const STAMP_MSAA_SHIFT: u32 = 5;
+const STAMP_MSAA_MASK: u64 = 1 << STAMP_MSAA_SHIFT;
+const STAMP_VI_DEBLUR_SHIFT: u32 = 6;
+const STAMP_VI_DEBLUR_MASK: u64 = 1 << STAMP_VI_DEBLUR_SHIFT;
+const STAMP_SETTINGS_MASK: u64 =
+    STAMP_SCALE_MASK | STAMP_MODE_MASK | STAMP_SPRITE_MASK | STAMP_MSAA_MASK | STAMP_VI_DEBLUR_MASK;
 const STAMP_GENERATION: u64 = STAMP_SETTINGS_MASK + 1;
-const _: () = assert!(STAMP_SETTINGS_MASK == 0b1_1111);
+const _: () = assert!(STAMP_SETTINGS_MASK == 0b111_1111);
 
 #[derive(Clone, Default)]
 pub struct PresentationGeometryControl(Arc<worker::Shared>);
@@ -202,6 +239,28 @@ impl PresentationGeometryControl {
         stamp_sprite_filter(self.0.stamp.load(Ordering::Acquire))
     }
 
+    /// Changing MSAA invalidates cached presentation rasters like a scale change.
+    pub fn set_msaa(&self, msaa: PresentationMsaa) {
+        self.update_settings(STAMP_MSAA_MASK, (msaa as u64) << STAMP_MSAA_SHIFT);
+    }
+
+    pub fn msaa(&self) -> PresentationMsaa {
+        stamp_msaa(self.0.stamp.load(Ordering::Acquire))
+    }
+
+    /// Presentation-only VI de-blur toggle: bypasses VI bilinear blur and
+    /// softening filters on native scanout without affecting guest RDRAM.
+    pub fn set_vi_deblur(&self, enabled: bool) {
+        self.update_settings(
+            STAMP_VI_DEBLUR_MASK,
+            u64::from(enabled) << STAMP_VI_DEBLUR_SHIFT,
+        );
+    }
+
+    pub fn vi_deblur(&self) -> bool {
+        stamp_vi_deblur(self.0.stamp.load(Ordering::Acquire))
+    }
+
     fn update_settings(&self, mask: u64, code: u64) {
         let mut current = self.0.stamp.load(Ordering::Acquire);
         while current & mask != code {
@@ -231,6 +290,14 @@ fn stamp_mode(stamp: u64) -> PresentationComposeMode {
     } else {
         PresentationComposeMode::Direct
     }
+}
+
+fn stamp_msaa(stamp: u64) -> PresentationMsaa {
+    PresentationMsaa::from_code((stamp & STAMP_MSAA_MASK) >> STAMP_MSAA_SHIFT)
+}
+
+fn stamp_vi_deblur(stamp: u64) -> bool {
+    (stamp & STAMP_VI_DEBLUR_MASK) != 0
 }
 
 pub(super) struct SharedDevice {
@@ -610,6 +677,10 @@ impl CommittedGeometry {
 
     fn control(&self) -> PresentationGeometryControl {
         self.control.clone()
+    }
+
+    pub(in crate::production) fn vi_deblur(&self) -> bool {
+        self.control.vi_deblur()
     }
 
     /// Mirror the registry's residents after a publication.
@@ -1008,9 +1079,11 @@ fn worker_renderer(
                 };
                 pipeline.begin_geometry_span(geometry.key, extent, seed);
                 let raster_started = trace::armed().then(std::time::Instant::now);
+                let msaa = stamp_msaa(epoch.scale);
                 let result = WgpuBackend::submit_presentation_geometry_resident(
                     pipeline,
                     &fixtures,
+                    msaa,
                     |encoder, color| composer.encode(encoder, color, &prepared),
                 );
                 pipeline.reset_geometry_span();
@@ -1106,6 +1179,27 @@ mod tests {
             (control.compose_mode(), control.sprite_filter()),
             (NativeMean, Smooth),
             "the mode and filter outlive disabling"
+        );
+        assert_eq!(control.msaa(), PresentationMsaa::X4);
+        assert!(!control.vi_deblur());
+        control.set_scale(Some(X2));
+        let s0 = state.requested().unwrap().0;
+        control.set_msaa(PresentationMsaa::Off);
+        let s1 = state.requested().unwrap().0;
+        assert_ne!(s0, s1);
+        assert_eq!(control.msaa(), PresentationMsaa::Off);
+        assert_eq!(stamp_msaa(s1), PresentationMsaa::Off);
+        control.set_vi_deblur(true);
+        let s2 = state.requested().unwrap().0;
+        assert_ne!(s1, s2);
+        assert!(control.vi_deblur());
+        assert!(stamp_vi_deblur(s2));
+        control.set_msaa(PresentationMsaa::X4);
+        control.set_vi_deblur(false);
+        let s3 = state.requested().unwrap().0;
+        assert_ne!(
+            s0, s3,
+            "toggling MSAA/VI de-blur away and back bumps generation"
         );
     }
 

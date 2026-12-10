@@ -440,6 +440,12 @@ pub fn run(knobs: &crate::cli::Knobs) {
         } else {
             crate::video_config::VideoConfig {
                 zoom_fill,
+                msaa_override: knobs.video.msaa,
+                anti_aliasing_override: knobs.video.anti_aliasing,
+                vi_deblur_override: knobs.video.vi_deblur,
+                crt_override: knobs.video.crt,
+                integer_scale_override: knobs.video.integer_scale,
+                hdr_override: knobs.video.hdr,
                 persist: false,
                 ..crate::video_config::VideoConfig::default()
             }

@@ -43,7 +43,8 @@ use std::path::{Path, PathBuf};
 
 use crate::netplay::{NetplayCliRaw, NetplayConfig, NetplayConfigError};
 use crate::video_config::{
-    AntiAliasing, CameraAspect, DisplayFilter, RenderResolution, SpriteFilter, UpscaleStyle,
+    AntiAliasing, CameraAspect, CrtMode, DisplayFilter, HdrMode, MsaaMode, RenderResolution,
+    SpriteFilter, UpscaleStyle,
 };
 use clap::Parser;
 
@@ -240,9 +241,30 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "FILTER")]
     pub sprite_filter: Option<SpriteFilter>,
 
+    /// Hardware MSAA for 2x/4x presentation geometry: `off` or `4x`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub msaa: Option<MsaaMode>,
+
     /// Screen-space anti-aliasing for this session: `off` or `fxaa`.
     #[arg(long, value_enum, value_name = "MODE")]
     pub anti_aliasing: Option<AntiAliasing>,
+
+    /// Presentation-only VI de-blur toggle for this session (`true` or `false`).
+    #[arg(long, value_name = "BOOL")]
+    pub vi_deblur: Option<bool>,
+
+    /// Optional CRT post-processing shader for this session: `off`,
+    /// `scanlines`, or `aperture-grille`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub crt: Option<CrtMode>,
+
+    /// Integer vertical scaling for this session (`true` or `false`).
+    #[arg(long, value_name = "BOOL")]
+    pub integer_scale: Option<bool>,
+
+    /// HDR swapchain output policy for this session: `off` or `auto`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub hdr: Option<HdrMode>,
 
     /// Where F2 screenshots land. (`FN64_SCREENSHOT_DIR`)
     #[arg(long, value_name = "DIR")]
@@ -396,7 +418,17 @@ pub struct FileGameConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sprite_filter: Option<SpriteFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msaa: Option<MsaaMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anti_aliasing: Option<AntiAliasing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vi_deblur: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crt: Option<CrtMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integer_scale: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<HdrMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overscan: Option<u32>,
     /// Declarative per-title `SettingDecl` overrides (`key = value`).
@@ -410,7 +442,12 @@ impl FileGameConfig {
             && self.render_scale.is_none()
             && self.upscale_style.is_none()
             && self.sprite_filter.is_none()
+            && self.msaa.is_none()
             && self.anti_aliasing.is_none()
+            && self.vi_deblur.is_none()
+            && self.crt.is_none()
+            && self.integer_scale.is_none()
+            && self.hdr.is_none()
             && self.overscan.is_none()
             && self.settings.is_empty()
     }
@@ -455,7 +492,17 @@ pub struct FileVideo {
     #[serde(default)]
     pub sprite_filter: Option<SpriteFilter>,
     #[serde(default)]
+    pub msaa: Option<MsaaMode>,
+    #[serde(default)]
     pub anti_aliasing: Option<AntiAliasing>,
+    #[serde(default)]
+    pub vi_deblur: Option<bool>,
+    #[serde(default)]
+    pub crt: Option<CrtMode>,
+    #[serde(default)]
+    pub integer_scale: Option<bool>,
+    #[serde(default)]
+    pub hdr: Option<HdrMode>,
     #[serde(default)]
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -670,8 +717,18 @@ pub struct VideoKnobs {
     pub upscale_style: Option<UpscaleStyle>,
     /// A session override for the saved 2D sprite filter.
     pub sprite_filter: Option<SpriteFilter>,
+    /// A session override for the saved presentation MSAA mode.
+    pub msaa: Option<MsaaMode>,
     /// A session override for the saved anti-aliasing mode.
     pub anti_aliasing: Option<AntiAliasing>,
+    /// A session override for the saved VI de-blur toggle.
+    pub vi_deblur: Option<bool>,
+    /// A session override for the saved CRT shader mode.
+    pub crt: Option<CrtMode>,
+    /// A session override for the saved integer scaling toggle.
+    pub integer_scale: Option<bool>,
+    /// A session override for the saved HDR output mode.
+    pub hdr: Option<HdrMode>,
     /// `None` means `screenshot::resolve_dir`'s own default.
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -829,7 +886,12 @@ impl Default for Knobs {
                 render_scale: None,
                 upscale_style: None,
                 sprite_filter: None,
+                msaa: None,
                 anti_aliasing: None,
+                vi_deblur: None,
+                crt: None,
+                integer_scale: None,
+                hdr: None,
                 screenshot_dir: None,
             },
             boot: BootKnobs {
@@ -864,7 +926,12 @@ impl Default for Knobs {
                 render_scale: None,
                 upscale_style: None,
                 sprite_filter: None,
+                msaa: None,
                 anti_aliasing: None,
+                vi_deblur: None,
+                crt: None,
+                integer_scale: None,
+                hdr: None,
                 screenshot_dir: None,
             },
             config_source_path: None,
@@ -918,10 +985,12 @@ impl Knobs {
             .netplay
             .as_mut()
             .and_then(|netplay| netplay.relay_url.take());
-        let session = file.netplay.filter(|netplay| {
-            relay_url.is_none() || netplay.session != NetplayCliRaw::default()
-        });
-        let netplay = cli.netplay.resolve(session.map(|netplay| netplay.session))?;
+        let session = file
+            .netplay
+            .filter(|netplay| relay_url.is_none() || netplay.session != NetplayCliRaw::default());
+        let netplay = cli
+            .netplay
+            .resolve(session.map(|netplay| netplay.session))?;
         let default = Knobs::default();
 
         // One helper per shape. Each reads exactly the precedence the module
@@ -1275,8 +1344,23 @@ impl Knobs {
             if cli.sprite_filter.is_some() {
                 entry.sprite_filter = None;
             }
+            if cli.msaa.is_some() {
+                entry.msaa = None;
+            }
             if cli.anti_aliasing.is_some() {
                 entry.anti_aliasing = None;
+            }
+            if cli.vi_deblur.is_some() {
+                entry.vi_deblur = None;
+            }
+            if cli.crt.is_some() {
+                entry.crt = None;
+            }
+            if cli.integer_scale.is_some() {
+                entry.integer_scale = None;
+            }
+            if cli.hdr.is_some() {
+                entry.hdr = None;
             }
             if cli.overscan.is_some() {
                 entry.overscan = None;
@@ -1306,7 +1390,12 @@ impl Knobs {
                 render_scale: cli.render_scale.or(file.video.render_scale),
                 upscale_style: cli.upscale_style.or(file.video.upscale_style),
                 sprite_filter: cli.sprite_filter.or(file.video.sprite_filter),
+                msaa: cli.msaa.or(file.video.msaa),
                 anti_aliasing: cli.anti_aliasing.or(file.video.anti_aliasing),
+                vi_deblur: cli.vi_deblur.or(file.video.vi_deblur),
+                crt: cli.crt.or(file.video.crt),
+                integer_scale: cli.integer_scale.or(file.video.integer_scale),
+                hdr: cli.hdr.or(file.video.hdr),
                 screenshot_dir,
             },
             boot: BootKnobs {
@@ -1348,7 +1437,12 @@ impl Knobs {
                 render_scale: cli.render_scale,
                 upscale_style: cli.upscale_style,
                 sprite_filter: cli.sprite_filter,
+                msaa: cli.msaa,
                 anti_aliasing: cli.anti_aliasing,
+                vi_deblur: cli.vi_deblur,
+                crt: cli.crt,
+                integer_scale: cli.integer_scale,
+                hdr: cli.hdr,
                 screenshot_dir: cli_screenshot_dir,
             },
             config_source_path: None,
@@ -1368,7 +1462,12 @@ impl Knobs {
             render_scale: game.render_scale.or(self.video.render_scale),
             upscale_style: game.upscale_style.or(self.video.upscale_style),
             sprite_filter: game.sprite_filter.or(self.video.sprite_filter),
+            msaa: game.msaa.or(self.video.msaa),
             anti_aliasing: game.anti_aliasing.or(self.video.anti_aliasing),
+            vi_deblur: game.vi_deblur.or(self.video.vi_deblur),
+            crt: game.crt.or(self.video.crt),
+            integer_scale: game.integer_scale.or(self.video.integer_scale),
+            hdr: game.hdr.or(self.video.hdr),
             screenshot_dir: self.video.screenshot_dir.clone(),
         }
     }
@@ -1389,7 +1488,9 @@ impl Knobs {
     ) -> VideoKnobs {
         let own_profile_toml = profile_config_dir
             .map(|dir| dir.join("fn64.toml"))
-            .or_else(|| crate::video_config::VideoConfig::config_dir().map(|d| d.join("fn64.toml")));
+            .or_else(|| {
+                crate::video_config::VideoConfig::config_dir().map(|d| d.join("fn64.toml"))
+            });
         let loaded_from_own_profile = match (&self.config_source_path, &own_profile_toml) {
             (None, _) => true,
             (Some(loaded), Some(own)) => loaded == own,
@@ -1403,7 +1504,12 @@ impl Knobs {
             if let Some(game) = self.games.get(rom_sha256) {
                 overrides.upscale_style = overrides.upscale_style.or(game.upscale_style);
                 overrides.sprite_filter = overrides.sprite_filter.or(game.sprite_filter);
+                overrides.msaa = overrides.msaa.or(game.msaa);
                 overrides.anti_aliasing = overrides.anti_aliasing.or(game.anti_aliasing);
+                overrides.vi_deblur = overrides.vi_deblur.or(game.vi_deblur);
+                overrides.crt = overrides.crt.or(game.crt);
+                overrides.integer_scale = overrides.integer_scale.or(game.integer_scale);
+                overrides.hdr = overrides.hdr.or(game.hdr);
                 overrides.overscan = overrides.overscan.or(game.overscan);
             }
             overrides
@@ -1422,7 +1528,9 @@ impl Knobs {
     ) -> crate::audio_config::AudioOverrides {
         let own_profile_toml = profile_config_dir
             .map(|dir| dir.join("fn64.toml"))
-            .or_else(|| crate::video_config::VideoConfig::config_dir().map(|d| d.join("fn64.toml")));
+            .or_else(|| {
+                crate::video_config::VideoConfig::config_dir().map(|d| d.join("fn64.toml"))
+            });
         let loaded_from_own_profile = match (&self.config_source_path, &own_profile_toml) {
             (None, _) => true,
             (Some(loaded), Some(own)) => loaded == own,
@@ -1620,9 +1728,27 @@ impl Knobs {
             let filter = toml::Value::try_from(filter).expect("serialize sprite filter");
             out.push_str(&format!("sprite-filter = {filter}\n"));
         }
+        if let Some(msaa) = self.video.msaa {
+            let msaa = toml::Value::try_from(msaa).expect("serialize msaa");
+            out.push_str(&format!("msaa = {msaa}\n"));
+        }
         if let Some(mode) = self.video.anti_aliasing {
             let mode = toml::Value::try_from(mode).expect("serialize anti-aliasing");
             out.push_str(&format!("anti-aliasing = {mode}\n"));
+        }
+        if let Some(vi_deblur) = self.video.vi_deblur {
+            out.push_str(&format!("vi-deblur = {vi_deblur}\n"));
+        }
+        if let Some(crt) = self.video.crt {
+            let crt = toml::Value::try_from(crt).expect("serialize crt");
+            out.push_str(&format!("crt = {crt}\n"));
+        }
+        if let Some(integer_scale) = self.video.integer_scale {
+            out.push_str(&format!("integer-scale = {integer_scale}\n"));
+        }
+        if let Some(hdr) = self.video.hdr {
+            let hdr = toml::Value::try_from(hdr).expect("serialize hdr");
+            out.push_str(&format!("hdr = {hdr}\n"));
         }
         out.push_str(&path_line("screenshot-dir", &self.video.screenshot_dir));
 
@@ -1687,9 +1813,27 @@ impl Knobs {
                 let v = toml::Value::try_from(filter).expect("serialize game sprite-filter");
                 out.push_str(&format!("sprite-filter = {v}\n"));
             }
+            if let Some(msaa) = game.msaa {
+                let v = toml::Value::try_from(msaa).expect("serialize game msaa");
+                out.push_str(&format!("msaa = {v}\n"));
+            }
             if let Some(aa) = game.anti_aliasing {
                 let v = toml::Value::try_from(aa).expect("serialize game anti-aliasing");
                 out.push_str(&format!("anti-aliasing = {v}\n"));
+            }
+            if let Some(vi_deblur) = game.vi_deblur {
+                out.push_str(&format!("vi-deblur = {vi_deblur}\n"));
+            }
+            if let Some(crt) = game.crt {
+                let v = toml::Value::try_from(crt).expect("serialize game crt");
+                out.push_str(&format!("crt = {v}\n"));
+            }
+            if let Some(integer_scale) = game.integer_scale {
+                out.push_str(&format!("integer-scale = {integer_scale}\n"));
+            }
+            if let Some(hdr) = game.hdr {
+                let v = toml::Value::try_from(hdr).expect("serialize game hdr");
+                out.push_str(&format!("hdr = {v}\n"));
             }
             if let Some(px) = game.overscan {
                 out.push_str(&format!("overscan = {px}\n"));
@@ -1881,8 +2025,25 @@ pub fn import_legacy_configs_once_checked(
             toml::Value::try_from(legacy.sprite_filter).expect("serialize sprite_filter"),
         );
         v.insert(
+            "msaa".into(),
+            toml::Value::try_from(legacy.msaa).expect("serialize msaa"),
+        );
+        v.insert(
             "anti-aliasing".into(),
             toml::Value::try_from(legacy.anti_aliasing).expect("serialize anti_aliasing"),
+        );
+        v.insert("vi-deblur".into(), toml::Value::Boolean(legacy.vi_deblur));
+        v.insert(
+            "crt".into(),
+            toml::Value::try_from(legacy.crt).expect("serialize crt"),
+        );
+        v.insert(
+            "integer-scale".into(),
+            toml::Value::Boolean(legacy.integer_scale),
+        );
+        v.insert(
+            "hdr".into(),
+            toml::Value::try_from(legacy.hdr).expect("serialize hdr"),
         );
         root.insert("video".into(), toml::Value::Table(v));
         for (sha, cam) in legacy.game_cameras {
@@ -3236,5 +3397,46 @@ relay-url = \"wss://relay.fn64.example\"
         assert_eq!(roundtrip.netplay_relay_url, knobs.netplay_relay_url);
 
         assert!(toml::from_str::<FileConfig>("[netplay]\nrelay-urll = \"ws://local\"").is_err());
+    }
+
+    #[test]
+    fn post_process_knobs_resolve_cli_over_per_game_over_global_and_round_trip() {
+        let sha = "a".repeat(64);
+        let toml_src = format!(
+            "\
+[video]
+msaa = \"off\"
+vi-deblur = true
+crt = \"scanlines\"
+integer-scale = true
+hdr = \"auto\"
+
+[game.{sha}]
+crt = \"aperture-grille\"
+hdr = \"off\"
+"
+        );
+        let file: FileConfig = toml::from_str(&toml_src).unwrap();
+        let knobs = Knobs::resolve(
+            Cli::parse_from(["fn64", "--msaa", "4x", "--vi-deblur", "false"]),
+            Some(file),
+            |_| None,
+        );
+        let game_video = knobs.video_for_game(&sha);
+        assert_eq!(game_video.msaa, Some(MsaaMode::X4));
+        assert_eq!(game_video.vi_deblur, Some(false));
+        assert_eq!(game_video.crt, Some(CrtMode::ApertureGrille));
+        assert_eq!(game_video.integer_scale, Some(true));
+        assert_eq!(game_video.hdr, Some(HdrMode::Off));
+
+        let printed = knobs.to_toml();
+        assert!(printed.contains("msaa = \"4x\""), "{printed}");
+        assert!(printed.contains("vi-deblur = false"), "{printed}");
+        assert!(printed.contains("crt = \"scanlines\""), "{printed}");
+        assert!(printed.contains("integer-scale = true"), "{printed}");
+        assert!(printed.contains("hdr = \"auto\""), "{printed}");
+        let reparsed: FileConfig = toml::from_str(&printed).unwrap();
+        let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
+        assert_eq!(roundtrip.video_for_game(&sha), game_video);
     }
 }

@@ -1588,10 +1588,11 @@ impl WgpuBackend {
     pub(super) fn submit_presentation_geometry_resident(
         pipeline: &mut TrianglePipelineRenderer,
         fixtures: &[crate::targets::TriangleFixture],
+        msaa: crate::PresentationMsaa,
         append: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Texture),
     ) -> Result<wgpu::Texture, WgpuRawDpcExecutionError> {
         let raster = pipeline
-            .draw_presentation_resident(fixtures, append)
+            .draw_presentation_resident_with_msaa(fixtures, msaa, append)
             .map_err(WgpuRawDpcExecutionError::TriangleDraw)?;
         if let Some(failure) = raster.first_failure {
             Self::report_geometry_status(fixtures, failure.status)?;

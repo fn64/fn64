@@ -177,12 +177,28 @@ each original pixel's average color, at 2× and 4× only. A single launch accept
 **2D HUD filter** changes how the game's pixel-art HUD and sprites look at
 2× and 4×. **Edge Smooth** (the default) rounds stair-step diagonals while
 straight strokes stay sharp, **Smooth** blends neighboring pixels, and **Off**
-keeps the console's square pixels. It changes only the picture, never the game's
-memory. **Anti-aliasing** defaults to **FXAA**, which softens jagged edges
-across the whole image before it is scaled to the window (**Off** disables it).
-A single launch accepts `--sprite-filter off|smooth|edge-smooth` and
-`--anti-aliasing off|fxaa`, or `sprite-filter` and `anti-aliasing` under
-`[video]`.
+keeps the console's square pixels. **MSAA** controls 4× hardware multisampling for 2× and 4× 3D geometry
+(**4×** by default, or **Off** for single-sample).
+**Anti-aliasing** defaults to **FXAA**, which softens jagged edges across the
+whole image before it is scaled to the window (**Off** disables it).
+**VI de-blur** produces a sharper native 1× picture: on wgpu titles with
+presentation geometry control (such as NWXE), it bypasses the N64 VI horizontal
+blur, dither restore, divot, and VI edge anti-aliasing (so raw 16-bit dither
+can be visible); on other native 1× fields it sharpens blurred horizontal
+transitions in a post-pass. Enhanced 2× and 4× fields keep their MSAA edges
+untouched. **CRT shader** adds optional **Scanlines** anchored to the game's
+vertical line grid, or **Aperture Grille**, which adds a vertical RGB phosphor
+mask at display pixel resolution. **Integer scaling** locks the viewport height
+to the largest whole-number multiple of the source field height that fits the
+window, falling back to the normal aspect fit when 1× does not fit.
+**HDR output** (**Auto** or **Off**) uses an HDR display surface when supported
+(lifting bright game highlights up to 1.5× while keeping the settings UI at
+standard brightness) and falls back to SDR otherwise. All of these are
+presentation-only and never alter guest memory or simulation state.
+A single launch accepts `--sprite-filter off|smooth|edge-smooth`,
+`--msaa off|4x`, `--anti-aliasing off|fxaa`, `--vi-deblur true|false`,
+`--crt off|scanlines|aperture-grille`, `--integer-scale true|false`, and
+`--hdr off|auto`, or the matching keys under `[video]` in `fn64.toml`.
 
 On the supported NWXE cartridge revision, choose **Widescreen 16:9** or
 **Ultrawide 21:9** in Video settings to widen the native fn64 match camera
@@ -378,8 +394,9 @@ demo-zoom-fill = false
 ```
 
 Commented-out settings are unset. The dump includes `render-scale`,
-`upscale-style`, `sprite-filter`, and `anti-aliasing` only when set on the
-command line or in `fn64.toml`. Otherwise the saved video settings apply.
+`upscale-style`, `sprite-filter`, `msaa`, `anti-aliasing`, `vi-deblur`, `crt`,
+`integer-scale`, and `hdr` only when set on the command line or in `fn64.toml`.
+Otherwise the saved video settings apply.
 For example, `--render-scale 2x` adds `render-scale = "2x"` under `[video]`.
 The same rule applies to the host audio overrides `volume` (0.0–1.0),
 `muted`, `mute-on-unfocus`, and `limiter` (0.85-knee soft peak compression).

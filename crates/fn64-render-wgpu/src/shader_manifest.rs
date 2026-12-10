@@ -33,9 +33,22 @@ pub const PRESENTATION_DIRECT_COMPOSE_ENTRY_POINT: &str = "compose_direct";
 pub const PRESENTATION_STATUS_REDUCE_WGSL: &str =
     include_str!("shaders/presentation_status_reduce.wgsl");
 pub const PRESENTATION_STATUS_REDUCE_ENTRY_POINT: &str = "reduce_status";
+/// Reduces a single-sample (MSAA Off) presentation raster's TMEM status
+/// attachment to the first failing pixel.
+pub const PRESENTATION_STATUS_REDUCE_1X_WGSL: &str =
+    include_str!("shaders/presentation_status_reduce_1x.wgsl");
+pub const PRESENTATION_STATUS_REDUCE_1X_ENTRY_POINT: &str = "reduce_status_1x";
 /// Copies a presentation span's single-sample seed into each sample of its
 /// multisampled color attachment before the first draw.
 pub const PRESENTATION_MSAA_SEED_WGSL: &str = include_str!("shaders/presentation_msaa_seed.wgsl");
+
+/// Presentation-only composable post-processing WGSL passes. None of these
+/// shaders touch guest RDRAM or simulation state.
+pub const POST_VI_DEBLUR_WGSL: &str = include_str!("shaders/post_vi_deblur.wgsl");
+pub const POST_FXAA_WGSL: &str = include_str!("shaders/post_fxaa.wgsl");
+pub const POST_PRESENT_WGSL: &str = include_str!("shaders/post_present.wgsl");
+pub const POST_CRT_WGSL: &str = include_str!("shaders/post_crt.wgsl");
+pub const POST_HDR_OVERLAY_WGSL: &str = include_str!("shaders/post_hdr_overlay.wgsl");
 
 /// Exact compute-raster module assembly. Compute-owned resources live in
 /// bind group 1. The compute-only TMEM variant retains the proven sampler

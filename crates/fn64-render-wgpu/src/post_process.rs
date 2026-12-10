@@ -1,0 +1,2541 @@
+//! Composable Presentation-only WGSL post-processing chain.
+//!
+//! All stages here operate exclusively on host presentation textures downstream
+//! of guest RDRAM and VI scanout. Toggling any pass or output encoding never
+//! alters guest simulation state, RDRAM, or `SimulationStateDigest`.
+//!
+//! ## Pass ordering
+//!
+//! 1. **VI de-blur** (`PostPassKind::ViDeblur`, field resolution, optional):
+//!    clamped horizontal deconvolution in sRGB-encoded space (matching the N64
+//!    VI's gamma-space horizontal resampling); flat areas and hard 1-pixel
+//!    edges pass through unchanged.
+//! 2. **FXAA** (`PostPassKind::Fxaa`, field resolution, optional):
+//!    Lottes 3.11 luma-edge anti-aliasing in linear light.
+//! 3. **Viewport resample** (`PostPassKind::Present`, viewport resolution):
+//!    exact analytic box filter on minified axes, nearest (`Sharp`) or bilinear
+//!    (`Smooth`) on magnified axes, honoring optional integer scaling.
+//! 4. **CRT** (`PostPassKind::Crt`, viewport resolution, optional):
+//!    luminance-modulated horizontal scanlines and optional RGB aperture-grille
+//!    triad mask (unit average gain across unclipped midtones; SDR highlights
+//!    clip at 1.0) plus a subtle corner vignette, reading a cached `Rgba16Float`
+//!    linear intermediate from pass 3.
+//! 5. **Output transfer** (applied by the final active pass — pass 3 when CRT
+//!    is off, pass 4 when CRT is on, or the HDR overlay compositor when an
+//!    egui overlay is drawn over an HDR swapchain): encodes linear BT.709 into
+//!    SDR sRGB, scRGB linear (`Rgba16Float`), extended sRGB, or BT.2100 PQ
+//!    (`Rgb10a2Unorm`).
+//!
+//! ## HDR notes and nonclaims
+//!
+//! - When an HDR encoding is active, bright game highlights above mid-luminance
+//!   smoothly lift up to [`DEFAULT_HDR_PEAK_SCALE`] (1.5× SDR reference white)
+//!   while UI overlays composited via [`PostProcessChain::composite_hdr_overlay`]
+//!   stay anchored at SDR reference white (`1.0`, or [`DEFAULT_HDR_SDR_WHITE_NITS`]
+//!   = 203 nits on BT.2100 PQ).
+//! - scRGB linear anchors SDR white at `1.0`, which matches macOS EDR. Windows
+//!   DWM treats scRGB `1.0` as 80 nits regardless of the desktop SDR brightness
+//!   slider; per-display Windows scRGB white-level scaling is not yet queried.
+
+use crate::shader_manifest::{
+    POST_CRT_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL, POST_VI_DEBLUR_WGSL,
+};
+
+/// Default HDR highlight peak multiplier (1.5× SDR reference white) when an
+/// HDR surface is active and display headroom is not explicitly supplied.
+pub const DEFAULT_HDR_PEAK_SCALE: f32 = 1.5;
+/// ITU-R BT.2408 SDR reference diffuse white in nits for BT.2100 PQ encoding.
+pub const DEFAULT_HDR_SDR_WHITE_NITS: f32 = 203.0;
+
+/// Sampling used on magnified axes when resizing the field to the viewport.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PresentationDisplayFilter {
+    #[default]
+    Sharp,
+    Smooth,
+}
+
+/// Screen-space anti-aliasing stage in the presentation post-processing chain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PresentationAntiAliasing {
+    Off,
+    #[default]
+    Fxaa,
+}
+
+/// Optional CRT scanline / aperture-grille shader stage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PresentationCrtMode {
+    #[default]
+    Off,
+    Scanlines,
+    ApertureGrille,
+}
+
+/// HDR swapchain negotiation policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PresentationHdrMode {
+    /// Always prefer SDR sRGB surface formatting.
+    #[default]
+    Off,
+    /// Prefer an HDR surface (`Rgba16Float` scRGB linear, `Rgb10a2Unorm`
+    /// BT.2100 PQ, or `Rgba16Float` extended sRGB) when advertised by the
+    /// surface, falling back honestly to SDR sRGB otherwise.
+    Auto,
+}
+
+/// Aspect policy for host viewport placement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PresentationFrameShape {
+    #[default]
+    Original,
+    Widescreen,
+    Ultrawide,
+    Stretch,
+}
+
+/// Transfer encoding applied by the final pass to match the swapchain's
+/// `TextureFormat` and `SurfaceColorSpace`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum PostOutputEncoding {
+    /// Linear light output; hardware `*Srgb` target encodes linear -> sRGB.
+    #[default]
+    SdrSrgb = 0,
+    /// scRGB linear BT.709 (`Rgba16Float` + `ExtendedSrgbLinear`) with smooth
+    /// highlight expansion into HDR headroom.
+    HdrScRgbLinear = 1,
+    /// Extended sRGB OETF over BT.709 (`Rgba16Float` + `ExtendedSrgb`).
+    HdrExtendedSrgb = 2,
+    /// BT.709 -> BT.2020 + SMPTE ST 2084 PQ OETF (`Rgb10a2Unorm` + `Bt2100Pq`).
+    HdrBt2100Pq = 3,
+}
+
+/// Resolved presentation surface configuration returned by
+/// [`select_surface_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentationSurfaceConfig {
+    pub format: wgpu::TextureFormat,
+    pub color_space: wgpu::SurfaceColorSpace,
+    pub output_encoding: PostOutputEncoding,
+    pub hdr_active: bool,
+}
+
+/// Choose the presentation surface format and color space from the surface's
+/// reported capabilities and the player's HDR setting.
+///
+/// For [`PresentationHdrMode::Off`], prefers an sRGB format (`Srgb`) so linear
+/// sampling from the `Rgba8UnormSrgb` staging texture cancels on write.
+/// For [`PresentationHdrMode::Auto`], prefers in order:
+/// 1. `Rgba16Float` + `ExtendedSrgbLinear` (scRGB linear; native Metal/Vulkan/DX12),
+/// 2. `Rgb10a2Unorm` + `Bt2100Pq` (HDR10 PQ),
+/// 3. `Rgba16Float` + `ExtendedSrgb` (extended sRGB OETF),
+/// falling back to the SDR sRGB selection (`hdr_active = false`) when the
+/// surface advertises no HDR capability.
+pub fn select_surface_config(
+    formats: &[wgpu::TextureFormat],
+    format_capabilities: &[wgpu::SurfaceFormatCapabilities],
+    hdr_mode: PresentationHdrMode,
+) -> Option<PresentationSurfaceConfig> {
+    if hdr_mode == PresentationHdrMode::Auto {
+        let candidates = [
+            (
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+                wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+                PostOutputEncoding::HdrScRgbLinear,
+            ),
+            (
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                wgpu::SurfaceColorSpaces::BT2100_PQ,
+                wgpu::SurfaceColorSpace::Bt2100Pq,
+                PostOutputEncoding::HdrBt2100Pq,
+            ),
+            (
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::SurfaceColorSpaces::EXTENDED_SRGB,
+                wgpu::SurfaceColorSpace::ExtendedSrgb,
+                PostOutputEncoding::HdrExtendedSrgb,
+            ),
+        ];
+        for (format, required_flag, color_space, output_encoding) in candidates {
+            let supported = format_capabilities
+                .iter()
+                .any(|fc| fc.format == format && fc.color_spaces.contains(required_flag));
+            if supported {
+                return Some(PresentationSurfaceConfig {
+                    format,
+                    color_space,
+                    output_encoding,
+                    hdr_active: true,
+                });
+            }
+        }
+    }
+
+    let sdr_format = formats
+        .iter()
+        .copied()
+        .find(|format| format.is_srgb())
+        .or_else(|| {
+            format_capabilities
+                .iter()
+                .map(|fc| fc.format)
+                .find(|format| format.is_srgb())
+        })
+        .or_else(|| formats.first().copied())
+        .or_else(|| format_capabilities.first().map(|fc| fc.format))?;
+
+    Some(PresentationSurfaceConfig {
+        format: sdr_format,
+        color_space: wgpu::SurfaceColorSpace::Srgb,
+        output_encoding: PostOutputEncoding::SdrSrgb,
+        hdr_active: false,
+    })
+}
+
+/// Physical pixel rectangle inside the presentation surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PresentationViewport {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Derive host composition bounds without consulting VI sample dimensions.
+pub fn presentation_viewport(
+    surface_size: (u32, u32),
+    shape: PresentationFrameShape,
+) -> PresentationViewport {
+    let (surface_width, surface_height) = (surface_size.0.max(1), surface_size.1.max(1));
+    if shape == PresentationFrameShape::Stretch {
+        return PresentationViewport {
+            x: 0,
+            y: 0,
+            width: surface_width,
+            height: surface_height,
+        };
+    }
+
+    let (n, d) = match shape {
+        PresentationFrameShape::Widescreen => (16u64, 9u64),
+        PresentationFrameShape::Ultrawide => (21u64, 9u64),
+        PresentationFrameShape::Original => (4u64, 3u64),
+        PresentationFrameShape::Stretch => unreachable!("handled above"),
+    };
+    let (sw, sh) = (u64::from(surface_width), u64::from(surface_height));
+    let (width, height) = if sw * d >= sh * n {
+        ((sh * n / d) as u32, surface_height)
+    } else {
+        (surface_width, (sw * d / n) as u32)
+    };
+    let height = height.max(1);
+    PresentationViewport {
+        x: (surface_width - width) / 2,
+        y: (surface_height - height) / 2,
+        width: width.max(1),
+        height,
+    }
+}
+
+/// Derive host composition bounds with optional integer vertical scaling.
+///
+/// When `integer_scale` is `false`, matches [`presentation_viewport`] exactly.
+/// When `integer_scale` is `true`:
+/// - For `Original` (4:3) and `Widescreen` (16:9), picks the largest positive
+///   integer vertical multiple `k * source_height` whose aspect-correct width
+///   fits inside `surface_size`, centering with black matte. If even `1×` does
+///   not fit (e.g. a tiny window or 4× enhanced field in a smaller window),
+///   falls back cleanly to [`presentation_viewport`] so the viewport never
+///   overflows the surface.
+/// - For `Stretch`, scales each axis independently by the largest positive
+///   integer multiple of `source_size` that fits, falling back to `surface_size`
+///   on any axis smaller than `source_size`.
+pub fn presentation_viewport_for_config(
+    surface_size: (u32, u32),
+    source_size: (u32, u32),
+    shape: PresentationFrameShape,
+    integer_scale: bool,
+) -> PresentationViewport {
+    if !integer_scale {
+        return presentation_viewport(surface_size, shape);
+    }
+    let (surface_width, surface_height) = (surface_size.0.max(1), surface_size.1.max(1));
+    let (src_width, src_height) = (source_size.0.max(1), source_size.1.max(1));
+
+    if shape == PresentationFrameShape::Stretch {
+        let width = if surface_width >= src_width {
+            (surface_width / src_width) * src_width
+        } else {
+            surface_width
+        };
+        let height = if surface_height >= src_height {
+            (surface_height / src_height) * src_height
+        } else {
+            surface_height
+        };
+        return PresentationViewport {
+            x: (surface_width - width) / 2,
+            y: (surface_height - height) / 2,
+            width: width.max(1),
+            height: height.max(1),
+        };
+    }
+
+    let (n, d) = match shape {
+        PresentationFrameShape::Widescreen => (16u64, 9u64),
+        PresentationFrameShape::Ultrawide => (21u64, 9u64),
+        PresentationFrameShape::Original => (4u64, 3u64),
+        PresentationFrameShape::Stretch => unreachable!("handled above"),
+    };
+    let max_k = surface_height / src_height;
+    for k in (1..=max_k).rev() {
+        let height = k * src_height;
+        let width = ((u64::from(height) * n + d / 2) / d) as u32;
+        if width <= surface_width && height <= surface_height {
+            return PresentationViewport {
+                x: (surface_width - width) / 2,
+                y: (surface_height - height) / 2,
+                width: width.max(1),
+                height: height.max(1),
+            };
+        }
+    }
+    presentation_viewport(surface_size, shape)
+}
+
+/// Presentation-only post-processing settings consumed by [`PostProcessChain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PostProcessConfig {
+    pub display_filter: PresentationDisplayFilter,
+    pub anti_aliasing: PresentationAntiAliasing,
+    pub vi_deblur: bool,
+    pub crt: PresentationCrtMode,
+    pub integer_scale: bool,
+    pub hdr: PresentationHdrMode,
+}
+
+impl Default for PostProcessConfig {
+    fn default() -> Self {
+        Self {
+            display_filter: PresentationDisplayFilter::Sharp,
+            anti_aliasing: PresentationAntiAliasing::Fxaa,
+            vi_deblur: false,
+            crt: PresentationCrtMode::Off,
+            integer_scale: false,
+            hdr: PresentationHdrMode::Off,
+        }
+    }
+}
+
+/// Ordered stages executed by [`PostProcessChain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PostPassKind {
+    ViDeblur,
+    Fxaa,
+    Present,
+    Crt,
+}
+
+/// Pure pass plan derived from [`PostProcessConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostProcessPlan {
+    pub passes: Vec<PostPassKind>,
+    pub output_encoding: PostOutputEncoding,
+}
+
+impl PostProcessPlan {
+    pub fn build(config: PostProcessConfig, output_encoding: PostOutputEncoding) -> Self {
+        let mut passes = Vec::with_capacity(4);
+        if config.vi_deblur {
+            passes.push(PostPassKind::ViDeblur);
+        }
+        if config.anti_aliasing == PresentationAntiAliasing::Fxaa {
+            passes.push(PostPassKind::Fxaa);
+        }
+        passes.push(PostPassKind::Present);
+        if config.crt != PresentationCrtMode::Off {
+            passes.push(PostPassKind::Crt);
+        }
+        Self {
+            passes,
+            output_encoding,
+        }
+    }
+}
+
+/// Effective virtual scanline count for the CRT shader so 2×/4× enhanced
+/// fields keep classic CRT scanline visibility rather than aliasing at 1 px.
+pub fn effective_crt_scanlines(source_height: u32, viewport_height: u32) -> u32 {
+    let mut lines = source_height.max(1);
+    let vp_h = viewport_height.max(1);
+    while lines > 288 && lines.saturating_mul(3) > vp_h {
+        lines = (lines / 2).max(1);
+    }
+    lines
+}
+
+const PRESENT_PARAMS_BYTES: u64 = 32;
+const CRT_PARAMS_BYTES: u64 = 32;
+const HDR_OVERLAY_PARAMS_BYTES: u64 = 16;
+const CRT_INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Offscreen sRGB format used to rasterize egui overlays before linear-light
+/// HDR composition so `egui-wgpu` always selects its linear-framebuffer shader.
+pub const HDR_OVERLAY_TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PresentUniformKey {
+    viewport: (u32, u32),
+    smooth_filter: bool,
+    output_encoding: PostOutputEncoding,
+    hdr_peak_scale_bits: u32,
+    hdr_sdr_white_nits_bits: u32,
+}
+
+impl PresentUniformKey {
+    fn new(
+        viewport: (u32, u32),
+        filter: PresentationDisplayFilter,
+        output_encoding: PostOutputEncoding,
+        hdr_peak_scale: f32,
+        hdr_sdr_white_nits: f32,
+    ) -> Self {
+        Self {
+            viewport,
+            smooth_filter: filter == PresentationDisplayFilter::Smooth,
+            output_encoding,
+            hdr_peak_scale_bits: hdr_peak_scale.to_bits(),
+            hdr_sdr_white_nits_bits: hdr_sdr_white_nits.to_bits(),
+        }
+    }
+
+    fn to_bytes(self) -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&self.viewport.0.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.viewport.1.to_le_bytes());
+        bytes[8..12].copy_from_slice(&u32::from(self.smooth_filter).to_le_bytes());
+        bytes[12..16].copy_from_slice(&(self.output_encoding as u32).to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.hdr_peak_scale_bits.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.hdr_sdr_white_nits_bits.to_le_bytes());
+        bytes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CrtUniformKey {
+    viewport: (u32, u32),
+    scanlines: u32,
+    crt_mode: PresentationCrtMode,
+    output_encoding: PostOutputEncoding,
+    hdr_peak_scale_bits: u32,
+    hdr_sdr_white_nits_bits: u32,
+}
+
+impl CrtUniformKey {
+    fn new(
+        viewport: (u32, u32),
+        scanlines: u32,
+        crt_mode: PresentationCrtMode,
+        output_encoding: PostOutputEncoding,
+        hdr_peak_scale: f32,
+        hdr_sdr_white_nits: f32,
+    ) -> Self {
+        Self {
+            viewport,
+            scanlines,
+            crt_mode,
+            output_encoding,
+            hdr_peak_scale_bits: hdr_peak_scale.to_bits(),
+            hdr_sdr_white_nits_bits: hdr_sdr_white_nits.to_bits(),
+        }
+    }
+
+    fn to_bytes(self) -> [u8; 32] {
+        let mode_code: u32 = match self.crt_mode {
+            PresentationCrtMode::Off => 0,
+            PresentationCrtMode::Scanlines => 1,
+            PresentationCrtMode::ApertureGrille => 2,
+        };
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&self.viewport.0.to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.viewport.1.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.scanlines.to_le_bytes());
+        bytes[12..16].copy_from_slice(&mode_code.to_le_bytes());
+        bytes[16..20].copy_from_slice(&(self.output_encoding as u32).to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.hdr_peak_scale_bits.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.hdr_sdr_white_nits_bits.to_le_bytes());
+        bytes
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HdrOverlayUniformKey {
+    output_encoding: PostOutputEncoding,
+    hdr_sdr_white_nits_bits: u32,
+}
+
+impl HdrOverlayUniformKey {
+    fn new(output_encoding: PostOutputEncoding, hdr_sdr_white_nits: f32) -> Self {
+        Self {
+            output_encoding,
+            hdr_sdr_white_nits_bits: hdr_sdr_white_nits.to_bits(),
+        }
+    }
+
+    fn to_bytes(self) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&(self.output_encoding as u32).to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.hdr_sdr_white_nits_bits.to_le_bytes());
+        bytes
+    }
+}
+
+struct FieldPassPipeline {
+    format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+}
+
+struct FieldIntermediate {
+    view: wgpu::TextureView,
+    field_input_bg: wgpu::BindGroup,
+    present_bind_groups: [wgpu::BindGroup; 2],
+    crt_present_bind_groups: [wgpu::BindGroup; 2],
+}
+
+struct FieldPingPong {
+    extent: wgpu::Extent3d,
+    format: wgpu::TextureFormat,
+    /// Two field-resolution slots so `ViDeblur -> Fxaa` compose cleanly.
+    slots: [Option<FieldIntermediate>; 2],
+}
+
+struct CrtViewportTarget {
+    extent: (u32, u32),
+    view: wgpu::TextureView,
+    crt_bind_group: wgpu::BindGroup,
+}
+
+struct HdrOverlayTargets {
+    extent: (u32, u32),
+    scene_view: wgpu::TextureView,
+    overlay_view: wgpu::TextureView,
+    composite_bg: wgpu::BindGroup,
+}
+
+struct OutputPipelines {
+    format: wgpu::TextureFormat,
+    present: wgpu::RenderPipeline,
+    crt: Option<wgpu::RenderPipeline>,
+    hdr_overlay: Option<wgpu::RenderPipeline>,
+}
+
+/// Retained GPU post-processing chain that composes optional field-resolution
+/// passes (`ViDeblur`, `Fxaa`), viewport resampling (`Present`), optional CRT
+/// scanline/aperture-grille (`Crt`), optional linear-light HDR overlay
+/// composition, and SDR/HDR output transfer encoding.
+pub struct PostProcessChain {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    source: wgpu::Texture,
+    source_extent: wgpu::Extent3d,
+    present_shader: wgpu::ShaderModule,
+    present_bgl: wgpu::BindGroupLayout,
+    present_pipeline_layout: wgpu::PipelineLayout,
+    /// Shared layout for single-texture field passes (`ViDeblur`, `Fxaa`).
+    field_bgl: wgpu::BindGroupLayout,
+    field_pipeline_layout: wgpu::PipelineLayout,
+    source_field_bg: wgpu::BindGroup,
+    /// Direct-to-surface parameter buffers (index 0 = Sharp, 1 = Smooth).
+    present_params: [(wgpu::Buffer, Option<PresentUniformKey>); 2],
+    /// Present-to-CRT-intermediate parameter buffers (index 0 = Sharp, 1 = Smooth).
+    crt_stage_present_params: [(wgpu::Buffer, Option<PresentUniformKey>); 2],
+    /// Direct source -> Present bind groups (index 0 = Sharp, 1 = Smooth).
+    source_present_bgs: [wgpu::BindGroup; 2],
+    /// Direct source -> Present-to-CRT-intermediate bind groups.
+    source_crt_present_bgs: [wgpu::BindGroup; 2],
+    output: OutputPipelines,
+    /// Separate output pipelines used for auxiliary formats (e.g. `Rgba8UnormSrgb`
+    /// for F2 PNG screenshots or `Rgba16Float` for linear HDR scene staging
+    /// when the live swapchain uses another format such as `Rgb10a2Unorm`).
+    alt_output: Option<OutputPipelines>,
+    /// Linear-light `Rgba16Float` present pipeline used as input to the CRT pass.
+    crt_stage_present_pipeline: Option<wgpu::RenderPipeline>,
+    vi_deblur: Option<FieldPassPipeline>,
+    fxaa: Option<FieldPassPipeline>,
+    field_ping_pong: Option<FieldPingPong>,
+    crt_shader: Option<wgpu::ShaderModule>,
+    crt_bgl: Option<wgpu::BindGroupLayout>,
+    crt_pipeline_layout: Option<wgpu::PipelineLayout>,
+    crt_params: (wgpu::Buffer, Option<CrtUniformKey>),
+    crt_target: Option<CrtViewportTarget>,
+    hdr_overlay_shader: Option<wgpu::ShaderModule>,
+    hdr_overlay_bgl: Option<wgpu::BindGroupLayout>,
+    hdr_overlay_pipeline_layout: Option<wgpu::PipelineLayout>,
+    hdr_overlay_params: (wgpu::Buffer, Option<HdrOverlayUniformKey>),
+    hdr_overlay_targets: Option<HdrOverlayTargets>,
+    hdr_peak_scale: f32,
+    hdr_sdr_white_nits: f32,
+}
+
+impl PostProcessChain {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Texture,
+        surface_format: wgpu::TextureFormat,
+    ) -> Self {
+        let present_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fn64 post-process present shader"),
+            source: wgpu::ShaderSource::Wgsl(POST_PRESENT_WGSL.into()),
+        });
+        let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fn64 post-process present bind group layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(PRESENT_PARAMS_BYTES),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let present_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("fn64 post-process present pipeline layout"),
+                bind_group_layouts: &[Some(&present_bgl)],
+                immediate_size: 0,
+            });
+        let field_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fn64 post-process field pass bind group layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let field_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("fn64 post-process field pass pipeline layout"),
+                bind_group_layouts: &[Some(&field_bgl)],
+                immediate_size: 0,
+            });
+        let source_field_bg = Self::make_single_texture_bg(device, &field_bgl, source);
+        let make_present_param_buffers = |label: &str| {
+            [
+                PresentationDisplayFilter::Sharp,
+                PresentationDisplayFilter::Smooth,
+            ]
+            .map(|filter| {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(label),
+                    size: PRESENT_PARAMS_BYTES,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let key = PresentUniformKey::new(
+                    (1, 1),
+                    filter,
+                    PostOutputEncoding::SdrSrgb,
+                    DEFAULT_HDR_PEAK_SCALE,
+                    DEFAULT_HDR_SDR_WHITE_NITS,
+                );
+                queue.write_buffer(&buffer, 0, &key.to_bytes());
+                (buffer, None)
+            })
+        };
+        let present_params = make_present_param_buffers("fn64 post-process present params");
+        let crt_stage_present_params =
+            make_present_param_buffers("fn64 post-process crt-stage present params");
+        let crt_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64 post-process crt params"),
+            size: CRT_PARAMS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hdr_overlay_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64 post-process hdr overlay params"),
+            size: HDR_OVERLAY_PARAMS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let present = Self::build_present_pipeline(
+            device,
+            &present_pipeline_layout,
+            &present_shader,
+            surface_format,
+        );
+        let source_present_bgs = present_params
+            .each_ref()
+            .map(|(buffer, _)| Self::make_texture_uniform_bg(device, &present_bgl, buffer, source));
+        let source_crt_present_bgs = crt_stage_present_params
+            .each_ref()
+            .map(|(buffer, _)| Self::make_texture_uniform_bg(device, &present_bgl, buffer, source));
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            source: source.clone(),
+            source_extent: source.size(),
+            present_shader,
+            present_bgl,
+            present_pipeline_layout,
+            field_bgl,
+            field_pipeline_layout,
+            source_field_bg,
+            present_params,
+            crt_stage_present_params,
+            source_present_bgs,
+            source_crt_present_bgs,
+            output: OutputPipelines {
+                format: surface_format,
+                present,
+                crt: None,
+                hdr_overlay: None,
+            },
+            alt_output: None,
+            crt_stage_present_pipeline: None,
+            vi_deblur: None,
+            fxaa: None,
+            field_ping_pong: None,
+            crt_shader: None,
+            crt_bgl: None,
+            crt_pipeline_layout: None,
+            crt_params: (crt_params_buffer, None),
+            crt_target: None,
+            hdr_overlay_shader: None,
+            hdr_overlay_bgl: None,
+            hdr_overlay_pipeline_layout: None,
+            hdr_overlay_params: (hdr_overlay_params_buffer, None),
+            hdr_overlay_targets: None,
+            hdr_peak_scale: DEFAULT_HDR_PEAK_SCALE,
+            hdr_sdr_white_nits: DEFAULT_HDR_SDR_WHITE_NITS,
+        }
+    }
+
+    pub fn surface_format(&self) -> wgpu::TextureFormat {
+        self.output.format
+    }
+
+    /// Update the HDR peak highlight multiplier (clamped to `[1.0, 4.0]`).
+    pub fn set_hdr_peak_scale(&mut self, peak_scale: f32) {
+        if peak_scale.is_finite() {
+            self.hdr_peak_scale = peak_scale.clamp(1.0, 4.0);
+        }
+    }
+
+    /// Rebuild final-stage pipelines when the swapchain format changes (e.g.
+    /// toggling HDR live).
+    pub fn set_surface_format(&mut self, surface_format: wgpu::TextureFormat) {
+        if self.output.format == surface_format {
+            return;
+        }
+        let present = Self::build_present_pipeline(
+            &self.device,
+            &self.present_pipeline_layout,
+            &self.present_shader,
+            surface_format,
+        );
+        self.output = OutputPipelines {
+            format: surface_format,
+            present,
+            crt: None,
+            hdr_overlay: None,
+        };
+    }
+
+    /// Replace the sampled source texture when the presenter reallocates its
+    /// staging texture.
+    pub fn set_source_texture(&mut self, source: &wgpu::Texture) {
+        if source == &self.source {
+            return;
+        }
+        let extent = source.size();
+        self.source = source.clone();
+        self.source_extent = extent;
+        self.source_field_bg = Self::make_single_texture_bg(&self.device, &self.field_bgl, source);
+        self.source_present_bgs = self.present_params.each_ref().map(|(buffer, _)| {
+            Self::make_texture_uniform_bg(&self.device, &self.present_bgl, buffer, source)
+        });
+        self.source_crt_present_bgs =
+            self.crt_stage_present_params.each_ref().map(|(buffer, _)| {
+                Self::make_texture_uniform_bg(&self.device, &self.present_bgl, buffer, source)
+            });
+        // Retire field ping-pong textures so an A -> B -> A extent cycle never
+        // reads a retired texture or mismatched format.
+        self.field_ping_pong = None;
+    }
+
+    /// Encode the composed post-processing chain into `target`, which has
+    /// format `self.surface_format()`.
+    ///
+    /// Contract: uniform buffers are updated via `queue.write_buffer`, so callers
+    /// must submit at most one `encode` / `encode_for_format` per command-buffer
+    /// submission (one frame per `queue.submit`).
+    pub fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        viewport: PresentationViewport,
+        config: PostProcessConfig,
+        output_encoding: PostOutputEncoding,
+    ) {
+        let format = self.output.format;
+        self.encode_for_format(encoder, target, format, viewport, config, output_encoding);
+    }
+
+    /// Encode the composed post-processing chain into a cached surface-sized
+    /// linear BT.709 `Rgba16Float` scene texture (applying HDR highlight lift),
+    /// returning the cached `Rgba8UnormSrgb` offscreen overlay view for egui
+    /// to render into (`LoadOp::Clear(TRANSPARENT)`). Follow with
+    /// [`Self::composite_hdr_overlay`] in the same command encoder to blend
+    /// the UI in linear light and apply the negotiated HDR transfer encoding.
+    pub fn encode_hdr_scene(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        surface_size: (u32, u32),
+        viewport: PresentationViewport,
+        config: PostProcessConfig,
+    ) -> wgpu::TextureView {
+        let extent = (surface_size.0.max(1), surface_size.1.max(1));
+        self.ensure_hdr_overlay_resources(extent, self.output.format);
+        let scene_view = self
+            .hdr_overlay_targets
+            .as_ref()
+            .expect("hdr_overlay_targets ensured")
+            .scene_view
+            .clone();
+        let overlay_view = self
+            .hdr_overlay_targets
+            .as_ref()
+            .expect("hdr_overlay_targets ensured")
+            .overlay_view
+            .clone();
+        self.encode_for_format(
+            encoder,
+            &scene_view,
+            wgpu::TextureFormat::Rgba16Float,
+            viewport,
+            config,
+            PostOutputEncoding::HdrScRgbLinear,
+        );
+        overlay_view
+    }
+
+    /// Composite the linear HDR game scene produced by [`Self::encode_hdr_scene`]
+    /// with the sRGB egui overlay rendered into the returned overlay view, then
+    /// encode into `target` (`self.surface_format()`) using `output_encoding`.
+    pub fn composite_hdr_overlay(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        output_encoding: PostOutputEncoding,
+    ) {
+        let format = self.output.format;
+        self.composite_hdr_overlay_for_format(encoder, target, format, output_encoding);
+    }
+
+    /// Composite the linear HDR game scene and sRGB overlay into an arbitrary
+    /// target format.
+    pub fn composite_hdr_overlay_for_format(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        output_encoding: PostOutputEncoding,
+    ) {
+        let extent = self
+            .hdr_overlay_targets
+            .as_ref()
+            .expect("encode_hdr_scene must run before composite_hdr_overlay")
+            .extent;
+        self.ensure_hdr_overlay_resources(extent, target_format);
+        let key = HdrOverlayUniformKey::new(output_encoding, self.hdr_sdr_white_nits);
+        if self.hdr_overlay_params.1 != Some(key) {
+            self.queue
+                .write_buffer(&self.hdr_overlay_params.0, 0, &key.to_bytes());
+            self.hdr_overlay_params.1 = Some(key);
+        }
+        let composite_bg = self
+            .hdr_overlay_targets
+            .as_ref()
+            .expect("hdr_overlay_targets ensured")
+            .composite_bg
+            .clone();
+        let pipeline = self.output_hdr_overlay_pipeline(target_format);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("fn64 post-process hdr overlay composite pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &composite_bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Encode the composed post-processing chain into an arbitrary color target
+    /// format (e.g. `Rgba8UnormSrgb` for F2 PNG screenshots even when the live
+    /// swapchain is `Rgba16Float` HDR).
+    pub fn encode_for_format(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        viewport: PresentationViewport,
+        config: PostProcessConfig,
+        output_encoding: PostOutputEncoding,
+    ) {
+        let plan = PostProcessPlan::build(config, output_encoding);
+        let has_crt = plan.passes.contains(&PostPassKind::Crt);
+        let filter_slot = usize::from(config.display_filter == PresentationDisplayFilter::Smooth);
+        let vp_w = viewport.width.max(1);
+        let vp_h = viewport.height.max(1);
+        let mut current_slot: Option<usize> = None;
+
+        for pass_kind in plan.passes {
+            match pass_kind {
+                PostPassKind::ViDeblur => {
+                    current_slot =
+                        Some(self.run_field_pass(encoder, FieldPassKind::ViDeblur, current_slot));
+                }
+                PostPassKind::Fxaa => {
+                    current_slot =
+                        Some(self.run_field_pass(encoder, FieldPassKind::Fxaa, current_slot));
+                }
+                PostPassKind::Present if !has_crt => {
+                    // Direct path: Present writes straight to `target` with `plan.output_encoding`.
+                    let present_bg = self.field_output_present_bg(current_slot, filter_slot, false);
+                    let key = PresentUniformKey::new(
+                        (vp_w, vp_h),
+                        config.display_filter,
+                        plan.output_encoding,
+                        self.hdr_peak_scale,
+                        self.hdr_sdr_white_nits,
+                    );
+                    let (buffer, written) = &mut self.present_params[filter_slot];
+                    if *written != Some(key) {
+                        self.queue.write_buffer(buffer, 0, &key.to_bytes());
+                        *written = Some(key);
+                    }
+                    self.ensure_output_pipelines(target_format, false);
+                    let pipeline = self.output_present_pipeline(target_format);
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("fn64 post-process present pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &present_bg, &[]);
+                    pass.set_viewport(
+                        viewport.x as f32,
+                        viewport.y as f32,
+                        vp_w as f32,
+                        vp_h as f32,
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(viewport.x, viewport.y, vp_w, vp_h);
+                    pass.draw(0..3, 0..1);
+                }
+                PostPassKind::Present => {
+                    // CRT path stage 1: Present resamples into cached linear `Rgba16Float`
+                    // viewport intermediate for the subsequent `PostPassKind::Crt`.
+                    self.ensure_crt_resources((vp_w, vp_h), target_format);
+                    let present_bg = self.field_output_present_bg(current_slot, filter_slot, true);
+                    let present_key = PresentUniformKey::new(
+                        (vp_w, vp_h),
+                        config.display_filter,
+                        PostOutputEncoding::SdrSrgb,
+                        1.0,
+                        self.hdr_sdr_white_nits,
+                    );
+                    let (pbuf, pwritten) = &mut self.crt_stage_present_params[filter_slot];
+                    if *pwritten != Some(present_key) {
+                        self.queue.write_buffer(pbuf, 0, &present_key.to_bytes());
+                        *pwritten = Some(present_key);
+                    }
+                    let crt_view = self
+                        .crt_target
+                        .as_ref()
+                        .expect("crt_target ensured")
+                        .view
+                        .clone();
+                    let crt_stage_pipeline = self
+                        .crt_stage_present_pipeline
+                        .as_ref()
+                        .expect("crt_stage_present_pipeline ensured");
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("fn64 post-process present-to-crt pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &crt_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(crt_stage_pipeline);
+                    pass.set_bind_group(0, &present_bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                PostPassKind::Crt => {
+                    let scanlines = effective_crt_scanlines(self.source_extent.height, vp_h);
+                    let crt_key = CrtUniformKey::new(
+                        (vp_w, vp_h),
+                        scanlines,
+                        config.crt,
+                        plan.output_encoding,
+                        self.hdr_peak_scale,
+                        self.hdr_sdr_white_nits,
+                    );
+                    if self.crt_params.1 != Some(crt_key) {
+                        self.queue
+                            .write_buffer(&self.crt_params.0, 0, &crt_key.to_bytes());
+                        self.crt_params.1 = Some(crt_key);
+                    }
+                    let crt_bg = self
+                        .crt_target
+                        .as_ref()
+                        .expect("crt_target ensured")
+                        .crt_bind_group
+                        .clone();
+                    let crt_pipeline = self.output_crt_pipeline(target_format);
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("fn64 post-process crt pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(crt_pipeline);
+                    pass.set_bind_group(0, &crt_bg, &[]);
+                    pass.set_viewport(
+                        viewport.x as f32,
+                        viewport.y as f32,
+                        vp_w as f32,
+                        vp_h as f32,
+                        0.0,
+                        1.0,
+                    );
+                    pass.set_scissor_rect(viewport.x, viewport.y, vp_w, vp_h);
+                    pass.draw(0..3, 0..1);
+                }
+            }
+        }
+    }
+
+    fn field_output_present_bg(
+        &self,
+        slot: Option<usize>,
+        filter_slot: usize,
+        for_crt: bool,
+    ) -> wgpu::BindGroup {
+        match slot {
+            None => {
+                if for_crt {
+                    self.source_crt_present_bgs[filter_slot].clone()
+                } else {
+                    self.source_present_bgs[filter_slot].clone()
+                }
+            }
+            Some(idx) => {
+                let intermediate = self
+                    .field_ping_pong
+                    .as_ref()
+                    .expect("ping-pong allocated for field pass")
+                    .slots[idx]
+                    .as_ref()
+                    .expect("slot populated by field pass");
+                if for_crt {
+                    intermediate.crt_present_bind_groups[filter_slot].clone()
+                } else {
+                    intermediate.present_bind_groups[filter_slot].clone()
+                }
+            }
+        }
+    }
+
+    fn run_field_pass(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        kind: FieldPassKind,
+        input_slot: Option<usize>,
+    ) -> usize {
+        let output_slot = match input_slot {
+            None => 0,
+            Some(0) => 1,
+            Some(_) => 0,
+        };
+        let format = self.source.format();
+        let extent = self.source_extent;
+
+        self.ensure_field_pass_pipeline(kind, format);
+        self.ensure_field_ping_pong_slot(extent, format, output_slot);
+
+        let input_bg = match input_slot {
+            None => &self.source_field_bg,
+            Some(idx) => {
+                &self
+                    .field_ping_pong
+                    .as_ref()
+                    .expect("ping-pong exists")
+                    .slots[idx]
+                    .as_ref()
+                    .expect("input slot exists")
+                    .field_input_bg
+            }
+        };
+        let pass_pipeline = match kind {
+            FieldPassKind::ViDeblur => self.vi_deblur.as_ref().expect("vi_deblur pipeline"),
+            FieldPassKind::Fxaa => self.fxaa.as_ref().expect("fxaa pipeline"),
+        };
+        let output_view = &self
+            .field_ping_pong
+            .as_ref()
+            .expect("ping-pong exists")
+            .slots[output_slot]
+            .as_ref()
+            .expect("output slot exists")
+            .view;
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(kind.pass_label()),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: output_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pass_pipeline.pipeline);
+        pass.set_bind_group(0, input_bg, &[]);
+        pass.draw(0..3, 0..1);
+        output_slot
+    }
+
+    fn ensure_field_pass_pipeline(&mut self, kind: FieldPassKind, format: wgpu::TextureFormat) {
+        let slot = match kind {
+            FieldPassKind::ViDeblur => &mut self.vi_deblur,
+            FieldPassKind::Fxaa => &mut self.fxaa,
+        };
+        if slot.as_ref().is_some_and(|p| p.format == format) {
+            return;
+        }
+        let shader = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(kind.shader_label()),
+                source: wgpu::ShaderSource::Wgsl(kind.wgsl().into()),
+            });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(kind.pipeline_label()),
+                layout: Some(&self.field_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        *slot = Some(FieldPassPipeline { format, pipeline });
+    }
+
+    fn ensure_field_ping_pong_slot(
+        &mut self,
+        extent: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+        slot_index: usize,
+    ) {
+        let rebuild = self
+            .field_ping_pong
+            .as_ref()
+            .is_none_or(|pp| pp.extent != extent || pp.format != format);
+        if rebuild {
+            self.field_ping_pong = Some(FieldPingPong {
+                extent,
+                format,
+                slots: [None, None],
+            });
+        }
+        let pp = self.field_ping_pong.as_mut().expect("ping-pong ensured");
+        if pp.slots[slot_index].is_some() {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fn64 post-process field intermediate"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let field_input_bg =
+            Self::make_single_texture_bg(&self.device, &self.field_bgl, &texture);
+        let present_bind_groups = self.present_params.each_ref().map(|(buffer, _)| {
+            Self::make_texture_uniform_bg(&self.device, &self.present_bgl, buffer, &texture)
+        });
+        let crt_present_bind_groups =
+            self.crt_stage_present_params.each_ref().map(|(buffer, _)| {
+                Self::make_texture_uniform_bg(&self.device, &self.present_bgl, buffer, &texture)
+            });
+        pp.slots[slot_index] = Some(FieldIntermediate {
+            view,
+            field_input_bg,
+            present_bind_groups,
+            crt_present_bind_groups,
+        });
+    }
+
+    fn ensure_crt_resources(&mut self, extent: (u32, u32), target_format: wgpu::TextureFormat) {
+        if self.crt_stage_present_pipeline.is_none() {
+            self.crt_stage_present_pipeline = Some(Self::build_present_pipeline(
+                &self.device,
+                &self.present_pipeline_layout,
+                &self.present_shader,
+                CRT_INTERMEDIATE_FORMAT,
+            ));
+        }
+        if self.crt_shader.is_none() {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64 post-process crt shader"),
+                    source: wgpu::ShaderSource::Wgsl(POST_CRT_WGSL.into()),
+                });
+            let bgl = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("fn64 post-process crt bind group layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: wgpu::BufferSize::new(CRT_PARAMS_BYTES),
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+            let layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("fn64 post-process crt pipeline layout"),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
+            self.crt_shader = Some(shader);
+            self.crt_bgl = Some(bgl);
+            self.crt_pipeline_layout = Some(layout);
+        }
+        self.ensure_output_pipelines(target_format, true);
+
+        if self
+            .crt_target
+            .as_ref()
+            .is_some_and(|target| target.extent == extent)
+        {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fn64 post-process crt intermediate"),
+            size: wgpu::Extent3d {
+                width: extent.0.max(1),
+                height: extent.1.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: CRT_INTERMEDIATE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let crt_bgl = self.crt_bgl.as_ref().expect("crt_bgl ensured");
+        let crt_bind_group =
+            Self::make_texture_uniform_bg(&self.device, crt_bgl, &self.crt_params.0, &texture);
+        self.crt_target = Some(CrtViewportTarget {
+            extent,
+            view,
+            crt_bind_group,
+        });
+    }
+
+    fn ensure_hdr_overlay_resources(
+        &mut self,
+        extent: (u32, u32),
+        target_format: wgpu::TextureFormat,
+    ) {
+        if self.hdr_overlay_shader.is_none() {
+            let shader = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("fn64 post-process hdr overlay shader"),
+                    source: wgpu::ShaderSource::Wgsl(POST_HDR_OVERLAY_WGSL.into()),
+                });
+            let bgl = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("fn64 post-process hdr overlay bind group layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: wgpu::BufferSize::new(HDR_OVERLAY_PARAMS_BYTES),
+                            },
+                            count: None,
+                        },
+                    ],
+                });
+            let layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("fn64 post-process hdr overlay pipeline layout"),
+                    bind_group_layouts: &[Some(&bgl)],
+                    immediate_size: 0,
+                });
+            self.hdr_overlay_shader = Some(shader);
+            self.hdr_overlay_bgl = Some(bgl);
+            self.hdr_overlay_pipeline_layout = Some(layout);
+        }
+        self.ensure_output_hdr_overlay_pipeline(target_format);
+
+        if self
+            .hdr_overlay_targets
+            .as_ref()
+            .is_some_and(|targets| targets.extent == extent)
+        {
+            return;
+        }
+        let size = wgpu::Extent3d {
+            width: extent.0.max(1),
+            height: extent.1.max(1),
+            depth_or_array_layers: 1,
+        };
+        let scene_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fn64 post-process hdr scene target"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let overlay_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fn64 post-process hdr overlay target"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_OVERLAY_TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let scene_view = scene_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let overlay_view = overlay_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bgl = self
+            .hdr_overlay_bgl
+            .as_ref()
+            .expect("hdr_overlay_bgl ensured");
+        let composite_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fn64 post-process hdr overlay bind group"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&overlay_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.hdr_overlay_params.0.as_entire_binding(),
+                },
+            ],
+        });
+        self.hdr_overlay_targets = Some(HdrOverlayTargets {
+            extent,
+            scene_view,
+            overlay_view,
+            composite_bg,
+        });
+    }
+
+    fn ensure_output_hdr_overlay_pipeline(&mut self, target_format: wgpu::TextureFormat) {
+        let device = &self.device;
+        let layout = self
+            .hdr_overlay_pipeline_layout
+            .as_ref()
+            .expect("hdr_overlay layout");
+        let shader = self.hdr_overlay_shader.as_ref().expect("hdr_overlay shader");
+        if self.output.format == target_format {
+            if self.output.hdr_overlay.is_none() {
+                self.output.hdr_overlay = Some(Self::build_fullscreen_pipeline(
+                    device,
+                    "fn64 post-process hdr overlay pipeline",
+                    layout,
+                    shader,
+                    target_format,
+                ));
+            }
+            return;
+        }
+        let rebuild_alt = self
+            .alt_output
+            .as_ref()
+            .is_none_or(|alt| alt.format != target_format);
+        if rebuild_alt {
+            let present = Self::build_present_pipeline(
+                device,
+                &self.present_pipeline_layout,
+                &self.present_shader,
+                target_format,
+            );
+            let hdr_overlay = Some(Self::build_fullscreen_pipeline(
+                device,
+                "fn64 post-process hdr overlay pipeline",
+                layout,
+                shader,
+                target_format,
+            ));
+            self.alt_output = Some(OutputPipelines {
+                format: target_format,
+                present,
+                crt: None,
+                hdr_overlay,
+            });
+        } else {
+            let alt = self.alt_output.as_mut().expect("alt output");
+            if alt.hdr_overlay.is_none() {
+                alt.hdr_overlay = Some(Self::build_fullscreen_pipeline(
+                    device,
+                    "fn64 post-process hdr overlay pipeline",
+                    layout,
+                    shader,
+                    target_format,
+                ));
+            }
+        }
+    }
+
+    fn output_hdr_overlay_pipeline(
+        &self,
+        target_format: wgpu::TextureFormat,
+    ) -> &wgpu::RenderPipeline {
+        if self.output.format == target_format {
+            self.output
+                .hdr_overlay
+                .as_ref()
+                .expect("output hdr_overlay ensured")
+        } else {
+            self.alt_output
+                .as_ref()
+                .expect("alt_output ensured")
+                .hdr_overlay
+                .as_ref()
+                .expect("alt hdr_overlay ensured")
+        }
+    }
+
+    fn ensure_output_pipelines(&mut self, target_format: wgpu::TextureFormat, need_crt: bool) {
+        let device = &self.device;
+        let present_layout = &self.present_pipeline_layout;
+        let present_shader = &self.present_shader;
+        let crt_layout = self.crt_pipeline_layout.as_ref();
+        let crt_shader = self.crt_shader.as_ref();
+
+        if self.output.format == target_format {
+            if need_crt && self.output.crt.is_none() {
+                self.output.crt = Some(Self::build_crt_pipeline(
+                    device,
+                    crt_layout.expect("crt layout"),
+                    crt_shader.expect("crt shader"),
+                    target_format,
+                ));
+            }
+            return;
+        }
+        let rebuild_alt = self
+            .alt_output
+            .as_ref()
+            .is_none_or(|alt| alt.format != target_format);
+        if rebuild_alt {
+            let present =
+                Self::build_present_pipeline(device, present_layout, present_shader, target_format);
+            let crt = need_crt.then(|| {
+                Self::build_crt_pipeline(
+                    device,
+                    crt_layout.expect("crt layout"),
+                    crt_shader.expect("crt shader"),
+                    target_format,
+                )
+            });
+            self.alt_output = Some(OutputPipelines {
+                format: target_format,
+                present,
+                crt,
+                hdr_overlay: None,
+            });
+        } else if need_crt {
+            let alt = self.alt_output.as_mut().expect("alt output");
+            if alt.crt.is_none() {
+                alt.crt = Some(Self::build_crt_pipeline(
+                    device,
+                    crt_layout.expect("crt layout"),
+                    crt_shader.expect("crt shader"),
+                    target_format,
+                ));
+            }
+        }
+    }
+
+    fn output_present_pipeline(&self, target_format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        if self.output.format == target_format {
+            &self.output.present
+        } else {
+            &self
+                .alt_output
+                .as_ref()
+                .expect("alt_output ensured")
+                .present
+        }
+    }
+
+    fn output_crt_pipeline(&self, target_format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
+        if self.output.format == target_format {
+            self.output.crt.as_ref().expect("output crt ensured")
+        } else {
+            self.alt_output
+                .as_ref()
+                .expect("alt_output ensured")
+                .crt
+                .as_ref()
+                .expect("alt crt ensured")
+        }
+    }
+
+    fn build_fullscreen_pipeline(
+        device: &wgpu::Device,
+        label: &str,
+        layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    fn build_present_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        Self::build_fullscreen_pipeline(
+            device,
+            "fn64 post-process present pipeline",
+            layout,
+            shader,
+            format,
+        )
+    }
+
+    fn build_crt_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        Self::build_fullscreen_pipeline(
+            device,
+            "fn64 post-process crt pipeline",
+            layout,
+            shader,
+            format,
+        )
+    }
+
+    fn make_single_texture_bg(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        texture: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fn64 post-process field input bind group"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        })
+    }
+
+    fn make_texture_uniform_bg(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        params: &wgpu::Buffer,
+        texture: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fn64 post-process bind group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FieldPassKind {
+    ViDeblur,
+    Fxaa,
+}
+
+impl FieldPassKind {
+    const fn wgsl(self) -> &'static str {
+        match self {
+            Self::ViDeblur => POST_VI_DEBLUR_WGSL,
+            Self::Fxaa => POST_FXAA_WGSL,
+        }
+    }
+
+    const fn shader_label(self) -> &'static str {
+        match self {
+            Self::ViDeblur => "fn64 post-process vi-deblur shader",
+            Self::Fxaa => "fn64 post-process fxaa shader",
+        }
+    }
+
+    const fn pipeline_label(self) -> &'static str {
+        match self {
+            Self::ViDeblur => "fn64 post-process vi-deblur pipeline",
+            Self::Fxaa => "fn64 post-process fxaa pipeline",
+        }
+    }
+
+    const fn pass_label(self) -> &'static str {
+        match self {
+            Self::ViDeblur => "fn64 post-process vi-deblur pass",
+            Self::Fxaa => "fn64 post-process fxaa pass",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shader_manifest::{
+        POST_CRT_WGSL, POST_FXAA_WGSL, POST_HDR_OVERLAY_WGSL, POST_PRESENT_WGSL,
+        POST_VI_DEBLUR_WGSL, PRESENTATION_STATUS_REDUCE_1X_WGSL,
+    };
+
+    #[test]
+    fn all_post_process_and_1x_status_wgsl_validate_with_naga() {
+        for (name, source) in [
+            ("post_vi_deblur", POST_VI_DEBLUR_WGSL),
+            ("post_fxaa", POST_FXAA_WGSL),
+            ("post_present", POST_PRESENT_WGSL),
+            ("post_crt", POST_CRT_WGSL),
+            ("post_hdr_overlay", POST_HDR_OVERLAY_WGSL),
+            (
+                "presentation_status_reduce_1x",
+                PRESENTATION_STATUS_REDUCE_1X_WGSL,
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|error| panic!("{name} WGSL parses: {error}"));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{name} WGSL validates: {error:?}"));
+        }
+    }
+
+    #[test]
+    fn post_process_plan_composes_only_enabled_stages_in_canonical_order() {
+        use PostPassKind::*;
+        let bare = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            ..PostProcessConfig::default()
+        };
+        assert_eq!(
+            PostProcessPlan::build(bare, PostOutputEncoding::SdrSrgb).passes,
+            vec![Present]
+        );
+
+        let default_plan =
+            PostProcessPlan::build(PostProcessConfig::default(), PostOutputEncoding::SdrSrgb);
+        assert_eq!(default_plan.passes, vec![Fxaa, Present]);
+
+        let full = PostProcessConfig {
+            display_filter: PresentationDisplayFilter::Smooth,
+            anti_aliasing: PresentationAntiAliasing::Fxaa,
+            vi_deblur: true,
+            crt: PresentationCrtMode::ApertureGrille,
+            integer_scale: true,
+            hdr: PresentationHdrMode::Auto,
+        };
+        let full_plan = PostProcessPlan::build(full, PostOutputEncoding::HdrScRgbLinear);
+        assert_eq!(full_plan.passes, vec![ViDeblur, Fxaa, Present, Crt]);
+        assert_eq!(
+            full_plan.output_encoding,
+            PostOutputEncoding::HdrScRgbLinear
+        );
+    }
+
+    #[test]
+    fn integer_scale_viewport_selects_exact_vertical_multiples_and_falls_back_cleanly() {
+        // 320x240 on 1920x1080 at 4:3 -> 4x integer = 1280x960 centered.
+        assert_eq!(
+            presentation_viewport_for_config(
+                (1920, 1080),
+                (320, 240),
+                PresentationFrameShape::Original,
+                true,
+            ),
+            PresentationViewport {
+                x: 320,
+                y: 60,
+                width: 1280,
+                height: 960,
+            }
+        );
+        // 639x237 (WM2000 active field) on 1920x1080 at 4:3 -> 4x vertical = 948px tall.
+        let wm = presentation_viewport_for_config(
+            (1920, 1080),
+            (639, 237),
+            PresentationFrameShape::Original,
+            true,
+        );
+        assert_eq!(wm.height, 237 * 4);
+        assert_eq!(wm.width, 1264);
+        assert_eq!(wm.x, (1920 - 1264) / 2);
+        assert_eq!(wm.y, (1080 - 948) / 2);
+
+        // 16:9 widescreen on 1920x1080 with 240p source -> 4x = 1707x960.
+        let wide = presentation_viewport_for_config(
+            (1920, 1080),
+            (320, 240),
+            PresentationFrameShape::Widescreen,
+            true,
+        );
+        assert_eq!(wide.height, 960);
+        assert_eq!(wide.width, 1707);
+
+        // Stretch mode scales each axis by its own integer multiple.
+        assert_eq!(
+            presentation_viewport_for_config(
+                (1000, 800),
+                (320, 240),
+                PresentationFrameShape::Stretch,
+                true,
+            ),
+            PresentationViewport {
+                x: 20,
+                y: 40,
+                width: 960,
+                height: 720,
+            }
+        );
+
+        // Source larger than window (e.g. 4x 960p in 720p window) falls back to
+        // standard aspect fit rather than clipping outside the surface.
+        assert_eq!(
+            presentation_viewport_for_config(
+                (1280, 720),
+                (1280, 960),
+                PresentationFrameShape::Original,
+                true,
+            ),
+            presentation_viewport((1280, 720), PresentationFrameShape::Original)
+        );
+    }
+
+    #[test]
+    fn surface_config_selects_srgb_for_sdr_and_hdr_capabilities_for_auto() {
+        use wgpu::{
+            SurfaceColorSpace, SurfaceColorSpaces, SurfaceFormatCapabilities, TextureFormat,
+        };
+
+        let metal_caps = [
+            SurfaceFormatCapabilities {
+                format: TextureFormat::Bgra8Unorm,
+                color_spaces: SurfaceColorSpaces::SRGB,
+            },
+            SurfaceFormatCapabilities {
+                format: TextureFormat::Bgra8UnormSrgb,
+                color_spaces: SurfaceColorSpaces::SRGB,
+            },
+            SurfaceFormatCapabilities {
+                format: TextureFormat::Rgba16Float,
+                color_spaces: SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            },
+        ];
+        let formats = [
+            TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8UnormSrgb,
+            TextureFormat::Rgba16Float,
+        ];
+
+        let sdr = select_surface_config(&formats, &metal_caps, PresentationHdrMode::Off).unwrap();
+        assert_eq!(sdr.format, TextureFormat::Bgra8UnormSrgb);
+        assert_eq!(sdr.color_space, SurfaceColorSpace::Srgb);
+        assert_eq!(sdr.output_encoding, PostOutputEncoding::SdrSrgb);
+        assert!(!sdr.hdr_active);
+
+        let hdr = select_surface_config(&formats, &metal_caps, PresentationHdrMode::Auto).unwrap();
+        assert_eq!(hdr.format, TextureFormat::Rgba16Float);
+        assert_eq!(hdr.color_space, SurfaceColorSpace::ExtendedSrgbLinear);
+        assert_eq!(hdr.output_encoding, PostOutputEncoding::HdrScRgbLinear);
+        assert!(hdr.hdr_active);
+
+        // HDR10 PQ fallback when scRGB is absent.
+        let pq_caps = [
+            SurfaceFormatCapabilities {
+                format: TextureFormat::Bgra8UnormSrgb,
+                color_spaces: SurfaceColorSpaces::SRGB,
+            },
+            SurfaceFormatCapabilities {
+                format: TextureFormat::Rgb10a2Unorm,
+                color_spaces: SurfaceColorSpaces::BT2100_PQ,
+            },
+        ];
+        let pq = select_surface_config(
+            &[TextureFormat::Bgra8UnormSrgb],
+            &pq_caps,
+            PresentationHdrMode::Auto,
+        )
+        .unwrap();
+        assert_eq!(pq.format, TextureFormat::Rgb10a2Unorm);
+        assert_eq!(pq.color_space, SurfaceColorSpace::Bt2100Pq);
+        assert_eq!(pq.output_encoding, PostOutputEncoding::HdrBt2100Pq);
+        assert!(pq.hdr_active);
+
+        // SDR-only surface reports hdr_active = false even when Auto is requested.
+        let sdr_only = [SurfaceFormatCapabilities {
+            format: TextureFormat::Bgra8UnormSrgb,
+            color_spaces: SurfaceColorSpaces::SRGB,
+        }];
+        let fallback = select_surface_config(
+            &[TextureFormat::Bgra8UnormSrgb],
+            &sdr_only,
+            PresentationHdrMode::Auto,
+        )
+        .unwrap();
+        assert_eq!(fallback.format, TextureFormat::Bgra8UnormSrgb);
+        assert!(!fallback.hdr_active);
+    }
+
+    #[test]
+    fn effective_crt_scanlines_keeps_high_res_fields_in_crt_band() {
+        assert_eq!(effective_crt_scanlines(240, 1080), 240);
+        assert_eq!(effective_crt_scanlines(237, 948), 237);
+        assert_eq!(effective_crt_scanlines(960, 1080), 240);
+        assert_eq!(effective_crt_scanlines(480, 2160), 480);
+    }
+}
+
+#[cfg(all(test, feature = "host-gpu-tests"))]
+mod gpu_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn gpu_device() -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("host graphics adapter");
+        pollster::block_on(adapter.request_device(&Default::default()))
+            .expect("host graphics device")
+    }
+
+    fn render_chain_rgba8(
+        source: (u32, u32, &[u8]),
+        target: (u32, u32),
+        config: PostProcessConfig,
+    ) -> Vec<u8> {
+        let (device, queue) = gpu_device();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let (sw, sh, rgba) = source;
+        let field = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            field.as_image_copy(),
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 4),
+                rows_per_image: Some(sh),
+            },
+            field.size(),
+        );
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: target.0,
+                height: target.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut chain = PostProcessChain::new(&device, &queue, &field, format);
+        let pitch = (target.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(pitch) * u64::from(target.1),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        chain.encode(
+            &mut encoder,
+            &output.create_view(&Default::default()),
+            PresentationViewport {
+                x: 0,
+                y: 0,
+                width: target.0,
+                height: target.1,
+            },
+            config,
+            PostOutputEncoding::SdrSrgb,
+        );
+        encoder.copy_texture_to_buffer(
+            output.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(target.1),
+                },
+            },
+            output.size(),
+        );
+        let submission = queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+        let timeout = Duration::from_secs(10);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(timeout),
+            })
+            .unwrap();
+        rx.recv_timeout(timeout).unwrap().unwrap();
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        data.chunks_exact(pitch as usize)
+            .flat_map(|row| row[..target.0 as usize * 4].to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn vi_deblur_sharpens_blurred_ramp_without_ringing_flat_or_hard_steps() {
+        let cfg = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            vi_deblur: true,
+            ..PostProcessConfig::default()
+        };
+        // 3-tap VI-blurred horizontal step: [0, 0, 64, 192, 255, 255]
+        let ramp: Vec<u8> = [0u8, 0, 64, 192, 255, 255]
+            .into_iter()
+            .flat_map(|v| [v, v, v, 255])
+            .collect();
+        let out = render_chain_rgba8((6, 1, &ramp), (6, 1), cfg);
+        let vals: Vec<u8> = out.chunks_exact(4).map(|p| p[0]).collect();
+        // Endpoints unchanged, blurred interior pixels pulled symmetrically crisper.
+        assert_eq!(vals[0], 0);
+        assert_eq!(vals[1], 0);
+        assert!(
+            vals[2] < 64,
+            "expected deblurred lower ramp < 64, got {vals:?}"
+        );
+        assert!(
+            vals[3] > 192,
+            "expected deblurred upper ramp > 192, got {vals:?}"
+        );
+        assert_eq!(vals[4], 255);
+        assert_eq!(vals[5], 255);
+
+        // Hard step [0, 0, 255, 255] passes through byte-identical (no ringing).
+        let hard: Vec<u8> = [0u8, 0, 255, 255]
+            .into_iter()
+            .flat_map(|v| [v, v, v, 255])
+            .collect();
+        assert_eq!(render_chain_rgba8((4, 1, &hard), (4, 1), cfg), hard);
+
+        // Flat color passes through byte-identical.
+        let flat: Vec<u8> = [32, 144, 178, 255].repeat(16);
+        assert_eq!(render_chain_rgba8((4, 4, &flat), (4, 4), cfg), flat);
+    }
+
+    #[test]
+    fn crt_scanlines_and_aperture_grille_modulate_rows_and_triads() {
+        let gray: Vec<u8> = [180, 180, 180, 255].repeat(8 * 4);
+        let scan_cfg = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            crt: PresentationCrtMode::Scanlines,
+            ..PostProcessConfig::default()
+        };
+        let scan = render_chain_rgba8((8, 4, &gray), (24, 16), scan_cfg);
+        // Across the 4 rows of a single scanline (16/4 = 4 px/line), center row
+        // must be brighter than inter-scanline gap row.
+        let row_luma = |buf: &[u8], y: usize| -> u8 { buf[(y * 24 + 12) * 4] };
+        let min_luma = (4..8).map(|y| row_luma(&scan, y)).min().unwrap();
+        let max_luma = (4..8).map(|y| row_luma(&scan, y)).max().unwrap();
+        assert!(
+            max_luma > min_luma + 15,
+            "CRT scanlines must modulate luminance across scanline height (min={min_luma}, max={max_luma})"
+        );
+
+        let grille_cfg = PostProcessConfig {
+            crt: PresentationCrtMode::ApertureGrille,
+            ..scan_cfg
+        };
+        let grille = render_chain_rgba8((8, 4, &gray), (24, 16), grille_cfg);
+        let px = |x: usize| {
+            let i = (6 * 24 + x) * 4;
+            [grille[i], grille[i + 1], grille[i + 2]]
+        };
+        // Columns 9 (mod 3 == 0), 10 (mod 3 == 1), 11 (mod 3 == 2) emphasize R, G, B.
+        let p0 = px(9);
+        let p1 = px(10);
+        let p2 = px(11);
+        assert!(p0[0] > p0[1] && p0[0] > p0[2], "col%3==0 favors R: {p0:?}");
+        assert!(p1[1] > p1[0] && p1[1] > p1[2], "col%3==1 favors G: {p1:?}");
+        assert!(p2[2] > p2[0] && p2[2] > p2[1], "col%3==2 favors B: {p2:?}");
+    }
+
+    #[test]
+    fn hdr_scrgb_and_full_composed_chain_execute_cleanly_on_rgba16float() {
+        let (device, queue) = gpu_device();
+        let src_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let hdr_format = wgpu::TextureFormat::Rgba16Float;
+        let field = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: src_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let white: Vec<u8> = [255, 255, 255, 255].repeat(8 * 4);
+        queue.write_texture(
+            field.as_image_copy(),
+            &white,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8 * 4),
+                rows_per_image: Some(4),
+            },
+            field.size(),
+        );
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: hdr_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut chain = PostProcessChain::new(&device, &queue, &field, hdr_format);
+        let pitch = (16 * 8u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(pitch) * 8,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let full_cfg = PostProcessConfig {
+            display_filter: PresentationDisplayFilter::Smooth,
+            anti_aliasing: PresentationAntiAliasing::Fxaa,
+            vi_deblur: true,
+            crt: PresentationCrtMode::Scanlines,
+            integer_scale: true,
+            hdr: PresentationHdrMode::Auto,
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        chain.encode(
+            &mut encoder,
+            &output.create_view(&Default::default()),
+            PresentationViewport {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 8,
+            },
+            full_cfg,
+            PostOutputEncoding::HdrScRgbLinear,
+        );
+        encoder.copy_texture_to_buffer(
+            output.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: Some(8),
+                },
+            },
+            output.size(),
+        );
+        let submission = queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+        let timeout = Duration::from_secs(10);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(timeout),
+            })
+            .unwrap();
+        rx.recv_timeout(timeout).unwrap().unwrap();
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        // Verify f16 red channel at center pixel exceeds SDR 1.0 (0x3c00 in IEEE-754 binary16).
+        let center_offset = 4 * pitch as usize + 8 * 8;
+        let r_f16 = u16::from_le_bytes([data[center_offset], data[center_offset + 1]]);
+        assert!(
+            r_f16 > 0x3c00 && (r_f16 & 0x7c00) != 0x7c00,
+            "expected finite HDR scRGB value > 1.0 (0x3c00), got f16 bits {r_f16:#06x}"
+        );
+    }
+
+    #[test]
+    fn hdr_overlay_compositing_keeps_ui_white_at_sdr_reference_on_scrgb_and_bt2100_pq() {
+        let (device, queue) = gpu_device();
+        let field = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let white: Vec<u8> = [255, 255, 255, 255].repeat(4 * 4);
+        queue.write_texture(
+            field.as_image_copy(),
+            &white,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * 4),
+                rows_per_image: Some(4),
+            },
+            field.size(),
+        );
+        let cfg = PostProcessConfig {
+            anti_aliasing: PresentationAntiAliasing::Off,
+            hdr: PresentationHdrMode::Auto,
+            ..PostProcessConfig::default()
+        };
+        let vp = PresentationViewport {
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 8,
+        };
+        let mut chain =
+            PostProcessChain::new(&device, &queue, &field, wgpu::TextureFormat::Rgba16Float);
+
+        // Build a minimal opaque-white fill pipeline targeting HDR_OVERLAY_TARGET_FORMAT
+        // so we can draw an opaque white UI rectangle on x in 0..8 while leaving
+        // x in 8..16 transparent (0, 0, 0, 0).
+        let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test ui white shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                     var p = array<vec2<f32>, 3>(vec2(-1.0,-1.0), vec2(3.0,-1.0), vec2(-1.0,3.0));
+                     return vec4<f32>(p[i], 0.0, 1.0);
+                 }
+                 @fragment fn fs() -> @location(0) vec4<f32> {
+                     return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+                 }"
+                .into(),
+            ),
+        });
+        let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("test ui white pipeline"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &ui_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ui_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_OVERLAY_TARGET_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let draw_left_half_white =
+            |encoder: &mut wgpu::CommandEncoder, overlay_view: &wgpu::TextureView| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("test ui overlay pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: overlay_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&ui_pipeline);
+                pass.set_scissor_rect(0, 0, 8, 8);
+                pass.draw(0..3, 0..1);
+            };
+
+        // 1) scRGB linear (`Rgba16Float`): UI white stays 1.0 (0x3c00); game white lifts to 1.5 (0x3e00).
+        let scrgb_out = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let scrgb_pitch = (16 * 8u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let scrgb_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(scrgb_pitch) * 8,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let overlay_view = chain.encode_hdr_scene(&mut encoder, (16, 8), vp, cfg);
+        draw_left_half_white(&mut encoder, &overlay_view);
+        chain.composite_hdr_overlay(
+            &mut encoder,
+            &scrgb_out.create_view(&Default::default()),
+            PostOutputEncoding::HdrScRgbLinear,
+        );
+        encoder.copy_texture_to_buffer(
+            scrgb_out.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &scrgb_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(scrgb_pitch),
+                    rows_per_image: Some(8),
+                },
+            },
+            scrgb_out.size(),
+        );
+        let submission = queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        scrgb_buf
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+        let timeout = Duration::from_secs(10);
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(timeout),
+            })
+            .unwrap();
+        rx.recv_timeout(timeout).unwrap().unwrap();
+        {
+            let data = scrgb_buf.slice(..).get_mapped_range().unwrap();
+            let ui_off = 4 * scrgb_pitch as usize + 2 * 8;
+            let game_off = 4 * scrgb_pitch as usize + 12 * 8;
+            let ui_r = u16::from_le_bytes([data[ui_off], data[ui_off + 1]]);
+            let game_r = u16::from_le_bytes([data[game_off], data[game_off + 1]]);
+            assert_eq!(
+                ui_r, 0x3c00,
+                "scRGB UI white must stay anchored at SDR 1.0 (0x3c00), got {ui_r:#06x}"
+            );
+            assert_eq!(
+                game_r, 0x3e00,
+                "scRGB HDR game white must lift to 1.5 (0x3e00), got {game_r:#06x}"
+            );
+        }
+
+        // 2) BT.2100 PQ (`Rgb10a2Unorm`): UI white encodes 203 nits (~0.58 PQ = ~594/1023),
+        // NOT 10,000 nits (1023/1023); HDR game white encodes ~304.5 nits (~635/1023).
+        chain.set_surface_format(wgpu::TextureFormat::Rgb10a2Unorm);
+        let pq_out = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgb10a2Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let pq_pitch = (16 * 4u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let pq_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(pq_pitch) * 8,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let overlay_view = chain.encode_hdr_scene(&mut encoder, (16, 8), vp, cfg);
+        draw_left_half_white(&mut encoder, &overlay_view);
+        chain.composite_hdr_overlay(
+            &mut encoder,
+            &pq_out.create_view(&Default::default()),
+            PostOutputEncoding::HdrBt2100Pq,
+        );
+        encoder.copy_texture_to_buffer(
+            pq_out.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pq_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pq_pitch),
+                    rows_per_image: Some(8),
+                },
+            },
+            pq_out.size(),
+        );
+        let submission = queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        pq_buf
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(timeout),
+            })
+            .unwrap();
+        rx.recv_timeout(timeout).unwrap().unwrap();
+        let data = pq_buf.slice(..).get_mapped_range().unwrap();
+        let read_r10 = |x: usize| -> u32 {
+            let off = 4 * pq_pitch as usize + x * 4;
+            let word = u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+            word & 0x3ff
+        };
+        let ui_pq = read_r10(2);
+        let game_pq = read_r10(12);
+        assert!(
+            (580..=610).contains(&ui_pq),
+            "BT.2100 PQ UI white must map to ~203 nits (~594/1023), not 10,000 nits (1023); got {ui_pq}"
+        );
+        assert!(
+            game_pq > ui_pq && game_pq < 700,
+            "BT.2100 PQ HDR game white (304.5 nits) must exceed UI white ({ui_pq}) without clipping; got {game_pq}"
+        );
+    }
+}
