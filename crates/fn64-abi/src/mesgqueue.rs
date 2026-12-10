@@ -75,7 +75,7 @@ pub unsafe extern "C" fn osSendMesg_recomp(rdram: *mut u8, ctx: *mut RecompConte
         }
     }
 
-    let sent = match suspend_active_coroutine(Yield::BlockOnSend {
+    let sent = match suspend_active_coroutine_clean_prefix(Yield::BlockOnSend {
         mq_addr,
         msg,
         may_block,
@@ -94,6 +94,10 @@ pub unsafe extern "C" fn osSendMesg_recomp(rdram: *mut u8, ctx: *mut RecompConte
     // from the libultra manual + rung evidence" for provenance).
     // Symmetric with the recv below -- previously never written, same stale-$v0 bug.
     ctx.r2 = if sent { 0 } else { -1i64 as u64 };
+    #[cfg(feature = "recomp-rs")]
+    crate::recompiled::clean_handoff::declare_audited_host_call_writes(
+        crate::recompiled::clean_handoff::HostWriteBound::Unchanged,
+    );
 }
 
 /// `OS_MESG_NOBLOCK`/`OS_MESG_BLOCK`, per the public libultra manual.
@@ -138,7 +142,10 @@ pub unsafe extern "C" fn osRecvMesg_recomp(rdram: *mut u8, ctx: *mut RecompConte
     let msg_out_addr = RdramAddr::from_gpr(ctx.r5);
     let may_block = ctx.r6 == OS_MESG_BLOCK;
 
-    let delivered = match suspend_active_coroutine(Yield::BlockOnRecv { mq_addr, may_block }) {
+    let delivered = match suspend_active_coroutine_clean_prefix(Yield::BlockOnRecv {
+        mq_addr,
+        may_block,
+    }) {
         Resume::Delivered(msg) => Some(msg),
         Resume::WouldBlock => None,
         other => panic!(
@@ -147,6 +154,8 @@ pub unsafe extern "C" fn osRecvMesg_recomp(rdram: *mut u8, ctx: *mut RecompConte
         ),
     };
 
+    #[cfg(feature = "recomp-rs")]
+    let mut write_bound = crate::recompiled::clean_handoff::HostWriteBound::Unchanged;
     if let Some(msg) = delivered {
         if !msg_out_is_null {
             let o = msg_out_addr.offset() as usize;
@@ -155,6 +164,17 @@ pub unsafe extern "C" fn osRecvMesg_recomp(rdram: *mut u8, ctx: *mut RecompConte
             // wave made (a prior wave's big-endian assumption was wrong).
             unsafe {
                 std::ptr::copy_nonoverlapping((msg as i32).to_ne_bytes().as_ptr(), rdram.add(o), 4);
+            }
+            #[cfg(feature = "recomp-rs")]
+            {
+                let start = msg_out_addr.offset();
+                write_bound = match start.is_multiple_of(4).then(|| start.checked_add(4)).flatten()
+                {
+                    Some(end) => {
+                        crate::recompiled::clean_handoff::HostWriteBound::ExactRange(start, end)
+                    }
+                    None => crate::recompiled::clean_handoff::HostWriteBound::Unknown,
+                };
             }
         }
     }
@@ -171,6 +191,8 @@ pub unsafe extern "C" fn osRecvMesg_recomp(rdram: *mut u8, ctx: *mut RecompConte
     // advances (examples/oot-boot: sim_time stuck at 0, run_one_step always
     // returns true). Written last, after all field reads.
     ctx.r2 = if delivered.is_some() { 0 } else { -1i64 as u64 };
+    #[cfg(feature = "recomp-rs")]
+    crate::recompiled::clean_handoff::declare_audited_host_call_writes(write_bound);
 }
 
 /// `osSetEventMesg(OSEvent event, OSMesgQueue *mq, OSMesg msg)`.

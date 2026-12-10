@@ -62,6 +62,32 @@ pub fn read_guest_physical(physical_start: u32, len: u32) -> Option<Vec<u8>> {
 ///
 /// [`WriterChannel::HostAbi`]: fn64_cpu_runtime::WriterChannel::HostAbi
 pub fn write_guest_physical(physical_start: u32, bytes: &[u8]) -> bool {
+    // Public callers are outside the audited post-yield executor queue-mirror
+    // seam, so invalidate `POST_YIELD_EXECUTOR_CLEAN` and run the full commit.
+    super::clean_handoff::set_post_yield_executor_clean(false);
+    write_guest_physical_inner(physical_start, bytes, false)
+}
+
+/// Crate-internal entry point wired exclusively to
+/// `Executor::set_queue_mirror_publisher`.
+///
+/// Unlike public [`write_guest_physical`], this publisher runs inside the
+/// closed post-yield executor step immediately after a canonical coroutine
+/// yield checkpoint proved watched RDRAM clean, so it may diff only the exact
+/// mirrored span `[physical_start, physical_end)` while
+/// `POST_YIELD_EXECUTOR_CLEAN` is armed.
+pub(crate) fn write_guest_physical_from_executor_queue_mirror(
+    physical_start: u32,
+    bytes: &[u8],
+) -> bool {
+    write_guest_physical_inner(physical_start, bytes, true)
+}
+
+fn write_guest_physical_inner(
+    physical_start: u32,
+    bytes: &[u8],
+    allow_post_yield_span_only: bool,
+) -> bool {
     let len = match u32::try_from(bytes.len()) {
         Ok(len) => len,
         Err(_) => return false,
@@ -81,6 +107,7 @@ pub fn write_guest_physical(physical_start: u32, bytes: &[u8]) -> bool {
     }
 
     let live = with_host(|host| host.canonical_recompiled_program.clone());
+    super::clean_handoff::clear_host_tx_hints();
 
     // SAFETY: as in `read_guest_physical`; bounds checked above, and the
     // borrow does not outlive this call.
@@ -98,6 +125,8 @@ pub fn write_guest_physical(physical_start: u32, bytes: &[u8]) -> bool {
         return true;
     };
 
+    let post_yield_clean =
+        allow_post_yield_span_only && super::clean_handoff::is_post_yield_executor_clean();
     let transaction = match live.mutation_state.as_ref() {
         Some(state) => {
             let transaction_id = state.borrow_mut().begin_child_transaction();
@@ -114,15 +143,34 @@ pub fn write_guest_physical(physical_start: u32, bytes: &[u8]) -> bool {
     // rebuilding the whole watched region a byte at a time. See
     // `commit_with_optional_view`.
     //
+    // When called from `Executor::mirror_queue_to_rdram` immediately after a
+    // canonical coroutine yield boundary just proved watched RDRAM clean, only
+    // `[physical_start, physical_end)` was written since. Diff that exact span
+    // instead of rescanning all promoted hot pages; debug builds cross-check
+    // against a barrier-free full scan.
+    //
     // SAFETY: as for `storage` above -- `rdram` is non-null and `rdram_len` is
     // the registered length of that one allocation, both checked at the top of
     // this function, and the guard does not outlive this call.
     let rdram_guard = unsafe { crate::rdram_view::ProcessRdram::new(rdram, rdram_len) };
     let view = rdram_guard.view();
-    transaction.commit_with_optional_view(
-        |physical| unsafe { storage.read_u8(RdramAddr::from_offset(physical)) },
-        Some(&view),
-    );
+    if post_yield_clean {
+        let reused_changed = live.mutation_state.as_ref().and_then(|state| {
+            state
+                .borrow()
+                .changed_ranges_in_spans(&view, &[(physical_start, physical_end)])
+        });
+        transaction.commit_with_reused_changed(
+            |physical| unsafe { storage.read_u8(RdramAddr::from_offset(physical)) },
+            &view,
+            reused_changed,
+        );
+    } else {
+        transaction.commit_with_optional_view(
+            |physical| unsafe { storage.read_u8(RdramAddr::from_offset(physical)) },
+            Some(&view),
+        );
+    }
     true
 }
 
@@ -163,6 +211,8 @@ pub fn declare_guest_physical_write(physical_start: u32, len: u32) -> bool {
     let Some(live) = with_host(|host| host.canonical_recompiled_program.clone()) else {
         return true;
     };
+    super::clean_handoff::set_post_yield_executor_clean(false);
+    super::clean_handoff::clear_host_tx_hints();
     let transaction = match live.mutation_state.as_ref() {
         Some(state) => {
             let transaction_id = state.borrow_mut().begin_child_transaction();

@@ -935,11 +935,14 @@ pub(super) fn invoke_catalog_block_host(
     mem: &mut Rdram<'_>,
 ) {
     live.publish_opaque_host(target, resume);
-    let transaction = live.begin_host_abi_transaction(target, resume, mem);
+    let (transaction, verified_clean) = live.begin_host_abi_transaction(target, resume, mem);
+    let has_transaction = transaction.is_some();
+    let host_clean_guard = clean_handoff::arm_for_host_call(verified_clean);
     let invocation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         invoke_observed_block_host(target, resume, host, ctx, mem);
     }));
     if let Err(payload) = invocation {
+        drop(host_clean_guard);
         if let Some(transaction) = transaction {
             live.mutation_state
                 .as_ref()
@@ -953,6 +956,15 @@ pub(super) fn invoke_catalog_block_host(
         std::panic::resume_unwind(payload);
     }
     live.finish_host_abi_transaction(transaction, mem);
+    drop(host_clean_guard);
+    if has_transaction {
+        // `finish_host_abi_transaction` unconditionally flushed and updated
+        // `expected` against live RDRAM (either via a full/barrier scan or via
+        // an audited bound rooted in a prior verified-clean boundary); only
+        // read-only transfer resolution runs before the next loop iteration's
+        // `reconcile_before_dispatch`.
+        clean_handoff::arm_proven_clean_for_next_reconcile();
+    }
 }
 
 /// Copy successfully entered emitted whole-function destinations in exact

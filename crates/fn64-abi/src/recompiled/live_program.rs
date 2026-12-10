@@ -1,5 +1,168 @@
 use super::*;
 
+/// Scoped, fail-closed clean-boundary handoff tokens for `recomp-rs`.
+///
+/// Every token defaults to `false` / [`HostWriteBound::Unknown`] (fail-closed:
+/// full barrier scan) and is armed ONLY by a boundary that has just proven
+/// every watched byte equals the sealed baseline (`expected`), immediately
+/// before a closed, audited sequence with zero arbitrary guest or host writes.
+///
+/// Every skip still asserts `!poisoned`, `sealed`, and `pending == 0`, and in
+/// `#[cfg(debug_assertions)]` cross-checks against a barrier-free full scan so
+/// any future write introduced into a supposed zero-write gap fails loudly in
+/// tests without consuming barrier windows or altering hot-page promotion.
+pub(crate) mod clean_handoff {
+    use std::cell::Cell;
+
+    /// What an explicitly audited Rust ABI shim guarantees about its RDRAM
+    /// writes since the immediately preceding clean boundary.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum HostWriteBound {
+        /// Default fail-closed state: any watched byte may have changed.
+        Unknown,
+        /// The audited shim wrote zero bytes to RDRAM.
+        Unchanged,
+        /// The audited shim wrote only within `[start, end)`.
+        ExactRange(u32, u32),
+    }
+
+    thread_local! {
+        /// Armed by `run_one_step` (when `commit_scheduler_running_thread_mirror`
+        /// returns `true`) or by `invoke_catalog_block_host` (after
+        /// `finish_host_abi_transaction` returns) immediately before entering
+        /// `reconcile_before_dispatch` or the post-pre-yield checkpoint in
+        /// `suspend_active_coroutine`.
+        static PROVEN_CLEAN_FOR_NEXT_RECONCILE: Cell<bool> = const { Cell::new(false) };
+
+        /// Armed immediately before `yielder.suspend` ONLY after a canonical
+        /// boundary proved watched RDRAM clean, and cleared unconditionally on
+        /// coroutine resume and on `run_one_step_with_thread_switch` exit.
+        static POST_YIELD_EXECUTOR_CLEAN: Cell<bool> = const { Cell::new(false) };
+
+        /// Active `HostCallCleanGuard` nesting depth. `HOST_TX_PREFIX_CLEAN`
+        /// may only be armed while `HOST_CALL_DEPTH > 0`, structurally
+        /// preventing non-host-call resumes (such as `HostInterruptAccepted`)
+        /// from arming host-shim write hints.
+        static HOST_CALL_DEPTH: Cell<u32> = const { Cell::new(0) };
+
+        /// Armed by `invoke_catalog_block_host` after `begin_host_abi_transaction`
+        /// (and on host-call resume from `mirror_guest_running_thread`),
+        /// cleared on any nested writer, suspend, poison, or host-call exit.
+        static HOST_TX_PREFIX_CLEAN: Cell<bool> = const { Cell::new(false) };
+
+        /// Explicit write bound declared by an audited Rust ABI shim immediately
+        /// before returning to `finish_host_abi_transaction`. Always reset to
+        /// `Unknown` before entering any host function and after consumption.
+        static HOST_CALL_WRITE_BOUND: Cell<HostWriteBound> = const { Cell::new(HostWriteBound::Unknown) };
+    }
+
+    /// Clear all clean-handoff state (called on poison, program install, etc.).
+    pub(crate) fn clear_all() {
+        PROVEN_CLEAN_FOR_NEXT_RECONCILE.with(|c| c.set(false));
+        POST_YIELD_EXECUTOR_CLEAN.with(|c| c.set(false));
+        HOST_CALL_DEPTH.with(|c| c.set(0));
+        HOST_TX_PREFIX_CLEAN.with(|c| c.set(false));
+        HOST_CALL_WRITE_BOUND.with(|c| c.set(HostWriteBound::Unknown));
+    }
+
+    /// Clear host-transaction prefix/bound state (called on any nested writer
+    /// or non-audited suspend so an audited shim cannot span an unaudited write).
+    pub(crate) fn clear_host_tx_hints() {
+        HOST_TX_PREFIX_CLEAN.with(|c| c.set(false));
+        HOST_CALL_WRITE_BOUND.with(|c| c.set(HostWriteBound::Unknown));
+    }
+
+    /// RAII guard for one `run_one_step` coroutine resume: arms
+    /// `PROVEN_CLEAN_FOR_NEXT_RECONCILE` iff `mirrored_clean`, and always
+    /// clears both step-scoped flags on return or unwind.
+    pub(crate) struct StepCleanGuard;
+
+    impl Drop for StepCleanGuard {
+        fn drop(&mut self) {
+            PROVEN_CLEAN_FOR_NEXT_RECONCILE.with(|c| c.set(false));
+            POST_YIELD_EXECUTOR_CLEAN.with(|c| c.set(false));
+        }
+    }
+
+    pub(crate) fn arm_for_step(mirrored_clean: bool) -> StepCleanGuard {
+        PROVEN_CLEAN_FOR_NEXT_RECONCILE.with(|c| c.set(mirrored_clean));
+        POST_YIELD_EXECUTOR_CLEAN.with(|c| c.set(false));
+        StepCleanGuard
+    }
+
+    /// RAII guard for one `invoke_catalog_block_host` invocation: tracks host
+    /// call scope, arms `HOST_TX_PREFIX_CLEAN` iff `started_clean`, resets
+    /// `HOST_CALL_WRITE_BOUND` to `Unknown`, and clears both on exit or unwind.
+    pub(crate) struct HostCallCleanGuard;
+
+    impl Drop for HostCallCleanGuard {
+        fn drop(&mut self) {
+            HOST_CALL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            clear_host_tx_hints();
+        }
+    }
+
+    pub(crate) fn arm_for_host_call(started_clean: bool) -> HostCallCleanGuard {
+        PROVEN_CLEAN_FOR_NEXT_RECONCILE.with(|c| c.set(false));
+        HOST_CALL_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        HOST_TX_PREFIX_CLEAN.with(|c| c.set(started_clean));
+        HOST_CALL_WRITE_BOUND.with(|c| c.set(HostWriteBound::Unknown));
+        HostCallCleanGuard
+    }
+
+    pub(crate) fn in_host_call() -> bool {
+        HOST_CALL_DEPTH.with(|d| d.get() > 0)
+    }
+
+    pub(crate) fn arm_proven_clean_for_next_reconcile() {
+        PROVEN_CLEAN_FOR_NEXT_RECONCILE.with(|c| c.set(true));
+    }
+
+    pub(crate) fn clear_proven_clean_for_next_reconcile() {
+        PROVEN_CLEAN_FOR_NEXT_RECONCILE.with(|c| c.set(false));
+        if !in_host_call() {
+            clear_host_tx_hints();
+        }
+    }
+
+    pub(crate) fn take_proven_clean_for_next_reconcile() -> bool {
+        PROVEN_CLEAN_FOR_NEXT_RECONCILE.with(|c| c.replace(false))
+    }
+
+    pub(crate) fn set_post_yield_executor_clean(clean: bool) {
+        POST_YIELD_EXECUTOR_CLEAN.with(|c| c.set(clean));
+    }
+
+    pub(crate) fn is_post_yield_executor_clean() -> bool {
+        POST_YIELD_EXECUTOR_CLEAN.with(Cell::get)
+    }
+
+    pub(crate) fn take_host_tx_prefix_clean() -> bool {
+        HOST_TX_PREFIX_CLEAN.with(|c| c.replace(false))
+    }
+
+    pub(crate) fn set_host_tx_prefix_clean(clean: bool) {
+        HOST_CALL_WRITE_BOUND.with(|c| c.set(HostWriteBound::Unknown));
+        HOST_TX_PREFIX_CLEAN.with(|c| c.set(clean && in_host_call()));
+    }
+
+    /// Declare the exact RDRAM write bound for an audited Rust ABI shim.
+    /// Honored ONLY if `HOST_TX_PREFIX_CLEAN` is currently true (proving no
+    /// unaudited write occurred between the last clean boundary and this call).
+    pub(crate) fn declare_audited_host_call_writes(bound: HostWriteBound) {
+        let prefix_clean = HOST_TX_PREFIX_CLEAN.with(|c| c.replace(false));
+        if prefix_clean {
+            HOST_CALL_WRITE_BOUND.with(|c| c.set(bound));
+        } else {
+            HOST_CALL_WRITE_BOUND.with(|c| c.set(HostWriteBound::Unknown));
+        }
+    }
+
+    pub(crate) fn take_host_call_write_bound() -> HostWriteBound {
+        HOST_CALL_WRITE_BOUND.with(|c| c.replace(HostWriteBound::Unknown))
+    }
+}
+
 /// Whether the continuous executable-memory snapshot runs at every dispatch.
 ///
 /// The snapshot re-reads and re-compares the whole watched region -- 1 MiB on
@@ -190,6 +353,7 @@ impl CanonicalExecutableMutationStateV1 {
         // A poisoned state is one whose baseline can no longer be trusted, and
         // the barrier's whole claim is relative to that baseline. Drop the
         // recorded pages so every later boundary scans.
+        clean_handoff::clear_all();
         crate::write_barrier::guard::invalidate();
     }
 
@@ -469,34 +633,74 @@ impl CanonicalExecutableMutationStateV1 {
         if !self.sealed {
             return false;
         }
-        // The barrier answers the same question by reading only the pages the
-        // MMU reported written, and falls through to the full scan whenever it
-        // cannot -- `take_dirty_spans` returns `None` for "scan". See
+        // The barrier answers the same question by reading only the watched
+        // sub-ranges of pages the MMU reported written (or promoted hot), and
+        // falls through to the full scan whenever it cannot -- `with_dirty_spans`
+        // passes `None` for "scan". See
         // `WatchedExecutableBytesV1::matches_storage_within` for why the
         // restricted comparison decides the same predicate.
-        if let Some(spans) = self.barrier_spans() {
-            return self.watched.iter().all(|range| {
-                let clipped = crate::write_barrier::guard::clip(
-                    &spans,
-                    range.physical_start,
-                    range.physical_end,
-                );
-                range.matches_storage_within(view, &clipped)
-            });
-        }
-        self.watched.iter().all(|range| range.matches_storage(view))
+        crate::write_barrier::guard::with_dirty_spans(|spans| match spans {
+            Some(spans) => self
+                .watched
+                .iter()
+                .all(|range| range.matches_storage_within(view, spans)),
+            None => self.watched.iter().all(|range| range.matches_storage(view)),
+        })
     }
 
-    /// The barrier's dirty spans for this boundary, normalized, or `None`.
+    /// Pure, barrier-free full-scan equality check for debug cross-checks.
     ///
-    /// `None` means "the barrier cannot answer" and every caller responds by
-    /// running the full scan. That is the only failure mode the barrier has:
-    /// it never returns a span list that omits a page it saw written.
-    fn barrier_spans(&self) -> Option<Vec<(u32, u32)>> {
-        let spans =
-            crate::write_barrier::guard::dirty_spans().map(crate::write_barrier::guard::normalize);
-        crate::write_barrier::guard::stats::note(spans.as_ref());
-        spans
+    /// Unlike [`Self::matches_view`], this never reads or consumes the write
+    /// barrier or advances hot-page promotion counters, so debug assertions
+    /// never perturb the barrier lifecycle relative to release builds.
+    #[cfg(debug_assertions)]
+    pub(super) fn full_scan_matches_view(&self, view: &fn64_runtime::RdramView<'_>) -> bool {
+        self.sealed && self.watched.iter().all(|range| range.matches_storage(view))
+    }
+
+    /// Pure, barrier-free full-scan changed-range check for debug cross-checks.
+    ///
+    /// Unlike [`Self::changed_ranges_from_view`], this never consumes the
+    /// barrier's current recording window, so it stays valid even immediately
+    /// after an earlier `changed_ranges_from_view` already drained the window.
+    #[cfg(debug_assertions)]
+    pub(super) fn full_scan_changed_ranges(
+        &self,
+        view: &fn64_runtime::RdramView<'_>,
+    ) -> Option<Vec<(u32, u32)>> {
+        if !self.sealed {
+            return None;
+        }
+        let mut changed = Vec::new();
+        for range in &self.watched {
+            if !range.changed_ranges_into(view, &mut changed) {
+                return None;
+            }
+        }
+        Some(changed)
+    }
+
+    /// The changed ranges within an explicit ascending, disjoint span list
+    /// `spans`, without consulting or consuming the write barrier.
+    ///
+    /// Used ONLY when the caller has just proven every watched byte equals the
+    /// sealed baseline and then wrote exclusively inside `spans` with zero
+    /// intervening guest/host code. Returns `None` when unsealed or unmapped.
+    pub(super) fn changed_ranges_in_spans(
+        &self,
+        view: &fn64_runtime::RdramView<'_>,
+        spans: &[(u32, u32)],
+    ) -> Option<Vec<(u32, u32)>> {
+        if !self.sealed {
+            return None;
+        }
+        let mut changed = Vec::new();
+        for range in &self.watched {
+            if !range.changed_ranges_within(view, spans, &mut changed) {
+                return None;
+            }
+        }
+        Some(changed)
     }
 
     /// The changed ranges, decided against live storage without a snapshot.
@@ -524,32 +728,32 @@ impl CanonicalExecutableMutationStateV1 {
         if !self.sealed {
             return None;
         }
-        // As `matches_view`: read only the barrier's pages when it can answer,
-        // and the whole region when it cannot. `changed_ranges_within` names
-        // the same bytes over those pages that the full scan names over the
-        // region, which `barrier_restricted_changed_ranges_match_the_full_scan`
-        // asserts over randomized contents.
-        if let Some(spans) = self.barrier_spans() {
+        // As `matches_view`: read only the barrier's watched sub-ranges when it
+        // can answer, and the whole region when it cannot.
+        // `changed_ranges_within` names the same bytes over those spans that
+        // the full scan names over the region, which
+        // `barrier_restricted_changed_ranges_match_the_full_scan` asserts over
+        // randomized contents.
+        crate::write_barrier::guard::with_dirty_spans(|spans| {
             let mut changed = Vec::new();
-            for range in &self.watched {
-                let clipped = crate::write_barrier::guard::clip(
-                    &spans,
-                    range.physical_start,
-                    range.physical_end,
-                );
-                if !range.changed_ranges_within(view, &clipped, &mut changed) {
-                    return None;
+            match spans {
+                Some(spans) => {
+                    for range in &self.watched {
+                        if !range.changed_ranges_within(view, spans, &mut changed) {
+                            return None;
+                        }
+                    }
+                }
+                None => {
+                    for range in &self.watched {
+                        if !range.changed_ranges_into(view, &mut changed) {
+                            return None;
+                        }
+                    }
                 }
             }
-            return Some(changed);
-        }
-        let mut changed = Vec::new();
-        for range in &self.watched {
-            if !range.changed_ranges_into(view, &mut changed) {
-                return None;
-            }
-        }
-        Some(changed)
+            Some(changed)
+        })
     }
 
     pub(super) fn read_snapshot(
@@ -2300,6 +2504,7 @@ impl CanonicalLiveBlockProgramV1 {
     }
 
     pub(super) fn reconcile_before_dispatch(&self, mem: &Rdram<'_>) {
+        let proven_clean = clean_handoff::take_proven_clean_for_next_reconcile();
         let Some(state) = &self.mutation_state else {
             return;
         };
@@ -2320,6 +2525,28 @@ impl CanonicalLiveBlockProgramV1 {
         // skippable in a lane meant to be played. See
         // `continuous_snapshot_enabled`.
         if !continuous_snapshot_enabled() {
+            return;
+        }
+        if proven_clean {
+            let state_ref = state.borrow();
+            state_ref.assert_not_poisoned();
+            assert!(
+                state_ref.sealed,
+                "canonical executable mutation state is not sealed"
+            );
+            let pending = PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|writes| writes.borrow().len());
+            assert_eq!(
+                pending, 0,
+                "canonical executable dispatch attempted with {pending} attributed write(s) not yet invalidated"
+            );
+            #[cfg(debug_assertions)]
+            {
+                let view = fn64_runtime::RdramView::from_storage(mem.as_slice());
+                debug_assert!(
+                    state_ref.full_scan_matches_view(&view),
+                    "clean-handoff reconcile disagreed with live RDRAM"
+                );
+            }
             return;
         }
         let view = fn64_runtime::RdramView::from_storage(mem.as_slice());
@@ -2371,7 +2598,7 @@ impl CanonicalLiveBlockProgramV1 {
     ///    dropped. It is a pure detector. That proof stands; it just did not
     ///    imply a benefit (perf-method rules 23 and 24).
     /// 2. **The comparison has a SECOND CONSUMER.** `matches_view` reaches
-    ///    `barrier_spans()` -> `dirty_spans()`, which is *consuming*: it
+    ///    `write_barrier::guard::with_dirty_spans`, which is *consuming*: it
     ///    disarms and takes the pending dirty set, which is what leaves
     ///    `dirty_len == 0` so that `arm()` can skip re-issuing `mprotect`.
     ///    Gating the comparison stops that drain. The effect is real in the
@@ -2394,14 +2621,13 @@ impl CanonicalLiveBlockProgramV1 {
             return;
         };
         state.borrow_mut().seal_with(&mut read_physical_byte);
-        // Census the outcome BEFORE the gate can skip it, so the redundancy
-        // question ("does this site ever catch anything?") is answerable in the
-        // very lane that would remove it. Costs nothing unless armed.
+        // Census the outcome using the single `reconcile_matched_before_dispatch`
+        // call rather than reading the consuming write barrier twice.
+        let matched = state.borrow().reconcile_matched_before_dispatch(view);
         if mirror_reconcile_census::enabled() {
-            let clean = state.borrow().matches_view(view);
-            mirror_reconcile_census::note(clean);
+            mirror_reconcile_census::note(matched);
         }
-        if state.borrow().reconcile_matched_before_dispatch(view) {
+        if matched {
             self.arm_barrier_over_clean_region();
             return;
         }
@@ -2415,14 +2641,18 @@ impl CanonicalLiveBlockProgramV1 {
         self.arm_barrier_over_clean_region();
     }
 
+    /// Start a host-ABI mutation transaction. Returns `(token, verified_clean)`,
+    /// where `verified_clean` is `true` only when `reconcile_before_dispatch`
+    /// actually verified `live == expected` (i.e. `continuous_snapshot_enabled`
+    /// is on).
     pub(super) fn begin_host_abi_transaction(
         &self,
         target: GuestPc,
         resume: ExecutionKey,
         mem: &Rdram<'_>,
-    ) -> Option<HostMutationTransactionTokenV1> {
+    ) -> (Option<HostMutationTransactionTokenV1>, bool) {
         let Some(state) = &self.mutation_state else {
-            return None;
+            return (None, false);
         };
         let thread = crate::current_thread_id("catalog host mutation transaction");
         if let Some(outer) = state.borrow().active_host_transaction(thread) {
@@ -2434,11 +2664,10 @@ impl CanonicalLiveBlockProgramV1 {
             pending, 0,
             "catalog host transaction began with {pending} uncommitted child writer event(s)"
         );
-        Some(
-            state
-                .borrow_mut()
-                .begin_host_transaction(thread, target, resume),
-        )
+        let token = state
+            .borrow_mut()
+            .begin_host_transaction(thread, target, resume);
+        (Some(token), continuous_snapshot_enabled())
     }
 
     /// Flush the host-ABI transaction, plus the RDRAM view when the caller
@@ -2461,6 +2690,7 @@ impl CanonicalLiveBlockProgramV1 {
         token: HostMutationTransactionTokenV1,
         mut read_physical_byte: impl FnMut(u32) -> u8,
         view: Option<&fn64_runtime::RdramView<'_>>,
+        write_bound: clean_handoff::HostWriteBound,
     ) {
         let state = self
             .mutation_state
@@ -2477,14 +2707,26 @@ impl CanonicalLiveBlockProgramV1 {
         // copying fallback below is the unmapped-byte case, where the callee
         // must run its own path so the owed panic is raised by the code that
         // owes it.
-        let (changed, reusable_changed) =
-            match view.and_then(|view| state.borrow().changed_ranges_from_view(view)) {
-                Some(changed) => (changed.clone(), Some(changed)),
-                None => {
-                    let snapshot = state.borrow().read_snapshot(&mut read_physical_byte);
-                    (state.borrow().current_changed_ranges(&snapshot), None)
+        let view_changed = view.and_then(|view| {
+            let state_ref = state.borrow();
+            match write_bound {
+                clean_handoff::HostWriteBound::Unchanged if state_ref.sealed => Some(Vec::new()),
+                clean_handoff::HostWriteBound::ExactRange(start, end) if start < end => {
+                    state_ref.changed_ranges_in_spans(view, &[(start, end)])
                 }
-            };
+                clean_handoff::HostWriteBound::ExactRange(_, _) if state_ref.sealed => {
+                    Some(Vec::new())
+                }
+                _ => state_ref.changed_ranges_from_view(view),
+            }
+        });
+        let (changed, reusable_changed) = match view_changed {
+            Some(changed) => (changed.clone(), Some(changed)),
+            None => {
+                let snapshot = state.borrow().read_snapshot(&mut read_physical_byte);
+                (state.borrow().current_changed_ranges(&snapshot), None)
+            }
+        };
         let first_new_entry = state.borrow().entries.len();
         for (physical_start, physical_end) in changed {
             fn64_cpu_runtime::notify_host_abi_write(physical_start, physical_end - physical_start);
@@ -2529,7 +2771,12 @@ impl CanonicalLiveBlockProgramV1 {
             .record_host_abi_boundary(token, first_new_entry);
     }
 
-    fn flush_host_abi_transaction(&self, token: HostMutationTransactionTokenV1, mem: &Rdram<'_>) {
+    fn flush_host_abi_transaction_with_bound(
+        &self,
+        token: HostMutationTransactionTokenV1,
+        mem: &Rdram<'_>,
+        write_bound: clean_handoff::HostWriteBound,
+    ) {
         // `mem` is right here, exactly as in
         // `invalidate_pending_physical_writes` below.
         let view = fn64_runtime::RdramView::from_storage(mem.as_slice());
@@ -2537,6 +2784,15 @@ impl CanonicalLiveBlockProgramV1 {
             token,
             |physical| mem.load_bu(0xffff_ffff_8000_0000 | u64::from(physical)),
             Some(&view),
+            write_bound,
+        );
+    }
+
+    fn flush_host_abi_transaction(&self, token: HostMutationTransactionTokenV1, mem: &Rdram<'_>) {
+        self.flush_host_abi_transaction_with_bound(
+            token,
+            mem,
+            clean_handoff::HostWriteBound::Unknown,
         );
     }
 
@@ -2545,10 +2801,11 @@ impl CanonicalLiveBlockProgramV1 {
         token: Option<HostMutationTransactionTokenV1>,
         mem: &Rdram<'_>,
     ) {
+        let write_bound = clean_handoff::take_host_call_write_bound();
         let Some(token) = token else {
             return;
         };
-        self.flush_host_abi_transaction(token, mem);
+        self.flush_host_abi_transaction_with_bound(token, mem, write_bound);
         self.mutation_state
             .as_ref()
             .expect("host transaction lost canonical mutation state")
@@ -2564,13 +2821,14 @@ impl CanonicalLiveBlockProgramV1 {
         thread: ThreadId,
         read_physical_byte: impl FnMut(u32) -> u8,
         view: Option<&fn64_runtime::RdramView<'_>>,
+        write_bound: clean_handoff::HostWriteBound,
     ) {
         let token = self
             .mutation_state
             .as_ref()
             .and_then(|state| state.borrow().active_host_transaction(thread));
         if let Some(token) = token {
-            self.flush_host_abi_transaction_inner(token, read_physical_byte, view);
+            self.flush_host_abi_transaction_inner(token, read_physical_byte, view, write_bound);
         }
     }
 
@@ -2611,7 +2869,7 @@ impl CanonicalLiveBlockProgramV1 {
     /// site for that argument. Any other caller must take the scanning form:
     /// a stale list here means the baseline advances over bytes that were never
     /// compared.
-    fn invalidate_pending_physical_writes_reusing_changed(
+    pub(super) fn invalidate_pending_physical_writes_reusing_changed(
         &self,
         view: &fn64_runtime::RdramView<'_>,
         read_physical_byte: impl FnMut(u32) -> u8,
@@ -2736,29 +2994,38 @@ impl CanonicalLiveBlockProgramV1 {
             // match fails and the full read, commit and baseline advance run
             // exactly as before. The snapshot stays the source of truth; only
             // the copy it would have produced is elided.
-            if writes.is_empty() && events.is_empty() {
-                if let Some(view) = view {
-                    // With a reused list, "nothing changed" is the list being
-                    // empty -- the caller's scan already answered exactly the
-                    // question `matches_view` asks, against the same view and
-                    // the same baseline.
-                    let unchanged = match &reused_changed {
-                        Some(changed) => {
-                            debug_assert!(
-                                state.borrow().sealed,
-                                "reused changed-range list on an unsealed mutation state"
-                            );
-                            debug_assert_eq!(
-                                state.borrow().changed_ranges_from_view(view).as_ref(),
-                                Some(changed),
-                                "reused changed-range list disagrees with a fresh scan: \
-                                 something wrote watched RDRAM between the caller's scan and here"
-                            );
-                            changed.is_empty()
-                        }
-                        None => state.borrow().matches_view(view),
-                    };
-                    if unchanged {
+            // Decide the changed set ONCE against live RDRAM without building
+            // the 1.44 MiB snapshot, and without consuming the mprotect write
+            // barrier twice (a second barrier read after a `matches_view` miss
+            // would see an already-reprotected empty window).
+            //
+            // `None` means unsealed or some watched byte lies outside storage,
+            // falling through to the copying path which raises the owed panic.
+            let changed = match (view, reused_changed) {
+                (Some(view), Some(changed)) => {
+                    debug_assert!(
+                        state.borrow().sealed,
+                        "reused changed-range list on an unsealed mutation state"
+                    );
+                    // Barrier-free full scan: calling `changed_ranges_from_view`
+                    // here would consume the barrier window that the caller
+                    // already drained and perturb hot-page counters in debug.
+                    #[cfg(debug_assertions)]
+                    debug_assert_eq!(
+                        state.borrow().full_scan_changed_ranges(view).as_ref(),
+                        Some(&changed),
+                        "reused changed-range list disagrees with a fresh full scan: \
+                         something wrote watched RDRAM between the caller's scan and here"
+                    );
+                    let _ = view;
+                    Some(changed)
+                }
+                (Some(view), None) => state.borrow().changed_ranges_from_view(view),
+                (None, _) => None,
+            };
+            if let (Some(view), Some(changed)) = (view, changed) {
+                if writes.is_empty() && events.is_empty() {
+                    if changed.is_empty() {
                         // Proven equal to the baseline with nothing to
                         // attribute, so `arm`'s precondition holds. Without
                         // this the barrier stays down from here to the next
@@ -2768,32 +3035,6 @@ impl CanonicalLiveBlockProgramV1 {
                         self.arm_barrier_over_clean_region();
                         return invalidated;
                     }
-                }
-            }
-            // Decide the changed set against live RDRAM, without building the
-            // 1.44 MiB snapshot.
-            //
-            // The snapshot's only two consumers on this path were
-            // `current_changed_ranges`, which merely COMPARES it against the
-            // baseline, and the baseline update, which only needs the bytes
-            // that actually differ. `changed_ranges_from_view` answers the
-            // first directly against storage -- the same comparison
-            // `matches_view` already makes, carried far enough to name the
-            // bytes -- and the commit forms below refresh only those bytes.
-            //
-            // `None` means some watched byte lies outside storage. That falls
-            // through to the copying path, whose `copy_logical_bytes` raises
-            // the panic an unmapped byte owes, naming the first such byte. The
-            // fast path commits to nothing in that case.
-            let changed = match (view, reused_changed) {
-                // Already scanned by the caller against this same view; the
-                // `debug_assert` above has re-derived and compared it.
-                (Some(_), Some(changed)) => Some(changed),
-                (Some(view), None) => state.borrow().changed_ranges_from_view(view),
-                (None, _) => None,
-            };
-            if let (Some(view), Some(changed)) = (view, changed) {
-                if writes.is_empty() && events.is_empty() {
                     state.borrow_mut().adopt_from_view(view, changed);
                 } else {
                     state

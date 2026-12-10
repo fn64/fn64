@@ -370,7 +370,9 @@ pub unsafe fn register_process_rdram(rdram: *mut u8, rdram_len: usize) {
         // transaction that commits before returning, which is the same path
         // every other attributed host write already takes.
         #[cfg(feature = "recomp-rs")]
-        exec.set_queue_mirror_publisher(crate::recompiled::write_guest_physical);
+        exec.set_queue_mirror_publisher(
+            crate::recompiled::write_guest_physical_from_executor_queue_mirror,
+        );
     });
 }
 
@@ -430,7 +432,7 @@ pub fn set_guest_running_thread_global(vram: u32) {
     });
 }
 
-fn mirror_guest_running_thread(thread_id: ThreadId) {
+fn mirror_guest_running_thread(thread_id: ThreadId) -> bool {
     let configured = with_host(|host| {
         let global = host.guest_running_thread_global?;
         let handle = host.thread_handle_vrams.get(&thread_id).copied()?;
@@ -438,7 +440,7 @@ fn mirror_guest_running_thread(thread_id: ThreadId) {
     });
     let Some((global, handle, rdram, rdram_len)) = configured else {
         // The synthetic bootstrap coroutine has no guest OSThread object.
-        return;
+        return false;
     };
     assert!(
         !rdram.is_null(),
@@ -453,10 +455,11 @@ fn mirror_guest_running_thread(thread_id: ThreadId) {
     if crate::recompiled::commit_scheduler_running_thread_mirror(
         crate::recompiled::SchedulerRunningThreadMirrorV1::new(thread_id, global, handle),
     ) {
-        return;
+        return true;
     }
     let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
     unsafe { storage.write_u32(global, handle) };
+    false
 }
 
 /// Copy the complete physical RDRAM device in logical guest-byte order.
@@ -661,17 +664,23 @@ pub fn run_one_step() -> bool {
                 // is a FULL watched-region journal reconcile (see
                 // `EXEC_MIRROR_NS`), not the four-byte store its name
                 // suggests, and it runs on every step.
-                match split.then(std::time::Instant::now) {
+                let mirrored_clean = match split.then(std::time::Instant::now) {
                     Some(at) => {
-                        mirror_guest_running_thread(id);
+                        let clean = mirror_guest_running_thread(id);
                         note_executor_split(
                             &EXEC_MIRROR_NS,
                             Some(&EXEC_MIRROR_CALLS),
                             at.elapsed().as_nanos() as u64,
                         );
+                        clean
                     }
                     None => mirror_guest_running_thread(id),
-                }
+                };
+                #[cfg(feature = "recomp-rs")]
+                let _step_clean_guard =
+                    crate::recompiled::clean_handoff::arm_for_step(mirrored_clean);
+                #[cfg(not(feature = "recomp-rs"))]
+                let _ = mirrored_clean;
                 with_rearmed_context(id, || {
                     exec.run_one_step_with_thread_switch(|switch| {
                         // Exact interleaving closed here: A suspends, the
@@ -907,6 +916,7 @@ pub fn prepare_process_exit() -> fn64_runtime::ProcessExitSummary {
     // needs the region genuinely writable, not merely observed.
     #[cfg(feature = "recomp-rs")]
     {
+        crate::recompiled::clean_handoff::clear_all();
         crate::write_barrier::guard::force_disarm();
         crate::write_barrier::guard::invalidate();
     }

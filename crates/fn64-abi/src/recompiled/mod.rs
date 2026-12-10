@@ -1151,7 +1151,12 @@ impl WatchedExecutableBytesV1 {
         }
     }
 
-    /// Widen dirty spans to whole storage words and merge the result.
+    /// Clip ascending, disjoint dirty spans to this watched range, widen their
+    /// body overlap to whole storage words, and merge touching/overlapping
+    /// results without heap allocation, invoking `visit(span_start, span_end)`
+    /// for each finalized span.
+    ///
+    /// Returns `false` if `visit` stops early; `true` when every span passed.
     ///
     /// Two separate jobs that must happen in this order.
     ///
@@ -1171,12 +1176,27 @@ impl WatchedExecutableBytesV1 {
     ///
     /// (Found by `barrier_restricted_changed_ranges_match_the_full_scan`, which
     /// is exactly the failure it exists to catch.)
-    fn word_align_spans(&self, spans: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    fn for_each_aligned_clipped_span(
+        &self,
+        spans: &[(u32, u32)],
+        mut visit: impl FnMut(u32, u32) -> bool,
+    ) -> bool {
         let len = self.expected.len();
         let head = Self::head_len(self.physical_start, len);
         let body = (len - head) & !3;
-        let mut out: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
-        for &(span_start, span_end) in spans {
+        let mut pending: Option<(u32, u32)> = None;
+        for &(raw_start, raw_end) in spans {
+            if raw_end <= self.physical_start {
+                continue;
+            }
+            if raw_start >= self.physical_end {
+                break;
+            }
+            let span_start = raw_start.max(self.physical_start);
+            let span_end = raw_end.min(self.physical_end);
+            if span_start >= span_end {
+                continue;
+            }
             let lo = (span_start - self.physical_start) as usize;
             let hi = (span_end - self.physical_start) as usize;
             // Widen only the part that lands in the word-reversed body; the
@@ -1194,12 +1214,25 @@ impl WatchedExecutableBytesV1 {
                 self.physical_start + wide_lo as u32,
                 self.physical_start + wide_hi as u32,
             );
-            match out.last_mut() {
-                Some((_, end)) if *end >= widened.0 => *end = (*end).max(widened.1),
-                _ => out.push(widened),
+            match pending {
+                Some((p_lo, p_hi)) if p_hi >= widened.0 => {
+                    pending = Some((p_lo, p_hi.max(widened.1)));
+                }
+                Some((p_lo, p_hi)) => {
+                    if !visit(p_lo, p_hi) {
+                        return false;
+                    }
+                    pending = Some(widened);
+                }
+                None => pending = Some(widened),
             }
         }
-        out
+        if let Some((p_lo, p_hi)) = pending {
+            if !visit(p_lo, p_hi) {
+                return false;
+            }
+        }
+        true
     }
 
     /// [`Self::matches_storage`], reading only the spans the barrier reported.
@@ -1239,7 +1272,7 @@ impl WatchedExecutableBytesV1 {
         let head = Self::head_len(self.physical_start, len);
         let body = (len - head) & !3;
         let base = fn64_runtime::RdramAddr::from_offset(self.physical_start);
-        for &(span_start, span_end) in self.word_align_spans(spans).iter() {
+        self.for_each_aligned_clipped_span(spans, |span_start, span_end| {
             debug_assert!(
                 self.physical_start <= span_start && span_end <= self.physical_end,
                 "dirty span is not clipped to this watched range"
@@ -1261,26 +1294,21 @@ impl WatchedExecutableBytesV1 {
             }
 
             // Body: the same `memcmp` against the pre-reversed mirror, over the
-            // span only. Already word-aligned by `word_align_spans`.
+            // span only. Already word-aligned by `for_each_aligned_clipped_span`.
             let word_lo = lo.max(head).min(head + body);
             let word_hi = hi.max(head).min(head + body);
             if word_lo >= word_hi {
-                continue;
+                return true;
             }
             let start = self.physical_start as usize + word_lo;
             match view.storage_slice(start, word_hi - word_lo) {
-                Some(live) => {
-                    if live != &self.expected_storage_order[word_lo..word_hi] {
-                        return false;
-                    }
-                }
+                Some(live) => live == &self.expected_storage_order[word_lo..word_hi],
                 // Unmapped: report a difference so the copying path runs and
                 // raises the panic an unmapped byte owes, exactly as the full
                 // scan does.
-                None => return false,
+                None => false,
             }
-        }
-        true
+        })
     }
 
     /// [`Self::changed_ranges_into`], reading only the spans the barrier
@@ -1331,7 +1359,7 @@ impl WatchedExecutableBytesV1 {
             out.push((physical, physical + 1));
         };
 
-        for &(span_start, span_end) in self.word_align_spans(spans).iter() {
+        self.for_each_aligned_clipped_span(spans, |span_start, span_end| {
             debug_assert!(
                 self.physical_start <= span_start && span_end <= self.physical_end,
                 "dirty span is not clipped to this watched range"
@@ -1352,8 +1380,8 @@ impl WatchedExecutableBytesV1 {
                 }
             }
 
-            // Already word-aligned and merged by `word_align_spans`, so each
-            // storage word belongs to exactly one span and is visited once.
+            // Already word-aligned and merged by `for_each_aligned_clipped_span`,
+            // so each storage word belongs to exactly one span and is visited once.
             let word_lo = lo.max(head).min(head + body);
             let word_hi = hi.max(head).min(head + body);
             if word_lo < word_hi {
@@ -1364,19 +1392,35 @@ impl WatchedExecutableBytesV1 {
                 };
                 let mirror = &self.expected_storage_order[word_lo..word_hi];
                 if live != mirror {
+                    // Skip equal 256-byte stretches via `memcmp` instead of
+                    // walking every 4-byte word of a 16 KiB+ hot page when only
+                    // a handful of bytes moved. Chunk boundaries cannot affect
+                    // the result: `push` coalesces across them.
+                    const CHUNK_WORDS: usize = 64;
                     let words = (word_hi - word_lo) / 4;
-                    for word in 0..words {
-                        let at = word * 4;
-                        if live[at..at + 4] == mirror[at..at + 4] {
+                    let mut word = 0;
+                    while word < words {
+                        let chunk = CHUNK_WORDS.min(words - word);
+                        let chunk_lo = word * 4;
+                        let chunk_hi = (word + chunk) * 4;
+                        if live[chunk_lo..chunk_hi] == mirror[chunk_lo..chunk_hi] {
+                            word += chunk;
                             continue;
                         }
-                        // Storage lane `k` of an aligned word is logical lane
-                        // `3 - k`, so walk the lanes in logical order.
-                        for lane in 0..4 {
-                            if live[at + 3 - lane] != mirror[at + 3 - lane] {
-                                push(out, word_lo + at + lane);
+                        for w in word..word + chunk {
+                            let at = w * 4;
+                            if live[at..at + 4] == mirror[at..at + 4] {
+                                continue;
+                            }
+                            // Storage lane `k` of an aligned word is logical lane
+                            // `3 - k`, so walk the lanes in logical order.
+                            for lane in 0..4 {
+                                if live[at + 3 - lane] != mirror[at + 3 - lane] {
+                                    push(out, word_lo + at + lane);
+                                }
                             }
                         }
+                        word += chunk;
                     }
                 }
             }
@@ -1393,8 +1437,8 @@ impl WatchedExecutableBytesV1 {
                     push(out, index);
                 }
             }
-        }
-        true
+            true
+        })
     }
 }
 
@@ -1962,6 +2006,8 @@ mod validation;
 // error under `-D warnings` ("glob import doesn't reexport anything with
 // visibility `pub`", then "unused import"), caught only once CI started
 // building the feature (5.3b).
+pub(crate) use host_memory::write_guest_physical_from_executor_queue_mirror;
+pub(crate) use live_program::clean_handoff;
 pub use execution::*;
 pub use host_memory::{declare_guest_physical_write, read_guest_physical, write_guest_physical};
 pub use receipts::*;

@@ -786,6 +786,11 @@ struct HotPageTracker {
     /// Promoted page indices, sorted and deduplicated, at most
     /// `MAX_HOT_PAGES` of them.
     hot_pages: Vec<u64>,
+    /// Exact watched physical sub-ranges intersecting `hot_pages`, ascending
+    /// and disjoint. Recomputed only when `hot_pages` changes (promotion or
+    /// reset), so the steady-state boundary fast path never rescans unwatched
+    /// bytes on mixed code/data pages or re-coalesces on every boundary.
+    hot_watched_spans: Vec<(u32, u32)>,
     /// Boundaries elapsed in the current counting window.
     window_boundaries: u32,
     /// Boundaries since the last promotion reset or re-arm.
@@ -849,9 +854,81 @@ impl HotPageTracker {
     fn reset(&mut self) {
         self.counts.clear();
         self.hot_pages.clear();
+        self.hot_watched_spans.clear();
         self.window_boundaries = 0;
         self.boundaries_since_rearm = 0;
     }
+
+    /// Recompute `hot_watched_spans` as the exact intersection of promoted hot
+    /// pages with the barrier's normalized watched ranges.
+    fn rebuild_hot_watched_spans(&mut self, page: usize, watched: &[(u32, u32)]) {
+        self.hot_watched_spans.clear();
+        if self.hot_pages.is_empty() || watched.is_empty() {
+            return;
+        }
+        let mut page_spans: Vec<(u32, u32)> = Vec::with_capacity(self.hot_pages.len());
+        coalesce_page_indices(&self.hot_pages, page, &mut page_spans);
+        intersect_sorted_spans(&page_spans, watched, &mut self.hot_watched_spans);
+    }
+}
+
+/// Coalesce sorted, deduplicated page indices into ascending, disjoint physical
+/// byte ranges `[lo, hi)`.
+fn coalesce_page_indices(indices: &[u64], page: usize, out: &mut Vec<(u32, u32)>) {
+    for &index in indices {
+        let lo = (index as usize * page) as u32;
+        let hi = lo + page as u32;
+        match out.last_mut() {
+            Some((_, end)) if *end == lo => *end = hi,
+            _ => out.push((lo, hi)),
+        }
+    }
+}
+
+/// Intersect two ascending, disjoint span lists in linear time (`O(a + b)`),
+/// appending ascending, disjoint intersections to `out`.
+fn intersect_sorted_spans(a: &[(u32, u32)], b: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (a_lo, a_hi) = a[i];
+        let (b_lo, b_hi) = b[j];
+        let lo = a_lo.max(b_lo);
+        let hi = a_hi.min(b_hi);
+        if lo < hi {
+            match out.last_mut() {
+                Some((_, end)) if *end >= lo => *end = (*end).max(hi),
+                _ => out.push((lo, hi)),
+            }
+        }
+        if a_hi < b_hi {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+}
+
+/// Normalize watched physical byte ranges into ascending, disjoint spans.
+fn normalize_watched_ranges(allocation_len: usize, watched: &[(u32, u32)]) -> Option<Vec<(u32, u32)>> {
+    if watched.is_empty() {
+        return None;
+    }
+    let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(watched.len());
+    for &(start, end) in watched {
+        if (end as usize) > allocation_len || start >= end {
+            return None;
+        }
+        ranges.push((start, end));
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        match merged.last_mut() {
+            Some((_, end)) if *end >= lo => *end = (*end).max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    Some(merged)
 }
 
 /// The barrier over one process RDRAM allocation.
@@ -863,14 +940,29 @@ pub struct Barrier {
     /// Page-aligned host-address bounds `[start, end)` of each protected span,
     /// ascending and disjoint.
     spans: Vec<(usize, usize)>,
+    /// Exact watched physical byte ranges `[start, end)`, ascending and
+    /// disjoint. Reported dirty and promoted hot pages are intersected with
+    /// this set so unwatched bytes sharing a 16 KiB host page are never
+    /// scanned by `matches_view` / `changed_ranges_from_view`.
+    watched: Vec<(u32, u32)>,
     /// Base of the allocation. Dirty page indices are relative to this, so a
     /// dirty page's physical byte range is `index * page_size()`.
     base: usize,
+    /// Byte length of the bound allocation, used by `guard::bind` to detect
+    /// rebinding on the same OS thread (e.g. shared-process test runs).
+    allocation_len: usize,
     /// Whether the region ever got protected. `false` disables every operation
     /// and leaves the caller on the scan.
     usable: bool,
     /// Hot-page promotion state, entirely outside the signal handler.
     hot: std::cell::RefCell<HotPageTracker>,
+}
+
+/// Internal outcome of [`Barrier::take_dirty_into`].
+enum DirtyOutcome {
+    Unknown,
+    AlreadyDisarmed,
+    Captured,
 }
 
 /// What a boundary learned from the barrier.
@@ -981,7 +1073,9 @@ impl Barrier {
     pub fn new_ranges(base: *mut u8, allocation_len: usize, watched: &[(u32, u32)]) -> Self {
         let unusable = Self {
             spans: Vec::new(),
+            watched: Vec::new(),
             base: 0,
+            allocation_len: 0,
             usable: false,
             hot: std::cell::RefCell::new(HotPageTracker::default()),
         };
@@ -994,12 +1088,23 @@ impl Barrier {
             // shares its edge pages, so refuse and stay on the scan.
             return unusable;
         }
-        let Some(offset_spans) = normalize_watched_spans(page, allocation_len, watched) else {
+        let Some(watched_ranges) = normalize_watched_ranges(allocation_len, watched) else {
+            return unusable;
+        };
+        let Some(offset_spans) = normalize_watched_spans(page, allocation_len, &watched_ranges)
+        else {
             return unusable;
         };
         if !install_handler() {
             return unusable;
         }
+        // A new barrier instance has never had `mprotect(PROT_READ)` applied
+        // to its spans, so clear `STATE.armed` and `STATE.dirty_len` before
+        // publishing the new base/spans; otherwise `arm()`'s already-armed
+        // fast path would skip protecting the new allocation if a prior
+        // barrier in the same process left `STATE.armed == true`.
+        STATE.armed.store(false, Ordering::SeqCst);
+        STATE.dirty_len.store(0, Ordering::Relaxed);
         STATE.rdram_base.store(base as usize, Ordering::Relaxed);
         let mut spans = Vec::with_capacity(offset_spans.len());
         for (index, &(lo, hi)) in offset_spans.iter().enumerate() {
@@ -1013,10 +1118,18 @@ impl Barrier {
         STATE.span_count.store(offset_spans.len(), Ordering::Release);
         Self {
             spans,
+            watched: watched_ranges,
             base: base as usize,
+            allocation_len,
             usable: true,
             hot: std::cell::RefCell::new(HotPageTracker::default()),
         }
+    }
+
+    fn matches_binding(&self, base: *mut u8, allocation_len: usize, watched: &[(u32, u32)]) -> bool {
+        self.base == base as usize
+            && self.allocation_len == allocation_len
+            && self.watched.as_slice() == watched
     }
 
     pub fn usable(&self) -> bool {
@@ -1155,8 +1268,19 @@ impl Barrier {
     /// longer requires making the region writable in order to make it read-only
     /// again a moment later.
     pub fn take_dirty(&self) -> Dirty {
+        let mut out = Vec::new();
+        match self.take_dirty_into(&mut out) {
+            DirtyOutcome::Unknown => Dirty::Unknown,
+            DirtyOutcome::AlreadyDisarmed => Dirty::AlreadyDisarmed,
+            DirtyOutcome::Captured => Dirty::Pages(out),
+        }
+    }
+
+    /// Append this boundary's dirty watched sub-ranges into `out`, avoiding a
+    /// fresh heap allocation when the caller reuses a buffer.
+    fn take_dirty_into(&self, out: &mut Vec<(u32, u32)>) -> DirtyOutcome {
         if !self.usable() {
-            return Dirty::Unknown;
+            return DirtyOutcome::Unknown;
         }
         if !STATE.armed.load(Ordering::SeqCst) {
             // Already disarmed. Distinct from `Unknown`: there is nothing NEW
@@ -1164,7 +1288,7 @@ impl Barrier {
             // happened is still valid and must not be discarded. Collapsing
             // this into `Unknown` is what made the second read of a boundary
             // wipe the first read's pages.
-            return Dirty::AlreadyDisarmed;
+            return DirtyOutcome::AlreadyDisarmed;
         }
         let used = STATE.dirty_len.load(Ordering::Relaxed);
         let mut hot = self.hot.borrow_mut();
@@ -1193,7 +1317,7 @@ impl Barrier {
             if !ok {
                 STATE.poisoned.store(true, Ordering::Relaxed);
             }
-            return Dirty::Unknown;
+            return DirtyOutcome::Unknown;
         }
         hot.note_boundary();
         if used == 0 && hot.hot_pages.is_empty() {
@@ -1211,29 +1335,16 @@ impl Barrier {
             // The fast path requires the hot set to be EMPTY as well: a promoted
             // page is writable and may have been written without faulting, so a
             // boundary with zero faults can still have changes to report.
-            return Dirty::Pages(Vec::new());
+            return DirtyOutcome::Captured;
         }
         let page = page_size();
-        let coalesce_pages = |indices: &[u64]| -> Vec<(u32, u32)> {
-            let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(indices.len());
-            for &index in indices {
-                let lo = index as usize * page;
-                let hi = lo + page;
-                let (lo, hi) = (lo as u32, hi as u32);
-                // Coalesce adjacent pages so the byte comparison sees one span
-                // rather than a run of 16 KiB pieces.
-                match ranges.last_mut() {
-                    Some((_, end)) if *end == lo => *end = hi,
-                    _ => ranges.push((lo, hi)),
-                }
-            }
-            ranges
-        };
 
         // Common steady-state fast path when hot pages are active and no
-        // non-hot page faulted: skip dirty collection and sorting entirely.
+        // non-hot page faulted: emit the pre-clipped watched sub-ranges
+        // directly without re-coalescing, sorting, or scanning unwatched bytes
+        // on mixed code/data pages.
         if used == 0 {
-            let ranges = coalesce_pages(&hot.hot_pages);
+            out.extend_from_slice(&hot.hot_watched_spans);
             if hot.needs_rearm() {
                 for &index in &hot.hot_pages {
                     let page_base = self.base + index as usize * page;
@@ -1244,12 +1355,12 @@ impl Barrier {
                     if !ok {
                         hot.reset();
                         poison();
-                        return Dirty::Unknown;
+                        return DirtyOutcome::Unknown;
                     }
                 }
                 hot.reset();
             }
-            return Dirty::Pages(ranges);
+            return DirtyOutcome::Captured;
         }
 
         let mut pages: Vec<u64> = (0..used)
@@ -1262,10 +1373,15 @@ impl Barrier {
         // ones that fault in most boundaries. A promoted page is left WRITABLE
         // so it stops faulting; it is reported at every boundary regardless, so
         // the compared set never shrinks below the writable set.
+        let mut promoted_any = false;
         for &index in &pages {
             if hot.note_fault(index) {
                 guard::stats::note_hot_promotion();
+                promoted_any = true;
             }
+        }
+        if promoted_any {
+            hot.rebuild_hot_watched_spans(page, &self.watched);
         }
 
         // Re-protect ONLY the pages that faulted and are NOT hot, and stay
@@ -1311,15 +1427,16 @@ impl Barrier {
             if !ok {
                 hot.reset();
                 poison();
-                return Dirty::Unknown;
+                return DirtyOutcome::Unknown;
             }
         }
         STATE.dirty_len.store(0, Ordering::Relaxed);
 
-        // The reported set is the union of the faulted pages and the hot pages.
-        // EVERY hot page is in it: a hot page is writable, so it may have been
-        // written this window without faulting, and the byte comparison must
-        // still see every writable page.
+        // The reported set is the union of the faulted pages and the hot pages,
+        // intersected with the exact watched sub-ranges. EVERY hot page is in
+        // it: a hot page is writable, so it may have been written this window
+        // without faulting, and the byte comparison must still see every
+        // watched byte on every writable page.
         let mut all_pages = pages;
         if !hot.hot_pages.is_empty() {
             all_pages.extend_from_slice(&hot.hot_pages);
@@ -1341,13 +1458,16 @@ impl Barrier {
                 if !ok {
                     hot.reset();
                     poison();
-                    return Dirty::Unknown;
+                    return DirtyOutcome::Unknown;
                 }
             }
             hot.reset();
         }
 
-        Dirty::Pages(coalesce_pages(&all_pages))
+        let mut page_spans = Vec::with_capacity(all_pages.len());
+        coalesce_page_indices(&all_pages, page, &mut page_spans);
+        intersect_sorted_spans(&page_spans, &self.watched, out);
+        DirtyOutcome::Captured
     }
 
     /// Unprotect unconditionally and stop recording, discarding the dirty set.
@@ -1441,7 +1561,7 @@ pub fn poison() {
 /// disarms first. Disarming is unconditionally safe -- it can only cost a scan.
 /// Arming is the operation with a precondition, and it has exactly one caller.
 pub mod guard {
-    use super::{page_size, requested, Barrier, Dirty};
+    use super::{page_size, requested, Barrier, DirtyOutcome};
     use std::cell::RefCell;
 
     thread_local! {
@@ -1453,30 +1573,79 @@ pub mod guard {
         /// The dirty set the last disarm produced, waiting to be consumed by
         /// the boundary that disarmed.
         static PENDING: RefCell<Option<Vec<(u32, u32)>>> = const { RefCell::new(None) };
+        /// Recycled span buffer capacity reused across boundaries to avoid
+        /// per-boundary heap allocations on the hot path.
+        static RECYCLED_SPANS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn take_recycled_spans() -> Vec<(u32, u32)> {
+        RECYCLED_SPANS.with(|buf| {
+            let mut v = std::mem::take(&mut *buf.borrow_mut());
+            v.clear();
+            v
+        })
+    }
+
+    fn recycle_spans(mut spans: Vec<(u32, u32)>) {
+        if spans.capacity() > 0 && spans.capacity() <= 1024 {
+            spans.clear();
+            RECYCLED_SPANS.with(|buf| {
+                let mut slot = buf.borrow_mut();
+                if spans.capacity() > slot.capacity() {
+                    *slot = spans;
+                }
+            });
+        }
     }
 
     /// Bind the barrier to the installed RDRAM and the watched region.
     ///
-    /// Idempotent and cheap to call; does nothing unless the barrier is
-    /// requested and the allocation is page-aligned.
+    /// Idempotent and cheap to call when `(base, allocation_len, watched)`
+    /// matches the existing binding; if a different RDRAM allocation or
+    /// watched layout is installed on the same OS thread (e.g. a shared-process
+    /// test binary running multiple programs), the previous barrier is cleanly
+    /// disarmed and replaced so `watched` sub-range intersection never clips to
+    /// a stale program's ranges.
     pub fn bind(base: *mut u8, allocation_len: usize, watched: &[(u32, u32)]) {
         if !requested() {
             return;
         }
-        if watched.is_empty() {
-            return;
-        }
         BARRIER.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.is_some() {
-                return;
+            // Zero-allocation fast path: callers already pass sorted, disjoint
+            // watched ranges, so a direct slice check handles 100% of steady-state
+            // boundaries without allocating a normalization buffer.
+            if let Some(existing) = slot.as_ref() {
+                if !watched.is_empty() && existing.matches_binding(base, allocation_len, watched) {
+                    return;
+                }
             }
+            let normalized = if watched.is_empty() {
+                None
+            } else {
+                super::normalize_watched_ranges(allocation_len, watched)
+            };
+            if let Some(existing) = slot.as_ref() {
+                if let Some(ref norm) = normalized {
+                    if existing.matches_binding(base, allocation_len, norm) {
+                        return;
+                    }
+                }
+                existing.force_disarm();
+                PENDING.with(|pending| *pending.borrow_mut() = None);
+            }
+            // Fail closed on empty or invalid watched ranges: clear the slot so
+            // a subsequent `arm` cannot re-arm a stale program's barrier.
+            let Some(normalized) = normalized else {
+                *slot = None;
+                return;
+            };
             // Protect each watched range on its own page-aligned bounds. The
             // gap pages between disjoint watched ranges stay writable and never
             // fault -- covering them only added spurious faults (the World Tour
             // storm this replaced), which cost a re-arm and never a missed
             // write either way.
-            *slot = Some(Barrier::new_ranges(base, allocation_len, watched));
+            *slot = Some(Barrier::new_ranges(base, allocation_len, &normalized));
         });
     }
 
@@ -1489,7 +1658,8 @@ pub mod guard {
         })
     }
 
-    /// Stop recording and keep the dirty set for [`take_dirty_spans`].
+    /// Stop recording (or selectively re-protect) and keep the dirty set for
+    /// [`dirty_spans`] / [`with_dirty_spans`].
     ///
     /// Called at the top of every boundary and before every host write. Safe
     /// to call when not armed.
@@ -1497,24 +1667,34 @@ pub mod guard {
         BARRIER.with(|slot| {
             let slot = slot.borrow();
             let Some(barrier) = slot.as_ref() else { return };
-            match barrier.take_dirty() {
-                Dirty::Pages(pages) => PENDING.with(|pending| {
-                    let mut pending = pending.borrow_mut();
-                    // Union with anything not yet consumed: two disarms before
-                    // a boundary reads the set must not lose the first one's
-                    // pages. Losing a page is the one failure that could make
-                    // the barrier miss a mutation, so this merges rather than
-                    // replaces.
-                    match pending.as_mut() {
-                        Some(existing) => existing.extend_from_slice(&pages),
-                        None => *pending = Some(pages),
+            PENDING.with(|pending| {
+                let mut pending = pending.borrow_mut();
+                let had_pending = pending.is_some();
+                let mut buf = pending.take().unwrap_or_else(take_recycled_spans);
+                let prev_len = buf.len();
+                match barrier.take_dirty_into(&mut buf) {
+                    DirtyOutcome::Captured => {
+                        // Union with anything not yet consumed: two disarms
+                        // before a boundary reads the set must not lose the
+                        // first one's pages.
+                        *pending = Some(buf);
                     }
-                }),
-                // Nothing new; keep whatever an earlier disarm captured.
-                Dirty::AlreadyDisarmed => {}
-                // Unknown poisons the pending set: the boundary must scan.
-                Dirty::Unknown => PENDING.with(|pending| *pending.borrow_mut() = None),
-            }
+                    // Nothing new; keep whatever an earlier disarm captured.
+                    DirtyOutcome::AlreadyDisarmed => {
+                        buf.truncate(prev_len);
+                        if had_pending {
+                            *pending = Some(buf);
+                        } else {
+                            recycle_spans(buf);
+                        }
+                    }
+                    // Unknown poisons the pending set: the boundary must scan.
+                    DirtyOutcome::Unknown => {
+                        recycle_spans(buf);
+                        *pending = None;
+                    }
+                }
+            });
         });
     }
 
@@ -1577,12 +1757,12 @@ pub mod guard {
     /// CLOSED IN ONE OPERATION, so a caller cannot obtain a set that predates
     /// its own question. New comparison sites inherit it for free.
     ///
-    /// Idempotent within a boundary. The second and third asks -- the commit
-    /// after the reconcile, and the `debug_assert` that re-derives the list to
-    /// check the reuse -- take an already-disarmed barrier, whose `take_dirty`
-    /// returns `Unknown` without clearing, so `PENDING` still holds the union
-    /// captured by the first ask. All of them see the same answer, which is
-    /// correct because no guest code runs between them.
+    /// CONSUMING per window: because `take_dirty_into` stays armed via
+    /// selective per-page re-protection, a second call within the same boundary
+    /// opens a fresh empty window rather than replaying the first call's pages.
+    /// Debug cross-checks that verify a reused changed-range list must
+    /// therefore compare against a barrier-free full scan, never by calling
+    /// `dirty_spans` / `with_dirty_spans` a second time.
     pub fn dirty_spans() -> Option<Vec<(u32, u32)>> {
         if !active() {
             return None;
@@ -1604,6 +1784,30 @@ pub mod guard {
         // gets `None` and scans, which is correct but slower. The reconcile
         // arms immediately on its match path, so the common case reads once.
         PENDING.with(|pending| pending.borrow_mut().take())
+    }
+
+    /// Borrow the consumed, normalized dirty spans for this boundary without
+    /// per-boundary heap allocation, passing `None` when the caller must run a
+    /// full scan.
+    ///
+    /// Preserves the exact consuming semantics of [`dirty_spans`]: `PENDING` is
+    /// taken before `f` executes, and its buffer capacity is recycled after `f`
+    /// returns.
+    pub fn with_dirty_spans<R>(f: impl FnOnce(Option<&[(u32, u32)]>) -> R) -> R {
+        if !active() {
+            stats::note(None);
+            return f(None);
+        }
+        disarm_and_capture();
+        let Some(mut spans) = PENDING.with(|pending| pending.borrow_mut().take()) else {
+            stats::note(None);
+            return f(None);
+        };
+        normalize_in_place(&mut spans);
+        stats::note(Some(&spans));
+        let result = f(Some(&spans));
+        recycle_spans(spans);
+        result
     }
 
     /// Re-protect the region.
@@ -1639,7 +1843,13 @@ pub mod guard {
         // dirty yet. Any set left over from before is stale and must go: it
         // describes writes that the baseline has since absorbed, and carrying
         // it forward would re-report them as changes at the next boundary.
-        PENDING.with(|pending| *pending.borrow_mut() = Some(Vec::new()));
+        PENDING.with(|pending| {
+            let mut slot = pending.borrow_mut();
+            match slot.as_mut() {
+                Some(buf) => buf.clear(),
+                None => *slot = Some(take_recycled_spans()),
+            }
+        });
     }
 
     /// Clip a dirty span list to one watched range, in that range's own terms.
@@ -1663,21 +1873,35 @@ pub mod guard {
         clipped
     }
 
+    /// Sort and merge a dirty span list in place so callers see ascending,
+    /// disjoint spans. Fast-paths already-ascending strictly-disjoint input
+    /// with zero sorting and zero allocation.
+    pub fn normalize_in_place(spans: &mut Vec<(u32, u32)>) {
+        if spans.len() <= 1 || spans.windows(2).all(|pair| pair[0].1 < pair[1].0) {
+            return;
+        }
+        spans.sort_unstable();
+        let mut write = 0usize;
+        for read in 1..spans.len() {
+            let (lo, hi) = spans[read];
+            if spans[write].1 >= lo {
+                spans[write].1 = spans[write].1.max(hi);
+            } else {
+                write += 1;
+                spans[write] = (lo, hi);
+            }
+        }
+        spans.truncate(write + 1);
+    }
+
     /// Sort and merge a dirty span list so `clip` sees ascending, disjoint
     /// input.
     ///
     /// The union in `disarm_and_capture` can leave the list unsorted and
     /// overlapping, and `clip`'s coalescing assumes ascending order.
     pub fn normalize(mut spans: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-        spans.sort_unstable();
-        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
-        for (lo, hi) in spans {
-            match merged.last_mut() {
-                Some((_, end)) if *end >= lo => *end = (*end).max(hi),
-                _ => merged.push((lo, hi)),
-            }
-        }
-        merged
+        normalize_in_place(&mut spans);
+        spans
     }
 
     /// Page granule, for tests and diagnostics.
@@ -1732,7 +1956,7 @@ pub mod guard {
         }
 
         /// Record the outcome of one boundary's ask.
-        pub fn note(spans: Option<&Vec<(u32, u32)>>) {
+        pub fn note(spans: Option<&[(u32, u32)]>) {
             if !enabled() {
                 return;
             }
@@ -2307,5 +2531,98 @@ mod tests {
             "a re-armed page must fault and be reported again"
         );
         assert_eq!(rdram[hot_lo as usize + 3], 0x42);
+    }
+
+    /// Intersecting page spans with watched sub-ranges emits only exact
+    /// watched intervals, ascending and disjoint, and `HotPageTracker` caches
+    /// those pre-clipped watched sub-ranges unconditionally.
+    #[test]
+    fn intersect_sorted_spans_clips_promoted_pages_to_exact_watched_sub_ranges() {
+        let watched = [(0x180u32, 0x190), (0x400, 0x800), (0x8200, 0x8600)];
+        let mut out = Vec::new();
+        intersect_sorted_spans(&[(0x0000, 0x4000)], &watched, &mut out);
+        assert_eq!(out, vec![(0x180, 0x190), (0x400, 0x800)]);
+
+        out.clear();
+        intersect_sorted_spans(&[(0x0000, 0x4000), (0x8000, 0xc000)], &watched, &mut out);
+        assert_eq!(out, vec![(0x180, 0x190), (0x400, 0x800), (0x8200, 0x8600)]);
+
+        // A page spanning a watched boundary clips cleanly at both edges.
+        out.clear();
+        intersect_sorted_spans(&[(0x4000, 0x8000)], &[(0x3000, 0x9000)], &mut out);
+        assert_eq!(out, vec![(0x4000, 0x8000)]);
+
+        // Unconditional unit test of `HotPageTracker::rebuild_hot_watched_spans`:
+        // promoting page 0 caches only the two small watched sub-ranges, not
+        // the whole 16 KiB page, and `reset` clears the cache.
+        let mut tracker = HotPageTracker::default();
+        for _ in 0..HOT_FAULT_THRESHOLD {
+            tracker.note_boundary();
+            tracker.note_fault(0);
+        }
+        tracker.rebuild_hot_watched_spans(0x4000, &watched);
+        assert_eq!(
+            tracker.hot_watched_spans,
+            vec![(0x180, 0x190), (0x400, 0x800)]
+        );
+        tracker.reset();
+        assert!(tracker.hot_watched_spans.is_empty());
+    }
+
+    /// A promoted hot page that mixes watched code sub-ranges with unwatched
+    /// mutable data reports ONLY the watched sub-ranges, never the full page.
+    #[test]
+    fn promoted_hot_page_reports_only_watched_sub_ranges() {
+        if !requested() {
+            return;
+        }
+        let page = page_size();
+        let mut rdram = PageAlignedRdram::new(page * 4).expect("mmap");
+        let base = rdram.as_ptr();
+        let page_lo = page as u32;
+        let watched = [
+            (page_lo + 0x180, page_lo + 0x190),
+            (page_lo + 0x400, page_lo + 0x800),
+        ];
+        let barrier = Barrier::new_ranges(base, rdram.len(), &watched);
+        if !barrier.usable() {
+            return;
+        }
+        barrier.arm();
+
+        // Drive page 1 to promotion by writing mutable unwatched bytes that
+        // share the same 16 KiB host page as the two small watched sub-ranges.
+        for boundary in 1..=HOT_FAULT_THRESHOLD as u32 {
+            rdram[page + 0x20] = boundary as u8;
+            let Dirty::Pages(ranges) = barrier.take_dirty() else {
+                panic!("barrier returned Unknown during mixed-page promotion");
+            };
+            assert_eq!(
+                ranges,
+                watched.to_vec(),
+                "faulted mixed page must report only its watched sub-ranges"
+            );
+            barrier.arm();
+        }
+        assert!(barrier.hot.borrow().hot_pages.contains(&1));
+
+        // Steady state after promotion: write-free and write boundaries both
+        // report ONLY the watched sub-ranges, with zero new faults.
+        let faults_before = syscalls::FAULT.calls.load(Ordering::Relaxed);
+        rdram[page + 0x24] = 0xee;
+        let Dirty::Pages(ranges) = barrier.take_dirty() else {
+            panic!("barrier returned Unknown on promoted mixed page");
+        };
+        assert_eq!(
+            ranges,
+            watched.to_vec(),
+            "promoted mixed hot page must report only its watched sub-ranges"
+        );
+        assert_eq!(
+            syscalls::FAULT.calls.load(Ordering::Relaxed),
+            faults_before,
+            "promoted mixed hot page must not fault"
+        );
+        barrier.force_disarm();
     }
 }

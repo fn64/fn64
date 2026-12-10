@@ -1056,6 +1056,7 @@ fn run_catalog_block_program_dynamic(
         }
         phase.lap(&crate::task_dispatch::RESUME_COP0_NS, None);
 
+        clean_handoff::clear_proven_clean_for_next_reconcile();
         let dispatched =
             dispatch_unified_catalog_slice(live, target, live.next_dispatch_budget(), ctx, mem)
                 .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
@@ -1085,12 +1086,18 @@ fn run_catalog_block_program_dynamic(
             live.charge_canonical_instructions(dispatched.instructions);
             live.publish_checkpoint(dispatched.instructions, dispatched.exit, None, ctx);
             phase.lap(&crate::task_dispatch::RESUME_EXIT_NS, None);
+            if live.mutation_state.is_some() {
+                clean_handoff::set_post_yield_executor_clean(true);
+            }
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
             });
             phase.lap(&crate::task_dispatch::RESUME_SUSPEND_NS, None);
         } else {
             phase.lap(&crate::task_dispatch::RESUME_EXIT_NS, None);
+            if live.mutation_state.is_some() {
+                clean_handoff::arm_proven_clean_for_next_reconcile();
+            }
         }
 
         match dispatched.exit {
@@ -1246,6 +1253,7 @@ pub(super) fn run_catalog_block_program(
         // interrupt's vector resolve when one fires.
         phase.lap(&crate::task_dispatch::RESUME_COP0_NS, None);
 
+        clean_handoff::clear_proven_clean_for_next_reconcile();
         let dispatched = live
             .dispatch_exposing_exceptions_at_budget(entry, live.next_dispatch_budget(), ctx, mem)
             .unwrap_or_else(|error| {
@@ -1328,6 +1336,9 @@ pub(super) fn run_catalog_block_program(
             // publication -- everything between the guest returning and the
             // coroutine actually suspending.
             phase.lap(&crate::task_dispatch::RESUME_EXIT_NS, None);
+            if live.mutation_state.is_some() {
+                clean_handoff::set_post_yield_executor_clean(true);
+            }
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
             });
@@ -1341,6 +1352,9 @@ pub(super) fn run_catalog_block_program(
             // No guest progress: no suspend happens, so the exit work still
             // belongs to the exit phase and the clock runs on unbroken.
             phase.lap(&crate::task_dispatch::RESUME_EXIT_NS, None);
+            if live.mutation_state.is_some() {
+                clean_handoff::arm_proven_clean_for_next_reconcile();
+            }
         }
 
         match dispatched.exit {

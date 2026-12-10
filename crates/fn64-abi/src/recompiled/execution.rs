@@ -51,6 +51,7 @@ fn set_entry_lookup_config(
     identity: Option<ProgramArtifactIdentity>,
 ) {
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
+    clean_handoff::clear_all();
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     CPU_INSTRUCTION_STORE_TRACE.with(|trace| *trace.borrow_mut() = None);
@@ -73,6 +74,7 @@ fn set_entry_lookup_config(
 
 pub(super) fn set_block_program(program: LiveBlockProgram, rdram_len: usize) {
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
+    clean_handoff::clear_all();
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     RDP_RENDERER_WRITER_TRACE.with(|trace| *trace.borrow_mut() = None);
@@ -136,6 +138,7 @@ fn set_catalog_program_parts(
     }
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
+    clean_handoff::clear_all();
     RDP_RENDERER_WRITER_TRACE.with(|trace| *trace.borrow_mut() = None);
     EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow_mut().clear());
     FUNCTION_EXECUTION_DESTINATIONS.with(|destinations| destinations.borrow_mut().clear());
@@ -541,23 +544,28 @@ fn process_live_executable_writes_from_host_inner() {
 /// Wrapped for `FN64_EXECUTOR_SPLIT` rather than timed at its two call sites
 /// in `suspend_active_coroutine`: a wrapper cannot drift out of sync with the
 /// call sites, and a third caller added later is timed automatically.
-pub(crate) fn checkpoint_catalog_host_transaction_before_suspend() {
+pub(crate) fn checkpoint_catalog_host_transaction_before_suspend_with_bound(
+    write_bound: clean_handoff::HostWriteBound,
+) -> bool {
     match crate::task_dispatch::executor_split_enabled().then(std::time::Instant::now) {
         Some(at) => {
-            checkpoint_catalog_host_transaction_before_suspend_inner();
+            let flushed = checkpoint_catalog_host_transaction_before_suspend_inner(write_bound);
             crate::task_dispatch::note_executor_split(
                 &crate::task_dispatch::EXEC_GUARD_SUSPEND_NS,
                 Some(&crate::task_dispatch::EXEC_GUARD_SUSPEND_CALLS),
                 at.elapsed().as_nanos() as u64,
             );
+            flushed
         }
-        None => checkpoint_catalog_host_transaction_before_suspend_inner(),
+        None => checkpoint_catalog_host_transaction_before_suspend_inner(write_bound),
     }
 }
 
-fn checkpoint_catalog_host_transaction_before_suspend_inner() {
+fn checkpoint_catalog_host_transaction_before_suspend_inner(
+    write_bound: clean_handoff::HostWriteBound,
+) -> bool {
     let Some(thread) = crate::ACTIVE_THREAD_ID.with(Cell::get) else {
-        return;
+        return false;
     };
     let (live, rdram, rdram_len) = with_host(|host| {
         (
@@ -567,7 +575,7 @@ fn checkpoint_catalog_host_transaction_before_suspend_inner() {
         )
     });
     let Some(live) = live else {
-        return;
+        return false;
     };
     let Some(required_end) = live.mutation_state.as_ref().and_then(|state| {
         let state = state.borrow();
@@ -575,7 +583,7 @@ fn checkpoint_catalog_host_transaction_before_suspend_inner() {
             .active_host_transaction(thread)
             .map(|_| state.required_physical_end() as usize)
     }) else {
-        return;
+        return false;
     };
     assert!(
         !rdram.is_null() && rdram_len >= required_end,
@@ -599,7 +607,9 @@ fn checkpoint_catalog_host_transaction_before_suspend_inner() {
         thread,
         |physical| unsafe { storage.read_u8(fn64_runtime::RdramAddr::from_offset(physical)) },
         Some(&view),
+        write_bound,
     );
+    true
 }
 
 /// Move-only ownership of one synchronous child writer publication.
@@ -672,9 +682,29 @@ impl CatalogNestedWriterTransactionV1 {
     /// region is the 1 MiB boot bank, and profiling attributed 9.3% of self
     /// time to this commit path, nearly all of it in that per-byte `collect`.
     pub(super) fn commit_with_optional_view(
+        self,
+        read_physical_byte: impl FnMut(u32) -> u8,
+        view: Option<&fn64_runtime::RdramView<'_>>,
+    ) {
+        self.commit_with_optional_view_and_changed(read_physical_byte, view, None);
+    }
+
+    /// Commit when the caller just proved watched RDRAM clean and wrote only
+    /// inside the exact span used to derive `reused_changed`.
+    pub(super) fn commit_with_reused_changed(
+        self,
+        read_physical_byte: impl FnMut(u32) -> u8,
+        view: &fn64_runtime::RdramView<'_>,
+        reused_changed: Option<Vec<(u32, u32)>>,
+    ) {
+        self.commit_with_optional_view_and_changed(read_physical_byte, Some(view), reused_changed);
+    }
+
+    fn commit_with_optional_view_and_changed(
         mut self,
         mut read_physical_byte: impl FnMut(u32) -> u8,
         view: Option<&fn64_runtime::RdramView<'_>>,
+        reused_changed: Option<Vec<(u32, u32)>>,
     ) {
         self.assert_thread_owner();
         if let Some(live) = &self.live {
@@ -685,14 +715,21 @@ impl CatalogNestedWriterTransactionV1 {
                     .borrow()
                     .assert_active_child_transaction(transaction_id);
             }
-            match view {
-                Some(view) => {
+            match (view, reused_changed) {
+                (Some(view), Some(changed)) => {
+                    live.invalidate_pending_physical_writes_reusing_changed(
+                        view,
+                        &mut read_physical_byte,
+                        Some(changed),
+                    );
+                }
+                (Some(view), None) => {
                     live.invalidate_pending_physical_writes_from_view(
                         view,
                         &mut read_physical_byte,
                     );
                 }
-                None => {
+                (None, _) => {
                     live.invalidate_pending_physical_writes_with(&mut read_physical_byte);
                 }
             }
@@ -741,18 +778,27 @@ impl CatalogNestedWriterTransactionV1 {
         //
         // `None` means an unmapped watched byte; the copying path below then
         // raises the panic that owes, exactly as before.
-        let changed = state.borrow().changed_ranges_from_view(&view);
-        let changed = match changed {
-            Some(changed) => changed,
+        let view_changed = state.borrow().changed_ranges_from_view(&view);
+        let (changed, reusable_changed) = match view_changed {
+            Some(changed) => (changed.clone(), Some(changed)),
             None => {
                 let snapshot = state.borrow().read_snapshot_from_view(&view);
-                state.borrow().current_changed_ranges(&snapshot)
+                (state.borrow().current_changed_ranges(&snapshot), None)
             }
         };
         for (physical_start, physical_end) in changed {
             notify(physical_start, physical_end - physical_start);
         }
-        self.commit(rdram);
+        // Hand `reusable_changed` down instead of calling `self.commit(rdram)`:
+        // `changed_ranges_from_view` above already consumed the continuing
+        // mprotect barrier window and re-protected faulted pages, so a second
+        // barrier scan inside `commit` would see an empty dirty set and drop
+        // the baseline update.
+        self.commit_with_reused_changed(
+            |physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical)),
+            &view,
+            reusable_changed,
+        );
     }
 }
 
@@ -808,7 +854,7 @@ pub(crate) fn commit_scheduler_running_thread_mirror(
 
     let transaction_id = state.borrow_mut().begin_child_transaction();
     let transaction = CatalogNestedWriterTransactionV1 {
-        live: Some(live),
+        live: Some(live.clone()),
         transaction_id: Some(transaction_id),
         thread: None,
         operation: "scheduler running-thread mirror",
@@ -816,29 +862,17 @@ pub(crate) fn commit_scheduler_running_thread_mirror(
     };
     unsafe { storage.write_u32(origin.global, origin.handle) };
     fn64_cpu_runtime::notify_host_abi_write(physical_start, 4);
-    // Hand the view down. This call site used to pass `None` (through the
-    // since-deleted `commit_with` wrapper), and that `None` skipped the
-    // word-wise fast path at
-    // `live_program.rs:2760` -- which requires `Some(view)` -- dropping the
-    // commit onto `read_snapshot`, a byte-at-a-time rebuild of the WHOLE 1 MiB
-    // watched region (bounds check plus a `^3` lane XOR per byte) on every
-    // scheduler pick that changes the running thread.
-    //
-    // Measured before the change: the mirror boundary was 8.99 ms per render
-    // field at 32.25 us/call, of which a 20 s sample put 75.4% in that inlined
-    // byte loop and 22.9% in the `commit_snapshot` it feeds -- against 1.3% in
-    // mprotect syscalls. The barrier itself was never the cost: it served
-    // 100.00% of 5,538,929 boundaries with one fall-back, and `arm`/`disarm`
-    // issued one syscall EACH for the entire run.
-    //
-    // The view is the same one built at the top of this function and already
-    // used for the reconcile two statements up, over the same region, with the
-    // same lifetime -- so this adds no borrow, no unsafe, and no new read.
-    // `commit_with_optional_view`'s own doc comment describes precisely this
-    // cost; this call site was simply left behind when the others were fixed.
-    transaction.commit_with_optional_view(
+    // `reconcile_before_dispatch_from_view` above just proved every watched
+    // byte equals `expected`, and only `[physical_start, physical_end)` was
+    // written since. Diff that exact 4-byte span instead of rescanning all
+    // promoted hot pages; debug builds cross-check against a fresh full scan.
+    let reused_changed = state
+        .borrow()
+        .changed_ranges_in_spans(&view, &[(physical_start, physical_end)]);
+    transaction.commit_with_reused_changed(
         |physical| unsafe { storage.read_u8(RdramAddr::from_offset(physical)) },
-        Some(&view),
+        &view,
+        reused_changed,
     );
     true
 }
@@ -866,6 +900,8 @@ pub(crate) fn begin_catalog_nested_writer(
     rdram: &[u8],
     operation: &'static str,
 ) -> CatalogNestedWriterTransactionV1 {
+    clean_handoff::set_post_yield_executor_clean(false);
+    clean_handoff::clear_host_tx_hints();
     let thread = crate::ACTIVE_THREAD_ID.with(Cell::get);
     let live = with_host(|host| host.canonical_recompiled_program.clone());
     if let Some(live) = &live {
@@ -898,6 +934,7 @@ pub(crate) fn begin_catalog_nested_writer(
                 thread,
                 |physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical)),
                 Some(&view),
+                clean_handoff::HostWriteBound::Unknown,
             );
         }
     }

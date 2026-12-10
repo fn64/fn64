@@ -2310,6 +2310,16 @@ fn current_thread_id(shim: &str) -> ThreadId {
 /// Suspend the currently-active coroutine with `yield_value`. Panics
 /// loudly if called outside `with_active_yielder`'s scope.
 fn suspend_active_coroutine(yield_value: Yield) -> Resume {
+    suspend_active_coroutine_inner(yield_value, false)
+}
+
+/// Suspend from an audited Rust ABI shim that wrote zero bytes to RDRAM since
+/// the immediately preceding `begin_host_abi_transaction` clean boundary.
+fn suspend_active_coroutine_clean_prefix(yield_value: Yield) -> Resume {
+    suspend_active_coroutine_inner(yield_value, true)
+}
+
+fn suspend_active_coroutine_inner(yield_value: Yield, audited_clean_prefix: bool) -> Resume {
     let ptr = ACTIVE_YIELDER.with(|cell| cell.get()).unwrap_or_else(|| {
         panic!(
             "suspend_active_coroutine: no active Yielder installed -- this _recomp shim was \
@@ -2345,23 +2355,76 @@ fn suspend_active_coroutine(yield_value: Yield) -> Resume {
     let parked = crate::task_dispatch::resume_split_enabled().then(std::time::Instant::now);
     let suspend_and_sample = |value| {
         let resume = yielder.suspend(value);
+        #[cfg(feature = "recomp-rs")]
+        recompiled::clean_handoff::set_post_yield_executor_clean(false);
         sample_legacy_c_host_interrupt_boundary();
         resume
     };
+    let is_host_call_yield = !matches!(
+        yield_value,
+        Yield::InstructionCheckpoint { .. } | Yield::HostInterruptAccepted { .. }
+    );
     let result = (|| {
-        if !matches!(
-            yield_value,
-            Yield::InstructionCheckpoint { .. } | Yield::HostInterruptAccepted { .. }
-        ) {
+        #[cfg(feature = "recomp-rs")]
+        let mut second_checkpoint_bound = recompiled::clean_handoff::HostWriteBound::Unknown;
+        #[cfg(not(feature = "recomp-rs"))]
+        let _ = audited_clean_prefix;
+        if is_host_call_yield {
             #[cfg(feature = "recomp-rs")]
-            recompiled::checkpoint_catalog_host_transaction_before_suspend();
+            {
+                let prefix_clean =
+                    recompiled::clean_handoff::take_host_tx_prefix_clean() && audited_clean_prefix;
+                let bound = if prefix_clean {
+                    recompiled::clean_handoff::HostWriteBound::Unchanged
+                } else {
+                    recompiled::clean_handoff::HostWriteBound::Unknown
+                };
+                if recompiled::checkpoint_catalog_host_transaction_before_suspend_with_bound(bound)
+                {
+                    recompiled::clean_handoff::set_post_yield_executor_clean(true);
+                }
+            }
             let _ = suspend_and_sample(Yield::InstructionCheckpoint {
                 instructions: C_LANE_OS_CALL_CYCLES,
             });
+            #[cfg(feature = "recomp-rs")]
+            {
+                // Resuming from the pre-yield `InstructionCheckpoint` runs
+                // zero guest or host-shim instructions before the second
+                // checkpoint below. If `mirror_guest_running_thread` just
+                // proved watched RDRAM clean on this resume, reuse that proof.
+                if recompiled::clean_handoff::take_proven_clean_for_next_reconcile() {
+                    second_checkpoint_bound = recompiled::clean_handoff::HostWriteBound::Unchanged;
+                }
+            }
+        } else {
+            #[cfg(feature = "recomp-rs")]
+            recompiled::clean_handoff::clear_host_tx_hints();
         }
         #[cfg(feature = "recomp-rs")]
-        recompiled::checkpoint_catalog_host_transaction_before_suspend();
-        suspend_and_sample(yield_value)
+        {
+            if recompiled::checkpoint_catalog_host_transaction_before_suspend_with_bound(
+                second_checkpoint_bound,
+            ) {
+                recompiled::clean_handoff::set_post_yield_executor_clean(true);
+            }
+        }
+        let resume = suspend_and_sample(yield_value);
+        #[cfg(feature = "recomp-rs")]
+        if is_host_call_yield {
+            // Waking inside a host ABI shim: move any fresh
+            // `mirror_guest_running_thread` clean proof to
+            // `HOST_TX_PREFIX_CLEAN` (gated on `in_host_call()`), while
+            // clearing `PROVEN_CLEAN_FOR_NEXT_RECONCILE` for safety.
+            let resumed_clean = recompiled::clean_handoff::take_proven_clean_for_next_reconcile();
+            recompiled::clean_handoff::set_host_tx_prefix_clean(resumed_clean);
+        } else if matches!(yield_value, Yield::HostInterruptAccepted { .. }) {
+            // Interrupt acceptance happens outside any host ABI call; drop
+            // both handoff tokens so neither can leak into guest dispatch.
+            recompiled::clean_handoff::clear_proven_clean_for_next_reconcile();
+            recompiled::clean_handoff::clear_host_tx_hints();
+        }
+        resume
     })();
     if let Some(parked) = parked {
         crate::task_dispatch::note_suspended_ns(parked.elapsed().as_nanos() as u64);

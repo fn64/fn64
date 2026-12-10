@@ -1953,3 +1953,580 @@ fn disabling_mutation_journal_evidence_keeps_undeclared_write_guard_and_skips_sh
         "undeclared executable write must still panic loudly when journal evidence is disabled"
     );
 }
+
+#[test]
+fn changed_ranges_within_chunked_scan_matches_full_scan_across_multipage_spans() {
+    PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
+    let mut storage = vec![0u8; 0x1_0000];
+    for (i, byte) in storage.iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(31).wrapping_add(7);
+    }
+    // Multi-range layout with unaligned edges and a 40 KiB body crossing
+    // dozens of 256-byte chunk boundaries.
+    let layout = [(0x180u32, 0x190u32), (0x401u32, 0xa403u32)];
+    let mut state = CanonicalExecutableMutationStateV1::new(&layout);
+    {
+        let view = fn64_runtime::RdramView::from_storage(&storage);
+        state.seal_with(|physical| view.read_u8(fn64_runtime::RdramAddr::from_offset(physical)));
+    }
+
+    // Mutate single bytes at chunk edges, across a chunk seam, at head/tail
+    // unaligned edges, and inside the small 16-byte range.
+    let mutated = [
+        0x183u32, 0x401, 0x402, 0x4ff, 0x500, 0x501, 0x43ff, 0x4400, 0x4401, 0xa401, 0xa402,
+    ];
+    for &physical in &mutated {
+        storage[(physical ^ 3) as usize] ^= 0x5a;
+    }
+
+    let view = fn64_runtime::RdramView::from_storage(&storage);
+    let full = state
+        .changed_ranges_from_view(&view)
+        .expect("all watched bytes mapped");
+    let full_spans = [(0x0000u32, 0x1_0000u32)];
+    let restricted = state
+        .changed_ranges_in_spans(&view, &full_spans)
+        .expect("restricted multi-page scan mapped");
+    assert_eq!(restricted, full);
+
+    let sub_spans = [(0x180u32, 0x190u32), (0x400u32, 0x600u32), (0x4300, 0x4500), (0xa400, 0xa404)];
+    let sub_restricted = state
+        .changed_ranges_in_spans(&view, &sub_spans)
+        .expect("restricted sub-spans mapped");
+    assert_eq!(sub_restricted, full);
+    assert!(
+        !state.watched.iter().all(|range| range.matches_storage_within(&view, &sub_spans)),
+        "matches_storage_within must detect changes inside sub-spans"
+    );
+}
+
+#[test]
+fn clean_handoff_write_bound_is_fail_closed_by_default_and_after_clear() {
+    use crate::recompiled::clean_handoff::{self, HostWriteBound};
+
+    clean_handoff::clear_all();
+    assert_eq!(
+        clean_handoff::take_host_call_write_bound(),
+        HostWriteBound::Unknown,
+        "write bound must default to Unknown (fail-closed)"
+    );
+
+    // Declaring without an armed clean prefix must remain Unknown.
+    clean_handoff::declare_audited_host_call_writes(HostWriteBound::Unchanged);
+    assert_eq!(
+        clean_handoff::take_host_call_write_bound(),
+        HostWriteBound::Unknown,
+        "declaring without an armed clean prefix must fail closed to Unknown"
+    );
+
+    // Armed host call allows a single audited declaration, cleared on drop.
+    {
+        let _guard = clean_handoff::arm_for_host_call(true);
+        clean_handoff::declare_audited_host_call_writes(HostWriteBound::ExactRange(0x100, 0x104));
+        assert_eq!(
+            clean_handoff::take_host_call_write_bound(),
+            HostWriteBound::ExactRange(0x100, 0x104)
+        );
+        // Consuming resets to Unknown.
+        assert_eq!(
+            clean_handoff::take_host_call_write_bound(),
+            HostWriteBound::Unknown
+        );
+        // Clearing host tx hints cancels any subsequent declaration.
+        clean_handoff::set_host_tx_prefix_clean(true);
+        clean_handoff::clear_host_tx_hints();
+        clean_handoff::declare_audited_host_call_writes(HostWriteBound::Unchanged);
+        assert_eq!(
+            clean_handoff::take_host_call_write_bound(),
+            HostWriteBound::Unknown
+        );
+    }
+
+    // Step guard clears both step flags on drop.
+    {
+        let _guard = clean_handoff::arm_for_step(true);
+        clean_handoff::set_post_yield_executor_clean(true);
+        assert!(clean_handoff::is_post_yield_executor_clean());
+    }
+    assert!(!clean_handoff::take_proven_clean_for_next_reconcile());
+    assert!(!clean_handoff::is_post_yield_executor_clean());
+}
+
+#[test]
+fn clean_handoff_prefix_requires_active_host_call_and_cannot_leak_across_non_host_resumes() {
+    use crate::recompiled::clean_handoff::{self, HostWriteBound};
+
+    clean_handoff::clear_all();
+    assert!(!clean_handoff::in_host_call());
+
+    // Outside any `HostCallCleanGuard` (e.g. `HostInterruptAccepted` resume),
+    // attempting to arm `HOST_TX_PREFIX_CLEAN` must be ignored.
+    clean_handoff::set_host_tx_prefix_clean(true);
+    assert!(!clean_handoff::take_host_tx_prefix_clean());
+    clean_handoff::declare_audited_host_call_writes(HostWriteBound::Unchanged);
+    assert_eq!(
+        clean_handoff::take_host_call_write_bound(),
+        HostWriteBound::Unknown,
+        "prefix arming outside a host call must never authorize a write bound"
+    );
+
+    // Clearing `PROVEN_CLEAN_FOR_NEXT_RECONCILE` outside a host call also
+    // drops any stale host-tx hints.
+    clean_handoff::arm_proven_clean_for_next_reconcile();
+    clean_handoff::clear_proven_clean_for_next_reconcile();
+    assert!(!clean_handoff::take_proven_clean_for_next_reconcile());
+    assert!(!clean_handoff::take_host_tx_prefix_clean());
+
+    // Nested host call guards track depth accurately and clear hints on unwind/drop.
+    {
+        let _outer = clean_handoff::arm_for_host_call(true);
+        assert!(clean_handoff::in_host_call());
+        {
+            let _inner = clean_handoff::arm_for_host_call(false);
+            assert!(clean_handoff::in_host_call());
+            assert!(!clean_handoff::take_host_tx_prefix_clean());
+        }
+        assert!(
+            clean_handoff::in_host_call(),
+            "dropping inner guard must keep outer host call active"
+        );
+        assert!(
+            !clean_handoff::take_host_tx_prefix_clean(),
+            "inner host call exit must leave outer prefix fail-closed"
+        );
+    }
+    assert!(!clean_handoff::in_host_call());
+}
+
+#[test]
+fn public_write_guest_physical_ignores_post_yield_executor_clean_and_clears_it() {
+    use crate::recompiled::clean_handoff;
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let words = [0x2402_0001u32, 0x03e0_0008, 0, 0];
+    let rom = words
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect::<Vec<_>>();
+    crate::load_rom_with_fixed_pi_latency(rom.clone(), 1);
+
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(ORDERED_WRITER_BANK, ORDERED_WRITER_ENTRY, words.to_vec()).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                ORDERED_WRITER_BANK,
+                ordered_writer_runner,
+                ProgramArtifactIdentity::new([0xb1; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(ORDERED_WRITER_BANK, ORDERED_WRITER_ENTRY),
+            InstructionBudget::new(2).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(vec![(ORDERED_WRITER_HOST.get(), ordered_writer_host)]).unwrap(),
+        ProgramArtifactIdentity::new([0xb2; 32]),
+    );
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(PrecompiledGenerationCatalog::new(), Vec::new())
+            .unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+    let mut bootstrap = install
+        .begin_bootstrap_import_v1(&rom, bootstrap_test_rdram_len(), fn64_runtime::TvType::Ntsc)
+        .unwrap();
+    bootstrap
+        .publish_resident_rom_image(0, ORDERED_WRITER_ENTRY.get(), 16)
+        .unwrap();
+    let validated = bootstrap.commit().unwrap();
+    boot_thread0_validated_catalog_generation_program_v1(
+        validated,
+        install,
+        test_boot_context(ORDERED_WRITER_ENTRY),
+        0x0ae1,
+        10,
+    )
+    .unwrap();
+
+    // First verify the crate-internal executor queue-mirror entry point commits
+    // a clean post-yield write accurately when `POST_YIELD_EXECUTOR_CLEAN` is armed.
+    clean_handoff::set_post_yield_executor_clean(true);
+    assert!(
+        crate::recompiled::write_guest_physical_from_executor_queue_mirror(
+            0x7008,
+            &[0x11, 0x22, 0x33, 0x44]
+        )
+    );
+    assert_eq!(
+        crate::recompiled::read_guest_physical(0x7008, 4).unwrap(),
+        vec![0x11, 0x22, 0x33, 0x44]
+    );
+
+    // Now arm `POST_YIELD_EXECUTOR_CLEAN`, inject an undeclared raw poke at
+    // 0x700c, and call PUBLIC `write_guest_physical` at 0x7000. Because the
+    // public API clears and ignores `POST_YIELD_EXECUTOR_CLEAN`, it MUST run a
+    // full view commit and panic loudly on the undeclared poke at 0x700c.
+    let (rdram, rdram_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+    assert!(!rdram.is_null() && rdram_len > 0x7010);
+    unsafe {
+        fn64_runtime::RdramPtr::from_storage_ptr(rdram)
+            .write_u8(fn64_runtime::RdramAddr::from_offset(0x700c), 0xee);
+    }
+    clean_handoff::set_post_yield_executor_clean(true);
+    let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = crate::recompiled::write_guest_physical(0x7000, &[0x99]);
+    }));
+    assert!(
+        !clean_handoff::is_post_yield_executor_clean(),
+        "public write_guest_physical must clear POST_YIELD_EXECUTOR_CLEAN"
+    );
+    let panic_payload = panic_result.expect_err(
+        "public write_guest_physical must ignore POST_YIELD_EXECUTOR_CLEAN and catch undeclared writes outside its span",
+    );
+    let panic_msg = panic_payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic_payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        panic_msg.contains("outside every attributed writer declaration")
+            && panic_msg.contains("0x0000700c"),
+        "expected undeclared write panic naming 0x0000700c, got: {panic_msg:?}"
+    );
+    clean_handoff::clear_all();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn clean_handoff_debug_net_catches_injected_write_in_reconcile_and_reused_commit() {
+    use crate::recompiled::clean_handoff;
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let words = [0x2402_0001u32, 0x03e0_0008, 0, 0];
+    let rom = words
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect::<Vec<_>>();
+    crate::load_rom_with_fixed_pi_latency(rom.clone(), 1);
+
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(ORDERED_WRITER_BANK, ORDERED_WRITER_ENTRY, words.to_vec()).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                ORDERED_WRITER_BANK,
+                ordered_writer_runner,
+                ProgramArtifactIdentity::new([0xb3; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(ORDERED_WRITER_BANK, ORDERED_WRITER_ENTRY),
+            InstructionBudget::new(2).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(vec![(ORDERED_WRITER_HOST.get(), ordered_writer_host)]).unwrap(),
+        ProgramArtifactIdentity::new([0xb4; 32]),
+    );
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(PrecompiledGenerationCatalog::new(), Vec::new())
+            .unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+    let mut bootstrap = install
+        .begin_bootstrap_import_v1(&rom, bootstrap_test_rdram_len(), fn64_runtime::TvType::Ntsc)
+        .unwrap();
+    bootstrap
+        .publish_resident_rom_image(0, ORDERED_WRITER_ENTRY.get(), 16)
+        .unwrap();
+    let validated = bootstrap.commit().unwrap();
+    boot_thread0_validated_catalog_generation_program_v1(
+        validated,
+        install,
+        test_boot_context(ORDERED_WRITER_ENTRY),
+        0x0ae2,
+        10,
+    )
+    .unwrap();
+
+    let live = with_host(|host| host.canonical_recompiled_program.clone()).unwrap();
+    let (rdram, rdram_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+    assert!(!rdram.is_null() && rdram_len > 0x7010);
+
+    // Inject an undeclared write inside a supposed zero-write gap.
+    unsafe {
+        fn64_runtime::RdramPtr::from_storage_ptr(rdram)
+            .write_u8(fn64_runtime::RdramAddr::from_offset(0x7004), 0x77);
+    }
+
+    // Case A: `reconcile_before_dispatch` with `PROVEN_CLEAN_FOR_NEXT_RECONCILE`
+    // armed must trip the barrier-free full-scan debug cross-check.
+    clean_handoff::arm_proven_clean_for_next_reconcile();
+    let reconcile_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let storage = unsafe { std::slice::from_raw_parts_mut(rdram, rdram_len) };
+        let mem = Rdram::new(storage);
+        live.reconcile_before_dispatch(&mem);
+    }));
+    let reconcile_payload = reconcile_panic.expect_err(
+        "debug cross-check in reconcile_before_dispatch must catch writes injected across a clean handoff",
+    );
+    let reconcile_msg = reconcile_payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| reconcile_payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        reconcile_msg.contains("clean-handoff reconcile disagreed"),
+        "expected clean-handoff reconcile mismatch panic, got: {reconcile_msg:?}"
+    );
+
+    // Case B: `invalidate_pending_physical_writes_reusing_changed` with a false
+    // empty reused-changed list must trip the barrier-free full-scan debug check.
+    let reused_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+        let rdram_guard = unsafe { crate::rdram_view::ProcessRdram::new(rdram, rdram_len) };
+        let view = rdram_guard.view();
+        live.invalidate_pending_physical_writes_reusing_changed(
+            &view,
+            |physical| unsafe { storage.read_u8(fn64_runtime::RdramAddr::from_offset(physical)) },
+            Some(Vec::new()),
+        );
+    }));
+    let reused_payload = reused_panic.expect_err(
+        "debug cross-check in invalidate_pending_physical_writes_reusing_changed must catch writes omitted from reused_changed",
+    );
+    let reused_msg = reused_payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| reused_payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        reused_msg.contains("reused changed-range list disagrees"),
+        "expected reused changed-range mismatch panic, got: {reused_msg:?}"
+    );
+    clean_handoff::clear_all();
+}
+
+#[test]
+fn cross_coroutine_os_recv_mesg_exact_range_interleaved_with_other_host_call_preserves_journal() {
+    const INTERLEAVE_BANK: BankId = BankId::new(0x0ae3);
+    const RECV_ENTRY: GuestPc = GuestPc::new(0x8000_7000);
+    const RECV_AFTER_CREATE_MQ: GuestPc = GuestPc::new(0x8000_7004);
+    const RECV_AFTER_SPAWN: GuestPc = GuestPc::new(0x8000_7008);
+    const RECV_AFTER_RECV: GuestPc = GuestPc::new(0x8000_700c);
+    const SENDER_ENTRY: GuestPc = GuestPc::new(0x8000_7010);
+    const SENDER_AFTER_WRITE: GuestPc = GuestPc::new(0x8000_7014);
+    const SENDER_AFTER_SEND: GuestPc = GuestPc::new(0x8000_7018);
+
+    const HOST_CREATE_MQ: GuestPc = GuestPc::new(0x8000_8100);
+    const HOST_SPAWN_SENDER: GuestPc = GuestPc::new(0x8000_8104);
+    const HOST_RECV_MESG: GuestPc = GuestPc::new(0x8000_8108);
+    const HOST_UNAUDITED_WRITE: GuestPc = GuestPc::new(0x8000_810c);
+    const HOST_SEND_MESG: GuestPc = GuestPc::new(0x8000_8110);
+
+    const MQ_VADDR: u64 = 0xffff_ffff_8000_7000;
+    const MQ_BUF_VADDR: u64 = 0xffff_ffff_8000_7018;
+    const RECV_OUT_VADDR: u64 = 0xffff_ffff_8000_7020;
+    const SENDER_SCRATCH_PHYS: u32 = 0x7024;
+    const SENT_MSG: u32 = 0x1234_5678;
+
+    fn spawn_sender_host(_ctx: &mut RsContext, mem: &mut Rdram<'_>) {
+        let mut create_ctx = crate::RecompContext::zeroed();
+        create_ctx.r4 = 0xffff_ffff_8000_a000; // OSThread*
+        create_ctx.r5 = 2; // id
+        create_ctx.r6 = u64::from(SENDER_ENTRY.get()); // entry
+        create_ctx.r7 = 0; // arg
+        // o32 stack args: sp+16 = stack top, sp+20 = priority
+        let sp = 0x9800u32;
+        create_ctx.r29 = 0xffff_ffff_8000_0000 | u64::from(sp);
+        let rdram = mem.as_mut_slice().as_mut_ptr();
+        unsafe {
+            let ptr = fn64_runtime::RdramPtr::from_storage_ptr(rdram);
+            ptr.write_u32(fn64_runtime::RdramAddr::from_offset(sp + 16), 0x8000_9000);
+            ptr.write_u32(fn64_runtime::RdramAddr::from_offset(sp + 20), 5);
+            crate::osCreateThread_recomp(rdram, &mut create_ctx);
+            let mut start_ctx = crate::RecompContext::zeroed();
+            start_ctx.r4 = 0xffff_ffff_8000_a000;
+            crate::osStartThread_recomp(rdram, &mut start_ctx);
+        }
+    }
+
+    fn unaudited_writer_host(_ctx: &mut RsContext, mem: &mut Rdram<'_>) {
+        // Unaudited host shim writing a watched byte while Thread 1 is parked
+        // inside `osRecvMesg_recomp`.
+        unsafe {
+            fn64_runtime::RdramPtr::from_storage_ptr(mem.as_mut_slice().as_mut_ptr())
+                .write_u8(fn64_runtime::RdramAddr::from_offset(SENDER_SCRATCH_PHYS), 0xa5);
+        }
+    }
+
+    fn interleave_runner(
+        entry: ExecutionKey,
+        _budget: InstructionBudget,
+        ctx: &mut RsContext,
+        _mem: &mut Rdram<'_>,
+    ) -> BlockRun {
+        match entry.pc {
+            RECV_ENTRY => {
+                ctx.set_r(4, MQ_VADDR);
+                ctx.set_r(5, MQ_BUF_VADDR);
+                ctx.set_r(6, 2);
+                BlockRun::new(
+                    BlockExit::HostCall {
+                        vram: HOST_CREATE_MQ,
+                        resume: ExecutionKey::new(INTERLEAVE_BANK, RECV_AFTER_CREATE_MQ),
+                    },
+                    1,
+                )
+            }
+            RECV_AFTER_CREATE_MQ => BlockRun::new(
+                BlockExit::HostCall {
+                    vram: HOST_SPAWN_SENDER,
+                    resume: ExecutionKey::new(INTERLEAVE_BANK, RECV_AFTER_SPAWN),
+                },
+                1,
+            ),
+            RECV_AFTER_SPAWN => {
+                ctx.set_r(4, MQ_VADDR);
+                ctx.set_r(5, RECV_OUT_VADDR);
+                ctx.set_r(6, 1); // OS_MESG_BLOCK
+                BlockRun::new(
+                    BlockExit::HostCall {
+                        vram: HOST_RECV_MESG,
+                        resume: ExecutionKey::new(INTERLEAVE_BANK, RECV_AFTER_RECV),
+                    },
+                    1,
+                )
+            }
+            RECV_AFTER_RECV => BlockRun::new(BlockExit::ThreadReturn, 1),
+            SENDER_ENTRY => BlockRun::new(
+                BlockExit::HostCall {
+                    vram: HOST_UNAUDITED_WRITE,
+                    resume: ExecutionKey::new(INTERLEAVE_BANK, SENDER_AFTER_WRITE),
+                },
+                1,
+            ),
+            SENDER_AFTER_WRITE => {
+                ctx.set_r(4, MQ_VADDR);
+                ctx.set_r(5, u64::from(SENT_MSG));
+                ctx.set_r(6, 1); // OS_MESG_BLOCK
+                BlockRun::new(
+                    BlockExit::HostCall {
+                        vram: HOST_SEND_MESG,
+                        resume: ExecutionKey::new(INTERLEAVE_BANK, SENDER_AFTER_SEND),
+                    },
+                    1,
+                )
+            }
+            SENDER_AFTER_SEND => BlockRun::new(BlockExit::ThreadReturn, 1),
+            pc => panic!("unexpected interleave test PC {pc}"),
+        }
+    }
+
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let words = [0u32; 16]; // 64 bytes: 0x7000..0x7040 covers MQ, recv output, and sender scratch
+    let rom = words
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect::<Vec<_>>();
+    crate::load_rom_with_fixed_pi_latency(rom.clone(), 1);
+
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(INTERLEAVE_BANK, RECV_ENTRY, words.to_vec()).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                INTERLEAVE_BANK,
+                interleave_runner,
+                ProgramArtifactIdentity::new([0xb5; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(INTERLEAVE_BANK, RECV_ENTRY),
+            InstructionBudget::new(4).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(vec![
+            (HOST_CREATE_MQ.get(), os_create_mesg_queue as RecompFunc),
+            (HOST_SPAWN_SENDER.get(), spawn_sender_host as RecompFunc),
+            (HOST_RECV_MESG.get(), os_recv_mesg as RecompFunc),
+            (HOST_UNAUDITED_WRITE.get(), unaudited_writer_host as RecompFunc),
+            (HOST_SEND_MESG.get(), os_send_mesg as RecompFunc),
+        ])
+        .unwrap(),
+        ProgramArtifactIdentity::new([0xb6; 32]),
+    );
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(PrecompiledGenerationCatalog::new(), Vec::new())
+            .unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+    let mut bootstrap = install
+        .begin_bootstrap_import_v1(&rom, bootstrap_test_rdram_len(), fn64_runtime::TvType::Ntsc)
+        .unwrap();
+    bootstrap
+        .publish_resident_rom_image(0, RECV_ENTRY.get(), 64)
+        .unwrap();
+    let validated = bootstrap.commit().unwrap();
+    boot_thread0_validated_catalog_generation_program_v1(
+        validated,
+        install,
+        test_boot_context(RECV_ENTRY),
+        1,
+        10,
+    )
+    .unwrap();
+
+    crate::run_to_idle();
+
+    // Both Thread 2's unaudited write and Thread 1's `osRecvMesg` ExactRange
+    // write landed in watched RDRAM and were attributed cleanly in the journal.
+    let recv_bytes = crate::recompiled::read_guest_physical(0x7020, 4).unwrap();
+    assert_eq!(recv_bytes, SENT_MSG.to_be_bytes());
+    let scratch_byte = crate::recompiled::read_guest_physical(SENDER_SCRATCH_PHYS, 1).unwrap();
+    assert_eq!(scratch_byte, vec![0xa5]);
+
+    let evidence = catalog_generation_install_evidence_snapshot()
+        .unwrap()
+        .mutation_journal
+        .unwrap();
+    assert!(
+        evidence.open_host_transactions.is_empty(),
+        "both coroutines must close their host transactions cleanly"
+    );
+    assert!(
+        evidence.entries.iter().any(|entry| {
+            entry.declared_writes.iter().any(|w| w.channel == WriterChannel::HostAbi)
+                && entry
+                    .changed_ranges
+                    .iter()
+                    .any(|r| r.physical_start <= SENDER_SCRATCH_PHYS && r.physical_end > SENDER_SCRATCH_PHYS)
+        }),
+        "Thread 2's unaudited host write at 0x7024 must be recorded in the journal"
+    );
+    assert!(
+        evidence.entries.iter().any(|entry| {
+            entry.declared_writes.iter().any(|w| w.channel == WriterChannel::HostAbi)
+                && entry
+                    .changed_ranges
+                    .iter()
+                    .any(|r| r.physical_start <= 0x7020 && r.physical_end >= 0x7024)
+        }),
+        "Thread 1's osRecvMesg ExactRange write at 0x7020..0x7024 must be recorded in the journal"
+    );
+    for pair in evidence.entries.windows(2) {
+        assert_eq!(
+            pair[0].after_sha256, pair[1].before_sha256,
+            "mutation journal hash chain must remain contiguous across interleaved coroutines"
+        );
+    }
+}
