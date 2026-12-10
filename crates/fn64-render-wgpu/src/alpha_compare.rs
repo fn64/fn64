@@ -53,9 +53,9 @@
 //! `G_AC_THRESHOLD`, so encoding 2 falls through to no compare;
 //! `docs/rt64/RT64-GUARD-AUDIT.md` A3).
 
-use crate::state::{
-    AlphaCompare as AlphaCompareMode, AlphaDither as AlphaDitherMode, RgbDither as RgbDitherMode,
-};
+#[cfg(test)]
+use crate::state::AlphaCompare as AlphaCompareMode;
+use crate::state::{AlphaDither as AlphaDitherMode, RgbDither as RgbDitherMode};
 
 /// One eight-bit pseudo-random sample routed to a covered fragment's
 /// alpha-compare dither test and alpha-dither pattern. Mirrors the
@@ -66,6 +66,7 @@ use crate::state::{
 pub struct AlphaCompareNoise(pub u8);
 
 impl AlphaCompareNoise {
+    #[cfg(test)]
     pub const fn byte(self) -> u8 {
         self.0
     }
@@ -108,6 +109,7 @@ impl CopyCycleSourceFormat {
 /// hardware bits, and wire encoding 2 decodes to `None` (pinned RT64
 /// `shaders/RasterPS.hlsl:203-213` branches only on `G_AC_DITHER` and
 /// `G_AC_THRESHOLD`; see `docs/rt64/RT64-GUARD-AUDIT.md` finding A3).
+#[cfg(test)]
 pub const fn alpha_compare_value(
     mode: AlphaCompareMode,
     alpha: u8,

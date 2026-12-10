@@ -56,7 +56,7 @@ use fn64_render::{
     vi_public_filters::{
         gamma_dither_quantize_bounded_v1, reference_noise_bit_v1,
         restore_rgba16_component_bounded_v1, restore_rgba16_rgb5_bounded_v1,
-        restore_rgba16_rgb_bounded_v1, Rgba16Rgb5,
+        restore_rgba16_rgb_bounded_v1, restore_rgba16_rgba8_interior_bounded_v1, Rgba16Rgb5,
     },
     RenderError, ViFilterControl, ViPixelType, ViPresentation, ViResampleControl, ViScaleAxis,
     ViScanoutRegisters,
@@ -1480,12 +1480,6 @@ fn restore_dither_row(
     }
 }
 
-#[inline]
-fn rgb5_at(row: &[u8], x: usize) -> Rgba16Rgb5 {
-    let off = x * 4;
-    Rgba16Rgb5::from_expanded_rgba8([row[off], row[off + 1], row[off + 2]])
-}
-
 fn restore_dither_pixel_boundary(
     row: &mut [u8],
     x: usize,
@@ -1549,31 +1543,7 @@ fn restore_dither_row_typed(
     let cov_row = &coverage[y * width..(y + 1) * width];
 
     restore_dither_pixel_boundary(row, 0, y, width, height, original, coverage);
-    let mut p0 = rgb5_at(prev_row, 0);
-    let mut p1 = rgb5_at(prev_row, 1);
-    let mut c0 = rgb5_at(curr_row, 0);
-    let mut c1 = rgb5_at(curr_row, 1);
-    let mut n0 = rgb5_at(next_row, 0);
-    let mut n1 = rgb5_at(next_row, 1);
-    for x in 1..width - 1 {
-        let p2 = rgb5_at(prev_row, x + 1);
-        let c2 = rgb5_at(curr_row, x + 1);
-        let n2 = rgb5_at(next_row, x + 1);
-        if cov_row[x] == 8 {
-            let neighbors = [p0, p1, p2, c0, c2, n0, n1, n2];
-            let restored = restore_rgba16_rgb5_bounded_v1(c1, &neighbors, 8);
-            let off = x * 4;
-            row[off] = restored[0];
-            row[off + 1] = restored[1];
-            row[off + 2] = restored[2];
-        }
-        p0 = p1;
-        p1 = p2;
-        c0 = c1;
-        c1 = c2;
-        n0 = n1;
-        n1 = n2;
-    }
+    restore_rgba16_rgba8_interior_bounded_v1(row, prev_row, curr_row, next_row, cov_row);
     restore_dither_pixel_boundary(row, width - 1, y, width, height, original, coverage);
 }
 

@@ -66,9 +66,9 @@
 use crate::state::{CycleType, FillColor, OtherMode};
 
 use super::fragment::{
-    admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage,
-    combine_one_texel, require_blendable_mode_with_coverage, TexrectBlendRegisters,
-    TexrectExecutionError, TexrectFragmentStages, TexrectShading,
+    admitted_cycle_evaluation, combine_one_texel, require_blendable_mode_with_coverage,
+    PreparedFragmentTerminal, TexrectBlendRegisters, TexrectExecutionError, TexrectFragmentStages,
+    TexrectShading,
 };
 use super::{
     CandidateColorTarget, ColorTargetFormat, ColorTargetKey, CompletedColorTargetWrite,
@@ -453,36 +453,31 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         cov.reconcile_unknown_visible(key, &bytes);
     }
 
+    // Combined fill registers and the zero texel are constant across the entire rectangle.
+    let rgba = combine_one_texel(shading.combine(), base_inputs, [0; 4], evaluation);
+    let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
     for row in plan.rows() {
         let y = row.first_pixel() / extent.width();
         let x0 = row.first_pixel() % extent.width();
         for column in 0..row.pixel_count() {
             let x = x0 + column;
             let pixel_index = row.first_pixel() as usize + column as usize;
-            let rgba = combine_one_texel(shading.combine(), base_inputs, [0; 4], evaluation);
             let offset = pixel_index * bytes_per_pixel;
             if let Some(cov) = coverage_state.as_mut() {
                 let cells = cov.cells_mut();
-                let destination = blend_and_write_pixel_with_coverage(
-                    format,
+                let outcome = prepared_terminal.execute_exact_coverage_outcome(
                     &mut bytes[offset..offset + bytes_per_pixel],
                     rgba,
-                    blend_state,
-                    stages,
                     x,
                     y,
                     crate::Coverage::FULL,
                     crate::Coverage::new(cells[pixel_index]),
-                    true,
                 )?;
-                cells[pixel_index] = destination.count();
+                cells[pixel_index] = outcome.destination.count();
             } else {
-                blend_and_write_pixel(
-                    format,
+                prepared_terminal.execute_without_coverage(
                     &mut bytes[offset..offset + bytes_per_pixel],
                     rgba,
-                    blend_state,
-                    stages,
                     x,
                     y,
                 )?;

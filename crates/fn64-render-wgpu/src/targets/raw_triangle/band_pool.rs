@@ -22,11 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 pub(crate) const BAND_THREADS: usize = 4;
-// Brief spin (~30-60 us on Apple Silicon) before kernel-parking workers on
-// `worker_cv`. Back-to-back giant triangles within one RDP frame arrive tens
-// of microseconds apart; avoiding a kernel sleep/wakeup per triangle cuts
-// intro frame tail while still parking cleanly at 0% CPU between frames.
-const WORKER_SPIN_ITERS: u32 = 2_000;
+// Brief spin before kernel-parking workers on `worker_cv` so back-to-back
+// giant draws within one RDP frame stay warm without excessive idle spin.
+const WORKER_SPIN_ITERS: u32 = 128;
 
 /// Runs `work` over every band, claiming them in order on the calling thread
 /// and on up to [`BAND_THREADS`] helpers. Returns once every claimed band has
@@ -118,6 +116,7 @@ struct QueueState {
     owner_busy: bool,
     active: Option<ActiveJob>,
     in_flight: usize,
+    parked_workers: usize,
     helper_panic: Option<Box<dyn Any + Send + 'static>>,
 }
 
@@ -139,6 +138,7 @@ impl BandPool {
                 owner_busy: false,
                 active: None,
                 in_flight: 0,
+                parked_workers: 0,
                 helper_panic: None,
             }),
             worker_cv: Condvar::new(),
@@ -194,13 +194,16 @@ impl BandPool {
     fn worker_loop(&self) {
         let mut last_generation = 0u64;
         loop {
-            // Brief lock-free spin for back-to-back triangles in the same frame.
-            for _ in 0..WORKER_SPIN_ITERS {
-                let gen = self.published_gen.load(Ordering::Acquire);
-                if gen != 0 && gen != last_generation {
-                    break;
+            // Brief lock-free spin for back-to-back draws in the same frame;
+            // newly started workers park immediately instead of spinning cold.
+            if last_generation != 0 {
+                for _ in 0..WORKER_SPIN_ITERS {
+                    let gen = self.published_gen.load(Ordering::Acquire);
+                    if gen != 0 && gen != last_generation {
+                        break;
+                    }
+                    std::hint::spin_loop();
                 }
-                std::hint::spin_loop();
             }
 
             let job = {
@@ -215,10 +218,12 @@ impl BandPool {
                             break job;
                         }
                     }
+                    state.parked_workers += 1;
                     state = self
                         .worker_cv
                         .wait(state)
                         .unwrap_or_else(|e| e.into_inner());
+                    state.parked_workers -= 1;
                 }
             };
 
@@ -228,12 +233,15 @@ impl BandPool {
             #[allow(unsafe_code)]
             let panicked = catch_unwind(AssertUnwindSafe(|| unsafe { (*job.run)() })).err();
 
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(payload) = panicked {
-                state.helper_panic.get_or_insert(payload);
-            }
-            state.in_flight -= 1;
-            if state.in_flight == 0 {
+            let notify_done = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(payload) = panicked {
+                    state.helper_panic.get_or_insert(payload);
+                }
+                state.in_flight -= 1;
+                state.in_flight == 0
+            };
+            if notify_done {
                 self.done_cv.notify_one();
             }
         }
@@ -245,12 +253,12 @@ impl BandPool {
         let erased: *const (dyn Fn() + Sync + 'static) =
             unsafe { std::mem::transmute::<*const (dyn Fn() + Sync), _>(run as *const _) };
 
-        let installed = {
+        let (installed, wake_count) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.owner_busy {
                 // Another draw currently owns the helper pool: drain inline on
                 // this thread without blocking on the other draw's helpers.
-                false
+                (false, 0)
             } else {
                 state.owner_busy = true;
                 state.generation = state.generation.wrapping_add(1).max(1);
@@ -261,14 +269,24 @@ impl BandPool {
                     run: erased,
                 });
                 self.published_gen.store(state.generation, Ordering::Release);
-                self.worker_cv.notify_all();
-                true
+                // `parked_workers` and `active` are both serialized under `state`,
+                // so any worker not yet counted in `parked_workers` will acquire
+                // `state` after we unlock and see `active` before calling `wait`.
+                // Drop `state` before signaling `worker_cv` so waking helpers
+                // never immediately block on the mutex we are still holding.
+                let wake_count = state.parked_workers.min(helpers);
+                (true, wake_count)
             }
         };
 
         if !installed {
             run();
             return;
+        }
+        if wake_count == 1 {
+            self.worker_cv.notify_one();
+        } else if wake_count > 1 {
+            self.worker_cv.notify_all();
         }
 
         struct RetireGuard<'a>(&'a BandPool);
@@ -422,5 +440,54 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn parked_workers_wake_for_single_and_multi_helper_jobs() {
+        let private_pool = super::BandPool::new_leaked();
+        let wait_all_parked = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let parked = private_pool
+                    .state
+                    .lock()
+                    .expect("pool lock")
+                    .parked_workers;
+                if parked == BAND_THREADS {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "workers did not park cleanly: parked={parked}"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        // Single-helper wake (`notify_one` path): a 2-thread barrier proves one
+        // parked helper actually woke and joined the caller.
+        wait_all_parked();
+        let single_barrier = Arc::new(Barrier::new(2));
+        let mut two = [0u8; 2];
+        let res: Result<(), ()> = super::drain_on(private_pool, two.iter_mut(), |slot| {
+            single_barrier.wait();
+            *slot += 1;
+            Ok(())
+        });
+        assert_eq!(res, Ok(()));
+        assert_eq!(two, [1, 1]);
+
+        // Multi-helper wake (`notify_all` path): a `BAND_THREADS + 1` barrier
+        // proves every parked helper woke and joined the caller.
+        wait_all_parked();
+        let multi_barrier = Arc::new(Barrier::new(BAND_THREADS + 1));
+        let mut many = vec![0u8; BAND_THREADS + 1];
+        let res: Result<(), ()> = super::drain_on(private_pool, many.iter_mut(), |slot| {
+            multi_barrier.wait();
+            *slot += 1;
+            Ok(())
+        });
+        assert_eq!(res, Ok(()));
+        assert!(many.iter().all(|&c| c == 1));
     }
 }

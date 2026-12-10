@@ -221,14 +221,14 @@ use crate::tmem::{
 use crate::{ImageFormat, OtherMode, PixelSize, TextureFilter, TextureLutMode};
 
 use super::fragment::{
-    admitted_cycle_evaluation, blend_and_write_pixel, combine_one_texel,
-    require_blendable_mode_with_coverage, TexrectBlendRegisters, TexrectCombinerEvaluation,
-    TexrectExecutionError, TexrectFragmentStages, TexrectShading, TexrectTileBinding,
+    admitted_cycle_evaluation, require_blendable_mode_with_coverage, TexrectBlendRegisters,
+    TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
+    TexrectTileBinding,
 };
 use fn64_render::RectViewportPixels;
 #[cfg(test)]
 use {
-    super::fragment::CombinerProgramCycles,
+    super::fragment::{combine_one_texel, CombinerProgramCycles},
     crate::combiner::{AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot},
     crate::state::{Color4, PrimColor},
     crate::targets::ColorTargetKey,

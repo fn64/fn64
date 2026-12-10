@@ -185,6 +185,7 @@ pub const fn coverage_result(
 /// `low[13]`) then independently overwrites `rgba[3]` with the (possibly
 /// multiplied) coverage's `alpha()` encoding. The two bits are independent:
 /// either, both, or neither may be set.
+#[cfg(test)]
 pub const fn apply_coverage_alpha(
     coverage_times_alpha: bool,
     alpha_coverage_select: bool,

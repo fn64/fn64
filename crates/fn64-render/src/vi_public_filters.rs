@@ -110,6 +110,134 @@ pub fn restore_rgba16_rgb5_bounded_v1(
     restored.map(|component| component as u8)
 }
 
+/// Restore all interior pixels (`x in 1..width - 1`) of one RGBA8 scanline
+/// from its 3x3 neighborhood in `prev_row`/`curr_row`/`next_row` whenever
+/// `cov_row[x] == 8`, preserving alpha bytes and uncovered pixels untouched.
+///
+/// Arithmetic-identical to applying [`restore_rgba16_rgb5_bounded_v1`] at every
+/// full-coverage interior pixel: comparing masked top-5-bit bytes (`b & 0xf8`)
+/// has identical ordering to comparing `b >> 3`, and the 8 neighbor signed
+/// comparisons keep `(center & 0xf8) + gt - lt` strictly inside `0..=248` so
+/// `u8` wrapping arithmetic over fixed 64-byte (16-pixel) blocks is exact and
+/// auto-vectorizes cleanly.
+#[inline]
+pub fn restore_rgba16_rgba8_interior_bounded_v1(
+    row: &mut [u8],
+    prev_row: &[u8],
+    curr_row: &[u8],
+    next_row: &[u8],
+    cov_row: &[u8],
+) {
+    let width = cov_row.len();
+    if width < 3 {
+        return;
+    }
+    let row_bytes = width * 4;
+    assert!(row.len() >= row_bytes);
+    assert!(prev_row.len() >= row_bytes);
+    assert!(curr_row.len() >= row_bytes);
+    assert!(next_row.len() >= row_bytes);
+
+    #[inline(always)]
+    fn restore_scalar_pixel(
+        dst: &mut [u8],
+        prev_row: &[u8],
+        curr_row: &[u8],
+        next_row: &[u8],
+        x: usize,
+    ) {
+        let lo = (x - 1) * 4;
+        let mid = x * 4;
+        let hi = (x + 1) * 4;
+        for ch in 0..3 {
+            let c = curr_row[mid + ch] & 0xf8;
+            let mut acc = c;
+            let p0 = prev_row[lo + ch] & 0xf8;
+            acc = acc.wrapping_add(u8::from(p0 > c)).wrapping_sub(u8::from(p0 < c));
+            let p1 = prev_row[mid + ch] & 0xf8;
+            acc = acc.wrapping_add(u8::from(p1 > c)).wrapping_sub(u8::from(p1 < c));
+            let p2 = prev_row[hi + ch] & 0xf8;
+            acc = acc.wrapping_add(u8::from(p2 > c)).wrapping_sub(u8::from(p2 < c));
+            let c0 = curr_row[lo + ch] & 0xf8;
+            acc = acc.wrapping_add(u8::from(c0 > c)).wrapping_sub(u8::from(c0 < c));
+            let c2 = curr_row[hi + ch] & 0xf8;
+            acc = acc.wrapping_add(u8::from(c2 > c)).wrapping_sub(u8::from(c2 < c));
+            let n0 = next_row[lo + ch] & 0xf8;
+            acc = acc.wrapping_add(u8::from(n0 > c)).wrapping_sub(u8::from(n0 < c));
+            let n1 = next_row[mid + ch] & 0xf8;
+            acc = acc.wrapping_add(u8::from(n1 > c)).wrapping_sub(u8::from(n1 < c));
+            let n2 = next_row[hi + ch] & 0xf8;
+            acc = acc.wrapping_add(u8::from(n2 > c)).wrapping_sub(u8::from(n2 < c));
+            dst[mid + ch] = acc;
+        }
+    }
+
+    const ALL_FULL_COV16: u128 = 0x0808_0808_0808_0808_0808_0808_0808_0808;
+    let end = width - 1;
+    let mut x = 1usize;
+    while x + 16 <= end {
+        let cov16: [u8; 16] = cov_row[x..x + 16]
+            .try_into()
+            .expect("16-pixel coverage slice");
+        if u128::from_ne_bytes(cov16) == ALL_FULL_COV16 {
+            let lo = (x - 1) * 4;
+            let mid = x * 4;
+            let hi = (x + 1) * 4;
+            let pl: &[u8; 64] = prev_row[lo..lo + 64].try_into().expect("64-byte prev left");
+            let pm: &[u8; 64] = prev_row[mid..mid + 64].try_into().expect("64-byte prev mid");
+            let pr: &[u8; 64] = prev_row[hi..hi + 64].try_into().expect("64-byte prev right");
+            let cl: &[u8; 64] = curr_row[lo..lo + 64].try_into().expect("64-byte curr left");
+            let cm: &[u8; 64] = curr_row[mid..mid + 64].try_into().expect("64-byte curr mid");
+            let cr: &[u8; 64] = curr_row[hi..hi + 64].try_into().expect("64-byte curr right");
+            let nl: &[u8; 64] = next_row[lo..lo + 64].try_into().expect("64-byte next left");
+            let nm: &[u8; 64] = next_row[mid..mid + 64].try_into().expect("64-byte next mid");
+            let nr: &[u8; 64] = next_row[hi..hi + 64].try_into().expect("64-byte next right");
+            let dst: &mut [u8; 64] = (&mut row[mid..mid + 64])
+                .try_into()
+                .expect("64-byte dst slice");
+            let mut out = [0u8; 64];
+            for i in 0..64 {
+                let c = cm[i] & 0xf8;
+                let mut acc = c;
+                let p0 = pl[i] & 0xf8;
+                acc = acc.wrapping_add(u8::from(p0 > c)).wrapping_sub(u8::from(p0 < c));
+                let p1 = pm[i] & 0xf8;
+                acc = acc.wrapping_add(u8::from(p1 > c)).wrapping_sub(u8::from(p1 < c));
+                let p2 = pr[i] & 0xf8;
+                acc = acc.wrapping_add(u8::from(p2 > c)).wrapping_sub(u8::from(p2 < c));
+                let c0 = cl[i] & 0xf8;
+                acc = acc.wrapping_add(u8::from(c0 > c)).wrapping_sub(u8::from(c0 < c));
+                let c2 = cr[i] & 0xf8;
+                acc = acc.wrapping_add(u8::from(c2 > c)).wrapping_sub(u8::from(c2 < c));
+                let n0 = nl[i] & 0xf8;
+                acc = acc.wrapping_add(u8::from(n0 > c)).wrapping_sub(u8::from(n0 < c));
+                let n1 = nm[i] & 0xf8;
+                acc = acc.wrapping_add(u8::from(n1 > c)).wrapping_sub(u8::from(n1 < c));
+                let n2 = nr[i] & 0xf8;
+                acc = acc.wrapping_add(u8::from(n2 > c)).wrapping_sub(u8::from(n2 < c));
+                out[i] = acc;
+            }
+            for p in 0..16 {
+                out[p * 4 + 3] = dst[p * 4 + 3];
+            }
+            *dst = out;
+        } else if cov16.iter().any(|&cov| cov == 8) {
+            for offset in 0..16 {
+                if cov16[offset] == 8 {
+                    restore_scalar_pixel(row, prev_row, curr_row, next_row, x + offset);
+                }
+            }
+        }
+        x += 16;
+    }
+    while x < end {
+        if cov_row[x] == 8 {
+            restore_scalar_pixel(row, prev_row, curr_row, next_row, x);
+        }
+        x += 1;
+    }
+}
+
 /// One checked random bit consumed by the public gamma-dither quantizer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ViRandomBit(u8);
@@ -248,6 +376,74 @@ mod tests {
                     "center={center_rgb:?} count={count}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn interior_rgba8_restoration_matches_typed_rgb5_across_widths_and_coverage_patterns() {
+        for width in [3usize, 17, 18, 34, 52] {
+            let row_bytes = width * 4;
+            let mut prev = vec![0u8; row_bytes];
+            let mut curr = vec![0u8; row_bytes];
+            let mut next = vec![0u8; row_bytes];
+            let mut cov = vec![0u8; width];
+            for x in 0..width {
+                let b = (x as u8).wrapping_mul(37);
+                prev[x * 4..x * 4 + 4].copy_from_slice(&[b, b.wrapping_add(73), b.wrapping_mul(3), 211]);
+                curr[x * 4..x * 4 + 4].copy_from_slice(&[
+                    b.wrapping_add(19),
+                    b.wrapping_mul(5),
+                    b.wrapping_add(129),
+                    173,
+                ]);
+                next[x * 4..x * 4 + 4].copy_from_slice(&[
+                    b.wrapping_mul(7),
+                    b.wrapping_add(211),
+                    b.wrapping_add(5),
+                    99,
+                ]);
+                // Cover all-full 16-pixel blocks (1..17), mixed blocks (17..33),
+                // all-uncovered 16-pixel blocks (33..49), and tail pixels (49..).
+                cov[x] = if x < 17 {
+                    8
+                } else if x < 33 {
+                    if x % 3 == 0 { 4 } else { 8 }
+                } else if x < 49 {
+                    1
+                } else if x % 2 == 0 {
+                    8
+                } else {
+                    1
+                };
+            }
+            let mut actual = curr.clone();
+            // Distinct sentinel alpha in destination row to prove alpha is preserved verbatim.
+            for x in 0..width {
+                actual[x * 4 + 3] = (x as u8).wrapping_mul(13).wrapping_add(7);
+            }
+            let mut expected = actual.clone();
+            restore_rgba16_rgba8_interior_bounded_v1(&mut actual, &prev, &curr, &next, &cov);
+
+            for x in 1..width - 1 {
+                if cov[x] == 8 {
+                    let at = |src: &[u8], px: usize| {
+                        Rgba16Rgb5::from_expanded_rgba8([src[px * 4], src[px * 4 + 1], src[px * 4 + 2]])
+                    };
+                    let neighbors = [
+                        at(&prev, x - 1),
+                        at(&prev, x),
+                        at(&prev, x + 1),
+                        at(&curr, x - 1),
+                        at(&curr, x + 1),
+                        at(&next, x - 1),
+                        at(&next, x),
+                        at(&next, x + 1),
+                    ];
+                    let restored = restore_rgba16_rgb5_bounded_v1(at(&curr, x), &neighbors, 8);
+                    expected[x * 4..x * 4 + 3].copy_from_slice(&restored);
+                }
+            }
+            assert_eq!(actual, expected, "mismatch at width={width}");
         }
     }
 

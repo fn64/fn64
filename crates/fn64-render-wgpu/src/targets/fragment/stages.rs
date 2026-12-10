@@ -300,7 +300,7 @@ pub(in crate::targets) fn require_blendable_mode_with_coverage(
 ///
 /// The exact fragment terminal supplies the destination coverage count
 /// from the sidecar before evaluating the blender.
-#[inline]
+#[inline(always)]
 pub(super) fn read_pixel(format: ColorTargetFormat, source: &[u8]) -> BlendFramebufferSample {
     match format {
         ColorTargetFormat::Rgba16 => {
@@ -332,6 +332,7 @@ pub(super) fn read_pixel(format: ColorTargetFormat, source: &[u8]) -> BlendFrame
 /// The admission gate guarantees that `force_blend || aa_en` agrees with
 /// `force_blend || (aa_en && !wraps)` for these draws. The exact fragment
 /// terminal supplies the wrap-dependent decision for draws with a sidecar.
+#[cfg(test)]
 #[inline]
 pub(super) fn blend_texrect_fragment(
     combined: [u8; 4],
@@ -368,6 +369,7 @@ pub(super) fn blend_texrect_fragment(
 /// # Errors
 /// [`TexrectExecutionError::Blend`], propagated from
 /// [`blend_texrect_fragment`].
+#[cfg(test)]
 #[inline]
 pub(in crate::targets) fn blend_and_write_pixel(
     format: ColorTargetFormat,
@@ -499,6 +501,7 @@ pub(in crate::targets) struct FragmentWriteOutcome {
 }
 
 /// Executes one fragment with exact primitive and destination coverage.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::targets) fn blend_and_write_pixel_with_coverage(
@@ -531,6 +534,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage(
 /// Executes one fragment with exact primitive and destination coverage,
 /// returning both the resulting destination coverage and whether color was
 /// written.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
@@ -642,6 +646,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
     })
 }
 
+#[inline(always)]
 fn write_coverage_only(format: ColorTargetFormat, dest: &mut [u8], coverage: Coverage) {
     match format {
         ColorTargetFormat::Rgba16 => {
@@ -664,6 +669,7 @@ fn write_coverage_only(format: ColorTargetFormat, dest: &mut [u8], coverage: Cov
 /// [`TexrectFragmentStages::try_new`] already refused; kept here so the invariant holds at the point it is relied on
 /// rather than only where it was checked. `Threshold` needs no error of its
 /// own -- `G_SETBLENDCOLOR.a` is always a real byte.
+#[cfg(test)]
 pub(super) fn alpha_compare_texrect_fragment(
     stages: TexrectFragmentStages,
     alpha: u8,
@@ -694,6 +700,7 @@ pub(super) fn alpha_compare_texrect_fragment(
 /// `CVG_DST_CLAMP/WRAP/FULL/SAVE` destination count; `Coverage::stored()`
 /// converts it to the documented three-bit `count - 1` representation.
 /// RT64 independently uses the same encoding in `Float4ToRGBA16`.
+#[inline(always)]
 pub(super) fn write_pixel(
     format: ColorTargetFormat,
     dest: &mut [u8],
@@ -711,6 +718,733 @@ pub(super) fn write_pixel(
         }
         ColorTargetFormat::Rgba32 => {
             dest.copy_from_slice(&[red, green, blue, alpha]);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedAlphaDither {
+    Disabled,
+    NoiseFloor,
+    Pattern(RgbDither),
+    InversePattern(RgbDither),
+}
+
+impl PreparedAlphaDither {
+    const fn new(alpha_dither: AlphaDither, rgb_dither: RgbDither) -> Self {
+        match alpha_dither {
+            AlphaDither::Disabled => Self::Disabled,
+            AlphaDither::Noise => Self::NoiseFloor,
+            AlphaDither::Pattern | AlphaDither::InversePattern => {
+                let pattern = match rgb_dither {
+                    RgbDither::MagicSquare | RgbDither::Bayer => rgb_dither,
+                    RgbDither::Noise => RgbDither::MagicSquare,
+                    RgbDither::Disabled => RgbDither::Bayer,
+                };
+                if matches!(alpha_dither, AlphaDither::InversePattern) {
+                    Self::InversePattern(pattern)
+                } else {
+                    Self::Pattern(pattern)
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    const fn apply(self, alpha: u8, column: u32, row: u32) -> u8 {
+        match self {
+            Self::Disabled => alpha,
+            Self::NoiseFloor => (alpha & 0xf8) | (alpha >> 5),
+            Self::Pattern(pattern) => {
+                let threshold =
+                    crate::rgb_dither::ordered_tile_value(pattern, column as i32, row as i32);
+                let rounded = (alpha >> 3) + ((alpha & 7) > threshold) as u8;
+                let five = if rounded > 31 { 31 } else { rounded };
+                (five << 3) | (five >> 2)
+            }
+            Self::InversePattern(pattern) => {
+                let threshold =
+                    7 - crate::rgb_dither::ordered_tile_value(pattern, column as i32, row as i32);
+                let rounded = (alpha >> 3) + ((alpha & 7) > threshold) as u8;
+                let five = if rounded > 31 { 31 } else { rounded };
+                (five << 3) | (five >> 2)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedAlphaCompare {
+    None,
+    Threshold(u8),
+    Dither,
+}
+
+impl PreparedAlphaCompare {
+    const fn new(stages: TexrectFragmentStages) -> Self {
+        match stages.alpha_compare {
+            AlphaCompare::None => Self::None,
+            AlphaCompare::Threshold => Self::Threshold(stages.threshold_alpha),
+            AlphaCompare::Dither => Self::Dither,
+        }
+    }
+
+    #[inline(always)]
+    fn passes(self, alpha: u8) -> Result<bool, TexrectExecutionError> {
+        match self {
+            Self::None => Ok(true),
+            Self::Threshold(threshold) => Ok(alpha >= threshold),
+            Self::Dither => Err(TexrectExecutionError::NoiseThresholdUnavailable {
+                stage: TexrectNoiseStage::AlphaCompareDither,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastRgba16ExactPath {
+    Copy {
+        threshold: Option<u8>,
+    },
+    OpaqueNoRead {
+        coverage_dest: crate::state::CoverageDestination,
+        cvg_x_alpha: bool,
+        alpha_cvg_sel: bool,
+        threshold: Option<u8>,
+        clear_on_coverage: bool,
+    },
+    AlphaBlend {
+        force_blend: bool,
+        aa_en: bool,
+        coverage_dest: crate::state::CoverageDestination,
+        cvg_x_alpha: bool,
+        alpha_cvg_sel: bool,
+        threshold: Option<u8>,
+        clear_on_coverage: bool,
+        alpha_dither: PreparedAlphaDither,
+    },
+    General,
+}
+
+#[inline(always)]
+fn write_rgba16_packed(dest: &mut [u8], red: u8, green: u8, blue: u8, cov_bit: u8) {
+    let packed = (u16::from(red >> 3) << 11)
+        | (u16::from(green >> 3) << 6)
+        | (u16::from(blue >> 3) << 1)
+        | u16::from(cov_bit);
+    dest.copy_from_slice(&packed.to_be_bytes());
+}
+
+/// Per-primitive hoisted post-combiner fragment terminal.
+///
+/// Pre-resolves `OtherMode` cycle/blend/coverage/alpha-compare/alpha-dither
+/// dispatch once per primitive and skips `read_pixel` whenever the active
+/// [`PreparedBlendPlan`] does not read destination color or coverage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::targets) struct PreparedFragmentTerminal {
+    fast_rgba16: FastRgba16ExactPath,
+    format: ColorTargetFormat,
+    is_copy: bool,
+    coverage_times_alpha: bool,
+    alpha_coverage_select: bool,
+    image_read_enabled: bool,
+    clear_on_coverage: bool,
+    coverage_mode: CoverageModeBits,
+    non_exact_blend_enabled: bool,
+    alpha_compare: PreparedAlphaCompare,
+    alpha_dither: PreparedAlphaDither,
+    stages: TexrectFragmentStages,
+    blender: PreparedBlender,
+}
+
+impl PreparedFragmentTerminal {
+    pub(in crate::targets) const fn new(
+        format: ColorTargetFormat,
+        state: BlendModeState,
+        stages: TexrectFragmentStages,
+    ) -> Self {
+        let is_copy = matches!(state.other_mode.cycle_type(), CycleType::Copy);
+        let image_read_enabled = state.other_mode.image_read_enabled();
+        let clear_on_coverage = state.other_mode.clear_on_coverage();
+        let non_exact_blend_enabled =
+            state.other_mode.force_blend() || state.other_mode.antialias_enabled();
+        let alpha_compare = PreparedAlphaCompare::new(stages);
+        let alpha_dither = PreparedAlphaDither::new(stages.alpha_dither, stages.rgb_dither);
+        let blender = PreparedBlender::new(state);
+
+        let threshold = match alpha_compare {
+            PreparedAlphaCompare::None => Some(None),
+            PreparedAlphaCompare::Threshold(t) => Some(Some(t)),
+            PreparedAlphaCompare::Dither => None,
+        };
+        let fast_rgba16 = match (format, threshold) {
+            (ColorTargetFormat::Rgba16, Some(threshold)) if is_copy => {
+                FastRgba16ExactPath::Copy { threshold }
+            }
+            (ColorTargetFormat::Rgba16, Some(threshold))
+                if !image_read_enabled
+                    && matches!(
+                        blender.plan(non_exact_blend_enabled),
+                        crate::blend::PreparedBlendPlan::PassSrcOpaque
+                    ) =>
+            {
+                FastRgba16ExactPath::OpaqueNoRead {
+                    coverage_dest: stages.coverage_mode.coverage_destination,
+                    cvg_x_alpha: stages.coverage_times_alpha,
+                    alpha_cvg_sel: stages.alpha_coverage_select,
+                    threshold,
+                    clear_on_coverage,
+                }
+            }
+            (ColorTargetFormat::Rgba16, Some(threshold))
+                if image_read_enabled
+                    && matches!(
+                        blender.on_plan(),
+                        crate::blend::PreparedBlendPlan::DualSourceSingle {
+                            fg: crate::blend::SingleColorSource::Src,
+                            alpha: crate::blend::BlendAlphaInput::Combined,
+                            invert_alpha: false,
+                            ..
+                        }
+                    )
+                    && (stages.coverage_mode.force_blend
+                        || matches!(
+                            blender.off_plan(),
+                            crate::blend::PreparedBlendPlan::PassSrcOpaque
+                        )) =>
+            {
+                FastRgba16ExactPath::AlphaBlend {
+                    force_blend: stages.coverage_mode.force_blend,
+                    aa_en: stages.coverage_mode.antialias_enabled,
+                    coverage_dest: stages.coverage_mode.coverage_destination,
+                    cvg_x_alpha: stages.coverage_times_alpha,
+                    alpha_cvg_sel: stages.alpha_coverage_select,
+                    threshold,
+                    clear_on_coverage,
+                    alpha_dither,
+                }
+            }
+            _ => FastRgba16ExactPath::General,
+        };
+
+        Self {
+            fast_rgba16,
+            format,
+            is_copy,
+            coverage_times_alpha: stages.coverage_times_alpha,
+            alpha_coverage_select: stages.alpha_coverage_select,
+            image_read_enabled,
+            clear_on_coverage,
+            coverage_mode: stages.coverage_mode,
+            non_exact_blend_enabled,
+            alpha_compare,
+            alpha_dither,
+            stages,
+            blender,
+        }
+    }
+
+    /// Executes one fragment with exact primitive and destination coverage.
+    /// Bit-identical to `blend_and_write_pixel_with_coverage_outcome(..., true)`.
+    #[inline(always)]
+    pub(in crate::targets) fn execute_exact_coverage_outcome(
+        &self,
+        dest: &mut [u8],
+        combined: [u8; 4],
+        column: u32,
+        row: u32,
+        primitive_coverage: Coverage,
+        memory_coverage: Coverage,
+    ) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
+        match self.fast_rgba16 {
+            FastRgba16ExactPath::Copy { threshold } => {
+                if let Some(t) = threshold {
+                    if combined[3] < t {
+                        return Ok(FragmentWriteOutcome {
+                            destination: memory_coverage,
+                            wrote_color: false,
+                        });
+                    }
+                }
+                write_rgba16_packed(dest, combined[0], combined[1], combined[2], 1);
+                Ok(FragmentWriteOutcome {
+                    destination: Coverage::FULL,
+                    wrote_color: true,
+                })
+            }
+            FastRgba16ExactPath::OpaqueNoRead {
+                coverage_dest,
+                cvg_x_alpha,
+                alpha_cvg_sel,
+                threshold,
+                clear_on_coverage,
+            } => {
+                let pixel_coverage = if cvg_x_alpha {
+                    primitive_coverage.times_alpha(combined[3])
+                } else {
+                    primitive_coverage
+                };
+                let p = pixel_coverage.count();
+                if p == 0 {
+                    return Ok(FragmentWriteOutcome {
+                        destination: memory_coverage,
+                        wrote_color: false,
+                    });
+                }
+                #[cfg(debug_assertions)]
+                {
+                    let visible = if dest[1] & 1 == 0 {
+                        Coverage::new(1)
+                    } else {
+                        Coverage::FULL
+                    };
+                    debug_assert_eq!(
+                        (visible.stored() >> 2) & 1,
+                        (memory_coverage.stored() >> 2) & 1
+                    );
+                }
+                if let Some(t) = threshold {
+                    let cmp_alpha = if alpha_cvg_sel {
+                        pixel_coverage.alpha()
+                    } else {
+                        combined[3]
+                    };
+                    if cmp_alpha < t {
+                        return Ok(FragmentWriteOutcome {
+                            destination: memory_coverage,
+                            wrote_color: false,
+                        });
+                    }
+                }
+                let destination = match coverage_dest {
+                    crate::state::CoverageDestination::Clamp
+                    | crate::state::CoverageDestination::Wrap => pixel_coverage,
+                    crate::state::CoverageDestination::Full => Coverage::FULL,
+                    crate::state::CoverageDestination::Save => memory_coverage,
+                };
+                let cov_bit = (destination.stored() >> 2) & 1;
+                if clear_on_coverage && (p & 8) == 0 {
+                    dest[1] = (dest[1] & !1) | cov_bit;
+                    return Ok(FragmentWriteOutcome {
+                        destination,
+                        wrote_color: false,
+                    });
+                }
+                write_rgba16_packed(dest, combined[0], combined[1], combined[2], cov_bit);
+                Ok(FragmentWriteOutcome {
+                    destination,
+                    wrote_color: true,
+                })
+            }
+            FastRgba16ExactPath::AlphaBlend {
+                force_blend,
+                aa_en,
+                coverage_dest,
+                cvg_x_alpha,
+                alpha_cvg_sel,
+                threshold,
+                clear_on_coverage,
+                alpha_dither,
+            } => {
+                let pixel_coverage = if cvg_x_alpha {
+                    primitive_coverage.times_alpha(combined[3])
+                } else {
+                    primitive_coverage
+                };
+                let p = pixel_coverage.count();
+                if p == 0 {
+                    return Ok(FragmentWriteOutcome {
+                        destination: memory_coverage,
+                        wrote_color: false,
+                    });
+                }
+                #[cfg(debug_assertions)]
+                {
+                    let visible = if dest[1] & 1 == 0 {
+                        Coverage::new(1)
+                    } else {
+                        Coverage::FULL
+                    };
+                    debug_assert_eq!(
+                        (visible.stored() >> 2) & 1,
+                        (memory_coverage.stored() >> 2) & 1
+                    );
+                }
+                let alpha = if alpha_cvg_sel {
+                    pixel_coverage.alpha()
+                } else {
+                    combined[3]
+                };
+                if let Some(t) = threshold {
+                    if alpha < t {
+                        return Ok(FragmentWriteOutcome {
+                            destination: memory_coverage,
+                            wrote_color: false,
+                        });
+                    }
+                }
+                let sum = p + memory_coverage.count();
+                let wraps = sum > Coverage::FULL.count();
+                let blend_enabled = force_blend || (aa_en && !wraps);
+                let destination = match coverage_dest {
+                    crate::state::CoverageDestination::Clamp => {
+                        if blend_enabled {
+                            Coverage::new(if sum > 8 { 8 } else { sum })
+                        } else {
+                            pixel_coverage
+                        }
+                    }
+                    crate::state::CoverageDestination::Wrap => {
+                        Coverage::new(if wraps { sum - 8 } else { sum })
+                    }
+                    crate::state::CoverageDestination::Full => Coverage::FULL,
+                    crate::state::CoverageDestination::Save => memory_coverage,
+                };
+                let cov_bit = (destination.stored() >> 2) & 1;
+                if clear_on_coverage && !wraps {
+                    dest[1] = (dest[1] & !1) | cov_bit;
+                    return Ok(FragmentWriteOutcome {
+                        destination,
+                        wrote_color: false,
+                    });
+                }
+                if !blend_enabled {
+                    write_rgba16_packed(dest, combined[0], combined[1], combined[2], cov_bit);
+                    return Ok(FragmentWriteOutcome {
+                        destination,
+                        wrote_color: true,
+                    });
+                }
+                let a_u8 = alpha_dither.apply(alpha, column, row);
+                if a_u8 == 255 {
+                    write_rgba16_packed(dest, combined[0], combined[1], combined[2], cov_bit);
+                } else if a_u8 == 0 {
+                    dest[1] = (dest[1] & !1) | cov_bit;
+                } else {
+                    let packed = u16::from_be_bytes([dest[0], dest[1]]);
+                    let dr5 = ((packed >> 11) & 0x1f) as u8;
+                    let dg5 = ((packed >> 6) & 0x1f) as u8;
+                    let db5 = ((packed >> 1) & 0x1f) as u8;
+                    let dr = ((dr5 << 3) | (dr5 >> 2)) as f32;
+                    let dg = ((dg5 << 3) | (dg5 >> 2)) as f32;
+                    let db = ((db5 << 3) | (db5 >> 2)) as f32;
+                    let fa = crate::combiner::combiner_u8_norm_f32(a_u8);
+                    let inv = 1.0 - fa;
+                    let out_r = crate::blend::round_clamp_u8(combined[0] as f32 * fa + dr * inv);
+                    let out_g = crate::blend::round_clamp_u8(combined[1] as f32 * fa + dg * inv);
+                    let out_b = crate::blend::round_clamp_u8(combined[2] as f32 * fa + db * inv);
+                    write_rgba16_packed(dest, out_r, out_g, out_b, cov_bit);
+                }
+                Ok(FragmentWriteOutcome {
+                    destination,
+                    wrote_color: true,
+                })
+            }
+            FastRgba16ExactPath::General => self.execute_exact_coverage_outcome_general(
+                dest,
+                combined,
+                column,
+                row,
+                primitive_coverage,
+                memory_coverage,
+            ),
+        }
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn execute_exact_coverage_outcome_general(
+        &self,
+        dest: &mut [u8],
+        mut combined: [u8; 4],
+        column: u32,
+        row: u32,
+        primitive_coverage: Coverage,
+        memory_coverage: Coverage,
+    ) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
+        if self.is_copy {
+            if !self.alpha_compare.passes(combined[3])? {
+                return Ok(FragmentWriteOutcome {
+                    destination: memory_coverage,
+                    wrote_color: false,
+                });
+            }
+            write_pixel(self.format, dest, combined, Coverage::FULL);
+            return Ok(FragmentWriteOutcome {
+                destination: Coverage::FULL,
+                wrote_color: true,
+            });
+        }
+
+        let pixel_coverage = if self.coverage_times_alpha {
+            primitive_coverage.times_alpha(combined[3])
+        } else {
+            primitive_coverage
+        };
+        if pixel_coverage.count() == 0 {
+            return Ok(FragmentWriteOutcome {
+                destination: memory_coverage,
+                wrote_color: false,
+            });
+        }
+        if self.alpha_coverage_select {
+            combined[3] = pixel_coverage.alpha();
+        }
+
+        #[cfg(debug_assertions)]
+        {
+            let visible_memory_coverage = match self.format {
+                ColorTargetFormat::Rgba16 => {
+                    if dest[1] & 1 == 0 {
+                        Coverage::new(1)
+                    } else {
+                        Coverage::FULL
+                    }
+                }
+                ColorTargetFormat::Rgba32 => Coverage::from_stored(dest[3] >> 5),
+            };
+            debug_assert_eq!(
+                (visible_memory_coverage.stored() >> 2) & 1,
+                (memory_coverage.stored() >> 2) & 1
+            );
+        }
+
+        if !self.alpha_compare.passes(combined[3])? {
+            return Ok(FragmentWriteOutcome {
+                destination: memory_coverage,
+                wrote_color: false,
+            });
+        }
+
+        let p = pixel_coverage.count();
+        let (destination_cov, blend_enabled, coverage_carry) = if self.image_read_enabled {
+            let sum = p + memory_coverage.count();
+            let wraps = sum > Coverage::FULL.count();
+            let blend_enabled =
+                self.coverage_mode.force_blend || (self.coverage_mode.antialias_enabled && !wraps);
+            let destination = match self.coverage_mode.coverage_destination {
+                crate::state::CoverageDestination::Clamp => {
+                    if blend_enabled {
+                        Coverage::new(if sum > 8 { 8 } else { sum })
+                    } else {
+                        pixel_coverage
+                    }
+                }
+                crate::state::CoverageDestination::Wrap => {
+                    Coverage::new(if wraps { sum - 8 } else { sum })
+                }
+                crate::state::CoverageDestination::Full => Coverage::FULL,
+                crate::state::CoverageDestination::Save => memory_coverage,
+            };
+            (destination, blend_enabled, wraps)
+        } else {
+            let blend_enabled = self.non_exact_blend_enabled;
+            let destination = match self.coverage_mode.coverage_destination {
+                crate::state::CoverageDestination::Clamp
+                | crate::state::CoverageDestination::Wrap => pixel_coverage,
+                crate::state::CoverageDestination::Full => Coverage::FULL,
+                crate::state::CoverageDestination::Save => memory_coverage,
+            };
+            (destination, blend_enabled, (p & 8) != 0)
+        };
+
+        if self.clear_on_coverage && !coverage_carry {
+            write_coverage_only(self.format, dest, destination_cov);
+            return Ok(FragmentWriteOutcome {
+                destination: destination_cov,
+                wrote_color: false,
+            });
+        }
+
+        combined[3] = self.alpha_dither.apply(combined[3], column, row);
+        let plan = self.blender.plan(blend_enabled);
+        let memory = if self.image_read_enabled && plan.needs_memory_for_alpha(combined[3], 0) {
+            let mut sample = read_pixel(self.format, dest);
+            sample.coverage_count = memory_coverage.count();
+            Some(sample)
+        } else {
+            None
+        };
+        let blended = plan
+            .execute(combined, memory, 0)
+            .map_err(|source| TexrectExecutionError::Blend {
+                column,
+                row,
+                source,
+            })?
+            .rgba;
+        write_pixel(self.format, dest, blended, destination_cov);
+        Ok(FragmentWriteOutcome {
+            destination: destination_cov,
+            wrote_color: true,
+        })
+    }
+
+    /// Executes one full-coverage fragment without a destination coverage sidecar.
+    /// Bit-identical to `blend_and_write_pixel`.
+    #[inline]
+    pub(in crate::targets) fn execute_without_coverage(
+        &self,
+        dest: &mut [u8],
+        mut combined: [u8; 4],
+        column: u32,
+        row: u32,
+    ) -> Result<(), TexrectExecutionError> {
+        let pixel_coverage = if self.coverage_times_alpha {
+            Coverage::FULL.times_alpha(combined[3])
+        } else {
+            Coverage::FULL
+        };
+        if pixel_coverage.count() == 0 {
+            return Ok(());
+        }
+        if self.alpha_coverage_select {
+            combined[3] = pixel_coverage.alpha();
+        }
+        let memory_coverage = match self.format {
+            ColorTargetFormat::Rgba16 => {
+                if dest[1] & 1 == 0 {
+                    Coverage::new(1)
+                } else {
+                    Coverage::FULL
+                }
+            }
+            ColorTargetFormat::Rgba32 => Coverage::from_stored(dest[3] >> 5),
+        };
+        let coverage = self.stages.coverage_for(pixel_coverage, memory_coverage)?;
+        if !self.alpha_compare.passes(combined[3])? {
+            return Ok(());
+        }
+        let coverage_carry = if self.image_read_enabled {
+            coverage.wraps
+        } else {
+            (pixel_coverage.count() & 8) != 0
+        };
+        if self.clear_on_coverage && !coverage_carry {
+            return Ok(());
+        }
+        combined[3] = self.alpha_dither.apply(combined[3], column, row);
+        let plan = self.blender.plan(self.non_exact_blend_enabled);
+        let memory = if self.image_read_enabled && plan.needs_memory_for_alpha(combined[3], 0) {
+            Some(read_pixel(self.format, dest))
+        } else {
+            None
+        };
+        let blended = plan
+            .execute(combined, memory, 0)
+            .map_err(|source| TexrectExecutionError::Blend {
+                column,
+                row,
+                source,
+            })?
+            .rgba;
+        write_pixel(self.format, dest, blended, coverage.destination);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod prepared_terminal_differential_tests {
+    use super::*;
+
+    fn pack_cycle1(p: u32, a: u32, m: u32, b: u32) -> u32 {
+        (p << 30) | (a << 26) | (m << 22) | (b << 18)
+    }
+
+    fn pack_cycle2(p: u32, a: u32, m: u32, b: u32) -> u32 {
+        (p << 28) | (a << 24) | (m << 20) | (b << 16)
+    }
+
+    #[test]
+    fn prepared_terminal_matches_exact_coverage_oracle_across_modes() {
+        let blend_regs = TexrectBlendRegisters::new(
+            Color4::from_wire(u32::from_be_bytes([17, 99, 203, 120])),
+            Color4::from_wire(u32::from_be_bytes([220, 40, 80, 144])),
+        );
+        let formats = [ColorTargetFormat::Rgba16, ColorTargetFormat::Rgba32];
+        let cycle_highs = [
+            0u32,           // OneCycle, alpha_dither=Pattern, rgb_dither=MagicSquare
+            (1 << 20) | (3 << 4) | (3 << 6), // TwoCycle, Disabled dithers
+            (2 << 20) | (2 << 4),            // Copy, alpha_dither=Noise
+            (1 << 4) | (1 << 6),             // OneCycle, InversePattern + Bayer
+            (3 << 4) | (2 << 6),             // OneCycle, Disabled + Noise
+        ];
+        let mode_lows = [
+            pack_cycle1(0, 0, 1, 0) | 0x0000_0008 | 0x0000_0040 | 0x0000_4000, // AA + IM_RD + FORCE_BL
+            pack_cycle1(0, 0, 1, 0) | 0x0000_0008 | 0x0000_0040 | 0x0000_0080 | 0x0000_0100, // AA + IM_RD + CLR_ON_CVG + Wrap
+            pack_cycle1(0, 0, 1, 0) | 0x0000_1000 | 0x0000_2000 | 0x0000_0001, // CVG_X_ALPHA + ALPHA_CVG_SEL + AC_THRESHOLD
+            pack_cycle1(3, 1, 0, 0) | pack_cycle2(0, 0, 1, 0) | 0x0000_0008 | 0x0000_0040 | 0x0000_0200, // 2-cycle fog + Full
+            pack_cycle1(0, 0, 2, 1) | 0x0000_0040 | 0x0000_4000 | 0x0000_0300, // IM_RD + FORCE_BL + Save + FB alpha
+            pack_cycle1(0, 3, 0, 0) | 0x0000_0080, // passthrough + CLR_ON_CVG without IM_RD
+        ];
+        for format in formats {
+            let bpp = format.bytes_per_pixel() as usize;
+            for &high in &cycle_highs {
+                for &low in &mode_lows {
+                    let other_mode = OtherMode::from_wire(high, low);
+                    let state = blend_regs.mode_state(other_mode);
+                    let Ok(stages) = TexrectFragmentStages::try_new(other_mode, blend_regs.blend_color()) else {
+                        continue;
+                    };
+                    let terminal = PreparedFragmentTerminal::new(format, state, stages);
+                    for prim_count in [0u8, 1, 4, 8] {
+                        for mem_count in [1u8, 4, 8] {
+                            let prim_cov = Coverage::new(prim_count);
+                            let mem_cov = Coverage::new(mem_count);
+                            let mut seed = [0u8; 4];
+                            let seed_alpha = (mem_cov.stored() << 5) | 0x10;
+                            write_pixel(format, &mut seed[..bpp], [64, 128, 192, seed_alpha], mem_cov);
+                            for combined_alpha in [0u8, 63, 120, 180, 255] {
+                                let combined = [33, 145, 229, combined_alpha];
+                                let mut oracle_buf = seed;
+                                let mut actual_buf = seed;
+                                let oracle = blend_and_write_pixel_with_coverage_outcome(
+                                    format,
+                                    &mut oracle_buf[..bpp],
+                                    combined,
+                                    state,
+                                    stages,
+                                    3,
+                                    5,
+                                    prim_cov,
+                                    mem_cov,
+                                    true,
+                                );
+                                let actual = terminal.execute_exact_coverage_outcome(
+                                    &mut actual_buf[..bpp],
+                                    combined,
+                                    3,
+                                    5,
+                                    prim_cov,
+                                    mem_cov,
+                                );
+                                assert_eq!(actual, oracle);
+                                assert_eq!(actual_buf, oracle_buf);
+
+                                let mut oracle_plain = seed;
+                                let mut actual_plain = seed;
+                                let res_oracle = blend_and_write_pixel(
+                                    format,
+                                    &mut oracle_plain[..bpp],
+                                    combined,
+                                    state,
+                                    stages,
+                                    3,
+                                    5,
+                                );
+                                let res_actual = terminal.execute_without_coverage(
+                                    &mut actual_plain[..bpp],
+                                    combined,
+                                    3,
+                                    5,
+                                );
+                                assert_eq!(res_actual, res_oracle);
+                                assert_eq!(actual_plain, oracle_plain);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

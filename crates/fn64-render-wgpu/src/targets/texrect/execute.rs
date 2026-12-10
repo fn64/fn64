@@ -1,8 +1,9 @@
 use super::geometry::clip_texrect_extent;
 use super::rank_one::RankOneCi4Rgba16;
 use super::*;
+use crate::combiner::PreparedCombiner;
 use crate::coverage::Coverage;
-use crate::targets::fragment::blend_and_write_pixel_with_coverage;
+use crate::targets::fragment::PreparedFragmentTerminal;
 
 /// Executes one admitted `TextureRectangle` against `candidate`, sampling
 /// every texel from `tmem` -- any [`TmemByteSource`], which in practice is
@@ -258,6 +259,16 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             [first_screen_row * row_pixels..(first_screen_row + row_count) * row_pixels]
     });
 
+    let prepared_combiner = base_inputs.map(|base| {
+        PreparedCombiner::new(
+            shading.combine(),
+            base,
+            matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
+            true,
+        )
+    });
+    let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
+
     const MIN_PARALLEL_TEXRECT_PIXELS: u64 = 1_536;
     const MIN_PARALLEL_TEXRECT_ROWS: usize = 8;
     let use_parallel = crate::targets::raw_triangle::parallel_raster_enabled()
@@ -296,17 +307,13 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         clipped.first_column,
                         clipped.column_limit,
                         draw,
-                        format,
                         bytes_per_pixel,
                         first_row_parity,
                         rank_one,
                         prepared_sampler,
                         tmem,
-                        shading,
-                        base_inputs,
-                        evaluation,
-                        blend_state,
-                        stages,
+                        prepared_combiner,
+                        prepared_terminal,
                     )
                 },
             )?;
@@ -333,17 +340,13 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         clipped.first_column,
                         clipped.column_limit,
                         draw,
-                        format,
                         bytes_per_pixel,
                         first_row_parity,
                         rank_one,
                         prepared_sampler,
                         tmem,
-                        shading,
-                        base_inputs,
-                        evaluation,
-                        blend_state,
-                        stages,
+                        prepared_combiner,
+                        prepared_terminal,
                     )
                 },
             )?;
@@ -359,17 +362,13 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             clipped.first_column,
             clipped.column_limit,
             draw,
-            format,
             bytes_per_pixel,
             first_row_parity,
             rank_one,
             prepared_sampler,
             tmem,
-            shading,
-            base_inputs,
-            evaluation,
-            blend_state,
-            stages,
+            prepared_combiner,
+            prepared_terminal,
         )?;
     }
 
@@ -420,17 +419,13 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     first_column: u32,
     column_limit: u32,
     draw: TexrectDraw,
-    format: ColorTargetFormat,
     bytes_per_pixel: usize,
     first_row_parity: TmemFirstRowParity,
     rank_one: Option<RankOneCi4Rgba16>,
     prepared_sampler: Option<PreparedTextureSampler>,
     tmem: &S,
-    shading: TexrectShading,
-    base_inputs: Option<crate::CombinerInputs>,
-    evaluation: TexrectCombinerEvaluation,
-    blend_state: crate::BlendModeState,
-    stages: TexrectFragmentStages,
+    prepared_combiner: Option<PreparedCombiner>,
+    prepared_terminal: PreparedFragmentTerminal,
 ) -> Result<(), TexrectExecutionError> {
     let mut bound_sampler = prepared_sampler.map(|sampler| sampler.bind(tmem));
     for (band_row_idx, row) in (first_row..row_limit).enumerate() {
@@ -459,33 +454,26 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
                 row,
                 source,
             })?;
-            let rgba = match base_inputs {
+            let rgba = match prepared_combiner {
                 None => sampled_rgba,
-                Some(base) => combine_one_texel(shading.combine(), base, sampled_rgba, evaluation),
+                Some(combiner) => combiner.combine_rgba8(sampled_rgba, [0.0; 4]),
             };
             let pixel_x = (draw.left() + column) as usize;
             let offset = pixel_x * bytes_per_pixel;
             if let Some(cov_row) = row_cov.as_deref_mut() {
-                let destination = blend_and_write_pixel_with_coverage(
-                    format,
+                let outcome = prepared_terminal.execute_exact_coverage_outcome(
                     &mut row_slice[offset..offset + bytes_per_pixel],
                     rgba,
-                    blend_state,
-                    stages,
                     column,
                     row,
                     Coverage::FULL,
                     Coverage::new(cov_row[pixel_x]),
-                    true,
                 )?;
-                cov_row[pixel_x] = destination.count();
+                cov_row[pixel_x] = outcome.destination.count();
             } else {
-                blend_and_write_pixel(
-                    format,
+                prepared_terminal.execute_without_coverage(
                     &mut row_slice[offset..offset + bytes_per_pixel],
                     rgba,
-                    blend_state,
-                    stages,
                     column,
                     row,
                 )?;

@@ -13,16 +13,20 @@
 //! than churned.
 
 use super::texrect::{RdpScissorRect, TexrectAxis};
-use crate::alpha_compare::{alpha_compare_value, apply_alpha_dither, AlphaCompareNoise};
-use crate::blend::{
-    blend_fragment, BlendFramebufferSample, BlendImageReadError, BlendModeState, BlendedFragment,
-};
+#[cfg(test)]
+use crate::alpha_compare::{alpha_compare_value, apply_alpha_dither};
+use crate::alpha_compare::AlphaCompareNoise;
+#[cfg(test)]
+use crate::blend::{blend_fragment, BlendedFragment};
+use crate::blend::{BlendFramebufferSample, BlendImageReadError, BlendModeState, PreparedBlender};
 use crate::combiner::{
     combiner_inputs_from_fragment_registers, run_one_cycle, run_two_cycle, AlphaInput,
     AlphaInputSlot, ColorInput, ColorInputSlot, CombineParams, CombinerInputs,
     PreparedTwoCycleCombiner,
 };
-use crate::coverage::{apply_coverage_alpha, coverage_result, Coverage, CoverageModeBits};
+#[cfg(test)]
+use crate::coverage::apply_coverage_alpha;
+use crate::coverage::{coverage_result, Coverage, CoverageModeBits};
 use crate::state::{AlphaCompare, AlphaDither, Color4, PrimColor, RgbDither};
 use crate::targets::{ColorTargetFormat, ColorTargetKey, TargetError, TargetRectangle};
 use crate::tmem::{
@@ -47,11 +51,12 @@ pub(in crate::targets) use combine::{
     TexrectCombinerEvaluation,
 };
 #[cfg(test)]
-pub(in crate::targets) use stages::require_blendable_mode;
 pub(in crate::targets) use stages::{
-    blend_and_write_pixel, blend_and_write_pixel_with_coverage,
-    blend_and_write_pixel_with_coverage_outcome, require_blendable_mode_with_coverage,
-    TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
+    blend_and_write_pixel, blend_and_write_pixel_with_coverage, require_blendable_mode,
+};
+pub(in crate::targets) use stages::{
+    require_blendable_mode_with_coverage, PreparedFragmentTerminal, TexrectFragmentStages,
+    NOISE_DITHER_THRESHOLD,
 };
 
 /// The blender stage this executor runs, checked against hand-derived

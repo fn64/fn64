@@ -29,8 +29,7 @@
 use std::sync::OnceLock;
 
 use super::super::fragment::{
-    blend_and_write_pixel, blend_and_write_pixel_with_coverage, TexrectExecutionError,
-    TexrectFragmentStages,
+    PreparedFragmentTerminal, TexrectExecutionError, TexrectFragmentStages,
 };
 use super::super::ColorTargetFormat;
 use super::closed_programs::{
@@ -312,8 +311,7 @@ impl SpanProgram for FogNoiseSpan {
 struct FogGenericTerminalSpan {
     env: [f32; 4],
     prim: [f32; 4],
-    blend_state: crate::BlendModeState,
-    stages: TexrectFragmentStages,
+    terminal: PreparedFragmentTerminal,
 }
 
 impl SpanProgram for FogGenericTerminalSpan {
@@ -329,15 +327,8 @@ impl SpanProgram for FogGenericTerminalSpan {
         row: u32,
     ) -> Result<(), TexrectExecutionError> {
         let combined = combine_fog_lerp_parts(self.env, self.prim, shade[3], texel);
-        blend_and_write_pixel(
-            ColorTargetFormat::Rgba16,
-            dest,
-            combined,
-            self.blend_state,
-            self.stages,
-            column,
-            row,
-        )
+        self.terminal
+            .execute_without_coverage(dest, combined, column, row)
     }
 
     #[inline(always)]
@@ -352,25 +343,16 @@ impl SpanProgram for FogGenericTerminalSpan {
         memory: Coverage,
     ) -> Result<Coverage, TexrectExecutionError> {
         let combined = combine_fog_lerp_parts(self.env, self.prim, shade[3], texel);
-        blend_and_write_pixel_with_coverage(
-            ColorTargetFormat::Rgba16,
-            dest,
-            combined,
-            self.blend_state,
-            self.stages,
-            column,
-            row,
-            primitive,
-            memory,
-            true,
-        )
+        Ok(self
+            .terminal
+            .execute_exact_coverage_outcome(dest, combined, column, row, primitive, memory)?
+            .destination)
     }
 }
 
 #[derive(Clone, Copy)]
 struct ShadeAlphaSpan {
-    blend_state: crate::BlendModeState,
-    stages: TexrectFragmentStages,
+    terminal: PreparedFragmentTerminal,
 }
 
 impl SpanProgram for ShadeAlphaSpan {
@@ -386,15 +368,8 @@ impl SpanProgram for ShadeAlphaSpan {
         row: u32,
     ) -> Result<(), TexrectExecutionError> {
         let combined = combine_texel_rgb_times_shade_alpha_parts(shade[3], texel);
-        blend_and_write_pixel(
-            ColorTargetFormat::Rgba16,
-            dest,
-            combined,
-            self.blend_state,
-            self.stages,
-            column,
-            row,
-        )
+        self.terminal
+            .execute_without_coverage(dest, combined, column, row)
     }
 
     #[inline(always)]
@@ -574,8 +549,11 @@ pub(super) fn try_raster<S: TmemByteSource + ?Sized>(
             FogGenericTerminalSpan {
                 env,
                 prim,
-                blend_state,
-                stages,
+                terminal: PreparedFragmentTerminal::new(
+                    ColorTargetFormat::Rgba16,
+                    blend_state,
+                    stages,
+                ),
             },
         ),
         RawTriangleFragmentProgram::ShadeAlphaRgba16 => walk(
@@ -583,8 +561,11 @@ pub(super) fn try_raster<S: TmemByteSource + ?Sized>(
             bytes,
             coverage,
             ShadeAlphaSpan {
-                blend_state,
-                stages,
+                terminal: PreparedFragmentTerminal::new(
+                    ColorTargetFormat::Rgba16,
+                    blend_state,
+                    stages,
+                ),
             },
         ),
         RawTriangleFragmentProgram::SourceOverRgba16(program) => {
@@ -718,11 +699,11 @@ impl<P: SpanProgram> RowContext<'_, P> {
             run.live = true;
         }
         let shade_value = |component: usize| {
-            f32::from(triangle_span::AttributeSpanRow::shade_component(
+            crate::combiner::combiner_u8_norm_f32(triangle_span::AttributeSpanRow::shade_component(
                 self.shade[component],
                 run.shade[component],
                 mask.0.trailing_zeros(),
-            )) / 255.0
+            ))
         };
         let shade = match P::SHADE {
             ShadeReads::None => [0.0; 4],

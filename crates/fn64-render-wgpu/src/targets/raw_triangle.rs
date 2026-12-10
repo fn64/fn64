@@ -70,20 +70,23 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use super::fragment::{
-    admitted_cycle_evaluation, blend_and_write_pixel, blend_and_write_pixel_with_coverage_outcome,
-    combine_one_texel, combine_one_texel_prepared_two_cycle, require_blendable_mode_with_coverage,
-    TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,
-    TexrectShading, TexrectTileBinding,
+    admitted_cycle_evaluation, combine_one_texel, combine_one_texel_prepared_two_cycle,
+    require_blendable_mode_with_coverage, PreparedFragmentTerminal, TexrectBlendRegisters,
+    TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
+    TexrectTileBinding,
 };
 #[cfg(test)]
-use super::fragment::{blend_and_write_pixel_with_coverage, require_blendable_mode};
+use super::fragment::{
+    blend_and_write_pixel, blend_and_write_pixel_with_coverage, require_blendable_mode,
+};
 use super::{
     CandidateColorTarget, ColorCoverageState, ColorTargetFormat, CompletedColorTargetWrite,
     DeviceColorBytes, TargetError, TargetRectangle,
 };
 use crate::blend::{BlendAlphaInput, BlendBInput, BlendColorInput, ResolvedBlendCycle};
 use crate::combiner::{
-    AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot, PreparedTwoCycleCombiner,
+    AlphaInput, AlphaInputSlot, ColorInput, ColorInputSlot, PreparedCombiner,
+    PreparedTwoCycleCombiner,
 };
 use crate::raw_dpc::{triangle_span, RawTriangle};
 use crate::state::{
@@ -1623,9 +1626,26 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
     // lane is measuring frame rate. `enabled()` is itself a `OnceLock` read,
     // but binding it here keeps even that out of the inner loop.
     let census_pixels = crate::combiner::census::enabled();
+    let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
+    let prepared_combiner = (matches!(
+        fragment_program,
+        RawTriangleFragmentProgram::GenericTerminal(_)
+    ) && prepared_combiner_enabled())
+    .then(|| {
+        PreparedCombiner::new(
+            shading.combine(),
+            base_inputs,
+            matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
+            shade.is_none(),
+        )
+    });
     // Skip per-pixel shade plane stepping and centroid conversion when the
-    // closed program never reads Shade (and pixel census is inactive).
-    let shade = if fragment_program.reads_shade() || census_pixels {
+    // closed or pre-bound program never reads Shade (and pixel census is inactive).
+    let reads_shade = match prepared_combiner {
+        Some(combiner) => combiner.reads_shade(),
+        None => fragment_program.reads_shade(),
+    };
+    let shade = if reads_shade || census_pixels {
         shade
     } else {
         None
@@ -1727,26 +1747,34 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         shade_span_values.expect("a shaded triangle carries span-latched values");
                     let first_coverage_bit = coverage_mask.0.trailing_zeros();
                     let shade_color = [
-                        f32::from(triangle_span::AttributeSpanRow::shade_component(
-                            planes[0],
-                            values[0],
-                            first_coverage_bit,
-                        )) / 255.0,
-                        f32::from(triangle_span::AttributeSpanRow::shade_component(
-                            planes[1],
-                            values[1],
-                            first_coverage_bit,
-                        )) / 255.0,
-                        f32::from(triangle_span::AttributeSpanRow::shade_component(
-                            planes[2],
-                            values[2],
-                            first_coverage_bit,
-                        )) / 255.0,
-                        f32::from(triangle_span::AttributeSpanRow::shade_component(
-                            planes[3],
-                            values[3],
-                            first_coverage_bit,
-                        )) / 255.0,
+                        crate::combiner::combiner_u8_norm_f32(
+                            triangle_span::AttributeSpanRow::shade_component(
+                                planes[0],
+                                values[0],
+                                first_coverage_bit,
+                            ),
+                        ),
+                        crate::combiner::combiner_u8_norm_f32(
+                            triangle_span::AttributeSpanRow::shade_component(
+                                planes[1],
+                                values[1],
+                                first_coverage_bit,
+                            ),
+                        ),
+                        crate::combiner::combiner_u8_norm_f32(
+                            triangle_span::AttributeSpanRow::shade_component(
+                                planes[2],
+                                values[2],
+                                first_coverage_bit,
+                            ),
+                        ),
+                        crate::combiner::combiner_u8_norm_f32(
+                            triangle_span::AttributeSpanRow::shade_component(
+                                planes[3],
+                                values[3],
+                                first_coverage_bit,
+                            ),
+                        ),
                     ];
                     crate::CombinerInputs {
                         shade_color,
@@ -1968,17 +1996,13 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     RawTriangleFragmentProgram::CoverageFogRgba16GenericTerminal(_)
                     | RawTriangleFragmentProgram::FogNoiseRgba16GenericTerminal(_) => {
                         let combined = combine_fog_lerp(inputs, texel);
-                        let outcome = blend_and_write_pixel_with_coverage_outcome(
-                            format,
+                        let outcome = prepared_terminal.execute_exact_coverage_outcome(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
-                            blend_state,
-                            stages,
                             x,
                             row.y,
                             primitive_coverage.expect("exact coverage destination resolved a mask"),
                             crate::Coverage::new(coverage[pixel]),
-                            true,
                         )?;
                         (outcome.destination, outcome.wrote_color)
                     }
@@ -2039,19 +2063,19 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         )
                     }
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
-                        let combined =
-                            combiner.combine(shading.combine(), inputs, texel, evaluation);
-                        let outcome = blend_and_write_pixel_with_coverage_outcome(
-                            format,
+                        let combined = match prepared_combiner {
+                            Some(prepared) => prepared.combine_rgba8(texel, inputs.shade_color),
+                            None => {
+                                combiner.combine(shading.combine(), inputs, texel, evaluation)
+                            }
+                        };
+                        let outcome = prepared_terminal.execute_exact_coverage_outcome(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
-                            blend_state,
-                            stages,
                             x,
                             row.y,
                             primitive_coverage.expect("exact coverage destination resolved a mask"),
                             crate::Coverage::new(coverage[pixel]),
-                            true,
                         )?;
                         (outcome.destination, outcome.wrote_color)
                     }
@@ -2085,24 +2109,18 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     RawTriangleFragmentProgram::CoverageFogRgba16GenericTerminal(_)
                     | RawTriangleFragmentProgram::FogNoiseRgba16GenericTerminal(_) => {
                         let combined = combine_fog_lerp(inputs, texel);
-                        blend_and_write_pixel(
-                            format,
+                        prepared_terminal.execute_without_coverage(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
-                            blend_state,
-                            stages,
                             x,
                             row.y,
                         )?;
                     }
                     RawTriangleFragmentProgram::ShadeAlphaRgba16 => {
                         let combined = combine_texel_rgb_times_shade_alpha(inputs, texel);
-                        blend_and_write_pixel(
-                            format,
+                        prepared_terminal.execute_without_coverage(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
-                            blend_state,
-                            stages,
                             x,
                             row.y,
                         )?;
@@ -2131,14 +2149,15 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         program.write(&mut bytes[offset..offset + bytes_per_pixel], combined);
                     }
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
-                        let combined =
-                            combiner.combine(shading.combine(), inputs, texel, evaluation);
-                        blend_and_write_pixel(
-                            format,
+                        let combined = match prepared_combiner {
+                            Some(prepared) => prepared.combine_rgba8(texel, inputs.shade_color),
+                            None => {
+                                combiner.combine(shading.combine(), inputs, texel, evaluation)
+                            }
+                        };
+                        prepared_terminal.execute_without_coverage(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
-                            blend_state,
-                            stages,
                             x,
                             row.y,
                         )?;
