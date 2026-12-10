@@ -52,6 +52,8 @@ fn set_entry_lookup_config(
 ) {
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
     clean_handoff::clear_all();
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    super::dynamic_bindings::reset_dirty_line_tracker(false);
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     CPU_INSTRUCTION_STORE_TRACE.with(|trace| *trace.borrow_mut() = None);
@@ -75,6 +77,8 @@ fn set_entry_lookup_config(
 pub(super) fn set_block_program(program: LiveBlockProgram, rdram_len: usize) {
     assert!(rdram_len > 0, "recompiled RDRAM length must be nonzero");
     clean_handoff::clear_all();
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    super::dynamic_bindings::reset_dirty_line_tracker(false);
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     RDP_RENDERER_WRITER_TRACE.with(|trace| *trace.borrow_mut() = None);
@@ -139,6 +143,8 @@ fn set_catalog_program_parts(
     PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
     clean_handoff::clear_all();
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    super::dynamic_bindings::reset_dirty_line_tracker(false);
     RDP_RENDERER_WRITER_TRACE.with(|trace| *trace.borrow_mut() = None);
     EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow_mut().clear());
     FUNCTION_EXECUTION_DESTINATIONS.with(|destinations| destinations.borrow_mut().clear());
@@ -205,6 +211,8 @@ fn set_catalog_program_parts(
         install: Rc::new(install),
         #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_units: Rc::new(RefCell::new(None)),
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        dynamic_host_bindings: Rc::new(RefCell::new(None)),
         #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_withheld_static_key: Rc::new(Cell::new(None)),
         #[cfg(feature = "dynamic-mapped-runtime")]

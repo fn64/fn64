@@ -13,6 +13,11 @@ use crate::facts::FactDb;
 use crate::resolve::written_gpr;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const CREATE_MESG_QUEUE_WORDS: usize = 12;
+pub(super) const EPI_START_DMA_WORDS: usize = 26;
+pub(super) const SEND_MESG_WORDS: usize = 83;
+pub(super) const SET_EVENT_MESG_WORDS: usize = 48;
+
 /// `osCreateMesgQueue(mq, msg, count)` initializes the documented six-word
 /// `OSMesgQueue` through `$a0`: both thread queues are set to the same
 /// "no waiting thread" sentinel, `validCount` and `first` are zeroed, and the

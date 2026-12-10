@@ -31,7 +31,11 @@ fn is_flash_read_id(words: &[u32], epi_write: u32) -> bool {
     // The 8-byte Silicon ID DMA transfer (two 32-bit ID words) and the
     // surrounding status/cache/DMA/wait call sequence.
     body.iter().any(|word| is_load_u16_immediate(*word, 8))
-        && body.iter().filter(|word| jal_field(**word).is_some()).count() >= 4
+        && body
+            .iter()
+            .filter(|word| jal_field(**word).is_some())
+            .count()
+            >= 4
 }
 
 /// Recognize the public `osFlashReadStatus(u8 *flash_status)`.
@@ -144,7 +148,11 @@ fn is_flash_write_buffer(words: &[u32], epi_write: u32, epi_read: u32) -> bool {
         return false;
     }
     body.iter().any(|word| is_load_u16_immediate(*word, 0x80))
-        && body.iter().filter(|word| jal_field(**word).is_some()).count() >= 2
+        && body
+            .iter()
+            .filter(|word| jal_field(**word).is_some())
+            .count()
+            >= 2
 }
 
 /// Recognize the public `osFlashWriteArray(u32 page_num) -> s32`.
@@ -417,6 +425,18 @@ fn scheduled_prologue_entry(words: &[u32], va_start: u32, sp_index: usize) -> us
     entry
 }
 
+pub(super) const FLASH_MAX_PRE_FRAME_WORDS: usize = 4;
+pub(super) const FLASH_INIT_WINDOW_WORDS: usize = 70;
+pub(super) const FLASH_READ_ID_WINDOW_WORDS: usize = 96;
+pub(super) const FLASH_READ_STATUS_WINDOW_WORDS: usize = 64;
+pub(super) const FLASH_CLEAR_STATUS_WINDOW_WORDS: usize = 40;
+pub(super) const FLASH_ALL_ERASE_WINDOW_WORDS: usize = 96;
+pub(super) const FLASH_SECTOR_ERASE_WINDOW_WORDS: usize = 88;
+pub(super) const FLASH_WRITE_BUFFER_WINDOW_WORDS: usize = 64;
+pub(super) const FLASH_WRITE_ARRAY_WINDOW_WORDS: usize = 104;
+pub(super) const FLASH_READ_ARRAY_WINDOW_WORDS: usize = 110;
+pub(super) const PROGRAMMED_IO_WINDOW_WORDS: usize = 40;
+
 /// Discover the FlashRAM API bindings, [`FLASH_HOST_SYMBOLS`].
 ///
 /// Never fails, for the same reason as the programmed-IO roles: a title with no
@@ -429,18 +449,16 @@ pub fn discover_flash_host_bindings(
     va_start: u32,
     programmed_io: &[HostBinding],
 ) -> Vec<HostBinding> {
-    const INIT_WINDOW: usize = 70;
-    const READ_ID_WINDOW: usize = 96;
-    const READ_STATUS_WINDOW: usize = 64;
-    const CLEAR_STATUS_WINDOW: usize = 40;
-    const ALL_ERASE_WINDOW: usize = 96;
-    const SECTOR_ERASE_WINDOW: usize = 88;
-    const WRITE_BUFFER_WINDOW: usize = 64;
-    const WRITE_ARRAY_WINDOW: usize = 104;
-    const READ_ARRAY_WINDOW: usize = 110;
+    probe_flash_host_bindings(words, va_start, programmed_io).0
+}
 
+pub(super) fn probe_flash_host_bindings(
+    words: &[u32],
+    va_start: u32,
+    programmed_io: &[HostBinding],
+) -> (Vec<HostBinding>, Vec<(HostBindingSymbol, Vec<u32>)>) {
     if !va_start.is_multiple_of(4) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let address_of = |symbol| {
         programmed_io
@@ -450,6 +468,7 @@ pub fn discover_flash_host_bindings(
     };
 
     let mut bindings = Vec::new();
+    let mut ambiguities = Vec::new();
     let mut install = |symbol, width: usize, predicate: &dyn Fn(&[u32]) -> bool| {
         let mut candidates = (0..words.len())
             .filter_map(|sp_index| {
@@ -463,59 +482,76 @@ pub fn discover_flash_host_bindings(
             .collect::<Vec<_>>();
         candidates.sort_unstable();
         candidates.dedup();
-        if let [vram] = collapse_overlapping_runs(&candidates)[..] {
-            bindings.push(HostBinding { symbol, vram });
+        let collapsed = collapse_overlapping_runs(&candidates);
+        match collapsed.as_slice() {
+            [vram] => bindings.push(HostBinding {
+                symbol,
+                vram: *vram,
+            }),
+            [] => {}
+            _ => ambiguities.push((symbol, collapsed)),
         }
     };
 
-    install(HostBindingSymbol::OsFlashInit, INIT_WINDOW, &is_flash_init);
+    install(
+        HostBindingSymbol::OsFlashInit,
+        FLASH_INIT_WINDOW_WORDS,
+        &is_flash_init,
+    );
     if let (Some(epi_write), Some(epi_read)) = (
         address_of(HostBindingSymbol::OsEPiWriteIo),
         address_of(HostBindingSymbol::OsEPiReadIo),
     ) {
         install(
             HostBindingSymbol::OsFlashReadId,
-            READ_ID_WINDOW,
+            FLASH_READ_ID_WINDOW_WORDS,
             &|window: &[u32]| is_flash_read_id(window, epi_write),
         );
         install(
             HostBindingSymbol::OsFlashReadStatus,
-            READ_STATUS_WINDOW,
+            FLASH_READ_STATUS_WINDOW_WORDS,
             &|window: &[u32]| is_flash_read_status(window, epi_write, epi_read),
         );
         install(
             HostBindingSymbol::OsFlashClearStatus,
-            CLEAR_STATUS_WINDOW,
+            FLASH_CLEAR_STATUS_WINDOW_WORDS,
             &|window: &[u32]| is_flash_clear_status(window, epi_write, epi_read),
         );
         install(
             HostBindingSymbol::OsFlashAllErase,
-            ALL_ERASE_WINDOW,
+            FLASH_ALL_ERASE_WINDOW_WORDS,
             &|window: &[u32]| is_flash_all_erase(window, epi_write, epi_read),
         );
         install(
             HostBindingSymbol::OsFlashSectorErase,
-            SECTOR_ERASE_WINDOW,
+            FLASH_SECTOR_ERASE_WINDOW_WORDS,
             &|window: &[u32]| is_flash_sector_erase(window, epi_write, epi_read),
         );
         install(
             HostBindingSymbol::OsFlashWriteBuffer,
-            WRITE_BUFFER_WINDOW,
+            FLASH_WRITE_BUFFER_WINDOW_WORDS,
             &|window: &[u32]| is_flash_write_buffer(window, epi_write, epi_read),
         );
         install(
             HostBindingSymbol::OsFlashWriteArray,
-            WRITE_ARRAY_WINDOW,
+            FLASH_WRITE_ARRAY_WINDOW_WORDS,
             &|window: &[u32]| is_flash_write_array(window, epi_write, epi_read),
         );
         install(
             HostBindingSymbol::OsFlashReadArray,
-            READ_ARRAY_WINDOW,
+            FLASH_READ_ARRAY_WINDOW_WORDS,
             &|window: &[u32]| is_flash_read_array(window, epi_write, epi_read),
         );
     }
     bindings.sort_by_key(|binding| binding.symbol);
-    bindings
+    ambiguities.sort_by_key(|(symbol, _)| *symbol);
+    (bindings, ambiguities)
+}
+
+pub(super) struct ProgrammedIoProbeMatch {
+    pub binding: HostBinding,
+    pub callee_vram: u32,
+    pub callee_words: u32,
 }
 
 /// Discover the optional programmed-IO host bindings,
@@ -537,31 +573,45 @@ pub fn discover_flash_host_bindings(
 /// one address the role is omitted, because binding the wrong address would
 /// redirect a guest call into an unrelated host shim.
 pub fn discover_programmed_io_host_bindings(words: &[u32], va_start: u32) -> Vec<HostBinding> {
+    probe_programmed_io_host_bindings(words, va_start)
+        .0
+        .into_iter()
+        .map(|matched| matched.binding)
+        .collect()
+}
+
+pub(super) fn probe_programmed_io_host_bindings(
+    words: &[u32],
+    va_start: u32,
+) -> (
+    Vec<ProgrammedIoProbeMatch>,
+    Vec<(HostBindingSymbol, Vec<u32>)>,
+) {
     /// Widest window the wrapper needs: prologue, three calls with their
     /// argument routing, and the epilogue.
-    const WINDOW: usize = 40;
+    const WINDOW: usize = PROGRAMMED_IO_WINDOW_WORDS;
     /// The raw callee's `lw handle+12` sits well past its PI-status poll.
     const CALLEE_WINDOW: usize = 96;
 
     if !va_start.is_multiple_of(4) || words.len() < WINDOW {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
-    let callee_body = |target: u32| -> Option<&[u32]> {
+    let callee_body = |target: u32| -> Option<(u32, &[u32])> {
         // `jal_field` yields the raw 26-bit instruction field, which is a WORD
         // address. Scale it to bytes before forming the segment-relative vram.
-        let vram = 0x8000_0000u32 | (target << 2);
+        let vram = (va_start & 0xf000_0000) | (target << 2);
         let index = usize::try_from(vram.checked_sub(va_start)?).ok()? / 4;
-        (index < words.len()).then(|| &words[index..words.len().min(index + CALLEE_WINDOW)])
+        (index < words.len()).then(|| (vram, &words[index..words.len().min(index + CALLEE_WINDOW)]))
     };
 
-    let mut writes = Vec::new();
-    let mut reads = Vec::new();
+    let mut writes: Vec<(u32, u32, u32)> = Vec::new();
+    let mut reads: Vec<(u32, u32, u32)> = Vec::new();
     for (index, window) in words.windows(WINDOW).enumerate() {
         let Some((_, raw, _)) = epi_io_wrapper_targets(window) else {
             continue;
         };
-        let Some(body) = callee_body(raw) else {
+        let Some((callee_vram, body)) = callee_body(raw) else {
             continue;
         };
         if !is_raw_epi_device_io(body) {
@@ -574,29 +624,49 @@ pub fn discover_programmed_io_host_bindings(words: &[u32], va_start: u32) -> Vec
         else {
             continue;
         };
+        let callee_words = u32::try_from(body.len()).expect("callee window fits in u32");
         // The write half's raw routine stores the caller's data through the
         // device pointer; the read half's loads from it. That is the ABI
         // difference between the two, and the only thing distinguishing them.
         if raw_epi_device_io_is_write(body) {
-            writes.push(vram);
+            writes.push((vram, callee_vram, callee_words));
         } else {
-            reads.push(vram);
+            reads.push((vram, callee_vram, callee_words));
         }
     }
 
     let mut bindings = Vec::new();
-    for (symbol, mut candidates) in [
+    let mut ambiguities = Vec::new();
+    for (symbol, entries) in [
         (HostBindingSymbol::OsEPiReadIo, reads),
         (HostBindingSymbol::OsEPiWriteIo, writes),
     ] {
+        let mut candidates = entries.iter().map(|(vram, _, _)| *vram).collect::<Vec<_>>();
         candidates.sort_unstable();
         candidates.dedup();
-        if let [vram] = collapse_overlapping_runs(&candidates)[..] {
-            bindings.push(HostBinding { symbol, vram });
+        let collapsed = collapse_overlapping_runs(&candidates);
+        match collapsed.as_slice() {
+            [vram] => {
+                let &(_, callee_vram, callee_words) = entries
+                    .iter()
+                    .find(|(candidate, _, _)| candidate == vram)
+                    .expect("collapsed programmed-IO candidate came from entries");
+                bindings.push(ProgrammedIoProbeMatch {
+                    binding: HostBinding {
+                        symbol,
+                        vram: *vram,
+                    },
+                    callee_vram,
+                    callee_words,
+                });
+            }
+            [] => {}
+            _ => ambiguities.push((symbol, collapsed)),
         }
     }
-    bindings.sort_by_key(|binding| binding.symbol);
-    bindings
+    bindings.sort_by_key(|matched| matched.binding.symbol);
+    ambiguities.sort_by_key(|(symbol, _)| *symbol);
+    (bindings, ambiguities)
 }
 
 /// Whether a validated raw EPI device routine is the WRITE half.

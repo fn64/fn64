@@ -529,9 +529,9 @@ external_project = "zeldaret/oot + Ship of Harkinian"
 fn64_discover = "pass"
 fn64_boot = "blocked"
 fn64_wgpu = "blocked"
-blocker = "osSpTaskLoad/osSpTaskStartGo host-binding recognizers missing (0 gfx tasks)"
-last_verified = "2026-12-07"
-notes = "12 cold host bindings; clears 0x06000000 probe with FN64_ABSENT_N64DD=1 and runs 180 VI frames cleanly (163 audio bufs, 0 traps) with 0 gfx tasks until osSpTaskLoad recognizer is added."
+blocker = "Out-of-tree dynamic-mapped-runtime probe (DiscoverDynamicHostBindingRecognizer + FN64_ABSENT_N64DD=1) reaches LLE RSP DPC range assertion on first gfx task ([0x00155b00, 0x00000a60) in crates/fn64-audio/src/rsp/recomp/runtime/mod.rs; cause not yet attributed); not yet wired into shipping shell/boot-harness (in-tree path still sees 0 gfx tasks)"
+last_verified = "2026-12-10"
+notes = "Out-of-tree cold-boot probe using opt-in dynamic-mapped-runtime + in-tree DiscoverDynamicHostBindingRecognizer (FN64_ABSENT_N64DD=1; not yet wired into fn64-shell/fn64-boot-harness): 12 static boot-bank bindings (11/15 WM + osStopThread) + 4 post-decompression dynamic bindings (OsSpTaskLoad, OsSpTaskStartGo, OsSpTaskYield, OsSpTaskYielded = 15/15 WM + osStopThread, 16 total, 0 ambiguities/invalidations) recognized before first execution of Yaz0-decompressed code; submitted 1 gfx task to LLE RSP before aborting in RSP DPC range check prior to RDP/wgpu execution (cause not yet attributed)."
 
 [[title]]
 id = "NZSE"

@@ -390,6 +390,8 @@ pub(super) struct CanonicalLiveBlockProgramV1 {
     #[cfg(feature = "dynamic-mapped-runtime")]
     dynamic_units: Rc<RefCell<Option<fn64_cpu_runtime::DynamicMappedUnitCatalogV1>>>,
     #[cfg(feature = "dynamic-mapped-runtime")]
+    dynamic_host_bindings: Rc<RefCell<Option<DynamicHostBindingStateV1>>>,
+    #[cfg(feature = "dynamic-mapped-runtime")]
     dynamic_withheld_static_key: Rc<Cell<Option<ExecutionKey>>>,
     #[cfg(feature = "dynamic-mapped-runtime")]
     dynamic_execution_aggregates: Rc<
@@ -1997,6 +1999,8 @@ impl CatalogResolverInstallV1 {
     }
 }
 
+#[cfg(feature = "dynamic-mapped-runtime")]
+mod dynamic_bindings;
 mod execution;
 mod host_memory;
 mod live_program;
@@ -2020,6 +2024,8 @@ mod validation;
 // building the feature (5.3b).
 pub(crate) use host_memory::write_guest_physical_from_executor_queue_mirror;
 pub(crate) use live_program::clean_handoff;
+#[cfg(feature = "dynamic-mapped-runtime")]
+pub use dynamic_bindings::*;
 pub use execution::*;
 pub use host_memory::{declare_guest_physical_write, read_guest_physical, write_guest_physical};
 pub use receipts::*;

@@ -37,7 +37,10 @@
 //! external callers) before the split and keeps the same `crate::host_bindings::`
 //! path.
 
+#[cfg(feature = "dynamic-host-binding-adapter")]
+mod abi_adapter;
 mod core;
+mod dynamic;
 mod external_reference;
 mod flash;
 mod io;
@@ -47,12 +50,22 @@ mod sp_task;
 mod thread;
 mod timer;
 
+#[cfg(feature = "dynamic-host-binding-adapter")]
+pub use abi_adapter::{
+    abi_shim_to_host_binding_symbol, host_binding_symbol_to_abi_shim,
+    DiscoverDynamicHostBindingRecognizer,
+};
 pub use core::{
     discover_guest_thread_globals, GuestThreadGlobals, HostBinding, HostBindingDiscoveryError,
     HostBindingSymbol, HostCurrentStatusEffect, HostSpawnedStatusEffect, OsPiCandidateLimitKind,
     OsPiDeviceBasePrerequisite, OsPiStartDmaCandidateClassification,
     OsPiStartDmaCandidateOpenReason, OsPiStartDmaShapeCandidate, FLASH_HOST_SYMBOLS,
     LEGACY_PI_HOST_SYMBOLS, PROGRAMMED_IO_HOST_SYMBOLS, WM_BLOCK_RUNTIME_HOST_SYMBOLS,
+};
+pub use dynamic::{
+    host_binding_recognizer_window_words, recognize_dynamic_code_generation_host_bindings,
+    DynamicBackingSpan, DynamicCodeGenerationImage, DynamicHostBindingAmbiguity,
+    DynamicHostBindingConflict, DynamicHostBindingRecognition, DynamicRecognizedHostBinding,
 };
 pub use external_reference::{
     discover_wm_block_runtime_host_bindings_with_external_reference, ExternalSymbolTable,

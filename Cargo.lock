@@ -1005,6 +1005,7 @@ version = "0.0.0"
 dependencies = [
  "csv",
  "flate2",
+ "fn64-abi",
  "fn64-cpu-runtime",
  "fn64-cpu-runtime-codegen",
  "fn64-release-harness",

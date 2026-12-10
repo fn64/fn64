@@ -1051,6 +1051,8 @@ pub(super) fn observe_function_entry(function: TranslatedFunctionIdentity) {
 }
 
 pub(super) fn observe_renderer_write(event: GuestWriteEvent) {
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    super::dynamic_bindings::note_physical_write_if_armed(event);
     if let GuestWriteEvent::NonRdpWrite16 {
         logical_offset,
         value,

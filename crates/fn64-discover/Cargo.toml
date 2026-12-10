@@ -11,6 +11,7 @@ autobins = false
 default = []
 writer-runtime-authority = ["dep:fn64-release-harness", "fn64-discover-core/writer-runtime-authority"]
 transform-invocation-certificate = ["fn64-discover-core/transform-invocation-certificate"]
+dynamic-host-binding-adapter = ["fn64-discover-core/dynamic-host-binding-adapter"]
 
 [dependencies]
 fn64-discover-core = { path = "../fn64-discover-core" }

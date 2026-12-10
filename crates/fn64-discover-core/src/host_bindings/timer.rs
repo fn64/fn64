@@ -3,6 +3,8 @@
 use super::core::{imm, is_addiu, is_jr_ra, is_store_opcode, jal_field, op, rd, rs, rt};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const SET_TIMER_WORDS: usize = 100;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SetTimerValue {
     Unknown,

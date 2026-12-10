@@ -1405,6 +1405,8 @@ fn si_writer_runtime_state_receipt_has_one_successful_take() {
         #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_units: Rc::new(RefCell::new(None)),
         #[cfg(feature = "dynamic-mapped-runtime")]
+        dynamic_host_bindings: Rc::new(RefCell::new(None)),
+        #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_withheld_static_key: Rc::new(Cell::new(None)),
         #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_execution_aggregates: Rc::new(RefCell::new(BTreeMap::new())),

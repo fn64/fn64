@@ -9,7 +9,8 @@ use super::core::{
 };
 use super::mesg::{
     is_create_mesg_queue, is_epi_start_dma, is_pi_start_dma, is_recv_mesg, is_send_mesg,
-    is_set_event_mesg, PI_START_DMA_WORDS, RECV_MESG_WORDS,
+    is_set_event_mesg, CREATE_MESG_QUEUE_WORDS, EPI_START_DMA_WORDS, PI_START_DMA_WORDS,
+    RECV_MESG_WORDS, SEND_MESG_WORDS, SET_EVENT_MESG_WORDS,
 };
 use super::sp_task::{
     extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
@@ -18,9 +19,13 @@ use super::sp_task::{
 };
 use super::thread::{
     is_get_thread_pri, is_set_thread_pri, is_start_thread, is_stop_thread,
-    unique_create_thread_match, STOP_THREAD_WORDS,
+    unique_create_thread_match, GET_THREAD_PRI_WORDS, SET_THREAD_PRI_WORDS, START_THREAD_WORDS,
+    STOP_THREAD_WORDS,
 };
-use super::timer::is_set_timer;
+use super::timer::{is_set_timer, SET_TIMER_WORDS};
+
+pub(super) const DRIVE_ROM_INIT_WORDS: usize = 20;
+pub(super) const SI_DEVICE_BUSY_WORDS: usize = 11;
 
 pub(super) fn is_si_device_busy(words: &[u32]) -> bool {
     if words.len() < 6 || op(words[0]) != 0x0f || words[0] as u16 != 0xa480 {
@@ -297,7 +302,7 @@ pub fn discover_drive_rom_init_host_binding(
     match unique_match(
         words,
         va_start,
-        20,
+        DRIVE_ROM_INIT_WORDS,
         HostBindingSymbol::OsDriveRomInit,
         is_drive_rom_init,
     ) {
@@ -339,7 +344,7 @@ pub fn discover_si_device_busy_host_binding(
     let vram = unique_match(
         words,
         va_start,
-        11,
+        SI_DEVICE_BUSY_WORDS,
         HostBindingSymbol::OsSiDeviceBusy,
         is_si_device_busy,
     )?;
@@ -396,7 +401,7 @@ pub fn discover_overlay_loader_host_bindings(
     let create = unique_match(
         words,
         va_start,
-        12,
+        CREATE_MESG_QUEUE_WORDS,
         HostBindingSymbol::OsCreateMesgQueue,
         is_create_mesg_queue,
     )?;
@@ -409,21 +414,21 @@ pub fn discover_overlay_loader_host_bindings(
     let epi = unique_match(
         words,
         va_start,
-        26,
+        EPI_START_DMA_WORDS,
         HostBindingSymbol::OsEPiStartDma,
         is_epi_start_dma,
     )?;
     let get_thread_pri = unique_match(
         words,
         va_start,
-        6,
+        GET_THREAD_PRI_WORDS,
         HostBindingSymbol::OsGetThreadPri,
         is_get_thread_pri,
     )?;
     let send = unique_match(
         words,
         va_start,
-        83,
+        SEND_MESG_WORDS,
         HostBindingSymbol::OsSendMesg,
         is_send_mesg,
     )?;
@@ -432,21 +437,21 @@ pub fn discover_overlay_loader_host_bindings(
     let set_event = unique_match(
         words,
         va_start,
-        48,
+        SET_EVENT_MESG_WORDS,
         HostBindingSymbol::OsSetEventMesg,
         is_set_event_mesg,
     )?;
     let set_thread_pri = unique_match(
         words,
         va_start,
-        20,
+        SET_THREAD_PRI_WORDS,
         HostBindingSymbol::OsSetThreadPri,
         is_set_thread_pri,
     )?;
     let start_thread = unique_match(
         words,
         va_start,
-        84,
+        START_THREAD_WORDS,
         HostBindingSymbol::OsStartThread,
         is_start_thread,
     )?;
@@ -755,7 +760,7 @@ pub fn discover_timer_host_bindings(
     let set_timer = unique_match(
         words,
         va_start,
-        100,
+        SET_TIMER_WORDS,
         HostBindingSymbol::OsSetTimer,
         is_set_timer,
     )?;

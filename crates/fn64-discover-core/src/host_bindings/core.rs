@@ -319,6 +319,12 @@ pub enum HostBindingDiscoveryError {
         symbol: HostBindingSymbol,
         external: u32,
     },
+    /// A per-symbol structural probe failed unexpectedly rather than reporting
+    /// absence or ambiguity.
+    ProbeFailed {
+        symbol: HostBindingSymbol,
+        detail: String,
+    },
 }
 
 pub(super) fn op(word: u32) -> u32 {

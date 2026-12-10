@@ -594,6 +594,8 @@ fn install_public_si_runtime_state_test_owner() -> fn64_runtime::SiDmaRequest {
         #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_units: Rc::new(RefCell::new(None)),
         #[cfg(feature = "dynamic-mapped-runtime")]
+        dynamic_host_bindings: Rc::new(RefCell::new(None)),
+        #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_withheld_static_key: Rc::new(Cell::new(None)),
         #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_execution_aggregates: Rc::new(RefCell::new(BTreeMap::new())),

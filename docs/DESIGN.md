@@ -69,7 +69,7 @@ fn64-render-conformance ──> fn64-render*, fn64-render-ir, fn64-render-refere
 fn64-certification ──> fn64-release-harness, fn64-render, fn64-render-rt64, fn64-runtime
 fn64-discover ──> fn64-cpu-runtime, fn64-cpu-runtime-codegen, fn64-discover-core,
                    fn64-release-harness*, fn64-runtime
-fn64-discover-core ──> fn64-cpu-runtime, fn64-cpu-runtime-codegen,
+fn64-discover-core ──> fn64-abi*, fn64-cpu-runtime, fn64-cpu-runtime-codegen,
                         fn64-release-harness*, fn64-timing-trace
 fn64-cpu-runtime-codegen ──> fn64-cpu-runtime, fn64-recomp
 fn64-timing-trace ──> fn64-runtime
@@ -1538,6 +1538,67 @@ domains to `fn64.catalog-resolver-install.v2` and
 target-only model. A caller-supplied function pointer or effect
 label cannot manufacture that authority. This is a prerequisite for, not a
 claim of, SI or any other non-bootstrap writer-channel completion.
+
+#### Post-DMA / post-decompression dynamic host-binding recognition (`dynamic-mapped-runtime`)
+
+Compressed-code titles whose 1 MiB IPL3 boot bank contains only a loader and
+core OS primitives (while `osSpTask*` or other libultra routines live in a
+post-boot decompressed `"code"` segment) require recognizing libultra host
+bindings on newly installed RDRAM generations before those routines execute.
+Under `fn64-abi`'s `dynamic-mapped-runtime` feature:
+
+- **Code-channel dirty-line tracking.** When a caller installs a
+  `DynamicHostBindingRecognizerV1` via
+  `install_dynamic_host_binding_recognizer_v1` (before guest execution starts),
+  `fn64-abi` arms a thread-local 64-byte dirty-line bitmap (`[u64; 2048]`, 16
+  KiB across 8 MiB RDRAM; disarmed runs pay only a single `Cell<bool>` check).
+  Only code-producing writer channels (`CpuInstructionStore`, `PiDma`,
+  `HostAbi`, `BootstrapOrImport`) mark lines dirty; `RdpRenderer`,
+  `RspExecutionOrHleWriteback`, `SiDma`, and `SpDma` are ignored so
+  framebuffer, audio, and controller device DMA does not trigger rescans
+  (`CpuInstructionStore` still covers CPU data stores, so a boot-time bulk
+  RDRAM clear produces one wide initial scan before settling).
+- **Pre-execution generation scan and eviction.** When unified dispatch first
+  reaches a dirty KSEG0 line — or reaches an active dynamic binding whose
+  primary, auxiliary, or transitive-dependency backing words mutated — it
+  expands across contiguous dirty 4 KiB pages into `[physical_start,
+  physical_end)`, evicts mutated dynamic bindings (cascading transitively to
+  dependent bindings), clears the scanned dirty pages, re-arms the entry line
+  of any evicted binding lying outside the scanned span so bindings are never
+  permanently dropped, and invokes `DynamicHostBindingRecognizerV1::recognize`
+  on a read-only big-endian word snapshot plus all currently active static and
+  dynamic `AbiHostShimBindingV1`s before the target instruction executes.
+- **In-tree structural adapter.** `fn64-discover-core` (feature
+  `dynamic-host-binding-adapter`) provides
+  `DiscoverDynamicHostBindingRecognizer` over
+  `recognize_dynamic_code_generation_host_bindings`, with exhaustive
+  `HostBindingSymbol <-> AbiHostShimV1` mapping (zero silent drops), loud
+  conflict escalation, routine-body-trimmed `backing_words`, secondary
+  `auxiliary_backing_ranges` (raw EPI callee for `osEPiReadIo`/`osEPiWriteIo`),
+  and explicit `depends_on_targets` (`osSpTaskLoad` for
+  `osSpTaskStartGo`/`osSpTaskYield`, `osEPiWriteIo`/`osEPiReadIo` for FlashRAM
+  command routines, and `osCreateMesgQueue`/`osEPiStartDma` for call-chain
+  `osRecvMesg`).
+- **Fail-closed invariants and evidence.** Immutable static boot-bank bindings
+  in `CatalogResolverInstallV1` cannot be overridden (conflicts trap loudly).
+  Ambiguous matches (2+ structural candidates) are never guessed and trap
+  loudly if execution ever reaches a recorded candidate address (until that
+  span is overwritten and cleanly rescanned). On resume of a checkpoint-parked
+  `BlockExit::HostCall`, `fn64-abi` re-validates `vram` and transfers to guest
+  code only when `vram` was genuinely evicted. Static writer/release authority
+  remains rejected (`DynamicExecutionInstalled`). Bounded, pointer-free,
+  SHA-256-receipted evidence is exposed under schema
+  `fn64.dynamic-host-binding-evidence.v1`
+  (`copy_dynamic_host_binding_evidence_v1`).
+- **Explicit boundaries.** Recognition covers KSEG0 RDRAM
+  (`0x8000_0000..0xa000_0000`) only; KSEG1 aliases and TLB-mapped dynamic code
+  are not scanned. Matching static host bindings, dynamic host bindings
+  intercept calls (`ResolveCall`, `ExecutableWriteResolveCall`, `HostCall`),
+  not plain jumps (`ResolveTransfer` / tail-call `j`). Cross-generation
+  asymmetry: `osSpTaskStartGo` and `osSpTaskYield` require `osSpTaskLoad` in
+  the same scanned generation (helper targets are extracted from the scanned
+  `osSpTaskLoad` body), whereas `osRecvMesg` and FlashRAM command routines can
+  anchor against already-bound earlier generations.
 
 Generated-runner source identity has a deliberately weaker boundary. The WM
 Cargo build now hashes the exact checked-in root manifest/lock/build/adapter

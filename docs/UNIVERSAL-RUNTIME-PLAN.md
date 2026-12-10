@@ -207,6 +207,26 @@ the combined slice once. This proves the mechanism and ordering only; focused
 tests are not a whole-ROM closure claim, and enabling the lane cannot mint
 static writer or release authority.
 
+Post-DMA / post-decompression dynamic host-binding recognition layers onto this
+same `dynamic-mapped-runtime` lane via `DynamicHostBindingRecognizerV1`
+(`fn64-abi`) and the in-tree `DiscoverDynamicHostBindingRecognizer` adapter
+(`fn64-discover-core`, feature `dynamic-host-binding-adapter`). Code-producing
+writer channels (`CpuInstructionStore`, `PiDma`, `HostAbi`,
+`BootstrapOrImport`) mark a 64-byte dirty-line bitmap while non-code device
+channels (`RdpRenderer`, `RspExecutionOrHleWriteback`, `SiDma`, `SpDma`) are
+excluded. Before first execution of any dirty KSEG0 line — or when an active
+dynamic binding's primary, auxiliary, or transitive-dependency backing words
+mutate — the runtime expands contiguous dirty 4 KiB pages, evicts stale
+bindings (re-arming evicted entries outside the scanned span), runs the
+structural recognizers with no per-game tables, validates proposals against
+immutable static bindings, traps loudly on conflicts or execution reaching any
+ambiguous candidate, and records pointer-free SHA-256-receipted evidence under
+`fn64.dynamic-host-binding-evidence.v1`. This path is KSEG0-only, call-only
+(`ResolveCall` / `HostCall`, matching static bindings; plain jumps via
+`ResolveTransfer` run guest code), and requires `osSpTaskLoad` in the same
+generation to recognize `osSpTaskStartGo` / `osSpTaskYield` (unlike
+`osRecvMesg` and FlashRAM command roles, which can anchor cross-generation).
+
 ```rust
 enum BlockExit {
     Transfer(ExecutionKey),

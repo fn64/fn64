@@ -389,6 +389,10 @@ fn is_start_thread_register_resident(words: &[u32]) -> bool {
         && is_sh(words[14], 2, 16, 0x10)
 }
 
+pub(super) const CREATE_THREAD_MAX_WORDS: usize = 96;
+pub(super) const GET_THREAD_PRI_WORDS: usize = 6;
+pub(super) const SET_THREAD_PRI_WORDS: usize = 20;
+pub(super) const START_THREAD_WORDS: usize = 84;
 pub(super) const STOP_THREAD_WORDS: usize = 80;
 
 /// Public libultra Functions Reference, `osStopThread`, and the Programming
@@ -744,10 +748,9 @@ pub(super) fn unique_create_thread_match(
     va_start: u32,
 ) -> Result<u32, HostBindingDiscoveryError> {
     const MIN_WORDS: usize = 42;
-    const MAX_WORDS: usize = 96;
     let mut candidates = (0..=words.len().saturating_sub(MIN_WORDS))
         .filter_map(|index| {
-            let end = words.len().min(index + MAX_WORDS);
+            let end = words.len().min(index + CREATE_THREAD_MAX_WORDS);
             is_create_thread(&words[index..end])
                 .then(|| va_start.checked_add(u32::try_from(index).ok()?.checked_mul(4)?))?
         })

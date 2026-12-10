@@ -535,6 +535,7 @@ pub(super) fn resolve_unified_catalog_target(
         }) => match live.activate_for_fetch(target_pc, mem) {
             Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
             Err(GenerationLookupError::AotMiss(_) | GenerationLookupError::UnmappedPc { .. }) => {
+                live.refresh_dynamic_host_bindings_at(target_pc, mem);
                 Ok(UnifiedCatalogTargetV1::Dynamic {
                     source_bank,
                     target_pc,
@@ -551,10 +552,13 @@ pub(super) fn resolve_unified_catalog_target(
                 error: error.to_string(),
             }),
         },
-        Err(fault) if dynamic_fallback_eligible(fault) => Ok(UnifiedCatalogTargetV1::Dynamic {
-            source_bank,
-            target_pc,
-        }),
+        Err(fault) if dynamic_fallback_eligible(fault) => {
+            live.refresh_dynamic_host_bindings_at(target_pc, mem);
+            Ok(UnifiedCatalogTargetV1::Dynamic {
+                source_bank,
+                target_pc,
+            })
+        }
         Err(fault) => Err(RunnersDispatchError::TargetUnresolved {
             target_pc,
             fault: fault.to_string(),
@@ -578,6 +582,7 @@ pub(super) fn resolve_unified_catalog_entry(
         ) => match live.activate_for_fetch(target_pc, mem) {
             Ok(entry) => Ok(UnifiedCatalogTargetV1::Static(entry)),
             Err(GenerationLookupError::AotMiss(_) | GenerationLookupError::UnmappedPc { .. }) => {
+                live.refresh_dynamic_host_bindings_at(target_pc, mem);
                 Ok(UnifiedCatalogTargetV1::Dynamic {
                     source_bank: fault.at.bank,
                     target_pc,
@@ -594,10 +599,13 @@ pub(super) fn resolve_unified_catalog_entry(
                 error: error.to_string(),
             }),
         },
-        Err(fault) if dynamic_fallback_eligible(fault) => Ok(UnifiedCatalogTargetV1::Dynamic {
-            source_bank: fault.at.bank,
-            target_pc,
-        }),
+        Err(fault) if dynamic_fallback_eligible(fault) => {
+            live.refresh_dynamic_host_bindings_at(target_pc, mem);
+            Ok(UnifiedCatalogTargetV1::Dynamic {
+                source_bank: fault.at.bank,
+                target_pc,
+            })
+        }
         Err(fault) => Err(RunnersDispatchError::EntryUnresolved {
             target_pc,
             fault: fault.to_string(),
@@ -618,7 +626,8 @@ fn resolve_unified_catalog_call(
     target_pc: GuestPc,
     mem: &Rdram<'_>,
 ) -> Result<UnifiedCatalogCallV1, RunnersDispatchError> {
-    if let Some(host) = live.install.resolve_host(target_pc.get()) {
+    live.refresh_dynamic_host_bindings_at(target_pc, mem);
+    if let Some(host) = live.resolve_active_host(target_pc.get()) {
         let _ = host;
         return Ok(UnifiedCatalogCallV1::Host);
     }
@@ -1111,20 +1120,33 @@ fn run_catalog_block_program_dynamic(
                     .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
             }
             BlockExit::HostCall { vram, resume } => {
-                let host = live.install.resolve_host(vram.get()).unwrap_or_else(|| {
+                // Interleaving closed: `dispatch_unified_catalog_slice` may have
+                // resolved a dynamic host binding before suspending at the
+                // `InstructionCheckpoint` above; while this coroutine was
+                // parked, another thread or completing DMA could have
+                // overwritten that binding's backing words. Re-validate and
+                // refresh before invoking; only when the stale dynamic binding
+                // at `vram` was genuinely evicted do we transfer to the newly
+                // written guest routine instead.
+                let evicted_at_target = live.refresh_dynamic_host_bindings_at(vram, mem);
+                if let Some(host) = live.resolve_active_host(vram.get()) {
+                    phase.lap(&crate::task_dispatch::RESUME_RESOLVE_NS, None);
+                    invoke_catalog_block_host(live, vram, resume, host, ctx, mem);
+                    phase.lap(
+                        &crate::task_dispatch::RESUME_HOSTCALL_NS,
+                        Some(&crate::task_dispatch::RESUME_HOSTCALL_CALLS),
+                    );
+                    target = resolve_unified_catalog_target(live, resume.bank, resume.pc, mem)
+                        .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
+                } else if evicted_at_target {
+                    target = resolve_unified_catalog_target(live, resume.bank, vram, mem)
+                        .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
+                } else {
                     recompiled_gap_panic(format!(
                         "unified catalog produced host target {:#010x} absent from its owned inventory",
                         vram.get()
-                    ))
-                });
-                phase.lap(&crate::task_dispatch::RESUME_RESOLVE_NS, None);
-                invoke_catalog_block_host(live, vram, resume, host, ctx, mem);
-                phase.lap(
-                    &crate::task_dispatch::RESUME_HOSTCALL_NS,
-                    Some(&crate::task_dispatch::RESUME_HOSTCALL_CALLS),
-                );
-                target = resolve_unified_catalog_target(live, resume.bank, resume.pc, mem)
-                    .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
+                    ));
+                }
             }
             BlockExit::ThreadReturn => {
                 live.publish_returned(ctx);
@@ -1172,8 +1194,7 @@ fn run_catalog_block_program_dynamic(
             {
                 UnifiedCatalogCallV1::Host => {
                     let host = live
-                        .install
-                        .resolve_host(target_pc.get())
+                        .resolve_active_host(target_pc.get())
                         .unwrap_or_else(|| {
                             recompiled_gap_panic(format!(
                                 "unified executable-write call lost host target {target_pc}"

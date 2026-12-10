@@ -8,8 +8,12 @@ use super::core::{
 };
 use super::io::{
     discover_recv_mesg, is_si_device_busy, overlay_recv_call_chains, overlay_recv_targets,
+    SI_DEVICE_BUSY_WORDS,
 };
-use super::mesg::{is_create_mesg_queue, is_epi_start_dma, is_send_mesg, is_set_event_mesg};
+use super::mesg::{
+    is_create_mesg_queue, is_epi_start_dma, is_send_mesg, is_set_event_mesg,
+    CREATE_MESG_QUEUE_WORDS, EPI_START_DMA_WORDS, SEND_MESG_WORDS, SET_EVENT_MESG_WORDS,
+};
 use super::sp_task::{
     extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
     is_sp_task_yielded, sp_task_load_window, SP_TASK_LOAD_MAX_WORDS, SP_TASK_START_GO_MAX_WORDS,
@@ -17,8 +21,9 @@ use super::sp_task::{
 };
 use super::thread::{
     is_get_thread_pri, is_set_thread_pri, is_start_thread, unique_create_thread_match,
+    GET_THREAD_PRI_WORDS, SET_THREAD_PRI_WORDS, START_THREAD_WORDS,
 };
-use super::timer::is_set_timer;
+use super::timer::{is_set_timer, SET_TIMER_WORDS};
 
 /// Per-symbol outcome of running one recognizer independently of the chain.
 ///
@@ -116,20 +121,44 @@ pub fn probe_wm_block_runtime_host_bindings(
     };
 
     // The seven overlay-loader roles that are single-window predicates.
-    let create = unique(12, Symbol::OsCreateMesgQueue, &is_create_mesg_queue);
+    let create = unique(
+        CREATE_MESG_QUEUE_WORDS,
+        Symbol::OsCreateMesgQueue,
+        &is_create_mesg_queue,
+    );
     // Width 26 so the 1997-era stack-spilling build (World Tour) fits; see the
     // matching call in `discover_wm_block_runtime_host_bindings`.
-    let epi = unique(26, Symbol::OsEPiStartDma, &is_epi_start_dma);
-    let get_thread_pri = unique(6, Symbol::OsGetThreadPri, &is_get_thread_pri);
-    let send = unique(83, Symbol::OsSendMesg, &is_send_mesg);
-    let set_event = unique(48, Symbol::OsSetEventMesg, &is_set_event_mesg);
-    let set_thread_pri = unique(20, Symbol::OsSetThreadPri, &is_set_thread_pri);
-    let start_thread = unique(84, Symbol::OsStartThread, &is_start_thread);
+    let epi = unique(
+        EPI_START_DMA_WORDS,
+        Symbol::OsEPiStartDma,
+        &is_epi_start_dma,
+    );
+    let get_thread_pri = unique(
+        GET_THREAD_PRI_WORDS,
+        Symbol::OsGetThreadPri,
+        &is_get_thread_pri,
+    );
+    let send = unique(SEND_MESG_WORDS, Symbol::OsSendMesg, &is_send_mesg);
+    let set_event = unique(
+        SET_EVENT_MESG_WORDS,
+        Symbol::OsSetEventMesg,
+        &is_set_event_mesg,
+    );
+    let set_thread_pri = unique(
+        SET_THREAD_PRI_WORDS,
+        Symbol::OsSetThreadPri,
+        &is_set_thread_pri,
+    );
+    let start_thread = unique(START_THREAD_WORDS, Symbol::OsStartThread, &is_start_thread);
 
     // Roles with their own public entry point.
     let create_thread = Outcome::from_unique(unique_create_thread_match(words, va_start));
-    let set_timer = unique(100, Symbol::OsSetTimer, &is_set_timer);
-    let si_busy = unique(11, Symbol::OsSiDeviceBusy, &is_si_device_busy);
+    let set_timer = unique(SET_TIMER_WORDS, Symbol::OsSetTimer, &is_set_timer);
+    let si_busy = unique(
+        SI_DEVICE_BUSY_WORDS,
+        Symbol::OsSiDeviceBusy,
+        &is_si_device_busy,
+    );
 
     // The RSP task group. Load and Yielded stand alone; StartGo and Yield are
     // matched against helper addresses that only exist once Load resolves.
