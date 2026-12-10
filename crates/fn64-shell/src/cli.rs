@@ -220,7 +220,7 @@ pub struct Cli {
     #[arg(long, value_name = "PIXELS")]
     pub overscan: Option<u32>,
 
-    /// Select the original or widescreen game camera for this session.
+    /// Select the original (4:3), widescreen (16:9), or ultrawide (21:9) game camera for this session.
     #[arg(long, value_enum, value_name = "MODE")]
     pub camera: Option<CameraAspect>,
 

@@ -103,8 +103,9 @@ const DPC_START_REG: u64 = 0xA410_0000;
 const DPC_END_REG: u64 = 0xA410_0004;
 
 thread_local! {
-    /// Per-thread `Simulation`-scoped override for the negative-control test.
-    static SIM_WIDESCREEN_FROM_POLL: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Per-thread `Simulation`-scoped override `(from_poll, aspect_ratio)` for
+    /// the negative-control test (16:9 widescreen or 21:9 ultrawide guest write).
+    static SIM_WIDESCREEN_FROM_POLL: Cell<Option<(u64, f32)>> = const { Cell::new(None) };
     /// Per-thread count of frames completed by the synthetic guest coroutine.
     static GUEST_FRAMES_DONE: Cell<u64> = const { Cell::new(0) };
 }
@@ -241,8 +242,8 @@ struct RunProfile {
     inject_waits_and_reorder: bool,
     live_pad_noise: bool,
     /// Optional `Simulation`-scoped override: writes a different projection
-    /// aspect float at `PROJECTION_ASPECT_ADDR` starting at this poll.
-    widescreen_sim_override_from_poll: Option<u64>,
+    /// aspect float `(poll, aspect_f32)` at `PROJECTION_ASPECT_ADDR` starting at `poll`.
+    widescreen_sim_override_from_poll: Option<(u64, f32)>,
 }
 
 #[derive(Debug)]
@@ -402,7 +403,7 @@ unsafe extern "C" fn synthetic_guest_entry(rdram: *mut u8, _ctx: *mut RecompCont
             .wrapping_mul(1_664_525)
             .wrapping_add(p0_word ^ p1_word.rotate_left(7) ^ p2_word.rotate_right(5));
         let aspect_bits: u32 = match widescreen_from {
-            Some(from) if poll >= from => (16.0f32 / 9.0).to_bits(),
+            Some((from, ratio)) if poll >= from => ratio.to_bits(),
             _ => (4.0f32 / 3.0).to_bits(),
         };
         {
@@ -933,18 +934,19 @@ fn determinism_gate_negative_controls_detect_input_and_simulation_setting_diverg
     );
     assert_ne!(flipped_run.final_digest, baseline.final_digest);
 
-    // Negative control 2: toggle Simulation-scoped setting (projection aspect) at poll 4.
+    // Negative control 2: toggle Simulation-scoped setting (16:9 & 21:9 guest
+    // projection/HUD matrix mutation) at poll 4.
     let (widescreen_run, _) = run_synthetic_guest(
         RunProfile {
-            label: "neg-control-simulation-setting",
+            label: "neg-control-simulation-setting-16x9",
             renderer: RendererVariant::Reference,
             audio: AudioVariant::Null,
             host_jitter_ms: 0,
             inject_waits_and_reorder: false,
             live_pad_noise: false,
-            widescreen_sim_override_from_poll: Some(4),
+            widescreen_sim_override_from_poll: Some((4, 16.0 / 9.0)),
         },
-        Some(recording),
+        Some(recording.clone()),
     );
     assert_eq!(
         widescreen_run.per_poll_digests[..4],
@@ -952,7 +954,33 @@ fn determinism_gate_negative_controls_detect_input_and_simulation_setting_diverg
     );
     assert_ne!(
         widescreen_run.per_poll_digests[4], baseline.per_poll_digests[4],
-        "Simulation-scoped setting change at poll 4 must diverge digest at poll 4"
+        "Simulation-scoped 16:9 setting change at poll 4 must diverge digest at poll 4"
     );
     assert_ne!(widescreen_run.final_digest, baseline.final_digest);
+
+    let (ultrawide_run, _) = run_synthetic_guest(
+        RunProfile {
+            label: "neg-control-simulation-setting-21x9",
+            renderer: RendererVariant::Reference,
+            audio: AudioVariant::Null,
+            host_jitter_ms: 0,
+            inject_waits_and_reorder: false,
+            live_pad_noise: false,
+            widescreen_sim_override_from_poll: Some((4, 21.0 / 9.0)),
+        },
+        Some(recording),
+    );
+    assert_eq!(
+        ultrawide_run.per_poll_digests[..4],
+        baseline.per_poll_digests[..4]
+    );
+    assert_ne!(
+        ultrawide_run.per_poll_digests[4], baseline.per_poll_digests[4],
+        "Simulation-scoped 21:9 setting change at poll 4 must diverge digest at poll 4"
+    );
+    assert_ne!(
+        ultrawide_run.per_poll_digests[4], widescreen_run.per_poll_digests[4],
+        "Simulation-scoped 21:9 and 16:9 guest mutations must produce distinct digests"
+    );
+    assert_ne!(ultrawide_run.final_digest, baseline.final_digest);
 }

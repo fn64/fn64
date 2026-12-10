@@ -117,6 +117,8 @@ mod game_identity;
 #[cfg(any(fn64_game_linked, test))]
 mod geometry_playback;
 #[allow(dead_code)]
+mod hud_anchor;
+#[allow(dead_code)]
 mod widescreen;
 #[cfg(fn64_widescreen_profile)]
 include!(concat!(env!("OUT_DIR"), "/video_profile_module.rs"));
@@ -923,11 +925,8 @@ mod game {
                 });
             if let Some(id) = crate::widescreen::profile_id() {
                 let setting_camera = title_settings.effective("camera").and_then(|v| match v {
-                    fn64_ui::SettingValue::Enum(s) if s == "widescreen" => {
-                        Some(crate::video_config::CameraAspect::Widescreen)
-                    }
-                    fn64_ui::SettingValue::Enum(s) if s == "original" => {
-                        Some(crate::video_config::CameraAspect::Original)
+                    fn64_ui::SettingValue::Enum(s) => {
+                        crate::video_config::CameraAspect::from_setting_variant(&s)
                     }
                     _ => None,
                 });
@@ -937,13 +936,9 @@ mod game {
                     .or(setting_camera)
                     .unwrap_or_default();
                 if title_settings.effective("camera").is_some() {
-                    let mode = match camera {
-                        crate::video_config::CameraAspect::Original => "original",
-                        crate::video_config::CameraAspect::Widescreen => "widescreen",
-                    };
                     title_settings.set_and_apply(
                         "camera",
-                        fn64_ui::SettingValue::Enum(mode.to_owned()),
+                        fn64_ui::SettingValue::Enum(camera.setting_variant().to_owned()),
                         &mut video,
                         false,
                     );
@@ -954,7 +949,13 @@ mod game {
                     "[fn64-shell] linked camera profile: {camera:?} ({})",
                     identity.display_title()
                 );
-            } else if session_video.camera == Some(crate::video_config::CameraAspect::Widescreen) {
+            } else if matches!(
+                session_video.camera,
+                Some(
+                    crate::video_config::CameraAspect::Widescreen
+                        | crate::video_config::CameraAspect::Ultrawide
+                )
+            ) {
                 panic!(
                     "fn64-shell: this linked game has no widescreen camera profile for ROM {}",
                     identity.id()

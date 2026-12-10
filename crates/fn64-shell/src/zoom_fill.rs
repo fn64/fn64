@@ -913,6 +913,28 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn ultrawide_frame_shape_fits_21_by_9_on_wider_and_narrower_surfaces() {
+        assert_eq!(
+            presentation_viewport((2520, 1080), FrameShape::Ultrawide),
+            PresentationViewport {
+                x: 0,
+                y: 0,
+                width: 2520,
+                height: 1080,
+            }
+        );
+        assert_eq!(
+            presentation_viewport((1920, 1080), FrameShape::Ultrawide),
+            PresentationViewport {
+                x: 0,
+                y: 129,
+                width: 1920,
+                height: 822,
+            }
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -944,10 +966,11 @@ pub fn presentation_viewport(
         };
     }
 
-    let (n, d) = if shape == FrameShape::Widescreen {
-        (16u64, 9u64)
-    } else {
-        (4, 3)
+    let (n, d) = match shape {
+        FrameShape::Widescreen => (16u64, 9u64),
+        FrameShape::Ultrawide => (21u64, 9u64),
+        FrameShape::Original => (4u64, 3u64),
+        FrameShape::Stretch => unreachable!("handled above"),
     };
     let (sw, sh) = (u64::from(surface_width), u64::from(surface_height));
     let (width, height) = if sw * d >= sh * n {

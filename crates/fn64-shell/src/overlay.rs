@@ -292,7 +292,7 @@ impl Overlay {
         frame_presenter: &mut crate::zoom_fill::FramePresenter,
     ) -> Result<PresentOutcome, PresentError> {
         let size = window.inner_size();
-        let was_wide = crate::widescreen::enabled();
+        let was_aspect = crate::widescreen::requested_aspect();
         let (width, height) = (size.width.max(1), size.height.max(1));
         let scale_factor = window.scale_factor() as f32;
 
@@ -365,19 +365,15 @@ impl Overlay {
         }
 
         frame_presenter.prepare(presenter);
-        if was_wide != crate::widescreen::enabled()
+        let now_aspect = crate::widescreen::requested_aspect();
+        if was_aspect != now_aspect
             && window.fullscreen().is_none()
             && !window.is_maximized()
         {
-            let aspect = if crate::widescreen::enabled() {
-                CameraAspect::Widescreen
-            } else {
-                CameraAspect::Original
-            };
             let limit = window
                 .current_monitor()
                 .map_or(u32::MAX, |m| m.size().width);
-            let (target_width, target_height) = aspect.window_size(height, limit);
+            let (target_width, target_height) = now_aspect.window_size(height, limit);
             let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
                 target_width.max(1),
                 target_height.max(1),
@@ -475,6 +471,7 @@ fn build_snapshot<'a>(
             hud_visible: video.hud_visible(),
             widescreen_profile_id: crate::widescreen::profile_id(),
             widescreen_enabled: crate::widescreen::enabled(),
+            camera_aspect: aspect_to_ui(crate::widescreen::requested_aspect()),
             geometry_supported: video.geometry_control.is_some(),
             game_resolution: resolution_to_ui(video.game_resolution()),
             upscale_style: upscale_style_to_ui(video.effective_upscale_style()),
@@ -559,13 +556,9 @@ pub fn apply_commands_with_lock(
                 let aspect = aspect_from_ui(*aspect);
                 video.game_cameras.insert(profile_id.clone(), aspect);
                 if let Some(ts) = title_settings.as_deref_mut() {
-                    let mode = match aspect {
-                        CameraAspect::Original => "original",
-                        CameraAspect::Widescreen => "widescreen",
-                    };
                     ts.set_and_apply(
                         "camera",
-                        fn64_ui::SettingValue::Enum(mode.to_owned()),
+                        fn64_ui::SettingValue::Enum(aspect.setting_variant().to_owned()),
                         video,
                         false,
                     );
@@ -733,6 +726,7 @@ fn aspect_to_ui(aspect: CameraAspect) -> fn64_ui::CameraAspect {
     match aspect {
         CameraAspect::Original => fn64_ui::CameraAspect::Original,
         CameraAspect::Widescreen => fn64_ui::CameraAspect::Widescreen,
+        CameraAspect::Ultrawide => fn64_ui::CameraAspect::Ultrawide,
     }
 }
 
@@ -740,6 +734,7 @@ fn aspect_from_ui(aspect: fn64_ui::CameraAspect) -> CameraAspect {
     match aspect {
         fn64_ui::CameraAspect::Original => CameraAspect::Original,
         fn64_ui::CameraAspect::Widescreen => CameraAspect::Widescreen,
+        fn64_ui::CameraAspect::Ultrawide => CameraAspect::Ultrawide,
     }
 }
 

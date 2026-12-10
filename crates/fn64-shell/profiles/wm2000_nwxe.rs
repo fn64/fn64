@@ -3,6 +3,7 @@
 //! call the floating-point projection builder at guest 0x80030B40. A third
 //! caller supplies a dynamic aspect and keeps its original behavior.
 
+use crate::video_config::CameraAspect;
 use fn64_cpu_runtime::{Rdram, RecompContext, RecompFunc};
 
 #[path = "wm2000_nwxe/hud.rs"]
@@ -24,20 +25,26 @@ fn fixed_camera(return_address: u32, aspect: u32) -> bool {
 fn perspective(ctx: &mut RecompContext, ram: &mut Rdram<'_>) {
     let a3 = ctx.r(7);
     let shared_projection = ctx.r_u32(4) == 0x8005_aa40;
-    let widen = shared_projection
+    let requested = crate::widescreen::requested_aspect();
+    let applied = if shared_projection
         && fixed_camera(ctx.r_u32(31), a3 as u32)
-        && crate::widescreen::enabled()
-        && crate::widescreen::match_active();
-    if widen {
-        ctx.set_r32(7, (16.0f32 / 9.0).to_bits() as i32);
+        && requested != CameraAspect::Original
+        && crate::widescreen::match_active()
+    {
+        requested
+    } else {
+        CameraAspect::Original
+    };
+    if applied != CameraAspect::Original {
+        ctx.set_r32(7, applied.aspect_f32().to_bits() as i32);
     }
     crate::recompiled::func_80030B40(ctx, ram);
-    if widen {
+    if applied != CameraAspect::Original {
         // This revision's projection builder and its three callees preserve a3.
         ctx.set_r(7, a3);
     }
     if shared_projection {
-        crate::widescreen::set_camera_wide(widen);
+        crate::widescreen::set_camera_aspect(applied);
     }
 }
 
@@ -52,5 +59,6 @@ mod tests {
         assert!(fixed_camera(0x8000_d8b4, four_three));
         assert!(!fixed_camera(0x8000_db54, four_three));
         assert!(!fixed_camera(0x8000_d8b4, (16.0f32 / 9.0).to_bits()));
+        assert!(!fixed_camera(0x8000_d8b4, (21.0f32 / 9.0).to_bits()));
     }
 }

@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::hud_anchor::{camera_aspect_setting_decl, hud_anchoring_setting_decl, HudHookScope};
+use crate::video_config::CameraAspect;
 use fn64_boot_harness::{CartridgeSaveChip, TitleManifest};
 use fn64_runtime::SaveStorage;
 use fn64_ui::{
@@ -41,23 +43,19 @@ pub fn simulation_digest(plugin: &dyn TitlePlugin, store: &SettingStore) -> [u8;
     simulation_settings_digest(plugin.settings(), store)
 }
 
-const CAMERA_VARIANTS: &[(&str, &str)] = &[
-    ("original", "Original 4:3"),
-    ("widescreen", "Widescreen 16:9"),
-];
+/// Declarative setting table for linked titles with a guest-matrix-mutating
+/// widescreen/ultrawide camera hook (`SettingScope::Simulation`).
+pub const WIDESCREEN_CAMERA_SETTINGS: &[SettingDecl] = &[camera_aspect_setting_decl()];
 
-/// Declarative setting table for linked titles with a widescreen camera hook.
-pub const WIDESCREEN_CAMERA_SETTINGS: &[SettingDecl] = &[SettingDecl {
-    key: "camera",
-    label: "Game camera",
-    description: "Widens the guest match projection matrix to 16:9.",
-    scope: SettingScope::Simulation,
-    requires_restart: false,
-    kind: SettingKind::Enum {
-        variants: CAMERA_VARIANTS,
-    },
-    default: SettingDefault::Enum("original"),
-}];
+/// Declarative `hud-anchor` setting for titles whose HUD anchoring mutates
+/// guest matrices / RDP display lists (`SettingScope::Simulation`).
+pub const GUEST_HUD_ANCHOR_SETTING: SettingDecl =
+    hud_anchoring_setting_decl(HudHookScope::GuestMatrixMutation);
+
+/// Declarative `hud-anchor` setting for titles whose HUD anchoring operates
+/// strictly in host presentation viewport coordinates (`SettingScope::Presentation`).
+pub const VIEWPORT_HUD_ANCHOR_SETTING: SettingDecl =
+    hud_anchoring_setting_decl(HudHookScope::ViewportPresentation);
 
 const CONTROLLER_PAK_SETTING: SettingDecl = SettingDecl {
     key: "controller-pak",
@@ -107,13 +105,11 @@ impl TitlePlugin for LinkedTitlePlugin {
         if key == "camera" {
             match value {
                 SettingValue::Enum(mode) => {
-                    let aspect = match mode.as_str() {
-                        "widescreen" => crate::video_config::CameraAspect::Widescreen,
-                        "original" => crate::video_config::CameraAspect::Original,
-                        other => panic!(
-                            "LinkedTitlePlugin::on_setting_changed: unexpected camera variant {other:?}"
-                        ),
-                    };
+                    let aspect = CameraAspect::from_setting_variant(mode).unwrap_or_else(|| {
+                        panic!(
+                            "LinkedTitlePlugin::on_setting_changed: unexpected camera variant {mode:?}"
+                        )
+                    });
                     crate::widescreen::request(aspect);
                 }
                 other => panic!(
@@ -304,11 +300,8 @@ impl TitleSettingsState {
         self.plugin.on_setting_changed(key, &value);
         if key == "camera" {
             if let SettingValue::Enum(ref mode) = value {
-                let aspect = match mode.as_str() {
-                    "widescreen" => crate::video_config::CameraAspect::Widescreen,
-                    "original" => crate::video_config::CameraAspect::Original,
-                    other => panic!("unexpected camera variant {other:?}"),
-                };
+                let aspect = CameraAspect::from_setting_variant(mode)
+                    .unwrap_or_else(|| panic!("unexpected camera variant {mode:?}"));
                 video.game_cameras.insert(self.rom_sha256.clone(), aspect);
             }
         }
@@ -447,6 +440,7 @@ mod tests {
     fn linked_plugin_exposes_widescreen_simulation_setting_and_mechanical_digest() {
         let wide_plugin = LinkedTitlePlugin::new(&TEST_MANIFEST_WITH_WIDE);
         assert_eq!(wide_plugin.settings().len(), 2);
+        assert_eq!(wide_plugin.settings()[0].key, "camera");
         assert_eq!(wide_plugin.settings()[0].scope, SettingScope::Simulation);
 
         let mut store = SettingStore::new();
@@ -460,12 +454,83 @@ mod tests {
         let d_wide = simulation_digest(&wide_plugin, &store);
         assert_ne!(d_orig, d_wide);
 
+        store
+            .set(
+                &wide_plugin.settings()[0],
+                SettingValue::Enum("ultrawide".into()),
+            )
+            .expect("valid ultrawide camera enum");
+        let d_ultra = simulation_digest(&wide_plugin, &store);
+        assert_ne!(d_wide, d_ultra);
+
         let plain_plugin = LinkedTitlePlugin::new(&TEST_MANIFEST_PLAIN);
         assert_eq!(plain_plugin.settings(), STANDARD_TITLE_SETTINGS);
         assert_ne!(
             simulation_digest(&plain_plugin, &SettingStore::new()),
             d_orig
         );
+    }
+
+    #[test]
+    fn guest_hud_anchor_setting_is_simulation_scoped_and_viewport_is_presentation_scoped() {
+        struct GuestHudPlugin;
+        static GUEST_SETTINGS: &[SettingDecl] = &[GUEST_HUD_ANCHOR_SETTING, CONTROLLER_PAK_SETTING];
+        impl TitlePlugin for GuestHudPlugin {
+            fn manifest(&self) -> &'static TitleManifest {
+                &TEST_MANIFEST_WITH_WIDE
+            }
+            fn settings(&self) -> &'static [SettingDecl] {
+                GUEST_SETTINGS
+            }
+        }
+
+        struct ViewportHudPlugin;
+        static VIEWPORT_SETTINGS: &[SettingDecl] =
+            &[VIEWPORT_HUD_ANCHOR_SETTING, CONTROLLER_PAK_SETTING];
+        impl TitlePlugin for ViewportHudPlugin {
+            fn manifest(&self) -> &'static TitleManifest {
+                &TEST_MANIFEST_PLAIN
+            }
+            fn settings(&self) -> &'static [SettingDecl] {
+                VIEWPORT_SETTINGS
+            }
+        }
+        assert_eq!(GUEST_HUD_ANCHOR_SETTING.scope, SettingScope::Simulation);
+        assert_eq!(
+            VIEWPORT_HUD_ANCHOR_SETTING.scope,
+            SettingScope::Presentation
+        );
+
+        // Simulation-scoped HUD anchoring alters the mechanical simulation digest.
+        let guest = GuestHudPlugin;
+        let mut guest_store = SettingStore::new();
+        let g_default = simulation_digest(&guest, &guest_store);
+        guest_store
+            .set(
+                &GUEST_HUD_ANCHOR_SETTING,
+                SettingValue::Enum("edges".into()),
+            )
+            .expect("valid simulation hud-anchor");
+        assert_ne!(simulation_digest(&guest, &guest_store), g_default);
+
+        // Presentation-scoped HUD anchoring leaves the simulation digest unchanged.
+        let plugin = ViewportHudPlugin;
+        let mut store = SettingStore::new();
+        let d_default = simulation_digest(&plugin, &store);
+        store
+            .set(
+                &VIEWPORT_HUD_ANCHOR_SETTING,
+                SettingValue::Enum("edges".into()),
+            )
+            .expect("valid presentation hud-anchor");
+        assert_eq!(simulation_digest(&plugin, &store), d_default);
+        store
+            .set(
+                &VIEWPORT_HUD_ANCHOR_SETTING,
+                SettingValue::Enum("original".into()),
+            )
+            .expect("valid presentation hud-anchor");
+        assert_eq!(simulation_digest(&plugin, &store), d_default);
     }
 
     #[test]

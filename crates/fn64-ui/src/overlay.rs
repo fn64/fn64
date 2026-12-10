@@ -880,15 +880,15 @@ fn camera_selector(
     id: &str,
     commands: &mut Vec<UiCommand>,
 ) {
-    use CameraAspect::{Original, Widescreen};
+    use CameraAspect::{Original, Ultrawide, Widescreen};
     ui.horizontal(|ui| {
         ui.label("Game camera");
-        let mut selected = if video.widescreen_enabled {
-            Widescreen
-        } else {
-            Original
-        };
-        for (aspect, label) in [(Original, "Original 4:3"), (Widescreen, "Widescreen 16:9")] {
+        let mut selected = video.camera_aspect;
+        for (aspect, label) in [
+            (Original, "Original 4:3"),
+            (Widescreen, "Widescreen 16:9"),
+            (Ultrawide, "Ultrawide 21:9"),
+        ] {
             if ui.selectable_value(&mut selected, aspect, label).changed() {
                 commands.push(UiCommand::SetGameCamera {
                     profile_id: id.to_owned(),
@@ -1847,6 +1847,10 @@ mod tests {
         assert_eq!(
             camera_readout(CameraAspect::Original, None),
             "4:3 active · widescreen unavailable"
+        );
+        assert_eq!(
+            camera_readout(CameraAspect::Ultrawide, Some(CameraAspect::Ultrawide)),
+            "21:9 active · 21:9 selected"
         );
         assert_eq!(
             geometry_readout(None, 1, 320, 240),

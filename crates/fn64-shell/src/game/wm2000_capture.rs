@@ -194,7 +194,11 @@ pub(super) fn run(shell: &mut Shell, directory: &Path) -> io::Result<()> {
                 "tag":tag, "read":read, "swaps":swaps, "pump":pump, "origin":origin,
                 "width":field.width(), "height":field.height(), "generation":generation.get(), "tick":retrace_at.get(),
                 "display_aspect":format!("{aspect:?}"), "match_active":crate::widescreen::match_active(),
-                "requested_mode":if crate::widescreen::enabled() {"16x9"} else {"4x3"},
+                "requested_mode": match crate::widescreen::requested_aspect() {
+                    crate::video_config::CameraAspect::Original => "4x3",
+                    crate::video_config::CameraAspect::Widescreen => "16x9",
+                    crate::video_config::CameraAspect::Ultrawide => "21x9",
+                },
                 "matrix":matrix, "following_128_bytes":digest(&ram[0x5aa80..0x5ab00]),
                 "task_geometry":geometry, "rgba_sha256":digest(rgba), "rgba16le_sha256":digest(physical)
             })

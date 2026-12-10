@@ -160,6 +160,7 @@ pub enum CameraAspect {
     #[default]
     Original,
     Widescreen,
+    Ultrawide,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -247,6 +248,7 @@ pub struct VideoSnapshot<'a> {
     pub hud_visible: bool,
     pub widescreen_profile_id: Option<&'a str>,
     pub widescreen_enabled: bool,
+    pub camera_aspect: CameraAspect,
     pub geometry_supported: bool,
     pub game_resolution: RenderResolution,
     pub upscale_style: UpscaleStyle,
@@ -264,6 +266,7 @@ impl Default for VideoSnapshot<'_> {
             hud_visible: false,
             widescreen_profile_id: None,
             widescreen_enabled: false,
+            camera_aspect: CameraAspect::Original,
             geometry_supported: false,
             game_resolution: RenderResolution::Native,
             upscale_style: UpscaleStyle::CrispHd,
@@ -513,11 +516,13 @@ pub fn camera_readout(field: CameraAspect, selected: Option<CameraAspect>) -> St
     let active = match field {
         CameraAspect::Original => "4:3",
         CameraAspect::Widescreen => "16:9",
+        CameraAspect::Ultrawide => "21:9",
     };
     let setting = match selected {
         None => "widescreen unavailable",
         Some(CameraAspect::Original) => "4:3 selected",
         Some(CameraAspect::Widescreen) => "16:9 selected",
+        Some(CameraAspect::Ultrawide) => "21:9 selected",
     };
     format!("{active} active · {setting}")
 }

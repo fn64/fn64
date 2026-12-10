@@ -391,13 +391,7 @@ impl WindowApp {
             let hud = self.video.hud_visible().then(|| {
                 let texture = self.presenter.as_ref().expect("checked above").texture();
                 let profile = crate::widescreen::profile_id();
-                let camera_setting = profile.map(|_| {
-                    if crate::widescreen::enabled() {
-                        crate::video_config::CameraAspect::Widescreen
-                    } else {
-                        crate::video_config::CameraAspect::Original
-                    }
-                });
+                let camera_setting = profile.map(|_| crate::widescreen::requested_aspect());
                 crate::overlay::HudReadout {
                     profile,
                     geometry_supported: self.video.geometry_control.is_some(),
@@ -577,10 +571,12 @@ impl WindowApp {
             return;
         }
         let height = (FB_HEIGHT * 2) as f64;
-        let width = if crate::widescreen::enabled() {
-            height * 16.0 / 9.0
-        } else {
-            (FB_WIDTH * 2) as f64
+        let width = match crate::widescreen::requested_aspect() {
+            crate::video_config::CameraAspect::Original => (FB_WIDTH * 2) as f64,
+            aspect => {
+                let (n, d) = aspect.ratio();
+                height * f64::from(n) / f64::from(d)
+            }
         };
         let attrs = Window::default_attributes()
             .with_title(self.title.clone())

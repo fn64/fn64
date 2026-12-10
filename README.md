@@ -184,13 +184,16 @@ A single launch accepts `--sprite-filter off|smooth|edge-smooth` and
 `--anti-aliasing off|fxaa`, or `sprite-filter` and `anti-aliasing` under
 `[video]`.
 
-On the supported NWXE cartridge revision, choose **Widescreen** in Video
-settings to widen the native fn64 match camera to 16:9. Choose **Original**
-before playing or from **F1** during a match for the game's 4:3 view.
-For a single launch, pass `--camera widescreen` or `--camera original`.
-To set the camera in `fn64.toml`, add `camera = "widescreen"` or
-`camera = "original"` under `[video]`. The command-line choice takes
-precedence over that file.
+On the supported NWXE cartridge revision, choose **Widescreen 16:9** or
+**Ultrawide 21:9** in Video settings to widen the native fn64 match camera
+(21:9 HUD anchoring is implemented through `hud_anchor.rs`, though live retail
+NWXE 21:9 capture is not yet verified). Choose **Original 4:3** before playing
+or from **F1** during a match for the game's 4:3 view.
+For a single launch, pass `--camera widescreen`, `--camera ultrawide`, or
+`--camera original`.
+To set the camera in `fn64.toml`, add `camera = "widescreen"`,
+`camera = "ultrawide"`, or `camera = "original"` under `[video]`. The
+command-line choice takes precedence over that file.
 
 To record and check both cameras from the installed game, run
 `python3 scripts/capture-wm2000-widescreen.py --app "$HOME/Applications/WrestleMania 2000.app" --out /path/to/new-private-output`.

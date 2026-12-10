@@ -24,14 +24,62 @@ pub enum CameraAspect {
     #[default]
     Original,
     Widescreen,
+    Ultrawide,
 }
 
 impl CameraAspect {
-    pub fn window_size(self, height: u32, available_width: u32) -> (u32, u32) {
-        let (n, d) = match self {
-            Self::Original => (4u64, 3u64),
+    pub const ALL: [Self; 3] = [Self::Original, Self::Widescreen, Self::Ultrawide];
+
+    pub const fn ratio(self) -> (u32, u32) {
+        match self {
+            Self::Original => (4, 3),
             Self::Widescreen => (16, 9),
-        };
+            Self::Ultrawide => (21, 9),
+        }
+    }
+
+    pub const fn aspect_f32(self) -> f32 {
+        let (n, d) = self.ratio();
+        n as f32 / d as f32
+    }
+
+    /// Exact rational horizontal compression factor `(num, den)` relative to
+    /// native 4:3: `4:3 -> (1, 1)`, `16:9 -> (3, 4)`, `21:9 -> (4, 7)`.
+    pub const fn horizontal_scale_ratio(self) -> (u32, u32) {
+        match self {
+            Self::Original => (1, 1),
+            Self::Widescreen => (3, 4),
+            Self::Ultrawide => (4, 7),
+        }
+    }
+
+    /// Exact rational inverse horizontal scale `(num, den)` for s5.10 texture
+    /// step `dsdx`: `4:3 -> (1, 1)`, `16:9 -> (4, 3)`, `21:9 -> (7, 4)`.
+    pub const fn texel_step_ratio(self) -> (u32, u32) {
+        let (num, den) = self.horizontal_scale_ratio();
+        (den, num)
+    }
+
+    pub const fn setting_variant(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Widescreen => "widescreen",
+            Self::Ultrawide => "ultrawide",
+        }
+    }
+
+    pub fn from_setting_variant(raw: &str) -> Option<Self> {
+        match raw {
+            "original" => Some(Self::Original),
+            "widescreen" => Some(Self::Widescreen),
+            "ultrawide" => Some(Self::Ultrawide),
+            _ => None,
+        }
+    }
+
+    pub fn window_size(self, height: u32, available_width: u32) -> (u32, u32) {
+        let (n, d) = self.ratio();
+        let (n, d) = (u64::from(n), u64::from(d));
         let width = (u64::from(height.max(1)) * n + d / 2) / d;
         if width <= u64::from(available_width.max(1)) {
             (width as u32, height.max(1))
@@ -46,6 +94,7 @@ impl CameraAspect {
 pub enum FrameShape {
     Original,
     Widescreen,
+    Ultrawide,
     Stretch,
 }
 
@@ -312,12 +361,16 @@ impl VideoConfig {
     }
 
     pub fn frame_shape(&self) -> FrameShape {
-        if self.field_camera == CameraAspect::Widescreen {
-            FrameShape::Widescreen
-        } else if self.zoom_fill && crate::widescreen::profile_id().is_none() {
-            FrameShape::Stretch
-        } else {
-            FrameShape::Original
+        match self.field_camera {
+            CameraAspect::Widescreen => FrameShape::Widescreen,
+            CameraAspect::Ultrawide => FrameShape::Ultrawide,
+            CameraAspect::Original => {
+                if self.zoom_fill && crate::widescreen::profile_id().is_none() {
+                    FrameShape::Stretch
+                } else {
+                    FrameShape::Original
+                }
+            }
         }
     }
 
@@ -664,6 +717,27 @@ mod tests {
             (1280, 960)
         );
         assert_eq!(CameraAspect::Widescreen.window_size(960, 1280), (1280, 720));
+        assert_eq!(CameraAspect::Ultrawide.window_size(900, 3440), (2100, 900));
+        assert_eq!(CameraAspect::Ultrawide.window_size(900, 1400), (1400, 600));
+    }
+
+    #[test]
+    fn camera_aspect_ultrawide_roundtrips_toml_and_frame_shape() {
+        let mut cfg = VideoConfig {
+            field_camera: CameraAspect::Ultrawide,
+            game_cameras: BTreeMap::from([("test-game".into(), CameraAspect::Ultrawide)]),
+            ..VideoConfig::default()
+        };
+        assert_eq!(cfg.frame_shape(), FrameShape::Ultrawide);
+        let text = toml::to_string_pretty(&cfg).expect("serializes");
+        assert!(text.contains("\"ultrawide\""), "{text}");
+        let back: VideoConfig = toml::from_str(&text).expect("deserializes");
+        assert_eq!(
+            back.game_cameras.get("test-game"),
+            Some(&CameraAspect::Ultrawide)
+        );
+        cfg.field_camera = CameraAspect::Original;
+        assert_eq!(cfg.frame_shape(), FrameShape::Original);
     }
 
     #[test]

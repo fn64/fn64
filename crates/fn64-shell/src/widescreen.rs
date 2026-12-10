@@ -4,12 +4,33 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 
-const SUPPORTED: u8 = 1;
-const REQUESTED: u8 = 2;
-const MATCH: u8 = 4;
-const CAMERA_WIDE: u8 = 8;
+const SUPPORTED: u8 = 1 << 0;
+const MATCH: u8 = 1 << 1;
+// 2-bit aspect codes: 0 = Original (4:3), 1 = Widescreen (16:9), 2 = Ultrawide (21:9).
+const REQUESTED_SHIFT: u8 = 2;
+const REQUESTED_MASK: u8 = 0b11 << REQUESTED_SHIFT;
+const ACTIVE_SHIFT: u8 = 4;
+const ACTIVE_MASK: u8 = 0b11 << ACTIVE_SHIFT;
+
 static STATE: AtomicU8 = AtomicU8::new(0);
 static FIELDS: Mutex<FieldCameras> = Mutex::new(FieldCameras(BTreeMap::new()));
+
+fn encode_aspect(aspect: CameraAspect) -> u8 {
+    match aspect {
+        CameraAspect::Original => 0,
+        CameraAspect::Widescreen => 1,
+        CameraAspect::Ultrawide => 2,
+    }
+}
+
+fn decode_aspect(bits: u8) -> CameraAspect {
+    match bits {
+        0 => CameraAspect::Original,
+        1 => CameraAspect::Widescreen,
+        2 => CameraAspect::Ultrawide,
+        other => unreachable!("invalid encoded CameraAspect bit pattern {other}"),
+    }
+}
 
 #[derive(Default)]
 struct FieldCameras(BTreeMap<u32, VecDeque<(EmulatedInstant, CameraAspect)>>);
@@ -64,33 +85,64 @@ pub fn initialize(rom_id: &str) {
     FIELDS.lock().unwrap().0.clear();
 }
 
-fn set(flag: u8, value: bool) {
-    if value {
-        STATE.fetch_or(flag, Ordering::Relaxed);
-    } else {
-        STATE.fetch_and(!flag, Ordering::Relaxed);
+fn update_bits(mask: u8, bits: u8) {
+    let mut cur = STATE.load(Ordering::Relaxed);
+    loop {
+        let next = (cur & !mask) | (bits & mask);
+        match STATE.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
     }
 }
+
 pub fn request(aspect: CameraAspect) {
-    set(REQUESTED, aspect == CameraAspect::Widescreen);
+    update_bits(REQUESTED_MASK, encode_aspect(aspect) << REQUESTED_SHIFT);
 }
+
+/// Active requested aspect if the linked title supports widescreen/ultrawide,
+/// otherwise `CameraAspect::Original`.
+pub fn requested_aspect() -> CameraAspect {
+    let state = STATE.load(Ordering::Relaxed);
+    if state & SUPPORTED == 0 {
+        return CameraAspect::Original;
+    }
+    decode_aspect((state & REQUESTED_MASK) >> REQUESTED_SHIFT)
+}
+
 pub fn enabled() -> bool {
-    STATE.load(Ordering::Relaxed) & (SUPPORTED | REQUESTED) == (SUPPORTED | REQUESTED)
+    requested_aspect() != CameraAspect::Original
 }
+
 pub fn match_active() -> bool {
     STATE.load(Ordering::Relaxed) & MATCH != 0
 }
-pub fn camera_wide() -> bool {
-    STATE.load(Ordering::Relaxed) & CAMERA_WIDE != 0
+
+pub fn active_aspect() -> CameraAspect {
+    let state = STATE.load(Ordering::Relaxed);
+    decode_aspect((state & ACTIVE_MASK) >> ACTIVE_SHIFT)
 }
+
+pub fn camera_wide() -> bool {
+    active_aspect() != CameraAspect::Original
+}
+
+pub fn set_camera_aspect(aspect: CameraAspect) {
+    update_bits(ACTIVE_MASK, encode_aspect(aspect) << ACTIVE_SHIFT);
+}
+
 pub fn set_camera_wide(wide: bool) {
-    set(CAMERA_WIDE, wide);
+    set_camera_aspect(if wide {
+        CameraAspect::Widescreen
+    } else {
+        CameraAspect::Original
+    });
 }
 
 pub fn record_swap(origin: u32, submitted_match: bool) {
-    set(MATCH, submitted_match);
-    let aspect = if submitted_match && camera_wide() {
-        CameraAspect::Widescreen
+    update_bits(MATCH, if submitted_match { MATCH } else { 0 });
+    let aspect = if submitted_match {
+        active_aspect()
     } else {
         CameraAspect::Original
     };
@@ -112,6 +164,7 @@ pub fn field_aspect(origin: Option<u32>, retrace: EmulatedInstant) -> CameraAspe
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn queued_swap_never_widens_an_older_field_or_the_other_bank() {
         use CameraAspect::*;
@@ -123,10 +176,20 @@ mod tests {
         assert_eq!(fields.at(10, t(99)), Original);
         assert_eq!(fields.at(10, t(100)), Widescreen);
         fields.record(10, t(121), Original);
-        fields.record(10, t(130), Widescreen);
+        fields.record(10, t(130), Ultrawide);
         assert_eq!(fields.at(10, t(117)), Widescreen);
         assert_eq!(fields.at(10, t(128)), Original);
-        assert_eq!(fields.at(10, t(131)), Widescreen);
+        assert_eq!(fields.at(10, t(131)), Ultrawide);
         assert_eq!(fields.at(20, t(132)), Original);
+    }
+
+    #[test]
+    fn atomic_state_roundtrips_all_camera_aspects() {
+        for aspect in CameraAspect::ALL {
+            set_camera_aspect(aspect);
+            assert_eq!(active_aspect(), aspect);
+            assert_eq!(camera_wide(), aspect != CameraAspect::Original);
+        }
+        set_camera_aspect(CameraAspect::Original);
     }
 }
