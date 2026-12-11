@@ -330,6 +330,9 @@ pub struct VideoConfig {
     pub hud: bool,
     #[serde(skip)]
     pub hud_override: Option<bool>,
+    pub input_overlay: bool,
+    #[serde(skip)]
+    pub input_overlay_override: Option<bool>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub game_cameras: BTreeMap<String, CameraAspect>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -404,6 +407,8 @@ impl Default for VideoConfig {
             display_filter: DisplayFilter::Sharp,
             hud: false,
             hud_override: None,
+            input_overlay: false,
+            input_overlay_override: None,
             game_cameras: BTreeMap::new(),
             game_resolutions: BTreeMap::new(),
             upscale_style: UpscaleStyle::CrispHd,
@@ -442,6 +447,15 @@ impl VideoConfig {
     pub fn set_hud(&mut self, visible: bool) {
         self.hud_override = None;
         self.hud = visible;
+    }
+
+    pub fn input_overlay_visible(&self) -> bool {
+        self.input_overlay_override.unwrap_or(self.input_overlay)
+    }
+
+    pub fn set_input_overlay(&mut self, visible: bool) {
+        self.input_overlay_override = None;
+        self.input_overlay = visible;
     }
 
     pub fn game_resolution(&self) -> RenderResolution {
@@ -666,6 +680,9 @@ impl VideoConfig {
                         if let Some(hud) = file.video.hud {
                             config.hud = hud;
                         }
+                        if let Some(input_overlay) = file.video.input_overlay {
+                            config.input_overlay = input_overlay;
+                        }
                         if let Some(overscan) = file.video.overscan {
                             config.overscan = overscan;
                         }
@@ -798,6 +815,10 @@ impl VideoConfig {
             }
         };
         video_table.insert("hud".into(), toml::Value::Boolean(self.hud));
+        video_table.insert(
+            "input-overlay".into(),
+            toml::Value::Boolean(self.input_overlay),
+        );
         video_table.insert(
             "overscan".into(),
             toml::Value::Integer(i64::from(saved_overscan)),
@@ -1031,6 +1052,8 @@ mod tests {
             display_filter: DisplayFilter::Smooth,
             hud: true,
             hud_override: Some(false),
+            input_overlay: true,
+            input_overlay_override: Some(false),
             field_camera: CameraAspect::Original,
             staged_render_scale: 1,
             game_cameras: BTreeMap::from([("test-game".into(), CameraAspect::Widescreen)]),
@@ -1062,6 +1085,8 @@ mod tests {
         let back: VideoConfig = toml::from_str(&text).expect("deserializes");
         assert!(!c.hud_visible());
         assert!(back.hud_visible());
+        assert!(!c.input_overlay_visible());
+        assert!(back.input_overlay_visible());
         assert_eq!(back.overscan, 4);
         assert!(back.zoom_fill);
         assert_eq!(back.display_filter, DisplayFilter::Smooth);

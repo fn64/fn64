@@ -80,6 +80,113 @@ impl N64Button {
             N64Button::DRight => "D-Right",
         }
     }
+
+    /// N64 `OSContPad.button` bitmask (public libultra `osContGetReadData` layout).
+    pub const fn bit(self) -> u16 {
+        match self {
+            N64Button::A => 0x8000,
+            N64Button::B => 0x4000,
+            N64Button::Z => 0x2000,
+            N64Button::Start => 0x1000,
+            N64Button::DUp => 0x0800,
+            N64Button::DDown => 0x0400,
+            N64Button::DLeft => 0x0200,
+            N64Button::DRight => 0x0100,
+            N64Button::L => 0x0020,
+            N64Button::R => 0x0010,
+            N64Button::CUp => 0x0008,
+            N64Button::CDown => 0x0004,
+            N64Button::CLeft => 0x0002,
+            N64Button::CRight => 0x0001,
+        }
+    }
+}
+
+/// Live N64 controller sample rendered by the Presentation-only input visualizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControllerVisualizerState {
+    /// 1-based N64 controller port (`1..=4`).
+    pub port: u8,
+    /// Raw N64 `OSContPad.button` bitmask.
+    pub buttons: u16,
+    /// Signed analog X deflection (`+x` right, typical full deflection `±80`).
+    pub stick_x: i8,
+    /// Signed analog Y deflection (`+y` up, typical full deflection `±80`).
+    pub stick_y: i8,
+    /// True when the Rumble Pak motor is active on this port.
+    pub rumble_active: bool,
+}
+
+impl Default for ControllerVisualizerState {
+    fn default() -> Self {
+        Self {
+            port: 1,
+            buttons: 0,
+            stick_x: 0,
+            stick_y: 0,
+            rumble_active: false,
+        }
+    }
+}
+
+impl ControllerVisualizerState {
+    pub const fn from_raw(buttons: u16, stick_x: i8, stick_y: i8) -> Self {
+        Self {
+            port: 1,
+            buttons,
+            stick_x,
+            stick_y,
+            rumble_active: false,
+        }
+    }
+
+    /// Set the displayed 1-based controller port (`1..=4`). Panics loudly if out of range.
+    pub fn with_port(mut self, port: u8) -> Self {
+        assert!(
+            (1..=4).contains(&port),
+            "ControllerVisualizerState::with_port: port {port} out of range 1..=4"
+        );
+        self.port = port;
+        self
+    }
+
+    pub const fn with_rumble(mut self, rumble_active: bool) -> Self {
+        self.rumble_active = rumble_active;
+        self
+    }
+
+    pub const fn is_pressed(self, button: N64Button) -> bool {
+        (self.buttons & button.bit()) != 0
+    }
+
+    /// Normalize `(stick_x, stick_y)` against N64's ±80 reference range, clamped
+    /// to `[-1.0, 1.0]` per axis for schematic painting.
+    pub fn normalized_stick(self) -> (f32, f32) {
+        let scale = crate::input_visualizer::N64_STICK_VISUAL_SCALE;
+        let x = (f32::from(self.stick_x) / scale).clamp(-1.0, 1.0);
+        let y = (f32::from(self.stick_y) / scale).clamp(-1.0, 1.0);
+        (x, y)
+    }
+}
+
+/// Screen anchor corner for the live N64 controller input visualizer overlay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InputVisualizerPosition {
+    /// Bottom-left corner (default: clear of the top-left F3 HUD).
+    #[default]
+    BottomLeft,
+    BottomRight,
+    TopRight,
+}
+
+/// Immutable snapshot handed to the Presentation-only input visualizer overlay.
+///
+/// Presence in [`UiSnapshot::input_visualizer`] controls visibility (`None` =
+/// hidden, `Some(_)` = visible) so there is a single source of truth.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputVisualizerSnapshot {
+    pub position: InputVisualizerPosition,
+    pub state: ControllerVisualizerState,
 }
 
 /// The four keyboard directions that drive the analog stick.
@@ -276,6 +383,7 @@ pub struct InputSnapshot<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct VideoSnapshot<'a> {
     pub hud_visible: bool,
+    pub input_visualizer_visible: bool,
     pub widescreen_profile_id: Option<&'a str>,
     pub widescreen_enabled: bool,
     pub camera_aspect: CameraAspect,
@@ -305,6 +413,7 @@ impl Default for VideoSnapshot<'_> {
     fn default() -> Self {
         Self {
             hud_visible: false,
+            input_visualizer_visible: false,
             widescreen_profile_id: None,
             widescreen_enabled: false,
             camera_aspect: CameraAspect::Original,
@@ -471,6 +580,14 @@ pub struct DebugSnapshot<'a> {
     pub texture_overrides_indexed: usize,
     /// Output directory where dumped PNG textures are saved, when configured.
     pub texture_dump_dir: Option<&'a str>,
+    /// Latest read-only Rich Presence details line, when a watcher hook is active.
+    pub rich_presence_details: Option<&'a str>,
+    /// Latest read-only Rich Presence secondary state line, when present.
+    pub rich_presence_state: Option<&'a str>,
+    /// Number of active read-only RDRAM watch specifications.
+    pub rdram_watchers_count: usize,
+    /// Number of achievements unlocked during this session.
+    pub achievements_unlocked: usize,
 }
 
 /// Read-only snapshot handed to [`crate::Overlay::run_frame`] each frame.
@@ -481,6 +598,8 @@ pub struct UiSnapshot<'a> {
     pub audio: AudioSnapshot<'a>,
     pub netplay: NetplaySnapshot<'a>,
     pub hud: Option<&'a HudReadout>,
+    /// Live Presentation-only N64 controller input visualizer state.
+    pub input_visualizer: Option<InputVisualizerSnapshot>,
     /// Declarative title-owned settings rendered generically in the Video tab.
     pub title_settings: &'a [crate::settings::TitleSettingEntry<'a>],
     /// True when a `requires_restart` setting has been modified and a clean
@@ -505,6 +624,7 @@ pub enum UiCommand {
     },
     RestoreInputDefaults,
     SetHudVisible(bool),
+    SetInputVisualizerVisible(bool),
     SetGameCamera {
         profile_id: String,
         aspect: CameraAspect,

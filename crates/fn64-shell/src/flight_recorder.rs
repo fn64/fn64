@@ -450,6 +450,10 @@ pub struct DebugUiTelemetry {
     pub textures_dumped: u64,
     pub texture_overrides_indexed: usize,
     pub texture_dump_dir: Option<String>,
+    pub rich_presence_details: Option<String>,
+    pub rich_presence_state: Option<String>,
+    pub rdram_watchers_count: usize,
+    pub achievements_unlocked: usize,
 }
 
 impl DebugUiTelemetry {
@@ -466,6 +470,10 @@ impl DebugUiTelemetry {
             textures_dumped: self.textures_dumped,
             texture_overrides_indexed: self.texture_overrides_indexed,
             texture_dump_dir: self.texture_dump_dir.as_deref(),
+            rich_presence_details: self.rich_presence_details.as_deref(),
+            rich_presence_state: self.rich_presence_state.as_deref(),
+            rdram_watchers_count: self.rdram_watchers_count,
+            achievements_unlocked: self.achievements_unlocked,
         }
     }
 }

@@ -11,7 +11,9 @@ use crate::emulation_session::{EmulationSession, SessionEvent};
 use crate::framebuffer::{self, FB_HEIGHT, FB_WIDTH};
 use crate::gamepad::Gamepads;
 use crate::input_map::{InputConfig, PadState};
-use crate::overlay::{Capture, Overlay};
+use crate::overlay::{
+    Capture, ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
+};
 use crate::present::Presenter;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,6 +61,7 @@ pub(super) struct WindowApp {
     staged_seq: Option<u64>,
     staged_render_scale: u32,
     staged_heartbeat_due: bool,
+    staged_visualizer_state: Option<ControllerVisualizerState>,
     hud_line: Option<String>,
     started: bool,
     sent_ui: Option<UiState>,
@@ -115,6 +118,7 @@ impl WindowApp {
             staged_seq: None,
             staged_render_scale: 1,
             staged_heartbeat_due: false,
+            staged_visualizer_state: None,
             hud_line: None,
             started: false,
             sent_ui: None,
@@ -366,6 +370,7 @@ impl WindowApp {
             self.video.staged_render_scale = frame.staged_render_scale;
             self.staged_render_scale = frame.staged_render_scale;
             self.staged_heartbeat_due = frame.heartbeat_due;
+            self.staged_visualizer_state = frame.visualizer_state;
             self.hud_line = frame.hud_line;
             if let Some(telemetry) = frame.debug_telemetry {
                 self.debug_telemetry = Some(telemetry);
@@ -377,6 +382,15 @@ impl WindowApp {
             return;
         };
         let overlay_open_before = self.overlay.open;
+        let input_visualizer = self
+            .video
+            .input_overlay_visible()
+            .then_some(self.staged_visualizer_state)
+            .flatten()
+            .map(|state| InputVisualizerSnapshot {
+                position: InputVisualizerPosition::BottomLeft,
+                state,
+            });
         let frame_presenter = self.frame_presenter.get_or_insert_with(|| {
             crate::zoom_fill::FramePresenter::new(self.presenter.as_ref().expect("checked above"))
         });
@@ -431,6 +445,7 @@ impl WindowApp {
                 self.window_focused,
                 &self.gamepads,
                 hud.as_ref(),
+                input_visualizer,
                 self.title_settings.as_mut(),
                 debug,
                 frame_presenter,
@@ -756,6 +771,7 @@ impl WindowApp {
                         self.audio_controls.as_ref(),
                         self.window_focused,
                         &self.gamepads,
+                        None,
                         None,
                         self.title_settings.as_mut(),
                         debug,

@@ -79,6 +79,9 @@ pub(super) struct FramePayload {
     pub record: super::PreparedRecord,
     /// Latest opt-in Debug tab telemetry, when `--debug-ui` is active.
     pub debug_telemetry: Option<crate::flight_recorder::DebugUiTelemetry>,
+    /// Guest-consumed N64 controller state for the live Presentation-only
+    /// input visualizer overlay, sampled on `fn64-emu` when enabled.
+    pub visualizer_state: Option<fn64_ui::ControllerVisualizerState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +143,7 @@ pub(super) type VideoKey = (
     bool,
     crate::video_config::DisplayFilter,
     bool,
+    bool,
     crate::video_config::RenderResolution,
     crate::video_config::UpscaleStyle,
     crate::video_config::SpriteFilter,
@@ -153,6 +157,7 @@ pub(super) fn video_key(video: &VideoConfig) -> VideoKey {
         video.zoom_fill,
         video.display_filter,
         video.hud_visible(),
+        video.input_overlay_visible(),
         video.game_resolution(),
         video.effective_upscale_style(),
         video.effective_sprite_filter(),

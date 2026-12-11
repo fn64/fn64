@@ -58,6 +58,10 @@ impl InstalledReplay {
     pub fn reads(&self, port: ControllerPort) -> u64 {
         self.replay.borrow().reads[port.index()]
     }
+
+    pub fn last_read(&self, port: ControllerPort) -> Option<ContInput> {
+        self.replay.borrow().last[port.index()]
+    }
 }
 
 pub fn install(path: &Path) -> io::Result<InstalledReplay> {

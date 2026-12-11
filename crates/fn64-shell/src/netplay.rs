@@ -657,6 +657,10 @@ impl NetplaySession {
         )
     }
 
+    pub fn local_ports(&self) -> ControllerPortSet {
+        self.config.local_ports()
+    }
+
     pub fn on_after_advance(
         &mut self,
         mut sample_local: impl FnMut(ControllerPort) -> ContInput,

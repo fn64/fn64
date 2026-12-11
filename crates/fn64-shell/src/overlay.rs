@@ -34,7 +34,10 @@ pub(crate) fn resolve_shell_key(physical: PhysicalKey, logical: &Key) -> Option<
     }
 }
 
-pub use fn64_ui::{Capture, DebugSnapshot, HudReadout, NetplayMode, NetplaySnapshot, NetplayStatus, Tab};
+pub use fn64_ui::{
+    Capture, ControllerVisualizerState, DebugSnapshot, HudReadout, InputVisualizerPosition,
+    InputVisualizerSnapshot, NetplayMode, NetplaySnapshot, NetplayStatus, Tab,
+};
 
 /// Shell-owned editable Netplay Host/Join tab state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,10 +244,11 @@ impl Overlay {
     }
 
     /// Whether anything at all needs the egui pass this frame. `present()`
-    /// takes the plain blit path when this is false, so a run with both
+    /// takes the plain blit path when this is false, so a run with all
     /// surfaces closed pays exactly what it paid before.
     pub fn active(&self, video: &VideoConfig) -> bool {
-        self.inner.active(video.hud_visible())
+        self.inner
+            .active_with_overlays(video.hud_visible(), video.input_overlay_visible())
     }
 
     /// A keyboard key arrived while a capture was armed. Delete/Backspace
@@ -299,6 +303,7 @@ impl Overlay {
         window_focused: bool,
         gamepads: &Gamepads,
         hud: Option<&HudReadout>,
+        input_visualizer: Option<InputVisualizerSnapshot>,
         title_settings: Option<&mut crate::title::TitleSettingsState>,
         debug: Option<DebugSnapshot<'_>>,
         frame_presenter: &mut crate::zoom_fill::FramePresenter,
@@ -356,6 +361,7 @@ impl Overlay {
             active_pad_name.as_deref(),
             gamepads.raw_stick(),
             hud,
+            input_visualizer,
             &title_entries,
             restart_pending,
             debug,
@@ -494,6 +500,7 @@ fn build_snapshot<'a>(
     active_pad_name: Option<&'a str>,
     raw_stick: (f32, f32),
     hud: Option<&'a HudReadout>,
+    input_visualizer: Option<InputVisualizerSnapshot>,
     title_settings: &'a [fn64_ui::TitleSettingEntry<'a>],
     restart_pending: bool,
     debug: Option<DebugSnapshot<'a>>,
@@ -522,6 +529,7 @@ fn build_snapshot<'a>(
         },
         video: fn64_ui::VideoSnapshot {
             hud_visible: video.hud_visible(),
+            input_visualizer_visible: video.input_overlay_visible(),
             widescreen_profile_id: crate::widescreen::profile_id(),
             widescreen_enabled: crate::widescreen::enabled(),
             camera_aspect: aspect_to_ui(crate::widescreen::requested_aspect()),
@@ -548,6 +556,7 @@ fn build_snapshot<'a>(
         audio,
         netplay,
         hud,
+        input_visualizer,
         title_settings,
         restart_pending,
         debug,
@@ -608,6 +617,10 @@ pub fn apply_commands_with_lock(
             }
             fn64_ui::UiCommand::SetHudVisible(visible) => {
                 video.set_hud(*visible);
+                video_dirty = true;
+            }
+            fn64_ui::UiCommand::SetInputVisualizerVisible(visible) => {
+                video.set_input_overlay(*visible);
                 video_dirty = true;
             }
             fn64_ui::UiCommand::SetGameCamera { profile_id, aspect } => {
@@ -1345,5 +1358,51 @@ mod tests {
             assert!(lobby.host_owns_p1);
             assert!(lobby.status_detail.as_deref().unwrap().contains("locked"));
         }
+    }
+
+    #[test]
+    fn input_visualizer_toggle_updates_video_config_and_overlay_activity_even_during_netplay() {
+        let overlay = Overlay::new();
+        let mut config = InputConfig {
+            persist: false,
+            ..InputConfig::default()
+        };
+        let mut video = VideoConfig {
+            persist: false,
+            ..VideoConfig::default()
+        };
+        let mut audio = crate::audio_config::AudioConfig {
+            persist: false,
+            ..crate::audio_config::AudioConfig::default()
+        };
+
+        assert!(!overlay.active(&video));
+        let restart = apply_commands_with_lock(
+            &[fn64_ui::UiCommand::SetInputVisualizerVisible(true)],
+            &mut config,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+            true,
+        );
+        assert!(!restart);
+        assert!(video.input_overlay_visible());
+        assert!(overlay.active(&video));
+
+        let restart = apply_commands_with_lock(
+            &[fn64_ui::UiCommand::SetInputVisualizerVisible(false)],
+            &mut config,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+            true,
+        );
+        assert!(!restart);
+        assert!(!video.input_overlay_visible());
+        assert!(!overlay.active(&video));
     }
 }

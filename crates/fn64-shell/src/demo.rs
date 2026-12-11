@@ -24,8 +24,10 @@
 
 use crate::framebuffer::{self, FB_HEIGHT, FB_WIDTH};
 use crate::gamepad::Gamepads;
-use crate::input_map::InputConfig;
-use crate::overlay::Overlay;
+use crate::input_map::{InputConfig, PadState};
+use crate::overlay::{
+    ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot, Overlay,
+};
 use std::sync::Arc;
 
 use crate::present::Presenter;
@@ -103,6 +105,9 @@ struct Demo {
     /// The settings the overlay edits. Real `InputConfig`, so the demo
     /// exercises the production settings UI rather than a mock panel.
     config: InputConfig,
+    /// Live keyboard N64 pad state so `--demo --input-overlay true` animates
+    /// real key presses alongside connected gamepads.
+    pad: PadState,
     /// Standalone settings load the saved preferences. Demo preferences are transient.
     video: crate::video_config::VideoConfig,
     audio: crate::audio_config::AudioConfig,
@@ -183,14 +188,21 @@ impl ApplicationHandler for Demo {
             // the same bindings as the game path (`main.rs`), so the demo
             // teaches the real shortcuts rather than demo-only ones.
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.repeat || event.state != ElementState::Pressed {
+                if event.repeat {
                     return;
                 }
+                let pressed = event.state == ElementState::Pressed;
                 let Some(code) =
                     crate::overlay::resolve_shell_key(event.physical_key, &event.logical_key)
                 else {
                     return;
                 };
+                if !pressed {
+                    if !self.overlay.open {
+                        self.pad.apply(&self.config, code, false);
+                    }
+                    return;
+                }
                 if self.settings_only && self.overlay.open {
                     let tab = match code {
                         KeyCode::F1 => Some(crate::overlay::Tab::Input),
@@ -205,6 +217,9 @@ impl ApplicationHandler for Demo {
                 }
                 if code == KeyCode::F1 {
                     self.overlay.toggle();
+                    if self.overlay.open {
+                        self.pad.clear();
+                    }
                     println!(
                         "[fn64-demo] settings overlay {}",
                         if self.overlay.open {
@@ -231,6 +246,8 @@ impl ApplicationHandler for Demo {
                     // Feed the armed rebind. Without this the panel advertises
                     // "press a key to bind" and silently ignores every press.
                     self.overlay.apply_key_capture(&mut self.config, code);
+                } else {
+                    self.pad.apply(&self.config, code, true);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -254,7 +271,7 @@ impl ApplicationHandler for Demo {
                         self.presenter.as_ref().expect("checked above"),
                     )
                 });
-                let render_result = if self.overlay.open {
+                let render_result = if self.overlay.open || self.video.input_overlay_visible() {
                     let window = self
                         .window
                         .as_ref()
@@ -263,6 +280,23 @@ impl ApplicationHandler for Demo {
                         .flight_recorder
                         .as_ref()
                         .map(|fr| fr.debug_snapshot("demo-synthetic"));
+                    let input_visualizer = self.video.input_overlay_visible().then(|| {
+                        let (kb_buttons, kb_x, kb_y) = self.pad.resolve();
+                        let (gp_buttons, gp_x, gp_y) = self.gamepads.resolve(&self.config);
+                        let (sx, sy) = if gp_x != 0 || gp_y != 0 {
+                            (gp_x, gp_y)
+                        } else {
+                            (kb_x, kb_y)
+                        };
+                        InputVisualizerSnapshot {
+                            position: InputVisualizerPosition::BottomLeft,
+                            state: ControllerVisualizerState::from_raw(
+                                kb_buttons | gp_buttons,
+                                sx,
+                                sy,
+                            ),
+                        }
+                    });
                     let res = self.overlay.render_over(
                         self.presenter.as_mut().expect("checked above"),
                         window,
@@ -276,6 +310,7 @@ impl ApplicationHandler for Demo {
                         // backend and no pump, so it has no stack to report
                         // and no framerate that would mean anything.
                         None,
+                        input_visualizer,
                         None,
                         debug,
                         frame_presenter,
@@ -434,6 +469,7 @@ pub fn run(knobs: &crate::cli::Knobs) {
                 ..InputConfig::default()
             }
         },
+        pad: PadState::new(),
         video: if knobs.settings {
             let profile = knobs.profile_paths();
             let mut video = crate::video_config::VideoConfig::load_in(
@@ -441,10 +477,12 @@ pub fn run(knobs: &crate::cli::Knobs) {
                 None,
             );
             video.hud_override = knobs.video.hud;
+            video.input_overlay_override = knobs.video.input_overlay;
             video
         } else {
             crate::video_config::VideoConfig {
                 zoom_fill,
+                input_overlay_override: knobs.video.input_overlay,
                 msaa_override: knobs.video.msaa,
                 anti_aliasing_override: knobs.video.anti_aliasing,
                 vi_deblur_override: knobs.video.vi_deblur,

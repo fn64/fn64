@@ -194,6 +194,18 @@ pub trait TitlePlugin: Send + Sync {
         None
     }
 
+    /// Optional Presentation-only read-only RDRAM watcher hook for Discord Rich
+    /// Presence. Never receives mutable RDRAM or alters guest timing.
+    fn rich_presence_hook(&self) -> Option<Arc<dyn crate::rich_presence::RichPresenceHook>> {
+        None
+    }
+
+    /// Optional Presentation-only read-only RDRAM watcher hook for achievements.
+    /// Never receives mutable RDRAM or alters guest timing.
+    fn achievement_hook(&self) -> Option<Arc<dyn crate::rich_presence::AchievementHook>> {
+        None
+    }
+
     /// Apply a validated declarative setting update to title-local hooks.
     fn on_setting_changed(&self, _key: &str, _value: &SettingValue) {}
 }
@@ -556,6 +568,16 @@ impl TitleSettingsState {
         &self,
     ) -> Option<Arc<dyn fn64_render_wgpu::TransformInterpolationHook>> {
         self.plugin.interpolation_hook()
+    }
+
+    /// Return the plugin's optional Presentation-only Rich Presence RDRAM hook.
+    pub fn rich_presence_hook(&self) -> Option<Arc<dyn crate::rich_presence::RichPresenceHook>> {
+        self.plugin.rich_presence_hook()
+    }
+
+    /// Return the plugin's optional Presentation-only Achievements RDRAM hook.
+    pub fn achievement_hook(&self) -> Option<Arc<dyn crate::rich_presence::AchievementHook>> {
+        self.plugin.achievement_hook()
     }
 
     /// Observe read-only guest RDRAM via the plugin's optional Presentation-only

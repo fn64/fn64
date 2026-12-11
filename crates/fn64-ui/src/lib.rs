@@ -17,6 +17,7 @@
 //! hand-rolled in [`winit_input`] avoids a second winit-version coupling while
 //! keeping `fn64-ui` usable on non-winit hosts (`default-features = false`).
 
+pub mod input_visualizer;
 pub mod model;
 pub mod overlay;
 pub mod rom_linker;
@@ -27,10 +28,11 @@ pub mod winit_input;
 
 pub use model::{
     apply_deadzone_f, camera_readout, geometry_readout, AntiAliasing, AudioSnapshot, BindTarget,
-    CameraAspect, Capture, CaptureResolution, CrtMode, DebugSnapshot, DisplayFilter,
-    FrameRateTarget, GamepadNavEvent, HdrMode, HudReadout, InputSnapshot, MsaaMode, N64Button,
-    NetplayMode, NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab,
-    UiCommand, UiSnapshot, UpscaleStyle, VideoSnapshot,
+    CameraAspect, Capture, CaptureResolution, ControllerVisualizerState, CrtMode, DebugSnapshot,
+    DisplayFilter, FrameRateTarget, GamepadNavEvent, HdrMode, HudReadout, InputSnapshot,
+    InputVisualizerPosition, InputVisualizerSnapshot, MsaaMode, N64Button, NetplayMode,
+    NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand,
+    UiSnapshot, UpscaleStyle, VideoSnapshot,
 };
 pub use overlay::{Overlay, UiFrame};
 pub use rom_linker::{RomLinker, RomLinkerCommand, RomLinkerFrame, RomLinkerSnapshot};

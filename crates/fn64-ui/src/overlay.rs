@@ -215,6 +215,16 @@ impl Overlay {
         self.open || hud_visible
     }
 
+    /// Whether anything (settings, HUD, or live input visualizer) needs the
+    /// egui pass this frame.
+    pub fn active_with_overlays(
+        &self,
+        hud_visible: bool,
+        input_visualizer_visible: bool,
+    ) -> bool {
+        self.open || hud_visible || input_visualizer_visible
+    }
+
     /// True when an egui widget (e.g. a room-code or IP text field) currently
     /// holds keyboard focus.
     pub fn wants_keyboard_input(&self) -> bool {
@@ -429,6 +439,11 @@ impl Overlay {
             let ctx = ui.ctx();
             if let Some(readout) = snapshot.hud {
                 draw_hud(ctx, readout, &snapshot.video, !settings_open, &mut commands);
+            }
+            if !settings_open {
+                if let Some(visualizer) = snapshot.input_visualizer.as_ref() {
+                    crate::input_visualizer::draw_input_visualizer(ctx, visualizer);
+                }
             }
             if settings_open {
                 draw_ui(
@@ -1049,13 +1064,22 @@ fn draw_video_tab(
     commands: &mut Vec<UiCommand>,
 ) {
     ui.label(RichText::new("DISPLAY").color(MUTED).small().strong());
-    let mut hud = video.hud_visible;
-    if ui
-        .checkbox(&mut hud, "Show fn64 HUD (F3 in game)")
-        .changed()
-    {
-        commands.push(UiCommand::SetHudVisible(hud));
-    }
+    ui.horizontal(|ui| {
+        let mut hud = video.hud_visible;
+        if ui
+            .checkbox(&mut hud, "Show fn64 HUD (F3 in game)")
+            .changed()
+        {
+            commands.push(UiCommand::SetHudVisible(hud));
+        }
+        let mut input_vis = video.input_visualizer_visible;
+        if ui
+            .checkbox(&mut input_vis, "Show input overlay")
+            .changed()
+        {
+            commands.push(UiCommand::SetInputVisualizerVisible(input_vis));
+        }
+    });
     let title_owns_camera = title_settings.iter().any(|entry| entry.decl.key == "camera");
     if let Some(id) = video.widescreen_profile_id {
         if !title_owns_camera {
@@ -1728,6 +1752,46 @@ fn draw_debug_tab(
     if ui.button(dump_label).clicked() {
         commands.push(UiCommand::ToggleTextureDump);
     }
+
+    if debug.rdram_watchers_count > 0
+        || debug.rich_presence_details.is_some()
+        || debug.rich_presence_state.is_some()
+        || debug.achievements_unlocked > 0
+    {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("RICH PRESENCE & RDRAM WATCHERS")
+                .color(MUTED)
+                .small()
+                .strong(),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Watchers").color(MUTED).small());
+            ui.label(
+                RichText::new(format!(
+                    "{} active · {} achievements unlocked",
+                    debug.rdram_watchers_count, debug.achievements_unlocked
+                ))
+                .monospace()
+                .small(),
+            );
+        });
+        if let Some(details) = debug.rich_presence_details {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Presence").color(MUTED).small());
+                ui.label(RichText::new(details).monospace().small());
+            });
+        }
+        if let Some(state) = debug.rich_presence_state {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("State").color(MUTED).small());
+                ui.label(RichText::new(state).monospace().small());
+            });
+        }
+    }
 }
 
 fn bindings_grid(ui: &mut egui::Ui, input: &InputSnapshot<'_>, capture: &mut Option<Capture>) {
@@ -1984,6 +2048,7 @@ mod tests {
                 ..Default::default()
             },
             hud: Some(&readout),
+            input_visualizer: None,
             title_settings: &[],
             restart_pending: false,
             audio: AudioSnapshot::default(),
@@ -2042,6 +2107,7 @@ mod tests {
                     input: InputSnapshot::default(),
                     video: *video,
                     hud: None,
+                    input_visualizer: None,
                     title_settings: &[],
                     restart_pending: false,
                     audio: AudioSnapshot::default(),
@@ -2325,6 +2391,10 @@ mod tests {
                 textures_dumped: 3,
                 texture_overrides_indexed: 2,
                 texture_dump_dir: Some("/tmp/textures/dumps"),
+                rich_presence_details: Some("In Match — 1P vs CPU"),
+                rich_presence_state: Some("Arena: Alpha"),
+                rdram_watchers_count: 3,
+                achievements_unlocked: 1,
             }),
             ..UiSnapshot::default()
         };
@@ -2688,5 +2758,216 @@ mod tests {
         let mut scrolled = overlay.run_frame((800, 1600), 1.0, &snapshot);
         scrolled.full_output.textures_delta.clear();
         assert!(label_center(&scrolled.full_output, "Fog end plane").is_some());
+    }
+
+    #[test]
+    fn input_visualizer_renders_buttons_stick_and_rumble_without_emitting_commands() {
+        use crate::model::{
+            ControllerVisualizerState, InputVisualizerPosition, InputVisualizerSnapshot,
+        };
+
+        let mut overlay = Overlay::new();
+        assert!(!overlay.active_with_overlays(false, false));
+        assert!(overlay.active_with_overlays(false, true));
+
+        // Hidden visualizer (`None`) paints zero shapes.
+        let hidden_snap = UiSnapshot::default();
+        let mut hidden_frame = overlay.run_frame((640, 480), 1.0, &hidden_snap);
+        hidden_frame.full_output.textures_delta.clear();
+        assert!(hidden_frame.full_output.shapes.is_empty());
+        assert!(hidden_frame.commands.is_empty());
+
+        // Visible neutral state renders P1 + zeroed coordinates and no RUMBLE badge.
+        // Anchored egui Areas measure on frame 1 and paint at their settled position on frame 2.
+        let neutral_snap = UiSnapshot {
+            input_visualizer: Some(InputVisualizerSnapshot {
+                position: InputVisualizerPosition::BottomLeft,
+                state: ControllerVisualizerState::default(),
+            }),
+            ..UiSnapshot::default()
+        };
+        let mut warmup = overlay.run_frame((640, 480), 1.0, &neutral_snap);
+        warmup.full_output.textures_delta.clear();
+        let mut neutral_frame = overlay.run_frame((640, 480), 1.0, &neutral_snap);
+        neutral_frame.full_output.textures_delta.clear();
+        assert!(!neutral_frame.full_output.shapes.is_empty());
+        assert!(neutral_frame.commands.is_empty());
+        assert!(label_center(&neutral_frame.full_output, "P1").is_some());
+        assert!(label_center(&neutral_frame.full_output, "X:+000 Y:+000").is_some());
+        assert!(label_center(&neutral_frame.full_output, "RUMBLE").is_none());
+
+        // Deflecting the stick alone (without toggling rumble) adds the stem line segment.
+        let deflected_only = UiSnapshot {
+            input_visualizer: Some(InputVisualizerSnapshot {
+                position: InputVisualizerPosition::BottomLeft,
+                state: ControllerVisualizerState::from_raw(0, 80, -68),
+            }),
+            ..UiSnapshot::default()
+        };
+        let mut d_frame = overlay.run_frame((640, 480), 1.0, &deflected_only);
+        d_frame.full_output.textures_delta.clear();
+        assert!(label_center(&d_frame.full_output, "RUMBLE").is_none());
+        assert_eq!(
+            d_frame.full_output.shapes.len(),
+            neutral_frame.full_output.shapes.len() + 1,
+            "deflecting the stick without rumble must add exactly the stick stem segment"
+        );
+
+        // Active buttons, deflected stick, and rumble render cleanly across anchors and scale factors.
+        let active_buttons = N64Button::A.bit()
+            | N64Button::B.bit()
+            | N64Button::Z.bit()
+            | N64Button::Start.bit()
+            | N64Button::L.bit()
+            | N64Button::R.bit()
+            | N64Button::CUp.bit()
+            | N64Button::DRight.bit();
+        let active_state = ControllerVisualizerState::from_raw(active_buttons, 80, -68)
+            .with_port(2)
+            .with_rumble(true);
+        for btn in [
+            N64Button::A,
+            N64Button::B,
+            N64Button::Z,
+            N64Button::Start,
+            N64Button::L,
+            N64Button::R,
+            N64Button::CUp,
+            N64Button::DRight,
+        ] {
+            assert!(active_state.is_pressed(btn));
+        }
+        assert!(!active_state.is_pressed(N64Button::CDown));
+        let (nx, ny) = active_state.normalized_stick();
+        assert!((nx - 1.0).abs() < 1e-6);
+        assert!((ny - (-0.85)).abs() < 1e-6);
+
+        for pos in [
+            InputVisualizerPosition::BottomLeft,
+            InputVisualizerPosition::BottomRight,
+            InputVisualizerPosition::TopRight,
+        ] {
+            let active_snap = UiSnapshot {
+                input_visualizer: Some(InputVisualizerSnapshot {
+                    position: pos,
+                    state: active_state,
+                }),
+                ..UiSnapshot::default()
+            };
+            let mut w = overlay.run_frame((640, 480), 2.0, &active_snap);
+            w.full_output.textures_delta.clear();
+            let mut active_frame = overlay.run_frame((640, 480), 2.0, &active_snap);
+            active_frame.full_output.textures_delta.clear();
+            assert!(active_frame.commands.is_empty());
+            assert!(label_center(&active_frame.full_output, "P2").is_some());
+            assert!(label_center(&active_frame.full_output, "X:+080 Y:-068").is_some());
+            assert!(label_center(&active_frame.full_output, "RUMBLE").is_some());
+        }
+
+        // Tiny viewport (320x240 @ 2.0 = 160x120 pt) scales down to stay within content_rect.
+        let tiny_snap = UiSnapshot {
+            input_visualizer: Some(InputVisualizerSnapshot {
+                position: InputVisualizerPosition::BottomLeft,
+                state: active_state,
+            }),
+            ..UiSnapshot::default()
+        };
+        let mut t1 = overlay.run_frame((320, 240), 2.0, &tiny_snap);
+        t1.full_output.textures_delta.clear();
+        let mut t2 = overlay.run_frame((320, 240), 2.0, &tiny_snap);
+        t2.full_output.textures_delta.clear();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(160.0, 120.0));
+        assert!(!t2.full_output.shapes.is_empty());
+        for clipped in &t2.full_output.shapes {
+            let b = clipped.shape.visual_bounding_rect();
+            if b.is_finite() && b.width() > 0.0 && b.height() > 0.0 {
+                assert!(
+                    b.min.x >= viewport.min.x - 1.0
+                        && b.min.y >= viewport.min.y - 1.0
+                        && b.max.x <= viewport.max.x + 1.0
+                        && b.max.y <= viewport.max.y + 1.0,
+                    "scaled visualizer shape {b:?} escaped tiny viewport {viewport:?}"
+                );
+            }
+        }
+
+        // Opening the Settings window hides the Foreground visualizer so it never occludes controls.
+        overlay.open = true;
+        let mut open_frame = overlay.run_frame((640, 480), 1.0, &neutral_snap);
+        open_frame.full_output.textures_delta.clear();
+        assert!(
+            label_center(&open_frame.full_output, "X:+000 Y:+000").is_none(),
+            "input visualizer must hide while the Settings modal is open"
+        );
+    }
+
+    #[test]
+    fn video_tab_toggles_input_visualizer_command() {
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        overlay.select_tab(Tab::Video);
+
+        let snapshot = UiSnapshot::default();
+        let mut f1 = overlay.run_frame((800, 700), 1.0, &snapshot);
+        f1.full_output.textures_delta.clear();
+        let mut layout = overlay.run_frame((800, 700), 1.0, &snapshot);
+        layout.full_output.textures_delta.clear();
+
+        let toggle_pos =
+            label_center(&layout.full_output, "Show input overlay").expect("input overlay checkbox");
+        for ev in click(toggle_pos) {
+            overlay.push_event(ev);
+        }
+        let mut after = overlay.run_frame((800, 700), 1.0, &snapshot);
+        after.full_output.textures_delta.clear();
+        assert_eq!(after.commands, vec![UiCommand::SetInputVisualizerVisible(true)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "port 0 out of range 1..=4")]
+    fn controller_visualizer_rejects_invalid_port_loudly() {
+        let _ = crate::model::ControllerVisualizerState::default().with_port(0);
+    }
+
+    #[test]
+    fn debug_tab_renders_rich_presence_and_watcher_telemetry_and_hides_when_empty() {
+        let mut overlay = Overlay::new();
+        overlay.open = true;
+        let empty_snap = UiSnapshot {
+            debug: Some(DebugSnapshot {
+                active_renderer: "wgpu",
+                ..DebugSnapshot::default()
+            }),
+            ..UiSnapshot::default()
+        };
+        let mut e1 = overlay.run_frame((800, 900), 1.0, &empty_snap);
+        e1.full_output.textures_delta.clear();
+        overlay.select_tab(Tab::Debug);
+        let mut e2 = overlay.run_frame((800, 900), 1.0, &empty_snap);
+        e2.full_output.textures_delta.clear();
+        assert!(
+            label_center(&e2.full_output, "RICH PRESENCE & RDRAM WATCHERS").is_none(),
+            "Debug tab must hide watcher chrome when no hooks are active"
+        );
+
+        let snapshot = UiSnapshot {
+            debug: Some(DebugSnapshot {
+                active_renderer: "wgpu",
+                rich_presence_details: Some("In Match — 1P vs CPU"),
+                rich_presence_state: Some("Arena: Alpha"),
+                rdram_watchers_count: 4,
+                achievements_unlocked: 2,
+                ..DebugSnapshot::default()
+            }),
+            ..UiSnapshot::default()
+        };
+        let mut f1 = overlay.run_frame((800, 900), 1.0, &snapshot);
+        f1.full_output.textures_delta.clear();
+        let mut f2 = overlay.run_frame((800, 900), 1.0, &snapshot);
+        f2.full_output.textures_delta.clear();
+
+        assert!(label_center(&f2.full_output, "4 active · 2 achievements unlocked").is_some());
+        assert!(label_center(&f2.full_output, "In Match — 1P vs CPU").is_some());
+        assert!(label_center(&f2.full_output, "Arena: Alpha").is_some());
     }
 }

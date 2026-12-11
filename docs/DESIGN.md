@@ -213,6 +213,32 @@ Measurements live in the
   submits at guest VI cadence (no visible 60/120 Hz output in the window yet),
   and `Shell::pump` captures after `emu_pump` on `vi_swap_count()` increments
   (coalescing multi-swap pumps and using fixed `guest_tick_hz`).
+- **Live N64 controller input visualizer & read-only RDRAM watchers (`fn64-ui` / `fn64-shell`).**
+  `crates/fn64-ui/src/input_visualizer.rs` draws a non-interactive schematic of
+  the active N64 controller (L/R bumpers, Z trigger, D-pad, octagonal-gate
+  analog stick sharing `N64_OCTAGON_DIAGONAL_RATIO = 0.85` with `gamepad.rs`,
+  Start, A/B, C-cluster, and rumble indicator), automatically scaling down to
+  fit small viewports and hiding while the Settings modal is open. `fn64-shell`
+  persists `--input-overlay true|false` / `[video] input-overlay` and samples
+  guest-consumed controller state on `fn64-emu` (`last_committed_controller_poll`
+  for netplay/authoritative sources, `controller_replay::last_read` for routes,
+  or `last_pushed_pads` for local play) mapped to the local port (`P1`–`P4`) and
+  its matching `rumble_active` bit. Because the visualizer renders through the
+  egui pass, enabling it disables the plain-blit present cache and excludes
+  frames from `game_surface` census accounting (matching the F3 HUD).
+  `crates/fn64-shell/src/rich_presence.rs` provides declarative read-only RDRAM
+  watchers (`Direct` and bounded `PointerChain` addresses across scalar,
+  `BitFlag`, `Bytes`, and `AsciiZ` types), `RichPresenceHook` (formatting
+  Discord IPC `SET_ACTIVITY` JSON payloads), `AchievementHook` (edge-triggered
+  unlocks validated upfront against watch types, bit widths, and non-empty
+  combinator groups), and `RdramWatcherDriver` (polled on `&self.rdram` in
+  `Shell::pump` with `reset_history()` on swap-count regression, exposed
+  optionally on `TitlePlugin::rich_presence_hook` and `TitlePlugin::achievement_hook`).
+  Current nonclaims: `LinkedTitlePlugin` defaults both watcher hooks to `None`,
+  live Discord IPC socket transport is not wired yet, `Shell::pump` polls once
+  per pump after `emu_pump` when `vi_swap_count()` advances (coalescing
+  multi-swap pumps), and automated determinism verification currently runs
+  against synthetic C-ABI guests rather than a live linked retail window.
 - **In-process session teardown and reset (`fn64-abi` / `fn64-runtime`).**
   `fn64_abi::teardown_and_reset_session` (`crates/fn64-abi/src/host.rs`) and
   `fn64_runtime::Executor::teardown_and_reset`

@@ -159,6 +159,10 @@ mod profile_paths;
 mod pump_census;
 #[allow(dead_code)]
 mod relaunch;
+/// Presentation-only read-only RDRAM memory watchers for Discord Rich Presence
+/// and achievements hooks.
+#[allow(dead_code)]
+mod rich_presence;
 #[allow(dead_code)]
 mod rom_linker;
 /// Where a ROM's save file lives: pure path derivation, split from the I/O
@@ -645,6 +649,11 @@ mod game {
         /// Emulation-thread driver polling any per-title Presentation-only
         /// `AudioPackHook` against read-only guest RDRAM.
         audio_pack_driver: Option<crate::title::AudioPackDriver>,
+        /// Emulation-thread driver polling per-title Presentation-only read-only
+        /// RDRAM watchers for Discord Rich Presence and achievements.
+        rdram_watcher_driver: Option<crate::rich_presence::RdramWatcherDriver>,
+        /// Last VI swap count observed by `rdram_watcher_driver`.
+        last_watcher_swap_count: u64,
         /// Display settings: the window's copy is authoritative (and edited
         /// live by the Video tab); this one follows it, except `field_camera`,
         /// which this side derives per field.
@@ -975,6 +984,7 @@ mod game {
                 session_video.overscan,
             );
             video.hud_override = session_video.hud;
+            video.input_overlay_override = session_video.input_overlay;
             video.resolution_override = session_video
                 .render_scale
                 .or_else(|| capture.then_some(crate::video_config::RenderResolution::Native));
@@ -1470,6 +1480,22 @@ mod game {
                 )
             };
             let audio_pack_hook = title_settings.audio_pack_hook();
+            let rich_presence_hook = title_settings.rich_presence_hook();
+            let achievement_hook = title_settings.achievement_hook();
+            let rdram_watcher_driver = if rich_presence_hook.is_some() || achievement_hook.is_some()
+            {
+                let driver = crate::rich_presence::RdramWatcherDriver::try_new(
+                    rich_presence_hook,
+                    achievement_hook,
+                    Box::new(crate::rich_presence::NoopWatcherSink),
+                )
+                .unwrap_or_else(|err| {
+                    panic!("fn64-shell: invalid Rich Presence / achievement RDRAM watch spec: {err}")
+                });
+                Some(driver)
+            } else {
+                None
+            };
             let audio_pack_driver = audio_controls.as_ref().and_then(|controls| {
                 let mut pack_cfg = fn64_audio::AudioPackConfig::for_rom(
                     &profile_paths.audio_packs_dir(),
@@ -1767,6 +1793,8 @@ mod game {
                 audio,
                 audio_controls,
                 audio_pack_driver,
+                rdram_watcher_driver,
+                last_watcher_swap_count: 0,
                 video,
                 ui: UiState::default(),
                 started: false,
@@ -2640,6 +2668,10 @@ mod game {
                 census_origin: self.pump_census.present_origin(),
             };
             let debug_telemetry = self.build_debug_telemetry();
+            let visualizer_state = self
+                .video
+                .input_overlay_visible()
+                .then(|| self.sample_visualizer_state());
             Some(FramePayload {
                 seq,
                 stage,
@@ -2649,7 +2681,32 @@ mod game {
                 heartbeat_due,
                 record,
                 debug_telemetry,
+                visualizer_state,
             })
+        }
+
+        /// Sample the guest-consumed N64 controller input for the active port
+        /// on `fn64-emu` (authoritative SI poll under netplay/replays, or the
+        /// last pushed local pad state) together with that port's Rumble Pak bit.
+        fn sample_visualizer_state(&self) -> fn64_ui::ControllerVisualizerState {
+            let port = self
+                .netplay
+                .as_ref()
+                .and_then(|netplay| netplay.local_ports().iter().next())
+                .unwrap_or(fn64_runtime::ControllerPort::PORT_1);
+            let (buttons, stick_x, stick_y) = fn64_abi::last_committed_controller_poll()
+                .and_then(|poll| poll.bundle.input(port))
+                .or_else(|| {
+                    self.controller_replay
+                        .as_ref()
+                        .and_then(|replay| replay.last_read(port))
+                })
+                .map(|pad| (pad.button, pad.stick_x, pad.stick_y))
+                .unwrap_or_else(|| self.last_pushed_pads[port.index()]);
+            let rumble_active = fn64_abi::rumble_active(port.index());
+            fn64_ui::ControllerVisualizerState::from_raw(buttons, stick_x, stick_y)
+                .with_port((port.index() + 1) as u8)
+                .with_rumble(rumble_active)
         }
 
         fn publish_frame(&mut self, endpoint: &Endpoint) {
@@ -3350,6 +3407,11 @@ mod game {
                 .as_ref()
                 .map(|c| c.texture_pack_stats())
                 .unwrap_or_default();
+            let watcher_summary = self
+                .rdram_watcher_driver
+                .as_ref()
+                .map(crate::rich_presence::RdramWatcherDriver::summary)
+                .unwrap_or_default();
             Some(crate::flight_recorder::DebugUiTelemetry {
                 simulation_policy_digest_hex: snap.simulation_policy_digest_hex.map(str::to_owned),
                 recording_active: snap.recording_active,
@@ -3361,6 +3423,15 @@ mod game {
                 textures_dumped: tex.dumped_count,
                 texture_overrides_indexed: tex.indexed_overrides,
                 texture_dump_dir: tex.dump_dir.map(|p| p.display().to_string()),
+                rich_presence_details: watcher_summary
+                    .current_presence
+                    .as_ref()
+                    .map(|p| p.details.clone()),
+                rich_presence_state: watcher_summary
+                    .current_presence
+                    .and_then(|p| p.state),
+                rdram_watchers_count: watcher_summary.watch_count,
+                achievements_unlocked: watcher_summary.achievements_unlocked,
             })
         }
 
@@ -3432,6 +3503,17 @@ mod game {
             let flow = self.emu_pump(endpoint);
             if let Some(driver) = self.audio_pack_driver.as_mut() {
                 driver.poll(&self.rdram);
+            }
+            if let Some(driver) = self.rdram_watcher_driver.as_mut() {
+                let swap_count = fn64_abi::vi_swap_count();
+                if swap_count < self.last_watcher_swap_count {
+                    self.last_watcher_swap_count = 0;
+                    driver.reset_history();
+                }
+                if swap_count > self.last_watcher_swap_count {
+                    self.last_watcher_swap_count = swap_count;
+                    driver.poll(&self.rdram, swap_count);
+                }
             }
             if let Some(ctrl) = &self.wgpu_control {
                 if ctrl.interpolation().has_hook() {

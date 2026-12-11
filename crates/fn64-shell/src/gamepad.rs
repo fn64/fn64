@@ -30,7 +30,7 @@ const C_STICK_THRESHOLD: f32 = 0.5;
 /// Normalized 45° diagonal notch coordinate on the N64 octagonal gate:
 /// `68 / 80 = 0.85`, so vertices sit at `(±1, 0)`, `(0, ±1)`, and `(±0.85, ±0.85)`
 /// joined by straight edges (`0.85 * hi + 0.15 * lo = 0.85`).
-const OCTAGON_DIAG_NOTCH: f32 = 0.85;
+const OCTAGON_DIAG_NOTCH: f32 = fn64_ui::input_visualizer::N64_OCTAGON_DIAGONAL_RATIO;
 
 /// Hold duration for Start+Select chord to toggle the settings overlay without
 /// touching a keyboard.

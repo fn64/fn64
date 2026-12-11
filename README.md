@@ -405,10 +405,10 @@ demo-zoom-fill = false
 # wm2000-capture-dir = "..."   (unset)
 ```
 
-Commented-out settings are unset. The dump includes `render-scale`,
-`upscale-style`, `sprite-filter`, `msaa`, `anti-aliasing`, `vi-deblur`, `crt`,
-`integer-scale`, `hdr`, and `frame-rate` only when set on the command line or in
-`fn64.toml`.
+Commented-out settings are unset. The dump includes `input-overlay`,
+`render-scale`, `upscale-style`, `sprite-filter`, `msaa`, `anti-aliasing`,
+`vi-deblur`, `crt`, `integer-scale`, `hdr`, and `frame-rate` only when set on
+the command line or in `fn64.toml`.
 Otherwise the saved video settings apply.
 For example, `--render-scale 2x` adds `render-scale = "2x"` under `[video]`.
 The same rule applies to the host audio overrides `volume`, `music-volume`,
@@ -425,7 +425,22 @@ gamepad hot-plug, optional per-port binding overrides (`[port_gamepads.p2]` /
 `p3` / `p4`), `stick_sensitivity` (`0.5..=2.0`, default `1.0`), and
 `octagonal_gate` (default `true`, projecting circular thumbsticks onto the N64
 octagonal boundary). Hold **Start+Select** for 1 second on a gamepad to open
-the settings overlay without a keyboard or mouse.
+the settings overlay without a keyboard or mouse. Enable **Show input overlay**
+in the Video tab (or pass `--input-overlay true`, or set `input-overlay = true`
+under `[video]` in `fn64.toml`) to draw a live N64 controller schematic in the
+bottom-left corner showing the controller state and rumble bit the guest reads
+for your local port. Like the F3 HUD, keeping the input overlay on runs the
+egui pass every frame (bypassing the plain-blit present cache and excluding
+frames from `game_surface` census checks) without changing guest memory or
+simulation timing.
+
+Title plugins can register read-only RDRAM watchers through
+`TitlePlugin::rich_presence_hook` and `TitlePlugin::achievement_hook` to format
+Discord `SET_ACTIVITY` JSON payloads and track edge-triggered achievement
+unlocks. The shell polls registered watchers once per pump when `vi_swap_count()`
+advances (coalescing multi-swap pumps), passing only an immutable RDRAM slice.
+No linked title registers a watcher hook yet, and live Discord IPC socket
+transport is not wired.
 
 `--demo` opens the window on a synthetic framebuffer with no ROM and no
 recompilation, which is how the UI stack stays verifiable in a checkout with

@@ -231,6 +231,11 @@ pub struct Cli {
     #[arg(long)]
     pub hud: bool,
 
+    /// Presentation-only live N64 controller input visualizer overlay for this
+    /// session (`true` or `false`).
+    #[arg(long, value_name = "BOOL")]
+    pub input_overlay: Option<bool>,
+
     /// Overscan crop in pixels applied to the presented field. Overrides the
     /// persisted video config for this session only. (`FN64_OVERSCAN`)
     #[arg(long, value_name = "PIXELS")]
@@ -534,6 +539,8 @@ pub struct FileVideo {
     #[serde(default)]
     pub hud: Option<bool>,
     #[serde(default)]
+    pub input_overlay: Option<bool>,
+    #[serde(default)]
     pub overscan: Option<u32>,
     #[serde(default)]
     pub zoom_fill: Option<bool>,
@@ -810,6 +817,8 @@ impl AudioKnobs {
 pub struct VideoKnobs {
     /// Session override for the HUD visibility saved in video.toml.
     pub hud: Option<bool>,
+    /// Session override for the Presentation-only live N64 controller input overlay.
+    pub input_overlay: Option<bool>,
     /// Session-only overscan override; `None` keeps the persisted video config.
     pub overscan: Option<u32>,
     /// A session override for the saved game camera choice.
@@ -988,6 +997,7 @@ impl Default for Knobs {
             },
             video: VideoKnobs {
                 hud: None,
+                input_overlay: None,
                 overscan: None,
                 camera: None,
                 render_scale: None,
@@ -1029,6 +1039,7 @@ impl Default for Knobs {
             games: BTreeMap::new(),
             video_cli_overrides: VideoKnobs {
                 hud: None,
+                input_overlay: None,
                 overscan: None,
                 camera: None,
                 render_scale: None,
@@ -1505,6 +1516,7 @@ impl Knobs {
             },
             video: VideoKnobs {
                 hud,
+                input_overlay: cli.input_overlay.or(file.video.input_overlay),
                 overscan,
                 camera: cli.camera.or(file.video.camera),
                 render_scale: cli.render_scale.or(file.video.render_scale),
@@ -1564,6 +1576,7 @@ impl Knobs {
             games,
             video_cli_overrides: VideoKnobs {
                 hud: cli_hud,
+                input_overlay: cli.input_overlay,
                 overscan: cli_overscan,
                 camera: cli.camera,
                 render_scale: cli.render_scale,
@@ -1590,6 +1603,7 @@ impl Knobs {
         };
         VideoKnobs {
             hud: self.video.hud,
+            input_overlay: self.video.input_overlay,
             overscan: game.overscan.or(self.video.overscan),
             camera: game.camera.or(self.video.camera),
             render_scale: game.render_scale.or(self.video.render_scale),
@@ -1886,6 +1900,9 @@ impl Knobs {
         match self.video.hud {
             Some(hud) => out.push_str(&format!("hud = {hud}\n")),
             None => out.push_str("# hud = false   (unset: use the saved HUD preference)\n"),
+        }
+        if let Some(input_overlay) = self.video.input_overlay {
+            out.push_str(&format!("input-overlay = {input_overlay}\n"));
         }
         match self.video.overscan {
             Some(px) => out.push_str(&format!("overscan = {px}\n")),
@@ -3763,5 +3780,26 @@ frame-rate = \"120hz\"
         let reparsed: FileConfig = toml::from_str(&printed).unwrap();
         let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
         assert_eq!(roundtrip.video_for_game(&sha), game_video);
+    }
+
+    #[test]
+    fn input_overlay_knob_resolves_cli_over_file_and_round_trips_print_config() {
+        let file: FileConfig = toml::from_str("[video]\ninput-overlay = false\n").unwrap();
+        let from_file = Knobs::resolve(Cli::parse_from(["fn64"]), Some(file), |_| None);
+        assert_eq!(from_file.video.input_overlay, Some(false));
+        assert!(from_file.to_toml().contains("input-overlay = false"));
+
+        let file: FileConfig = toml::from_str("[video]\ninput-overlay = false\n").unwrap();
+        let from_cli = Knobs::resolve(
+            Cli::parse_from(["fn64", "--input-overlay", "true"]),
+            Some(file),
+            |_| None,
+        );
+        assert_eq!(from_cli.video.input_overlay, Some(true));
+        let printed = from_cli.to_toml();
+        assert!(printed.contains("input-overlay = true"), "{printed}");
+        let reparsed: FileConfig = toml::from_str(&printed).unwrap();
+        let roundtrip = Knobs::resolve(Cli::parse_from(["fn64"]), Some(reparsed), |_| None);
+        assert_eq!(roundtrip.video.input_overlay, Some(true));
     }
 }
