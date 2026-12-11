@@ -610,16 +610,9 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     // colour target, not an empty rect and not a refusal.** The RDP's clip
     // registers hold a value from reset onward; a display list that never
     // writes them draws unscissored, and refusing it here would refuse
-    // every stream that relies on the boot-time rect. The target extent is
-    // this consumer's own honest widest bound -- which is exactly why
-    // `RetrievedTriangleDraw::scissor` leaves the fallback to the consumer
-    // instead of defaulting in the collector, which does not know it.
-    //
-    // Quarter-pixels, because public libultra's `gDPSetScissor` encodes each
-    // coordinate after multiplying it by four
-    // (`include/ultra64/gbi.h:4794-4804`); `extent` is in pixels, so it is
-    // scaled by four.
-    let scissor = texrect_scissor_or_full_target(draw_state.scissor, candidate.key().extent());
+    // every stream that relies on the boot-time rect. That `None` -> target
+    // extent fallback lives in `clip_texrect_pixel_bounds` so planner and
+    // executor agree without synthesizing a u16-capped quarter-pixel scissor.
     let crate::PrimitiveClip::Visible(completed) = crate::targets::execute_texture_rectangle_owned(
         candidate,
         other_mode,
@@ -629,7 +622,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         lut_mode,
         shading,
         blend_registers,
-        scissor,
+        draw_state.scissor,
         resident_bytes,
         coverage,
         already_initialized,
@@ -639,9 +632,10 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     Ok(crate::PrimitiveClip::Visible((completed, accesses)))
 }
 
-/// The scissor one texrect is clipped against: the rect latched at its own
+/// The scissor one fill is clipped against: the rect latched at its own
 /// stream position, or the whole colour target when the plan has issued
-/// none.
+/// none (texrects pass `Option<RdpScissorRect>` directly to
+/// `clip_texrect_pixel_bounds`).
 ///
 /// **The fallback is the target's own extent, not an empty rect and not a
 /// refusal.** The RDP's clip registers hold a value from reset onward, so a

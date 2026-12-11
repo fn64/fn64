@@ -4195,13 +4195,37 @@ fn a_flat_raw_triangles_declared_rows_bind_back_as_its_own_span() {
     // The triangle is command index 2 (two state commands precede it).
     let accesses = decoded
         .resource_plan()
-        .bind_texture_rectangle(2)
+        .bind_raw_triangle(2)
         .expect("the triangle's own span binds");
     assert_eq!(accesses.len(), 3, "one access per covered scanline");
     for access in accesses {
         assert_eq!(access.mode(), AccessMode::Write);
         assert_eq!(access.purpose(), AccessPurpose::RenderTarget);
     }
+}
+
+#[test]
+fn bind_raw_triangle_rejects_a_recorded_zero_count_span_while_texrect_admits_it() {
+    let mut words = flat_triangle_state_words(0);
+    // Scissor [0, 4) x [0, 4) pixels; texrect sits at [16, 64) x [0, 48), fully clipped away.
+    words.extend(set_scissor_words(0, 0, 0, 0, 16, 16));
+    words.extend(texrect_words(0, TEXRECT, 0));
+    let submitted = submit(packet(7, words, &[]));
+    let decoded = decode_raw_dpc(submitted, &triangle_state()).unwrap();
+
+    // Command index 3 is the clipped-away TextureRectangle, which recorded a zero-count span.
+    let plan = decoded.resource_plan();
+    assert_eq!(
+        plan.bind_span_footprint(3),
+        Ok(Some(crate::PrimitiveClip::Empty))
+    );
+    assert_eq!(
+        plan.bind_raw_triangle(3),
+        Err(FillAccessSpanError::UnexpectedZeroCountSpan { command_index: 3 }),
+        "raw-triangle span binding must stay strict against recorded zero-count spans"
+    );
+    // Unplanned command indices still return Ok(&[]) (absent span, not zero-count span).
+    assert_eq!(plan.bind_raw_triangle(0), Ok(&[][..]));
 }
 
 /// One triangle of `opcode`, with the right number of zeroed

@@ -31,7 +31,7 @@ fn clip(
     draw: TexrectDraw,
     scissor: RdpScissorRect,
 ) -> crate::targets::PrimitiveClip<ClippedTexrectExtent> {
-    clip_texrect_extent(draw, scissor, TARGET_WIDTH, TARGET_HEIGHT)
+    clip_texrect_extent(draw, Some(scissor), TARGET_WIDTH, TARGET_HEIGHT)
 }
 
 /// A scissor genuinely TIGHTER than the colour target on every edge.
@@ -233,4 +233,77 @@ fn each_scissor_coordinate_drives_its_own_axis_and_end() {
     let clipped = clip(rect, scissor).expect_visible("an asymmetric scissor still draws");
     assert_eq!(clipped.columns(), 1..45);
     assert_eq!(clipped.rows(), 3..25);
+}
+
+#[test]
+fn shared_pixel_bounds_helper_handles_absent_scissor_and_matches_texrect_extent() {
+    let bounds = clip_texrect_pixel_bounds(10..80, 5..70, None, TARGET_WIDTH, TARGET_HEIGHT)
+        .expect_visible("unscissored overhanging rect clips to target bounds");
+    assert_eq!(bounds.left(), 10);
+    assert_eq!(bounds.top(), 5);
+    assert_eq!(bounds.right(), TARGET_WIDTH);
+    assert_eq!(bounds.bottom(), TARGET_HEIGHT);
+
+    assert_eq!(
+        clip_texrect_pixel_bounds(64..80, 0..16, None, TARGET_WIDTH, TARGET_HEIGHT),
+        crate::targets::PrimitiveClip::Empty
+    );
+
+    // Exhaustive small-grid sweep across viewports, scissors (None, whole-pixel,
+    // fractional .25/.50/.75, reversed), and extents (including >= 16384 where a
+    // synthetic u16 quarter-pixel scissor would saturate) proving planner and
+    // executor agree identically by construction.
+    let viewports = [
+        (0, 0, 16, 8),
+        (1, 0, 9, 7),
+        (14, 5, 20, 11),
+        (16, 0, 20, 4),
+        (0, 8, 8, 12),
+        (16380, 16380, 16390, 16390),
+    ];
+    let scissors = [
+        None,
+        Some(RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 64, 32)),
+        Some(RdpScissorRect::from_wire_quarter_pixels(0, 11, 7, 27, 19)),
+        Some(RdpScissorRect::from_wire_quarter_pixels(0, 5, 6, 21, 22)),
+        Some(RdpScissorRect::from_wire_quarter_pixels(0, 40, 20, 12, 8)),
+        Some(RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 0, 0)),
+    ];
+    let extents = [(16u32, 8u32), (8, 4), (0, 8), (16, 0), (16384, 16384), (65535, 65535)];
+
+    for (left, top, right, bottom) in viewports {
+        let rect = draw(left, top, right, bottom, 8, 8);
+        for scissor in scissors {
+            for (extent_width, extent_height) in extents {
+                let planned = clip_texrect_pixel_bounds(
+                    rect.left()..rect.right(),
+                    rect.top()..rect.bottom(),
+                    scissor,
+                    extent_width,
+                    extent_height,
+                );
+                let executed = clip_texrect_extent(rect, scissor, extent_width, extent_height);
+                match (planned, executed) {
+                    (
+                        crate::targets::PrimitiveClip::Empty,
+                        crate::targets::PrimitiveClip::Empty,
+                    ) => {}
+                    (
+                        crate::targets::PrimitiveClip::Visible(bounds),
+                        crate::targets::PrimitiveClip::Visible(extent),
+                    ) => {
+                        assert_eq!(bounds.left(), rect.left() + extent.columns().start);
+                        assert_eq!(bounds.right(), rect.left() + extent.columns().end);
+                        assert_eq!(bounds.top(), rect.top() + extent.rows().start);
+                        assert_eq!(bounds.bottom(), rect.top() + extent.rows().end);
+                    }
+                    (planned, executed) => panic!(
+                        "planner/executor clip mismatch for rect=({left},{top},{right},{bottom}) \
+                         scissor={scissor:?} extent={extent_width}x{extent_height}: \
+                         planned={planned:?} executed={executed:?}"
+                    ),
+                }
+            }
+        }
+    }
 }

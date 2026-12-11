@@ -302,6 +302,75 @@ impl ClippedTexrectExtent {
     }
 }
 
+/// Non-empty half-open surviving screen-pixel bounds `[left, right) x [top, bottom)`.
+///
+/// Constructed only by [`clip_texrect_pixel_bounds`], so `left < right` and
+/// `top < bottom` hold by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClippedPixelBounds {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+impl ClippedPixelBounds {
+    pub(crate) const fn left(self) -> u32 {
+        self.left
+    }
+
+    pub(crate) const fn top(self) -> u32 {
+        self.top
+    }
+
+    pub(crate) const fn right(self) -> u32 {
+        self.right
+    }
+
+    pub(crate) const fn bottom(self) -> u32 {
+        self.bottom
+    }
+}
+
+/// Intersects a half-open screen-pixel rectangle (`columns` x `rows`) against
+/// an optional latched [`RdpScissorRect`] and a `(extent_width, extent_height)`
+/// target extent.
+///
+/// Single clipping authority shared by `raw_dpc::plan_texture_rectangle`
+/// (journal write-footprint planning) and [`clip_texrect_extent`] (CPU texrect
+/// execution) so planner and executor agree on surviving screen bounds by
+/// construction.
+pub(crate) fn clip_texrect_pixel_bounds(
+    columns: core::ops::Range<u32>,
+    rows: core::ops::Range<u32>,
+    scissor: Option<RdpScissorRect>,
+    extent_width: u32,
+    extent_height: u32,
+) -> crate::targets::PrimitiveClip<ClippedPixelBounds> {
+    let (scissor_left, scissor_top, scissor_right, scissor_bottom) = match scissor {
+        Some(scissor) => (
+            scissor.first_column(),
+            scissor.first_row(),
+            scissor.column_limit(),
+            scissor.row_limit(),
+        ),
+        None => (0, 0, extent_width, extent_height),
+    };
+    let first_x = columns.start.max(scissor_left);
+    let limit_x = columns.end.min(scissor_right).min(extent_width);
+    let first_y = rows.start.max(scissor_top);
+    let limit_y = rows.end.min(scissor_bottom).min(extent_height);
+    if first_x >= limit_x || first_y >= limit_y {
+        return crate::targets::PrimitiveClip::Empty;
+    }
+    crate::targets::PrimitiveClip::Visible(ClippedPixelBounds {
+        left: first_x,
+        top: first_y,
+        right: limit_x,
+        bottom: limit_y,
+    })
+}
+
 /// Clips `draw`'s rasterized extent against `scissor` and then against the
 /// colour target's extent, returning the surviving sub-span as offsets into
 /// the rectangle.
@@ -320,36 +389,31 @@ impl ClippedTexrectExtent {
 /// a defect, not content. Intersecting both is therefore strictly narrower
 /// than either.
 ///
-/// ## What this REFUSES rather than clips
+/// ## Empty intersection
 ///
-/// An empty result. Once the intersection is taken, an extent with no
-/// surviving column or row is not a rectangle that draws nothing quietly --
-/// it is either a genuinely off-screen primitive or a reversed/degenerate
-/// scissor, and both are worth naming. `ScissoredAway` carries the rect and
-/// the scissor so the reader can tell which.
-///
-/// The old [`TexrectExecutionError::OutsideTarget`] refusal it replaces was
-/// wrong for the opposite reason: it refused whenever ANY part of the
-/// rectangle overhung, which for a rectangle straddling the framebuffer edge
-/// is completely routine content the RDP draws every frame.
+/// Delegates to [`clip_texrect_pixel_bounds`] and returns
+/// [`crate::targets::PrimitiveClip::Empty`] when no column or row survives
+/// (valid 0-pixel draw on hardware and in `fn64-render-reference`).
 pub(super) fn clip_texrect_extent(
     draw: TexrectDraw,
-    scissor: RdpScissorRect,
+    scissor: Option<RdpScissorRect>,
     extent_width: u32,
     extent_height: u32,
 ) -> crate::targets::PrimitiveClip<ClippedTexrectExtent> {
-    let first_x = draw.left().max(scissor.first_column());
-    let limit_x = draw.right().min(scissor.column_limit()).min(extent_width);
-    let first_y = draw.top().max(scissor.first_row());
-    let limit_y = draw.bottom().min(scissor.row_limit()).min(extent_height);
-    if first_x >= limit_x || first_y >= limit_y {
+    let crate::targets::PrimitiveClip::Visible(bounds) = clip_texrect_pixel_bounds(
+        draw.left()..draw.right(),
+        draw.top()..draw.bottom(),
+        scissor,
+        extent_width,
+        extent_height,
+    ) else {
         return crate::targets::PrimitiveClip::Empty;
-    }
+    };
     crate::targets::PrimitiveClip::Visible(ClippedTexrectExtent {
-        first_column: first_x - draw.left(),
-        column_limit: limit_x - draw.left(),
-        first_row: first_y - draw.top(),
-        row_limit: limit_y - draw.top(),
+        first_column: bounds.left() - draw.left(),
+        column_limit: bounds.right() - draw.left(),
+        first_row: bounds.top() - draw.top(),
+        row_limit: bounds.bottom() - draw.top(),
     })
 }
 

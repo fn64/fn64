@@ -393,6 +393,11 @@ pub enum FillAccessSpanError {
     #[error("FillRectangle command #{command_index}'s access span is out of bounds")]
     AccessSliceOutOfBounds { command_index: u32 },
     #[error(
+        "command #{command_index} recorded a zero-count access span where \
+         non-empty render-target writes are required"
+    )]
+    UnexpectedZeroCountSpan { command_index: u32 },
+    #[error(
         "FillRectangle command #{command_index}'s access span is not a run of \
          RenderTarget color-framebuffer writes"
     )]
@@ -490,31 +495,37 @@ impl RawDpcResourcePlan {
             .ok_or(FillAccessSpanError::FillNotDeclared { command_index })
     }
 
-    /// The exact ordered access slice `plan_texture_rectangle` pushed for the
-    /// admitted `TextureRectangle` at decode-order position `command_index`,
-    /// or an empty slice when that texrect declared no destination write.
+    /// The exact ordered access slice `plan_raw_triangle` pushed for the
+    /// raw triangle at decode-order position `command_index`, or an empty slice
+    /// when that triangle declared no destination write.
     ///
     /// Mirrors [`Self::bind_fill_rectangle`] -- same span table, same
-    /// `Write`/`RenderTarget`/`ColorFramebuffer` re-check on every access, so
-    /// a span that no longer describes render-target writes is a loud
-    /// rejection rather than a slice handed on unchecked.
-    ///
-    /// Both an unplanned footprint and a proven empty intersection return
-    /// `Ok(&[])`. The production texrect adapter uses the bound footprint
-    /// to distinguish those cases.
-    pub fn bind_texture_rectangle(
+    /// `Write`/`RenderTarget`/`ColorFramebuffer` re-check on every access --
+    /// while remaining strict against recorded zero-count spans:
+    /// `plan_raw_triangle` only records non-empty per-scanline spans and never
+    /// emits a zero-count sentinel, whereas [`Self::bind_span_footprint`]
+    /// distinguishes a proven empty texrect intersection (`PrimitiveClip::Empty`)
+    /// from an unplanned footprint (`None`).
+    pub fn bind_raw_triangle(
         &self,
         command_index: u32,
     ) -> Result<&[ResourceAccess], FillAccessSpanError> {
-        Ok(match self.bind_texrect_footprint(command_index)? {
-            Some(crate::PrimitiveClip::Visible(accesses)) => accesses,
-            Some(crate::PrimitiveClip::Empty) | None => &[],
-        })
+        match self.bind_span_footprint(command_index)? {
+            Some(crate::PrimitiveClip::Visible(accesses)) => Ok(accesses),
+            Some(crate::PrimitiveClip::Empty) => {
+                Err(FillAccessSpanError::UnexpectedZeroCountSpan { command_index })
+            }
+            None => Ok(&[]),
+        }
     }
 
+    /// The exact ordered access footprint recorded in `fill_spans` for
+    /// `command_index`.
+    ///
     /// `None` means no footprint could be planned. `PrimitiveClip::Empty`
-    /// records a proven zero-pixel draw so the adapter can keep its zero-count span.
-    fn bind_texrect_footprint(
+    /// records a proven zero-pixel draw so the texrect adapter can keep its
+    /// zero-count span.
+    fn bind_span_footprint(
         &self,
         command_index: u32,
     ) -> Result<Option<crate::PrimitiveClip<&[ResourceAccess]>>, FillAccessSpanError> {
@@ -2016,19 +2027,13 @@ fn plan_texture_rectangle(
     {
         return Ok(());
     }
-    let x0 = viewport.left as u32;
-    let y0 = viewport.top as u32;
-    let limit_x = (viewport.right as u32).min(image.width());
-    let limit_y = (viewport.bottom as u32).min(height);
-    let rectangle = (x0 < limit_x && y0 < limit_y)
-        .then(|| RenderTargetRectangle {
-            x0,
-            y0,
-            x1: limit_x - 1,
-            y1: limit_y - 1,
-        })
-        .and_then(|rectangle| clip_rectangle_to_scissor(rectangle, state.scissor()));
-    let Some(rectangle) = rectangle else {
+    let crate::targets::PrimitiveClip::Visible(bounds) = crate::targets::clip_texrect_pixel_bounds(
+        (viewport.left as u32)..(viewport.right as u32),
+        (viewport.top as u32)..(viewport.bottom as u32),
+        state.scissor(),
+        image.width(),
+        height,
+    ) else {
         let first_access_index =
             u32::try_from(planned.len()).map_err(|_| RawDpcDecodeError::ResourcePlanOverflow {
                 workload: location.workload,
@@ -2039,6 +2044,12 @@ fn plan_texture_rectangle(
             count: 0,
         });
         return Ok(());
+    };
+    let rectangle = RenderTargetRectangle {
+        x0: bounds.left(),
+        y0: bounds.top(),
+        x1: bounds.right() - 1,
+        y1: bounds.bottom() - 1,
     };
     plan_render_target_rows(
         location,

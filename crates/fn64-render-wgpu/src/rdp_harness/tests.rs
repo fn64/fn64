@@ -1249,7 +1249,8 @@ fn a_triangle_taller_than_its_target_does_not_declare_rows_past_the_targets_end(
 /// packets through BOTH `fn64_render_reference::ReferenceBackend` and
 /// `WgpuBackend` and asserts 100% byte-for-byte RDRAM parity across:
 /// - reversed/empty `TextureRectangle` (0-pixel hardware no-op),
-/// - texrects clipped by the target width, height, or scissor,
+/// - texrects clipped by the target width, height, or scissor (OneCycle `0x24`,
+///   `TextureRectangleFlip` `0x25`, and `Copy`-cycle `0x24`),
 /// - reversed `FillRectangle` (`x0 > x1` / `y0 > y1`),
 /// - fractional 10.2 `FillRectangle` edges,
 /// - fully scissored-away and partially scissored `FillRectangle`,
@@ -1659,6 +1660,486 @@ fn cross_backend_differential_primitive_boundary_matrix() {
             1024 << 16,
         ]);
         run_both(name, &packet, &texture, &[CBUF_ADDR], Some(&ranges));
+    }
+
+    // TextureRectangleFlip (0x25) clipping over a 4x4 distinct-texel texture so
+    // flipped S/T axis stepping and unslid clipped origin are verified byte for byte.
+    let flip_texels = vec![
+        0xF801, 0x07C1, 0x003F, 0xFFFF, // row 0
+        0xFFC1, 0xF83F, 0x07FF, 0x8421, // row 1
+        0xA001, 0x0501, 0x002B, 0xC631, // row 2
+        0xD401, 0x06A1, 0x423F, 0xE71D, // row 3
+    ];
+    let mut flip_setup = Rdp::new(W, H)
+        .combine((0x88_7f10, 0x88fc_f279))
+        .texture(0, 4, 4, flip_texels);
+    flip_setup.other_mode_high = (6 << 9) | 0xf0;
+    let flip_texture = flip_setup.textures[0].source_bytes();
+    let mut flip_words = flip_setup.clear_words();
+    let mut flip_draw = flip_setup.draw_words();
+    // Replace LoadBlock with a 4x4 LoadTile (lrs = 3*4 = 12, lrt = 3*4 = 12).
+    flip_draw.truncate(flip_draw.len() - 2);
+    flip_draw.extend([word(0x34, 0), (12 << 12) | 12]);
+    flip_words.extend(flip_draw);
+    for (name, bounds, scissor, ranges) in [
+        // The ceil of each .75 scissor edge (7, 3, 23, 15) gives x in 2..6, y in 1..4.
+        (
+            "texrect flip cut by fractional scissor",
+            [1, 0, 9, 7],
+            Some([7, 3, 23, 15]),
+            vec![
+                (CBUF_ADDR + 36, 8),
+                (CBUF_ADDR + 68, 8),
+                (CBUF_ADDR + 100, 8),
+            ],
+        ),
+        (
+            "texrect flip over target width and height",
+            [13, 5, 19, 10],
+            None,
+            vec![
+                (CBUF_ADDR + 186, 6),
+                (CBUF_ADDR + 218, 6),
+                (CBUF_ADDR + 250, 6),
+            ],
+        ),
+        (
+            "texrect flip outside scissor",
+            [1, 4, 9, 7],
+            Some([0, 0, 64, 16]),
+            vec![],
+        ),
+    ] {
+        let mut packet = flip_words.clone();
+        if let Some([left, top, right, bottom]) = scissor {
+            packet.extend(set_scissor_words(left, top, right, bottom));
+        }
+        let [left, top, right, bottom] = bounds.map(|pixel| pixel * 4);
+        packet.extend([
+            word(0x25, (right << 12) | bottom),
+            (left << 12) | top,
+            0,
+            (1024 << 16) | 1024,
+        ]);
+        run_both(name, &packet, &flip_texture, &[CBUF_ADDR], Some(&ranges));
+    }
+
+    // Copy-mode texrect clipping (inclusive wire lrx/lry; dsdx=4.0 -> 1 texel/pixel).
+    // Set mask_s=2, mask_t=2 so the 4x4 tile wraps cleanly under Copy mode's clamp bypass.
+    let mut copy_base = Vec::new();
+    copy_base.extend([(0x3D << 24) | (2 << 19) | 3, TEXTURE_ADDRESS]);
+    copy_base.extend([
+        (0x35 << 24) | (2 << 19) | (1 << 9),
+        (2 << 14) | (2 << 4),
+    ]);
+    copy_base.extend([0x26 << 24, 0]);
+    copy_base.extend([0x34 << 24, (12 << 12) | 12]);
+    copy_base.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+    copy_base.extend(set_other_mode(3, 0));
+    copy_base.extend(set_color_image_words(CBUF_ADDR, W));
+    copy_base.extend(set_fill_color_words(CLEAR_COLOR_WIRE));
+    copy_base.extend(fill_rect_words(
+        0,
+        0,
+        ((W - 1) * 4) as u16,
+        ((H - 1) * 4) as u16,
+    ));
+    copy_base.extend([0x3C << 24, 0]);
+    copy_base.extend(set_other_mode(2, 0));
+    for (name, bounds, scissor, ranges) in [
+        (
+            "copy texrect over target height",
+            [0, 0, 15, 10],
+            None,
+            vec![(CBUF_ADDR, 256)],
+        ),
+        (
+            "copy texrect over target width",
+            [14, 1, 18, 2],
+            None,
+            vec![(CBUF_ADDR + 60, 4), (CBUF_ADDR + 92, 4)],
+        ),
+        // `fn64-render-reference/src/backend/validate.rs:258-271` requires all four
+        // Copy-mode scissor edges to be multiples of 4 pixels (x in 4..8, y in 4..8).
+        // Starting the rect at (1, 1) offsets both S and T origins by 3 mod 4 at the
+        // clipped edge (4, 4), so sliding either origin to the scissor would fail parity.
+        (
+            "copy texrect cut by scissor",
+            [1, 1, 10, 6],
+            Some([16, 16, 32, 32]),
+            vec![
+                (CBUF_ADDR + 136, 8),
+                (CBUF_ADDR + 168, 8),
+                (CBUF_ADDR + 200, 8),
+            ],
+        ),
+        (
+            "copy texrect outside scissor",
+            [1, 4, 8, 6],
+            Some([0, 0, 64, 16]),
+            vec![],
+        ),
+        ("copy texrect below target", [1, 8, 8, 10], None, vec![]),
+    ] {
+        let mut packet = copy_base.clone();
+        if let Some([left, top, right, bottom]) = scissor {
+            packet.extend(set_scissor_words(left, top, right, bottom));
+        }
+        let [left, top, right, bottom] = bounds.map(|pixel| pixel * 4);
+        packet.extend([
+            word(0x24, (right << 12) | bottom),
+            (left << 12) | top,
+            0,
+            (4096u32 << 16) | 1024,
+        ]);
+        run_both(name, &packet, &flip_texture, &[CBUF_ADDR], Some(&ranges));
+    }
+}
+
+/// Differential fixtures covering clipped-texrect packet shapes that do not
+/// share a single clear+load packet:
+/// 1. A load-free packet mixing clipped-away and visible texrects against
+///    already-committed TMEM and color target state.
+/// 2. A load-bearing packet containing only clipped-away texrects and no clear.
+#[test]
+fn cross_backend_differential_texrect_clipping_packet_mixes() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 16;
+    const H: u32 = 8;
+    const CBUF_ADDR: u32 = TARGET_ADDRESS; // 0x2000
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+
+    fn set_scissor_words(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x2du32 << 24) | (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+            (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+        ]
+    }
+    fn texrect_1x(bounds: [u32; 4]) -> [u32; 4] {
+        let [left, top, right, bottom] = bounds.map(|pixel| pixel * 4);
+        [
+            word(0x24, (right << 12) | bottom),
+            (left << 12) | top,
+            0,
+            1024 << 16,
+        ]
+    }
+    fn run_ref_packet(
+        ref_backend: &mut fn64_render_reference::ReferenceBackend,
+        ref_rdram: &mut [u8],
+        words: &[u32],
+        name: &str,
+    ) {
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        let end = COMMAND_START + (words.len() * 4) as u32;
+        ref_backend
+            .process_rdp_commands(ref_rdram, COMMAND_START, end, CBUF_ADDR, true)
+            .unwrap_or_else(|e| panic!("[{name}] reference failed: {e}"));
+    }
+    fn run_wgpu_packet(
+        wgpu_backend: &mut WgpuBackend,
+        session: &mut fn64_render::RawDpcAbiSession,
+        wgpu_rdram: &mut [u8],
+        words: Vec<u32>,
+        name: &str,
+    ) -> (usize, u64, Vec<(u32, u32)>) {
+        let request = session.plan_request(capture(words));
+        let planned = wgpu_backend
+            .plan_raw_dpc(request)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu plan failed: {e}"));
+        let read_count = planned.guest_read_plan().reads().len();
+        let declared_color_bytes = planned.declared_color_write_bytes();
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let start = read.range().start().get() as usize;
+                    let len = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[start..start + len].to_vec())
+                        .unwrap()
+                })
+                .collect(),
+        );
+        let bound = session
+            .finalize_and_submit(planned, read_capture)
+            .unwrap();
+        let submission = bound.submission();
+        let prepared = wgpu_backend
+            .execute_raw_dpc(bound)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu execute failed: {e}"));
+        let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    panic!("[{name}] expected RDRAM staged write");
+                };
+                range
+            })
+            .collect();
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let copyback_payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+        assert_eq!(copyback_payloads.len(), staged_ranges.len());
+        for (range, bytes) in staged_ranges.iter().zip(copyback_payloads.iter()) {
+            let start = range.start().get() as usize;
+            let len = range.len() as usize;
+            wgpu_rdram[start..start + len].copy_from_slice(bytes);
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        let capsule = session.seal_publication(committed, ready).unwrap();
+        let outcome = wgpu_backend.publish_raw_dpc(capsule);
+        assert_eq!(
+            outcome.submission(),
+            submission,
+            "[{name}] published outcome must match the submitted packet"
+        );
+        let range_pairs = staged_ranges
+            .iter()
+            .map(|range| (range.start().get(), range.len()))
+            .collect();
+        (read_count, declared_color_bytes, range_pairs)
+    }
+
+    let mut setup = Rdp::new(W, H)
+        .combine((0x88_7f10, 0x88fc_f279))
+        .texture(0, 4, 1, vec![0xF801, 0x07C1, 0x003F, 0xFFFF]);
+    setup.other_mode_high = (6 << 9) | 0xf0;
+    let texture = setup.textures[0].source_bytes();
+    let mut load_draw_words = setup.draw_words();
+    load_draw_words.truncate(load_draw_words.len() - 2);
+    load_draw_words.extend([word(0x34, 0), 12 << 12]);
+
+    // Case A: load-free packet mixing visible and clipped-away texrects.
+    {
+        let mut ref_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
+        let mut wgpu_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
+        for (i, &b) in texture.iter().enumerate() {
+            ref_rdram[(TEXTURE_ADDRESS as usize + i) ^ 3] = b;
+            wgpu_rdram[TEXTURE_ADDRESS as usize + i] = b;
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend, W, H);
+
+        // Packet 1: commit TMEM and clear the color buffer.
+        let mut packet1 = setup.clear_words();
+        packet1.extend(load_draw_words.clone());
+        run_ref_packet(&mut ref_backend, &mut ref_rdram, &packet1, "load-free-setup");
+        let (reads1, color_bytes1, ranges1) = run_wgpu_packet(
+            &mut wgpu_backend,
+            &mut session,
+            &mut wgpu_rdram,
+            packet1,
+            "load-free-setup",
+        );
+        assert!(reads1 > 0, "setup packet loads TMEM");
+        assert_eq!(color_bytes1, TARGET_BYTES as u64);
+        assert_eq!(ranges1, vec![(CBUF_ADDR, TARGET_BYTES as u32)]);
+
+        // Packet 2: strictly load-free, no clear, mixing clipped-away and visible texrects.
+        let mut load_free_setup = Rdp::new(W, H).combine((0x88_7f10, 0x88fc_f279));
+        load_free_setup.other_mode_high = (6 << 9) | 0xf0;
+        let mut packet2 = load_free_setup.draw_words();
+        packet2.extend(set_scissor_words(11, 7, 27, 19)); // surviving x in 3..7, y in 2..5
+        packet2.extend(texrect_1x([0, 0, 2, 2])); // clipped away left/above scissor
+        packet2.extend(texrect_1x([1, 0, 9, 7])); // visible, clipped to x in 3..7, y in 2..5
+        packet2.extend(texrect_1x([16, 1, 19, 3])); // clipped away right of target
+
+        run_ref_packet(&mut ref_backend, &mut ref_rdram, &packet2, "load-free-mixed");
+        let (reads2, color_bytes2, ranges2) = run_wgpu_packet(
+            &mut wgpu_backend,
+            &mut session,
+            &mut wgpu_rdram,
+            packet2,
+            "load-free-mixed",
+        );
+        let expected_ranges = vec![
+            (CBUF_ADDR + 70, 8),
+            (CBUF_ADDR + 102, 8),
+            (CBUF_ADDR + 134, 8),
+        ];
+        assert_eq!(reads2, 0, "load-free packet must declare zero guest reads");
+        assert_eq!(color_bytes2, 24);
+        assert_eq!(ranges2, expected_ranges);
+
+        let ref_logical: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+            .collect();
+        let unchanged = ref_logical
+            .chunks_exact(2)
+            .filter(|pixel| *pixel == CLEAR_COLOR_RGBA16.to_be_bytes())
+            .count();
+        assert_eq!(
+            unchanged,
+            (TARGET_BYTES - 24) / 2,
+            "only the visible texrect's 12 surviving pixels may differ from clear"
+        );
+        let wgpu_resident = wgpu_backend
+            .color_targets()
+            .expect("resident published")
+            .residents()
+            .iter()
+            .find(|r| r.key().address().get() == CBUF_ADDR)
+            .expect("color buffer resident present")
+            .device_bytes()
+            .device_bytes();
+        assert_eq!(wgpu_resident, &ref_logical[..]);
+        assert_eq!(
+            &wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES],
+            &ref_logical[..]
+        );
+    }
+
+    // Case B: load-bearing packet containing only clipped-away texrects with no clear,
+    // followed by a load-free visible draw proving the clipped packet's TMEM load committed.
+    {
+        let mut ref_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
+        let mut wgpu_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
+        for (i, &b) in texture.iter().enumerate() {
+            ref_rdram[(TEXTURE_ADDRESS as usize + i) ^ 3] = b;
+            wgpu_rdram[TEXTURE_ADDRESS as usize + i] = b;
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend, W, H);
+        let tmem_before = wgpu_backend.physical_tmem().identity();
+
+        let mut packet = load_draw_words.clone();
+        packet.extend(set_scissor_words(0, 0, 64, 16)); // rows 0..4
+        packet.extend(texrect_1x([1, 4, 9, 7])); // below scissor
+        packet.extend(texrect_1x([16, 0, 19, 3])); // right of target
+        packet.extend(texrect_1x([0, 8, 8, 10])); // below target
+
+        run_ref_packet(
+            &mut ref_backend,
+            &mut ref_rdram,
+            &packet,
+            "load-bearing-clipped-only",
+        );
+        let (reads, color_bytes, ranges) = run_wgpu_packet(
+            &mut wgpu_backend,
+            &mut session,
+            &mut wgpu_rdram,
+            packet,
+            "load-bearing-clipped-only",
+        );
+        assert!(reads > 0, "load-bearing packet must declare TMEM guest reads");
+        assert_eq!(color_bytes, 0, "clipped-only packet must declare zero color writes");
+        assert!(ranges.is_empty(), "clipped-only packet must stage zero color writes");
+        assert_ne!(
+            wgpu_backend.physical_tmem().identity(),
+            tmem_before,
+            "clipped-only load-bearing packet must still advance physical TMEM state"
+        );
+
+        let ref_logical: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+            .collect();
+        assert!(
+            ref_logical.iter().all(|&b| b == 0xA5),
+            "reference must leave the un-cleared color buffer untouched"
+        );
+        assert_eq!(
+            &wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES],
+            &ref_logical[..],
+            "wgpu guest RDRAM must stay byte-identical to reference"
+        );
+        let has_resident = wgpu_backend
+            .color_targets()
+            .is_some_and(|reg| reg.residents().iter().any(|r| r.key().address().get() == CBUF_ADDR));
+        assert!(
+            !has_resident,
+            "no color resident should be published when every texrect clipped away and no clear ran"
+        );
+
+        // Follow-up load-free packet sampling tile 0 proves the committed TMEM holds
+        // the exact texels loaded by the clipped-only packet above.
+        let mut followup_setup = Rdp::new(W, H).combine((0x88_7f10, 0x88fc_f279));
+        followup_setup.other_mode_high = (6 << 9) | 0xf0;
+        // Reset the scissor before clearing so the clear covers the full target
+        // (zero seed reads and zero TMEM loads).
+        let mut followup = set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16).to_vec();
+        followup.extend(followup_setup.clear_words());
+        followup.extend(followup_setup.draw_words());
+        followup.extend(texrect_1x([2, 1, 6, 3])); // 4x2 visible texrect sampling tile 0
+
+        run_ref_packet(
+            &mut ref_backend,
+            &mut ref_rdram,
+            &followup,
+            "load-bearing-clipped-only-tmem-followup",
+        );
+        let (followup_reads, followup_color_bytes, followup_ranges) = run_wgpu_packet(
+            &mut wgpu_backend,
+            &mut session,
+            &mut wgpu_rdram,
+            followup,
+            "load-bearing-clipped-only-tmem-followup",
+        );
+        assert_eq!(
+            followup_reads, 0,
+            "follow-up packet must be load-free so it proves committed TMEM came from packet 1"
+        );
+        assert_eq!(followup_color_bytes, TARGET_BYTES as u64 + 16);
+        assert_eq!(
+            followup_ranges,
+            vec![
+                (CBUF_ADDR, TARGET_BYTES as u32),
+                (CBUF_ADDR + 36, 8),
+                (CBUF_ADDR + 68, 8),
+            ]
+        );
+        let followup_ref: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+            .collect();
+        let unchanged = followup_ref
+            .chunks_exact(2)
+            .filter(|pixel| *pixel == CLEAR_COLOR_RGBA16.to_be_bytes())
+            .count();
+        assert_eq!(
+            unchanged,
+            (TARGET_BYTES - 16) / 2,
+            "follow-up visible draw must paint all 8 texels from packet 1's committed TMEM"
+        );
+        let followup_resident = wgpu_backend
+            .color_targets()
+            .expect("follow-up clear+draw published color resident")
+            .residents()
+            .iter()
+            .find(|r| r.key().address().get() == CBUF_ADDR)
+            .expect("color buffer resident present")
+            .device_bytes()
+            .device_bytes();
+        assert_eq!(followup_resident, &followup_ref[..]);
+        assert_eq!(
+            &wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES],
+            &followup_ref[..]
+        );
     }
 }
 

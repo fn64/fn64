@@ -1049,12 +1049,12 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 //
                 // Same contract as the `TEXTURE_RECTANGLE` arm below and
                 // `push_fill_rectangle` above: the slice is the DECODER's,
-                // read back out of the resource plan by
-                // `bind_texture_rectangle` (which is keyed on the command
-                // index and is kind-agnostic), never re-derived from the
-                // triangle's geometry here. A second independent derivation
-                // is exactly the drift `ExactRawDpcPlanWriter::finish`'s
-                // access-for-access check exists to catch.
+                // read back out of the resource plan by `bind_raw_triangle`
+                // (which stays strict against recorded zero-count spans),
+                // never re-derived from the triangle's geometry here. A second
+                // independent derivation is exactly the drift
+                // `ExactRawDpcPlanWriter::finish`'s access-for-access check
+                // exists to catch.
                 //
                 // An empty slice means this triangle declared no destination
                 // write -- outside `plan_raw_triangle`'s executable subset,
@@ -1063,7 +1063,7 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 // span: "declared nothing" and "declared zero accesses" must
                 // not be the same value.
                 let triangle_accesses = resource_plan
-                    .bind_texture_rectangle(command_index)
+                    .bind_raw_triangle(command_index)
                     .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
                 // Read off the writer's own access list BEFORE this
                 // command's accesses are appended: `first_access_index` is
@@ -1101,7 +1101,7 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     continue;
                 };
                 let texrect_accesses = match resource_plan
-                    .bind_texrect_footprint(command_index)
+                    .bind_span_footprint(command_index)
                     .map_err(PushDecodedRawDpcError::FillAccessSpan)?
                 {
                     Some(crate::PrimitiveClip::Visible(accesses)) => Some(accesses),
@@ -1151,7 +1151,7 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 // `push_fill_rectangle`'s caller does: `first_access_index`
                 // is where they are about to land, and `access_count` is
                 // how many the decoder's slice carries. Both are taken from
-                // the one slice `bind_texture_rectangle` returned -- never
+                // the one footprint `bind_span_footprint` returned -- never
                 // re-derived from the rectangle's geometry, which would be
                 // the second independent derivation `finish`'s
                 // access-for-access check exists to catch.
