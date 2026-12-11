@@ -4,9 +4,19 @@
 //! any session boots; a standalone single-title build never shows it (the host
 //! resolves `fn64_app::LaunchPlan` and launches directly). The view is 100%
 //! gamepad-navigable through the same [`GamepadNavEvent`] stream the settings
-//! overlay uses: stick/D-pad moves the focus with wraparound, East activates
-//! the focused title, B quits. Mouse clicks launch a focused row and the Quit
-//! button exits, so a desktop player is never forced onto a controller.
+//! overlay uses: stick/D-pad moves the focus with wraparound, A (South,
+//! `Activate`) launches the focused title, and B (East, `Back`) quits -- the
+//! physical mapping lives in `fn64-shell`'s `gamepad.rs`
+//! (`Button::South -> Activate`, `Button::East -> Back`). Mouse clicks launch
+//! the clicked row and the Quit button exits, so a desktop player is never
+//! forced onto a controller.
+//!
+//! Exactly one terminal action resolves per frame: the activating input
+//! captures its target the moment it arrives, and a later input in the same
+//! frame overwrites it, so a host can never receive a contradictory or
+//! duplicated launch/quit pair. The bounded window keeps the focused row
+//! inside a sliding visible slice, so gamepad focus can never move past the
+//! end of the screen.
 //!
 //! Like every `fn64-ui` surface it is host-neutral: the host hands an
 //! immutable [`LibrarySnapshot`] in each frame and receives typed
@@ -61,6 +71,32 @@ pub struct LibraryFrame {
     pub needs_immediate_repaint: bool,
 }
 
+/// The one terminal action a frame may resolve. Captured the moment the
+/// activating input arrives -- never re-derived from `selected` at drain time
+/// -- so a later input in the same frame cannot retarget or duplicate it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    Launch { index: usize },
+    Quit,
+}
+
+/// Rows the bounded window shows at once. The focused row is always kept
+/// inside the visible slice, so gamepad focus can never move past the end of
+/// the screen.
+const VISIBLE_ROWS: usize = 8;
+
+/// First visible row of the sliding slice: keeps `selected` inside
+/// `[start, start + VISIBLE_ROWS)` and the slice inside the registry.
+fn visible_start(selected: usize, count: usize) -> usize {
+    if count <= VISIBLE_ROWS {
+        0
+    } else {
+        selected
+            .saturating_sub(VISIBLE_ROWS - 1)
+            .min(count - VISIBLE_ROWS)
+    }
+}
+
 /// Host-neutral state machine for the Multi-Title Library window.
 pub struct Library {
     ctx: egui::Context,
@@ -73,8 +109,8 @@ pub struct Library {
     /// Row count from the most recent frame; wraparound nav needs it between
     /// frames, where no snapshot is in hand.
     entry_count: usize,
-    wants_launch: bool,
-    wants_quit: bool,
+    /// The one pending terminal action, if the most recent input set one.
+    pending: Option<PendingAction>,
 }
 
 impl Default for Library {
@@ -95,8 +131,7 @@ impl Library {
             events: Vec::new(),
             selected: 0,
             entry_count: 0,
-            wants_launch: false,
-            wants_quit: false,
+            pending: None,
         }
     }
 
@@ -137,11 +172,15 @@ impl Library {
                 true
             }
             GamepadNavEvent::Activate if self.entry_count > 0 => {
-                self.wants_launch = true;
+                // Capture the target now: a later input before the frame
+                // resolves must not retarget this launch.
+                self.pending = Some(PendingAction::Launch {
+                    index: self.selected,
+                });
                 true
             }
             GamepadNavEvent::Back => {
-                self.wants_quit = true;
+                self.pending = Some(PendingAction::Quit);
                 true
             }
             _ => false,
@@ -212,7 +251,23 @@ impl Library {
                             .color(MUTED),
                         );
                     }
-                    for (index, entry) in snapshot.entries.iter().enumerate() {
+                    // Sliding visible slice around the focus: the bounded
+                    // window can never let gamepad focus move past the end of
+                    // the screen.
+                    let start = visible_start(self.selected, snapshot.entries.len());
+                    let end = (start + VISIBLE_ROWS).min(snapshot.entries.len());
+                    if start > 0 {
+                        ui.label(
+                            RichText::new(format!("… {start} above")).color(MUTED).small(),
+                        );
+                    }
+                    for (index, entry) in snapshot
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .take(end)
+                        .skip(start)
+                    {
                         let focused = index == self.selected;
                         // The same selectable-row idiom the overlay's tab bar
                         // uses: the widget owns highlight and click response.
@@ -224,13 +279,22 @@ impl Library {
                         }
                         if clicked {
                             self.selected = index;
-                            commands.push(LibraryCommand::Launch { index });
+                            // The click is newer input than any pending
+                            // gamepad intent: it overwrites the one slot.
+                            self.pending = Some(PendingAction::Launch { index });
                         }
+                    }
+                    if end < snapshot.entries.len() {
+                        ui.label(
+                            RichText::new(format!("… {} below", snapshot.entries.len() - end))
+                                .color(MUTED)
+                                .small(),
+                        );
                     }
 
                     ui.add_space(8.0);
                     if ui.button("Quit").clicked() {
-                        commands.push(LibraryCommand::Quit);
+                        self.pending = Some(PendingAction::Quit);
                     }
 
                     if let Some(status) = snapshot.status {
@@ -243,15 +307,24 @@ impl Library {
                 });
         });
 
-        // Gamepad intents resolve here, never mid-frame: a click and an East
-        // press in the same frame would otherwise race on `selected`.
-        if std::mem::take(&mut self.wants_launch) && !snapshot.entries.is_empty() {
-            commands.push(LibraryCommand::Launch {
-                index: self.selected,
-            });
-        }
-        if std::mem::take(&mut self.wants_quit) {
-            commands.push(LibraryCommand::Quit);
+        // Exactly one terminal action resolves per frame. The captured index
+        // is resolved against THIS frame's registry: a host that shrinks the
+        // registry under a pending launch has a host bug, and it traps loudly
+        // instead of silently retargeting or dropping the launch.
+        if let Some(action) = self.pending.take() {
+            match action {
+                PendingAction::Launch { index } => {
+                    assert!(
+                        index < snapshot.entries.len(),
+                        "fn64-ui: Library resolved a pending launch for index {index} \
+                         against a registry of {} entries -- the host shrank the \
+                         registry under a pending launch",
+                        snapshot.entries.len()
+                    );
+                    commands.push(LibraryCommand::Launch { index });
+                }
+                PendingAction::Quit => commands.push(LibraryCommand::Quit),
+            }
         }
 
         let needs_immediate_repaint = full_output.viewport_output[&egui::ViewportId::ROOT]
@@ -467,7 +540,7 @@ mod tests {
         assert_eq!(
             frame.commands,
             vec![LibraryCommand::Launch { index: 1 }],
-            "East launches the focused row"
+            "Activate (A/South) launches the focused row"
         );
 
         // The intent drains: an idle frame emits nothing.
@@ -571,5 +644,157 @@ mod tests {
             copy.select(2);
         }));
         assert!(bad.is_err(), "select past the registry must trap");
+    }
+
+    #[test]
+    fn library_activate_captures_the_focused_index_before_later_nav() {
+        let names = ["Title A", "Title B", "Title C"];
+        let rows = entries(&names);
+        let mut library = Library::new();
+        let snap = snapshot(&rows);
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+
+        // Activate on row 0, then move focus before the frame resolves: the
+        // launch keeps the index captured at Activate, never the moved focus.
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Activate));
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Down));
+        assert_eq!(library.selected(), 1);
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        assert_eq!(
+            frame.commands,
+            vec![LibraryCommand::Launch { index: 0 }],
+            "the launch target is captured at activation, not re-derived at drain"
+        );
+    }
+
+    #[test]
+    fn library_resolves_one_terminal_action_per_frame_last_input_wins() {
+        let names = ["Title A", "Title B"];
+        let rows = entries(&names);
+        let snap = snapshot(&rows);
+
+        // Activate then Back in the same frame: the single resolved action is
+        // the later input (Quit), never a contradictory launch+quit pair.
+        let mut library = Library::new();
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Activate));
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Back));
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        assert_eq!(frame.commands, vec![LibraryCommand::Quit]);
+
+        // The reverse order resolves the later Activate instead.
+        let mut library = Library::new();
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Back));
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Activate));
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        assert_eq!(frame.commands, vec![LibraryCommand::Launch { index: 0 }]);
+
+        // A pending gamepad launch plus a same-frame row click resolves the
+        // newer click once, never two launches.
+        let mut library = Library::new();
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Activate));
+        let row_pos = label_center(&frame.full_output, "Title B").expect("Title B row");
+        for event in click(row_pos) {
+            library.push_event(event);
+        }
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        assert_eq!(
+            frame.commands,
+            vec![LibraryCommand::Launch { index: 1 }],
+            "the newer click overwrites the pending launch exactly once"
+        );
+    }
+
+    #[test]
+    fn library_pending_launch_against_a_shrunk_registry_traps() {
+        let names = ["Title A", "Title B", "Title C"];
+        let rows = entries(&names);
+        let mut library = Library::new();
+        let snap = snapshot(&rows);
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        library.handle_gamepad_nav(GamepadNavEvent::Down);
+        library.handle_gamepad_nav(GamepadNavEvent::Down);
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Activate));
+
+        // The host shrinks the registry under the pending launch: resolving it
+        // must trap loudly, never silently retarget or drop the launch.
+        let smaller = entries(&names[..2]);
+        let shrunk = snapshot(&smaller);
+        let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut copy = &mut library;
+            let mut frame = copy.run_frame((800, 600), 1.0, &shrunk);
+            frame.full_output.textures_delta.clear();
+        }));
+        assert!(
+            trapped.is_err(),
+            "a pending launch over a shrunk registry must trap"
+        );
+    }
+
+    #[test]
+    fn library_overflow_keeps_the_focused_row_visible() {
+        let names = [
+            "Title 0", "Title 1", "Title 2", "Title 3", "Title 4", "Title 5", "Title 6",
+            "Title 7", "Title 8", "Title 9",
+        ];
+        let rows = entries(&names);
+        let mut library = Library::new();
+        let snap = snapshot(&rows);
+
+        // Pure slice math: the focus always stays inside the visible window.
+        assert_eq!(visible_start(0, 10), 0);
+        assert_eq!(visible_start(9, 10), 2);
+        assert_eq!(visible_start(5, 10), 0);
+        assert_eq!(visible_start(0, 8), 0);
+
+        // At the top of a 10-row registry only the first 8 rows render, with
+        // an explicit overflow indicator; the focused row is always one of
+        // them. (Two frames, the crate's warm-up idiom: the first egui frame
+        // has not tessellated glyph shapes yet.)
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        assert!(
+            label_center(&frame.full_output, "Title 0").is_some(),
+            "the focused row renders"
+        );
+        assert!(
+            label_center(&frame.full_output, "Title 9").is_none(),
+            "rows outside the visible slice do not render"
+        );
+        assert!(
+            label_center(&frame.full_output, "2 below").is_some(),
+            "the overflow indicator names the hidden rows"
+        );
+
+        // Walk focus to the last row: the slice slides, the focus never does.
+        for _ in 0..9 {
+            assert!(library.handle_gamepad_nav(GamepadNavEvent::Down));
+        }
+        assert_eq!(library.selected(), 9);
+        let mut frame = library.run_frame((800, 600), 1.0, &snap);
+        frame.full_output.textures_delta.clear();
+        assert!(
+            label_center(&frame.full_output, "Title 9").is_some(),
+            "the focused row stays visible after the slice slides"
+        );
+        assert!(
+            label_center(&frame.full_output, "2 above").is_some(),
+            "the upper overflow indicator appears"
+        );
     }
 }

@@ -348,19 +348,32 @@ single-title build launches directly; an N-title build opens the Library UI
 first), and the `AppFlow` state machine whose transitions (`Boot`,
 `TeardownAndShowLibrary`, `ShowLibrary`, `Exit`) hosts translate into their
 session lifecycle. `fn64-ui` renders the gamepad-navigable library (`Library`
-view: stick/D-pad focus with wraparound, East launches, B quits) over the same
-one-way snapshot/command boundary as the settings overlay; `fn64-shell` maps
-its compiled-in `TitleManifest` onto the registry
+view: stick/D-pad focus with wraparound inside a sliding visible slice, A
+(South, `Activate`) launches, B (East, `Back`) quits -- the physical mapping
+lives in `fn64-shell`'s `gamepad.rs`; exactly one terminal action resolves per
+frame) over the same one-way snapshot/command boundary as the settings
+overlay; `fn64-shell` maps its compiled-in `TitleManifest` onto the registry
 (`crates/fn64-shell/src/library.rs`) and traps loudly on a `LaunchPlan::Library`
 registry until the desktop library window lands with the `fn64-pack`
 multi-title lane (Stage 8c). The in-process Title A -> Library -> Title B
 switch is proven by a shell test that drives the real `fn64-ui` view, the real
-`fn64-app` flow, and the real `fn64-emu` session machinery (including the
-`fn64_abi::teardown_and_reset_session` terminal teardown) with gamepad-only
-navigation, measuring the OS thread census back to baseline on macOS/Linux;
-the guest-level zero-leak teardown itself remains the `fn64-abi`
-`session_teardown` suite's proof. Current nonclaim: the library window for
-N-title desktop builds is not wired yet (Stage 8c).
+`fn64-app` flow, and the real `fn64-emu` session machinery with gamepad-only
+navigation: each booted session consumes its registry entry's plugin handle,
+echoes the title identity back through the joined exit report, makes an
+observable host-state mutation before the `fn64_abi::teardown_and_reset_session`
+terminal teardown, and proves the full `fn64-abi` host-evidence snapshot
+resets to pristine; both return paths (the in-game `open_library` trigger and
+a guest-shaped self-exit) are exercised, and the OS thread census is measured
+back to baseline on macOS/Linux. Current nonclaims: the sessions are
+guest-free (a content-free workspace links no ROM), so this proves the shell
+orchestration layer -- title identity, session lifecycle, observable
+host-state reset, thread census -- not a guest boot; the guest-level
+zero-leak teardown and second-boot digest identity remain the `fn64-abi`
+`session_teardown` suite's proof (Stage 8a); the production window-loop
+switching lifecycle (the `LiveAbiTeardown` variant that resets instead of
+sealing the process) and the library window for N-title desktop builds land
+with card #439 -- the shell's current production exit path seals the process
+via `prepare_process_exit`, which is correct for single-title builds.
 
 ### Render integration design
 

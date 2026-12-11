@@ -82,7 +82,7 @@ impl<H> TitleRegistry<H> {
             );
             assert!(
                 !entry.title.name.is_empty(),
-                "fn64-app: TitleRegistry entry {:?} has an empty title id",
+                "fn64-app: TitleRegistry entry {:?} has an empty title name",
                 entry.title.id
             );
             assert!(
