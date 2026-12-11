@@ -1495,7 +1495,80 @@ window and supplies no evidence of the bytes present at the CPU transfer.
 The cold gate reported nine Expansion Pak RDRAM destinations for F-Zero X
 (`CFZE`) and one for Donkey Kong 64 (`NDOE`, `0x805fb300`). Sin & Punishment
 (`NGUE`) reported one RSP IMEM destination at `0x84001064`. All three retained
-their unsupported verdicts.
+their unsupported verdicts at that revision.
+
+Subsequent CFG classification separated architecturally unconditional
+non-linking MIPS-III branches (`beq`/`beql` with `rs == rt`, and
+`blez`/`blezl`/`bgez`/`bgezl` with `$zero`) into
+`ControlOp::UnconditionalBranch` / `BlockTerminator::UnconditionalBranch`, so
+CFG descent executes the delay slot and follows only the branch target without
+enqueuing the unreachable word after the delay slot (linking variants
+`bgezal`/`bgezall` retain their return continuation). At the same time,
+`transfer_target_is_plausible_code` now skips `sig_scan::admissible_entry_word`'s
+KSEG0/KSEG1 pointer-shape heuristic for PC-relative branch targets from proven
+code (keeping the reserved-opcode and control-in-delay-slot checks), because
+valid `lb` (`0x20`) and `sb` (`0x28`) instructions with base `$zero`/`$at`/
+`$v0`/`$v1` (e.g., `sb $a2, -0x3430($at)` = `0xa026cbd0` at `NDYE`
+`0x80102318`) share the `0x8000_0000..0x807f_ffff` /
+`0xa000_0000..0xa07f_ffff` bit range and had previously only been reached via
+the bogus fallthrough edge after `b`. On `NGUE`, `0x84001064` was reached only
+by falling through `beq $zero, $zero, 0x80056e40` at `0x80056e74` into
+alignment padding (`0x80056e7c`) and the embedded 0xd0-byte RSP boot microcode
+at `0x80056e80..0x80056f50` (identified from ROM bytes alone via three
+`OSTask.t.ucode_boot`/`ucode_boot_size` stores at `0x8004da08`, `0x8004ecd0`,
+and `0x80052428` plus its RSP COP0 IMEM DMA header starting with
+`j 0x84001064`, per libultra `rcp.h`). Closing that fallthrough yields zero
+unsupported destinations on `NGUE` (1 bank, 2,628 blocks, 16,279 words, 37.59s
+`--release gate-rom-recompile` pass).
+Replacing `gate-rom-recompile`'s linear `if`-chain driver dispatcher with a
+sorted `SHARDS_N` binary-search table and compiling independent shard `.rlib`
+units with bounded parallelism also cleared the three previously timed-out
+titles in `--release`: `NYWE` (1 bank, 5,720 blocks, 0 unsupported, 38.48s),
+`NDYE` (1 bank, 19,932 blocks, 0 unsupported, 74.02s), and `NK4E` (12 banks,
+29,492 blocks, 0 unsupported, 104.81s).
+
+A before/after `diagnose-cold-unsupported` differential across all 32 locally
+available tracker ROMs (base `10d32cf3` vs. final) showed:
+- Zero strategy or bank-count changes and zero unsupported regressions across
+  all 32 ROMs (`NGUE` dropped `1 -> 0` unsupported).
+- `dynamic_mips` stayed `<=` baseline on all 32 ROMs, improving on `NDYE`
+  (`70 -> 69`), `NGUE` (`27 -> 26`), and `NGME` (`44 -> 43`).
+- Total destination counts dropped where previously-enqueued unreachable
+  fallthrough edges past `b` were removed — largest drops on `NTME`
+  (`741 -> 412`), `NZSE` (`1,542 -> 1,188`), `NK4E` (`2,888 -> 2,513`), `CFZE`
+  (`5,994 -> 5,490`), `NDYE` (`20,537 -> 20,052`), and `NWRE`
+  (`3,657 -> 3,459`).
+- On `NDOE` (`exact_aot` `641 -> 517`, `block_aot` `145 -> 260`, `dynamic_mips`
+  `0 -> 0`) and `NB7E` (`exact_aot` `207 -> 195`, `block_aot` `150 -> 161`,
+  `dynamic_mips` `1 -> 1`), omitting unreachable post-`b` words exposed real
+  internal/trailing dead-code gaps to `owner_proof` — e.g., `NDOE` owner
+  `0x800004f4` (`0x80000590: b 0x80000590` infinite loop followed by
+  unreachable `0x80000598: lw $ra, 0x14($sp)`) and `0x800005a8`
+  (`0x8000094c: b 0x8000094c` followed by 11 zero/epilogue words at
+  `0x80000954..0x8000097c`), and `NB7E` owner `0x80001a40` (`0x80001ae4:
+  b 0x80001af4` skipping unreachable `0x80001aec..0x80001af0`). Those functions
+  still compile 100% as `block_aot`.
+- All 25 passing tracker titles passed `--release gate-rom-recompile` with 0
+  unsupported destinations (20 unchanged in Pass 3 after the full 25-title Pass
+  2 sweep, plus `NGUE`/`NYWE`/`NDYE`/`NK4E`/`NNSE` re-run on the final Pass 3
+  binary), and `probe_host_bindings_per_symbol` remained byte-identical
+  (`19,134` bytes) across all 10 live-VI titles.
+
+`NDOE` (`0x805fb300`, 8.30s, 1 unsupported) was traced to a genuine runtime
+gzip decompression of ROM `[0x113f0, 0xcbe70)` into a `0x149160`-byte Expansion
+Pak code segment, and `NOBE` (1.99s) retains `NoUniqueAdmittedTable {
+admitted: 2 }` on its 19-record 10-word `0x28`-stride table at ROM `0x387c0`
+(split into 4+13 fragments by two `<0x1000`-byte records, with distinct-start
+overlapping overlay slots, plus 10 unmapped direct calls in `[0x8017255c,
+0x80185090]`).
+
+Nonclaims for the `UnconditionalBranch` classification: architecturally
+never-taken branches (`bne`/`bnel` with `rs == rt`, `bgtz`/`bgtzl`/`bltz`/
+`bltzl` with `$zero`) remain classified as conditional branches and are not
+folded out. Adding the `BlockTerminator::UnconditionalBranch` serde variant
+changes serialized `ProgramSnapshot` and `PACK_COVERAGE_DIGEST_SCHEMA_V3`
+digests for ROMs containing unconditional branches without bumping the schema
+version; pre-change sealed workspaces are not digest-compatible.
 
 The first such binding is now implemented for exact direct transfers. Its
 move-only capability binds normalized-ROM, dense-manifest, topology, backed

@@ -1055,6 +1055,7 @@ fn authority_delay_slots(
         .filter_map(|block| {
             let (delay_slot, control_pc) = match &block.terminator {
                 crate::cfg::BlockTerminator::Tail { .. }
+                | crate::cfg::BlockTerminator::UnconditionalBranch { .. }
                 | crate::cfg::BlockTerminator::Call { .. }
                 | crate::cfg::BlockTerminator::Branch { .. }
                 | crate::cfg::BlockTerminator::BranchLikely { .. }

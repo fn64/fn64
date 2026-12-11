@@ -107,7 +107,9 @@ fn run_impl(path: &str) -> Result<(), String> {
                 ControlOp::J { target } | ControlOp::Jal { target } => {
                     Some(region_target(pc, target))
                 }
-                ControlOp::Branch { target, .. } | ControlOp::BranchLikely { target, .. } => Some(
+                ControlOp::UnconditionalBranch { target }
+                | ControlOp::Branch { target, .. }
+                | ControlOp::BranchLikely { target, .. } => Some(
                     pc.wrapping_add(4)
                         .wrapping_add(((target as i32) << 2) as u32),
                 ),

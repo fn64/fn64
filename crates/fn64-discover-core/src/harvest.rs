@@ -702,7 +702,9 @@ fn direct_control_targets(words: &[u32], va_start: u32) -> BTreeSet<u32> {
         let pc = va_start.wrapping_add((index as u32).wrapping_mul(4));
         let target = match classify_control(word) {
             ControlOp::J { target } | ControlOp::Jal { target } => Some(region_target(pc, target)),
-            ControlOp::Branch { target, .. } | ControlOp::BranchLikely { target, .. } => Some(
+            ControlOp::UnconditionalBranch { target }
+            | ControlOp::Branch { target, .. }
+            | ControlOp::BranchLikely { target, .. } => Some(
                 pc.wrapping_add(4)
                     .wrapping_add((target as i32).wrapping_mul(4) as u32),
             ),

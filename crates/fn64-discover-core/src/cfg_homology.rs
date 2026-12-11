@@ -154,6 +154,7 @@ enum EdgeKind {
     IndirectJumpTarget = 9,
     IndirectCallTarget = 10,
     IndirectCallContinuation = 11,
+    UnconditionalBranch = 12,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -389,7 +390,9 @@ fn validate_limits(limits: HomologyLimits) -> Result<(), HomologyError> {
 
 fn declared_edge_count(terminator: &BlockTerminator) -> Option<usize> {
     match terminator {
-        BlockTerminator::Fallthrough { .. } | BlockTerminator::Tail { .. } => Some(1),
+        BlockTerminator::Fallthrough { .. }
+        | BlockTerminator::Tail { .. }
+        | BlockTerminator::UnconditionalBranch { .. } => Some(1),
         BlockTerminator::Call { .. }
         | BlockTerminator::Branch { .. }
         | BlockTerminator::BranchLikely { .. } => Some(2),
@@ -436,6 +439,13 @@ fn describe_block(
             BlockTerminator::Tail { target } => {
                 (2, true, false, 0, vec![edge(EdgeKind::Tail, *target)])
             }
+            BlockTerminator::UnconditionalBranch { target } => (
+                16,
+                true,
+                false,
+                0,
+                vec![edge(EdgeKind::UnconditionalBranch, *target)],
+            ),
             BlockTerminator::Call { target, next } => (
                 3,
                 true,

@@ -202,6 +202,7 @@ struct AuthorityBlockReachability {
 fn authority_delay_slot_va(block: &BasicBlock) -> Option<u32> {
     match block.terminator {
         BlockTerminator::Tail { .. }
+        | BlockTerminator::UnconditionalBranch { .. }
         | BlockTerminator::Call { .. }
         | BlockTerminator::Branch { .. }
         | BlockTerminator::BranchLikely { .. }

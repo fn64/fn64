@@ -829,6 +829,7 @@ fn validate_block(
     let needs_delay = matches!(
         block.terminator,
         BlockTerminator::Tail { .. }
+            | BlockTerminator::UnconditionalBranch { .. }
             | BlockTerminator::Call { .. }
             | BlockTerminator::Branch { .. }
             | BlockTerminator::BranchLikely { .. }
@@ -870,6 +871,7 @@ fn validate_block(
             !(*target >= owner.root_va && *target < owner.extent_end)
                 || internal_target_is_block(*target)
         }
+        BlockTerminator::UnconditionalBranch { target } => internal_target_is_block(*target),
         BlockTerminator::Call { next, .. } => {
             *next == block.end_va && internal_target_is_block(*next)
         }
@@ -1006,6 +1008,9 @@ fn validate_incoming(
                 edges.push((*next, IncomingEdgeKind::Fallthrough));
             }
             BlockTerminator::Tail { target } => edges.push((*target, IncomingEdgeKind::Tail)),
+            BlockTerminator::UnconditionalBranch { target } => {
+                edges.push((*target, IncomingEdgeKind::Branch));
+            }
             BlockTerminator::Call { target, next } => {
                 edges.push((*target, IncomingEdgeKind::DirectCall));
                 edges.push((*next, IncomingEdgeKind::Fallthrough));

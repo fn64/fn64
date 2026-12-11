@@ -340,6 +340,7 @@ fn reachable_blocks(
                     stack.push(*target);
                 }
             }
+            BlockTerminator::UnconditionalBranch { target } => stack.push(*target),
             BlockTerminator::Call { next, .. } => stack.push(*next),
             BlockTerminator::Branch {
                 target,
@@ -613,15 +614,15 @@ mod tests {
 
     #[test]
     fn branch_both_arms_stay_with_the_same_owner() {
-        // beq $zero,$zero,+1 ; nop (delay, always runs) ; jr $ra (fallthrough
-        // not taken path... doesn't matter, structural only) ; nop
-        // branch target: jr $ra ; nop  (at pc+4 + (1<<2) = start+4+4=start+8... let's just
-        // point both fallthrough and target at jr $ra blocks and confirm one owner)
-        let beq = 0x1000_0001u32; // beq $0,$0, +1 word
-        let bytes = asm(&[beq, NOP, JR_RA, NOP]);
+        // beq $t0,$zero,+3 ; nop ; jr $ra ; nop (fallthrough at +8) ;
+        // jr $ra ; nop (taken target at +0x10)
+        let beq = 0x1100_0003u32;
+        let bytes = asm(&[beq, NOP, JR_RA, NOP, JR_RA, NOP]);
         let cfg = build_cfg("boot", &bytes, 0x8000_0000, &[0x8000_0000]);
         let part = partition(&cfg);
         assert_eq!(part.owners.len(), 1);
+        assert!(part.owners[0].block_starts.contains(&0x8000_0008));
+        assert!(part.owners[0].block_starts.contains(&0x8000_0010));
         assert!(part.ambiguous.is_empty());
     }
 

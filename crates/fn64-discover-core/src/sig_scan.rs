@@ -241,23 +241,36 @@ pub fn plausible_function_boundary(raw_words: &[u32], offset: usize) -> bool {
 /// including `game_tick` and `play_music`), and rejecting it cost seven
 /// exact matches with no wrong-split prevented.
 ///
-/// `pub(crate)`: also consulted by `cfg`'s recursive descent, which needs the
-/// same word-local rule to keep `j`/branch targets out of data islands
-/// (Donald Duck, Rayman 2). Kept here rather than duplicated so the rule has
+/// Whether a big-endian instruction word uses an architecturally reserved
+/// primary opcode on MIPS III / VR4300. Data frequently lands here; compiled
+/// code never does.
+///
+/// `pub(crate)`: shared between [`admissible_entry_word`] and `cfg`'s
+/// PC-relative branch plausibility check so the reserved-opcode table has
 /// exactly one definition.
+pub(crate) fn is_reserved_vr4300_opcode(word: u32) -> bool {
+    matches!(
+        word >> 26,
+        0x13 | 0x1c | 0x1d | 0x1e | 0x1f | 0x3c | 0x3d | 0x3e
+    )
+}
+
+/// `pub(crate)`: also consulted by `cfg`'s recursive descent for direct `j`
+/// jumps into data islands (Donald Duck, Rayman 2). PC-relative branches from
+/// proven code consult [`is_reserved_vr4300_opcode`] instead, because `lb`
+/// (`0x20`) and `sb` (`0x28`) with base `$zero`/`$at`/`$v0`/`$v1` share the
+/// KSEG0/KSEG1 RDRAM pointer bit range. Kept here rather than duplicated so
+/// the rule has exactly one definition.
 pub(crate) fn admissible_entry_word(word: u32) -> bool {
     // A code pointer stored in data, not an instruction. Restricted to the
-    // cached/uncached RDRAM windows so genuine instructions that merely
-    // begin with those nibbles (they do not, at these opcode positions) can
-    // never be caught: opcodes 0x20 and 0x28 are `lb`/`sb`, whose encodings
-    // occupy the same high nibble, so the low-word check keeps this tight.
-    let opcode = word >> 26;
+    // cached/uncached RDRAM windows (`0x8000_0000..0x807f_ffff` and
+    // `0xa000_0000..0xa07f_ffff`); note that `lb`/`sb` (`0x20`/`0x28`) with
+    // base register `$zero`/`$at`/`$v0`/`$v1` share this range, so callers
+    // scanning proven PC-relative branches use `is_reserved_vr4300_opcode`.
     if matches!(word >> 28, 0x8 | 0xa) && (word & 0x0fff_ffff) < 0x0080_0000 {
         return false;
     }
-    // Reserved primary opcodes on MIPS III/VR4300. Data frequently lands
-    // here; compiled code never does.
-    !matches!(opcode, 0x13 | 0x1c | 0x1d | 0x1e | 0x1f | 0x3c | 0x3d | 0x3e)
+    !is_reserved_vr4300_opcode(word)
 }
 
 /// One handler-table target together with the exact bank-word geometry that

@@ -304,6 +304,9 @@ fn proven_branch_targets(cfg: &Cfg) -> BTreeMap<u32, u32> {
     for block in &cfg.blocks {
         let (target, site_pc) = match &block.terminator {
             BlockTerminator::Tail { target } => (*target, block.end_va.wrapping_sub(4)),
+            BlockTerminator::UnconditionalBranch { target } => {
+                (*target, block.end_va.wrapping_sub(4))
+            }
             BlockTerminator::Call { target, .. } => (*target, block.end_va.wrapping_sub(4)),
             BlockTerminator::Branch { target, .. } => (*target, block.end_va.wrapping_sub(4)),
             BlockTerminator::BranchLikely { target, .. } => (*target, block.end_va.wrapping_sub(4)),

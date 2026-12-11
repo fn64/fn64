@@ -313,6 +313,14 @@ fn scan_region(region_bytes: &[u8]) -> RegionScan {
                     regs[rd as usize] = None;
                 }
             }
+            ControlOp::UnconditionalBranch { target } => {
+                scan.branch_sites += 1;
+                let target_off = off.wrapping_add(4).wrapping_add(target.wrapping_shl(2));
+                if (target_off as u64) < len {
+                    scan.branch_targets_in_region += 1;
+                }
+                clear_after_this_word = true;
+            }
             ControlOp::Branch { target, link } | ControlOp::BranchLikely { target, link } => {
                 scan.branch_sites += 1;
                 let target_off = off.wrapping_add(4).wrapping_add(target.wrapping_shl(2));

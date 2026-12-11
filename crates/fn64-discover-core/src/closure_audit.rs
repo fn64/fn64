@@ -410,7 +410,7 @@ mod tests {
     fn synthetic_dynamic_snapshot() -> (NormalizedRom, ProgramSnapshotV1) {
         // BASE branches to a far-jump block; BASE+8 is an open `jr $t0`.
         let far = 0x8090_0000u32;
-        let branch_to_jump = 0x1000_0003;
+        let branch_to_jump = 0x1100_0003; // beq $t0, $zero, +3
         let jr_t0 = 0x0100_0008;
         let jump_far = 0x0800_0000 | (far >> 2) & 0x03ff_ffff;
         let bytes = asm(&[branch_to_jump, 0, jr_t0, 0, jump_far, 0]);

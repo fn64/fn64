@@ -288,7 +288,9 @@ fn transfer_block(
 fn successors(block: &BasicBlock) -> Vec<(u32, bool)> {
     match &block.terminator {
         BlockTerminator::Fallthrough { next } => vec![(*next, false)],
-        BlockTerminator::Tail { target } => vec![(*target, false)],
+        BlockTerminator::Tail { target } | BlockTerminator::UnconditionalBranch { target } => {
+            vec![(*target, false)]
+        }
         BlockTerminator::Call { next, .. } => vec![(*next, false)],
         BlockTerminator::Branch {
             target,

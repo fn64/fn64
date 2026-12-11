@@ -1311,7 +1311,9 @@ pub(super) fn branch_bound(words: &[(u32, u32)], terminator: &BlockTerminator) -
 pub(super) fn block_successors(block: &BasicBlock) -> Vec<u32> {
     match &block.terminator {
         BlockTerminator::Fallthrough { next } => vec![*next],
-        BlockTerminator::Tail { target } => vec![*target],
+        BlockTerminator::Tail { target } | BlockTerminator::UnconditionalBranch { target } => {
+            vec![*target]
+        }
         BlockTerminator::Call { next, .. } => vec![*next],
         BlockTerminator::Branch {
             target,

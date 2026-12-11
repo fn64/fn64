@@ -508,6 +508,11 @@ pub fn concrete_successors(block: &BasicBlock) -> Vec<ConcreteSuccessor> {
         BlockTerminator::Tail { target } => {
             vec![successor(*target, delayed(), ConcreteTransferKind::Tail)]
         }
+        BlockTerminator::UnconditionalBranch { target } => vec![successor(
+            *target,
+            delayed(),
+            ConcreteTransferKind::BranchTaken { link: false },
+        )],
         BlockTerminator::Call { target, next } => vec![
             successor(*target, delayed(), ConcreteTransferKind::Call),
             successor(*next, delayed(), ConcreteTransferKind::CallContinuation),
@@ -597,6 +602,7 @@ pub fn concrete_successors(block: &BasicBlock) -> Vec<ConcreteSuccessor> {
 fn ordinary_prefix_end(block: &BasicBlock) -> u32 {
     match &block.terminator {
         BlockTerminator::Tail { .. }
+        | BlockTerminator::UnconditionalBranch { .. }
         | BlockTerminator::Call { .. }
         | BlockTerminator::Branch { .. }
         | BlockTerminator::BranchLikely { .. }
@@ -1256,20 +1262,30 @@ mod tests {
         // taken blocks are each individually proven reachable code. The branch
         // target therefore classifies block_aot: proven block, no exact owner.
         //
-        //   BASE:   beq $zero,$zero,+3   (taken target = BASE+0x10)
+        //   BASE:   beq $t0,$zero,+3     (taken target = BASE+0x10)
         //   BASE+4: nop                  (delay slot)
         //   BASE+8: jr   $t0             (OPEN indirect -> owner not exact)
         //   BASE+c: nop                  (indirect delay slot)
         //   BASE+10: jr  $ra ; nop       (the branch target block, proven)
-        let beq = 0x1000_0003;
+        let beq = 0x1100_0003;
         let jr_t0 = 0x0100_0008;
         let bytes = asm(&[beq, NOP, jr_t0, NOP, JR_RA, NOP]);
         let rom = rom_with_bank(&bytes);
         let facts = facts_for(bytes.len() as u32, &[BASE]);
         let snapshot = compose(&rom, &facts, &bytes, &[BASE]);
 
-        // Precondition: BASE is NOT a proven exact owner (open indirect), yet
-        // the branch-target block IS proven.
+        // Precondition: BASE+8's open indirect is genuinely reached on the
+        // fallthrough arm and denies BASE a proven exact owner, yet the
+        // branch-target block IS proven.
+        assert_eq!(
+            snapshot.banks[0]
+                .authority_closure
+                .cfg
+                .word_class
+                .get(&(BASE + 8)),
+            Some(&crate::cfg::WordClass::ProvenCode),
+            "fallthrough open indirect at BASE+8 must be reached"
+        );
         let has_proven_owner = snapshot.banks[0]
             .owner_proof
             .assessments
@@ -1598,12 +1614,22 @@ mod tests {
     fn authoritative_non_owner_block_retains_its_concrete_transfer() {
         let far = 0x8090_0000u32;
         let jump_far = 0x0800_0000 | (far >> 2) & 0x03ff_ffff;
-        let branch_to_jump = 0x1000_0003;
+        let branch_to_jump = 0x1100_0003; // beq $t0, $zero, +3
         let jr_t0 = 0x0100_0008;
         let bytes = asm(&[branch_to_jump, NOP, jr_t0, NOP, jump_far, NOP]);
         let rom = rom_with_bank(&bytes);
         let facts = facts_for(bytes.len() as u32, &[BASE]);
         let snapshot = compose(&rom, &facts, &bytes, &[BASE]);
+
+        assert_eq!(
+            snapshot.banks[0]
+                .authority_closure
+                .cfg
+                .word_class
+                .get(&(BASE + 8)),
+            Some(&crate::cfg::WordClass::ProvenCode),
+            "fallthrough open indirect at BASE+8 must be reached"
+        );
 
         assert!(!snapshot.banks[0]
             .owner_proof

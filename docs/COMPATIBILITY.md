@@ -15,15 +15,14 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 |---|---|
 | Tracked titles | **33** |
 | Without shipped external recomp/decomp | **26** |
-| Cold `gate-rom-recompile` pass rate (of tested) | **21/32 (66%)** |
+| Cold `gate-rom-recompile` pass rate (of tested) | **25/32 (78%)** |
 | Live `fn64-render-wgpu` VI/playable | **10** |
 
 ### Cold Discovery Blocker Breakdown
 
 | Blocker Class | Titles |
 |---|---|
-| `Fail (OutsideAllMappings)` | 7 |
-| `Timeout (90s debug)` | 3 |
+| `Fail (OutsideAllMappings)` | 6 |
 | `Fail (NoUniqueAdmittedTable)` | 1 |
 
 ## Flagship Showcase
@@ -42,8 +41,8 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NTEA` | 1080 Snowboarding | Nintendo EAD / `F3DEX` | None | Pass | Blocked | Untested | Early Nintendo EAD libultra host-binding recognizers missing (osPiStartDma, osSetTimer, osSpTaskLoad, osSpTaskYielded) |
 | `NWRE` | Wave Race 64 | Nintendo EAD / `Fast3D` | Decomp WIP (lloyd/waverace64 (early decomp)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings: 9 unmapped ordinary RDRAM targets (0x801dd85c..0x801eb180) after resident-topology fix |
 | `CFZE` | F-Zero X | Nintendo EAD / `F3DEX2` | Decomp WIP (blazpl/fzerox (decomp WIP)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8040xxxx (Expansion Pak / 64DD high-RAM region) |
-| `NGUE` | Sin and Punishment | Treasure / `F3DEX2` | None | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x84001064 (KSEG0-aliased RSP IMEM) |
-| `NDYE` | Diddy Kong Racing | Rare / `F3DEX` | Decomp WIP (DavidSM64/Diddy-Kong-Racing (high-progress decomp)) | Timeout (90s debug) | Untested | Untested | Exceeded 90s debug-profile gate-rom-recompile timeout (needs --release rerun) |
+| `NGUE` | Sin and Punishment | Treasure / `F3DEX2` | None | Pass | Untested | Untested | Passes cold --release gate-rom-recompile (1 bank, 2,628 blocks, 16,279 words, 0 unsupported, 37.59s) after classifying architecturally unconditional non-linking MIPS branches (beq $r,$r etc.) so CFG descent does not fall through into the embedded RSP boot microcode at 0x80056e80 (first word j 0x84001064). Major cult classic with no public recomp. |
+| `NDYE` | Diddy Kong Racing | Rare / `F3DEX` | Decomp WIP (DavidSM64/Diddy-Kong-Racing (high-progress decomp)) | Pass | Untested | Untested | Passes cold --release gate-rom-recompile (1 bank, 19,932 blocks, 121,486 words, 0 unsupported, 74.02s) after binary-search driver dispatch and bounded parallel shard compilation removed the generated-runner rustc compile cliff. High demand, no full PC recomp. |
 
 ## Priority 1 — High-Demand Underserved Titles
 
@@ -56,9 +55,9 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NK2E` | Snowboard Kids 2 | Racdym / Atlus / `F3DEX2` | None | Pass | Logos | Live VI | 16/16 cold host bindings; 180 live 640x237 VI frames (118 non-black, 17 unique, 141 gfx, 137 audio) rendering the ATLUS logo on fn64-render-wgpu. |
 | `NBME` | Bomberman 64 | Hudson / `F3DEX` | Decomp WIP (early decomp) | Pass | Blocked | Blocked | 0 gfx tasks through 300 VI fields (early boot wait loop uninvestigated) |
 | `NBCE` | Blast Corps | Rare / `Fast3D` | Decomp WIP (early decomp) | Pass | Blocked | Untested | Early Rare libultra host-binding recognizers missing (2/15 bound; __osRunningThread not located) |
-| `NOBE` | Ogre Battle 64: Person of Lordly Caliber | Quest / `F3DEX2` | None | Fail (NoUniqueAdmittedTable) | Blocked | Untested | NoUniqueAdmittedTable { admitted: 2 } (needs overlay table tie-breaker) |
-| `NYWE` | Harvest Moon 64 | Natsume / Victor / `F3DEX` | Decomp WIP (harvest-moon-64 (active decomp)) | Timeout (90s debug) | Untested | Untested | Exceeded 90s debug-profile gate-rom-recompile timeout (needs --release rerun) |
-| `NK4E` | Kirby 64: The Crystal Shards | HAL Laboratory / `F3DEX2` | Decomp WIP (kirby64 decomp) | Timeout (90s debug) | Untested | Untested | Exceeded 90s debug-profile gate-rom-recompile timeout (needs --release rerun) |
+| `NOBE` | Ogre Battle 64: Person of Lordly Caliber | Quest / `F3DEX2` | None | Fail (NoUniqueAdmittedTable) | Blocked | Untested | SourceFieldsChanged + NoUniqueAdmittedTable { admitted: 2 } (10-word 0x28 table at 0x387c0 split by <0x1000 records, hierarchical overlapping slots, plus 10 unmapped calls in 0x8017255c-0x80185090) |
+| `NYWE` | Harvest Moon 64 | Natsume / Victor / `F3DEX` | Decomp WIP (harvest-moon-64 (active decomp)) | Pass | Untested | Untested | Passes cold --release gate-rom-recompile (1 bank, 5,720 blocks, 46,307 words, 0 unsupported, 38.48s; 126.16s before driver/shard compile speedup). Beloved sim with no public recomp. |
+| `NK4E` | Kirby 64: The Crystal Shards | HAL Laboratory / `F3DEX2` | Decomp WIP (kirby64 decomp) | Pass | Untested | Untested | Passes cold --release gate-rom-recompile (12 banks via recovered_overlays, 29,492 blocks, 193,617 words, 0 unsupported, 104.81s) after binary-search driver dispatch and bounded parallel shard compilation removed the generated-runner rustc compile cliff. |
 | `NGME` | Goemon's Great Adventure | Konami / `F3DEX2` | Recomp WIP (community recomp WIP) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings: 3 non-RAM targets (0x857c81cc, 0x86cc27bc, 0x8bb4d684) |
 
 ## Priority 2 — Complex / Later Engine Families
@@ -67,7 +66,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 |---|---|---|---|---|---|---|---|
 | `NJFE` | Jet Force Gemini | Rare / `F3DEX2` | Decomp WIP (early decomp) | Pass | Blocked | Untested | osCreateThread host-binding recognizer missing (17/18 bound; osStartThread hits unregistered handle) |
 | `NFUE` | Conker's Bad Fur Day | Rare / `F3DEX2` | Decomp WIP (mkst/conker (decomp WIP)) | Pass | Blocked | Untested | Early guest MemoryFault after 820 instructions (unmapped boot-stub memory access) |
-| `NDOE` | Donkey Kong 64 | Rare / `F3DEX2` | Decomp WIP (dk64 decomp) | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x805fb300 (Expansion Pak high-RAM overlay) |
+| `NDOE` | Donkey Kong 64 | Rare / `F3DEX2` | Decomp WIP (dk64 decomp) | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x805fb300 (gzip-compressed 0x149160-byte Expansion Pak code segment from ROM [0x113f0, 0xcbe70)) |
 | `NHVE` | Hybrid Heaven | Konami / `F3DEX2` | None | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8012xxxx-0x8013xxxx (unrecovered Konami overlays) |
 | `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Pass | Logos | Live VI | 28/28 cold host bindings (incl. 9/9 FlashRAM); 77 live 640x237 VI frames (25 non-black, 15 unique, 23 gfx, 24 audio) rendering the Licensed by Nintendo boot screen on fn64-render-wgpu (2026-12-07 baseline; 2026-12-10 A/B with the 6 added FlashRAM shims matched pre-panic behavior identically). |
 

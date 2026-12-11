@@ -506,6 +506,17 @@ fn scan_transfers_inner_v1(
                     DirectTransferKindV1::Jump,
                     *target,
                 ),
+                BlockTerminator::UnconditionalBranch { target } => push_direct(
+                    &mut direct,
+                    &mut blockers,
+                    bank,
+                    owners,
+                    host_targets,
+                    delay_control_site_pc(block.start_va, block.end_va)
+                        .expect("delay-slot block geometry was validated"),
+                    DirectTransferKindV1::BranchTaken,
+                    *target,
+                ),
                 BlockTerminator::Call { target, next } => {
                     let site_pc = delay_control_site_pc(block.start_va, block.end_va)
                         .expect("delay-slot block geometry was validated");
@@ -968,6 +979,7 @@ fn validate_inputs(
             let needs_delay = matches!(
                 block.terminator,
                 BlockTerminator::Tail { .. }
+                    | BlockTerminator::UnconditionalBranch { .. }
                     | BlockTerminator::Call { .. }
                     | BlockTerminator::Branch { .. }
                     | BlockTerminator::BranchLikely { .. }

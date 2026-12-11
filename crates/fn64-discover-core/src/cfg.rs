@@ -43,6 +43,15 @@ pub enum ControlOp {
     Jr { rs: u8 },
     /// `jalr $rd, $rs`: computed call.
     Jalr { rd: u8, rs: u8 },
+    /// Unconditional PC-relative branch (`beq $r, $r`, `beql $r, $r`,
+    /// `blez $zero`, `blezl $zero`, `bgez $zero`, `bgezl $zero`): delay slot
+    /// always executes and fallthrough is architecturally unreachable.
+    ///
+    /// Distinct from [`Self::J`]: PC-relative branches are intra-function
+    /// transfers (loop back-edges, `else` joins), not cross-function tail
+    /// calls. Linking variants (`bgezal $zero`, `bgezall $zero`) stay in
+    /// `Branch`/`BranchLikely` because `$ra` returns to the fallthrough site.
+    UnconditionalBranch { target: u32 },
     /// Ordinary (non-likely) conditional branch to a PC-relative target.
     Branch { target: u32, link: bool },
     /// Branch-likely: the delay slot is annulled (not executed) when the
@@ -69,6 +78,17 @@ pub fn classify_control(word: u32) -> ControlOp {
         Jal { target } => ControlOp::Jal { target },
         Jr { rs } => ControlOp::Jr { rs },
         Jalr { rd, rs } => ControlOp::Jalr { rd, rs },
+        Beq { rs, rt, off } | Beql { rs, rt, off } if rs == rt => {
+            ControlOp::UnconditionalBranch {
+                target: off as i32 as u32,
+            }
+        }
+        Blez { rs: 0, off }
+        | Blezl { rs: 0, off }
+        | Bgez { rs: 0, off }
+        | Bgezl { rs: 0, off } => ControlOp::UnconditionalBranch {
+            target: off as i32 as u32,
+        },
         Beq { off, .. }
         | Bne { off, .. }
         | Blez { off, .. }
@@ -193,6 +213,13 @@ pub enum BlockTerminator {
     /// Direct call (`jal`): falls through to `next` after the call
     /// returns, and separately proves `target` as a callable root.
     Call { target: u32, next: u32 },
+    /// Unconditional intra-function PC-relative branch (`b target` =
+    /// `beq $zero, $zero`, `beq $r, $r`, `beql $r, $r`, `blez $zero`,
+    /// `blezl $zero`, `bgez $zero`, `bgezl $zero`). The delay slot always
+    /// executes and the word after the delay slot is never reached by
+    /// fallthrough, preventing CFG descent from walking past a function end
+    /// into padding, data, or embedded RSP microcode.
+    UnconditionalBranch { target: u32 },
     /// Conditional branch: two successors, taken and fallthrough.
     Branch {
         target: u32,
@@ -328,10 +355,17 @@ fn read_word(bank_bytes: &[u8], off: usize) -> Option<u32> {
 ///
 /// Two independent, machine-checkable signals of "this is data, not code":
 ///
-/// 1. [`admissible_entry_word`](crate::sig_scan) rejects the same shapes it
-///    rejects for a signature-scan boundary -- stored KSEG0/KSEG1 pointers
-///    and VR4300-reserved primary opcodes. Shared with `sig_scan` rather
-///    than duplicated.
+/// 1. Reserved VR4300 primary opcodes via
+///    [`is_reserved_vr4300_opcode`](crate::sig_scan::is_reserved_vr4300_opcode).
+///    For direct `j` jumps (`reject_kseg_pointer_shape = true`), we consult
+///    [`admissible_entry_word`](crate::sig_scan::admissible_entry_word), which
+///    adds stored-KSEG0/KSEG1 pointer rejection. PC-relative branches from
+///    proven code pass `reject_kseg_pointer_shape = false` because opcodes
+///    `0x20` (`lb`) and `0x28` (`sb`) with base register
+///    `$zero`/`$at`/`$v0`/`$v1` (such as IDO's `sb $rt, %lo(sym)($at)` =
+///    `0xa026_cbd0`) share the exact same `0x8000_0000..0x807f_ffff` /
+///    `0xa000_0000..0xa07f_ffff` bit range and must never be rejected when
+///    targeted by a proven branch.
 /// 2. The target word decodes as a control transfer AND its own
 ///    architecturally required delay slot (target + 4) ALSO decodes as a
 ///    control transfer. Real compiled code never places a branch/jump in
@@ -347,14 +381,23 @@ fn read_word(bank_bytes: &[u8], off: usize) -> Option<u32> {
 /// target word admits by default. A false rejection silently drops reachable
 /// code, which is worse than the current loud composer failure this guard
 /// exists to prevent.
-fn transfer_target_is_plausible_code(bank_bytes: &[u8], va_start: u32, target: u32) -> bool {
+fn transfer_target_is_plausible_code(
+    bank_bytes: &[u8],
+    va_start: u32,
+    target: u32,
+    reject_kseg_pointer_shape: bool,
+) -> bool {
     let Some(off) = target.checked_sub(va_start).map(|off| off as usize) else {
         return true;
     };
     let Some(word) = read_word(bank_bytes, off) else {
         return true;
     };
-    if !crate::sig_scan::admissible_entry_word(word) {
+    if reject_kseg_pointer_shape {
+        if !crate::sig_scan::admissible_entry_word(word) {
+            return false;
+        }
+    } else if crate::sig_scan::is_reserved_vr4300_opcode(word) {
         return false;
     }
     let is_transfer = !matches!(
@@ -678,7 +721,7 @@ pub fn build_cfg_fenced(
                     // transfer is a real, visible fact); only descent into
                     // it is refused.
                     if in_range(target) {
-                        if transfer_target_is_plausible_code(bank_bytes, va_start, target) {
+                        if transfer_target_is_plausible_code(bank_bytes, va_start, target, true) {
                             worklist.push_back(target);
                         } else {
                             rejected_transfer_targets.push(RejectedTransferTarget {
@@ -791,6 +834,37 @@ pub fn build_cfg_fenced(
                     });
                     break;
                 }
+                ControlOp::UnconditionalBranch { target } => {
+                    let target = branch_target(pc, target);
+                    if target == pc.wrapping_add(4) && !delay_word_is_plain(bank_bytes, va_start, pc)
+                    {
+                        blocks.push(BasicBlock {
+                            start_va: block_start,
+                            end_va: pc,
+                            terminator: BlockTerminator::SelfReferentialBranch { at: pc },
+                        });
+                        break;
+                    }
+                    mark(&mut word_class, pc, WordClass::ProvenCode);
+                    let delay_pc = valid_delay!();
+                    let end = delay_pc.wrapping_add(4);
+                    if in_range(target) {
+                        if transfer_target_is_plausible_code(bank_bytes, va_start, target, false) {
+                            worklist.push_back(target);
+                        } else {
+                            rejected_transfer_targets.push(RejectedTransferTarget {
+                                source_pc: pc,
+                                target,
+                            });
+                        }
+                    }
+                    blocks.push(BasicBlock {
+                        start_va: block_start,
+                        end_va: end,
+                        terminator: BlockTerminator::UnconditionalBranch { target },
+                    });
+                    break;
+                }
                 ControlOp::Branch { target, link } => {
                     let target = branch_target(pc, target);
                     // A branch whose own computed target is its own
@@ -825,7 +899,7 @@ pub fn build_cfg_fenced(
                     // unconditionally proven code.
                     let fallthrough = delay_pc.wrapping_add(4);
                     if in_range(target) {
-                        if transfer_target_is_plausible_code(bank_bytes, va_start, target) {
+                        if transfer_target_is_plausible_code(bank_bytes, va_start, target, false) {
                             worklist.push_back(target);
                             if link {
                                 direct_calls.push((pc, target));
@@ -885,7 +959,7 @@ pub fn build_cfg_fenced(
                     // implies "always executes".
                     let fallthrough = delay_pc.wrapping_add(4);
                     if in_range(target) {
-                        if transfer_target_is_plausible_code(bank_bytes, va_start, target) {
+                        if transfer_target_is_plausible_code(bank_bytes, va_start, target, false) {
                             worklist.push_back(target);
                             if link {
                                 direct_calls.push((pc, target));
@@ -992,6 +1066,7 @@ fn is_delay_slot_control_terminator(terminator: &BlockTerminator) -> bool {
             | BlockTerminator::Return
             | BlockTerminator::Indirect { .. }
             | BlockTerminator::ResolvedIndirect { .. }
+            | BlockTerminator::UnconditionalBranch { .. }
             | BlockTerminator::Branch { .. }
             | BlockTerminator::BranchLikely { .. }
     )
@@ -1126,7 +1201,7 @@ mod tests {
             NOP,
             0x03e0_0008,
             NOP,
-            0x1000_0001,
+            0x1100_0001, // beq $t0, $zero, +1
             NOP,
             0x03e0_0008,
             NOP,
@@ -1162,7 +1237,7 @@ mod tests {
             NOP,
             0x03e0_0008,
             NOP,
-            0x1000_0001,
+            0x1100_0001, // beq $t0, $zero, +1
             NOP,
             0x03e0_0008,
             NOP,
@@ -1192,7 +1267,7 @@ mod tests {
                 NOP,
                 0x03e0_0008,
                 NOP,
-                0x1000_0001,
+                0x1100_0001, // beq $t0, $zero, +1
                 NOP,
                 0x03e0_0008,
                 NOP,
@@ -1604,11 +1679,9 @@ mod tests {
 
     #[test]
     fn branch_delay_slot_is_always_proven_code_and_both_edges_enqueued() {
-        // beq $zero, $zero, +2 (skip one word) ; nop (delay slot, always
-        // executes) ; nop (fallthrough target if not taken -- always taken
-        // here since zero==zero, but this module doesn't evaluate
-        // semantics, only structure) ; nop (branch target)
-        let beq = 0x1000_0002u32; // opcode 0x04 (beq), rs=rt=0, imm=2
+        // beq $t0, $zero, +2 (skip one word) ; nop (delay slot, always
+        // executes) ; nop (fallthrough target if not taken) ; nop (branch target)
+        let beq = 0x1100_0002u32; // opcode 0x04 (beq), rs=$t0, rt=$zero, imm=2
         let bytes = asm(&[beq, NOP, NOP, NOP]);
         let cfg = build_cfg("boot", &bytes, 0x8000_0000, &[0x8000_0000]);
         let block0 = &cfg.blocks[0];
@@ -1629,9 +1702,162 @@ mod tests {
     }
 
     #[test]
+    fn unconditional_branch_does_not_fall_through_into_trailing_rsp_microcode() {
+        // Regression for Sin and Punishment (`NGUE`): `beq $zero, $zero` (`b`)
+        // followed by alignment padding and the embedded RSP boot microcode
+        // (`j 0x84001064`). The fallthrough word after the delay slot is
+        // architecturally unreachable and must never enter CFG closure.
+        let b_back = 0x1000_fffeu32; // beq $zero, $zero, -2 (loop to 0x8000_0000)
+        let rsp_j_imem = 0x0900_0419u32; // j 0x8400_1064 (RSP IMEM boot jump)
+        let bytes = asm(&[
+            NOP,        // 0x8000_0000: loop body
+            b_back,     // 0x8000_0004: b 0x8000_0000
+            NOP,        // 0x8000_0008: delay slot (always executes)
+            NOP,        // 0x8000_000c: alignment padding (unreachable)
+            rsp_j_imem, // 0x8000_0010: embedded RSP boot microcode (unreachable)
+            NOP,        // 0x8000_0014
+        ]);
+        let cfg = build_cfg("boot", &bytes, 0x8000_0000, &[0x8000_0000]);
+        assert_eq!(cfg.blocks.len(), 1);
+        assert_eq!(
+            cfg.blocks[0].terminator,
+            BlockTerminator::UnconditionalBranch {
+                target: 0x8000_0000
+            }
+        );
+        assert_eq!(cfg.word_class[&0x8000_0008], WordClass::ProvenCode);
+        assert!(!cfg.word_class.contains_key(&0x8000_000c));
+        assert!(!cfg.word_class.contains_key(&0x8000_0010));
+        assert!(cfg.tail_transfers.is_empty());
+    }
+
+    #[test]
+    fn pc_relative_branch_into_sb_or_lb_after_unconditional_branch_is_proven() {
+        // Regression for B2 (NDYE 0x80102304 -> 0x80102318): `sb $a2, -0x3430($at)`
+        // (`0xa026_cbd0`) and `lb $a2, 0x10($zero)` (`0x8006_0010`) have bits
+        // matching the KSEG0/KSEG1 RDRAM pointer window (`word >> 28` in {8, a},
+        // low 28 bits < 0x0080_0000). When reached via a conditional or
+        // unconditional PC-relative branch right after an unconditional `b`,
+        // they must still be proven code.
+        let bne_else = 0x1719_0003u32; // bne $t8, $t9, +3 -> 0x8000_0010
+        let b_merge = 0x1000_0002u32; // b +2 -> 0x8000_0014 (skips else_arm at 0x10)
+        let b_direct = 0x1000_0001u32; // b +1 -> 0x8000_0008 (targets sb/lb directly)
+        let jr_ra = 0x03e0_0008u32;
+        for target_word in [
+            0xa026_cbd0u32, // sb $a2, -0x3430($at)
+            0xa040_0003u32, // sb $zero, 3($v0)
+            0x8006_0010u32, // lb $a2, 0x10($zero)
+        ] {
+            // Conditional branch (`Branch`) arm: `else_arm` at 0x8000_0010 is
+            // reached ONLY via `bne`, never via `b_merge` (which jumps to 0x14).
+            let bytes = asm(&[
+                bne_else,    // 0x8000_0000: bne -> 0x8000_0010
+                NOP,         // 0x8000_0004: delay slot
+                b_merge,     // 0x8000_0008: b -> 0x8000_0014
+                NOP,         // 0x8000_000c: delay slot
+                target_word, // 0x8000_0010: else_arm (only reached via bne)
+                jr_ra,       // 0x8000_0014: merge
+                NOP,         // 0x8000_0018: delay slot
+            ]);
+            let cfg = build_cfg("boot", &bytes, 0x8000_0000, &[0x8000_0000]);
+            assert!(
+                cfg.rejected_transfer_targets.is_empty(),
+                "word {target_word:#010x} must not be rejected as a KSEG pointer"
+            );
+            assert_eq!(
+                cfg.word_class.get(&0x8000_0010),
+                Some(&WordClass::ProvenCode),
+                "word {target_word:#010x} at else_arm must be ProvenCode"
+            );
+            assert!(
+                cfg.blocks.iter().any(|b| b.start_va == 0x8000_0010),
+                "else_arm at 0x8000_0010 must open a proven block for {target_word:#010x}"
+            );
+
+            // Unconditional branch (`UnconditionalBranch`) arm directly
+            // targeting `sb`/`lb`.
+            let uncond_bytes = asm(&[
+                b_direct,    // 0x8000_0000: b -> 0x8000_0008
+                NOP,         // 0x8000_0004: delay slot
+                target_word, // 0x8000_0008: target reached only via `b`
+                jr_ra,       // 0x8000_000c: return
+                NOP,         // 0x8000_0010: delay slot
+            ]);
+            let uncond_cfg = build_cfg("boot", &uncond_bytes, 0x8000_0000, &[0x8000_0000]);
+            assert!(
+                uncond_cfg.rejected_transfer_targets.is_empty(),
+                "unconditional b into {target_word:#010x} must not be rejected"
+            );
+            assert_eq!(
+                uncond_cfg.word_class.get(&0x8000_0008),
+                Some(&WordClass::ProvenCode)
+            );
+            assert!(uncond_cfg.blocks.iter().any(|b| b.start_va == 0x8000_0008));
+        }
+    }
+
+    #[test]
+    fn unconditional_non_linking_branch_variants_classify_without_fallthrough() {
+        let unconditional = [
+            0x1000_0002u32, // beq $zero, $zero, +2
+            0x1108_0002u32, // beq $t0, $t0, +2
+            0x5000_0002u32, // beql $zero, $zero, +2
+            0x5108_0002u32, // beql $t0, $t0, +2
+            0x1800_0002u32, // blez $zero, +2
+            0x5800_0002u32, // blezl $zero, +2
+            0x0401_0002u32, // bgez $zero, +2
+            0x0403_0002u32, // bgezl $zero, +2
+        ];
+        let invalid_trailing = 0x7801_2345u32;
+        for word in unconditional {
+            assert_eq!(
+                classify_control(word),
+                ControlOp::UnconditionalBranch { target: 2 },
+                "word {word:#010x} must classify as UnconditionalBranch"
+            );
+            let bytes = asm(&[word, NOP, invalid_trailing, 0x03e0_0008, NOP]);
+            let cfg = build_cfg("boot", &bytes, 0x8000_0000, &[0x8000_0000]);
+            assert_eq!(
+                cfg.blocks[0].terminator,
+                BlockTerminator::UnconditionalBranch {
+                    target: 0x8000_000c
+                },
+                "word {word:#010x}"
+            );
+            assert!(
+                !cfg.word_class.contains_key(&0x8000_0008),
+                "word {word:#010x} must not enqueue unreachable fallthrough"
+            );
+        }
+
+        // Linking variants (`bal` = `bgezal $zero`, `bgezall $zero`) still
+        // return to the fallthrough site and must keep both edges.
+        let bal = 0x0411_0002u32; // bgezal $zero, +2
+        let ball = 0x0413_0002u32; // bgezall $zero, +2
+        assert_eq!(
+            classify_control(bal),
+            ControlOp::Branch {
+                target: 2,
+                link: true
+            }
+        );
+        assert_eq!(
+            classify_control(ball),
+            ControlOp::BranchLikely {
+                target: 2,
+                link: true
+            }
+        );
+        let bytes = asm(&[bal, NOP, 0x03e0_0008, NOP, 0x03e0_0008, NOP]);
+        let cfg = build_cfg("boot", &bytes, 0x8000_0000, &[0x8000_0000]);
+        assert!(cfg.blocks.iter().any(|b| b.start_va == 0x8000_0008));
+        assert!(cfg.direct_calls.contains(&(0x8000_0000, 0x8000_000c)));
+    }
+
+    #[test]
     fn branch_likely_uses_branch_likely_terminator() {
-        // beql $zero, $zero, +1
-        let beql = 0x5000_0001u32; // opcode 0x14 (beql)
+        // beql $t0, $zero, +1
+        let beql = 0x5100_0001u32; // opcode 0x14 (beql), rs=$t0, rt=$zero
         let bytes = asm(&[beql, NOP, NOP]);
         let cfg = build_cfg("boot", &bytes, 0x8000_0000, &[0x8000_0000]);
         assert!(matches!(
@@ -1645,7 +1871,7 @@ mod tests {
         // The taken block at 0x10 is queued before fallthrough 0x08. Without
         // canonicalization, scanning from 0x08 crosses 0x10 and overlaps the
         // already-built taken block through the return.
-        let beq_to_10 = 0x1000_0003u32;
+        let beq_to_10 = 0x1100_0003u32; // beq $t0, $zero, +3
         let jr_ra = 0x03e0_0008u32;
         let bytes = asm(&[beq_to_10, NOP, NOP, NOP, NOP, jr_ra, NOP]);
         let cfg = build_cfg("boot", &bytes, 0x8000_0000, &[0x8000_0000]);

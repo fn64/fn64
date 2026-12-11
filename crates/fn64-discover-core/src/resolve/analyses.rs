@@ -714,7 +714,9 @@ pub(super) fn dominating_linear_chain(
         let pred_block = blocks[&pred];
         if !matches!(
             pred_block.terminator,
-            BlockTerminator::Fallthrough { .. } | BlockTerminator::Tail { .. }
+            BlockTerminator::Fallthrough { .. }
+                | BlockTerminator::Tail { .. }
+                | BlockTerminator::UnconditionalBranch { .. }
         ) {
             break;
         }

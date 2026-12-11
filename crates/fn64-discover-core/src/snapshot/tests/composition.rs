@@ -8,7 +8,7 @@ use super::*;
         let x = asm(&[jal_to(Y_BASE), NOP, JR_RA, NOP]);
         let y = asm(&[jal_to(delay_slot), NOP, JR_RA, NOP]);
         let z = asm(&[
-            0x1000_0003, // beq $zero,$zero,Z_BASE+0x10
+            0x1100_0003, // beq $t0,$zero,Z_BASE+0x10
             0x2404_0007, // plain shared delay entry
             0x0100_0008, // jr $t0: open, denying an exact owner
             NOP,

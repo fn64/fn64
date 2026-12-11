@@ -734,6 +734,16 @@ fn descriptor_mapping_corroborated(
                     block_start: block.start_va,
                 })
             }
+            BlockTerminator::UnconditionalBranch { target } => {
+                if !in_range(*target) {
+                    Some(DescriptorCfgFailure::OutOfRangeTarget {
+                        block_start: block.start_va,
+                        target: *target,
+                    })
+                } else {
+                    None
+                }
+            }
             BlockTerminator::Branch {
                 target,
                 fallthrough,

@@ -508,6 +508,11 @@ fn add_cfg_edges(
                 *target,
                 TransferEdgeKind::LocalJump,
             ),
+            BlockTerminator::UnconditionalBranch { target } => add(
+                delay_site(bank.bank, block)?,
+                *target,
+                TransferEdgeKind::BranchTaken,
+            ),
             BlockTerminator::Call { target, next } => {
                 let site = delay_site(bank.bank, block)?;
                 add(site, *target, TransferEdgeKind::DirectCall);

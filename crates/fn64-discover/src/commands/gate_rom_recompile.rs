@@ -991,6 +991,7 @@ fn render_driver_source(
     banks: &[MaterializedPackedBank],
 ) -> String {
     let mut source = String::from(GENERATED_PRELUDE);
+    source.push_str("type ShardRunner = fn(ExecutionKey, InstructionBudget, &mut RecompContext, &mut Rdram) -> BlockRun;\n\n");
 
     // Map each flattened shard index to the compile unit (crate) that holds
     // it, so the wrapper can call `shard_{unit}::run_rom_bank_{b}_shard_{s}`.
@@ -1008,6 +1009,13 @@ fn render_driver_source(
             .filter(|(_, shard)| shard.bank_index == bank_index)
             .collect();
         bank_shards.sort_by_key(|(_, shard)| shard.start_va);
+        assert!(
+            bank_shards
+                .windows(2)
+                .all(|pair| pair[0].1.end_va <= pair[1].1.start_va),
+            "bank {} shards must be strictly non-overlapping for binary search",
+            bank.bank
+        );
 
         writeln!(source, "const SPANS_{bank_index}: &[(u32, &[u32])] = &[")
             .expect("writing generated span table");
@@ -1028,10 +1036,30 @@ fn render_driver_source(
         )
         .expect("writing generated CodeBank constructor");
 
-        // Dispatcher wrapper: routes `entry.pc` to the shard whose owned
-        // range contains it. A PC in a gap between blocks (or otherwise
-        // outside every shard's range) is not architecturally reachable
-        // code, matching the single-function emitter's own `_ =>` arm.
+        // Dispatcher table + binary search: O(log N) lookup and O(1) LLVM CFG
+        // size regardless of block count (a linear `if` chain over 20,000+
+        // shards hits an LLVM `-O` compile-time cliff on titles like NDYE).
+        // `bank_shards` is sorted by ascending non-overlapping `[start_va,
+        // end_va)`, so a PC in a gap between blocks returns `Err` and faults
+        // with `UnmappedPc`, matching the single-function emitter's `_ =>` arm.
+        writeln!(
+            source,
+            "const SHARDS_{bank_index}: &[(u32, u32, ShardRunner)] = &["
+        )
+        .expect("writing generated shard dispatch table header");
+        for &(flat_index, shard) in &bank_shards {
+            let unit_index = unit_of_shard[flat_index];
+            writeln!(
+                source,
+                "    ({:#010X}, {:#010X}, shard_{unit_index}::{}),",
+                shard.start_va,
+                shard.end_va,
+                shard.fn_name(),
+            )
+            .expect("writing generated shard dispatch table entry");
+        }
+        writeln!(source, "];\n").expect("writing generated shard dispatch table footer");
+
         writeln!(
             source,
             "#[inline(never)]\n#[allow(unused_variables, unused_mut)]\npub fn run_rom_bank_{bank_index}(entry: ExecutionKey, budget: InstructionBudget, ctx: &mut RecompContext, mem: &mut Rdram) -> BlockRun {{"
@@ -1039,17 +1067,11 @@ fn render_driver_source(
         .expect("writing generated dispatcher wrapper header");
         writeln!(source, "    let pc = entry.pc.get();")
             .expect("writing generated dispatcher wrapper body");
-        for &(flat_index, shard) in &bank_shards {
-            let unit_index = unit_of_shard[flat_index];
-            writeln!(
-                source,
-                "    if pc >= {:#010X} && pc < {:#010X} {{ return shard_{unit_index}::{}(entry, budget, ctx, mem); }}",
-                shard.start_va,
-                shard.end_va,
-                shard.fn_name(),
-            )
-            .expect("writing generated dispatcher wrapper range check");
-        }
+        writeln!(
+            source,
+            "    if let Ok(index) = SHARDS_{bank_index}.binary_search_by(|&(start, end, _)| {{\n        if pc < start {{\n            std::cmp::Ordering::Greater\n        }} else if pc >= end {{\n            std::cmp::Ordering::Less\n        }} else {{\n            std::cmp::Ordering::Equal\n        }}\n    }}) {{\n        return (SHARDS_{bank_index}[index].2)(entry, budget, ctx, mem);\n    }}"
+        )
+        .expect("writing generated dispatcher wrapper binary search");
         writeln!(
             source,
             "    BlockRun::new(BlockExit::Fault(CpuFault {{ at: entry, kind: CpuFaultKind::UnmappedPc {{ bank_start: {:#010X}, bank_end: {:#010X} }} }}), 0)",
@@ -1148,42 +1170,90 @@ fn compile_and_run_harness(
     // the compile-parallelism/incrementality layer on top of that.
     let units = plan_compile_units(&shards);
 
-    let mut shard_rlibs = Vec::with_capacity(units.len());
-    for (unit_index, unit) in units.iter().enumerate() {
-        let shard_source = render_shard_source(unit, &shards);
-        let shard_source_path = temp.join(format!("shard_{unit_index}.rs"));
-        std::fs::write(&shard_source_path, &shard_source)
-            .map_err(|error| format!("writing shard {unit_index} source: {error}"))?;
-        // Each shard only references `fn64_cpu_runtime` (the emitted bank
-        // runners and CodeBank constructors are self-contained); shards
-        // never call into one another, so only the driver links them all.
-        let shard_rlib_path = temp.join(format!("libshard_{unit_index}.rlib"));
-        let mut command = generated_rustc(&temp);
-        command
-            .arg("--edition=2021")
-            .arg("-O")
-            .arg("--crate-type=rlib")
-            .arg("--crate-name")
-            .arg(format!("shard_{unit_index}"))
-            .args(runtime_link_args)
-            .arg("-o")
-            .arg(&shard_rlib_path)
-            .arg(&shard_source_path);
-        let output = command
-            .output()
-            .map_err(|error| format!("invoking rustc on shard {unit_index}: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "generated shard {unit_index} failed to compile: {}",
-                String::from_utf8_lossy(&output.stderr)
-                    .trim()
-                    .replace('\n', " | ")
-                    .chars()
-                    .take(2000)
-                    .collect::<String>()
-            ));
+    // Compile independent shard crates with bounded parallelism so multi-unit
+    // ROMs (NDYE, NK4E, NYWE) don't serialize `rustc -O` onto one core. Each
+    // unit writes its result into its fixed index slot so `shard_rlibs` order
+    // and error reporting remain strictly deterministic.
+    let worker_count = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .clamp(1, 4)
+        .min(units.len().max(1));
+    let next_unit = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let results: Vec<std::sync::Mutex<Option<Result<std::path::PathBuf, String>>>> =
+        (0..units.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let unit_index = next_unit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if unit_index >= units.len() {
+                    break;
+                }
+                let unit = &units[unit_index];
+                let outcome = (|| -> Result<std::path::PathBuf, String> {
+                    let shard_source = render_shard_source(unit, &shards);
+                    let shard_source_path = temp.join(format!("shard_{unit_index}.rs"));
+                    std::fs::write(&shard_source_path, &shard_source)
+                        .map_err(|error| format!("writing shard {unit_index} source: {error}"))?;
+                    // Each shard only references `fn64_cpu_runtime` (the emitted bank
+                    // runners and CodeBank constructors are self-contained); shards
+                    // never call into one another, so only the driver links them all.
+                    let shard_rlib_path = temp.join(format!("libshard_{unit_index}.rlib"));
+                    let mut command = generated_rustc(&temp);
+                    command
+                        .arg("--edition=2021")
+                        .arg("-O")
+                        .arg("--crate-type=rlib")
+                        .arg("--crate-name")
+                        .arg(format!("shard_{unit_index}"))
+                        .args(runtime_link_args)
+                        .arg("-o")
+                        .arg(&shard_rlib_path)
+                        .arg(&shard_source_path);
+                    let output = command.output().map_err(|error| {
+                        format!("invoking rustc on shard {unit_index}: {error}")
+                    })?;
+                    if !output.status.success() {
+                        return Err(format!(
+                            "generated shard {unit_index} failed to compile: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                                .trim()
+                                .replace('\n', " | ")
+                                .chars()
+                                .take(2000)
+                                .collect::<String>()
+                        ));
+                    }
+                    Ok(shard_rlib_path)
+                })();
+                if outcome.is_err() {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                *results[unit_index].lock().unwrap() = Some(outcome);
+            });
         }
-        shard_rlibs.push(shard_rlib_path);
+    });
+    let mut shard_rlibs = Vec::with_capacity(units.len());
+    let mut first_err = None;
+    for (unit_index, slot) in results.into_iter().enumerate() {
+        match slot.into_inner().unwrap() {
+            Some(Ok(rlib)) => shard_rlibs.push(rlib),
+            Some(Err(err)) => {
+                first_err.get_or_insert(err);
+            }
+            None => {
+                first_err.get_or_insert_with(|| {
+                    format!("shard {unit_index} compilation produced no result")
+                });
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
 
     let driver_source = render_driver_source(&units, &shards, banks);
@@ -1343,5 +1413,47 @@ mod tests {
             blocks: Vec::new(),
         };
         assert!(plan_bank_shards_with_bound(&empty, 0, 64).is_err());
+    }
+
+    #[test]
+    fn driver_source_emits_sorted_binary_search_dispatch_table() {
+        // Two non-adjacent blocks separated by a gap; pass the planned shards
+        // in reverse order to prove `render_driver_source` sorts `SHARDS_0`
+        // ascending and omits gap PCs.
+        let bank = MaterializedPackedBank {
+            bank: "boot".to_string(),
+            bank_id: 0x1234_5678_9abc_def0,
+            blocks: vec![
+                MaterializedPackedBlock {
+                    start_va: 0x8000_0400,
+                    words: vec![0x03e0_0008, 0x0000_0000],
+                },
+                MaterializedPackedBlock {
+                    start_va: 0x8000_0500,
+                    words: vec![0x03e0_0008, 0x0000_0000],
+                },
+            ],
+        };
+        let mut shards = plan_bank_shards_with_bound(&bank, 0, 64).unwrap();
+        shards.reverse();
+        assert_eq!(shards[0].start_va, 0x8000_0500);
+        let units = plan_compile_units(&shards);
+        let shard_source = render_shard_source(&units[0], &shards);
+        assert!(
+            !shard_source.contains("type ShardRunner"),
+            "shard crates do not use ShardRunner"
+        );
+        let driver = render_driver_source(&units, &shards, &[bank]);
+
+        assert!(driver.contains("type ShardRunner = fn("));
+        assert!(driver.contains("const SHARDS_0: &[(u32, u32, ShardRunner)] = &["));
+        assert!(driver.contains("SHARDS_0.binary_search_by"));
+        let first_pos = driver
+            .find("(0x80000400, 0x80000408, shard_0::run_rom_bank_0_shard_0)")
+            .expect("first shard entry present");
+        let second_pos = driver
+            .find("(0x80000500, 0x80000508, shard_0::run_rom_bank_0_shard_1)")
+            .expect("second shard entry present");
+        assert!(first_pos < second_pos, "dispatch table must be ascending");
     }
 }
