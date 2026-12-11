@@ -16,7 +16,8 @@ python3 scripts/compat-registry.py
 ```
 
 The synthetic test checks all eleven stages, including a successful probe
-followed by a failed shell link. The curated registry has its own denominator.
+followed by a failed shell link. The registry check verifies that the published
+table still matches `docs/compat.toml`. Its titles stay outside the panel counts.
 
 ## Freeze before discovery
 
@@ -42,7 +43,8 @@ python3 scripts/compat-panel.py freeze --unseen "$D/unseen.json" \
 ```
 
 Retain the original seal. Use `--cohort controls` and separate evidence files
-during development. Freeze and report refuse to overwrite existing outputs.
+during development. The tool refuses to overwrite `--output` and `--private`.
+Choose a new path for redirected stdout each time you save public counts.
 
 ## Record the first attempt
 
@@ -68,9 +70,12 @@ retain its invocation with the protocol.
 | sustained_play | Ten minutes of advancing interactive frames and a clean restart, twice |
 
 For failures without a receipt and observations from shell link onward,
-write one JSON object per line in a private event log. Copy `panel_sha256`
-from the seal and the ID and expected digest from the manifest. For example,
-a link failure after a successful CPU gate takes this form.
+write one JSON object per line in a private event log. The v1 gate exits
+without a report if compilation or the harness fails. Record these failures
+as `compile_failed` at `generated_rust` or `probe_failed` at `probe`.
+
+Copy `panel_sha256` from the seal and the ID and expected digest from the
+manifest. A link failure after a successful CPU gate takes this form.
 
 ```json
 {"panel_sha256":"<seal>","stable_id":"<id>","normalized_rom_sha256":"<digest>","stage":"shell_link","result":"link_failed"}
@@ -78,13 +83,13 @@ a link failure after a successful CPU gate takes this form.
 
 Use `pass` only for the last six stages. Keep the underlying evidence with
 the log. Record `refused`, `timeout`, `assisted`, `cpu_fallback` or another
-cause listed in `scripts/compat-panel.py` at the observed stage. Omit unknown
-results. Keep diagnostic reruns separate.
+cause listed in `scripts/compat-panel.py` at the observed stage. Leave stages
+without evidence out of the event log. Keep diagnostic reruns separate.
 
 ## Replay
 
-Repeat `--cold` and `--gate` for additional files. Omit absent sources.
-The frozen roster supplies the denominator even with no receipts.
+Repeat `--cold` and `--gate` for additional files. Supply only the flags
+for files you have. Even an empty run accounts for every frozen case.
 
 ```sh
 python3 scripts/compat-panel.py report --panel "$D/panel.json" --cohort unseen \
@@ -94,6 +99,10 @@ python3 scripts/compat-panel.py report --panel "$D/panel.json" --cohort unseen \
 
 Each stage keeps its first failure, checking events in file order, then cold
 and gate receipts. A pass cannot erase it. The earliest failed stage in the
-table determines the case's first failure. Later observations stand on their
-own. Missing evidence stays untested. Only publish `counts.json` after a
-successful command. The private result includes source hashes for replay.
+table determines the case's first failure. Missing evidence stays untested.
+
+`pass` counts observations at that stage. `passed_through` counts the subset
+that passed every stage up to and including this one. A run with a failed
+link and a later boot observation can count toward boot passes, but never
+toward `passed_through` at boot. Only publish `counts.json` after a successful
+command. The private result includes source hashes for replay.

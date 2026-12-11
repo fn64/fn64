@@ -41,15 +41,17 @@ CAUSES = {
                             "pack_rejected", "empty_pack"},
     Stage.GENERATED_RUST: {"emission_failed", "compile_failed"},
     Stage.PROBE: {"probe_failed", "unsupported_destinations"},
-    Stage.SHELL_LINK: {"link_failed", "missing_binding"},
-    Stage.BOOT: {"boot_failed", "checkpoint_missed", "device_stall"},
+    Stage.SHELL_LINK: {"link_failed", "missing_binding", "assisted"},
+    Stage.BOOT: {"boot_failed", "checkpoint_missed", "device_stall", "assisted"},
     Stage.DISPLAY: {"no_frame", "incorrect_frame"},
     Stage.INPUT: {"no_state_change", "control_mismatch"},
     Stage.AUDIO: {"audio_mismatch", "missing_audio"},
     Stage.SUSTAINED_PLAY: {"stalled", "restart_failed", "short_run"},
 }
-COMMON = {"refused", "timeout", "resource_limit", "crash", "assisted",
-          "cpu_fallback", "unresolved_transfer"}
+COMMON = {"refused", "timeout", "resource_limit", "crash"}
+RUNTIME = {Stage.BOOT, Stage.DISPLAY, Stage.INPUT, Stage.AUDIO, Stage.SUSTAINED_PLAY}
+for execution_stage in RUNTIME | {Stage.PROBE}:
+    CAUSES[execution_stage].update({"cpu_fallback", "unresolved_transfer"})
 PASS = "pass"
 UNTESTED = "untested"
 
@@ -120,6 +122,8 @@ class Results:
         self.gate_seen: set[str] = set()
 
     def record(self, key: str, stage: Stage, result: str) -> None:
+        if result != PASS:
+            cold.require_enum(result, COMMON | CAUSES[stage], "cause")
         # A retry can neither erase nor rename the first failure at a stage.
         if self.rows[key][stage] in (UNTESTED, PASS):
             self.rows[key][stage] = result
@@ -135,10 +139,7 @@ class Results:
             stage = Stage(event["stage"])
             result = event["result"]
             if result == PASS:
-                check(stage in (Stage.SHELL_LINK, Stage.BOOT, Stage.DISPLAY,
-                                Stage.INPUT, Stage.AUDIO, Stage.SUSTAINED_PLAY))
-            else:
-                cold.require_enum(result, COMMON | CAUSES[stage], "cause")
+                check(stage == Stage.SHELL_LINK or stage in RUNTIME)
             self.record(key, stage, result)
 
     def cold_result(self, data: bytes) -> None:
@@ -160,8 +161,15 @@ class Results:
             for index, line in enumerate(lines):
                 observation = decode(line)
                 entry = entries[index // runs]
+                cold.exact_keys(observation, {
+                    "schema", "schema_version", "stable_id", "normalized_rom_sha256",
+                    "run_index", "wall_ms", "peak_rss_bytes", "receipt_sha256",
+                }, "observation")
                 check(observation["schema"] == cold.OBSERVATION_SCHEMA)
-                check(observation["run_index"] == index % runs + 1)
+                check(cold.require_u64(observation["schema_version"], "observation version") == 1)
+                check(cold.require_u64(observation["run_index"], "run index") == index % runs + 1)
+                cold.require_u64(observation["wall_ms"], "wall time")
+                cold.require_u64(observation["peak_rss_bytes"], "peak RSS")
                 for field in ("stable_id", "normalized_rom_sha256", "receipt_sha256"):
                     check(observation[field] == entry[field])
         for entry in entries:
@@ -199,9 +207,8 @@ class Results:
         check(report["emitted_code_bytes"] == 4 * report["pack_words"])
         check(report["dynamic_mips_destinations"] + report["unsupported_destinations"]
               <= report["total_destinations"])
-        compiled = cold.require_bool(report["rustc_compiles"], "rustc")
-        ran = cold.require_bool(report["harness_runs"], "harness")
-        check(compiled or not ran)
+        # The v1 writer returns before publication if compilation or the harness fails.
+        check(report["rustc_compiles"] is True and report["harness_runs"] is True)
         self.record(key, Stage.NORMALIZATION, PASS)
         if not report["banks"]:
             self.record(key, Stage.DISCOVERY, "no_proven_mappings")
@@ -211,12 +218,9 @@ class Results:
             self.record(key, Stage.MATERIALIZATION, "empty_pack")
             return
         self.record(key, Stage.MATERIALIZATION, PASS)
-        self.record(key, Stage.GENERATED_RUST, PASS if compiled else "compile_failed")
-        if compiled:
-            result = PASS if ran else "probe_failed"
-            if ran and report["unsupported_destinations"]:
-                result = "unsupported_destinations"
-            self.record(key, Stage.PROBE, result)
+        self.record(key, Stage.GENERATED_RUST, PASS)
+        result = "unsupported_destinations" if report["unsupported_destinations"] else PASS
+        self.record(key, Stage.PROBE, result)
 
     def private_rows(self) -> list[Record]:
         rows = []
@@ -229,16 +233,24 @@ class Results:
 
     def public(self) -> Record:
         stages = {}
+        passing = set(self.rows)
         for stage in Stage:
+            passing = {key for key in passing if self.rows[key][stage] == PASS}
             counts = Counter(row[stage] for row in self.rows.values())
             passed, untested = counts.pop(PASS, 0), counts.pop(UNTESTED, 0)
-            stages[stage] = {"pass": passed, "failed": counts.total(), "untested": untested,
-                             "causes": dict(counts)}
+            stages[stage] = {
+                "pass": passed,
+                "failed": counts.total(),
+                "untested": untested,
+                "passed_through": len(passing),
+                "causes": dict(counts),
+            }
         return {"count": len(self.rows), "stages": stages}
 
 
 def report(args: argparse.Namespace) -> None:
     frozen = decode(read(args.panel))
+    cold.exact_keys(frozen, {"panel", "panel_sha256"}, "frozen panel")
     results = Results(frozen["panel"], args.cohort)
     check(frozen["panel_sha256"] == results.panel_sha256)
     sources = {"events": [], "cold": [], "gate": []}

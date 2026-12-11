@@ -111,7 +111,7 @@ class CompatPanelTests(unittest.TestCase):
         ):
             failed = int(cause is not None)
             expected[stage] = {"pass": passed, "failed": failed, "untested": 6 - passed - failed,
-                               "causes": {cause: 1} if cause else {}}
+                               "passed_through": passed, "causes": {cause: 1} if cause else {}}
         self.assertEqual(public, {"count": 6, "stages": expected})
         rows = {r["stable_id"]: r for r in json.loads(self.private.read_text())["entries"]}
         self.assertEqual(set(rows), set(self.ids))
@@ -123,6 +123,19 @@ class CompatPanelTests(unittest.TestCase):
         self.assertEqual(self.report(*args, private=replay), public)
         self.assertEqual(self.private.read_bytes(), replay.read_bytes())
 
+    def test_later_observations_cannot_claim_an_unbroken_run(self):
+        events = self.events(
+            self.event("alpha", "shell_link", "link_failed"),
+            *(self.event("alpha", stage, "pass") for stage in STAGES[6:]),
+            self.event("beta", "sustained_play", "pass"),
+        )
+        public = self.report("--gate", self.gate("alpha"), "--events", events)
+        stages = public["stages"]
+        self.assertEqual(stages["sustained_play"]["pass"], 2)
+        self.assertEqual(stages["probe"]["passed_through"], 1)
+        for stage in STAGES[5:]:
+            self.assertEqual(stages[stage]["passed_through"], 0)
+
     def test_freeze_rejects_substitution_overlap_and_clobber(self):
         self.assertEqual(self.panel.stat().st_mode & 0o777, 0o600)
         self.freeze(self.panel, ok=False)
@@ -131,6 +144,8 @@ class CompatPanelTests(unittest.TestCase):
         self.cold.digests["alpha"] = self.cold.digests["control"]
         self.cold.write_manifest(sorted(self.ids))
         self.freeze(self.root / "overlap", ok=False)
+        self.panel.write_bytes(fixtures.encoded(self.frozen | {"extra": "SECRET"}))
+        self.report(ok=False)
         self.frozen["panel"]["unseen"]["alpha"] = "e" * 64
         self.panel.write_bytes(fixtures.encoded(self.frozen))
         self.report(ok=False)
@@ -147,26 +162,31 @@ class CompatPanelTests(unittest.TestCase):
     def test_gate_exit_frontier_and_independent_compile_probe_evidence(self):
         public = self.report(
             "--gate", self.gate("alpha", unsupported_destinations=1),
-            "--gate", self.gate("beta", rustc_compiles=False, harness_runs=False),
-            "--gate", self.gate("gamma", harness_runs=False),
+            "--events", self.events(
+                self.event("beta", "generated_rust", "compile_failed"),
+                self.event("gamma", "probe", "probe_failed"),
+            ),
             "--gate", self.gate("delta", pack_words=0, pack_blocks=0, emitted_code_bytes=0),
         )
         self.assertEqual(public["stages"]["materialization"]["causes"], {"empty_pack": 1})
         self.assertEqual(public["stages"]["generated_rust"]["causes"], {"compile_failed": 1})
         self.assertEqual(public["stages"]["probe"], {
-            "pass": 0, "failed": 2, "untested": 4,
+            "pass": 0, "failed": 2, "untested": 4, "passed_through": 0,
             "causes": {"unsupported_destinations": 1, "probe_failed": 1},
         })
 
     def test_reject_unknown_causes_forged_pass_duplicate_and_foreign_evidence(self):
         event = self.event("alpha", "probe", "timeout")
         for change in ({"result": "SECRET"}, {"result": "pass"}, {"stage": "SECRET"},
-                       {"panel_sha256": "a" * 64}, {"stable_id": "beta"}):
+                       {"panel_sha256": "a" * 64}, {"stable_id": "beta"},
+                       {"stage": "normalization", "result": "cpu_fallback"},
+                       {"stage": "audio", "result": "assisted"}):
             self.report("--events", self.events(event | change), ok=False)
         gate = self.gate("alpha")
         self.report("--gate", gate, "--gate", gate, ok=False)
         for change in ({"schema": "wrong"}, {"rustc_compiles": 1}, {"pack_blocks": -1},
-                       {"unsupported_destinations": 2}, {"harness_runs": "false"}):
+                       {"unsupported_destinations": 2}, {"harness_runs": "false"},
+                       {"rustc_compiles": False}, {"harness_runs": False}):
             self.report("--gate", self.gate("alpha", **change), ok=False)
 
     def test_measured_cold_join_requires_gate_for_pack_and_probe(self):
@@ -199,12 +219,18 @@ class CompatPanelTests(unittest.TestCase):
             self.assertEqual(before["stages"][stage]["untested"], 6)
         after = self.report("--cold", path, "--gate", self.gate("beta"))
         for stage in STAGES[:5]:
-            self.assertEqual(after["stages"][stage], {"pass": 1, "failed": 0, "untested": 5, "causes": {}})
+            self.assertEqual(after["stages"][stage], {
+                "pass": 1, "failed": 0, "untested": 5, "passed_through": 1, "causes": {},
+            })
 
     def test_cold_failure_survives_same_digest_gate_and_duplicate_cold_is_rejected(self):
         self.cold.write_manifest(["alpha"])
         cold = self.root / "cold"
         data = self.cold.run().stdout
+        first, rest = data.split("\n", 1)
+        for change in ({"run_index": True}, {"schema_version": 2}, {"extra": "SECRET"}):
+            cold.write_bytes(fixtures.encoded(json.loads(first) | change) + rest.encode())
+            self.report("--cold", cold, ok=False)
         cold.write_text(data + data)
         self.report("--cold", cold, ok=False)
         cold.write_text(data)
