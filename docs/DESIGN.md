@@ -213,6 +213,44 @@ Measurements live in the
   submits at guest VI cadence (no visible 60/120 Hz output in the window yet),
   and `Shell::pump` captures after `emu_pump` on `vi_swap_count()` increments
   (coalescing multi-swap pumps and using fixed `guest_tick_hz`).
+- **In-process session teardown and reset (`fn64-abi` / `fn64-runtime`).**
+  `fn64_abi::teardown_and_reset_session` (`crates/fn64-abi/src/host.rs`) and
+  `fn64_runtime::Executor::teardown_and_reset`
+  (`crates/fn64-runtime/src/executor/mod.rs`) allow a host process to boot
+  Title A, tear down cleanly, and boot Title B on the same OS thread or across
+  sequential `fn64-emu` threads without exiting the process. Unlike terminal
+  `prepare_process_exit` (which permanently seals the executor and forgets
+  suspended coroutine stacks until OS process exit), in-process teardown
+  disarms and clears the `recomp-rs` write barrier, clears `THREAD_CONTEXTS`
+  and active coroutine pointers, reclaims suspended `corosensei` 8 MiB stacks
+  via `Coroutine::force_reset` without unwinding across non-unwind
+  `extern "C"` frames (before dropping backends so a re-raised worker panic
+  cannot leave suspended coroutines behind to abort on thread exit), stops and
+  drops the audio stream, abandons pending render continuations, joins and
+  terminates the persistent `fn64-rdp` worker while RDRAM is still live,
+  replaces `Executor` and `HostState` with fresh defaults, and resets all
+  session-scoped `fn64-abi`, `fn64-runtime::unsupported`, and
+  `fn64-cpu-runtime` thread-local slots. Stale `AuthoritativeControllerInput`,
+  `ControllerReadOverride`, and `HostExecutionPhaseGuard` guards carry a
+  per-thread session epoch so dropping a prior session's guard cannot panic or
+  disturb the next session. Current nonclaims: (1) `Coroutine::force_reset`
+  reclaims native coroutine stacks without running stack-frame destructors —
+  C-lane closures capture only `Copy` state (zero heap retention), whereas
+  suspended `recomp-rs` block/catalog coroutines retain `Rc`-owned
+  live-program handles (`CanonicalLiveBlockProgramV1`, `BlockProgram`,
+  `BootContext`) on skipped frames until a follow-up shifts those frames to
+  borrow from TLS per step; (2) `fn64_cpu_runtime::rom_image::NORMALIZED_ROM_IMAGE`
+  remains a process-wide `OnceLock<Vec<u8>>` (switching between distinct `.z64`
+  ROMs under `--features recomp-rs` shard recovery is left to Stage 8b's
+  multi-title `TitlePlugin` registry); (3) process-wide `atexit` diagnostic
+  counters (`render_join_census`, `dpc_copy_census`, `session_phase_census`,
+  `mprotect_census`), `write_barrier::STATE.poisoned` (latched fail-closed if
+  an unaccounted fault ever poisoned the process-wide signal handler), and
+  `fn64_cpu_runtime`'s optional `diagnostic-targeted-checkpoint` TLS remain
+  process-scoped; and (4) process-wide OS/renderer pools outside
+  `fn64-abi`/`fn64-runtime` (such as macOS Metal/GCD workqueues once a GPU
+  device is created or `fn64-render-wgpu`'s lazy `band_pool`) stay
+  process-scoped.
 
 ### Render integration design
 

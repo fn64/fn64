@@ -399,6 +399,37 @@ impl GameThread {
         self.state = ThreadState::Dead;
         suspended
     }
+
+    /// Reclaim this thread's native stack during in-process session teardown
+    /// without force-unwinding across non-unwind foreign FFI frames.
+    ///
+    /// Unlike [`Self::detach_for_process_exit`] (which calls `std::mem::forget`
+    /// and leaves the 8 MiB `DefaultStack` mapped until process exit), this
+    /// marks a started, unfinished coroutine complete via
+    /// `corosensei::Coroutine::force_reset` and drops it so `DefaultStack` is
+    /// immediately returned to the OS (`munmap` / `VirtualFree`). Never-started
+    /// and completed coroutines take their ordinary `Drop` path.
+    ///
+    /// # Safety
+    /// The caller must guarantee that:
+    /// 1. No pointer into this coroutine's native stack (such as a saved
+    ///    `Yielder` pointer or stack-allocated guest context) will be
+    ///    dereferenced after this call.
+    /// 2. No live frame on the suspended stack owns a value whose `Drop`
+    ///    implementation is required for memory safety.
+    pub(crate) unsafe fn reclaim_for_session_teardown(&mut self) -> bool {
+        let Some(mut coroutine) = self.coroutine.take() else {
+            return false;
+        };
+        let suspended = coroutine.started() && !coroutine.done();
+        if suspended {
+            // SAFETY: upheld by this method's safety contract.
+            unsafe { coroutine.force_reset() };
+        }
+        drop(coroutine);
+        self.state = ThreadState::Dead;
+        suspended
+    }
 }
 
 #[cfg(test)]

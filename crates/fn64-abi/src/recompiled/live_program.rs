@@ -114,6 +114,11 @@ pub(crate) mod clean_handoff {
         HOST_CALL_DEPTH.with(|d| d.get() > 0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn host_call_depth_for_test() -> u32 {
+        HOST_CALL_DEPTH.with(Cell::get)
+    }
+
     pub(crate) fn arm_proven_clean_for_next_reconcile() {
         PROVEN_CLEAN_FOR_NEXT_RECONCILE.with(|c| c.set(true));
     }

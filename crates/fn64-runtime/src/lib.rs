@@ -77,7 +77,8 @@ pub use executor::{
     HostKernelWorkEvidenceSnapshot, KernelAuthority, KernelAuthorityEvidenceSnapshot,
     LogicalThreadSwitch, PendingResumeEvidenceSnapshot, PreparedHostKernelWork, ProcessExitSummary,
     RdramRegistrationEvidenceSnapshot, RecvMesgOutcome, SendMesgOutcome, ServicedHostKernelWork,
-    StoppedWaitEvidenceSnapshot, StoppedWaitKindEvidenceSnapshot, ThreadEvidenceSnapshot,
+    SessionTeardownSummary, StoppedWaitEvidenceSnapshot, StoppedWaitKindEvidenceSnapshot,
+    ThreadEvidenceSnapshot,
 };
 pub use executor_census::{
     ExecutorCheckpointChargeCensus, ExecutorThreadYieldCensus, ExecutorYieldCensusOverflow,
@@ -164,8 +165,9 @@ pub use tv::{TvType, CPU_CLOCK_HZ};
 pub use unsupported::{
     arm_unsupported_events, arm_unsupported_events_with_run_identity,
     complete_unsupported_observation, copy_unsupported_events, record_unsupported_event,
-    unsupported_events_armed, unsupported_journal_error, UnsupportedDisposition, UnsupportedEvent,
-    UnsupportedSubsystem, UNSUPPORTED_INSTRUMENTATION_SCHEMA, UNSUPPORTED_INSTRUMENTATION_SHA256,
+    reset_unsupported_events, unsupported_events_armed, unsupported_journal_error,
+    UnsupportedDisposition, UnsupportedEvent, UnsupportedSubsystem,
+    UNSUPPORTED_INSTRUMENTATION_SCHEMA, UNSUPPORTED_INSTRUMENTATION_SHA256,
 };
 pub use vi::{
     PendingViFade, RetraceSchedule, RetraceScheduleEvidenceSnapshot, ViEvidenceSnapshot, ViState,

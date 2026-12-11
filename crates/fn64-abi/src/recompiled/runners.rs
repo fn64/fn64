@@ -920,6 +920,10 @@ pub(super) mod dispatch_census {
         pub(super) static CENSUS: RefCell<Census> = RefCell::new(Census::default());
     }
 
+    pub(super) fn reset_for_session() {
+        CENSUS.with(|census| *census.borrow_mut() = Census::default());
+    }
+
     /// Read the environment once. This is consulted at every dispatch, so an
     /// uncached `env::var_os` would allocate and scan the environment millions
     /// of times on a long route even with the census disabled.
@@ -1935,6 +1939,11 @@ thread_local! {
 
 pub(crate) fn take_pending_osthread_status() -> Option<u32> {
     PENDING_OSTHREAD_STATUS.with(std::cell::Cell::take)
+}
+
+pub(super) fn reset_for_session() {
+    PENDING_OSTHREAD_STATUS.with(|pending| pending.set(None));
+    dispatch_census::reset_for_session();
 }
 
 pub fn os_create_thread(ctx: &mut RsContext, mem: &mut Rdram<'_>) {

@@ -153,6 +153,12 @@ pub fn unsupported_events_armed() -> bool {
     SOURCE.with(|source| source.borrow().armed)
 }
 
+/// Disarm unsupported-event observation on the calling thread, closing any
+/// open journal file and clearing all recorded events and errors.
+pub fn reset_unsupported_events() {
+    SOURCE.with(|source| *source.borrow_mut() = UnsupportedSource::default());
+}
+
 pub fn copy_unsupported_events() -> Vec<UnsupportedEvent> {
     SOURCE.with(|source| source.borrow().events.clone())
 }
@@ -378,5 +384,30 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].operation, "runtime.transfer-pak.read-address");
         assert_eq!(events[0].disposition, UnsupportedDisposition::LoudTrap);
+    }
+
+    #[test]
+    fn reset_unsupported_events_disarms_and_clears_state() {
+        let path = std::env::temp_dir().join(format!(
+            "fn64-unsupported-reset-{}-{}.journal",
+            std::process::id(),
+            next_sequence()
+        ));
+        arm_unsupported_events(Some(&path)).unwrap();
+        record_unsupported_event(
+            UnsupportedSubsystem::Runtime,
+            "runtime.test.reset",
+            "before reset",
+            Some(Cycles::new(7)),
+            UnsupportedDisposition::ReturnedError,
+        );
+        assert!(unsupported_events_armed());
+        assert_eq!(copy_unsupported_events().len(), 1);
+
+        reset_unsupported_events();
+        assert!(!unsupported_events_armed());
+        assert!(copy_unsupported_events().is_empty());
+        assert!(unsupported_journal_error().is_none());
+        let _ = std::fs::remove_file(path);
     }
 }

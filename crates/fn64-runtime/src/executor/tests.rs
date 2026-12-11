@@ -1114,3 +1114,127 @@ fn process_reset_and_exit_clear_active_host_work() {
     exit.prepare_process_exit();
     assert!(exit.host_kernel_work.is_none());
 }
+
+#[test]
+fn teardown_and_reset_reclaims_suspended_stacks_and_restores_fresh_executor_state() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct DropProbe(Rc<Cell<bool>>);
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let never_started_dropped = Rc::new(Cell::new(false));
+    let completed_dropped = Rc::new(Cell::new(false));
+    let suspended_dropped = Rc::new(Cell::new(false));
+
+    let mut exec = Executor::new();
+    let q_addr = RdramAddr::from_offset(0x1000);
+    exec.create_mesg_queue(q_addr, 4);
+    exec.set_event_mesg(OS_EVENT_VI, q_addr, 0xBEEF);
+    exec.set_timer(100, 0, q_addr, 0xCAFE, 1);
+    exec.set_controller_port_state(0, crate::PortState::StandardControllerRumblePak);
+    exec.set_controller_input(
+        0,
+        crate::ContInput {
+            button: 0x8000,
+            stick_x: 42,
+            stick_y: -17,
+        },
+    );
+    exec.advance_clock_to(500);
+    exec.set_os_time(crate::OsTime::new(1234));
+
+    let p1 = DropProbe(never_started_dropped.clone());
+    exec.create_thread(1, 10, move |_yielder, _| {
+        let _probe = p1;
+    });
+
+    let p2 = DropProbe(completed_dropped.clone());
+    exec.create_thread(2, 20, move |_yielder, _| {
+        let _probe = p2;
+    });
+    exec.start_thread(2);
+
+    let p3 = DropProbe(suspended_dropped.clone());
+    exec.create_thread(3, 15, move |yielder, _| {
+        let _probe = p3;
+        let _ = yielder.suspend(Yield::BlockOnRecv {
+            mq_addr: q_addr,
+            may_block: true,
+        });
+    });
+    exec.start_thread(3);
+
+    assert!(exec.run_one_step()); // thread 2 runs to completion
+    assert!(exec.run_one_step()); // thread 3 blocks on q_addr
+    assert_eq!(exec.peek_next_priority(), None);
+    assert!(completed_dropped.get());
+    assert!(!never_started_dropped.get());
+    assert!(!suspended_dropped.get());
+
+    // SAFETY: no external pointer references any coroutine stack and no
+    // stack-local Drop is required for memory safety.
+    let summary = unsafe { exec.teardown_and_reset() };
+    assert_eq!(
+        summary,
+        SessionTeardownSummary {
+            threads: 3,
+            reclaimed_coroutines: 1,
+        }
+    );
+    assert!(
+        never_started_dropped.get(),
+        "never-started coroutine closure must still drop normally"
+    );
+    assert!(
+        !suspended_dropped.get(),
+        "session teardown must reclaim suspended stack without unwinding across foreign frames"
+    );
+
+    let fresh = Executor::new();
+    assert_eq!(
+        exec.control_evidence_snapshot(),
+        fresh.control_evidence_snapshot(),
+        "teardown_and_reset must produce a control snapshot identical to Executor::new()"
+    );
+    assert_eq!(
+        exec.peripherals_evidence_snapshot(),
+        fresh.peripherals_evidence_snapshot(),
+        "teardown_and_reset must reset all peripheral state to Executor::new()"
+    );
+    assert_eq!(exec.sim_time(), 0);
+    assert_eq!(exec.resume_epoch(), 0);
+    assert_eq!(exec.next_timer_deadline(), None);
+    assert!(!exec.has_registered_threads());
+    assert!(!exec.thread_exists(1));
+    assert!(!exec.thread_exists(2));
+    assert!(!exec.thread_exists(3));
+
+    // A second session can immediately reuse the exact same thread IDs and queues.
+    let ran_again = Rc::new(Cell::new(false));
+    let ran_again_clone = ran_again.clone();
+    exec.create_mesg_queue(q_addr, 2);
+    exec.create_thread(3, 10, move |_yielder, _| {
+        ran_again_clone.set(true);
+    });
+    exec.start_thread(3);
+    assert!(exec.run_one_step());
+    assert!(ran_again.get());
+    assert_eq!(exec.resume_epoch(), 1);
+}
+
+#[test]
+fn teardown_and_reset_panics_when_thread_is_running() {
+    let mut exec = Executor::new();
+    exec.create_thread(1, 10, |_, _| {});
+    exec.running = Some(1);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        exec.teardown_and_reset()
+    }));
+    assert!(result.is_err());
+    exec.running = None;
+}

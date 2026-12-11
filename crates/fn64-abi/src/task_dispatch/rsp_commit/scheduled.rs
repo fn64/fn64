@@ -583,6 +583,14 @@ pub(crate) unsafe fn dispatch_raw_rdp_xbus(
     complete_committed_dpc(transaction, full_sync, observation, "dispatch_raw_rdp_xbus");
 }
 
+thread_local! {
+    static XBUS_DUMP_INDEX: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn reset_xbus_dump_index_for_session() {
+    XBUS_DUMP_INDEX.with(|cell| cell.set(0));
+}
+
 /// Submit command words already captured at the DPC CMD_END boundary through
 /// a synthetic staging suffix. Prefix-only copyback prevents the synthetic
 /// bytes themselves from entering guest RDRAM, but does not stop commands from
@@ -615,9 +623,6 @@ pub(crate) unsafe fn dispatch_captured_raw_rdp(
     let xbus_diagnostics = xbus_diagnostics();
     if xbus {
         if let Some(dump) = xbus_diagnostics.stream_dump.as_ref() {
-            thread_local! {
-                static XBUS_DUMP_INDEX: Cell<u64> = const { Cell::new(0) };
-            }
             let index = XBUS_DUMP_INDEX.with(|cell| {
                 let index = cell.get();
                 cell.set(index + 1);

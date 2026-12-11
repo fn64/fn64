@@ -618,3 +618,335 @@ fn fetch_activated_region_defers_dirty_image_until_attempted_fetch() {
     );
     assert!(PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow().is_empty()));
 }
+
+const RECOMP_TEARDOWN_CHILD_ENV: &str = "FN64_RECOMP_TEARDOWN_BARRIER_CHILD";
+const RECOMP_TEARDOWN_STATIC_BANK: BankId = BankId::new(0x8a00);
+const RECOMP_TEARDOWN_GEN_BANK: BankId = BankId::new(0x8a01);
+const RECOMP_TEARDOWN_STATIC_ENTRY: GuestPc = GuestPc::new(0x8000_0400);
+const RECOMP_TEARDOWN_GEN_ENTRY: GuestPc = GuestPc::new(0x8000_4000);
+const RECOMP_TEARDOWN_HOST_PARK: GuestPc = GuestPc::new(0x8000_6000);
+const RECOMP_TEARDOWN_GEN_WORD: u32 = 0x2402_008a;
+
+fn recomp_teardown_runner(
+    entry: ExecutionKey,
+    _budget: InstructionBudget,
+    ctx: &mut RsContext,
+    mem: &mut Rdram<'_>,
+) -> BlockRun {
+    if entry.bank == RECOMP_TEARDOWN_STATIC_BANK {
+        return BlockRun::new(
+            BlockExit::Fault(CpuFault {
+                kind: CpuFaultKind::NoActiveGeneration,
+                at: ExecutionKey::new(RECOMP_TEARDOWN_STATIC_BANK, RECOMP_TEARDOWN_GEN_ENTRY),
+            }),
+            1,
+        );
+    }
+    assert_eq!(entry.bank, RECOMP_TEARDOWN_GEN_BANK);
+    let mut regs = ctx.gprs();
+    match regs[8] {
+        0 => {
+            mem.store_w(0xFFFF_FFFF_8000_0200, 0x1357_2468);
+            regs[8] = 1;
+            ctx.set_gprs(regs);
+            BlockRun::new(
+                BlockExit::Yield(ExecutionKey::new(
+                    RECOMP_TEARDOWN_GEN_BANK,
+                    RECOMP_TEARDOWN_GEN_ENTRY,
+                )),
+                3,
+            )
+        }
+        1 => {
+            regs[8] = 2;
+            ctx.set_gprs(regs);
+            BlockRun::new(
+                BlockExit::HostCall {
+                    vram: RECOMP_TEARDOWN_HOST_PARK,
+                    resume: ExecutionKey::new(
+                        RECOMP_TEARDOWN_GEN_BANK,
+                        RECOMP_TEARDOWN_GEN_ENTRY,
+                    ),
+                },
+                2,
+            )
+        }
+        other => panic!("unexpected recomp teardown phase {other}"),
+    }
+}
+
+fn recomp_teardown_host_park(_ctx: &mut RsContext, mem: &mut Rdram<'_>) {
+    mem.store_w(0xFFFF_FFFF_8000_0204, 0xCAFE_BABE);
+    crate::suspend_active_coroutine(fn64_runtime::Yield::PauseSelf);
+}
+
+fn build_recomp_teardown_install() -> CatalogGenerationInstallV1 {
+    let mut program = BlockProgram::new();
+    for (bank, entry, word, identity) in [
+        (
+            RECOMP_TEARDOWN_STATIC_BANK,
+            RECOMP_TEARDOWN_STATIC_ENTRY,
+            0u32,
+            0xa0,
+        ),
+        (
+            RECOMP_TEARDOWN_GEN_BANK,
+            RECOMP_TEARDOWN_GEN_ENTRY,
+            RECOMP_TEARDOWN_GEN_WORD,
+            0xa1,
+        ),
+    ] {
+        program
+            .register(
+                CodeBank::new(bank, entry, vec![word]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    bank,
+                    recomp_teardown_runner,
+                    ProgramArtifactIdentity::new([identity; 32]),
+                ),
+            )
+            .unwrap();
+    }
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(RECOMP_TEARDOWN_STATIC_BANK, RECOMP_TEARDOWN_STATIC_ENTRY),
+            InstructionBudget::new(8).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(vec![(
+            RECOMP_TEARDOWN_HOST_PARK.get(),
+            recomp_teardown_host_park as RecompFunc,
+        )])
+        .unwrap(),
+        ProgramArtifactIdentity::new([0xa2; 32]),
+    );
+    let gen_image = RECOMP_TEARDOWN_GEN_WORD.to_be_bytes();
+    let mut catalog = PrecompiledGenerationCatalog::new();
+    catalog
+        .register(
+            PrecompiledGeneration::new(
+                GenerationId::new(0x8a),
+                RECOMP_TEARDOWN_GEN_ENTRY,
+                GuestPc::new(RECOMP_TEARDOWN_GEN_ENTRY.get() + 4),
+                RECOMP_TEARDOWN_GEN_ENTRY,
+                GuestPc::new(RECOMP_TEARDOWN_GEN_ENTRY.get() + 4),
+                sha2::Sha256::digest(gen_image).into(),
+                vec![PrecompiledShard::new(
+                    RECOMP_TEARDOWN_GEN_BANK,
+                    RECOMP_TEARDOWN_GEN_ENTRY,
+                    GuestPc::new(RECOMP_TEARDOWN_GEN_ENTRY.get() + 4),
+                )
+                .unwrap()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let generations = BackedPrecompiledGenerationCatalogV1::new(
+        catalog,
+        vec![PrecompiledGenerationBackingV1::new(
+            GenerationId::new(0x8a),
+            vec![BackedExecutableSpanV1::new(RECOMP_TEARDOWN_GEN_ENTRY, 0x4000, 4).unwrap()],
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    CatalogGenerationInstallV1::new(resolver, generations).unwrap()
+}
+
+fn seed_recomp_teardown_rdram(rdram: &mut [u8]) {
+    rdram.fill(0);
+    for (index, byte) in RECOMP_TEARDOWN_GEN_WORD
+        .to_be_bytes()
+        .into_iter()
+        .enumerate()
+    {
+        rdram[(0x4000 + index) ^ 3] = byte;
+    }
+}
+
+#[test]
+fn recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest() {
+    if std::env::var(RECOMP_TEARDOWN_CHILD_ENV).as_deref() != Ok("1") {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("locate fn64-abi test binary"),
+        )
+        .arg("--exact")
+        .arg("recompiled::tests::live_program_b::recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest")
+        .arg("--test-threads=1")
+        .env(RECOMP_TEARDOWN_CHILD_ENV, "1")
+        .env("FN64_MPROTECT_BARRIER", "1")
+        .output()
+        .expect("spawn recomp-rs barrier teardown child");
+        assert!(
+            output.status.success(),
+            "child failed: status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    assert!(
+        crate::write_barrier::requested(),
+        "child must run with FN64_MPROTECT_BARRIER=1"
+    );
+    let mut rdram =
+        crate::write_barrier::PageAlignedRdram::new(0x10000).expect("allocate page-aligned RDRAM");
+    let thread_id = 0x8a10;
+
+    // Phase 1: Boot with generation-backed watched code, arm the write barrier,
+    // suspend at a Yield checkpoint with `STATE.armed == true`, then tear down.
+    seed_recomp_teardown_rdram(&mut rdram);
+    unsafe {
+        boot_thread0_catalog_generation_program_v1(
+            rdram.as_mut_ptr(),
+            rdram.len(),
+            build_recomp_teardown_install(),
+            test_boot_context(RECOMP_TEARDOWN_STATIC_ENTRY),
+            thread_id,
+            10,
+        );
+    }
+    // Step 1: NoActiveGeneration -> activates generation & seals mutation state.
+    assert!(crate::run_one_step());
+    // Step 2: BANK_GEN runs phase 0 -> Yield checkpoint with write barrier armed.
+    assert!(crate::run_one_step());
+    assert!(
+        crate::write_barrier::guard::active(),
+        "write barrier must be active after clean generation step"
+    );
+    let (armed, base, spans, _dirty) = crate::write_barrier::guard::state_snapshot_for_test();
+    assert!(armed, "write barrier STATE.armed must be true before teardown");
+    assert_eq!(base, rdram.as_ptr() as usize);
+    assert!(spans >= 1, "expected at least one protected span");
+
+    let summary_phase1 = crate::teardown_and_reset_session();
+    assert_eq!(
+        summary_phase1,
+        fn64_runtime::SessionTeardownSummary {
+            threads: 1,
+            reclaimed_coroutines: 1,
+        }
+    );
+    assert!(
+        !crate::write_barrier::guard::active(),
+        "write barrier must be inactive after teardown"
+    );
+    assert_eq!(
+        crate::write_barrier::guard::state_snapshot_for_test(),
+        (false, 0, 0, 0),
+        "process-global write barrier STATE pointers and spans must be cleared"
+    );
+    // Writing directly to the previously watched page must succeed without faulting.
+    rdram[0x4000] ^= 0xFF;
+
+    // Phase 2: Boot again, drive into a suspended `BlockExit::HostCall` so
+    // `HostCallCleanGuard` (`HOST_CALL_DEPTH == 1`) and `CanonicalLiveBlockProgramV1`
+    // are both live on the suspended coroutine stack, then tear down.
+    seed_recomp_teardown_rdram(&mut rdram);
+    unsafe {
+        boot_thread0_catalog_generation_program_v1(
+            rdram.as_mut_ptr(),
+            rdram.len(),
+            build_recomp_teardown_install(),
+            test_boot_context(RECOMP_TEARDOWN_STATIC_ENTRY),
+            thread_id,
+            10,
+        );
+    }
+    let weak_install = with_host(|host| {
+        Rc::downgrade(
+            &host
+                .canonical_recompiled_program
+                .as_ref()
+                .expect("canonical program installed")
+                .install,
+        )
+    });
+    assert_eq!(
+        weak_install.strong_count(),
+        2,
+        "HostState and thread 0 coroutine each hold one Rc<CatalogResolverInstallV1>"
+    );
+
+    // Step 1: activate generation; Step 2: phase 0 Yield; Step 3: phase 1 HostCall
+    // checkpoint; Step 4: invoke_catalog_block_host -> suspends inside host call.
+    assert!(crate::run_one_step());
+    assert!(crate::run_one_step());
+    assert!(crate::run_one_step());
+    assert!(crate::run_one_step());
+    assert!(
+        clean_handoff::in_host_call(),
+        "coroutine must be suspended inside invoke_catalog_block_host"
+    );
+    assert_eq!(clean_handoff::host_call_depth_for_test(), 1);
+    assert!(crate::write_barrier::guard::active());
+    let (_armed2, base2, spans2, _dirty2) = crate::write_barrier::guard::state_snapshot_for_test();
+    assert_eq!(base2, rdram.as_ptr() as usize);
+    assert!(spans2 >= 1);
+
+    let digest_boot1 = crate::simulation_state_digest();
+    let summary_phase2 = crate::teardown_and_reset_session();
+    assert_eq!(
+        summary_phase2,
+        fn64_runtime::SessionTeardownSummary {
+            threads: 1,
+            reclaimed_coroutines: 1,
+        }
+    );
+    assert_eq!(
+        clean_handoff::host_call_depth_for_test(),
+        0,
+        "HOST_CALL_DEPTH must be reset to 0 on teardown"
+    );
+    assert!(!clean_handoff::in_host_call());
+    assert!(!crate::write_barrier::guard::active());
+    assert_eq!(
+        crate::write_barrier::guard::state_snapshot_for_test(),
+        (false, 0, 0, 0)
+    );
+    assert!(catalog_resolver_install_evidence_snapshot().is_none());
+    // Documented Stage 8a nonclaim: `HostState`'s Rc clone is dropped, while
+    // `force_reset` skips destructors on the suspended `recomp-rs` stack frame,
+    // retaining 1 strong reference until frames borrow from TLS per step.
+    assert_eq!(
+        weak_install.strong_count(),
+        1,
+        "HostState Rc must drop while suspended recomp-rs frame retains 1 Rc under force_reset"
+    );
+    // Watched page is writable again.
+    rdram[0x4000] ^= 0xFF;
+
+    // Phase 3: Reboot the exact same `recomp-rs` catalog program on the same
+    // thread and prove byte-identical `SimulationStateDigest` at the same point.
+    seed_recomp_teardown_rdram(&mut rdram);
+    unsafe {
+        boot_thread0_catalog_generation_program_v1(
+            rdram.as_mut_ptr(),
+            rdram.len(),
+            build_recomp_teardown_install(),
+            test_boot_context(RECOMP_TEARDOWN_STATIC_ENTRY),
+            thread_id,
+            10,
+        );
+    }
+    assert!(crate::run_one_step());
+    assert!(crate::run_one_step());
+    assert!(crate::run_one_step());
+    assert!(crate::run_one_step());
+    assert_eq!(clean_handoff::host_call_depth_for_test(), 1);
+    assert!(crate::write_barrier::guard::active());
+    let digest_boot2 = crate::simulation_state_digest();
+    assert_eq!(
+        digest_boot2, digest_boot1,
+        "recomp-rs second boot after barrier+host-call teardown must match first boot digest"
+    );
+    let _ = crate::teardown_and_reset_session();
+    assert_eq!(clean_handoff::host_call_depth_for_test(), 0);
+    assert_eq!(
+        crate::write_barrier::guard::state_snapshot_for_test(),
+        (false, 0, 0, 0)
+    );
+}

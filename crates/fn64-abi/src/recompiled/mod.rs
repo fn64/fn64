@@ -96,6 +96,42 @@ thread_local! {
     };
 }
 
+/// Clear every `recomp-rs` thread-local slot and `fn64-cpu-runtime` host hook
+/// on the calling thread during in-process session teardown.
+pub(crate) fn reset_for_session() {
+    clean_handoff::clear_all();
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    dynamic_bindings::reset_dirty_line_tracker(false);
+    PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
+    PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
+    EXECUTABLE_WRITE_RANGES.with(|ranges| ranges.borrow_mut().clear());
+    FUNCTION_LANE_ARTIFACT_IDENTITY.with(|installed| installed.set(None));
+    FUNCTION_LANE_ENTRY_OBSERVATION_SCHEMA.with(|installed| installed.set(None));
+    FUNCTION_EXECUTION_DESTINATIONS.with(|destinations| destinations.borrow_mut().clear());
+    FUNCTION_EXECUTION_DESTINATION_HISTORY_LIMIT.with(|limit| limit.set(None));
+    FUNCTION_EXECUTION_DESTINATION_HISTORY_ENABLED.with(|enabled| enabled.set(true));
+    BLOCK_HOST_BOUNDARIES.with(|boundaries| boundaries.borrow_mut().clear());
+    BLOCK_HOST_BOUNDARY_HISTORY_LIMIT.with(|limit| limit.set(None));
+    BLOCK_HOST_BOUNDARY_HISTORY_ENABLED.with(|enabled| enabled.set(true));
+    EXECUTABLE_MUTATION_JOURNAL_EVIDENCE_ENABLED.with(|enabled| enabled.set(true));
+    CPU_INSTRUCTION_STORE_TRACE.with(|trace| *trace.borrow_mut() = None);
+    RDP_RENDERER_WRITER_TRACE.with(|trace| *trace.borrow_mut() = None);
+    runners::reset_for_session();
+    snapshots::mprotect_census::reset_for_session();
+
+    fn64_cpu_runtime::set_host_lookup(None);
+    fn64_cpu_runtime::set_host_pause(None);
+    fn64_cpu_runtime::set_host_section_resident(None);
+    fn64_cpu_runtime::set_mmio_hooks(None, None);
+    fn64_cpu_runtime::set_read_observer(None);
+    fn64_cpu_runtime::set_write_observer(None);
+    fn64_cpu_runtime::set_guest_write_boundary_observer(None);
+    fn64_cpu_runtime::set_unsupported_observer(None);
+    fn64_cpu_runtime::set_function_entry_observer(None);
+    fn64_cpu_runtime::set_backed_generation_activation_observer_v1(None);
+    fn64_cpu_runtime::discard_executable_write_boundary();
+}
+
 // Interleaving closed: thread A may retain a move-only epoch while thread B
 // installs the same program model. A thread-local counter could mint `1` to
 // both owners and let A's token satisfy B's arm; this process-global identity

@@ -910,8 +910,22 @@ pub unsafe extern "C" fn __osSiRawStartDma_recomp(rdram: *mut u8, ctx: *mut Reco
 type ControllerReadSource = Box<dyn FnMut(fn64_runtime::ControllerPort) -> fn64_runtime::ContInput>;
 
 thread_local! {
+    static SESSION_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CONTROLLER_READ_SOURCE: std::cell::RefCell<Option<ControllerReadSource>> =
         const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn reset_for_session() {
+    SESSION_EPOCH.with(|epoch| {
+        epoch.set(
+            epoch
+                .get()
+                .checked_add(1)
+                .expect("SI session epoch overflow"),
+        );
+    });
+    CONTROLLER_READ_SOURCE.with_borrow_mut(|source| *source = None);
+    AUTHORITATIVE_POLLS.with_borrow_mut(|state| *state = None);
 }
 
 /// Overrides input only at successful standard-controller Joybus reads. Queries,
@@ -920,6 +934,7 @@ thread_local! {
 #[must_use = "dropping this guard restores live input and the original port configuration"]
 pub struct ControllerReadOverride {
     attached: [bool; 4],
+    session_epoch: u64,
     // Both the device and its input source belong to the installing thread.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -955,6 +970,7 @@ impl ControllerReadOverride {
         });
         Self {
             attached,
+            session_epoch: SESSION_EPOCH.with(std::cell::Cell::get),
             _thread: std::marker::PhantomData,
         }
     }
@@ -962,7 +978,13 @@ impl ControllerReadOverride {
 
 impl Drop for ControllerReadOverride {
     fn drop(&mut self) {
+        if SESSION_EPOCH.with(std::cell::Cell::get) != self.session_epoch {
+            return;
+        }
         CONTROLLER_READ_SOURCE.with_borrow_mut(|source| source.take());
+        if !crate::executor_is_active() {
+            return;
+        }
         with_executor(|executor| {
             for (port, attached) in self.attached.iter().enumerate() {
                 if *attached {
@@ -1025,6 +1047,7 @@ pub enum AuthoritativeInputInstallError {
 #[must_use = "dropping this guard restores live input and the original port configuration"]
 pub struct AuthoritativeControllerInput {
     attached: [bool; 4],
+    session_epoch: u64,
     // The device and its input source belong to the installing thread.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -1073,6 +1096,7 @@ impl AuthoritativeControllerInput {
         });
         Ok(Self {
             attached,
+            session_epoch: SESSION_EPOCH.with(std::cell::Cell::get),
             _thread: std::marker::PhantomData,
         })
     }
@@ -1080,7 +1104,13 @@ impl AuthoritativeControllerInput {
 
 impl Drop for AuthoritativeControllerInput {
     fn drop(&mut self) {
+        if SESSION_EPOCH.with(std::cell::Cell::get) != self.session_epoch {
+            return;
+        }
         AUTHORITATIVE_POLLS.with_borrow_mut(|state| state.take());
+        if !crate::executor_is_active() {
+            return;
+        }
         with_executor(|executor| {
             for (port, attached) in self.attached.iter().enumerate() {
                 if *attached {

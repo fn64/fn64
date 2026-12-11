@@ -210,6 +210,17 @@ pub struct ProcessExitSummary {
     pub detached_coroutines: u32,
 }
 
+/// Receipt for an in-process session teardown and full executor reset.
+///
+/// `reclaimed_coroutines` counts started, unfinished guest stacks whose native
+/// `corosensei` stacks were reclaimed via `force_reset` without unwinding
+/// across non-unwind foreign frames.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionTeardownSummary {
+    pub threads: u32,
+    pub reclaimed_coroutines: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutorQueueEvidenceSnapshot {
     pub address: RdramAddr,
@@ -1351,6 +1362,61 @@ impl Executor {
             threads,
             detached_coroutines: u32::try_from(detached_coroutines)
                 .expect("Executor::prepare_process_exit detached count exceeds u32"),
+        }
+    }
+
+    /// Verify that this executor is between scheduling steps and satisfies all
+    /// control invariants required before tearing down a session.
+    pub fn preflight_session_teardown(&self) {
+        assert!(
+            self.running.is_none(),
+            "Executor::teardown_and_reset cannot run while guest thread {:?} owns the run token",
+            self.running
+        );
+        self.validate_control_evidence_invariants()
+            .unwrap_or_else(|error| {
+                panic!("Executor::teardown_and_reset found corrupt scheduler state: {error:?}")
+            });
+    }
+
+    /// Tear down all guest threads and reset this executor to a pristine
+    /// [`Executor::new`] state for in-process session switching.
+    ///
+    /// Started, unfinished guest coroutines have their native 8 MiB stacks
+    /// reclaimed via `corosensei::Coroutine::force_reset` without unwinding
+    /// across non-unwind FFI frames, and every scheduler, queue, timer, event,
+    /// peripheral, clock, CP0, trace, and diagnostic field is replaced with a
+    /// fresh default instance.
+    ///
+    /// Must be called only from the host between scheduling steps
+    /// (`running == None`).
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that:
+    ///
+    /// 1. No external pointer into any suspended `GameThread`'s native stack
+    ///    (such as a saved `Yielder` pointer or stack-allocated guest context)
+    ///    will be dereferenced after this call.
+    /// 2. No suspended `GameThread`'s stack holds a value whose `Drop`
+    ///    implementation is required for memory safety.
+    pub unsafe fn teardown_and_reset(&mut self) -> SessionTeardownSummary {
+        self.preflight_session_teardown();
+        let threads = u32::try_from(self.threads.len())
+            .expect("Executor::teardown_and_reset thread count exceeds u32");
+        let reclaimed_coroutines = self
+            .threads
+            .values_mut()
+            .map(|thread| {
+                // SAFETY: upheld by this method's safety contract.
+                usize::from(unsafe { thread.reclaim_for_session_teardown() })
+            })
+            .sum::<usize>();
+        *self = Self::new();
+        SessionTeardownSummary {
+            threads,
+            reclaimed_coroutines: u32::try_from(reclaimed_coroutines)
+                .expect("Executor::teardown_and_reset reclaimed count exceeds u32"),
         }
     }
 

@@ -691,6 +691,10 @@ thread_local! {
     /// `osAiSetNextBuffer_recomp`, the real AI DMA boundary.
     pub(crate) static AUDIO_BACKEND: RefCell<Option<Box<dyn AudioBackend>>> = const { RefCell::new(None) };
     static HOST_EXECUTION_PROBE_ENABLED: Cell<bool> = const { Cell::new(false) };
+    /// Incremented whenever registered backends are torn down so a stale
+    /// [`HostExecutionPhaseGuard`] dropped after session teardown or process
+    /// exit neither panics nor clobbers the next session's active phase.
+    static HOST_EXECUTION_PHASE_EPOCH: Cell<u64> = const { Cell::new(0) };
     /// The rdram buffer length the registered audio backend should treat
     /// as valid, set once by `set_audio_backend`'s caller. Mirrors
     /// `RDRAM_LEN`'s role for the render seam.
@@ -1281,8 +1285,8 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
     if let Some(started) = started {
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if cause == crate::RenderBatchJoinCause::RdpDeadline {
-            RDP_DEADLINE_STALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            RDP_DEADLINE_STALL_NS.fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+            RDP_DEADLINE_STALLS.with(|cell| cell.set(cell.get().saturating_add(1)));
+            RDP_DEADLINE_STALL_NS.with(|cell| cell.set(cell.get().saturating_add(elapsed)));
         }
         if PHASE_TIMING.with(Cell::get) {
             note_render_join_wait(cause, elapsed);
@@ -1319,46 +1323,46 @@ pub(crate) fn join_async_lle_render_task(cause: crate::RenderBatchJoinCause) {
     }
 }
 
-/// Blocking joins forced by a retirement deadline, and the host time they
-/// waited. Process-wide, always on: one pair per deadline join.
-static RDP_DEADLINE_STALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static RDP_DEADLINE_STALL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Blocking joins forced by a retirement deadline, and the host time they
+    /// waited. Per emulation thread, reset on session teardown.
+    static RDP_DEADLINE_STALLS: Cell<u64> = const { Cell::new(0) };
+    static RDP_DEADLINE_STALL_NS: Cell<u64> = const { Cell::new(0) };
+    /// VI retraces that kept the previous field because a raw-DPC batch was still
+    /// before its retirement deadline and the backend offered no concurrent
+    /// presenter (or declined its delivery stage). Monotonic within a session.
+    static VI_JOIN_SKIPS: Cell<u64> = const { Cell::new(0) };
+    /// VI retraces that scanned out committed RDRAM through the backend's
+    /// concurrent presenter while a raw-DPC batch was before its retirement
+    /// deadline. Monotonic within a session.
+    static VI_CONCURRENT_PRESENTS: Cell<u64> = const { Cell::new(0) };
+}
 
 /// `(joins, nanoseconds)` spent blocking on the renderer at retirement
 /// deadlines.
 pub fn rdp_deadline_stall_stats() -> (u64, u64) {
     (
-        RDP_DEADLINE_STALLS.load(std::sync::atomic::Ordering::Relaxed),
-        RDP_DEADLINE_STALL_NS.load(std::sync::atomic::Ordering::Relaxed),
+        RDP_DEADLINE_STALLS.with(Cell::get),
+        RDP_DEADLINE_STALL_NS.with(Cell::get),
     )
 }
-
-/// VI retraces that kept the previous field because a raw-DPC batch was still
-/// before its retirement deadline and the backend offered no concurrent
-/// presenter (or declined its delivery stage). Monotonic diagnostic counter.
-static VI_JOIN_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Name retained for heartbeat/parser compatibility; counts retraces that
 /// presented the previous field without joining (see [`VI_JOIN_SKIPS`]).
 pub fn audio_priority_vi_join_skips() -> u64 {
-    VI_JOIN_SKIPS.load(std::sync::atomic::Ordering::Relaxed)
+    VI_JOIN_SKIPS.with(Cell::get)
 }
 
 pub(crate) fn note_vi_join_skip() {
-    VI_JOIN_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    VI_JOIN_SKIPS.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
-/// VI retraces that scanned out committed RDRAM through the backend's
-/// concurrent presenter while a raw-DPC batch was before its retirement
-/// deadline. Monotonic diagnostic counter.
-static VI_CONCURRENT_PRESENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 pub fn concurrent_vi_presentations() -> u64 {
-    VI_CONCURRENT_PRESENTS.load(std::sync::atomic::Ordering::Relaxed)
+    VI_CONCURRENT_PRESENTS.with(Cell::get)
 }
 
 pub(crate) fn note_concurrent_vi_presentation() {
-    VI_CONCURRENT_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    VI_CONCURRENT_PRESENTS.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
 /// Task 6.2 Step 1: classify the join about to happen, without disturbing it.
@@ -1497,6 +1501,7 @@ pub fn audio_stream_health() -> Option<fn64_audio::AudioStreamHealth> {
 /// participates in guest scheduling or device time.
 pub struct HostExecutionPhaseGuard {
     prior: Option<fn64_audio::HostExecutionPhase>,
+    session_epoch: u64,
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -1505,6 +1510,9 @@ impl Drop for HostExecutionPhaseGuard {
         let Some(prior) = self.prior.take() else {
             return;
         };
+        if HOST_EXECUTION_PHASE_EPOCH.with(Cell::get) != self.session_epoch {
+            return;
+        }
         AUDIO_BACKEND.with(|cell| {
             let restored = cell
                 .borrow()
@@ -1522,9 +1530,11 @@ impl Drop for HostExecutionPhaseGuard {
 /// Nested scopes restore their caller's phase, so VI scanout reached during a
 /// device advance is observed as scanout and then returns to device advance.
 pub fn host_execution_phase(phase: fn64_audio::HostExecutionPhase) -> HostExecutionPhaseGuard {
+    let session_epoch = HOST_EXECUTION_PHASE_EPOCH.with(Cell::get);
     if !HOST_EXECUTION_PROBE_ENABLED.with(Cell::get) {
         return HostExecutionPhaseGuard {
             prior: None,
+            session_epoch,
             _not_send: std::marker::PhantomData,
         };
     }
@@ -1539,6 +1549,7 @@ pub fn host_execution_phase(phase: fn64_audio::HostExecutionPhase) -> HostExecut
     );
     HostExecutionPhaseGuard {
         prior,
+        session_epoch,
         _not_send: std::marker::PhantomData,
     }
 }
@@ -2296,18 +2307,29 @@ pub fn take_process_exit_guest_task_observations() -> Vec<crate::GuestTaskObserv
     observations
 }
 
-/// Drop registered host backends at the terminal process boundary while the
-/// caller's RDRAM allocation is still live.
-pub(crate) fn drop_backends_for_process_exit() {
-    HLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take());
-    ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take());
+/// Stop and drop all registered host backends while the caller's RDRAM
+/// allocation is still live, joining and terminating any `fn64-rdp` worker
+/// thread. Shared by both process exit and in-process session teardown.
+pub(crate) fn drop_backends() {
+    HOST_EXECUTION_PHASE_EPOCH.with(|epoch| {
+        let next = epoch
+            .get()
+            .checked_add(1)
+            .expect("fn64 host execution phase epoch overflow");
+        epoch.set(next);
+    });
     let mut render_backend = RENDER_BACKEND.with(|cell| cell.borrow_mut().take());
     let raw_dpc_session = RAW_DPC_SESSION.with(|cell| cell.borrow_mut().take());
     HOST_EXECUTION_PROBE_ENABLED.with(|enabled| enabled.set(false));
     let audio_backend = AUDIO_BACKEND.with(|cell| cell.borrow_mut().take());
     let audio_stream_dump = AUDIO_PCM_STREAM_DUMP.with(|cell| cell.borrow_mut().take());
+    let hle_continuation = HLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take());
+    let async_lle_continuation =
+        ASYNC_LLE_RENDER_CONTINUATION.with(|cell| cell.borrow_mut().take());
     RDRAM_LEN.with(|cell| cell.set(0));
     AUDIO_RDRAM_LEN.with(|cell| cell.set(0));
+    drop(hle_continuation);
+    drop(async_lle_continuation);
     drop(audio_stream_dump);
     drop(audio_backend);
     drop(raw_dpc_session);
@@ -2315,6 +2337,110 @@ pub(crate) fn drop_backends_for_process_exit() {
         backend.finish_worker_for_shutdown();
     }
     drop(render_backend);
+}
+
+/// Stop and drop all registered host backends, join the persistent `fn64-rdp`
+/// worker thread (if any), and reset every task-dispatch TLS slot to its
+/// pristine initial value for in-process session switching.
+///
+/// If a render worker panicked and `ThreadedRenderBackend::drop` re-raises it,
+/// all task-dispatch TLS slots are still reset before propagating the panic.
+pub(crate) fn reset_task_dispatch_for_session() {
+    let drop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(drop_backends));
+
+    PENDING_PRESENTED_SOURCE_FIELD.with(|cell| cell.borrow_mut().take());
+    NEXT_PRESENTED_SOURCE_FIELD_GENERATION.with(|cell| cell.set(0));
+    PENDING_PRESENTED_POST_VI_FIELD.with(|cell| cell.borrow_mut().take());
+    NEXT_PRESENTED_POST_VI_FIELD_GENERATION.with(|cell| cell.set(0));
+    GRAPHICS_TASK_EXECUTION_POLICY
+        .with(|cell| cell.set(GraphicsTaskExecutionPolicy::HleOptimized));
+    RENDER_LAST_ERROR.with(|cell| cell.borrow_mut().take());
+    RAW_DPC_STAGING_SCRATCH.with(|cell| *cell.borrow_mut() = Vec::new());
+
+    AUDIO_LAST_ERROR.with(|cell| cell.borrow_mut().take());
+    AUDIO_UCODE_NS.with(|cell| cell.set(0));
+    AUDIO_UCODE_CALLS.with(|cell| cell.set(0));
+    AUDIO_TASK_DUMP.with(|cell| cell.set(AudioTaskDumpState { seen: 0, dumped: false }));
+    AUDIO_PCM_DUMPED.with(|cell| cell.set(false));
+    AUDIO_OUTPUT_STATS.with(|cell| cell.set(AudioOutputStats::new()));
+    AUDIO_DIGEST_CAPTURE.with(|cell| cell.borrow_mut().take());
+    AUDIO_SAMPLE_SCRATCH.with(|cell| *cell.borrow_mut() = Vec::new());
+    AUDIO_GUEST_RATE.with(|cell| cell.set(0));
+    AUDIO_UCODE_FN.with(|cell| cell.set(None));
+
+    EXECUTOR_NS.with(|cell| cell.set(0));
+    EXECUTOR_CALLS.with(|cell| cell.set(0));
+    EXEC_MIRROR_NS.with(|cell| cell.set(0));
+    EXEC_MIRROR_CALLS.with(|cell| cell.set(0));
+    EXEC_RESUME_NS.with(|cell| cell.set(0));
+    EXEC_DEVTIME_NS.with(|cell| cell.set(0));
+    EXEC_GUARD_SUSPEND_NS.with(|cell| cell.set(0));
+    EXEC_GUARD_SUSPEND_CALLS.with(|cell| cell.set(0));
+    EXEC_GUARD_DEVICE_NS.with(|cell| cell.set(0));
+    EXEC_GUARD_DEVICE_CALLS.with(|cell| cell.set(0));
+    RESUME_RECONCILE_NS.with(|cell| cell.set(0));
+    RESUME_RECONCILE_CALLS.with(|cell| cell.set(0));
+    RESUME_COP0_NS.with(|cell| cell.set(0));
+    RESUME_DISPATCH_NS.with(|cell| cell.set(0));
+    RESUME_DISPATCH_CALLS.with(|cell| cell.set(0));
+    RESUME_INVALIDATE_NS.with(|cell| cell.set(0));
+    RESUME_EXIT_NS.with(|cell| cell.set(0));
+    RESUME_SUSPEND_NS.with(|cell| cell.set(0));
+    RESUME_RESOLVE_NS.with(|cell| cell.set(0));
+    RESUME_HOSTCALL_NS.with(|cell| cell.set(0));
+    RESUME_HOSTCALL_CALLS.with(|cell| cell.set(0));
+    SUSPENDED_NS.with(|cell| cell.set(0));
+    INSIDE_RUN_ONE_STEP.with(|cell| cell.set(false));
+    VI_PRESENT_IN_EXECUTOR_CALLS.with(|cell| cell.set(0));
+    VI_PRESENT_OUTSIDE_EXECUTOR_CALLS.with(|cell| cell.set(0));
+    GFX_NS.with(|cell| cell.set(0));
+    GFX_CALLS.with(|cell| cell.set(0));
+    GFX_LLE_NS.with(|cell| cell.set(0));
+    GFX_LLE_CALLS.with(|cell| cell.set(0));
+    GFX_LLE_RSP_NS.with(|cell| cell.set(0));
+    GFX_LLE_RDP_NS.with(|cell| cell.set(0));
+    RENDER_JOIN_WAIT_NS.with(|cell| cell.set(0));
+    RENDER_JOIN_WAITS.with(|cell| cell.set(0));
+    RENDER_JOIN_WAIT_LATER_GRAPHICS_NS.with(|cell| cell.set(0));
+    RENDER_JOIN_LATER_GRAPHICS_WAITS.with(|cell| cell.set(0));
+    RENDER_JOIN_WAIT_DMEM_DEPENDENCY_NS.with(|cell| cell.set(0));
+    RENDER_JOIN_DMEM_DEPENDENCY_WAITS.with(|cell| cell.set(0));
+    RENDER_JOIN_WAIT_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_NS.with(|cell| cell.set(0));
+    RENDER_JOIN_LATER_GRAPHICS_AND_DMEM_DEPENDENCY_WAITS.with(|cell| cell.set(0));
+    RENDER_JOIN_WAIT_RDP_DEADLINE_NS.with(|cell| cell.set(0));
+    RENDER_JOIN_RDP_DEADLINE_WAITS.with(|cell| cell.set(0));
+    RENDER_JOIN_WAIT_MAX_NS.with(|cell| cell.set(0));
+    AUDIO_DISPATCH_NS.with(|cell| cell.set(0));
+    AUDIO_DISPATCH_CALLS.with(|cell| cell.set(0));
+    VI_PRESENT_NS.with(|cell| cell.set(0));
+    VI_PRESENT_CALLS.with(|cell| cell.set(0));
+    AUDIO_LLE_NS.with(|cell| cell.set(0));
+    AUDIO_LLE_CALLS.with(|cell| cell.set(0));
+    AUDIO_LLE_RSP_NS.with(|cell| cell.set(0));
+
+    WORKER_PHASE_TOTALS.with(|totals| {
+        *totals
+            .lock()
+            .expect("worker phase totals mutex poisoned during session teardown") =
+            WorkerPhaseTotals::default();
+    });
+    RDP_DEADLINE_STALLS.with(|cell| cell.set(0));
+    RDP_DEADLINE_STALL_NS.with(|cell| cell.set(0));
+    VI_JOIN_SKIPS.with(|cell| cell.set(0));
+    VI_CONCURRENT_PRESENTS.with(|cell| cell.set(0));
+
+    #[cfg(test)]
+    {
+        let _ = clear_before_blocking_render_join_hook();
+    }
+
+    super::reset_rsp_writer_trace_for_session();
+    super::reset_rsp_commit_diagnostics_for_session();
+    super::reset_xbus_dump_index_for_session();
+
+    if let Err(payload) = drop_result {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 /// Capture the registered backend's most recent completed presentation for a
@@ -3747,6 +3873,47 @@ mod host_execution_phase_tests {
             retained_host.phase(),
             fn64_audio::HostExecutionPhase::Waiting
         );
+    }
+
+    #[test]
+    fn stale_host_execution_phase_guard_across_session_teardown_does_not_panic_or_clobber() {
+        let probe_a = fn64_audio::HostExecutionProbe::new();
+        set_audio_backend(
+            Box::new(ProbeAudioBackend {
+                probe: probe_a.clone(),
+                buffer_probe: fn64_audio::AudioBufferProbe::new(),
+                dropped: Arc::new(AtomicBool::new(false)),
+            }),
+            8,
+        );
+        let stale_guard = host_execution_phase(fn64_audio::HostExecutionPhase::DeviceAdvance);
+        assert_eq!(
+            probe_a.phase(),
+            fn64_audio::HostExecutionPhase::DeviceAdvance
+        );
+
+        let _ = crate::teardown_and_reset_session();
+
+        let probe_b = fn64_audio::HostExecutionProbe::new();
+        set_audio_backend(
+            Box::new(ProbeAudioBackend {
+                probe: probe_b.clone(),
+                buffer_probe: fn64_audio::AudioBufferProbe::new(),
+                dropped: Arc::new(AtomicBool::new(false)),
+            }),
+            8,
+        );
+        let live_b_guard = host_execution_phase(fn64_audio::HostExecutionPhase::ViScanout);
+        assert_eq!(probe_b.phase(), fn64_audio::HostExecutionPhase::ViScanout);
+
+        // Dropping Session A's stale guard must neither panic nor restore
+        // Session B's phase back to Waiting.
+        drop(stale_guard);
+        assert_eq!(probe_b.phase(), fn64_audio::HostExecutionPhase::ViScanout);
+
+        drop(live_b_guard);
+        assert_eq!(probe_b.phase(), fn64_audio::HostExecutionPhase::Waiting);
+        let _ = crate::teardown_and_reset_session();
     }
 }
 

@@ -1080,6 +1080,10 @@ pub mod mprotect_census {
         static PAGES: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     }
 
+    pub(crate) fn reset_for_session() {
+        PAGES.with(|pages| *pages.borrow_mut() = Vec::new());
+    }
+
     /// (boundaries, total distinct pages, histogram of pages-per-boundary).
     ///
     /// Process-global rather than thread-local so the at-exit report can be

@@ -53,6 +53,16 @@ pub(crate) fn raw_dpc_stream_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_be_bytes()).collect()
 }
 
+thread_local! {
+    static SESSION_DUMP_INDEX: Cell<u64> = const { Cell::new(0) };
+    static TASK_INDEX: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn reset_rsp_commit_diagnostics_for_session() {
+    SESSION_DUMP_INDEX.with(|cell| cell.set(0));
+    TASK_INDEX.with(|cell| cell.set(0));
+}
+
 pub(super) fn maybe_dump_session_raw_dpc(
     submission: &fn64_render::OwnedRawDpcSubmission,
     words: &[u32],
@@ -61,9 +71,6 @@ pub(super) fn maybe_dump_session_raw_dpc(
     let Some(dump) = session_stream_dump() else {
         return;
     };
-    thread_local! {
-        static SESSION_DUMP_INDEX: Cell<u64> = const { Cell::new(0) };
-    }
     let index = SESSION_DUMP_INDEX.with(|cell| {
         let index = cell.get();
         cell.set(index + 1);
@@ -161,9 +168,6 @@ pub(super) fn maybe_report_rsp_dpc_task_shape(
 ) {
     if !rsp_dpc_task_census_enabled() {
         return;
-    }
-    thread_local! {
-        static TASK_INDEX: Cell<u64> = const { Cell::new(0) };
     }
     let task_index = TASK_INDEX.with(|cell| {
         let index = cell.get();

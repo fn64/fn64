@@ -966,6 +966,83 @@ fn single_run_rdram_fifo_task_routes_through_threaded_render_worker() {
     teardown_gated();
 }
 
+/// Exact interleaving forced: a raw-DPC batch is parked mid-execution on
+/// `fn64-rdp` when `teardown_and_reset_session` enters its blocking shutdown
+/// join. Releasing the worker only from `set_before_blocking_render_join_hook`
+/// proves teardown waits for `fn64-rdp` to finish and exit cleanly without
+/// publishing abandoned TMEM/DP state, and leaves the thread ready for a fresh
+/// session immediately afterward.
+#[test]
+fn teardown_and_reset_session_joins_inflight_rdp_worker_without_publishing() {
+    const DRAM_DPC_START: u32 = 0x0010_0000;
+    let _ = crate::teardown_and_reset_session();
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let cmd_bytes = words_to_be_bytes(&one_load_block_then_full_sync_words());
+    fn64_runtime::RdramViewMut::from_storage(&mut rdram).write_logical_bytes(
+        fn64_runtime::RdramAddr::from_offset(DRAM_DPC_START),
+        &cmd_bytes,
+    );
+    let dram_dpc_end = DRAM_DPC_START + cmd_bytes.len() as u32;
+    let gate = register_gated_threaded_backend(rdram.len());
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        let lui = |rt: u32, imm: u32| (0x0f << 26) | (rt << 16) | (imm & 0xffff);
+        let ori = |rt: u32, rs: u32, imm: u32| (0x0d << 26) | (rs << 21) | (rt << 16) | (imm & 0xffff);
+        let program = [
+            addiu_zero(3, 0b01), // CLR_XBUS_DMEM_DMA
+            mtc0(3, 11),
+            lui(2, DRAM_DPC_START >> 16),
+            ori(2, 2, DRAM_DPC_START & 0xffff),
+            mtc0(2, 8),
+            lui(4, dram_dpc_end >> 16),
+            ori(4, 4, dram_dpc_end & 0xffff),
+            mtc0(4, 9),
+            0x0000_000d,
+        ];
+        write_imem_program(memory, &program);
+    });
+
+    let _parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_STEPS);
+    assert!(crate::task_dispatch::async_lle_render_pending());
+
+    let release = gate.release;
+    crate::task_dispatch::set_before_blocking_render_join_hook(move || {
+        release
+            .send(())
+            .expect("release in-flight fn64-rdp worker from teardown join hook");
+    });
+
+    let summary = crate::teardown_and_reset_session();
+    assert_eq!(
+        summary,
+        fn64_runtime::SessionTeardownSummary {
+            threads: 0,
+            reclaimed_coroutines: 0,
+        }
+    );
+    assert!(
+        gate.finished.try_recv().is_ok(),
+        "in-flight fn64-rdp batch must have completed before teardown returned"
+    );
+    assert!(
+        !crate::task_dispatch::async_lle_render_pending(),
+        "abandoned LLE continuation must be cleared"
+    );
+    assert!(
+        !dp_pending(),
+        "teardown must cancel, never publish, the abandoned DP retirement"
+    );
+    assert_eq!(
+        gate.published_tmem.lock().unwrap().len(),
+        0,
+        "teardown must not publish abandoned worker TMEM output"
+    );
+    assert!(!crate::host_evidence_snapshot().rom_installed);
+}
+
 /// Block until the gated backend reports that its batch body has returned.
 ///
 /// This is the wrapper's own `finished` signal, fired after the real

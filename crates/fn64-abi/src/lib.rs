@@ -399,20 +399,24 @@ pub extern "C" fn fn64_c_backedge() {
     }
 }
 
+thread_local! {
+    static PROBE_SP_LAST: RefCell<std::collections::HashMap<u32, u32>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+pub(crate) fn reset_probe_sp_region_for_session() {
+    PROBE_SP_LAST.with(|map| map.borrow_mut().clear());
+}
+
 /// Boot diagnostic: log when a thread's `$sp` jumps 16KB regions between
 /// message-queue calls -- catches stack switches/corruption cheaply.
 pub(crate) fn probe_sp_region(site: &str, ctx: &RecompContext) {
     if !boot_probe_enabled() {
         return;
     }
-    use std::cell::RefCell;
-    use std::collections::HashMap;
-    thread_local! {
-        static LAST: RefCell<HashMap<u32, u32>> = RefCell::new(HashMap::new());
-    }
     let thread = ACTIVE_THREAD_ID.with(|cell| cell.get()).unwrap_or(u32::MAX);
     let sp = ctx.r29 as u32;
-    LAST.with(|map| {
+    PROBE_SP_LAST.with(|map| {
         let mut map = map.borrow_mut();
         if let Some(prev) = map.insert(thread, sp >> 14) {
             if prev != sp >> 14 {
@@ -2015,6 +2019,10 @@ fn with_executor<R>(f: impl FnOnce(&mut Executor) -> R) -> R {
             }
         })
     })
+}
+
+pub(crate) fn executor_is_active() -> bool {
+    EXECUTOR.with(|slot| slot.with(|slot| matches!(slot, ExecutorSlot::Active(_))))
 }
 
 fn with_host<R>(f: impl FnOnce(&mut HostState) -> R) -> R {

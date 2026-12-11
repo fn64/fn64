@@ -59,6 +59,11 @@ pub(crate) fn enabled() -> bool {
     ENABLED.with(Cell::get)
 }
 
+pub(crate) fn reset_for_session() {
+    ENABLED.with(|cell| cell.set(false));
+    COMPLETED.with(|cell| cell.borrow_mut().clear());
+}
+
 pub(crate) fn record(observation: RawDpcVisualCheckpointObservation) {
     COMPLETED.with(|cell| {
         let mut completed = cell.borrow_mut();

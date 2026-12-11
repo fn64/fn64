@@ -761,18 +761,28 @@ fn rdram_dump_at_step() -> Option<&'static RdramDumpAtStep> {
         .as_ref()
 }
 
+thread_local! {
+    static RDRAM_DUMP_STEPS: Cell<u64> = const { Cell::new(0) };
+    static RDRAM_DUMP_DONE: Cell<bool> = const { Cell::new(false) };
+    static HEARTBEAT_STEPS: Cell<u64> = const { Cell::new(0) };
+    static HEARTBEAT_IDLE_STEPS: Cell<u64> = const { Cell::new(0) };
+}
+
+fn reset_step_probes_for_session() {
+    RDRAM_DUMP_STEPS.with(|steps| steps.set(0));
+    RDRAM_DUMP_DONE.with(|dumped| dumped.set(false));
+    HEARTBEAT_STEPS.with(|steps| steps.set(0));
+    HEARTBEAT_IDLE_STEPS.with(|idle| idle.set(0));
+}
+
 fn dump_rdram_at_step(stepped: bool) {
     let Some(config) = rdram_dump_at_step() else {
         return;
     };
-    thread_local! {
-        static STEPS: Cell<u64> = const { Cell::new(0) };
-        static DUMPED: Cell<bool> = const { Cell::new(false) };
-    }
-    if !stepped || DUMPED.with(Cell::get) {
+    if !stepped || RDRAM_DUMP_DONE.with(Cell::get) {
         return;
     }
-    let step = STEPS.with(|steps| {
+    let step = RDRAM_DUMP_STEPS.with(|steps| {
         let next = steps.get() + 1;
         steps.set(next);
         next
@@ -798,7 +808,7 @@ fn dump_rdram_at_step(stepped: bool) {
     let rdram_guard = unsafe { crate::rdram_view::ProcessRdram::new(rdram, allocation_len) };
     std::fs::write(&path, rdram_guard.storage_range(0, physical_len))
         .unwrap_or_else(|error| panic!("writing RDRAM dump {path:?}: {error}"));
-    DUMPED.with(|dumped| dumped.set(true));
+    RDRAM_DUMP_DONE.with(|dumped| dumped.set(true));
     eprintln!(
         "[fn64-abi] dumped RDRAM image ({physical_len:#x} bytes) at step {step} to {}",
         path.display()
@@ -831,14 +841,10 @@ fn heartbeat(stepped: bool, now: u64) {
     if interval == 0 {
         return;
     }
-    thread_local! {
-        static STEPS: Cell<u64> = const { Cell::new(0) };
-        static IDLE_STEPS: Cell<u64> = const { Cell::new(0) };
-    }
     if !stepped {
-        IDLE_STEPS.with(|idle| idle.set(idle.get() + 1));
+        HEARTBEAT_IDLE_STEPS.with(|idle| idle.set(idle.get() + 1));
     }
-    let count = STEPS.with(|steps| {
+    let count = HEARTBEAT_STEPS.with(|steps| {
         let next = steps.get() + 1;
         steps.set(next);
         next
@@ -866,7 +872,7 @@ fn heartbeat(stepped: bool, now: u64) {
     });
     eprintln!(
         "[fn64-heartbeat] steps={count} sim_time={now} idle_steps={} gfx_submits={graphics_tasks} audio_submits={audio_tasks} port0_reads={port0_reads}",
-        IDLE_STEPS.with(Cell::get),
+        HEARTBEAT_IDLE_STEPS.with(Cell::get),
     );
 }
 
@@ -917,13 +923,12 @@ pub fn prepare_process_exit() -> fn64_runtime::ProcessExitSummary {
     #[cfg(feature = "recomp-rs")]
     {
         crate::recompiled::clean_handoff::clear_all();
-        crate::write_barrier::guard::force_disarm();
-        crate::write_barrier::guard::invalidate();
+        crate::write_barrier::guard::teardown();
     }
     // Task 6.2 Step 1: the join census's one summary line, emitted before
     // teardown drops the state it counted. A no-op unless armed.
     crate::task_dispatch::render_join_census::report_render_join_census();
-    crate::task_dispatch::drop_backends_for_process_exit();
+    crate::task_dispatch::drop_backends();
     let summary = EXECUTOR.with(|slot| {
         slot.with(|slot| {
             let ExecutorSlot::Active(executor) = slot else {
@@ -947,6 +952,132 @@ pub fn prepare_process_exit() -> fn64_runtime::ProcessExitSummary {
     ACTIVE_THREAD_ID.with(|active| active.set(None));
     ACTIVE_RDRAM.with(|active| active.set(std::ptr::null_mut()));
     ACTIVE_LEGACY_RECOMP_CONTEXT.with(|active| active.set(None));
+    summary
+}
+
+/// Tear down the active in-process emulation session on the calling thread and
+/// reset every session-scoped `fn64-abi` and `fn64-runtime` owner to a clean
+/// initial state so the same OS process (and even the same OS thread) can
+/// immediately boot another title with zero leaked OS threads, coroutine
+/// stacks, audio streams, or session-scoped TLS state.
+///
+/// Unlike [`prepare_process_exit`] (which permanently seals the thread's
+/// executor and forgets suspended coroutine stacks until process exit), this
+/// reclaims every suspended coroutine's 8 MiB `corosensei` stack without
+/// unwinding across non-unwind `extern "C"` frames, joins and shuts down the
+/// persistent `fn64-rdp` worker thread and any registered audio stream, and
+/// restores a brand-new `Executor` and `HostState`.
+///
+/// Must be called only from the host between scheduling steps (never from
+/// inside an active guest coroutine, and never after [`prepare_process_exit`]
+/// sealed the thread). Callers that need cartridge saves or pending FlashRAM
+/// writes flushed to disk should call [`crate::settle_flash_at_current_time`]
+/// and [`crate::flush_save`] immediately before this call.
+///
+/// # Known nonclaims
+///
+/// - `corosensei::Coroutine::force_reset` reclaims suspended native stacks
+///   without running stack-frame destructors. In the C lane (`boot_thread0` /
+///   `osCreateThread_recomp`), coroutine closures capture only `Copy` state, so
+///   zero heap memory is retained. In the `recomp-rs` block/catalog lanes,
+///   suspended coroutine frames own `Rc`-backed live-program handles
+///   (`CanonicalLiveBlockProgramV1`, `BlockProgram`, `BootContext`), so
+///   tearing down a suspended `recomp-rs` coroutine retains those heap
+///   allocations until a follow-up shifts those frames to borrow from TLS per
+///   step.
+/// - Process-wide `atexit` diagnostic counters (`render_join_census`,
+///   `dpc_copy_census`, `session_phase_census`, `mprotect_census`),
+///   `write_barrier::STATE.poisoned` (latched fail-closed if a fault ever
+///   poisoned the process-wide signal handler), optional `fn64_cpu_runtime`
+///   `diagnostic-targeted-checkpoint` TLS, and
+///   `fn64_cpu_runtime::rom_image::NORMALIZED_ROM_IMAGE` remain process-scoped.
+pub fn teardown_and_reset_session() -> fn64_runtime::SessionTeardownSummary {
+    assert!(
+        ACTIVE_YIELDER.with(|active| active.get().is_none()),
+        "fn64 teardown_and_reset_session cannot run from inside an active guest coroutine"
+    );
+    EXECUTOR.with(|slot| {
+        slot.with(|slot| {
+            let ExecutorSlot::Active(executor) = slot else {
+                panic!("fn64 teardown_and_reset_session called after prepare_process_exit sealed the runtime");
+            };
+            executor.preflight_session_teardown();
+        });
+    });
+
+    // 1. Disarm and clear the RDRAM write barrier before dropping backends or
+    //    RDRAM so no page remains `PROT_READ` and process-global `STATE` holds
+    //    no stale pointers to reclaimed memory.
+    #[cfg(feature = "recomp-rs")]
+    {
+        crate::recompiled::clean_handoff::clear_all();
+        crate::write_barrier::guard::teardown();
+    }
+
+    // 2. Clear every raw pointer into guest coroutine stacks (`THREAD_CONTEXTS`
+    //    and active-coroutine TLS cells) and reclaim all guest coroutines
+    //    BEFORE dropping backends. Neither backend teardown nor `fn64-rdp`
+    //    worker shutdown touches `Executor` or guest coroutine stacks, and
+    //    reclaiming coroutines first guarantees that a worker panic re-raised
+    //    by `ThreadedRenderBackend::drop` cannot leave suspended `extern "C"`
+    //    coroutines behind in TLS to abort on thread exit.
+    THREAD_CONTEXTS.with(|contexts| contexts.borrow_mut().clear());
+    ACTIVE_YIELDER.with(|active| active.set(None));
+    ACTIVE_THREAD_ID.with(|active| active.set(None));
+    ACTIVE_RDRAM.with(|active| active.set(std::ptr::null_mut()));
+    ACTIVE_LEGACY_RECOMP_CONTEXT.with(|active| active.set(None));
+
+    let summary = EXECUTOR.with(|slot| {
+        slot.with(|slot| {
+            let ExecutorSlot::Active(executor) = slot else {
+                unreachable!("executor verified active above");
+            };
+            // SAFETY:
+            // 1. `ACTIVE_YIELDER` is `None`, `executor.running()` is `None`,
+            //    and every stored pointer into a coroutine stack (`THREAD_CONTEXTS`,
+            //    `ACTIVE_YIELDER`, `ACTIVE_LEGACY_RECOMP_CONTEXT`) was cleared above.
+            // 2. No guest coroutine frame in `fn64-abi` holds a `RefMut`, lock
+            //    guard, or other `Drop`-for-soundness invariant across
+            //    `Yielder::suspend` (`HostCallCleanGuard`'s TLS counter is reset
+            //    explicitly by `clean_handoff::clear_all()`).
+            unsafe { executor.teardown_and_reset() }
+        })
+    });
+
+    // 3. Stop and drop audio/render backends while `HostState` (including RDRAM
+    //    and `device_fabric` for `ScheduledRawDpcTaskBatch::drop`) is still
+    //    live, joining and terminating any `fn64-rdp` worker thread, and reset
+    //    all task-dispatch TLS slots. Catch any re-raised worker panic so steps
+    //    4 and 5 still complete before propagating it.
+    let backend_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        crate::task_dispatch::reset_task_dispatch_for_session,
+    ));
+
+    // 4. Reset `HostState` completely (including dropping `owned_runtime_rdram`,
+    //    `DeviceFabric`, ROM/save/overlay/thread/timer state, and `recomp-rs`
+    //    program handles).
+    with_host(|host| *host = HostState::default());
+
+    // 5. Reset every remaining session-scoped thread-local slot across
+    //    `fn64-abi` and `fn64-runtime`.
+    crate::si::reset_for_session();
+    crate::ai::reset_for_session();
+    crate::vi::reset_for_session();
+    crate::system::reset_for_session();
+    crate::pi::reset_device_advance_census_for_session();
+    crate::render_observation::reset_for_session();
+    crate::visual_checkpoint_observation::reset_for_session();
+    crate::reset_backedge_budget();
+    crate::reset_probe_sp_region_for_session();
+    reset_step_probes_for_session();
+    #[cfg(feature = "recomp-rs")]
+    crate::recompiled::reset_for_session();
+    fn64_runtime::reset_unsupported_events();
+
+    if let Err(payload) = backend_result {
+        std::panic::resume_unwind(payload);
+    }
+
     summary
 }
 
@@ -1713,6 +1844,64 @@ mod tests {
 
         assert_eq!(advance_virtual_time(35).vi_retrace_ticks(), 3);
         assert_eq!(crate::next_vi_deadline(), Some(40));
+    }
+
+    #[cfg(feature = "recomp-rs")]
+    #[test]
+    fn teardown_and_reset_session_clears_recompiled_and_cpu_runtime_tls_hooks() {
+        fn dummy_lookup(_vram: u32) -> Option<fn64_cpu_runtime::RecompFunc> {
+            None
+        }
+        fn dummy_pause() {}
+        fn dummy_resident(_section: usize) -> bool {
+            false
+        }
+        fn dummy_mmio_read(_vaddr: u64) -> Option<u32> {
+            None
+        }
+        fn dummy_mmio_write(_vaddr: u64, _value: u32) -> bool {
+            false
+        }
+        fn dummy_read_observer(_event: fn64_cpu_runtime::GuestReadEvent) {}
+        fn dummy_write_observer(_event: fn64_cpu_runtime::GuestWriteEvent) {}
+        fn dummy_boundary_observer(
+            _event: fn64_cpu_runtime::GuestWriteEvent,
+        ) -> fn64_cpu_runtime::GuestWriteBoundary {
+            fn64_cpu_runtime::GuestWriteBoundary::Continue
+        }
+        fn dummy_unsupported(_context: &str) {}
+        fn dummy_entry(_id: fn64_cpu_runtime::TranslatedFunctionIdentity) {}
+        fn dummy_activation(_obs: &fn64_cpu_runtime::BackedGenerationActivationObservationV1) {}
+
+        let _ = teardown_and_reset_session();
+        fn64_cpu_runtime::set_host_lookup(Some(dummy_lookup));
+        fn64_cpu_runtime::set_host_pause(Some(dummy_pause));
+        fn64_cpu_runtime::set_host_section_resident(Some(dummy_resident));
+        fn64_cpu_runtime::set_mmio_hooks(Some(dummy_mmio_read), Some(dummy_mmio_write));
+        fn64_cpu_runtime::set_read_observer(Some(dummy_read_observer));
+        fn64_cpu_runtime::set_write_observer(Some(dummy_write_observer));
+        fn64_cpu_runtime::set_guest_write_boundary_observer(Some(dummy_boundary_observer));
+        fn64_cpu_runtime::set_unsupported_observer(Some(dummy_unsupported));
+        fn64_cpu_runtime::set_function_entry_observer(Some(dummy_entry));
+        fn64_cpu_runtime::set_backed_generation_activation_observer_v1(Some(dummy_activation));
+        crate::recompiled::clean_handoff::arm_proven_clean_for_next_reconcile();
+        crate::recompiled::clean_handoff::set_post_yield_executor_clean(true);
+
+        let _ = teardown_and_reset_session();
+
+        assert!(fn64_cpu_runtime::set_host_lookup(None).is_none());
+        assert!(fn64_cpu_runtime::set_host_pause(None).is_none());
+        assert!(fn64_cpu_runtime::set_host_section_resident(None).is_none());
+        assert_eq!(fn64_cpu_runtime::set_mmio_hooks(None, None), (None, None));
+        assert!(fn64_cpu_runtime::set_read_observer(None).is_none());
+        assert!(fn64_cpu_runtime::set_write_observer(None).is_none());
+        assert!(fn64_cpu_runtime::set_guest_write_boundary_observer(None).is_none());
+        assert!(fn64_cpu_runtime::set_unsupported_observer(None).is_none());
+        assert!(fn64_cpu_runtime::set_function_entry_observer(None).is_none());
+        assert!(fn64_cpu_runtime::set_backed_generation_activation_observer_v1(None).is_none());
+        assert!(!fn64_cpu_runtime::take_executable_write_boundary());
+        assert!(!crate::recompiled::clean_handoff::take_proven_clean_for_next_reconcile());
+        assert!(!crate::recompiled::clean_handoff::is_post_yield_executor_clean());
     }
 }
 

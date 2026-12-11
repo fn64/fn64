@@ -109,6 +109,10 @@ thread_local! {
     };
 }
 
+pub(crate) fn reset_rsp_writer_trace_for_session() {
+    RSP_WRITER_TRACE_V1.with(|trace| *trace.borrow_mut() = None);
+}
+
 /// Arm the task-dispatch half of one fresh RSP writer audit epoch.
 ///
 /// Canonical program/journal quiescence belongs to the recompiler owner. This

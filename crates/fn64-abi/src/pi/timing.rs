@@ -222,6 +222,10 @@ thread_local! {
         const { std::cell::RefCell::new([0; 4]) };
 }
 
+pub(crate) fn reset_device_advance_census_for_session() {
+    DEVICE_ADVANCE_CENSUS.with(|c| *c.borrow_mut() = [0; 4]);
+}
+
 /// Report the device-advance case census gathered under
 /// `FN64_DEVICE_ADVANCE_CENSUS`.
 pub fn print_device_advance_census() {

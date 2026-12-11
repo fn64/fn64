@@ -75,6 +75,15 @@ thread_local! {
     pub(crate) static MMIO: RefCell<fn64_runtime::MmioSpace> = RefCell::new(fn64_runtime::MmioSpace::new());
 }
 
+pub(crate) fn reset_for_session() {
+    AI_FREQUENCY.with(|cell| cell.set(0));
+    AI_STATUS_READS.with(|cell| cell.set(0));
+    AI_STATUS_BUSY_RETURNS.with(|cell| cell.set(0));
+    AI_LENGTH_READS.with(|cell| cell.set(0));
+    AI_LENGTH_LAST.with(|cell| cell.set(0));
+    MMIO.with(|cell| *cell.borrow_mut() = fn64_runtime::MmioSpace::new());
+}
+
 /// Write every modeled MMIO register's current value into `rdram`'s real
 /// bytes, so a subsequent RAW guest load (not going through any
 /// `osXxx_recomp` shim) observes it. Exposed for a harness

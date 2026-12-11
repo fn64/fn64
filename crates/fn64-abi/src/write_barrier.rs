@@ -1727,6 +1727,39 @@ pub mod guard {
         PENDING.with(|pending| *pending.borrow_mut() = None);
     }
 
+    /// Take the barrier completely down for session or process teardown:
+    /// unprotect every span, clear process-global `STATE` pointers/spans while
+    /// disarmed (retaining any latched `poisoned` flag), drop the `Barrier`,
+    /// and clear all thread-local dirty-span state.
+    pub fn teardown() {
+        BARRIER.with(|slot| {
+            if let Some(barrier) = slot.borrow_mut().take() {
+                barrier.force_disarm();
+                super::STATE.rdram_base.store(0, std::sync::atomic::Ordering::Relaxed);
+                super::STATE.span_count.store(0, std::sync::atomic::Ordering::Release);
+                super::STATE.dirty_len.store(0, std::sync::atomic::Ordering::Relaxed);
+                for i in 0..super::MAX_PROTECTED_SPANS {
+                    super::STATE.span_starts[i].store(0, std::sync::atomic::Ordering::Relaxed);
+                    super::STATE.span_ends[i].store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                drop(barrier);
+            }
+        });
+        PENDING.with(|pending| *pending.borrow_mut() = None);
+        RECYCLED_SPANS.with(|buf| *buf.borrow_mut() = Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_snapshot_for_test() -> (bool, usize, usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            super::STATE.armed.load(Ordering::Acquire),
+            super::STATE.rdram_base.load(Ordering::Relaxed),
+            super::STATE.span_count.load(Ordering::Acquire),
+            super::STATE.dirty_len.load(Ordering::Relaxed),
+        )
+    }
+
     /// The dirty spans as of NOW, or `None` meaning "scan everything".
     ///
     /// # This closes the recording window itself, and that is not optional

@@ -492,6 +492,11 @@ thread_local! {
     static RETRACE_FIRST: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
+pub(crate) fn reset_for_session() {
+    RETRACE_TICKS.with(|c| c.set(0));
+    RETRACE_FIRST.with(|f| f.set(None));
+}
+
 /// Record `n` retrace ticks as fired. Called from the delivery seam, so it
 /// counts what the GUEST actually receives -- not what the schedule computed
 /// and not what the host pump requested.

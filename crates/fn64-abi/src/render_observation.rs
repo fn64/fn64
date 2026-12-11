@@ -415,6 +415,18 @@ pub(crate) fn enabled() -> bool {
     ENABLED.with(Cell::get)
 }
 
+pub(crate) fn reset_for_session() {
+    CONFIGURED.with(|cell| cell.set(false));
+    ENABLED.with(|cell| cell.set(false));
+    NEXT_BATCH_ID.with(|cell| cell.set(0));
+    COMPLETED.with(|cell| cell.borrow_mut().clear());
+    PENDING_BATCH_DP.with(|cell| *cell.borrow_mut() = None);
+    COMPLETED_BATCH_DP.with(|cell| cell.borrow_mut().clear());
+    INCOMPLETE_BATCH_DP.with(|cell| cell.borrow_mut().clear());
+    COMPLETED_GUEST_TASKS.with(|cell| cell.borrow_mut().clear());
+    COMPLETED_VI_SCANOUTS.with(|cell| cell.borrow_mut().clear());
+}
+
 /// Bind a committed DP deadline to its exact diagnostic batch.
 ///
 /// `scheduled_cycle` is the device instant at which the deadline was
