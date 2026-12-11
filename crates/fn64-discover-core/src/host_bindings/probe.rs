@@ -15,9 +15,8 @@ use super::mesg::{
     CREATE_MESG_QUEUE_WORDS, EPI_START_DMA_WORDS, SEND_MESG_WORDS, SET_EVENT_MESG_WORDS,
 };
 use super::sp_task::{
-    extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
-    is_sp_task_yielded, sp_task_load_window, SP_TASK_LOAD_MAX_WORDS, SP_TASK_START_GO_MAX_WORDS,
-    SP_TASK_YIELDED_MAX_WORDS, SP_TASK_YIELD_MAX_WORDS,
+    is_sp_task_start_go, is_sp_task_yield, is_sp_task_yielded, unique_sp_task_load_match,
+    SP_TASK_START_GO_MAX_WORDS, SP_TASK_YIELDED_MAX_WORDS, SP_TASK_YIELD_MAX_WORDS,
 };
 use super::thread::{
     is_get_thread_pri, is_set_thread_pri, is_start_thread, unique_create_thread_match,
@@ -99,36 +98,58 @@ pub fn probe_wm_block_runtime_host_bindings(
     words: &[u32],
     va_start: u32,
 ) -> Vec<(HostBindingSymbol, HostBindingProbeOutcome)> {
+    probe_wm_block_runtime_host_bindings_with_sp_helpers(words, va_start).0
+}
+
+pub(super) fn probe_wm_block_runtime_host_bindings_with_sp_helpers(
+    words: &[u32],
+    va_start: u32,
+) -> (
+    Vec<(HostBindingSymbol, HostBindingProbeOutcome)>,
+    Option<(u32, u32)>,
+) {
     use HostBindingProbeOutcome as Outcome;
     use HostBindingSymbol as Symbol;
 
     if !va_start.is_multiple_of(4) {
-        return WM_BLOCK_RUNTIME_HOST_SYMBOLS
-            .into_iter()
-            .map(|symbol| {
-                (
-                    symbol,
-                    Outcome::Failed {
-                        detail: format!("{:?}", HostBindingDiscoveryError::UnalignedImage),
-                    },
-                )
-            })
-            .collect();
+        return (
+            WM_BLOCK_RUNTIME_HOST_SYMBOLS
+                .into_iter()
+                .map(|symbol| {
+                    (
+                        symbol,
+                        Outcome::Failed {
+                            detail: format!("{:?}", HostBindingDiscoveryError::UnalignedImage),
+                        },
+                    )
+                })
+                .collect(),
+            None,
+        );
     }
 
     let unique = |width: usize, symbol: Symbol, predicate: &dyn Fn(&[u32]) -> bool| {
         Outcome::from_unique(unique_match(words, va_start, width, symbol, predicate))
     };
+    let unique_entry = |width: usize, symbol: Symbol, predicate: &dyn Fn(&[u32]) -> bool| {
+        Outcome::from_unique(unique_entry_match(
+            words,
+            va_start,
+            width,
+            symbol,
+            |body, _| predicate(body),
+        ))
+    };
 
     // The seven overlay-loader roles that are single-window predicates.
-    let create = unique(
+    let create = unique_entry(
         CREATE_MESG_QUEUE_WORDS,
         Symbol::OsCreateMesgQueue,
         &is_create_mesg_queue,
     );
     // Width 26 so the 1997-era stack-spilling build (World Tour) fits; see the
     // matching call in `discover_wm_block_runtime_host_bindings`.
-    let epi = unique(
+    let epi = unique_entry(
         EPI_START_DMA_WORDS,
         Symbol::OsEPiStartDma,
         &is_epi_start_dma,
@@ -138,8 +159,8 @@ pub fn probe_wm_block_runtime_host_bindings(
         Symbol::OsGetThreadPri,
         &is_get_thread_pri,
     );
-    let send = unique(SEND_MESG_WORDS, Symbol::OsSendMesg, &is_send_mesg);
-    let set_event = unique(
+    let send = unique_entry(SEND_MESG_WORDS, Symbol::OsSendMesg, &is_send_mesg);
+    let set_event = unique_entry(
         SET_EVENT_MESG_WORDS,
         Symbol::OsSetEventMesg,
         &is_set_event_mesg,
@@ -149,11 +170,11 @@ pub fn probe_wm_block_runtime_host_bindings(
         Symbol::OsSetThreadPri,
         &is_set_thread_pri,
     );
-    let start_thread = unique(START_THREAD_WORDS, Symbol::OsStartThread, &is_start_thread);
+    let start_thread = unique_entry(START_THREAD_WORDS, Symbol::OsStartThread, &is_start_thread);
 
     // Roles with their own public entry point.
     let create_thread = Outcome::from_unique(unique_create_thread_match(words, va_start));
-    let set_timer = unique(SET_TIMER_WORDS, Symbol::OsSetTimer, &is_set_timer);
+    let set_timer = unique_entry(SET_TIMER_WORDS, Symbol::OsSetTimer, &is_set_timer);
     let si_busy = unique(
         SI_DEVICE_BUSY_WORDS,
         Symbol::OsSiDeviceBusy,
@@ -161,14 +182,11 @@ pub fn probe_wm_block_runtime_host_bindings(
     );
 
     // The RSP task group. Load and Yielded stand alone; StartGo and Yield are
-    // matched against helper addresses that only exist once Load resolves.
-    let load = Outcome::from_unique(unique_entry_match(
-        words,
-        va_start,
-        SP_TASK_LOAD_MAX_WORDS,
-        Symbol::OsSpTaskLoad,
-        |body, _| is_sp_task_load(body),
-    ));
+    // matched against helper addresses proven together with Load.
+    let (load, sp_helpers) = match unique_sp_task_load_match(words, va_start) {
+        Ok((vram, helpers)) => (Outcome::Resolved { vram }, Some(helpers)),
+        Err(error) => (Outcome::from_unique(Err(error)), None),
+    };
     let task_yielded = Outcome::from_unique(unique_entry_match(
         words,
         va_start,
@@ -176,30 +194,24 @@ pub fn probe_wm_block_runtime_host_bindings(
         Symbol::OsSpTaskYielded,
         |body, _| is_sp_task_yielded(body),
     ));
-    let (start_go, task_yield) = match &load {
-        Outcome::Resolved { vram } => {
-            let load_words = sp_task_load_window(words, va_start, *vram)
-                .expect("resolved load address lies in image");
-            let (busy, set_status) = extract_sp_task_load_helpers(load_words)
-                .expect("load recognizer proved helper calls");
-            (
-                Outcome::from_unique(unique_entry_match(
-                    words,
-                    va_start,
-                    SP_TASK_START_GO_MAX_WORDS,
-                    Symbol::OsSpTaskStartGo,
-                    |candidate, _| is_sp_task_start_go(candidate, busy, set_status),
-                )),
-                Outcome::from_unique(unique_entry_match(
-                    words,
-                    va_start,
-                    SP_TASK_YIELD_MAX_WORDS,
-                    Symbol::OsSpTaskYield,
-                    |candidate, _| is_sp_task_yield(candidate, set_status),
-                )),
-            )
-        }
-        _ => (
+    let (start_go, task_yield) = match sp_helpers {
+        Some((busy, set_status)) => (
+            Outcome::from_unique(unique_entry_match(
+                words,
+                va_start,
+                SP_TASK_START_GO_MAX_WORDS,
+                Symbol::OsSpTaskStartGo,
+                |candidate, _| is_sp_task_start_go(candidate, busy, set_status),
+            )),
+            Outcome::from_unique(unique_entry_match(
+                words,
+                va_start,
+                SP_TASK_YIELD_MAX_WORDS,
+                Symbol::OsSpTaskYield,
+                |candidate, _| is_sp_task_yield(candidate, set_status),
+            )),
+        ),
+        None => (
             Outcome::NotReached {
                 needs: "osSpTaskLoad",
             },
@@ -240,7 +252,7 @@ pub fn probe_wm_block_runtime_host_bindings(
         (Symbol::OsStartThread, start_thread),
     ];
     outcomes.sort_by_key(|(symbol, _)| *symbol);
-    outcomes
+    (outcomes, sp_helpers)
 }
 
 /// Probe the legacy overlay-chain evidence for external reference validation.

@@ -13,9 +13,8 @@ use super::mesg::{
     RECV_MESG_WORDS, SEND_MESG_WORDS, SET_EVENT_MESG_WORDS,
 };
 use super::sp_task::{
-    extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
-    is_sp_task_yielded, sp_task_load_window, SP_TASK_LOAD_MAX_WORDS, SP_TASK_START_GO_MAX_WORDS,
-    SP_TASK_YIELDED_MAX_WORDS, SP_TASK_YIELD_MAX_WORDS,
+    is_sp_task_start_go, is_sp_task_yield, is_sp_task_yielded, unique_sp_task_load_match,
+    SP_TASK_START_GO_MAX_WORDS, SP_TASK_YIELDED_MAX_WORDS, SP_TASK_YIELD_MAX_WORDS,
 };
 use super::thread::{
     is_get_thread_pri, is_set_thread_pri, is_start_thread, is_stop_thread,
@@ -398,25 +397,25 @@ pub fn discover_overlay_loader_host_bindings(
         .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
     // Twelve words: the six documented stores plus the lui/addiu pairs, which
     // the 1996-era build emits once per queue head rather than once in total.
-    let create = unique_match(
+    let create = unique_entry_match(
         words,
         va_start,
         CREATE_MESG_QUEUE_WORDS,
         HostBindingSymbol::OsCreateMesgQueue,
-        is_create_mesg_queue,
+        |body, _| is_create_mesg_queue(body),
     )?;
     let create_thread = discover_os_create_thread_host_binding(words, va_start)?.vram;
     // Wide enough to contain the 1997-era stack-spilling compilation (WCW/nWo
     // World Tour), whose argument reloads push the direction-gated type stamp
     // to word ~24; the register-resident builds sit well inside this window and
-    // `collapse_overlapping_runs` reduces the several containing starts to the
-    // single routine entry.
-    let epi = unique_match(
+    // `unique_entry_match` collapses overlapping starts to the single routine
+    // entry while still scanning tail-placed bodies.
+    let epi = unique_entry_match(
         words,
         va_start,
         EPI_START_DMA_WORDS,
         HostBindingSymbol::OsEPiStartDma,
-        is_epi_start_dma,
+        |body, _| is_epi_start_dma(body),
     )?;
     let get_thread_pri = unique_match(
         words,
@@ -425,21 +424,21 @@ pub fn discover_overlay_loader_host_bindings(
         HostBindingSymbol::OsGetThreadPri,
         is_get_thread_pri,
     )?;
-    let send = unique_match(
+    let send = unique_entry_match(
         words,
         va_start,
         SEND_MESG_WORDS,
         HostBindingSymbol::OsSendMesg,
-        is_send_mesg,
+        |body, _| is_send_mesg(body),
     )?;
     // Wide enough to contain the epilogue of the longer compilation, which
     // carries an `OS_EVENT_PRENMI` tail after the table store.
-    let set_event = unique_match(
+    let set_event = unique_entry_match(
         words,
         va_start,
         SET_EVENT_MESG_WORDS,
         HostBindingSymbol::OsSetEventMesg,
-        is_set_event_mesg,
+        |body, _| is_set_event_mesg(body),
     )?;
     let set_thread_pri = unique_match(
         words,
@@ -448,12 +447,12 @@ pub fn discover_overlay_loader_host_bindings(
         HostBindingSymbol::OsSetThreadPri,
         is_set_thread_pri,
     )?;
-    let start_thread = unique_match(
+    let start_thread = unique_entry_match(
         words,
         va_start,
         START_THREAD_WORDS,
         HostBindingSymbol::OsStartThread,
-        is_start_thread,
+        |body, _| is_start_thread(body),
     )?;
     let chains = overlay_recv_call_chains(words, va_start, create, epi);
     let recv = discover_recv_mesg(words, va_start, chains)?;
@@ -683,17 +682,7 @@ pub fn discover_rsp_task_host_bindings(
         )
         .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
 
-    let load = unique_entry_match(
-        words,
-        va_start,
-        SP_TASK_LOAD_MAX_WORDS,
-        HostBindingSymbol::OsSpTaskLoad,
-        |body, _| is_sp_task_load(body),
-    )?;
-    let load_words =
-        sp_task_load_window(words, va_start, load).expect("resolved load address lies in image");
-    let (busy, set_status) =
-        extract_sp_task_load_helpers(load_words).expect("load recognizer proved helper calls");
+    let (load, (busy, set_status)) = unique_sp_task_load_match(words, va_start)?;
 
     let start_go = unique_entry_match(
         words,
@@ -757,12 +746,12 @@ pub fn discover_timer_host_bindings(
         .ok_or(HostBindingDiscoveryError::AddressOverflow)?;
     // Wide enough to contain the epilogue of the longer compilation, which
     // inlines the timer-list walk rather than delegating it.
-    let set_timer = unique_match(
+    let set_timer = unique_entry_match(
         words,
         va_start,
         SET_TIMER_WORDS,
         HostBindingSymbol::OsSetTimer,
-        is_set_timer,
+        |body, _| is_set_timer(body),
     )?;
     Ok(vec![HostBinding {
         symbol: HostBindingSymbol::OsSetTimer,

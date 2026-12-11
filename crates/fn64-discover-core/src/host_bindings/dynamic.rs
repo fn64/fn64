@@ -740,7 +740,7 @@ mod tests {
         load[24] = 0x0000_0000;
         load[25] = jal_word(busy_vram); // busy
         load[26] = 0x0000_0000;
-        load[27] = 0x1440_fffe; // bne $v0, $zero, -2 (busy poll)
+        load[27] = 0x1440_fffd; // bne $v0, $zero, -3 (busy poll -> load[25])
         load[28] = 0x0000_0000;
         load[29] = 0x8fa8_0020; // lw $t0, 32($sp) (Task)
         load[30] = 0x8d06_0008; // lw $a2, 8($t0) (Field8)
@@ -758,7 +758,7 @@ mod tests {
             0xafbf_0014,               // sw $ra, 20($sp)
             jal_word(busy_vram),       // jal __osSpDeviceBusy
             0x0000_0000,               // nop
-            0x1440_fffe,               // bne $v0, $zero, -2
+            0x1440_fffd,               // bne $v0, $zero, -3 (-> jal busy_vram)
             0x0000_0000,               // nop
             jal_word(set_status_vram), // jal __osSpSetStatus
             0x2404_0125,               // addiu $a0, $zero, 0x125

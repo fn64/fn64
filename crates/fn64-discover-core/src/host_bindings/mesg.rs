@@ -114,6 +114,12 @@ enum EpiStartDmaValue {
 pub(super) fn is_epi_start_dma(words: &[u32]) -> bool {
     use EpiStartDmaValue as V;
 
+    // Nine distinct instructions minimum (lui/lw guard, frame setup, -1, 15,
+    // 16, direction branch, header sh, handle sw).
+    if words.len() < 9 {
+        return false;
+    }
+
     // Anchor the window to the routine's own entry so a wider-than-body window
     // does not also match starting one instruction inside the prologue. The
     // frame is established in the first few words; the manager-guard pointer is

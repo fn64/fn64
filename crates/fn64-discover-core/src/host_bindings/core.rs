@@ -518,7 +518,42 @@ pub(super) fn unique_match(
     unique_match_addresses(va_start, symbol, candidates)
 }
 
-/// Scan bounded routine bodies whose predicates prove their own entry and end.
+/// Scan bounded routine bodies up to the end of the image, collapsing adjacent
+/// overlapping matches to the latest start and returning both the unique entry
+/// address and the value extracted from that entry's window.
+pub(super) fn unique_entry_match_map<T>(
+    words: &[u32],
+    va_start: u32,
+    width: usize,
+    symbol: HostBindingSymbol,
+    mut extract: impl FnMut(&[u32], u32) -> Option<T>,
+) -> Result<(u32, T), HostBindingDiscoveryError> {
+    let mut matched: Vec<(u32, T)> = Vec::new();
+    for index in 0..words.len() {
+        let Some(address) = match_address(va_start, index) else {
+            continue;
+        };
+        if let Some(value) = extract(&words[index..(index + width).min(words.len())], address) {
+            if matched
+                .last()
+                .is_some_and(|(prev, _)| prev.checked_add(4) == Some(address))
+            {
+                *matched.last_mut().expect("run has a first address") = (address, value);
+            } else {
+                matched.push((address, value));
+            }
+        }
+    }
+    if matched.len() == 1 {
+        Ok(matched.into_iter().next().expect("single match"))
+    } else {
+        let candidates = matched.into_iter().map(|(address, _)| address).collect();
+        Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { symbol, candidates })
+    }
+}
+
+/// Scan bounded routine bodies up to the end of the image, collapsing adjacent
+/// overlapping matches to the latest start.
 pub(super) fn unique_entry_match(
     words: &[u32],
     va_start: u32,
@@ -526,16 +561,10 @@ pub(super) fn unique_entry_match(
     symbol: HostBindingSymbol,
     predicate: impl Fn(&[u32], u32) -> bool,
 ) -> Result<u32, HostBindingDiscoveryError> {
-    unique_match_addresses(
-        va_start,
-        symbol,
-        (0..words.len()).filter(|&index| {
-            let Some(address) = match_address(va_start, index) else {
-                return false;
-            };
-            predicate(&words[index..(index + width).min(words.len())], address)
-        }),
-    )
+    unique_entry_match_map(words, va_start, width, symbol, |window, address| {
+        predicate(window, address).then_some(())
+    })
+    .map(|(address, ())| address)
 }
 
 fn match_address(va_start: u32, index: usize) -> Option<u32> {

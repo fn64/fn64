@@ -1238,13 +1238,8 @@
         let sp_task_yielded_index = 600usize;
         let set_timer_index = 650usize;
         let loader_index = 120usize;
-        // 760, not 740: `unique_match` scans with `windows(width)`, which yields
-        // nothing once fewer than `width` elements remain. At the timer's 100-word
-        // width the last window starts at len-100, so a 740-word array stops
-        // offering windows at 640 and the routine at 650 is never presented to the
-        // predicate at all -- zero candidates because nothing was ever scanned.
-        // Size this against the widest WIDTH plus its start index, not the widest
-        // body: 650 + 100 = 750, and the slack keeps the next widening honest.
+        // Room for the 14 resident routines up to `set_timer` (650..725) before
+        // `si_device_busy` is appended below.
         let mut words = vec![0u32; 760];
         words[create_index..create_index + 9].copy_from_slice(&[
             0x3c02_8123,
@@ -1735,10 +1730,10 @@
                 }) if candidates.is_empty()
             ));
         }
-        // Word 4 is `bne v0, zero, -3`; flipping bit 0 only shifts the branch
-        // displacement while keeping the v0/zero comparison valid. Flip bit 16
-        // (`rt`: zero -> at) to break the busy-poll check.
-        for (offset, mask) in [(2usize, 1u32), (4, 1 << 16), (6, 1), (7, 1)] {
+        // Word 4 is `bne v0, zero, -3` targeting the `jal __osSpDeviceBusy` at
+        // word 2. Both flipping bit 0 (shifting displacement to -4 -> word 1)
+        // and flipping bit 16 (`rt`: zero -> at) must invalidate the poll.
+        for (offset, mask) in [(2usize, 1u32), (4, 1u32), (4, 1 << 16), (6, 1), (7, 1)] {
             let mut broken = words.clone();
             broken[start_index + offset] ^= mask;
             assert!(
@@ -3802,5 +3797,519 @@ mod standalone_message_bindings {
                 })
             );
         }
+    }
+
+    #[test]
+    fn variable_length_recognizers_match_at_exact_image_tail() {
+        let base = 0x8000_0000u32;
+        let probe_symbol = |words: &[u32], symbol: HostBindingSymbol| {
+            probe_wm_block_runtime_host_bindings(words, base)
+                .into_iter()
+                .find(|(candidate, _)| *candidate == symbol)
+                .map(|(_, outcome)| outcome)
+                .expect("symbol present in probe outcomes")
+        };
+
+        // 1. osCreateMesgQueue (9 words inside 12-word max window): must resolve
+        // to the exact tail entry (`base + 20`), not `entry - 12 bytes` (`base + 8`,
+        // 3 words into preceding filler) as `windows(12)` would.
+        let create_prefix = 5usize;
+        let mut create_img = vec![0u32; create_prefix];
+        create_img.extend([
+            0x3c02_8123,
+            0x2442_4560,
+            0xac82_0000,
+            0xac82_0004,
+            0xac80_0008,
+            0xac80_000c,
+            0xac86_0010,
+            0x03e0_0008,
+            0xac85_0014,
+        ]);
+        let create_vram = base + create_prefix as u32 * 4;
+        assert_eq!(
+            probe_symbol(&create_img, HostBindingSymbol::OsCreateMesgQueue),
+            HostBindingProbeOutcome::Resolved { vram: create_vram }
+        );
+
+        // 2. osEPiStartDma (15 words inside 26-word max window, 0 trailing slack).
+        let epi_prefix = 4usize;
+        let mut epi_img = vec![0u32; epi_prefix];
+        epi_img.extend([
+            0x3c02_8123,
+            0x8c42_4560,
+            0x27bd_ffe8,
+            0xafb0_0010,
+            0x00a0_8021,
+            0x1440_0003,
+            0xafbf_0014,
+            0x0800_1234,
+            0x2402_ffff,
+            0x14c0_0003,
+            0xae04_0014,
+            0x0800_1235,
+            0x2402_000f,
+            0x2402_0010,
+            0xa602_0000,
+        ]);
+        let epi_vram = base + epi_prefix as u32 * 4;
+        assert_eq!(
+            probe_symbol(&epi_img, HostBindingSymbol::OsEPiStartDma),
+            HostBindingProbeOutcome::Resolved { vram: epi_vram }
+        );
+
+        // 3. osSendMesg (57 words inside 83-word max window, 0 trailing slack).
+        let send_prefix = 4usize;
+        let mut send_img = vec![0u32; send_prefix + 57];
+        let send_vram = base + send_prefix as u32 * 4;
+        let send_words = &mut send_img[send_prefix..];
+        send_words[0] = 0x27bd_ffd0;
+        send_words[2] = 0x0080_8021;
+        send_words[4] = 0x00a0_a821;
+        send_words[6] = 0x00c0_9021;
+        send_words[10] = jal(send_vram + 40, base + 0x1000);
+        send_words[12] = 0x8e03_0008;
+        send_words[13] = 0x8e04_0010;
+        send_words[14] = 0x0064_182a;
+        send_words[34] = 0x8e03_000c;
+        send_words[35] = 0x8e04_0008;
+        send_words[36] = 0x8e02_0010;
+        send_words[37] = 0x0064_1821;
+        send_words[38] = 0x0062_001a;
+        send_words[48] = 0x0000_1010;
+        send_words[49] = 0x8e03_0014;
+        send_words[50] = 0x0002_1080;
+        send_words[51] = 0x0043_1021;
+        send_words[52] = 0xac55_0000;
+        send_words[53] = 0x8e02_0008;
+        send_words[55] = 0x2442_0001;
+        send_words[56] = 0xae02_0008;
+        assert_eq!(
+            probe_symbol(&send_img, HostBindingSymbol::OsSendMesg),
+            HostBindingProbeOutcome::Resolved { vram: send_vram }
+        );
+
+        // 4. osSetEventMesg (23 words inside 48-word max window, 0 trailing slack).
+        let event_prefix = 4usize;
+        let mut event_img = vec![0u32; event_prefix + 23];
+        let event_vram = base + event_prefix as u32 * 4;
+        event_img[event_prefix..].copy_from_slice(&[
+            0x27bd_ffe0,
+            0xafb0_0010,
+            0x0080_8021,
+            0xafb1_0014,
+            0x00a0_8821,
+            0xafb2_0018,
+            0xafbf_001c,
+            jal(event_vram + 7 * 4, base + 0x1000),
+            0x00c0_9021,
+            0x0010_80c0,
+            0x3c03_8123,
+            0x2463_df30,
+            0x0203_8021,
+            0x0040_2021,
+            0xae11_0000,
+            jal(event_vram + 15 * 4, base + 0x1040),
+            0xae12_0004,
+            0x8fbf_001c,
+            0x8fb2_0018,
+            0x8fb1_0014,
+            0x8fb0_0010,
+            0x03e0_0008,
+            0x27bd_0020,
+        ]);
+        assert_eq!(
+            probe_symbol(&event_img, HostBindingSymbol::OsSetEventMesg),
+            HostBindingProbeOutcome::Resolved { vram: event_vram }
+        );
+
+        // 5. osStartThread (15 words inside 84-word max window, 0 trailing slack).
+        let start_prefix = 4usize;
+        let mut start_img = vec![0u32; start_prefix + 15];
+        let start_vram = base + start_prefix as u32 * 4;
+        let start_words = &mut start_img[start_prefix..];
+        start_words[0] = 0x27bd_ffe0;
+        start_words[2] = 0x0080_8021;
+        start_words[5] = jal(start_vram + 5 * 4, base + 0x1000);
+        start_words[7] = 0x9603_0010;
+        start_words[9] = 0x2402_0001;
+        start_words[10] = 0x1062_0008;
+        start_words[11] = 0x2402_0008;
+        start_words[12] = 0x1462_001e;
+        start_words[13] = 0x2402_0002;
+        start_words[14] = 0xa602_0010;
+        assert_eq!(
+            probe_symbol(&start_img, HostBindingSymbol::OsStartThread),
+            HostBindingProbeOutcome::Resolved { vram: start_vram }
+        );
+
+        // 6. osSetTimer (75 words inside 100-word max window, 0 trailing slack):
+        // verified on both `discover_timer_host_bindings` and `probe`.
+        let timer_prefix = 4usize;
+        let mut timer_img = vec![0u32; timer_prefix + 75];
+        let timer_vram = base + timer_prefix as u32 * 4;
+        let timer_words = &mut timer_img[timer_prefix..];
+        timer_words[0] = 0x27bd_ffe0;
+        timer_words[1] = 0x8fa2_0030;
+        timer_words[2] = 0x8fa3_0034;
+        timer_words[4] = 0x0080_8021;
+        timer_words[8] = 0xae00_0000;
+        timer_words[9] = 0xae00_0004;
+        timer_words[10] = 0xae06_0010;
+        timer_words[11] = 0xae07_0014;
+        timer_words[12] = 0xae02_0008;
+        timer_words[13] = 0xae03_000c;
+        timer_words[14] = 0x8fa4_0038;
+        timer_words[15] = 0x8fa5_003c;
+        timer_words[17] = 0xae04_0018;
+        timer_words[19] = 0xae04_0018;
+        timer_words[20] = 0xae02_0010;
+        timer_words[21] = 0xae03_0014;
+        timer_words[22] = 0xae04_0018;
+        timer_words[23] = jal(timer_vram + 23 * 4, base + 0x1900);
+        timer_words[24] = 0xae05_001c;
+        timer_words[30] = jal(timer_vram + 30 * 4, base + 0x1910);
+        timer_words[58] = jal(timer_vram + 58 * 4, base + 0x1920);
+        timer_words[59] = 0x0200_2021;
+        timer_words[64] = jal(timer_vram + 64 * 4, base + 0x1930);
+        timer_words[66] = jal(timer_vram + 66 * 4, base + 0x1940);
+        timer_words[68] = 0x0000_1021;
+        timer_words[73] = 0x03e0_0008;
+        timer_words[74] = 0x27bd_0020;
+        assert_eq!(
+            discover_timer_host_bindings(&timer_img, base),
+            Ok(vec![HostBinding {
+                symbol: HostBindingSymbol::OsSetTimer,
+                vram: timer_vram,
+            }])
+        );
+        assert_eq!(
+            probe_symbol(&timer_img, HostBindingSymbol::OsSetTimer),
+            HostBindingProbeOutcome::Resolved { vram: timer_vram }
+        );
+
+        // 7. End-to-end `discover_overlay_loader_host_bindings` with a
+        // variable-length role (`osStartThread`, 15 words inside an 84-word max
+        // window) placed at the exact image tail with zero trailing padding.
+        let mut overlay_img = vec![0u32; 300];
+        let ov_create_idx = 4usize;
+        let ov_epi_idx = 20usize;
+        let ov_recv_idx = 40usize;
+        let ov_loader_idx = 50usize;
+        let ov_send_idx = 90usize;
+        let ov_create_thread_idx = 160usize;
+        let ov_set_event_idx = 210usize;
+        let ov_get_pri_idx = 240usize;
+        let ov_set_pri_idx = 250usize;
+        let ov_start_thread_idx = 285usize; // 285 + 15 == 300 (exact tail!)
+        let ov_create = base + ov_create_idx as u32 * 4;
+        let ov_epi = base + ov_epi_idx as u32 * 4;
+        let ov_recv = base + ov_recv_idx as u32 * 4;
+        let ov_send = base + ov_send_idx as u32 * 4;
+        let ov_create_thread = base + ov_create_thread_idx as u32 * 4;
+        let ov_set_event = base + ov_set_event_idx as u32 * 4;
+        let ov_get_pri = base + ov_get_pri_idx as u32 * 4;
+        let ov_set_pri = base + ov_set_pri_idx as u32 * 4;
+        let ov_start_thread = base + ov_start_thread_idx as u32 * 4;
+        overlay_img[ov_create_idx..ov_create_idx + 9].copy_from_slice(&create_img[create_prefix..]);
+        overlay_img[ov_epi_idx..ov_epi_idx + 15].copy_from_slice(&epi_img[epi_prefix..]);
+        overlay_img[ov_loader_idx] = jal(base + ov_loader_idx as u32 * 4, ov_create);
+        overlay_img[ov_loader_idx + 4] = jal(base + (ov_loader_idx + 4) as u32 * 4, ov_epi);
+        overlay_img[ov_loader_idx + 6] = 0x27a4_0010;
+        overlay_img[ov_loader_idx + 7] = 0x27a5_002c;
+        overlay_img[ov_loader_idx + 8] = jal(base + (ov_loader_idx + 8) as u32 * 4, ov_recv);
+        overlay_img[ov_loader_idx + 9] = 0x2406_0001;
+        overlay_img[ov_send_idx..ov_send_idx + 57].copy_from_slice(&send_img[send_prefix..]);
+        overlay_img[ov_create_thread_idx..ov_create_thread_idx + 42]
+            .copy_from_slice(&create_thread_fixture(ov_create_thread));
+        overlay_img[ov_set_event_idx..ov_set_event_idx + 23]
+            .copy_from_slice(&event_img[event_prefix..]);
+        overlay_img[ov_get_pri_idx..ov_get_pri_idx + 6].copy_from_slice(&[
+            0x1480_0003,
+            0,
+            0x3c04_8123,
+            0x8c84_4560,
+            0x03e0_0008,
+            0x8c82_0004,
+        ]);
+        let pri = &mut overlay_img[ov_set_pri_idx..ov_set_pri_idx + 20];
+        pri[0] = 0x27bd_ffe0;
+        pri[2] = 0x0080_8021;
+        pri[4] = 0x00a0_8821;
+        pri[6] = jal(ov_set_pri + 6 * 4, base + 0x1000);
+        pri[8] = 0x1600_0003;
+        pri[9] = 0x0040_9021;
+        pri[10] = 0x3c10_8123;
+        pri[11] = 0x8e10_4560;
+        pri[12] = 0x8e02_0004;
+        pri[13] = 0x1051_001c;
+        pri[15] = 0x3c02_8123;
+        pri[16] = 0x8c42_4560;
+        pri[17] = 0x1202_000b;
+        pri[18] = 0xae11_0004;
+        overlay_img[ov_start_thread_idx..ov_start_thread_idx + 15]
+            .copy_from_slice(&start_img[start_prefix..]);
+        let overlay_bindings = discover_overlay_loader_host_bindings(&overlay_img, base).unwrap();
+        assert!(overlay_bindings.contains(&HostBinding {
+            symbol: HostBindingSymbol::OsStartThread,
+            vram: ov_start_thread,
+        }));
+        assert!(overlay_bindings.contains(&HostBinding {
+            symbol: HostBindingSymbol::OsSendMesg,
+            vram: ov_send,
+        }));
+        assert!(overlay_bindings.contains(&HostBinding {
+            symbol: HostBindingSymbol::OsSetEventMesg,
+            vram: ov_set_event,
+        }));
+        assert!(overlay_bindings.contains(&HostBinding {
+            symbol: HostBindingSymbol::OsGetThreadPri,
+            vram: ov_get_pri,
+        }));
+    }
+
+    #[test]
+    fn register_resident_sp_task_load_requires_helper_proof_without_panicking() {
+        let base = 0x8000_0000u32;
+        let build_reg_load = |busy_branch: u32, busy_target: u32| {
+            let mut load_words = vec![0u32; 131];
+            load_words[0] = 0x27bd_ffe0;
+            load_words[2] = 0x0080_8021;
+            load_words[6] = 0x0220_2821;
+            load_words[8] = jal(base + 8 * 4, base + 0x1700);
+            load_words[9] = 0x2406_0040;
+            load_words[68] = 0x3042_0001;
+            load_words[69] = 0x1040_0019;
+            load_words[79] = 0x8e02_0004;
+            load_words[80] = 0x2403_fffe;
+            load_words[81] = 0x0043_1024;
+            load_words[82] = 0xae02_0004;
+            load_words[85] = 0x3042_0004;
+            load_words[86] = 0x1040_0008;
+            load_words[88] = 0x8e02_0038;
+            load_words[94] = 0x0220_2021;
+            load_words[95] = jal(base + 95 * 4, base + 0x1710);
+            load_words[96] = 0x2405_0040;
+            load_words[97] = jal(base + 97 * 4, base + 0x1800);
+            load_words[98] = 0x2404_2b00;
+            load_words[100] = 0x3c04_0400;
+            load_words[101] = jal(base + 101 * 4, base + 0x1810);
+            load_words[102] = 0x3484_1000;
+            load_words[106] = 0x2404_0001;
+            load_words[107] = 0x3c05_0400;
+            load_words[108] = 0x34a5_0fc0;
+            load_words[110] = jal(base + 110 * 4, base + 0x1820);
+            load_words[111] = 0x2407_0040;
+            load_words[114] = jal(base + 114 * 4, busy_target);
+            load_words[116] = busy_branch;
+            load_words[119] = 0x8e26_0008;
+            load_words[120] = 0x8e27_000c;
+            load_words[121] = 0x3c05_0400;
+            load_words[122] = jal(base + 122 * 4, base + 0x1820);
+            load_words[123] = 0x34a5_1000;
+            load_words[129] = 0x03e0_0008;
+            load_words[130] = 0x27bd_0020;
+            load_words
+        };
+
+        let valid = build_reg_load(0x1440_fffd, base + 0x1830);
+        assert!(is_sp_task_load(&valid));
+        assert_eq!(
+            extract_sp_task_load_helpers(&valid),
+            Some((
+                (base + 0x1830) >> 2 & 0x03ff_ffff,
+                (base + 0x1800) >> 2 & 0x03ff_ffff,
+            ))
+        );
+
+        // Missing v0/zero branch after jal at word 114 previously passed
+        // `is_sp_task_load_register_resident` and panicked in
+        // `extract_sp_task_load_helpers(...).expect(...)`.
+        let without_busy_branch = build_reg_load(0, base + 0x1830);
+        // Busy helper aliasing set_status (0x1800) or DMA (0x1820).
+        let busy_aliases_status = build_reg_load(0x1440_fffd, base + 0x1800);
+        let busy_aliases_dma = build_reg_load(0x1440_fffd, base + 0x1820);
+        // Another jal between word 114 and the v0/zero branch at word 116.
+        let mut interrupted_by_jal = build_reg_load(0x1440_fffd, base + 0x1830);
+        interrupted_by_jal[115] = jal(base + 115 * 4, base + 0x1900);
+
+        for (label, broken) in [
+            ("without busy branch", without_busy_branch),
+            ("busy aliases set_status", busy_aliases_status),
+            ("busy aliases dma", busy_aliases_dma),
+            ("interrupted by jal before branch", interrupted_by_jal),
+        ] {
+            assert!(!is_sp_task_load(&broken), "unexpectedly matched: {label}");
+            assert_eq!(
+                extract_sp_task_load_helpers(&broken),
+                None,
+                "unexpected helpers for: {label}"
+            );
+            assert_eq!(
+                discover_rsp_task_host_bindings(&broken, base),
+                Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                    symbol: HostBindingSymbol::OsSpTaskLoad,
+                    candidates: Vec::new(),
+                }),
+                "discover_rsp_task_host_bindings failed unexpectedly for: {label}"
+            );
+            let probe = probe_wm_block_runtime_host_bindings(&broken, base);
+            assert!(
+                probe
+                    .iter()
+                    .any(|(s, o)| *s == HostBindingSymbol::OsSpTaskLoad
+                        && *o == HostBindingProbeOutcome::Absent),
+                "probe did not report OsSpTaskLoad absent for: {label}"
+            );
+            let ext = discover_wm_block_runtime_host_bindings_with_external_reference(
+                &broken,
+                base,
+                &ExternalSymbolTable::new("test"),
+            )
+            .expect("external reference scan must not panic or error on absent load");
+            assert!(
+                !ext.iter()
+                    .any(|b| b.symbol == HostBindingSymbol::OsSpTaskLoad),
+                "external reference bound broken load for: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn sp_task_start_go_requires_uninterrupted_backward_busy_poll_targeting_busy_call() {
+        let base = 0x8000_0000u32;
+        let busy_vram = base + 0x1830;
+        let status_vram = base + 0x1800;
+        let other_vram = base + 0x1900;
+        let busy = jal_field(jal(base, busy_vram)).unwrap();
+        let set_status = jal_field(jal(base, status_vram)).unwrap();
+
+        // Standard compact form: `jal busy; nop; bne v0, zero, -3 (-> idx 2)`.
+        let compact = [
+            0x27bd_ffe8,
+            0xafbf_0010,
+            jal(base + 2 * 4, busy_vram),
+            0,
+            0x1440_fffd, // bne $v0, $zero, -3 -> idx 2
+            0,
+            jal(base + 6 * 4, status_vram),
+            0x2404_0125,
+            0x8fbf_0010,
+            0x03e0_0008,
+            0x27bd_0018,
+        ];
+        assert!(is_sp_task_start_go(&compact, busy, set_status));
+
+        // Swapped operands (`bne $zero, $v0, -3`) and branch-likely (`bnel`).
+        let mut swapped = compact;
+        swapped[4] = 0x1402_fffd;
+        assert!(is_sp_task_start_go(&swapped, busy, set_status));
+        let mut likely = compact;
+        likely[4] = 0x5440_fffd;
+        assert!(is_sp_task_start_go(&likely, busy, set_status));
+
+        // Guard-plus-loop form (`jal busy; sw; beq v0, zero, +5; nop; jal busy; nop; bne v0, zero, -3`).
+        let guarded_loop = [
+            0x27bd_ffe8,
+            0xafbf_0014,
+            jal(base + 2 * 4, busy_vram),
+            0xafa4_0018,
+            0x1040_0005, // beq $v0, $zero, +5 -> idx 10
+            0,
+            jal(base + 6 * 4, busy_vram),
+            0,
+            0x1440_fffd, // bne $v0, $zero, -3 -> idx 6
+            0,
+            jal(base + 10 * 4, status_vram),
+            0x2404_0125,
+            0x8fbf_0014,
+            0x27bd_0018,
+            0x03e0_0008,
+            0,
+        ];
+        assert!(is_sp_task_start_go(&guarded_loop, busy, set_status));
+
+        // Negative 1: forward branch `bne $v0, $zero, +1`.
+        let mut forward = compact;
+        forward[4] = 0x1440_0001;
+        assert!(!is_sp_task_start_go(&forward, busy, set_status));
+
+        // Negative 2: backward branch missing `jal busy` (`-4` -> idx 1, `-2` -> idx 3).
+        let mut off_by_one_back = compact;
+        off_by_one_back[4] = 0x1440_fffc;
+        assert!(!is_sp_task_start_go(&off_by_one_back, busy, set_status));
+        let mut off_by_one_fwd = compact;
+        off_by_one_fwd[4] = 0x1440_fffe;
+        assert!(!is_sp_task_start_go(&off_by_one_fwd, busy, set_status));
+
+        // Negative 3: bare `beq $v0, $zero, +2` without a backward retry loop.
+        let mut bare_beqz = compact;
+        bare_beqz[4] = 0x1040_0002;
+        assert!(!is_sp_task_start_go(&bare_beqz, busy, set_status));
+
+        // Negative 4: intervening non-busy `jal` resets `pending_busy` before `bne`.
+        let interrupted_call = [
+            0x27bd_ffe8,
+            0xafbf_0010,
+            jal(base + 2 * 4, busy_vram),
+            0,
+            jal(base + 4 * 4, other_vram),
+            0,
+            0x1440_fffb, // bne $v0, $zero, -5 -> idx 2 (stale after other_vram clobbered $v0)
+            0,
+            jal(base + 8 * 4, status_vram),
+            0x2404_0125,
+            0x8fbf_0010,
+            0x03e0_0008,
+            0x27bd_0018,
+        ];
+        assert!(!is_sp_task_start_go(&interrupted_call, busy, set_status));
+
+        // Negative 5: `$v0` overwritten between `jal busy` delay slot and `bne`.
+        let clobbered_v0 = [
+            0x27bd_ffe8,
+            0xafbf_0010,
+            jal(base + 2 * 4, busy_vram),
+            0,
+            0x2402_0001, // addiu $v0, $zero, 1
+            0x1440_fffc, // bne $v0, $zero, -4 -> idx 2
+            0,
+            jal(base + 7 * 4, status_vram),
+            0x2404_0125,
+            0x8fbf_0010,
+            0x03e0_0008,
+            0x27bd_0018,
+        ];
+        assert!(!is_sp_task_start_go(&clobbered_v0, busy, set_status));
+
+        // Negative 6: branch placed inside the `jal busy` delay slot cannot
+        // observe the call's `$v0` return value.
+        let mut branch_in_delay_slot = compact;
+        branch_in_delay_slot[3] = 0x1440_fffe; // bne $v0, $zero, -2 -> idx 2
+        branch_in_delay_slot[4] = 0;
+        assert!(!is_sp_task_start_go(
+            &branch_in_delay_slot,
+            busy,
+            set_status
+        ));
+
+        // Negative 7: indirect `jalr` between `jal busy` and `bne` also resets
+        // `pending_busy`.
+        let interrupted_jalr = [
+            0x27bd_ffe8,
+            0xafbf_0010,
+            jal(base + 2 * 4, busy_vram),
+            0,
+            0x0320_f809, // jalr $ra, $t9
+            0,
+            0x1440_fffb, // bne $v0, $zero, -5 -> idx 2
+            0,
+            jal(base + 8 * 4, status_vram),
+            0x2404_0125,
+            0x8fbf_0010,
+            0x03e0_0008,
+            0x27bd_0018,
+        ];
+        assert!(!is_sp_task_start_go(&interrupted_jalr, busy, set_status));
     }
 }

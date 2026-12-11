@@ -3,18 +3,25 @@
 //! shape sanity check confirms the address behaves like the claimed role.
 
 use super::core::{HostBindingDiscoveryError, HostBindingSymbol};
-use super::io::is_si_device_busy;
-use super::mesg::{is_create_mesg_queue, is_epi_start_dma, is_send_mesg, is_set_event_mesg};
+use super::io::{is_si_device_busy, SI_DEVICE_BUSY_WORDS};
+use super::mesg::{
+    is_create_mesg_queue, is_epi_start_dma, is_send_mesg, is_set_event_mesg,
+    CREATE_MESG_QUEUE_WORDS, EPI_START_DMA_WORDS, SEND_MESG_WORDS, SET_EVENT_MESG_WORDS,
+};
 use super::probe::{
-    probe_overlay_recv_mesg, probe_wm_block_runtime_host_bindings, HostBindingProbeOutcome,
+    probe_overlay_recv_mesg, probe_wm_block_runtime_host_bindings_with_sp_helpers,
+    HostBindingProbeOutcome,
 };
 use super::sp_task::{
-    extract_sp_task_load_helpers, is_sp_task_load, is_sp_task_start_go, is_sp_task_yield,
-    is_sp_task_yielded, sp_task_load_window, SP_TASK_LOAD_MAX_WORDS, SP_TASK_START_GO_MAX_WORDS,
-    SP_TASK_YIELDED_MAX_WORDS, SP_TASK_YIELD_MAX_WORDS,
+    is_sp_task_load, is_sp_task_start_go, is_sp_task_yield, is_sp_task_yielded,
+    SP_TASK_LOAD_MAX_WORDS, SP_TASK_START_GO_MAX_WORDS, SP_TASK_YIELDED_MAX_WORDS,
+    SP_TASK_YIELD_MAX_WORDS,
 };
-use super::thread::{is_create_thread, is_get_thread_pri, is_set_thread_pri, is_start_thread};
-use super::timer::is_set_timer;
+use super::thread::{
+    is_create_thread, is_get_thread_pri, is_set_thread_pri, is_start_thread,
+    CREATE_THREAD_MAX_WORDS, GET_THREAD_PRI_WORDS, SET_THREAD_PRI_WORDS, START_THREAD_WORDS,
+};
+use super::timer::{is_set_timer, SET_TIMER_WORDS};
 use std::collections::BTreeMap;
 
 /// How a resolved WM-block host binding's address was arrived at.
@@ -116,28 +123,21 @@ fn shape_sanity_at(
     if index >= words.len() {
         return Err(HostBindingDiscoveryError::ExternalReferenceOutOfRange { symbol, external });
     }
-    // Anchor a window at the external address exactly as `unique_match` presents
-    // one to the recognizer: the same fixed width per symbol, so the predicate
-    // sees precisely what it would have seen scanning. This matters because a
-    // few predicates (notably `is_si_device_busy`) require an exact window
-    // length, so slicing to end-of-image would spuriously reject them. The width
-    // is clamped to the image end; a routine truncated by the image boundary
-    // fails its predicate, which is the correct rejection.
-    //
-    // `osCreateThread` is the one recognizer that scans a length *range* rather
-    // than a fixed width; anchoring at the entry, its `MAX_WORDS` upper bound is
-    // the faithful window.
+    // Anchor a window at the external address with the same per-symbol upper
+    // bound that scanning uses, clamped to the image end so tail-placed
+    // variable-length routines match identically while truncated routines fail
+    // their predicate cleanly.
     let width = match symbol {
-        HostBindingSymbol::OsCreateMesgQueue => 12,
-        HostBindingSymbol::OsEPiStartDma => 26,
-        HostBindingSymbol::OsGetThreadPri => 6,
-        HostBindingSymbol::OsSendMesg => 83,
-        HostBindingSymbol::OsSetEventMesg => 48,
-        HostBindingSymbol::OsSetThreadPri => 20,
-        HostBindingSymbol::OsStartThread => 84,
-        HostBindingSymbol::OsCreateThread => 96,
-        HostBindingSymbol::OsSetTimer => 100,
-        HostBindingSymbol::OsSiDeviceBusy => 11,
+        HostBindingSymbol::OsCreateMesgQueue => CREATE_MESG_QUEUE_WORDS,
+        HostBindingSymbol::OsEPiStartDma => EPI_START_DMA_WORDS,
+        HostBindingSymbol::OsGetThreadPri => GET_THREAD_PRI_WORDS,
+        HostBindingSymbol::OsSendMesg => SEND_MESG_WORDS,
+        HostBindingSymbol::OsSetEventMesg => SET_EVENT_MESG_WORDS,
+        HostBindingSymbol::OsSetThreadPri => SET_THREAD_PRI_WORDS,
+        HostBindingSymbol::OsStartThread => START_THREAD_WORDS,
+        HostBindingSymbol::OsCreateThread => CREATE_THREAD_MAX_WORDS,
+        HostBindingSymbol::OsSetTimer => SET_TIMER_WORDS,
+        HostBindingSymbol::OsSiDeviceBusy => SI_DEVICE_BUSY_WORDS,
         HostBindingSymbol::OsSpTaskLoad => SP_TASK_LOAD_MAX_WORDS,
         HostBindingSymbol::OsSpTaskYielded => SP_TASK_YIELDED_MAX_WORDS,
         HostBindingSymbol::OsSpTaskStartGo => SP_TASK_START_GO_MAX_WORDS,
@@ -265,7 +265,8 @@ pub fn discover_wm_block_runtime_host_bindings_with_external_reference(
     va_start: u32,
     external: &ExternalSymbolTable,
 ) -> Result<Vec<ResolvedHostBinding>, HostBindingDiscoveryError> {
-    let outcomes = probe_wm_block_runtime_host_bindings(words, va_start);
+    let (outcomes, sp_helpers) =
+        probe_wm_block_runtime_host_bindings_with_sp_helpers(words, va_start);
 
     // Assemble the context the derived-role shape checks need, from whatever the
     // recognizers themselves resolved.
@@ -286,11 +287,6 @@ pub fn discover_wm_block_runtime_host_bindings_with_external_reference(
         (Some(create), Some(epi)) => Some((create, epi)),
         _ => None,
     };
-    let sp_helpers = resolved_of(HostBindingSymbol::OsSpTaskLoad).map(|load| {
-        let load_words = sp_task_load_window(words, va_start, load)
-            .expect("resolved load address lies in image");
-        extract_sp_task_load_helpers(load_words).expect("load recognizer proved helper calls")
-    });
     let context = DerivedShapeContext {
         overlay_recv,
         sp_helpers,

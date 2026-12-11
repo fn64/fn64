@@ -2,8 +2,10 @@
 
 use super::core::{
     imm, is_addiu, is_andi, is_beq, is_jr_ra, is_lui, is_lw_at, is_move_addu, is_store_opcode,
-    is_sw, jal_field, op, rd, rs, rt,
+    is_sw, jal_field, op, rd, rs, rt, unique_entry_match_map, HostBindingDiscoveryError,
+    HostBindingSymbol,
 };
+use crate::resolve::written_gpr;
 use std::collections::BTreeMap;
 
 pub(super) const SP_TASK_LOAD_MAX_WORDS: usize = 131;
@@ -11,25 +13,21 @@ pub(super) const SP_TASK_START_GO_MAX_WORDS: usize = 16;
 pub(super) const SP_TASK_YIELD_MAX_WORDS: usize = 8;
 pub(super) const SP_TASK_YIELDED_MAX_WORDS: usize = 32;
 
-pub(super) fn sp_task_load_window(words: &[u32], va_start: u32, vram: u32) -> Option<&[u32]> {
-    let byte_offset = vram.checked_sub(va_start)?;
-    if !byte_offset.is_multiple_of(4) {
-        return None;
-    }
-    let index = usize::try_from(byte_offset / 4).ok()?;
-    if index >= words.len() {
-        return None;
-    }
-    Some(
-        &words[index
-            ..index
-                .saturating_add(SP_TASK_LOAD_MAX_WORDS)
-                .min(words.len())],
-    )
+pub(super) fn is_sp_task_load(words: &[u32]) -> bool {
+    extract_sp_task_load_helpers(words).is_some()
 }
 
-pub(super) fn is_sp_task_load(words: &[u32]) -> bool {
-    sp_task_load_helpers(words).is_some() || is_sp_task_load_register_resident(words)
+pub(super) fn unique_sp_task_load_match(
+    words: &[u32],
+    va_start: u32,
+) -> Result<(u32, (u32, u32)), HostBindingDiscoveryError> {
+    unique_entry_match_map(
+        words,
+        va_start,
+        SP_TASK_LOAD_MAX_WORDS,
+        HostBindingSymbol::OsSpTaskLoad,
+        |body, _| extract_sp_task_load_helpers(body),
+    )
 }
 
 fn is_sp_task_load_register_resident(words: &[u32]) -> bool {
@@ -323,33 +321,29 @@ fn sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
     (returned && saw_bit_one && cleared_bit_zero && boot_dma).then_some((busy?, set_status?))
 }
 
-pub(super) fn extract_sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
-    if let Some(helpers) = sp_task_load_helpers(words) {
-        return Some(helpers);
+fn sp_task_load_register_resident_helpers(words: &[u32]) -> Option<(u32, u32)> {
+    if !is_sp_task_load_register_resident(words) {
+        return None;
     }
-    let set_status = words.iter().enumerate().find_map(|(index, &word)| {
-        let target = jal_field(word)?;
-        (words
-            .get(index + 1)
-            .is_some_and(|&slot| is_addiu(slot, 4, 0, 0x2b00))
-            || index > 0 && is_addiu(words[index - 1], 4, 0, 0x2b00))
-        .then_some(target)
-    })?;
-    let busy = words.iter().enumerate().find_map(|(index, &word)| {
-        let target = jal_field(word)?;
-        let tail = &words[index + 1..words.len().min(index + 6)];
-        let until_next_call = &tail[..tail
-            .iter()
-            .position(|&later| jal_field(later).is_some())
-            .unwrap_or(tail.len())];
-        (target != set_status
-            && until_next_call.iter().any(|&later| {
-                matches!(op(later), 0x04 | 0x05)
-                    && ((rs(later) == 2 && rt(later) == 0) || (rs(later) == 0 && rt(later) == 2))
-            }))
-        .then_some(target)
-    })?;
-    Some((busy, set_status))
+    let set_status = jal_field(words[97])?;
+    let busy = jal_field(words[114])?;
+    if busy == set_status || Some(busy) == jal_field(words[110]) {
+        return None;
+    }
+    let tail = &words[115..words.len().min(120)];
+    let until_next_call = &tail[..tail
+        .iter()
+        .position(|&later| jal_field(later).is_some())
+        .unwrap_or(tail.len())];
+    let has_busy_poll = until_next_call.iter().any(|&later| {
+        matches!(op(later), 0x04 | 0x05)
+            && ((rs(later) == 2 && rt(later) == 0) || (rs(later) == 0 && rt(later) == 2))
+    });
+    has_busy_poll.then_some((busy, set_status))
+}
+
+pub(super) fn extract_sp_task_load_helpers(words: &[u32]) -> Option<(u32, u32)> {
+    sp_task_load_helpers(words).or_else(|| sp_task_load_register_resident_helpers(words))
 }
 
 pub(super) fn is_sp_task_start_go(words: &[u32], busy: u32, set_status: u32) -> bool {
@@ -359,25 +353,39 @@ pub(super) fn is_sp_task_start_go(words: &[u32], busy: u32, set_status: u32) -> 
     let mut busy_call = false;
     let mut busy_poll = false;
     let mut status_call = false;
-    let mut pending_busy = false;
+    let mut pending_busy: Option<usize> = None;
     let mut returned = false;
     for (index, &word) in words.iter().enumerate().skip(1) {
-        if jal_field(word) == Some(busy) {
-            busy_call = true;
-            pending_busy = true;
-        }
-        if jal_field(word) == Some(set_status) {
-            status_call |= words
-                .get(index + 1)
-                .is_some_and(|&slot| is_addiu(slot, 4, 0, 0x125))
-                || index > 0 && is_addiu(words[index - 1], 4, 0, 0x125);
-        }
-        if pending_busy
-            && matches!(op(word), 0x04 | 0x05)
-            && (rs(word) == 2 || rt(word) == 2)
-            && (rs(word) == 0 || rt(word) == 0)
-        {
-            busy_poll = true;
+        if let Some(target) = jal_field(word) {
+            if target == busy {
+                busy_call = true;
+                pending_busy = Some(index);
+            } else {
+                pending_busy = None;
+            }
+            if target == set_status {
+                status_call |= words
+                    .get(index + 1)
+                    .is_some_and(|&slot| is_addiu(slot, 4, 0, 0x125))
+                    || index > 0 && is_addiu(words[index - 1], 4, 0, 0x125);
+            }
+        } else if let Some(busy_index) = pending_busy {
+            // `busy_index + 1` is the `jal busy` delay slot, which executes
+            // before the call produces `$v0`.
+            if index > busy_index + 1 {
+                if matches!(op(word), 0x05 | 0x15)
+                    && ((rs(word) == 2 && rt(word) == 0) || (rs(word) == 0 && rt(word) == 2))
+                    && imm(word) < 0
+                    && (index + 1).checked_add_signed(isize::from(imm(word))) == Some(busy_index)
+                {
+                    busy_poll = true;
+                    pending_busy = None;
+                } else if (op(word) == 0 && (word & 0x3f) == 0x09)
+                    || matches!(written_gpr(word), Some(2 | 31))
+                {
+                    pending_busy = None;
+                }
+            }
         }
         if is_jr_ra(word) {
             returned = true;
