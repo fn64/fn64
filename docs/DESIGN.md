@@ -38,7 +38,7 @@ fn64-diff      the first-divergence comparator, pure/no-I/O (§4's comparator la
 fn64-timing-trace producer-neutral typed device-timing wire and DeviceFabric capture adapter
 fn64-discover-core ROM discovery library: symbol/section metadata without a decomp (Phase D)
 fn64-discover  ROM discovery CLI; re-exports fn64-discover-core so `fn64_discover::*` paths are stable
-fn64-inspect   headless CLI and library for deterministic display-list, TMEM, RDRAM, and hook inspection
+fn64-inspect   headless CLI, library, and MCP/JSON-RPC bridge for display-list, TMEM, interactive RDRAM diff, call-census, and TitlePlugin hook inspection
 fn64-relay-local self-hostable WebSocket relay, WS/Direct LAN lockstep transport, and test proxy
 ```
 
@@ -78,6 +78,65 @@ fn64-relay-local ──> fn64-runtime
 fn64-runtime, fn64-render-ir, fn64-cpu-runtime, fn64-recomp, fn64-diff, fn64-ui
                have no normal workspace dependencies
 ```
+
+### Interactive inspection
+
+`fn64-inspect` accepts physical RDRAM snapshots up to the runtime's 8 MiB
+device extent in either supported layout. A live host with appended MMIO
+storage supplies its physical RDRAM slice. Each successful live callback
+commits one frame of memory, display-list roots, symbols and traces together.
+An error leaves the last successful frame available for capture and refinement.
+
+A live step accepts up to 32 frames, which bounds staged RDRAM copies to
+256 MiB per request at the maximum device extent. Replay bundles accept up
+to 3600 recorded entries per step. Callbacks must stage retry-sensitive
+effects in the supplied `LiveGuestState`. Changes to captured host counters
+and external I/O survive a failed frame.
+
+The stdio bridge admits up to 32 JSON-RPC items in a batch and 4 MiB of
+encoded reply JSON, including MCP text and structured content. IDs may
+occupy up to 4096 encoded bytes. An oversized ID receives `-32600` with a
+null ID before dispatch. Each request reserves room for a correlated error.
+Batch items execute in order.
+
+A state-changing request reserves 2048 bytes for fixed acknowledgement
+fields plus room for any echoed name before executing. Saving diff
+candidates also requires the complete encoded result to fit before the set
+is stored. A reply-budget refusal (`-32001`) leaves the requested mutation
+unapplied. An admitted mutation that succeeds delivers its success reply.
+The step acknowledgement contains `status.frame` and the optional snapshot
+summary. Clients can read the full status through `fn64/session_status`.
+A guest error during a multi-frame step reports the last committed frame.
+Notifications execute without a reply.
+
+MCP initialize, tool calls and resource reads take named parameter objects.
+Initialization requires a string protocol version, a capabilities object
+and a client name and version. NDJSON uses JSON whitespace (space, tab,
+CR and LF). Length-framed messages accept one Content-Length header.
+
+Hook scans walk each distinct physical display-list root once and report
+the number of repeated or aliased inputs as `deduplicated_roots`. All roots
+and recursive calls share the 16,384-command budget. The report admits
+4096 entries across builders, callers, matrices, rectangles, clusters and
+their member lists. Exceeding either limit fails the scan. An unresolved
+`G_DL` call or branch fails traversal with the command address and target.
+
+`G_SETTIMG` latches the texture source. Each load requires its source bytes
+to be present in the snapshot. `G_LOADTILE` hashes the inclusive rectangle
+in row order using the source image width and texel size. For packed 4-bit
+images, each row contributes the bytes containing its selected texels.
+`G_LOADBLOCK` takes integer texel coordinates. It hashes the contiguous bytes
+covering `high_s - s + 1` texels starting at `t * image_width + s`, using the
+latched image size. An inverted span fails the load. `G_LOADTLUT` hashes
+1–256 consecutive 16-bit entries from the image base regardless of the
+command's origin fields. These source ranges follow the reference renderer
+in `crates/fn64-render-reference/src/gbi/{tmem,stream}.rs`.
+
+Watch diff selections accept each registered label once, up to the session's
+watch limit (64 by default). Watch diffs and profile samples can cover up to
+64 KiB of selected ranges per snapshot, counting overlapping ranges separately.
+These bounds are defined in `crates/fn64-inspect/src/{lib,mcp,diff,session}.rs`.
+The physical extent comes from `fn64_runtime::rdram::DEFAULT_RDRAM_SIZE`.
 
 ### Current runtime and presentation model
 

@@ -1,0 +1,215 @@
+use fn64_inspect::{dump_tmem_textures, DlMode, InspectError, RdramLayout, TmemTextureEntry};
+use sha2::{Digest, Sha256};
+
+const BASE: usize = 0x40;
+const SNAPSHOT_LEN: usize = 192;
+const COMMAND_BYTES: usize = 24;
+
+#[derive(Clone, Copy, Debug)]
+enum Load {
+    Block,
+    Tile,
+    Tlut,
+}
+
+impl Load {
+    fn words(self, s: u32, t: u32) -> (u32, u32) {
+        match self {
+            Load::Block => (0xf300_0000 | s << 12 | t, (s + 1) << 12),
+            // Fractional quarters exercise truncation at both corners.
+            Load::Tile => (
+                0xf400_0000 | (4 * s + 3) << 12 | (4 * t + 1),
+                (4 * (s + 1) + 2) << 12 | (4 * (t + 1) + 3),
+            ),
+            Load::Tlut => (0xf000_0000 | s << 12 | t, 2 << 14),
+        }
+    }
+
+    // Independent byte oracle derived from fn64-render-reference/src/gbi/tmem.rs
+    // lines 125–165, 176–200, 232–236, 267–283 and stream.rs lines 1220–1233.
+    // Enumerate each source texel, coalescing shared 4-bit bytes within each row.
+    fn source_rows(self, width: usize, size: u32, s: usize, t: usize) -> Vec<Vec<usize>> {
+        if matches!(self, Load::Tlut) {
+            return vec![(0..6).collect()]; // Three 16-bit entries from the image base.
+        }
+        let rows = if matches!(self, Load::Tile) { 2 } else { 1 };
+        (t..t + rows)
+            .map(|y| {
+                let mut bytes = Vec::new();
+                for x in s..=s + 1 {
+                    let texel = y * width + x;
+                    match size {
+                        0 => bytes.push(texel / 2),
+                        1 => bytes.push(texel),
+                        2 => bytes.extend(2 * texel..2 * texel + 2),
+                        3 => bytes.extend(4 * texel..4 * texel + 4),
+                        _ => unreachable!(),
+                    }
+                }
+                bytes.dedup();
+                bytes
+            })
+            .collect()
+    }
+}
+
+fn dump(
+    logical: &[u8],
+    words: (u32, u32),
+    image: u32,
+    base: usize,
+    mode: DlMode,
+    layout: RdramLayout,
+) -> Result<TmemTextureEntry, InspectError> {
+    let mut snapshot = logical.to_vec();
+    // Choose a different tile size so using the tile to address the image is observable.
+    let tile_size = 3 - ((image >> 19) & 3);
+    let commands = [
+        (image, base as u32),
+        (0xf500_0300 | tile_size << 19, 0),
+        words,
+    ];
+    for (dst, (w0, w1)) in snapshot.as_chunks_mut::<8>().0.iter_mut().zip(commands) {
+        let w0 = match mode {
+            DlMode::RawRdp => w0 & 0x3fff_ffff,
+            DlMode::F3dex2 => w0,
+        };
+        dst[..4].copy_from_slice(&w0.to_be_bytes());
+        dst[4..].copy_from_slice(&w1.to_be_bytes());
+    }
+    if layout == RdramLayout::WordNative {
+        for word in snapshot.as_chunks_mut::<4>().0 {
+            word.reverse();
+        }
+    }
+    let mut report = dump_tmem_textures(&snapshot, 0, Some(COMMAND_BYTES as u32), mode, layout)?;
+    assert_eq!(report.texture_count, 1);
+    Ok(report.textures.pop().unwrap())
+}
+
+#[test]
+fn load_ranges_match_per_texel_byte_oracle() {
+    for load in [Load::Block, Load::Tile, Load::Tlut] {
+        for (s, t) in [(1, 1), (0, 0), (1, 0), (0, 1)] {
+            for width in [8, 5] {
+                for size in [2, 0, 1, 3] {
+                    for mode in [DlMode::F3dex2, DlMode::RawRdp] {
+                        for layout in [RdramLayout::BigEndian, RdramLayout::WordNative] {
+                            check_load_range(load, s, t, width, size, mode, layout);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_load_range(
+    load: Load,
+    s: usize,
+    t: usize,
+    width: usize,
+    size: u32,
+    mode: DlMode,
+    layout: RdramLayout,
+) {
+    let rows = load.source_rows(width, size, s, t);
+    let offsets: Vec<usize> = rows.iter().flatten().copied().collect();
+    let context = format!("{load:?} ({s},{t}) width={width} size={size} {mode:?} {layout:?}");
+    let inspect = |logical: &[u8], base| {
+        dump(
+            logical,
+            load.words(s as u32, t as u32),
+            0xfd00_0000 | size << 19 | (width as u32 - 1),
+            base,
+            mode,
+            layout,
+        )
+    };
+    let mut logical: Vec<u8> = (0..SNAPSHOT_LEN as u8).collect();
+    let selected: Vec<_> = offsets.iter().map(|&i| logical[BASE + i]).collect();
+    let digest = format!("{:x}", Sha256::digest(&selected));
+    let entry = inspect(&logical, BASE).unwrap();
+    assert_eq!(entry.sha256_hex, digest, "{context} source={selected:02x?}");
+    assert_eq!(entry.byte_len, offsets.len(), "{context}");
+    let expected_width = if matches!(load, Load::Tlut) { 3 } else { 2 };
+    assert_eq!(entry.width, expected_width, "{context}");
+    assert_eq!(entry.height as usize, rows.len(), "{context}");
+
+    for &offset in &offsets {
+        logical[BASE + offset] ^= 0xff;
+        assert_ne!(
+            inspect(&logical, BASE).unwrap().sha256_hex,
+            digest,
+            "{context} inside +{offset}"
+        );
+        logical[BASE + offset] ^= 0xff;
+    }
+    for (address, byte) in logical.iter_mut().enumerate().skip(COMMAND_BYTES) {
+        if !offsets.iter().any(|offset| BASE + offset == address) {
+            *byte ^= 0xff;
+        }
+    }
+    assert_eq!(
+        inspect(&logical, BASE).unwrap().sha256_hex,
+        digest,
+        "{context} outside"
+    );
+
+    let last_row = rows.last().unwrap();
+    let at_end = SNAPSHOT_LEN - last_row.last().unwrap() - 1;
+    assert!(inspect(&logical, at_end).is_ok(), "{context} exact fit");
+    let past_end = at_end + 1;
+    let error = inspect(&logical, past_end).unwrap_err();
+    let InspectError::OutOfBounds {
+        addr,
+        len,
+        rdram_len,
+    } = error
+    else {
+        panic!("{context} expected an address error, got {error}");
+    };
+    assert_eq!(addr as usize, past_end + last_row[0], "{context}");
+    assert_eq!(len, last_row.len(), "{context}");
+    assert_eq!(rdram_len, SNAPSHOT_LEN, "{context}");
+}
+
+#[test]
+fn rejects_inverted_block_span() {
+    for mode in [DlMode::F3dex2, DlMode::RawRdp] {
+        for layout in [RdramLayout::BigEndian, RdramLayout::WordNative] {
+            let error = dump(
+                &[0; SNAPSHOT_LEN],
+                (0xf300_2001, 1 << 12),
+                0xfd10_0007,
+                BASE,
+                mode,
+                layout,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&error, InspectError::InvalidArgument(msg)
+                if msg.contains("G_LOADBLOCK") && msg.contains("2..=1")),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn palette_entry_count_boundary() {
+    let logical = [0x55; BASE + 516];
+    for mode in [DlMode::F3dex2, DlMode::RawRdp] {
+        for layout in [RdramLayout::BigEndian, RdramLayout::WordNative] {
+            let inspect = |w1| dump(&logical, (0xf000_0000, w1), 0xfd10_0007, BASE, mode, layout);
+            let full = inspect(255 << 14).unwrap();
+            assert_eq!(full.byte_len, 512);
+            let error = inspect(256 << 14).unwrap_err();
+            assert!(
+                matches!(&error, InspectError::InvalidArgument(msg)
+                if msg.contains("G_LOADTLUT") && msg.contains("257")),
+                "{error}"
+            );
+        }
+    }
+}

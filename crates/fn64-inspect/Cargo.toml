@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Agent-accessible headless CLI and library for N64 display-list, TMEM, RDRAM-watch, and projection/HUD hook inspection."
+description = "Agent-accessible headless CLI, library, and MCP/JSON-RPC bridge for N64 display-list, TMEM, interactive RDRAM diff/watch, call-census, and TitlePlugin hook inspection."
 
 [[bin]]
 name = "fn64-inspect"
