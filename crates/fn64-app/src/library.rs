@@ -1,10 +1,7 @@
-//! The title registry and the standalone-vs-library launch policy.
+//! Title registry and launch policy for compiled titles.
 //!
-//! A build links its titles at compile time (Stage 8b: one linked
-//! `TitleManifest`; the multi-title `fn64-pack` lane lands N). The registry is
-//! the single ordered list every host reads: its length decides the
-//! [`LaunchPlan`], and its rows pair each display descriptor with the host's
-//! launch handle so the two can never drift apart.
+//! Each entry pairs the display information with the handle the host uses
+//! to launch it. The desktop shell currently links at most one title (#439).
 
 /// Stable launch identity of one registered title, plus what the Library UI
 /// shows for it.
@@ -113,9 +110,7 @@ impl<H> TitleRegistry<H> {
 
     /// The registry index of the title with this id, if registered.
     pub fn index_of(&self, id: &str) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|entry| entry.title.id == id)
+        self.entries.iter().position(|entry| entry.title.id == id)
     }
 
     /// Resolve the startup launch policy from the registry's size.
@@ -138,7 +133,10 @@ mod tests {
 
     #[test]
     fn registry_launch_plan_is_empty_direct_or_library_by_size() {
-        assert_eq!(TitleRegistry::<()>::new(vec![]).launch_plan(), LaunchPlan::Empty);
+        assert_eq!(
+            TitleRegistry::<()>::new(vec![]).launch_plan(),
+            LaunchPlan::Empty
+        );
         assert_eq!(
             TitleRegistry::new(vec![entry("a", "Title A")]).launch_plan(),
             LaunchPlan::Direct { index: 0 }

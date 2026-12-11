@@ -194,10 +194,7 @@ mod tests {
         // Launch Title A, then open the library from the live session.
         assert_eq!(flow.launch(0), AppTransition::Boot { index: 0 });
         assert_eq!(flow.stage(), AppStage::Running { index: 0 });
-        assert_eq!(
-            flow.open_library(),
-            AppTransition::TeardownAndShowLibrary
-        );
+        assert_eq!(flow.open_library(), AppTransition::TeardownAndShowLibrary);
         assert_eq!(flow.stage(), AppStage::Library);
 
         // A guest-ended session returns to the library, never exits.

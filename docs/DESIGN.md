@@ -76,7 +76,7 @@ fn64-cpu-runtime-codegen ──> fn64-cpu-runtime, fn64-recomp
 fn64-timing-trace ──> fn64-runtime
 fn64-inspect ──> fn64-runtime
 fn64-relay-local ──> fn64-runtime
-fn64-runtime, fn64-render-ir, fn64-cpu-runtime, fn64-recomp, fn64-diff, fn64-ui
+fn64-runtime, fn64-render-ir, fn64-cpu-runtime, fn64-recomp, fn64-diff, fn64-ui, fn64-app
                have no normal workspace dependencies
 ```
 
@@ -326,10 +326,9 @@ Measurements live in the
   live-program handles (`CanonicalLiveBlockProgramV1`, `BlockProgram`,
   `BootContext`) on skipped frames until a follow-up shifts those frames to
   borrow from TLS per step; (2) `fn64_cpu_runtime::rom_image::NORMALIZED_ROM_IMAGE`
-  remains a process-wide `OnceLock<Vec<u8>>` (Stage 8b landed the multi-title
-  `TitlePlugin` registry and the in-process library switching over it, but
-  switching between distinct `.z64` ROMs under `--features recomp-rs` shard
-  recovery stays open); (3) process-wide `atexit` diagnostic
+  remains a process-wide `OnceLock<Vec<u8>>` (switching between distinct
+  `.z64` ROMs under `--features recomp-rs` shard recovery stays open);
+  (3) process-wide `atexit` diagnostic
   counters (`render_join_census`, `dpc_copy_census`, `session_phase_census`,
   `mprotect_census`), `write_barrier::STATE.poisoned` (latched fail-closed if
   an unaccounted fault ever poisoned the process-wide signal handler), and
@@ -339,41 +338,33 @@ Measurements live in the
   device is created or `fn64-render-wgpu`'s lazy `band_pool`) stay
   process-scoped.
 
-**Multi-title library orchestration (Stage 8b).** `fn64-app`
-(`crates/fn64-app`) is the platform-agnostic app core: a `TitleRegistry` of
-launchable titles (generic over the host's launch handle, so the display rows
-and the launchable set cannot drift), the `LaunchPlan` policy (a content-free
-build registers zero titles and reports its intake contract; a standalone
-single-title build launches directly; an N-title build opens the Library UI
-first), and the `AppFlow` state machine whose transitions (`Boot`,
-`TeardownAndShowLibrary`, `ShowLibrary`, `Exit`) hosts translate into their
-session lifecycle. `fn64-ui` renders the gamepad-navigable library (`Library`
-view: stick/D-pad focus with wraparound inside a sliding visible slice, A
-(South, `Activate`) launches, B (East, `Back`) quits -- the physical mapping
-lives in `fn64-shell`'s `gamepad.rs`; exactly one terminal action resolves per
-frame) over the same one-way snapshot/command boundary as the settings
-overlay; `fn64-shell` maps its compiled-in `TitleManifest` onto the registry
-(`crates/fn64-shell/src/library.rs`) and traps loudly on a `LaunchPlan::Library`
-registry until the desktop library window lands with the `fn64-pack`
-multi-title lane (Stage 8c). The in-process Title A -> Library -> Title B
-switch is proven by a shell test that drives the real `fn64-ui` view, the real
-`fn64-app` flow, and the real `fn64-emu` session machinery with gamepad-only
-navigation: each booted session consumes its registry entry's plugin handle,
-echoes the title identity back through the joined exit report, makes an
-observable host-state mutation before the `fn64_abi::teardown_and_reset_session`
-terminal teardown, and proves the full `fn64-abi` host-evidence snapshot
-resets to pristine; both return paths (the in-game `open_library` trigger and
-a guest-shaped self-exit) are exercised, and the OS thread census is measured
-back to baseline on macOS/Linux. Current nonclaims: the sessions are
-guest-free (a content-free workspace links no ROM), so this proves the shell
-orchestration layer -- title identity, session lifecycle, observable
-host-state reset, thread census -- not a guest boot; the guest-level
-zero-leak teardown and second-boot digest identity remain the `fn64-abi`
-`session_teardown` suite's proof (Stage 8a); the production window-loop
-switching lifecycle (the `LiveAbiTeardown` variant that resets instead of
-sealing the process) and the library window for N-title desktop builds land
-with card #439 -- the shell's current production exit path seals the process
-via `prepare_process_exit`, which is correct for single-title builds.
+**Multi-title library orchestration (Stage 8b).** Following the
+[Stage 8 plan](plans/FN64-PLATFORM-UI-EXTENSIONS-PLAN.md), `fn64-app` pairs
+each title with its launch handle in `TitleRegistry`. `LaunchPlan` selects
+intake for zero titles, direct launch for one, or the library for two or
+more. The desktop shell currently builds the registry from zero or one
+linked manifest. It rejects a library launch until #439 adds the multi-title
+build, desktop window, in-game trigger and production switching loop.
+
+In `fn64-ui`, the stick and D-pad wrap around the list. A (South) launches
+the focused title and B (East) quits. The view fits up to eight rows in the
+available space, abbreviates long labels and keeps focus visible. Each frame
+returns at most one command. A pending gamepad launch traps if the registry
+size or the selected row's title ID changes before the next frame.
+
+The switch test in `crates/fn64-shell/src/library.rs` sends gamepad events
+through the view and uses each `AppFlow` boot index to select a plugin. It
+calls `open_library` to simulate leaving Title A, then waits for Title B's
+pump to signal its own exit before joining. Each guest-free session verifies
+its manifest ID, mutates ABI host state and checks that the Stage 8a reset
+restores the initial host snapshot. The test compares both starting snapshots
+and, on macOS and Linux, checks that the process thread count returns to
+baseline after each join. Guest teardown and second-boot digest checks live
+in the Stage 8a `session_teardown` suite.
+
+Run `cargo test -p fn64-app` and `cargo clippy -p fn64-app --all-targets -- -D warnings`
+alongside the library UI and shell checks. The app tests cover invalid
+registry entries and illegal transitions that the shell switch never takes.
 
 ### Render integration design
 

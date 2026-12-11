@@ -1,38 +1,10 @@
-//! Stage 8b multi-title library orchestration: the shell's `TitlePlugin`
-//! registry, the standalone-vs-library launch policy, and the in-process
-//! Title A -> Library -> Title B switch proof.
+//! Map compiled title manifests to the registry and launch policy in `fn64-app`.
+//! The shell currently links zero or one title. Until the desktop library
+//! window lands (#439), the interactive path rejects a multi-title plan.
 //!
-//! `fn64-app` owns the platform-agnostic registry/flow types; this module maps
-//! the build's compiled-in [`TitleManifest`](fn64_boot_harness::TitleManifest)
-//! onto them and resolves the [`LaunchPlan`] the launch path follows. A
-//! content-free build registers zero titles (the intake contract path is
-//! unchanged); a linked standalone build registers exactly one and launches
-//! directly into it. The library window for N-title builds lands with the
-//! `fn64-pack` multi-title lane (Stage 8c); until then the interactive launch
-//! path traps loudly on a [`LaunchPlan::Library`] registry instead of silently
-//! launching one title from an N-title build.
-//!
-//! The switch proof in [`tests`] drives the real `fn64-ui` Library view, the
-//! real `fn64-app` flow, and the real `fn64-emu` session machinery with
-//! gamepad-only navigation: each launched session consumes its registry
-//! entry's plugin handle, echoes the title identity back through the joined
-//! exit report, makes an observable host-state mutation before the Stage 8a
-//! `fn64_abi::teardown_and_reset_session` terminal teardown, and proves the
-//! full `fn64-abi` host-evidence snapshot resets to pristine; both return
-//! paths (the in-game `open_library` trigger and a guest-shaped self-exit)
-//! are exercised, and the OS thread census is measured back to baseline on
-//! macOS/Linux.
-//!
-//! Nonclaims: the sessions are guest-free (a content-free workspace links no
-//! ROM), so this proves the shell orchestration layer -- title identity,
-//! session lifecycle, observable host-state reset, thread census -- not a
-//! guest boot; the guest-level zero-leak teardown and second-boot digest
-//! identity remain the `fn64-abi` `session_teardown` suite's proof (Stage
-//! 8a). The production window-loop switching lifecycle (the `LiveAbiTeardown`
-//! variant that resets instead of sealing the process) lands with the
-//! desktop library window (card #439); the shell's current production exit
-//! path seals the process via `prepare_process_exit`, which is correct for
-//! single-title builds.
+//! The switch test drives the library and two guest-free `fn64-emu` sessions.
+//! It simulates the in-game request with `AppFlow::open_library`. Production
+//! single-title sessions still use `prepare_process_exit`.
 
 use fn64_app::{LaunchPlan, LibraryTitle, RegistryEntry, TitleRegistry};
 use fn64_boot_harness::TitleManifest;
@@ -53,10 +25,7 @@ pub fn library_title_for_manifest(manifest: &TitleManifest) -> LibraryTitle {
     )
 }
 
-/// The build-time title registry: zero titles in a content-free build, exactly
-/// one in a linked standalone build. A multi-title build (the `fn64-pack`
-/// library lane) registers N; [`launch_plan`] resolves the policy from
-/// whatever the registry holds.
+/// Register the linked manifest, if present. Multi-title builds follow in #439.
 pub fn linked_title_registry() -> TitleRegistry<LinkedTitlePlugin> {
     let entries = match LINKED_TITLE_MANIFEST.as_ref() {
         Some(manifest) => vec![RegistryEntry::new(
@@ -88,7 +57,8 @@ mod tests {
         GamepadNavEvent, Library, LibraryCommand, LibraryEntry, LibrarySnapshot, SettingDecl,
     };
     use std::process::Command;
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
 
     const CHILD_ENV: &str = "FN64_LIBRARY_SWITCH_CHILD";
 
@@ -144,9 +114,6 @@ mod tests {
         }
     }
 
-    /// Two registered titles: the registry every switch proof runs over. The
-    /// handles are `Arc` so a booted session can consume its launched entry's
-    /// plugin exactly as a production host would.
     fn test_registry() -> TitleRegistry<Arc<dyn TitlePlugin>> {
         TitleRegistry::new(vec![
             RegistryEntry::new(
@@ -199,19 +166,14 @@ mod tests {
                 return;
             }
             if std::time::Instant::now() >= deadline {
-                panic!("{label}: OS thread leak detected (expected {expected}, observed {current})");
+                panic!(
+                    "{label}: OS thread leak detected (expected {expected}, observed {current})"
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 
-    /// The Stage 8a in-process session reset: the production `fn64-abi`
-    /// primitive (`fn64_abi::teardown_and_reset_session`) that the production
-    /// window-loop switching lifecycle wraps when the desktop library window
-    /// lands (card #439). The shell's current production exit path
-    /// (`LiveAbiTeardown` in `main.rs`) seals the process via
-    /// `prepare_process_exit` -- correct for single-title builds, which exit
-    /// the process; this reset is what makes in-process switching possible.
     struct InProcessSessionReset;
 
     impl TerminalTeardown for InProcessSessionReset {
@@ -228,13 +190,10 @@ mod tests {
         Shutdown,
     }
 
-    /// What a booted session hands back when it ends: the title identity it
-    /// booted (echoed from its consumed registry handle), the teardown
-    /// summary, and the two state proofs the body measured from inside the
-    /// session thread.
     struct SwitchExit {
-        title: String,
+        title_id: &'static str,
         teardown: SessionTeardownSummary,
+        initial_state: fn64_abi::AbiHostEvidenceSnapshot,
         mutation_observable: bool,
         reset_to_pristine: bool,
     }
@@ -259,17 +218,20 @@ mod tests {
                 SwitchCommand::Shutdown => Flow::Exit,
             }
         }
+        fn disconnected(&mut self) {
+            panic!("host disconnected before shutdown")
+        }
     }
 
-    /// The guest-exit shape: the session ends on its own without a host
-    /// command, exactly as a booted title whose guest finished would.
-    struct SelfExitingPump;
+    /// Signal a guest-style exit without a shutdown command.
+    struct SelfExitingPump(mpsc::Sender<()>);
 
     impl PacedEmulator<(), (), SwitchCommand> for SelfExitingPump {
         fn schedule(&mut self) -> Schedule {
             Schedule::Now
         }
         fn pump(&mut self, _endpoint: &EmulationEndpoint<(), (), SwitchCommand>) -> Flow {
+            self.0.send(()).expect("host waiting for pump exit");
             Flow::Exit
         }
         fn command(
@@ -277,19 +239,40 @@ mod tests {
             _endpoint: &EmulationEndpoint<(), (), SwitchCommand>,
             _command: SwitchCommand,
         ) -> Flow {
-            Flow::Continue
+            panic!("unexpected command during self-exit")
+        }
+        fn disconnected(&mut self) {
+            panic!("host disconnected before self-exit")
         }
     }
 
-    /// One booted session's whole life on the `fn64-emu` thread: snapshot the
-    /// pristine ABI host state, make an observable mutation, run the paced
-    /// session, seal with the Stage 8a in-process reset, and prove the full
-    /// host-evidence snapshot reset to pristine. The mutation before teardown
-    /// is what makes the reset proof real: a teardown that only looked reset
-    /// (or a summary assertion alone) could not satisfy it.
+    #[test]
+    #[should_panic(expected = "host disconnected before self-exit")]
+    fn library_early_join_cannot_pass_as_a_self_exit() {
+        use crate::emulation_session::CommandPoll;
+        let (ack, _received) = mpsc::channel();
+        let session = EmulationSession::<(), (), SwitchCommand, ()>::spawn(
+            Arc::new(|_| {}),
+            move |mut endpoint| {
+                endpoint.announce_ready(());
+                // Force join to drop the sender before run_paced polls its first command.
+                assert!(matches!(
+                    endpoint.command_until(std::time::Instant::now() + Duration::from_secs(5)),
+                    CommandPoll::Disconnected
+                ));
+                run_paced(&mut SelfExitingPump(ack), &endpoint);
+            },
+        )
+        .unwrap();
+        session.wait_ready().unwrap();
+        if let Err(failure) = session.join() {
+            std::panic::resume_unwind(failure);
+        }
+    }
+
     fn switch_session_body(
         handle: Arc<dyn TitlePlugin>,
-        host_shutdown: bool,
+        mut pump: impl PacedEmulator<(), (), SwitchCommand>,
         mut endpoint: EmulationEndpoint<(), (), SwitchCommand>,
     ) -> SwitchExit {
         let pristine = fn64_abi::host_evidence_snapshot();
@@ -301,77 +284,56 @@ mod tests {
             && mutated.debug_hardware == fn64_abi::DebugHardware::Kmc;
 
         let mut guard = TeardownGuard::arm(InProcessSessionReset);
-        let title = handle.manifest().title.to_owned();
+        let title_id = handle.manifest().normalized_rom_sha256;
         endpoint.announce_ready(());
-        if host_shutdown {
-            run_paced(&mut ShutdownPump, &endpoint);
-        } else {
-            run_paced(&mut SelfExitingPump, &endpoint);
-        }
+        run_paced(&mut pump, &endpoint);
         let teardown = guard.seal();
         let after = fn64_abi::host_evidence_snapshot();
         SwitchExit {
-            title,
+            title_id,
             teardown,
             mutation_observable,
             reset_to_pristine: after == pristine,
+            initial_state: pristine,
         }
     }
 
-    /// Spawn the `fn64-emu` session for the registry entry at `index`, so the
-    /// caller interleaves its flow transitions (open the library, self-exit)
-    /// at the exact points the production host would.
     fn spawn_switch_session(
         registry: &TitleRegistry<Arc<dyn TitlePlugin>>,
-        index: usize,
-        host_shutdown: bool,
+        transition: AppTransition,
+        pump: impl PacedEmulator<(), (), SwitchCommand> + Send + 'static,
         label: &str,
     ) -> EmulationSession<(), (), SwitchCommand, SwitchExit> {
+        let AppTransition::Boot { index } = transition else {
+            panic!("{label}: expected Boot, got {transition:?}");
+        };
         let entry = registry.get(index).expect("registered title");
         let handle = Arc::clone(&entry.handle);
         let waker: Waker = Arc::new(|_| {});
-        EmulationSession::<(), (), SwitchCommand, SwitchExit>::spawn(
-            waker,
-            move |endpoint| switch_session_body(handle, host_shutdown, endpoint),
-        )
+        EmulationSession::<(), (), SwitchCommand, SwitchExit>::spawn(waker, move |endpoint| {
+            switch_session_body(handle, pump, endpoint)
+        })
         .unwrap_or_else(|error| panic!("{label}: failed to spawn fn64-emu session: {error}"))
     }
 
-    /// The host's command routing: every `LibraryCommand` the view resolves is
-    /// applied to the flow exactly once, and the flow's transition is what the
-    /// host then performs.
-    fn apply_library_commands(flow: &mut AppFlow, commands: &[LibraryCommand]) {
-        assert_eq!(
-            commands.len(),
-            1,
-            "exactly one terminal action resolves per library frame"
-        );
-        match &commands[0] {
-            LibraryCommand::Launch { index } => {
-                assert_eq!(flow.launch(*index), AppTransition::Boot { index: *index });
-            }
-            LibraryCommand::Quit => {
-                assert_eq!(flow.quit(), AppTransition::Exit);
-            }
+    fn apply_library_commands(flow: &mut AppFlow, commands: &[LibraryCommand]) -> AppTransition {
+        match commands {
+            [LibraryCommand::Launch { index }] => flow.launch(*index),
+            [LibraryCommand::Quit] => flow.quit(),
+            _ => panic!("expected one library command, got {commands:?}"),
         }
     }
 
-    /// Gamepad-only navigation through the real `fn64-ui` Library view: walk
-    /// focus to `index` with D-pad/stick events (wraparound makes every row
-    /// reachable from any focus), then A (South) to launch. Returns the frame
-    /// whose commands the host routes into the flow.
-    fn gamepad_launch(
+    fn gamepad_action(
         library: &mut Library,
         snapshot: &LibrarySnapshot<'_>,
-        index: usize,
-    ) -> fn64_ui::LibraryFrame {
-        while library.selected() != index {
-            assert!(library.handle_gamepad_nav(GamepadNavEvent::Down));
-        }
-        assert!(library.handle_gamepad_nav(GamepadNavEvent::Activate));
+        flow: &mut AppFlow,
+        event: GamepadNavEvent,
+    ) -> AppTransition {
+        assert!(library.handle_gamepad_nav(event));
         let mut frame = library.run_frame((800, 600), 1.0, snapshot);
         frame.full_output.textures_delta.clear();
-        frame
+        apply_library_commands(flow, &frame.commands)
     }
 
     fn run_child_switch_proof() {
@@ -389,6 +351,7 @@ mod tests {
             .entries()
             .iter()
             .map(|entry| LibraryEntry {
+                id: &entry.title.id,
                 title: &entry.title.name,
                 detail: entry.title.detail.as_deref(),
             })
@@ -402,18 +365,16 @@ mod tests {
         let mut frame = library.run_frame((800, 600), 1.0, &snapshot);
         frame.full_output.textures_delta.clear();
 
-        // Title A: gamepad-only focus + activate; the view's resolved command
-        // is routed into the flow exactly as a host routes it.
-        let frame = gamepad_launch(&mut library, &snapshot, 0);
-        apply_library_commands(&mut flow, &frame.commands);
+        let boot = gamepad_action(
+            &mut library,
+            &snapshot,
+            &mut flow,
+            GamepadNavEvent::Activate,
+        );
         assert_eq!(flow.stage(), AppStage::Running { index: 0 });
 
-        // Boot Title A's session on the real fn64-emu machinery. While it is
-        // live, the host opens the library from the running title (the
-        // in-game trigger path), then tears the session down with the Stage 8a
-        // in-process reset and proves the process is back to its baseline
-        // thread count with the session's observable state fully reset.
-        let session = spawn_switch_session(&registry, 0, true, "Title A");
+        // Simulate the host requesting the library while A is running.
+        let session = spawn_switch_session(&registry, boot, ShutdownPump, "Title A");
         session
             .wait_ready()
             .expect("Title A: session announced ready");
@@ -430,7 +391,7 @@ mod tests {
             .join()
             .expect("Title A: session thread joined cleanly");
         assert_eq!(
-            exit.title, registry.get(0).expect("Title A").title.name,
+            exit.title_id, SHA_A,
             "the session must echo the title identity it booted"
         );
         assert!(
@@ -452,23 +413,36 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert_os_thread_count_returns_to(baseline, "post-Title-A");
 
-        // Title B: the same gamepad-only path from the same library; this
-        // session ends on its own (the guest-exit shape), and a library build
-        // returns to the library -- never exits.
-        let frame = gamepad_launch(&mut library, &snapshot, 1);
-        apply_library_commands(&mut flow, &frame.commands);
+        let initial_state_a = exit.initial_state;
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Down));
+        let boot = gamepad_action(
+            &mut library,
+            &snapshot,
+            &mut flow,
+            GamepadNavEvent::Activate,
+        );
         assert_eq!(flow.stage(), AppStage::Running { index: 1 });
 
-        let session = spawn_switch_session(&registry, 1, false, "Title B");
+        let (ack, pump_exited) = mpsc::channel();
+        let session = spawn_switch_session(&registry, boot, SelfExitingPump(ack), "Title B");
         session
             .wait_ready()
             .expect("Title B: session announced ready");
+        // Joining immediately after Ready drops the command sender before run_paced
+        // polls it. Keep the session alive until pump itself commits to Flow::Exit.
+        pump_exited
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Title B: missing pump exit");
         let exit = session
             .join()
             .expect("Title B: session thread joined cleanly");
         assert_eq!(
-            exit.title, registry.get(1).expect("Title B").title.name,
+            exit.title_id, SHA_B,
             "the session must echo the title identity it booted"
+        );
+        assert_eq!(
+            initial_state_a, exit.initial_state,
+            "title sessions must start with identical ABI host evidence"
         );
         assert!(exit.mutation_observable);
         assert!(exit.reset_to_pristine);
@@ -486,6 +460,11 @@ mod tests {
         assert_eq!(flow.session_ended(), AppTransition::ShowLibrary);
         assert_eq!(flow.stage(), AppStage::Library);
         assert_eq!(registry.launch_plan(), LaunchPlan::Library);
+
+        assert_eq!(
+            gamepad_action(&mut library, &snapshot, &mut flow, GamepadNavEvent::Back),
+            AppTransition::Exit
+        );
 
         // Idempotent teardown on the untouched child thread: the Stage 8a reset
         // is callable and reports zero reclaimed owners.

@@ -3944,16 +3944,11 @@ mod game {
             return;
         }
 
-        // Stage 8b launch policy: a multi-title registry opens the 100%
-        // gamepad-navigable Library UI before any session boots. The desktop
-        // library window and per-title ROM intake land with the fn64-pack
-        // multi-title lane (Stage 8c); trap loudly rather than silently
-        // launching one title from an N-title build.
+        // Do not choose a title for the player while the desktop library is pending (#439).
         if crate::library::launch_plan() == fn64_app::LaunchPlan::Library {
             eprintln!(
-                "[fn64-shell] this build registers {} titles: the Multi-Title Library \
-                 window is not wired into the desktop shell yet (fn64-pack multi-title \
-                 lane, Stage 8c)",
+                "[fn64-shell] This build registers {} titles. The desktop library window \
+                 is unavailable (#439). Use a single-title build.",
                 crate::library::linked_title_registry().len()
             );
             std::process::exit(2);

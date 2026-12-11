@@ -1,30 +1,15 @@
-//! Multi-Title Library view built on `egui` 0.36.
+//! Gamepad and mouse navigation for the multi-title library.
 //!
-//! A library build (N statically linked `TitlePlugin`s) opens this view before
-//! any session boots; a standalone single-title build never shows it (the host
-//! resolves `fn64_app::LaunchPlan` and launches directly). The view is 100%
-//! gamepad-navigable through the same [`GamepadNavEvent`] stream the settings
-//! overlay uses: stick/D-pad moves the focus with wraparound, A (South,
-//! `Activate`) launches the focused title, and B (East, `Back`) quits -- the
-//! physical mapping lives in `fn64-shell`'s `gamepad.rs`
-//! (`Button::South -> Activate`, `Button::East -> Back`). Mouse clicks launch
-//! the clicked row and the Quit button exits, so a desktop player is never
-//! forced onto a controller.
+//! The stick or D-pad moves focus with wraparound. A (South) launches the
+//! focused title and B (East) quits. A click on a row or Quit takes precedence
+//! over a pending gamepad action. Each frame emits at most one command.
 //!
-//! Exactly one terminal action resolves per frame: the activating input
-//! captures its target the moment it arrives, and a later input in the same
-//! frame overwrites it, so a host can never receive a contradictory or
-//! duplicated launch/quit pair. The bounded window keeps the focused row
-//! inside a sliding visible slice, so gamepad focus can never move past the
-//! end of the screen.
-//!
-//! Like every `fn64-ui` surface it is host-neutral: the host hands an
-//! immutable [`LibrarySnapshot`] in each frame and receives typed
-//! [`LibraryCommand`]s back; selection state lives here and nowhere else.
+//! Hosts supply titles in registry order through [`LibrarySnapshot`]. The
+//! view owns focus and validates the launch target against the next snapshot.
 
 use std::time::Instant;
 
-use egui::{Align2, CornerRadius, Pos2, Rect, RichText, Vec2};
+use egui::{CornerRadius, Pos2, Rect, RichText, TextStyle, Vec2};
 
 use crate::model::GamepadNavEvent;
 use crate::overlay::{apply_n64_theme, INK, MUTED, SMOKE, START_RED};
@@ -35,6 +20,8 @@ use crate::overlay::PreparedOverlayPaint;
 /// Display identity of one library row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryEntry<'a> {
+    /// Stable registry identity, independent of the displayed name.
+    pub id: &'a str,
     /// Display name of the title.
     pub title: &'a str,
     /// Optional one-line detail (TV standard, save chip, port count, ...).
@@ -71,30 +58,52 @@ pub struct LibraryFrame {
     pub needs_immediate_repaint: bool,
 }
 
-/// The one terminal action a frame may resolve. Captured the moment the
-/// activating input arrives -- never re-derived from `selected` at drain time
-/// -- so a later input in the same frame cannot retarget or duplicate it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingAction {
-    Launch { index: usize },
-    Quit,
+const MAX_VISIBLE_ROWS: usize = 8;
+
+fn visible_start(selected: usize, count: usize, capacity: usize) -> usize {
+    selected
+        .saturating_sub(capacity - 1)
+        .min(count.saturating_sub(capacity))
 }
 
-/// Rows the bounded window shows at once. The focused row is always kept
-/// inside the visible slice, so gamepad focus can never move past the end of
-/// the screen.
-const VISIBLE_ROWS: usize = 8;
-
-/// First visible row of the sliding slice: keeps `selected` inside
-/// `[start, start + VISIBLE_ROWS)` and the slice inside the registry.
-fn visible_start(selected: usize, count: usize) -> usize {
-    if count <= VISIBLE_ROWS {
-        0
-    } else {
-        selected
-            .saturating_sub(VISIBLE_ROWS - 1)
-            .min(count - VISIBLE_ROWS)
+fn library_layout(
+    ui: &egui::Ui,
+    screen: Rect,
+    frame: &egui::Frame,
+    snapshot: &LibrarySnapshot<'_>,
+    selected: usize,
+) -> (Rect, std::ops::Range<usize>) {
+    let gap = ui.spacing().item_spacing.y;
+    let line = |style| ui.text_style_height(&style).ceil() + gap;
+    let button = (line(TextStyle::Button) + 2.0 * ui.spacing().button_padding.y)
+        .max(ui.spacing().interact_size.y + gap);
+    let small = line(TextStyle::Small);
+    let header = button.max(line(TextStyle::Heading));
+    let mut footer = 0.0;
+    if snapshot.status.is_some() {
+        footer += small;
     }
+    if snapshot.error.is_some() {
+        footer += line(TextStyle::Body);
+    }
+    // Reserve both lines per row. Single-line truncation keeps even long
+    // titles within this budget when DPI or window size changes.
+    let row = button + small;
+    let available = screen.shrink(8.0).size() - frame.total_margin().sum();
+    let budget = available.y - header - footer;
+    let count = snapshot.entries.len();
+    let overflow = count > MAX_VISIBLE_ROWS || count as f32 * row > budget;
+    let indicator = if overflow { small } else { 0.0 };
+    let capacity = (((budget - indicator) / row) as usize).clamp(1, MAX_VISIBLE_ROWS);
+    let start = visible_start(selected, count, capacity);
+    let end = (start + capacity).min(count);
+    let height = header + (end - start).max(1) as f32 * row + indicator + footer;
+    let size = Vec2::new(
+        available.x.clamp(1.0, 620.0),
+        height.min(available.y).max(1.0),
+    );
+    let rect = Rect::from_center_size(screen.center(), size + frame.total_margin().sum());
+    (rect, start..end)
 }
 
 /// Host-neutral state machine for the Multi-Title Library window.
@@ -106,11 +115,9 @@ pub struct Library {
     events: Vec<egui::Event>,
     /// Focused row; moved only by gamepad nav, `select`, or a row click.
     selected: usize,
-    /// Row count from the most recent frame; wraparound nav needs it between
-    /// frames, where no snapshot is in hand.
-    entry_count: usize,
-    /// The one pending terminal action, if the most recent input set one.
-    pending: Option<PendingAction>,
+    /// The registry at activation stays intact until the pending command drains.
+    entry_ids: Vec<String>,
+    pending: Option<LibraryCommand>,
 }
 
 impl Default for Library {
@@ -130,7 +137,7 @@ impl Library {
             started: Instant::now(),
             events: Vec::new(),
             selected: 0,
-            entry_count: 0,
+            entry_ids: Vec::new(),
             pending: None,
         }
     }
@@ -145,9 +152,9 @@ impl Library {
     /// title switch) to restore or reset focus.
     pub fn select(&mut self, index: usize) {
         assert!(
-            index < self.entry_count,
+            index < self.entry_ids.len(),
             "fn64-ui: Library::select index {index} is out of range ({} registered)",
-            self.entry_count
+            self.entry_ids.len()
         );
         self.selected = index;
     }
@@ -161,26 +168,25 @@ impl Library {
     /// in-game overlay, never to the library.
     pub fn handle_gamepad_nav(&mut self, event: GamepadNavEvent) -> bool {
         match event {
-            GamepadNavEvent::Up | GamepadNavEvent::Down if self.entry_count > 0 => {
+            GamepadNavEvent::Up | GamepadNavEvent::Down if !self.entry_ids.is_empty() => {
                 let delta = if matches!(event, GamepadNavEvent::Down) {
                     1
                 } else {
-                    self.entry_count - 1
+                    self.entry_ids.len() - 1
                 };
-                // Wraparound in both directions: a couch library has no ends.
-                self.selected = (self.selected + delta) % self.entry_count;
+                self.selected = (self.selected + delta) % self.entry_ids.len();
                 true
             }
-            GamepadNavEvent::Activate if self.entry_count > 0 => {
+            GamepadNavEvent::Activate if !self.entry_ids.is_empty() => {
                 // Capture the target now: a later input before the frame
                 // resolves must not retarget this launch.
-                self.pending = Some(PendingAction::Launch {
+                self.pending = Some(LibraryCommand::Launch {
                     index: self.selected,
                 });
                 true
             }
             GamepadNavEvent::Back => {
-                self.pending = Some(PendingAction::Quit);
+                self.pending = Some(LibraryCommand::Quit);
                 true
             }
             _ => false,
@@ -214,118 +220,72 @@ impl Library {
             .or_default()
             .native_pixels_per_point = Some(scale);
 
-        self.entry_count = snapshot.entries.len();
-        // A host that re-shows the library over a smaller registry keeps focus
-        // on the last row instead of rendering past the end.
-        if self.entry_count > 0 {
-            self.selected = self.selected.min(self.entry_count - 1);
-        } else {
-            self.selected = 0;
+        let mut action = self.pending.take();
+        let count = snapshot.entries.len();
+        if let Some(LibraryCommand::Launch { index }) = &action {
+            assert!(
+                self.entry_ids.len() == count
+                    && self.entry_ids[*index] == snapshot.entries[*index].id,
+                "fn64-ui: registry changed during a pending launch of index {index}"
+            );
         }
-
-        let mut commands = Vec::new();
-
-        let full_output = self.ctx.clone().run_ui(raw, |ui| {
-            let ctx = ui.ctx();
-            egui::Area::new(egui::Id::new("fn64-library-bg"))
-                .order(egui::Order::Background)
-                .fixed_pos(Pos2::ZERO)
-                .show(ctx, |ui| {
-                    ui.painter()
-                        .rect_filled(ctx.content_rect(), CornerRadius::ZERO, SMOKE);
-                });
-
-            let screen = ctx.content_rect();
-            egui::Window::new(RichText::new("FN64 LIBRARY").strong().color(INK))
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .collapsible(false)
-                .resizable(false)
-                .max_width((screen.width() - 32.0).clamp(320.0, 620.0))
-                .max_height((screen.height() - 32.0).max(200.0))
-                .show(ctx, |ui| {
-                    if snapshot.entries.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "No titles are registered in this build. Link a title, or quit.",
-                            )
-                            .color(MUTED),
-                        );
-                    }
-                    // Sliding visible slice around the focus: the bounded
-                    // window can never let gamepad focus move past the end of
-                    // the screen.
-                    let start = visible_start(self.selected, snapshot.entries.len());
-                    let end = (start + VISIBLE_ROWS).min(snapshot.entries.len());
-                    if start > 0 {
-                        ui.label(
-                            RichText::new(format!("… {start} above")).color(MUTED).small(),
-                        );
-                    }
-                    for (index, entry) in snapshot
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .take(end)
-                        .skip(start)
-                    {
-                        let focused = index == self.selected;
-                        // The same selectable-row idiom the overlay's tab bar
-                        // uses: the widget owns highlight and click response.
-                        let clicked = ui
-                            .selectable_label(focused, RichText::new(entry.title).strong())
-                            .clicked();
-                        if let Some(detail) = entry.detail {
-                            ui.label(RichText::new(detail).monospace().color(MUTED).small());
-                        }
-                        if clicked {
-                            self.selected = index;
-                            // The click is newer input than any pending
-                            // gamepad intent: it overwrites the one slot.
-                            self.pending = Some(PendingAction::Launch { index });
-                        }
-                    }
-                    if end < snapshot.entries.len() {
-                        ui.label(
-                            RichText::new(format!("… {} below", snapshot.entries.len() - end))
-                                .color(MUTED)
-                                .small(),
-                        );
-                    }
-
-                    ui.add_space(8.0);
-                    if ui.button("Quit").clicked() {
-                        self.pending = Some(PendingAction::Quit);
-                    }
-
-                    if let Some(status) = snapshot.status {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(status).color(MUTED).small());
-                    }
-                    if let Some(error) = snapshot.error {
-                        ui.label(RichText::new(error).color(START_RED));
-                    }
-                });
-        });
-
-        // Exactly one terminal action resolves per frame. The captured index
-        // is resolved against THIS frame's registry: a host that shrinks the
-        // registry under a pending launch has a host bug, and it traps loudly
-        // instead of silently retargeting or dropping the launch.
-        if let Some(action) = self.pending.take() {
-            match action {
-                PendingAction::Launch { index } => {
-                    assert!(
-                        index < snapshot.entries.len(),
-                        "fn64-ui: Library resolved a pending launch for index {index} \
-                         against a registry of {} entries -- the host shrank the \
-                         registry under a pending launch",
-                        snapshot.entries.len()
-                    );
-                    commands.push(LibraryCommand::Launch { index });
-                }
-                PendingAction::Quit => commands.push(LibraryCommand::Quit),
+        self.entry_ids.resize_with(count, String::new);
+        for (id, entry) in self.entry_ids.iter_mut().zip(snapshot.entries) {
+            if id != entry.id {
+                entry.id.clone_into(id);
             }
         }
+        self.selected = self.selected.min(count.saturating_sub(1));
+
+        let full_output = self.ctx.clone().run_ui(raw, |ui| {
+            let screen = ui.ctx().content_rect();
+            ui.painter().rect_filled(screen, CornerRadius::ZERO, SMOKE);
+            let frame = egui::Frame::window(ui.style());
+            let (rect, rows) = library_layout(ui, screen, &frame, snapshot, self.selected);
+            let (start, end) = (rows.start, rows.end);
+            let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            frame.show(&mut panel, |ui| {
+                ui.set_width(ui.available_width());
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.horizontal(|ui| {
+                    ui.heading(RichText::new("FN64 LIBRARY").color(INK));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Quit").clicked() {
+                            action = Some(LibraryCommand::Quit);
+                        }
+                    });
+                });
+                if count == 0 {
+                    ui.label(RichText::new("No titles are registered in this build.").color(MUTED));
+                }
+                for index in rows {
+                    let entry = &snapshot.entries[index];
+                    let title = RichText::new(entry.title).strong();
+                    if ui.selectable_label(index == self.selected, title).clicked() {
+                        self.selected = index;
+                        action = Some(LibraryCommand::Launch { index });
+                    }
+                    if let Some(detail) = entry.detail {
+                        ui.label(RichText::new(detail).monospace().color(MUTED).small());
+                    }
+                }
+                if end - start < count {
+                    let below = count - end;
+                    let text = match (start, below) {
+                        (0, _) => format!("{below} below"),
+                        (_, 0) => format!("{start} above"),
+                        _ => format!("{start} above · {below} below"),
+                    };
+                    ui.label(RichText::new(text).color(MUTED).small());
+                }
+                if let Some(error) = snapshot.error {
+                    ui.label(RichText::new(error).color(START_RED));
+                }
+                if let Some(status) = snapshot.status {
+                    ui.label(RichText::new(status).color(MUTED).small());
+                }
+            });
+        });
 
         let needs_immediate_repaint = full_output.viewport_output[&egui::ViewportId::ROOT]
             .repaint_delay
@@ -333,7 +293,7 @@ impl Library {
 
         LibraryFrame {
             full_output,
-            commands,
+            commands: action.into_iter().collect(),
             needs_immediate_repaint,
         }
     }
@@ -453,6 +413,7 @@ mod tests {
         names
             .iter()
             .map(|name| LibraryEntry {
+                id: name,
                 title: name,
                 detail: Some("NTSC · 4 ports"),
             })
@@ -734,8 +695,7 @@ mod tests {
         let smaller = entries(&names[..2]);
         let shrunk = snapshot(&smaller);
         let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut copy = &mut library;
-            let mut frame = copy.run_frame((800, 600), 1.0, &shrunk);
+            let mut frame = library.run_frame((800, 600), 1.0, &shrunk);
             frame.full_output.textures_delta.clear();
         }));
         assert!(
@@ -745,20 +705,114 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "registry changed during a pending launch")]
+    fn library_pending_launch_cannot_retarget_a_still_valid_index() {
+        let rows = entries(&["A", "B", "C"]);
+        let mut library = Library::new();
+        library
+            .run_frame((800, 600), 1.0, &snapshot(&rows))
+            .full_output
+            .textures_delta
+            .clear();
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Down));
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Activate));
+        library
+            .run_frame((800, 600), 1.0, &snapshot(&rows[1..]))
+            .full_output
+            .textures_delta
+            .clear();
+    }
+
+    #[test]
+    #[should_panic(expected = "registry changed during a pending launch")]
+    fn library_pending_launch_checks_identity_even_when_names_match() {
+        let mut rows = entries(&["A", "B"]);
+        rows[1].title = rows[0].title;
+        let mut library = Library::new();
+        let mut frame = library.run_frame((800, 600), 1.0, &snapshot(&rows));
+        frame.full_output.textures_delta.clear();
+        assert!(library.handle_gamepad_nav(GamepadNavEvent::Activate));
+        rows.swap(0, 1);
+        let mut frame = library.run_frame((800, 600), 1.0, &snapshot(&rows));
+        frame.full_output.textures_delta.clear();
+    }
+
+    #[test]
+    fn library_focus_fits_short_and_scaled_viewports() {
+        let names: Vec<_> = (0..16)
+            .map(|i| format!("Title {i:02} with a long subtitle that would wrap onto several lines on a narrow display"))
+            .collect();
+        let rows: Vec<_> = names
+            .iter()
+            .map(|name| LibraryEntry {
+                id: name,
+                title: name,
+                detail: Some("NTSC · 4 ports"),
+            })
+            .collect();
+        let snap = LibrarySnapshot {
+            entries: &rows,
+            status: Some("Last played yesterday"),
+            error: Some("No save file found"),
+        };
+        let mut library = Library::new();
+        library
+            .run_frame((800, 600), 1.0, &snap)
+            .full_output
+            .textures_delta
+            .clear();
+        for (size, scale) in [((640, 400), 2.0), ((480, 240), 1.0), ((800, 600), 1.0)] {
+            let screen =
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(size.0 as f32, size.1 as f32) / scale);
+            for nav in [
+                GamepadNavEvent::Up,
+                GamepadNavEvent::Down,
+                GamepadNavEvent::Up,
+            ] {
+                assert!(library.handle_gamepad_nav(nav));
+                let mut output = library.run_frame(size, scale, &snap).full_output;
+                output.textures_delta.clear();
+                for needle in [
+                    names[library.selected()].as_str(),
+                    "Quit",
+                    "No save file found",
+                    "Last played yesterday",
+                ] {
+                    let (rect, clip) = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| {
+                            let egui::epaint::Shape::Text(text) = &shape.shape else {
+                                return None;
+                            };
+                            (text.galley.text() == needle)
+                                .then(|| (text.visual_bounding_rect(), shape.clip_rect))
+                        })
+                        .unwrap_or_else(|| panic!("missing {needle} at {screen:?}"));
+                    assert!(
+                        screen.intersect(clip).contains_rect(rect),
+                        "{needle} at {rect:?} clipped by {clip:?} or {screen:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn library_overflow_keeps_the_focused_row_visible() {
         let names = [
-            "Title 0", "Title 1", "Title 2", "Title 3", "Title 4", "Title 5", "Title 6",
-            "Title 7", "Title 8", "Title 9",
+            "Title 0", "Title 1", "Title 2", "Title 3", "Title 4", "Title 5", "Title 6", "Title 7",
+            "Title 8", "Title 9",
         ];
         let rows = entries(&names);
         let mut library = Library::new();
         let snap = snapshot(&rows);
 
         // Pure slice math: the focus always stays inside the visible window.
-        assert_eq!(visible_start(0, 10), 0);
-        assert_eq!(visible_start(9, 10), 2);
-        assert_eq!(visible_start(5, 10), 0);
-        assert_eq!(visible_start(0, 8), 0);
+        assert_eq!(visible_start(0, 10, MAX_VISIBLE_ROWS), 0);
+        assert_eq!(visible_start(9, 10, MAX_VISIBLE_ROWS), 2);
+        assert_eq!(visible_start(5, 10, MAX_VISIBLE_ROWS), 0);
+        assert_eq!(visible_start(0, 8, MAX_VISIBLE_ROWS), 0);
 
         // At the top of a 10-row registry only the first 8 rows render, with
         // an explicit overflow indicator; the focused row is always one of
