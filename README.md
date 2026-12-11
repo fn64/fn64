@@ -107,6 +107,7 @@ One workspace, separate crates, each publishable alone:
 | `fn64-release-harness` | Release-gate, certification, private-series, and generated-runner build machinery layered over `fn64-boot-harness` |
 | `fn64-title` | Lightweight per-title manifest, accepted-ROM identity, and controller-input schedule types; `fn64-runtime` is its only workspace dependency |
 | `fn64-rom-intake` | Clean-room ROM normalization (`.z64`/`.v64`/`.n64`), bounded archive extraction (`.zip`/`.gz`), Shift-JIS + NFKC header decoding, and canonical ROM cache |
+| `fn64-app` | Platform-agnostic multi-title app core: title registry, standalone-vs-library launch policy, and the gamepad-navigable AppFlow switch state machine |
 | `fn64-ui` | Host-neutral in-game settings overlay, HUD, and typed `UiSnapshot`/`UiCommand` UI state machine (`egui` 0.36) |
 | `fn64-shell` | The executable: window, input, audio out, ROM intake, and guest emulation on a dedicated `fn64-emu` thread |
 | `fn64-render-ir` | GPU/runtime-independent render semantics: bounded command streams, resource effects, replay records, and move-only completion ownership |

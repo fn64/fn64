@@ -185,6 +185,10 @@ note = "Write-barrier heap/rdram range diagnostic control."
 class = "diagnostic"
 note = "Host heartbeat/liveness logging interval."
 
+[FN64_LIBRARY_SWITCH_CHILD]
+class = "test-only"
+note = "Child-process marker used only by library.rs's own Stage 8b switch-proof unit test: the exact OS thread census requires a dedicated process, so the test relaunches itself with this name set and never reads it outside that test."
+
 [FN64_MIRROR_RECONCILE_CENSUS]
 class = "diagnostic"
 note = "Census of live-program mirror reconciliation events."

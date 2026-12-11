@@ -30,7 +30,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 
 ## Environment variables
 
-289 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
+290 distinct `FN64_*` names read in non-test code under `crates/*/src`, one row per name. `class` and `note` come from `docs/knobs.toml`; regenerate this table with `python3 scripts/knob-registry.py --write` after editing that file.
 
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
@@ -309,6 +309,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | fn64-shell | `FN64_FXAA_SAMPLES` | `crates/fn64-shell/src/zoom_fill.rs` | 4 | runtime | test-only | Comma-separated in.ppm:out.ppm pairs for fn64-shell's ignored zoom_fill::tests::fxaa_export_samples, which presents each field 1:1 through the real FXAA pass and prints warm present timings. Unset: the test exports nothing. |
 | fn64-shell | `FN64_HUD` | `crates/fn64-shell/src/cli.rs` | 11 | unknown | user | Toggles the on-screen HUD overlay; a normal player-facing display setting. |
 | fn64-shell | `FN64_INPUT_PROBE` | `crates/fn64-shell/src/cli.rs` | 7 | unknown | diagnostic | Probes controller input delivery. |
+| fn64-shell | `FN64_LIBRARY_SWITCH_CHILD` | `crates/fn64-shell/src/library.rs` | 1 | unknown | test-only | Child-process marker used only by library.rs's own Stage 8b switch-proof unit test: the exact OS thread census requires a dedicated process, so the test relaunches itself with this name set and never reads it outside that test. |
 | fn64-shell | `FN64_NO_AUDIO` | `crates/fn64-shell/src/cli.rs` | 8 | unknown | user | Disables audio output; a normal player-facing runtime setting. |
 | fn64-shell | `FN64_OVERSCAN` | `crates/fn64-shell/src/cli.rs` | 4 | unknown | user | Controls display overscan/safe-area cropping; a normal player-facing display setting. |
 | fn64-shell | `FN64_PRESENTATION_TRACE` | `crates/fn64-shell/src/audio_underrun_seq.rs` | 3 | unknown | diagnostic | Enables presentation-timing trace output. |

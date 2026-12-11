@@ -20,6 +20,7 @@ fn64-boot-harness shared generated-section bridge/registration and ABI-sized rdr
 fn64-release-harness release-gate, certification, private-series, and generated-runner build machinery over fn64-boot-harness
 fn64-title     per-title manifests, ROM identities, and controller-input schedules
 fn64-rom-intake ROM normalization, bounded archive extraction, header decoding, and canonical cache
+fn64-app     platform-agnostic multi-title app core: title registry, launch policy, AppFlow switch state machine
 fn64-ui        host-neutral settings overlay, HUD, and typed UiSnapshot/UiCommand state machine
 fn64-shell     window, input, audio out, ROM intake, and dedicated guest emulation
 fn64-render-ir GPU/runtime-independent render semantics, bounded replay records, and move-only effect ownership
@@ -50,7 +51,7 @@ The workspace's normal dependency graph is one-way. Edges come from
 dependencies.
 
 ```
-fn64-shell ──> fn64-abi, fn64-audio, fn64-boot-harness, fn64-render,
+fn64-shell ──> fn64-abi, fn64-app, fn64-audio, fn64-boot-harness, fn64-render,
                fn64-render-reference, fn64-render-rt64, fn64-render-wgpu,
                fn64-rom-intake, fn64-runtime, fn64-timing-trace, fn64-ui
 fn64-boot-harness ──> fn64-abi, fn64-audio, fn64-cpu-runtime*, fn64-runtime, fn64-title
@@ -325,9 +326,10 @@ Measurements live in the
   live-program handles (`CanonicalLiveBlockProgramV1`, `BlockProgram`,
   `BootContext`) on skipped frames until a follow-up shifts those frames to
   borrow from TLS per step; (2) `fn64_cpu_runtime::rom_image::NORMALIZED_ROM_IMAGE`
-  remains a process-wide `OnceLock<Vec<u8>>` (switching between distinct `.z64`
-  ROMs under `--features recomp-rs` shard recovery is left to Stage 8b's
-  multi-title `TitlePlugin` registry); (3) process-wide `atexit` diagnostic
+  remains a process-wide `OnceLock<Vec<u8>>` (Stage 8b landed the multi-title
+  `TitlePlugin` registry and the in-process library switching over it, but
+  switching between distinct `.z64` ROMs under `--features recomp-rs` shard
+  recovery stays open); (3) process-wide `atexit` diagnostic
   counters (`render_join_census`, `dpc_copy_census`, `session_phase_census`,
   `mprotect_census`), `write_barrier::STATE.poisoned` (latched fail-closed if
   an unaccounted fault ever poisoned the process-wide signal handler), and
@@ -336,6 +338,29 @@ Measurements live in the
   `fn64-abi`/`fn64-runtime` (such as macOS Metal/GCD workqueues once a GPU
   device is created or `fn64-render-wgpu`'s lazy `band_pool`) stay
   process-scoped.
+
+**Multi-title library orchestration (Stage 8b).** `fn64-app`
+(`crates/fn64-app`) is the platform-agnostic app core: a `TitleRegistry` of
+launchable titles (generic over the host's launch handle, so the display rows
+and the launchable set cannot drift), the `LaunchPlan` policy (a content-free
+build registers zero titles and reports its intake contract; a standalone
+single-title build launches directly; an N-title build opens the Library UI
+first), and the `AppFlow` state machine whose transitions (`Boot`,
+`TeardownAndShowLibrary`, `ShowLibrary`, `Exit`) hosts translate into their
+session lifecycle. `fn64-ui` renders the gamepad-navigable library (`Library`
+view: stick/D-pad focus with wraparound, East launches, B quits) over the same
+one-way snapshot/command boundary as the settings overlay; `fn64-shell` maps
+its compiled-in `TitleManifest` onto the registry
+(`crates/fn64-shell/src/library.rs`) and traps loudly on a `LaunchPlan::Library`
+registry until the desktop library window lands with the `fn64-pack`
+multi-title lane (Stage 8c). The in-process Title A -> Library -> Title B
+switch is proven by a shell test that drives the real `fn64-ui` view, the real
+`fn64-app` flow, and the real `fn64-emu` session machinery (including the
+`fn64_abi::teardown_and_reset_session` terminal teardown) with gamepad-only
+navigation, measuring the OS thread census back to baseline on macOS/Linux;
+the guest-level zero-leak teardown itself remains the `fn64-abi`
+`session_teardown` suite's proof. Current nonclaim: the library window for
+N-title desktop builds is not wired yet (Stage 8c).
 
 ### Render integration design
 

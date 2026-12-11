@@ -67,6 +67,10 @@ fn64-timing-trace = { path = "../../fn64-timing-trace" }
 fn64-abi = { path = "../../fn64-abi", features = ["recomp-rs"] }
 fn64-boot-harness = { path = "../../fn64-boot-harness", default-features = false, features = ["recomp-rs"] }
 fn64-rom-intake = { path = "../../fn64-rom-intake" }
+# Mirrors the workspace manifest's platform-agnostic multi-title app core
+# (Stage 8b); the rs lane compiles the SAME src/main.rs, so the mirror rule in
+# scripts/lint-rs-lane-manifest.py requires this entry here too.
+fn64-app = { path = "../../fn64-app" }
 fn64-ui = { path = "../../fn64-ui" }
 fn64-cpu-runtime = { path = "../../fn64-cpu-runtime" }
 fn64-render = { path = "../../fn64-render" }

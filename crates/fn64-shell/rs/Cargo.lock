@@ -867,6 +867,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fn64-app"
+version = "0.0.0"
+
+[[package]]
 name = "fn64-audio"
 version = "0.0.0"
 dependencies = [
@@ -1037,6 +1041,7 @@ dependencies = [
  "dirs",
  "egui",
  "fn64-abi",
+ "fn64-app",
  "fn64-audio",
  "fn64-boot-harness",
  "fn64-cpu-runtime",

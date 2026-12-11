@@ -135,6 +135,11 @@ mod input_map;
 /// the hotkey hint. Pure string construction, pinned by unit tests.
 #[allow(dead_code)]
 mod intake;
+/// Stage 8b multi-title library orchestration: the compiled-in `TitlePlugin`
+/// registry, the standalone-vs-library launch policy, and the in-process
+/// Title A -> Library -> Title B switch proof.
+#[cfg_attr(not(fn64_game_linked), allow(dead_code))]
+mod library;
 #[cfg_attr(not(fn64_game_linked), allow(dead_code))]
 mod netplay;
 #[allow(dead_code)]
@@ -3937,6 +3942,21 @@ mod game {
             input_probe(&mut shell, key, profile_paths.config_dir());
             prepare_clean_exit(&mut shell, "input-probe", &mut abi);
             return;
+        }
+
+        // Stage 8b launch policy: a multi-title registry opens the 100%
+        // gamepad-navigable Library UI before any session boots. The desktop
+        // library window and per-title ROM intake land with the fn64-pack
+        // multi-title lane (Stage 8c); trap loudly rather than silently
+        // launching one title from an N-title build.
+        if crate::library::launch_plan() == fn64_app::LaunchPlan::Library {
+            eprintln!(
+                "[fn64-shell] this build registers {} titles: the Multi-Title Library \
+                 window is not wired into the desktop shell yet (fn64-pack multi-title \
+                 lane, Stage 8c)",
+                crate::library::linked_title_registry().len()
+            );
+            std::process::exit(2);
         }
 
         let mut effective_knobs = knobs.clone();

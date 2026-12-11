@@ -1,0 +1,9 @@
+[package]
+name = "fn64-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform-agnostic multi-title app core: title registry, standalone-vs-library launch policy, and the gamepad-navigable app-flow state machine."
+
+[dependencies]

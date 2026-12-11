@@ -3,12 +3,15 @@
 //!
 //! ## Architecture: one-way `UiSnapshot` -> `Vec<UiCommand>`
 //!
-//! `fn64-ui` owns presentation state for the settings overlay and HUD, but
-//! never touches disk, process-global state, `fn64-abi`, `fn64-runtime`, or
-//! controller/window backends directly. Every frame, the host builds an
-//! immutable [`UiSnapshot`] and calls [`Overlay::run_frame`]; the UI renders
-//! widgets and returns a [`UiFrame`] carrying typed [`UiCommand`]s for the
-//! host to validate, apply, and persist.
+//! `fn64-ui` owns presentation state for the settings overlay, HUD, and
+//! Multi-Title Library, but never touches disk, process-global state,
+//! `fn64-abi`, `fn64-runtime`, or controller/window backends directly. Every
+//! frame, the host builds an immutable [`UiSnapshot`] and calls
+//! [`Overlay::run_frame`]; the UI renders widgets and returns a [`UiFrame`]
+//! carrying typed [`UiCommand`]s for the host to validate, apply, and persist.
+//! The Multi-Title Library ([`library`]) follows the same one-way boundary
+//! with its own [`library::LibrarySnapshot`] / [`library::LibraryCommand`]
+//! pair, consumed by hosts that resolve a multi-title `fn64-app` registry.
 //!
 //! ## Why no `egui-winit`
 //!
@@ -18,6 +21,7 @@
 //! keeping `fn64-ui` usable on non-winit hosts (`default-features = false`).
 
 pub mod input_visualizer;
+pub mod library;
 pub mod model;
 pub mod overlay;
 pub mod rom_linker;
@@ -34,6 +38,7 @@ pub use model::{
     NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand,
     UiSnapshot, UpscaleStyle, VideoSnapshot,
 };
+pub use library::{Library, LibraryCommand, LibraryEntry, LibraryFrame, LibrarySnapshot};
 pub use overlay::{Overlay, UiFrame};
 pub use rom_linker::{RomLinker, RomLinkerCommand, RomLinkerFrame, RomLinkerSnapshot};
 pub use scene_hooks::{

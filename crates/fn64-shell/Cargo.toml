@@ -30,6 +30,9 @@ fn64-timing-trace = { path = "../fn64-timing-trace" }
 fn64-abi = { path = "../fn64-abi" }
 fn64-boot-harness = { path = "../fn64-boot-harness" }
 fn64-rom-intake = { path = "../fn64-rom-intake" }
+# Platform-agnostic multi-title app core: title registry, standalone-vs-library
+# launch policy, and the AppFlow switch state machine (Stage 8b).
+fn64-app = { path = "../fn64-app" }
 fn64-ui = { path = "../fn64-ui" }
 fn64-render = { path = "../fn64-render" }
 fn64-render-reference = { path = "../fn64-render-reference" }
