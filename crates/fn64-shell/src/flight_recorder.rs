@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Offline frame-perfect MP4/WebM video exporter driven from flight bundles.
+pub mod video;
+
 pub const FLIGHT_RECORDER_SCHEMA_V1: &str = "fn64.flight-recorder.v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -431,6 +431,20 @@ the settings overlay without a keyboard or mouse.
 recompilation, which is how the UI stack stays verifiable in a checkout with
 no game content.
 
+To export an `fn64.flight-recorder.v1` replay bundle to `.mp4` or `.webm`
+without opening a window, pass `--replay-flight <bundle.json>` together with
+`--export-video <out.mp4|out.webm>` (plus `--rom <path>`, and
+`--boot-context <path>` on the rs lane). The exporter steps the session on the
+guest clock using an isolated in-memory save copy, writes every committed VI
+field and guest audio buffer to `ffmpeg` (requiring `libx264`/`aac` for MP4 or
+`libvpx-vp9`/`libopus` for WebM; override the binary with `--ffmpeg-bin`), and
+checks any recorded state digests. Use `--export-video-max-fields <N>` to cap
+long runs; missing tools, digest mismatches, or unsupported containers stop the
+export with a non-zero exit status. Live `--record-flight` capture is not wired
+into the interactive shell yet, so bundles must start at boot and automated
+verification currently covers synthetic guests rather than a recorded retail
+run.
+
 ## Status
 
 Pre-alpha, but not speculative and no longer design-only: fn64 boots OoT with

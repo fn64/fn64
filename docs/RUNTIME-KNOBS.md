@@ -11,6 +11,9 @@ These options resolve from the CLI, then `fn64.toml`, then defaults. They have n
 | `--debug-ui` | `[debug]` | `ui` |
 | `--record-flight` | `[debug]` | `record-flight` |
 | `--replay-flight` | `[debug]` | `replay-flight` |
+| `--export-video` | `[debug]` | `export-video` |
+| `--export-video-max-fields` | `[debug]` | `export-video-max-fields` |
+| `--ffmpeg-bin` | `[debug]` | `ffmpeg-bin` |
 | `--relay-url` | `[netplay]` | `relay-url` |
 | `--netplay-role` | `[netplay]` | `role` |
 | `--netplay-bind` | `[netplay]` | `bind` |

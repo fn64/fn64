@@ -71,6 +71,9 @@ pub enum LaunchConflict {
     CaptureWithInputProbe,
     NetplayWith(&'static str),
     RecordAndReplayFlight,
+    ExportVideoWithoutReplayFlight,
+    ExportVideoOptionWithoutExportVideo(&'static str),
+    ExportVideoWith(&'static str),
 }
 
 impl std::fmt::Display for LaunchConflict {
@@ -86,6 +89,18 @@ impl std::fmt::Display for LaunchConflict {
                     f,
                     "--record-flight and --replay-flight cannot both be active in the same session"
                 );
+            }
+            Self::ExportVideoWithoutReplayFlight => {
+                return write!(
+                    f,
+                    "--export-video requires --replay-flight <BUNDLE> to drive offline replay"
+                );
+            }
+            Self::ExportVideoOptionWithoutExportVideo(opt) => {
+                return write!(f, "{opt} requires --export-video <PATH>");
+            }
+            Self::ExportVideoWith(other) => {
+                return write!(f, "--export-video cannot be combined with {other}");
             }
         };
         write!(
@@ -373,10 +388,24 @@ pub struct Cli {
     #[arg(long, value_name = "PATH", conflicts_with = "replay_flight")]
     pub record_flight: Option<PathBuf>,
 
-    /// Reserved: replay an `fn64.flight-recorder.v1` bundle from PATH (live shell
-    /// replay wiring is pending; exits loudly on launch).
+    /// Replay an `fn64.flight-recorder.v1` bundle from PATH. Combined with
+    /// `--export-video <OUT.{mp4,webm}>`, runs offline frame-perfect video export;
+    /// interactive live-shell replay remains pending and exits loudly on launch.
     #[arg(long, value_name = "PATH", conflicts_with = "record_flight")]
     pub replay_flight: Option<PathBuf>,
+
+    /// Render a frame-perfect offline MP4 or WebM video directly from the
+    /// `--replay-flight` bundle (container inferred strictly from `.mp4`/`.webm`).
+    #[arg(long, value_name = "PATH", conflicts_with = "record_flight")]
+    pub export_video: Option<PathBuf>,
+
+    /// Optional cap on total committed VI fields exported by `--export-video`.
+    #[arg(long, value_name = "N", requires = "export_video")]
+    pub export_video_max_fields: Option<u64>,
+
+    /// Path to the `ffmpeg` executable used by `--export-video` (default: `ffmpeg`).
+    #[arg(long, value_name = "PATH", requires = "export_video")]
+    pub ffmpeg_bin: Option<PathBuf>,
 
     /// WebSocket relay URL for lockstep netplay rooms (e.g. `ws://127.0.0.1:8787`
     /// or `wss://relay.example.com`). Overrides `[netplay] relay-url` in `fn64.toml`.
@@ -603,6 +632,12 @@ pub struct FileDebug {
     pub record_flight: Option<PathBuf>,
     #[serde(default)]
     pub replay_flight: Option<PathBuf>,
+    #[serde(default)]
+    pub export_video: Option<PathBuf>,
+    #[serde(default)]
+    pub export_video_max_fields: Option<u64>,
+    #[serde(default)]
+    pub ffmpeg_bin: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -625,6 +660,9 @@ pub struct DebugKnobs {
     pub hd_textures: bool,
     pub record_flight: Option<PathBuf>,
     pub replay_flight: Option<PathBuf>,
+    pub export_video: Option<PathBuf>,
+    pub export_video_max_fields: Option<u64>,
+    pub ffmpeg_bin: Option<PathBuf>,
 }
 
 impl Default for DebugKnobs {
@@ -635,6 +673,9 @@ impl Default for DebugKnobs {
             hd_textures: true,
             record_flight: None,
             replay_flight: None,
+            export_video: None,
+            export_video_max_fields: None,
+            ffmpeg_bin: None,
         }
     }
 }
@@ -1503,6 +1544,11 @@ impl Knobs {
                     .unwrap_or(default.debug.hd_textures),
                 record_flight: cli.record_flight.or(file.debug.record_flight),
                 replay_flight: cli.replay_flight.or(file.debug.replay_flight),
+                export_video: cli.export_video.or(file.debug.export_video),
+                export_video_max_fields: cli
+                    .export_video_max_fields
+                    .or(file.debug.export_video_max_fields),
+                ffmpeg_bin: cli.ffmpeg_bin.or(file.debug.ffmpeg_bin),
             },
             netplay_relay_url: cli
                 .relay_url
@@ -1718,6 +1764,7 @@ impl Knobs {
                 (self.debug.ui, "--debug-ui"),
                 (self.debug.record_flight.is_some(), "--record-flight"),
                 (self.debug.replay_flight.is_some(), "--replay-flight"),
+                (self.debug.export_video.is_some(), "--export-video"),
                 (self.demo, "--demo"),
                 (self.settings, "--settings"),
                 (self.diagnostics.input_probe.is_some(), "--input-probe"),
@@ -1734,6 +1781,39 @@ impl Knobs {
         }
         if self.debug.record_flight.is_some() && self.debug.replay_flight.is_some() {
             return Err(LaunchConflict::RecordAndReplayFlight);
+        }
+        if self.debug.export_video.is_none() {
+            if self.debug.export_video_max_fields.is_some() {
+                return Err(LaunchConflict::ExportVideoOptionWithoutExportVideo(
+                    "--export-video-max-fields",
+                ));
+            }
+            if self.debug.ffmpeg_bin.is_some() {
+                return Err(LaunchConflict::ExportVideoOptionWithoutExportVideo(
+                    "--ffmpeg-bin",
+                ));
+            }
+        }
+        if self.debug.export_video.is_some() {
+            if self.debug.replay_flight.is_none() {
+                return Err(LaunchConflict::ExportVideoWithoutReplayFlight);
+            }
+            for (enabled, flag) in [
+                (self.debug.record_flight.is_some(), "--record-flight"),
+                (self.controller_replay.is_some(), "--controller-replay"),
+                (self.demo, "--demo"),
+                (self.settings, "--settings"),
+                (self.diagnostics.input_probe.is_some(), "--input-probe"),
+                (
+                    self.diagnostics.wm2000_capture_dir.is_some(),
+                    "--wm2000-capture-dir",
+                ),
+                (self.export_app_identity.is_some(), "--export-app-identity"),
+            ] {
+                if enabled {
+                    return Err(LaunchConflict::ExportVideoWith(flag));
+                }
+            }
         }
         if self.diagnostics.wm2000_capture_dir.is_none() {
             return Ok(());
@@ -1877,6 +1957,15 @@ impl Knobs {
         }
         out.push_str(&path_line("record-flight", &self.debug.record_flight));
         out.push_str(&path_line("replay-flight", &self.debug.replay_flight));
+        if self.debug.export_video.is_some() {
+            out.push_str(&path_line("export-video", &self.debug.export_video));
+        }
+        if let Some(max_fields) = self.debug.export_video_max_fields {
+            out.push_str(&format!("export-video-max-fields = {max_fields}\n"));
+        }
+        if self.debug.ffmpeg_bin.is_some() {
+            out.push_str(&path_line("ffmpeg-bin", &self.debug.ffmpeg_bin));
+        }
 
         out.push_str("\n[netplay]\n");
         let relay_url = toml::Value::String(self.netplay_relay_url.clone());
@@ -3459,6 +3548,93 @@ mod tests {
         assert_eq!(
             conflict.check_launch_mode(),
             Err(LaunchConflict::RecordAndReplayFlight)
+        );
+
+        // --export-video requires --replay-flight and resolves cleanly alongside
+        // --export-video-max-fields and --ffmpeg-bin from CLI or fn64.toml.
+        let export_without_replay = Knobs::resolve(
+            Cli::parse_from(["fn64", "--export-video", "/tmp/out.mp4"]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            export_without_replay.check_launch_mode(),
+            Err(LaunchConflict::ExportVideoWithoutReplayFlight)
+        );
+
+        let export_ok = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--replay-flight",
+                "/tmp/in.json",
+                "--export-video",
+                "/tmp/out.webm",
+                "--export-video-max-fields",
+                "120",
+                "--ffmpeg-bin",
+                "/opt/homebrew/bin/ffmpeg",
+            ]),
+            None,
+            |_| None,
+        );
+        assert_eq!(export_ok.check_launch_mode(), Ok(()));
+        assert_eq!(
+            export_ok.debug.export_video,
+            Some(PathBuf::from("/tmp/out.webm"))
+        );
+        assert_eq!(export_ok.debug.export_video_max_fields, Some(120));
+        assert_eq!(
+            export_ok.debug.ffmpeg_bin,
+            Some(PathBuf::from("/opt/homebrew/bin/ffmpeg"))
+        );
+        let export_toml = export_ok.to_toml();
+        assert!(export_toml.contains("export-video = \"/tmp/out.webm\""));
+        assert!(export_toml.contains("export-video-max-fields = 120"));
+        assert!(export_toml.contains("ffmpeg-bin = \"/opt/homebrew/bin/ffmpeg\""));
+
+        let export_with_demo = Knobs::resolve(
+            Cli::parse_from([
+                "fn64",
+                "--replay-flight",
+                "/tmp/in.json",
+                "--export-video",
+                "/tmp/out.mp4",
+                "--demo",
+            ]),
+            None,
+            |_| None,
+        );
+        assert_eq!(
+            export_with_demo.check_launch_mode(),
+            Err(LaunchConflict::ExportVideoWith("--demo"))
+        );
+
+        let orphan_max_fields: FileConfig =
+            toml::from_str("[debug]\nexport-video-max-fields = 60\n").unwrap();
+        let orphan_knobs = Knobs::resolve(
+            Cli::parse_from(["fn64"]),
+            Some(orphan_max_fields),
+            |_| None,
+        );
+        assert_eq!(
+            orphan_knobs.check_launch_mode(),
+            Err(LaunchConflict::ExportVideoOptionWithoutExportVideo(
+                "--export-video-max-fields"
+            ))
+        );
+
+        let orphan_ffmpeg: FileConfig =
+            toml::from_str("[debug]\nffmpeg-bin = \"/usr/bin/ffmpeg\"\n").unwrap();
+        let orphan_ffmpeg_knobs = Knobs::resolve(
+            Cli::parse_from(["fn64"]),
+            Some(orphan_ffmpeg),
+            |_| None,
+        );
+        assert_eq!(
+            orphan_ffmpeg_knobs.check_launch_mode(),
+            Err(LaunchConflict::ExportVideoOptionWithoutExportVideo(
+                "--ffmpeg-bin"
+            ))
         );
     }
 

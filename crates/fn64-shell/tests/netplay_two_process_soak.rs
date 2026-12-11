@@ -584,6 +584,19 @@ fn flight_cli_flags_fail_loudly_until_live_shell_pump_is_wired() {
         &["--replay-flight", "flight.json"],
         "--replay-flight is not yet wired",
     );
+    assert_cli_rejected(
+        &["--export-video", "out.mp4"],
+        "--export-video requires --replay-flight",
+    );
+    assert_cli_rejected(
+        &["--replay-flight", "flight.json", "--export-video", "out.avi"],
+        "unsupported video container",
+    );
+    #[cfg(not(fn64_game_linked))]
+    assert_cli_rejected(
+        &["--replay-flight", "flight.json", "--export-video", "out.mp4"],
+        "--export-video requires a linked game",
+    );
 }
 
 #[test]

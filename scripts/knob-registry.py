@@ -208,7 +208,14 @@ def load_knobs_toml() -> dict[str, dict[str, str]]:
 
 def render_doc(occurrences: dict[str, Occurrence], knobs: dict[str, dict[str, str]]) -> str:
     rows = sorted(occurrences.items(), key=lambda kv: (kv[1].crate, kv[0]))
-    debug_flags = (("debug-ui", "ui"), ("record-flight", "record-flight"), ("replay-flight", "replay-flight"))
+    debug_flags = (
+        ("debug-ui", "ui"),
+        ("record-flight", "record-flight"),
+        ("replay-flight", "replay-flight"),
+        ("export-video", "export-video"),
+        ("export-video-max-fields", "export-video-max-fields"),
+        ("ffmpeg-bin", "ffmpeg-bin"),
+    )
     netplay_keys = (
         "role", "bind", "peer", "session", "delay", "capacity", "host-ports",
         "guest-ports", "retry-ms", "handshake-timeout-ms",

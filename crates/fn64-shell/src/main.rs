@@ -228,11 +228,18 @@ fn launch_knobs() -> Option<cli::Knobs> {
         );
         std::process::exit(2);
     }
-    if knobs.debug.replay_flight.is_some() {
+    if knobs.debug.replay_flight.is_some() && knobs.debug.export_video.is_none() {
         eprintln!(
-            "[fn64-shell] --replay-flight is not yet wired to drive the interactive shell emulation pump"
+            "[fn64-shell] --replay-flight is not yet wired to drive the interactive shell \
+             emulation pump (combine with --export-video <PATH.{{mp4,webm}}> for offline video export)"
         );
         std::process::exit(2);
+    }
+    if let Some(output) = knobs.debug.export_video.as_deref() {
+        if let Err(err) = crate::flight_recorder::video::VideoContainer::from_output_path(output) {
+            eprintln!("[fn64-shell] {err}");
+            std::process::exit(2);
+        }
     }
     Some(knobs)
 }
@@ -266,6 +273,13 @@ fn main() {
     if knobs.netplay.is_some() {
         eprintln!(
             "[fn64-shell] --netplay-* requires a linked game; {}",
+            intake::contract_notice()
+        );
+        std::process::exit(2);
+    }
+    if knobs.debug.export_video.is_some() {
+        eprintln!(
+            "[fn64-shell] --export-video requires a linked game; {}",
             intake::contract_notice()
         );
         std::process::exit(2);
@@ -842,6 +856,65 @@ mod game {
             port_mask: ControllerPortMask,
             rumble_latch: RumbleLatch,
         ) -> (BootedShell, AbiTeardown) {
+            let (shell, abi, _) = Self::boot_inner(
+                knobs,
+                capture,
+                pad_latch,
+                port_mask,
+                rumble_latch,
+                None,
+            )
+            .expect("interactive Shell::boot cannot return an offline-video error");
+            (shell, abi)
+        }
+
+        fn boot_with_offline_flight(
+            knobs: &crate::cli::Knobs,
+            bundle: &crate::flight_recorder::FlightRecorderBundle,
+            audio_backend: crate::flight_recorder::video::OfflineAudioCaptureBackend,
+        ) -> Result<
+            (
+                BootedShell,
+                AbiTeardown,
+                fn64_abi::AuthoritativeControllerInput,
+                crate::flight_recorder::video::FlightReplayInputHandle,
+            ),
+            crate::flight_recorder::video::OfflineVideoError,
+        > {
+            let (shell, abi, replay) = Self::boot_inner(
+                knobs,
+                true,
+                PadLatch::default(),
+                ControllerPortMask::default(),
+                RumbleLatch::default(),
+                Some((bundle, audio_backend)),
+            )?;
+            let (gate, handle) =
+                replay.expect("offline flight boot must install replay input source");
+            Ok((shell, abi, gate, handle))
+        }
+
+        fn boot_inner(
+            knobs: &crate::cli::Knobs,
+            capture: bool,
+            pad_latch: PadLatch,
+            port_mask: ControllerPortMask,
+            rumble_latch: RumbleLatch,
+            mut offline_flight: Option<(
+                &crate::flight_recorder::FlightRecorderBundle,
+                crate::flight_recorder::video::OfflineAudioCaptureBackend,
+            )>,
+        ) -> Result<
+            (
+                BootedShell,
+                AbiTeardown,
+                Option<(
+                    fn64_abi::AuthoritativeControllerInput,
+                    crate::flight_recorder::video::FlightReplayInputHandle,
+                )>,
+            ),
+            crate::flight_recorder::video::OfflineVideoError,
+        > {
             // Before the first pump: `pump_census::enabled()` is consulted
             // from paths with no `Knobs` in scope, so its settings are
             // installed once here rather than threaded through the loop.
@@ -1010,29 +1083,33 @@ mod game {
 
             // Save-backing store sized and typed from the compiled TitleManifest
             // (SHA-keyed under `<profile_dir>/saves/<sha256>.sav` with one-time
-            // 32 KiB SRAM migration from `<stem>.sav`).
-            match save_chip.save_type() {
-                None => {
-                    crate::title::install_save_for_chip(save_chip, None);
-                }
-                Some(save_type) if capture => {
-                    crate::title::install_save_for_chip(
-                        save_chip,
-                        Some(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
-                            save_type,
-                        ))),
-                    );
-                }
-                Some(_) => {
-                    crate::title::install_save_for_chip(
-                        save_chip,
-                        Some(save_storage_for_rom(
-                            profile_paths.saves_dir(),
-                            identity.id(),
-                            &rom_path,
+            // 32 KiB SRAM migration from `<stem>.sav`). For offline flight
+            // export, save installation happens right after manifest validation
+            // below so a `SaveTypeMismatch` surfaces before `BootSaveLengthMismatch`.
+            if offline_flight.is_none() {
+                match save_chip.save_type() {
+                    None => {
+                        crate::title::install_save_for_chip(save_chip, None);
+                    }
+                    Some(save_type) if capture => {
+                        crate::title::install_save_for_chip(
                             save_chip,
-                        )),
-                    );
+                            Some(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+                                save_type,
+                            ))),
+                        );
+                    }
+                    Some(_) => {
+                        crate::title::install_save_for_chip(
+                            save_chip,
+                            Some(save_storage_for_rom(
+                                profile_paths.saves_dir(),
+                                identity.id(),
+                                &rom_path,
+                                save_chip,
+                            )),
+                        );
+                    }
                 }
             }
 
@@ -1089,7 +1166,7 @@ mod game {
             fn64_abi::configure_tv_type(tv_type);
 
             #[cfg(fn64_cpu_runtime)]
-            let boot_context = {
+            let (boot_context, boot_context_sha256_hex) = {
                 let path = knobs.boot_context.clone().unwrap_or_else(|| {
                     panic!(
                         "fn64-shell: the rs lane needs an identity-checked IPL3 boot context. \
@@ -1130,6 +1207,10 @@ mod game {
                             )
                         });
                 }
+                let bc_sha_hex = {
+                    use sha2::Digest as _;
+                    crate::flight_recorder::encode_hex(&sha2::Sha256::digest(&bc_bytes))
+                };
                 if knobs.netplay.is_some() {
                     use sha2::Digest as _;
                     netplay_boot_policy.extend(sha2::Sha256::digest(&bc_bytes));
@@ -1138,8 +1219,26 @@ mod game {
                     "[fn64-shell] restored identity-checked IPL3 CPU context from {}",
                     path.display()
                 );
-                context
+                (context, Some(bc_sha_hex))
             };
+            #[cfg(not(fn64_cpu_runtime))]
+            let boot_context_sha256_hex: Option<String> = None;
+
+            if let Some((bundle, _)) = offline_flight.as_ref() {
+                crate::flight_recorder::video::validate_bundle_against_linked_title(
+                    &bundle.manifest,
+                    identity.id(),
+                    tv_type,
+                    save_chip.save_type(),
+                    boot_context_sha256_hex.as_deref(),
+                )?;
+                let snapshot = bundle.boot_save_snapshot()?;
+                let storage = crate::flight_recorder::video::build_offline_save_storage(
+                    save_chip.save_type(),
+                    snapshot.as_deref(),
+                )?;
+                crate::title::install_save_for_chip(save_chip, storage);
+            }
 
             let rdram_ptr = rdram.as_mut_ptr();
 
@@ -1346,13 +1445,30 @@ mod game {
                 isolated_config_dir,
                 knobs.session_audio_overrides(profile_paths.config_dir()),
             );
-            let audio_controls = wire_audio(
-                knobs.audio.enabled,
-                rdram.len(),
-                presentation_trace.is_enabled(),
-                audio_underrun_seq.is_enabled(),
-                &audio,
-            );
+            let offline_bundle_for_input = offline_flight.as_ref().map(|(bundle, _)| *bundle);
+            let audio_controls = if let Some((_, mut offline_audio)) = offline_flight.take() {
+                use fn64_audio::AudioBackend as _;
+                offline_audio
+                    .create(&fn64_audio::AudioConfig::new(
+                        crate::flight_recorder::video::DEFAULT_OUTPUT_AUDIO_SAMPLE_RATE_HZ,
+                        2,
+                    ))
+                    .map_err(|err| {
+                        crate::flight_recorder::video::OfflineVideoError::AudioBackendError(
+                            err.to_string(),
+                        )
+                    })?;
+                fn64_abi::set_audio_backend(Box::new(offline_audio), rdram.len());
+                None
+            } else {
+                wire_audio(
+                    knobs.audio.enabled,
+                    rdram.len(),
+                    presentation_trace.is_enabled(),
+                    audio_underrun_seq.is_enabled(),
+                    &audio,
+                )
+            };
             let audio_pack_hook = title_settings.audio_pack_hook();
             let audio_pack_driver = audio_controls.as_ref().and_then(|controls| {
                 let mut pack_cfg = fn64_audio::AudioPackConfig::for_rom(
@@ -1421,6 +1537,20 @@ mod game {
                 (false, _) => (None, None),
             };
 
+            let offline_replay = offline_bundle_for_input
+                .map(|bundle| {
+                    let ports = bundle.port_set()?;
+                    for port in fn64_runtime::ControllerPort::ALL {
+                        let state = if ports.contains(port) {
+                            fn64_runtime::PortState::StandardControllerNoPak
+                        } else {
+                            fn64_runtime::PortState::Absent
+                        };
+                        fn64_abi::set_controller_port_state(port.index(), state);
+                    }
+                    crate::flight_recorder::video::install_flight_replay_input(bundle)
+                })
+                .transpose()?;
             let controller_replay = knobs.controller_replay.as_deref().map(|path| {
                 crate::controller_replay::install(path).unwrap_or_else(|error| {
                     eprintln!(
@@ -1545,7 +1675,10 @@ mod game {
                 })
             });
 
-            let applied_port_mask = if controller_replay.is_none() && netplay.is_none() {
+            let applied_port_mask = if controller_replay.is_none()
+                && netplay.is_none()
+                && offline_replay.is_none()
+            {
                 sync_pif_ports(
                     0,
                     port_mask.load_mask(),
@@ -1569,9 +1702,17 @@ mod game {
                 let manifest = crate::flight_recorder::FlightManifest {
                     title_id: identity.display_title().to_owned(),
                     normalized_rom_sha256: identity.id().to_owned(),
-                    boot_context_sha256: None,
-                    save_type: "cartridge".to_owned(),
-                    tv_type: "ntsc".to_owned(),
+                    boot_context_sha256: boot_context_sha256_hex.clone(),
+                    save_type: crate::flight_recorder::video::canonical_save_type_name(
+                        save_chip.save_type(),
+                    )
+                    .to_owned(),
+                    tv_type: match tv_type {
+                        fn64_boot_harness::TvType::Pal => "pal",
+                        fn64_boot_harness::TvType::Ntsc => "ntsc",
+                        fn64_boot_harness::TvType::Mpal => "mpal",
+                    }
+                    .to_owned(),
                 };
                 let policies = crate::flight_recorder::FlightPolicyIds {
                     rdp_retirement_policy: "raw-dpc-deterministic-v1".to_owned(),
@@ -1693,7 +1834,7 @@ mod game {
             let abi = AbiTeardown::arm(LiveAbiTeardown {
                 controller_pak_file,
             });
-            (shell, abi)
+            Ok((shell, abi, offline_replay))
         }
 
         fn pump_one_frame(&mut self) -> RetraceOutcome {
@@ -3594,9 +3735,113 @@ mod game {
         }
     }
 
+    fn run_offline_video_export(
+        knobs: &crate::cli::Knobs,
+        bundle_path: &std::path::Path,
+        output_path: &std::path::Path,
+    ) -> Result<
+        crate::flight_recorder::video::OfflineVideoReceipt,
+        crate::flight_recorder::video::OfflineVideoError,
+    > {
+        let bundle = crate::flight_recorder::FlightRecorderBundle::read_json(bundle_path)?;
+        let tv_type =
+            crate::flight_recorder::video::parse_manifest_tv_type(&bundle.manifest.tv_type)?;
+        let mut config = crate::flight_recorder::video::OfflineVideoConfig::from_output_path(
+            output_path.to_path_buf(),
+            tv_type,
+        )?;
+        config.stop_policy.max_total_fields = knobs.debug.export_video_max_fields;
+        if let Some(bin) = knobs.debug.ffmpeg_bin.as_ref() {
+            config.ffmpeg_bin = bin.clone();
+        }
+        let (audio_backend, audio_handle) =
+            crate::flight_recorder::video::OfflineAudioCaptureBackend::new(tv_type);
+        let (mut shell, mut abi, input_gate, input_handle) =
+            Shell::boot_with_offline_flight(knobs, &bundle, audio_backend)?;
+        config.overscan = shell.video.overscan;
+        let timeline_result = {
+            let shell_ref: &mut Shell = &mut shell;
+            let rdram = &shell_ref.rdram;
+            let title_settings_slot = &mut shell_ref.title_settings;
+            let video = &mut shell_ref.video;
+            crate::flight_recorder::video::drive_offline_flight_replay(
+                &bundle,
+                rdram,
+                &input_handle,
+                &audio_handle,
+                &config,
+                |change| {
+                    let title_settings = title_settings_slot.as_mut().ok_or_else(|| {
+                        crate::flight_recorder::video::OfflineVideoError::InvalidSimulationChange {
+                            key: change.setting_key.clone(),
+                            value: change.value_repr.clone(),
+                            reason: "no title settings registered for linked build".to_owned(),
+                        }
+                    })?;
+                    let kind = title_settings
+                        .entries()
+                        .into_iter()
+                        .find(|entry| entry.decl.key == change.setting_key)
+                        .map(|entry| entry.decl.kind)
+                        .ok_or_else(|| {
+                            crate::flight_recorder::video::OfflineVideoError::InvalidSimulationChange {
+                                key: change.setting_key.clone(),
+                                value: change.value_repr.clone(),
+                                reason: "unknown title setting key".to_owned(),
+                            }
+                        })?;
+                    let val = crate::flight_recorder::video::parse_simulation_setting_value(
+                        &change.setting_key,
+                        kind,
+                        &change.value_repr,
+                    )?;
+                    title_settings.set_and_apply(&change.setting_key, val, video, false);
+                    Ok(())
+                },
+            )
+        };
+        drop(input_gate);
+        prepare_clean_exit(&mut shell, "offline-video-export", &mut abi);
+        let timeline = timeline_result?;
+        crate::flight_recorder::video::encode_timeline_with_ffmpeg(&timeline, &config)
+    }
+
     pub fn run(knobs: &crate::cli::Knobs) {
         // Headless entrypoints stay single-threaded on the calling thread and
         // never build an event loop: there is no window to keep responsive.
+        if let (Some(bundle_path), Some(output_path)) = (
+            knobs.debug.replay_flight.as_deref(),
+            knobs.debug.export_video.as_deref(),
+        ) {
+            match run_offline_video_export(knobs, bundle_path, output_path) {
+                Ok(receipt) => {
+                    println!(
+                        "[fn64-offline-video] output={} container={} frames={} size={}x{} \
+                         fps={} audio_rate={} audio_frames={} audio_dmas={} digests={} \
+                         bytes={} video_sha256={} audio_sha256={} file_sha256={}",
+                        receipt.output_path.display(),
+                        receipt.container.extension(),
+                        receipt.frame_count,
+                        receipt.width,
+                        receipt.height,
+                        receipt.fps.ffmpeg_arg(),
+                        receipt.audio_sample_rate_hz,
+                        receipt.audio_frame_count,
+                        receipt.audio_dma_segments,
+                        receipt.verified_digest_checkpoints,
+                        receipt.output_bytes,
+                        receipt.video_frames_sha256_hex,
+                        receipt.audio_pcm_sha256_hex,
+                        receipt.output_file_sha256_hex,
+                    );
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("[fn64-shell] offline video export failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
         if let Some(directory) = knobs.diagnostics.wm2000_capture_dir.clone() {
             let (mut shell, mut abi) = Shell::boot(
                 knobs,
