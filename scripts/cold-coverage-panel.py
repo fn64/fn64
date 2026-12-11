@@ -1082,6 +1082,18 @@ def validate_positive_integer(value: int, label: str, maximum: int) -> int:
     return value
 
 
+def panel_digest(entries: list[dict[str, Any]], repetitions: int, executable_sha256: str) -> str:
+    fields = ("stable_id", "normalized_rom_sha256", "receipt_sha256", "receipt")
+    deterministic = {
+        "schema": "fn64.cold-coverage-panel-deterministic.v1",
+        "schema_version": 1,
+        "repetitions": repetitions,
+        "fn64_discover_sha256": executable_sha256,
+        "entries": [{field: entry[field] for field in fields} for entry in entries],
+    }
+    return hashlib.sha256(canonical_sorted(deterministic)).hexdigest()
+
+
 def run_panel(args: argparse.Namespace) -> list[dict[str, Any]]:
     entries = parse_manifest(args.manifest)
     executable = validate_executable(args.binary)
@@ -1179,23 +1191,7 @@ def run_panel(args: argparse.Namespace) -> list[dict[str, Any]]:
     ):
         raise PanelError("fn64-discover executable changed during panel")
 
-    deterministic = {
-        "schema": "fn64.cold-coverage-panel-deterministic.v1",
-        "schema_version": 1,
-        "repetitions": repetitions,
-        "fn64_discover_sha256": executable_sha256,
-        "entries": [
-            {
-                "stable_id": retained[entry.stable_id]["stable_id"],
-                "normalized_rom_sha256": retained[entry.stable_id][
-                    "normalized_rom_sha256"
-                ],
-                "receipt_sha256": retained[entry.stable_id]["receipt_sha256"],
-                "receipt": retained[entry.stable_id]["receipt"],
-            }
-            for entry in entries
-        ],
-    }
+    rows = [retained[entry.stable_id] for entry in entries]
     memory_kind, memory_bytes = hard_memory_limit(max_rss_mib * 1024 * 1024)
     final = {
         "schema": RESULT_SCHEMA,
@@ -1203,7 +1199,7 @@ def run_panel(args: argparse.Namespace) -> list[dict[str, Any]]:
         "repetitions": repetitions,
         "entry_count": len(entries),
         "fn64_discover_sha256": executable_sha256,
-        "panel_sha256": hashlib.sha256(canonical_sorted(deterministic)).hexdigest(),
+        "panel_sha256": panel_digest(rows, repetitions, executable_sha256),
         "subprocess_limits": {
             "timeout_seconds": timeout_seconds,
             "sampled_process_group_rss_threshold_bytes": max_rss_mib * 1024 * 1024,
@@ -1217,7 +1213,7 @@ def run_panel(args: argparse.Namespace) -> list[dict[str, Any]]:
             "output_enforcement": "rlimit_fsize",
             "teardown_timeout_seconds": TEARDOWN_TIMEOUT_SECONDS,
         },
-        "entries": [retained[entry.stable_id] for entry in entries],
+        "entries": rows,
         "aggregate_wall_ms_distribution": sorted(panel_walls),
         "aggregate_peak_rss_bytes_distribution": sorted(panel_peaks),
     }

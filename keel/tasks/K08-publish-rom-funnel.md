@@ -1,12 +1,13 @@
 ---
 covers: [C3, B3]
-pitch: "Unify discovery, pack, compile, boot, and play evidence so compatibility claims cannot skip stages."
+pitch: "Report the same six cases at each stage from normalization through sustained play."
 ---
-select a representative private launch panel and publish only content-free
-receipts and exact failure classes.
+freeze six unseen cases before the first attempt. Develop on separate known
+controls. Keep manifests, receipts and per-case failures private.
 
 deliverables:
-- public compatibility-stage matrix
+- public counts and failure causes for every stage
+- private first failure and source digests for each replayable report
 
 verification:
 - T3

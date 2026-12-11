@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""ROM-free CLI checks for the K08 report."""
+
+import importlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+fixtures = importlib.import_module("test-cold-coverage-panel")
+SCRIPT = Path(__file__).with_name("compat-panel.py")
+STAGES = ("normalization", "discovery", "materialization", "generated_rust", "probe",
+          "shell_link", "boot", "display", "input", "audio", "sustained_play")
+
+
+class CompatPanelTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.cold = fixtures.PanelFixture(self.root)
+        self.ids = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
+        for name in ("control", *self.ids[2:]):
+            self.cold.roms[name] = self.root / name
+            self.cold.roms[name].write_text("ok")
+            self.cold.digests[name] = fixtures.digest(name.encode())
+        self.controls = self.root / "controls"
+        self.cold.write_manifest(["control"])
+        self.cold.manifest.rename(self.controls)
+        self.cold.write_manifest(sorted(self.ids))
+        self.panel = self.root / "frozen"
+        self.private = self.root / "results"
+        self.protocol = self.root / "protocol"
+        self.protocol.write_text("synthetic test only")
+        self.freeze(self.panel)
+        self.frozen = json.loads(self.panel.read_text())
+
+    def cli(self, *args, ok=True):
+        process = subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, timeout=10)
+        if ok:
+            self.assertEqual(process.returncode, 0, process.stderr)
+            self.assertEqual(process.stderr, b"")
+        else:
+            self.assertEqual(process.returncode, 1)
+            self.assertEqual(process.stdout, b"")
+            self.assertNotIn(str(self.root).encode(), process.stderr)
+            self.assertNotIn(b"SECRET", process.stderr)
+        return process.stdout
+
+    def freeze(self, path, ok=True):
+        output = self.cli("freeze", "--unseen", self.cold.manifest, "--controls", self.controls,
+                          "--binary", self.cold.binary, "--protocol", self.protocol, "--output", path, ok=ok)
+        self.assertEqual(output, b"")
+
+    def report(self, *args, cohort="unseen", ok=True, private=None):
+        dest = private or self.private
+        output = self.cli("report", "--panel", self.panel, "--cohort", cohort,
+                          "--private", dest, *args, ok=ok)
+        if not ok:
+            self.assertFalse(dest.exists())
+            return
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+        return json.loads(output)
+
+    def gate(self, name, **overrides):
+        report = {
+            "schema": "fn64.rom-recompile-report.v1", "schema_version": 1,
+            "normalized_rom_sha256": self.cold.digests[name], "internal_name": "SECRET",
+            "banks": 1, "pack_blocks": 1, "pack_words": 4, "emitted_code_bytes": 16,
+            "exact_aot_bytes": 0, "block_aot_bytes": 16, "dynamic_mips_destinations": 0,
+            "unsupported_destinations": 0, "total_destinations": 1, "runner_sha256": "c" * 64,
+            "rustc_compiles": True, "harness_runs": True, **overrides,
+        }
+        path = self.root / (name + ".json")
+        path.write_text(json.dumps(report, indent=2))
+        return path
+
+    def event(self, name, stage, result):
+        return {"panel_sha256": self.frozen["panel_sha256"], "stable_id": name,
+                "normalized_rom_sha256": self.cold.digests[name], "stage": stage, "result": result}
+
+    def events(self, *records):
+        path = self.root / "events"
+        path.write_bytes(b"".join(fixtures.encoded(event) for event in records))
+        return path
+
+    def test_every_case_at_every_stage_and_public_allowlist(self):
+        # The existing cold tool emits one open discovery and two timing rows.
+        self.cold.write_manifest(["alpha"])
+        cold = self.root / "cold.jsonl"
+        cold.write_text(self.cold.run().stdout)
+        events = self.events(
+            *(self.event("beta", stage, "pass") for stage in STAGES[5:]),
+            self.event("gamma", "normalization", "refused"),
+            self.event("delta", "generated_rust", "timeout"),
+            self.event("epsilon", "shell_link", "link_failed"),
+            self.event("epsilon", "shell_link", "timeout"),
+            self.event("epsilon", "shell_link", "pass"),
+            self.event("epsilon", "boot", "crash"),
+        )
+        args = ("--cold", cold, "--gate", self.gate("epsilon"),
+                "--gate", self.gate("beta"), "--events", events)
+        public = self.report(*args)
+        expected = {}
+        for stage, passed, cause in zip(
+            STAGES, (3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1),
+            ("refused", "no_proven_mappings", None, "timeout", None, "link_failed",
+             "crash", None, None, None, None), strict=True
+        ):
+            failed = int(cause is not None)
+            expected[stage] = {"pass": passed, "failed": failed, "untested": 6 - passed - failed,
+                               "causes": {cause: 1} if cause else {}}
+        self.assertEqual(public, {"count": 6, "stages": expected})
+        rows = {r["stable_id"]: r for r in json.loads(self.private.read_text())["entries"]}
+        self.assertEqual(set(rows), set(self.ids))
+        self.assertEqual(set(rows["beta"]["stages"].values()), {"pass"})
+        self.assertEqual(set(rows["zeta"]["stages"].values()), {"untested"})
+        self.assertEqual(rows["epsilon"]["stages"]["probe"], "pass")
+        self.assertEqual(rows["epsilon"]["first_failure"], {"stage": "shell_link", "cause": "link_failed"})
+        replay = self.root / "replay"
+        self.assertEqual(self.report(*args, private=replay), public)
+        self.assertEqual(self.private.read_bytes(), replay.read_bytes())
+
+    def test_freeze_rejects_substitution_overlap_and_clobber(self):
+        self.assertEqual(self.panel.stat().st_mode & 0o777, 0o600)
+        self.freeze(self.panel, ok=False)
+        self.cold.write_manifest(sorted(self.ids[:-1]))
+        self.freeze(self.root / "five", ok=False)
+        self.cold.digests["alpha"] = self.cold.digests["control"]
+        self.cold.write_manifest(sorted(self.ids))
+        self.freeze(self.root / "overlap", ok=False)
+        self.frozen["panel"]["unseen"]["alpha"] = "e" * 64
+        self.panel.write_bytes(fixtures.encoded(self.frozen))
+        self.report(ok=False)
+
+    def test_controls_are_separate_and_gate_does_not_prove_link(self):
+        gate = self.gate("control")
+        self.report("--gate", gate, ok=False)
+        report = self.report("--gate", gate, cohort="controls")
+        self.assertEqual(report["count"], 1)
+        self.assertEqual(report["stages"]["probe"]["pass"], 1)
+        for stage in STAGES[5:]:
+            self.assertEqual(report["stages"][stage]["untested"], 1)
+
+    def test_gate_exit_frontier_and_independent_compile_probe_evidence(self):
+        public = self.report(
+            "--gate", self.gate("alpha", unsupported_destinations=1),
+            "--gate", self.gate("beta", rustc_compiles=False, harness_runs=False),
+            "--gate", self.gate("gamma", harness_runs=False),
+            "--gate", self.gate("delta", pack_words=0, pack_blocks=0, emitted_code_bytes=0),
+        )
+        self.assertEqual(public["stages"]["materialization"]["causes"], {"empty_pack": 1})
+        self.assertEqual(public["stages"]["generated_rust"]["causes"], {"compile_failed": 1})
+        self.assertEqual(public["stages"]["probe"], {
+            "pass": 0, "failed": 2, "untested": 4,
+            "causes": {"unsupported_destinations": 1, "probe_failed": 1},
+        })
+
+    def test_reject_unknown_causes_forged_pass_duplicate_and_foreign_evidence(self):
+        event = self.event("alpha", "probe", "timeout")
+        for change in ({"result": "SECRET"}, {"result": "pass"}, {"stage": "SECRET"},
+                       {"panel_sha256": "a" * 64}, {"stable_id": "beta"}):
+            self.report("--events", self.events(event | change), ok=False)
+        gate = self.gate("alpha")
+        self.report("--gate", gate, "--gate", gate, ok=False)
+        for change in ({"schema": "wrong"}, {"rustc_compiles": 1}, {"pack_blocks": -1},
+                       {"unsupported_destinations": 2}, {"harness_runs": "false"}):
+            self.report("--gate", self.gate("alpha", **change), ok=False)
+
+    def test_measured_cold_join_requires_gate_for_pack_and_probe(self):
+        self.cold.write_manifest(["beta"])
+        result = json.loads(self.cold.run().stdout.splitlines()[-1])
+        entry = result["entries"][0]
+        measurement = entry["receipt"]["measurement"]
+        measurement["proven_bank_count"] = 1
+        measurement["selected_strategy"] = "boot_bank_only"
+        measurement["strategy_outcomes"][0]["strategy"] = "boot_bank_only"
+        measurement["stage1_effects"]["blocker"] = "scan_rejected"
+        measurement["closure"] = {"status": "measured", "scoreboard": {
+            "total_destinations": 1, "unsupported": 0, "dynamic_mips": 0,
+            "per_class": {
+                name: {"destinations": int(name == "block_aot"), "bytes": 4 if name == "block_aot" else 0}
+                for name in fixtures.PANEL.DESTINATION_CLASSES
+            },
+            "per_reason": {name: int(name == "in_proven_block") for name in fixtures.PANEL.DESTINATION_REASONS},
+        }}
+        digest = fixtures.digest(fixtures.PANEL.rust_struct_json(measurement))
+        entry["receipt_sha256"] = entry["receipt"]["receipt_sha256"] = digest
+        result["panel_sha256"] = fixtures.PANEL.panel_digest(
+            result["entries"], result["repetitions"], result["fn64_discover_sha256"]
+        )
+        path = self.root / "cold"
+        path.write_bytes(fixtures.encoded(result))
+        before = self.report("--cold", path, private=self.root / "before")
+        self.assertEqual(before["stages"]["discovery"]["pass"], 1)
+        for stage in STAGES[2:]:
+            self.assertEqual(before["stages"][stage]["untested"], 6)
+        after = self.report("--cold", path, "--gate", self.gate("beta"))
+        for stage in STAGES[:5]:
+            self.assertEqual(after["stages"][stage], {"pass": 1, "failed": 0, "untested": 5, "causes": {}})
+
+    def test_cold_failure_survives_same_digest_gate_and_duplicate_cold_is_rejected(self):
+        self.cold.write_manifest(["alpha"])
+        cold = self.root / "cold"
+        data = self.cold.run().stdout
+        cold.write_text(data + data)
+        self.report("--cold", cold, ok=False)
+        cold.write_text(data)
+        self.report("--cold", cold, "--cold", cold, ok=False)
+        public = self.report("--cold", cold, "--gate", self.gate("alpha"))
+        self.assertEqual(public["stages"]["discovery"]["causes"], {"no_proven_mappings": 1})
+        self.assertEqual(public["stages"]["normalization"]["pass"], 1)
+        result = json.loads(self.private.read_text())
+        self.assertEqual(result["source_sha256"]["cold"], [fixtures.digest(cold.read_bytes())])
+        self.assertEqual(result["entries"][0]["first_failure"]["stage"], "discovery")
+
+    def test_reject_tampered_receipt_even_with_recomputed_panel_digest(self):
+        self.cold.write_manifest(["alpha"])
+        result = json.loads(self.cold.run().stdout.splitlines()[-1])
+        result["entries"][0]["receipt"]["measurement"]["fact_count"] += 1
+        result["panel_sha256"] = fixtures.PANEL.panel_digest(
+            result["entries"], result["repetitions"], result["fn64_discover_sha256"]
+        )
+        path = self.root / "cold"
+        path.write_bytes(fixtures.encoded(result))
+        self.report("--cold", path, ok=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

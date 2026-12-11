@@ -1,6 +1,99 @@
 ---
 covers: [B3, C3, C4]
 ---
-given each ROM in the declared launch panel
-when discovery, pack, compile, boot, and sustained-play gates run
-then every stage publishes a typed result or an exact loud frontier
+given six frozen cases and a separate set of known controls
+when the compatibility report joins the first attempt's receipts
+then pass, failed and untested sum to six at every stage of the unseen panel
+
+## Check the reporter without ROMs
+
+Run from the repository root with Python 3.11 or newer.
+
+```sh
+python3 scripts/test-compat-panel.py
+python3 scripts/test-cold-coverage-panel.py
+python3 scripts/compat-registry.py
+```
+
+The synthetic test checks all eleven stages, including a successful probe
+followed by a failed shell link. The curated registry has its own denominator.
+
+## Freeze before discovery
+
+Use two external `fn64.cold-coverage-panel-input.v1` JSON manifests (see
+`docs/DISCOVER-PLAN.md`). Set `schema` to that name and `schema_version` to 1.
+Sort the `entries` array by `stable_id`. Each entry also needs a canonical
+absolute `rom_path` and a lowercase `expected_normalized_rom_sha256`.
+
+Pick six unseen titles from at least three engine families. Exclude revisions
+and siblings used for tuning. Document the grouping rule, build, limits,
+replay and no-input control, checkpoint and expected audio in a private
+protocol file. Include hashes of external inputs. The operator checks these
+choices. The tool checks that IDs and normalized digests are unique across
+both sets and seals them with the binary and protocol digests.
+
+Set `D` to a canonical absolute private directory outside the checkout and
+`BIN` to the absolute path of the chosen fn64-discover executable.
+
+```sh
+python3 scripts/compat-panel.py freeze --unseen "$D/unseen.json" \
+  --controls "$D/controls.json" --protocol "$D/protocol.txt" \
+  --binary "$BIN" --output "$D/panel.json"
+```
+
+Retain the original seal. Use `--cohort controls` and separate evidence files
+during development. Freeze and report refuse to overwrite existing outputs.
+
+## Record the first attempt
+
+Run `scripts/cold-coverage-panel.py` on one manifest entry at a time so a
+timeout cannot discard other cases. Save each successful JSONL file. Set
+`FN64_RECOMPILE_REPORT` to a fresh private path for each `gate-rom-recompile`
+invocation. Keep its exit status and logs private. The v1 gate records the
+normalized digest but omits the binary digest. Use the frozen build and
+retain its invocation with the protocol.
+
+| Stage | Evidence for a pass |
+| --- | --- |
+| normalization | Cold or gate receipt matches the frozen normalized digest |
+| discovery | Cold measurement proves banks or the gate reports physical banks |
+| materialization | Gate reports a nonempty pack |
+| generated_rust | Generated runners compile with rustc |
+| probe | Harness runs and the gate reports zero unsupported destinations |
+| shell_link | Production shell links without per-title assistance |
+| boot | Execution reaches the specified checkpoint |
+| display | Expected frame appears |
+| input | Replay changes state and the no-input control does not |
+| audio | Output matches the expected sound or documented silence |
+| sustained_play | Ten minutes of advancing interactive frames and a clean restart, twice |
+
+For failures without a receipt and observations from shell link onward,
+write one JSON object per line in a private event log. Copy `panel_sha256`
+from the seal and the ID and expected digest from the manifest. For example,
+a link failure after a successful CPU gate takes this form.
+
+```json
+{"panel_sha256":"<seal>","stable_id":"<id>","normalized_rom_sha256":"<digest>","stage":"shell_link","result":"link_failed"}
+```
+
+Use `pass` only for the last six stages. Keep the underlying evidence with
+the log. Record `refused`, `timeout`, `assisted`, `cpu_fallback` or another
+cause listed in `scripts/compat-panel.py` at the observed stage. Omit unknown
+results. Keep diagnostic reruns separate.
+
+## Replay
+
+Repeat `--cold` and `--gate` for additional files. Omit absent sources.
+The frozen roster supplies the denominator even with no receipts.
+
+```sh
+python3 scripts/compat-panel.py report --panel "$D/panel.json" --cohort unseen \
+  --cold "$D/cold.jsonl" --gate "$D/gate.json" --events "$D/events.jsonl" \
+  --private "$D/results.json" > "$D/counts.json"
+```
+
+Each stage keeps its first failure, checking events in file order, then cold
+and gate receipts. A pass cannot erase it. The earliest failed stage in the
+table determines the case's first failure. Later observations stand on their
+own. Missing evidence stays untested. Only publish `counts.json` after a
+successful command. The private result includes source hashes for replay.
