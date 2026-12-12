@@ -1092,6 +1092,23 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     }
                 }
             }
+            // SI can go idle with MI still asserted. An acknowledgement during
+            // the next transfer is valid, but same-tick HostKernel work runs
+            // after devices. Check at the event's turn, before consuming it.
+            if let DeviceEvent::PifControl { token } = event {
+                if matches!(
+                    self.pending_si,
+                    Some(PendingSi::PifControl { token: active, .. }) if active == token
+                ) {
+                    assert!(
+                        !self.interrupt_pending(InterruptSource::Si),
+                        "direct PIF SI event {token} at {} arrived while its MI level remained pending \
+                         (prior exact occurrence: {:?})",
+                        key.0.get(),
+                        self.mi_interrupt_occurrences[InterruptSource::Si.index()]
+                    );
+                }
+            }
             self.events.remove(&key);
             self.now = key.0;
             self.pi_dma.advance_eeprom_to(Cycles::new(self.now.get()));

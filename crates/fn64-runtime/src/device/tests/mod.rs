@@ -77,3 +77,4 @@
 mod device_a;
 mod device_b;
 mod dpc_retirement;
+mod si_interrupt;

@@ -2948,7 +2948,14 @@ without making a renderer or audio callback another source of emulated time.
   event clears the PIF control byte and SI owner before raising MI SI; it has no
   RDRAM transfer and therefore publishes no `OS_EVENT_SI` DMA notification.
   SI DMA and direct control are variants of one pending-operation enum, so
-  neither overlap direction can replace the live owner. The separate 4,616
+  neither overlap direction can replace the live owner. SI can become idle
+  while MI SI remains pending. A new direct command can start in that state
+  if the previous transfer has finished. If the level is still pending at
+  the direct command's deadline, the fabric traps before removing the event
+  or clearing the control byte and busy bits. The exact occurrence model
+  cannot represent this overlap. HostKernel service due on that same tick
+  runs after devices and cannot acknowledge the previous level in time.
+  The separate 4,616
   master-cycle direct-control deadline is retained from ten identical aligned
   black-box observations; it is a compatibility policy, not silicon timing
   authority. Public Nintendo `rcp.h` establishes `SI_STATUS_REG` and the busy
