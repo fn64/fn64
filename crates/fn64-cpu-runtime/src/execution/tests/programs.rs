@@ -1,6 +1,7 @@
 use super::*;
 #[allow(unused_imports)]
 use super::super::*;
+use crate::{measure_cpu_run, CpuRunCounts};
     
     #[cfg(feature = "dev-interpreter")]
     use crate::semantic::{
@@ -451,6 +452,104 @@ use super::super::*;
         assert_eq!(cartridge.reads, 1);
     }
 
+    #[cfg(not(feature = "dev-interpreter"))]
+    fn assert_missing_aot(
+        program: &BlockProgram,
+        entry: ExecutionKey,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+    ) {
+        let (run, receipt) =
+            measure_cpu_run(|| program.run(entry, InstructionBudget::new(2).unwrap(), ctx, mem));
+        assert_eq!(
+            run,
+            BlockRun::new(
+                BlockExit::Fault(CpuFault {
+                    at: entry,
+                    kind: CpuFaultKind::MissingAotEntry,
+                }),
+                0
+            )
+        );
+        assert_eq!(
+            receipt.counts(),
+            &CpuRunCounts {
+                unsupported_destinations: 1,
+                ..Default::default()
+            }
+        );
+        assert!(program.copy_execution_destinations().is_empty());
+    }
+
+    fn assert_mapped_fetch_rejected(
+        program: &BlockProgram,
+        entry: ExecutionKey,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        fault: CpuFault,
+        attempted: u32,
+    ) {
+        let site = if fault.at == entry {
+            crate::InstructionFetchSite::primary(entry.pc)
+        } else {
+            crate::InstructionFetchSite::delay_slot(entry.pc)
+        };
+        assert_eq!(
+            crate::fetch_instruction(program.physical_code(), ctx, entry.bank, site),
+            Err(fault)
+        );
+
+        #[cfg(feature = "dev-interpreter")]
+        {
+            let (run, receipt) = measure_cpu_run(|| {
+                program.run(entry, InstructionBudget::new(2).unwrap(), ctx, mem)
+            });
+            assert_eq!(run, BlockRun::new(BlockExit::Fault(fault), attempted));
+            assert_eq!(receipt.counts().dev_interpreter_entries, 0);
+            assert!(program.copy_execution_destinations().is_empty());
+        }
+        #[cfg(not(feature = "dev-interpreter"))]
+        assert_missing_aot(program, entry, ctx, mem);
+
+        // Live RDRAM fetch is a separate admission path, never implicit in BlockProgram.
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        {
+            let mut catalog = crate::DynamicMappedUnitCatalogV1::new_linked();
+            let (result, receipt) = measure_cpu_run(|| {
+                catalog.activate_and_run(
+                    entry,
+                    InstructionBudget::new(2).unwrap(),
+                    ctx,
+                    mem,
+                    |bank| program.physical_code().contains_bank(bank),
+                )
+            });
+            assert_eq!(
+                result,
+                Err(crate::DynamicMappedErrorV1::Fetch {
+                    fault,
+                    attempted_instructions: attempted,
+                })
+            );
+            assert_eq!(catalog.admitted_len(), 0);
+            assert_eq!(receipt.counts(), &CpuRunCounts::default());
+        }
+    }
+
+    fn fetch_exception(entry: ExecutionKey, pc: u32, exception: CpuException) -> CpuFault {
+        CpuFault {
+            at: ExecutionKey::new(entry.bank, GuestPc::new(pc)),
+            kind: CpuFaultKind::Exception {
+                exception,
+                epc: entry.pc,
+                branch_delay: entry.pc.get() != pc,
+                instruction_code: 0,
+                bad_vaddr: Some(u64::from(pc)),
+                coprocessor: None,
+            },
+        }
+    }
+
     #[test]
     fn mapped_fetch_failures_do_not_record_an_entered_destination() {
         let bank = BankId::new(0x505);
@@ -458,45 +557,24 @@ use super::super::*;
         program
             .register_physical_code(mapped_observation_bank(bank))
             .unwrap();
-        let mut storage = [];
+        let mut storage = vec![0; 0x0010_1000];
         let mut mem = Rdram::new(&mut storage);
-        let budget = InstructionBudget::new(2).unwrap();
+        mem.store_w(crate::RDRAM_VBASE + 0x0010_0ffc, 0x1000_0001);
 
-        let mut misaligned_ctx = RecompContext::new();
-        let misaligned = program.run(
-            ExecutionKey::new(bank, GuestPc::new(0x8000_0042)),
-            budget,
-            &mut misaligned_ctx,
-            &mut mem,
-        );
-        assert!(matches!(
-            misaligned.exit,
-            BlockExit::Fault(CpuFault {
-                kind: CpuFaultKind::Exception {
-                    exception: CpuException::AddressErrorLoad,
-                    ..
-                },
-                ..
-            })
-        ));
-
-        let mut refill_ctx = RecompContext::new();
-        let refill = program.run(
-            ExecutionKey::new(bank, GuestPc::new(0x0060_0000)),
-            budget,
-            &mut refill_ctx,
-            &mut mem,
-        );
-        assert!(matches!(
-            refill.exit,
-            BlockExit::Fault(CpuFault {
-                kind: CpuFaultKind::Exception {
-                    exception: CpuException::TlbRefillLoad,
-                    ..
-                },
-                ..
-            })
-        ));
+        for (pc, exception) in [
+            (0x8000_0042, CpuException::AddressErrorLoad),
+            (0x0060_0000, CpuException::TlbRefillLoad),
+        ] {
+            let entry = ExecutionKey::new(bank, GuestPc::new(pc));
+            assert_mapped_fetch_rejected(
+                &program,
+                entry,
+                &mut RecompContext::new(),
+                &mut mem,
+                fetch_exception(entry, pc, exception),
+                1,
+            );
+        }
 
         let mut unmapped_ctx = RecompContext::new();
         map_instruction_pair(
@@ -506,40 +584,32 @@ use super::super::*;
             0x0040_1000,
             true,
         );
-        let unmapped = program.run(
-            ExecutionKey::new(bank, GuestPc::new(0x0080_0000)),
-            budget,
+        let unmapped = ExecutionKey::new(bank, GuestPc::new(0x0080_0000));
+        assert_mapped_fetch_rejected(
+            &program,
+            unmapped,
             &mut unmapped_ctx,
             &mut mem,
+            CpuFault {
+                at: unmapped,
+                kind: CpuFaultKind::UnmappedPhysicalInstruction {
+                    physical_address: 0x0040_0000,
+                },
+            },
+            0,
         );
-        assert!(matches!(
-            unmapped.exit,
-            BlockExit::Fault(CpuFault {
-                kind: CpuFaultKind::UnmappedPhysicalInstruction { .. },
-                ..
-            })
-        ));
 
         let mut delay_ctx = RecompContext::new();
         map_instruction_pair(&mut delay_ctx, 0x0040_0000, 0x0010_0000, 0x0030_0000, false);
-        let delay = program.run(
-            ExecutionKey::new(bank, GuestPc::new(0x0040_0ffc)),
-            budget,
+        let branch = ExecutionKey::new(bank, GuestPc::new(0x0040_0ffc));
+        assert_mapped_fetch_rejected(
+            &program,
+            branch,
             &mut delay_ctx,
             &mut mem,
+            fetch_exception(branch, 0x0040_1000, CpuException::TlbInvalidLoad),
+            2,
         );
-        assert!(matches!(
-            delay.exit,
-            BlockExit::Fault(CpuFault {
-                kind: CpuFaultKind::Exception {
-                    exception: CpuException::TlbInvalidLoad,
-                    branch_delay: true,
-                    ..
-                },
-                ..
-            })
-        ));
-        assert!(program.copy_execution_destinations().is_empty());
     }
 
     #[test]
@@ -566,30 +636,53 @@ use super::super::*;
         let mut mem = Rdram::new(&mut storage);
         let budget = InstructionBudget::new(2).unwrap();
         let mut ctx = RecompContext::new();
-        let interpreted_entry = GuestPc::new(0x8000_0040);
-        let interpreted = program.run(
-            ExecutionKey::new(bank, interpreted_entry),
-            budget,
-            &mut ctx,
-            &mut mem,
-        );
-        assert!(matches!(interpreted.exit, BlockExit::Fault(_)));
-        program.run(
-            ExecutionKey::new(bank, direct_aot_entry),
-            budget,
-            &mut ctx,
-            &mut mem,
+        let uncompiled = ExecutionKey::new(bank, GuestPc::new(0x8000_0040));
+        #[cfg(feature = "dev-interpreter")]
+        {
+            let (run, receipt) =
+                measure_cpu_run(|| program.run(uncompiled, budget, &mut ctx, &mut mem));
+            assert_eq!(
+                run,
+                BlockRun::new(
+                    BlockExit::Fault(CpuFault {
+                        at: uncompiled,
+                        kind: CpuFaultKind::UnsupportedInstruction { word: 0x4022_4800 },
+                    }),
+                    0,
+                )
+            );
+            assert_eq!(
+                receipt.counts(),
+                &CpuRunCounts {
+                    dev_interpreter_entries: 1,
+                    ..Default::default()
+                }
+            );
+        }
+        #[cfg(not(feature = "dev-interpreter"))]
+        assert_missing_aot(&program, uncompiled, &mut ctx, &mut mem);
+
+        let compiled = ExecutionKey::new(bank, direct_aot_entry);
+        let (run, receipt) = measure_cpu_run(|| program.run(compiled, budget, &mut ctx, &mut mem));
+        assert_eq!(run, BlockRun::new(BlockExit::Yield(compiled), 1));
+        assert_eq!(
+            receipt.counts(),
+            &CpuRunCounts {
+                verified_aot_entries: 1,
+                ..Default::default()
+            }
         );
         assert_eq!(
             program.copy_execution_destinations(),
             vec![
+                #[cfg(feature = "dev-interpreter")]
                 ExecutionDestinationObservation {
-                    destination: ExecutionKey::new(bank, interpreted_entry),
+                    destination: uncompiled,
                     runner_artifact_identity: None,
-                    instructions: interpreted.instructions,
+                    instructions: 0,
                 },
                 ExecutionDestinationObservation {
-                    destination: ExecutionKey::new(bank, direct_aot_entry),
+                    destination: compiled,
                     runner_artifact_identity: Some(aot_artifact),
                     instructions: 1,
                 },
@@ -627,19 +720,30 @@ use super::super::*;
             0x0030_0000,
             true,
         );
-        let stale_run = stale_program.run(
-            ExecutionKey::new(bank, stale_entry),
-            budget,
-            &mut remapped_ctx,
-            &mut mem,
+        let remapped = ExecutionKey::new(bank, stale_entry);
+        let (stale_run, receipt) = measure_cpu_run(|| {
+            stale_program.run(remapped, budget, &mut remapped_ctx, &mut mem)
+        });
+        assert_eq!(
+            stale_run,
+            BlockRun::new(
+                BlockExit::Fault(CpuFault {
+                    at: remapped,
+                    kind: CpuFaultKind::StaleInstructionIdentity {
+                        expected: InstructionWordIdentity::new(bank, 0x0010_0000),
+                        actual: InstructionWordIdentity::new(bank, 0x0020_0000),
+                    },
+                }),
+                0
+            )
         );
-        assert!(matches!(
-            stale_run.exit,
-            BlockExit::Fault(CpuFault {
-                kind: CpuFaultKind::StaleInstructionIdentity { .. },
-                ..
-            })
-        ));
+        assert_eq!(
+            receipt.counts(),
+            &CpuRunCounts {
+                unsupported_destinations: 1,
+                ..Default::default()
+            }
+        );
         assert!(stale_program.copy_execution_destinations().is_empty());
     }
 
@@ -659,9 +763,12 @@ use super::super::*;
         let mut program = BlockProgram::new();
         program.register_physical_code(physical).unwrap();
         let entry = GuestPc::new(0xffff_fffc);
+        #[cfg(feature = "dynamic-mapped-runtime")]
         let budget = InstructionBudget::new(2).unwrap();
-        let mut storage = [];
+        let mut storage = vec![0; 0x0020_0004];
         let mut mem = Rdram::new(&mut storage);
+        mem.store_w(crate::RDRAM_VBASE + 0x0010_0ffc, branch_word);
+        mem.store_w(crate::RDRAM_VBASE + 0x0020_0000, delay_word);
 
         let mut invalid_ctx = RecompContext::new();
         for tlb in &mut invalid_ctx.tlb_entries {
@@ -679,55 +786,82 @@ use super::super::*;
             entry_lo0: instruction_entry_lo(0x0020_0000, false),
             entry_lo1: instruction_entry_lo(0x0020_1000, false),
         };
-        let invalid = program.run(
-            ExecutionKey::new(bank, entry),
-            budget,
+        let key = ExecutionKey::new(bank, entry);
+        assert_mapped_fetch_rejected(
+            &program,
+            key,
             &mut invalid_ctx,
             &mut mem,
+            fetch_exception(key, 0, CpuException::TlbInvalidLoad),
+            2,
         );
-        assert!(matches!(
-            invalid.exit,
-            BlockExit::Fault(CpuFault {
-                at: ExecutionKey {
-                    pc: GuestPc(0),
-                    ..
-                },
-                kind: CpuFaultKind::Exception {
-                    exception: CpuException::TlbInvalidLoad,
-                    epc,
-                    branch_delay: true,
-                    bad_vaddr: Some(0),
-                    ..
-                },
-            }) if epc == entry
-        ));
-        assert!(program.copy_execution_destinations().is_empty());
+        assert_eq!(invalid_ctx.r_u32(2), 0);
 
         let mut valid_ctx = invalid_ctx;
         valid_ctx.tlb_entries[1].entry_lo0 = instruction_entry_lo(0x0020_0000, true);
-        let valid = program.run(
-            ExecutionKey::new(bank, entry),
-            budget,
-            &mut valid_ctx,
-            &mut mem,
-        );
-        assert_eq!(valid.instructions, 2);
-        assert_eq!(
-            valid.exit,
-            BlockExit::ResolveTransfer {
-                source_bank: bank,
-                target_pc: GuestPc::new(4),
-            }
-        );
-        assert_eq!(valid_ctx.r_u32(2), 5);
-        assert_eq!(
-            program.copy_execution_destinations(),
-            vec![ExecutionDestinationObservation {
-                destination: ExecutionKey::new(bank, entry),
-                runner_artifact_identity: None,
-                instructions: 2,
-            }]
-        );
+
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        let expected = |source_bank| {
+            BlockRun::new(
+                BlockExit::ResolveTransfer {
+                    source_bank,
+                    target_pc: GuestPc::new(4),
+                },
+                2,
+            )
+        };
+
+        #[cfg(feature = "dev-interpreter")]
+        {
+            let mut ctx = valid_ctx.clone();
+            let (valid, receipt) = measure_cpu_run(|| program.run(key, budget, &mut ctx, &mut mem));
+            assert_eq!(valid, expected(bank));
+            assert_eq!(ctx.r_u32(2), 5);
+            assert_eq!(receipt.counts().dev_interpreter_entries, 1);
+            assert_eq!(
+                program.copy_execution_destinations(),
+                vec![ExecutionDestinationObservation {
+                    destination: key,
+                    runner_artifact_identity: None,
+                    instructions: 2,
+                }]
+            );
+        }
+        #[cfg(not(feature = "dev-interpreter"))]
+        assert_missing_aot(&program, key, &mut valid_ctx, &mut mem);
+
+        #[cfg(feature = "dynamic-mapped-runtime")]
+        {
+            let mut catalog = crate::DynamicMappedUnitCatalogV1::new_linked();
+            let (unit, receipt) = measure_cpu_run(|| {
+                catalog
+                    .activate_and_run(key, budget, &mut valid_ctx, &mut mem, |bank| {
+                        program.physical_code().contains_bank(bank)
+                    })
+                    .unwrap()
+            });
+            assert!(unit.newly_admitted);
+            assert_eq!(unit.entry.pc, entry);
+            let live_bank = unit.entry.bank;
+            assert_ne!(live_bank, bank);
+            assert_eq!(catalog.identity_for_bank(live_bank), Some(unit.identity));
+            assert_eq!(
+                unit.instructions,
+                [
+                    InstructionWordIdentity::new(live_bank, 0x0010_0ffc),
+                    InstructionWordIdentity::new(live_bank, 0x0020_0000),
+                ]
+            );
+            assert_eq!(unit.run, expected(live_bank));
+            assert_eq!(valid_ctx.r_u32(2), 5);
+            assert_eq!(
+                receipt.counts(),
+                &CpuRunCounts {
+                    dynamic_mapped_entries: 1,
+                    ..Default::default()
+                }
+            );
+        }
     }
 
     #[test]
