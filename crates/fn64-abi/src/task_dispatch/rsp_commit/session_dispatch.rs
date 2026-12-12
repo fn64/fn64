@@ -7,9 +7,9 @@ use super::*;
 /// `Rt64Backend` and any other backend that never implements
 /// `plan_raw_dpc`/`execute_raw_dpc`/`publish_raw_dpc`.
 ///
-/// `plan_raw_dpc` (`fn64-render-wgpu`'s `WgpuBackend`) already rejects a
-/// `FullSync` command or any command outside the admitted TMEM/state/fill
-/// subset as a loud `RenderError`.
+/// The caller owns the committed observation. RSP dispatch appends it
+/// after recognition and overlay events, while MMIO and sp_dp record it
+/// immediately.
 ///
 /// Which guest-commit method runs is decided by what the backend itself
 /// says it staged, read back through `staged_guest_render_target_writes`:
@@ -385,7 +385,6 @@ pub(super) fn try_dispatch_raw_dpc_via_session(
     });
     let _ = outcome;
 
-    record_rsp_rdp_observations(vec![observation.clone()]);
     record_rdp_renderer_publication_v1();
     // Commit half of the FullSync two-phase contract.
     //

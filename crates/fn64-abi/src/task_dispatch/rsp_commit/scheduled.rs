@@ -398,25 +398,9 @@ pub(crate) unsafe fn dispatch_dpc_submission(
             }
         };
         let (transaction, ack) = LiveDpcTransaction::new(submission);
-        // `try_dispatch_raw_dpc_via_session` already commits the fabric
-        // transaction (through `with_ready_commit`/`publish_raw_dpc`) and
-        // records observations internally, exactly like
-        // `complete_committed_dpc` does for the legacy path below.
-        //
-        // The DP completion is NOT already handled, though, and must be
-        // driven here. `complete_committed_dpc` is what calls
-        // `start_live_dp_full_sync` for the legacy path, and this branch
-        // deliberately does not go through it. Before FullSync was admitted
-        // this cost nothing because the session path could only ever report
-        // `NotReached`; now that it can report `Reached`, discarding the
-        // status would silently swallow the guest's DP interrupt for exactly
-        // the submissions the site admission exists to handle.
-        //
-        // This is the mutating commit half of the two-phase contract. Its
-        // reserve half already ran inside the call below, before the backend
-        // was entered -- so this scheduling cannot fail for a slot reason
-        // that a nonmutating check would have caught earlier.
-        let (full_sync, _observation) = try_dispatch_raw_dpc_via_session(
+        // The session commits the fabric transaction and preflights FullSync.
+        // This standalone submission has no RSP task to collect its evidence.
+        let (full_sync, observation) = try_dispatch_raw_dpc_via_session(
             rdram,
             SessionRawDpcSource {
                 submission: owned_submission,
@@ -426,6 +410,7 @@ pub(crate) unsafe fn dispatch_dpc_submission(
             None,
         )
         .expect("session_registered was already checked true under the same borrow");
+        record_rsp_rdp_observations(vec![observation]);
         if full_sync == fn64_render::DpFullSyncStatus::Reached {
             crate::pi::start_live_dp_full_sync().unwrap_or_else(|error| {
                 panic!("dispatch_raw_rdp: DP FullSync completion: {error}")

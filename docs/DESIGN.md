@@ -2379,9 +2379,11 @@ MIT RT64's F3DZEX2 identity rows. For each graphics LLE generation, it also
 hashes the complete live 4 KiB IMEM image and asks the registered backend only
 for exact catalog recognition. The pinned identity wins agreement or absence;
 a contradictory backend label traps. Neither source can choose the digest or
-execution policy. Successful IMEM
-replacement and DRAM/XBUS DPC commits enter the same ordered history. This is
-release observation, not future-affecting DeviceState, so ROM installation
+execution policy. With or without task batching, `dispatch_lle_task` orders
+recognition and IMEM replacement events before one observation per committed
+DRAM or XBUS run, in submission order. For standalone MMIO and sp_dp requests,
+`dispatch_dpc_submission` records the observation as soon as the fabric commits.
+This history is separate from DeviceState, so ROM installation
 clears it and report schema `fn64.release-gate.v35` binds it independently.
 Each microcode recognition entry also binds the original task data address,
 exact logical byte length, and SHA-256 in the
