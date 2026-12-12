@@ -1,0 +1,147 @@
+use super::*;
+use fn64_cpu_runtime::{DynamicMappedRunV1, DynamicMappedUnitCatalogV1};
+
+fn collector() -> CanonicalLiveBlockProgramV1 {
+    let live = set_catalog_block_program(
+        CatalogResolverInstallV1::new(
+            install_test_program(INSTALL_BANK, 0x79),
+            HostFunctionCatalogV1::new(Vec::new()).unwrap(),
+            ProgramArtifactIdentity::new([0xd9; 32]),
+        ),
+        0x8000,
+    );
+    live.enable_dynamic_mapped_execution();
+    live
+}
+
+fn synthetic_runs(count: usize) -> Vec<DynamicMappedRunV1> {
+    let mut catalog = DynamicMappedUnitCatalogV1::new([1; 32]).unwrap();
+    let mut storage = vec![0; count * 4];
+    let mut mem = Rdram::new(&mut storage);
+    let mut ctx = RsContext::new();
+    (0..count)
+        .map(|i| {
+            let pc = GuestPc::new(0x8000_0000 + 4 * i as u32);
+            catalog
+                .activate_and_run(
+                    ExecutionKey::new(INSTALL_BANK, pc),
+                    InstructionBudget::new(1).unwrap(),
+                    &mut ctx,
+                    &mut mem,
+                    |_| false,
+                )
+                .unwrap()
+        })
+        .collect()
+}
+
+fn record_mutation(live: &CanonicalLiveBlockProgramV1, byte: u8) {
+    let mut state = live.mutation_state.as_ref().unwrap().borrow_mut();
+    let snapshot = state.read_snapshot(|address| if address == 0x7000 { byte } else { 0 });
+    state.commit_snapshot(
+        snapshot,
+        vec![GuestWriteEvent::Range {
+            channel: WriterChannel::HostAbi,
+            physical_offset: 0x7000,
+            len: 1,
+        }],
+        Vec::new(),
+    );
+}
+
+#[test]
+fn identity_capacity_rejects_only_new_units_and_keeps_full_hit_evidence() {
+    let live = collector();
+    live.mutation_state
+        .as_ref()
+        .unwrap()
+        .borrow_mut()
+        .seal_with(|_| 0);
+    record_mutation(&live, 1);
+    let capacity = DYNAMIC_EXECUTION_AGGREGATE_CAPACITY;
+    let runs = synthetic_runs(capacity + 1);
+    let mut expected = copy_dynamic_mapped_execution_telemetry_v1();
+    for (i, run) in runs[..capacity].iter().enumerate() {
+        let attempted = ExecutionKey::new(INSTALL_BANK, run.entry.pc);
+        live.record_dynamic_execution(attempted, run);
+        expected.aggregates.push(DynamicMappedExecutionAggregateV1 {
+            identity: run.identity,
+            admitted_entry: run.entry,
+            instructions: run.instructions.clone(),
+            attempted_entries: vec![DynamicMappedEntryCountV1 {
+                attempted_entry: attempted,
+                activations: 1,
+                charged_instructions: 1,
+                unsupported_exits: 0,
+            }],
+            activations: 1,
+            charged_instructions: 1,
+            unsupported_exits: 0,
+            first_mutation_sequence: Some(0),
+            last_mutation_sequence: Some(0),
+            last_exit: run.run.exit,
+        });
+        if i + 1 >= capacity - 1 {
+            expected.aggregates.sort_unstable_by_key(|a| a.identity);
+            assert!(
+                copy_dynamic_mapped_execution_telemetry_v1() == expected,
+                "after {} inserts",
+                i + 1
+            );
+        }
+    }
+
+    record_mutation(&live, 2);
+    expected.mutation_journal_entry_count = 2;
+    expected.mutation_journal_root_sha256 = Some(
+        live.mutation_state
+            .as_ref()
+            .unwrap()
+            .borrow()
+            .journal_root_sha256,
+    );
+    let fault = |run: &DynamicMappedRunV1| {
+        let mut run = run.clone();
+        run.run = BlockRun::new(
+            BlockExit::Fault(CpuFault {
+                at: run.entry,
+                kind: CpuFaultKind::UnsupportedInstruction { word: u32::MAX },
+            }),
+            2,
+        );
+        run
+    };
+    let rejected = fault(&runs[capacity]);
+    live.record_dynamic_execution(
+        ExecutionKey::new(INSTALL_BANK, rejected.entry.pc),
+        &rejected,
+    );
+    expected.dropped_identity_activations = 1;
+    expected.dropped_identity_charged_instructions = 2;
+    expected.dropped_identity_unsupported_exits = 1;
+    assert!(
+        copy_dynamic_mapped_execution_telemetry_v1() == expected,
+        "after rejection"
+    );
+
+    let hit = fault(&runs[0]);
+    live.record_dynamic_execution(ExecutionKey::new(INSTALL_BANK, hit.entry.pc), &hit);
+    let aggregate = expected
+        .aggregates
+        .iter_mut()
+        .find(|a| a.identity == hit.identity)
+        .unwrap();
+    aggregate.activations = 2;
+    aggregate.charged_instructions = 3;
+    aggregate.unsupported_exits = 1;
+    aggregate.last_mutation_sequence = Some(1);
+    aggregate.last_exit = hit.run.exit;
+    let entry = &mut aggregate.attempted_entries[0];
+    entry.activations = 2;
+    entry.charged_instructions = 3;
+    entry.unsupported_exits = 1;
+    assert!(
+        copy_dynamic_mapped_execution_telemetry_v1() == expected,
+        "after saturated hit"
+    );
+}

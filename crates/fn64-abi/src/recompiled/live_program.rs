@@ -1567,9 +1567,9 @@ impl CanonicalLiveBlockProgramV1 {
             .as_ref()
             .and_then(|state| state.borrow().entries.last().map(|entry| entry.sequence));
         let mut aggregates = self.dynamic_execution_aggregates.borrow_mut();
-        if !aggregates.contains_key(&run.identity)
-            && aggregates.len() >= DYNAMIC_EXECUTION_AGGREGATE_CAPACITY
-        {
+        let at_capacity = aggregates.len() >= DYNAMIC_EXECUTION_AGGREGATE_CAPACITY;
+        let entry = aggregates.entry(run.identity);
+        if at_capacity && matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
             self.dynamic_dropped_identity_activations.set(
                 self.dynamic_dropped_identity_activations
                     .get()
@@ -1592,21 +1592,18 @@ impl CanonicalLiveBlockProgramV1 {
             }
             return;
         }
-        let aggregate =
-            aggregates
-                .entry(run.identity)
-                .or_insert_with(|| DynamicMappedExecutionAggregateV1 {
-                    identity: run.identity,
-                    admitted_entry: run.entry,
-                    instructions: run.instructions.clone(),
-                    attempted_entries: Vec::new(),
-                    activations: 0,
-                    charged_instructions: 0,
-                    unsupported_exits: 0,
-                    first_mutation_sequence: mutation_sequence,
-                    last_mutation_sequence: mutation_sequence,
-                    last_exit: run.run.exit,
-                });
+        let aggregate = entry.or_insert_with(|| DynamicMappedExecutionAggregateV1 {
+            identity: run.identity,
+            admitted_entry: run.entry,
+            instructions: run.instructions.clone(),
+            attempted_entries: Vec::new(),
+            activations: 0,
+            charged_instructions: 0,
+            unsupported_exits: 0,
+            first_mutation_sequence: mutation_sequence,
+            last_mutation_sequence: mutation_sequence,
+            last_exit: run.run.exit,
+        });
         assert_eq!(
             aggregate.admitted_entry.bank, run.entry.bank,
             "dynamic identity changed its content-derived bank"

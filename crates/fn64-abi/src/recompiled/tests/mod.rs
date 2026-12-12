@@ -1566,6 +1566,8 @@ fn assert_canonical_break_parks_with_post_exception_publication(thread_id: Threa
 mod bootstrap_writers;
 mod c_adapter;
 mod canonical_install;
+#[cfg(feature = "dynamic-mapped-runtime")]
+mod dynamic_execution;
 mod evidence_live_a;
 mod exceptions_fabric;
 mod live_program_b;

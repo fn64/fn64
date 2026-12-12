@@ -310,3 +310,42 @@ cmp "$BASE_LOG.digests" "$LOG.digests" || exit 1
 python3 scripts/check-rom-perf.py --log "$LOG" --warmup-fields 300 \
   --expected-hash 360=3b7e1593a069852b --expected-hash 420=93ccea18d9926d76
 ```
+
+## Dynamic identity lookups (#474, 2026-12-12 UTC)
+
+At `b3162593`, `record_dynamic_execution` searches the aggregate map with
+`contains_key`, then calls `entry` for every hit or admitted insert. The
+candidate (`live_program.rs` blob `ef6e9c1d`) checks the length first and
+uses one `entry` for both admission and update. At 32,768 identities it
+rejects only vacant entries.
+
+| Synthetic workload | Hits | Inserts | Rejections | Map searches before / after | Allocation calls in each build |
+|---|---:|---:|---:|---:|---:|
+| 8 warm identities | 2,097,152 | 0 | 0 | 4,194,304 / 2,097,152 | 0 |
+| 16,384 identities from empty | 245,760 | 16,384 | 0 | 524,288 / 262,144 | 34,980 |
+| Full, alternating hit and miss | 131,072 | 0 | 131,072 | 393,216 / 262,144 | 0 |
+| Full, misses only | 0 | 0 | 131,072 | 131,072 / 131,072 | 0 |
+
+Both release ABI test binaries used Rust 1.100.0 and
+`dynamic-mapped-runtime`. An out-of-tree probe replayed prebuilt runs from
+`synthetic_runs` in `recompiled/tests/dynamic_execution.rs`. Cycle through
+the eight warm keys in order. For the other rows, step by 7,919 modulo
+each set size, using 8,192 distinct keys beyond the full map for misses.
+Exclude setup, prefill and snapshots. Count hits as activations beyond
+the first per identity, inserts as map growth and rejections from the
+dropped activation counter. Search totals follow from those counts and
+the two code paths above.
+
+Separate builds counted allocation calls on the test thread, including
+zeroed allocations and reallocations. Counts and SHA-256 digests of the
+complete debug-formatted telemetry matched across both builds in AB and
+BA order. The boundary test compares every aggregate and dropped counter
+after 32,767 and 32,768 inserts, a rejected fault and a hit after a second
+journal mutation.
+
+Studio was busy with other builds. These counts establish fewer map
+searches. Runtime and frame pacing remain unmeasured.
+
+```sh
+cargo test -p fn64-abi --lib --features dynamic-mapped-runtime identity_capacity
+```
