@@ -1123,29 +1123,9 @@ fn acceptance_split() -> PopulationSplit {
     PopulationSplit::from_samples(&samples, true).expect("40 samples")
 }
 
-/// The sequence channel is the one constituent with no counter to witness:
-/// it is a request for N fields, so "did it arm" is "was a length asked
-/// for". `sequence_dump_len` memoizes a `OnceLock`, so a test cannot set
-/// the variable and observe an effect -- this arms it once for the whole
-/// test binary, before any test reads it.
-///
-/// Without this the report correctly REFUSES in every profile test, which
-/// is the check doing its job rather than a bug.
-fn arm_sequence_channel_for_tests() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        if !crate::diag_env::diag_env_present("FN64_FRAME_CENSUS_SEQUENCE") {
-            // SAFETY: test-only, and `Once` serializes it against the
-            // other profile tests that call this first.
-            unsafe { std::env::set_var("FN64_FRAME_CENSUS_SEQUENCE", "400") };
-        }
-    });
-    // Force the memoized read now, so it cannot be captured as 0 later.
-    assert!(
-        sequence_dump_len() > 0,
-        "sequence channel must arm for these tests"
-    );
-}
+// A refusal can cache a zero sequence length before a healthy report runs.
+// Supply the requested field count alongside the fixture's measured counters.
+const PROFILE_SEQUENCE_LEN: usize = 400;
 
 /// EVERY ROW STATES BOTH DENOMINATORS. This is the fix for the single most
 /// consequential error: "20.9% of resume NET" is what let guest code be
@@ -1153,8 +1133,7 @@ fn arm_sequence_channel_for_tests() {
 /// three modest-looking rows summing past the budget.
 #[test]
 fn the_profile_report_states_both_denominators_on_every_row() {
-    arm_sequence_channel_for_tests();
-    let text = profile_report(&acceptance_split());
+    let text = profile_report(&acceptance_split(), PROFILE_SEQUENCE_LEN);
     let guest = text
         .lines()
         .find(|l| l.contains("TRANSLATED GUEST CODE"))
@@ -1172,8 +1151,7 @@ fn the_profile_report_states_both_denominators_on_every_row() {
 /// conclusion drawn from them.
 #[test]
 fn the_profile_report_sums_the_rows_against_the_budget() {
-    arm_sequence_channel_for_tests();
-    let text = profile_report(&acceptance_split());
+    let text = profile_report(&acceptance_split(), PROFILE_SEQUENCE_LEN);
     assert!(
         text.contains("SUM OF THE ROWS ABOVE"),
         "the report must add the rows up, not leave it to the eye:\n{text}",
@@ -1184,8 +1162,7 @@ fn the_profile_report_sums_the_rows_against_the_budget() {
 /// twice on this project.
 #[test]
 fn the_profile_report_gives_percentiles_per_population() {
-    arm_sequence_channel_for_tests();
-    let text = profile_report(&acceptance_split());
+    let text = profile_report(&acceptance_split(), PROFILE_SEQUENCE_LEN);
     for population in ["fast", "slow"] {
         let line = text
             .lines()
@@ -1201,8 +1178,7 @@ fn the_profile_report_gives_percentiles_per_population() {
 /// from cost the worst hours of the evening this was built in.
 #[test]
 fn the_profile_report_carries_its_own_provenance() {
-    arm_sequence_channel_for_tests();
-    let text = profile_report(&acceptance_split());
+    let text = profile_report(&acceptance_split(), PROFILE_SEQUENCE_LEN);
     assert!(text.contains("PROVENANCE"), "{text}");
     assert!(text.contains("binary:"), "{text}");
     assert!(text.contains("route:"), "{text}");
@@ -1212,8 +1188,7 @@ fn the_profile_report_carries_its_own_provenance() {
 /// carry `gfx_submits` with four different meanings.
 #[test]
 fn the_profile_report_disambiguates_colliding_names() {
-    arm_sequence_channel_for_tests();
-    let text = profile_report(&acceptance_split());
+    let text = profile_report(&acceptance_split(), PROFILE_SEQUENCE_LEN);
     assert!(text.contains("NAME SCOPES"), "{text}");
     assert!(text.contains("NOT a contradiction"), "{text}");
 }
@@ -1223,7 +1198,6 @@ fn the_profile_report_disambiguates_colliding_names() {
 /// `gfx_ns` 21.5 > parent 7.7 defect, which a human caught by eye.
 #[test]
 fn the_profile_report_refuses_a_subtree_whose_child_exceeds_its_parent() {
-    arm_sequence_channel_for_tests();
     let counters = Counters {
         executor_ns: 40_000_000,
         executor_calls: 100,
@@ -1242,7 +1216,7 @@ fn the_profile_report_refuses_a_subtree_whose_child_exceeds_its_parent() {
         .map(|i| sample_with(if i % 2 == 0 { 40.0 } else { 10.0 }, counters))
         .collect();
     let split = PopulationSplit::from_samples(&samples, true).expect("40 samples");
-    let text = profile_report(&split);
+    let text = profile_report(&split, PROFILE_SEQUENCE_LEN);
     assert!(
         text.contains("TREE VIOLATION") && text.contains("REFUSING"),
         "a child exceeding its parent must refuse the subtree:\n{text}",
@@ -1257,8 +1231,7 @@ fn the_profile_report_refuses_a_subtree_whose_child_exceeds_its_parent() {
 /// always and means nothing (rule 6a).
 #[test]
 fn a_healthy_profile_report_prints_its_rows() {
-    arm_sequence_channel_for_tests();
-    let text = profile_report(&acceptance_split());
+    let text = profile_report(&acceptance_split(), PROFILE_SEQUENCE_LEN);
     println!("{text}");
     assert!(
         !text.contains("TREE VIOLATION"),
@@ -1266,6 +1239,18 @@ fn a_healthy_profile_report_prints_its_rows() {
     );
     assert!(text.contains("TRANSLATED GUEST CODE"), "{text}");
     assert!(text.contains("RDP rasterization"), "{text}");
+}
+
+#[test]
+fn the_profile_report_requires_a_sequence_request_even_with_healthy_counters() {
+    let split = acceptance_split();
+    let text = profile_report(&split, 0);
+    assert!(text.contains("REFUSING TO PRINT"), "{text}");
+    assert!(text.contains("MISSING FN64_FRAME_CENSUS_SEQUENCE"), "{text}");
+    assert!(!text.contains("TRANSLATED GUEST CODE"), "{text}");
+
+    let armed = profile_report(&split, PROFILE_SEQUENCE_LEN);
+    assert!(armed.contains("TRANSLATED GUEST CODE"), "{armed}");
 }
 
 /// An unarmed channel must refuse the whole report rather than present a
@@ -1277,7 +1262,7 @@ fn the_profile_report_refuses_when_a_channel_did_not_arm() {
         .map(|i| sample_with(if i % 2 == 0 { 40.0 } else { 10.0 }, Counters::default()))
         .collect();
     let split = PopulationSplit::from_samples(&samples, false).expect("40 samples");
-    let text = profile_report(&split);
+    let text = profile_report(&split, PROFILE_SEQUENCE_LEN);
     assert!(
         text.contains("REFUSING TO PRINT"),
         "a partial profile must be refused:\n{text}",
@@ -1302,7 +1287,6 @@ fn the_profile_report_refuses_when_a_channel_did_not_arm() {
 /// exists to catch impossible decompositions.
 #[test]
 fn a_decomposition_larger_than_its_own_field_is_caught() {
-    arm_sequence_channel_for_tests();
     // 45ms of phases inside a 10ms field: impossible, and invisible to
     // every parent/child test because the tree closes internally.
     let counters = Counters {
@@ -1316,7 +1300,7 @@ fn a_decomposition_larger_than_its_own_field_is_caught() {
     };
     let samples: Vec<FieldSample> = (0..40).map(|_| sample_with(10.0, counters)).collect();
     let split = PopulationSplit::from_samples(&samples, true).expect("40 samples");
-    let text = profile_report(&split);
+    let text = profile_report(&split, PROFILE_SEQUENCE_LEN);
     assert!(
         text.contains("DECOMPOSITION EXCEEDS ITS FIELD"),
         "phases larger than the field they sit in must be refused:\n{text}",
@@ -1340,8 +1324,7 @@ fn a_decomposition_larger_than_its_own_field_is_caught() {
 /// or it fires always and means nothing.
 #[test]
 fn a_decomposition_within_its_field_is_not_flagged() {
-    arm_sequence_channel_for_tests();
-    let text = profile_report(&acceptance_split());
+    let text = profile_report(&acceptance_split(), PROFILE_SEQUENCE_LEN);
     let slow_section = text
         .split("slow: fields=")
         .nth(1)
@@ -1357,8 +1340,7 @@ fn a_decomposition_within_its_field_is_not_flagged() {
 /// confusable and three hand-written report sites got wrong.
 #[test]
 fn the_profile_report_places_the_mirror_beside_resume_net() {
-    arm_sequence_channel_for_tests();
-    let text = profile_report(&acceptance_split());
+    let text = profile_report(&acceptance_split(), PROFILE_SEQUENCE_LEN);
     let mirror = text
         .lines()
         .find(|l| l.contains("mirror boundary"))

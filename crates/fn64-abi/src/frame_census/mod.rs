@@ -1551,7 +1551,7 @@ fn population_report(split: &PopulationSplit) -> String {
     // The composed, tree-checked view. Additive: the sections above are
     // unchanged and committed scripts still parse them.
     if crate::profile::enabled() {
-        out.push_str(&profile_report(split));
+        out.push_str(&profile_report(split, sequence_dump_len()));
     }
     out
 }
@@ -1923,7 +1923,7 @@ fn resume_split_report(fast: &Bucket, slow: &Bucket) -> String {
 /// It also states every row against BOTH denominators. "20.9% of resume NET"
 /// is what let three modest-looking rows be read as small when they summed to
 /// 1.29x the frame budget -- the opposite conclusion.
-fn profile_report(split: &PopulationSplit) -> String {
+fn profile_report(split: &PopulationSplit, sequence_len: usize) -> String {
     use crate::profile;
 
     let mut out = String::new();
@@ -1945,7 +1945,7 @@ fn profile_report(split: &PopulationSplit) -> String {
         "FN64_RESUME_SPLIT" => c.resume_dispatch_ns > 0 || f.resume_dispatch_ns > 0,
         // The sequence dump is a request for N fields, not a counter; it is
         // armed iff a length was asked for.
-        "FN64_FRAME_CENSUS_SEQUENCE" => sequence_dump_len() > 0,
+        "FN64_FRAME_CENSUS_SEQUENCE" => sequence_len > 0,
         // Witnessed by the RSP instruction counters rather than the staging
         // timers: a route that never reaches `dispatch_captured_raw_rdp`
         // legitimately has zero staging time, but any rendering route retires
