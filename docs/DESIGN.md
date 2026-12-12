@@ -3077,7 +3077,11 @@ without making a renderer or audio callback another source of emulated time.
   submissions before the guest resumes. Each submission owns exactly one
   source-typed command image: logical XBUS bytes
   or canonical RDRAM words captured at CMD_END, never independently mutable
-  copies of both. Deferred dispatch consumes and coalesces those owned images;
+  copies of both. XBUS capture follows `DeviceFabric::validate_dpc_range`
+  for DMEM. The aligned range `[CURRENT, END)` can include the last eight
+  bytes at `[0xff8, 0x1000)`. An unchanged END submits nothing. Reversed
+  ranges and ranges beyond the bank trap before capture.
+  Deferred dispatch consumes and coalesces those owned images;
   it does not reread a command range after later RSP writes can change it.
   The release-evidence encoder derives the historical XBUS word image directly
   from those owned logical bytes while serializing, preserving its established

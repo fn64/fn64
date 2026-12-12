@@ -1205,14 +1205,12 @@ impl<'a> RspMachine<'a> {
                     // earlier framebuffer write aliases and overwrites this
                     // command range before deferred host rendering begins.
                     let submission = if xbus {
-                        let dmem_start = (start & 0x0fff) as usize;
-                        let dmem_end = (end & 0x0fff) as usize;
                         assert!(
-                            dmem_start < dmem_end && dmem_end <= DMEM_SIZE,
-                            "RSP XBUS DPC range [{dmem_start:#05x}, {dmem_end:#05x}) exceeds DMEM"
+                            end as usize <= DMEM_SIZE,
+                            "RSP XBUS DPC range [{start:#05x}, {end:#05x}) exceeds DMEM"
                         );
-                        let bytes = (dmem_start..dmem_end)
-                            .map(|address| self.dmem.read_bu(address as u32))
+                        let bytes = (start..end)
+                            .map(|address| self.dmem.read_bu(address))
                             .collect();
                         RspDpSubmission::from_xbus_bytes(start, end, bytes)
                             .captured_at(self.rdram_read_epoch)

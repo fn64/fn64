@@ -625,6 +625,92 @@ fn dpc_end_advances_submit_only_unconsumed_fifo_bytes() {
 }
 
 #[test]
+fn xbus_captures_first_and_last_words_once_at_end() {
+    let mut m = RspMachine::new(&mut []);
+    m.write_cp0(11, 2);
+    for (start, command) in [(0, *b"first123"), (0xff8, *b"last4567")] {
+        let end = start + 8;
+        for (offset, byte) in command.into_iter().enumerate() {
+            m.dmem.write_bu(start + offset as u32, byte);
+        }
+        m.write_cp0(8, start);
+        m.write_cp0(9, start);
+        assert!(m.dp_submissions.is_empty());
+        let step = RspDpEndStep::new(41);
+        m.write_cp0_at_step(9, end, step);
+        let expected = RspDpCommandSource::XbusBytes(command.to_vec());
+        assert_eq!(m.dp_submissions[0].source(), &expected);
+        m.load_dmem_logical(&[0xaa; DMEM_SIZE]);
+        m.write_cp0_at_step(9, end, RspDpEndStep::new(42));
+        assert_eq!(
+            (m.read_cp0(8), m.read_cp0(9), m.read_cp0(10)),
+            (start, end, end)
+        );
+        let submissions = m.take_dp_submissions();
+        assert_eq!(submissions.len(), 1);
+        let submission = &submissions[0];
+        assert_eq!((submission.start, submission.end), (start, end));
+        assert_eq!(submission.dp_end_step(), Some(step));
+        assert_eq!(submission.source(), &expected);
+    }
+}
+
+#[test]
+#[should_panic(
+    expected = "RSP DPC range [0x00000020, 0x00000010) must be ordered and 8-byte aligned"
+)]
+fn xbus_reversed_range_is_not_a_wrap() {
+    let mut m = RspMachine::new(&mut []);
+    m.write_cp0(11, 2);
+    m.write_cp0(8, 0x20);
+    m.write_cp0(9, 0x10);
+}
+
+#[test]
+#[should_panic(expected = "exceeds DMEM")]
+fn xbus_rejects_crossing_the_bank() {
+    let mut m = RspMachine::new(&mut []);
+    m.write_cp0(11, 2);
+    m.write_cp0(8, 0xff8);
+    m.write_cp0(9, 0x1008);
+}
+
+#[test]
+#[should_panic(expected = "exceeds DMEM")]
+fn xbus_rejects_an_oversized_range_before_reading() {
+    let mut m = RspMachine::new(&mut []);
+    m.write_cp0(11, 2);
+    m.write_cp0(8, 0);
+    m.write_cp0(9, 0x1008);
+}
+
+#[test]
+#[should_panic(expected = "RSP XBUS DPC range [0x1000, 0x1008) exceeds DMEM")]
+fn xbus_does_not_alias_a_second_bank_to_the_first() {
+    let mut m = RspMachine::new(&mut []);
+    m.write_cp0(11, 2);
+    m.write_cp0(8, 0x1000);
+    m.write_cp0(9, 0x1008);
+}
+
+#[test]
+fn rdram_dpc_can_cross_the_xbus_boundary() {
+    let mut rdram = [0; 0x1008];
+    write_rdram_word(&mut rdram, 0xff8, 0x1122_3344);
+    write_rdram_word(&mut rdram, 0x1004, 0x5566_7788);
+    let mut m = RspMachine::new(&mut rdram);
+    m.write_cp0(8, 0xff8);
+    m.write_cp0(9, 0x1008);
+    m.write_cp0(9, 0x1008);
+    let submissions = m.take_dp_submissions();
+    assert_eq!(submissions.len(), 1);
+    assert_eq!(
+        submissions[0].source(),
+        &RspDpCommandSource::RdramWords(vec![0x1122_3344, 0, 0, 0x5566_7788])
+    );
+}
+
+#[test]
 fn rdram_dpc_submission_owns_the_words_visible_at_cmd_end() {
     let mut rdram = vec![0u8; 0x200];
     write_rdram_word(&mut rdram, 0x100, 0x1122_3344);

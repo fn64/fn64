@@ -714,3 +714,84 @@ pub(crate) unsafe fn dispatch_hle_rspboot(rdram: *mut u8, task_addr: RdramAddr) 
         machine_state,
     }
 }
+
+#[test]
+fn xbus_last_word_reaches_the_renderer_once_after_dmem_reuse() {
+    use fn64_runtime::{RspMemAddr, RspMemoryBank};
+
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let (backend, session) = fn64_render_wgpu::WgpuBackend::try_new().unwrap();
+    set_render_backend(Box::new(backend), rdram.len());
+    set_raw_dpc_session(session);
+    let full_sync = 0xe900_0000_0000_0000u64.to_be_bytes();
+    let program = [
+        0x2402_0ff8u32,
+        0x4082_4000, // START = 0xff8
+        0x2403_0002,
+        0x4083_5800, // select XBUS
+        0x2404_1000,
+        0x4084_4800, // END = 0x1000
+        0xac00_0ff8, // overwrite the opcode before BREAK
+        0x4084_4800, // repeat END
+        0x0000_000d,
+    ];
+    let imem: Vec<_> = program.into_iter().flat_map(u32::to_be_bytes).collect();
+    let first = with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+        let memory = host.device_fabric.rsp_memory_mut();
+        memory
+            .write_bytes(
+                RspMemAddr::from_parts(RspMemoryBank::Dmem, 0xff8),
+                &full_sync,
+            )
+            .unwrap();
+        memory
+            .write_bytes(RspMemAddr::from_parts(RspMemoryBank::Imem, 0), &imem)
+            .unwrap();
+        host.device_fabric.evidence_snapshot().next_event_sequence
+    });
+    let result =
+        unsafe { dispatch_lle_task(rdram.as_mut_ptr(), None, false, None, None, None, None) };
+    assert_eq!(result.dp_full_sync, fn64_render::DpFullSyncStatus::Reached);
+    with_host(|host| {
+        let fabric = &host.device_fabric;
+        assert_eq!(
+            &fabric.rsp_memory().bank(RspMemoryBank::Dmem)[0xff8..],
+            &[0; 8]
+        );
+        let state = fabric.snapshot();
+        assert_eq!(
+            (state.dpc_start, state.dpc_current, state.dpc_end),
+            (0xff8, 0x1000, 0x1000)
+        );
+        assert!(state.pending_dpc.is_none());
+        // One fabric token. A batch also reserves a site and interrupt for FullSync.
+        let span = if raw_dpc_task_batch_enabled() { 3 } else { 1 };
+        assert_eq!(
+            host.device_fabric.evidence_snapshot().next_event_sequence,
+            first + span
+        );
+    });
+    let events = crate::copy_rsp_rdp_observations();
+    assert!(!events.is_empty());
+    if raw_dpc_task_batch_enabled() {
+        assert_eq!(events.len(), 1);
+    }
+    for event in events {
+        assert_eq!(
+            event.kind,
+            RspRdpObservationKind::XbusDpcCommitted {
+                start: 0xff8,
+                end: 0x1000,
+                command_sha256: Sha256::digest(full_sync).into(),
+            }
+        );
+    }
+    drop_backends();
+    with_host(|host| {
+        host.runtime_rdram = std::ptr::null_mut();
+        host.runtime_rdram_len = 0;
+    });
+}

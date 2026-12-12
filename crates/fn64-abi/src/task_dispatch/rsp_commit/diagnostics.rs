@@ -293,7 +293,7 @@ pub(super) fn validate_temporal_guest_read_route(
 /// briefly exempted from that test on the theory that a DMEM-sourced range
 /// means something weaker than a physical one. It does not: the producer
 /// (`fn64_audio::rsp::runtime`'s CP0 `DP_END` handler) derives XBUS bytes from
-/// exactly `start & 0x0fff .. end & 0x0fff`, so an XBUS range names its bytes
+/// exactly `start..end` within DMEM, so an XBUS range names its bytes
 /// as precisely as an RDRAM range names its words. Measured on WM2000's first
 /// graphics task: 365 XBUS submissions form four address-contiguous runs over
 /// a DMEM ring at `[0x0ba8, 0x0f20)`, wrapping to the ring base three times.
