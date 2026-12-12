@@ -767,23 +767,26 @@ fn seed_recomp_teardown_rdram(rdram: &mut [u8]) {
 
 #[test]
 fn recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest() {
-    if std::env::var(RECOMP_TEARDOWN_CHILD_ENV).as_deref() != Ok("1") {
+    const CHILD_COMPLETE: &str = "recomp-rs teardown and reboot verified";
+    if crate::diag_env::diag_env(RECOMP_TEARDOWN_CHILD_ENV).as_deref() != Some("1") {
         let output = std::process::Command::new(
             std::env::current_exe().expect("locate fn64-abi test binary"),
         )
         .arg("--exact")
         .arg("recompiled::tests::live_program_b::recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest")
         .arg("--test-threads=1")
+        .arg("--nocapture")
         .env(RECOMP_TEARDOWN_CHILD_ENV, "1")
         .env("FN64_MPROTECT_BARRIER", "1")
         .output()
         .expect("spawn recomp-rs barrier teardown child");
+        // libtest exits successfully even when a stale --exact filter selects zero tests.
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            output.status.success(),
-            "child failed: status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status.success() && stderr.lines().any(|line| line == CHILD_COMPLETE),
+            "child did not complete: status={}\nstdout:\n{}\nstderr:\n{stderr}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
         );
         return;
     }
@@ -949,4 +952,5 @@ fn recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches
         crate::write_barrier::guard::state_snapshot_for_test(),
         (false, 0, 0, 0)
     );
+    eprintln!("{CHILD_COMPLETE}");
 }
