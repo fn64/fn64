@@ -545,6 +545,10 @@ fn addiu_zero(rt: u32, imm: u32) -> u32 {
     (0x09 << 26) | (rt << 16) | (imm & 0xffff)
 }
 
+fn xbus_batch_requested() -> bool {
+    crate::diag_env::diag_env("FN64_RAW_DPC_TASK_BATCH").as_deref() != Some("0")
+}
+
 #[test]
 fn rsp_driven_xbus_pending_loop_routes_through_the_session_when_registered() {
     // Real RSP DPC command bytes staged directly into DMEM at DPC_START
@@ -617,7 +621,14 @@ fn rsp_driven_xbus_pending_loop_routes_through_the_session_when_registered() {
             .expect("IMEM program write must succeed");
     });
     install_running_task_lineage(task_addr, RspTaskAdmissionGeneration::first());
-    register_session_backend(rdram.len());
+    let immediate = if xbus_batch_requested() {
+        register_session_backend(rdram.len());
+        None
+    } else {
+        Some(audio_priority_join::register_observed_local_backend(
+            rdram.len(),
+        ))
+    };
     let guest_task_observation = crate::render_observation::begin_guest_task(
         task_addr.offset(),
         RspTaskAdmissionGeneration::first().get(),
@@ -653,8 +664,44 @@ fn rsp_driven_xbus_pending_loop_routes_through_the_session_when_registered() {
     crate::drain_render_batch_observations(&mut batches);
     let mut tasks = Vec::new();
     crate::drain_guest_task_observations(&mut tasks);
-    assert_eq!(batches.len(), 1);
+    assert!(result.pending_raw_dpc_task_batch.is_none());
     assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0].rsp_dispatch_lane,
+        crate::GuestRspDispatchLane::Interpreted
+    );
+    assert_eq!(tasks[0].outcome, crate::GuestTaskOutcome::Completed);
+    assert_eq!(tasks[0].coherence_reason, None);
+    let mut visual = Vec::new();
+    crate::drain_raw_dpc_visual_checkpoint_observations(&mut visual);
+    if let Some(gate) = immediate {
+        gate.assert_immediate_xbus([(DPC_START, &words), (DPC_START_2, &words)]);
+        assert!(batches.is_empty());
+        assert!(visual.is_empty());
+        assert_eq!(tasks[0].queue, crate::GuestTaskQueueIdentity::NotApplicable);
+        assert_eq!(
+            tasks[0].rdp_execution,
+            crate::GuestTaskRdpExecution::Unavailable
+        );
+        assert_eq!(
+            tasks[0].host_thread,
+            crate::RenderBatchHostThread::Emulation
+        );
+    } else {
+        assert_xbus_batch_receipts(&words, command_bytes.len(), &batches, &tasks, visual);
+    }
+    crate::set_raw_dpc_visual_checkpoint_observation_enabled(false);
+    teardown();
+}
+
+fn assert_xbus_batch_receipts(
+    words: &[u32],
+    command_len: usize,
+    batches: &[crate::RenderBatchObservation],
+    tasks: &[crate::GuestTaskObservation],
+    mut visual: Vec<crate::RawDpcVisualCheckpointObservation>,
+) {
+    assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].member_count, 2);
     assert_eq!(batches[0].members.len(), 2);
     assert_eq!(
@@ -670,7 +717,7 @@ fn rsp_driven_xbus_pending_loop_routes_through_the_session_when_registered() {
         batches[0].members[0].transaction.get() < batches[0].members[1].transaction.get(),
         "timing seeds must retain the ordered device-fabric transaction identities"
     );
-    let expected_workload = fn64_render::inspect_raw_rdp_structural_workload(&words)
+    let expected_workload = fn64_render::inspect_raw_rdp_structural_workload(words)
         .unwrap()
         .complete()
         .unwrap();
@@ -699,8 +746,8 @@ fn rsp_driven_xbus_pending_loop_routes_through_the_session_when_registered() {
             })
             .collect::<Vec<_>>(),
         vec![
-            vec![(u32::try_from(command_bytes.len()).unwrap(), Some(6))],
-            vec![(u32::try_from(command_bytes.len()).unwrap(), Some(10))],
+            vec![(u32::try_from(command_len).unwrap(), Some(6))],
+            vec![(u32::try_from(command_len).unwrap(), Some(10))],
         ],
         "timing seeds must retain each interpreted DP_END boundary and diagnostic step"
     );
@@ -726,15 +773,7 @@ fn rsp_driven_xbus_pending_loop_routes_through_the_session_when_registered() {
         }
     );
     assert_eq!(tasks[0].rdp_execution, expected_rdp);
-    assert_eq!(
-        tasks[0].rsp_dispatch_lane,
-        crate::GuestRspDispatchLane::Interpreted
-    );
-    assert_eq!(tasks[0].outcome, crate::GuestTaskOutcome::Completed);
     assert_eq!(tasks[0].host_thread, batches[0].host_thread);
-    assert_eq!(tasks[0].coherence_reason, None);
-    let mut visual = Vec::new();
-    crate::drain_raw_dpc_visual_checkpoint_observations(&mut visual);
     assert_eq!(visual.len(), 2);
     assert_eq!(
         visual
@@ -760,8 +799,6 @@ fn rsp_driven_xbus_pending_loop_routes_through_the_session_when_registered() {
     }
     crate::drain_raw_dpc_visual_checkpoint_observations(&mut visual);
     assert_eq!(visual.len(), 2, "visual receipts must drain exactly once");
-    crate::set_raw_dpc_visual_checkpoint_observation_enabled(false);
-    teardown();
 }
 
 /// The threaded transactional path retains the FullSync schedule receipt and

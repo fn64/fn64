@@ -2,13 +2,17 @@
 //! ends at handoff, and DP retires at a workload-derived deadline no matter
 //! when the worker finishes.
 //!
+//! With task batching disabled the same XBUS programs publish both members
+//! synchronously. Only SP and the following DP interrupt wait for guest time
+//! (see dispatch_lle_task and DeviceFabric::finish_rcp_task).
+//!
 //! The threaded raw-DPC path hands an RSP task's coalesced DPC runs to the
 //! `fn64-rdp` worker as immutable owned command words. Handoff clears
 //! `DPC_STATUS_DMA_BUSY` and advances CURRENT to member 0's END, so a
 //! following RSP boot (`rspboot_waits_for_live_dmem_dpc`) never waits on the
 //! worker; CMD_BUSY stays set until the retirement deadline fixed at handoff.
 //!
-//! Every interleaving here is forced, not timed: the real `WgpuBackend` runs
+//! Every worker interleaving here is forced, not timed: the real `WgpuBackend` runs
 //! on the real worker but blocks inside `execute_raw_dpc_task_batch` until the
 //! test releases it (`audio_priority_join::GatedRawDpcBackend`). Guest time
 //! moves only through `advance_virtual_time`. No assertion depends on host
@@ -98,6 +102,187 @@ fn on_fresh_emulation_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send 
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+fn overwrite_inputs(rdram: &mut [u8]) {
+    with_host(|host| {
+        let memory = host.device_fabric.rsp_memory_mut();
+        for (start, end) in [MEMBER0, MEMBER1] {
+            memory
+                .write_bytes(
+                    fn64_runtime::RspMemAddr::from_parts(
+                        fn64_runtime::RspMemoryBank::Dmem,
+                        u16::try_from(start).unwrap(),
+                    ),
+                    &vec![0xa5; (end - start) as usize],
+                )
+                .unwrap();
+        }
+    });
+    let mut view = fn64_runtime::RdramViewMut::from_storage(rdram);
+    for offset in 0..u32::from(PUBLISHED_TMEM_LEN) {
+        view.write_u8(RdramAddr::from_offset(TEXTURE_SOURCE_ADDR + offset), 0xa5);
+    }
+}
+
+enum ImmediateCase {
+    Fetch,
+    Overwrite,
+    Completion,
+    LaterGraphics,
+    Stores(Vec<GuestStore>),
+}
+
+fn check_immediate(case: ImmediateCase) {
+    on_fresh_emulation_thread(move || {
+        crate::load_rom(Vec::new());
+        crate::set_render_batch_observation_enabled(true);
+        let mut rdram = rdram_with_texture_source();
+        let gate = register_gated_threaded_backend(rdram.len());
+        with_host(|host| {
+            host.runtime_rdram = rdram.as_mut_ptr();
+            host.runtime_rdram_len = rdram.len();
+            host.device_fabric.set_trace_enabled(true);
+        });
+        let poison = poison_fill_target(&mut rdram);
+        let first = match case {
+            ImmediateCase::Stores(_) => overlap_member0_words(),
+            _ => one_load_block_words(),
+        };
+        let members = [first, one_load_block_then_full_sync_words()];
+        stage_members(&members);
+        let task = RdramAddr::from_offset(0);
+        install_running_task_lineage(task, RspTaskAdmissionGeneration::first());
+        let result = unsafe {
+            dispatch_lle_task(
+                rdram.as_mut_ptr(),
+                Some(task),
+                false,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        assert!(result.pending_raw_dpc_task_batch.is_none());
+        assert_eq!(result.dp_full_sync, fn64_render::DpFullSyncStatus::Reached);
+        gate.assert_immediate_xbus([(MEMBER0.0, &members[0]), (MEMBER1.0, &members[1])]);
+        let published = guest_dpc();
+        assert_eq!((published.start, published.end), MEMBER1);
+        assert_eq!(published.current, MEMBER1.1);
+        assert_ne!(published.status & fn64_runtime::DPC_STATUS_XBUS_DMEM_DMA, 0);
+        assert_eq!(published.status & DPC_BUSY_BITS, 0);
+        assert!(!rspboot_waits_for_live_dmem_dpc(published.status));
+        let tmem = gate.published_tmem.lock().unwrap().clone();
+        assert_eq!(tmem.len(), 2);
+        for image in &tmem {
+            assert!(image.iter().any(Option::is_some));
+            assert_tmem_came_from_initial_source(image);
+        }
+
+        let now = device_now();
+        let sp_at = now + SP_STEPS;
+        let dp_at = sp_at + 1;
+        crate::pi::start_live_rcp_task_with_latency(
+            rcp_completion_plan(result.dp_full_sync, "immediate XBUS"),
+            SP_STEPS,
+        )
+        .unwrap();
+        retire_rsp_task_lineage_after_synchronous_result(task, "immediate XBUS");
+        with_host(|host| {
+            use fn64_runtime::device::ScheduledDeviceEventKind::{Dp, Sp};
+            let scheduled = host.device_fabric.evidence_snapshot().scheduled_events;
+            let events: Vec<_> = scheduled.iter().map(|e| (e.at.get(), e.kind)).collect();
+            assert_eq!(events, [(sp_at, Sp), (dp_at, Dp)]);
+        });
+        let forbidden = forbid_blocking_join("immediate XBUS has no worker batch");
+        let expected =
+            check_immediate_guest_access(case, &mut rdram, now, published, &tmem, poison);
+        crate::advance_virtual_time(sp_at);
+        assert!(!dp_pending());
+        assert_eq!(read_fill_target_logical(&rdram), expected);
+        crate::advance_virtual_time(dp_at);
+        forbidden.disarm();
+        assert!(dp_pending());
+        assert_eq!(guest_dpc(), published);
+        assert_eq!(read_fill_target_logical(&rdram), expected);
+        assert_eq!(*gate.published_tmem.lock().unwrap(), tmem);
+        assert_completions(sp_at, dp_at);
+        let mut batches = Vec::new();
+        crate::drain_render_batch_observations(&mut batches);
+        assert!(batches.is_empty());
+        teardown();
+        gate.assert_final_tmem(&tmem[1]);
+    });
+}
+
+fn check_immediate_guest_access(
+    case: ImmediateCase,
+    rdram: &mut [u8],
+    now: u64,
+    published: GuestDpc,
+    tmem: &[Vec<Option<u8>>],
+    mut expected: Vec<u8>,
+) -> Vec<u8> {
+    match case {
+        ImmediateCase::Fetch => {
+            crate::advance_virtual_time(now + 1);
+            assert_eq!(guest_dpc(), published);
+        }
+        ImmediateCase::Overwrite => {
+            assert!(tmem.iter().flatten().flatten().all(|byte| *byte != 0xa5));
+            overwrite_inputs(rdram);
+        }
+        ImmediateCase::Completion => {
+            crate::advance_virtual_time(now + LATE_WORKER_CYCLES);
+            assert!(!dp_pending());
+        }
+        ImmediateCase::LaterGraphics => {
+            crate::advance_virtual_time(now + 1_000);
+            crate::task_dispatch::join_async_lle_render_task(
+                crate::RenderBatchJoinCause::LaterGraphics,
+            );
+            crate::advance_virtual_time(now + 1_001);
+            assert!(!dp_pending(), "no worker retirement to pull forward");
+        }
+        ImmediateCase::Stores(stores) => {
+            let filled = rdp_wins_inside_rect(&expected);
+            assert_ne!(filled, expected);
+            assert_eq!(read_fill_target_logical(rdram), filled);
+            expected = filled;
+            for store in stores {
+                let offset = pixel_offset(store.x, store.y);
+                assert_ne!(halfword_at(&expected, store.x, store.y), store.value);
+                guest_store16(rdram, store.x, store.y, store.value);
+                expected[offset..offset + 2].copy_from_slice(&store.value.to_be_bytes());
+            }
+            assert_eq!(read_fill_target_logical(rdram), expected);
+        }
+    }
+    expected
+}
+
+fn assert_completions(sp_at: u64, dp_at: u64) {
+    with_host(|host| {
+        use fn64_runtime::{DeviceTraceKind, RcpTaskCompletion};
+        let completions: Vec<_> = host
+            .device_fabric
+            .trace()
+            .iter()
+            .filter_map(|event| match event.kind {
+                DeviceTraceKind::RcpTaskComplete(source) => Some((event.at.get(), source)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completions,
+            [
+                (sp_at, RcpTaskCompletion::Sp),
+                (dp_at, RcpTaskCompletion::Dp)
+            ]
+        );
+        assert!(host.device_fabric.next_deadline().is_none());
+    });
+}
+
 fn run(finish: WorkerFinish, writes: PendingGuestWrites) -> RunObservation {
     on_fresh_emulation_thread(move || {
         crate::set_render_batch_observation_enabled(true);
@@ -133,24 +318,7 @@ fn run_on_this_thread(finish: WorkerFinish, writes: PendingGuestWrites) -> RunOb
     assert!(!dp_pending());
 
     if let PendingGuestWrites::OverwriteCommandsAndTextureSource = writes {
-        with_host(|host| {
-            let memory = host.device_fabric.rsp_memory_mut();
-            for (start, end) in [MEMBER0, MEMBER1] {
-                memory
-                    .write_bytes(
-                        fn64_runtime::RspMemAddr::from_parts(
-                            fn64_runtime::RspMemoryBank::Dmem,
-                            u16::try_from(start).unwrap(),
-                        ),
-                        &vec![0xa5; (end - start) as usize],
-                    )
-                    .unwrap();
-            }
-        });
-        let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
-        for offset in 0..u32::from(PUBLISHED_TMEM_LEN) {
-            view.write_u8(RdramAddr::from_offset(TEXTURE_SOURCE_ADDR + offset), 0xa5);
-        }
+        overwrite_inputs(&mut rdram);
     }
 
     let release = |gate: &GateHandles| {
@@ -227,6 +395,14 @@ fn assert_fetch_state_is_self_consistent(dpc: GuestDpc) {
 
 #[test]
 fn handoff_ends_the_fetch_and_keeps_the_command_busy_until_the_deadline() {
+    if xbus_batch_requested() {
+        assert_batched_fetch();
+    } else {
+        check_immediate(ImmediateCase::Fetch);
+    }
+}
+
+fn assert_batched_fetch() {
     let observed = run(WorkerFinish::AtHandoff, PendingGuestWrites::None);
 
     // Only member 0 is guest-visible while pending; the RSP program's later
@@ -271,6 +447,14 @@ fn handoff_ends_the_fetch_and_keeps_the_command_busy_until_the_deadline() {
 /// worker's owned inputs.
 #[test]
 fn guest_overwrites_after_fetch_handoff_cannot_change_the_rendered_batch() {
+    if xbus_batch_requested() {
+        assert_batched_overwrites();
+    } else {
+        check_immediate(ImmediateCase::Overwrite);
+    }
+}
+
+fn assert_batched_overwrites() {
     let reference = run(WorkerFinish::AtHandoff, PendingGuestWrites::None);
     let overwritten = run(
         WorkerFinish::AfterJoinBlocks,
@@ -298,6 +482,14 @@ fn guest_overwrites_after_fetch_handoff_cannot_change_the_rendered_batch() {
 /// Host speed changes only how long the deadline join waits.
 #[test]
 fn dp_retires_at_the_workload_deadline_however_late_the_worker_finishes() {
+    if xbus_batch_requested() {
+        assert_batched_deadline();
+    } else {
+        check_immediate(ImmediateCase::Completion);
+    }
+}
+
+fn assert_batched_deadline() {
     let runs: Vec<(WorkerFinish, RunObservation)> = [
         WorkerFinish::AtHandoff,
         WorkerFinish::After40kCycles,
@@ -344,6 +536,14 @@ fn dp_retires_at_the_workload_deadline_however_late_the_worker_finishes() {
 /// handoff queues behind it.
 #[test]
 fn a_later_graphics_task_pulls_the_retirement_to_the_next_cycle() {
+    if xbus_batch_requested() {
+        assert_batched_later_graphics();
+    } else {
+        check_immediate(ImmediateCase::LaterGraphics);
+    }
+}
+
+fn assert_batched_later_graphics() {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
     let gate = register_gated_threaded_backend(rdram.len());
@@ -483,17 +683,12 @@ fn guest_store16(rdram: &mut [u8], x: u32, y: u32, value: u16) {
     crate::fn64_c_rdram_write(0x8000_0000 | u64::from(offset), 2, u64::from(value));
 }
 
-/// Overlap fixture members, placed at `MEMBERS` in DMEM and submitted by one
-/// RSP program through COP0 so they coalesce into one transactional batch.
-fn start_gated_members(
-    rdram: &mut [u8],
-    gate: &GateHandles,
-    members: [Vec<u32>; 2],
-) -> ParkedBatch {
+/// Two disjoint DMEM ranges submitted by one RSP program through COP0.
+fn stage_members(members: &[Vec<u32>; 2]) {
     let mut program = Vec::new();
     with_host(|host| {
         let memory = host.device_fabric.rsp_memory_mut();
-        for (index, (start, words)) in MEMBERS.into_iter().zip(&members).enumerate() {
+        for (index, (start, words)) in MEMBERS.into_iter().zip(members).enumerate() {
             let bytes = words_to_be_bytes(words);
             let end = u32::from(start) + bytes.len() as u32;
             if let Some(next) = MEMBERS.get(index + 1) {
@@ -514,7 +709,6 @@ fn start_gated_members(
         program.push(0x0000_000d);
         write_imem_program(memory, &program);
     });
-    dispatch_and_park_gated_task(rdram, gate, SP_STEPS)
 }
 
 struct OverlapObservation {
@@ -547,14 +741,11 @@ fn run_overlap_on_this_thread(stores: &[GuestStore]) -> OverlapObservation {
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
     });
-    let parked = start_gated_members(
-        &mut rdram,
-        &gate,
-        [
-            overlap_member0_words(),
-            one_load_block_then_full_sync_words(),
-        ],
-    );
+    stage_members(&[
+        overlap_member0_words(),
+        one_load_block_then_full_sync_words(),
+    ]);
+    let parked = dispatch_and_park_gated_task(&mut rdram, &gate, SP_STEPS);
 
     let pending = guest_dpc();
     for store in stores {
@@ -631,8 +822,16 @@ fn guest_stores_into_the_pending_color_image_resolve_at_the_retirement_deadline(
         .collect();
     assert!(partial.contains(&true) && partial.contains(&false));
 
+    if xbus_batch_requested() {
+        assert_batched_stores(&stores);
+    } else {
+        check_immediate(ImmediateCase::Stores(stores));
+    }
+}
+
+fn assert_batched_stores(stores: &[GuestStore]) {
     let reference = run_overlap(&[]);
-    let observed = run_overlap(&stores);
+    let observed = run_overlap(stores);
 
     // Reference: the batch paints exactly the rectangle over the poison, so
     // every assertion below compares against a non-vacuous fill.
@@ -650,7 +849,7 @@ fn guest_stores_into_the_pending_color_image_resolve_at_the_retirement_deadline(
             );
         }
     }
-    for store in &stores {
+    for store in stores {
         assert_ne!(
             store.value,
             expected_fill_halfword(OVERLAP_FILL_COLOR, store.x)
@@ -665,7 +864,7 @@ fn guest_stores_into_the_pending_color_image_resolve_at_the_retirement_deadline(
     // finished: the guest reads its own stores over the poison and no fill
     // byte.
     let mut expected_before = observed.poison.clone();
-    for store in &stores {
+    for store in stores {
         let offset = pixel_offset(store.x, store.y);
         expected_before[offset..offset + 2].copy_from_slice(&store.value.to_be_bytes());
     }
@@ -681,7 +880,7 @@ fn guest_stores_into_the_pending_color_image_resolve_at_the_retirement_deadline(
         rdp_wins_inside_rect(&observed.before_deadline),
         "post-retirement image"
     );
-    for store in &stores {
+    for store in stores {
         let pixel = halfword_at(&observed.at_deadline, store.x, store.y);
         let fill = expected_fill_halfword(OVERLAP_FILL_COLOR, store.x);
         if in_rect(store.x, store.y) {

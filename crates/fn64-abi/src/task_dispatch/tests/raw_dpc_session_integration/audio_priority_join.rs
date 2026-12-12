@@ -43,6 +43,7 @@ pub(super) const SP_STEPS: u64 = 100_000;
 /// tells no lies: it only delays.
 struct GatedRawDpcBackend {
     inner: fn64_render_wgpu::WgpuBackend,
+    events: std::sync::mpsc::Sender<DispatchEvent>,
     /// Signalled by the worker once it is inside
     /// `execute_raw_dpc_task_batch`, so the test can be certain the
     /// blocked-worker state is real and not a race it merely hopes for.
@@ -163,6 +164,10 @@ impl fn64_render::RawDpcBackend for GatedRawDpcBackend {
         &mut self,
         request: fn64_render::RawDpcPlanRequest,
     ) -> Result<fn64_render::PlannedRawDpcSubmission, fn64_render::RenderError> {
+        let _ = self.events.send(DispatchEvent::Plan(
+            request.capture().transaction_sequence(),
+            request.capture().submission().clone(),
+        ));
         self.inner.plan_raw_dpc(request)
     }
 
@@ -177,6 +182,7 @@ impl fn64_render::RawDpcBackend for GatedRawDpcBackend {
         &mut self,
         bound: fn64_render::BoundSubmittedRawDpc,
     ) -> Result<fn64_render::BackendPreparedRawDpc, fn64_render::RenderError> {
+        let _ = self.events.send(DispatchEvent::Execute(bound.submission()));
         self.inner.execute_raw_dpc(bound)
     }
 
@@ -240,20 +246,95 @@ impl fn64_render::RawDpcBackend for GatedRawDpcBackend {
         publication: fn64_render::ReadyRawDpcCommitCapsule<'_>,
     ) -> fn64_render::CommittedRawDpcOutcome {
         let outcome = self.inner.publish_raw_dpc(publication);
-        let physical = self.inner.physical_tmem();
-        self.published_tmem.lock().unwrap().push(
-            (0..PUBLISHED_TMEM_LEN)
-                .map(|address| physical.valid_byte(address))
-                .collect(),
-        );
+        let _ = self
+            .events
+            .send(DispatchEvent::Publish(outcome.submission()));
+        self.published_tmem.lock().unwrap().push(self.tmem_prefix());
         outcome
     }
 }
 
 impl fn64_render::SettingsSink for GatedRawDpcBackend {}
 
+#[derive(Debug)]
+enum DispatchEvent {
+    Plan(u64, fn64_render::OwnedRawDpcSubmission),
+    Execute(fn64_render::ir::SubmissionIdentity),
+    Publish(fn64_render::ir::SubmissionIdentity),
+    FinalTmem(Vec<Option<u8>>),
+}
+
+impl GatedRawDpcBackend {
+    fn tmem_prefix(&self) -> Vec<Option<u8>> {
+        let physical = self.inner.physical_tmem();
+        (0..PUBLISHED_TMEM_LEN)
+            .map(|address| physical.valid_byte(address))
+            .collect()
+    }
+}
+
+impl Drop for GatedRawDpcBackend {
+    fn drop(&mut self) {
+        // The wrapper is the last point with access to live TMEM after guest writes.
+        let _ = self
+            .events
+            .send(DispatchEvent::FinalTmem(self.tmem_prefix()));
+    }
+}
+
+impl GateHandles {
+    pub(super) fn assert_final_tmem(&self, expected: &[Option<u8>]) {
+        let rest: Vec<_> = self.events.try_iter().collect();
+        assert!(
+            matches!(rest.as_slice(), [DispatchEvent::FinalTmem(bytes)] if bytes == expected),
+            "{rest:?}"
+        );
+    }
+
+    pub(super) fn assert_immediate_xbus(&self, members: [(u32, &[u32]); 2]) {
+        use DispatchEvent::*;
+        let events: Vec<_> = self.events.try_iter().collect();
+        let [Plan(a, first), Execute(x), Publish(px), Plan(b, second), Execute(y), Publish(py)] =
+            events.as_slice()
+        else {
+            panic!("expected two immediate plan/execute/publish sequences, got {events:?}");
+        };
+        assert!(a < b);
+        assert_ne!(x, y);
+        assert_eq!((x, y), (px, py));
+        for (actual, (start, words)) in [first, second].into_iter().zip(members) {
+            let bytes = words_to_be_bytes(words);
+            assert_eq!(
+                *actual,
+                fn64_render::OwnedRawDpcSubmission::from_xbus_payload(
+                    start,
+                    start + bytes.len() as u32,
+                    bytes,
+                )
+                .unwrap()
+            );
+        }
+        assert_eq!(
+            self.entered.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        assert!(!crate::task_dispatch::async_lle_render_pending());
+        with_host(|host| {
+            assert!(host.device_fabric.pending_dpc_submission().is_none());
+            assert!(host
+                .device_fabric
+                .pending_dpc_retirements()
+                .next()
+                .is_none());
+            assert!(host.device_fabric.next_deadline().is_none());
+        });
+        assert!(!dp_pending());
+    }
+}
+
 /// Handles the test keeps on a registered [`GatedRawDpcBackend`].
 pub(super) struct GateHandles {
+    events: std::sync::mpsc::Receiver<DispatchEvent>,
     pub(super) entered: std::sync::mpsc::Receiver<()>,
     pub(super) release: std::sync::mpsc::SyncSender<()>,
     pub(super) finished: std::sync::mpsc::Receiver<()>,
@@ -263,8 +344,7 @@ pub(super) struct GateHandles {
 /// Register a real `WgpuBackend`, wrapped so its raw-DPC execution can be
 /// gated, on the **threaded** worker -- the only registration that defers a
 /// batch past its RSP task (the `Local` backend completes synchronously and
-/// schedules no retirement), which is why none of these tests uses
-/// `set_render_backend`.
+/// schedules no retirement).
 pub(super) fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
     register_gated_threaded_backend_with(rdram_len, GatedDelivery::Source, false)
 }
@@ -300,28 +380,49 @@ fn register_gated_threaded_backend_with(
             .enable_presented_post_vi_field_delivery()
             .expect("WgpuBackend provides post-VI delivery"),
     }
+    let (backend, gate) = gated_backend(inner, forward_concurrent_vi);
+    set_threaded_render_backend(backend, rdram_len);
+    set_raw_dpc_session(session);
+    gate
+}
+
+pub(super) fn register_observed_local_backend(rdram_len: usize) -> GateHandles {
+    let (inner, session) = fn64_render_wgpu::WgpuBackend::try_new().unwrap();
+    let (backend, gate) = gated_backend(inner, false);
+    // An unexpected synchronous batch must fail the trace check without blocking.
+    gate.release.send(()).unwrap();
+    set_render_backend(backend, rdram_len);
+    set_raw_dpc_session(session);
+    gate
+}
+
+fn gated_backend(
+    inner: fn64_render_wgpu::WgpuBackend,
+    forward_concurrent_vi: bool,
+) -> (Box<GatedRawDpcBackend>, GateHandles) {
+    let (events_tx, events) = std::sync::mpsc::channel();
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
     let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
     let published_tmem = std::sync::Arc::default();
-    set_threaded_render_backend(
+    (
         Box::new(GatedRawDpcBackend {
             inner,
+            events: events_tx,
             entered: entered_tx,
             release: release_rx,
             finished: finished_tx,
             published_tmem: std::sync::Arc::clone(&published_tmem),
             forward_concurrent_vi,
         }),
-        rdram_len,
-    );
-    set_raw_dpc_session(session);
-    GateHandles {
-        entered: entered_rx,
-        release: release_tx,
-        finished: finished_rx,
-        published_tmem,
-    }
+        GateHandles {
+            events,
+            entered: entered_rx,
+            release: release_tx,
+            finished: finished_rx,
+            published_tmem,
+        },
+    )
 }
 
 /// Undo everything these tests register.
