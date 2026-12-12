@@ -113,6 +113,7 @@ fn context_from_evidence_for_test(
         os_interrupt_mask: snapshot.os_interrupt_mask,
         thread_return_pc: snapshot.thread_return_pc,
         indirect_transfers: std::collections::VecDeque::new(),
+        provenance: Default::default(),
     }
 }
 

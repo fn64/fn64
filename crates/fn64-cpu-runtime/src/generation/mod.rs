@@ -432,17 +432,26 @@ impl PrecompiledGenerationBackingV1 {
         physical_start: u32,
         physical_end: u32,
     ) -> bool {
-        self.spans.iter().any(|span| {
+        self.digested_ranges(image_start, image_end)
+            .any(|range| physical_start < range.end && physical_end > range.start)
+    }
+
+    fn digested_ranges(
+        &self,
+        image_start: GuestPc,
+        image_end: GuestPc,
+    ) -> impl Iterator<Item = std::ops::Range<u32>> + '_ {
+        self.spans.iter().filter_map(move |span| {
             let virtual_start = span.virtual_start.max(image_start);
             let virtual_end = span.virtual_end().min(image_end);
             if virtual_start >= virtual_end {
-                return false;
+                return None;
             }
             let clipped_start = span
                 .physical_at(virtual_start)
                 .expect("clipped image start left its backing span");
             let clipped_end = clipped_start + (virtual_end.get() - virtual_start.get());
-            physical_start < clipped_end && physical_end > clipped_start
+            Some(clipped_start..clipped_end)
         })
     }
 }
@@ -770,6 +779,26 @@ impl PrecompiledGenerationCatalog {
         })
     }
 
+    /// Retry an unmapped dispatch through the closed generation catalog.
+    /// A catalog-owned address either activates or produces a generation
+    /// error. Only an address outside the catalog stays unmapped.
+    pub fn activate_for_fault_with(
+        &mut self,
+        fault: crate::CpuFault,
+        ctx: &mut crate::RecompContext,
+        read_virtual_byte: impl FnMut(u32) -> u8,
+    ) -> Result<GenerationResolution, GenerationLookupError> {
+        let result = self.activate_for_fetch_with(fault.at.pc, read_virtual_byte);
+        match result {
+            Ok(_) => crate::run_evidence::generation_retry(ctx, fault, true),
+            Err(GenerationLookupError::AotMiss(_) | GenerationLookupError::NoGenerationMatched { .. }) => {
+                crate::run_evidence::generation_retry(ctx, fault, false);
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
     fn activate_for_fetch_with_digest(
         &mut self,
         pc: GuestPc,
@@ -823,6 +852,7 @@ impl PrecompiledGenerationCatalog {
         }
         let &selected = match matches.as_slice() {
             [] => {
+                crate::run_evidence::observe(|state| state.counts.generation_misses += 1);
                 if missed.len() > 1 {
                     return Err(GenerationLookupError::NoGenerationMatched {
                         pc,
@@ -888,6 +918,12 @@ impl PrecompiledGenerationCatalog {
         self.active = replacement;
         retired.sort_unstable();
         retired.dedup();
+        crate::run_evidence::observe(|state| {
+            state.activate_image(
+                selected_generation.image_start.get()..selected_generation.image_end.get(),
+                selected_generation.id,
+            );
+        });
         Ok(GenerationResolution {
             entry: selected_generation.key(pc),
             generation: selected_generation.id,
@@ -1440,6 +1476,19 @@ impl BackedPrecompiledGenerationCatalogV1 {
         Ok(())
     }
 
+    fn digest_words(
+        &self,
+        generation: &PrecompiledGeneration,
+    ) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let backing = &self.backings[self
+            .backings
+            .binary_search_by_key(&generation.id, |backing| backing.generation)
+            .expect("validated generation has no physical backing")];
+        backing
+            .digested_ranges(generation.image_start, generation.image_end)
+            .map(|range| range.start as usize / 4..range.end as usize / 4)
+    }
+
     pub fn activate_for_fetch_with_physical(
         &mut self,
         pc: GuestPc,
@@ -1453,14 +1502,44 @@ impl BackedPrecompiledGenerationCatalogV1 {
                     .binary_search_by_key(&generation.id, |backing| backing.generation)
                     .expect("validated generation has no physical backing")];
                 live_sha256_mapped_with(generation, backing, &mut read_physical_byte)
+            })
+            .inspect_err(|error| {
+                if matches!(
+                    error,
+                    GenerationLookupError::AotMiss(_)
+                        | GenerationLookupError::NoGenerationMatched { .. }
+                ) {
+                    crate::run_evidence::observe(|state| {
+                        if !state.dma_words.is_empty()
+                            && self
+                                .catalog
+                                .generations
+                                .iter()
+                                .filter(|g| g.contains(pc))
+                                .any(|g| {
+                                    self.digest_words(g)
+                                        .any(|words| state.dma_words[words].contains(&true))
+                                })
+                        {
+                            state.counts.generation_misses_after_dma += 1;
+                        }
+                    });
+                }
             })?;
-        let digest = self
+        let selected = self
             .catalog
             .generations
             .iter()
             .find(|generation| generation.id == resolution.generation)
-            .expect("successful activation selected an unknown generation")
-            .expected_sha256;
+            .expect("successful activation selected an unknown generation");
+        crate::run_evidence::observe(|state| {
+            if !state.dma_words.is_empty() {
+                for words in self.digest_words(selected) {
+                    state.dma_words[words].fill(false);
+                }
+            }
+        });
+        let digest = selected.expected_sha256;
         notify_backed_generation_activation_v1(&BackedGenerationActivationObservationV1 {
             requested_pc: pc,
             generation: resolution.generation,

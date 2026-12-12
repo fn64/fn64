@@ -413,6 +413,14 @@ pub fn run_bank_with_memory_port(
     mem: &mut Rdram<'_>,
     port: &mut MemoryPort<'_>,
 ) -> Result<BlockRun, UnsupportedOp> {
+    ctx.provenance = Default::default();
+    crate::run_evidence::observe(|state| {
+        if entry.bank == bank && catalog.resolve(entry).is_ok() {
+            state.counts.dev_interpreter_entries += 1;
+        } else if entry.pc.is_instruction_aligned() {
+            state.counts.unsupported_destinations += 1;
+        }
+    });
     let interp = Interp {
         instructions: catalog,
         bank,

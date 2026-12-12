@@ -668,6 +668,12 @@ fn notify_attributed_guest_write(channel: WriterChannel, offset: u32, len: u32) 
             state.mark_pages(offset, len);
             (state.write_observer, state.boundary_observer)
         });
+        if matches!(
+            channel,
+            WriterChannel::PiDma | WriterChannel::SiDma | WriterChannel::SpDma
+        ) {
+            crate::run_evidence::dma_write(offset, len);
+        }
         if write_observer.is_some() || boundary_observer.is_some() {
             dispatch_write_observers(
                 write_observer,

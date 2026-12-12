@@ -618,6 +618,8 @@ pub struct RecompContext {
     /// after each push so the existing `&[T]` accessor keeps working with no
     /// change to its callers.
     indirect_transfers: std::collections::VecDeque<IndirectTransferObservation>,
+    /// Run identity prevents an earlier measurement leaking into a later one.
+    pub(crate) provenance: crate::run_evidence::Provenance,
 }
 
 impl RecompContext {
@@ -873,6 +875,11 @@ impl RecompContext {
         target_pc: u32,
         link_pc: Option<u32>,
     ) {
+        self.provenance.indirect = if self.is_thread_return(target_pc) || target_pc & 3 != 0 {
+            None
+        } else {
+            crate::run_evidence::issued(target_pc)
+        };
         if self.indirect_transfers.len() == Self::INDIRECT_TRANSFER_HISTORY_LIMIT {
             self.indirect_transfers.pop_front();
         }

@@ -164,7 +164,7 @@ pub(super) fn run_block_program(
             _ => None,
         };
         let unresolved_generation_entry = match dispatched.exit {
-            BlockExit::Fault(CpuFault {
+            BlockExit::Fault(fault @ CpuFault {
                 at,
                 kind:
                     fn64_cpu_runtime::CpuFaultKind::UnknownBank
@@ -175,7 +175,7 @@ pub(super) fn run_block_program(
                 .borrow_mut()
                 .as_mut()
                 .and_then(|catalog| {
-                    match catalog.activate_for_fetch_with(at.pc, |vaddr| {
+                    match catalog.activate_for_fault_with(fault, ctx, |vaddr| {
                         mem.load_bu(0xffff_ffff_0000_0000u64 | u64::from(vaddr))
                     }) {
                         Ok(resolution) => Some(resolution.entry),

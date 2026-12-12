@@ -1161,3 +1161,116 @@
         assert_eq!(selected_large.entry.bank, BankId::new(11));
         assert_eq!(selected_large.retired, vec![GenerationId::new(2)]);
     }
+
+    #[test]
+    fn cpu_receipt_tracks_replacement_and_only_overlapping_dma_misses() {
+        let a = [0x24, 2, 0, 1, 0, 0, 0, 0];
+        let b = [0x24, 2, 0, 2, 0, 0, 0, 0];
+        let mut catalog = PrecompiledGenerationCatalog::new();
+        catalog.register(generation(1, 11, &a)).unwrap();
+        catalog.register(generation(2, 12, &b)).unwrap();
+        let backing = |id| {
+            PrecompiledGenerationBackingV1::new(
+                GenerationId::new(id),
+                vec![BackedExecutableSpanV1::new(VA, 0x40, 8).unwrap()],
+            )
+            .unwrap()
+        };
+        let mut backed =
+            BackedPrecompiledGenerationCatalogV1::new(catalog, vec![backing(1), backing(2)])
+                .unwrap();
+        let mut storage = [0u8; 128];
+        let (_, receipt) = crate::measure_cpu_run(|| {
+            let mut fetch = |pc, bytes: &[u8], dma: u32| {
+                write_physical_bytes(&mut storage, 0x40, bytes);
+                crate::notify_pi_dma_write(dma, 1);
+                backed.invalidate_physical_write(0x40, 0x48).unwrap();
+                backed
+                    .activate_for_fetch(pc, &Rdram::new(&mut storage))
+                    .map(|resolution| resolution.entry.bank.get())
+            };
+            assert_eq!(fetch(VA, &a, 0x40), Ok(11));
+            assert_eq!(fetch(VA, &a, 0x40), Ok(11));
+            assert!(matches!(
+                fetch(VA, &[0xff; 8], 0x48),
+                Err(GenerationLookupError::NoGenerationMatched { .. })
+            ));
+            assert!(matches!(
+                fetch(VA, &[0xff; 8], 0x47),
+                Err(GenerationLookupError::NoGenerationMatched { .. })
+            ));
+            assert_eq!(fetch(GuestPc::new(VA.get() + 4), &b, 0x40), Ok(12));
+            assert_eq!(fetch(VA, &a, 0x40), Ok(11));
+        });
+        assert_eq!(
+            receipt.counts(),
+            &crate::CpuRunCounts {
+                generation_misses: 2,
+                generation_misses_after_dma: 1,
+                code_replacements: 2,
+                ..Default::default()
+            }
+        );
+        println!("{}", serde_json::to_string(&receipt).unwrap());
+    }
+
+    #[test]
+    fn cpu_receipt_lazy_overlay_retry_preserves_indirect_provenance() {
+        use crate::{BlockExit, CpuFault, CpuFaultKind, ProgramArtifactIdentity};
+        let mut catalog = PrecompiledGenerationCatalog::new();
+        catalog.register(generation(1, 11, &[0; 4])).unwrap();
+        let mut ctx = RecompContext::new();
+        let mut program = BlockProgram::new();
+        let mut mem = Rdram::new(&mut []);
+        let bank = BankId::new(11);
+        let budget = InstructionBudget::new(2).unwrap();
+        program
+            .register(
+                CodeBank::new(bank, VA, vec![0]).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    bank,
+                    |entry, _, _, _| BlockRun::new(BlockExit::Yield(entry), 1),
+                    ProgramArtifactIdentity::new([1; 32]),
+                ),
+            )
+            .unwrap();
+        let (_, receipt) = crate::measure_cpu_run(|| {
+            ctx.record_indirect_transfer(10, 0x8000_0000, 8, VA.get(), None);
+            let fault = program.run(
+                ExecutionKey::new(BankId::new(10), VA),
+                budget,
+                &mut ctx,
+                &mut mem,
+            );
+            let BlockExit::Fault(
+                fault @ CpuFault {
+                    kind: CpuFaultKind::UnknownBank,
+                    ..
+                },
+            ) = fault.exit
+            else {
+                panic!("expected a cold generation lookup");
+            };
+            let mut other_ctx = ctx.clone();
+            let selected = catalog
+                .activate_for_fault_with(fault, &mut ctx, |_| 0)
+                .unwrap();
+            catalog
+                .activate_for_fault_with(fault, &mut other_ctx, |_| 0)
+                .unwrap();
+            assert_eq!(
+                program
+                    .run(selected.entry, budget, &mut ctx, &mut mem)
+                    .instructions,
+                1
+            );
+        });
+        assert_eq!(
+            receipt.counts(),
+            &crate::CpuRunCounts {
+                verified_aot_entries: 1,
+                verified_indirect_transfers: 1,
+                ..Default::default()
+            }
+        );
+    }

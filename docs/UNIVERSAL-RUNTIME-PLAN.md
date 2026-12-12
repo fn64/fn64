@@ -171,9 +171,10 @@ translated delay slot; the interpreter fetches the same unit dynamically.
 Thus two VAs may share one word identity without sharing control-flow state,
 and a remap cannot reuse a stale translated word. `BlockProgram::run` selects
 this path whenever the destination `BankId` owns a physical generation: a
-registered mapped AOT entry runs after exact preflight, and every other entry
-uses the mapped interpreter. `dispatch` therefore follows both through its
-existing transfer/exception loop rather than requiring a parallel executor.
+registered mapped AOT entry runs after exact preflight. A missing runner
+can enter the mapped interpreter with `dev-interpreter` enabled. Production
+AOT returns `MissingAotEntry`. The dispatcher handles transfers and exceptions
+from either lane in the same loop.
 Canonical `BlockProgram` evidence sorts and binds all physical spans/words and
 every mapped unit's entry, exact `BankId`/PA sequence, preflight-expected words,
 and generated artifact identity without retaining native pointers.
@@ -407,6 +408,36 @@ targets, DMA loads, executable writes, MMIO, interrupts, and task boundaries.
 Forced execution proves that a path is executable under the recorded synthetic
 state. It does not prove natural reachability. The graph stores those labels
 separately and never promotes either into a silent function-boundary claim.
+
+### CPU run evidence
+
+Wrap one block program and its generation catalog in
+`fn64_cpu_runtime::measure_cpu_run` on the host thread that drives the guest.
+The receipt spans guest thread switches. A `jr` or `jalr` earns one verified
+transfer when the next AOT runner that makes progress in that context
+has an artifact identity and enters at the captured target. A diversion to
+an interrupt vector can leave a later resume uncounted. Probes, host calls
+and failed admission earn none. The live dispatcher retries unmapped fetches through
+`activate_for_fault_with`. A successful activation preserves the indirect
+target and removes that provisional miss. The development interpreter and
+the dynamic mapped executor each count their own admitted entries.
+
+The catalog counts one generation miss when no candidate digest matches a
+fetch. Only the physically backed catalog can attribute misses to DMA.
+It checks for PI, SI or SP writes to a candidate's instruction words since
+their last successful verification in this run. A match clears those words.
+The virtual-only catalog reports total misses without DMA attribution.
+A different generation taking over any part of
+a previously verified VA range counts as one replacement. Reloading the same
+generation adds none.
+
+Pass the receipt to `static_cpu_closure(snapshots).require_strict_production(&run)`.
+This CPU check requires a production-only build and observed AOT execution.
+It rejects fallback, unidentified runners, generation misses and unsupported
+destinations in either report. The scenario owner still checks program
+identity and whether the workload completed. The synthetic checks use
+`cargo test -p fn64-discover-core --lib closure:: --features fn64-cpu-runtime/production-aot`
+and `cargo test -p fn64-cpu-runtime --lib cpu_receipt -- --nocapture`.
 
 ## 4. Milestones and acceptance gates
 

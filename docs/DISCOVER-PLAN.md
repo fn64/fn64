@@ -61,22 +61,18 @@ This plan tracks three different outcomes:
 3. **Runtime fidelity:** the emitted program passes deterministic runtime
    video/audio/input comparisons. Static discovery success does not imply this.
 
-Full-game recompilation has a stricter closure condition than high static
-coverage: every guest CPU transfer must have an executable destination. Each
-bank-qualified address is therefore classified as one of:
+Every guest CPU transfer needs an executable destination. The static
+`gate_closure` report groups concrete destinations by VA and counts open
+and bounded indirect sites separately. A resolved indirect edge earns
+`verified_indirect_edges` only when the target has exact-owner or block proof.
+Call continuations do not count as indirect edges.
 
-- `exact_aot`: admitted through exact function-owner proof;
-- `block_aot`: emitted from a proven executable basic-block graph without
-  claiming an original source-level function boundary;
-- `dynamic_mips`: executed by an explicit, instrumented MIPS fallback when
-  bytes or targets are produced only at runtime; or
-- `unsupported`: a loud, release-blocking frontier.
-
-A full-game gate requires zero `unsupported` destinations. `dynamic_mips` is
-never silent: every entry records bank, PC, byte identity, source mapping, and
-reason AOT admission failed. A pure-static build additionally requires zero
-dynamic fallback, but the generic all-ROM architecture does not depend on
-that stronger condition being mechanically provable for every program.
+The retained `dynamic_mips` total combines the two kinds of indirect sites
+with mapped destinations that lack code proof. It says nothing about how
+often a CPU interpreter ran. The gate prints `dev_interpreter_entries=unmeasured`
+and leaves execution counts to [runtime evidence](UNIVERSAL-RUNTIME-PLAN.md#cpu-run-evidence).
+A concrete transfer into proven data or outside all mappings counts as
+`unsupported` and blocks the static gate.
 
 ## Current measured baseline
 
@@ -1283,15 +1279,14 @@ recorded below; the other corpus counts remain historical. In that retained
 run, every reachable CPU
 transfer destination was classified `exact_aot` (inside a proven exact
 owner) / `block_aot` (proven reachable code, no source-level owner claimed) /
-`dynamic_mips` (open/bounded indirect the interpreter fallback covers) /
+`dynamic_mips` (open or bounded sites and mapped proof gaps) /
 `unsupported` (lands outside every known mapping — the release-blocker). Per
 ROM (destinations, measured at retained gate digest `1c6db903…`): NW4E block_aot
 22,215 / dynamic_mips 732 / **unsupported 11**; NWXE exact_aot 349 / block_aot
 17,642 / dynamic_mips 1,898 / **unsupported 20**; OoT (whole ROM: the resident
 boot bank plus 468 composed VROM overlay banks) exact_aot 2,693 / block_aot
 14,683 / dynamic_mips 11,829 / **unsupported 568**.
-Here `dynamic_mips` means executable by the implemented `dev-interpreter`
-lane. The production pure-AOT feature graph excludes that lane and instead
+These static totals carry no interpreter entry counts. Production AOT
 requires static catalog admission.
 
 The retained `unsupported 20` is not an address-level artifact: the old gate

@@ -223,6 +223,7 @@ impl FallbackProgram {
         port: &mut MemoryPort<'_>,
     ) -> BlockRun {
         if let Err(fault) = self.code.resolve(entry) {
+            crate::run_evidence::unsupported(ctx, fault);
             return BlockRun::new(BlockExit::Fault(fault), 0);
         }
         let lane = self.lanes.get(&entry.bank).unwrap_or_else(|| {

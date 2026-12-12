@@ -44,7 +44,7 @@ use fn64_discover::block_pack::{
     materialize_block_pack_with_facts, BlockPackV1, BlockProgramSourceConfig,
 };
 use fn64_discover::closure::{
-    classified_destinations, scoreboard, ClosureScoreboard, DestinationClass,
+    classified_destinations, static_cpu_closure, DestinationClass, StaticCpuClosure,
 };
 use fn64_discover::closure_audit::{write_closure_audit_v3, CLOSURE_AUDIT_SCHEMA_V3};
 use fn64_discover::delta_vote::DeltaVoteConfig;
@@ -181,7 +181,7 @@ fn score_rom(spec: &RomSpec, path: &str) -> Result<(), String> {
         )?;
     }
 
-    let board = scoreboard(snapshots);
+    let closure = static_cpu_closure(snapshots);
 
     if let Some(audit_dir) = std::env::var_os(CLOSURE_AUDIT_DIR_VAR) {
         let (filename, sha256) =
@@ -189,7 +189,7 @@ fn score_rom(spec: &RomSpec, path: &str) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
         println!(
             "  closure_audit schema={} unsupported={} sha256={} file={}",
-            CLOSURE_AUDIT_SCHEMA_V3, board.unsupported, sha256, filename
+            CLOSURE_AUDIT_SCHEMA_V3, closure.scoreboard.unsupported, sha256, filename
         );
     }
 
@@ -213,7 +213,7 @@ fn score_rom(spec: &RomSpec, path: &str) -> Result<(), String> {
         &rom,
         prepared.banks(),
         snapshots,
-        &board,
+        &closure,
         &dump_check,
     );
 
@@ -430,9 +430,10 @@ fn print_scoreboard(
     rom: &NormalizedRom,
     physical: &[PreparedSnapshotBank],
     snapshots: &[fn64_discover::snapshot::ProgramSnapshotV1],
-    board: &ClosureScoreboard,
+    closure: &StaticCpuClosure,
     dump_check: &Option<DumpCheck>,
 ) {
+    let board = &closure.scoreboard;
     let reached_blocks: u64 = snapshots
         .iter()
         .flat_map(|snapshot| snapshot.banks.iter())
@@ -459,16 +460,14 @@ fn print_scoreboard(
         board.unsupported
     );
     println!(
-        "  dynamic_mips={}  (covered by the implemented dev-interpreter lane; production-aot\n                    deliberately excludes that lane and requires static catalog admission)",
-        board.dynamic_mips
+        "  static open_indirect_sites={} bounded_indirect_sites={} verified_indirect_edges={} dev_interpreter_entries=unmeasured",
+        closure.open_indirect_sites, closure.bounded_indirect_sites, closure.verified_indirect_edges
     );
     println!(
         "  reasons={}",
         serde_json::to_string(&board.per_reason).unwrap_or_else(|_| "<error>".to_string())
     );
-    // Why block proof REFUSED, which is the actionable half of the score:
-    // `dynamic_mips` says the interpreter has to cover a destination, and this
-    // says what stopped it being AOT. One block can carry several blockers, so
+    // One block can carry several blockers, so
     // the total exceeds the refused-block count.
     println!(
         "  block_proof_blockers={}",

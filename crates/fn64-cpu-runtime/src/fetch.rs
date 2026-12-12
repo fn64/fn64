@@ -471,6 +471,8 @@ impl DynamicMappedUnitCatalogV1 {
             .map(|instruction| InstructionWordIdentity::new(bank, instruction.physical_address))
             .collect();
         let entry = ExecutionKey::new(bank, attempted_entry.pc);
+        ctx.provenance = Default::default();
+        crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
         let run = run_instruction_unit_with_memory_port(
             bank,
             attempted_entry.pc,
@@ -740,6 +742,8 @@ pub(crate) fn run_admitted_mapped_unit_with_memory_port(
     mem: &mut Rdram<'_>,
     port: &mut MemoryPort<'_>,
 ) -> Result<BlockRun, UnsupportedOp> {
+    ctx.provenance = Default::default();
+    crate::run_evidence::observe(|state| state.counts.dev_interpreter_entries += 1);
     run_instruction_unit_with_memory_port(
         unit.bank,
         unit.entry,
@@ -791,7 +795,7 @@ pub fn run_mapped_bank_with_memory_port(
 ) -> Result<BlockRun, UnsupportedOp> {
     let unit = match admit_mapped_unit(catalog, bank, entry, ctx) {
         Ok(unit) => unit,
-        Err(run) => return Ok(run),
+        Err(run) => return Ok(crate::run_evidence::rejected(ctx, run)),
     };
     run_admitted_mapped_unit_with_memory_port(unit, budget, ctx, mem, port)
 }
@@ -902,7 +906,7 @@ impl MappedAotBlock {
         mem: &mut Rdram<'_>,
     ) -> BlockRun {
         if let Err(run) = self.preflight(catalog, ctx) {
-            return run;
+            return crate::run_evidence::rejected(ctx, run);
         }
         self.run_preflighted(budget, ctx, mem)
     }
@@ -949,7 +953,13 @@ impl MappedAotBlock {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
     ) -> BlockRun {
-        (self.runner.callable())(ExecutionKey::new(self.bank, self.entry), budget, ctx, mem)
+        let entry = ExecutionKey::new(self.bank, self.entry);
+        crate::run_evidence::generated(
+            ctx,
+            entry,
+            self.runner.artifact_identity().is_some(),
+            |ctx| (self.runner.callable())(entry, budget, ctx, mem),
+        )
     }
 }
 

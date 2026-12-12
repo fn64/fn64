@@ -1296,7 +1296,7 @@ impl BlockProgram {
         if self.physical_code.contains_bank(entry.bank) {
             if let Some(block) = self.mapped_aot.get(&entry) {
                 if let Err(run) = block.preflight(&self.physical_code, ctx) {
-                    return run;
+                    return crate::run_evidence::rejected(ctx, run);
                 }
                 let result = block.run_preflighted(budget, ctx, mem);
                 self.observe_execution_destination(ExecutionDestinationObservation {
@@ -1307,18 +1307,19 @@ impl BlockProgram {
                 return result;
             }
             #[cfg(not(feature = "dev-interpreter"))]
-            return BlockRun::new(
-                BlockExit::Fault(CpuFault {
+            {
+                let fault = CpuFault {
                     at: entry,
                     kind: CpuFaultKind::MissingAotEntry,
-                }),
-                0,
-            );
+                };
+                crate::run_evidence::unsupported(ctx, fault);
+                return BlockRun::new(BlockExit::Fault(fault), 0);
+            }
             #[cfg(feature = "dev-interpreter")]
             {
                 let unit = match admit_mapped_unit(&self.physical_code, entry.bank, entry.pc, ctx) {
                     Ok(unit) => unit,
-                    Err(run) => return run,
+                    Err(run) => return crate::run_evidence::rejected(ctx, run),
                 };
                 let result = match port.as_deref_mut() {
                     Some(port) => {
@@ -1338,6 +1339,7 @@ impl BlockProgram {
             }
         }
         if let Err(fault) = self.code.resolve(entry) {
+            crate::run_evidence::unsupported(ctx, fault);
             let attempted_fetch = u32::from(matches!(fault.kind, CpuFaultKind::Exception { .. }));
             return BlockRun::new(BlockExit::Fault(fault), attempted_fetch);
         }
@@ -1348,7 +1350,10 @@ impl BlockProgram {
                     entry.bank
                 )
             });
-        let result = run(entry, budget, ctx, mem);
+        let result =
+            crate::run_evidence::generated(ctx, entry, runner_artifact_identity.is_some(), |ctx| {
+                run(entry, budget, ctx, mem)
+            });
         if !matches!(result.exit, BlockExit::ImageChanged { .. }) {
             self.observe_execution_destination(ExecutionDestinationObservation {
                 destination: entry,
@@ -1592,6 +1597,7 @@ impl BlockProgram {
                         continue;
                     }
                     Ok(CallResolution::Host) => {
+                        ctx.provenance = Default::default();
                         return Ok(DispatchRun {
                             exit: BlockExit::HostCall {
                                 vram: target_pc,
@@ -1632,6 +1638,9 @@ impl BlockProgram {
             match resolution {
                 Ok(next) => entry = next,
                 Err(fault) => {
+                    if fault.kind != CpuFaultKind::NoActiveGeneration {
+                        crate::run_evidence::unsupported(ctx, fault);
+                    }
                     return Ok(DispatchRun {
                         exit: BlockExit::Fault(fault),
                         instructions,

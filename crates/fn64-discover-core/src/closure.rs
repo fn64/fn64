@@ -23,9 +23,9 @@
 //! reached — it does not become `unsupported` merely by being invisible to a
 //! static pass. The number to drive to zero is `unsupported`: a CONCRETE,
 //! statically-resolved transfer whose destination lands in data or outside
-//! every known mapping, with no interpreter-fallback story. `dynamic_mips`
-//! (open/bounded indirects, mapped-but-unproven code) is fallback-covered and
-//! reported honestly, but is not a release blocker.
+//! every known mapping. The historical `dynamic_mips` bucket combines open
+//! and bounded sites with concrete destinations that lack code proof. Only
+//! execution can establish whether any of them reached an interpreter.
 
 use crate::block_proof::{BlockAssessment, BlockProofBlocker};
 use crate::cfg::{BasicBlock, BlockTerminator, WordClass};
@@ -33,6 +33,7 @@ use crate::hardware_address::direct_mapped_physical_address;
 use crate::owner_proof::OwnerAssessment;
 use crate::resolve::{IndirectProofState, IndirectResolutionKind};
 use crate::snapshot::{BankSnapshotV1, OwnerBlockerKind, ProgramSnapshotV1};
+use fn64_cpu_runtime::{CpuRunCounts, CpuRunMode, CpuRunReceipt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -48,12 +49,10 @@ pub enum DestinationClass {
     BlockAot,
     /// A reachable computed/indirect transfer whose targets are not statically
     /// admitted as code — an OPEN or merely BOUNDED indirect site, or a
-    /// concrete destination that is mapped but not proven executable. Covered
-    /// by the interpreter fallback; not a release blocker, but reported.
+    /// concrete destination that is mapped but not proven executable.
     DynamicMips,
     /// A reachable transfer whose destination cannot be classified at all:
-    /// it lands outside every known mapping, or into proven data, or is an
-    /// unresolved-and-unbounded computed transfer with no fallback story.
+    /// it lands outside every known mapping or in proven data.
     /// THIS is the release-blocker count that must reach zero.
     Unsupported,
 }
@@ -86,7 +85,7 @@ pub enum DestinationReason {
     /// A concrete destination VA covered by a proven executable block.
     InProvenBlock,
     /// An OPEN indirect site (`jr`/`jalr` whose targets discovery did not
-    /// close). Its would-be targets are the interpreter's job.
+    /// close).
     OpenIndirectSite,
     /// A BOUNDED-but-not-exhaustive indirect resolution: a finite over-set
     /// exists but was not admitted to CFG closure.
@@ -98,11 +97,7 @@ pub enum DestinationReason {
     /// A concrete destination VA the CFG PROVED is code, which block proof
     /// nonetheless declined to admit as a block.
     ///
-    /// Same class as [`Self::MappedNotProvenCode`] -- the interpreter covers
-    /// both -- but a very different finding: this one is a block-admission
-    /// refusal to audit, not a word that failed to decode. Folding the two
-    /// together read as "discovery could not tell what this is" when discovery
-    /// had in fact already proven it was code.
+    /// This separates a block-admission refusal from an unknown word.
     ProvenCodeNoOwner,
     /// A concrete destination VA that lands on proven data.
     IntoProvenData,
@@ -188,7 +183,7 @@ pub struct ClassTally {
 
 /// The scoreboard for one ROM: the per-class tallies, the reason histogram,
 /// and the two headline numbers (`unsupported` — the release blocker — and
-/// `dynamic_mips` — fallback-covered, reported honestly).
+/// `dynamic_mips` for static proof gaps).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClosureScoreboard {
@@ -466,7 +461,7 @@ impl ProgramGeometry {
         }
         // Mapped, but not inside a proven owner or block. Consult the unioned
         // word class: proven data is a hard blocker; anything not proven code
-        // is mapped-but-unproven — interpreter-fallback territory.
+        // remains a static proof gap.
         match self.word_class.get(&va).copied() {
             Some(WordClass::ProvenData) | Some(WordClass::Conflict) => {
                 DestinationReason::IntoProvenData
@@ -755,6 +750,78 @@ fn authority_projected_successors(bank: &BankSnapshotV1) -> Vec<(&BasicBlock, Co
 /// (each is a distinct place the CPU can leave statically closed code) and
 /// carry no single VA.
 pub fn scoreboard(snapshots: &[ProgramSnapshotV1]) -> ClosureScoreboard {
+    static_cpu_closure(snapshots).scoreboard
+}
+
+/// Extra edge counts live outside the retained closure audit wire format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StaticCpuClosure {
+    pub scoreboard: ClosureScoreboard,
+    pub open_indirect_sites: u64,
+    pub bounded_indirect_sites: u64,
+    /// Authority-projected jump/call edges to proven code, excluding continuations.
+    pub verified_indirect_edges: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CpuGateError {
+    #[error("executed {0} development interpreter entries")]
+    Interpreter(u64),
+    #[error("executed {0} dynamic mapped entries")]
+    DynamicMapped(u64),
+    #[error("diagnostic CPU build")]
+    DiagnosticBuild,
+    #[error("{0} unsupported static destinations")]
+    StaticUnsupported(u64),
+    #[error("{0} unsupported runtime destinations")]
+    RuntimeUnsupported(u64),
+    #[error("{0} generation misses")]
+    GenerationMiss(u64),
+    #[error("{0} entries lack runner artifact identity")]
+    UnidentifiedRunner(u64),
+    #[error("no verified AOT execution")]
+    NoExecution,
+}
+
+impl StaticCpuClosure {
+    /// Grade one measured CPU run. A caller must separately verify the
+    /// scenario reached its intended endpoint and belongs to this program.
+    pub fn require_strict_production(&self, run: &CpuRunReceipt) -> Result<(), CpuGateError> {
+        self.check_counts(run.mode(), run.counts())
+    }
+
+    fn check_counts(&self, mode: CpuRunMode, counts: &CpuRunCounts) -> Result<(), CpuGateError> {
+        use CpuGateError::*;
+        if counts.dev_interpreter_entries != 0 {
+            return Err(Interpreter(counts.dev_interpreter_entries));
+        }
+        if counts.dynamic_mapped_entries != 0 {
+            return Err(DynamicMapped(counts.dynamic_mapped_entries));
+        }
+        if mode != CpuRunMode::StrictProduction {
+            return Err(DiagnosticBuild);
+        }
+        if self.scoreboard.unsupported != 0 {
+            return Err(StaticUnsupported(self.scoreboard.unsupported));
+        }
+        if counts.unsupported_destinations != 0 {
+            return Err(RuntimeUnsupported(counts.unsupported_destinations));
+        }
+        if counts.generation_misses != 0 {
+            return Err(GenerationMiss(counts.generation_misses));
+        }
+        if counts.unidentified_runner_entries != 0 {
+            return Err(UnidentifiedRunner(counts.unidentified_runner_entries));
+        }
+        if counts.verified_aot_entries == 0 {
+            return Err(NoExecution);
+        }
+        Ok(())
+    }
+}
+
+pub fn static_cpu_closure(snapshots: &[ProgramSnapshotV1]) -> StaticCpuClosure {
+    let mut verified_indirect_edges = 0;
     let geometry = ProgramGeometry::from_snapshots(snapshots);
 
     // Concrete destination VAs, deduplicated, mapped to their classification.
@@ -775,6 +842,16 @@ pub fn scoreboard(snapshots: &[ProgramSnapshotV1]) -> ClosureScoreboard {
         for bank in &snapshot.banks {
             for (_, successor) in authority_projected_successors(bank) {
                 record(successor.destination_va, &geometry, &mut concrete);
+                if matches!(
+                    successor.kind,
+                    ConcreteTransferKind::ResolvedIndirectJump
+                        | ConcreteTransferKind::ResolvedIndirectCall
+                ) && matches!(
+                    concrete[&successor.destination_va].class(),
+                    DestinationClass::ExactAot | DestinationClass::BlockAot
+                ) {
+                    verified_indirect_edges += 1;
+                }
             }
             // Indirect SITES: one entry per site. Exhaustive resolutions are
             // already reflected as concrete `ResolvedIndirect` targets above,
@@ -837,7 +914,7 @@ pub fn scoreboard(snapshots: &[ProgramSnapshotV1]) -> ClosureScoreboard {
         .map(|tally| tally.destinations)
         .unwrap_or(0);
 
-    ClosureScoreboard {
+    let scoreboard = ClosureScoreboard {
         total_destinations,
         per_class: per_class
             .into_iter()
@@ -849,6 +926,12 @@ pub fn scoreboard(snapshots: &[ProgramSnapshotV1]) -> ClosureScoreboard {
             .collect(),
         unsupported,
         dynamic_mips,
+    };
+    StaticCpuClosure {
+        open_indirect_sites: scoreboard.reason_count(DestinationReason::OpenIndirectSite),
+        bounded_indirect_sites: scoreboard.reason_count(DestinationReason::BoundedIndirectSite),
+        verified_indirect_edges,
+        scoreboard,
     }
 }
 
@@ -995,9 +1078,8 @@ pub fn dynamic_concrete_destination_audit_v1(
         .collect()
 }
 
-/// Retain every authority-reachable indirect site that still requires the
-/// dynamic lane. Target and memory-source sets are canonicalized without
-/// consulting bank bytes.
+/// Retain every open or bounded authority-reachable indirect site.
+/// Canonicalize target and memory-source sets without consulting bank bytes.
 pub fn dynamic_indirect_site_audit_v1(
     snapshots: &[ProgramSnapshotV1],
 ) -> Vec<DynamicIndirectSiteAuditV1> {
@@ -1368,6 +1450,121 @@ mod tests {
             DestinationReason::ProvenCodeNoOwner.class(),
             DestinationClass::DynamicMips
         );
+    }
+
+    #[test]
+    fn closure_known_and_open_register_targets_have_distinct_static_receipts() {
+        let receipt = |words: &[u32]| {
+            let bytes = asm(words);
+            let rom = rom_with_bank(&bytes);
+            let facts = facts_for(bytes.len() as u32, &[BASE, BASE + 16]);
+            let snapshot = compose(&rom, &facts, &bytes, &[BASE, BASE + 16]);
+            static_cpu_closure(&[snapshot])
+        };
+        // lui t0,0x8000 / ori t0,t0,16 / jr t0 / nop
+        let known = receipt(&[0x3c08_8000, 0x3508_0010, 0x0100_0008, NOP, JR_RA, NOP]);
+        let open = receipt(&[NOP, NOP, 0x0100_0008, NOP, JR_RA, NOP]);
+        assert_eq!(
+            (known.open_indirect_sites, known.verified_indirect_edges),
+            (0, 1)
+        );
+        assert_eq!(
+            (open.open_indirect_sites, open.verified_indirect_edges),
+            (1, 0)
+        );
+        assert_eq!(
+            (known.scoreboard.unsupported, open.scoreboard.unsupported),
+            (0, 0)
+        );
+
+        let mut counts = CpuRunCounts::default();
+        let mode = CpuRunMode::StrictProduction;
+        assert_eq!(
+            open.check_counts(mode, &counts),
+            Err(CpuGateError::NoExecution)
+        );
+        counts.verified_aot_entries = 1;
+        assert_eq!(open.check_counts(mode, &counts), Ok(()));
+        counts.generation_misses = 1;
+        assert_eq!(
+            open.check_counts(mode, &counts),
+            Err(CpuGateError::GenerationMiss(1))
+        );
+        counts.generation_misses = 0;
+        counts.dev_interpreter_entries = 1;
+        assert_eq!(
+            open.check_counts(mode, &counts),
+            Err(CpuGateError::Interpreter(1))
+        );
+        assert_eq!(
+            known.check_counts(mode, &counts),
+            Err(CpuGateError::Interpreter(1))
+        );
+    }
+
+    #[test]
+    fn closure_grades_an_observed_aot_run_against_the_linked_build() {
+        use fn64_cpu_runtime::{
+            measure_cpu_run, static_execution_build_receipt_v2, BankId, BlockExit, BlockProgram,
+            BlockRun, CodeBank, ExecutionKey, GeneratedBankRunner, GuestPc, InstructionBudget,
+            ProgramArtifactIdentity, Rdram, RecompContext,
+        };
+        let words = [0x0100_0008, NOP, JR_RA, NOP];
+        let bytes = asm(&words);
+        let rom = rom_with_bank(&bytes);
+        let facts = facts_for(bytes.len() as u32, &[BASE, BASE + 8]);
+        let snapshot = compose(&rom, &facts, &bytes, &[BASE, BASE + 8]);
+        let closure = static_cpu_closure(&[snapshot]);
+        assert_eq!(closure.open_indirect_sites, 1);
+        let bank = BankId::new(42);
+        let mut program = BlockProgram::new();
+        program
+            .register(
+                CodeBank::new(bank, GuestPc::new(BASE), words.to_vec()).unwrap(),
+                GeneratedBankRunner::new_with_artifact_identity(
+                    bank,
+                    |entry, _, ctx, _| {
+                        let exit = if entry.pc.get() == BASE {
+                            let target = ctx.r_u32(8);
+                            ctx.record_indirect_transfer(entry.bank.get(), BASE, 8, target, None);
+                            BlockExit::Transfer(ExecutionKey::new(entry.bank, GuestPc::new(target)))
+                        } else {
+                            BlockExit::ThreadReturn
+                        };
+                        BlockRun::new(exit, 2)
+                    },
+                    ProgramArtifactIdentity::new([42; 32]),
+                ),
+            )
+            .unwrap();
+        let execute = || {
+            let mut ctx = RecompContext::new();
+            ctx.set_r32(8, (BASE + 8) as i32);
+            let result = program
+                .dispatch(
+                    ExecutionKey::new(bank, GuestPc::new(BASE)),
+                    InstructionBudget::new(4).unwrap(),
+                    &mut ctx,
+                    &mut Rdram::new(&mut []),
+                    &mut |source, target| program.code().resolve_transfer(source, target),
+                )
+                .unwrap();
+            (result, ctx.evidence_snapshot_v1())
+        };
+        let baseline = execute();
+        let (observed, run) = measure_cpu_run(execute);
+        assert_eq!(observed, baseline);
+        assert_eq!(observed.0.exit, BlockExit::ThreadReturn);
+        assert_eq!(run.counts().verified_indirect_transfers, 1);
+        assert_eq!(run.counts().dev_interpreter_entries, 0);
+        let build = static_execution_build_receipt_v2();
+        let expected = if build.production_aot && !build.dynamic_mapped_runtime {
+            Ok(())
+        } else {
+            Err(CpuGateError::DiagnosticBuild)
+        };
+        assert_eq!(closure.require_strict_production(&run), expected);
+        println!("{}", serde_json::to_string(&run).unwrap());
     }
 
     #[test]
