@@ -988,9 +988,13 @@ impl RecompContext {
 
         self.ll_reservation = None;
         if self.cop0_status & STATUS_ERL != 0 {
+            self.provenance.abandon_interrupt();
             self.cop0_status &= !STATUS_ERL;
             self.cop0_error_epc
         } else {
+            if self.cop0_status & STATUS_EXL != 0 {
+                self.provenance.return_to_epc(self.cop0_epc);
+            }
             self.cop0_status &= !STATUS_EXL;
             self.cop0_epc
         }
@@ -1575,7 +1579,12 @@ impl RecompContext {
                 self.cop0_compare_write = Some(value);
                 self.cop0_cause &= !crate::execution::CpuInterruptLine::TIMER.cause_bit();
             }
-            12 => self.cop0_status = value,
+            12 => {
+                if value & (1 << 1) == 0 {
+                    self.provenance.abandon_interrupt();
+                }
+                self.cop0_status = value;
+            }
             13 => {
                 const SOFTWARE_IP: u32 = 0b11 << 8;
                 self.cop0_cause = (self.cop0_cause & !SOFTWARE_IP) | (value & SOFTWARE_IP);

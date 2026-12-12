@@ -790,9 +790,11 @@ impl PrecompiledGenerationCatalog {
     ) -> Result<GenerationResolution, GenerationLookupError> {
         let result = self.activate_for_fetch_with(fault.at.pc, read_virtual_byte);
         match result {
-            Ok(_) => crate::run_evidence::generation_retry(ctx, fault, true),
+            Ok(ref resolution) => {
+                crate::run_evidence::generation_retry(ctx, fault, Some(resolution.entry))
+            }
             Err(GenerationLookupError::AotMiss(_) | GenerationLookupError::NoGenerationMatched { .. }) => {
-                crate::run_evidence::generation_retry(ctx, fault, false);
+                crate::run_evidence::generation_retry(ctx, fault, None);
             }
             Err(_) => {}
         }

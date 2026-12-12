@@ -414,12 +414,19 @@ separately and never promotes either into a silent function-boundary claim.
 Wrap one block program and its generation catalog in
 `fn64_cpu_runtime::measure_cpu_run` on the host thread that drives the guest.
 The receipt spans guest thread switches. A `jr` or `jalr` earns one verified
-transfer when the next AOT runner that makes progress in that context
-has an artifact identity and enters at the captured target. A diversion to
-an interrupt vector can leave a later resume uncounted. Probes, host calls
-and failed admission earn none. The live dispatcher retries unmapped fetches through
-`activate_for_fault_with`. A successful activation preserves the indirect
-target and removes that provisional miss. The development interpreter and
+transfer when an identified AOT runner makes progress at the target in
+the same context and run. At a dispatch checkpoint the receipt records the
+resolved bank and PC. If an interrupt arrives before entry, the handler
+cannot claim that transfer, even at the same address. An `ERET` through
+EPC restores the observation only for the original destination. Clearing
+EXL by hand, returning through ErrorEPC or switching banks loses the match.
+This covers one uninterrupted handler with retained CPU context. Host calls
+and fallback execution discard the pending observation.
+
+The live dispatcher retries unmapped fetches through
+`activate_for_fault_with`. Successful activation removes the provisional
+miss. It preserves the transfer if the bank was unresolved or the selected
+bank matches the recorded destination. The development interpreter and
 the dynamic mapped executor each count their own admitted entries.
 
 The catalog counts one generation miss when no candidate digest matches a

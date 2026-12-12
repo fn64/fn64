@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{BlockExit, BlockRun, CpuFault, CpuFaultKind, ExecutionKey, RecompContext};
+use crate::{
+    BankId, BlockExit, BlockRun, CpuFault, CpuFaultKind, ExecutionKey, GuestPc, RecompContext,
+};
 
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct CpuRunCounts {
@@ -118,8 +120,54 @@ pub(crate) fn rejected(ctx: &mut RecompContext, run: BlockRun) -> BlockRun {
 
 #[derive(Default, Debug)]
 pub(crate) struct Provenance {
-    pub indirect: Option<(u64, u32)>,
+    pub indirect: Option<PendingTransfer>,
+    interrupted: Option<PendingTransfer>,
     failed_fetch: Option<FailedFetch>,
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingTransfer {
+    run: u64,
+    pc: GuestPc,
+    bank: Option<BankId>,
+}
+
+impl PendingTransfer {
+    fn matches(&self, entry: ExecutionKey) -> bool {
+        self.pc == entry.pc && self.bank.is_none_or(|bank| bank == entry.bank)
+    }
+}
+
+impl Provenance {
+    // A jump may cross banks. Pin the resolved destination before the host
+    // can deliver an interrupt or remap the same virtual address.
+    pub fn resolved(&mut self, entry: ExecutionKey) {
+        self.indirect = self
+            .indirect
+            .take()
+            .filter(|pending| pending.matches(entry));
+        if let Some(pending) = &mut self.indirect {
+            pending.bank = Some(entry.bank);
+        }
+    }
+
+    pub fn interrupt(&mut self, pc: GuestPc) {
+        self.interrupted = self
+            .indirect
+            .take()
+            .filter(|pending| pending.pc == pc && pending.bank.is_some());
+    }
+
+    pub fn return_to_epc(&mut self, epc: u32) {
+        self.indirect = self
+            .interrupted
+            .take()
+            .filter(|pending| pending.pc.get() == epc);
+    }
+
+    pub fn abandon_interrupt(&mut self) {
+        self.interrupted = None;
+    }
 }
 
 // Copying registers cannot duplicate a transfer or reclaim one miss twice.
@@ -133,7 +181,7 @@ impl Clone for Provenance {
 struct FailedFetch {
     run: u64,
     fault: CpuFault,
-    indirect: Option<(u64, u32)>,
+    indirect: Option<PendingTransfer>,
 }
 
 pub(crate) fn unsupported(ctx: &mut RecompContext, fault: CpuFault) {
@@ -161,22 +209,33 @@ pub(crate) fn unsupported(ctx: &mut RecompContext, fault: CpuFault) {
 
 // The live dispatcher tries a closed catalog before giving up on an
 // unmapped fetch. Only the same context, run and fault may reclaim it.
-pub(crate) fn generation_retry(ctx: &mut RecompContext, fault: CpuFault, activated: bool) {
+pub(crate) fn generation_retry(
+    ctx: &mut RecompContext,
+    fault: CpuFault,
+    activated: Option<ExecutionKey>,
+) {
     if let Some(failed) = ctx.provenance.failed_fetch.take() {
         observe(|state| {
             if failed.run == state.id && failed.fault == fault {
                 state.counts.unsupported_destinations -= 1;
-                if activated {
+                if let Some(entry) = activated {
                     ctx.provenance.indirect = failed.indirect;
+                    ctx.provenance.resolved(entry);
                 }
             }
         });
     }
 }
 
-pub(crate) fn issued(target: u32) -> Option<(u64, u32)> {
+pub(crate) fn issued(target: u32) -> Option<PendingTransfer> {
     let mut pending = None;
-    observe(|state| pending = Some((state.id, target)));
+    observe(|state| {
+        pending = Some(PendingTransfer {
+            run: state.id,
+            pc: GuestPc::new(target),
+            bank: None,
+        })
+    });
     pending
 }
 
@@ -189,7 +248,11 @@ pub(crate) fn generated(
     run: impl FnOnce(&mut RecompContext) -> BlockRun,
 ) -> BlockRun {
     ctx.provenance.failed_fetch = None;
-    let pending = ctx.provenance.indirect.take();
+    let pending = ctx
+        .provenance
+        .indirect
+        .take()
+        .filter(|pending| pending.matches(entry));
     let result = run(ctx);
     if let BlockExit::Fault(fault) | BlockExit::ExecutableWriteFault(fault) = result.exit {
         unsupported(ctx, fault);
@@ -200,13 +263,16 @@ pub(crate) fn generated(
             BlockExit::ImageChanged { .. } | BlockExit::Checkpoint(_)
         ) {
             ctx.provenance.indirect = pending;
+            if let BlockExit::Checkpoint(next) = result.exit {
+                ctx.provenance.resolved(next);
+            }
         }
         return result;
     }
     observe(|state| {
         if identified {
             state.counts.verified_aot_entries += 1;
-            if pending == Some((state.id, entry.pc.get())) {
+            if pending.is_some_and(|pending| pending.run == state.id) {
                 state.counts.verified_indirect_transfers += 1;
             }
         } else {
@@ -324,6 +390,238 @@ mod tests {
             }
         );
         println!("{}", serde_json::to_string(&receipt).unwrap());
+    }
+
+    const SOURCE: ExecutionKey = ExecutionKey::new(BankId::new(1), GuestPc::new(0x8000_1000));
+    const TARGET: ExecutionKey = ExecutionKey::new(SOURCE.bank, GuestPc::new(0x8000_1008));
+    const VECTOR: ExecutionKey = ExecutionKey::new(BankId::new(2), GuestPc::new(0x8000_0180));
+
+    fn run_interrupt_bank(
+        entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        _: &mut Rdram<'_>,
+    ) -> BlockRun {
+        if entry == VECTOR {
+            return BlockRun::new(
+                BlockExit::ResolveTransfer {
+                    source_bank: entry.bank,
+                    target_pc: GuestPc::new(ctx.exception_return_pc()),
+                },
+                1,
+            );
+        }
+        if budget.get() < 2 {
+            return BlockRun::new(BlockExit::Checkpoint(entry), 0);
+        }
+        if entry == SOURCE {
+            let pc = ctx.r_u32(8);
+            ctx.record_indirect_transfer(entry.bank.get(), entry.pc.get(), 8, pc, None);
+            return BlockRun::new(
+                BlockExit::ResolveTransfer {
+                    source_bank: entry.bank,
+                    target_pc: GuestPc::new(pc),
+                },
+                2,
+            );
+        }
+        if entry.pc == TARGET.pc {
+            ctx.set_r32(2, ctx.r_u32(2) as i32 + 1);
+        }
+        BlockRun::new(
+            BlockExit::Transfer(ExecutionKey::new(entry.bank, TARGET.pc)),
+            2,
+        )
+    }
+
+    fn interrupt_program(alias: bool) -> BlockProgram {
+        use crate::CodeSpan;
+        let mut program = BlockProgram::new();
+        let target = vec![0x1000_ffff, 0x2442_0001]; // loop, increment v0 in delay slot
+        let mut handler = vec![CodeSpan::new(VECTOR.bank, VECTOR.pc, vec![0x4200_0018]).unwrap()];
+        if alias {
+            handler.push(CodeSpan::new(VECTOR.bank, TARGET.pc, target.clone()).unwrap());
+        }
+        let mut words = vec![0x0100_0008, 0]; // jr t0, nop
+        words.extend(target);
+        words.extend([0x1000_fffd, 0]); // direct branch back to TARGET
+        for code in [
+            CodeBank::new(SOURCE.bank, SOURCE.pc, words).unwrap(),
+            CodeBank::from_spans(VECTOR.bank, handler).unwrap(),
+        ] {
+            let bank = code.id();
+            program
+                .register(
+                    code,
+                    GeneratedBankRunner::new_with_artifact_identity(
+                        bank,
+                        run_interrupt_bank,
+                        ProgramArtifactIdentity::new([bank.get() as u8; 32]),
+                    ),
+                )
+                .unwrap();
+        }
+        program
+    }
+
+    fn checkpoint(
+        program: &BlockProgram,
+        ctx: &mut RecompContext,
+        entry: ExecutionKey,
+        budget: u32,
+    ) -> ExecutionKey {
+        let dispatched = program
+            .dispatch(
+                entry,
+                InstructionBudget::new(budget).unwrap(),
+                ctx,
+                &mut Rdram::new(&mut []),
+                &mut |bank, pc| program.code().resolve_transfer(bank, pc),
+            )
+            .unwrap();
+        let BlockExit::Checkpoint(next) = dispatched.exit else {
+            panic!("{dispatched:?}")
+        };
+        next
+    }
+
+    fn interrupt_before_target(
+        program: &BlockProgram,
+        ctx: &mut RecompContext,
+        target: ExecutionKey,
+    ) {
+        use crate::{enter_pending_interrupt, CpuInterruptLine};
+        let timer = CpuInterruptLine::TIMER;
+        ctx.write_cop0(12, timer.cause_bit() | 1);
+        ctx.set_r32(8, target.pc.get() as i32);
+        let next = checkpoint(program, ctx, SOURCE, 2);
+        assert_eq!(next, target);
+        assert_eq!(ctx.indirect_transfer_observations().len(), 1);
+        assert_eq!(ctx.r_u32(2), 0);
+        timer.set_level(ctx, true);
+        let vector = enter_pending_interrupt(ctx, next.pc).unwrap();
+        assert_eq!(
+            program.code().resolve_transfer(next.bank, vector),
+            Ok(VECTOR)
+        );
+        assert_eq!(ctx.cop0_epc, target.pc.get());
+        timer.set_level(ctx, false);
+    }
+
+    #[test]
+    fn cpu_receipt_interrupt_eret_then_zero_progress_retry_counts_once() {
+        let execute = || {
+            let program = interrupt_program(false);
+            let mut ctx = RecompContext::new();
+            interrupt_before_target(&program, &mut ctx, TARGET);
+            assert_eq!(checkpoint(&program, &mut ctx, VECTOR, 2), TARGET);
+            assert_eq!(ctx.cop0_status & 2, 0);
+            assert_eq!(ctx.r_u32(2), 0);
+            assert_eq!(checkpoint(&program, &mut ctx, TARGET, 4), TARGET);
+            assert_eq!(ctx.r_u32(2), 2);
+            (
+                ctx.evidence_snapshot_v1(),
+                program.copy_execution_destinations(),
+            )
+        };
+        let (measured, receipt) = measure_cpu_run(execute);
+        assert_eq!(measured, execute());
+        assert_eq!(
+            measured
+                .1
+                .iter()
+                .map(|o| (o.destination, o.instructions))
+                .collect::<Vec<_>>(),
+            [
+                (SOURCE, 2),
+                (VECTOR, 1),
+                (TARGET, 0),
+                (TARGET, 2),
+                (TARGET, 2)
+            ]
+        );
+        assert_eq!(
+            receipt.counts(),
+            &CpuRunCounts {
+                verified_aot_entries: 4,
+                verified_indirect_transfers: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn cpu_receipt_eret_diversion_or_other_bank_cannot_claim_reused_pc() {
+        for alias in [false, true] {
+            let program = interrupt_program(alias);
+            let (_, receipt) = measure_cpu_run(|| {
+                let mut ctx = RecompContext::new();
+                interrupt_before_target(&program, &mut ctx, TARGET);
+                if !alias {
+                    ctx.write_cop0(14, TARGET.pc.get() + 8);
+                }
+                let next = checkpoint(&program, &mut ctx, VECTOR, 1);
+                if alias {
+                    assert_eq!(next, ExecutionKey::new(VECTOR.bank, TARGET.pc));
+                } else {
+                    assert_eq!(next.pc.get(), TARGET.pc.get() + 8);
+                }
+                checkpoint(&program, &mut ctx, next, if alias { 2 } else { 4 });
+                assert_eq!(ctx.r_u32(2), 1);
+            });
+            assert_eq!(
+                receipt.counts().verified_indirect_transfers,
+                0,
+                "alias={alias}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_receipt_vector_at_target_is_not_the_interrupted_entry() {
+        let program = interrupt_program(false);
+        let (_, receipt) = measure_cpu_run(|| {
+            let mut ctx = RecompContext::new();
+            interrupt_before_target(&program, &mut ctx, VECTOR);
+            ctx.write_cop0(14, TARGET.pc.get());
+            assert_eq!(checkpoint(&program, &mut ctx, VECTOR, 3), TARGET);
+            assert_eq!(ctx.r_u32(2), 1);
+        });
+        assert_eq!(receipt.counts().verified_aot_entries, 3);
+        assert_eq!(receipt.counts().verified_indirect_transfers, 0);
+    }
+
+    #[test]
+    fn cpu_receipt_abandoned_exception_cannot_reclaim_target() {
+        for error_return in [false, true] {
+            let program = interrupt_program(false);
+            let (_, receipt) = measure_cpu_run(|| {
+                let mut ctx = RecompContext::new();
+                interrupt_before_target(&program, &mut ctx, TARGET);
+                if error_return {
+                    ctx.write_cop0(30, TARGET.pc.get());
+                    ctx.write_cop0(12, ctx.cop0_status | 4);
+                } else {
+                    ctx.write_cop0(12, ctx.cop0_status & !2);
+                    ctx.write_cop0(12, ctx.cop0_status | 2);
+                }
+                assert_eq!(checkpoint(&program, &mut ctx, VECTOR, 3), TARGET);
+                assert_eq!(ctx.r_u32(2), 1);
+            });
+            assert_eq!(receipt.counts().verified_indirect_transfers, 0);
+        }
+    }
+
+    #[test]
+    fn cpu_receipt_interrupt_cannot_cross_measurements() {
+        let program = interrupt_program(false);
+        let mut ctx = RecompContext::new();
+        let (_, first) = measure_cpu_run(|| interrupt_before_target(&program, &mut ctx, TARGET));
+        let (_, second) = measure_cpu_run(|| checkpoint(&program, &mut ctx, VECTOR, 3));
+        assert_eq!(ctx.r_u32(2), 1);
+        for receipt in [first, second] {
+            assert_eq!(receipt.counts().verified_indirect_transfers, 0);
+        }
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]

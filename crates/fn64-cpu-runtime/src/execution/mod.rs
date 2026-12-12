@@ -517,6 +517,7 @@ pub fn enter_pending_interrupt(
         return None;
     }
 
+    ctx.provenance.interrupt(interrupted_pc);
     ctx.cop0_epc = interrupted_pc.get();
     ctx.cop0_cause &= !(CAUSE_BD | CAUSE_EXCCODE_MASK);
     ctx.cop0_status |= STATUS_EXL;

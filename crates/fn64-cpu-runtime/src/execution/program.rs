@@ -1460,6 +1460,7 @@ impl BlockProgram {
         loop {
             let remaining = budget.get() - instructions;
             if remaining < InstructionBudget::MIN {
+                ctx.provenance.resolved(entry);
                 return Ok(DispatchRun {
                     exit: BlockExit::Checkpoint(entry),
                     instructions,
