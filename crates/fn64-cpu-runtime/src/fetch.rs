@@ -1004,6 +1004,132 @@ mod dynamic_mapped_tests {
     }
 
     #[test]
+    fn cold_boot_memory_fault_report() {
+        const CHILD: &str = "COLD_BOOT_MEMORY_FAULT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fetch::dynamic_mapped_tests::cold_boot_memory_fault_report",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            let expected: Vec<_> = stdout
+                .lines()
+                .filter_map(|s| s.strip_prefix("expect "))
+                .collect();
+            assert_eq!(expected.len(), 2, "{stdout}");
+            assert_eq!(stderr.lines().collect::<Vec<_>>(), expected);
+            eprint!("{stderr}");
+            return;
+        }
+
+        let mut bytes = [0; 0x100];
+        put_word(&mut bytes, 0x40, 0x9502_0002); // lhu v0,2(t0)
+        put_word(&mut bytes, 0x44, 0x1000_0001); // beq zero,zero,+1
+        put_word(&mut bytes, 0x48, 0xad02_0004); // sw v0,4(t0)
+        put_word(&mut bytes, 0x80, 0x1234_5678);
+        let mut mem = Rdram::new(&mut bytes);
+        let mut ctx = RecompContext::new();
+        ctx.initialize_invalid_tlb_entries();
+        map_pair(&mut ctx, 0, 0x0040_0000, 0x0020_0000, 0x0020_1000);
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let mut run = |pc, base, ctx: &mut RecompContext| {
+            ctx.set_r(8, base);
+            catalog
+                .activate_and_run(
+                    ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(pc)),
+                    InstructionBudget::new(2).unwrap(),
+                    ctx,
+                    &mut mem,
+                    |_| false,
+                )
+                .unwrap()
+        };
+        let load = run(0x8000_0040, 0x0040_0000, &mut ctx);
+        assert_ne!(load.entry.bank, ATTEMPT_BANK);
+        assert_eq!(
+            load.run,
+            BlockRun::new(
+                BlockExit::Fault(CpuFault {
+                    at: load.entry,
+                    kind: CpuFaultKind::MemoryFault { addr: 0x0040_0002 },
+                }),
+                0
+            )
+        );
+        assert_eq!(ctx.r(2), 0);
+        println!("expect MemoryFault {} access=Load width_bytes=2 addr=0x0000000000400002 mapping=tlb physical=0x00200002 backing=unbacked epc=0x80000040 bd=false", load.entry);
+
+        let backed = run(0x8000_0040, 0xffff_ffff_8000_0080, &mut ctx);
+        assert_eq!(backed.entry, load.entry);
+        assert_eq!(
+            backed.run,
+            BlockRun::new(
+                BlockExit::ResolveTransfer {
+                    source_bank: load.entry.bank,
+                    target_pc: GuestPc::new(0x8000_0044),
+                },
+                1
+            )
+        );
+        assert_eq!(ctx.r(2), 0x5678);
+
+        let store = run(0x8000_0044, 0xffff_ffff_8000_0100, &mut ctx);
+        let slot = ExecutionKey::new(store.entry.bank, GuestPc::new(0x8000_0048));
+        assert_ne!(store.entry.bank, load.entry.bank);
+        assert_eq!(
+            store.run,
+            BlockRun::new(
+                BlockExit::Fault(CpuFault {
+                    at: slot,
+                    kind: CpuFaultKind::MemoryFault {
+                        addr: 0xffff_ffff_8000_0104
+                    },
+                }),
+                0
+            )
+        );
+        println!("expect MemoryFault {slot} access=Store width_bytes=4 addr=0xFFFFFFFF80000104 mapping=direct physical=0x00000104 backing=unbacked epc=0x80000044 bd=true");
+
+        let miss = run(0x8000_0044, 0x0060_0000, &mut ctx);
+        assert_eq!(
+            miss.run,
+            BlockRun::new(
+                BlockExit::Fault(CpuFault {
+                    at: slot,
+                    kind: CpuFaultKind::Exception {
+                        exception: CpuException::TlbRefillStore,
+                        epc: store.entry.pc,
+                        branch_delay: true,
+                        instruction_code: 0,
+                        bad_vaddr: Some(0x0060_0004),
+                        coprocessor: None,
+                    },
+                }),
+                2
+            )
+        );
+        assert_eq!(ctx.r(2), 0x5678);
+
+        let committed = run(0x8000_0044, 0xffff_ffff_8000_0080, &mut ctx);
+        assert_eq!(committed.run.instructions, 2);
+        assert_eq!(
+            committed.run.exit,
+            BlockExit::ResolveTransfer {
+                source_bank: store.entry.bank,
+                target_pc: GuestPc::new(0x8000_004c),
+            }
+        );
+        assert_eq!(mem.load_w(0xffff_ffff_8000_0084), 0x5678);
+    }
+
+    #[test]
     fn live_fetch_reuses_exact_a_after_a_b_a() {
         const PC: GuestPc = GuestPc::new(0x8000_0040);
         let mut bytes = vec![0; 0x100];

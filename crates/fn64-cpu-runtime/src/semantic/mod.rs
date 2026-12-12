@@ -64,6 +64,12 @@
 //! and `TLBWI`/`TLBWR`/`TLBR`/`TLBP` share the typed context with the arbitrary-PC
 //! AOT lane. The outer `BlockProgram` dispatcher applies the same typed CPU
 //! faults to CP0 and selects the guest exception vector in either lane.
+//!
+//! On an interpreter `MemoryFault`, stderr also names the executing bank,
+//! access, translation and branch owner before the unified runner reports
+//! the stop (see `docs/PERF-BASELINE.md`, cold-boot dynamic lane). Unbacked
+//! includes rejected device accesses. Width is the checked operand size,
+//! including the aligned container for unaligned merges.
 
 #![cfg_attr(
     not(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime")),
@@ -504,6 +510,61 @@ struct Interp<'a> {
     bank: BankId,
 }
 
+#[cold]
+fn report_memory_fault(
+    ctx: &RecompContext,
+    fault: CpuFault,
+    instr: Instruction,
+    branch: Option<u32>,
+) {
+    use std::io::Write;
+    use DataAccessKind::{Load, Store};
+    use Instruction::*;
+
+    let CpuFaultKind::MemoryFault { addr } = fault.kind else {
+        return;
+    };
+    let (access, width) = match instr {
+        Lb { .. } | Lbu { .. } => (Load, 1),
+        Lh { .. } | Lhu { .. } => (Load, 2),
+        Lw { .. } | Lwu { .. } | Lwl { .. } | Lwr { .. } | Ll { .. } | Lwc1 { .. } => (Load, 4),
+        Ld { .. } | Ldl { .. } | Ldr { .. } | Lld { .. } | Ldc1 { .. } => (Load, 8),
+        Sb { .. } => (Store, 1),
+        Sh { .. } => (Store, 2),
+        Sw { .. } | Swl { .. } | Swr { .. } | Sc { .. } | Swc1 { .. } => (Store, 4),
+        Sd { .. } | Sdl { .. } | Sdr { .. } | Scd { .. } | Sdc1 { .. } => (Store, 8),
+        _ => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "MemoryFault {} access=unknown addr={addr:#018X}",
+                fault.at
+            );
+            return;
+        }
+    };
+    // The fault still owns this CP0 state. Inspect its route without replaying
+    // the access or reading guest code after the runner reconciles writes.
+    let (mapping, physical) = match ctx.translate_data_address(addr, access) {
+        Ok(TranslatedDataAddress::Direct(va)) => ("direct", va as u32 & 0x1fff_ffff),
+        Ok(TranslatedDataAddress::DirectPhysical(pa)) => ("direct-physical", pa),
+        Ok(TranslatedDataAddress::Mapped(pa)) => ("tlb", pa),
+        Err(_) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "MemoryFault {} mapping=unknown addr={addr:#018X}",
+                fault.at
+            );
+            return;
+        }
+    };
+    let epc = branch.unwrap_or(fault.at.pc.get());
+    let _ = writeln!(
+        std::io::stderr(),
+        "MemoryFault {} access={access:?} width_bytes={width} addr={addr:#018X} mapping={mapping} physical={physical:#010X} backing=unbacked epc={epc:#010X} bd={}",
+        fault.at, branch.is_some(),
+    );
+}
+
 impl Interp<'_> {
     fn run(
         &self,
@@ -593,6 +654,7 @@ impl Interp<'_> {
                         unreachable!("a control transfer never falls through")
                     }
                     Err(StepFault::Cpu { fault, attempted }) => {
+                        report_memory_fault(ctx, fault, delay, Some(pc));
                         // Delay-slot fault annuls the branch: neither the branch
                         // nor the slot retire, matching MemFault::Fault's
                         // `(executed - 2)` accounting in the AOT lane.
@@ -661,6 +723,7 @@ impl Interp<'_> {
                     ));
                 }
                 Err(StepFault::Cpu { fault, attempted }) => {
+                    report_memory_fault(ctx, fault, instr, None);
                     return Ok(BlockRun::new(BlockExit::Fault(fault), executed + attempted));
                 }
                 Err(StepFault::Unsupported(op)) => return Err(op),
