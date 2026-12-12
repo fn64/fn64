@@ -1,4 +1,4 @@
-# The rs-lane configuration of fn64-shell: the SAME src/main.rs and build.rs,
+# The rs-lane configuration of fn64-shell: shares src/main.rs and the manifest builder,
 # but the game arrives as the emitted `game-recompiled` typed-Rust crate
 # instead of compiled RecompiledFuncs C. A standalone workspace (like
 # a title's own rs manifest) because `game-recompiled` is out-of-tree game-derived
@@ -7,7 +7,7 @@
 # Build (the recompiled symlink is refreshed from RECOMP_RS_DIR first, same
 # contract as examples/oot-boot's `oot` runner):
 #   ln -sfn "$RECOMP_RS_DIR" crates/fn64-shell/rs/recompiled
-#   FN64_RECOMP=rs ROM=... cargo build --manifest-path crates/fn64-shell/rs/Cargo.toml \
+#   FN64_RECOMP=rs ROM=... RECOMP_RS_HOST_LOOKUP=... cargo build --manifest-path crates/fn64-shell/rs/Cargo.toml \
 #     --release --features rt64
 [package]
 name = "fn64-shell-rs"
@@ -15,12 +15,13 @@ version = "0.0.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
-build = "../build.rs"
+build = "build.rs"
 description = "Rust-recompiled whole-ROM configuration of the fn64 windowed shell"
 
 [workspace]
 
 [features]
+cold-host-lookup = ["dep:fn64-discover-core", "dep:fn64-cpu-runtime-codegen", "dep:fn64-boot-harness"]
 rt64 = ["fn64-render-rt64/rt64"]
 
 [[bin]]
@@ -28,6 +29,9 @@ name = "fn64"
 path = "../src/main.rs"
 
 [build-dependencies]
+fn64-discover-core = { path = "../../fn64-discover-core", optional = true, features = ["dynamic-host-binding-adapter"] }
+fn64-cpu-runtime-codegen = { path = "../../fn64-cpu-runtime-codegen", optional = true }
+fn64-boot-harness = { path = "../../fn64-boot-harness", optional = true, default-features = false, features = ["recomp-rs"] }
 cc = "1"
 sha2 = "0.10"
 

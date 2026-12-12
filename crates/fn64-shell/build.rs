@@ -54,12 +54,19 @@ use std::path::{Path, PathBuf};
 #[path = "../fn64-boot-harness/build_support.rs"]
 mod build_support;
 
-fn main() {
+type ColdLookup = fn(&[u8], &str, &[u8], &str) -> String;
+
+pub fn main() {
+    build(None);
+}
+
+pub fn build(cold: Option<ColdLookup>) {
     println!("cargo:rerun-if-env-changed=RECOMPILED_DIR");
     println!("cargo:rerun-if-env-changed=RECOMP_H_DIR");
     println!("cargo:rerun-if-env-changed=ROM");
     println!("cargo:rerun-if-env-changed=FN64_RECOMP");
     println!("cargo:rerun-if-env-changed=RECOMP_RS_HOST_LOOKUP");
+    println!("cargo:rerun-if-env-changed=RECOMP_RS_PROFILE");
     println!("cargo:rerun-if-env-changed=RECOMP_RS_VIDEO_PROFILE");
     println!("cargo:rustc-check-cfg=cfg(fn64_widescreen_profile)");
     println!("cargo:rerun-if-env-changed=FN64_APP_TITLE");
@@ -84,50 +91,30 @@ fn main() {
     if env::var("FN64_RECOMP").as_deref() == Ok("rs") {
         let rom_path = required_env(
             "ROM",
-            "Point it at the decomp's OWN decompressed build-output z64 -- NOT the retail \
-             compressed cartridge image.",
+            "Point it at the canonical big-endian image used to emit the Rust crate.",
         );
-        // The rs lane resolves host functions BY ADDRESS, so its vram ->
-        // adapter table is per-title game-profile data that lives beside the
-        // title's own harness. This used to be a hardcoded `#[path]` include
-        // of `examples/oot-boot/src/host_lookup.rs` in src/main.rs, which
-        // pinned the shell to OoT AND named a file that no longer exists in
-        // this repo -- so `FN64_RECOMP=rs` could not compile here for ANY
-        // title. Take the path from the environment instead and hand it to
-        // main.rs as FN64_HOST_LOOKUP_PATH.
-        //
-        // No default is baked in on purpose. Defaulting to some title's table
-        // would silently bind another game's addresses: the rs lane would run,
-        // resolve a wrong-but-plausible set of host functions, and produce
-        // wrong behaviour with no error -- exactly the silent-mismapping class
-        // AGENTS.md's "loud traps, no silent shrugs" forbids.
-        let host_lookup = required_env(
-            "RECOMP_RS_HOST_LOOKUP",
-            "Point it at the linked title's own host_lookup.rs (its vram -> fn64-abi adapter \
-             table), e.g. recomps/wm2000/packages/wm2000-boot/src/host_lookup.rs. There is \
-             deliberately no default: the rs lane binds host functions by ADDRESS, so another \
-             title's table would resolve silently and produce wrong behaviour.",
-        );
-        let host_lookup = PathBuf::from(&host_lookup);
-        let host_lookup = host_lookup.canonicalize().unwrap_or_else(|error| {
-            panic!(
-                "fn64-shell build.rs: RECOMP_RS_HOST_LOOKUP={} cannot be resolved: {error}",
-                host_lookup.display()
-            )
-        });
-        if !host_lookup.is_file() {
-            panic!(
-                "fn64-shell build.rs: RECOMP_RS_HOST_LOOKUP={} is not a file -- expected the \
-                 linked title's host_lookup.rs.",
-                host_lookup.display()
+        if cold.is_some() {
+            assert!(
+                env::var_os("FN64_RESIDENT_SECTIONS").is_none_or(|v| v == "3"),
+                "cold shell: expected three resident sections"
+            );
+            for name in [
+                "RECOMP_RS_HOST_LOOKUP",
+                "RECOMP_RS_VIDEO_PROFILE",
+                "RECOMP_RS_PROFILE",
+                "FN64_CART_HANDLE_VRAM",
+                "RECOMPILED_DIR",
+            ] {
+                assert!(
+                    env::var_os(name).is_none(),
+                    "cold shell: assisted input {name} is not allowed"
+                );
+            }
+            assert!(
+                env::var_os("FN64_ROM_TRANSFORM").is_none_or(|v| v == "identity"),
+                "cold shell: required transform is unsupported"
             );
         }
-        println!("cargo:rerun-if-changed={}", host_lookup.display());
-        // Copy it to a FIXED path under OUT_DIR. `#[path]` needs a literal and
-        // cannot expand `env!` to the source location, and `include!` would
-        // splice the table's leading `//!` inner doc comments into the middle
-        // of a module, which does not parse. `concat!(env!("OUT_DIR"), ..)` in
-        // a `#[path]` is a literal, so the copy is what makes this work.
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("Cargo must provide OUT_DIR"));
         let mut video_profile_id: Option<String> = None;
         if let Some(source) = env::var_os("RECOMP_RS_VIDEO_PROFILE") {
@@ -159,47 +146,12 @@ fn main() {
             .expect("stage video profile path");
             println!("cargo:rustc-cfg=fn64_widescreen_profile");
         }
-        let staged = out_dir.join("host_lookup.rs");
-        let table = std::fs::read_to_string(&host_lookup).unwrap_or_else(|error| {
-            panic!(
-                "fn64-shell build.rs: read host lookup {}: {error}",
-                host_lookup.display()
-            )
-        });
-        // Drop the table's leading `//!` inner-doc block. Those are only valid
-        // at the top of a file module, and `include!` splices this text into
-        // the middle of one -- so they would fail to parse here. Only the
-        // contiguous leading block is removed; `//!` cannot legally appear
-        // later in the file anyway.
-        let body: String = table
-            .lines()
-            .skip_while(|line| {
-                let t = line.trim_start();
-                t.starts_with("//!") || t.is_empty()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            body.contains("fn exact_host_lookup"),
-            "fn64-shell build.rs: {} does not define exact_host_lookup -- expected a title's \
-             rs-lane vram -> adapter table",
-            host_lookup.display()
-        );
-        std::fs::write(&staged, body).unwrap_or_else(|error| {
-            panic!(
-                "fn64-shell build.rs: stage host lookup into {}: {error}",
-                staged.display()
-            )
-        });
+        if cold.is_none() {
+            stage_assisted_lookup(&out_dir);
+        }
         println!("cargo:rustc-cfg=fn64_cpu_runtime");
         println!("cargo:rustc-cfg=fn64_game_linked");
-        // Build-time provenance for the startup stack banner (src/stack.rs).
-        // A run's lane comes from the cfg above, but "which game" is only
-        // knowable HERE: nothing in the linked binary records what was fed to
-        // this script. Baking it in costs one env var and lets a symptom
-        // report carry its own cell.
-        emit_stack_provenance(&host_lookup.display().to_string());
-        emit_linked_title_manifest(&out_dir, &rom_path, video_profile_id.as_deref(), true);
+        emit_linked_title_manifest(&out_dir, &rom_path, video_profile_id.as_deref(), true, cold);
         return;
     }
 
@@ -300,7 +252,7 @@ fn main() {
     // The game symbols are now linkable: turn on the boot/window path.
     println!("cargo:rustc-cfg=fn64_game_linked");
     emit_stack_provenance(&recompiled_dir.display().to_string());
-    emit_linked_title_manifest(&out_dir, &rom_path, None, false);
+    emit_linked_title_manifest(&out_dir, &rom_path, None, false, None);
     println!(
         "cargo:rerun-if-changed={}",
         bridge_dir.join("section_bridge.c").display()
@@ -310,6 +262,59 @@ fn main() {
         bridge_dir.join("include/fn64_mmio_proxy.h").display()
     );
     println!("cargo:rerun-if-changed={}", recompiled_dir.display());
+}
+
+fn stage_assisted_lookup(out_dir: &Path) {
+    let host_lookup = env::var_os("RECOMP_RS_HOST_LOOKUP").map(PathBuf::from).expect(
+            "missing title-specific table: set RECOMP_RS_HOST_LOOKUP for assisted linking or enable cold-host-lookup",
+        );
+    let host_lookup = host_lookup.canonicalize().unwrap_or_else(|error| {
+        panic!(
+            "fn64-shell build.rs: RECOMP_RS_HOST_LOOKUP={} cannot be resolved: {error}",
+            host_lookup.display()
+        )
+    });
+    if !host_lookup.is_file() {
+        panic!(
+            "fn64-shell build.rs: RECOMP_RS_HOST_LOOKUP={} is not a file -- expected the \
+                 linked title's host_lookup.rs.",
+            host_lookup.display()
+        );
+    }
+    println!("cargo:rerun-if-changed={}", host_lookup.display());
+    let staged = out_dir.join("host_lookup.rs");
+    let table = std::fs::read_to_string(&host_lookup).unwrap_or_else(|error| {
+        panic!(
+            "fn64-shell build.rs: read host lookup {}: {error}",
+            host_lookup.display()
+        )
+    });
+    // Drop the table's leading `//!` inner-doc block. Those are only valid
+    // at the top of a file module, and `include!` splices this text into
+    // the middle of one -- so they would fail to parse here. Only the
+    // contiguous leading block is removed; `//!` cannot legally appear
+    // later in the file anyway.
+    let body: String = table
+        .lines()
+        .skip_while(|line| {
+            let t = line.trim_start();
+            t.starts_with("//!") || t.is_empty()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        body.contains("fn exact_host_lookup"),
+        "fn64-shell build.rs: {} does not define exact_host_lookup -- expected a title's \
+             rs-lane vram -> adapter table",
+        host_lookup.display()
+    );
+    std::fs::write(&staged, body).unwrap_or_else(|error| {
+        panic!(
+            "fn64-shell build.rs: stage host lookup into {}: {error}",
+            staged.display()
+        )
+    });
+    emit_stack_provenance(&host_lookup.display().to_string());
 }
 
 /// Bake the title profile into the binary. This is build identity, just like
@@ -398,6 +403,7 @@ fn emit_linked_title_manifest(
     rom_path: &Path,
     video_profile_id: Option<&str>,
     is_rs_lane: bool,
+    cold: Option<ColdLookup>,
 ) {
     let raw_rom = std::fs::read(rom_path).unwrap_or_else(|e| {
         panic!(
@@ -426,7 +432,7 @@ fn emit_linked_title_manifest(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("N64 Game {}", &rom_sha256[..8]));
 
-    let boot_context_sha256 = env::var_os("FN64_BOOT_CONTEXT").map(|p| {
+    let boot_context = env::var_os("FN64_BOOT_CONTEXT").map(|p| {
         let raw_path = PathBuf::from(p);
         let p = raw_path.canonicalize().unwrap_or_else(|e| {
             panic!(
@@ -435,14 +441,16 @@ fn emit_linked_title_manifest(
             )
         });
         println!("cargo:rerun-if-changed={}", p.display());
-        let bytes = std::fs::read(&p).unwrap_or_else(|e| {
+        std::fs::read(&p).unwrap_or_else(|e| {
             panic!(
                 "fn64-shell build.rs: failed to read FN64_BOOT_CONTEXT {}: {e}",
                 p.display()
             )
-        });
-        format!("{:x}", Sha256::digest(&bytes))
+        })
     });
+    let boot_context_sha256 = boot_context
+        .as_ref()
+        .map(|bytes| format!("{:x}", Sha256::digest(bytes)));
 
     let save_chip_expr = match env::var("FN64_SAVE_TYPE")
         .unwrap_or_else(|_| "sram".to_owned())
@@ -461,12 +469,19 @@ fn emit_linked_title_manifest(
         ),
     };
 
-    let tv_expr = match env::var("FN64_TV_STANDARD")
+    let tv = env::var("FN64_TV_STANDARD")
         .unwrap_or_else(|_| "ntsc".to_owned())
         .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+        .to_ascii_lowercase();
+    if let Some(generate) = cold {
+        let boot = boot_context
+            .as_deref()
+            .expect("cold shell: missing boot data (FN64_BOOT_CONTEXT)");
+        let source = generate(&raw_rom, &rom_sha256, boot, &tv);
+        std::fs::write(out_dir.join("host_lookup.rs"), source).expect("stage cold host lookup");
+        emit_stack_provenance(&format!("cold host lookup for ROM {rom_sha256}"));
+    }
+    let tv_expr = match tv.as_str() {
         "ntsc" => "fn64_boot_harness::TvType::Ntsc",
         "pal" => "fn64_boot_harness::TvType::Pal",
         "mpal" => "fn64_boot_harness::TvType::Mpal",

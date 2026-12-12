@@ -311,25 +311,6 @@ fn main() {
     game::run(&knobs);
 }
 
-/// The linked title's host-first rs-lane lookup table.
-///
-/// The rs lane resolves host functions **by address**, so this table is
-/// game-profile data and lives beside its own harness, never in this
-/// game-agnostic crate. `build.rs` locates it from the `RECOMP_RS_HOST_LOOKUP`
-/// environment variable and copies it into `OUT_DIR/host_lookup.rs`, which the
-/// `#[path]` below names. Pointing that variable at a different harness's
-/// `host_lookup.rs` links a different title.
-///
-/// This replaced a hardcoded `#[path]` include of
-/// `../../../examples/oot-boot/src/host_lookup.rs`, which (a) pinned the shell
-/// to OoT and (b) named a file that no longer exists in this repo, so
-/// `FN64_RECOMP=rs` could not compile here for any title at all.
-///
-/// The staging step is what makes this work: `#[path]` accepts only a plain
-/// literal (no `env!`, no `concat!`), and the table file opens with `//!` inner
-/// doc comments that are legal only at the top of a *file* module. So build.rs
-/// strips that leading block and writes the rest to a fixed `OUT_DIR` path,
-/// which `include!` can name through `env!`.
 /// Crate-root alias for the linked emitted crate. The shared per-title
 /// `host_lookup.rs` refers to `crate::recompiled` so it does not have to
 /// hardcode a harness-specific dependency name (`wm2000-boot` calls it
@@ -338,6 +319,7 @@ fn main() {
 pub(crate) use game_recompiled as recompiled;
 
 #[cfg(fn64_cpu_runtime)]
+// The standalone build stages either recognized bindings or the assisted table.
 mod host_lookup {
     include!(concat!(env!("OUT_DIR"), "/host_lookup.rs"));
 }

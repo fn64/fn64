@@ -2262,8 +2262,42 @@ same visual artifact means different things in each.
 
 - `c` (default): N64Recomp's emitted `RecompiledFuncs/*.c`, compiled and
   linked as before.
-- `rs`: `fn64-cpu-runtime` emits the whole ROM as a typed-Rust crate
+- `rs`: `fn64-cpu-runtime-codegen` emits the whole ROM as a typed-Rust crate
   (`recompile_rom`), linked directly.
+
+**Cold Rust shell link.** The standalone shell normally takes an assisted
+`RECOMP_RS_HOST_LOOKUP` table. To generate the table from an unpatched
+discovery config and its symbol file, use a fresh output directory and a
+checkout with no existing `rs/recompiled` link. Use absolute paths.
+
+```sh
+cargo run -p fn64-cpu-runtime-codegen --bin recompile_rom -- \
+  --cold-shell --config "$CONFIG" --rom "$ROM" --out "$EMIT"
+ln -s "$EMIT" crates/fn64-shell/rs/recompiled
+FN64_RECOMP=rs ROM="$ROM" FN64_BOOT_CONTEXT="$BOOT" \
+  cargo build --locked --manifest-path crates/fn64-shell/rs/Cargo.toml \
+  --features cold-host-lookup
+```
+
+The emitter records the ROM hash, section geometry, entry PC, omitted
+targets and generated file digests in a local receipt. It detects drift
+between build steps. Use trusted local inputs. The receipt cannot establish
+the origin of a symbol file or authenticate a third-party crate.
+
+The first three sections seeded by `fn64-shell/src/main.rs` must form one
+contiguous KSEG0 image from the header entry, starting at the boot copy
+offset defined in `fn64-discover-core::banks`. Its size must fit the boot
+copy and no overlay can alias it. The shell checks the boot context against
+the same ROM and TV standard, then runs the resident thread recognizer and
+the generation scan in `fn64-discover-core::host_bindings`. They must agree
+on a unique `osCreateThread`. Every omitted function needs a recognized
+binding. Ambiguous roles, conflicting addresses, transforms, patches and
+assisted tables fail the build. The generated lookup uses the ABI shim
+registry and leaves other addresses to the emitted dispatcher.
+
+Run `python3 scripts/test-cold-shell-link.py` to link a synthetic shell
+and check dispatch and refusals. This tests linking only. It establishes
+neither a boot result nor coverage of code loaded later by DMA.
 
 The intended experiment is the same recompiled semantics in two forms, but
 that is a precondition to prove, not an assumption the framebuffer comparison

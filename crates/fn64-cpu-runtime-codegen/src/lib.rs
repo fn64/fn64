@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod body_reuse;
+pub mod cold_shell;
 pub mod emit;
 pub mod module;
 pub mod static_micro_op;

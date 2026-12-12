@@ -1,0 +1,137 @@
+//! Cold function-lane link. The shell seeds sections 0..3 from the ROM.
+//! Only admit a contiguous, identity-mapped resident image without aliases.
+use fn64_boot_harness::{parse_boot_context, TvType};
+use fn64_cpu_runtime_codegen::cold_shell;
+use fn64_discover_core::banks::{BOOT_COPY_ROM_START, BOOT_COPY_SIZE};
+use fn64_discover_core::host_bindings::{
+    discover_os_create_thread_host_binding, host_binding_symbol_to_abi_shim,
+    recognize_dynamic_code_generation_host_bindings, DynamicCodeGenerationImage,
+    HostBindingDiscoveryError,
+};
+use sha2::{Digest, Sha256};
+use std::fmt::Write;
+use std::path::Path;
+
+pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
+    let dir = Path::new("recompiled");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let image = cold_shell::verify(dir, sha).unwrap_or_else(|e| panic!("cold shell: {e}"));
+    let tv = match tv {
+        "ntsc" => TvType::Ntsc,
+        "pal" => TvType::Pal,
+        "mpal" => TvType::Mpal,
+        _ => panic!("cold shell: unknown TV standard {tv}"),
+    };
+    let context = parse_boot_context(boot, rom, tv)
+        .unwrap_or_else(|e| panic!("cold shell: invalid boot data: {e}"));
+    let base = image.entrypoint;
+    context
+        .validate_for_entry(base)
+        .expect("cold shell: wrong boot entry");
+    let start = BOOT_COPY_ROM_START as usize;
+    let ipl3 = rom.get(0x40..start).expect("cold shell: missing IPL3 data");
+    assert_eq!(
+        context.cic.ipl3_sha256.to_string(),
+        format!("{:x}", Sha256::digest(ipl3)),
+        "cold shell: wrong-image IPL3 evidence"
+    );
+    assert_eq!(
+        context.region.destination_code, rom[0x3e],
+        "cold shell: wrong boot region"
+    );
+    assert_eq!(
+        rom[8..12],
+        base.to_be_bytes(),
+        "cold shell: wrong-image entry"
+    );
+    let mut size = 0u32;
+    let resident = image
+        .sections
+        .get(..3)
+        .expect("cold shell: missing resident section geometry");
+    for &(offset, vram, len) in resident {
+        assert!(
+            len != 0
+                && len.is_multiple_of(4)
+                && offset == BOOT_COPY_ROM_START + size
+                && base.checked_add(size) == Some(vram),
+            "cold shell: required transform or noncontiguous resident image"
+        );
+        size = size
+            .checked_add(len)
+            .filter(|n| *n <= BOOT_COPY_SIZE)
+            .expect("cold shell: invalid boot copy length");
+    }
+    let end = base
+        .checked_add(size)
+        .expect("cold shell: resident overflow");
+    assert!(
+        base >= 0x8000_0000 && end <= 0x8080_0000,
+        "cold shell: resident image outside RDRAM"
+    );
+    for &(_, vram, len) in &image.sections[3..] {
+        let addr = vram & 0x1fff_ffff;
+        assert!(
+            addr >= end - 0x8000_0000
+                || addr
+                    .checked_add(len)
+                    .is_some_and(|n| n <= base - 0x8000_0000),
+            "cold shell: ambiguous resident overlay"
+        );
+    }
+    let bytes = rom
+        .get(start..start + size as usize)
+        .expect("cold shell: truncated resident image");
+    let words: Vec<_> = bytes
+        .chunks_exact(4)
+        .map(|w| u32::from_be_bytes(w.try_into().unwrap()))
+        .collect();
+    let thread = discover_os_create_thread_host_binding(&words, base).unwrap_or_else(|e| match e {
+        HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. }
+            if candidates.is_empty() =>
+        {
+            panic!("cold shell: missing osCreateThread evidence")
+        }
+        HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. } => {
+            panic!("cold shell: ambiguous osCreateThread evidence: {candidates:x?}")
+        }
+        other => panic!("cold shell: thread recognition failed: {other:?}"),
+    });
+    let scan = recognize_dynamic_code_generation_host_bindings(&DynamicCodeGenerationImage {
+        va_start: base,
+        words: &words,
+        already_bound: &[],
+    })
+    .expect("cold shell: host recognition failed");
+    assert!(
+        scan.ambiguities.is_empty() && scan.conflicts.is_empty(),
+        "cold shell: ambiguous host evidence: {:?} {:?}",
+        scan.ambiguities,
+        scan.conflicts
+    );
+    assert!(
+        scan.bindings
+            .iter()
+            .any(|b| (b.symbol, b.vram) == (thread.symbol, thread.vram)),
+        "cold shell: thread recognizers disagree"
+    );
+
+    for target in image.required_targets {
+        assert!(
+            scan.bindings.iter().any(|b| b.vram == target),
+            "cold shell: missing host evidence for omitted function {target:#010x}"
+        );
+    }
+    let mut source = String::from(
+        "use fn64_abi::recompiled::{abi_host_shim_callable, AbiHostShimV1};\n\
+        pub fn recompiled_or_host_lookup(vram: u32) -> Option<fn64_cpu_runtime::RecompFunc> {\n\
+        let shim = match vram {\n",
+    );
+    for binding in scan.bindings {
+        let shim =
+            host_binding_symbol_to_abi_shim(binding.symbol).expect("cold shell: missing ABI shim");
+        writeln!(source, "{:#010x} => AbiHostShimV1::{shim:?},", binding.vram).unwrap();
+    }
+    source.push_str("_ => return None,\n};\nSome(abi_host_shim_callable(shim))\n}\n");
+    source
+}

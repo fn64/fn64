@@ -2092,7 +2092,8 @@ c_adapters!(
     (os_dp_get_status, osDpGetStatus_recomp),
 );
 
-pub(super) fn abi_host_shim_callable(shim: AbiHostShimV1) -> RecompFunc {
+/// Resolve a recognized shim for the function lane's host-first lookup.
+pub fn abi_host_shim_callable(shim: AbiHostShimV1) -> RecompFunc {
     match shim {
         AbiHostShimV1::OsCreateMesgQueue => os_create_mesg_queue,
         AbiHostShimV1::OsCreateThread => os_create_thread,

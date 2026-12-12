@@ -224,11 +224,11 @@ the C lane silently no-ops. **That trap, not the harness, is now the blocker.**
 
 `crates/fn64-shell/src/main.rs`'s `#[path = "../../../examples/oot-boot/src/host_lookup.rs"]`
 named a file that does not exist in this repo, so `FN64_RECOMP=rs` could not
-compile here for **any** title. It is now `include!(env!("FN64_HOST_LOOKUP_PATH"))`,
-resolved by `build.rs` from `RECOMP_RS_HOST_LOOKUP`. **No default is baked in**:
-the rs lane binds host functions by *address*, so silently defaulting to another
-title's table would resolve a wrong-but-plausible set and produce wrong
-behaviour with no error. The path dependency `oot-recompiled` was likewise
+compile here for **any** title. The assisted build now stages the table
+from `RECOMP_RS_HOST_LOOKUP` under `OUT_DIR` for `include!`. It has no
+default because binding another title's addresses could silently select the
+wrong adapters. The separate cold link is described in
+[`DESIGN.md` §1.1](../DESIGN.md). The path dependency `oot-recompiled` was likewise
 renamed to `game-recompiled`.
 
 ### 6.2 The host_lookup mapping — 31 rows, mechanically derived

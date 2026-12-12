@@ -4,6 +4,7 @@ examples/*/target
 examples/*/target-c
 /examples/*/rs/target
 /crates/*/rs/target
+/crates/fn64-shell/.cold-link-*/
 /tools/*/target
 /examples/oot-boot/rs/recompiled
 /examples/oot-boot/native/recompiled

@@ -16,7 +16,7 @@
 //! # Usage
 //!
 //! ```text
-//! recompile_rom --config <oot.toml> --rom <oot.z64> [--out <dir>] [--profile <profile.toml>]
+//! recompile_rom --config <oot.toml> --rom <oot.z64> [--out <dir>] [--profile <profile.toml>] [--cold-shell]
 //! # or via env:
 //! FN64_CONFIG=<oot.toml> FN64_ROM=<oot.z64> recompile_rom
 //! ```
@@ -40,6 +40,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use fn64_cpu_runtime::{decode, Instruction};
+use fn64_cpu_runtime_codegen::cold_shell::{self, PART_COUNT as RECOMPILED_PART_COUNT};
 use fn64_cpu_runtime_codegen::swallowed_entries::{
     apply_gap_adoptions, apply_repairs, cross_check_region, CodeRegion, CrossCheck, DumpFunction,
 };
@@ -91,6 +92,11 @@ fn main() -> std::process::ExitCode {
         rom.len()
     );
 
+    if args.cold_shell && (cfg.patches != Default::default() || inputs.profile.is_some()) {
+        eprintln!("cold shell: hand-edited patches or a title profile require assisted linking");
+        return std::process::ExitCode::from(2);
+    }
+
     let force_recompile = match inputs.profile.as_deref() {
         Some(path) => match load_force_recompile(path) {
             Ok(names) => {
@@ -128,6 +134,13 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::from(2);
     }
+    let receipt = args.out.join(cold_shell::RECEIPT);
+    if let Err(e) = std::fs::remove_file(&receipt) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("failed to invalidate previous cold receipt: {e}");
+            return std::process::ExitCode::from(2);
+        }
+    }
     for (relative_path, contents) in &report.crate_files {
         let path = args.out.join(relative_path);
         if let Err(e) = std::fs::write(&path, contents) {
@@ -139,6 +152,28 @@ fn main() -> std::process::ExitCode {
     if let Err(e) = std::fs::write(&report_path, report.render_markdown(&cfg)) {
         eprintln!("failed to write report {}: {e}", report_path.display());
         return std::process::ExitCode::from(2);
+    }
+
+    if args.cold_shell {
+        if !report
+            .results
+            .iter()
+            .any(|r| r.vram == cfg.entrypoint && r.outcome == Outcome::Clean)
+        {
+            eprintln!("cold shell: missing emitted entrypoint");
+            return std::process::ExitCode::from(2);
+        }
+        let required = report
+            .results
+            .iter()
+            .filter(|r| r.outcome != Outcome::Clean)
+            .map(|r| r.vram)
+            .collect();
+        let evidence = cold_shell::receipt(&cfg, &rom, &report.crate_files, required);
+        if let Err(e) = std::fs::write(receipt, evidence) {
+            eprintln!("failed to write cold image evidence: {e}");
+            return std::process::ExitCode::from(2);
+        }
     }
 
     // Console summary.
@@ -157,7 +192,7 @@ fn main() -> std::process::ExitCode {
 }
 
 const USAGE: &str = "usage: recompile_rom --config <oot.toml> --rom <oot.z64> [--out <dir>] \
-                     [--profile <profile.toml>] [--input-snapshot <dir>]\n\
+                     [--profile <profile.toml>] [--cold-shell] [--input-snapshot <dir>]\n\
                      env fallbacks: FN64_CONFIG, FN64_ROM, FN64_OUT, RECOMP_RS_PROFILE; \
                      otherwise loads sibling profile.toml when present";
 
@@ -167,6 +202,7 @@ struct Args {
     out: PathBuf,
     profile: Option<PathBuf>,
     input_snapshot: Option<PathBuf>,
+    cold_shell: bool,
 }
 
 struct InputFiles {
@@ -224,9 +260,11 @@ impl Args {
         let mut profile = std::env::var("RECOMP_RS_PROFILE").ok().map(PathBuf::from);
 
         let mut input_snapshot = None;
+        let mut cold_shell = false;
         let mut it = std::env::args().skip(1);
         while let Some(arg) = it.next() {
             match arg.as_str() {
+                "--cold-shell" => cold_shell = true,
                 "--config" => config = Some(PathBuf::from(next(&mut it, "--config")?)),
                 "--rom" => rom = Some(PathBuf::from(next(&mut it, "--rom")?)),
                 "--out" => out = Some(PathBuf::from(next(&mut it, "--out")?)),
@@ -244,6 +282,7 @@ impl Args {
             out: out.unwrap_or_else(|| PathBuf::from("recomp-out")),
             profile,
             input_snapshot,
+            cold_shell,
         })
     }
 }
@@ -337,11 +376,6 @@ struct Report {
     /// crate contains a `lookup()` that WILL trap if the guest takes it.
     undispatchable: Vec<UndispatchableCallTarget>,
 }
-
-/// Enough buckets to keep generated codegen units balanced without producing
-/// hundreds of tiny files for OoT's 472 sections. Function bodies are assigned
-/// deterministically by greedy byte-size bin packing below.
-const RECOMPILED_PART_COUNT: usize = 64;
 
 const GENERATED_USE: &str = "use fn64_cpu_runtime::{call_host_or_recompiled, pause_self, resolve_host_function, RecompContext, RecompFunc, Rdram, round_ties_even_f32, round_ties_even_f64};\n\n";
 
