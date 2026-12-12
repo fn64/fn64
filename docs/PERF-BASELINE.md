@@ -237,3 +237,76 @@ FN64_ABSENT_N64DD=1 FN64_MPROTECT_BARRIER=1 python3 scripts/check-rom-perf.py \
   audio underrun, and `sample` CPU leaves; fine-grained guest/join/raster/TMEM/
   upload/copyback/presentation attribution (`FN64_PUMP_CENSUS`) was not collected
   in this pass.
+
+## Dynamic fetch follow-up (#464, 2026-12-12 UTC)
+
+On NSME fields 361–420, median p95 pump time fell from 426.5 to 377.2 ms
+across three paired runs. The same second of guest work took 13.96 s and
+12.34 s of wall time respectively. **Both builds fail the 16.7 ms and audio
+budgets.** The next scene hit the existing ZMODE_INTER coverage trap in a
+longer baseline probe. These results end at field 420.
+
+Baseline commit `97c5cf7e` and the same tree with
+`crates/fn64-cpu-runtime/src/fetch.rs` blob `a00d74c8` ran on an 18-core M5 Max
+with 128 GiB, macOS 27.2.1 (26B131), Rust 1.100.0. The K10 dynamic probe used
+headless wgpu, live CoreAudio (32 to 48 kHz), no input and 60 Hz pacing.
+The repository contention guard passed before, during and after each run.
+Ollama was intermittently active on both builds. Run order was AB, BA, AB,
+with A the baseline. No profiler ran during these six captures.
+
+| Fields | Build | Pump p50 / p95 / worst ms | Wall VI/s | Changed images/s | Underrun slots |
+|---|---|---|---|---|---|
+| 301–360 | A1 | 12.1 / 19.0 / 25.1 | 59.48 | 59.48 | 0 / 97,280 |
+| 301–360 | B1 | 11.7 / 17.9 / 22.1 | 59.56 | 59.56 | 0 / 97,280 |
+| 301–360 | A2 | 13.4 / 19.3 / 25.0 | 59.51 | 59.51 | 0 / 96,256 |
+| 301–360 | B2 | 12.4 / 18.6 / 22.7 | 59.59 | 59.59 | 0 / 96,256 |
+| 301–360 | A3 | 12.0 / 19.3 / 25.2 | 59.52 | 59.52 | 0 / 96,256 |
+| 301–360 | B3 | 11.1 / 17.8 / 22.5 | 59.76 | 59.76 | 0 / 96,256 |
+| 361–420 | A1 | 280.3 / 426.0 / 460.8 | 4.32 | 0.79 | 1,242,400 / 1,333,248 |
+| 361–420 | B1 | 242.2 / 388.9 / 402.2 | 4.85 | 0.89 | 1,096,324 / 1,186,816 |
+| 361–420 | A2 | 278.6 / 426.5 / 459.9 | 4.30 | 0.79 | 1,249,740 / 1,340,416 |
+| 361–420 | B2 | 249.9 / 377.2 / 410.1 | 4.86 | 0.89 | 1,093,900 / 1,184,768 |
+| 361–420 | A3 | 271.8 / 432.4 / 461.0 | 4.28 | 0.79 | 1,253,856 / 1,345,536 |
+| 361–420 | B3 | 245.6 / 375.3 / 404.2 | 4.87 | 0.89 | 1,092,508 / 1,183,744 |
+
+Each window advanced 94,022,520 master cycles (1.003 simulated seconds).
+The early window charged 2,026,343 instructions and changed 60 images.
+The later window charged 55,011,141 and changed 11. All 420 pumps delivered
+one VI interrupt and one ready field each. Display drops are unmeasured.
+All six runs matched field-by-field on cycles, charged work, task counts and
+last image hash. Final logical RDRAM and pre-resample PCM SHA-256 matched
+(434,688 sample slots, 224,671 nonzero). CPU receipts counted 74,583,559
+dynamic entries, zero dev-interpreter or unidentified entries, zero generation
+misses and zero unsupported destinations. Bounded telemetry separately
+counted 74,576,257 activations including 550,307 overflow activations.
+
+A separate baseline `sample <pid> 3 1` after field 360 found 901 active
+leaf samples in `run_catalog_block_program_dynamic`, 116 in tiny allocation,
+83 in free and 80 in SHA-256 compression. The dispatch symbol includes
+inlined work. On 10,000 warm activations per synthetic case, stack storage
+for fetched instructions and words cut allocations including reallocations
+from 30,000 to 10,000 for straight instructions and 40,000 to 10,000 for
+branch pairs. The owned instruction evidence still allocates. A next
+experiment could isolate the cost of repeated identity lookups in
+`record_dynamic_execution` while testing hit and miss counts at capacity.
+
+Use the out-of-tree K10 probe from above with the current host symbol
+inventory, CPU counters and guest PCM capture enabled. Build against each
+revision in release mode. Time the pump before post-VI hashing, use sorted
+index `floor((n-1)*p)` and measure wall rates between pump completions.
+The perf gate checks the two image hashes. The out-of-tree `report.py`
+also compared the probe's final PCM and RDRAM digests, CPU counts, audio
+buffer counts and per-field records after removing host timestamps and
+pump durations. To compare the final digests directly, save the first
+baseline log as `$BASE_LOG` and run the same extraction on every log.
+
+```sh
+./scripts/benchmark-wm2000-render.zsh --check-contention || exit 1
+FN64_MPROTECT_BARRIER=1 FN64_PARALLEL_RASTER=1 "$K10_PROBE_BIN" \
+  --rom "$NSME_ROM" --save-type eeprom4k --fields 420 --timeout-secs 100 \
+  --pace-60hz > "$LOG" 2>&1
+grep '^digests pcm=' "$LOG" > "$LOG.digests" || exit 1
+cmp "$BASE_LOG.digests" "$LOG.digests" || exit 1
+python3 scripts/check-rom-perf.py --log "$LOG" --warmup-fields 300 \
+  --expected-hash 360=3b7e1593a069852b --expected-hash 420=93ccea18d9926d76
+```

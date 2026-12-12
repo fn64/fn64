@@ -447,25 +447,26 @@ impl DynamicMappedUnitCatalogV1 {
             attempted_entry.bank,
             InstructionFetchSite::primary(attempted_entry.pc),
         )?;
-        let mut fetched = vec![primary];
-        if decode(primary.word).has_delay_slot() {
+        let mut unit = [primary; 2];
+        let len = if decode(primary.word).has_delay_slot() {
             // Fetch the complete pair before either instruction has an effect.
-            fetched.push(snapshot_live_instruction(
+            unit[1] = snapshot_live_instruction(
                 ctx,
                 mem,
                 attempted_entry.bank,
                 InstructionFetchSite::delay_slot(attempted_entry.pc),
-            )?);
-        }
+            )?;
+            2
+        } else {
+            1
+        };
 
-        let identity = dynamic_mapped_unit_identity(self.semantics_identity, &fetched);
+        let fetched = &unit[..len];
+        let identity = dynamic_mapped_unit_identity(self.semantics_identity, fetched);
         let (bank, newly_admitted) =
             self.admit_identity(identity, &mut reserved_by_static_program)?;
 
-        let words = fetched
-            .iter()
-            .map(|instruction| instruction.word)
-            .collect::<Vec<_>>();
+        let words = unit.map(|instruction| instruction.word);
         let instructions = fetched
             .iter()
             .map(|instruction| InstructionWordIdentity::new(bank, instruction.physical_address))
@@ -476,7 +477,7 @@ impl DynamicMappedUnitCatalogV1 {
         let run = run_instruction_unit_with_memory_port(
             bank,
             attempted_entry.pc,
-            &words,
+            &words[..len],
             budget,
             ctx,
             mem,
@@ -1022,6 +1023,17 @@ mod dynamic_mapped_tests {
             )
             .unwrap();
         assert!(a.newly_admitted);
+        assert_eq!(a.instructions.len(), 1);
+        assert_eq!(
+            a.identity,
+            dynamic_mapped_unit_identity(
+                SEMANTICS,
+                &[LiveFetchedInstruction {
+                    physical_address: 0x40,
+                    word: 0x2442_0001,
+                }],
+            )
+        );
         assert_eq!(ctx.r(2), 1);
 
         ctx.set_r(2, 0);
@@ -1124,6 +1136,7 @@ mod dynamic_mapped_tests {
                 |_| false,
             )
             .unwrap();
+        assert_eq!(run.instructions.len(), 2);
         assert_eq!(run.instructions[0].physical_address, 0x0010_0ffc);
         assert_eq!(run.instructions[1].physical_address, 0x0030_0000);
         assert_eq!(ctx.r(2), 5);
