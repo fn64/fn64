@@ -1682,6 +1682,108 @@ mod tests {
     }
 
     #[test]
+    fn cold_frontier_decoded_runtime_image_requires_a_proven_destination() {
+        use crate::materialized_image::{
+            evaluate_materialized_image_v1, MaterializedImageLimitsV1,
+        };
+        use flate2::{write::DeflateEncoder, Compression};
+        use std::io::Write;
+
+        let start = BASE + 0x0040_0000;
+        let output = asm(&[JR_RA, NOP]);
+        let end = start + output.len() as u32;
+        let call = 0x0c00_0000 | ((start >> 2) & 0x03ff_ffff);
+        let tail = 0x0800_0000 | ((end >> 2) & 0x03ff_ffff);
+        let boot = asm(&[call, NOP, tail, NOP]);
+        let mut payload = boot.clone();
+        payload.extend_from_slice(&[0x11, 0x72]);
+        payload.extend_from_slice(&(output.len() as u32).to_be_bytes());
+        let mut encoder = DeflateEncoder::new(payload, Compression::default());
+        encoder.write_all(&output).unwrap();
+        let mut payload = encoder.finish().unwrap();
+        let source = MaterializedImageSourceV1 {
+            rom_space: RomAddressSpace::Physical,
+            rom_start: ROM_START + boot.len() as u32,
+            rom_end: ROM_START + payload.len() as u32,
+            cursor: 0,
+        };
+        payload.resize(payload.len().next_multiple_of(4), 0);
+        let rom = rom_with_bank(&payload);
+        let mut facts = facts_for(boot.len() as u32, &[BASE]);
+        let image = evaluate_materialized_image_v1(
+            &rom,
+            &facts,
+            &source,
+            &MaterializationEvaluatorV1::HeaderedRawDeflateSequenceV1 { stream_count: 1 },
+            MaterializedImageLimitsV1::default(),
+        )
+        .unwrap();
+        assert_eq!(image.bytes(), output);
+        let fact = facts.insert(Fact::EvaluatedImage {
+            bank: "runtime".into(),
+            va_start: start,
+            va_end: end,
+            receipt: image.receipt().clone(),
+        });
+
+        let runtime = |db: &FactDb| {
+            compose_materialized_bank_v1(
+                &rom,
+                db,
+                MaterializedBankInput {
+                    bank: "runtime",
+                    va_start: start,
+                    bytes: &output,
+                    seed_roots: &[],
+                },
+            )
+        };
+        facts
+            .conclude(
+                "bank:runtime",
+                ProofState::Supported,
+                vec![fact],
+                "candidate load",
+            )
+            .unwrap();
+        assert!(matches!(
+            runtime(&facts),
+            Err(crate::snapshot::SnapshotError::MissingProvenBacking { .. })
+        ));
+        let mut snapshots = vec![compose(&rom, &facts, &boot, &[BASE])];
+        assert_eq!(
+            scoreboard(&snapshots).reason_count(DestinationReason::OutsideAllMappings),
+            2
+        );
+        assert!(
+            classified_destinations(&snapshots).contains(&ClassifiedDestination {
+                va: start,
+                reason: DestinationReason::OutsideAllMappings,
+            })
+        );
+
+        facts
+            .conclude(
+                "bank:runtime",
+                ProofState::Proven,
+                vec![fact],
+                "synthetic load",
+            )
+            .unwrap();
+        snapshots.push(runtime(&facts).unwrap());
+        assert!(
+            classified_destinations(&snapshots).contains(&ClassifiedDestination {
+                va: start,
+                reason: DestinationReason::MappedNotProvenCode,
+            })
+        );
+        let audit = unsupported_destination_audit_v1(&snapshots);
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].destination_va, end);
+        assert_eq!(audit[0].reason, DestinationReason::OutsideAllMappings);
+    }
+
+    #[test]
     fn only_proven_evaluated_images_contribute_mapped_geometry() {
         let bytes = asm(&[JR_RA, NOP]);
         let rom = rom_with_bank(&bytes);
@@ -1805,6 +1907,38 @@ mod tests {
             .iter()
             .any(|destination| destination.va == far));
         assert!(unsupported_destination_audit_v1(std::slice::from_ref(&snapshot)).is_empty());
+    }
+
+    #[test]
+    fn cold_frontier_branch_shaped_data_needs_an_authoritative_source() {
+        let source = BASE + 8;
+        let target = source + 4 + 0x1000 * 4;
+        let bytes = asm(&[JR_RA, NOP, 0x1100_1000, NOP, JR_RA, NOP]);
+        let rom = rom_with_bank(&bytes);
+        let walk = |entries: &[u32]| {
+            let facts = facts_for(bytes.len() as u32, entries);
+            compose(&rom, &facts, &bytes, &[BASE, source])
+        };
+        let data = walk(&[BASE]);
+        assert!(data.banks[0].closure.cfg.blocks.iter().any(|block| {
+            block.start_va == source
+                && concrete_successors(block)
+                    .iter()
+                    .any(|edge| edge.destination_va == target)
+        }));
+        assert!(!classified_destinations(&[data])
+            .iter()
+            .any(|d| d.va == target));
+
+        let audit = unsupported_destination_audit_v1(&[walk(&[BASE, source])]);
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].destination_va, target);
+        assert_eq!(audit[0].reason, DestinationReason::OutsideAllMappings);
+        assert_eq!(audit[0].incoming[0].source_site_va, source);
+        assert_eq!(
+            audit[0].incoming[0].kind,
+            ConcreteTransferKind::BranchTaken { link: false }
+        );
     }
 
     #[test]

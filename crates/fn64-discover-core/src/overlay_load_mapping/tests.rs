@@ -105,17 +105,7 @@ fn an_empty_or_reversed_rom_interval_is_refused() {
     );
 }
 
-#[test]
-fn load_only_layout_accepts_aliases_but_refuses_unbounded_disjoint_writes() {
-    let (mut rom, table) = load_only_rom();
-    let mut left = table.clone();
-    left.records.truncate(1);
-    let mut right = table.clone();
-    right.table_rom_offset += table.record_stride;
-    right.records.remove(0);
-    let mut alias = left.clone();
-    alias.table_rom_offset = 0x180;
-    rom.copy_within(0x100..0x110, 0x180);
+fn admitted_tables(tables: Vec<CandidateTable>) -> OverlayRecovery {
     let admission = |table: CandidateTable| crate::overlay_regions::TableAdmission {
         region_deltas: table
             .records
@@ -131,20 +121,54 @@ fn load_only_layout_accepts_aliases_but_refuses_unbounded_disjoint_writes() {
         table,
         admitted: true,
     };
-    let recovery = |tables: Vec<CandidateTable>| crate::overlay_regions::OverlayRecovery {
+    OverlayRecovery {
         config: crate::overlay_regions::SearchConfig::aki_family(),
         delta_config: crate::delta_vote::DeltaVoteConfig::default(),
         min_mapped_regions: 1,
         candidate_tables: tables.clone(),
         admissions: tables.into_iter().map(admission).collect(),
-    };
+    }
+}
 
-    let equivalent = recovery(vec![alias, left.clone()]);
+#[test]
+fn cold_frontier_conflicting_destinations_for_the_same_source_are_rejected() {
+    let (mut rom, first) = load_only_rom();
+    let mut second = first.clone();
+    second.table_rom_offset = 0x180;
+    rom.copy_within(0x100..0x120, 0x180);
+    second.records[0].vram_dest += 0x2000;
+    put(&mut rom, 0x188, second.records[0].vram_dest);
+
+    for table in [&first, &second] {
+        let mappings =
+            admitted_overlay_load_mappings_v1(&rom, &admitted_tables(vec![table.clone()])).unwrap();
+        assert_eq!(mappings[0].load_start, Some(table.records[0].vram_dest));
+    }
+    for pair in [vec![first.clone(), second.clone()], vec![second, first]] {
+        assert_eq!(
+            admitted_overlay_load_mappings_v1(&rom, &admitted_tables(pair)),
+            Err(OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 }),
+        );
+    }
+}
+
+#[test]
+fn load_only_layout_accepts_aliases_but_refuses_unbounded_disjoint_writes() {
+    let (mut rom, table) = load_only_rom();
+    let mut left = table.clone();
+    left.records.truncate(1);
+    let mut right = table.clone();
+    right.table_rom_offset += table.record_stride;
+    right.records.remove(0);
+    let mut alias = left.clone();
+    alias.table_rom_offset = 0x180;
+    rom.copy_within(0x100..0x110, 0x180);
+    let equivalent = admitted_tables(vec![alias, left.clone()]);
     assert_eq!(
         admitted_overlay_load_mappings_v1(&rom, &equivalent).unwrap(),
         parse_overlay_load_mappings_v1(&rom, &left).unwrap(),
     );
-    let disjoint = recovery(vec![left, right]);
+    let disjoint = admitted_tables(vec![left, right]);
     assert_eq!(
         admitted_overlay_load_mappings_v1(&rom, &disjoint),
         Err(OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 }),

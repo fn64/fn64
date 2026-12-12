@@ -1778,6 +1778,40 @@ more than one code/data partition satisfies those constraints, the interval
 stays candidate/open and execution uses `block_aot` or `dynamic_mips` rather
 than silently accepting the highest score.
 
+### Seven cold failures after the #148 sweep
+
+The [compatibility tracker](COMPATIBILITY.md) at `7d1a3e6f` records six
+`OutsideAllMappings` failures and one table conflict. Each row covers one title
+using the #148 results and earlier observations in [the registry](compat.toml).
+This analysis reuses those measurements. The older
+[corpus facts](../crates/fn64-discover/reference/corpus-rom-facts.tsv)
+describe what the scanner found in each image. A container count alone
+cannot tell us which bytes a transfer reaches.
+
+| ID | Evidence and limits | Next test |
+|---|---|---|
+| `NDOE` | **Late decompression.** The #148 trace above follows a PI transfer and gzip decode to the one missing Expansion Pak target. The registry records three indirect call sites. | **Replay the boot load.** Decode the recorded source interval and compare the output length and digest with the destination immediately before the first call. |
+| `NBKE` | **Unknown, late decompression suspected.** The [corrected Banjo trace](plans/corpus-certification-frontier.md#banjo-kazooie-re-traced-from-the-bytes-and-the-earlier-trace-was-wrong) counts 2,124 reachable words in a 1 MiB bank. Its observed DMA stays inside that bank. [Decoded streams](../crates/fn64-discover-core/src/rzip_scan.rs) establish compression, but the trace does not bind a stream to the US target. | **Follow the indirect call to the missing target on the US revision.** Identify the last writer at its target and match the written span to a bounded decode of the writer's source. |
+| `NWRE` | **Missing range, writer unknown.** The resident and overlay measurements above put all nine destinations in the gap between the resident end and the first overlay. | **Trace the gap.** Check each incoming site's reachability and compare writes before each transfer with both known overlay ranges. Test whether one additional load covers all nine. |
+| `CFZE` | **Unknown.** The hardware diagnostic above places nine targets in Expansion Pak RAM. The corpus scan found no candidate table. Neither observation identifies a loader. | **Check high RAM at first use.** Trace each source back to an authorized entry and check for a preceding copy or decode into the physical target through either direct alias. |
+| `NHVE` | **Unknown.** The registry groups targets in ordinary RAM. The corpus scan found two [code-like spans](../crates/fn64-discover/reference/corpus-code-span-locality.tsv) and no candidate table. The scan supplies no load address for the second span. | **Test the second span.** Recover its source bounds and destination from loader arguments, then compare the resulting bytes with memory at the first transfer. |
+| `NGME` | **Unknown, bad control-flow seed suspected.** The registry lists three non-RDRAM targets. Their addresses alone cannot prove the sources are data. | **Replay source reachability.** For each incoming edge, walk back to the first authoritative root. Check delay slots and table boundaries, then repeat without exploratory roots. Retain every edge that still has authority. |
+| `NOBE` | **Conflicting tables.** The #148 fragments above lack complete write bounds and include overlapping images at distinct starts. The ten unmapped calls do not select a layout. | **Replay overlay selection.** Bind each load to its descriptor, full write extent through BSS and active image at the call. Keep `NoUniqueAdmittedTable` while ownership is ambiguous. |
+
+**Prioritize verified runtime materialization.** Of the six unmapped titles,
+only `NDOE` has a traced source, transform and destination. No plain copy or
+bad seed has comparable evidence. `NBKE` is the next test of that rule.
+Count it only after a matching load is observed. Require both reproducible
+output bytes and a proven destination before adding the half-open mapping.
+Code and owner proofs are separate checks.
+
+Run `cargo test -p fn64-discover-core --lib cold_frontier_` for synthetic
+controls. [Closure](../crates/fn64-discover-core/src/closure.rs) checks the
+decoded image boundary and the same branch-shaped word with and without
+source authority. [Load mapping](../crates/fn64-discover-core/src/overlay_load_mapping/tests.rs)
+rejects two individually valid tables that assign different destinations
+to the same source in either input order.
+
 ## Metric ladder
 
 No single percentage is called “coverage.” Reports keep these quantities
