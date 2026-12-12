@@ -2168,11 +2168,19 @@ For an `OSThread` registered through the typed host scheduler, that owner
 commits precise CP0 exception state, optionally posts libultra's registered
 BREAK/FAULT event, and parks the current coroutine. It must not execute the raw
 guest exception dispatcher, because host-bound thread creation and queues make
-the typed executor the sole scheduler authority. The build discovers the
-guest current-thread global independently from the agreeing null-thread paths
-of `osGetThreadPri` and `osSetThreadPri`; the per-resume seam mirrors the
-selected `OSThread*` there for guest-visible state without admitting a second
-scheduler. In the canonical catalog lane this scheduler-owned publication is
+the typed executor the sole scheduler authority.
+
+The public libultra Functions Reference for `osGetThreadPri` and
+`osSetThreadPri` defines a null argument as the current thread.
+`discover_guest_thread_globals` requires a unique match for each routine.
+It follows the setter's null-path load to the comparison and store at
+`OSThread.priority` (+4), then checks the address against the getter.
+A nearby run-queue load alone cannot identify the current thread.
+Only tests call discovery in this tree. A host must pass the address to
+`set_guest_running_thread_global` for the scheduler to mirror the selected
+`OSThread*` before each resume.
+
+In the canonical catalog lane this scheduler-owned publication is
 reconciled, attributed to the HostAbi writer channel, invalidated, and committed
 before the coroutine resumes. It is not represented as a catalog host-call
 frame because no guest target/resume pair exists; the current host-call-only

@@ -1858,6 +1858,165 @@
         ));
     }
 
+mod running_thread_global {
+    use super::*;
+
+    const BASE: u32 = 0x8010_4000;
+    const CURRENT: u32 = 0x8034_8040;
+    const GET: [u32; 6] = [
+        0x1480_0003,
+        0,
+        0x3c04_8035,
+        0x8c84_8040,
+        0x03e0_0008,
+        0x8c82_0004,
+    ];
+    const SET: [u32; 20] = [
+        0x27bd_ffd8,
+        0xafbf_0024,
+        0x0080_9821,
+        0x00a0_a021, // s3 = t, s4 = pri
+        0x0c04_1800,
+        0,
+        0x1660_0003,
+        0x0040_9021, // bnez s3, queue
+        0x3c08_8035,
+        0x8d13_8040, // null path: s3 = *current
+        0x3c0a_8022,
+        0x8d4a_1040, // queue in the old extraction slots
+        0x8e69_0004,
+        0x1134_000c,
+        0,
+        0xae74_0004, // compare and update t->priority
+        0,
+        0,
+        0,
+        0,
+    ];
+
+    fn discover(set: &[u32]) -> Result<GuestThreadGlobals, HostBindingDiscoveryError> {
+        let words = [&GET[..], set].concat();
+        let probe = probe_wm_block_runtime_host_bindings(&words, BASE);
+        for (symbol, vram) in [
+            (HostBindingSymbol::OsGetThreadPri, BASE),
+            (HostBindingSymbol::OsSetThreadPri, BASE + 24),
+        ] {
+            assert!(probe.contains(&(symbol, HostBindingProbeOutcome::Resolved { vram })));
+        }
+        discover_guest_thread_globals(&words, BASE)
+    }
+
+    #[test]
+    fn follows_scheduled_null_load_past_decoy_queue() {
+        for shift in 0..=4 {
+            let mut set = SET;
+            set[6..].rotate_right(shift);
+            assert_eq!(
+                discover(&set),
+                Ok(GuestThreadGlobals {
+                    running_thread_vram: CURRENT
+                }),
+                "shift {shift}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_immediates_cannot_fake_agreement() {
+        let mut set = SET;
+        set[9] = 0x8d13_8100;
+        set[10..12].copy_from_slice(&[0x340a_8035, 0x340b_8040]);
+        assert_eq!(
+            discover(&set),
+            Err(
+                HostBindingDiscoveryError::InconsistentRunningThreadGlobals {
+                    get_thread_pri: CURRENT,
+                    set_thread_pri: 0x8034_8100,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn follows_spilled_argument_through_the_join() {
+        let mut set = SET;
+        set[2] = 0xafa4_0028; // save t
+        set[5] = 0x8fb3_0028; // reload in the call delay slot
+        set[6] = 0x1660_0004;
+        set[9..12].copy_from_slice(&[0x8d0b_8040, 0xafab_0028, 0x8fb3_0028]);
+        assert_eq!(discover(&set).unwrap().running_thread_vram, CURRENT);
+    }
+
+    #[test]
+    fn tracks_a_split_address_and_invalidates_a_clobbered_upper_half() {
+        let mut set = SET;
+        set[7..9].swap(0, 1); // materialize the high half in the branch delay slot
+        assert_eq!(discover(&set).unwrap().running_thread_vram, CURRENT);
+        set[8] = 0x2408_0000;
+        assert!(discover(&set).is_err());
+    }
+
+    #[test]
+    fn competing_replacements_of_thread_aliases_are_ambiguous() {
+        let mut set = SET;
+        set[5] = 0x0080_a821; // s5 also holds t
+        set[6] = 0x1660_0005;
+        set[11] = 0x8d55_1040; // second global overwrites s5 on the null path
+        assert!(matches!(
+            discover(&set),
+            Err(HostBindingDiscoveryError::ProbeFailed {
+                symbol: HostBindingSymbol::OsSetThreadPri,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_detached_null_load_even_when_queue_agrees() {
+        for (index, replacement) in [
+            (2, 0x00c0_9821),  // tested value came from a2
+            (6, 0x1680_0003),  // tested priority
+            (6, 0x1660_0001),  // no null-only instructions
+            (6, 0x1660_000c),  // non-null path skips the entire update
+            (8, 0x3408_8035),  // unrelated immediate instead of lui
+            (9, 0x8d0b_8040),  // load into unrelated t3
+            (12, 0x8d49_0004), // read queue priority
+            (14, 0x0140_9821), // overwrite t after the comparison
+            (15, 0xad54_0004), // write queue priority
+        ] {
+            let mut set = SET;
+            set[10..12].copy_from_slice(&[0x3c0a_8035, 0x8d4a_8040]);
+            set[index] = replacement;
+            assert!(discover(&set).is_err(), "word {index}");
+        }
+    }
+
+    #[test]
+    fn requires_one_complete_match_of_each_routine() {
+        use HostBindingSymbol::{OsGetThreadPri, OsSetThreadPri};
+        for (words, symbol, candidates) in [
+            (SET.to_vec(), OsGetThreadPri, vec![]),
+            (GET.to_vec(), OsSetThreadPri, vec![]),
+            ([&GET[..], &SET[..19]].concat(), OsSetThreadPri, vec![]),
+            (
+                [&GET[..], &GET, &SET].concat(),
+                OsGetThreadPri,
+                vec![BASE, BASE + 24],
+            ),
+            (
+                [&GET[..], &SET, &SET].concat(),
+                OsSetThreadPri,
+                vec![BASE + 24, BASE + 104],
+            ),
+        ] {
+            assert_eq!(
+                discover_guest_thread_globals(&words, BASE),
+                Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { symbol, candidates })
+            );
+        }
+    }
+}
+
 mod overlapping_run_collapse {
     use super::*;
 

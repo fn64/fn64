@@ -2,8 +2,9 @@
 //! recognizers.
 
 use super::core::{
-    imm, is_addiu, is_bne, is_jr_ra, is_lui, is_lw, is_lw_at, is_move_addu, is_sh, is_store_opcode,
-    jal_field, op, rd, rs, rt, HostBindingDiscoveryError, HostBindingSymbol,
+    absolute_from_lui_offset, imm, is_addiu, is_bne, is_jr_ra, is_lui, is_lw, is_lw_at,
+    is_move_addu, is_sh, is_store_opcode, jal_field, op, rd, rs, rt, HostBindingDiscoveryError,
+    HostBindingSymbol,
 };
 use crate::cfg::{classify_control, region_target, ControlOp};
 use crate::resolve::written_gpr;
@@ -741,6 +742,159 @@ pub(super) fn is_set_thread_pri(words: &[u32]) -> bool {
     }
 
     wrote_priority_field && read_priority_field && compared_priority && loaded_run_queue
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriorityValue {
+    Unknown,
+    Thread,
+    Priority,
+    Upper(u32),
+    Global(u32),
+    Current(u32),
+    Field(u32),
+}
+
+#[derive(Clone)]
+struct PriorityState {
+    regs: [PriorityValue; 32],
+    stack: BTreeMap<i16, PriorityValue>,
+}
+
+impl PriorityState {
+    fn join(&mut self, non_null: Self) -> Option<()> {
+        use PriorityValue as V;
+
+        let mut selected = None;
+        let mut merge = |value: &mut V, other: V| {
+            if let (V::Global(address), V::Thread) = (*value, other) {
+                if selected
+                    .replace(address)
+                    .is_some_and(|prev| prev != address)
+                {
+                    return None;
+                }
+                *value = V::Current(address);
+            } else if *value != other {
+                *value = V::Unknown;
+            }
+            Some(())
+        };
+        for (value, other) in self.regs.iter_mut().zip(non_null.regs) {
+            merge(value, other)?;
+        }
+        for (offset, value) in &mut self.stack {
+            merge(
+                value,
+                non_null.stack.get(offset).copied().unwrap_or(V::Unknown),
+            )?;
+        }
+        selected.map(|_| ())
+    }
+}
+
+/// The catalog matcher only needs evidence of *some* global. For the scheduler
+/// the null arm must replace the thread argument, and that pointer must supply
+/// both the compared field and the destination of the priority store.
+pub(super) fn set_thread_pri_global(words: &[u32]) -> Option<u32> {
+    use PriorityValue as V;
+
+    let mut state = PriorityState {
+        regs: [V::Unknown; 32],
+        stack: BTreeMap::new(),
+    };
+    state.regs[4] = V::Thread;
+    state.regs[5] = V::Priority;
+    let mut null_arm: Option<std::ops::Range<usize>> = None;
+    let mut non_null = None;
+    let mut compared = None;
+    let mut call_slot = None;
+    let mut last_slot = None;
+    for (index, &word) in words.iter().enumerate().skip(1) {
+        let (s, t) = (rs(word) as usize, rt(word) as usize);
+        if let Some(ref arm) = null_arm {
+            if index == arm.start {
+                non_null = Some(state.clone());
+            }
+            if index == arm.end {
+                let other = non_null.take()?;
+                // The original structural fixture branches to the in-place
+                // load itself. Its high half still belongs to the null arm.
+                if is_lw(word, t as u32, t as u32) && other.regs[t] == V::Thread {
+                    if let V::Upper(hi) = state.regs[t] {
+                        state.regs[t] = V::Global(absolute_from_lui_offset(hi, imm(word)));
+                        state.join(other)?;
+                        continue;
+                    }
+                }
+                state.join(other)?;
+            }
+        }
+        let (source, target) = (state.regs[s], state.regs[t]);
+        let offset = imm(word);
+        let opcode = op(word);
+        let control = classify_control(word);
+        if control != ControlOp::Plain && classify_control(words[index - 1]) != ControlOp::Plain {
+            return None;
+        }
+        match control {
+            ControlOp::Jal { .. } if null_arm.is_none() => call_slot = Some(index + 1),
+            ControlOp::Branch { .. } if opcode == 5 && null_arm.is_none() => {
+                if !((source == V::Thread && t == 0) || (target == V::Thread && s == 0)) {
+                    return None;
+                }
+                let join = (index + 1).checked_add_signed(isize::from(offset))?;
+                if join <= index + 2 || join >= words.len() {
+                    return None;
+                }
+                null_arm = Some(index + 2..join);
+            }
+            ControlOp::Branch { .. } if matches!(opcode, 4 | 5) => {
+                match (source, target) {
+                    (V::Priority, V::Field(address)) | (V::Field(address), V::Priority) => {
+                        compared = Some(address);
+                    }
+                    // A later reschedule branch can carry the store in its delay slot.
+                    _ if compared.is_some() => last_slot = Some(index + 1),
+                    _ => return None,
+                }
+            }
+            ControlOp::Plain => {}
+            _ => return None,
+        }
+        let value = match (opcode, source) {
+            (0, _) if matches!(word & 63, 0x20 | 0x21 | 0x25) && t == 0 => source,
+            (0, _) if matches!(word & 63, 0x20 | 0x21 | 0x25) && s == 0 => target,
+            (0x0f, _) if s == 0 => V::Upper(word),
+            (0x23, _) if s == 29 => state.stack.get(&offset).copied().unwrap_or(V::Unknown),
+            (0x23, V::Upper(hi)) if non_null.is_some() => {
+                V::Global(absolute_from_lui_offset(hi, offset))
+            }
+            (0x23, V::Current(address)) if offset == 4 => V::Field(address),
+            (0x2b, V::Current(address)) if target == V::Priority && offset == 4 => {
+                return compared.filter(|&value| value == address);
+            }
+            _ => V::Unknown,
+        };
+        if opcode == 0x2b && s == 29 {
+            state.stack.insert(offset, target);
+        } else if let Some(r) = written_gpr(word) {
+            if r == 29 {
+                return None;
+            }
+            state.regs[usize::from(r)] = value;
+        }
+        if call_slot == Some(index) {
+            for r in (1..16).chain([24, 25, 31]) {
+                state.regs[r] = V::Unknown;
+            }
+            call_slot = None;
+        }
+        if last_slot == Some(index) {
+            return None;
+        }
+    }
+    None
 }
 
 pub(super) fn unique_create_thread_match(

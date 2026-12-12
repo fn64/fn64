@@ -4,7 +4,10 @@
 //! `HostBinding`, the discovery error type) that both this module and its
 //! external callers name.
 
-use super::thread::{is_get_thread_pri, is_set_thread_pri};
+use super::thread::{
+    is_get_thread_pri, is_set_thread_pri, set_thread_pri_global, GET_THREAD_PRI_WORDS,
+    SET_THREAD_PRI_WORDS,
+};
 use crate::cfg::{Cfg, WordClass};
 use std::collections::BTreeSet;
 
@@ -390,14 +393,14 @@ pub fn discover_guest_thread_globals(
     let get = unique_match(
         resident_words,
         resident_vram,
-        6,
+        GET_THREAD_PRI_WORDS,
         HostBindingSymbol::OsGetThreadPri,
         is_get_thread_pri,
     )?;
     let set = unique_match(
         resident_words,
         resident_vram,
-        20,
+        SET_THREAD_PRI_WORDS,
         HostBindingSymbol::OsSetThreadPri,
         is_set_thread_pri,
     )?;
@@ -407,10 +410,12 @@ pub fn discover_guest_thread_globals(
         resident_words[get_index + 2],
         imm(resident_words[get_index + 3]),
     );
-    let set_thread_pri = absolute_from_lui_offset(
-        resident_words[set_index + 10],
-        imm(resident_words[set_index + 11]),
-    );
+    let set_thread_pri =
+        set_thread_pri_global(&resident_words[set_index..set_index + SET_THREAD_PRI_WORDS])
+            .ok_or_else(|| HostBindingDiscoveryError::ProbeFailed {
+                symbol: HostBindingSymbol::OsSetThreadPri,
+                detail: "cannot isolate the null-thread load feeding the priority update".into(),
+            })?;
     if get_thread_pri != set_thread_pri {
         return Err(
             HostBindingDiscoveryError::InconsistentRunningThreadGlobals {
