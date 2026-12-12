@@ -106,19 +106,19 @@ PORT_STATES = {"ported", "not-started", "refused", "authority-gated"}
 COMMON_ASSESSMENT_COMMIT = "1788ff8d194bb508d3899d5bdffcd12721c187ee"
 COMMON_ASSESSMENT_SUBJECT = "cite the RT64 configuration digests settings.rs already implements"
 COMMON_ASSESSMENT_EVIDENCE = "crates/fn64-render/src/settings.rs"
-RENDER_ASSESSMENT_COMMIT = "2e915940693019ae4fee9fcae93976d18d401371"
+RENDER_ASSESSMENT_COMMIT = "fd4ce84a58fa23f5f844e672b4833d294ba34575"
 RENDER_ASSESSMENT_SUBJECT = "port RT64's tile-bounds lerp, refuse 28 of 29 render files"
 RENDER_ASSESSMENT_EVIDENCE = "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs"
-HLE_ASSESSMENT_COMMIT = "d2980310ab227978c193426fdfee816a79ca2603"
+HLE_ASSESSMENT_COMMIT = "129bcc67075153406957257e3953cce6d068d011"
 HLE_ASSESSMENT_SUBJECT = "port six HLE geometry sources, refuse six, find a dither trap"
 HLE_ASSESSMENT_EVIDENCE = "crates/fn64-rt64-characterization/src/rt64_hle_geometry.rs"
-VI_REGISTERS_ASSESSMENT_COMMIT = "49f6760b64ffc5926913132727d3c5b5834e98bf"
+VI_REGISTERS_ASSESSMENT_COMMIT = "1aa905eba960c8469ad5862fcc529007eb9c31cd"
 VI_REGISTERS_ASSESSMENT_SUBJECT = "render-wgpu: compare RT64's VI registers against fn64, refuse ten of twelve"
 VI_REGISTERS_ASSESSMENT_EVIDENCE = "crates/fn64-render-wgpu/src/rt64_vi_registers.rs"
-WORKLOAD_GEOMETRY_ASSESSMENT_COMMIT = "2b4253cb17b6a923345c9b194332a39d4a5f7780"
+WORKLOAD_GEOMETRY_ASSESSMENT_COMMIT = "5afc82903b39750dfbc623ad6b271c38d4c8af42"
 WORKLOAD_GEOMETRY_ASSESSMENT_SUBJECT = "render-wgpu: port the workload cluster's config arithmetic, refuse the rest"
 WORKLOAD_GEOMETRY_ASSESSMENT_EVIDENCE = "crates/fn64-rt64-characterization/src/rt64_workload_geometry.rs"
-GUI_ASSESSMENT_COMMIT = "be52ea716f319113985155c6ce097fa6ba813e30"
+GUI_ASSESSMENT_COMMIT = "d73a7e8d2956341408475017420d5937ea3e6bfe"
 GUI_ASSESSMENT_SUBJECT = "docs: land the src/gui assessment as citable evidence"
 GUI_ASSESSMENT_EVIDENCE = "docs/rt64/RT64-GUI-ASSESSMENT.md"
 SCOPING_EVIDENCE = "docs/rt64/RT64-M6-M7-SCOPING.md"
@@ -838,6 +838,15 @@ def verify_refusals(root: Path) -> None:
             except InventoryError:
                 kind = None
             require(kind == "commit", f"{relative}: refusal commit is not a commit object: {commit}")
+            # A rewritten-away commit survives as a dangling object in old
+            # local clones, so `cat-file` alone passes locally and fails on a
+            # fresh CI clone. Reachability from HEAD fails the same everywhere.
+            try:
+                git(root, "merge-base", "--is-ancestor", commit, "HEAD")
+                reachable = True
+            except InventoryError:
+                reachable = False
+            require(reachable, f"{relative}: refusal commit is not reachable from HEAD: {commit}")
             resolved_subjects[commit] = git(root, "log", "-1", "--format=%s", commit)
         expected_subject = {
             COMMON_ASSESSMENT_COMMIT: COMMON_ASSESSMENT_SUBJECT,

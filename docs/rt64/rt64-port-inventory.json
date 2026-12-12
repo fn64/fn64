@@ -8962,7 +8962,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "All four methods (moveCursor, movePerspective, rotatePerspective, lookAtPerspective) take DebuggerCamera& and return void; their entire observable effect is mutating that 8-member struct, declared at the uncited hle/rt64_workload.h:193-202 and already refused by name at rt64_workload_geometry.rs:241. Only moveCursor is ImGui-gated -- lookAtPerspective (lines 65-75) has zero ImGui references, and neither movePerspective nor rotatePerspective reference an ImGui symbol -- so the uncited-mutated-type argument is what actually carries the refusal, not ImGui control flow."
       }
@@ -9026,7 +9026,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "Zero bodies: CameraController is one data member (hlslpp::int2 lastCursorPos) plus five declarations -- the constructor and the four methods whose definitions rt64_camera_controller.cpp already refuses. All four take DebuggerCamera&, the 8-member struct at hle/rt64_workload.h:193-202 that rt64_workload_geometry.rs refuses by name as field layout. Declaration shape only; nothing here to own that the .cpp refusal does not already settle."
       }
@@ -9175,7 +9175,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "532 ImGui:: call sites over 1,507 substantive lines. Its math calls -- pseudoRandom, barycentricCoordinates, nearPlaneFromProj, farPlaneFromProj, fovFromProj -- are all defined in common/rt64_math.cpp, not here; barycentricCoordinates is already ported at rt64_math.rs:225."
       }
@@ -9255,7 +9255,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "An 11-field struct plus 8 method declarations (including the constructor). Field layout only; Workload, VI, DrawCallKey and RenderWindow are all from uncited files."
       }
@@ -9364,7 +9364,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "A thin wrapper over the nfd (Native File Dialog) library: NFD_Init, NFD_PickFolderN, NFD_OpenDialogN, NFD_SaveDialogN, NFD_FreePathN. Zero arithmetic in the file."
       }
@@ -9440,7 +9440,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "Declarations for the nfd wrapper above: FileDialog is one static std::atomic<bool> plus five bodiless static declarations (initialize, finish, getDirectoryPath, getOpenFilename, getSaveFilename). The file's only body is FileFilter's constructor, whose two branches assign the same two string fields and differ solely in calling win32::Utf8ToUtf16 from the excluded src/contrib/utf8conv on _WIN32. No arithmetic anywhere in the file."
       }
@@ -9586,7 +9586,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "Vulkan and D3D12 backend plumbing -- VkDescriptorPool, VkRenderPass, vkDestroyRenderPass, ImGui_ImplVulkan_Init, imgui_impl_dx12, imgui_impl_win32. fn64 targets wgpu; none of these APIs exist in the render crates."
       }
@@ -9664,7 +9664,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "Declarations for the above, over Plume/Vulkan/SDL2 handle types."
       }
@@ -10011,7 +10011,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-render-wgpu/src/rt64_vi_registers.rs",
         "reason": "Zero function bodies anywhere in the file (Core::decodeVI and every Application method are declared only); config defaults plus enums plus an SDL/Win32 ApplicationWindow::Listener override interface."
       }
@@ -10161,7 +10161,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-render-wgpu/src/rt64_vi_registers.rs",
         "reason": "425/425 refused: every one of its 66 arithmetic candidates is Win32 (AdjustWindowRectEx, GetMonitorInfo, EnumDisplaySettings), SDL2 or XRandR. Its only real arithmetic is a refreshRate * 2 for interlaced modes and a (refreshRate % 10) == 9 truncation hack carrying its own // FIXME -- host-display compensation with no guest meaning."
       }
@@ -10235,7 +10235,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-render-wgpu/src/rt64_vi_registers.rs",
         "reason": "SDL/Win32 handle struct plus a pure-virtual Listener; no bodies."
       }
@@ -10483,7 +10483,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-render-wgpu/src/rt64_vi_registers.rs",
         "reason": "One vsnprintf varargs formatter, CommandWarning::format."
       }
@@ -10555,7 +10555,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-render-wgpu/src/rt64_vi_registers.rs",
         "reason": "A 3-value IndexType tag and a union of three index payloads (load/tile/call); no opcode classification, no severity logic."
       }
@@ -11288,7 +11288,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "d2980310ab227978c193426fdfee816a79ca2603",
+        "commit": "129bcc67075153406957257e3953cce6d068d011",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_hle_geometry.rs",
         "reason": "Two struct declarations whose members are std::unique_ptr<RenderTexture>, std::unique_ptr<...DescriptorSet> and std::map -- RHI-bound resource handles with no arithmetic."
       }
@@ -11977,7 +11977,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "d2980310ab227978c193426fdfee816a79ca2603",
+        "commit": "129bcc67075153406957257e3953cce6d068d011",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_frame_compatibility.rs",
         "reason": "rt64_frame_compatibility.rs already owns the six scalar fields (colorImage.{address,fmt,siz,width}, depthImage.{address,formatChanged}) its predicates read; the rest is a FlushReason tag, a layout-only bitfield, and RHI-adjacent containers with no arithmetic."
       }
@@ -12205,7 +12205,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "d2980310ab227978c193426fdfee816a79ca2603",
+        "commit": "129bcc67075153406957257e3953cce6d068d011",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_hle_geometry.rs",
         "reason": "A five-member aggregate (callDesc: DrawCall, shaderDesc: ShaderDescription, and three anonymous sub-structs -- meshDesc, debuggerDesc, lerpDesc) plus a #if SCRIPT_ENABLED callback pointer; ShaderDescription is already owned by crate::rt64_shader_description and the rest is field declarations, no behavior."
       }
@@ -12265,7 +12265,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-render-wgpu/src/rt64_vi_registers.rs",
         "reason": "Five default-initialized tunables (sunLightIntensity, sunLightDistance, estimateSunLight, rspLightAsDiffuse, rspLightIntensity); no logic."
       }
@@ -12826,7 +12826,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2b4253cb17b6a923345c9b194332a39d4a5f7780",
+        "commit": "5afc82903b39750dfbc623ad6b271c38d4c8af42",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_workload_geometry.rs",
         "reason": "Zero bodies: five function declarations (constructor, setup, loadUCodeGBI, processRDPLists, processDisplayLists) over six data members (state, gbiManager, hleGBI, extendedOpCode, extendedFunction, and the anonymous-struct-typed UCode)."
       }
@@ -13076,7 +13076,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "d2980310ab227978c193426fdfee816a79ca2603",
+        "commit": "129bcc67075153406957257e3953cce6d068d011",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_hle_geometry.rs",
         "reason": "Its entire content is struct Microcode { uint32_t half1; uint32_t half2; }; field declaration order is not pinnable in safe Rust, and this card makes no repr(C)/size/alignment/ABI claim, so a Rust struct here would assert nothing testable."
       }
@@ -13152,7 +13152,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2b4253cb17b6a923345c9b194332a39d4a5f7780",
+        "commit": "5afc82903b39750dfbc623ad6b271c38d4c8af42",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_workload_geometry.rs",
         "reason": "Two aggregate structs, DebuggerFramebuffer and Present -- no member functions, field layout only."
       }
@@ -13409,7 +13409,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-render-wgpu/src/rt64_vi_registers.rs",
         "reason": "Object graph: a raw std::thread*, five mutexes, three condition variables, four atomics, and a swapChainFramebuffers vector; every method is declared only."
       }
@@ -13570,7 +13570,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "d2980310ab227978c193426fdfee816a79ca2603",
+        "commit": "129bcc67075153406957257e3953cce6d068d011",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_hle_geometry.rs",
         "reason": "Projection's members are std::vector<GameCall>, LightManager, std::vector<interop::PointLight> and FixedRect -- the HLE object graph, not behavior; only its Type enum is needed to express the already-ported usesViewport."
       }
@@ -14448,7 +14448,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_hle_geometry.rs",
         "reason": "Declares TextureManager: two std::set<uint64_t> members and five method declarations, all five bodies already adjudicated in writing by rt64_hle_geometry.rs's uploadEmpty/uploadTMEM/uploadTexture/removeHashes/dumpTexture refusals (:585-593)."
       }
@@ -15544,7 +15544,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-render-wgpu/src/rt64_vi_registers.rs",
         "reason": "Six unconditional inline bodies (a seventh, setRtConfig, is #if RT_ENABLED-only): five are pure field assignment under std::scoped_lock<std::mutex>, but the sixth, updateMultisampling, takes no lock and instead calls renderTargetManager.destroyAll()/setMultisampling() -- RHI dispatch, not guarded field assignment."
       }
@@ -16101,7 +16101,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "49f6760b64ffc5926913132727d3c5b5834e98bf",
+        "commit": "1aa905eba960c8469ad5862fcc529007eb9c31cd",
         "evidence": "crates/fn64-render-wgpu/src/rt64_vi_registers.rs",
         "reason": "25 includes, an External object graph of 20 raw pointers (21 counting the #if RT_ENABLED rtConfig), and 40 method declarations (including the constructor and destructor) -- zero bodies."
       }
@@ -16167,7 +16167,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "d2980310ab227978c193426fdfee816a79ca2603",
+        "commit": "129bcc67075153406957257e3953cce6d068d011",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_extended_gbi.rs",
         "reason": "Thirteen default-initialized fields, every default an already-owned G_EX_* constant in rt64_extended_gbi.rs (G_EX_ID_AUTO, G_EX_COMPONENT_AUTO, G_EX_COMPONENT_SKIP, G_EX_ORDER_AUTO, G_EX_ASPECT_AUTO, G_EX_EDIT_NONE); no arithmetic, no predicate, no derived constant."
       }
@@ -17331,7 +17331,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "Vendored Dear ImGui SDL2 platform backend, carrying upstream's own header and changelog. 126 SDL_ references. The workspace has no SDL2 dependency at all -- grep for sdl2 across every Cargo.toml returns nothing."
       }
@@ -17411,7 +17411,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "be52ea716f319113985155c6ce097fa6ba813e30",
+        "commit": "d73a7e8d2956341408475017420d5937ea3e6bfe",
         "evidence": "docs/rt64/RT64-GUI-ASSESSMENT.md",
         "reason": "Nine IMGUI_IMPL_API function declarations over three forward-declared SDL types and one typedef; no enum and no body anywhere in the file."
       }
@@ -19322,7 +19322,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "677 lines of 21 RenderDescriptorSetBase subclasses; every non-declaration line is a builder.add* call and there is zero arithmetic, enumerated not sampled."
       }
@@ -19823,7 +19823,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Framebuffer-renderer declarations over plume RHI handles; its .cpp arithmetic is separately owned by rt64_render_target_geometry.rs."
       }
@@ -19905,7 +19905,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Renderer-call bitfields; refused rather than ported because this program makes no repr(C)/size/alignment/ABI claim."
       }
@@ -19969,7 +19969,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "The briefed bit-decoding hypothesis fails: the body is `this->v = v;`, with no bit decoding and no G_ZBUFFER/G_CULL constant anywhere in the file."
       }
@@ -20033,7 +20033,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Companion declaration to the above; no constant and no arithmetic."
       }
@@ -20210,7 +20210,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Bare declarations; the processor's interpolation body is already ported by crates/fn64-rt64-characterization/src/rt64_interpolation_helpers.rs."
       }
@@ -20437,7 +20437,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "RHI-resource declarations; the geometry arithmetic in its .cpp is already ported by crates/fn64-rt64-characterization/src/rt64_framebuffer_geometry.rs."
       }
@@ -20487,7 +20487,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Fourteen lines whose entire body is `#ifdef _WIN32`-guarded, exporting the single `NvOptimusEnablement` DWORD; compiles to nothing on macOS."
       }
@@ -20666,7 +20666,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Bare declarations; the processor's body is already ported by crates/fn64-rt64-characterization/src/rt64_interpolation_helpers.rs."
       }
@@ -20916,7 +20916,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "docs/rt64/RT64-M6-M7-SCOPING.md",
         "reason": "Declarations over plume RHI pipeline objects; its .cpp is authority-gated."
       }
@@ -21135,7 +21135,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "docs/rt64/RT64-M6-M7-SCOPING.md",
         "reason": "Thread-pool and RHI cache declarations; the port plan refuses plume's thread topology."
       }
@@ -21502,7 +21502,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "RHI-handle declarations; its .cpp geometry is already ported by crates/fn64-rt64-characterization/src/rt64_render_target_geometry.rs."
       }
@@ -21686,7 +21686,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Its only non-plumbing content is hash() == XXH3_64bits(this, sizeof(RenderTargetKey)), which hashes struct padding, so which keys collide depends on ABI layout. Refused rather than decided; a future card wanting target-key identity needs an explicit ABI decision."
       }
@@ -21786,7 +21786,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Declarations for the above, including the RenderTargetKey whose byte layout the refused hash depends on."
       }
@@ -21874,7 +21874,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "docs/rt64/RT64-M6-M7-SCOPING.md",
         "reason": "Plume command-queue/list/fence plumbing with no arithmetic; the port plan refuses to transliterate the plume RHI, and wgpu is already fn64's RHI."
       }
@@ -21946,7 +21946,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "docs/rt64/RT64-M6-M7-SCOPING.md",
         "reason": "Declarations for the plume command-queue worker."
       }
@@ -22028,7 +22028,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Reduces to dispatch bookkeeping that crates/fn64-rt64-characterization/src/rt64_rsp_process.rs already refused in writing, calling GROUP_SIZE 64 \"a dispatch tile width\"."
       }
@@ -22118,7 +22118,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Declarations for the above dispatch bookkeeping."
       }
@@ -22190,7 +22190,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Plume sampler-object declarations; no arithmetic."
       }
@@ -22660,7 +22660,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Plume shader-object declarations; its .cpp is authority-gated."
       }
@@ -22726,7 +22726,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "RHI texture-handle declarations; the texture-cache behavior is separately owned by crates/fn64-rt64-characterization/src/rt64_texture_map_lru.rs."
       }
@@ -23625,7 +23625,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Refused in full and deliberately not digest-cited: bare member and method declarations plus a ProcessParams pointer bundle, whose only non-pointer contents are two call-site float defaults."
       }
@@ -23719,7 +23719,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Its math is hlslpp::inverse/transpose plus a RigidBody::lerp that is separately owned."
       }
@@ -23807,7 +23807,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Declarations for the above."
       }
@@ -23960,7 +23960,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_postprocess.rs",
         "reason": "Refused in full as an explicit non-goal of the post-process card that ported rt64_upscaler.cpp; see crates/fn64-rt64-characterization/src/rt64_postprocess.rs."
       }
@@ -24042,7 +24042,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Reduces to dispatch bookkeeping that crates/fn64-rt64-characterization/src/rt64_rsp_process.rs already refused in writing -- vertexStart/vertexCount \"exist only to index and bound the dispatch\"."
       }
@@ -24124,7 +24124,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Declarations for the above dispatch bookkeeping."
       }
@@ -24314,7 +24314,7 @@
         "claim_status": "candidate-observation"
       },
       "port_refusal": {
-        "commit": "2e915940693019ae4fee9fcae93976d18d401371",
+        "commit": "fd4ce84a58fa23f5f844e672b4833d294ba34575",
         "evidence": "crates/fn64-rt64-characterization/src/rt64_render_pipeline_types.rs",
         "reason": "Plume RHI declarations; its .cpp is authority-gated."
       }

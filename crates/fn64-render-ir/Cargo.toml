@@ -7,6 +7,12 @@ repository.workspace = true
 description = "GPU-independent renderer semantics, immutable workloads, and typed completion ownership for fn64."
 
 [dependencies]
-sha2 = { version = "0.10", features = ["asm"] }
+sha2 = "0.10"
 thiserror.workspace = true
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+# sha2-asm builds GAS `.S` sources, which MSVC's `cl` ignores (D9024) and then
+# fails to link (LNK1181). MSVC keeps the portable backend; every other target
+# keeps `asm`. Digests are backend-independent.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }

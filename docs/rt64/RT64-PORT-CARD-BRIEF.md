@@ -119,7 +119,7 @@ f64 Python model had hidden it. **Model in the target precision, not in f64.**
 
 ### 3.4 Algebraically-equal float forms are not interchangeable
 
-`2e915940`: `rt64_tile_processor.cpp:40-43` writes the lerp as
+`fd4ce84a`: `rt64_tile_processor.cpp:40-43` writes the lerp as
 `prev + (cur - prev) * w`; a sibling in the same directory writes
 `cur - delta * (1 - w)`. Algebraically equal, hand-written in both cases, and
 **not bit-identical in f32** — a standing invitation to tidy one into the other.
@@ -204,7 +204,7 @@ your module is a port signal**, regardless of the prose around it.
   mandatory** — full / partial-with-fraction / cited-but-not-ported — because the
   metric cannot see the difference. `85aa0799` is the extreme case: it cites
   `rt64_shader_compiler.{cpp,h}` for a refusal of all 168 lines, and without the
-  disclosure that reads as 168 ported lines. `2e915940` discloses 4 of 68 lines,
+  disclosure that reads as 168 ported lines. `fd4ce84a` discloses 4 of 68 lines,
   roughly 6%.
 - **Verify drift past the fail-fast, not by the printed count.** The checker uses
   `require()`, which raises on the *first* failure, so one reported line proves
@@ -281,12 +281,12 @@ A refusal with evidence is a delivered card. Landed examples:
 | `bf8f527c` | Lights.hlsli: ~45 of 279 lines ported, **~234 refused** — most of a raytracing shader has no CPU meaning. |
 | `4c2f803e` | RSPProcessCS.hlsl: 31 of 134 ported, **103 refused**. |
 | `1788ff8d` | 21 `src/common` files, **21 of 21 refused** — 17 unportable plumbing, 4 already fully owned. |
-| `2e915940` | `src/render` batch, 2,303 lines: one four-line port, **28 of 29 files refused** with evidence. |
+| `fd4ce84a` | `src/render` batch, 2,303 lines: one four-line port, **28 of 29 files refused** with evidence. |
 
 **A batch card must state in its brief that a near-total refusal is the expected
 answer.** Without that sentence, executors pad. The decision table converting N
 ambiguous rows into a settled question *is* the deliverable — and killing a
-briefed candidate with evidence (`2e915940` killed all three of its own) counts
+briefed candidate with evidence (`fd4ce84a` killed all three of its own) counts
 as delivering it.
 
 ---
