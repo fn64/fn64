@@ -315,6 +315,36 @@ fingerprints. `.eyegate/` is evidence-only and remains untracked.
 Dispatch every rs-lane job with these exports; it reuses the cached
 emit + the shared compiled deps instead of redoing both.
 
+## Which post woke the boot thread?
+
+Replay two synthetic fields in HostKernel order without a ROM. The test runs with
+`FN64_DEBUG_SEND` off and on and compares executor state and the default trace.
+
+```sh
+cargo test -p fn64-runtime --lib retrace_delivery_replay -- --nocapture
+```
+
+In `Shared`, three sources post `0x31` to `0x1000` at cycle 1000.
+VI (event code 7, logged as `OsEvent(7)`) wakes thread 7.
+`ViManager` fills the slot and `Timer(8)`
+(armed by thread 8) finds it full. This follows the integrated clock order
+in `fn64-abi/src/host.rs`. The standalone executor ticker runs timers first.
+
+For a boot capture, set `FN64_DEBUG_SEND=1` at launch to log posts to stderr.
+Unregistered and skipped targets produce no post. Use a temporary probe
+like the fixture to sample `event_registration(OS_EVENT_VI)`,
+`vi().evidence_snapshot()` and `control_evidence_snapshot()` immediately
+before two VI deadlines. Check the run queue and pending resumes after
+delivery, before scheduling.
+
+- No VI target? Check registration. A divisor of two with phase 0 → 1 → 0
+  should post once on the second field.
+- `Full` leaves the existing messages in place. Check the consumer.
+  For `Enqueued`, compare the destination with the blocked receiver's queue.
+- `Woke(id)` hands the message straight to a waiter. If it stays pending,
+  check scheduling. Confirm `ThreadSwitch(Woken)` and the receive return
+  before following the guest toward task submission.
+
 ## RDRAM layout, writer topology, and live timing loops
 
 The recurring native-word/guest-byte layout class has a sub-second structural

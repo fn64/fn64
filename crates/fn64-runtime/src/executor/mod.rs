@@ -484,6 +484,21 @@ pub enum ExternalEvent {
     DirectPost { queue_addr: RdramAddr, msg: Mesg },
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DeliverySource {
+    OsEvent(u32),
+    DirectPost,
+    ViManager,
+    Timer(ThreadId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeliveryOutcome {
+    Woke(ThreadId),
+    Enqueued,
+    Full,
+}
+
 impl Executor {
     pub fn new() -> Self {
         Self::default()
@@ -1605,16 +1620,22 @@ impl Executor {
     /// class made unrepresentable: there is no second function signature
     /// anywhere in this crate that a future caller could reach for instead.
     pub fn inject_event(&mut self, event: ExternalEvent) {
-        let (queue_addr, msg) = match event {
+        let (queue_addr, msg, source) = match event {
             ExternalEvent::OsEvent(code) => {
                 let (addr, msg) = *self.event_table.get(&code).unwrap_or_else(|| {
                     panic!("inject_event: OS_EVENT code {code} has no osSetEventMesg registration")
                 });
-                (RdramAddr::from_offset(addr), msg)
+                (
+                    RdramAddr::from_offset(addr),
+                    msg,
+                    DeliverySource::OsEvent(code),
+                )
             }
-            ExternalEvent::DirectPost { queue_addr, msg } => (queue_addr, msg),
+            ExternalEvent::DirectPost { queue_addr, msg } => {
+                (queue_addr, msg, DeliverySource::DirectPost)
+            }
         };
-        self.deliver_or_enqueue(queue_addr, msg, None);
+        self.deliver_or_enqueue(queue_addr, msg, source);
     }
 
     /// Post a synchronous CPU exception event when the guest registered one.
@@ -1626,7 +1647,11 @@ impl Executor {
         let Some(&(addr, msg)) = self.event_table.get(&code) else {
             return false;
         };
-        self.deliver_or_enqueue(RdramAddr::from_offset(addr), msg, None);
+        self.deliver_or_enqueue(
+            RdramAddr::from_offset(addr),
+            msg,
+            DeliverySource::OsEvent(code),
+        );
         true
     }
 
@@ -1678,7 +1703,11 @@ impl Executor {
         let now = self.sim_time;
         let fired = self.timers.advance(now);
         for timer in fired {
-            self.deliver_or_enqueue(timer.queue_addr, timer.msg, Some(timer.armed_by));
+            self.deliver_or_enqueue(
+                timer.queue_addr,
+                timer.msg,
+                DeliverySource::Timer(timer.armed_by),
+            );
         }
         // The retrace tick's OWN advance (RetraceSchedule::advance, whether
         // OS_EVENT_VI fired N times this call) is `Peripherals`' job; actual
@@ -1739,7 +1768,11 @@ impl Executor {
         // `osViSetEvent` owns a second VI-manager target independent of the
         // general OS_EVENT_VI table, and both fire on the same interrupt.
         if let Some((mq_offset, msg)) = self.peripherals.vi_manager_target_for_retrace() {
-            self.deliver_or_enqueue(RdramAddr::from_offset(mq_offset), msg, None);
+            self.deliver_or_enqueue(
+                RdramAddr::from_offset(mq_offset),
+                msg,
+                DeliverySource::ViManager,
+            );
         }
         framebuffer_changed
     }
@@ -1987,48 +2020,36 @@ impl Executor {
     /// real `osSendMesg(..., OS_MESG_NOBLOCK)` semantics for a full queue,
     /// and it's what an external, non-blockable source (a VI retrace, a
     /// completed DMA) must fall back to since there's no guest coroutine
-    /// context to block. `attributed_thread` is `None` for genuinely
-    /// external sources; used only for trace attribution.
-    fn deliver_or_enqueue(
-        &mut self,
-        queue_addr: RdramAddr,
-        msg: Mesg,
-        attributed_thread: Option<ThreadId>,
-    ) {
-        if crate::debug_send_diagnostics().enabled() {
-            eprintln!(
-                "[DEBUG deliver_or_enqueue] queue_offset={:#x} msg={msg:#x} attributed_thread={attributed_thread:?}",
-                queue_addr.offset()
-            );
-        }
+    /// context to block. Only timers attribute a traced send to the arming thread.
+    fn deliver_or_enqueue(&mut self, queue_addr: RdramAddr, msg: Mesg, source: DeliverySource) {
         let queue = self.queue_mut(queue_addr);
-        if queue.has_blocked_receivers() {
+        let outcome = if queue.has_blocked_receivers() {
             let waiter = queue
                 .wake_one_receiver()
                 .expect("has_blocked_receivers() was true");
             self.record_queue_op(queue_addr, QueueOpKind::Wake, waiter);
             self.wake_thread(waiter, Resume::Delivered(msg));
-            // A direct hand-off to a blocked receiver leaves valid_count
-            // unchanged, but mirror anyway to stay unconditionally in sync.
-            self.mirror_queue_to_rdram(queue_addr);
-            return;
-        }
-        match queue.try_send(msg) {
-            SendResult::Delivered => {
-                self.record_queue_op(
-                    queue_addr,
-                    QueueOpKind::Send,
-                    attributed_thread.unwrap_or(0),
-                );
+            DeliveryOutcome::Woke(waiter)
+        } else {
+            match queue.try_send(msg) {
+                SendResult::Delivered => {
+                    let thread = match source {
+                        DeliverySource::Timer(armed_by) => armed_by,
+                        _ => 0,
+                    };
+                    self.record_queue_op(queue_addr, QueueOpKind::Send, thread);
+                    DeliveryOutcome::Enqueued
+                }
+                SendResult::WouldBlock => DeliveryOutcome::Full,
             }
-            SendResult::WouldBlock => {
-                // Full queue, no blocked receiver, no guest coroutine to
-                // park (this is an external/timer source) -- real hardware
-                // drops the message here exactly as OS_MESG_NOBLOCK would;
-                // there is nothing else a non-coroutine caller could do.
-            }
-        }
+        };
         self.mirror_queue_to_rdram(queue_addr);
+        if crate::debug_send_diagnostics().enabled() {
+            eprintln!(
+                "[DEBUG deliver_or_enqueue] cycle={} source={source:?} queue_offset={:#x} msg={msg:#x} outcome={outcome:?}",
+                self.sim_time(), queue_addr.offset()
+            );
+        }
     }
 
     /// Move a blocked (or newly-woken-by-timer/external-event) thread back
@@ -2592,3 +2613,6 @@ pub enum RecvMesgOutcome {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod retrace_tests;
