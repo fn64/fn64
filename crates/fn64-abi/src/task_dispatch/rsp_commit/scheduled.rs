@@ -537,34 +537,19 @@ pub(crate) unsafe fn dispatch_raw_rdp(rdram: *mut u8, start: u32, end: u32) {
     }
 }
 
-/// Submit an XBUS DPC range whose command bytes live in persistent RSP DMEM.
+/// Submit a synthetic XBUS range after the fabric validates both endpoints.
+/// The exclusive end can equal the DMEM bank size.
 /// The renderer seam accepts an RDRAM image, so the command span is staged
 /// after the real allocation in a synthetic image. Only the original RDRAM
 /// prefix is copied back after rendering, but RDP commands can still address
 /// the suffix while executing; this is not exact physical-memory isolation.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) unsafe fn dispatch_raw_rdp_xbus(
     rdram: *mut u8,
     dmem: &[u8; fn64_runtime::RSP_MEMORY_BANK_SIZE],
     start: u32,
     end: u32,
 ) {
-    let start = start & 0x0fff;
-    let end = end & 0x0fff;
-    let start_usize = start as usize;
-    let end_usize = end as usize;
-    assert!(
-        start < end && start.is_multiple_of(8) && end.is_multiple_of(8),
-        "RSP XBUS DPC range [{start:#05x}, {end:#05x}) must be nonempty and 8-byte aligned"
-    );
-    assert!(
-        end_usize <= dmem.len(),
-        "RSP XBUS DPC range end {end:#05x} exceeds 4 KiB DMEM"
-    );
-    let words = dmem[start_usize..end_usize]
-        .chunks_exact(4)
-        .map(|word| u32::from_be_bytes(word.try_into().expect("four DMEM bytes")))
-        .collect::<Vec<_>>();
     let submission = with_host(|host| {
         host.device_fabric.request_dpc_submission(
             fn64_runtime::DpcSubmissionSource::Dmem,
@@ -577,6 +562,10 @@ pub(crate) unsafe fn dispatch_raw_rdp_xbus(
         return;
     };
     let (mut transaction, ack) = LiveDpcTransaction::new(submission);
+    let words = dmem[start as usize..end as usize]
+        .chunks_exact(4)
+        .map(|word| u32::from_be_bytes(word.try_into().expect("four DMEM bytes")))
+        .collect::<Vec<_>>();
     let (full_sync, observation) = unsafe {
         dispatch_captured_raw_rdp(rdram, &words, start, end, true, true, &mut transaction, ack)
     };

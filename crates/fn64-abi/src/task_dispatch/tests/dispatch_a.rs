@@ -1798,6 +1798,76 @@ fn mismatched_raw_full_sync_evidence_rejects_before_rdram_or_dpc_commit() {
     assert!(copy_rsp_rdp_observations().is_empty());
 }
 
+fn xbus_counting_backend() -> (Vec<u8>, Rc<Cell<u32>>) {
+    crate::load_rom(Vec::new());
+    let mut rdram = Vec::new();
+    prepare_renderer_rdram(&mut rdram);
+    let calls = Rc::new(Cell::new(0));
+    set_render_backend(
+        Box::new(MutatingRawBackend {
+            calls: Rc::clone(&calls),
+            outcome: RawMutationOutcome::Complete,
+            mutation_offset: 0x400,
+        }),
+        rdram.len(),
+    );
+    (rdram, calls)
+}
+
+#[test]
+fn xbus_dispatch_accepts_the_last_dmem_command_once() {
+    let (mut rdram, calls) = xbus_counting_backend();
+    let mut dmem = [0u8; fn64_runtime::RSP_MEMORY_BANK_SIZE];
+    dmem[0xff8..].copy_from_slice(&0xe900_0000_0000_0000u64.to_be_bytes());
+
+    unsafe { dispatch_raw_rdp_xbus(rdram.as_mut_ptr(), &dmem, 0xff8, 0x1000) };
+
+    assert_eq!(calls.get(), 1);
+    let observations = copy_rsp_rdp_observations();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(
+        observations[0].kind,
+        RspRdpObservationKind::XbusDpcCommitted {
+            start: 0xff8,
+            end: 0x1000,
+            command_sha256: canonical_rdp_words_sha256(&[0xe900_0000, 0]),
+        }
+    );
+}
+
+fn assert_xbus_range_rejected(start: u32, end: u32) {
+    let (mut rdram, calls) = xbus_counting_backend();
+    let mut dmem = [0u8; fn64_runtime::RSP_MEMORY_BANK_SIZE];
+    dmem[..8].copy_from_slice(&0xe900_0000_0000_0000u64.to_be_bytes());
+    let before = with_host(|host| host.device_fabric.snapshot());
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        dispatch_raw_rdp_xbus(rdram.as_mut_ptr(), &dmem, start, end)
+    }))
+    .expect_err("XBUS must reject a range extending past DMEM");
+    let fault = fn64_runtime::DeviceFault::InvalidDpcRange {
+        submission_source: fn64_runtime::DpcSubmissionSource::Dmem,
+        start,
+        end,
+    };
+    assert_eq!(
+        panic_message(rejected.as_ref()),
+        format!("dispatch_raw_rdp_xbus: DPC submission rejected: {fault}")
+    );
+    assert_eq!(calls.get(), 0);
+    assert_eq!(with_host(|host| host.device_fabric.snapshot()), before);
+    assert!(copy_rsp_rdp_observations().is_empty());
+}
+
+#[test]
+fn xbus_dispatch_rejects_a_command_stream_crossing_the_dmem_limit() {
+    assert_xbus_range_rejected(0xff8, 0x1008);
+}
+
+#[test]
+fn xbus_dispatch_rejects_a_start_at_the_dmem_limit_without_wrapping() {
+    assert_xbus_range_rejected(0x1000, 0x1008);
+}
+
 #[test]
 fn mismatched_captured_full_sync_evidence_rejects_before_rdram_or_dpc_commit() {
     const MUTATION: usize = 0x400;
