@@ -2191,7 +2191,13 @@ exception-lane tests, not a current production admission. Report schema
 `fn64.release-gate.v35` binds this authority as part of executor control state.
 Direct-PIF control now returns an exact SI occurrence carrying its source,
 emulated instant, and device-event sequence. HostKernel retains that occurrence
-while masked. Each executor-owned logical thread carries its own six-bit saved
+while masked. If the guest writes `SI_STATUS` before CPU acceptance, the ABI
+captures the asserted occurrence before the fabric clears SI and retires only
+the matching route. The next direct completion can then reach HostKernel.
+GuestKernel has no host route to retire. Neither path posts a DMA message for
+direct control.
+
+Each executor-owned logical thread carries its own six-bit saved
 RCP mask: bootstrap captures the physical gate, `osCreateThread` supplies the
 generated all-enabled default, a true A-to-B switch latches B's mask before its
 first instruction, `osSetIntMask` and generated-C raw MI mask commands update

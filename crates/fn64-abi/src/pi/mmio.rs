@@ -1,5 +1,7 @@
 use super::*;
 
+const SI_STATUS_REG: u32 = 0xA480_0018;
+
 pub(crate) const VI_MMIO_BASE: u32 = 0xA440_0000;
 pub(crate) const VI_MMIO_END: u32 =
     VI_MMIO_BASE + fn64_render::ViScanoutRegisters::WORD_COUNT as u32 * 4;
@@ -794,9 +796,12 @@ pub(crate) fn live_device_mmio_addr(vaddr: u64, write: bool) -> Option<MmioAddr>
         addr,
         0xA450_0000 | 0xA450_0004 | 0xA450_0008 | 0xA450_000C | 0xA450_0010 | 0xA450_0014
     );
-    let is_si_read = !write && matches!(addr, 0xA480_0000 | 0xA480_0018);
-    let is_si_write =
-        write && matches!(addr, 0xA480_0000 | 0xA480_0004 | 0xA480_0010 | 0xA480_0018);
+    let is_si_read = !write && matches!(addr, 0xA480_0000 | SI_STATUS_REG);
+    let is_si_write = write
+        && matches!(
+            addr,
+            0xA480_0000 | 0xA480_0004 | 0xA480_0010 | SI_STATUS_REG
+        );
     (is_sp
         || is_pi_write
         || is_pi_read
@@ -1214,7 +1219,7 @@ pub(crate) fn read_live_rcp_interrupt_mmio(vaddr: u64) -> Option<u32> {
     with_host(|host| {
         let fabric = &mut host.device_fabric;
         match addr {
-            0xA480_0018 => {
+            SI_STATUS_REG => {
                 Some(u32::from(fabric.interrupt_pending(fn64_runtime::InterruptSource::Si)) << 12)
             }
             _ => None,
@@ -1252,6 +1257,28 @@ pub(crate) unsafe fn sync_live_ai_dpc_mmio_into_rdram(rdram: *mut u8) {
     }
 }
 
+fn write_raw_si_status(value: u32) {
+    with_host(|host| {
+        // The write erases the identity. Leaving its route queued would block
+        // the next direct completion behind an occurrence that cannot be serviced.
+        let fabric = &mut host.device_fabric;
+        let pending = fabric.pending_interrupt_occurrence(fn64_runtime::InterruptSource::Si);
+        require_no_mmio_write_effect(
+            fabric.write_mmio(MmioAddr::new(SI_STATUS_REG), value),
+            "raw SI_STATUS write failed",
+        );
+        if let Some(occurrence) = pending {
+            let routes = &mut host.pending_host_interrupt_routes;
+            if let Some(index) = routes
+                .iter()
+                .position(|route| route.occurrence == occurrence)
+            {
+                routes.remove(index);
+            }
+        }
+    });
+}
+
 /// Apply interrupt set/acknowledgement side effects for raw RCP register
 /// writes which remain backed by [`fn64_runtime::MmioSpace`]. Public `rcp.h`
 /// defines SP status bits 3/4 as clear/set SP interrupt, MI mode bit 11 as
@@ -1273,7 +1300,7 @@ pub(crate) fn observe_live_interrupt_mmio(vaddr: u64, value: u32) {
         }
         0xA440_0010 => clear_device_interrupt(fn64_runtime::InterruptSource::Vi),
         0xA450_000C => clear_device_interrupt(fn64_runtime::InterruptSource::Ai),
-        0xA480_0018 => clear_device_interrupt(fn64_runtime::InterruptSource::Si),
+        SI_STATUS_REG => write_raw_si_status(value),
         _ => {}
     }
 }
@@ -1292,6 +1319,10 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
     let Some(addr) = live_device_mmio_addr(vaddr, true) else {
         return false;
     };
+    if addr.get() == SI_STATUS_REG {
+        write_raw_si_status(value);
+        return true;
+    }
     let (effect, rdram, rdram_len) = with_host(|host| {
         let is_pi_dma_start = matches!(addr.get(), 0xA460_0008 | 0xA460_000C);
         let is_si_dma_start = matches!(addr.get(), 0xA480_0004 | 0xA480_0010);

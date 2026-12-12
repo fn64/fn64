@@ -477,6 +477,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         self.mi_pending & source.bit() != 0
     }
 
+    /// A raw acknowledgement can consume an exact occurrence even while MI masks it.
+    pub fn pending_interrupt_occurrence(
+        &self,
+        source: InterruptSource,
+    ) -> Option<InterruptOccurrence> {
+        self.mi_interrupt_occurrences[source.index()]
+    }
+
     pub fn raise_interrupt(&mut self, source: InterruptSource) {
         if self.mi_pending & source.bit() == 0 {
             self.mi_pending |= source.bit();

@@ -332,6 +332,51 @@ fn raw_pif_terminate_boot_retains_exact_occurrence_until_cpu_acceptance() {
 }
 
 #[test]
+fn raw_si_status_matches_the_exact_occurrence_even_when_masked() {
+    load_rom(vec![0; 0x100]);
+    assert!(write_raw_mmio_word(0xBFC0_07FC, 8));
+    advance_virtual_time(sim_time() + 4616);
+
+    // A sentinel with the same source and instant catches source-only or FIFO removal.
+    let sentinel = with_host(|host| {
+        let routes = &mut host.pending_host_interrupt_routes;
+        let mut other = routes[0];
+        other.occurrence.event_sequence += 1;
+        routes.push_front(other);
+        other
+    });
+    for value in [u32::MAX, 0] {
+        assert!(write_raw_mmio_word(0xA480_0018, value));
+        assert_eq!(device_snapshot().si_status, 0);
+        with_host(|host| assert_eq!(host.pending_host_interrupt_routes, [sentinel]));
+    }
+    load_rom(vec![0; 0x100]);
+}
+
+#[test]
+fn guest_kernel_raw_si_status_clears_ip2_without_host_work() {
+    with_executor(|exec| {
+        *exec = fn64_runtime::Executor::new_with_kernel_authority(
+            fn64_runtime::KernelAuthority::guest_kernel(),
+        )
+    });
+    load_rom(vec![0; 0x100]);
+    set_mi_interrupt_mask(fn64_runtime::InterruptSource::Si.bit());
+    assert!(write_raw_mmio_word(0xBFC0_07FC, 8));
+    advance_virtual_time(sim_time() + 4616);
+    assert!(cpu_interrupt_pending());
+    assert!(peripherals_evidence_snapshot()
+        .pending_host_interrupt_routes
+        .is_empty());
+    assert!(write_raw_mmio_word(0xA480_0018, 1));
+    assert!(!cpu_interrupt_pending());
+    assert!(executor_control_evidence_snapshot()
+        .host_kernel_work
+        .is_none());
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+}
+
+#[test]
 fn rom_reload_discards_a_retained_direct_pif_service_route() {
     load_rom(vec![0; 0x100]);
     with_host(|host| {
@@ -373,6 +418,86 @@ unsafe extern "C" fn legacy_c_direct_pif_interrupt_entry(rdram: *mut u8, ctx: *m
 
     let _ = crate::fn64_c_mmio_read_w(0xFFFF_FFFF_A430_0008);
     LEGACY_C_DIRECT_PIF_MARKER.with(|marker| marker.set(3));
+}
+
+#[test]
+#[cfg(not(feature = "recomp-rs"))]
+fn raw_si_status_retires_masked_direct_pif_before_second_boot_command() {
+    use fn64_runtime::{
+        DeviceTraceKind, EmulatedInstant, InterruptOccurrence, InterruptSource::Si,
+    };
+
+    unsafe extern "C" fn entry(rdram: *mut u8, ctx: *mut RecompContext) {
+        const STATUS: u64 = 0xFFFF_FFFF_A480_0018;
+        for command in 0..2 {
+            crate::fn64_c_mmio_write_w(0xFFFF_FFFF_BFC0_07FC, 8);
+            while crate::fn64_c_mmio_read_w(STATUS) & 3 != 0 {}
+            if command == 0 {
+                crate::fn64_c_mmio_write_w(STATUS, 0);
+                unsafe {
+                    (*ctx).r4 = u64::from(1 | (1 << 10) | (Si.bit() << 16));
+                    crate::osSetIntMask_recomp(rdram, ctx);
+                }
+            }
+        }
+    }
+
+    const OS_EVENT_SI: u32 = 5;
+    let queue = RdramAddr::from_offset(0x300);
+    with_executor(|exec| {
+        *exec = fn64_runtime::Executor::new();
+        exec.create_mesg_queue(queue, 2);
+        exec.set_event_mesg(OS_EVENT_SI, queue, 0xCAFE);
+    });
+    load_rom(vec![0; 0x100]);
+    let mut rdram = vec![0u8; 0x1000];
+    unsafe { crate::boot_thread0(rdram.as_mut_ptr(), rdram.len(), entry, 1, 10) };
+
+    let mut routes = Vec::new();
+    let mut accepted = Vec::new();
+    let mut steps = 0;
+    while crate::run_one_step() {
+        steps += 1;
+        assert!(steps < 600, "boot polling did not finish");
+        let current = with_host(|host| {
+            host.pending_host_interrupt_routes
+                .iter()
+                .map(|route| route.occurrence)
+                .collect::<Vec<_>>()
+        });
+        if routes.last() != Some(&current) {
+            if let [route] = current.as_slice() {
+                assert_eq!(
+                    device_snapshot().mi_mask & Si.bit() != 0,
+                    route.event_sequence == 1
+                );
+            }
+            routes.push(current);
+        }
+        if let Some(work) = executor_control_evidence_snapshot().host_kernel_work {
+            accepted.push(work.occurrence);
+        }
+    }
+    let clears = copy_device_trace()
+        .iter()
+        .filter(|event| event.kind == DeviceTraceKind::MiInterruptCleared(Si))
+        .map(|event| event.at.get())
+        .collect::<Vec<_>>();
+    let first = InterruptOccurrence {
+        source: Si,
+        at: EmulatedInstant::new(4648),
+        event_sequence: 0,
+    };
+    let second = InterruptOccurrence {
+        source: Si,
+        at: EmulatedInstant::new(9352),
+        event_sequence: 1,
+    };
+    assert_eq!(routes, [vec![], vec![first], vec![], vec![second], vec![]]);
+    assert_eq!(accepted, [second]);
+    assert_eq!(clears, [4704, 9912]);
+    assert_eq!(device_snapshot().si_status, 0);
+    assert_eq!(with_executor(|exec| exec.queue_valid_count(queue)), Some(0));
 }
 
 #[test]
