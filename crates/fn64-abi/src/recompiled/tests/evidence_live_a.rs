@@ -692,13 +692,45 @@ fn canonical_catalog_scheduler_reaches_a_one_instruction_limit() {
 }
 
 #[cfg(feature = "dynamic-mapped-runtime")]
-#[test]
-fn canonical_dynamic_boot_observes_external_write_across_suspended_host_without_replay() {
+fn reset_dynamic_boot() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     with_host(|host| *host = crate::HostState::default());
-    DYNAMIC_BOOT_SOURCE_RUNS.store(0, Ordering::SeqCst);
-    DYNAMIC_BOOT_HOST_RUNS.store(0, Ordering::SeqCst);
-    DYNAMIC_BOOT_RESUME_RUNS.store(0, Ordering::SeqCst);
+    DYNAMIC_BOOT_SOURCE_RUNS.set(0);
+    DYNAMIC_BOOT_HOST_RUNS.set(0);
+    DYNAMIC_BOOT_RESUME_RUNS.set(0);
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[test]
+fn suspended_host_boot_counts_are_isolated_across_parallel_executors() {
+    // Both boots reset before either runs, then both reach each callback before
+    // checking its count. A panic drops the sender and unblocks the other boot.
+    let (plain_tx, plain_rx) = std::sync::mpsc::channel();
+    let (generation_tx, generation_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            boot_with_external_write(|| {
+                plain_tx.send(()).unwrap();
+                generation_rx.recv().unwrap();
+            });
+        });
+        boot_with_pi_dma(move || {
+            generation_tx.send(()).unwrap();
+            plain_rx.recv().unwrap();
+        });
+    });
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[test]
+fn canonical_dynamic_boot_observes_external_write_across_suspended_host_without_replay() {
+    boot_with_external_write(|| {});
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn boot_with_external_write(checkpoint: impl Fn()) {
+    reset_dynamic_boot();
+    checkpoint();
 
     let dynamic_pc = GuestPc::new(INSTALL_PC.get() + 0x10);
     let resume = GuestPc::new(INSTALL_PC.get() + 0x18);
@@ -757,8 +789,9 @@ fn canonical_dynamic_boot_observes_external_write_across_suspended_host_without_
     set_canonical_block_instruction_limit_v1(Some(4));
 
     assert!(crate::run_one_step());
-    assert_eq!(DYNAMIC_BOOT_SOURCE_RUNS.load(Ordering::SeqCst), 1);
-    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.load(Ordering::SeqCst), 0);
+    checkpoint();
+    assert_eq!(DYNAMIC_BOOT_SOURCE_RUNS.get(), 1);
+    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.get(), 0);
     let publications = copy_canonical_thread_publications_v1();
     let [CanonicalThreadPublicationV1::Exact(first)] = publications.as_slice() else {
         panic!("expected one exact dynamic checkpoint publication: {publications:?}");
@@ -776,7 +809,8 @@ fn canonical_dynamic_boot_observes_external_write_across_suspended_host_without_
     assert_eq!(vram, host_pc);
     assert_eq!(dynamic_resume.pc, resume);
     assert!(crate::run_one_step());
-    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.load(Ordering::SeqCst), 1);
+    checkpoint();
+    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.get(), 1);
     assert_eq!(
         copy_canonical_thread_publications_v1(),
         vec![CanonicalThreadPublicationV1::OpaqueHostInFlight {
@@ -828,9 +862,10 @@ fn canonical_dynamic_boot_observes_external_write_across_suspended_host_without_
         publications.as_slice(),
         [CanonicalThreadPublicationV1::Returned { thread, .. }] if *thread == thread_id
     ));
-    assert_eq!(DYNAMIC_BOOT_SOURCE_RUNS.load(Ordering::SeqCst), 1);
-    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.load(Ordering::SeqCst), 1);
-    assert_eq!(DYNAMIC_BOOT_RESUME_RUNS.load(Ordering::SeqCst), 1);
+    checkpoint();
+    assert_eq!(DYNAMIC_BOOT_SOURCE_RUNS.get(), 1);
+    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.get(), 1);
+    assert_eq!(DYNAMIC_BOOT_RESUME_RUNS.get(), 1);
     assert_eq!(bytes[0x7100 ^ 3], 3);
     assert_eq!(copy_block_host_boundaries().len(), 2);
     let telemetry = copy_dynamic_mapped_execution_telemetry_v1();
@@ -843,11 +878,13 @@ fn canonical_dynamic_boot_observes_external_write_across_suspended_host_without_
 #[cfg(feature = "dynamic-mapped-runtime")]
 #[test]
 fn canonical_dynamic_generation_boot_orders_real_pi_dma_during_suspended_host() {
-    with_executor(|executor| *executor = fn64_runtime::Executor::new());
-    with_host(|host| *host = crate::HostState::default());
-    DYNAMIC_BOOT_SOURCE_RUNS.store(0, Ordering::SeqCst);
-    DYNAMIC_BOOT_HOST_RUNS.store(0, Ordering::SeqCst);
-    DYNAMIC_BOOT_RESUME_RUNS.store(0, Ordering::SeqCst);
+    boot_with_pi_dma(|| {});
+}
+
+#[cfg(feature = "dynamic-mapped-runtime")]
+fn boot_with_pi_dma(checkpoint: impl Fn()) {
+    reset_dynamic_boot();
+    checkpoint();
 
     let dynamic_pc = GuestPc::new(INSTALL_PC.get() + 0x10);
     let resume = GuestPc::new(INSTALL_PC.get() + 0x18);
@@ -949,10 +986,12 @@ fn canonical_dynamic_generation_boot_orders_real_pi_dma_during_suspended_host() 
     }
 
     assert!(crate::run_one_step());
-    assert_eq!(DYNAMIC_BOOT_SOURCE_RUNS.load(Ordering::SeqCst), 1);
-    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.load(Ordering::SeqCst), 0);
+    checkpoint();
+    assert_eq!(DYNAMIC_BOOT_SOURCE_RUNS.get(), 1);
+    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.get(), 0);
     assert!(crate::run_one_step());
-    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.load(Ordering::SeqCst), 1);
+    checkpoint();
+    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.get(), 1);
     let prefix = catalog_generation_install_evidence_snapshot()
         .unwrap()
         .mutation_journal
@@ -1003,9 +1042,10 @@ fn canonical_dynamic_generation_boot_orders_real_pi_dma_during_suspended_host() 
     assert!(crate::run_one_step());
     crate::run_to_idle();
     assert!(crate::is_thread_dead(thread_id));
-    assert_eq!(DYNAMIC_BOOT_SOURCE_RUNS.load(Ordering::SeqCst), 1);
-    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.load(Ordering::SeqCst), 1);
-    assert_eq!(DYNAMIC_BOOT_RESUME_RUNS.load(Ordering::SeqCst), 1);
+    checkpoint();
+    assert_eq!(DYNAMIC_BOOT_SOURCE_RUNS.get(), 1);
+    assert_eq!(DYNAMIC_BOOT_HOST_RUNS.get(), 1);
+    assert_eq!(DYNAMIC_BOOT_RESUME_RUNS.get(), 1);
     assert_eq!(bytes[0x7100 ^ 3], 3);
 
     let evidence = catalog_generation_install_evidence_snapshot()

@@ -7,19 +7,19 @@ use fn64_cpu_runtime::{
 };
 use sha2::Digest;
 #[cfg(feature = "dynamic-mapped-runtime")]
-use std::sync::atomic::AtomicUsize;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static TRANSIENT_FR_SHIM_ENTERED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "dynamic-mapped-runtime")]
-static DYNAMIC_BOOT_SOURCE_RUNS: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(feature = "dynamic-mapped-runtime")]
-static DYNAMIC_BOOT_HOST_RUNS: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(feature = "dynamic-mapped-runtime")]
-static DYNAMIC_BOOT_RESUME_RUNS: AtomicUsize = AtomicUsize::new(0);
+// Match EXECUTOR and HOST scope. Otherwise two boots can both reset, then
+// both increment the same counter before either checks for a single run.
+thread_local! {
+    static DYNAMIC_BOOT_SOURCE_RUNS: Cell<usize> = const { Cell::new(0) };
+    static DYNAMIC_BOOT_HOST_RUNS: Cell<usize> = const { Cell::new(0) };
+    static DYNAMIC_BOOT_RESUME_RUNS: Cell<usize> = const { Cell::new(0) };
+}
 
 const INSTALL_BANK: BankId = BankId::new(0xb007);
 
@@ -179,7 +179,7 @@ fn dynamic_boot_runner(
     let resume = GuestPc::new(INSTALL_PC.get() + 0x18);
     match entry.pc {
         INSTALL_PC => {
-            DYNAMIC_BOOT_SOURCE_RUNS.fetch_add(1, Ordering::SeqCst);
+            DYNAMIC_BOOT_SOURCE_RUNS.with(|runs| runs.set(runs.get() + 1));
             BlockRun::new(
                 BlockExit::ResolveTransfer {
                     source_bank: entry.bank,
@@ -189,7 +189,7 @@ fn dynamic_boot_runner(
             )
         }
         pc if pc == resume => {
-            DYNAMIC_BOOT_RESUME_RUNS.fetch_add(1, Ordering::SeqCst);
+            DYNAMIC_BOOT_RESUME_RUNS.with(|runs| runs.set(runs.get() + 1));
             BlockRun::new(BlockExit::ThreadReturn, 1)
         }
         pc => panic!("unexpected dynamic boot test PC {pc}"),
@@ -198,7 +198,7 @@ fn dynamic_boot_runner(
 
 #[cfg(feature = "dynamic-mapped-runtime")]
 fn dynamic_boot_host(_ctx: &mut RsContext, mem: &mut Rdram<'_>) {
-    DYNAMIC_BOOT_HOST_RUNS.fetch_add(1, Ordering::SeqCst);
+    DYNAMIC_BOOT_HOST_RUNS.with(|runs| runs.set(runs.get() + 1));
     mem.as_mut_slice()[0x7100 ^ 3] = 1;
     super::super::suspend_active_coroutine(fn64_runtime::Yield::PauseSelf);
     assert_eq!(
