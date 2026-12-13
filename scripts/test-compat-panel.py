@@ -253,6 +253,36 @@ class CompatPanelTests(unittest.TestCase):
         path.write_bytes(fixtures.encoded(result))
         self.report("--cold", path, ok=False)
 
+    def test_gate_report_accepts_legacy_and_bank_breakdown_shapes_and_validates_counts(self):
+        # Accept legacy V1 (no bank-breakdown fields), boot-only extended V1, and
+        # multi-bank extended V1 with skipped unreached overlay banks together.
+        public = self.report(
+            "--gate", self.gate("alpha"),
+            "--gate", self.gate("beta", banks=1, emitted_banks=1, unreached_overlay_banks=[]),
+            "--gate", self.gate(
+                "gamma",
+                banks=3,
+                emitted_banks=1,
+                unreached_overlay_banks=["recovered_overlay_1", "recovered_overlay_2"],
+            ),
+        )
+        self.assertEqual(public["stages"]["probe"]["pass"], 3)
+
+        # Reject partial, inconsistent, unsorted, duplicate, or boot-skipping reports.
+        invalid_cases = (
+            {"emitted_banks": 1},
+            {"unreached_overlay_banks": []},
+            {"banks": 2, "emitted_banks": 2, "unreached_overlay_banks": ["recovered_overlay_1"]},
+            {"banks": 2, "emitted_banks": 0, "unreached_overlay_banks": ["recovered_overlay_1", "recovered_overlay_2"]},
+            {"banks": 2, "emitted_banks": 1, "unreached_overlay_banks": ["boot"]},
+            {"banks": 3, "emitted_banks": 1, "unreached_overlay_banks": ["recovered_overlay_2", "recovered_overlay_1"]},
+            {"banks": 3, "emitted_banks": 1, "unreached_overlay_banks": ["recovered_overlay_1", "recovered_overlay_1"]},
+            {"banks": 2, "emitted_banks": 1, "unreached_overlay_banks": [""]},
+            {"banks": 1, "emitted_banks": True, "unreached_overlay_banks": []},
+        )
+        for overrides in invalid_cases:
+            self.report("--gate", self.gate("delta", **overrides), ok=False, private=self.root / "bad")
+
 
 if __name__ == "__main__":
     unittest.main()

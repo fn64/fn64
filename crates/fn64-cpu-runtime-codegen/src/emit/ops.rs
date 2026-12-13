@@ -1109,8 +1109,8 @@ pub(super) fn emit_straight(
                 ru64(rt)
             ),
         ),
-        // DDIV: signed 64-bit, including INT64_MIN / -1. The runtime helper
-        // traps loudly on the manual-uncertain zero-divisor case.
+        // DDIV/DDIVU: 64-bit division, including INT64_MIN / -1 and VR4300
+        // zero-divisor semantics (per ISC ares `99a40a48`).
         Ddiv { rs, rt } => line(
             out,
             format!("ctx.div_s64({}, {});", rs64(rs), rs64(rt)),

@@ -861,8 +861,8 @@ fn run_nwxe_function_gate() -> Result<(), String> {
 ///   LL/SC, and coprocessor load/store — anything that dereferences a
 ///   register-derived address;
 /// - SPECIAL `syscall`/`break`/`sync`, the conditional-trap group
-///   (funct `0x30..=0x36`), and the divides (`div[u]`/`ddiv[u]`, whose
-///   divide-by-zero is a host-side hazard, not a typed guest fault);
+///   (funct `0x30..=0x36`), and the divides (`div[u]`/`ddiv[u]`,
+///   conservatively excluded alongside HI/LO-mutating exception candidates);
 /// - REGIMM trap-immediates (`rt 0x08..=0x0E`).
 ///
 /// Control transfers (`jr`, branches, `j`/`jal`) are deliberately NOT
