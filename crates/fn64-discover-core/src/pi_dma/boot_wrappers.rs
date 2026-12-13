@@ -164,6 +164,66 @@ pub fn infer_pi_start_dma_wrappers(
     admitted
 }
 
+/// Identifies a wrapper's total-length parameter (`Arg(reg)` or
+/// `EndMinusStart { start, end }`) for proving that every return path either
+/// received zero input length or completed the full transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LenKey {
+    reg: u8,
+    start_if_end: Option<u8>,
+}
+
+/// Path-local completion proof carried to `WrapTerm::Return` blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExhaustedProof {
+    /// Controlling branch proved input length `<= 0` (unreachable for positive
+    /// caller lengths admitted by `normalize_cart_rom_device_address`).
+    ZeroInput(LenKey),
+    /// Path executed `osPiStartDma` (satisfies 1-shot wrappers only; NOT
+    /// sufficient for chunked loops, which must prove `RemZero`).
+    DmaDone,
+    /// Shared epilogue reached from both `ZeroInput(k)` and `DmaDone`.
+    ZeroInputOrDmaDone(LenKey),
+    /// Controlling branch proved post-DMA reduced remainder `Rem { reduced: true }`
+    /// reached `<= 0` (exact `0` because every chunk satisfies `0 < chunk <= rem`).
+    RemZero(LenKey, ChunkStep),
+    /// Shared epilogue reached from both `ZeroInput(k)` and `RemZero(k, step)`.
+    ZeroInputOrRemZero(LenKey, ChunkStep),
+}
+
+impl ExhaustedProof {
+    fn join(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        use ExhaustedProof::*;
+        match (a?, b?) {
+            (x, y) if x == y => Some(x),
+            (ZeroInput(k), DmaDone) | (DmaDone, ZeroInput(k)) => Some(ZeroInputOrDmaDone(k)),
+            (ZeroInput(k), ZeroInputOrDmaDone(k2)) | (ZeroInputOrDmaDone(k2), ZeroInput(k))
+                if k == k2 =>
+            {
+                Some(ZeroInputOrDmaDone(k))
+            }
+            (DmaDone, ZeroInputOrDmaDone(k)) | (ZeroInputOrDmaDone(k), DmaDone) => {
+                Some(ZeroInputOrDmaDone(k))
+            }
+            (ZeroInput(k1), RemZero(k2, s))
+            | (RemZero(k2, s), ZeroInput(k1))
+            | (ZeroInput(k1), ZeroInputOrRemZero(k2, s))
+            | (ZeroInputOrRemZero(k2, s), ZeroInput(k1))
+                if k1 == k2 =>
+            {
+                Some(ZeroInputOrRemZero(k1, s))
+            }
+            (RemZero(k1, s1), ZeroInputOrRemZero(k2, s2))
+            | (ZeroInputOrRemZero(k2, s2), RemZero(k1, s1))
+                if k1 == k2 && s1 == s2 =>
+            {
+                Some(ZeroInputOrRemZero(k1, s1))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Identifies the exact value being compared against a chunk cap (`rem <= cap`
 /// vs `rem >= cap`), carrying `rem_step: Some(step)` when derived from a
 /// loop-reduced `Rem` and `None` when derived from an unreduced entry `Arg`.
@@ -240,6 +300,13 @@ enum WrapVal {
         bound: u32,
         kind: CmpKind,
         tested_regs: u32,
+    },
+    /// Result of testing whether an input length or reduced remainder is `<= 0`
+    /// via `slti`/`sltiu $p, $r, 1` (`zero_when_true: true`) or
+    /// `slt`/`sltu $p, $zero, $r` (`zero_when_true: false`).
+    CmpZero {
+        proof: ExhaustedProof,
+        zero_when_true: bool,
     },
     /// Verified `min(rem, cap)` chunk size synthesized at a controlling
     /// min-clamp branch merge (`origin`), passed to `osPiStartDma` and added to
@@ -534,6 +601,8 @@ impl WrapVal {
                 step,
                 reduced: false,
             },
+            // Pre-DMA zero comparisons cannot prove post-DMA remainder exhaustion.
+            WrapVal::CmpZero { .. } => WrapVal::Unknown,
             other => other,
         }
     }
@@ -549,6 +618,9 @@ struct WrapState {
     copy_of: [u32; 32],
     /// Path-local `rem <= cap` / `rem >= cap` guard from a controlling branch.
     rem_guard: Option<RemGuard>,
+    /// Path-local transfer-completion / remainder-exhaustion proof checked at
+    /// every reachable `WrapTerm::Return` block.
+    exit_proof: Option<ExhaustedProof>,
     /// True once any stack address (`&local` / `$sp + imm`) has been
     /// materialized outside `$sp` or stored to memory. Any subsequent helper
     /// call could alias arbitrary frame slots and must clear tracked stack.
@@ -572,6 +644,7 @@ impl WrapState {
             stack: BTreeMap::new(),
             copy_of,
             rem_guard: None,
+            exit_proof: None,
             stack_addr_escaped: false,
         }
     }
@@ -683,6 +756,7 @@ impl WrapState {
             stack,
             copy_of,
             rem_guard: RemGuard::join(&self.rem_guard, &other.rem_guard),
+            exit_proof: ExhaustedProof::join(self.exit_proof, other.exit_proof),
             stack_addr_escaped: self.stack_addr_escaped || other.stack_addr_escaped,
         }
     }
@@ -711,6 +785,7 @@ impl WrapState {
             stack,
             copy_of,
             rem_guard: None,
+            exit_proof: None,
             stack_addr_escaped: self.stack_addr_escaped || back.stack_addr_escaped,
         }
     }
@@ -736,6 +811,7 @@ impl WrapState {
             *slot = slot.reset_after_dma_call();
         }
         self.rem_guard = None;
+        self.exit_proof = Some(ExhaustedProof::DmaDone);
     }
 
     fn clear_stack(&mut self) {
@@ -1369,6 +1445,13 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                             } else {
                                 WrapVal::Unknown
                             }
+                        } else if bound == 1 {
+                            zero_proof_for_val(a).map_or(WrapVal::Unknown, |proof| {
+                                WrapVal::CmpZero {
+                                    proof,
+                                    zero_when_true: true,
+                                }
+                            })
                         } else {
                             WrapVal::Unknown
                         }
@@ -1385,6 +1468,13 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                             } else {
                                 WrapVal::Unknown
                             }
+                        } else if bound == 0 {
+                            zero_proof_for_val(b).map_or(WrapVal::Unknown, |proof| {
+                                WrapVal::CmpZero {
+                                    proof,
+                                    zero_when_true: false,
+                                }
+                            })
                         } else {
                             WrapVal::Unknown
                         }
@@ -1563,6 +1653,13 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                         } else {
                             WrapVal::Unknown
                         }
+                    } else if bound == 1 {
+                        zero_proof_for_val(state.regs[rs]).map_or(WrapVal::Unknown, |proof| {
+                            WrapVal::CmpZero {
+                                proof,
+                                zero_when_true: true,
+                            }
+                        })
                     } else {
                         WrapVal::Unknown
                     }
@@ -1696,6 +1793,92 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
         }
         _ => {}
     }
+}
+
+fn zero_proof_for_val(val: WrapVal) -> Option<ExhaustedProof> {
+    match val {
+        WrapVal::Arg(reg) => Some(ExhaustedProof::ZeroInput(LenKey {
+            reg,
+            start_if_end: None,
+        })),
+        WrapVal::EndMinusStart { start, end } => Some(ExhaustedProof::ZeroInput(LenKey {
+            reg: end,
+            start_if_end: Some(start),
+        })),
+        WrapVal::Rem {
+            reg,
+            step,
+            reduced: true,
+        } => Some(ExhaustedProof::RemZero(
+            LenKey {
+                reg,
+                start_if_end: None,
+            },
+            step,
+        )),
+        WrapVal::RemEndMinusStart {
+            start,
+            end,
+            step,
+            reduced: true,
+        } => Some(ExhaustedProof::RemZero(
+            LenKey {
+                reg: end,
+                start_if_end: Some(start),
+            },
+            step,
+        )),
+        _ => None,
+    }
+}
+
+fn extract_branch_exhausted_proofs(
+    branch_word: u32,
+    state: &WrapState,
+) -> (Option<ExhaustedProof>, Option<ExhaustedProof>) {
+    let op = branch_word >> 26;
+    let rs = ((branch_word >> 21) & 0x1f) as usize;
+    let rt = ((branch_word >> 16) & 0x1f) as usize;
+
+    let (tested, taken_means_zero) = match op {
+        // beq / beql against $zero: taken when reg == 0
+        0x04 | 0x14 if rt == 0 => (state.regs[rs], true),
+        0x04 | 0x14 if rs == 0 => (state.regs[rt], true),
+        // bne / bnel against $zero: fallthrough when reg == 0
+        0x05 | 0x15 if rt == 0 => (state.regs[rs], false),
+        0x05 | 0x15 if rs == 0 => (state.regs[rt], false),
+        // blez / blezl: taken when signed <= 0 (exact 0 for non-negative rem/len)
+        0x06 | 0x16 if rt == 0 => (state.regs[rs], true),
+        // bgtz / bgtzl: fallthrough when signed <= 0 (exact 0 for non-negative rem/len)
+        0x07 | 0x17 if rt == 0 => (state.regs[rs], false),
+        _ => return (None, None),
+    };
+
+    if let Some(proof) = zero_proof_for_val(tested) {
+        return if taken_means_zero {
+            (Some(proof), None)
+        } else {
+            (None, Some(proof))
+        };
+    }
+    if let WrapVal::CmpZero {
+        proof,
+        zero_when_true,
+    } = tested
+    {
+        // `taken_means_zero` means branch is taken when `tested == 0` (false).
+        let taken_proves_zero = if zero_when_true {
+            !taken_means_zero
+        } else {
+            taken_means_zero
+        };
+        return if taken_proves_zero {
+            (Some(proof), None)
+        } else {
+            (None, Some(proof))
+        };
+    }
+    (None, None)
 }
 
 fn extract_branch_rem_guards(
@@ -1874,6 +2057,7 @@ fn synthesize_min_clamp_chunks(
 
 struct PassResult {
     dma_call_state: WrapState,
+    return_states: BTreeMap<usize, WrapState>,
 }
 
 fn run_wrapper_pass(
@@ -1893,6 +2077,7 @@ fn run_wrapper_pass(
     incoming[0] = Some(WrapState::entry());
     let mut worklist = BTreeSet::from([0usize]);
     let mut dma_call_state: Option<WrapState> = None;
+    let mut return_states: BTreeMap<usize, WrapState> = BTreeMap::new();
     let mut steps = 0usize;
 
     while let Some(block_idx) = worklist.pop_first() {
@@ -1950,11 +2135,19 @@ fn run_wrapper_pass(
                 let branch_word = window[block.end - 2];
                 let delay_word = window[block.end - 1];
                 let guards = extract_branch_rem_guards(branch_word, block_idx, &state);
+                let (taken_exhausted, fall_exhausted) =
+                    extract_branch_exhausted_proofs(branch_word, &state);
                 let mut taken_state = state.clone();
                 let mut fall_state = state;
                 if let Some((taken_guard, fall_guard)) = guards {
                     taken_state.rem_guard = Some(taken_guard);
                     fall_state.rem_guard = Some(fall_guard);
+                }
+                if let Some(proof) = taken_exhausted {
+                    taken_state.exit_proof = Some(proof);
+                }
+                if let Some(proof) = fall_exhausted {
+                    fall_state.exit_proof = Some(proof);
                 }
                 exec_wrap_word(&mut taken_state, delay_word);
                 if !*likely {
@@ -2018,12 +2211,14 @@ fn run_wrapper_pass(
                     exec_wrap_word(&mut state, word);
                 }
                 exec_wrap_word(&mut state, window[block.end - 1]);
+                return_states.insert(block_idx, state);
             }
         }
     }
 
     Some(PassResult {
         dma_call_state: dma_call_state?,
+        return_states,
     })
 }
 
@@ -2214,12 +2409,26 @@ fn verify_wrapper_candidate(
         return None;
     }
 
+    let expected_len_key = LenKey {
+        reg: size_reg,
+        start_if_end: size_is_end.then_some(dev_reg),
+    };
+    let expected_return_blocks = cfg
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, WrapTerm::Return))
+        .count();
+    if expected_return_blocks == 0 || full_pass.return_states.len() != expected_return_blocks {
+        return None;
+    }
+
     let in_dma_loop = !cfg.dma_loop_blocks.is_empty();
     let chunked = if in_dma_loop {
         // Chunked loop: both cursors must advance by the EXACT SAME verified
-        // `min(rem, cap)` chunk step passed to `osPiStartDma`, and the loop's
+        // `min(rem, cap)` chunk step passed to `osPiStartDma`, the loop's
         // remainder feeding that clamp must be reduced on every backedge by
-        // that exact same step (proven purely via `rem_step` dataflow).
+        // that exact same step, and EVERY return path must prove the remainder
+        // reached zero (or zero input length, with at least one RemZero exit).
         let WrapVal::Cursor {
             base: d_base,
             step: dev_step,
@@ -2280,9 +2489,27 @@ fn verify_wrapper_candidate(
         if dev_step != dma_step || rem_step != dma_step {
             return None;
         }
+        let mut saw_rem_zero_exit = false;
+        for ret_state in full_pass.return_states.values() {
+            match ret_state.exit_proof {
+                Some(ExhaustedProof::RemZero(k, s))
+                | Some(ExhaustedProof::ZeroInputOrRemZero(k, s))
+                    if k == expected_len_key && s == dma_step =>
+                {
+                    saw_rem_zero_exit = true;
+                }
+                Some(ExhaustedProof::ZeroInput(k)) if k == expected_len_key => {}
+                _ => return None,
+            }
+        }
+        if !saw_rem_zero_exit {
+            return None;
+        }
         true
     } else {
-        // Straight-line 1-shot wrapper: no cursor advance and exact unmodified size.
+        // Straight-line 1-shot wrapper: no cursor advance, exact unmodified
+        // size, and EVERY return path must either complete `osPiStartDma` or
+        // prove zero input length.
         if f_dev != WrapVal::Arg(dev_reg) || f_dram != WrapVal::Arg(dram_reg) {
             return None;
         }
@@ -2295,6 +2522,22 @@ fn verify_wrapper_candidate(
             f_len == WrapVal::Arg(size_reg)
         };
         if !len_ok {
+            return None;
+        }
+        let mut saw_dma_done_exit = false;
+        for ret_state in full_pass.return_states.values() {
+            match ret_state.exit_proof {
+                Some(ExhaustedProof::DmaDone) => {
+                    saw_dma_done_exit = true;
+                }
+                Some(ExhaustedProof::ZeroInputOrDmaDone(k)) if k == expected_len_key => {
+                    saw_dma_done_exit = true;
+                }
+                Some(ExhaustedProof::ZeroInput(k)) if k == expected_len_key => {}
+                _ => return None,
+            }
+        }
+        if !saw_dma_done_exit {
             return None;
         }
         false
@@ -2483,6 +2726,7 @@ mod tests {
             JalDelaySlotUsesClobberedRa,
             AdvancesStaleOriginalDevArg,
             BackwardIntraIterationStaleDevJoin,
+            SkipsFinalChunkEarlyReturn,
         }
 
         let make_image = |variant: Variant| {
@@ -2533,7 +2777,8 @@ mod tests {
                 Variant::DevStepsByConditionallyClampedArg | Variant::DevStepsByInverseClampMax => {
                     i_type(0x05, 18, 19, 2) // bne $s2, $s3, w+13
                 }
-                Variant::BackwardIntraIterationStaleDevJoin => i_type(0x05, 18, 19, 16), // bne $s2, $s3, w+27
+                Variant::BackwardIntraIterationStaleDevJoin
+                | Variant::SkipsFinalChunkEarlyReturn => i_type(0x05, 18, 19, 16), // bne $s2, $s3, w+27
                 _ => NOP,
             };
             words[w + 11] = i_type(0x09, 0, 6, 0);
@@ -2543,10 +2788,15 @@ mod tests {
                 Variant::DevStepsByInverseClampMax => i_type(0x09, 0, 20, 0x4000), // $s4 = 0x4000 when rem <= 0x4000 -> max(rem, 0x4000)!
                 Variant::JalDelaySlotUsesClobberedRa => r_type(19, 0, 31, 0x21), // $ra = $s3 (overwritten by jal before delay slot!)
                 Variant::BackwardIntraIterationStaleDevJoin => r_type(20, 0, 7, 0x21), // $a3 = original dev ($s4) on final chunk
+                Variant::SkipsFinalChunkEarlyReturn => {
+                    let ret_va = wrapper_va + 24 * 4;
+                    (0x02 << 26) | ((ret_va >> 2) & 0x03ff_ffff) // j w+24 (skips final chunk!)
+                }
                 _ => NOP,
             };
             words[w + 13] = match variant {
-                Variant::BackwardIntraIterationStaleDevJoin => NOP,
+                Variant::BackwardIntraIterationStaleDevJoin
+                | Variant::SkipsFinalChunkEarlyReturn => NOP,
                 _ => r_type(16, 0, 7, 0x21),
             };
             words[w + 14] = i_type(0x2b, 29, 17, 0x10);
@@ -2597,9 +2847,17 @@ mod tests {
             words[w + 24] = i_type(0x23, 29, 31, 0x2c);
             words[w + 25] = JR_RA;
             words[w + 26] = i_type(0x09, 29, 29, 0x30);
-            if matches!(variant, Variant::BackwardIntraIterationStaleDevJoin) {
-                let target_va = wrapper_va + 13 * 4;
-                words[w + 27] = (0x02 << 26) | ((target_va >> 2) & 0x03ff_ffff); // j w+13
+            if matches!(
+                variant,
+                Variant::BackwardIntraIterationStaleDevJoin | Variant::SkipsFinalChunkEarlyReturn
+            ) {
+                let target_word = if matches!(variant, Variant::SkipsFinalChunkEarlyReturn) {
+                    14
+                } else {
+                    13
+                };
+                let target_va = wrapper_va + target_word * 4;
+                words[w + 27] = (0x02 << 26) | ((target_va >> 2) & 0x03ff_ffff); // j w+13 / w+14
                 words[w + 28] = r_type(16, 0, 7, 0x21); // (delay) $a3 = $s0 (current dev)
             }
             words
@@ -2775,6 +3033,15 @@ mod tests {
             )
             .is_empty(),
             "backward intra-iteration jump joining stale dev arg with cursor must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::SkipsFinalChunkEarlyReturn),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "chunked wrapper that returns early without exhausting remainder must be rejected"
         );
     }
 
