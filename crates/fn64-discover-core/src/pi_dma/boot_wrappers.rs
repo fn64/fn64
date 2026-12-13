@@ -947,15 +947,14 @@ fn advance_cursor(base: WrapVal, step: ChunkStep) -> WrapVal {
 
 fn step_from_addend(val: WrapVal) -> Option<ChunkStep> {
     match val {
-        // Only the clamped `Chunk` (never the un-clamped remaining length `Rem`)
-        // is a valid per-iteration chunk step addend.
+        // Only a clamped `Chunk` / `ChunkEndMinusStart` (never raw `Arg`,
+        // `EndMinusStart`, or un-clamped `Rem`) or matching fixed cap is a
+        // valid per-iteration chunk step addend.
         WrapVal::Chunk { reg, .. } => Some(ChunkStep::Reg { reg, is_end: false }),
-        WrapVal::EndMinusStart { end, .. } | WrapVal::ChunkEndMinusStart { end, .. } => {
-            Some(ChunkStep::Reg {
-                reg: end,
-                is_end: true,
-            })
-        }
+        WrapVal::ChunkEndMinusStart { end, .. } => Some(ChunkStep::Reg {
+            reg: end,
+            is_end: true,
+        }),
         WrapVal::Const(c) if is_chunk_cap(c) => Some(ChunkStep::Fixed(c)),
         _ => None,
     }
@@ -1022,51 +1021,6 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                             {
                                 advance_cursor(b, step_from_addend(other).unwrap())
                             }
-                            (
-                                WrapVal::Cursor {
-                                    base: p,
-                                    step,
-                                    stepped: false,
-                                },
-                                WrapVal::Arg(q),
-                            )
-                            | (
-                                WrapVal::Arg(q),
-                                WrapVal::Cursor {
-                                    base: p,
-                                    step,
-                                    stepped: false,
-                                },
-                            ) if p != q && step == ChunkStep::Reg { reg: q, is_end: false } => {
-                                WrapVal::Cursor {
-                                    base: p,
-                                    step,
-                                    stepped: true,
-                                }
-                            }
-                            (WrapVal::Arg(a_reg), WrapVal::Arg(b_reg)) if a_reg != b_reg => {
-                                if rd == rs {
-                                    WrapVal::Cursor {
-                                        base: a_reg,
-                                        step: ChunkStep::Reg {
-                                            reg: b_reg,
-                                            is_end: false,
-                                        },
-                                        stepped: true,
-                                    }
-                                } else if rd == rt {
-                                    WrapVal::Cursor {
-                                        base: b_reg,
-                                        step: ChunkStep::Reg {
-                                            reg: a_reg,
-                                            is_end: false,
-                                        },
-                                        stepped: true,
-                                    }
-                                } else {
-                                    WrapVal::Unknown
-                                }
-                            }
                             _ => WrapVal::Unknown,
                         }
                     } else if funct == 0x25 {
@@ -1090,28 +1044,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                         (WrapVal::Arg(end), WrapVal::Arg(start)) if end != start => {
                             WrapVal::EndMinusStart { start, end }
                         }
-                        (WrapVal::Arg(l), WrapVal::Arg(l2)) if l == l2 => {
-                            effects
-                                .reduced_steps
-                                .insert((l, ChunkStep::Reg { reg: l, is_end: false }));
-                            WrapVal::Rem {
-                                reg: l,
-                                cap: None,
-                                reduced: true,
-                            }
-                        }
-                        (
-                            WrapVal::Arg(l),
-                            WrapVal::Chunk { reg: l2, cap } | WrapVal::Rem { reg: l2, cap, .. },
-                        )
-                        | (
-                            WrapVal::Rem {
-                                reg: l,
-                                cap,
-                                reduced: false,
-                            },
-                            WrapVal::Arg(l2),
-                        ) if l == l2 => {
+                        (WrapVal::Arg(l), WrapVal::Chunk { reg: l2, cap }) if l == l2 => {
                             effects
                                 .reduced_steps
                                 .insert((l, ChunkStep::Reg { reg: l, is_end: false }));
@@ -1127,10 +1060,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                                 cap: c1,
                                 reduced: false,
                             },
-                            WrapVal::Chunk { reg: l2, cap: c2 }
-                            | WrapVal::Rem {
-                                reg: l2, cap: c2, ..
-                            },
+                            WrapVal::Chunk { reg: l2, cap: c2 },
                         ) if l == l2 => {
                             if let Some(cap) = merge_optional_cap(c1, c2) {
                                 effects
@@ -1174,49 +1104,10 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                         }
                         (
                             WrapVal::EndMinusStart { start, end },
-                            WrapVal::EndMinusStart {
-                                start: s2,
-                                end: e2,
-                            },
-                        ) if start == s2 && end == e2 => {
-                            effects.reduced_steps.insert((
-                                end,
-                                ChunkStep::Reg {
-                                    reg: end,
-                                    is_end: true,
-                                },
-                            ));
-                            WrapVal::RemEndMinusStart {
-                                start,
-                                end,
-                                cap: None,
-                                reduced: true,
-                            }
-                        }
-                        (
-                            WrapVal::EndMinusStart { start, end },
                             WrapVal::ChunkEndMinusStart {
                                 start: s2,
                                 end: e2,
                                 cap,
-                            }
-                            | WrapVal::RemEndMinusStart {
-                                start: s2,
-                                end: e2,
-                                cap,
-                                ..
-                            },
-                        )
-                        | (
-                            WrapVal::RemEndMinusStart {
-                                start,
-                                end,
-                                cap,
-                                reduced: false,
-                            },
-                            WrapVal::EndMinusStart {
-                                start: s2,
-                                end: e2,
                             },
                         ) if start == s2 && end == e2 => {
                             effects.reduced_steps.insert((
@@ -1244,12 +1135,6 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                                 start: s2,
                                 end: e2,
                                 cap: c2,
-                            }
-                            | WrapVal::RemEndMinusStart {
-                                start: s2,
-                                end: e2,
-                                cap: c2,
-                                ..
                             },
                         ) if start == s2 && end == e2 => {
                             if let Some(cap) = merge_optional_cap(c1, c2) {
@@ -1509,12 +1394,14 @@ fn run_wrapper_pass(
 ) -> Option<PassResult> {
     let mut incoming: Vec<Option<WrapState>> = vec![None; cfg.blocks.len()];
     incoming[0] = Some(WrapState::entry());
-    let mut worklist = VecDeque::from([0usize]);
+    // Pop in ascending block order (`BTreeSet`) so forward clamp branches join
+    // before the merge/DMA block executes (no premature visit with raw `Arg`).
+    let mut worklist = BTreeSet::from([0usize]);
     let mut dma_call_state: Option<WrapState> = None;
     let mut reduced_in_blocks: BTreeMap<usize, BTreeSet<(u8, ChunkStep)>> = BTreeMap::new();
     let mut steps = 0usize;
 
-    while let Some(block_idx) = worklist.pop_front() {
+    while let Some(block_idx) = worklist.pop_first() {
         steps += 1;
         if steps > MAX_FIXPOINT_STEPS {
             return None;
@@ -1637,7 +1524,7 @@ fn propagate_edge(
     outgoing: &WrapState,
     allow_backedges: bool,
     incoming: &mut [Option<WrapState>],
-    worklist: &mut VecDeque<usize>,
+    worklist: &mut BTreeSet<usize>,
 ) {
     if !allow_backedges && target_word_start <= source_word_start {
         return;
@@ -1661,7 +1548,7 @@ fn propagate_edge(
         }
     };
     if changed {
-        worklist.push_back(succ_idx);
+        worklist.insert(succ_idx);
     }
 }
 
@@ -2027,6 +1914,7 @@ mod tests {
             BothStepByFour,
             DevStepsTwicePerIteration,
             DevStepsByRemainder,
+            DevStepsByOriginalArg,
         }
 
         let make_image = |variant: Variant| {
@@ -2042,46 +1930,49 @@ mod tests {
             words[w + 2] = r_type(4, 0, 16, 0x21); // $s0 = dev
             words[w + 3] = r_type(5, 0, 17, 0x21); // $s1 = dram
             words[w + 4] = r_type(6, 0, 18, 0x21); // $s2 = rem
-            // Loop header at w + 5:
-            words[w + 5] = i_type(0x0b, 18, 2, 0x4001); // sltiu $v0, $s2, 0x4001
-            words[w + 6] = i_type(0x05, 2, 0, 2); // bne $v0, $zero, w+9
-            words[w + 7] = r_type(18, 0, 19, 0x21); // (delay) $s3 = rem
-            words[w + 8] = i_type(0x09, 0, 19, 0x4000); // $s3 = 0x4000
-            words[w + 9] = if matches!(variant, Variant::BranchToWrite) {
+            // Save original unclamped `$a2` in `$s4` (reg 20) for the negative test
+            words[w + 5] = r_type(6, 0, 20, 0x21); // $s4 = original unclamped len
+            // Loop header at w + 6:
+            words[w + 6] = i_type(0x0b, 18, 2, 0x4001); // sltiu $v0, $s2, 0x4001
+            words[w + 7] = i_type(0x05, 2, 0, 2); // bne $v0, $zero, w+10
+            words[w + 8] = r_type(18, 0, 19, 0x21); // (delay) $s3 = rem
+            words[w + 9] = i_type(0x09, 0, 19, 0x4000); // $s3 = 0x4000
+            words[w + 10] = if matches!(variant, Variant::BranchToWrite) {
                 i_type(0x05, 7, 0, 2)
             } else {
                 NOP
             };
-            words[w + 10] = i_type(0x09, 0, 6, 0);
-            words[w + 11] = if matches!(variant, Variant::BranchToWrite) {
+            words[w + 11] = i_type(0x09, 0, 6, 0);
+            words[w + 12] = if matches!(variant, Variant::BranchToWrite) {
                 i_type(0x09, 0, 6, 1)
             } else {
                 NOP
             };
-            words[w + 12] = r_type(16, 0, 7, 0x21);
-            words[w + 13] = i_type(0x2b, 29, 17, 0x10);
-            words[w + 14] = jal(pi_va);
-            words[w + 15] = i_type(0x2b, 29, 19, 0x14);
-            words[w + 16] = jal(recv_va);
-            words[w + 17] = NOP;
-            words[w + 18] = match variant {
+            words[w + 13] = r_type(16, 0, 7, 0x21);
+            words[w + 14] = i_type(0x2b, 29, 17, 0x10);
+            words[w + 15] = jal(pi_va);
+            words[w + 16] = i_type(0x2b, 29, 19, 0x14);
+            words[w + 17] = jal(recv_va);
+            words[w + 18] = NOP;
+            words[w + 19] = match variant {
                 Variant::DevStepsByFour | Variant::BothStepByFour => i_type(0x09, 16, 16, 4),
                 Variant::DevStepsByRemainder => r_type(16, 18, 16, 0x21),
+                Variant::DevStepsByOriginalArg => r_type(16, 20, 16, 0x21),
                 _ => r_type(16, 19, 16, 0x21),
             };
-            words[w + 19] = match variant {
+            words[w + 20] = match variant {
                 Variant::BothStepByFour => i_type(0x09, 17, 17, 4),
                 _ => r_type(17, 19, 17, 0x21),
             };
-            words[w + 20] = r_type(18, 19, 18, 0x23);
-            words[w + 21] = i_type(0x05, 18, 0, -17);
-            words[w + 22] = match variant {
+            words[w + 21] = r_type(18, 19, 18, 0x23);
+            words[w + 22] = i_type(0x05, 18, 0, -17);
+            words[w + 23] = match variant {
                 Variant::DevStepsTwicePerIteration => r_type(16, 19, 16, 0x21),
                 _ => NOP,
             };
-            words[w + 23] = i_type(0x23, 29, 31, 0x2c);
-            words[w + 24] = JR_RA;
-            words[w + 25] = i_type(0x09, 29, 29, 0x30);
+            words[w + 24] = i_type(0x23, 29, 31, 0x2c);
+            words[w + 25] = JR_RA;
+            words[w + 26] = i_type(0x09, 29, 29, 0x30);
             words
         };
 
@@ -2141,6 +2032,15 @@ mod tests {
             )
             .is_empty(),
             "chunked wrapper advancing dev by full remainder instead of chunk must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::DevStepsByOriginalArg),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "chunked wrapper advancing dev by unclamped original len arg must be rejected"
         );
     }
 
