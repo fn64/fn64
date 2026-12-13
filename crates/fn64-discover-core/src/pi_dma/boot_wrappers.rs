@@ -1255,6 +1255,19 @@ fn build_wrapper_cfg(
             && b.end == dma_call_word_idx + 2
     })?;
 
+    // Reject recursive or intra-wrapper `jal` calls targeting any instruction
+    // inside the wrapper's own reachable blocks (e.g. `jal epilogue` jumping
+    // directly to `lw $ra; jr $ra`, which would bypass the modeled post-call tail).
+    if blocks.iter().any(|b| {
+        matches!(b.term, WrapTerm::Call { target_va, .. } if blocks.iter().any(|r| {
+            let start_va = entry_va.wrapping_add((r.start as u32).wrapping_mul(4));
+            let end_va = entry_va.wrapping_add((r.end as u32).wrapping_mul(4));
+            target_va >= start_va && target_va < end_va
+        }))
+    }) {
+        return None;
+    }
+
     let dom = compute_dominators(&blocks, &by_start);
     let mut natural_backedges = BTreeSet::new();
     let mut dma_loop_backedges = BTreeSet::new();
@@ -2733,6 +2746,7 @@ mod tests {
             BackwardIntraIterationStaleDevJoin,
             SkipsFinalChunkEarlyReturn,
             JalDelaySlotRedirectsReturnAddress,
+            JalTargetsOwnEpilogue,
         }
 
         let make_image = |variant: Variant| {
@@ -2811,7 +2825,10 @@ mod tests {
                 Variant::JalDelaySlotUsesClobberedRa => i_type(0x2b, 29, 31, 0x14), // sw $ra, 0x14($sp) -> stores return PC, not chunk!
                 _ => i_type(0x2b, 29, 19, 0x14),
             };
-            words[w + 17] = jal(recv_va);
+            words[w + 17] = match variant {
+                Variant::JalTargetsOwnEpilogue => jal(wrapper_va + 24 * 4), // jal epilogue (skips loop tail!)
+                _ => jal(recv_va),
+            };
             words[w + 18] = match variant {
                 Variant::DeadZeroReductionWithFixedDecrement => r_type(18, 19, 0, 0x23), // subu $zero, $s2, $s3 (dead!)
                 Variant::JalDelaySlotRedirectsReturnAddress => i_type(0x09, 31, 31, 20), // addiu $ra, $ra, 20 (skips loop tail!)
@@ -3058,6 +3075,15 @@ mod tests {
             )
             .is_empty(),
             "call whose delay slot redirects $ra past the modeled return block must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::JalTargetsOwnEpilogue),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "call targeting the wrapper's own reachable epilogue must be rejected"
         );
     }
 
