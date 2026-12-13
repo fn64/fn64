@@ -6,12 +6,15 @@
 //! `run_discovery_auto`, so a ROM nobody has studied is admitted on exactly
 //! the terms a studied one is.
 //!
-//! The certification is: every proven physical bank is packed with
-//! digest-bound block geometry, emitted as Rust through the sparse emitter,
-//! compiled by a real `rustc`, and probed at arbitrary guest PCs — plus the
-//! execution-closure scoreboard, whose `unsupported` count is the release
-//! blocker `docs/DISCOVER-PLAN.md` names ("a full-game gate requires zero
-//! `unsupported` destinations").
+//! The certification is: every proven physical bank with admitted blocks is
+//! packed with digest-bound block geometry, emitted as Rust through the dense
+//! shard emitter, compiled by a real `rustc`, and probed at arbitrary guest PCs
+//! — plus the execution-closure scoreboard, whose `unsupported` count is the
+//! release blocker `docs/DISCOVER-PLAN.md` names ("a full-game gate requires
+//! zero `unsupported` destinations"). Non-`boot` overlay banks with zero proven
+//! or installed blocks are explicitly recorded in `unreached_overlay_banks` and
+//! skipped (matching `gate_closure`), while `boot` returning `NoProvenBlocks`
+//! remains strictly fatal.
 //!
 //! This is a CPU-recompilation milestone, not a booting game: RSP audio and
 //! RDP graphics are separate runtime subsystems, and the boot harness needs
@@ -30,7 +33,8 @@ use fn64_cpu_runtime_codegen::{
 };
 use fn64_discover::banks::{BankNamePattern, BOOT_BANK};
 use fn64_discover::block_pack::{
-    emit_validated_block_pack_v2, materialize_block_pack, BlockPackV1, MaterializedPackedBank,
+    emit_validated_block_pack_v2, materialize_block_pack, BlockPackError, BlockPackV1,
+    MaterializedPackedBank,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
     compose_catalog_bound_direct_transfer_fixed_point_v1, CatalogTransferFixedPointLimitsV1,
@@ -121,6 +125,8 @@ struct RecompileReportV1 {
     normalized_rom_sha256: String,
     internal_name: String,
     banks: usize,
+    emitted_banks: usize,
+    unreached_overlay_banks: Vec<String>,
     pack_blocks: usize,
     pack_words: usize,
     emitted_code_bytes: usize,
@@ -254,32 +260,11 @@ fn run_impl() -> Result<(), String> {
     let snapshots = composed.snapshots();
     let board = scoreboard(snapshots);
 
-    // Each snapshot packs its own bank; the whole-ROM pack is their union in
-    // stable bank order so the portable JSON is generation-independent.
-    let mut whole_pack = BlockPackV1 {
-        schema_version: fn64_discover::block_pack::BLOCK_PACK_SCHEMA_V2,
-        normalized_rom_sha256: rom.sha256.clone(),
-        banks: Vec::with_capacity(snapshots.len()),
-    };
-    for (index, snapshot) in snapshots.iter().enumerate() {
-        let pack = emit_validated_block_pack_v2(&composed, index, &rom).map_err(|error| {
-            format!(
-                "emitting block pack for {}: {error:?}",
-                snapshot.banks[0].input.bank
-            )
-        })?;
-        if pack.banks.len() != 1 {
-            return Err(format!(
-                "one-bank snapshot for {} emitted {} pack banks",
-                snapshot.banks[0].input.bank,
-                pack.banks.len()
-            ));
-        }
-        whole_pack.banks.extend(pack.banks);
-    }
-    whole_pack
-        .banks
-        .sort_by(|left, right| left.bank.cmp(&right.bank));
+    let CollectedWholeRomPack {
+        whole_pack,
+        emitted_bank_snapshot_indices,
+        unreached_overlay_banks,
+    } = collect_whole_rom_block_pack(&composed, &rom, &resident)?;
     let pack_json = serde_json::to_vec(&whole_pack)
         .map_err(|error| format!("serializing whole-ROM BlockPack: {error}"))?;
     let materialized = materialize_block_pack(&whole_pack, &rom)
@@ -296,8 +281,17 @@ fn run_impl() -> Result<(), String> {
     println!("rom_sha256={}", rom.sha256);
     println!("internal_name={}", rom.header.name);
     println!("resident_bank={resident}");
-    println!("composed_banks={}", physical.len());
-    for (snapshot, bank) in snapshots.iter().zip(materialized.iter()) {
+    println!(
+        "composed_banks={} emitted_banks={} unreached_overlay_banks=[{}]",
+        physical.len(),
+        materialized.len(),
+        unreached_overlay_banks.join(", "),
+    );
+    for (&snapshot_index, bank) in emitted_bank_snapshot_indices
+        .iter()
+        .zip(materialized.iter())
+    {
+        let snapshot = &snapshots[snapshot_index];
         let bank_board = scoreboard(std::slice::from_ref(snapshot));
         let words: usize = bank.blocks.iter().map(|block| block.words.len()).sum();
         print_scoreboard(
@@ -375,6 +369,8 @@ fn run_impl() -> Result<(), String> {
             normalized_rom_sha256: rom.sha256.clone(),
             internal_name: rom.header.name.clone(),
             banks: physical.len(),
+            emitted_banks: materialized.len(),
+            unreached_overlay_banks,
             pack_blocks: total_blocks,
             pack_words: total_words,
             emitted_code_bytes: total_words * 4,
@@ -402,6 +398,89 @@ fn run_impl() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+struct CollectedWholeRomPack {
+    whole_pack: BlockPackV1,
+    emitted_bank_snapshot_indices: Vec<usize>,
+    unreached_overlay_banks: Vec<String>,
+}
+
+/// Emit each composed one-bank snapshot into a single bank-name-sorted whole-ROM
+/// `BlockPackV1`, keeping `emitted_bank_snapshot_indices` aligned 1-to-1 with
+/// `whole_pack.banks`.
+///
+/// Mirrors `gate_closure::emit_block_program`: a non-`boot` overlay bank with
+/// zero proven or installed blocks (e.g., a data-only overlay or an overlay
+/// never reached by static closure) carries no executable code to emit, so it
+/// is explicitly recorded in `unreached_overlay_banks` and skipped rather than
+/// aborting the whole ROM. `BOOT_BANK` returning `NoProvenBlocks` — or any
+/// non-`NoProvenBlocks` error on any bank — remains strictly fatal.
+fn collect_whole_rom_block_pack(
+    composed: &ValidatedComposedSnapshotsV2,
+    rom: &fn64_discover::rom::NormalizedRom,
+    resident_bank: &str,
+) -> Result<CollectedWholeRomPack, String> {
+    let snapshots = composed.snapshots();
+    let mut emitted_pairs = Vec::with_capacity(snapshots.len());
+    let mut unreached_overlay_banks = Vec::new();
+
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        if snapshot.banks.len() != 1 {
+            return Err(format!(
+                "snapshot {index} contains {} banks; expected 1",
+                snapshot.banks.len()
+            ));
+        }
+        let expected_bank = &snapshot.banks[0].input.bank;
+        match emit_validated_block_pack_v2(composed, index, rom) {
+            Ok(pack) => {
+                if pack.banks.len() != 1 {
+                    return Err(format!(
+                        "one-bank snapshot for {expected_bank} emitted {} pack banks",
+                        pack.banks.len()
+                    ));
+                }
+                let bank = pack.banks.into_iter().next().unwrap();
+                if bank.bank != *expected_bank {
+                    return Err(format!(
+                        "one-bank snapshot for {expected_bank} emitted mismatched bank {}",
+                        bank.bank
+                    ));
+                }
+                emitted_pairs.push((bank, index));
+            }
+            Err(BlockPackError::NoProvenBlocks { bank })
+                if bank == *expected_bank && bank != BOOT_BANK && bank != resident_bank =>
+            {
+                unreached_overlay_banks.push(bank);
+            }
+            Err(error) => {
+                return Err(format!("emitting block pack for {expected_bank}: {error:?}"));
+            }
+        }
+    }
+
+    emitted_pairs.sort_by(|left, right| left.0.bank.cmp(&right.0.bank));
+    unreached_overlay_banks.sort();
+
+    let (banks, emitted_bank_snapshot_indices): (Vec<_>, Vec<_>) =
+        emitted_pairs.into_iter().unzip();
+    if !banks.iter().any(|bank| bank.bank == resident_bank) {
+        return Err(format!(
+            "whole-ROM block pack is missing required resident bank {resident_bank}"
+        ));
+    }
+
+    Ok(CollectedWholeRomPack {
+        whole_pack: BlockPackV1 {
+            schema_version: fn64_discover::block_pack::BLOCK_PACK_SCHEMA_V2,
+            normalized_rom_sha256: rom.sha256.clone(),
+            banks,
+        },
+        emitted_bank_snapshot_indices,
+        unreached_overlay_banks,
+    })
 }
 
 fn print_scoreboard(label: &str, board: &ClosureScoreboard) {
@@ -2378,6 +2457,166 @@ mod tests {
         assert!(
             recover_gate_overlay_recipes(&v64, &load_only_recovery, &[&bank_a, &bank_c]).is_err(),
             "unnormalized .v64 bytes must fail big-endian descriptor verification"
+        );
+    }
+
+    #[test]
+    fn collect_whole_rom_block_pack_skips_unreached_overlay_and_rejects_empty_boot() {
+        use fn64_discover::facts::{
+            function_entry_subject, BankAddr, CandidateDetector, Fact, FunctionEntryEvidence,
+            ProloguePattern, ProofState, RomAddressSpace,
+        };
+
+        let mut raw = vec![0u8; 0x5000];
+        // Valid big-endian `.z64` header with boot entry `0x8000_0400`.
+        raw[0..4].copy_from_slice(&0x8037_1240u32.to_be_bytes());
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        let write_fn = |buf: &mut [u8], rom_off: usize| {
+            // `addiu $v0, $zero, 1; jr $ra; nop`
+            buf[rom_off..rom_off + 4].copy_from_slice(&0x2402_0001u32.to_be_bytes());
+            buf[rom_off + 4..rom_off + 8].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+            buf[rom_off + 8..rom_off + 12].copy_from_slice(&0x0000_0000u32.to_be_bytes());
+        };
+        write_fn(&mut raw, 0x1000); // boot @ 0x8000_0400
+        write_fn(&mut raw, 0x3000); // overlay_z @ 0x8020_0000
+        let rom = fn64_discover::normalize(&raw).unwrap();
+
+        let make_facts = |proven_entries: &[(&str, u32)]| {
+            let mut facts = FactDb::new();
+            for (bank, rom_start, rom_end, va_start, va_end) in [
+                (BOOT_BANK, 0x1000u32, 0x2000u32, 0x8000_0400u32, 0x8000_1400u32),
+                ("overlay_a", 0x2000, 0x3000, 0x8010_0000, 0x8010_1000),
+                ("overlay_z", 0x3000, 0x4000, 0x8020_0000, 0x8020_1000),
+            ] {
+                let mapping = facts.insert(Fact::RomMapping {
+                    bank: bank.to_string(),
+                    rom_space: RomAddressSpace::Physical,
+                    rom_start,
+                    rom_end,
+                    va_start,
+                    va_end,
+                });
+                facts
+                    .conclude(
+                        format!("bank:{bank}"),
+                        ProofState::Proven,
+                        vec![mapping],
+                        "synthetic_test_mapping",
+                    )
+                    .unwrap();
+            }
+            for &(bank, entry) in proven_entries {
+                let target = BankAddr::new(bank, entry);
+                let claim = facts.insert(Fact::FunctionEntryClaim {
+                    target: target.clone(),
+                    detector: CandidateDetector::ProloguePattern,
+                    evidence: FunctionEntryEvidence::Prologue {
+                        stack_adjust: target.clone(),
+                        frame_size: 16,
+                        pattern: ProloguePattern::LeafWithMatchedRestore,
+                        corroborating_site: BankAddr::new(bank, entry + 4),
+                    },
+                    proposed_state: ProofState::Proven,
+                });
+                facts
+                    .conclude(
+                        function_entry_subject(&target),
+                        ProofState::Proven,
+                        vec![claim],
+                        "synthetic_test_entry",
+                    )
+                    .unwrap();
+            }
+            facts
+        };
+
+        let facts = make_facts(&[(BOOT_BANK, 0x8000_0400), ("overlay_z", 0x8020_0000)]);
+
+        // Deliberately pass snapshots out of alphabetical order so the test
+        // also proves `emitted_bank_snapshot_indices` stays aligned after sort.
+        let boot_roots = [0x8000_0400u32];
+        let empty_roots: [u32; 0] = [];
+        let overlay_z_roots = [0x8020_0000u32];
+        let inputs = vec![
+            MaterializedBankInput {
+                bank: "overlay_z",
+                va_start: 0x8020_0000,
+                bytes: &rom.bytes[0x3000..0x4000],
+                seed_roots: &overlay_z_roots,
+            },
+            MaterializedBankInput {
+                bank: "overlay_a",
+                va_start: 0x8010_0000,
+                bytes: &rom.bytes[0x2000..0x3000],
+                seed_roots: &empty_roots,
+            },
+            MaterializedBankInput {
+                bank: BOOT_BANK,
+                va_start: 0x8000_0400,
+                bytes: &rom.bytes[0x1000..0x2000],
+                seed_roots: &boot_roots,
+            },
+        ];
+        let composed = compose_materialized_banks_validated_v2_with_limits(
+            &rom,
+            &facts,
+            &inputs,
+            MultiBankCompositionLimits::default(),
+        )
+        .unwrap();
+        let collected = collect_whole_rom_block_pack(&composed, &rom, BOOT_BANK).unwrap();
+        let emitted_names: Vec<&str> = collected
+            .whole_pack
+            .banks
+            .iter()
+            .map(|bank| bank.bank.as_str())
+            .collect();
+        assert_eq!(emitted_names, vec![BOOT_BANK, "overlay_z"]);
+        assert_eq!(collected.unreached_overlay_banks, vec!["overlay_a"]);
+        assert_eq!(
+            collected.emitted_bank_snapshot_indices.len(),
+            collected.whole_pack.banks.len()
+        );
+        for (&snapshot_index, packed_bank) in collected
+            .emitted_bank_snapshot_indices
+            .iter()
+            .zip(collected.whole_pack.banks.iter())
+        {
+            assert_eq!(
+                composed.snapshots()[snapshot_index].banks[0].input.bank,
+                packed_bank.bank
+            );
+        }
+
+        // `BOOT_BANK` returning `NoProvenBlocks` must remain strictly fatal.
+        let empty_boot_facts = make_facts(&[("overlay_z", 0x8020_0000)]);
+        let empty_boot_inputs = vec![
+            MaterializedBankInput {
+                bank: BOOT_BANK,
+                va_start: 0x8000_0400,
+                bytes: &rom.bytes[0x1000..0x2000],
+                seed_roots: &empty_roots,
+            },
+            MaterializedBankInput {
+                bank: "overlay_z",
+                va_start: 0x8020_0000,
+                bytes: &rom.bytes[0x3000..0x4000],
+                seed_roots: &overlay_z_roots,
+            },
+        ];
+        let empty_boot_composed = compose_materialized_banks_validated_v2_with_limits(
+            &rom,
+            &empty_boot_facts,
+            &empty_boot_inputs,
+            MultiBankCompositionLimits::default(),
+        )
+        .unwrap();
+        let err = collect_whole_rom_block_pack(&empty_boot_composed, &rom, BOOT_BANK)
+            .err()
+            .expect("empty boot bank must fail loudly");
+        assert!(
+            err.contains("NoProvenBlocks"),
+            "unexpected error for empty boot bank: {err}"
         );
     }
 }

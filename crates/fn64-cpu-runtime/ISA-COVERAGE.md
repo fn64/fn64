@@ -134,19 +134,21 @@ and are eligible; compatibility AOT without one is not.
 | 00–07 | SLL C | R | SRL C | SRA C | SLLV C | R | SRLV C | SRAV C |
 | 08–0F | JR C | JALR C | R | R | SYSCALL P | BREAK P | R | SYNC C |
 | 10–17 | MFHI C | MTHI C | MFLO C | MTLO C | DSLLV C | R | DSRLV C | DSRAV C |
-| 18–1F | MULT C | MULTU C | DIV C | DIVU C | DMULT C | DMULTU C | DDIV P | DDIVU P |
+| 18–1F | MULT C | MULTU C | DIV C | DIVU C | DMULT C | DMULTU C | DDIV C | DDIVU C |
 | 20–27 | ADD P | ADDU C | SUB P | SUBU C | AND C | OR C | XOR C | NOR C |
 | 28–2F | R | R | SLT C | SLTU C | DADD P | DADDU C | DSUB P | DSUBU C |
 | 30–37 | TGE P | TGEU P | TLT P | TLTU P | TEQ P | R | TNE P | R |
 | 38–3F | DSLL C | R | DSRL C | DSRA C | DSLL32 C | R | DSRL32 C | DSRA32 C |
 
 The VR4300 appendix D.2 explicitly gives word-sized DIV/DIVU zero-divisor
-results; those are implemented and boundary-tested. It does not print
-doubleword DDIV/DDIVU zero-divisor constants. Those cases deliberately panic
-with the uncertainty instead of extrapolating a value. In the arbitrary-PC
-lane, conditional traps, SYSCALL, BREAK, and signed overflow build the
-architectural exception frame and enter the installed handler. The historical
-whole-function lane retains its named panic boundary.
+results; those are implemented and boundary-tested. Doubleword DDIV/DDIVU
+zero-divisor results follow ISC ares (`99a40a48677075c4b6b120ef69c656fe48fbed98`,
+`ares/n64/cpu/interpreter-ipu.cpp:269-302`): `DDIV` produces `LO = +1` for
+negative dividends, `LO = u64::MAX` for non-negative dividends, and
+`HI = dividend`; `DDIVU` produces `LO = u64::MAX` and `HI = dividend`. In the
+arbitrary-PC lane, conditional traps, SYSCALL, BREAK, and signed overflow build
+the architectural exception frame and enter the installed handler. The
+historical whole-function lane retains its named panic boundary.
 
 ## REGIMM rt, bits 20:16
 
