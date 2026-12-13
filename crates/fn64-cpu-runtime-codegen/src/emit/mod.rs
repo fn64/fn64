@@ -479,7 +479,7 @@ pub fn emit_bank_runner_with_host_calls(bank: &BankInput<'_>, host_calls: &[u32]
         .expect("bank virtual interval exceeds u32");
     emit_dense_bank_runner_inner(
         bank.name, bank.bank, bank.vram, image_end, bank.vram, image_end, bank.vram, bank.words,
-        None, host_calls, true, false,
+        None, false, host_calls, true, false,
     )
     .unwrap_or_else(|error| match error {
         DenseEmitError::MissingArchitecturalDelayWord { pc } => panic!(
@@ -507,7 +507,34 @@ pub fn emit_dense_bank_shard_runner_function_with_host_calls(
         shard.shard_vram_start,
         shard.words,
         shard.delay_lookahead,
+        false,
         host_calls,
+        false,
+        shard.verify_live_words,
+    )
+}
+
+/// Variant of [`emit_dense_bank_shard_runner_function`] that preserves whether
+/// the word immediately preceding `shard.shard_vram_start` within the same
+/// block had an architectural delay slot. That keeps arbitrary within-block
+/// shard splits invariant to whether a back-to-back control-in-delay-slot word
+/// lands at `index == 0` of a follow-on shard or inside an unsplit shard.
+pub fn emit_dense_bank_shard_runner_function_with_delay_predecessor(
+    shard: &DenseBankShardInput<'_>,
+    preceding_word_has_delay_slot: bool,
+) -> Result<String, DenseEmitError> {
+    emit_dense_bank_runner_inner(
+        shard.name,
+        shard.bank,
+        shard.image_vram_start,
+        shard.image_vram_end,
+        shard.artifact_vram_start,
+        shard.artifact_vram_end,
+        shard.shard_vram_start,
+        shard.words,
+        shard.delay_lookahead,
+        preceding_word_has_delay_slot,
+        &[],
         false,
         shard.verify_live_words,
     )
@@ -519,6 +546,7 @@ pub fn emit_dense_bank_shard_runner_function(
     emit_dense_bank_shard_runner_function_with_host_calls(shard, &[])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_dense_bank_runner_inner(
     name: &str,
     bank: BankId,
@@ -529,6 +557,7 @@ fn emit_dense_bank_runner_inner(
     base: u32,
     words: &[u32],
     delay_lookahead: Option<u32>,
+    preceding_word_has_delay_slot: bool,
     host_calls: &[u32],
     emit_registration: bool,
     verify_live_words: bool,
@@ -650,11 +679,26 @@ fn emit_dense_bank_runner_inner(
         let _ = writeln!(out, "            // {vram:#010X}: {instr:?}");
         emit_bank_cop1_guard(&mut out, instr, vram, vram, false, bank, false);
         if instr.has_delay_slot() {
-            let delay_word = words
-                .get(index + 1)
-                .copied()
-                .or(delay_lookahead)
-                .ok_or(DenseEmitError::MissingArchitecturalDelayWord { pc: vram })?;
+            let Some(delay_word) = words.get(index + 1).copied().or(delay_lookahead) else {
+                // When the preceding word (either inside this shard or at the
+                // tail of the immediately preceding shard of the same block)
+                // is itself a control transfer, this final word is its
+                // architectural delay slot rather than a severed transfer
+                // missing its own delay slot. Emit the same loud UNPREDICTABLE
+                // runtime trap as `emit_sparse_bank_runner`.
+                let in_predecessor_delay_slot = if index > 0 {
+                    instrs[index - 1].has_delay_slot()
+                } else {
+                    preceding_word_has_delay_slot
+                };
+                if in_predecessor_delay_slot {
+                    emit_bank_cop0_guard(&mut out, instr, vram, vram, false, bank, false);
+                    emit_data_control_word(&mut out, vram);
+                    let _ = writeln!(out, "        }}");
+                    continue;
+                }
+                return Err(DenseEmitError::MissingArchitecturalDelayWord { pc: vram });
+            };
             let delay = decode(delay_word);
             if verify_live_words && instr.is_branch_likely() {
                 let condition = branch_condition(&instr).expect("likely branch has condition");
@@ -1134,7 +1178,7 @@ fn emit_bank_control_transfer(
     let emit_delay = |out: &mut String| {
         if let Some(delay) = delay {
             let _ = writeln!(out, "            // delay: {delay_vram:#010X}: {delay:?}");
-            if delay.has_delay_slot() {
+            if delay.is_prohibited_in_delay_slot() {
                 emit_data_control_word(out, delay_vram);
             } else {
                 emit_bank_cop0_guard(out, delay, delay_vram, vram, true, bank, true);
@@ -1889,6 +1933,119 @@ mod escaping_branch_tests {
         assert!(
             !src.contains("pc = if"),
             "no conditional dispatch belongs in a straight return body:\n{src}"
+        );
+    }
+
+    #[test]
+    fn dense_shard_traps_control_in_delay_slot_at_end_but_rejects_severed_transfer() {
+        let jr_ra: u32 = 0x03E0_0008;
+        let nop: u32 = 0x0000_0000;
+
+        // A shard ending in a severed control transfer after a plain word with
+        // no lookahead must still fail loudly with MissingArchitecturalDelayWord.
+        let severed = [nop, jr_ra];
+        let err = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
+            name: "shard_severed",
+            bank: BankId::new(1),
+            image_vram_start: 0x8000_0400,
+            image_vram_end: 0x8000_0408,
+            artifact_vram_start: 0x8000_0400,
+            artifact_vram_end: 0x8000_0408,
+            shard_vram_start: 0x8000_0400,
+            words: &severed,
+            delay_lookahead: None,
+            verify_live_words: false,
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            DenseEmitError::MissingArchitecturalDelayWord { pc: 0x8000_0404 }
+        );
+
+        // When the final control transfer is the delay slot of the immediately
+        // preceding control transfer, both words emit loud UNPREDICTABLE traps
+        // (matching `emit_sparse_bank_runner`) instead of failing sharding.
+        let back_to_back = [jr_ra, jr_ra];
+        let src = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
+            name: "shard_delay_control",
+            bank: BankId::new(1),
+            image_vram_start: 0x8000_0400,
+            image_vram_end: 0x8000_0408,
+            artifact_vram_start: 0x8000_0400,
+            artifact_vram_end: 0x8000_0408,
+            shard_vram_start: 0x8000_0400,
+            words: &back_to_back,
+            delay_lookahead: None,
+            verify_live_words: false,
+        })
+        .unwrap();
+        assert!(
+            src.contains("control transfer at 0x80000404 has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot"),
+            "control-in-delay-slot word must emit loud UNPREDICTABLE trap:\n{src}"
+        );
+
+        // Splitting between the two `jr $ra` words places the second `jr $ra`
+        // at `index == 0` of a follow-on shard with `preceding_word_has_delay_slot = true`.
+        let split_tail = [jr_ra];
+        let split_src = emit_dense_bank_shard_runner_function_with_delay_predecessor(
+            &DenseBankShardInput {
+                name: "shard_split_delay_control",
+                bank: BankId::new(1),
+                image_vram_start: 0x8000_0400,
+                image_vram_end: 0x8000_0408,
+                artifact_vram_start: 0x8000_0400,
+                artifact_vram_end: 0x8000_0408,
+                shard_vram_start: 0x8000_0404,
+                words: &split_tail,
+                delay_lookahead: None,
+                verify_live_words: false,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(
+            split_src.contains("control transfer at 0x80000404 has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot"),
+            "split delay-slot control word must emit identical loud trap:\n{split_src}"
+        );
+        assert_eq!(
+            emit_dense_bank_shard_runner_function_with_delay_predecessor(
+                &DenseBankShardInput {
+                    name: "shard_split_severed",
+                    bank: BankId::new(1),
+                    image_vram_start: 0x8000_0400,
+                    image_vram_end: 0x8000_0408,
+                    artifact_vram_start: 0x8000_0400,
+                    artifact_vram_end: 0x8000_0408,
+                    shard_vram_start: 0x8000_0404,
+                    words: &split_tail,
+                    delay_lookahead: None,
+                    verify_live_words: false,
+                },
+                false,
+            ),
+            Err(DenseEmitError::MissingArchitecturalDelayWord { pc: 0x8000_0404 })
+        );
+
+        // `ERET` in a delay slot is also architecturally UNPREDICTABLE and must
+        // emit the loud delay-slot trap rather than executing as a straight op.
+        let eret: u32 = 0x4200_0018;
+        let eret_delay = [jr_ra, eret];
+        let eret_src = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
+            name: "shard_eret_delay",
+            bank: BankId::new(1),
+            image_vram_start: 0x8000_0400,
+            image_vram_end: 0x8000_0408,
+            artifact_vram_start: 0x8000_0400,
+            artifact_vram_end: 0x8000_0408,
+            shard_vram_start: 0x8000_0400,
+            words: &eret_delay,
+            delay_lookahead: None,
+            verify_live_words: false,
+        })
+        .unwrap();
+        assert!(
+            eret_src.contains("control transfer at 0x80000404 has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot"),
+            "ERET in a delay slot must emit the loud UNPREDICTABLE trap:\n{eret_src}"
         );
     }
 }

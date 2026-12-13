@@ -901,6 +901,84 @@
     }
 
     #[test]
+    fn descriptor_corroboration_rejects_control_transfer_in_delay_slot() {
+        let mapping = MappingHypothesis {
+            source_start: 0x1000,
+            source_end: 0x1080,
+            va_start: 0x8000_0400,
+            va_end: 0x8000_0480,
+        };
+        // `bgez $a0, +4` followed immediately by `jal 0x8000_0440` in its delay
+        // slot is architecturally UNPREDICTABLE on VR4300 and traps codegen.
+        let mut blob = vec![0u8; 0x80];
+        let words: [u32; 5] = [
+            0x2402_0001, // addiu $v0, $zero, 1
+            0x0481_0001, // bgez $a0, +4 (0x8000_040c)
+            0x0c00_0110, // jal 0x8000_0440 (UNPREDICTABLE in delay slot)
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ];
+        for (index, word) in words.iter().enumerate() {
+            blob[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        assert_eq!(
+            descriptor_mapping_corroborated(&blob, mapping),
+            Err(DescriptorCfgFailure::ControlTransferInDelaySlot {
+                control_pc: 0x8000_0404,
+                delay_pc: 0x8000_0408,
+                word: 0x0c00_0110,
+            })
+        );
+
+        // `eret` (`0x4200_0018`) has no delay slot itself, yet executing it
+        // inside another transfer's delay slot is also architecturally
+        // UNPREDICTABLE and must be rejected identically.
+        blob[8..12].copy_from_slice(&0x4200_0018u32.to_be_bytes());
+        assert_eq!(
+            descriptor_mapping_corroborated(&blob, mapping),
+            Err(DescriptorCfgFailure::ControlTransferInDelaySlot {
+                control_pc: 0x8000_0404,
+                delay_pc: 0x8000_0408,
+                word: 0x4200_0018,
+            })
+        );
+
+        // Replacing the delay slot with a plain instruction makes it valid code.
+        blob[8..12].copy_from_slice(&0x0000_0000u32.to_be_bytes());
+        assert_eq!(descriptor_mapping_corroborated(&blob, mapping), Ok(()));
+    }
+
+    #[test]
+    fn descriptor_corroboration_rejects_rejected_transfer_target() {
+        let mapping = MappingHypothesis {
+            source_start: 0x1000,
+            source_end: 0x1080,
+            va_start: 0x8000_0400,
+            va_end: 0x8000_0480,
+        };
+        // Direct jump to 0x8000_040c where two back-to-back control transfers
+        // sit so `cfg::build_cfg` records a `RejectedTransferTarget`.
+        let mut blob = vec![0u8; 0x80];
+        let words: [u32; 5] = [
+            0x0800_0103, // j 0x8000_040c
+            0x0000_0000, // nop
+            0x0000_0000, // nop
+            0x0800_0104, // j 0x8000_0410
+            0x0800_0105, // j 0x8000_0414 (control transfer in delay slot at target)
+        ];
+        for (index, word) in words.iter().enumerate() {
+            blob[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        assert_eq!(
+            descriptor_mapping_corroborated(&blob, mapping),
+            Err(DescriptorCfgFailure::RejectedTransferTarget {
+                source_pc: 0x8000_0400,
+                target: 0x8000_040c,
+            })
+        );
+    }
+
+    #[test]
     fn corroborated_one_record_gap_is_admitted_but_isolated_triple_is_not_enumerated() {
         let mut rom = RomBuilder::new(0x20_000);
         let files = [

@@ -348,12 +348,30 @@ fn emit_block_pack_from_snapshot(
         // own assessments and counters rather than erased here.
         let mut proven: Vec<&ReachableCodeBlock> = Vec::new();
         let mut installed: Vec<&InstalledCodeBlock> = Vec::new();
+        let mut dropped_unpredictable_delay = 0usize;
         for assessment in &bank_snapshot.block_proof.assessments {
             match assessment {
                 BlockAssessment::Proven { block } => proven.push(block),
-                BlockAssessment::Installed { block, .. } => installed.push(block),
+                BlockAssessment::Installed { block, .. } => {
+                    if installed_block_has_control_in_delay_slot(
+                        block,
+                        rom,
+                        &snapshot.facts,
+                        MaterializedImageLimitsV1::default(),
+                        &mut materialized_cache,
+                    )? {
+                        dropped_unpredictable_delay += 1;
+                    } else {
+                        installed.push(block);
+                    }
+                }
                 BlockAssessment::Candidate { .. } => {}
             }
+        }
+        if dropped_unpredictable_delay != 0 {
+            eprintln!(
+                "block_pack: {bank}: dropped {dropped_unpredictable_delay} installed block(s) with control transfer in delay slot"
+            );
         }
         let mut admitted: Vec<PackBlockView<'_>> = proven
             .iter()
@@ -1373,7 +1391,75 @@ fn backing_is_word_aligned(backing: &BankBackingSpanV1) -> bool {
     }
 }
 
+fn has_architectural_delay_slot(terminator: &BlockTerminator) -> bool {
+    matches!(
+        terminator,
+        BlockTerminator::Tail { .. }
+            | BlockTerminator::Call { .. }
+            | BlockTerminator::Return
+            | BlockTerminator::Indirect { .. }
+            | BlockTerminator::ResolvedIndirect { .. }
+            | BlockTerminator::UnconditionalBranch { .. }
+            | BlockTerminator::Branch { .. }
+            | BlockTerminator::BranchLikely { .. }
+    )
+}
+
+/// Detect an `Installed` block whose delay-slot control transfer places another
+/// control transfer in its architectural delay slot (VR4300 UNPREDICTABLE).
+///
+/// `Installed` blocks come from broad candidate scanning over overlay images
+/// that carry no text/data split, so embedded data or texture words can decode
+/// as consecutive branches/jumps (e.g., `bnel` followed by `beql`). `Proven`
+/// reachability blocks are never filtered here so any reachable anomaly still
+/// traps loudly.
+fn installed_block_has_control_in_delay_slot(
+    block: &InstalledCodeBlock,
+    rom: &NormalizedRom,
+    facts: &FactDb,
+    limits: MaterializedImageLimitsV1,
+    materialized_cache: &mut MaterializedBackingSpanCacheV1,
+) -> Result<bool, BlockPackError> {
+    if !has_architectural_delay_slot(&block.terminator) {
+        return Ok(false);
+    }
+    let Some(byte_len) = block.end_va.checked_sub(block.start_va) else {
+        return Ok(false);
+    };
+    if byte_len < 8 {
+        return Ok(false);
+    }
+    let Some(pair_start_va) = block.end_va.checked_sub(8) else {
+        return Ok(false);
+    };
+    let Some(pair_backing) = backing_tail_bytes(&block.backing, 8) else {
+        return Ok(false);
+    };
+    let pair_bytes = materialize_pack_backing_span(
+        rom,
+        Some(facts),
+        &block.bank,
+        pair_start_va,
+        block.end_va,
+        &pair_backing,
+        limits,
+        materialized_cache,
+    )?;
+    let pair: [u8; 8] = match pair_bytes.try_into() {
+        Ok(pair) => pair,
+        Err(_) => return Ok(false),
+    };
+    let control_word = u32::from_be_bytes(pair[0..4].try_into().unwrap());
+    let delay_word = u32::from_be_bytes(pair[4..8].try_into().unwrap());
+    Ok(fn64_cpu_runtime::decode(control_word).has_delay_slot()
+        && fn64_cpu_runtime::decode(delay_word).is_prohibited_in_delay_slot())
+}
+
 fn backing_last_word(backing: &BankBackingSpanV1) -> Option<BankBackingSpanV1> {
+    backing_tail_bytes(backing, 4)
+}
+
+fn backing_tail_bytes(backing: &BankBackingSpanV1, bytes: u32) -> Option<BankBackingSpanV1> {
     match backing {
         BankBackingSpanV1::RomAffine {
             rom_space,
@@ -1381,7 +1467,9 @@ fn backing_last_word(backing: &BankBackingSpanV1) -> Option<BankBackingSpanV1> {
             rom_end,
         } => Some(BankBackingSpanV1::RomAffine {
             rom_space: *rom_space,
-            rom_start: rom_end.checked_sub(4).filter(|start| start >= rom_start)?,
+            rom_start: rom_end
+                .checked_sub(bytes)
+                .filter(|start| start >= rom_start)?,
             rom_end: *rom_end,
         }),
         BankBackingSpanV1::Materialized {
@@ -1391,7 +1479,7 @@ fn backing_last_word(backing: &BankBackingSpanV1) -> Option<BankBackingSpanV1> {
         } => Some(BankBackingSpanV1::Materialized {
             receipt_sha256: receipt_sha256.clone(),
             output_start: output_end
-                .checked_sub(4)
+                .checked_sub(bytes)
                 .filter(|start| start >= output_start)?,
             output_end: *output_end,
         }),

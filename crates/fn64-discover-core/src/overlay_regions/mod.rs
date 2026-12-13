@@ -841,6 +841,8 @@ pub enum DescriptorCfgFailure {
     EmptyCfg,
     InvalidInstruction { pc: u32, word: u32 },
     MissingDelaySlot { control_pc: u32 },
+    ControlTransferInDelaySlot { control_pc: u32, delay_pc: u32, word: u32 },
+    RejectedTransferTarget { source_pc: u32, target: u32 },
     RanOffEnd { block_start: u32 },
     OutOfRangeTarget { block_start: u32, target: u32 },
     OutOfRangeFallthrough { block_start: u32, next: u32 },
@@ -929,7 +931,56 @@ fn descriptor_mapping_corroborated(
     if cfg.blocks.is_empty() {
         return Err(DescriptorCfgFailure::EmptyCfg);
     }
+    if let Some(entry) = cfg.unsupported_delay_entries.first() {
+        let word = entry
+            .entry_va
+            .checked_sub(hypothesis.va_start)
+            .and_then(|off| region_bytes.get(off as usize..off as usize + 4))
+            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+            .unwrap_or(0);
+        return Err(DescriptorCfgFailure::ControlTransferInDelaySlot {
+            control_pc: entry.control_pc,
+            delay_pc: entry.entry_va,
+            word,
+        });
+    }
+    if let Some(rejection) = cfg.rejected_transfer_targets.first() {
+        return Err(DescriptorCfgFailure::RejectedTransferTarget {
+            source_pc: rejection.source_pc,
+            target: rejection.target,
+        });
+    }
     for block in &cfg.blocks {
+        let has_delay_slot = matches!(
+            block.terminator,
+            BlockTerminator::Tail { .. }
+                | BlockTerminator::Call { .. }
+                | BlockTerminator::Return
+                | BlockTerminator::Indirect { .. }
+                | BlockTerminator::ResolvedIndirect { .. }
+                | BlockTerminator::UnconditionalBranch { .. }
+                | BlockTerminator::Branch { .. }
+                | BlockTerminator::BranchLikely { .. }
+        );
+        if has_delay_slot {
+            if let (Some(control_pc), Some(delay_pc)) =
+                (block.end_va.checked_sub(8), block.end_va.checked_sub(4))
+            {
+                if let Some(word) = delay_pc
+                    .checked_sub(hypothesis.va_start)
+                    .and_then(|off| region_bytes.get(off as usize..off as usize + 4))
+                    .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+                {
+                    if fn64_cpu_runtime::decode(word).is_prohibited_in_delay_slot() {
+                        return Err(DescriptorCfgFailure::ControlTransferInDelaySlot {
+                            control_pc,
+                            delay_pc,
+                            word,
+                        });
+                    }
+                }
+            }
+        }
         let failure = match &block.terminator {
             BlockTerminator::InvalidInstruction { pc, word } => {
                 Some(DescriptorCfgFailure::InvalidInstruction {

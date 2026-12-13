@@ -1353,6 +1353,14 @@ impl Instruction {
         )
     }
 
+    /// Whether placing this instruction in a branch or jump delay slot is
+    /// architecturally UNPREDICTABLE on VR4300: any branch/jump with a delay
+    /// slot, plus `ERET` (a control transfer that has no delay slot of its
+    /// own).
+    pub fn is_prohibited_in_delay_slot(&self) -> bool {
+        self.has_delay_slot() || matches!(self, Instruction::Eret)
+    }
+
     /// Whether this is a *branch-likely* op (nullifies its delay slot when the
     /// branch is NOT taken). Needed because the emitter places the delay-slot
     /// instruction inside the taken-branch block for these.

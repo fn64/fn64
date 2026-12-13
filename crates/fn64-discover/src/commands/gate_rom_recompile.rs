@@ -25,7 +25,9 @@
 mod cargo_artifacts;
 
 use fn64_cpu_runtime::execution::BankId;
-use fn64_cpu_runtime_codegen::{emit_dense_bank_shard_runner_function, DenseBankShardInput};
+use fn64_cpu_runtime_codegen::{
+    emit_dense_bank_shard_runner_function_with_delay_predecessor, DenseBankShardInput,
+};
 use fn64_discover::banks::{BankNamePattern, BOOT_BANK};
 use fn64_discover::block_pack::{
     emit_validated_block_pack_v2, materialize_block_pack, BlockPackV1, MaterializedPackedBank,
@@ -41,13 +43,14 @@ use fn64_discover::dense_aot_pack::{build_dense_aot_pack_v1, DenseAotGenerationI
 use fn64_discover::facts::{FunctionEntryEvidence, ProofState};
 use fn64_discover::generation_topology::build_generation_topology_v1;
 use fn64_discover::overlay_load_mapping::{
-    admitted_overlay_load_mappings_v1, per_slot_invalidation_ranges, OverlayLoadMappingV1,
+    admitted_overlay_load_mappings_v1, arena_invalidation_ranges, per_slot_invalidation_ranges,
+    proven_overlay_load_mappings_v1, OverlayLoadMappingV1,
 };
 use fn64_discover::overlay_recipe::{
     admitted_overlay_load_recipes_v1, OverlayLoadRecipeV1, OverlayRecipeError,
     OVERLAY_RECIPE_SCHEMA_V1,
 };
-use fn64_discover::overlay_regions::SearchConfig;
+use fn64_discover::overlay_regions::{OverlayRecovery, SearchConfig};
 use fn64_discover::runtime_generation_catalog::build_backed_dense_generation_catalog_v1;
 use fn64_discover::snapshot::{
     compose_materialized_banks_validated_v2_with_limits, MaterializedBankInput,
@@ -224,9 +227,16 @@ fn run_impl() -> Result<(), String> {
     // hand-configured, single-game predecessor) already relies on for the
     // identical AKI-family overlay shape; the only thing that gate hardcodes
     // and this one must not is the recipe geometry and bank count.
-    let composed = if discovery.selected == DiscoveryStrategy::RecoveredOverlays {
-        compose_catalog_bound_overlay_snapshots(&rom_bytes, &rom, &facts, &physical, &inputs)?
-    } else {
+    // When `RecoveredOverlays` won discovery without proving any overlay banks
+    // (every candidate overlay record remained `Open` or `Conflict`), there is
+    // only the resident `boot` bank to compose; `build_generation_topology_v1`
+    // requires at least one overlay generation, so single-bank boot-only ROMs
+    // stay on the validated single-pass composer.
+    let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
+    let composed =
+        if discovery.selected == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks {
+            compose_catalog_bound_overlay_snapshots(&rom, &facts, &physical, &inputs)?
+        } else {
         // Generic composition, not the catalog-bound generation fixed point:
         // the latter requires at least one overlay generation, which a
         // single-bank (or boot-bank-only) ROM does not have. This is the same
@@ -429,7 +439,6 @@ fn print_scoreboard(label: &str, board: &ClosureScoreboard) {
 /// reached exclusively when `discovery.selected == RecoveredOverlays`, which
 /// `run_discovery_auto` only ever concludes from the `aki_family()` attempt.
 fn compose_catalog_bound_overlay_snapshots(
-    rom_bytes: &[u8],
     rom: &fn64_discover::NormalizedRom,
     facts: &FactDb,
     physical: &[PhysicalBank],
@@ -443,36 +452,20 @@ fn compose_catalog_bound_overlay_snapshots(
         table_name: "recovered_overlay_descriptors".to_string(),
         bank_name: BankNamePattern::new("recovered_overlay_", 0, ""),
     };
-    let (_, _, recovery) = run_discovery_with_recovered_overlay_regions(rom_bytes, &overlay_input)
+    // Always feed normalized big-endian `.z64` bytes (`&rom.bytes`) to both
+    // recovery and every descriptor reader so `.v64`/`.n64` inputs behave
+    // identically to `.z64`.
+    let (_, _, recovery) = run_discovery_with_recovered_overlay_regions(&rom.bytes, &overlay_input)
         .map_err(|error| format!("re-deriving overlay recovery: {error:?}"))?;
-    // Recipes are the proven product and always preferred. When a ROM's
-    // descriptors carry no section extents at all, fall back to load-only
-    // mappings rather than refusing the ROM outright -- see
-    // `synthesize_flat_text_recipes` for what that costs and why it is sound.
-    let recipes = match admitted_overlay_load_recipes_v1(rom_bytes, &recovery) {
-        Ok(recipes) => recipes,
-        Err(error @ OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2.. }) => {
-            return Err(format!(
-                "recovering complete overlay load recipes: {error:?}"
-            ));
-        }
-        Err(recipe_error) => {
-            let mappings = admitted_overlay_load_mappings_v1(rom_bytes, &recovery).map_err(
-                |mapping_error| {
-                    format!(
-                        "recovering complete overlay load recipes: {recipe_error:?}; \
-                         load-only fallback also failed: {mapping_error:?}"
-                    )
-                },
-            )?;
-            synthesize_flat_text_recipes(&mappings).ok_or_else(|| {
-                format!(
-                    "recovering complete overlay load recipes: {recipe_error:?}; \
-                     load-only fallback proved no shared destination slot"
-                )
-            })?
-        }
-    };
+    let overlay_banks: Vec<&PhysicalBank> = physical
+        .iter()
+        .filter(|bank| bank.bank != BOOT_BANK)
+        .collect();
+    let composed_intervals: BTreeSet<(u32, u32)> = overlay_banks
+        .iter()
+        .map(|bank| (bank.rom_start, bank.rom_end))
+        .collect();
+    let recipes = recover_gate_overlay_recipes(&rom.bytes, &recovery, &overlay_banks)?;
 
     let resident = physical
         .iter()
@@ -508,10 +501,7 @@ fn compose_catalog_bound_overlay_snapshots(
     // matching by the ROM interval both sides actually share is exact
     // regardless, and a bank with no matching recipe fails loudly instead of
     // silently pairing with the wrong overlay's text/data/bss split.
-    let overlay_banks: Vec<&PhysicalBank> = physical
-        .iter()
-        .filter(|bank| bank.bank != BOOT_BANK)
-        .collect();
+    //
     // A descriptor record can be admitted by the overlay search and still not
     // become a proven bank: `scan_recovered_overlay_regions` leaves a record
     // Open when delta_vote never resolved it, and an Open bank is not
@@ -522,10 +512,6 @@ fn compose_catalog_bound_overlay_snapshots(
     // that matters -- every remaining recipe still has to pair with a bank by
     // exact ROM interval below, so a recipe cannot silently stand in for a
     // different overlay. The reverse (a bank with no recipe) stays fatal.
-    let composed_intervals: BTreeSet<(u32, u32)> = overlay_banks
-        .iter()
-        .map(|bank| (bank.rom_start, bank.rom_end))
-        .collect();
     let recipes: Vec<OverlayLoadRecipeV1> = recipes
         .into_iter()
         .filter(|recipe| composed_intervals.contains(&(recipe.rom_start, recipe.rom_end)))
@@ -589,6 +575,76 @@ fn compose_catalog_bound_overlay_snapshots(
     Ok(catalog_fixed_point.into_validated())
 }
 
+/// Recover overlay load recipes from normalized big-endian ROM bytes for
+/// `compose_catalog_bound_overlay_snapshots`.
+///
+/// Recipes with complete section/BSS extents are always preferred. When
+/// `admitted_overlay_load_recipes_v1` fails with
+/// `NoUniqueAdmittedTable { admitted: 2.. }`, at least one admitted table
+/// parsed as complete nine-word section recipes and reconciliation rejected
+/// contradictory or overlapping BSS/section extents; that error is fatal so
+/// declared mutable data and BSS bounds are never silently discarded into flat
+/// text. Only when no admitted table carries valid section recipes does this
+/// fall back to load-only mappings (table-wide first, then proven-bank
+/// connected arenas).
+fn recover_gate_overlay_recipes(
+    normalized_rom_bytes: &[u8],
+    recovery: &OverlayRecovery,
+    overlay_banks: &[&PhysicalBank],
+) -> Result<Vec<OverlayLoadRecipeV1>, String> {
+    let composed_intervals: BTreeSet<(u32, u32)> = overlay_banks
+        .iter()
+        .map(|bank| (bank.rom_start, bank.rom_end))
+        .collect();
+    let proven_overlay_specs: Vec<(u32, u32, u32)> = overlay_banks
+        .iter()
+        .map(|bank| (bank.rom_start, bank.rom_end, bank.va_start))
+        .collect();
+
+    match admitted_overlay_load_recipes_v1(normalized_rom_bytes, recovery) {
+        Ok(recipes) => Ok(recipes),
+        Err(error @ OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2.. }) => Err(format!(
+            "recovering complete overlay load recipes: {error:?}"
+        )),
+        Err(recipe_error) => {
+            let strict_fallback = admitted_overlay_load_mappings_v1(normalized_rom_bytes, recovery)
+                .ok()
+                .and_then(|mappings| {
+                    let composed: Vec<OverlayLoadMappingV1> = mappings
+                        .into_iter()
+                        .filter(|mapping| {
+                            composed_intervals.contains(&(mapping.rom_start, mapping.rom_end))
+                        })
+                        .collect();
+                    (composed.len() == overlay_banks.len())
+                        .then(|| synthesize_flat_text_recipes(&composed))
+                        .flatten()
+                });
+            if let Some(recipes) = strict_fallback {
+                Ok(recipes)
+            } else {
+                let mappings = proven_overlay_load_mappings_v1(
+                    normalized_rom_bytes,
+                    recovery,
+                    &proven_overlay_specs,
+                )
+                .map_err(|mapping_error| {
+                    format!(
+                        "recovering complete overlay load recipes: {recipe_error:?}; \
+                         load-only fallback also failed: {mapping_error:?}"
+                    )
+                })?;
+                synthesize_flat_text_recipes_for_arenas(&mappings).ok_or_else(|| {
+                    format!(
+                        "recovering complete overlay load recipes: {recipe_error:?}; \
+                         load-only fallback proved no valid invalidation arena"
+                    )
+                })
+            }
+        }
+    }
+}
+
 /// Turn load-only mappings into recipes the composition path can consume,
 /// treating each overlay as flat text with no data/bss split.
 ///
@@ -648,6 +704,45 @@ fn synthesize_flat_text_recipes(
                 // This synthesized recipe has no section split -- text spans
                 // the whole image (text_end == image.end above) -- so the text
                 // digest is the loaded digest by construction.
+                text_sha256: mapping.loaded_sha256.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Variant of [`synthesize_flat_text_recipes`] for proven overlays whose
+/// load ranges form overlapping hierarchical arenas (e.g., a base mode overlay
+/// whose tail hosts smaller sub-overlays, or a larger sibling spanning both).
+///
+/// Each overlay receives the exclusive end of its connected arena as
+/// `bss_end`, so activating it conservatively invalidates every byte from its
+/// `load_start` to the end of the arena without affecting disjoint arenas.
+fn synthesize_flat_text_recipes_for_arenas(
+    mappings: &[OverlayLoadMappingV1],
+) -> Option<Vec<OverlayLoadRecipeV1>> {
+    let arenas = arena_invalidation_ranges(mappings)?;
+    mappings
+        .iter()
+        .map(|mapping| {
+            let image = mapping.loaded_range()?;
+            let reach_end = mapping.proven_reach_end()?;
+            let invalidation_end = arenas
+                .iter()
+                .find(|arena| arena.start <= image.start && reach_end <= arena.end)?
+                .end;
+            Some(OverlayLoadRecipeV1 {
+                schema: OVERLAY_RECIPE_SCHEMA_V1.to_string(),
+                descriptor_rom_offset: mapping.descriptor_rom_offset,
+                rom_start: mapping.rom_start,
+                rom_end: mapping.rom_end,
+                load_start: image.start,
+                text_start: image.start,
+                text_end: image.end,
+                data_start: image.end,
+                data_end: image.end,
+                bss_start: image.end,
+                bss_end: invalidation_end,
+                loaded_sha256: mapping.loaded_sha256.clone(),
                 text_sha256: mapping.loaded_sha256.clone(),
             })
         })
@@ -839,17 +934,12 @@ fn plan_bank_shards_with_bound(
     // normally folds that word into the block, but only when no other block
     // already owns it; where one does, the severed pair survives into here
     // and the emitter refuses with MissingArchitecturalDelayWord. Indexing
-    // adjacency lets the last shard of such a block borrow the successor's
-    // first word as its lookahead, which is exactly what that field is for.
+    // each block's first word by its `start_va` lets the last shard of an
+    // adjacent predecessor borrow the successor's first word as its lookahead.
     let next_block_first_word: BTreeMap<u32, u32> = bank
         .blocks
         .iter()
-        .filter_map(|block| {
-            let end_va = block
-                .start_va
-                .checked_add(u32::try_from(block.words.len()).ok()?.checked_mul(4)?)?;
-            Some((end_va, *block.words.first()?))
-        })
+        .filter_map(|block| Some((block.start_va, *block.words.first()?)))
         .collect();
 
     let mut shards = Vec::new();
@@ -872,20 +962,27 @@ fn plan_bank_shards_with_bound(
                     shard_start.checked_add(u32::try_from(shard_len).ok()?.checked_mul(4)?)?;
                 next_block_first_word.get(&shard_end).copied()
             });
+            let preceding_word_has_delay_slot = offset
+                .checked_sub(1)
+                .and_then(|prev| block.words.get(prev).copied())
+                .is_some_and(|word| fn64_cpu_runtime::decode(word).has_delay_slot());
             let shard_index = shards.len();
             let name = format!("run_rom_bank_{bank_index}_shard_{shard_index}");
-            let source = emit_dense_bank_shard_runner_function(&DenseBankShardInput {
-                name: &name,
-                bank: bank_id,
-                image_vram_start: artifact_start,
-                image_vram_end: artifact_end,
-                artifact_vram_start: artifact_start,
-                artifact_vram_end: artifact_end,
-                shard_vram_start: shard_start,
-                words: shard_words,
-                delay_lookahead,
-                verify_live_words: false,
-            })
+            let source = emit_dense_bank_shard_runner_function_with_delay_predecessor(
+                &DenseBankShardInput {
+                    name: &name,
+                    bank: bank_id,
+                    image_vram_start: artifact_start,
+                    image_vram_end: artifact_end,
+                    artifact_vram_start: artifact_start,
+                    artifact_vram_end: artifact_end,
+                    shard_vram_start: shard_start,
+                    words: shard_words,
+                    delay_lookahead,
+                    verify_live_words: false,
+                },
+                preceding_word_has_delay_slot,
+            )
             .map_err(|error| {
                 format!(
                     "bank {} shard {shard_index} at {shard_start:#010X}: {error:?}",
@@ -2018,5 +2115,269 @@ mod tests {
         );
         assert!(driver.contains("let mut remaining = 4096u32;"));
         assert!(driver.contains("BlockExit::Checkpoint(next)"));
+    }
+
+    #[test]
+    fn plan_bank_shards_borrows_adjacent_successor_first_word_not_own_first_word() {
+        // Block A starts with a control transfer (`j 0x8000_0400`) and ends
+        // with a severed control transfer (`jr $ra`) whose architectural delay
+        // slot is the first word of adjacent Block B (`addiu $v0, $zero, 7`).
+        // Keying `next_block_first_word` by `end_va` instead of `start_va`
+        // previously borrowed Block A's OWN first word (`j`) as the delay slot!
+        let j_self: u32 = 0x0800_0100; // j 0x8000_0400
+        let nop: u32 = 0x0000_0000;
+        let jr_ra: u32 = 0x03e0_0008;
+        let addiu_v0_7: u32 = 0x2402_0007;
+        let adjacent_bank = MaterializedPackedBank {
+            bank: "boot".to_string(),
+            bank_id: 0x42,
+            blocks: vec![
+                MaterializedPackedBlock {
+                    start_va: 0x8000_0400,
+                    words: vec![j_self, nop, jr_ra],
+                },
+                MaterializedPackedBlock {
+                    start_va: 0x8000_040c,
+                    words: vec![addiu_v0_7, jr_ra, nop],
+                },
+            ],
+        };
+        let shards = plan_bank_shards_with_bound(&adjacent_bank, 0, MAX_SHARD_WORDS).unwrap();
+        assert_eq!(shards.len(), 2);
+        assert!(
+            shards[0].source.contains("delay: 0x8000040C: Addiu"),
+            "severed block-end transfer must borrow the adjacent successor's first word:\n{}",
+            shards[0].source
+        );
+        assert!(
+            !shards[0].source.contains("has no admitted delay slot"),
+            "must not emit UNPREDICTABLE delay-slot panic by borrowing own first word"
+        );
+
+        // Moving Block B past a 4-byte gap leaves Block A's trailing `jr $ra`
+        // without an adjacent successor, which must fail loudly.
+        let mut gapped_bank = adjacent_bank;
+        gapped_bank.blocks[1].start_va = 0x8000_0410;
+        let err = plan_bank_shards_with_bound(&gapped_bank, 0, MAX_SHARD_WORDS)
+            .err()
+            .expect("gapped severed transfer must be rejected");
+        assert!(
+            err.contains("MissingArchitecturalDelayWord"),
+            "unexpected error for gapped severed transfer: {err}"
+        );
+    }
+
+    #[test]
+    fn synthesize_flat_text_recipes_for_arenas_assigns_connected_arena_end() {
+        let mk = |rom_start: u32, len: u32, load_start: u32| OverlayLoadMappingV1 {
+            schema: fn64_discover::overlay_load_mapping::OVERLAY_LOAD_MAPPING_SCHEMA_V1.to_string(),
+            descriptor_rom_offset: 0x100,
+            rom_start,
+            rom_end: rom_start + len,
+            load_start: Some(load_start),
+            allocation_end: None,
+            loaded_sha256: "a".repeat(64),
+        };
+        let mappings = vec![
+            mk(0x2000, 0x14000, 0x8010_0000), // ..0x8011_4000
+            mk(0x16000, 0x24000, 0x8010_0000), // ..0x8012_4000 (overlaps sub-slot)
+            mk(0x3a000, 0x6000, 0x8011_8000), // ..0x8011_e000 (nested inside arena 1)
+            mk(0x40000, 0x4000, 0x8020_0000), // ..0x8020_4000 (disjoint arena 2)
+        ];
+        let recipes = synthesize_flat_text_recipes_for_arenas(&mappings).unwrap();
+        assert_eq!(recipes.len(), 4);
+        assert_eq!(recipes[0].bss_end, 0x8012_4000);
+        assert_eq!(recipes[1].bss_end, 0x8012_4000);
+        assert_eq!(recipes[2].bss_end, 0x8012_4000);
+        assert_eq!(recipes[3].bss_end, 0x8020_4000);
+    }
+
+    #[test]
+    fn plan_bank_shards_split_across_trailing_control_pair_matches_unsplit() {
+        let nop: u32 = 0x0000_0000;
+        let jr_ra: u32 = 0x03e0_0008;
+        let mut words = vec![nop; MAX_SHARD_WORDS - 1];
+        words.push(jr_ra);
+        words.push(jr_ra);
+        let test_bank = MaterializedPackedBank {
+            bank: "boot".to_string(),
+            bank_id: 0x77,
+            blocks: vec![MaterializedPackedBlock {
+                start_va: 0x8000_0400,
+                words,
+            }],
+        };
+
+        // Unsplit (single shard) and split (2,048 + 1 words cutting right
+        // between the two `jr $ra` words) must both succeed and emit the same
+        // loud UNPREDICTABLE delay-slot trap on the trailing word.
+        let unsplit =
+            plan_bank_shards_with_bound(&test_bank, 0, MAX_SHARD_WORDS + 8).unwrap();
+        assert_eq!(unsplit.len(), 1);
+        let split = plan_bank_shards_with_bound(&test_bank, 0, MAX_SHARD_WORDS).unwrap();
+        assert_eq!(split.len(), 2);
+        let expected_trap = format!(
+            "control transfer at {:#010X} has no admitted delay slot or is architecturally UNPREDICTABLE in a delay slot",
+            0x8000_0400u32 + (MAX_SHARD_WORDS as u32) * 4
+        );
+        assert!(unsplit[0].source.contains(&expected_trap));
+        assert!(split[1].source.contains(&expected_trap));
+    }
+
+    #[test]
+    fn recover_gate_overlay_recipes_refuses_overlapping_bss_section_conflict_and_normalizes_v64() {
+        use fn64_discover::overlay_regions::{
+            CandidateRecord, CandidateTable, DestinationFieldSemantics, SourceEndSemantics,
+            TableAdmission,
+        };
+
+        let put = |buf: &mut [u8], off: usize, val: u32| {
+            buf[off..off + 4].copy_from_slice(&val.to_be_bytes());
+        };
+        let make_admission = |table: CandidateTable| TableAdmission {
+            mapped_regions: table.records.len() as u32,
+            region_deltas: table
+                .records
+                .iter()
+                .map(|r| Some((r.vram_dest.wrapping_sub(r.rom_start), r.vram_dest)))
+                .collect(),
+            table,
+            admitted: true,
+        };
+
+        // 1. Overlapping declared BSS between two admitted 9-word section
+        //    tables (disjoint loaded images, overlapping BSS) must fail loudly
+        //    and NEVER degrade to load-only flat text.
+        let mut rom = vec![0u8; 0x8000];
+        let write_recipe = |buf: &mut [u8],
+                            off: usize,
+                            rom_start: u32,
+                            rom_end: u32,
+                            load: u32,
+                            bss_end: u32| {
+            let load_end = load + (rom_end - rom_start);
+            let words = [
+                rom_start, rom_end, load, load, load_end, load_end, load_end, load_end, bss_end,
+            ];
+            for (i, w) in words.iter().enumerate() {
+                put(buf, off + i * 4, *w);
+            }
+        };
+        write_recipe(&mut rom, 0x100, 0x2000, 0x3000, 0x8010_0000, 0x8010_4000);
+        write_recipe(&mut rom, 0x200, 0x3000, 0x4000, 0x8010_2000, 0x8010_5000);
+        let mk_section_table = |offset: u32, rom_start: u32, rom_end: u32, vram_dest: u32| {
+            CandidateTable {
+                table_rom_offset: offset,
+                record_stride: 0x24,
+                field_rom_start: 0,
+                field_rom_end: 4,
+                field_vram_dest: 8,
+                source_end_field: SourceEndSemantics::ExclusiveEnd,
+                destination_field: DestinationFieldSemantics::Start,
+                records: vec![CandidateRecord {
+                    rom_start,
+                    rom_end,
+                    vram_dest,
+                }],
+            }
+        };
+        let t1 = mk_section_table(0x100, 0x2000, 0x3000, 0x8010_0000);
+        let t2 = mk_section_table(0x200, 0x3000, 0x4000, 0x8010_2000);
+        let conflict_recovery = OverlayRecovery {
+            config: SearchConfig::aki_family(),
+            delta_config: DeltaVoteConfig::default(),
+            min_mapped_regions: 1,
+            candidate_tables: vec![t1.clone(), t2.clone()],
+            admissions: vec![make_admission(t1), make_admission(t2)],
+        };
+        let bank_a = PhysicalBank {
+            bank: "recovered_overlay_0".to_string(),
+            rom_start: 0x2000,
+            rom_end: 0x3000,
+            va_start: 0x8010_0000,
+            va_end: 0x8010_1000,
+        };
+        let bank_b = PhysicalBank {
+            bank: "recovered_overlay_1".to_string(),
+            rom_start: 0x3000,
+            rom_end: 0x4000,
+            va_start: 0x8010_2000,
+            va_end: 0x8010_3000,
+        };
+        let err = recover_gate_overlay_recipes(&rom, &conflict_recovery, &[&bank_a, &bank_b])
+            .expect_err("overlapping declared BSS section recipes must not degrade to flat text");
+        assert!(
+            err.contains("NoUniqueAdmittedTable"),
+            "unexpected error for overlapping-BSS section recipes: {err}"
+        );
+
+        // 2. Byte-swapped `.v64` ROM bytes normalized via `fn64_discover::normalize`
+        //    must recover identical load-only arena recipes as `.z64`, while raw
+        //    unnormalized `.v64` bytes fail descriptor verification.
+        let mut z64 = vec![0u8; 0x6000];
+        put(&mut z64, 0, 0x8037_1240);
+        put(&mut z64, 8, 0x8000_0400);
+        // Load-only 3-word records (`InvalidRangeRelations` for 9-word recipe).
+        put(&mut z64, 0x1000, 0x2000);
+        put(&mut z64, 0x1004, 0x3000);
+        put(&mut z64, 0x1008, 0x8010_0000);
+        put(&mut z64, 0x1010, 0x3000);
+        put(&mut z64, 0x1014, 0x4000);
+        put(&mut z64, 0x1018, 0x8010_0800);
+        let load_only_table = CandidateTable {
+            table_rom_offset: 0x1000,
+            record_stride: 0x10,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 8,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![
+                CandidateRecord {
+                    rom_start: 0x2000,
+                    rom_end: 0x3000,
+                    vram_dest: 0x8010_0000,
+                },
+                CandidateRecord {
+                    rom_start: 0x3000,
+                    rom_end: 0x4000,
+                    vram_dest: 0x8010_0800,
+                },
+            ],
+        };
+        let load_only_recovery = OverlayRecovery {
+            config: SearchConfig::aki_family(),
+            delta_config: DeltaVoteConfig::default(),
+            min_mapped_regions: 1,
+            candidate_tables: vec![load_only_table.clone()],
+            admissions: vec![make_admission(load_only_table)],
+        };
+        let mut v64 = z64.clone();
+        for pair in v64.chunks_exact_mut(2) {
+            pair.swap(0, 1);
+        }
+        let normalized_v64 = fn64_discover::normalize(&v64).unwrap();
+        let bank_c = PhysicalBank {
+            bank: "recovered_overlay_1".to_string(),
+            rom_start: 0x3000,
+            rom_end: 0x4000,
+            va_start: 0x8010_0800,
+            va_end: 0x8010_1800,
+        };
+        let from_z64 =
+            recover_gate_overlay_recipes(&z64, &load_only_recovery, &[&bank_a, &bank_c]).unwrap();
+        let from_v64 = recover_gate_overlay_recipes(
+            &normalized_v64.bytes,
+            &load_only_recovery,
+            &[&bank_a, &bank_c],
+        )
+        .unwrap();
+        assert_eq!(from_z64, from_v64);
+        assert_eq!(from_v64[0].bss_end, 0x8010_1800);
+        assert_eq!(from_v64[1].bss_end, 0x8010_1800);
+        assert!(
+            recover_gate_overlay_recipes(&v64, &load_only_recovery, &[&bank_a, &bank_c]).is_err(),
+            "unnormalized .v64 bytes must fail big-endian descriptor verification"
+        );
     }
 }
