@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const RDRAM_WINDOW_BYTES: u32 = 0x0080_0000;
 const MAX_BOOT_PI_DMA_BANKS: usize = 64;
-const MAX_CORROBORATION_ROUNDS: usize = 8;
+const MAX_CORROBORATION_ROUNDS: usize = MAX_BOOT_PI_DMA_BANKS + 1;
 const MAX_DOMINATING_SLICE_WORDS: u32 = 64;
 
 /// Summary returned by [`scan_boot_pi_dma_banks`].
@@ -391,6 +391,10 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
     };
 
     let mut candidates = BTreeMap::<CandidateKey, CandidateLoad>::new();
+    // Retain physical spans of `ToRdram` loads that overlap `boot` so a load
+    // straddling the end of `boot` into an otherwise eligible candidate still
+    // triggers pairwise overlap withholding.
+    let mut boot_overlapping_phys_spans = Vec::<(u32, u32)>::new();
     let mut record_candidate =
         |dev_addr: u32, byte_len: u32, va_start: u32, source: CandidateSource| {
             let Some((rom_start, rom_end)) =
@@ -411,6 +415,7 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
                 return;
             }
             if spans_overlap(phys.start, phys.end, boot_phys.start, boot_phys.end) {
+                boot_overlapping_phys_spans.push((phys.start, phys.end));
                 return;
             }
             let key = CandidateKey {
@@ -546,8 +551,8 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
     }
 
     // Withhold any candidate whose physical RDRAM span overlaps another
-    // distinct constant `ToRdram` load (shared-slot overlays require
-    // generation-catalog topology rather than flat multi-bank composition).
+    // distinct constant `ToRdram` load — including a load that was rejected for
+    // overlapping `boot` but extends beyond `boot` into this candidate.
     let mut non_overlapping = Vec::new();
     for (idx, candidate) in all_candidates.iter().enumerate() {
         let overlaps_other = all_candidates.iter().enumerate().any(|(other_idx, other)| {
@@ -558,7 +563,11 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
                     other.phys_start,
                     other.phys_end,
                 )
-        });
+        }) || boot_overlapping_phys_spans
+            .iter()
+            .any(|&(b_start, b_end)| {
+                spans_overlap(candidate.phys_start, candidate.phys_end, b_start, b_end)
+            });
         if overlaps_other {
             report.overlapping_candidates_withheld += 1;
         } else {
@@ -569,90 +578,14 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
         return report;
     }
 
-    // Bounded fixed-point executable corroboration starting from `boot`'s
-    // authoritative outgoing transfers. Whenever a previously admitted bank
-    // receives new incoming roots from another bank in a later round, it is
-    // re-decoded with the full union of its roots; if that re-decode fails,
-    // the bank is poisoned and the fixed point restarts so no downstream bank
-    // inherits authority from a rejected bank.
-    let mut poisoned_indices = BTreeSet::new();
-    let mut final_admitted: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
-
-    for _restart in 0..=non_overlapping.len() {
-        let mut outgoing_targets = BTreeSet::new();
-        collect_authoritative_outgoing_targets(
-            &boot_closure.cfg,
-            boot_va_start,
-            boot_va_end,
-            &mut outgoing_targets,
-        );
-        let mut admitted_seed_roots: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
-        let mut needs_restart = false;
-
-        for _round in 0..MAX_CORROBORATION_ROUNDS {
-            let mut changed = false;
-            for (idx, candidate) in non_overlapping.iter().enumerate() {
-                if poisoned_indices.contains(&idx) {
-                    continue;
-                }
-                if !admitted_seed_roots.contains_key(&idx)
-                    && admitted_seed_roots.len() >= MAX_BOOT_PI_DMA_BANKS
-                {
-                    continue;
-                }
-                let seeds: BTreeSet<u32> = outgoing_targets
-                    .range(candidate.key.va_start..candidate.key.va_end)
-                    .copied()
-                    .collect();
-                if seeds.is_empty() || admitted_seed_roots.get(&idx) == Some(&seeds) {
-                    continue;
-                }
-                let Some(bank_bytes) = rom
-                    .bytes
-                    .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)
-                else {
-                    poisoned_indices.insert(idx);
-                    if admitted_seed_roots.contains_key(&idx) {
-                        needs_restart = true;
-                        break;
-                    }
-                    continue;
-                };
-                let seed_vec: Vec<u32> = seeds.iter().copied().collect();
-                let probe_name = format!("boot_pidma_probe_{idx}");
-                let closure = build_cfg_value_set_closed(
-                    &probe_name,
-                    bank_bytes,
-                    candidate.key.va_start,
-                    &seed_vec,
-                );
-                if !bank_cfg_decodes_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start) {
-                    poisoned_indices.insert(idx);
-                    if admitted_seed_roots.contains_key(&idx) {
-                        needs_restart = true;
-                        break;
-                    }
-                    continue;
-                }
-                collect_authoritative_outgoing_targets(
-                    &closure.cfg,
-                    candidate.key.va_start,
-                    candidate.key.va_end,
-                    &mut outgoing_targets,
-                );
-                admitted_seed_roots.insert(idx, seeds);
-                changed = true;
-            }
-            if needs_restart || !changed {
-                break;
-            }
-        }
-
-        if !needs_restart {
-            final_admitted = admitted_seed_roots;
-            break;
-        }
-    }
+    let final_admitted = corroborate_non_overlapping_candidates(
+        rom,
+        &boot_closure.cfg,
+        boot_va_start,
+        boot_va_end,
+        &non_overlapping,
+        MAX_CORROBORATION_ROUNDS,
+    );
 
     for (bank_ordinal, (idx, seeds)) in final_admitted.into_iter().enumerate() {
         let candidate = &non_overlapping[idx];
@@ -706,6 +639,114 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
     }
 
     report
+}
+
+/// Bounded fixed-point executable corroboration starting from `boot`'s
+/// authoritative outgoing transfers. Whenever a previously admitted bank
+/// receives new incoming roots from another bank in a later round, it is
+/// re-decoded with the full union of its roots; if that re-decode fails,
+/// the bank is poisoned and the fixed point restarts so no downstream bank
+/// inherits authority from a rejected bank.
+///
+/// Publication strictly requires convergence (`!changed` within `max_rounds`):
+/// if the round budget is exhausted while new targets are still arriving,
+/// returns an empty map (fail closed) rather than publishing unvalidated banks.
+fn corroborate_non_overlapping_candidates(
+    rom: &NormalizedRom,
+    boot_cfg: &Cfg,
+    boot_va_start: u32,
+    boot_va_end: u32,
+    non_overlapping: &[CandidateLoad],
+    max_rounds: usize,
+) -> BTreeMap<usize, BTreeSet<u32>> {
+    let mut poisoned_indices = BTreeSet::new();
+
+    for _restart in 0..=non_overlapping.len() {
+        let mut outgoing_targets = BTreeSet::new();
+        collect_authoritative_outgoing_targets(
+            boot_cfg,
+            boot_va_start,
+            boot_va_end,
+            &mut outgoing_targets,
+        );
+        let mut admitted_seed_roots: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+        let mut needs_restart = false;
+        let mut converged = false;
+
+        for _round in 0..max_rounds {
+            let mut changed = false;
+            for (idx, candidate) in non_overlapping.iter().enumerate() {
+                if poisoned_indices.contains(&idx) {
+                    continue;
+                }
+                if !admitted_seed_roots.contains_key(&idx)
+                    && admitted_seed_roots.len() >= MAX_BOOT_PI_DMA_BANKS
+                {
+                    continue;
+                }
+                let seeds: BTreeSet<u32> = outgoing_targets
+                    .range(candidate.key.va_start..candidate.key.va_end)
+                    .copied()
+                    .collect();
+                if seeds.is_empty() || admitted_seed_roots.get(&idx) == Some(&seeds) {
+                    continue;
+                }
+                let Some(bank_bytes) = rom
+                    .bytes
+                    .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)
+                else {
+                    poisoned_indices.insert(idx);
+                    if admitted_seed_roots.contains_key(&idx) {
+                        needs_restart = true;
+                        break;
+                    }
+                    continue;
+                };
+                let seed_vec: Vec<u32> = seeds.iter().copied().collect();
+                let probe_name = format!("boot_pidma_probe_{idx}");
+                let closure = build_cfg_value_set_closed(
+                    &probe_name,
+                    bank_bytes,
+                    candidate.key.va_start,
+                    &seed_vec,
+                );
+                if !bank_cfg_decodes_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start) {
+                    poisoned_indices.insert(idx);
+                    if admitted_seed_roots.contains_key(&idx) {
+                        needs_restart = true;
+                        break;
+                    }
+                    continue;
+                }
+                collect_authoritative_outgoing_targets(
+                    &closure.cfg,
+                    candidate.key.va_start,
+                    candidate.key.va_end,
+                    &mut outgoing_targets,
+                );
+                admitted_seed_roots.insert(idx, seeds);
+                changed = true;
+            }
+            if needs_restart {
+                break;
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+
+        if needs_restart {
+            continue;
+        }
+        return if converged {
+            admitted_seed_roots
+        } else {
+            BTreeMap::new()
+        };
+    }
+
+    BTreeMap::new()
 }
 
 #[cfg(test)]
@@ -1203,5 +1244,138 @@ mod tests {
         let report = scan_boot_pi_dma_banks(&rom, &mut db);
         assert_eq!(report.candidate_loads, 3);
         assert_eq!(report.admitted_banks, 0);
+    }
+
+    #[test]
+    fn boot_overlapping_load_withholds_straddled_eligible_bank_and_sc_clobbers_direct_direction() {
+        let pi_off = 0x200usize;
+        let pi_va = BOOT_VA + (pi_off as u32) * 4;
+        let pi_callee_va = pi_va + 0x100;
+
+        // Case 1: a load straddling boot's tail (`0x8000_3400..0x8020_0800`,
+        // length `0x1f_d400`) overlaps BOTH boot and eligible bank `0x8020_0000`.
+        // The straddling span must still trigger overlap withholding on `0x8020_0000`.
+        let mut boot = vec![NOP; BOOT_LEN / 4];
+        let mut entry = Vec::new();
+        entry.push(i_type(0x09, 29, 29, -0x30));
+        // Straddling load: rom [0x1000..0x1f_e400) -> VA [0x8000_3400..0x8020_0800)
+        emit_const32(&mut entry, 6, 0);
+        emit_const32(&mut entry, 7, 0x0000_1000);
+        emit_const32(&mut entry, 8, 0x8000_3400);
+        entry.push(i_type(0x2b, 29, 8, 0x10));
+        emit_const32(&mut entry, 9, 0x001f_d400);
+        entry.push(i_type(0x2b, 29, 9, 0x14));
+        entry.push(jal(pi_va));
+        entry.push(NOP);
+        // Eligible bank at 0x8020_0000..0x8020_1000 (overlapped by straddling load!)
+        emit_const32(&mut entry, 6, 0);
+        emit_const32(&mut entry, 7, 0x0010_0000);
+        emit_const32(&mut entry, 8, 0x8020_0000);
+        entry.push(i_type(0x2b, 29, 8, 0x10));
+        emit_const32(&mut entry, 9, 0x1000);
+        entry.push(i_type(0x2b, 29, 9, 0x14));
+        entry.push(jal(pi_va));
+        entry.push(NOP);
+        // Separate direct call at 0x8022_0000 whose `$a2 = 0` is clobbered by `sc $a2`
+        emit_const32(&mut entry, 6, 0);
+        entry.push(i_type(0x38, 29, 6, 0)); // sc $a2, 0($sp) -> clobbers $a2!
+        emit_const32(&mut entry, 7, 0x0010_2000);
+        emit_const32(&mut entry, 8, 0x8022_0000);
+        entry.push(i_type(0x2b, 29, 8, 0x10));
+        emit_const32(&mut entry, 9, 0x1000);
+        entry.push(i_type(0x2b, 29, 9, 0x14));
+        entry.push(jal(pi_va));
+        entry.push(NOP);
+        entry.push(jal(0x8020_0000));
+        entry.push(NOP);
+        entry.push(jal(0x8022_0000));
+        entry.push(NOP);
+        entry.push(JR_RA);
+        entry.push(i_type(0x09, 29, 29, 0x30));
+
+        boot[..entry.len()].copy_from_slice(&entry);
+        let pi_body = pi_start_dma_body(pi_callee_va);
+        boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+        boot[pi_off + 0x40] = JR_RA;
+
+        let valid_fn = [JR_RA, NOP];
+        let (rom, mut db) =
+            build_rom_with_proven_boot(&boot, &[(0x10_0000, &valid_fn), (0x10_2000, &valid_fn)]);
+
+        let report = scan_boot_pi_dma_banks(&rom, &mut db);
+        // 0x8022_0000 rejected by sc $a2 clobber; 0x8020_0000 withheld by straddling load
+        assert_eq!(report.candidate_loads, 1);
+        assert_eq!(report.overlapping_candidates_withheld, 1);
+        assert_eq!(report.admitted_banks, 0);
+    }
+
+    #[test]
+    fn non_converging_corroboration_round_limit_fails_closed() {
+        // Descending-VA chain: boot -> Bank B (0x8022_0000) -> Bank A (0x8020_0000),
+        // with `max_rounds = 2`: round 0 admits B, round 1 admits A (changed=true),
+        // exhausting `max_rounds` before convergence check -> must publish 0 banks!
+        let mut boot = vec![NOP; BOOT_LEN / 4];
+        boot[0] = jal(0x8022_0000);
+        boot[1] = NOP;
+        boot[2] = JR_RA;
+        boot[3] = NOP;
+        let bank_a = [JR_RA, NOP];
+        let bank_b = [jal(0x8020_0000), NOP, JR_RA, NOP];
+        let (rom, _db) =
+            build_rom_with_proven_boot(&boot, &[(0x10_0000, &bank_a), (0x10_2000, &bank_b)]);
+        let boot_bytes = &rom.bytes[BOOT_ROM_START..BOOT_ROM_START + BOOT_LEN];
+        let boot_closure =
+            build_cfg_value_set_closed(BOOT_BANK, boot_bytes, BOOT_VA, &[BOOT_VA]);
+
+        let candidates = vec![
+            CandidateLoad {
+                key: CandidateKey {
+                    va_start: 0x8020_0000,
+                    va_end: 0x8020_1000,
+                    rom_start: 0x10_0000,
+                    rom_end: 0x10_1000,
+                },
+                phys_start: 0x0020_0000,
+                phys_end: 0x0020_1000,
+                sources: Vec::new(),
+            },
+            CandidateLoad {
+                key: CandidateKey {
+                    va_start: 0x8022_0000,
+                    va_end: 0x8022_1000,
+                    rom_start: 0x10_2000,
+                    rom_end: 0x10_3000,
+                },
+                phys_start: 0x0022_0000,
+                phys_end: 0x0022_1000,
+                sources: Vec::new(),
+            },
+        ];
+
+        // With max_rounds=2: round 0 admits idx=1 (B), round 1 admits idx=0 (A)
+        // with changed=true -> non-converged -> fail closed (0 banks).
+        let unconv = corroborate_non_overlapping_candidates(
+            &rom,
+            &boot_closure.cfg,
+            BOOT_VA,
+            BOOT_VA + BOOT_LEN as u32,
+            &candidates,
+            2,
+        );
+        assert!(
+            unconv.is_empty(),
+            "exhausting round limit before convergence must fail closed"
+        );
+
+        // With max_rounds=3: round 2 observes changed=false -> converged -> both admitted.
+        let conv = corroborate_non_overlapping_candidates(
+            &rom,
+            &boot_closure.cfg,
+            BOOT_VA,
+            BOOT_VA + BOOT_LEN as u32,
+            &candidates,
+            3,
+        );
+        assert_eq!(conv.len(), 2);
     }
 }

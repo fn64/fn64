@@ -970,6 +970,12 @@ fn execute(state: &mut SliceState, pc: VirtualAddress, word: u32) {
         0x2b => store_word(state, pc, rs, rt, immediate),
         0x28..=0x2f | 0x38..=0x3f => {
             state.clobber_memory(SliceBlocker::PotentialStackAlias { pc });
+            if matches!(op, 0x38 | 0x3c) {
+                state.set_register(
+                    rt,
+                    Value::open(SliceBlocker::UnsupportedRegisterWrite { pc, register: rt }),
+                );
+            }
         }
         _ => {
             if let Some(register) = written_gpr(word) {

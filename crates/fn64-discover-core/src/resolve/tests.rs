@@ -2824,6 +2824,49 @@
     }
 
     #[test]
+    fn branch_likely_and_link_preserves_taken_delay_slot_on_fallthrough_return() {
+        let base = 0x8000_0000u32;
+        // Set callee-saved `$s0 = 0`, execute `bgezall $zero, helper` with
+        // `addiu $s0, $zero, 1` in its delay slot, then guard `$s0` with
+        // `beq $s0, $zero, skip`. On hardware, `bgezall $zero` IS taken, runs
+        // its delay slot (`$s0 = 1`), calls `helper`, and returns to
+        // fallthrough with `$s0 = 1`. Joining the annulled and executed-return
+        // paths preserves `$s0 = {0, 1}` so the nonzero path (`0x18..0x24`) is
+        // NOT pruned.
+        let words = [
+            enc_i(0x09, 0, 16, 0),      // 0x00: addiu   $s0, $zero, 0
+            enc_i(0x01, 0, 19, 14),     // 0x04: bgezall $zero, 0x40 (helper)
+            enc_i(0x09, 0, 16, 1),      // 0x08: addiu   $s0, $zero, 1 (taken delay slot!)
+            enc_i(0x04, 16, 0, 5),      // 0x0c: beq     $s0, $zero, 0x24 (skip)
+            NOP,                        // 0x10: nop
+            enc_u(0x0f, 0, 9, 0x8000),  // 0x14: lui     $t1, 0x8000 (nonzero path!)
+            enc_i(0x09, 9, 9, 0x30),    // 0x18: addiu   $t1, $t1, 0x30
+            enc_r(9, 0, 31, 0, 0x09),   // 0x1c: jalr    $t1
+            NOP,                        // 0x20: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x24: jr      $ra
+            NOP,                        // 0x28: nop
+            NOP,                        // 0x2c: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x30: jr      $ra (target)
+            NOP,                        // 0x34: nop
+            NOP,                        // 0x38: nop
+            NOP,                        // 0x3c: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x40: helper: jr $ra
+            NOP,                        // 0x44: nop
+        ];
+        let bytes = asm(&words);
+
+        let closure =
+            build_cfg_value_set_closed("bgezall_delay_slot_return", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_001c)
+            .expect("nonzero-branch jalr site after bgezall");
+        assert_eq!(site.state, IndirectProofState::Exhaustive);
+        assert_eq!(site.targets, vec![0x8000_0030]);
+    }
+
+    #[test]
     fn null_guarded_concrete_zero_or_fn_prunes_null_to_exhaustive() {
         let base = 0x8000_0000u32;
         // Join `$v1 = {0, 0x8000_0034}` from register constants, then guard

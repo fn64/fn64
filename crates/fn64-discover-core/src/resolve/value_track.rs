@@ -2209,6 +2209,28 @@ pub(super) fn apply_branch_edge_transfer(
         if let Some((register, upper)) = edge_bound {
             edge_state.refine_unsigned_upper_bound(register, upper);
         }
+        if clobbers_callers && annuls_delay_slot {
+            // Linked likely branch (`bgezall`/`bltzall`) fallthrough merges two
+            // real executions: (1) not-taken with delay slot annulled, and
+            // (2) taken with delay slot executed, callee called, and returned
+            // to fallthrough. Joining both prevents a callee-saved write in the
+            // taken delay slot from being lost on return.
+            let mut not_taken = edge_state.clone();
+            if let Some(&(delay_pc, delay_word)) = words.last() {
+                execute_instruction(
+                    &mut edge_state,
+                    delay_pc,
+                    delay_word,
+                    bank_bytes,
+                    va_start,
+                    static_tracker,
+                    blocked_static_addrs,
+                );
+            }
+            edge_state.clobber_callers();
+            not_taken.join_in_place(&edge_state);
+            return BranchEdgeTransfer::Refined(not_taken);
+        }
         if !annuls_delay_slot {
             if let Some(&(delay_pc, delay_word)) = words.last() {
                 execute_instruction(

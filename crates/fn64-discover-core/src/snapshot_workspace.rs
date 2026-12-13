@@ -626,7 +626,10 @@ fn validate_discovery(discovery: &DiscoveryReceipt) -> Result<(), SnapshotWorksp
         Some([DiscoveryStrategyWire::BootPiDma]) => {
             discovery.selected == DiscoveryStrategyWire::BootPiDma
                 && discovery.outcomes[3].admitted_intervals > 0
-                && discovery.outcomes[3].proven_mappings > discovery.outcomes[0].proven_mappings
+                && discovery.outcomes[3].proven_mappings
+                    == discovery.outcomes[0]
+                        .proven_mappings
+                        .saturating_add(discovery.outcomes[3].admitted_intervals)
         }
         Some([DiscoveryStrategyWire::UntabledDeltaVote]) => true,
         Some([DiscoveryStrategyWire::BootPiDma, DiscoveryStrategyWire::UntabledDeltaVote]) => {
