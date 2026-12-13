@@ -1006,9 +1006,31 @@ fn reachable_without_dma(
     visited
 }
 
+fn is_exception_or_trap_instruction(inst: &Instruction) -> bool {
+    matches!(
+        inst,
+        Instruction::Unknown { .. }
+            | Instruction::Eret
+            | Instruction::Syscall { .. }
+            | Instruction::Break { .. }
+            | Instruction::Tge { .. }
+            | Instruction::Tgeu { .. }
+            | Instruction::Tlt { .. }
+            | Instruction::Tltu { .. }
+            | Instruction::Teq { .. }
+            | Instruction::Tne { .. }
+            | Instruction::Tgei { .. }
+            | Instruction::Tgeiu { .. }
+            | Instruction::Tlti { .. }
+            | Instruction::Tltiu { .. }
+            | Instruction::Teqi { .. }
+            | Instruction::Tnei { .. }
+    )
+}
+
 fn is_valid_delay_slot(word: u32) -> bool {
     let inst = decode(word);
-    !matches!(inst, Instruction::Unknown { .. })
+    !is_exception_or_trap_instruction(&inst)
         && !inst.is_prohibited_in_delay_slot()
         && matches!(classify_control(word), ControlOp::Plain)
 }
@@ -1047,10 +1069,13 @@ fn build_wrapper_cfg(
             }
             let word = window[cursor];
             let decoded = decode(word);
-            if matches!(decoded, Instruction::Unknown { .. }) {
+            if is_exception_or_trap_instruction(&decoded) {
                 return None;
             }
             let pc = entry_va.wrapping_add((cursor as u32).wrapping_mul(4));
+            if pc == os_pi_start_dma {
+                return None;
+            }
             let term = match classify_control(word) {
                 ControlOp::Plain => {
                     cursor += 1;
@@ -2568,6 +2593,14 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
         state.sp_escaped = true;
     }
 
+    // Any stack-pointer escape inside a verified helper (into another GPR,
+    // HI/LO, coprocessor, or memory) is rejected outright so a callee can
+    // neither write caller locals through an unknown alias nor return `$sp`
+    // to its parent/wrapper.
+    if state.sp_escaped {
+        return false;
+    }
+
     match op {
         0x00 => {
             let funct = word & 0x3f;
@@ -2711,7 +2744,7 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
         }
         _ => {}
     }
-    true
+    !state.sp_escaped
 }
 
 fn va_in_ranges(va: u32, ranges: &[(u32, u32)]) -> bool {
@@ -2767,7 +2800,7 @@ fn verify_returning_callee(
                 }
                 let word = words[cursor];
                 let decoded = decode(word);
-                if matches!(decoded, Instruction::Unknown { .. }) {
+                if is_exception_or_trap_instruction(&decoded) {
                     return false;
                 }
                 let term = match classify_control(word) {
@@ -3123,7 +3156,7 @@ fn verify_wrapper_candidate(
     os_pi_start_dma: u32,
 ) -> Option<PiStartDmaWrapper> {
     let cfg = build_wrapper_cfg(window, entry_va, os_pi_start_dma)?;
-    let wrapper_ranges: Vec<(u32, u32)> = cfg
+    let mut forbidden_ranges: Vec<(u32, u32)> = cfg
         .blocks
         .iter()
         .map(|b| {
@@ -3133,9 +3166,13 @@ fn verify_wrapper_candidate(
             )
         })
         .collect();
+    // Forbid helpers from reaching `os_pi_start_dma` by ANY path (fallthrough,
+    // tail `j`, branch, or `jal`), not just via `jal`.
+    forbidden_ranges.push((os_pi_start_dma, os_pi_start_dma.saturating_add(4)));
     // Verify every non-DMA helper call is a disjoint returning o32 callee
     // (zero unverified trusted-helper bypasses; closes trampoline re-entry,
-    // hidden DMA calls, `$ra` tampering, `$gp`/`$s*` clobbers, and caller-frame writes).
+    // hidden DMA calls/tail-jumps, `$ra` tampering, `$gp`/`$s*` clobbers,
+    // stack-pointer escapes, and caller-frame writes).
     let mut active_stack = BTreeSet::new();
     for block in &cfg.blocks {
         if let WrapTerm::Call { target_va, .. } = block.term {
@@ -3145,7 +3182,7 @@ fn verify_wrapper_candidate(
                     image_va_start,
                     target_va,
                     os_pi_start_dma,
-                    &wrapper_ranges,
+                    &forbidden_ranges,
                     0,
                     &mut active_stack,
                 )
@@ -3522,6 +3559,9 @@ mod tests {
             JalHelperSavesRaInGpAcrossNestedCall,
             JalHelperEscapesSpViaSwl,
             JalHelperHasBreakInReturnDelaySlot,
+            JalNestedLeafReturnsSpToParent,
+            JalHelperHasTeqTrapInReturnDelaySlot,
+            JalHelperTailJumpsToOsPiStartDma,
         }
 
         let make_image = |variant: Variant| {
@@ -3607,7 +3647,10 @@ mod tests {
                 | Variant::JalHelperRedirectsRa
                 | Variant::JalHelperSavesRaInGpAcrossNestedCall
                 | Variant::JalHelperEscapesSpViaSwl
-                | Variant::JalHelperHasBreakInReturnDelaySlot => jal(wrapper_va + 27 * 4),
+                | Variant::JalHelperHasBreakInReturnDelaySlot
+                | Variant::JalNestedLeafReturnsSpToParent
+                | Variant::JalHelperHasTeqTrapInReturnDelaySlot
+                | Variant::JalHelperTailJumpsToOsPiStartDma => jal(wrapper_va + 27 * 4),
                 _ => jal(recv_va),
             };
             words[w + 18] = match variant {
@@ -3689,6 +3732,33 @@ mod tests {
             } else if matches!(variant, Variant::JalHelperHasBreakInReturnDelaySlot) {
                 words[w + 27] = JR_RA;
                 words[w + 28] = 0x0000_000d; // break in delay slot!
+            } else if matches!(variant, Variant::JalNestedLeafReturnsSpToParent) {
+                // Parent saves `$ra` in own frame, calls leaf that returns `$sp` in `$t0`,
+                // restores `$ra`, then overwrites caller's saved `$ra` via `0x2c($t0)`.
+                let leaf_va = wrapper_va + 35 * 4;
+                words[w + 27] = i_type(0x09, 29, 29, -0x18); // addiu $sp, $sp, -0x18
+                words[w + 28] = i_type(0x2b, 29, 31, 0x14); // sw $ra, 0x14($sp)
+                words[w + 29] = jal(leaf_va);
+                words[w + 30] = NOP;
+                words[w + 31] = i_type(0x23, 29, 31, 0x14); // lw $ra, 0x14($sp)
+                words[w + 32] = i_type(0x2b, 8, 0, 0x44); // sw $zero, 0x44($t0) (caller frame!)
+                words[w + 33] = JR_RA;
+                words[w + 34] = i_type(0x09, 29, 29, 0x18); // addiu $sp, $sp, 0x18
+                // Leaf returns `$sp` in `$t0`
+                words[w + 35] = r_type(29, 0, 8, 0x21); // move $t0, $sp
+                words[w + 36] = JR_RA;
+                words[w + 37] = NOP;
+            } else if matches!(variant, Variant::JalHelperHasTeqTrapInReturnDelaySlot) {
+                words[w + 27] = JR_RA;
+                words[w + 28] = 0x0000_0034; // teq $zero, $zero in delay slot!
+            } else if matches!(variant, Variant::JalHelperTailJumpsToOsPiStartDma) {
+                // Make `pi_va` itself look like a leaf returning function so only the
+                // explicit `os_pi_start_dma` exclusion rejects `j pi_va`.
+                let pi_word_idx = ((pi_va - base) / 4) as usize;
+                words[pi_word_idx] = JR_RA;
+                words[pi_word_idx + 1] = NOP;
+                words[w + 27] = (0x02 << 26) | ((pi_va >> 2) & 0x03ff_ffff); // j pi_va
+                words[w + 28] = NOP;
             }
             if matches!(
                 variant,
@@ -3957,6 +4027,33 @@ mod tests {
             )
             .is_empty(),
             "helper with break trap in jr $ra delay slot must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::JalNestedLeafReturnsSpToParent),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "nested leaf returning $sp to parent helper must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::JalHelperHasTeqTrapInReturnDelaySlot),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "helper with conditional trap (teq) in jr $ra delay slot must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::JalHelperTailJumpsToOsPiStartDma),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "helper tail-jumping to osPiStartDma must be rejected"
         );
     }
 
