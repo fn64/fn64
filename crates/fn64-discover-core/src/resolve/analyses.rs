@@ -100,7 +100,7 @@ pub fn analyze_call_boundary_registers_from_roots(
         None,
         None,
         Some((&requested_registers, &mut observations)),
-    
+        None,
         &EntryArgumentSeeds::new(),
     );
 
@@ -288,7 +288,7 @@ pub fn analyze_cop0_status_writes(
         Some(&mut observations),
         None,
         None,
-    
+        None,
         &EntryArgumentSeeds::new(),
     );
     let mut proofs = Vec::with_capacity(inventory.proven_code_writes.len());
@@ -385,7 +385,7 @@ pub fn analyze_constant_tlb_transfers(
         None,
         Some(&mut observations),
         None,
-    
+        None,
         &EntryArgumentSeeds::new(),
     );
 
@@ -534,7 +534,7 @@ pub fn derive_fixed_word_stores(
         None,
         None,
         None,
-    
+        None,
         &EntryArgumentSeeds::new(),
     );
 
@@ -656,7 +656,7 @@ pub fn derive_fixed_word_stores(
 /// the `jr` in a third. Each step is admitted only when the predecessor is
 /// *unique*, so the sliced entry state is genuinely the abstract top -- a longer
 /// chain can only stay open or resolve, never fabricate.
-pub(super) const MAX_BACKSLICE_DEPTH: usize = 4;
+pub(super) const MAX_BACKSLICE_DEPTH: usize = 6;
 
 /// Map every reachable block start to its predecessor block starts, over the
 /// same successor relation the forward pass walks. Only edges between blocks
@@ -680,20 +680,25 @@ pub(super) fn predecessor_map(cfg: &Cfg) -> BTreeMap<u32, BTreeSet<u32>> {
 
 /// The linear chain of blocks that unconditionally dominates `site_block`,
 /// deepest ancestor first, ending at `site_block`. Each ancestor is included
-/// only when the block below it has exactly one predecessor: with a unique
-/// predecessor the entry state is unambiguous, so executing the ancestor's
-/// exit state into the successor is the block's *only* possible entry -- no
-/// merged path can weaken it. A block with zero or multiple predecessors ends
-/// the chain (we cannot prove a single dominating construction beyond it).
+/// only when the block below it is not itself a CFG entry root, has exactly one
+/// predecessor, and that predecessor enters it along a single unambiguous edge
+/// (an unconditional fallthrough/jump or one distinct arm of a non-linking
+/// conditional branch where `target != fallthrough`). A block with zero or
+/// multiple predecessors, a call/linked return edge, or an entry root ends the
+/// chain so no merged or external path can be missed.
 pub(super) fn dominating_linear_chain(
     site_start: u32,
     predecessors: &BTreeMap<u32, BTreeSet<u32>>,
     blocks: &BTreeMap<u32, &BasicBlock>,
+    roots: &BTreeSet<u32>,
 ) -> Vec<u32> {
     let mut chain = vec![site_start];
     let mut current = site_start;
     let mut seen: BTreeSet<u32> = BTreeSet::from([site_start]);
     while chain.len() < MAX_BACKSLICE_DEPTH {
+        if roots.contains(&current) {
+            break;
+        }
         let Some(preds) = predecessors.get(&current) else {
             break;
         };
@@ -706,18 +711,24 @@ pub(super) fn dominating_linear_chain(
         if !seen.insert(pred) || !blocks.contains_key(&pred) {
             break;
         }
-        // The predecessor must fall straight into this block: if it ends in a
-        // conditional branch or a call, its exit register file is not the
-        // guaranteed entry state (the branch may refine one edge, the call
-        // clobbers). Only an unconditional single-successor terminator gives a
-        // sound "the block below is entered with exactly this state".
         let pred_block = blocks[&pred];
-        if !matches!(
-            pred_block.terminator,
+        let edge_is_unambiguous = match pred_block.terminator {
             BlockTerminator::Fallthrough { .. }
-                | BlockTerminator::Tail { .. }
-                | BlockTerminator::UnconditionalBranch { .. }
-        ) {
+            | BlockTerminator::Tail { .. }
+            | BlockTerminator::UnconditionalBranch { .. } => true,
+            BlockTerminator::Branch {
+                target,
+                fallthrough,
+                link: false,
+            }
+            | BlockTerminator::BranchLikely {
+                target,
+                fallthrough,
+                link: false,
+            } => target != fallthrough,
+            _ => false,
+        };
+        if !edge_is_unambiguous {
             break;
         }
         chain.push(pred);
@@ -729,14 +740,14 @@ pub(super) fn dominating_linear_chain(
 
 /// Concatenate a dominating chain's words (deepest ancestor first) up to but
 /// NOT including the site's transfer word, then run the same bounded abstract
-/// interpreter the forward pass uses over that straight-line slice from a clean
-/// abstract-top state. This is the angr backward-slice technique
+/// interpreter and branch-edge transfer the forward pass uses over that slice
+/// from a clean abstract-top state. This is the angr backward-slice technique
 /// (`mips_elf_fast.py`, BSD-2, reimplemented in fn64's own value-set style):
 /// re-derive the transfer register's construction locally, free of the global
 /// fixpoint's revisit-widening and multi-predecessor join dilution that leave a
-/// genuinely-constant `jr`/`jalr` open. Because the entry state is top and the
-/// chain is unconditionally dominating, any value that closes here is
-/// constructed on *every* path that reaches the site.
+/// genuinely-bounded `jr`/`jalr` open. Because the entry state is top and every
+/// edge in the chain is unconditionally dominating, any value that closes here
+/// holds on *every* path that reaches the site.
 pub(super) fn backslice_site_value(
     chain: &[u32],
     site_pc: u32,
@@ -744,24 +755,71 @@ pub(super) fn backslice_site_value(
     blocks: &BTreeMap<u32, &BasicBlock>,
     bank_bytes: &[u8],
     va_start: u32,
+    mutated_concrete_addrs: &BTreeSet<u32>,
 ) -> TrackedValue {
     // Start from abstract top (every register Unknown). Unlike `at_root`, we do
     // not even assume a stack root: the slice must build the target from words
     // it actually contains, or the register stays Unknown and the site is left
     // open. `$zero` is pinned by `widened`.
     let mut state = AnalysisState::widened();
-    for &block_start in chain {
+    for (index, &block_start) in chain.iter().enumerate() {
         let Some(block) = blocks.get(&block_start) else {
             return TrackedValue::unknown();
         };
-        for (pc, word) in read_block_words(block, bank_bytes, va_start) {
+        let words = read_block_words(block, bank_bytes, va_start);
+        let next_block = chain.get(index + 1).copied();
+        let delay_pc = block.end_va.checked_sub(4);
+        let reads_pre_delay = next_block.is_some()
+            && matches!(
+                block.terminator,
+                BlockTerminator::Branch { .. } | BlockTerminator::BranchLikely { .. }
+            );
+        let mut before_delay = None;
+        for &(pc, word) in &words {
             // Stop exactly at the transfer word: on MIPS the register is read
             // when the jump issues, so neither it nor its delay slot can change
             // the resolved target.
             if pc == site_pc {
                 return state.registers[transfer_register as usize].clone();
             }
-            execute_instruction(&mut state, pc, word, bank_bytes, va_start);
+            if reads_pre_delay && Some(pc) == delay_pc {
+                before_delay = Some(state.clone());
+            }
+            execute_instruction(
+                &mut state,
+                pc,
+                word,
+                bank_bytes,
+                va_start,
+                None,
+                Some(mutated_concrete_addrs),
+            );
+        }
+        if let Some(successor) = next_block {
+            let bound = before_delay
+                .as_ref()
+                .and_then(|pre| threaded_branch_bound(pre, &words, &block.terminator))
+                .or_else(|| branch_bound(&words, &block.terminator));
+            let nonneg = branch_nonneg_refinement(&words, &block.terminator);
+            let annuls_delay_slot = matches!(
+                block.terminator,
+                BlockTerminator::BranchLikely { fallthrough, .. } if successor == fallthrough
+            );
+            if let Some(refined) = apply_branch_edge_transfer(
+                before_delay.as_ref(),
+                &state,
+                &words,
+                successor,
+                annuls_delay_slot,
+                bound,
+                nonneg,
+                bank_bytes,
+                va_start,
+                None,
+                Some(mutated_concrete_addrs),
+            ) {
+                state = refined;
+            }
         }
     }
     // The site's transfer word was never reached (the site block was not the
@@ -778,10 +836,27 @@ pub(super) fn backslice_site_value(
 /// exactly as it was. The verdict is therefore monotone -- the backslice can
 /// never demote a forward proof or invent a target the interpreter would not
 /// also accept forward.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn backslice_open_sites(
     cfg: &Cfg,
     bank_bytes: &[u8],
     va_start: u32,
+    resolutions: &mut [IndirectResolution],
+) {
+    backslice_open_sites_with_mutated_addresses(
+        cfg,
+        bank_bytes,
+        va_start,
+        &BTreeSet::new(),
+        resolutions,
+    );
+}
+
+pub(super) fn backslice_open_sites_with_mutated_addresses(
+    cfg: &Cfg,
+    bank_bytes: &[u8],
+    va_start: u32,
+    mutated_concrete_addrs: &BTreeSet<u32>,
     resolutions: &mut [IndirectResolution],
 ) {
     let blocks: BTreeMap<u32, &BasicBlock> = cfg
@@ -790,6 +865,14 @@ pub(super) fn backslice_open_sites(
         .map(|block| (block.start_va, block))
         .collect();
     let predecessors = predecessor_map(cfg);
+    // Delay-entry alias continuations can be entered directly via a branch/root
+    // landing in the preceding delay slot, bypassing any guard predecessor.
+    let mut roots: BTreeSet<u32> = cfg.proven_roots.iter().copied().collect();
+    roots.extend(
+        cfg.plain_delay_entry_aliases
+            .iter()
+            .map(|alias| alias.continuation_va),
+    );
 
     for resolution in resolutions.iter_mut() {
         if resolution.state != IndirectProofState::Open {
@@ -818,7 +901,7 @@ pub(super) fn backslice_open_sites(
         if via_call != resolution.via_call {
             continue;
         }
-        let chain = dominating_linear_chain(block.start_va, &predecessors, &blocks);
+        let chain = dominating_linear_chain(block.start_va, &predecessors, &blocks, &roots);
         let value = backslice_site_value(
             &chain,
             resolution.site_pc,
@@ -826,6 +909,7 @@ pub(super) fn backslice_open_sites(
             &blocks,
             bank_bytes,
             va_start,
+            mutated_concrete_addrs,
         );
         let candidate = resolution_from_value(resolution.site_pc, via_call, &value);
         // Only ever accept a strictly-proving verdict; never overwrite the Open

@@ -832,8 +832,20 @@ pub fn build_cfg_value_set_closed_with_claims_fenced(
             &exhaustive,
             data_fence,
         );
-        let mut resolutions = resolve_value_sets_from_roots(&cfg, bank_bytes, va_start, &root_vec);
-        backslice_open_sites(&cfg, bank_bytes, va_start, &mut resolutions);
+        let (mut resolutions, mutated_concrete_addrs) =
+            resolve_value_sets_from_roots_with_mutations(
+                &cfg,
+                bank_bytes,
+                va_start,
+                &cfg.proven_roots,
+            );
+        backslice_open_sites_with_mutated_addresses(
+            &cfg,
+            bank_bytes,
+            va_start,
+            &mutated_concrete_addrs,
+            &mut resolutions,
+        );
         reject_unusable_targets(&mut resolutions, va_start, va_end);
 
         let mut next: BTreeMap<u32, Vec<u32>> = resolutions
@@ -879,9 +891,20 @@ pub fn build_cfg_value_set_closed_with_claims_fenced(
                     &conservative,
                     data_fence,
                 );
-                let mut resolutions =
-                    resolve_value_sets_from_roots(&cfg, bank_bytes, va_start, &root_vec);
-                backslice_open_sites(&cfg, bank_bytes, va_start, &mut resolutions);
+                let (mut resolutions, mutated_concrete_addrs) =
+                    resolve_value_sets_from_roots_with_mutations(
+                        &cfg,
+                        bank_bytes,
+                        va_start,
+                        &cfg.proven_roots,
+                    );
+                backslice_open_sites_with_mutated_addresses(
+                    &cfg,
+                    bank_bytes,
+                    va_start,
+                    &mutated_concrete_addrs,
+                    &mut resolutions,
+                );
                 reject_unusable_targets(&mut resolutions, va_start, va_end);
                 let resolved: BTreeMap<u32, Vec<u32>> = resolutions
                     .iter()
