@@ -2183,9 +2183,14 @@ fn run_wrapper_pass(
                     exec_wrap_word(&mut state, word);
                 }
                 // MIPS-III `jal` writes `$ra = pc + 8` BEFORE executing its delay slot.
+                // Reject calls whose delay slot mutates `$ra` away from `return_va`,
+                // which would redirect the callee's return past the modeled `next` block.
                 let return_va = entry_va.wrapping_add((block.end as u32).wrapping_mul(4));
                 state.set_reg(31, WrapVal::Const(return_va));
                 exec_wrap_word(&mut state, window[block.end - 1]);
+                if state.regs[31] != WrapVal::Const(return_va) {
+                    return None;
+                }
                 if *target_va == os_pi_start_dma {
                     dma_call_state = Some(state.clone());
                     state.clobber_call(0x1c);
@@ -2727,6 +2732,7 @@ mod tests {
             AdvancesStaleOriginalDevArg,
             BackwardIntraIterationStaleDevJoin,
             SkipsFinalChunkEarlyReturn,
+            JalDelaySlotRedirectsReturnAddress,
         }
 
         let make_image = |variant: Variant| {
@@ -2808,6 +2814,7 @@ mod tests {
             words[w + 17] = jal(recv_va);
             words[w + 18] = match variant {
                 Variant::DeadZeroReductionWithFixedDecrement => r_type(18, 19, 0, 0x23), // subu $zero, $s2, $s3 (dead!)
+                Variant::JalDelaySlotRedirectsReturnAddress => i_type(0x09, 31, 31, 20), // addiu $ra, $ra, 20 (skips loop tail!)
                 _ => NOP,
             };
             words[w + 19] = match variant {
@@ -3042,6 +3049,15 @@ mod tests {
             )
             .is_empty(),
             "chunked wrapper that returns early without exhausting remainder must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::JalDelaySlotRedirectsReturnAddress),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "call whose delay slot redirects $ra past the modeled return block must be rejected"
         );
     }
 
