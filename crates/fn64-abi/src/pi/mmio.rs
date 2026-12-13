@@ -887,6 +887,10 @@ pub(crate) fn apply_live_ai_write_effect(
         }
         fn64_runtime::DeviceMmioWriteEffect::AiDmaAccepted(admission) => {
             let request = admission.request;
+            assert_ne!(
+                request.len, 0,
+                "zero-length AI FIFO slot must not emit a host PCM admission effect"
+            );
             if crate::boot_probe_enabled() {
                 use std::sync::atomic::{AtomicU32, Ordering};
                 static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -920,6 +924,10 @@ pub(crate) fn apply_live_ai_write_effect(
             }
         }
         fn64_runtime::DeviceMmioWriteEffect::AiDmaStarted(start) => {
+            assert_ne!(
+                start.request.len, 0,
+                "zero-length AI FIFO slot must not emit a host PCM start effect"
+            );
             crate::task_dispatch::notify_audio_dma_started(start);
         }
         fn64_runtime::DeviceMmioWriteEffect::DpcSubmissionRequested { submission, .. } => {

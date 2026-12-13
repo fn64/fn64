@@ -729,7 +729,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         let Some(current) = self.current_ai else {
             return 0;
         };
-        if self.ai_control & 1 == 0 {
+        if current.request.len == 0 || self.ai_control & 1 == 0 {
             return current.request.len;
         }
         let duration = current.deadline.get() - current.started_at.get();
@@ -1738,7 +1738,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             .checked_add(1)
             .ok_or(DeviceFault::DeadlineOverflow)?;
         let start = if let Some(current) = self.current_ai {
-            if current.deadline != current.started_at {
+            if current.deadline != current.started_at && self.ai_control & 1 != 0 {
                 self.prepare_ai_dma(id, request, current.deadline)?;
             }
             self.ai_dram_addr = request.dram_addr;
@@ -1775,6 +1775,56 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         Ok(AiDmaAdmission { id, request, start })
     }
 
+    /// Enqueue one masked-zero (`(value & AI_LEN_MASK) == 0`) raw `AI_LEN_REG`
+    /// write according to ISC ares (`ares/n64/ai/io.cpp:36-45`,
+    /// `ares/n64/ai/ai.cpp:35-58`).
+    ///
+    /// Unlike typed [`Self::start_ai_dma`], hardware `AI_LEN` accepts a zero
+    /// masked byte count into an available FIFO slot:
+    /// - 2 occupied slots (`FULL`): ignored without side effects.
+    /// - 0 occupied slots: occupies slot 0, asserts `MI_INTR_AI` immediately,
+    ///   and schedules deterministic 1-sample-tick retirement (`deadline >
+    ///   started_at`, never colliding with the `deadline == started_at`
+    ///   CONTROL-dormant sentinel).
+    /// - 1 occupied slot: occupies slot 1 (`AI_STATUS_FULL`) without aborting
+    ///   slot 0; promotion when slot 0 retires asserts `MI_INTR_AI` and
+    ///   retires slot 1 on the following DAC sample tick.
+    ///
+    /// Because `ares/n64/ai/ai.cpp:38,50` gates only nonzero RDRAM word reads
+    /// on `dmaEnable` while retiring `dmaLength[0] == 0` unconditionally on
+    /// the sample tick, a zero-length current slot always schedules its sample
+    /// tick retirement regardless of `ai_control` and never emits a host PCM
+    /// admission or start effect.
+    pub(crate) fn accept_raw_zero_ai_len(&mut self) -> Result<DeviceMmioWriteEffect, DeviceFault> {
+        let sample_rate_hz = self.ai_sample_rate_hz()?;
+        if self.current_ai.is_some() && self.queued_ai.is_some() {
+            return Ok(DeviceMmioWriteEffect::None);
+        }
+        let id = AiDmaId::new(self.next_ai_dma_id);
+        let next_ai_dma_id = self
+            .next_ai_dma_id
+            .checked_add(1)
+            .ok_or(DeviceFault::DeadlineOverflow)?;
+        let request = AiDmaRequest {
+            dram_addr: self.ai_dram_addr,
+            len: 0,
+            sample_rate_hz,
+        };
+        if let Some(current) = self.current_ai {
+            if current.deadline != current.started_at {
+                self.prepare_ai_dma(id, request, current.deadline)?;
+            }
+            self.queued_ai = Some(QueuedAi { id, request });
+            self.next_ai_dma_id = next_ai_dma_id;
+        } else {
+            let prepared = self.prepare_ai_dma(id, request, self.now)?;
+            self.commit_ai_slot(prepared);
+            self.next_ai_dma_id = next_ai_dma_id;
+            self.raise_interrupt(InterruptSource::Ai);
+        }
+        Ok(DeviceMmioWriteEffect::None)
+    }
+
     pub(crate) fn prepare_ai_dma(
         &self,
         id: AiDmaId,
@@ -1803,8 +1853,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     ) -> Result<crate::EmulatedInstant, DeviceFault> {
         const BYTES_PER_STEREO_FRAME: u128 = 4;
         let tv_type = self.tv_type.ok_or(DeviceFault::AiClockUnconfigured)?;
-        let frames = u128::from(len) / BYTES_PER_STEREO_FRAME;
-        let duration = (frames * u128::from(CPU_CLOCK_HZ) * u128::from(dacrate + 1))
+        // Nonzero lengths are multiples of 8 (>= 2 stereo frames); a zero-length
+        // FIFO slot transfers zero frames and retires on the next DAC sample tick.
+        let sample_ticks = (u128::from(len) / BYTES_PER_STEREO_FRAME).max(1);
+        let duration = (sample_ticks * u128::from(CPU_CLOCK_HZ) * u128::from(dacrate + 1))
             .div_ceil(u128::from(tv_type.vi_clock_hz()));
         let duration = u64::try_from(duration.max(1)).map_err(|_| DeviceFault::DeadlineOverflow)?;
         started_at
@@ -1813,6 +1865,14 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
     }
 
     pub(crate) fn commit_ai_dma(&mut self, pending: PendingAi) {
+        debug_assert_ne!(
+            pending.request.len, 0,
+            "commit_ai_dma requires a nonzero PCM transfer"
+        );
+        self.commit_ai_slot(pending);
+    }
+
+    pub(crate) fn commit_ai_slot(&mut self, pending: PendingAi) {
         self.next_event_sequence = pending
             .token
             .checked_add(1)
@@ -1824,7 +1884,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 token: pending.token,
             },
         );
-        self.record(DeviceTraceKind::AiDmaStarted(pending.request));
+        if pending.request.len != 0 {
+            self.record(DeviceTraceKind::AiDmaStarted(pending.request));
+        }
     }
 
     pub fn start_si_dma(&mut self, request: SiDmaRequest) -> Result<(), DeviceFault> {

@@ -419,9 +419,13 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 return Ok(DeviceMmioWriteEffect::None);
             }
             AI_LEN_REG => {
+                let len = value & AI_LEN_MASK;
+                if len == 0 {
+                    return self.accept_raw_zero_ai_len();
+                }
                 let request = AiDmaRequest {
                     dram_addr: self.ai_dram_addr,
-                    len: value & AI_LEN_MASK,
+                    len,
                     sample_rate_hz: self.ai_sample_rate_hz()?,
                 };
                 let admission = self.accept_ai_dma(request)?;
@@ -429,10 +433,10 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
             }
             AI_CONTROL_REG => {
                 let requested = value & 1;
-                if self.ai_control == 1
-                    && requested == 0
-                    && (self.current_ai.is_some() || self.queued_ai.is_some())
-                {
+                let has_active_nonzero_ai = self
+                    .current_ai
+                    .is_some_and(|current| current.request.len != 0);
+                if self.ai_control == 1 && requested == 0 && has_active_nonzero_ai {
                     return Err(DeviceFault::AiControlWhileBusy {
                         current: self.ai_control,
                         requested,
@@ -470,8 +474,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                 }
                 let tv_type = self.tv_type.ok_or(DeviceFault::AiClockUnconfigured)?;
                 let affected_dma_ids = [
-                    self.current_ai.map(|current| current.id),
-                    self.queued_ai.map(|queued| queued.id),
+                    self.current_ai
+                        .filter(|current| current.request.len != 0)
+                        .map(|current| current.id),
+                    self.queued_ai
+                        .filter(|queued| queued.request.len != 0)
+                        .map(|queued| queued.id),
                 ];
                 let retimed = self
                     .current_ai
@@ -1059,6 +1067,7 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         .is_some_and(|current| current.token == token) =>
                 {
                     self.queued_ai
+                        .filter(|next| next.request.len == 0 || self.ai_control & 1 != 0)
                         .map(|next| self.prepare_ai_dma(next.id, next.request, key.0))
                         .transpose()?
                 }
@@ -1144,64 +1153,59 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     if current.token != token {
                         continue;
                     }
-                    let full_before_completion = self.queued_ai.is_some();
                     self.current_ai = None;
-                    self.record(DeviceTraceKind::AiDmaComplete(current.request));
-                    if self.queued_ai.take().is_some() {
-                        let promoted = prepared_ai_promotion.expect(
-                            "queued AI promotion was preflighted before event-state mutation",
-                        );
-                        self.commit_ai_dma(promoted);
-                        let notification = DeviceNotification::AiDmaStarted(AiDmaStart {
-                            id: promoted.id,
-                            request: promoted.request,
-                            started_at: promoted.started_at,
-                            dacrate: self.ai_dacrate,
-                        });
+                    if current.request.len != 0 {
+                        self.record(DeviceTraceKind::AiDmaComplete(current.request));
+                    }
+                    let promoted_queued = if let Some(next) = self.queued_ai.take() {
+                        if let Some(promoted) = prepared_ai_promotion {
+                            self.commit_ai_slot(promoted);
+                            if promoted.request.len != 0 {
+                                let notification = DeviceNotification::AiDmaStarted(AiDmaStart {
+                                    id: promoted.id,
+                                    request: promoted.request,
+                                    started_at: promoted.started_at,
+                                    dacrate: self.ai_dacrate,
+                                });
+                                notifications.push(notification);
+                                self.record(DeviceTraceKind::NotificationReady(notification));
+                            }
+                        } else {
+                            // A zero-length current slot can retire while
+                            // AI_CONTROL is 0 (`ares/n64/ai/ai.cpp:50`),
+                            // promoting a nonzero queued buffer into slot 0
+                            // where it remains CONTROL-dormant until enabled.
+                            debug_assert_eq!(self.ai_control & 1, 0);
+                            debug_assert_ne!(next.request.len, 0);
+                            self.current_ai = Some(PendingAi {
+                                id: next.id,
+                                token: self.next_event_sequence,
+                                request: next.request,
+                                started_at: self.now,
+                                deadline: self.now,
+                            });
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    // Every completed nonzero AI DMA raises AI, whether or not
+                    // a second buffer was queued behind it: `osAiSetNextBuffer`
+                    // refuses only on a full FIFO, so a single-buffered guest
+                    // must still receive its completion interrupt. A zero-length
+                    // slot already raised AI on empty-FIFO admission (or when an
+                    // earlier slot promoted it), so retiring a lone zero-length
+                    // slot (`!promoted_queued`) does not re-assert AI, while
+                    // promoting a successor behind it does (`ares/n64/ai/io.cpp:40`,
+                    // `ares/n64/ai/ai.cpp:50-56`).
+                    if current.request.len != 0 || promoted_queued {
+                        self.raise_interrupt(InterruptSource::Ai);
+                    }
+                    if current.request.len != 0 {
+                        let notification = DeviceNotification::AiDmaComplete(current.request);
                         notifications.push(notification);
                         self.record(DeviceTraceKind::NotificationReady(notification));
                     }
-                    // **Unconditional.** Every completed AI DMA raises AI,
-                    // whether or not a second buffer was queued behind it.
-                    //
-                    // This used to fire only when the FIFO had been FULL
-                    // (`full_before_completion`), reasoning from rcp.h that a
-                    // FULL 1 -> 0 transition is the interrupt edge. **rcp.h
-                    // does not say that.** It defines AI_STATUS_FIFO_FULL as
-                    // a STATUS BIT (`ultra64/rcp.h:576`) and states nothing
-                    // about interrupt edges; the old rule was inferred from a
-                    // register definition that does not carry it. What rcp.h
-                    // DOES say about AI and interrupts is the opposite kind of
-                    // statement: `AI_STATUS_REG` is annotated "(W): clear
-                    // audio interrupt" (`ultra64/rcp.h:570`) -- a WRITE clears
-                    // the interrupt. Nothing there makes a FIFO-full
-                    // transition the thing that RAISES it.
-                    //
-                    // The positive argument comes from the libultra contract
-                    // itself, which is what this ABI must serve. `osAiSetNext-
-                    // Buffer` refuses a submission only when the FIFO is
-                    // already full, returning -1 (its decompiled form reads
-                    // `AI_STATUS_REG` and tests `AI_STATUS_FIFO_FULL`); a
-                    // guest is therefore free to keep exactly ONE buffer in
-                    // flight and submit the next one after the previous
-                    // completes. Under the old FIFO-full gate that guest never
-                    // receives a completion, so `osAiSetNextBuffer`-driven
-                    // audio could not work at all for a single-buffered
-                    // player. A completion the guest cannot observe is not a
-                    // completion.
-                    //
-                    // Concretely: the gated version dropped the completion for
-                    // a lone buffer, so a guest that enqueues one AI DMA and
-                    // blocks on the completion queue never wakes. It also made
-                    // the two completions of a two-buffer sequence asymmetric
-                    // -- the first raised because a buffer was queued behind
-                    // it, the last did not -- which no register documentation
-                    // distinguishes.
-                    let _ = full_before_completion;
-                    self.raise_interrupt(InterruptSource::Ai);
-                    let notification = DeviceNotification::AiDmaComplete(current.request);
-                    notifications.push(notification);
-                    self.record(DeviceTraceKind::NotificationReady(notification));
                 }
                 DeviceEvent::Si { token } => {
                     let Some(pending) = self.pending_si else {

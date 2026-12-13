@@ -164,9 +164,9 @@ pub fn ai_length_stats() -> (u64, u32) {
 ///
 /// The public `rcp.h` AI-control definition makes bit 0 the DMA enable. This
 /// shim repeats the public enable transition through the same typed MMIO path
-/// before it latches DRAM/LEN. `osInitialize` establishes the initial enable
-/// used by callers which submit through raw DRAM/LEN writes. The FIFO-full
-/// rejection remains side-effect free, including leaving CONTROL unchanged.
+/// before it latches DRAM/LEN (`osInitialize` establishes the initial enable for
+/// raw DRAM/LEN writers); FIFO-full rejection returns -1 side-effect-free, while
+/// `(size & 0x0003_FFF8) == 0` enters an available FIFO slot with zero host PCM.
 ///
 /// This is also the one correct host-output boundary. A live OoT `M_AUDTASK`
 /// has `OSTask.output_buff == 0`/`output_buff_size == 0`; its `A_SAVEBUFF`
@@ -939,5 +939,290 @@ mod tests {
         let mut ctx = ctx_zeroed();
         unsafe { osAiGetLength_recomp(std::ptr::null_mut(), &mut ctx as *mut _) };
         assert_eq!(ctx.r2, 0, "idle AI_LEN is owned by the device fabric");
+    }
+
+    #[test]
+    fn os_ai_set_next_buffer_masked_zero_uses_fifo_without_delivering_pcm_and_rejects_when_full() {
+        use std::sync::{Arc, Mutex};
+
+        struct StrictCountingBackend {
+            samples_seen: Arc<Mutex<Vec<i16>>>,
+            dma_events: Arc<Mutex<Vec<(&'static str, fn64_runtime::AiDmaId)>>>,
+        }
+        impl AudioBackend for StrictCountingBackend {
+            fn create(
+                &mut self,
+                _cfg: &fn64_audio::AudioConfig,
+            ) -> Result<(), fn64_audio::AudioError> {
+                Ok(())
+            }
+            fn queue_samples(
+                &mut self,
+                pcm: fn64_audio::GuestPcm16<'_>,
+            ) -> Result<(), fn64_audio::AudioError> {
+                self.samples_seen
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .extend_from_slice(pcm.samples());
+                Ok(())
+            }
+            fn frames_remaining(
+                &self,
+            ) -> Result<fn64_audio::HostFrameCount, fn64_audio::AudioError> {
+                Ok(fn64_audio::HostFrameCount::ZERO)
+            }
+            fn queue_dma(
+                &mut self,
+                id: fn64_runtime::AiDmaId,
+                pcm: fn64_audio::GuestPcm16<'_>,
+            ) -> Result<(), fn64_audio::AudioError> {
+                self.queue_samples(pcm)?;
+                self.dma_events
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(("queued", id));
+                Ok(())
+            }
+            fn notify_dma_started(
+                &mut self,
+                start: fn64_runtime::AiDmaStart,
+            ) -> Result<(), fn64_audio::AudioError> {
+                let mut events = self
+                    .dma_events
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                assert!(
+                    events
+                        .iter()
+                        .any(|&(kind, id)| kind == "queued" && id == start.id),
+                    "active AI DMA {} started without a queued host payload",
+                    start.id.get()
+                );
+                events.push(("started", start.id));
+                Ok(())
+            }
+            fn set_frequency(&mut self, _sample_rate_hz: fn64_audio::GuestSampleRateHz) {}
+        }
+
+        const RDRAM_LEN: usize = 4096;
+        crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+        configure_ntsc();
+        crate::pi::set_mi_interrupt_mask(fn64_runtime::InterruptSource::Ai.bit());
+
+        let mut rdram = vec![0x5Au8; RDRAM_LEN];
+        unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+        let samples_seen = Arc::new(Mutex::new(Vec::new()));
+        let dma_events = Arc::new(Mutex::new(Vec::new()));
+        set_audio_backend(
+            Box::new(StrictCountingBackend {
+                samples_seen: Arc::clone(&samples_seen),
+                dma_events: Arc::clone(&dma_events),
+            }),
+            RDRAM_LEN,
+        );
+        AUDIO_OUTPUT_STATS.with(|cell| cell.set(AudioOutputStats::new()));
+
+        let mut frequency = ctx_with(32_000, 0, 0);
+        unsafe { osAiSetFrequency_recomp(rdram.as_mut_ptr(), &mut frequency) };
+        assert_eq!(frequency.r2, 32_006);
+
+        // Available empty FIFO: size == 0 succeeds, occupies slot 0, asserts
+        // MI_INTR_AI immediately, and delivers zero PCM bytes to AudioBackend.
+        let mut first_zero = ctx_with(0xFFFF_FFFF_8000_0400, 0, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut first_zero) };
+        assert_eq!(first_zero.r2, 0);
+        assert!(crate::pi::cpu_interrupt_pending());
+        assert_eq!(
+            crate::pi::live_ai_status(),
+            fn64_runtime::AI_STATUS_ENABLED | fn64_runtime::AI_STATUS_BUSY
+        );
+        assert_eq!(crate::pi::live_ai_length(), 0);
+        assert!(samples_seen.lock().unwrap().is_empty());
+        assert!(dma_events.lock().unwrap().is_empty());
+        assert_eq!(audio_output_stats(), AudioOutputStats::new());
+
+        crate::pi::clear_device_interrupt(fn64_runtime::InterruptSource::Ai);
+        assert!(!crate::pi::cpu_interrupt_pending());
+
+        // Available second slot: size == 4 masks to 0, asserts FULL without
+        // aborting slot 0, and delivers zero PCM bytes to AudioBackend.
+        let mut second_sub8 = ctx_with(0xFFFF_FFFF_8000_0800, 4, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut second_sub8) };
+        assert_eq!(second_sub8.r2, 0);
+        assert!(!crate::pi::cpu_interrupt_pending());
+        assert_eq!(
+            crate::pi::live_ai_status(),
+            fn64_runtime::AI_STATUS_ENABLED
+                | fn64_runtime::AI_STATUS_BUSY
+                | fn64_runtime::AI_STATUS_FULL
+        );
+        assert_eq!(
+            with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+            0x0800
+        );
+
+        // Full FIFO: both size == 0 and size == 4 return -1 without mutating
+        // AI_DRAM_ADDR or contacting AudioBackend.
+        for rejected_size in [0u64, 4] {
+            let mut full = ctx_with(0xFFFF_FFFF_8000_0c00, rejected_size, 0);
+            unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut full) };
+            assert_eq!(full.r2, u64::MAX);
+            assert_eq!(
+                with_host(|host| host.device_fabric.snapshot().ai_dram_addr.offset()),
+                0x0800
+            );
+        }
+
+        // Slot 0 retires -> slot 1 promotes and asserts MI_INTR_AI without
+        // violating AudioBackend's queued-before-started invariant.
+        let first_deadline = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(first_deadline);
+        assert!(crate::pi::cpu_interrupt_pending());
+        assert_eq!(
+            crate::pi::live_ai_status(),
+            fn64_runtime::AI_STATUS_ENABLED | fn64_runtime::AI_STATUS_BUSY
+        );
+        crate::pi::clear_device_interrupt(fn64_runtime::InterruptSource::Ai);
+
+        let second_deadline = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(second_deadline);
+        assert_eq!(crate::pi::live_ai_status(), fn64_runtime::AI_STATUS_ENABLED);
+        assert!(!crate::pi::cpu_interrupt_pending());
+        assert!(samples_seen.lock().unwrap().is_empty());
+        assert!(dma_events.lock().unwrap().is_empty());
+        assert_eq!(audio_output_stats(), AudioOutputStats::new());
+
+        // Masked-zero queued behind a real 16-byte PCM buffer delivers only the
+        // real buffer's 8 samples and promotes/retires cleanly afterward.
+        for (index, sample) in [100i16, -100, 200, -200, 300, -300, 400, -400]
+            .into_iter()
+            .enumerate()
+        {
+            let physical = (0x200 + index * 2) ^ 2;
+            rdram[physical..physical + 2].copy_from_slice(&sample.to_ne_bytes());
+        }
+        let mut real_buf = ctx_with(0xFFFF_FFFF_8000_0200, 16, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut real_buf) };
+        assert_eq!(real_buf.r2, 0);
+        let mut trailing_zero = ctx_with(0xFFFF_FFFF_8000_0600, 4, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut trailing_zero) };
+        assert_eq!(trailing_zero.r2, 0);
+        assert_eq!(samples_seen.lock().unwrap().len(), 8);
+        assert_eq!(dma_events.lock().unwrap().len(), 2);
+
+        let real_deadline = with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(real_deadline);
+        assert!(crate::pi::cpu_interrupt_pending());
+        crate::pi::clear_device_interrupt(fn64_runtime::InterruptSource::Ai);
+
+        let trailing_deadline =
+            with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(trailing_deadline);
+        assert_eq!(crate::pi::live_ai_status(), fn64_runtime::AI_STATUS_ENABLED);
+        assert!(!crate::pi::cpu_interrupt_pending());
+        assert_eq!(samples_seen.lock().unwrap().len(), 8);
+        assert_eq!(dma_events.lock().unwrap().len(), 2);
+
+        // Register a HostKernel OS_EVENT_AI queue to verify masked-zero-only
+        // submissions raise MI_INTR_AI on the device fabric without posting a
+        // HostKernel OS_EVENT_AI completion message.
+        let ai_queue = RdramAddr::from_offset(0x380);
+        with_executor(|exec| {
+            exec.create_mesg_queue(ai_queue, 4);
+            exec.set_event_mesg(6, ai_queue, 0xA1);
+        });
+        let mut zero_only = ctx_with(0xFFFF_FFFF_8000_0700, 0, 0);
+        unsafe { osAiSetNextBuffer_recomp(rdram.as_mut_ptr(), &mut zero_only) };
+        assert_eq!(zero_only.r2, 0);
+        assert!(crate::pi::cpu_interrupt_pending());
+        assert_eq!(
+            with_executor(|exec| exec.recv_mesg(99, ai_queue, false)),
+            fn64_runtime::RecvMesgOutcome::WouldBlock,
+            "masked-zero admission must raise MI_INTR_AI without synthesizing OS_EVENT_AI"
+        );
+        crate::pi::clear_device_interrupt(fn64_runtime::InterruptSource::Ai);
+        let zero_only_deadline =
+            with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(zero_only_deadline);
+        assert_eq!(
+            with_executor(|exec| exec.recv_mesg(99, ai_queue, false)),
+            fn64_runtime::RecvMesgOutcome::WouldBlock,
+            "retiring a lone masked-zero slot must not post OS_EVENT_AI"
+        );
+
+        // Raw sequence `CONTROL=1 -> LEN=0 -> LEN=16 -> CONTROL=0` must allow
+        // disabling CONTROL while slot 0 is zero-length, promote the queued
+        // nonzero buffer dormant on the sample tick, and emit exactly one
+        // matching host start notification when CONTROL is re-enabled.
+        assert!(crate::pi::write_raw_mmio_word(AI_CONTROL_REG, AI_CONTROL_DMA_ON));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x200));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 0));
+        assert!(crate::pi::cpu_interrupt_pending());
+        crate::pi::clear_device_interrupt(fn64_runtime::InterruptSource::Ai);
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x200));
+        assert!(crate::pi::write_raw_mmio_word(0xA450_0004, 16));
+        let queued_events_before_disable = dma_events.lock().unwrap().clone();
+        assert_eq!(
+            queued_events_before_disable.len(),
+            3,
+            "queued nonzero buffer should emit only a queued event while behind slot 0"
+        );
+        let queued_id = queued_events_before_disable[2].1;
+        assert_eq!(queued_events_before_disable[2].0, "queued");
+
+        assert!(crate::pi::write_raw_mmio_word(AI_CONTROL_REG, 0));
+        let disable_zero_deadline =
+            with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(disable_zero_deadline);
+        assert!(crate::pi::cpu_interrupt_pending());
+        assert_eq!(crate::pi::live_ai_status(), fn64_runtime::AI_STATUS_BUSY);
+        assert_eq!(
+            dma_events.lock().unwrap().len(),
+            3,
+            "dormant promotion with CONTROL=0 must not notify AudioBackend of start"
+        );
+        crate::pi::clear_device_interrupt(fn64_runtime::InterruptSource::Ai);
+
+        assert!(crate::pi::write_raw_mmio_word(AI_CONTROL_REG, AI_CONTROL_DMA_ON));
+        {
+            let events = dma_events.lock().unwrap();
+            assert_eq!(
+                events.len(),
+                4,
+                "re-enabling CONTROL must emit exactly one matching start notification"
+            );
+            assert_eq!(events[3], ("started", queued_id));
+        }
+        let promoted_finish =
+            with_host(|host| host.device_fabric.next_deadline().unwrap().get());
+        crate::advance_virtual_time(promoted_finish);
+        assert_eq!(
+            with_executor(|exec| exec.recv_mesg(99, ai_queue, false)),
+            fn64_runtime::RecvMesgOutcome::Delivered(0xA1)
+        );
+    }
+
+    #[test]
+    fn raw_and_libultra_masked_zero_submissions_share_one_future_state() {
+        for size in [0u32, 4] {
+            crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+            crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+            assert!(crate::pi::write_raw_mmio_word(
+                AI_CONTROL_REG,
+                AI_CONTROL_DMA_ON
+            ));
+            assert!(crate::pi::write_raw_mmio_word(0xA450_0000, 0x2_000));
+            assert!(crate::pi::write_raw_mmio_word(0xA450_0004, size));
+            let raw = crate::device_evidence_snapshot();
+
+            crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+            crate::load_rom_with_fixed_pi_latency(Vec::new(), 1);
+            let mut submit = ctx_with(0xFFFF_FFFF_8000_2000, u64::from(size), 0);
+            unsafe { osAiSetNextBuffer_recomp(std::ptr::null_mut(), &mut submit) };
+            let managed = crate::device_evidence_snapshot();
+
+            assert_eq!(submit.r2, 0);
+            assert_eq!(managed, raw, "masked-zero size={size}");
+        }
     }
 }
