@@ -795,11 +795,13 @@ fn the_admitted_selector_tables_are_exactly_these() {
         ADMITTED_COLOR_INPUTS,
         [
             ColorInput::Texel0,
+            ColorInput::Texel1,
             ColorInput::Primitive,
             ColorInput::Environment,
             ColorInput::One,
             ColorInput::Zero,
             ColorInput::Texel0Alpha,
+            ColorInput::Texel1Alpha,
             ColorInput::PrimitiveAlpha,
             ColorInput::EnvAlpha,
             ColorInput::PrimLodFrac,
@@ -811,6 +813,7 @@ fn the_admitted_selector_tables_are_exactly_these() {
         ADMITTED_ALPHA_INPUTS,
         [
             AlphaInput::Texel0,
+            AlphaInput::Texel1,
             AlphaInput::Primitive,
             AlphaInput::Environment,
             AlphaInput::One,
@@ -1005,11 +1008,13 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
         .validate_one_cycle()
     };
 
-    // ADMITTED: each reads a component of a register this executor
-    // already sources. Before this widening every one of these was
-    // `UnsupportedColorInput`.
+    // ADMITTED: each reads a component of a register or tile this executor
+    // supplies (`Texel1`/`Texel1Alpha` sample `tile1 = (tile_index + 1) & 7`,
+    // refusing with `UnboundTile` at execution when `tile1` is unbound).
     for target in [
         ColorInput::Texel0Alpha,
+        ColorInput::Texel1,
+        ColorInput::Texel1Alpha,
         ColorInput::PrimitiveAlpha,
         ColorInput::EnvAlpha,
         ColorInput::PrimLodFrac,
@@ -1017,23 +1022,24 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
         let (slot, params) = color_probe_for(target);
         assert!(
             shading(params).is_ok(),
-            "{target:?} (via {slot:?}) reads a register this executor \
-             already supplies and must be admitted"
+            "{target:?} (via {slot:?}) reads a register or tile this executor \
+             supplies and must be admitted"
         );
     }
-    let index = alpha_index_for(AlphaInput::PrimLodFrac);
-    let params = pack_second_cycle([1, 1, 16, 7], [7, 7, index, 7]);
-    assert!(
-        shading(params).is_ok(),
-        "AlphaInput::PrimLodFrac (slot-C index {index}) comes from the \
-         same SetPrimColor word as Primitive and must be admitted"
-    );
+    for alpha_target in [AlphaInput::Texel1, AlphaInput::PrimLodFrac] {
+        let index = alpha_index_for(alpha_target);
+        let params = pack_second_cycle([1, 1, 16, 7], [7, 7, index, 7]);
+        assert!(
+            shading(params).is_ok(),
+            "{alpha_target:?} (slot-C index {index}) must be admitted"
+        );
+    }
 
     // STILL REFUSED: each reads a `base_inputs` field this executor
     // leaves at zero *with no authority saying zero is what the
     // hardware produces*. There is no `SetConvert`/`SetKey` plumbing,
-    // no LOD stage, no noise seed, and no decoded tile+1 -- so
-    // admitting one would combine against an invented value.
+    // no LOD stage, and no noise seed -- so admitting one would combine
+    // against an invented value.
     //
     // `Shade`/`ShadeAlpha` is deliberately NOT in this list any more,
     // and the distinction is the whole point of the list. Its zero is
@@ -1054,8 +1060,6 @@ fn register_backed_selectors_are_admitted_and_invented_ones_are_not() {
         ColorInput::K5,
         ColorInput::KeyCenter,
         ColorInput::KeyScale,
-        ColorInput::Texel1,
-        ColorInput::Texel1Alpha,
     ] {
         let (slot, params) = color_probe_for(target);
         assert_eq!(
@@ -1504,17 +1508,11 @@ fn combined_in_the_first_slice_of_two_cycles_is_still_refused() {
         .expect("the same wire word read as one-cycle names no COMBINED at all");
 }
 
-/// **`Texel1` stays refused in BOTH slices of a two-cycle program.**
-///
-/// A rectangle binds one tile ([`TexrectTileBinding`] carries a single
-/// descriptor), so there is no decoded tile+1 to sample. The reference
-/// lane refuses `Texel1` for a rectangle for exactly that reason
-/// (`fn64-render-reference/src/backend/validate.rs:479-483`). Widening
-/// the cycle admission must not widen this one.
+/// **`Texel1` is admitted in BOTH slices of a texrect two-cycle program (recording
+/// `references_tile1 == true`), while single-tile primitives (`validate_combiner_program_for`)
+/// still refuse `Texel1` in both slices.**
 #[test]
-fn texel1_is_refused_in_both_slices_of_a_two_cycle_program() {
-    // Color slot A index 2 is TEXEL0's neighbour TEXEL1 in
-    // `colorInputCommon`; placed in cycle 0 first, then in cycle 1.
+fn texel1_is_admitted_for_texrect_with_tile1_gate_and_refused_for_single_tile_primitives() {
     let in_first = merge_cycles(
         pack_first_cycle([2, 8, 16, 3], [7, 7, 7, 3]),
         pack_second_cycle([8, 8, 16, 0], [7, 7, 7, 0]),
@@ -1523,21 +1521,43 @@ fn texel1_is_refused_in_both_slices_of_a_two_cycle_program() {
         pack_first_cycle([8, 8, 16, 3], [7, 7, 7, 3]),
         pack_second_cycle([2, 8, 16, 0], [7, 7, 7, 0]),
     );
+    let cycle1_swapped_texel0 = merge_cycles(
+        pack_first_cycle([1, 8, 16, 7], [7, 7, 7, 1]),
+        pack_second_cycle([1, 0, 5, 0], [7, 7, 7, 0]),
+    );
     for (program, slice) in [(in_first, "cycle 0"), (in_second, "cycle 1")] {
         let shading = TexrectShading::new(
             program,
             Color4::from_wire(ENV_WIRE),
             PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
         );
+        let validated = shading
+            .validate_combiner_program(CombinerProgramCycles::BothSlices)
+            .unwrap_or_else(|e| panic!("texrect must admit TEXEL1 in {slice}: {e}"));
+        assert!(
+            validated.references_tile1(CombinerProgramCycles::BothSlices),
+            "TEXEL1 in {slice} must require tile1 binding"
+        );
         assert_eq!(
-            shading.validate_combiner_program(CombinerProgramCycles::BothSlices),
+            shading.validate_combiner_program_for(CombinerProgramCycles::BothSlices, true, true),
             Err(TexrectExecutionError::UnsupportedColorInput {
                 slot: ColorInputSlot::A,
                 input: ColorInput::Texel1,
             }),
-            "TEXEL1 in {slice} has no decoded tile+1 behind it and must be refused"
+            "single-tile primitives without tile1 must still refuse TEXEL1 in {slice}"
         );
     }
+    let swapped = TexrectShading::new(
+        cycle1_swapped_texel0,
+        Color4::from_wire(ENV_WIRE),
+        PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
+    )
+    .validate_combiner_program(CombinerProgramCycles::BothSlices)
+    .expect("cycle-1 TEXEL0 in two-cycle mode is admitted");
+    assert!(
+        swapped.references_tile1(CombinerProgramCycles::BothSlices),
+        "two-cycle cycle-1 TEXEL0 swaps to tex_val1 (tile1) and must require tile1"
+    );
 }
 
 /// **The reason Fill cannot be admitted by widening the match above,

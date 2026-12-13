@@ -222,19 +222,52 @@ fn non_finite_texcoords_are_refused_by_name() {
     ));
 }
 
-/// Kills `TexcoordOutOfRange` at both ends, one step outside the S10.5
-/// range and integral at the scale -- so it passes the
-/// `NonIntegralTexcoord` guard above it and can only be caught here.
-///
-/// The witnesses are derived, not guessed: `i16::MAX + 1 = 32768` and
-/// `i16::MIN - 1 = -32769` scaled back down by 32. Both are exactly
-/// representable in f32 (integers well inside the 24-bit range), so
-/// the product is exactly the out-of-range integer.
+/// Half-open endpoints at or past `±1024.0` (`±32768` S10.5 units) are
+/// admitted in `i32` for monotonic linear stepping and wrap modularly into
+/// signed 16-bit S10.5 per pixel (`as i16`), matching
+/// `fn64-render-reference`'s `TextureCoordinateS10_5::from_texels_bounded`.
+#[test]
+fn s10_5_endpoints_at_and_past_1024_step_monotonically_and_wrap_modularly_per_pixel() {
+    let viewport = RectViewportPixels {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 4,
+    };
+    // Half-open 0.0 -> 1024.0 (256 texels/pixel) and 0.0 -> -1536.0 (-384 texels/pixel).
+    let draw =
+        TexrectDraw::try_from_viewport_and_texcoords(viewport, [0.0, 0.0], [2048.0, -1536.0])
+            .expect("wire-reachable i32 S10.5 endpoints >= 1024.0 and < -1024.0 are admitted");
+    assert_eq!(
+        (draw.s_start, draw.t_start, draw.s_end, draw.t_end),
+        (0, 0, 65536, -49152)
+    );
+    // S steps by +512 texels (+16384 S10.5): 0, +16384, +32768 -> -32768, +49152 -> -16384.
+    assert_eq!(
+        [draw.s_at(0), draw.s_at(1), draw.s_at(2), draw.s_at(3)],
+        [0, 16384, -32768, -16384]
+    );
+    // T steps by -384 texels (-12288 S10.5): 0, -12288, -24576, -36864 -> +28672.
+    assert_eq!(
+        [draw.t_at(0), draw.t_at(1), draw.t_at(2), draw.t_at(3)],
+        [0, -12288, -24576, 28672]
+    );
+}
+
+/// Kills `TexcoordOutOfRange` at both ends of IEEE-754 `f32`'s exact S10.5
+/// integer range (`±2^24` S10.5 units = `±524_288.0` texels). At `2^24` the
+/// `f32` ULP is `2.0`, so `(1 << 24) + 2` is the smallest strictly-outside
+/// integer exactly representable in `f32` (passes `NonIntegralTexcoord` and
+/// hits `TexcoordOutOfRange`).
 #[test]
 fn an_out_of_range_texcoord_is_refused_by_name_at_both_ends() {
-    let above = (f32::from(i16::MAX) + 1.0) / 32.0;
-    let below = (f32::from(i16::MIN) - 1.0) / 32.0;
-    assert_eq!((above * 32.0, below * 32.0), (32768.0, -32769.0));
+    let max_exact = TexrectDraw::MAX_EXACT_S10_5 as f32;
+    let above = (max_exact + 2.0) / 32.0;
+    let below = (-max_exact - 2.0) / 32.0;
+    assert_eq!(
+        (above * 32.0, below * 32.0),
+        (max_exact + 2.0, -max_exact - 2.0)
+    );
     assert_eq!(
         (above * 32.0).fract(),
         0.0,
@@ -255,15 +288,18 @@ fn an_out_of_range_texcoord_is_refused_by_name_at_both_ends() {
             "{value}"
         );
     }
-    // The endpoints themselves stay admitted -- a mutant tightening
+    // The inclusive exact-integer endpoints stay admitted -- a mutant tightening
     // `<`/`>` into `<=`/`>=` is killed here, not by the cases above.
     let draw = TexrectDraw::try_from_viewport_and_texcoords(
         admitted_viewport(),
-        [f32::from(i16::MIN) / 32.0, f32::from(i16::MAX) / 32.0],
+        [-max_exact / 32.0, max_exact / 32.0],
         [3.5, 4.25],
     )
-    .expect("the inclusive S10.5 endpoints are admitted");
-    assert_eq!((draw.s_start, draw.t_start), (i16::MIN, i16::MAX));
+    .expect("the inclusive exact-f32 S10.5 endpoints are admitted");
+    assert_eq!(
+        (draw.s_start, draw.t_start),
+        (-TexrectDraw::MAX_EXACT_S10_5, TexrectDraw::MAX_EXACT_S10_5)
+    );
 }
 
 /// Every refusal renders a non-empty message naming its own axis or

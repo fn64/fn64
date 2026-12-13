@@ -61,11 +61,13 @@
 //! window issues 2,520 texrects, **all one-cycle and none Copy**, running
 //! exactly two combiner programs between them, reading only `Texel0`,
 //! `Primitive`, `Environment`, `Zero` and `One`
-//! (`docs/rt64/RT64-WM2000-CYCLE-MODES.md` §§1-2). Every other selector --
-//! `Shade`, `Texel1`, the LOD fractions, noise, the chroma key -- is
-//! refused **by name** at [`TexrectShading::validate_combiner_program`],
-//! before any pixel is produced, so a title that needs one gets a loud
-//! error rather than pixels combined against a zero this executor invented.
+//! (`docs/rt64/RT64-WM2000-CYCLE-MODES.md` §§1-2). `Texel1` and `Texel1Alpha`
+//! are also admitted on non-LOD (`G_TL_TILE`) texture rectangles by sampling
+//! `tile1 = (tile_index + 1) & 7`; every other unimplemented selector --
+//! `LodFraction`, `Noise`, chroma key -- and `G_TL_LOD` `Texel1` draws are
+//! refused **by name** at [`TexrectShading::validate_combiner_program`] or
+//! before rasterization, so a title that needs one gets a loud error rather
+//! than pixels combined against a zero or wrong tile.
 //! `Combined` is admitted in exactly one place, a two-cycle program's
 //! second slice, where a first-cycle result exists for it to read.
 //!
@@ -77,9 +79,10 @@
 //!   carry wrap between them. Its second slice is the one place `Combined`
 //!   is an admitted selector, matching the reference lane's rule that
 //!   `COMBINED` before a first-cycle result exists is a refusal. `Texel1`
-//!   stays refused in both slices: a rectangle binds one tile, so there is
-//!   no decoded tile+1 to sample -- the reference refuses it for that same
-//!   reason (`backend/validate.rs:479-483`). Fill cycle remains refused
+//!   and `Texel1Alpha` sample `tile1 = (tile_index + 1) & 7` when referenced
+//!   (failing loudly with `UnboundTile` / `TexrectUnboundTile` if `tile1` is
+//!   unbound, matching `backend/validate.rs:479-483,509-513`). Fill cycle
+//!   remains refused
 //!   by name ([`TexrectExecutionError::UnsupportedCycleType`]). n64brew
 //!   documents what it should do ("In FILL mode this behaves identically to
 //!   Fill Rectangle") and the reference lane implements it, so this refusal

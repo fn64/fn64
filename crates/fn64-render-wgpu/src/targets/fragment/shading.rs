@@ -146,40 +146,41 @@ pub struct TexrectShading {
 ///   `CombinerInputs` by `combiner_inputs_from_fragment_registers` from the
 ///   same `SetPrimColor` word that supplies `Primitive`.
 ///
-/// `docs/rt64/RT64-LANE-DIVERGENCES.md` D4 lists twelve selectors this executor
-/// refused while `crate::combiner` implements all of them, and scores the
-/// gap reference-correct. Four is the subset that is a *wiring* gap. The
-/// rest stay refused, and for a reason the audit's framing does not
-/// separate out: `crate::combiner` implementing a selector means it can
-/// read the corresponding `CombinerInputs` field, not that this executor
-/// can fill it. `LodFraction`, `Noise`, `K4`, `K5`, `KeyCenter` and
-/// `KeyScale` all read fields [`TexrectShading::base_inputs`] leaves at
-/// zero. The conversion and keying registers are latched in durable RDP
-/// state, and this fragment path has no inputs wired to them. It also has no
-/// LOD stage or noise authority (the same one [`TexrectNoiseStage`] refuses by name).
-/// Admitting them would combine against an invented zero, which is exactly
-/// the failure the `Shade` refusal exists to prevent. `Texel1` and
-/// `Texel1Alpha` stay refused because a rectangle binds one tile, which is
-/// the reference's own reason (`backend/validate.rs:479-483`).
-pub(in crate::targets) const ADMITTED_COLOR_INPUTS: [ColorInput; 9] = [
+/// `docs/rt64/RT64-LANE-DIVERGENCES.md` D4/D30: `Texel1` and `Texel1Alpha`
+/// (plus `AlphaInput::Texel1`) are admitted on `TextureRectangle` (`texel1_available = true`),
+/// where the executor binds and samples `tile1 = (tile_index + 1) & 7` when
+/// referenced (failing loudly with `UnboundTile` / `TexrectUnboundTile` if
+/// `tile1` has no staged `SetTile`/`SetTileSize`, matching
+/// `fn64-render-reference/src/backend/validate.rs:479-483,509-513`). Single-tile
+/// primitives (`RawTriangle`, combined `FillRectangle`) pass `texel1_available = false`
+/// and continue to refuse `Texel1`/`Texel1Alpha`.
+/// `LodFraction`, `Noise`, `K4`, `K5`, `KeyCenter` and `KeyScale` still read
+/// fields [`TexrectShading::base_inputs`] leaves at zero (the conversion and
+/// keying registers are latched in durable RDP state without fragment wiring,
+/// and there is no LOD stage or noise authority), so admitting them would
+/// combine against an invented zero.
+pub(in crate::targets) const ADMITTED_COLOR_INPUTS: [ColorInput; 11] = [
     ColorInput::Texel0,
+    ColorInput::Texel1,
     ColorInput::Primitive,
     ColorInput::Environment,
     ColorInput::One,
     ColorInput::Zero,
     ColorInput::Texel0Alpha,
+    ColorInput::Texel1Alpha,
     ColorInput::PrimitiveAlpha,
     ColorInput::EnvAlpha,
     ColorInput::PrimLodFrac,
 ];
 
 /// [`ADMITTED_COLOR_INPUTS`]' alpha counterpart, same measurement and same
-/// rationale -- including the register-backed widening, which for the alpha
-/// selectors adds only `PrimLodFrac`. The alpha enum has no `*Alpha`
-/// variants: an alpha selector already resolves to a scalar, so
-/// `AlphaInput::Primitive` *is* `prim_color[3]`.
-pub(in crate::targets) const ADMITTED_ALPHA_INPUTS: [AlphaInput; 6] = [
+/// rationale -- including `AlphaInput::Texel1` (gated on `texel1_available`)
+/// and `PrimLodFrac`. The alpha enum has no `*Alpha` variants: an alpha
+/// selector already resolves to a scalar, so `AlphaInput::Primitive` *is*
+/// `prim_color[3]`.
+pub(in crate::targets) const ADMITTED_ALPHA_INPUTS: [AlphaInput; 7] = [
     AlphaInput::Texel0,
+    AlphaInput::Texel1,
     AlphaInput::Primitive,
     AlphaInput::Environment,
     AlphaInput::One,
@@ -291,7 +292,13 @@ impl CombinerProgramSlice {
     /// planes carry a real interpolated value this executor does not have,
     /// and reading `base_inputs`' zeroed field would be the silent
     /// substitution this admission exists to prevent.
-    fn admits_color(self, input: ColorInput, shade_available: bool, texel_available: bool) -> bool {
+    fn admits_color(
+        self,
+        input: ColorInput,
+        shade_available: bool,
+        texel0_available: bool,
+        texel1_available: bool,
+    ) -> bool {
         if matches!(input, ColorInput::Combined | ColorInput::CombinedAlpha) {
             return self.resolves_the_combined_selector();
         }
@@ -300,10 +307,14 @@ impl CombinerProgramSlice {
         }
         // An UNTEXTURED raw triangle has no texel, so a program selecting
         // Texel0 would combine against a fabricated zero -- the exact
-        // substitution every other refusal here exists to prevent. Texrects
-        // always sample a texel and pass `true`, so their admission is
-        // unchanged.
-        if !texel_available && matches!(input, ColorInput::Texel0 | ColorInput::Texel0Alpha) {
+        // substitution every other refusal here exists to prevent. Likewise,
+        // single-tile primitives (`RawTriangle`, combined `FillRectangle`) pass
+        // `texel1_available = false`, while `TextureRectangle` supplies
+        // `tile1 = (tile_index + 1) & 7` when referenced.
+        if !texel0_available && matches!(input, ColorInput::Texel0 | ColorInput::Texel0Alpha) {
+            return false;
+        }
+        if !texel1_available && matches!(input, ColorInput::Texel1 | ColorInput::Texel1Alpha) {
             return false;
         }
         ADMITTED_COLOR_INPUTS
@@ -311,14 +322,23 @@ impl CombinerProgramSlice {
             .any(|admitted| core::mem::discriminant(admitted) == core::mem::discriminant(&input))
     }
 
-    fn admits_alpha(self, input: AlphaInput, shade_available: bool, texel_available: bool) -> bool {
+    fn admits_alpha(
+        self,
+        input: AlphaInput,
+        shade_available: bool,
+        texel0_available: bool,
+        texel1_available: bool,
+    ) -> bool {
         if matches!(input, AlphaInput::Combined) {
             return self.resolves_the_combined_selector();
         }
         if shade_available && matches!(input, AlphaInput::Shade) {
             return true;
         }
-        if !texel_available && matches!(input, AlphaInput::Texel0) {
+        if !texel0_available && matches!(input, AlphaInput::Texel0) {
+            return false;
+        }
+        if !texel1_available && matches!(input, AlphaInput::Texel1) {
             return false;
         }
         ADMITTED_ALPHA_INPUTS
@@ -385,9 +405,11 @@ impl TexrectShading {
         // `base_inputs`' `shade_color: [0.0; 4]`. That is a hardware value
         // with a citation, not a substituted placeholder -- see the
         // `shade_color` field's own comment in [`Self::base_inputs`] for the
-        // derivation. Texrects always sample a texel, so `Texel0` stays
-        // admitted for the same reason it always was.
-        self.validate_combiner_program_for(cycles, true, true)
+        // derivation. Texrects bind `tile0 = tile_index` and, whenever the
+        // combiner references `Texel1` / `Texel1Alpha` (or cycle-1 swapped
+        // `Texel0`), `tile1 = (tile_index + 1) & 7`, refusing with
+        // `UnboundTile` / `TexrectUnboundTile` if `tile1` is unbound.
+        self.validate_combiner_program_for_tiles(cycles, true, true, true)
     }
 
     /// [`Self::validate_combiner_program`] for a raw triangle, told whether
@@ -401,22 +423,33 @@ impl TexrectShading {
         self.validate_combiner_program_for(cycles, shade_available, false)
     }
 
-    /// [`Self::validate_combiner_program`], but told which per-fragment
-    /// inputs the caller can actually supply.
+    /// [`Self::validate_combiner_program`] for a single-tile primitive, told
+    /// which per-fragment inputs the caller can actually supply (`texel1` is
+    /// unavailable).
     ///
     /// `shade_available` is `true` only for a SHADED raw triangle, which
     /// interpolates the value from its own shade coefficient planes.
-    /// `texel_available` is `true` for every texrect (which always samples
-    /// one) and `false` for the untextured raw triangles this backend
-    /// currently admits -- so a program reading `Texel0` on one is refused
-    /// rather than combined against a fabricated zero.
-    ///
-    /// Both flags are facts about the primitive, not policy.
+    /// `texel_available` is `true` for textured triangles (which bind one
+    /// tile) and `false` for untextured raw triangles -- so a program reading
+    /// `Texel0` or `Texel1` without a bound tile is refused rather than
+    /// combined against a fabricated zero.
     pub fn validate_combiner_program_for(
         self,
         cycles: CombinerProgramCycles,
         shade_available: bool,
         texel_available: bool,
+    ) -> Result<Self, TexrectExecutionError> {
+        self.validate_combiner_program_for_tiles(cycles, shade_available, texel_available, false)
+    }
+
+    /// [`Self::validate_combiner_program_for`] with explicit `texel0` and
+    /// `texel1` availability flags.
+    pub fn validate_combiner_program_for_tiles(
+        self,
+        cycles: CombinerProgramCycles,
+        shade_available: bool,
+        texel0_available: bool,
+        texel1_available: bool,
     ) -> Result<Self, TexrectExecutionError> {
         let Self {
             combine,
@@ -434,7 +467,7 @@ impl TexrectShading {
                 ColorInputSlot::D,
             ] {
                 let input = combine.decode_color(slot, second_cycle);
-                if !slice.admits_color(input, shade_available, texel_available) {
+                if !slice.admits_color(input, shade_available, texel0_available, texel1_available) {
                     return Err(TexrectExecutionError::UnsupportedColorInput { slot, input });
                 }
                 // **Every selector that reads the register, not only the
@@ -460,7 +493,7 @@ impl TexrectShading {
                 AlphaInputSlot::D,
             ] {
                 let input = combine.decode_alpha(slot, second_cycle);
-                if !slice.admits_alpha(input, shade_available, texel_available) {
+                if !slice.admits_alpha(input, shade_available, texel0_available, texel1_available) {
                     return Err(TexrectExecutionError::UnsupportedAlphaInput { slot, input });
                 }
                 reads_env |= matches!(input, AlphaInput::Environment);
@@ -492,7 +525,7 @@ impl TexrectShading {
                         combine.decode_alpha(AlphaInputSlot::C, second_cycle),
                         combine.decode_alpha(AlphaInputSlot::D, second_cycle),
                     ],
-                    texel_available,
+                    texel0_available,
                     match slice {
                         CombinerProgramSlice::OnlyCycleOfOneCycleMode => {
                             crate::combiner::census::Pass::OneCycleOnly
@@ -519,6 +552,56 @@ impl TexrectShading {
             env_color,
             prim_color,
         })
+    }
+
+    /// Whether `cycles` requires sampling the adjacent tile `(tile_index + 1) & 7`.
+    ///
+    /// Returns `true` whenever any evaluated slice names `Texel1` / `Texel1Alpha`
+    /// (matching `fn64-render-reference`'s `uses_texel1` and its
+    /// `validate_rectangle_{color,alpha}_source` tile+1 requirement), and also
+    /// when a two-cycle program's second slice actively evaluates wire `Texel0` /
+    /// `Texel0Alpha` (which RT64's and the RDP's cycle-1 `TEXEL0`/`TEXEL1` swap
+    /// resolves from `tex_val1`, i.e. tile `(tile_index + 1) & 7`).
+    pub(crate) fn references_tile1(self, cycles: CombinerProgramCycles) -> bool {
+        for &slice in cycles.evaluated_slices() {
+            let second_cycle = slice.reads_second_bitfield_slice();
+            let ca = self.combine.decode_color(ColorInputSlot::A, second_cycle);
+            let cb = self.combine.decode_color(ColorInputSlot::B, second_cycle);
+            let cc = self.combine.decode_color(ColorInputSlot::C, second_cycle);
+            let cd = self.combine.decode_color(ColorInputSlot::D, second_cycle);
+            if [ca, cb, cc, cd]
+                .into_iter()
+                .any(|input| matches!(input, ColorInput::Texel1 | ColorInput::Texel1Alpha))
+            {
+                return true;
+            }
+            let aa = self.combine.decode_alpha(AlphaInputSlot::A, second_cycle);
+            let ab = self.combine.decode_alpha(AlphaInputSlot::B, second_cycle);
+            let ac = self.combine.decode_alpha(AlphaInputSlot::C, second_cycle);
+            let ad = self.combine.decode_alpha(AlphaInputSlot::D, second_cycle);
+            if [aa, ab, ac, ad]
+                .into_iter()
+                .any(|input| matches!(input, AlphaInput::Texel1))
+            {
+                return true;
+            }
+            if matches!(slice, CombinerProgramSlice::SecondOfTwoCycles) {
+                let is_texel0_color =
+                    |input| matches!(input, ColorInput::Texel0 | ColorInput::Texel0Alpha);
+                let color_swapped_reads_tile1 = is_texel0_color(ca)
+                    || is_texel0_color(cb)
+                    || (ca != cb && is_texel0_color(cc))
+                    || is_texel0_color(cd);
+                let alpha_swapped_reads_tile1 = matches!(aa, AlphaInput::Texel0)
+                    || matches!(ab, AlphaInput::Texel0)
+                    || (aa != ab && matches!(ac, AlphaInput::Texel0))
+                    || matches!(ad, AlphaInput::Texel0);
+                if color_swapped_reads_tile1 || alpha_swapped_reads_tile1 {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub const fn combine(self) -> CombineParams {

@@ -152,6 +152,45 @@ propagates across multi-run `execute_raw_dpc_task_batch` segments as well as
   `DepthDrawWithoutZImage`, and conflicting framebuffer extents targeting the
   same `SetZImage` address in one packet fail with `DepthTargetExtentMismatch`.
 
+### Multi-tile `TextureRectangle` (`Texel1` / `Texel1Alpha`) and S10.5 modular texcoord wrap
+
+The production CPU `TextureRectangle` / `TextureRectangleFlip` path
+(`production/convert.rs`, `targets/fragment/shading.rs`,
+`targets/texrect/{geometry,execute}.rs`, and `combiner.rs`) admits
+`ColorInput::Texel1`, `ColorInput::Texel1Alpha`, and `AlphaInput::Texel1` on
+non-LOD (`G_TL_TILE`) draws in both `OneCycle` and `TwoCycle`, binding and
+sampling `tile1 = (tile_index + 1) & 7` with its own tile descriptor,
+TLUT/palette configuration, filter mode, clamp/mirror/mask state, and
+`low_t`-derived `TmemFirstRowParity` whenever an evaluated combiner slice
+references `tile1` (including two-cycle pass-1 wire `Texel0`/`Texel0Alpha`
+under RT64's cycle-1 `TEXEL0`/`TEXEL1` swap). If `other_mode.texture_lod()`
+(`G_TL_LOD`) is enabled on a `tile1`-referencing draw, execution fails loudly
+with `TexrectExecutionError::UnsupportedLodTexel1`; if `tile1` is referenced
+without a staged `SetTile`/`SetTileSize`, execution fails loudly with
+`WgpuRawDpcExecutionError::TexrectUnboundTile` /
+`TexrectExecutionError::UnboundTile`; when unreferenced, `tile1` is not
+consulted. `TexrectDraw` retains exact `i32` S10.5 endpoints (covering
+half-open `1024.0` = `32768` endpoints and multi-wrap positive/negative spans),
+threads un-quantized wire S5.10 `(dsdx, dtdy)` gradients through production
+stepping via Euclidean floor division (`div_euclid`), and wraps modularly per
+pixel into signed 16-bit S10.5 (`as i16`), matching `fn64-render-reference`'s
+`TextureCoordinateS10_5::from_texels_bounded` (`docs/rt64/RT64-LANE-DIVERGENCES.md`
+D30, D31).
+
+**Explicit nonclaims:**
+- Multi-tile `Texel1`/`Texel1Alpha` parity is bounded to non-LOD (`G_TL_TILE`)
+  draws; `G_TL_LOD` with `Texel1` fails loudly with `UnsupportedLodTexel1`.
+- Neither `fn64-render-wgpu` (MIT RT64 `rt64_color_combiner.h`) nor
+  `fn64-render-reference` models the silicon horizontal next-pixel `TEXEL1`
+  pipeline prefetch; both sample `tile1` at the current pixel's `(s, t)`.
+- In `TwoCycle` pass 1 (`SecondOfTwoCycles`), `fn64-render-wgpu` preserves
+  RT64's and hardware's cycle-1 `TEXEL0`/`TEXEL1` swap (`Texel0` reads `tile1`,
+  `Texel1` reads `tile0`), whereas `fn64-render-reference/src/raster/combiner.rs`
+  does not swap `texel0`/`texel1` in cycle 1.
+- `RawTriangle` and combined `FillRectangle` remain single-tile and refuse
+  `Texel1`/`Texel1Alpha` by name; the diagnostic GPU `targets/triangle_pipeline`
+  fragment shader binds one texture sample to both `texel0` and `texel1`.
+
 The rs + wgpu launcher uses transactional raw-DPC task batching by default.
 The task-scoped compute raster remains an explicit diagnostic selected with
 `FN64_RAW_DPC_TASK_COMPUTE=1`: its continuous attribute evaluator does not yet

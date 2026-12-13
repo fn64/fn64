@@ -379,8 +379,8 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
     let cycles = evaluation
         .validated_cycles()
         .expect("one- and two-cycle modes always evaluate a combiner program");
-    let shading =
-        TexrectShading::new(combine, env_color, prim_color).validate_combiner_program(cycles)?;
+    let shading = TexrectShading::new(combine, env_color, prim_color)
+        .validate_combiner_program_for_tiles(cycles, true, true, false)?;
     let base_inputs = shading.base_inputs();
     let blend_registers = TexrectBlendRegisters::new(blend_color, fog_color);
     let blend_state = blend_registers.mode_state(other_mode);

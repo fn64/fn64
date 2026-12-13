@@ -2851,3 +2851,1193 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         );
     }
 }
+
+/// Cross-backend differential parity for `TextureRectangle` / `TextureRectangleFlip`
+/// sampling `Texel1` and `Texel1Alpha` (`tile1 = (tile_index + 1) & 7`), driving
+/// identical raw-DPC command streams through BOTH
+/// `fn64_render_reference::ReferenceBackend` and `WgpuBackend` and asserting 100%
+/// byte-for-byte RDRAM parity across:
+/// - `OneCycle` `ColorInput::Texel1`, `ColorInput::Texel1Alpha`, and
+///   `AlphaInput::Texel1` with distinct tiles (`tile 2 -> tile 3`), distinct TMEM
+///   addresses, odd `ult` first-row XOR4 parity on `tile1`, distinct clamp/mirror/mask,
+///   graduated `IA8` alpha blended over a background, and both `Point` and `Bilinear`
+///   filtering;
+/// - `tile 7 -> tile 0` wraparound (`(7 + 1) & 7 == 0`) with `CI4` + `G_TT_RGBA16`
+///   TLUT and distinct per-tile 4-bit palette selectors (`palette = 0` vs `palette = 1`);
+/// - `TwoCycle` `Texel1` + `Texel1Alpha` + `Combined` carry for both `G_TEXRECT`
+///   (`0x24`) and `G_TEXRECTFLIP` (`0x25`);
+/// - Negative control: when `tile1` is unbound, single-tile `Texel0` draws succeed on
+///   both backends while `Texel1` / `Texel1Alpha` draws trap loudly on both backends.
+#[test]
+fn cross_backend_differential_texrect_texel1_and_texel1_alpha() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 64;
+    const H: u32 = 32;
+    const CBUF_ADDR: u32 = TARGET_ADDRESS; // 0x2000..0x3000 (4096 bytes)
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+    const TEX0_ADDR: u32 = 0x0200;
+    const TEX1_ADDR: u32 = 0x0400;
+    const TLUT_ADDR: u32 = 0x0600;
+
+    fn set_color_image_words(addr: u32, width: u32) -> [u32; 2] {
+        [
+            (0x3fu32 << 24) | (0 << 21) | (2 << 19) | (width - 1),
+            addr,
+        ]
+    }
+    fn set_fill_color_words(color: u32) -> [u32; 2] {
+        [0x37u32 << 24, color]
+    }
+    fn fill_rect_words(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x36u32 << 24) | (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+            (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+        ]
+    }
+    fn set_scissor_words(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x2du32 << 24) | (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+            (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+        ]
+    }
+    fn set_env_color_words(rgba8: u32) -> [u32; 2] {
+        [0x3bu32 << 24, rgba8]
+    }
+    fn set_prim_color_words(lod_frac: u8, rgba8: u32) -> [u32; 2] {
+        [(0x3au32 << 24) | u32::from(lod_frac), rgba8]
+    }
+    fn pack_combine(rgb0: [u32; 4], alpha0: [u32; 4], rgb1: [u32; 4], alpha1: [u32; 4]) -> [u32; 2] {
+        let w0 = (0x3cu32 << 24)
+            | ((rgb0[0] & 0x0f) << 20)
+            | ((rgb0[2] & 0x1f) << 15)
+            | ((alpha0[0] & 0x07) << 12)
+            | ((alpha0[2] & 0x07) << 9)
+            | ((rgb1[0] & 0x0f) << 5)
+            | (rgb1[2] & 0x1f);
+        let w1 = ((rgb0[1] & 0x0f) << 28)
+            | ((rgb1[1] & 0x0f) << 24)
+            | ((alpha1[0] & 0x07) << 21)
+            | ((alpha1[2] & 0x07) << 18)
+            | ((rgb0[3] & 0x07) << 15)
+            | ((alpha0[1] & 0x07) << 12)
+            | ((alpha0[3] & 0x07) << 9)
+            | ((rgb1[3] & 0x07) << 6)
+            | ((alpha1[1] & 0x07) << 3)
+            | (alpha1[3] & 0x07);
+        [w0, w1]
+    }
+    fn set_other_modes_combined(cycle: u32, tlut: u32, filter: u32, low: u32) -> [u32; 2] {
+        // G_TC_FILT (6 << 9), G_CD_DISABLE (3 << 6), G_AD_DISABLE (3 << 4)
+        let high = (cycle << 20) | (tlut << 14) | (filter << 12) | (6 << 9) | (3 << 6) | (3 << 4);
+        [(0x2fu32 << 24) | high, low]
+    }
+    fn set_texture_image_words(fmt: u32, siz: u32, width: u32, addr: u32) -> [u32; 2] {
+        [
+            (0x3du32 << 24) | ((fmt & 7) << 21) | ((siz & 3) << 19) | ((width - 1) & 0xfff),
+            addr,
+        ]
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn set_tile_words(
+        fmt: u32,
+        siz: u32,
+        line: u32,
+        tmem: u32,
+        tile: u32,
+        palette: u32,
+        cm_t: u32,
+        mask_t: u32,
+        shift_t: u32,
+        cm_s: u32,
+        mask_s: u32,
+        shift_s: u32,
+    ) -> [u32; 2] {
+        [
+            (0x35u32 << 24)
+                | ((fmt & 7) << 21)
+                | ((siz & 3) << 19)
+                | ((line & 0x1ff) << 9)
+                | (tmem & 0x1ff),
+            ((tile & 7) << 24)
+                | ((palette & 0xf) << 20)
+                | ((cm_t & 3) << 18)
+                | ((mask_t & 0xf) << 14)
+                | ((shift_t & 0xf) << 10)
+                | ((cm_s & 3) << 8)
+                | ((mask_s & 0xf) << 4)
+                | (shift_s & 0xf),
+        ]
+    }
+    fn set_tile_size_words(tile: u32, uls: u16, ult: u16, lrs: u16, lrt: u16) -> [u32; 2] {
+        [
+            (0x32u32 << 24) | (u32::from(uls & 0xfff) << 12) | u32::from(ult & 0xfff),
+            ((tile & 7) << 24) | (u32::from(lrs & 0xfff) << 12) | u32::from(lrt & 0xfff),
+        ]
+    }
+    fn load_sync_words() -> [u32; 2] {
+        [0x26u32 << 24, 0]
+    }
+    fn load_tile_words(tile: u32, uls: u16, ult: u16, lrs: u16, lrt: u16) -> [u32; 2] {
+        [
+            (0x34u32 << 24) | (u32::from(uls & 0xfff) << 12) | u32::from(ult & 0xfff),
+            ((tile & 7) << 24) | (u32::from(lrs & 0xfff) << 12) | u32::from(lrt & 0xfff),
+        ]
+    }
+    fn load_tlut_words(tile: u32, entries: u32) -> [u32; 2] {
+        [0x30u32 << 24, ((tile & 7) << 24) | (((entries - 1) & 0x3ff) << 14)]
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn texrect_cmd(
+        flip: bool,
+        tile: u32,
+        ulx: u16,
+        uly: u16,
+        lrx: u16,
+        lry: u16,
+        uls: i16,
+        ult: i16,
+        dsdx: i16,
+        dtdy: i16,
+    ) -> [u32; 4] {
+        let opcode = if flip { 0x25u32 } else { 0x24u32 };
+        [
+            (opcode << 24) | (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+            ((tile & 7) << 24) | (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+            (u32::from(uls as u16) << 16) | u32::from(ult as u16),
+            (u32::from(dsdx as u16) << 16) | u32::from(dtdy as u16),
+        ]
+    }
+
+    let run_both = |name: &str, words: &[u32], blobs: &[(u32, &[u8])]| -> Vec<u8> {
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        for &(addr, data) in blobs {
+            for (i, &b) in data.iter().enumerate() {
+                ref_rdram[(addr as usize + i) ^ 3] = b;
+            }
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let end = COMMAND_START + (words.len() * 4) as u32;
+        ref_backend
+            .process_rdp_commands(&mut ref_rdram, COMMAND_START, end, CBUF_ADDR, true)
+            .unwrap_or_else(|e| panic!("[{name}] reference failed: {e}"));
+        let expected: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+            .collect();
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend, W, H);
+        let mut wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for &(addr, data) in blobs {
+            let start = addr as usize;
+            wgpu_rdram[start..start + data.len()].copy_from_slice(data);
+        }
+        let request = session.plan_request(capture(words.to_vec()));
+        let planned = wgpu_backend
+            .plan_raw_dpc(request)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu plan failed: {e}"));
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let submission = bound.submission();
+        let prepared = wgpu_backend
+            .execute_raw_dpc(bound)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu execute failed: {e}"));
+        let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    panic!("[{name}] expected RDRAM staged write");
+                };
+                range
+            })
+            .collect();
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let copyback = wgpu_backend.committed_guest_render_target_bytes(submission);
+        for (range, bytes) in staged_ranges.iter().zip(copyback.iter()) {
+            let s = range.start().get() as usize;
+            let l = range.len() as usize;
+            wgpu_rdram[s..s + l].copy_from_slice(bytes);
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        let capsule = session.seal_publication(committed, ready).unwrap();
+        let _ = wgpu_backend.publish_raw_dpc(capsule);
+
+        let wgpu_resident = wgpu_backend
+            .color_targets()
+            .unwrap()
+            .residents()
+            .iter()
+            .find(|r| r.key().address().get() == CBUF_ADDR)
+            .unwrap()
+            .device_bytes()
+            .device_bytes();
+        assert_eq!(
+            wgpu_resident,
+            &expected[..],
+            "[{name}] WgpuBackend resident diverged from ReferenceBackend"
+        );
+        assert_eq!(
+            &wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES],
+            &expected[..],
+            "[{name}] WgpuBackend guest RDRAM copyback diverged from ReferenceBackend"
+        );
+        expected
+    };
+
+    // Case 1: OneCycle ColorInput::Texel1 + ColorInput::Texel1Alpha + AlphaInput::Texel1
+    // across distinct tiles (tile 2 = RGBA16 wrapped/mirrored at TMEM 0, tile 3 = IA8 with
+    // odd ult=4 first-row XOR4 parity and clamp at TMEM 64), tested in both Point and Bilinear
+    // with FORCE_BL source-over alpha blending so 8-bit AlphaInput::Texel1 modulates RDRAM bytes.
+    {
+        let tex0_rgba16: [u16; 16] = [
+            0xF801, 0x07C1, 0x003F, 0xFFC1, 0xF83F, 0x07FF, 0x8421, 0xFFFF,
+            0x7801, 0x03E1, 0x001F, 0x7BE1, 0x781F, 0x03FF, 0x4211, 0xC631,
+        ];
+        let mut tex0_bytes = Vec::with_capacity(32);
+        for px in tex0_rgba16 {
+            tex0_bytes.extend_from_slice(&px.to_be_bytes());
+        }
+        // 8x4 IA8 image (8 bytes/row = 1 TMEM word/row); rows 1..=3 are loaded with ult=1 (4 in u10.2)
+        // so tile 3 exercises odd first-row XOR4 parity independently of tile 2's even origin!
+        let mut tex1_ia8 = Vec::with_capacity(32);
+        for row in 0..4u8 {
+            for col in 0..8u8 {
+                let intensity = (row * 4 + (col & 3)).min(15);
+                let alpha = ((col * 3 + row * 5) & 0x0f).max(1);
+                tex1_ia8.push((intensity << 4) | alpha);
+            }
+        }
+
+        for (filter_name, filter_bits, dsdx, dtdy) in [
+            ("point", 0u32, 1024i16, 1024i16),
+            ("bilinear", 2u32, 640i16, 640i16),
+        ] {
+            let mut words = Vec::new();
+            words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+            // Clear CBUF to a distinct non-black slate color so source-over alpha blending is observable.
+            words.extend([0x2f30_0000, 0]);
+            words.extend(set_color_image_words(CBUF_ADDR, W));
+            words.extend(set_fill_color_words(0x318D_318D));
+            words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+
+            // Load tile 2: 4x4 RGBA16 at TMEM word 0, mirror+wrap (cm=1, mask=2).
+            words.extend(set_texture_image_words(0, 2, 4, TEX0_ADDR));
+            words.extend(set_tile_words(0, 2, 1, 0, 2, 0, 1, 2, 0, 1, 2, 0));
+            words.extend(load_sync_words());
+            words.extend(load_tile_words(2, 0, 0, 3 * 4, 3 * 4));
+
+            // Load tile 3: IA8 (fmt=3, siz=1), width=8, loaded at TMEM word 64 with odd ult=1*4=4..3*4=12,
+            // clamped on both axes (cm=2, mask=0).
+            words.extend(set_texture_image_words(3, 1, 8, TEX1_ADDR));
+            words.extend(set_tile_words(3, 1, 1, 64, 3, 0, 2, 0, 0, 2, 0, 0));
+            words.extend(load_sync_words());
+            words.extend(load_tile_words(3, 0, 4, 7 * 4, 3 * 4));
+
+            // OneCycle SetCombine:
+            //   RGB   = (TEXEL1[2] - TEXEL0[1]) * TEXEL1_ALPHA[9] + TEXEL0[1]
+            //   Alpha = (ZERO[7]   - ZERO[7])   * ZERO[7]         + TEXEL1[2]
+            let rgb = [2, 1, 9, 1];
+            let alpha = [7, 7, 7, 2];
+            words.extend(pack_combine(rgb, alpha, rgb, alpha));
+            // Source-over FORCE_BL + IM_RD: 0x0050_4240
+            // 48x32 = 1,536 pixels (>= MIN_PARALLEL_TEXRECT_PIXELS and >= 8 rows) on "point"
+            // exercises band_pool parallel rasterization with prepared_sampler1;
+            // 12x10 = 120 pixels on "bilinear" exercises single-threaded filtered sampling.
+            let (lrx_px, lry_px) = if filter_bits == 0 {
+                (49u16, 32u16)
+            } else {
+                (13u16, 11u16)
+            };
+            words.extend(set_other_modes_combined(0, 0, filter_bits, 0x0050_4240));
+            words.extend(texrect_cmd(
+                false,
+                2,
+                1 * 4,
+                0,
+                lrx_px * 4,
+                lry_px * 4,
+                0,
+                4 * 8, // t starts at 1.0 texel (tile 3's odd origin ult=1)
+                dsdx,
+                dtdy,
+            ));
+
+            let out = run_both(
+                &format!("one-cycle-texel1-and-texel1alpha-{filter_name}"),
+                &words,
+                &[(TEX0_ADDR, &tex0_bytes), (TEX1_ADDR, &tex1_ia8)],
+            );
+            // Verify non-trivial draw: drawn region differs from clear color 0x318D.
+            assert!(
+                out.chunks_exact(2).any(|px| px != 0x318Du16.to_be_bytes()),
+                "[{filter_name}] texrect must modify pixels from background"
+            );
+        }
+    }
+
+    // Case 2: Wraparound `tile 7 -> tile 0` (`(7 + 1) & 7 == 0`) under CI4 + G_TT_RGBA16 TLUT,
+    // with distinct palette banks (`palette = 0` on tile 7 vs `palette = 1` on tile 0),
+    // PLUS TwoCycle `(TEXEL1 - TEXEL0) * ENV_ALPHA + TEXEL0` -> `(COMBINED - 0) * PRIM + 0`
+    // for both G_TEXRECT (0x24) and G_TEXRECTFLIP (0x25).
+    {
+        // 32 TLUT entries (palettes 0 and 1, 16 entries each) with distinct vivid colors.
+        let mut tlut_bytes = Vec::with_capacity(64);
+        for i in 0..32u16 {
+            let entry = if i < 16 {
+                ((i * 2) << 11) | ((15 - i) << 6) | 1 // Palette 0: red-green ramp
+            } else {
+                let j = i - 16;
+                (j << 6) | ((j * 2) << 1) | (j & 1) // Palette 1: green-blue ramp with alternating alpha
+            };
+            tlut_bytes.extend_from_slice(&entry.to_be_bytes());
+        }
+        // Two distinct 16x4 CI4 textures (8 bytes = 1 TMEM word per row, 32 bytes total each).
+        let mut ci4_tile7 = Vec::with_capacity(32);
+        let mut ci4_tile0 = Vec::with_capacity(32);
+        for row in 0..4u8 {
+            for byte_col in 0..8u8 {
+                let hi7 = (row * 3 + byte_col * 2) & 0x0f;
+                let lo7 = (row * 3 + byte_col * 2 + 1) & 0x0f;
+                ci4_tile7.push((hi7 << 4) | lo7);
+
+                let hi0 = (15 - ((row * 5 + byte_col) & 0x0f)) & 0x0f;
+                let lo0 = (15 - ((row * 5 + byte_col + 3) & 0x0f)) & 0x0f;
+                ci4_tile0.push((hi0 << 4) | lo0);
+            }
+        }
+
+        for flip in [false, true] {
+            let mut words = Vec::new();
+            words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+            words.extend([0x2f30_0000, 0]);
+            words.extend(set_color_image_words(CBUF_ADDR, W));
+            words.extend(set_fill_color_words(0x0001_0001));
+            words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+
+            // Load 32-entry RGBA16 TLUT into high TMEM word 256 via tile 6.
+            words.extend(set_texture_image_words(0, 2, 1, TLUT_ADDR));
+            words.extend(set_tile_words(0, 2, 0, 256, 6, 0, 0, 0, 0, 0, 0, 0));
+            words.extend(load_sync_words());
+            words.extend(load_tlut_words(6, 32));
+
+            // Load CI4 bytes for tile 7 into TMEM word 0 via 16-bit load tile 5 (width=4 16b texels = 8 bytes/row, 4 rows).
+            words.extend(set_texture_image_words(0, 2, 4, TEX0_ADDR));
+            words.extend(set_tile_words(0, 2, 1, 0, 5, 0, 0, 0, 0, 0, 0, 0));
+            words.extend(load_sync_words());
+            words.extend(load_tile_words(5, 0, 0, 3 * 4, 3 * 4));
+            // Configure render tile 7: CI4 (fmt=2, siz=0), line=1, tmem=0, palette=0, mask_s=4, mask_t=2.
+            words.extend(set_tile_words(2, 0, 1, 0, 7, 0, 0, 2, 0, 0, 4, 0));
+            words.extend(set_tile_size_words(7, 0, 0, 15 * 4, 3 * 4));
+
+            // Load CI4 bytes for tile 0 into TMEM word 16 via 16-bit load tile 5.
+            words.extend(set_texture_image_words(0, 2, 4, TEX1_ADDR));
+            words.extend(set_tile_words(0, 2, 1, 16, 5, 0, 0, 0, 0, 0, 0, 0));
+            words.extend(load_sync_words());
+            words.extend(load_tile_words(5, 0, 0, 3 * 4, 3 * 4));
+            // Configure render tile 0: CI4 (fmt=2, siz=0), line=1, tmem=16, palette=1, mask_s=4, mask_t=2.
+            words.extend(set_tile_words(2, 0, 1, 16, 0, 1, 0, 2, 0, 0, 4, 0));
+            words.extend(set_tile_size_words(0, 0, 0, 15 * 4, 3 * 4));
+
+            words.extend(set_env_color_words(0x0000_0099)); // env alpha = 0x99
+            words.extend(set_prim_color_words(0x66, 0xE0C0_FF80));
+            // TwoCycle:
+            //   Cycle 0: RGB = (TEXEL1[2] - TEXEL0[1]) * TEXEL1_ALPHA[9] + TEXEL0[1]
+            //            A   = (TEXEL1[2] - TEXEL0[1]) * PRIM_LOD_FRAC[6] + TEXEL0[1]
+            //   Cycle 1: RGB = (COMBINED[0] - ZERO[15]) * PRIMITIVE[3] + ZERO[7]
+            //            A   = (ZERO[7] - ZERO[7]) * ZERO[7] + COMBINED[0]
+            // Notice TLUT palette 1 entries carry distinct 1-bit alphas across alternating
+            // CI4 indices so ColorInput::Texel1Alpha (C = 9) observably switches between
+            // tile 0 and tile 7 across pixels!
+            words.extend(pack_combine(
+                [2, 1, 9, 1],
+                [2, 1, 6, 1],
+                [0, 15, 3, 7],
+                [7, 7, 7, 0],
+            ));
+            // TwoCycle (1), G_TT_RGBA16 (2), Bilinear (2), opaque render mode 0x0f0a_4000
+            words.extend(set_other_modes_combined(1, 2, 2, 0x0f0a_4000));
+            words.extend(texrect_cmd(
+                flip,
+                7, // wraps to tile1 = (7 + 1) & 7 = 0!
+                2 * 4,
+                2 * 4,
+                14 * 4,
+                12 * 4,
+                0,
+                0,
+                768,
+                512,
+            ));
+
+            let out = run_both(
+                &format!("two-cycle-tile7-to-tile0-ci4-tlut-flip-{flip}"),
+                &words,
+                &[
+                    (TLUT_ADDR, &tlut_bytes),
+                    (TEX0_ADDR, &ci4_tile7),
+                    (TEX1_ADDR, &ci4_tile0),
+                ],
+            );
+            assert!(
+                out.chunks_exact(2).any(|px| px != 0x0001u16.to_be_bytes()),
+                "[flip={flip}] tile 7 -> tile 0 two-cycle texrect must produce non-background pixels"
+            );
+        }
+    }
+
+    // Case 3: Negative & positive control when tile1 = (tile + 1) & 7 is UNBOUND:
+    // - A single-tile Texel0-only draw on tile 4 (with tile 5 unbound) MUST succeed on both backends.
+    // - A Texel1 draw on tile 4 (with tile 5 unbound) MUST fail loudly on both backends.
+    {
+        let tex0_bytes: [u8; 8] = [0xF8, 0x01, 0x07, 0xC1, 0x00, 0x3F, 0xFF, 0xFF];
+        let build_packet = |use_texel1: bool| -> Vec<u32> {
+            let mut words = Vec::new();
+            words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+            words.extend([0x2f30_0000, 0]);
+            words.extend(set_color_image_words(CBUF_ADDR, W));
+            words.extend(set_fill_color_words(0x0001_0001));
+            words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+            // Only tile 4 is bound; tile 5 is left unbound (and in ReferenceBackend its default 0..0 clamp is valid
+            // ONLY if we instead make tile 5 unbindable with reversed clamp uls=4 > lrs=0, OR wait:
+            // in ReferenceBackend fresh Tile default has uls=0,lrs=0 -> 1x1 texture if TMEM is initialized!
+            // Setting SetTile(clamp_s=true) + SetTileSize(uls=8, lrs=0) on tile 5 makes tile 5 unbound/unusable
+            // in ReferenceBackend (`texture_for_tile` returns `None`) AND omitting SetTileSize on tile 5 in a
+            // separate Wgpu-unbound check tests missing SetTile/SetTileSize!).
+            words.extend(set_texture_image_words(0, 2, 4, TEX0_ADDR));
+            words.extend(set_tile_words(0, 2, 1, 0, 4, 0, 0, 0, 0, 2, 0, 0));
+            words.extend(load_sync_words());
+            words.extend(load_tile_words(4, 0, 0, 3 * 4, 0));
+
+            let src = if use_texel1 { 2 } else { 1 };
+            let rgb = [15, 15, 16, src];
+            let alpha = [7, 7, 7, src];
+            words.extend(pack_combine(rgb, alpha, rgb, alpha));
+            words.extend(set_other_modes_combined(0, 0, 0, 0x0f0a_4000));
+            words.extend(texrect_cmd(false, 4, 0, 0, 4 * 4, 1 * 4, 0, 0, 1024, 1024));
+            words
+        };
+
+        // Positive control: Texel0-only draw with tile 5 never touched succeeds and matches byte-for-byte.
+        let ok_words = build_packet(false);
+        let _ = run_both(
+            "single-tile-texel0-ignores-unbound-tile1",
+            &ok_words,
+            &[(TEX0_ADDR, &tex0_bytes)],
+        );
+
+        // Negative control A: WgpuBackend refuses missing SetTile/SetTileSize on tile 5 with TexrectUnboundTile.
+        let bad_words = build_packet(true);
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend, W, H);
+        let mut wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        wgpu_rdram[TEX0_ADDR as usize..TEX0_ADDR as usize + tex0_bytes.len()]
+            .copy_from_slice(&tex0_bytes);
+        let planned = wgpu_backend
+            .plan_raw_dpc(session.plan_request(capture(bad_words)))
+            .unwrap();
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let err = wgpu_backend
+            .execute_raw_dpc(bound)
+            .expect_err("WgpuBackend must refuse TEXEL1 when tile1 has no SetTile/SetTileSize");
+        assert!(
+            err.to_string().contains("no SetTile/SetTileSize staged"),
+            "expected named TexrectUnboundTile error, got: {err}"
+        );
+
+        // Negative control B: Reversed clamped extent on tile 5 (`uls > lrs`) makes tile 5 unbindable
+        // on ReferenceBackend (`selects TEXEL1 without a decoded tile+1 image`) and fails sampling on
+        // WgpuBackend (`ReversedClampRange`), while a Texel0-only draw over that same reversed tile 5 succeeds on both!
+        let mut with_reversed_tile5_texel0 = Vec::new();
+        with_reversed_tile5_texel0.extend(set_tile_words(0, 2, 1, 0, 5, 0, 2, 0, 0, 2, 0, 0));
+        with_reversed_tile5_texel0.extend(set_tile_size_words(5, 8, 0, 0, 0));
+        with_reversed_tile5_texel0.extend(build_packet(false));
+        let _ = run_both(
+            "texel0-only-ignores-reversed-clamp-tile1",
+            &with_reversed_tile5_texel0,
+            &[(TEX0_ADDR, &tex0_bytes)],
+        );
+
+        let mut with_reversed_tile5_texel1 = Vec::new();
+        with_reversed_tile5_texel1.extend(set_tile_words(0, 2, 1, 0, 5, 0, 2, 0, 0, 2, 0, 0));
+        with_reversed_tile5_texel1.extend(set_tile_size_words(5, 8, 0, 0, 0));
+        with_reversed_tile5_texel1.extend(build_packet(true));
+
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for (i, &w) in with_reversed_tile5_texel1.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        for (i, &b) in tex0_bytes.iter().enumerate() {
+            ref_rdram[(TEX0_ADDR as usize + i) ^ 3] = b;
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let end = COMMAND_START + (with_reversed_tile5_texel1.len() * 4) as u32;
+        let ref_err = ref_backend
+            .process_rdp_commands(&mut ref_rdram, COMMAND_START, end, CBUF_ADDR, true)
+            .expect_err("ReferenceBackend must reject TEXEL1 when tile+1 has no valid tile image");
+        assert!(
+            ref_err.to_string().contains("TEXEL1") || ref_err.to_string().contains("tile"),
+            "unexpected ReferenceBackend error for reversed-clamp tile1: {ref_err}"
+        );
+
+        let (mut wgpu_backend2, mut session2) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend2, W, H);
+        let planned2 = wgpu_backend2
+            .plan_raw_dpc(session2.plan_request(capture(with_reversed_tile5_texel1)))
+            .unwrap();
+        let read_capture2 = DeferredGuestReadCapture::new(
+            planned2
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound2 = session2
+            .finalize_and_submit(planned2, read_capture2)
+            .unwrap();
+        let wgpu_err2 = wgpu_backend2
+            .execute_raw_dpc(bound2)
+            .expect_err("WgpuBackend must reject TEXEL1 when tile+1 has a reversed clamp extent");
+        assert!(
+            wgpu_err2.to_string().contains("reversed")
+                || wgpu_err2.to_string().contains("clamp")
+                || wgpu_err2.to_string().contains("texel fetch failed"),
+            "unexpected WgpuBackend error for reversed-clamp tile1: {wgpu_err2}"
+        );
+
+        // Negative control C: G_TL_LOD (TEX_LOD_EN = 1 << 16) + TEXEL1 must trap loudly with
+        // UnsupportedLodTexel1 rather than silently sampling tile1 = (tile + 1) & 7.
+        {
+            let mut lod_words = Vec::new();
+            lod_words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+            lod_words.extend([0x2f30_0000, 0]);
+            lod_words.extend(set_color_image_words(CBUF_ADDR, W));
+            lod_words.extend(set_fill_color_words(0x0001_0001));
+            lod_words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+            lod_words.extend(set_texture_image_words(0, 2, 4, TEX0_ADDR));
+            lod_words.extend(set_tile_words(0, 2, 1, 0, 0, 0, 2, 0, 0, 2, 0, 0));
+            lod_words.extend(load_sync_words());
+            lod_words.extend(load_tile_words(0, 0, 0, 3 * 4, 0));
+            lod_words.extend(set_tile_words(0, 2, 1, 0, 1, 0, 2, 0, 0, 2, 0, 0));
+            lod_words.extend(set_tile_size_words(1, 0, 0, 3 * 4, 0));
+            lod_words.extend(pack_combine([15, 15, 16, 2], [7, 7, 7, 2], [15, 15, 16, 2], [7, 7, 7, 2]));
+            // OneCycle + G_TL_LOD (1 << 16 in other_mode_high).
+            let [om_hi, om_lo] = set_other_modes_combined(0, 0, 0, 0x0f0a_4000);
+            lod_words.extend([om_hi | (1 << 16), om_lo]);
+            lod_words.extend(texrect_cmd(false, 0, 0, 0, 4 * 4, 1 * 4, 0, 0, 512, 512));
+
+            let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
+            configure_extent(&mut wb, W, H);
+            let pl = wb.plan_raw_dpc(sess.plan_request(capture(lod_words))).unwrap();
+            let cap = DeferredGuestReadCapture::new(
+                pl.guest_read_plan()
+                    .reads()
+                    .iter()
+                    .map(|read| {
+                        let s = read.range().start().get() as usize;
+                        let l = read.range().len() as usize;
+                        CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                    })
+                    .collect(),
+            );
+            let bd = sess.finalize_and_submit(pl, cap).unwrap();
+            let lod_err = wb
+                .execute_raw_dpc(bd)
+                .expect_err("G_TL_LOD + TEXEL1 must trap loudly instead of silently sampling tile1");
+            assert!(
+                lod_err.to_string().contains("G_TL_LOD"),
+                "expected UnsupportedLodTexel1 error, got: {lod_err}"
+            );
+        }
+
+        // Negative control D: TwoCycle cycle-1 swapped TEXEL0 (even when A == B) with unbound
+        // tile1 traps loudly with TexrectUnboundTile (pinning the narrow selector-reference check).
+        {
+            let mut missing_swapped = Vec::new();
+            missing_swapped.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+            missing_swapped.extend([0x2f30_0000, 0]);
+            missing_swapped.extend(set_color_image_words(CBUF_ADDR, W));
+            missing_swapped.extend(set_fill_color_words(0x0001_0001));
+            missing_swapped.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+            missing_swapped.extend(set_texture_image_words(0, 2, 4, TEX0_ADDR));
+            missing_swapped.extend(set_tile_words(0, 2, 1, 0, 4, 0, 2, 0, 0, 2, 0, 0));
+            missing_swapped.extend(load_sync_words());
+            missing_swapped.extend(load_tile_words(4, 0, 0, 3 * 4, 0));
+            // Cycle 1 puts wire TEXEL0 (swapped -> tile1) in both A and B slots; tile 5 is unbound.
+            missing_swapped.extend(pack_combine([15, 15, 16, 1], [7, 7, 7, 1], [1, 1, 16, 0], [7, 7, 7, 0]));
+            missing_swapped.extend(set_other_modes_combined(1, 0, 0, 0x0f0a_4000));
+            missing_swapped.extend(texrect_cmd(false, 4, 0, 0, 4 * 4, 1 * 4, 0, 0, 1024, 1024));
+
+            let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
+            configure_extent(&mut wb, W, H);
+            let pl = wb
+                .plan_raw_dpc(sess.plan_request(capture(missing_swapped)))
+                .unwrap();
+            let cap = DeferredGuestReadCapture::new(
+                pl.guest_read_plan()
+                    .reads()
+                    .iter()
+                    .map(|read| {
+                        let s = read.range().start().get() as usize;
+                        let l = read.range().len() as usize;
+                        CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                    })
+                    .collect(),
+            );
+            let bd = sess.finalize_and_submit(pl, cap).unwrap();
+            let err = wb
+                .execute_raw_dpc(bd)
+                .expect_err("TwoCycle cycle-1 wire TEXEL0 with unbound tile1 must trap loudly");
+            assert!(
+                err.to_string().contains("no SetTile/SetTileSize staged"),
+                "expected TexrectUnboundTile, got: {err}"
+            );
+        }
+
+        // Case 4: TwoCycle Cycle-1 RT64/hardware TEXEL0->tex_val1 swap (`gbi.h` cycle-2 tile+1 convention):
+        // Cycle 0 = `(0 - 0) * 0 + TEXEL0` (tile 2 = pure red 0xF801),
+        // Cycle 1 = `(0 - 0) * 0 + TEXEL0` (swapped -> reads tile 3 = pure green 0x07C1, NOT [0,0,0,0]!).
+        let red_tex = [0xF8u8, 0x01, 0xF8, 0x01, 0xF8, 0x01, 0xF8, 0x01];
+        let green_tex = [0x07u8, 0xC1, 0x07, 0xC1, 0x07, 0xC1, 0x07, 0xC1];
+        let mut swapped_words = Vec::new();
+        swapped_words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        swapped_words.extend([0x2f30_0000, 0]);
+        swapped_words.extend(set_color_image_words(CBUF_ADDR, W));
+        swapped_words.extend(set_fill_color_words(0x0001_0001));
+        swapped_words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+        swapped_words.extend(set_texture_image_words(0, 2, 4, TEX0_ADDR));
+        swapped_words.extend(set_tile_words(0, 2, 1, 0, 2, 0, 2, 0, 0, 2, 0, 0));
+        swapped_words.extend(load_sync_words());
+        swapped_words.extend(load_tile_words(2, 0, 0, 3 * 4, 0));
+        swapped_words.extend(set_texture_image_words(0, 2, 4, TEX1_ADDR));
+        swapped_words.extend(set_tile_words(0, 2, 1, 16, 3, 0, 2, 0, 0, 2, 0, 0));
+        swapped_words.extend(load_sync_words());
+        swapped_words.extend(load_tile_words(3, 0, 0, 3 * 4, 0));
+        swapped_words.extend(pack_combine([15, 15, 16, 1], [7, 7, 7, 1], [15, 15, 16, 1], [7, 7, 7, 1]));
+        swapped_words.extend(set_other_modes_combined(1, 0, 0, 0x0f0a_4000));
+        swapped_words.extend(texrect_cmd(false, 2, 0, 0, 4 * 4, 2 * 4, 0, 0, 1024, 1024));
+
+        let (mut wgpu_swapped, mut session_swapped) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_swapped, W, H);
+        let mut swapped_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        swapped_rdram[TEX0_ADDR as usize..TEX0_ADDR as usize + 8].copy_from_slice(&red_tex);
+        swapped_rdram[TEX1_ADDR as usize..TEX1_ADDR as usize + 8].copy_from_slice(&green_tex);
+        let planned_swapped = wgpu_swapped
+            .plan_raw_dpc(session_swapped.plan_request(capture(swapped_words)))
+            .unwrap();
+        let capture_swapped = DeferredGuestReadCapture::new(
+            planned_swapped
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, swapped_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound_swapped = session_swapped
+            .finalize_and_submit(planned_swapped, capture_swapped)
+            .unwrap();
+        let sub_swapped = bound_swapped.submission();
+        let prep_swapped = wgpu_swapped.execute_raw_dpc(bound_swapped).unwrap();
+        let staged_swapped = wgpu_swapped.staged_guest_render_target_writes(sub_swapped);
+        let _ = session_swapped
+            .commit_guest_render_target_writes(prep_swapped, staged_swapped)
+            .unwrap();
+        let copyback_swapped = wgpu_swapped.committed_guest_render_target_bytes(sub_swapped);
+        // Copyback entry 0 is full clear, entry 1 is row 0 of the 4x2 texrect -> must be green 0x07C1!
+        assert_eq!(
+            &copyback_swapped[1][0..2],
+            &0x07C1u16.to_be_bytes(),
+            "TwoCycle cycle-1 wire TEXEL0 must sample tile1 (0x07C1 green) under RT64/hardware swap"
+        );
+    }
+}
+
+/// Cross-backend differential parity for S10.5 `±1024.0` modular texture-coordinate
+/// wrapping in `TextureRectangle` and `TextureRectangleFlip`, driving identical
+/// raw-DPC command streams through BOTH `fn64_render_reference::ReferenceBackend`
+/// and `WgpuBackend` and asserting 100% byte-for-byte RDRAM parity across:
+/// - half-open `0.0 -> 1024.0` endpoints (`lrs / lrt = 32768 = i16::MAX + 1`) on both
+///   S and T axes (with `shift_s = 4, shift_t = 4, mirror = true` so every pixel's
+///   shifted high bits participate);
+/// - stepping past `+1024.0` (`+512.0 -> +1664.0`) on a clamped tile, where modular
+///   `i16` wrap flips `+1024.0` to `-1024.0` and visibly switches the clamped texel
+///   from the high edge (`3`) to the low edge (`0`) at the exact wrap column/row;
+/// - negative `dsdx` / `dtdy` stepping below `-1024.0` (`-512.0 -> -1664.0`), including
+///   a negative sub-1/32-texel fractional gradient (`dtdy = -165`) verifying Euclidean
+///   floor stepping (`div_euclid`) + modular `i16` wrap;
+/// - `OneCycle`, `TwoCycle` (`Bilinear`), `Copy` cycle (`dsdx = 4 << 10`), and
+///   `G_TEXRECTFLIP` (`0x25`).
+#[test]
+fn cross_backend_differential_texrect_s10_5_modular_wrap() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const CBUF_ADDR: u32 = TARGET_ADDRESS; // 0x2000 (64*64*2 = 8192 = 0x2000 bytes -> 0x2000..0x4000)
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+    const TEX_ADDR: u32 = 0x0200;
+
+    fn set_color_image_words(addr: u32, width: u32) -> [u32; 2] {
+        [
+            (0x3fu32 << 24) | (0 << 21) | (2 << 19) | (width - 1),
+            addr,
+        ]
+    }
+    fn set_fill_color_words(color: u32) -> [u32; 2] {
+        [0x37u32 << 24, color]
+    }
+    fn fill_rect_words(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x36u32 << 24) | (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+            (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+        ]
+    }
+    fn set_scissor_words(ulx: u16, uly: u16, lrx: u16, lry: u16) -> [u32; 2] {
+        [
+            (0x2du32 << 24) | (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+            (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+        ]
+    }
+    fn pack_combine(rgb0: [u32; 4], alpha0: [u32; 4], rgb1: [u32; 4], alpha1: [u32; 4]) -> [u32; 2] {
+        let w0 = (0x3cu32 << 24)
+            | ((rgb0[0] & 0x0f) << 20)
+            | ((rgb0[2] & 0x1f) << 15)
+            | ((alpha0[0] & 0x07) << 12)
+            | ((alpha0[2] & 0x07) << 9)
+            | ((rgb1[0] & 0x0f) << 5)
+            | (rgb1[2] & 0x1f);
+        let w1 = ((rgb0[1] & 0x0f) << 28)
+            | ((rgb1[1] & 0x0f) << 24)
+            | ((alpha1[0] & 0x07) << 21)
+            | ((alpha1[2] & 0x07) << 18)
+            | ((rgb0[3] & 0x07) << 15)
+            | ((alpha0[1] & 0x07) << 12)
+            | ((alpha0[3] & 0x07) << 9)
+            | ((rgb1[3] & 0x07) << 6)
+            | ((alpha1[1] & 0x07) << 3)
+            | (alpha1[3] & 0x07);
+        [w0, w1]
+    }
+    fn set_other_modes_mode(cycle: u32, filter: u32, low: u32) -> [u32; 2] {
+        let high = (cycle << 20) | (filter << 12) | (6 << 9) | (3 << 6) | (3 << 4);
+        [(0x2fu32 << 24) | high, low]
+    }
+    fn set_texture_image_words(fmt: u32, siz: u32, width: u32, addr: u32) -> [u32; 2] {
+        [
+            (0x3du32 << 24) | ((fmt & 7) << 21) | ((siz & 3) << 19) | ((width - 1) & 0xfff),
+            addr,
+        ]
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn set_tile_words(
+        fmt: u32,
+        siz: u32,
+        line: u32,
+        tmem: u32,
+        tile: u32,
+        cm_t: u32,
+        mask_t: u32,
+        shift_t: u32,
+        cm_s: u32,
+        mask_s: u32,
+        shift_s: u32,
+    ) -> [u32; 2] {
+        [
+            (0x35u32 << 24)
+                | ((fmt & 7) << 21)
+                | ((siz & 3) << 19)
+                | ((line & 0x1ff) << 9)
+                | (tmem & 0x1ff),
+            ((tile & 7) << 24)
+                | ((cm_t & 3) << 18)
+                | ((mask_t & 0xf) << 14)
+                | ((shift_t & 0xf) << 10)
+                | ((cm_s & 3) << 8)
+                | ((mask_s & 0xf) << 4)
+                | (shift_s & 0xf),
+        ]
+    }
+    fn set_tile_size_words(tile: u32, uls: u16, ult: u16, lrs: u16, lrt: u16) -> [u32; 2] {
+        [
+            (0x32u32 << 24) | (u32::from(uls & 0xfff) << 12) | u32::from(ult & 0xfff),
+            ((tile & 7) << 24) | (u32::from(lrs & 0xfff) << 12) | u32::from(lrt & 0xfff),
+        ]
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn texrect_cmd(
+        flip: bool,
+        tile: u32,
+        ulx: u16,
+        uly: u16,
+        lrx: u16,
+        lry: u16,
+        uls: i16,
+        ult: i16,
+        dsdx: i16,
+        dtdy: i16,
+    ) -> [u32; 4] {
+        let opcode = if flip { 0x25u32 } else { 0x24u32 };
+        [
+            (opcode << 24) | (u32::from(lrx & 0xfff) << 12) | u32::from(lry & 0xfff),
+            ((tile & 7) << 24) | (u32::from(ulx & 0xfff) << 12) | u32::from(uly & 0xfff),
+            (u32::from(uls as u16) << 16) | u32::from(ult as u16),
+            (u32::from(dsdx as u16) << 16) | u32::from(dtdy as u16),
+        ]
+    }
+
+    // 4x4 RGBA16 texture with 16 mutually distinct opaque RGBA5551 colors.
+    let texels: [u16; 16] = [
+        0xF801, 0x07C1, 0x003F, 0xFFC1,
+        0xF83F, 0x07FF, 0x8421, 0xFFFF,
+        0x7801, 0x03E1, 0x001F, 0x7BE1,
+        0x781F, 0x03FF, 0x4211, 0xC631,
+    ];
+    let mut tex_bytes = Vec::with_capacity(32);
+    for px in texels {
+        tex_bytes.extend_from_slice(&px.to_be_bytes());
+    }
+
+    let run_both = |name: &str, words: &[u32]| -> Vec<u8> {
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        for (i, &b) in tex_bytes.iter().enumerate() {
+            ref_rdram[(TEX_ADDR as usize + i) ^ 3] = b;
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let end = COMMAND_START + (words.len() * 4) as u32;
+        ref_backend
+            .process_rdp_commands(&mut ref_rdram, COMMAND_START, end, CBUF_ADDR, true)
+            .unwrap_or_else(|e| panic!("[{name}] reference failed: {e}"));
+        let expected: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+            .collect();
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wgpu_backend, W, H);
+        let mut wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        wgpu_rdram[TEX_ADDR as usize..TEX_ADDR as usize + tex_bytes.len()]
+            .copy_from_slice(&tex_bytes);
+        let planned = wgpu_backend
+            .plan_raw_dpc(session.plan_request(capture(words.to_vec())))
+            .unwrap_or_else(|e| panic!("[{name}] wgpu plan failed: {e}"));
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let submission = bound.submission();
+        let prepared = wgpu_backend
+            .execute_raw_dpc(bound)
+            .unwrap_or_else(|e| panic!("[{name}] wgpu execute failed: {e}"));
+        let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    panic!("[{name}] expected RDRAM staged write");
+                };
+                range
+            })
+            .collect();
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let copyback = wgpu_backend.committed_guest_render_target_bytes(submission);
+        for (range, bytes) in staged_ranges.iter().zip(copyback.iter()) {
+            let s = range.start().get() as usize;
+            let l = range.len() as usize;
+            wgpu_rdram[s..s + l].copy_from_slice(bytes);
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        let capsule = session.seal_publication(committed, ready).unwrap();
+        let _ = wgpu_backend.publish_raw_dpc(capsule);
+
+        let wgpu_resident = wgpu_backend
+            .color_targets()
+            .unwrap()
+            .residents()
+            .iter()
+            .find(|r| r.key().address().get() == CBUF_ADDR)
+            .unwrap()
+            .device_bytes()
+            .device_bytes();
+        assert_eq!(
+            wgpu_resident,
+            &expected[..],
+            "[{name}] WgpuBackend resident diverged from ReferenceBackend"
+        );
+        assert_eq!(
+            &wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES],
+            &expected[..],
+            "[{name}] WgpuBackend guest RDRAM copyback diverged from ReferenceBackend"
+        );
+        expected
+    };
+
+    let passthrough_1cycle = pack_combine([15, 15, 16, 1], [7, 7, 7, 1], [15, 15, 16, 1], [7, 7, 7, 1]);
+    let passthrough_2cycle = pack_combine([15, 15, 16, 1], [7, 7, 7, 1], [15, 15, 16, 0], [7, 7, 7, 0]);
+
+    // Case 1: Exact half-open `0.0 -> 1024.0` on BOTH S and T (`64 px * 16.0 texels/px = 1024.0`,
+    // `lrs = lrt = 32768 = i16::MAX + 1`), with `shift_s = 4, shift_t = 4` and `mirror = true, mask = 2`.
+    {
+        let mut words = Vec::new();
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend([0x2f30_0000, 0]);
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x0001_0001));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+
+        words.extend(set_texture_image_words(0, 2, 4, TEX_ADDR));
+        words.extend(set_tile_words(0, 2, 1, 0, 0, 1, 2, 4, 1, 2, 4));
+        words.extend([0x26u32 << 24, 0]);
+        words.extend([0x34u32 << 24, (3 * 4) << 12 | (3 * 4)]);
+
+        words.extend(passthrough_1cycle);
+        words.extend(set_other_modes_mode(0, 0, 0x0f0a_4000));
+        // 64x64 draw: uls=0, ult=0, dsdx=16<<10=16384, dtdy=16<<10=16384 -> lrs=32768, lrt=32768 (1024.0!)
+        words.extend(texrect_cmd(
+            false,
+            0,
+            0,
+            0,
+            (W * 4) as u16,
+            (H * 4) as u16,
+            0,
+            0,
+            16 << 10,
+            16 << 10,
+        ));
+        let _ = run_both("half-open-0-to-1024-shifted-mirrored", &words);
+    }
+
+    // Case 2: Stepping PAST `+1024.0` (`+512.0 -> +1664.0`) on a clamped tile (`clamp_s = true, clamp_t = true`)!
+    // Before `+1024.0` (`x <= 21`, `S <= +1016.0`), positive S10.5 clamps to `high_s = 3`;
+    // at `x = 22` (`S = +1040.0`), modular 16-bit wrap turns S10.5 negative (`-1008.0`), clamping to `low_s = 0`!
+    {
+        let mut words = Vec::new();
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend([0x2f30_0000, 0]);
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x0001_0001));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+
+        words.extend(set_texture_image_words(0, 2, 4, TEX_ADDR));
+        words.extend(set_tile_words(0, 2, 1, 0, 0, 2, 0, 0, 2, 0, 0));
+        words.extend([0x26u32 << 24, 0]);
+        words.extend([0x34u32 << 24, (3 * 4) << 12 | (3 * 4)]);
+        words.extend(set_tile_size_words(0, 0, 0, 3 * 4, 3 * 4));
+
+        words.extend(passthrough_1cycle);
+        words.extend(set_other_modes_mode(0, 0, 0x0f0a_4000));
+        // 48x48 draw: uls = 512*32 = 16384, dsdx = 24<<10 = 24576 (+24.0 texels/px -> +1664.0 at end)
+        words.extend(texrect_cmd(
+            false,
+            0,
+            0,
+            0,
+            48 * 4,
+            48 * 4,
+            512 * 32,
+            512 * 32,
+            24 << 10,
+            24 << 10,
+        ));
+        let out = run_both("positive-wrap-past-1024-clamped-sign-flip", &words);
+        let px = |x: usize, y: usize| -> u16 {
+            let off = (y * W as usize + x) * 2;
+            u16::from_be_bytes([out[off], out[off + 1]])
+        };
+        // x=21,y=0 -> S=+1016 (clamps to 3), T=+512 (clamps to 3) -> texel(3, 3) = 0xC631
+        assert_eq!(px(21, 0), 0xC631, "pre-wrap positive S/T must clamp to high corner (3, 3)");
+        // x=22,y=22 -> S=+1040 -> -1008 (clamps to 0), T=+1040 -> -1008 (clamps to 0) -> texel(0, 0) = 0xF801
+        assert_eq!(px(22, 22), 0xF801, "post-1024 modular i16 wrap must clamp negative S/T to (0, 0)");
+    }
+
+    // Case 3: Negative `dsdx` / `dtdy` stepping BELOW `-1024.0` (`-512.0 -> -1664.0` on S,
+    // and sub-1/32-texel fractional `dtdy = -165` crossing `-1024.0` on T over a 32-row span)
+    // in `TwoCycle` + `Bilinear`, plus `G_TEXRECTFLIP` (`0x25`) and `Copy` cycle (`dsdx = 4 << 10`).
+    {
+        let mut words = Vec::new();
+        words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+        words.extend([0x2f30_0000, 0]);
+        words.extend(set_color_image_words(CBUF_ADDR, W));
+        words.extend(set_fill_color_words(0x0001_0001));
+        words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+
+        words.extend(set_texture_image_words(0, 2, 4, TEX_ADDR));
+        words.extend(set_tile_words(0, 2, 1, 0, 1, 1, 2, 0, 2, 0, 0));
+        words.extend([0x26u32 << 24, 0]);
+        words.extend([0x34u32 << 24, (1 << 24) | ((3 * 4) << 12) | (3 * 4)]);
+        words.extend(set_tile_size_words(1, 0, 0, 3 * 4, 3 * 4));
+
+        // 3a. TwoCycle + Bilinear negative wrap below -1024.0 with fractional negative dtdy = -165 over 32 rows.
+        words.extend(passthrough_2cycle);
+        words.extend(set_other_modes_mode(1, 2, 0x0f0a_4000));
+        words.extend(texrect_cmd(
+            false,
+            1,
+            0,
+            0,
+            48 * 4,
+            32 * 4,
+            -512 * 32,
+            -32700, // -1021.875 texels; crosses -32768 (-1024.0) around row 14 under dtdy = -165!
+            -(24 << 10),
+            -165,
+        ));
+
+        // 3b. G_TEXRECTFLIP (0x25) stepping S past +1024.0 down rows and T below -1024.0 across columns.
+        words.extend(passthrough_1cycle);
+        words.extend(set_other_modes_mode(0, 0, 0x0f0a_4000));
+        words.extend(texrect_cmd(
+            true,
+            1,
+            0,
+            32 * 4,
+            32 * 4,
+            64 * 4,
+            900 * 32,
+            -900 * 32,
+            16 << 10,
+            -(16 << 10),
+        ));
+
+        // 3c. Copy-cycle TextureRectangle (`dsdx = 4 << 10` = 1 texel/pixel) crossing +1024.0 mid-row and down rows.
+        words.extend(set_tile_words(0, 2, 1, 0, 1, 0, 2, 0, 0, 2, 0));
+        words.extend(set_tile_size_words(1, 0, 0, 3 * 4, 3 * 4));
+        words.extend(set_other_modes_mode(2, 0, 0));
+        words.extend(texrect_cmd(
+            false,
+            1,
+            32 * 4,
+            32 * 4,
+            47 * 4, // Copy cycle inclusive -> 16 columns (32..=47): S = 1016..=1031 crosses 1024!
+            47 * 4, // 16 rows (32..=47): T = 960..=1185 crosses 1024!
+            1016 * 32,
+            960 * 32,
+            4 << 10,
+            15 << 10,
+        ));
+
+        let _ = run_both("negative-wrap-twocycle-bilinear-flip-and-copy", &words);
+    }
+
+    // Case 4: Spans indivisible by 32 with negative fractional gradients (`dsdx = -1040`,
+    // `-32.5` S10.5 units/pixel across 3 pixels). Without preserving the wire S5.10 gradient,
+    // `>> 7` endpoint flooring plus Euclidean interpolation double-floored column 2 from
+    // `32` to `31` (for `s = 97`, sampling texel 0 instead of 1) and from `-32768` to `+32767`
+    // (for `s = -32703`, flipping the clamped edge).
+    {
+        for (label, s_start) in [
+            ("neg-frac-dsdx-3px-s97", 97i16),
+            ("neg-frac-dsdx-3px-s-neg32703", -32703i16),
+        ] {
+            let mut words = Vec::new();
+            words.extend(set_scissor_words(0, 0, (W * 4) as u16, (H * 4) as u16));
+            words.extend([0x2f30_0000, 0]);
+            words.extend(set_color_image_words(CBUF_ADDR, W));
+            words.extend(set_fill_color_words(0x0001_0001));
+            words.extend(fill_rect_words(0, 0, ((W - 1) * 4) as u16, ((H - 1) * 4) as u16));
+            words.extend(set_texture_image_words(0, 2, 4, TEX_ADDR));
+            // Clamped 4x4 RGBA16 tile so texel 0 (0xF801), texel 1 (0x07C1), and texel 3 (0xFFC1)
+            // distinguish `32` vs `31` and `-32768` vs `+32767` unambiguously!
+            words.extend(set_tile_words(0, 2, 1, 0, 2, 0, 0, 2, 0, 0, 0));
+            words.extend([0x26u32 << 24, 0]);
+            words.extend([0x34u32 << 24, (2 << 24) | ((3 * 4) << 12) | (3 * 4)]);
+            words.extend(set_tile_size_words(2, 0, 0, 3 * 4, 3 * 4));
+            words.extend(passthrough_1cycle);
+            words.extend(set_other_modes_mode(0, 0, 0x0f0a_4000));
+            // 3 columns (`x = 0..3`), 3 rows (`y = 0..3`), `dsdx = -1040`, `dtdy = -1040`.
+            words.extend(texrect_cmd(
+                false,
+                2,
+                0,
+                0,
+                3 * 4,
+                3 * 4,
+                s_start,
+                s_start,
+                -1040,
+                -1040,
+            ));
+            let _ = run_both(label, &words);
+        }
+    }
+}
