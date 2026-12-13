@@ -1092,23 +1092,6 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     }
                 }
             }
-            // SI can go idle with MI still asserted. An acknowledgement during
-            // the next transfer is valid, but same-tick HostKernel work runs
-            // after devices. Check at the event's turn, before consuming it.
-            if let DeviceEvent::PifControl { token } = event {
-                if matches!(
-                    self.pending_si,
-                    Some(PendingSi::PifControl { token: active, .. }) if active == token
-                ) {
-                    assert!(
-                        !self.interrupt_pending(InterruptSource::Si),
-                        "direct PIF SI event {token} at {} arrived while its MI level remained pending \
-                         (prior exact occurrence: {:?})",
-                        key.0.get(),
-                        self.mi_interrupt_occurrences[InterruptSource::Si.index()]
-                    );
-                }
-            }
             self.events.remove(&key);
             self.now = key.0;
             self.pi_dma.advance_eeprom_to(Cycles::new(self.now.get()));
@@ -1286,8 +1269,9 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                     // This ordered transition closes the only allowed
                     // interleaving: the direct final-word store makes busy
                     // visible; exact-deadline completion clears PIF control
-                    // and the SI owner before MI-SI rises. This entire arm is
-                    // committed before any later guest resume can observe it.
+                    // and the SI owner before MI-SI rises (or coalesces onto
+                    // an already-latched 1-bit MI-SI level). This entire arm
+                    // is committed before any later guest resume can observe it.
                     self.pending_si = None;
                     self.record(DeviceTraceKind::SiBusyCleared);
                     let interrupt = InterruptOccurrence {
@@ -1295,11 +1279,12 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
                         at: self.now,
                         event_sequence: token,
                     };
-                    self.raise_interrupt_occurrence(interrupt);
-                    let notification =
-                        DeviceNotification::PifControlComplete { command, interrupt };
-                    notifications.push(notification);
-                    self.record(DeviceTraceKind::NotificationReady(notification));
+                    if self.raise_or_coalesce_interrupt_occurrence(interrupt) {
+                        let notification =
+                            DeviceNotification::PifControlComplete { command, interrupt };
+                        notifications.push(notification);
+                        self.record(DeviceTraceKind::NotificationReady(notification));
+                    }
                 }
                 DeviceEvent::SpDma { token } => {
                     let Some(active) = self.active_sp_dma else {

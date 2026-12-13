@@ -502,6 +502,98 @@ fn raw_si_status_retires_masked_direct_pif_before_second_boot_command() {
 
 #[test]
 #[cfg(not(feature = "recomp-rs"))]
+fn masked_double_direct_pif_coalesces_to_single_retained_route_until_ack() {
+    use fn64_runtime::{DeviceTraceKind, EmulatedInstant, InterruptSource::Si};
+
+    unsafe extern "C" fn entry(rdram: *mut u8, ctx: *mut RecompContext) {
+        const STATUS: u64 = 0xFFFF_FFFF_A480_0018;
+        // Command 0 raises MI_INTR_SI while masked; command 1 completes while
+        // MI_INTR_SI is still unacknowledged and coalesces onto the pending
+        // 1-bit level without registering a second route.
+        for command in 0..3 {
+            crate::fn64_c_mmio_write_w(0xFFFF_FFFF_BFC0_07FC, 8);
+            while crate::fn64_c_mmio_read_w(STATUS) & 3 != 0 {}
+            if command == 1 {
+                crate::fn64_c_mmio_write_w(STATUS, 0);
+                unsafe {
+                    (*ctx).r4 = u64::from(1 | (1 << 10) | (Si.bit() << 16));
+                    crate::osSetIntMask_recomp(rdram, ctx);
+                }
+            }
+        }
+    }
+
+    const OS_EVENT_SI: u32 = 5;
+    let queue = RdramAddr::from_offset(0x300);
+    with_executor(|exec| {
+        *exec = fn64_runtime::Executor::new();
+        exec.create_mesg_queue(queue, 2);
+        exec.set_event_mesg(OS_EVENT_SI, queue, 0xCAFE);
+    });
+    load_rom(vec![0; 0x100]);
+    let mut rdram = vec![0u8; 0x1000];
+    unsafe { crate::boot_thread0(rdram.as_mut_ptr(), rdram.len(), entry, 1, 10) };
+
+    let mut routes = Vec::new();
+    let mut accepted = Vec::new();
+    let mut steps = 0;
+    while crate::run_one_step() {
+        steps += 1;
+        assert!(steps < 900, "double direct-PIF boot polling did not finish");
+        let current = with_host(|host| {
+            host.pending_host_interrupt_routes
+                .iter()
+                .map(|route| route.occurrence)
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            current.len() <= 1,
+            "coalesced direct-PIF completions must never retain duplicate routes: {current:?}"
+        );
+        if routes.last() != Some(&current) {
+            routes.push(current);
+        }
+        if let Some(work) = executor_control_evidence_snapshot().host_kernel_work {
+            accepted.push(work.occurrence);
+        }
+    }
+    let trace = copy_device_trace();
+    let pif_completions = trace
+        .iter()
+        .filter(|event| matches!(event.kind, DeviceTraceKind::PifControlComplete(_)))
+        .count();
+    let si_raises = trace
+        .iter()
+        .filter(|event| event.kind == DeviceTraceKind::MiInterruptRaised(Si))
+        .count();
+    let si_clears = trace
+        .iter()
+        .filter(|event| event.kind == DeviceTraceKind::MiInterruptCleared(Si))
+        .count();
+    assert_eq!(pif_completions, 3, "all three direct-PIF commands retired");
+    assert_eq!(
+        si_raises, 2,
+        "command 1 coalesced onto command 0's latched MI_INTR_SI level"
+    );
+    assert_eq!(si_clears, 2);
+    assert_eq!(routes.len(), 5, "empty -> [first] -> empty -> [third] -> empty");
+    assert!(routes[0].is_empty());
+    assert_eq!(routes[1].len(), 1);
+    assert_eq!(routes[1][0].source, Si);
+    assert_eq!(routes[1][0].event_sequence, 0);
+    assert!(routes[2].is_empty());
+    assert_eq!(routes[3].len(), 1);
+    assert_eq!(routes[3][0].source, Si);
+    assert_eq!(routes[3][0].event_sequence, 2);
+    assert!(routes[4].is_empty());
+    assert_eq!(accepted, routes[3]);
+    assert!(routes[3][0].at > EmulatedInstant::new(0));
+    assert_eq!(device_snapshot().si_status, 0);
+    assert_eq!(with_executor(|exec| exec.queue_valid_count(queue)), Some(0));
+}
+
+#[test]
+#[cfg(not(feature = "recomp-rs"))]
 fn legacy_c_lane_samples_direct_pif_before_guest_continuation() {
     with_executor(|executor| *executor = fn64_runtime::Executor::new());
     load_rom(vec![0; 0x100]);

@@ -493,6 +493,21 @@ impl<R: RomStorage, T: PiTimingModel> DeviceFabric<R, T> {
         }
     }
 
+    pub(crate) fn raise_or_coalesce_interrupt_occurrence(
+        &mut self,
+        occurrence: InterruptOccurrence,
+    ) -> bool {
+        assert_eq!(
+            occurrence.at, self.now,
+            "interrupt occurrence instant differs from the device commit instant"
+        );
+        if self.interrupt_pending(occurrence.source) {
+            return false;
+        }
+        self.raise_interrupt_occurrence(occurrence);
+        true
+    }
+
     pub fn raise_interrupt_occurrence(&mut self, occurrence: InterruptOccurrence) {
         assert_eq!(
             occurrence.at, self.now,

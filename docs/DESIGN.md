@@ -2213,13 +2213,15 @@ variant. The two RCP routes cannot run together. Production still constructs
 is incomplete; `GuestKernel` is an explicit construction seam used by the
 exception-lane tests, not a current production admission. Report schema
 `fn64.release-gate.v35` binds this authority as part of executor control state.
-Direct-PIF control now returns an exact SI occurrence carrying its source,
-emulated instant, and device-event sequence. HostKernel retains that occurrence
-while masked. If the guest writes `SI_STATUS` before CPU acceptance, the ABI
-captures the asserted occurrence before the fabric clears SI and retires only
-the matching route. The next direct completion can then reach HostKernel.
-GuestKernel has no host route to retire. Neither path posts a DMA message for
-direct control.
+Direct-PIF control returns an exact SI occurrence carrying its source,
+emulated instant, and device-event sequence on a `0 -> 1` rising edge of
+`MI_INTR_SI`; when `MI_INTR_SI` is already asserted at completion, the
+completion coalesces onto the pending 1-bit level without minting a second
+route. HostKernel retains the rising-edge occurrence while masked. If the guest
+writes `SI_STATUS` before CPU acceptance, the ABI captures the asserted
+occurrence before the fabric clears SI and retires only the matching route.
+The next direct completion can then reach HostKernel. GuestKernel has no host
+route to retire. Neither path posts a DMA message for direct control.
 
 Each executor-owned logical thread carries its own six-bit saved
 RCP mask: bootstrap captures the physical gate, `osCreateThread` supplies the
@@ -2986,12 +2988,13 @@ without making a renderer or audio callback another source of emulated time.
   RDRAM transfer and therefore publishes no `OS_EVENT_SI` DMA notification.
   SI DMA and direct control are variants of one pending-operation enum, so
   neither overlap direction can replace the live owner. SI can become idle
-  while MI SI remains pending. A new direct command can start in that state
-  if the previous transfer has finished. If the level is still pending at
-  the direct command's deadline, the fabric traps before removing the event
-  or clearing the control byte and busy bits. The exact occurrence model
-  cannot represent this overlap. HostKernel service due on that same tick
-  runs after devices and cannot acknowledge the previous level in time.
+  while MI SI remains pending. A new direct command can start in that state if
+  the previous transfer has finished. If `MI_INTR_SI` is still pending at the
+  direct command's deadline, completion still clears the PIF control byte and
+  SI busy owner, then coalesces onto the already-asserted 1-bit `MI_INTR_SI`
+  latch — preserving whichever prior assertion state (`Some(prior_occurrence)`
+  or `None`) raised that level until acknowledged rather than trapping or
+  fabricating a second rising-edge route.
   The separate 4,616
   master-cycle direct-control deadline is retained from ten identical aligned
   black-box observations; it is a compatibility policy, not silicon timing

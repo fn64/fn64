@@ -22,10 +22,11 @@ fn completion(interrupt: InterruptOccurrence) -> DeviceNotification {
 }
 
 #[test]
-fn pending_si_level_traps_before_consuming_direct_pif_completion() {
-    for (first_tick, first) in [
-        (1, DeviceNotification::SiDmaComplete(DMA)),
-        (CONTROL_CYCLES, completion(control(at(CONTROL_CYCLES), 0))),
+fn pending_si_level_coalesces_direct_pif_completion_and_clears_via_si_status() {
+    let prior_direct = control(at(CONTROL_CYCLES), 0);
+    for (first_tick, first, expected_occurrence) in [
+        (1, DeviceNotification::SiDmaComplete(DMA), None),
+        (CONTROL_CYCLES, completion(prior_direct), Some(prior_direct)),
     ] {
         let mut fabric = fabric();
         let mut rdram = Rdram::new(64);
@@ -39,28 +40,99 @@ fn pending_si_level_traps_before_consuming_direct_pif_completion() {
             [first]
         );
         assert_eq!(fabric.si_status(), 1 << 12);
+        assert!(fabric.interrupt_pending(InterruptSource::Si));
+        assert_eq!(
+            fabric.pending_interrupt_occurrence(InterruptSource::Si),
+            expected_occurrence
+        );
         assert!(!fabric.cpu_interrupt_pending());
 
         fabric.pif_ram_cpu_write_w(60, 8).unwrap();
+        assert_eq!(fabric.pif_ram_cpu_read_w(60), 8);
+        assert_eq!(fabric.si_status(), (1 << 12) | 3);
         let deadline = first_tick + CONTROL_CYCLES;
         assert!(fabric
             .advance_to(at(deadline - 1), &mut rdram)
             .unwrap()
             .is_empty());
-        let before = fabric.evidence_snapshot();
-        let trace_len = fabric.trace().len();
-        let trap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fabric.advance_to(at(deadline), &mut rdram)
-        }))
-        .expect_err("unacknowledged SI cannot accept an exact occurrence");
-        assert!(trap
-            .downcast_ref::<String>()
+        assert_eq!(fabric.pif_ram_cpu_read_w(60), 8);
+        assert_eq!(fabric.si_status(), (1 << 12) | 3);
+
+        assert!(fabric
+            .advance_to(at(deadline), &mut rdram)
             .unwrap()
-            .contains("arrived while its MI level remained pending"));
-        assert_eq!(fabric.next_deadline(), Some(at(deadline)));
-        assert_eq!(fabric.trace().len(), trace_len);
-        assert_eq!(fabric.evidence_snapshot(), before);
+            .is_empty());
+        assert_eq!(fabric.pif_ram_cpu_read_w(60), 0);
+        assert_eq!(fabric.si_status(), 1 << 12);
+        assert!(fabric.interrupt_pending(InterruptSource::Si));
+        assert_eq!(
+            fabric.pending_interrupt_occurrence(InterruptSource::Si),
+            expected_occurrence
+        );
+        assert_eq!(fabric.next_deadline(), None);
+        assert_eq!(
+            fabric
+                .trace()
+                .iter()
+                .filter(|e| e.kind == DeviceTraceKind::MiInterruptRaised(InterruptSource::Si))
+                .count(),
+            1
+        );
+
+        assert_eq!(
+            fabric.write_mmio(SI_STATUS_REG, 0).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(fabric.si_status(), 0);
+        assert!(!fabric.interrupt_pending(InterruptSource::Si));
+        assert_eq!(
+            fabric.pending_interrupt_occurrence(InterruptSource::Si),
+            None
+        );
+
+        fabric.pif_ram_cpu_write_w(60, 8).unwrap();
+        let next_deadline = at(deadline + CONTROL_CYCLES);
+        let fresh_occurrence = control(next_deadline, 2);
+        assert_eq!(
+            fabric.advance_to(next_deadline, &mut rdram).unwrap(),
+            [completion(fresh_occurrence)]
+        );
+        assert_eq!(
+            fabric.pending_interrupt_occurrence(InterruptSource::Si),
+            Some(fresh_occurrence)
+        );
     }
+}
+
+#[test]
+fn coalesced_direct_pif_completion_preserves_prior_host_occurrence_service() {
+    let mut fabric = fabric();
+    let mut rdram = Rdram::new(64);
+    fabric.pif_ram_cpu_write_w(60, 8).unwrap();
+    let first = control(at(CONTROL_CYCLES), 0);
+    assert_eq!(
+        fabric.advance_to(at(CONTROL_CYCLES), &mut rdram).unwrap(),
+        [completion(first)]
+    );
+
+    fabric.pif_ram_cpu_write_w(60, 8).unwrap();
+    let second_at = at(2 * CONTROL_CYCLES);
+    assert!(fabric.advance_to(second_at, &mut rdram).unwrap().is_empty());
+
+    fabric.set_interrupt_mask(InterruptSource::Si, true);
+    assert!(fabric
+        .prepare_host_interrupt_occurrence_service(control(second_at, 1))
+        .is_none());
+    let service = fabric
+        .prepare_host_interrupt_occurrence_service(first)
+        .unwrap();
+    fabric.commit_host_interrupt_service(service);
+    assert_eq!(fabric.si_status(), 0);
+    assert!(!fabric.interrupt_pending(InterruptSource::Si));
+    assert_eq!(
+        fabric.pending_interrupt_occurrence(InterruptSource::Si),
+        None
+    );
 }
 
 #[test]
