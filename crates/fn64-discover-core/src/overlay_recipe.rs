@@ -11,7 +11,9 @@
 use crate::overlay_regions::admitted_layout::{
     reconcile_admitted_layouts, OverlayExtent, OverlayLayout,
 };
-use crate::overlay_regions::{CandidateTable, DestinationFieldSemantics, OverlayRecovery};
+use crate::overlay_regions::{
+    CandidateTable, DestinationFieldSemantics, OverlayRecovery, SourceEndSemantics,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -122,6 +124,7 @@ pub fn parse_overlay_load_recipes_v1(
     if table.record_stride < 9 * 4
         || table.field_rom_start.checked_add(4) != Some(table.field_rom_end)
         || table.field_rom_start.checked_add(8) != Some(table.field_vram_dest)
+        || table.source_end_field != SourceEndSemantics::ExclusiveEnd
     {
         return Err(OverlayRecipeError::InvalidRangeRelations { record: 0 });
     }
@@ -154,7 +157,8 @@ pub fn parse_overlay_load_recipes_v1(
         }
         let [rom_start, rom_end, load_start, text_start, text_end, data_start, data_end, bss_start, bss_end] =
             fields;
-        if table.destination_field != DestinationFieldSemantics::Start
+        if table.source_end_field != SourceEndSemantics::ExclusiveEnd
+            || table.destination_field != DestinationFieldSemantics::Start
             || (rom_start, rom_end, load_start)
                 != (candidate.rom_start, candidate.rom_end, candidate.vram_dest)
         {
@@ -280,6 +284,7 @@ mod tests {
             field_rom_start: 0x18,
             field_rom_end: 0x1c,
             field_vram_dest: 0x20,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
             destination_field: crate::overlay_regions::DestinationFieldSemantics::Start,
             records: vec![CandidateRecord {
                 rom_start: 0x2000,
@@ -318,6 +323,7 @@ mod tests {
             field_rom_start: 0,
             field_rom_end: 4,
             field_vram_dest: 8,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
             destination_field: crate::overlay_regions::DestinationFieldSemantics::Start,
             records: vec![CandidateRecord {
                 rom_start: 0x2000,
@@ -345,6 +351,42 @@ mod tests {
             parse_overlay_load_recipes_v1(&rom, &table),
             Err(OverlayRecipeError::LoadedExtentMismatch { record: 0 })
         );
+    }
+
+    #[test]
+    fn rejects_byte_length_source_end_semantics() {
+        let mut rom = vec![0u8; 0x5000];
+        let table = CandidateTable {
+            table_rom_offset: 0x100,
+            record_stride: 0x24,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 8,
+            source_end_field: SourceEndSemantics::ByteLength,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![CandidateRecord {
+                rom_start: 0x2000,
+                rom_end: 0x2040,
+                vram_dest: 0x8000_1000,
+            }],
+        };
+        for (index, value) in [
+            0x2000,
+            0x0040,
+            0x8000_1000,
+            0x8000_1000,
+            0x8000_1020,
+            0x8000_1020,
+            0x8000_1040,
+            0x8000_1040,
+            0x8000_1080,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(&mut rom, 0x100 + index * 4, value);
+        }
+        assert!(parse_overlay_load_recipes_v1(&rom, &table).is_err());
     }
 
     #[test]
@@ -382,6 +424,7 @@ mod tests {
                 field_rom_start: 0,
                 field_rom_end: 4,
                 field_vram_dest: 8,
+                source_end_field: SourceEndSemantics::ExclusiveEnd,
                 destination_field: DestinationFieldSemantics::Start,
                 records,
             }

@@ -48,6 +48,7 @@ pub(crate) fn reconcile_admitted_layouts<T, E>(
             table.field_rom_start,
             table.field_rom_end,
             table.field_vram_dest,
+            table.source_end_field,
             table.destination_field,
         )
     });
@@ -150,7 +151,8 @@ pub(crate) fn reconcile_admitted_layouts<T, E>(
 mod tests {
     use super::*;
     use crate::overlay_regions::{
-        CandidateRecord, DestinationFieldSemantics, SearchConfig, TableAdmission,
+        CandidateRecord, DestinationFieldSemantics, SearchConfig, SourceEndSemantics,
+        TableAdmission,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +177,7 @@ mod tests {
             field_rom_start: 0,
             field_rom_end: 4,
             field_vram_dest: 8,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
             destination_field: DestinationFieldSemantics::Start,
             records: items
                 .iter()

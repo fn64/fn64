@@ -1391,10 +1391,14 @@ fn execute_wrapper_word(state: &mut WrapperState, word: u32) -> (bool, bool, boo
 }
 
 fn branch_target(pc: u32, word: u32) -> Option<u32> {
-    matches!(word >> 26, 0x01..=0x07 | 0x14..=0x17).then(|| {
-        pc.wrapping_add(4)
-            .wrapping_add(((word as i16 as i32) << 2) as u32)
-    })
+    match word >> 26 {
+        0x01 | 0x04..=0x07 | 0x14..=0x17 => Some(
+            pc.wrapping_add(4)
+                .wrapping_add(((word as i16 as i32) << 2) as u32),
+        ),
+        0x02 => Some((pc.wrapping_add(4) & 0xf000_0000) | ((word & 0x03ff_ffff) << 2)),
+        _ => None,
+    }
 }
 
 fn classify_physical_end_wrapper(
@@ -1413,6 +1417,7 @@ fn classify_physical_end_wrapper(
     let mut remaining_reduced = false;
     let mut backward_loop = false;
     let mut saw_return = false;
+    let entry_va = image_start.wrapping_add((entry_index as u32).wrapping_mul(4));
     let mut index = entry_index;
     while index < end {
         let word = words[index];
@@ -1457,9 +1462,9 @@ fn classify_physical_end_wrapper(
             destination_advanced |= advanced_destination;
             physical_advanced |= advanced_physical;
             remaining_reduced |= reduced_remaining;
-            if branch_target(pc, word)
-                .is_some_and(|target| target <= nested_dma_call.expect("checked above"))
-            {
+            if branch_target(pc, word).is_some_and(|target| {
+                target >= entry_va && target <= nested_dma_call.expect("checked above")
+            }) {
                 backward_loop = true;
             }
         }
