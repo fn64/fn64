@@ -2176,9 +2176,14 @@ The public libultra Functions Reference for `osGetThreadPri` and
 It follows the setter's null-path load to the comparison and store at
 `OSThread.priority` (+4), then checks the address against the getter.
 A nearby run-queue load alone cannot identify the current thread.
-Only tests call discovery in this tree. A host must pass the address to
-`set_guest_running_thread_global` for the scheduler to mirror the selected
-`OSThread*` before each resume.
+Cold shell builds (`--features cold-host-lookup`) run this discovery over the
+verified resident image, check four-byte alignment and direct KSEG0/KSEG1
+containment within 8 MiB physical RDRAM, and install any verified address via
+`set_guest_running_thread_global` on the `fn64-emu` thread right after
+`boot_thread0_with_boot_context` succeeds and before the first guest step.
+The scheduler then mirrors the selected `OSThread*` before each resume,
+including a child thread's first resume. Assisted `RECOMP_RS_HOST_LOOKUP`
+builds skip cold discovery and leave installation to the host harness.
 
 In the canonical catalog lane this scheduler-owned publication is
 reconciled, attributed to the HostAbi writer channel, invalidated, and committed
@@ -2331,16 +2336,29 @@ The first three sections seeded by `fn64-shell/src/main.rs` must form one
 contiguous KSEG0 image from the header entry, starting at the boot copy
 offset defined in `fn64-discover-core::banks`. Its size must fit the boot
 copy and no overlay can alias it. The shell checks the boot context against
-the same ROM and TV standard, then runs the resident thread recognizer and
-the generation scan in `fn64-discover-core::host_bindings`. They must agree
-on a unique `osCreateThread`. Every omitted function needs a recognized
-binding. Ambiguous roles, conflicting addresses, transforms, patches and
-assisted tables fail the build. The generated lookup uses the ABI shim
-registry and leaves other addresses to the emitted dispatcher.
+the same ROM and TV standard, then runs the resident thread recognizer, the
+generation scan, and `discover_guest_thread_globals` in
+`fn64-discover-core::host_bindings` over the same verified words. They must
+agree on a unique `osCreateThread`, and every omitted function needs a
+recognized binding. When both `osGetThreadPri` and `osSetThreadPri` uniquely
+match and agree on a four-byte-aligned KSEG0 or KSEG1 word inside 8 MiB
+physical RDRAM, `crates/fn64-shell/rs/cold.rs` exports
+`Some(VerifiedRunningThreadGlobal)` and `boot_rs_session` installs it on the
+emulation thread immediately after `boot_thread0_with_boot_context`. When
+neither routine or only one half of the pair is present, cold generation emits
+`None` rather than guessing from a single routine. Duplicate candidates,
+getter/setter disagreement, an unprovable setter null-path load, unaligned or
+out-of-range globals, ambiguous roles, conflicting addresses, transforms,
+patches, and assisted tables fail the build. The generated lookup uses the ABI
+shim registry and leaves other addresses to the emitted dispatcher.
 
-Run `python3 scripts/test-cold-shell-link.py` to link a synthetic shell
-and check dispatch and refusals. This tests linking only. It establishes
-neither a boot result nor coverage of code loaded later by DMA.
+Run `python3 scripts/test-cold-shell-link.py` to link synthetic shells, check
+lookup dispatch and build-time refusals, and drive a synthetic two-thread
+(`entry` plus child 7) session through `boot_rs_session` across KSEG0 and
+KSEG1 running-thread globals, missing-evidence and assisted non-publication,
+session reset, and runtime alias/conflict checks. This exercises synthetic
+resident fixtures only; it establishes neither a retail title boot result nor
+coverage of code loaded later by DMA.
 
 The intended experiment is the same recompiled semantics in two forms, but
 that is a precondition to prove, not an assumption the framebuffer comparison

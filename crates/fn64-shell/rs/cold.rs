@@ -4,9 +4,9 @@ use fn64_boot_harness::{parse_boot_context, TvType};
 use fn64_cpu_runtime_codegen::cold_shell;
 use fn64_discover_core::banks::{BOOT_COPY_ROM_START, BOOT_COPY_SIZE};
 use fn64_discover_core::host_bindings::{
-    discover_os_create_thread_host_binding, host_binding_symbol_to_abi_shim,
-    recognize_dynamic_code_generation_host_bindings, DynamicCodeGenerationImage,
-    HostBindingDiscoveryError,
+    discover_guest_thread_globals, discover_os_create_thread_host_binding,
+    host_binding_symbol_to_abi_shim, recognize_dynamic_code_generation_host_bindings,
+    DynamicCodeGenerationImage, GuestThreadGlobals, HostBindingDiscoveryError, HostBindingSymbol,
 };
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -15,6 +15,10 @@ use std::path::Path;
 pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
     let dir = Path::new("recompiled");
     println!("cargo:rerun-if-changed={}", dir.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        dir.join(cold_shell::RECEIPT).display()
+    );
     let image = cold_shell::verify(dir, sha).unwrap_or_else(|e| panic!("cold shell: {e}"));
     let tv = match tv {
         "ntsc" => TvType::Ntsc,
@@ -103,12 +107,71 @@ pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
         already_bound: &[],
     })
     .expect("cold shell: host recognition failed");
+    let has_get_thread_pri = scan
+        .bindings
+        .iter()
+        .any(|b| b.symbol == HostBindingSymbol::OsGetThreadPri);
+    let has_set_thread_pri = scan
+        .bindings
+        .iter()
+        .any(|b| b.symbol == HostBindingSymbol::OsSetThreadPri);
+    let running_thread_global = match discover_guest_thread_globals(&words, base) {
+        Ok(GuestThreadGlobals {
+            running_thread_vram: vram,
+        }) => {
+            assert!(
+                vram.is_multiple_of(4),
+                "cold shell: unaligned running-thread global {vram:#010x}"
+            );
+            let physical = vram & 0x1fff_ffff;
+            assert!(
+                (0x8000_0000..0xc000_0000).contains(&vram)
+                    && physical.checked_add(4).is_some_and(|end| end <= 0x0080_0000),
+                "cold shell: out-of-range running-thread global {vram:#010x}"
+            );
+            Some(vram)
+        }
+        Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { candidates, .. })
+            if candidates.is_empty() =>
+        {
+            assert!(
+                !(has_get_thread_pri && has_set_thread_pri),
+                "cold shell: thread-priority recognizers disagree"
+            );
+            None
+        }
+        Err(HostBindingDiscoveryError::NonUniqueSemanticMatch { symbol, candidates }) => {
+            panic!(
+                "cold shell: ambiguous {symbol:?} evidence for running-thread global: {candidates:x?}"
+            );
+        }
+        Err(HostBindingDiscoveryError::InconsistentRunningThreadGlobals {
+            get_thread_pri,
+            set_thread_pri,
+        }) => {
+            panic!(
+                "cold shell: conflicting running-thread globals: osGetThreadPri={get_thread_pri:#010x}, osSetThreadPri={set_thread_pri:#010x}"
+            );
+        }
+        Err(HostBindingDiscoveryError::ProbeFailed { symbol, detail }) => {
+            panic!("cold shell: running-thread global proof failed for {symbol:?}: {detail}");
+        }
+        Err(other) => {
+            panic!("cold shell: running-thread global discovery failed: {other:?}");
+        }
+    };
     assert!(
         scan.ambiguities.is_empty() && scan.conflicts.is_empty(),
         "cold shell: ambiguous host evidence: {:?} {:?}",
         scan.ambiguities,
         scan.conflicts
     );
+    if running_thread_global.is_some() {
+        assert!(
+            has_get_thread_pri && has_set_thread_pri,
+            "cold shell: thread-priority recognizers disagree"
+        );
+    }
     assert!(
         scan.bindings
             .iter()
@@ -133,5 +196,26 @@ pub fn generate(rom: &[u8], sha: &str, boot: &[u8], tv: &str) -> String {
         writeln!(source, "{:#010x} => AbiHostShimV1::{shim:?},", binding.vram).unwrap();
     }
     source.push_str("_ => return None,\n};\nSome(abi_host_shim_callable(shim))\n}\n");
+    let global_expr = match running_thread_global {
+        Some(vram) => format!("Some(VerifiedRunningThreadGlobal({vram:#010x}))"),
+        None => String::from("None"),
+    };
+    writeln!(
+        source,
+        "#[allow(dead_code)]\n\
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
+        pub struct VerifiedRunningThreadGlobal(u32);\n\
+        \n\
+        impl VerifiedRunningThreadGlobal {{\n\
+            #[allow(dead_code)]\n\
+            pub const fn vram(self) -> u32 {{\n\
+                self.0\n\
+            }}\n\
+        }}\n\
+        \n\
+        #[allow(dead_code)]\n\
+        pub const GUEST_RUNNING_THREAD_GLOBAL: Option<VerifiedRunningThreadGlobal> = {global_expr};"
+    )
+    .unwrap();
     source
 }

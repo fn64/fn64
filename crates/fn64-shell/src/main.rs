@@ -1575,45 +1575,11 @@ mod game {
             });
             println!("[fn64-shell] booting thread 0 (recomp_entrypoint)...");
             #[cfg(fn64_cpu_runtime)]
-            {
-                let resolver: fn64_cpu_runtime::HostLookup =
-                    crate::host_lookup::recompiled_or_host_lookup;
-                #[cfg(fn64_widescreen_profile)]
-                let resolver = if crate::widescreen::profile_id().is_some() {
-                    crate::game_profile_lookup
-                } else {
-                    resolver
-                };
-                fn64_cpu_runtime::set_host_lookup(Some(resolver));
-                // Overlay banks share a VRAM window, so the emitted
-                // dispatcher cannot resolve a collided vram from its table
-                // alone. This is the seam it asks; the registry behind it is
-                // already maintained from the guest's own PI DMA
-                // (`fn64_abi::note_dma_overlay_load`).
-                fn64_cpu_runtime::set_host_section_resident(Some(fn64_abi::is_section_loaded));
-                println!(
-                    "[fn64-shell] FN64_RECOMP=rs: linked game-recompiled crate + host-first \
-                     recompiled adapters active"
-                );
-                // SAFETY: `rdram` is owned by the returned Shell, which lives
-                // until process exit (`clean_exit` terminates via `_exit`, so
-                // no coroutine outlives it).
-                unsafe {
-                    fn64_abi::recompiled::boot_thread0_with_boot_context(
-                        rdram_ptr,
-                        rdram.len(),
-                        recompiled::lookup,
-                        boot_context,
-                        0,
-                        10,
-                    );
-                }
-                // Interactive playback runs indefinitely without exporting
-                // certification receipts: disable unbounded history/evidence
-                // rings while keeping all runtime safety traps active.
-                fn64_abi::recompiled::set_function_execution_destination_history_enabled(false);
-                fn64_abi::recompiled::set_block_host_boundary_history_enabled(false);
-                fn64_abi::recompiled::set_executable_mutation_journal_evidence_enabled(false);
+            // SAFETY: `rdram` is owned by the returned Shell, which lives
+            // until process exit (`clean_exit` terminates via `_exit`, so
+            // no coroutine outlives it).
+            unsafe {
+                boot_rs_session(rdram_ptr, rdram.len(), boot_context);
             }
             #[cfg(not(fn64_cpu_runtime))]
             unsafe {
@@ -4279,5 +4245,274 @@ mod game {
     fn configure_audio_tasks() {
         fn64_abi::set_audio_task_lle_accuracy();
         println!("[fn64-shell] registered audio task policy: live-IMEM LLE accuracy");
+    }
+
+    #[cfg(fn64_cpu_runtime)]
+    /// Wire the `rs`-lane host lookup and residency callbacks, boot thread 0
+    /// from the verified `BootContext`, and publish any cold-verified guest
+    /// running-thread global before the first scheduler step.
+    ///
+    /// # Safety
+    /// `rdram_ptr..rdram_ptr + rdram_len` must remain exclusively valid for the
+    /// lifetime of every coroutine spawned into this ABI session (until terminal
+    /// exit or [`fn64_abi::teardown_and_reset_session`]).
+    pub(super) unsafe fn boot_rs_session(
+        rdram_ptr: *mut u8,
+        rdram_len: usize,
+        boot_context: fn64_cpu_runtime::BootContext,
+    ) {
+        let resolver: fn64_cpu_runtime::HostLookup = crate::host_lookup::recompiled_or_host_lookup;
+        #[cfg(fn64_widescreen_profile)]
+        let resolver = if crate::widescreen::profile_id().is_some() {
+            crate::game_profile_lookup
+        } else {
+            resolver
+        };
+        fn64_cpu_runtime::set_host_lookup(Some(resolver));
+        // Overlay banks share a VRAM window, so the emitted dispatcher cannot
+        // resolve a collided vram from its table alone. This is the seam it
+        // asks; the registry behind it is already maintained from the guest's
+        // own PI DMA (`fn64_abi::note_dma_overlay_load`).
+        fn64_cpu_runtime::set_host_section_resident(Some(fn64_abi::is_section_loaded));
+        println!(
+            "[fn64-shell] FN64_RECOMP=rs: linked game-recompiled crate + host-first \
+             recompiled adapters active"
+        );
+        unsafe {
+            fn64_abi::recompiled::boot_thread0_with_boot_context(
+                rdram_ptr,
+                rdram_len,
+                recompiled::lookup,
+                boot_context,
+                0,
+                10,
+            );
+        }
+        #[cfg(fn64_cold_host_lookup)]
+        if let Some(global) = crate::host_lookup::GUEST_RUNNING_THREAD_GLOBAL {
+            fn64_abi::set_guest_running_thread_global(global.vram());
+        }
+        // Interactive playback runs indefinitely without exporting
+        // certification receipts: disable unbounded history/evidence rings
+        // while keeping all runtime safety traps active.
+        fn64_abi::recompiled::set_function_execution_destination_history_enabled(false);
+        fn64_abi::recompiled::set_block_host_boundary_history_enabled(false);
+        fn64_abi::recompiled::set_executable_mutation_journal_evidence_enabled(false);
+    }
+}
+
+#[cfg(all(test, fn64_cpu_runtime))]
+mod cold_running_thread_tests {
+    use fn64_runtime::{RdramAddr, RdramPtr, RdramViewMut};
+
+    const RUNNING_THREAD_OFFSET: u32 = 0x0180;
+    const FIRST_READ_OFFSET: u32 = 0x0188;
+    const CHILD_PRI_OFFSET: u32 = 0x018c;
+    const KSEG1_READ_OFFSET: u32 = 0x0190;
+    #[cfg(fn64_cold_host_lookup)]
+    const CHILD_HANDLE_VRAM: u32 = 0x8000_0300;
+    const CHILD_THREAD_ID: u32 = 7;
+    const CHILD_PRIORITY: u32 = 20;
+    const SENTINEL: u32 = 0x1bad_cafe;
+
+    fn exercise_synthetic_boot_rs_session(
+        expected_global_offset: Option<u32>,
+        expected_child_read: u32,
+    ) {
+        let knobs = crate::cli::Knobs::resolve_with_os_env(
+            crate::cli::Cli::default(),
+            None,
+            crate::cli::process_env,
+            crate::cli::process_env_os,
+        );
+        let rom_path = knobs.rom.expect("synthetic test requires ROM");
+        let bc_path = knobs
+            .boot_context
+            .expect("synthetic test requires boot context");
+        let rom_bytes = fn64_rom_intake::ingest_rom_file(&rom_path)
+            .expect("ingest synthetic ROM")
+            .bytes;
+        let bc_bytes = std::fs::read(&bc_path).expect("read synthetic boot context");
+        let tv_type = crate::title::LINKED_TITLE_MANIFEST
+            .as_ref()
+            .map_or(fn64_boot_harness::TvType::Ntsc, |m| m.tv_standard);
+
+        std::thread::Builder::new()
+            .name("fn64-emu".into())
+            .spawn(move || {
+                for session in 0..2 {
+                    let mut rdram = fn64_boot_harness::new_rdram(tv_type);
+                    fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
+                    fn64_abi::load_rom(rom_bytes.clone());
+                    let section_indices: Vec<_> = crate::recompiled::RECOMPILED_SECTION_GEOMETRY
+                        .iter()
+                        .map(|&(rom_addr, ram_addr, size)| {
+                            fn64_abi::register_recompiled_section(rom_addr, ram_addr, size)
+                        })
+                        .collect();
+                    for &section_key in &[0usize, 1, 2] {
+                        fn64_abi::set_section_loaded(section_indices[section_key]);
+                    }
+                    fn64_boot_harness::seed_resident_sections(
+                        &mut rdram,
+                        &rom_bytes,
+                        &crate::recompiled::RECOMPILED_SECTION_GEOMETRY[..3],
+                    );
+                    fn64_abi::configure_tv_type(tv_type);
+                    let boot_context =
+                        fn64_boot_harness::parse_boot_context(&bc_bytes, &rom_bytes, tv_type)
+                            .expect("parse synthetic boot context");
+
+                    {
+                        let mut seeded = RdramViewMut::from_storage(&mut rdram);
+                        seeded.write_u32(RdramAddr::from_offset(RUNNING_THREAD_OFFSET), SENTINEL);
+                        seeded.write_u32(RdramAddr::from_offset(FIRST_READ_OFFSET), 0);
+                        seeded.write_u32(RdramAddr::from_offset(CHILD_PRI_OFFSET), 0);
+                        seeded.write_u32(RdramAddr::from_offset(KSEG1_READ_OFFSET), 0);
+                    }
+
+                    let rdram_ptr = rdram.as_mut_ptr();
+                    let rdram_len = rdram.len();
+                    let view = unsafe { RdramPtr::from_storage_ptr(rdram_ptr) };
+
+                    unsafe {
+                        crate::game::boot_rs_session(rdram_ptr, rdram_len, boot_context);
+                    }
+                    assert_eq!(
+                        fn64_abi::host_evidence_snapshot().guest_running_thread_global,
+                        expected_global_offset,
+                        "session {session}: unexpected guest_running_thread_global after boot"
+                    );
+
+                    // Step 1: bootstrap thread 0 creates and starts child 7 (priority 20 > 10),
+                    // suspending at osStartThread before child 7 executes its first instruction.
+                    assert!(
+                        fn64_abi::run_one_step(),
+                        "session {session}: step 1 must run bootstrap thread 0"
+                    );
+                    assert_eq!(
+                        unsafe { view.read_u32(RdramAddr::from_offset(RUNNING_THREAD_OFFSET)) },
+                        SENTINEL,
+                        "session {session}: bootstrap thread 0 must leave sentinel intact"
+                    );
+                    assert_eq!(
+                        unsafe { view.read_u32(RdramAddr::from_offset(FIRST_READ_OFFSET)) },
+                        0,
+                        "session {session}: child 7 must not have executed during step 1"
+                    );
+                    assert_eq!(
+                        fn64_abi::host_evidence_snapshot().thread_handles.len(),
+                        1,
+                        "session {session}: expected one registered OSThread handle after step 1"
+                    );
+                    assert!(!fn64_abi::is_thread_dead(CHILD_THREAD_ID));
+
+                    // Step 2: child 7 resumes for the first time, reads the running-thread
+                    // global via KSEG0 and KSEG1, queries osGetThreadPri(NULL), and returns.
+                    assert!(
+                        fn64_abi::run_one_step(),
+                        "session {session}: step 2 must resume child 7"
+                    );
+                    assert!(
+                        fn64_abi::is_thread_dead(CHILD_THREAD_ID),
+                        "session {session}: child 7 must exit on its first resume"
+                    );
+                    assert_eq!(
+                        unsafe { view.read_u32(RdramAddr::from_offset(FIRST_READ_OFFSET)) },
+                        expected_child_read,
+                        "session {session}: unexpected child 7 first KSEG0 read"
+                    );
+                    assert_eq!(
+                        unsafe { view.read_u32(RdramAddr::from_offset(KSEG1_READ_OFFSET)) },
+                        expected_child_read,
+                        "session {session}: unexpected child 7 KSEG1 alias read"
+                    );
+                    assert_eq!(
+                        unsafe { view.read_u32(RdramAddr::from_offset(CHILD_PRI_OFFSET)) },
+                        CHILD_PRIORITY,
+                        "session {session}: unexpected osGetThreadPri(NULL) in child 7"
+                    );
+
+                    fn64_abi::run_to_idle();
+                    assert!(
+                        fn64_abi::is_thread_dead(0),
+                        "session {session}: thread 0 must finish during run_to_idle"
+                    );
+
+                    let _ = fn64_abi::teardown_and_reset_session();
+                    let reset = fn64_abi::host_evidence_snapshot();
+                    assert_eq!(
+                        reset.guest_running_thread_global, None,
+                        "session {session}: teardown must reset guest_running_thread_global"
+                    );
+                    assert!(
+                        reset.thread_handles.is_empty(),
+                        "session {session}: teardown must clear thread_handles"
+                    );
+                }
+
+                // Runtime alias and conflict semantics after clean teardown.
+                for (first, alias, conflict_vram) in [
+                    (
+                        0x8000_0000 | RUNNING_THREAD_OFFSET,
+                        0xa000_0000 | RUNNING_THREAD_OFFSET,
+                        0x8000_0000 | (RUNNING_THREAD_OFFSET + 4),
+                    ),
+                    (
+                        0xa000_0000 | RUNNING_THREAD_OFFSET,
+                        0x8000_0000 | RUNNING_THREAD_OFFSET,
+                        0xa000_0000 | (RUNNING_THREAD_OFFSET + 4),
+                    ),
+                ] {
+                    fn64_abi::set_guest_running_thread_global(first);
+                    assert_eq!(
+                        fn64_abi::host_evidence_snapshot().guest_running_thread_global,
+                        Some(RUNNING_THREAD_OFFSET)
+                    );
+                    fn64_abi::set_guest_running_thread_global(alias);
+                    assert_eq!(
+                        fn64_abi::host_evidence_snapshot().guest_running_thread_global,
+                        Some(RUNNING_THREAD_OFFSET)
+                    );
+                    let trapped = std::panic::catch_unwind(|| {
+                        fn64_abi::set_guest_running_thread_global(conflict_vram);
+                    });
+                    assert!(
+                        trapped.is_err(),
+                        "conflicting running-thread global {conflict_vram:#010x} must trap"
+                    );
+                    assert_eq!(
+                        fn64_abi::host_evidence_snapshot().guest_running_thread_global,
+                        Some(RUNNING_THREAD_OFFSET),
+                        "trapped conflict must not replace installed offset"
+                    );
+                    let _ = fn64_abi::teardown_and_reset_session();
+                    assert_eq!(
+                        fn64_abi::host_evidence_snapshot().guest_running_thread_global,
+                        None
+                    );
+                }
+            })
+            .expect("spawn fn64-emu test thread")
+            .join()
+            .expect("fn64-emu test thread panicked");
+    }
+
+    #[cfg(fn64_cold_host_lookup)]
+    #[test]
+    #[ignore = "driven by scripts/test-cold-shell-link.py with synthetic fixture"]
+    fn cold_boot_rs_session_publishes_running_thread_before_first_child_resume() {
+        let global = crate::host_lookup::GUEST_RUNNING_THREAD_GLOBAL
+            .expect("cold build expected verified running-thread global");
+        assert_eq!(global.vram() & 0x1fff_ffff, RUNNING_THREAD_OFFSET);
+        exercise_synthetic_boot_rs_session(Some(RUNNING_THREAD_OFFSET), CHILD_HANDLE_VRAM);
+    }
+
+    #[test]
+    #[ignore = "driven by scripts/test-cold-shell-link.py with synthetic fixture"]
+    fn boot_rs_session_without_verified_running_thread_global_preserves_sentinel() {
+        #[cfg(fn64_cold_host_lookup)]
+        assert_eq!(crate::host_lookup::GUEST_RUNNING_THREAD_GLOBAL, None);
+        exercise_synthetic_boot_rs_session(None, SENTINEL);
     }
 }

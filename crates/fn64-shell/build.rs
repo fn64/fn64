@@ -82,6 +82,7 @@ pub fn build(cold: Option<ColdLookup>) {
     // unexpected cfg under `-Wunexpected_cfgs` (Rust 1.80+ lint).
     println!("cargo:rustc-check-cfg=cfg(fn64_game_linked)");
     println!("cargo:rustc-check-cfg=cfg(fn64_cpu_runtime)");
+    println!("cargo:rustc-check-cfg=cfg(fn64_cold_host_lookup)");
 
     // FN64_RECOMP=rs (same contract as the harnesses' own build.rs): the game
     // comes from the linked emitted typed-Rust crate (the rs manifest at
@@ -148,6 +149,8 @@ pub fn build(cold: Option<ColdLookup>) {
         }
         if cold.is_none() {
             stage_assisted_lookup(&out_dir);
+        } else {
+            println!("cargo:rustc-cfg=fn64_cold_host_lookup");
         }
         println!("cargo:rustc-cfg=fn64_cpu_runtime");
         println!("cargo:rustc-cfg=fn64_game_linked");
