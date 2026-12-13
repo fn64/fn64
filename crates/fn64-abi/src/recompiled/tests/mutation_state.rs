@@ -2530,3 +2530,89 @@ fn cross_coroutine_os_recv_mesg_exact_range_interleaved_with_other_host_call_pre
         );
     }
 }
+
+#[test]
+fn poisoned_mutation_owner_still_traps_on_clean_return_with_unwatched_queued_store() {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    with_host(|host| *host = crate::HostState::default());
+    let words = [0x2402_0001u32, 0x03e0_0008, 0, 0];
+    let rom = words
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect::<Vec<_>>();
+    crate::load_rom_with_fixed_pi_latency(rom.clone(), 1);
+
+    let mut program = BlockProgram::new();
+    program
+        .register(
+            CodeBank::new(ORDERED_WRITER_BANK, ORDERED_WRITER_ENTRY, words.to_vec()).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                ORDERED_WRITER_BANK,
+                ordered_writer_runner,
+                ProgramArtifactIdentity::new([0xc3; 32]),
+            ),
+        )
+        .unwrap();
+    let resolver = CatalogResolverInstallV1::new(
+        CatalogBlockProgramV1::new(
+            program,
+            ExecutionKey::new(ORDERED_WRITER_BANK, ORDERED_WRITER_ENTRY),
+            InstructionBudget::new(2).unwrap(),
+        )
+        .unwrap(),
+        HostFunctionCatalogV1::new(vec![(ORDERED_WRITER_HOST.get(), ordered_writer_host)]).unwrap(),
+        ProgramArtifactIdentity::new([0xc4; 32]),
+    );
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(PrecompiledGenerationCatalog::new(), Vec::new())
+            .unwrap();
+    let install = CatalogGenerationInstallV1::new(resolver, generations).unwrap();
+    let mut bootstrap = install
+        .begin_bootstrap_import_v1(&rom, bootstrap_test_rdram_len(), fn64_runtime::TvType::Ntsc)
+        .unwrap();
+    bootstrap
+        .publish_resident_rom_image(0, ORDERED_WRITER_ENTRY.get(), 16)
+        .unwrap();
+    let validated = bootstrap.commit().unwrap();
+    boot_thread0_validated_catalog_generation_program_v1(
+        validated,
+        install,
+        test_boot_context(ORDERED_WRITER_ENTRY),
+        0x0ae4,
+        10,
+    )
+    .unwrap();
+
+    let live = with_host(|host| host.canonical_recompiled_program.clone()).unwrap();
+    let (rdram, rdram_len) = with_host(|host| (host.runtime_rdram, host.runtime_rdram_len));
+    assert!(!rdram.is_null() && rdram_len > 0x7010);
+
+    // Simulate a prior invariant failure that poisoned the mutation owner
+    // (for instance after catching an unwind in a test or harness).
+    live.mutation_state
+        .as_ref()
+        .unwrap()
+        .borrow_mut()
+        .poison("injected test poison".to_owned());
+
+    // Queue an unwatched stack/heap store while leaving watched RDRAM bytes
+    // unchanged: the clean-return fast path must still trap on the poisoned
+    // owner rather than returning cleanly or re-arming the barrier.
+    PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().push((0x1000, 4)));
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let storage = unsafe { std::slice::from_raw_parts_mut(rdram, rdram_len) };
+        let mem = Rdram::new(storage);
+        live.invalidate_pending_physical_writes(&mem);
+    }));
+    PENDING_EXECUTABLE_WRITES.with(|pending| pending.borrow_mut().clear());
+    let payload = panic.expect_err("poisoned mutation owner must panic on clean-return fast path");
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("canonical executable mutation owner is poisoned"),
+        "expected poison panic, got: {msg:?}"
+    );
+}

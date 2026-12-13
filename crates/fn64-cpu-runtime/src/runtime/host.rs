@@ -551,6 +551,17 @@ pub fn guest_write_token(offset: u32, len: u32) -> u64 {
     })
 }
 
+/// Session-qualified global guest-write epoch across all of RDRAM. Changes on
+/// every guest write through [`Rdram`] or write-observer reset; callers can
+/// sample it across a non-unsafe dynamic turn to detect write-free turns in O(1).
+#[inline]
+pub fn guest_write_epoch() -> u64 {
+    GUEST_WRITE_STATE.with(|state| {
+        let state = state.borrow();
+        (u64::from(state.session) << 32) | u64::from(state.epoch)
+    })
+}
+
 /// Consume one post-store executable invalidation request.
 ///
 /// Generated and interpreted runners call this only at architectural
@@ -1154,18 +1165,19 @@ impl<'a> Rdram<'a> {
         })
     }
 
-    /// Read one physical byte only when it is present in the installed RDRAM
-    /// allocation. Live mapped instruction admission uses this checked form so
-    /// a translated fetch beyond backing becomes a typed CPU fault rather than
-    /// an indexing panic.
+    /// Read one 4-byte-aligned physical 32-bit word only when all four bytes
+    /// lie inside the installed RDRAM allocation. Live mapped instruction
+    /// admission uses this checked form so a translated fetch beyond backing
+    /// becomes a typed CPU fault rather than an indexing panic.
     #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
     #[inline]
-    pub(crate) fn try_load_physical_bu(&self, physical: u32) -> Option<u8> {
-        if physical >= RDRAM_LEN as u32 {
+    pub(crate) fn try_load_physical_w(&self, physical: u32) -> Option<u32> {
+        if (physical & 3) != 0 || physical >= RDRAM_LEN as u32 {
             return None;
         }
-        let p = usize::try_from(physical).ok()? ^ 3;
-        self.mem.get(p).copied()
+        let p = usize::try_from(physical).ok()?;
+        let bytes = self.mem.get(p..p + 4)?;
+        Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     // --- Aligned stores ---

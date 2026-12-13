@@ -795,6 +795,10 @@ struct HotPageTracker {
     window_boundaries: u32,
     /// Boundaries since the last promotion reset or re-arm.
     boundaries_since_rearm: u32,
+    /// Recycled scratch buffers for `Barrier::take_dirty_into` to avoid two
+    /// heap allocations on every faulted boundary.
+    scratch_pages: Vec<u64>,
+    scratch_page_spans: Vec<(u32, u32)>,
 }
 
 impl HotPageTracker {
@@ -1363,9 +1367,12 @@ impl Barrier {
             return DirtyOutcome::Captured;
         }
 
-        let mut pages: Vec<u64> = (0..used)
-            .map(|slot| STATE.dirty[slot].load(Ordering::Relaxed))
-            .collect();
+        let mut pages = std::mem::take(&mut hot.scratch_pages);
+        pages.clear();
+        pages.reserve(used);
+        for slot in 0..used {
+            pages.push(STATE.dirty[slot].load(Ordering::Relaxed));
+        }
         pages.sort_unstable();
         pages.dedup();
 
@@ -1425,6 +1432,7 @@ impl Barrier {
                 timed_mprotect(&syscalls::REPROTECT, page_base as *mut u8, page, PROT_READ)
             } == 0;
             if !ok {
+                hot.scratch_pages = pages;
                 hot.reset();
                 poison();
                 return DirtyOutcome::Unknown;
@@ -1437,16 +1445,15 @@ impl Barrier {
         // it: a hot page is writable, so it may have been written this window
         // without faulting, and the byte comparison must still see every
         // watched byte on every writable page.
-        let mut all_pages = pages;
         if !hot.hot_pages.is_empty() {
-            all_pages.extend_from_slice(&hot.hot_pages);
-            all_pages.sort_unstable();
-            all_pages.dedup();
+            pages.extend_from_slice(&hot.hot_pages);
+            pages.sort_unstable();
+            pages.dedup();
         }
 
         // Periodic re-arm: after HOT_REARM_INTERVAL boundaries a transient
         // burst that briefly looked hot goes back to `PROT_READ`. The pages
-        // re-protected here are ALREADY in `all_pages` for the boundary that is
+        // re-protected here are ALREADY in `pages` for the boundary that is
         // closing, because they were writable during the window that just ended.
         if hot.needs_rearm() {
             for &index in &hot.hot_pages {
@@ -1456,6 +1463,7 @@ impl Barrier {
                     timed_mprotect(&syscalls::REPROTECT, page_base as *mut u8, page, PROT_READ)
                 } == 0;
                 if !ok {
+                    hot.scratch_pages = pages;
                     hot.reset();
                     poison();
                     return DirtyOutcome::Unknown;
@@ -1464,9 +1472,12 @@ impl Barrier {
             hot.reset();
         }
 
-        let mut page_spans = Vec::with_capacity(all_pages.len());
-        coalesce_page_indices(&all_pages, page, &mut page_spans);
+        let mut page_spans = std::mem::take(&mut hot.scratch_page_spans);
+        page_spans.clear();
+        coalesce_page_indices(&pages, page, &mut page_spans);
         intersect_sorted_spans(&page_spans, &self.watched, out);
+        hot.scratch_pages = pages;
+        hot.scratch_page_spans = page_spans;
         DirtyOutcome::Captured
     }
 

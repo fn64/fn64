@@ -695,6 +695,11 @@ pub(super) fn dispatch_unified_catalog_slice(
         let turn_budget = InstructionBudget::new(remaining)
             .expect("unified catalog remaining budget was checked");
         let was_dynamic = matches!(target, UnifiedCatalogTargetV1::Dynamic { .. });
+        let write_epoch_before = if was_dynamic {
+            fn64_cpu_runtime::guest_write_epoch()
+        } else {
+            0
+        };
         let run = match target {
             UnifiedCatalogTargetV1::Static(entry) => {
                 let dispatched = live
@@ -726,7 +731,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                     let catalog = dynamic.as_mut().expect(
                         "unified dynamic target exists without an installed dynamic catalog",
                     );
-                    catalog.activate_and_run(attempted, turn_budget, ctx, mem, |bank| {
+                    catalog.activate_and_run_fast(attempted, turn_budget, ctx, mem, |bank| {
                         live.reserves_bank(bank)
                     })
                 };
@@ -763,7 +768,7 @@ pub(super) fn dispatch_unified_catalog_slice(
                                 .to_string(),
                             ));
                         }
-                        live.record_dynamic_execution(attempted, &dynamic);
+                        live.record_dynamic_execution_fast(attempted, &dynamic);
                         if dynamic.run.instructions > 0
                             && live.dynamic_withheld_static_key.get() == Some(attempted)
                         {
@@ -810,8 +815,26 @@ pub(super) fn dispatch_unified_catalog_slice(
             }
         };
 
-        live.invalidate_pending_physical_writes(mem);
-        live.reconcile_before_dispatch(mem);
+        // Dynamic turns run `#![forbid(unsafe_code)]` Rust in `fn64-cpu-runtime`
+        // and cannot mutate guest RDRAM without advancing `guest_write_epoch()`
+        // or enqueueing a pending host/DMA write. Skip inner-loop barrier
+        // reconciliation on write-free dynamic turns; static turns, any writing
+        // dynamic turn, and the outer slice exit in `run_catalog_block_program_dynamic`
+        // still run `invalidate_pending_physical_writes` unconditionally.
+        // Also omit the redundant back-to-back `reconcile_before_dispatch`:
+        // `invalidate_pending_physical_writes` already leaves baseline == live
+        // RDRAM and re-arms the barrier.
+        let need_invalidate = !was_dynamic
+            || fn64_cpu_runtime::guest_write_epoch() != write_epoch_before
+            || live.has_pending_executable_writes()
+            || live.mutation_state_needs_seal();
+        if need_invalidate {
+            live.invalidate_pending_physical_writes(mem);
+        } else {
+            // Preserve the poison trap on write-free dynamic turns now that
+            // the redundant back-to-back `reconcile_before_dispatch` is gone.
+            live.assert_mutation_state_not_poisoned();
+        }
 
         if run.instructions == 0
             && matches!(

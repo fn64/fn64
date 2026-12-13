@@ -145,3 +145,56 @@ fn identity_capacity_rejects_only_new_units_and_keeps_full_hit_evidence() {
         "after saturated hit"
     );
 }
+
+#[test]
+fn fast_unit_id_path_enforces_capacity_and_handles_sparse_skipped_unit_ids() {
+    let live = collector();
+    live.mutation_state
+        .as_ref()
+        .unwrap()
+        .borrow_mut()
+        .seal_with(|_| 0);
+    let capacity = DYNAMIC_EXECUTION_AGGREGATE_CAPACITY;
+    let runs = synthetic_runs(capacity + 2);
+    let to_fast = |unit_id: u32, run: &DynamicMappedRunV1| fn64_cpu_runtime::DynamicMappedFastRunV1 {
+        unit_id,
+        entry: run.entry,
+        identity: run.identity,
+        instructions: [run.instructions[0], run.instructions[0]],
+        instruction_len: 1,
+        newly_admitted: run.newly_admitted,
+        run: run.run,
+    };
+
+    // Skip unit_id 0 (models an admitted unit whose 1-instruction branch budget
+    // returned Checkpoint(0) before `record_dynamic_execution_fast` ran).
+    for (idx, run) in runs[..capacity].iter().enumerate() {
+        let fast = to_fast((idx + 1) as u32, run);
+        live.record_dynamic_execution_fast(ExecutionKey::new(INSTALL_BANK, run.entry.pc), &fast);
+    }
+    let before = copy_dynamic_mapped_execution_telemetry_v1();
+    assert_eq!(before.aggregates.len(), capacity);
+    assert_eq!(before.dropped_identity_activations, 0);
+
+    // An extra unit_id beyond capacity must be dropped cleanly.
+    let overflow = to_fast((capacity + 2) as u32, &runs[capacity]);
+    live.record_dynamic_execution_fast(
+        ExecutionKey::new(INSTALL_BANK, runs[capacity].entry.pc),
+        &overflow,
+    );
+    // An existing unit_id (e.g., slot 1) must still hit in O(1) after saturation.
+    let hit = to_fast(1, &runs[0]);
+    live.record_dynamic_execution_fast(ExecutionKey::new(INSTALL_BANK, runs[0].entry.pc), &hit);
+
+    let after = copy_dynamic_mapped_execution_telemetry_v1();
+    assert_eq!(after.aggregates.len(), capacity);
+    assert_eq!(after.dropped_identity_activations, 1);
+    assert_eq!(after.dropped_identity_charged_instructions, 1);
+    let updated = after
+        .aggregates
+        .iter()
+        .find(|agg| agg.identity == runs[0].identity)
+        .unwrap();
+    assert_eq!(updated.activations, 2);
+    assert_eq!(updated.charged_instructions, 2);
+}

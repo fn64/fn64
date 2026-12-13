@@ -324,8 +324,14 @@ impl CanonicalExecutableMutationStateV1 {
             });
             previous_end = physical_end;
         }
+        let watched_ranges = watched
+            .iter()
+            .map(|range| (range.physical_start, range.physical_end))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             watched,
+            watched_ranges,
             pending_changed: Vec::new(),
             recycled: RefCell::new(Vec::new()),
             sealed: false,
@@ -561,10 +567,11 @@ impl CanonicalExecutableMutationStateV1 {
     }
 
     pub(super) fn watched_ranges(&self) -> Vec<(u32, u32)> {
-        self.watched
-            .iter()
-            .map(|range| (range.physical_start, range.physical_end))
-            .collect()
+        self.watched_ranges.to_vec()
+    }
+
+    pub(super) fn watched_ranges_slice(&self) -> &[(u32, u32)] {
+        &self.watched_ranges
     }
 
     /// Snapshot the watched ranges straight from an RDRAM view.
@@ -950,6 +957,19 @@ impl CanonicalExecutableMutationStateV1 {
         declarations: &[AttributedExecutableWriteEvidenceV1],
         changed: &[(u32, u32)],
     ) -> Option<(u32, u32)> {
+        if declarations.len() == 1 {
+            let decl = &declarations[0];
+            for &(changed_start, changed_end) in changed {
+                if decl.physical_start > changed_start {
+                    return Some((changed_start, changed_end));
+                }
+                if decl.physical_end < changed_end {
+                    let uncovered_start = decl.physical_end.max(changed_start);
+                    return Some((uncovered_start, changed_end));
+                }
+            }
+            return None;
+        }
         let mut intervals = declarations
             .iter()
             .map(|declaration| (declaration.physical_start, declaration.physical_end))
@@ -1549,14 +1569,64 @@ impl CanonicalLiveBlockProgramV1 {
     }
 
     #[cfg(feature = "dynamic-mapped-runtime")]
+    pub(super) fn record_dynamic_execution_fast(
+        &self,
+        attempted_entry: ExecutionKey,
+        run: &fn64_cpu_runtime::DynamicMappedFastRunV1,
+    ) {
+        self.record_dynamic_execution_slot(
+            run.unit_id as usize,
+            attempted_entry,
+            run.identity,
+            run.entry,
+            run.instruction_slice(),
+            run.run,
+        );
+    }
+
+    #[cfg(all(test, feature = "dynamic-mapped-runtime"))]
     pub(super) fn record_dynamic_execution(
         &self,
         attempted_entry: ExecutionKey,
         run: &fn64_cpu_runtime::DynamicMappedRunV1,
     ) {
-        let charged_instructions = u64::from(run.run.instructions);
+        let slot = {
+            let mut aggregates = self.dynamic_execution_aggregates.borrow_mut();
+            if let Some(&existing) = aggregates.test_slots_by_identity.get(&run.identity) {
+                existing
+            } else {
+                let next_slot = aggregates.by_unit_id.len();
+                if aggregates.count < DYNAMIC_EXECUTION_AGGREGATE_CAPACITY {
+                    aggregates
+                        .test_slots_by_identity
+                        .insert(run.identity, next_slot);
+                }
+                next_slot
+            }
+        };
+        self.record_dynamic_execution_slot(
+            slot,
+            attempted_entry,
+            run.identity,
+            run.entry,
+            &run.instructions,
+            run.run,
+        );
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    fn record_dynamic_execution_slot(
+        &self,
+        slot: usize,
+        attempted_entry: ExecutionKey,
+        identity: fn64_cpu_runtime::DynamicMappedUnitIdentityV1,
+        admitted_entry: ExecutionKey,
+        instructions: &[fn64_cpu_runtime::InstructionWordIdentity],
+        block_run: fn64_cpu_runtime::BlockRun,
+    ) {
+        let charged_instructions = u64::from(block_run.instructions);
         let unsupported_exit = matches!(
-            run.run.exit,
+            block_run.exit,
             BlockExit::Fault(CpuFault {
                 kind: CpuFaultKind::UnsupportedInstruction { .. },
                 ..
@@ -1567,109 +1637,143 @@ impl CanonicalLiveBlockProgramV1 {
             .as_ref()
             .and_then(|state| state.borrow().entries.last().map(|entry| entry.sequence));
         let mut aggregates = self.dynamic_execution_aggregates.borrow_mut();
-        let at_capacity = aggregates.len() >= DYNAMIC_EXECUTION_AGGREGATE_CAPACITY;
-        let entry = aggregates.entry(run.identity);
-        if at_capacity && matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
-            self.dynamic_dropped_identity_activations.set(
-                self.dynamic_dropped_identity_activations
-                    .get()
-                    .checked_add(1)
-                    .expect("dropped dynamic identity activation count overflow"),
-            );
-            self.dynamic_dropped_identity_charged_instructions.set(
-                self.dynamic_dropped_identity_charged_instructions
-                    .get()
-                    .checked_add(charged_instructions)
-                    .expect("dropped dynamic identity instruction count overflow"),
-            );
-            if unsupported_exit {
-                self.dynamic_dropped_identity_unsupported_exits.set(
-                    self.dynamic_dropped_identity_unsupported_exits
+        if slot >= aggregates.by_unit_id.len() || aggregates.by_unit_id[slot].is_none() {
+            if aggregates.count >= DYNAMIC_EXECUTION_AGGREGATE_CAPACITY {
+                self.dynamic_dropped_identity_activations.set(
+                    self.dynamic_dropped_identity_activations
                         .get()
                         .checked_add(1)
-                        .expect("dropped dynamic identity unsupported-exit count overflow"),
+                        .expect("dropped dynamic identity activation count overflow"),
                 );
+                self.dynamic_dropped_identity_charged_instructions.set(
+                    self.dynamic_dropped_identity_charged_instructions
+                        .get()
+                        .checked_add(charged_instructions)
+                        .expect("dropped dynamic identity instruction count overflow"),
+                );
+                if unsupported_exit {
+                    self.dynamic_dropped_identity_unsupported_exits.set(
+                        self.dynamic_dropped_identity_unsupported_exits
+                            .get()
+                            .checked_add(1)
+                            .expect("dropped dynamic identity unsupported-exit count overflow"),
+                    );
+                }
+                return;
             }
-            return;
+            if slot >= aggregates.by_unit_id.len() {
+                aggregates.by_unit_id.resize(slot + 1, None);
+            }
+            aggregates.by_unit_id[slot] = Some(DynamicMappedExecutionAggregateV1 {
+                identity,
+                admitted_entry,
+                instructions: instructions.to_vec(),
+                attempted_entries: Vec::new(),
+                activations: 0,
+                charged_instructions: 0,
+                unsupported_exits: 0,
+                first_mutation_sequence: mutation_sequence,
+                last_mutation_sequence: mutation_sequence,
+                last_exit: block_run.exit,
+            });
+            aggregates.count += 1;
         }
-        let aggregate = entry.or_insert_with(|| DynamicMappedExecutionAggregateV1 {
-            identity: run.identity,
-            admitted_entry: run.entry,
-            instructions: run.instructions.clone(),
-            attempted_entries: Vec::new(),
-            activations: 0,
-            charged_instructions: 0,
-            unsupported_exits: 0,
-            first_mutation_sequence: mutation_sequence,
-            last_mutation_sequence: mutation_sequence,
-            last_exit: run.run.exit,
-        });
+        let aggregate = aggregates.by_unit_id[slot]
+            .as_mut()
+            .expect("dynamic execution aggregate slot populated");
+        debug_assert_eq!(
+            aggregate.identity, identity,
+            "dynamic unit_id changed its content-bound identity"
+        );
         assert_eq!(
-            aggregate.admitted_entry.bank, run.entry.bank,
+            aggregate.admitted_entry.bank, admitted_entry.bank,
             "dynamic identity changed its content-derived bank"
         );
         assert_eq!(
-            aggregate.instructions, run.instructions,
+            aggregate.instructions.as_slice(),
+            instructions,
             "dynamic identity changed its physical instruction set"
         );
-        match aggregate
-            .attempted_entries
-            .binary_search_by_key(&attempted_entry, |entry| entry.attempted_entry)
+        if aggregate.attempted_entries.len() == 1
+            && aggregate.attempted_entries[0].attempted_entry == attempted_entry
         {
-            Ok(index) => {
-                let entry = &mut aggregate.attempted_entries[index];
-                entry.activations = entry
-                    .activations
+            let entry = &mut aggregate.attempted_entries[0];
+            entry.activations = entry
+                .activations
+                .checked_add(1)
+                .expect("dynamic attempted-entry activation count overflow");
+            entry.charged_instructions = entry
+                .charged_instructions
+                .checked_add(charged_instructions)
+                .expect("dynamic attempted-entry instruction count overflow");
+            if unsupported_exit {
+                entry.unsupported_exits = entry
+                    .unsupported_exits
                     .checked_add(1)
-                    .expect("dynamic attempted-entry activation count overflow");
-                entry.charged_instructions = entry
-                    .charged_instructions
-                    .checked_add(charged_instructions)
-                    .expect("dynamic attempted-entry instruction count overflow");
-                if unsupported_exit {
-                    entry.unsupported_exits = entry
-                        .unsupported_exits
-                        .checked_add(1)
-                        .expect("dynamic attempted-entry unsupported-exit count overflow");
-                }
+                    .expect("dynamic attempted-entry unsupported-exit count overflow");
             }
-            Err(index)
-                if aggregate.attempted_entries.len()
-                    < DYNAMIC_ATTEMPTED_ENTRIES_PER_AGGREGATE_CAPACITY =>
+        } else {
+            match aggregate
+                .attempted_entries
+                .binary_search_by_key(&attempted_entry, |entry| entry.attempted_entry)
             {
-                aggregate.attempted_entries.insert(
-                    index,
-                    DynamicMappedEntryCountV1 {
-                        attempted_entry,
-                        activations: 1,
-                        charged_instructions,
-                        unsupported_exits: u64::from(unsupported_exit),
-                    },
-                )
-            }
-            Err(_) => {
-                self.dynamic_dropped_attempted_entry_activations.set(
-                    self.dynamic_dropped_attempted_entry_activations
-                        .get()
+                Ok(index) => {
+                    let entry = &mut aggregate.attempted_entries[index];
+                    entry.activations = entry
+                        .activations
                         .checked_add(1)
-                        .expect("dropped dynamic attempted-entry activation count overflow"),
-                );
-                self.dynamic_dropped_attempted_entry_charged_instructions
-                    .set(
-                        self.dynamic_dropped_attempted_entry_charged_instructions
-                            .get()
-                            .checked_add(charged_instructions)
-                            .expect("dropped dynamic attempted-entry instruction count overflow"),
-                    );
-                if unsupported_exit {
-                    self.dynamic_dropped_attempted_entry_unsupported_exits.set(
-                        self.dynamic_dropped_attempted_entry_unsupported_exits
+                        .expect("dynamic attempted-entry activation count overflow");
+                    entry.charged_instructions = entry
+                        .charged_instructions
+                        .checked_add(charged_instructions)
+                        .expect("dynamic attempted-entry instruction count overflow");
+                    if unsupported_exit {
+                        entry.unsupported_exits = entry
+                            .unsupported_exits
+                            .checked_add(1)
+                            .expect("dynamic attempted-entry unsupported-exit count overflow");
+                    }
+                }
+                Err(index)
+                    if aggregate.attempted_entries.len()
+                        < DYNAMIC_ATTEMPTED_ENTRIES_PER_AGGREGATE_CAPACITY =>
+                {
+                    aggregate.attempted_entries.insert(
+                        index,
+                        DynamicMappedEntryCountV1 {
+                            attempted_entry,
+                            activations: 1,
+                            charged_instructions,
+                            unsupported_exits: u64::from(unsupported_exit),
+                        },
+                    )
+                }
+                Err(_) => {
+                    self.dynamic_dropped_attempted_entry_activations.set(
+                        self.dynamic_dropped_attempted_entry_activations
                             .get()
                             .checked_add(1)
-                            .expect(
-                                "dropped dynamic attempted-entry unsupported-exit count overflow",
-                            ),
+                            .expect("dropped dynamic attempted-entry activation count overflow"),
                     );
+                    self.dynamic_dropped_attempted_entry_charged_instructions
+                        .set(
+                            self.dynamic_dropped_attempted_entry_charged_instructions
+                                .get()
+                                .checked_add(charged_instructions)
+                                .expect(
+                                    "dropped dynamic attempted-entry instruction count overflow",
+                                ),
+                        );
+                    if unsupported_exit {
+                        self.dynamic_dropped_attempted_entry_unsupported_exits.set(
+                            self.dynamic_dropped_attempted_entry_unsupported_exits
+                                .get()
+                                .checked_add(1)
+                                .expect(
+                                    "dropped dynamic attempted-entry unsupported-exit count overflow",
+                                ),
+                        );
+                    }
                 }
             }
         }
@@ -1688,7 +1792,7 @@ impl CanonicalLiveBlockProgramV1 {
                 .expect("dynamic unsupported-exit count overflow");
         }
         aggregate.last_mutation_sequence = mutation_sequence.or(aggregate.last_mutation_sequence);
-        aggregate.last_exit = run.run.exit;
+        aggregate.last_exit = block_run.exit;
     }
 
     pub(super) fn mint_bootstrap_writer_completion(
@@ -2887,6 +2991,29 @@ impl CanonicalLiveBlockProgramV1 {
         self.invalidate_pending_physical_writes_inner(read_physical_byte, None, None)
     }
 
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[inline]
+    pub(super) fn has_pending_executable_writes(&self) -> bool {
+        PENDING_EXECUTABLE_WRITES.with(|pending| !pending.borrow().is_empty())
+            || PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| !pending.borrow().is_empty())
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[inline]
+    pub(super) fn mutation_state_needs_seal(&self) -> bool {
+        self.mutation_state
+            .as_ref()
+            .is_some_and(|state| !state.borrow().sealed)
+    }
+
+    #[cfg(feature = "dynamic-mapped-runtime")]
+    #[inline]
+    pub(super) fn assert_mutation_state_not_poisoned(&self) {
+        if let Some(state) = &self.mutation_state {
+            state.borrow().assert_not_poisoned();
+        }
+    }
+
     /// `reused_changed`, when `Some`, is the changed-range list the caller
     /// already computed against `view`. It replaces BOTH region scans this
     /// function would otherwise perform -- the `matches_view` short-circuit and
@@ -2897,22 +3024,87 @@ impl CanonicalLiveBlockProgramV1 {
         view: Option<&fn64_runtime::RdramView<'_>>,
         reused_changed: Option<Vec<(u32, u32)>>,
     ) -> Vec<GenerationId> {
-        // Close the barrier's recording window before anything reads or writes
-        // the region. From here to the `arm` at the end of this function the
-        // region is ordinary writable memory, which is what the baseline
-        // update, the journal and every host writer need it to be.
-        //
-        // Unconditional and safe when not armed: the worst a spurious disarm
-        // costs is the scan that would have run anyway.
-        crate::write_barrier::guard::disarm_and_capture();
-        let writes =
-            PENDING_EXECUTABLE_WRITES.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
-        let events = PENDING_ATTRIBUTED_EXECUTABLE_WRITES
-            .with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+        // Close the barrier's recording window once per boundary:
+        // - When `(Some(view), None)` and `mutation_state` is present,
+        //   `changed_ranges_from_view` -> `guard::with_dirty_spans` performs
+        //   the single consuming `disarm_and_capture()` below (calling it here
+        //   too would tick `hot.note_boundary()` twice and duplicate promoted
+        //   hot spans in `PENDING`).
+        // - When `(Some(view), Some(changed))`, the caller already consumed
+        //   this boundary's barrier window.
+        // - Otherwise (no view or no mutation state), disarm explicitly here.
+        if self.mutation_state.is_none() || view.is_none() {
+            crate::write_barrier::guard::disarm_and_capture();
+        }
+        struct RecycledWriteQueues {
+            writes: Vec<(u32, u32)>,
+            events: Option<Vec<GuestWriteEvent>>,
+        }
+        impl Drop for RecycledWriteQueues {
+            fn drop(&mut self) {
+                let mut writes = std::mem::take(&mut self.writes);
+                writes.clear();
+                if writes.capacity() > 0 {
+                    PENDING_EXECUTABLE_WRITES.with(|pending| {
+                        let mut pending = pending.borrow_mut();
+                        if pending.is_empty() && pending.capacity() < writes.capacity() {
+                            *pending = writes;
+                        } else {
+                            SCRATCH_EXECUTABLE_WRITES.with(|scratch| {
+                                let mut scratch = scratch.borrow_mut();
+                                if scratch.capacity() < writes.capacity() {
+                                    *scratch = writes;
+                                }
+                            });
+                        }
+                    });
+                }
+                if let Some(mut events) = self.events.take() {
+                    events.clear();
+                    if events.capacity() > 0 {
+                        PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| {
+                            let mut pending = pending.borrow_mut();
+                            if pending.is_empty() && pending.capacity() < events.capacity() {
+                                *pending = events;
+                            } else {
+                                SCRATCH_ATTRIBUTED_EXECUTABLE_WRITES.with(|scratch| {
+                                    let mut scratch = scratch.borrow_mut();
+                                    if scratch.capacity() < events.capacity() {
+                                        *scratch = events;
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        let writes = PENDING_EXECUTABLE_WRITES.with(|pending| {
+            SCRATCH_EXECUTABLE_WRITES.with(|scratch| {
+                let mut pending = pending.borrow_mut();
+                let mut scratch = scratch.borrow_mut();
+                scratch.clear();
+                std::mem::swap(&mut *pending, &mut *scratch);
+                std::mem::take(&mut *scratch)
+            })
+        });
+        let events = PENDING_ATTRIBUTED_EXECUTABLE_WRITES.with(|pending| {
+            SCRATCH_ATTRIBUTED_EXECUTABLE_WRITES.with(|scratch| {
+                let mut pending = pending.borrow_mut();
+                let mut scratch = scratch.borrow_mut();
+                scratch.clear();
+                std::mem::swap(&mut *pending, &mut *scratch);
+                std::mem::take(&mut *scratch)
+            })
+        });
+        let mut queues = RecycledWriteQueues {
+            writes,
+            events: Some(events),
+        };
         let mut invalidated = Vec::new();
         if let Some(generations) = &self.generations {
             let mut generations = generations.borrow_mut();
-            for &(physical_start, byte_len) in &writes {
+            for &(physical_start, byte_len) in &queues.writes {
                 let physical_end = physical_start.checked_add(byte_len).unwrap_or_else(|| {
                     recompiled_gap_panic(format!(
                         "canonical generation write range overflows: {physical_start:#010x} + {byte_len:#x}"
@@ -2930,7 +3122,7 @@ impl CanonicalLiveBlockProgramV1 {
             }
         } else if self.mutation_state.is_none() {
             assert!(
-                writes.is_empty() && events.is_empty(),
+                queues.writes.is_empty() && queues.events.as_ref().is_none_or(Vec::is_empty),
                 "catalog without executable backing retained attributed writes"
             );
             return Vec::new();
@@ -3026,19 +3218,20 @@ impl CanonicalLiveBlockProgramV1 {
                 (None, _) => None,
             };
             if let (Some(view), Some(changed)) = (view, changed) {
-                if writes.is_empty() && events.is_empty() {
-                    if changed.is_empty() {
-                        // Proven equal to the baseline with nothing to
-                        // attribute, so `arm`'s precondition holds. Without
-                        // this the barrier stays down from here to the next
-                        // boundary that happens to arm, and every boundary in
-                        // between falls back to the full scan -- which was
-                        // measured as 23% of them.
-                        self.arm_barrier_over_clean_region();
-                        return invalidated;
-                    }
+                state.borrow().assert_not_poisoned();
+                let events_empty = queues.events.as_ref().is_none_or(Vec::is_empty);
+                if changed.is_empty() && events_empty && invalidated.is_empty() {
+                    // Proven equal to the baseline with nothing to attribute
+                    // (even if `queues.writes` recorded unwatched stack/heap
+                    // stores), so `commit_from_view` would be a no-op and
+                    // `arm`'s precondition holds.
+                    self.arm_barrier_over_clean_region();
+                    return invalidated;
+                }
+                if queues.writes.is_empty() && events_empty {
                     state.borrow_mut().adopt_from_view(view, changed);
                 } else {
+                    let events = queues.events.take().unwrap_or_default();
                     state
                         .borrow_mut()
                         .commit_from_view(view, changed, events, invalidated.clone());
@@ -3057,7 +3250,7 @@ impl CanonicalLiveBlockProgramV1 {
             // Skip a commit that has nothing to say. Both the guest-execution
             // path and the device-time advance
             // (`process_live_executable_writes_from_host`) call this same
-            // method on the same canonical state, and each `std::mem::take`s
+            // method on the same canonical state, and each drains
             // the shared PENDING_ATTRIBUTED_EXECUTABLE_WRITES queue.
             //
             // Whichever runs first consumes the declaration and refreshes
@@ -3070,13 +3263,14 @@ impl CanonicalLiveBlockProgramV1 {
             // A commit with no writes and no events cannot establish anything,
             // so declining it is not a weakening: the first commit already
             // recorded the journal entry and advanced the baseline.
-            if writes.is_empty() && events.is_empty() {
+            let events_empty = queues.events.as_ref().is_none_or(Vec::is_empty);
+            if queues.writes.is_empty() && events_empty {
                 // Nothing to attribute, but the baseline still has to advance.
                 //
                 // Both the guest-execution path and the device-time advance
                 // (`process_live_executable_writes_from_host`) call this on the
-                // SAME canonical state, and each `std::mem::take`s the shared
-                // PENDING_ATTRIBUTED_EXECUTABLE_WRITES queue. The first
+                // SAME canonical state, and each drains
+                // the shared PENDING_ATTRIBUTED_EXECUTABLE_WRITES queue. The first
                 // consumes the declaration and refreshes
                 // `watched[..].expected`; the second arrives empty.
                 //
@@ -3089,6 +3283,7 @@ impl CanonicalLiveBlockProgramV1 {
                 // batch is what actually keeps the two callers consistent.
                 state.borrow_mut().adopt_snapshot(snapshot);
             } else {
+                let events = queues.events.take().unwrap_or_default();
                 state
                     .borrow_mut()
                     .commit_snapshot(snapshot, events, invalidated.clone());
@@ -3118,18 +3313,15 @@ impl CanonicalLiveBlockProgramV1 {
         let Some(state) = self.mutation_state.as_ref() else {
             return;
         };
-        let watched = {
-            let state = state.borrow();
-            if !state.sealed {
-                return;
-            }
-            state.watched_ranges()
-        };
+        let state = state.borrow();
+        if !state.sealed {
+            return;
+        }
         let (base, len) = crate::host::registered_process_rdram();
         if base.is_null() {
             return;
         }
-        crate::write_barrier::guard::bind(base, len, &watched);
+        crate::write_barrier::guard::bind(base, len, state.watched_ranges_slice());
         crate::write_barrier::guard::arm_after_proven_clean();
     }
 

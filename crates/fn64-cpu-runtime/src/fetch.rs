@@ -10,19 +10,25 @@
 
 use std::collections::BTreeMap;
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use std::collections::HashMap;
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use std::num::NonZeroUsize;
 
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 use sha2::{Digest, Sha256};
 
 use crate::decode;
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use crate::decoder::Instruction;
 use crate::execution::{
     BankId, BlockExit, BlockRun, CpuException, CpuFault, CpuFaultKind, ExecutionKey,
     GeneratedBankRunner, GuestPc, InstructionBudget, InstructionWordIdentity,
     ProgramArtifactIdentity,
 };
-#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[cfg(feature = "dev-interpreter")]
 use crate::interp::run_instruction_unit_with_memory_port;
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+use crate::interp::run_predecoded_instruction_unit_with_memory_port;
 #[cfg(feature = "dev-interpreter")]
 use crate::interp::UnsupportedOp;
 use crate::runtime::{DataAccessError, Rdram, RecompContext, TlbFaultKind};
@@ -321,6 +327,38 @@ pub struct DynamicMappedRunV1 {
     pub run: BlockRun,
 }
 
+/// Zero-allocation fast-path variant of [`DynamicMappedRunV1`] carrying the
+/// dense catalog `unit_id` for O(1) execution telemetry updates.
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicMappedFastRunV1 {
+    pub unit_id: u32,
+    pub entry: ExecutionKey,
+    pub identity: DynamicMappedUnitIdentityV1,
+    pub instructions: [InstructionWordIdentity; 2],
+    pub instruction_len: u8,
+    pub newly_admitted: bool,
+    pub run: BlockRun,
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+impl DynamicMappedFastRunV1 {
+    #[inline]
+    pub fn instruction_slice(&self) -> &[InstructionWordIdentity] {
+        &self.instructions[..usize::from(self.instruction_len)]
+    }
+
+    pub fn into_dynamic_mapped_run(self) -> DynamicMappedRunV1 {
+        DynamicMappedRunV1 {
+            entry: self.entry,
+            identity: self.identity,
+            instructions: self.instruction_slice().to_vec(),
+            newly_admitted: self.newly_admitted,
+            run: self.run,
+        }
+    }
+}
+
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DynamicMappedErrorV1 {
@@ -348,18 +386,47 @@ pub enum DynamicMappedErrorV1 {
     },
 }
 
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+const DYNAMIC_UNIT_L1_SLOTS: usize = 8_192;
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RawDynamicUnitKey {
+    pa0: u32,
+    word0: u32,
+    delay: Option<(u32, u32)>,
+}
+
+#[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
+#[derive(Clone, Copy)]
+struct AdmittedDynamicUnit {
+    pa0: u32,
+    word0: u32,
+    delay: Option<(u32, u32)>,
+    identity: DynamicMappedUnitIdentityV1,
+    bank: BankId,
+    instr0: Instruction,
+    delay_instr: Option<Instruction>,
+    word_identities: [InstructionWordIdentity; 2],
+    len: u8,
+}
+
 /// Execution-local catalog for exact live instruction units.
 ///
-/// Every activation snapshots the next complete unit again. Consequently a
-/// committed write cannot leave a stale later instruction resident: straight
-/// instructions end the unit, while a control instruction and its already-
-/// fetched delay slot are architecturally indivisible. The catalog retains
-/// only full identity-to-bank bindings for A→B→A reuse; it does not mutate the
-/// immutable static program or claim an executable virtual range.
+/// Every activation snapshots the next complete unit again from live RDRAM.
+/// Consequently a committed write cannot leave a stale later instruction
+/// resident: straight instructions end the unit, while a control instruction
+/// and its already-fetched delay slot are architecturally indivisible. The
+/// catalog caches pre-decoded units and their content-bound identities keyed on
+/// live `(pa, word)` tuples so repeated executions and A→B→A reuse verify live
+/// words without re-running SHA-256 or MIPS decoding.
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub struct DynamicMappedUnitCatalogV1 {
     semantics_identity: [u8; 32],
     identities_by_bank: BTreeMap<BankId, DynamicMappedUnitIdentityV1>,
+    units: Vec<AdmittedDynamicUnit>,
+    l1_by_pa0: Box<[u32; DYNAMIC_UNIT_L1_SLOTS]>,
+    l2_by_key: HashMap<RawDynamicUnitKey, u32>,
     capacity: NonZeroUsize,
 }
 
@@ -403,6 +470,12 @@ impl DynamicMappedUnitCatalogV1 {
         Ok(Self {
             semantics_identity,
             identities_by_bank: BTreeMap::new(),
+            units: Vec::new(),
+            l1_by_pa0: vec![u32::MAX; DYNAMIC_UNIT_L1_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("dynamic unit L1 slot table length"),
+            l2_by_key: HashMap::new(),
             capacity,
         })
     }
@@ -418,9 +491,29 @@ impl DynamicMappedUnitCatalogV1 {
         mem: &mut Rdram<'_>,
         reserved_by_static_program: impl FnMut(BankId) -> bool,
     ) -> Result<DynamicMappedRunV1, DynamicMappedErrorV1> {
+        self.activate_and_run_fast(
+            attempted_entry,
+            budget,
+            ctx,
+            mem,
+            reserved_by_static_program,
+        )
+        .map(DynamicMappedFastRunV1::into_dynamic_mapped_run)
+    }
+
+    /// [`Self::activate_and_run`] returning a stack-only [`DynamicMappedFastRunV1`]
+    /// with the unit's dense catalog id and zero per-turn heap allocation.
+    pub fn activate_and_run_fast(
+        &mut self,
+        attempted_entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        reserved_by_static_program: impl FnMut(BankId) -> bool,
+    ) -> Result<DynamicMappedFastRunV1, DynamicMappedErrorV1> {
         let mut no_mmio = NoMmio;
         let mut port = MemoryPort::mmio_only(&mut no_mmio);
-        self.activate_and_run_with_memory_port(
+        self.activate_and_run_fast_with_memory_port(
             attempted_entry,
             budget,
             ctx,
@@ -439,45 +532,129 @@ impl DynamicMappedUnitCatalogV1 {
         ctx: &mut RecompContext,
         mem: &mut Rdram<'_>,
         port: &mut MemoryPort<'_>,
-        mut reserved_by_static_program: impl FnMut(BankId) -> bool,
+        reserved_by_static_program: impl FnMut(BankId) -> bool,
     ) -> Result<DynamicMappedRunV1, DynamicMappedErrorV1> {
+        self.activate_and_run_fast_with_memory_port(
+            attempted_entry,
+            budget,
+            ctx,
+            mem,
+            port,
+            reserved_by_static_program,
+        )
+        .map(DynamicMappedFastRunV1::into_dynamic_mapped_run)
+    }
+
+    /// Zero-allocation fast-path equivalent of
+    /// [`Self::activate_and_run_with_memory_port`].
+    pub fn activate_and_run_fast_with_memory_port(
+        &mut self,
+        attempted_entry: ExecutionKey,
+        budget: InstructionBudget,
+        ctx: &mut RecompContext,
+        mem: &mut Rdram<'_>,
+        port: &mut MemoryPort<'_>,
+        mut reserved_by_static_program: impl FnMut(BankId) -> bool,
+    ) -> Result<DynamicMappedFastRunV1, DynamicMappedErrorV1> {
         let primary = snapshot_live_instruction(
             ctx,
             mem,
             attempted_entry.bank,
             InstructionFetchSite::primary(attempted_entry.pc),
         )?;
-        let mut unit = [primary; 2];
-        let len = if decode(primary.word).has_delay_slot() {
-            // Fetch the complete pair before either instruction has an effect.
-            unit[1] = snapshot_live_instruction(
+        let l1_slot = ((primary.physical_address >> 2) as usize) & (DYNAMIC_UNIT_L1_SLOTS - 1);
+        let cached_id = self.l1_by_pa0[l1_slot];
+
+        // Fast L1 probe: verifies live `(pa0, word0)` (and live delay slot for
+        // control transfers) before reusing the cached identity and pre-decoded
+        // `Instruction`s. Live-word verification preserves unconditional SMC
+        // soundness even against unattributed memory writes.
+        let mut prefetched_delay: Option<LiveFetchedInstruction> = None;
+        let mut predecoded_primary: Option<Instruction> = None;
+        let (unit_id, newly_admitted) = if cached_id != u32::MAX {
+            let candidate = self.units[cached_id as usize];
+            if candidate.pa0 == primary.physical_address && candidate.word0 == primary.word {
+                if candidate.len == 1 {
+                    if reserved_by_static_program(candidate.bank) {
+                        return Err(DynamicMappedErrorV1::BankCollision {
+                            bank: candidate.bank,
+                            identity: candidate.identity,
+                            registered_identity: Some(candidate.identity),
+                            reserved_by_static_program: true,
+                        });
+                    }
+                    (cached_id, false)
+                } else {
+                    let delay = snapshot_live_instruction(
+                        ctx,
+                        mem,
+                        attempted_entry.bank,
+                        InstructionFetchSite::delay_slot(attempted_entry.pc),
+                    )?;
+                    if candidate.delay == Some((delay.physical_address, delay.word)) {
+                        if reserved_by_static_program(candidate.bank) {
+                            return Err(DynamicMappedErrorV1::BankCollision {
+                                bank: candidate.bank,
+                                identity: candidate.identity,
+                                registered_identity: Some(candidate.identity),
+                                reserved_by_static_program: true,
+                            });
+                        }
+                        (cached_id, false)
+                    } else {
+                        prefetched_delay = Some(delay);
+                        predecoded_primary = Some(candidate.instr0);
+                        self.resolve_or_admit_slow(
+                            primary,
+                            prefetched_delay,
+                            predecoded_primary,
+                            l1_slot,
+                            attempted_entry,
+                            ctx,
+                            mem,
+                            &mut reserved_by_static_program,
+                        )?
+                    }
+                }
+            } else {
+                self.resolve_or_admit_slow(
+                    primary,
+                    prefetched_delay,
+                    predecoded_primary,
+                    l1_slot,
+                    attempted_entry,
+                    ctx,
+                    mem,
+                    &mut reserved_by_static_program,
+                )?
+            }
+        } else {
+            self.resolve_or_admit_slow(
+                primary,
+                prefetched_delay,
+                predecoded_primary,
+                l1_slot,
+                attempted_entry,
                 ctx,
                 mem,
-                attempted_entry.bank,
-                InstructionFetchSite::delay_slot(attempted_entry.pc),
-            )?;
-            2
-        } else {
-            1
+                &mut reserved_by_static_program,
+            )?
         };
 
-        let fetched = &unit[..len];
-        let identity = dynamic_mapped_unit_identity(self.semantics_identity, fetched);
-        let (bank, newly_admitted) =
-            self.admit_identity(identity, &mut reserved_by_static_program)?;
-
-        let words = unit.map(|instruction| instruction.word);
-        let instructions = fetched
-            .iter()
-            .map(|instruction| InstructionWordIdentity::new(bank, instruction.physical_address))
-            .collect();
-        let entry = ExecutionKey::new(bank, attempted_entry.pc);
+        let admitted = self.units[unit_id as usize];
+        let entry = ExecutionKey::new(admitted.bank, attempted_entry.pc);
         ctx.provenance = Default::default();
         crate::run_evidence::observe(|state| state.counts.dynamic_mapped_entries += 1);
-        let run = run_instruction_unit_with_memory_port(
-            bank,
+        let delay_pair = admitted
+            .delay
+            .zip(admitted.delay_instr)
+            .map(|((_, delay_word), delay_instr)| (delay_word, delay_instr));
+        let run = run_predecoded_instruction_unit_with_memory_port(
+            admitted.bank,
             attempted_entry.pc,
-            &words[..len],
+            admitted.word0,
+            admitted.instr0,
+            delay_pair,
             budget,
             ctx,
             mem,
@@ -486,13 +663,93 @@ impl DynamicMappedUnitCatalogV1 {
         .unwrap_or_else(|unsupported| {
             BlockRun::new(BlockExit::Fault(unsupported.into_cpu_fault()), 0)
         });
-        Ok(DynamicMappedRunV1 {
+        Ok(DynamicMappedFastRunV1 {
+            unit_id,
             entry,
-            identity,
-            instructions,
+            identity: admitted.identity,
+            instructions: admitted.word_identities,
+            instruction_len: admitted.len,
             newly_admitted,
             run,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_or_admit_slow(
+        &mut self,
+        primary: LiveFetchedInstruction,
+        prefetched_delay: Option<LiveFetchedInstruction>,
+        predecoded_primary: Option<Instruction>,
+        l1_slot: usize,
+        attempted_entry: ExecutionKey,
+        ctx: &RecompContext,
+        mem: &Rdram<'_>,
+        reserved_by_static_program: &mut impl FnMut(BankId) -> bool,
+    ) -> Result<(u32, bool), DynamicMappedErrorV1> {
+        let instr0 = predecoded_primary.unwrap_or_else(|| decode(primary.word));
+        let delay_fetched = if instr0.has_delay_slot() {
+            // Fetch the complete pair before either instruction has an effect.
+            Some(match prefetched_delay {
+                Some(delay) => delay,
+                None => snapshot_live_instruction(
+                    ctx,
+                    mem,
+                    attempted_entry.bank,
+                    InstructionFetchSite::delay_slot(attempted_entry.pc),
+                )?,
+            })
+        } else {
+            None
+        };
+        let raw_key = RawDynamicUnitKey {
+            pa0: primary.physical_address,
+            word0: primary.word,
+            delay: delay_fetched.map(|d| (d.physical_address, d.word)),
+        };
+        if let Some(&existing_id) = self.l2_by_key.get(&raw_key) {
+            let existing = self.units[existing_id as usize];
+            if reserved_by_static_program(existing.bank) {
+                return Err(DynamicMappedErrorV1::BankCollision {
+                    bank: existing.bank,
+                    identity: existing.identity,
+                    registered_identity: Some(existing.identity),
+                    reserved_by_static_program: true,
+                });
+            }
+            self.l1_by_pa0[l1_slot] = existing_id;
+            return Ok((existing_id, false));
+        }
+
+        let mut unit = [primary; 2];
+        let len = if let Some(delay) = delay_fetched {
+            unit[1] = delay;
+            2usize
+        } else {
+            1usize
+        };
+        let fetched = &unit[..len];
+        let identity = dynamic_mapped_unit_identity(self.semantics_identity, fetched);
+        let (bank, newly_admitted) = self.admit_identity(identity, reserved_by_static_program)?;
+        let delay_instr = delay_fetched.map(|delay| decode(delay.word));
+        let w0 = InstructionWordIdentity::new(bank, primary.physical_address);
+        let w1 = delay_fetched.map_or(w0, |delay| {
+            InstructionWordIdentity::new(bank, delay.physical_address)
+        });
+        let unit_id = u32::try_from(self.units.len()).expect("admitted dynamic unit count fits u32");
+        self.units.push(AdmittedDynamicUnit {
+            pa0: primary.physical_address,
+            word0: primary.word,
+            delay: raw_key.delay,
+            identity,
+            bank,
+            instr0,
+            delay_instr,
+            word_identities: [w0, w1],
+            len: len as u8,
+        });
+        self.l2_by_key.insert(raw_key, unit_id);
+        self.l1_by_pa0[l1_slot] = unit_id;
+        Ok((unit_id, newly_admitted))
     }
 
     fn admit_identity(
@@ -609,31 +866,18 @@ fn snapshot_live_instruction(
             fault,
             attempted_instructions: attempted_fetches(fault, site.branch_delay()),
         })?;
-    let mut bytes = [0u8; 4];
-    for (offset, byte) in bytes.iter_mut().enumerate() {
-        let physical =
-            physical_address
-                .checked_add(offset as u32)
-                .ok_or(DynamicMappedErrorV1::Fetch {
-                    fault: CpuFault {
-                        at: ExecutionKey::new(fault_bank, virtual_pc),
-                        kind: CpuFaultKind::UnmappedPhysicalInstruction { physical_address },
-                    },
-                    attempted_instructions: 0,
-                })?;
-        *byte = mem
-            .try_load_physical_bu(physical)
-            .ok_or(DynamicMappedErrorV1::Fetch {
-                fault: CpuFault {
-                    at: ExecutionKey::new(fault_bank, virtual_pc),
-                    kind: CpuFaultKind::UnmappedPhysicalInstruction { physical_address },
-                },
-                attempted_instructions: 0,
-            })?;
-    }
+    let word = mem
+        .try_load_physical_w(physical_address)
+        .ok_or(DynamicMappedErrorV1::Fetch {
+            fault: CpuFault {
+                at: ExecutionKey::new(fault_bank, virtual_pc),
+                kind: CpuFaultKind::UnmappedPhysicalInstruction { physical_address },
+            },
+            attempted_instructions: 0,
+        })?;
     Ok(LiveFetchedInstruction {
         physical_address,
-        word: u32::from_be_bytes(bytes),
+        word,
     })
 }
 
@@ -1827,5 +2071,130 @@ mod dynamic_mapped_tests {
         assert_eq!(run.run.instructions, 1);
         assert_eq!(ctx.r(2), 0xffff_ffff_89ab_cdef);
         assert_eq!(cartridge.reads, 1);
+    }
+
+    #[test]
+    fn cached_l1_and_l2_dynamic_units_track_delay_slot_smc_and_a_b_a_reuse() {
+        let mut bytes = vec![0; 0x100];
+        let branch = 0x1000_0001; // beq zero, zero, +4
+        let delay_a = 0x2442_0001; // addiu v0, v0, 1
+        let delay_b = 0x2442_000a; // addiu v0, v0, 10
+        put_word(&mut bytes, 0x40, branch);
+        put_word(&mut bytes, 0x44, delay_a);
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let entry = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_0040));
+        let budget = InstructionBudget::new(4).unwrap();
+
+        let first = {
+            let mut mem = Rdram::new(&mut bytes);
+            catalog
+                .activate_and_run_fast(entry, budget, &mut ctx, &mut mem, |_| false)
+                .unwrap()
+        };
+        assert!(first.newly_admitted);
+        assert_eq!(ctx.r(2), 1);
+
+        let l1_hit = {
+            let mut mem = Rdram::new(&mut bytes);
+            catalog
+                .activate_and_run_fast(entry, budget, &mut ctx, &mut mem, |_| false)
+                .unwrap()
+        };
+        assert!(!l1_hit.newly_admitted);
+        assert_eq!(l1_hit.unit_id, first.unit_id);
+        assert_eq!(l1_hit.identity, first.identity);
+        assert_eq!(ctx.r(2), 2);
+
+        // Mutate only the delay slot in place (raw write bypassing write observers).
+        put_word(&mut bytes, 0x44, delay_b);
+        let mutated = {
+            let mut mem = Rdram::new(&mut bytes);
+            catalog
+                .activate_and_run_fast(entry, budget, &mut ctx, &mut mem, |_| false)
+                .unwrap()
+        };
+        assert!(mutated.newly_admitted);
+        assert_ne!(mutated.unit_id, first.unit_id);
+        assert_ne!(mutated.identity, first.identity);
+        assert_eq!(ctx.r(2), 12);
+
+        // Restore original delay slot: hits L2 without re-admitting.
+        put_word(&mut bytes, 0x44, delay_a);
+        let restored = {
+            let mut mem = Rdram::new(&mut bytes);
+            catalog
+                .activate_and_run_fast(entry, budget, &mut ctx, &mut mem, |_| false)
+                .unwrap()
+        };
+        assert!(!restored.newly_admitted);
+        assert_eq!(restored.unit_id, first.unit_id);
+        assert_eq!(restored.identity, first.identity);
+        assert_eq!(ctx.r(2), 13);
+        assert_eq!(catalog.admitted_len(), 2);
+    }
+
+    #[test]
+    fn cached_l1_and_l2_hits_still_enforce_reserved_static_bank_collision() {
+        let mut bytes = vec![0; (DYNAMIC_UNIT_L1_SLOTS * 4) + 0x100];
+        let pa_a = 0x40usize;
+        let pa_b = pa_a + (DYNAMIC_UNIT_L1_SLOTS * 4);
+        put_word(&mut bytes, pa_a as u32, 0x2442_0001); // addiu v0, v0, 1
+        put_word(&mut bytes, pa_b as u32, 0x2442_0002); // addiu v0, v0, 2
+        let mut ctx = RecompContext::new();
+        let mut catalog = DynamicMappedUnitCatalogV1::new(SEMANTICS).unwrap();
+        let entry_a = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_0000 + pa_a as u32));
+        let entry_b = ExecutionKey::new(ATTEMPT_BANK, GuestPc::new(0x8000_0000 + pa_b as u32));
+        let budget = InstructionBudget::new(2).unwrap();
+
+        let mut mem = Rdram::new(&mut bytes);
+        let first_a = catalog
+            .activate_and_run_fast(entry_a, budget, &mut ctx, &mut mem, |_| false)
+            .unwrap();
+        assert!(first_a.newly_admitted);
+
+        // L1 hit must still trap when static reservation flags `first_a.entry.bank`.
+        let err_l1 = catalog
+            .activate_and_run_fast(entry_a, budget, &mut ctx, &mut mem, |bank| {
+                bank == first_a.entry.bank
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err_l1,
+            DynamicMappedErrorV1::BankCollision {
+                bank,
+                reserved_by_static_program: true,
+                ..
+            } if bank == first_a.entry.bank
+        ));
+
+        // Evict L1 slot with `entry_b` (same L1 index), then verify L2 hit also traps.
+        let first_b = catalog
+            .activate_and_run_fast(entry_b, budget, &mut ctx, &mut mem, |_| false)
+            .unwrap();
+        assert!(first_b.newly_admitted);
+        assert_ne!(first_b.unit_id, first_a.unit_id);
+
+        let err_l2 = catalog
+            .activate_and_run_fast(entry_a, budget, &mut ctx, &mut mem, |bank| {
+                bank == first_a.entry.bank
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err_l2,
+            DynamicMappedErrorV1::BankCollision {
+                bank,
+                reserved_by_static_program: true,
+                ..
+            } if bank == first_a.entry.bank
+        ));
+
+        // Unreserved re-run hits L2 and restores `entry_a` cleanly.
+        let second_a = catalog
+            .activate_and_run_fast(entry_a, budget, &mut ctx, &mut mem, |_| false)
+            .unwrap();
+        assert!(!second_a.newly_admitted);
+        assert_eq!(second_a.unit_id, first_a.unit_id);
+        assert_eq!(ctx.r(2), 4);
     }
 }

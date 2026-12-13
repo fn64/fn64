@@ -1409,7 +1409,7 @@ fn si_writer_runtime_state_receipt_has_one_successful_take() {
         #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_withheld_static_key: Rc::new(Cell::new(None)),
         #[cfg(feature = "dynamic-mapped-runtime")]
-        dynamic_execution_aggregates: Rc::new(RefCell::new(BTreeMap::new())),
+        dynamic_execution_aggregates: Rc::new(RefCell::new(DynamicExecutionAggregatesV1::default())),
         #[cfg(feature = "dynamic-mapped-runtime")]
         dynamic_dropped_identity_activations: Rc::new(Cell::new(0)),
         #[cfg(feature = "dynamic-mapped-runtime")]

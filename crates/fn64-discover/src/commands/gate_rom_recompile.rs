@@ -37,9 +37,7 @@ use fn64_discover::closure::{
     classified_destinations, scoreboard, ClosureScoreboard, DestinationClass,
 };
 use fn64_discover::delta_vote::DeltaVoteConfig;
-use fn64_discover::dense_aot_pack::{
-    build_dense_aot_pack_v1, DenseAotGenerationInput, DENSE_AOT_SHARD_BYTES,
-};
+use fn64_discover::dense_aot_pack::{build_dense_aot_pack_v1, DenseAotGenerationInput};
 use fn64_discover::facts::{FunctionEntryEvidence, ProofState};
 use fn64_discover::generation_topology::build_generation_topology_v1;
 use fn64_discover::overlay_load_mapping::{
@@ -63,38 +61,38 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MAX_ROM_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Maximum emitted-code words a single generated-runner compile unit may
-/// hold, derived from the existing 64 KiB dense-AOT shard convention
-/// (`DENSE_AOT_SHARD_BYTES / 4` = 16,384 words). rustc's compile time on the
+/// hold (16 KiB of guest instructions). `rustc`'s compile time on the
 /// generated dispatch match is superlinear in single-unit size: one 111 MB /
 /// 1,886,522-line translation unit (Clay Fighter, unsharded) had not
-/// finished `rustc -O` after 32 minutes. Splitting emission at this bound
-/// keeps every rustc invocation small enough to finish in practice, without
-/// changing which words are emitted or what the harness proves.
-const MAX_COMPILE_UNIT_WORDS: usize = (DENSE_AOT_SHARD_BYTES / 4) as usize;
+/// finished `rustc -O` after 32 minutes. Bounding each `.rlib` compile unit
+/// to 4,096 words splits medium and large ROMs cleanly across parallel
+/// `rustc` workers without changing which words are emitted or what the
+/// harness proves.
+const MAX_COMPILE_UNIT_WORDS: usize = 4_096;
 
-/// Maximum words a single emitted *function* may cover, using the same 64
-/// KiB dense-AOT shard convention as [`MAX_COMPILE_UNIT_WORDS`] (the two
-/// constants happen to share a value, but bound different things: this one
-/// bounds one `fn`'s own `match pc {}` arm count, that one bounds how many
-/// already-small functions one rustc invocation compiles together).
+/// Maximum words a single emitted *function* may cover (8 KiB of guest
+/// instructions; bounds one `fn`'s own `match pc {}` arm count, whereas
+/// [`MAX_COMPILE_UNIT_WORDS`] bounds how many already-small functions one
+/// `rustc` invocation compiles together).
 ///
 /// `MAX_COMPILE_UNIT_WORDS` alone cannot fix compile time when a whole bank
 /// is a single giant emitted function -- grouping compile units cannot
 /// subdivide a function that was never split. Penny Racers is exactly this
 /// case: one physical bank, 5,837 words, one `emit_materialized_bank_runner`
 /// call previously produced one `match` with over a thousand arms, which hit
-/// an LLVM `-O` `ConstraintEliminationPass` complexity cliff independent of
-/// how many rustc invocations saw it. Splitting *emission* itself -- before
-/// any function is generated, using the same shard-before-emission idiom
-/// `gate_wm2000_recompile`'s dense-AOT path already relies on -- keeps every
-/// emitted function small regardless of how large the source bank is.
-const MAX_SHARD_WORDS: usize = (DENSE_AOT_SHARD_BYTES / 4) as usize;
+/// an LLVM `ConstraintEliminationPass` complexity cliff independent of how
+/// many `rustc` invocations saw it. Splitting *emission* itself at 2,048
+/// words -- before any function is generated, using the same
+/// shard-before-emission idiom `gate_wm2000_recompile`'s dense-AOT path
+/// already relies on -- keeps every emitted function well below that cliff
+/// regardless of how large the source bank is.
+const MAX_SHARD_WORDS: usize = 2_048;
 
 /// Content-hashing salt for this gate's own resident-tail generation identity
 /// (see `build_generation_topology_v1`'s doc comment on
@@ -728,12 +726,12 @@ fn callable_roots(facts: &FactDb, bank: &PhysicalBank) -> Vec<u32> {
     roots.into_iter().collect()
 }
 
-/// One 64 KiB-bounded slice of one bank's materialized words, already
+/// One 8 KiB-bounded slice of one bank's materialized words, already
 /// rendered to Rust source by the dense shard emitter.
 ///
 /// This is the actual fix for the compile-time cliff: emission itself is
 /// split before any function is generated, so no single emitted `fn` -- and
-/// therefore no single rustc `-O` pass -- ever sees more than
+/// therefore no single `rustc` pass -- ever sees more than
 /// [`MAX_SHARD_WORDS`] words, regardless of how large the source bank is.
 #[derive(Clone)]
 struct BankShard {
@@ -910,10 +908,10 @@ fn plan_bank_shards_with_bound(
 /// One bounded compile unit: a contiguous run of shards (in `bank_shards`
 /// flattened order) whose combined emitted-code word count does not exceed
 /// [`MAX_COMPILE_UNIT_WORDS`]. Since every shard is already bounded by
-/// [`MAX_SHARD_WORDS`] (which equals [`MAX_COMPILE_UNIT_WORDS`]), a unit
-/// holds either exactly one shard or several small ones -- never a fraction
-/// of a shard, and no single shard is ever itself oversized relative to the
-/// bound the way a whole unsharded bank used to be.
+/// [`MAX_SHARD_WORDS`] (half of [`MAX_COMPILE_UNIT_WORDS`]), a unit holds
+/// one or more whole shards -- never a fraction of a shard, and no single
+/// shard is ever itself oversized relative to the unit bound the way a whole
+/// unsharded bank used to be.
 struct CompileUnit {
     /// Indices into the flattened shard list, in ascending order.
     shard_indices: Vec<usize>,
@@ -1017,21 +1015,41 @@ fn render_driver_source(
             bank.bank
         );
 
-        writeln!(source, "const SPANS_{bank_index}: &[(u32, &[u32])] = &[")
-            .expect("writing generated span table");
+        // One flat word slice + plain `(start_va, word_offset, word_len)` tuples
+        // per bank: emitting `&[(u32, &[u32])]` forced LLVM to materialize tens
+        // of thousands of anonymous `&[u32]` globals and pointer relocations on
+        // block-heavy ROMs.
+        writeln!(source, "const WORDS_{bank_index}: &[u32] = &[")
+            .expect("writing generated bank word table header");
         for block in &bank.blocks {
-            let words = block
-                .words
-                .iter()
-                .map(|word| format!("{word:#010X}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(source, "    ({:#010X}, &[{words}]),", block.start_va)
-                .expect("writing generated span");
+            for chunk in block.words.chunks(16) {
+                source.push_str("   ");
+                for &word in chunk {
+                    write!(source, " {word:#010X},").expect("writing generated bank word");
+                }
+                source.push('\n');
+            }
+        }
+        writeln!(source, "];\n").expect("writing generated bank word table footer");
+
+        writeln!(source, "const SPANS_{bank_index}: &[(u32, u32, u32)] = &[")
+            .expect("writing generated span table");
+        let mut word_offset = 0u32;
+        for block in &bank.blocks {
+            let word_len = u32::try_from(block.words.len()).expect("block word count exceeds u32");
+            writeln!(
+                source,
+                "    ({:#010X}, {word_offset}, {word_len}),",
+                block.start_va
+            )
+            .expect("writing generated span");
+            word_offset = word_offset
+                .checked_add(word_len)
+                .expect("bank word offset exceeds u32");
         }
         writeln!(
             source,
-            "];\n\npub fn code_bank_{bank_index}() -> CodeBank {{\n    let id = BankId::new({:#018X});\n    let spans = SPANS_{bank_index}.iter().map(|(va, words)| CodeSpan::new(id, GuestPc::new(*va), words.to_vec()).unwrap()).collect();\n    CodeBank::from_spans(id, spans).unwrap()\n}}\n",
+            "];\n\npub fn code_bank_{bank_index}() -> CodeBank {{\n    let id = BankId::new({:#018X});\n    let spans = SPANS_{bank_index}.iter().map(|&(va, word_offset, word_len)| {{\n        let start = word_offset as usize;\n        let end = start + word_len as usize;\n        CodeSpan::new(id, GuestPc::new(va), WORDS_{bank_index}[start..end].to_vec()).unwrap()\n    }}).collect();\n    CodeBank::from_spans(id, spans).unwrap()\n}}\n",
             bank.bank_id
         )
         .expect("writing generated CodeBank constructor");
@@ -1093,7 +1111,7 @@ fn render_driver_source(
     }
 
     source.push_str(
-        "fn probe(program: &BlockProgram, bank: BankId, pc: u32) -> BlockRun {\n    let mut storage = vec![0u8; 8 * 1024 * 1024];\n    let mut mem = Rdram::new(&mut storage);\n    let mut ctx = RecompContext::new();\n    // A fresh context zeroes every TLB entry, which makes all 32 share\n    // entry_hi = 0 and therefore match any address -- the VR4300 calls that\n    // undefined, and the runtime correctly traps it. Give each entry a\n    // distinct VPN so an arbitrary-PC probe faults on the guest code's own\n    // behavior instead of on unconfigured probe state.\n    ctx.initialize_invalid_tlb_entries();\n    ctx.set_r(29, 0x8070_0000);\n    program.run(ExecutionKey::new(bank, GuestPc::new(pc)), InstructionBudget::new(4096).unwrap(), &mut ctx, &mut mem)\n}\n\nfn main() {\n    let mut program = BlockProgram::new();\n",
+        "fn probe(program: &BlockProgram, bank: BankId, pc: u32) -> BlockRun {\n    let mut storage = vec![0u8; 8 * 1024 * 1024];\n    let mut mem = Rdram::new(&mut storage);\n    let mut ctx = RecompContext::new();\n    // A fresh context zeroes every TLB entry, which makes all 32 share\n    // entry_hi = 0 and therefore match any address -- the VR4300 calls that\n    // undefined, and the runtime correctly traps it. Give each entry a\n    // distinct VPN so an arbitrary-PC probe faults on the guest code's own\n    // behavior instead of on unconfigured probe state.\n    ctx.initialize_invalid_tlb_entries();\n    ctx.set_r(29, 0x8070_0000);\n    let mut key = ExecutionKey::new(bank, GuestPc::new(pc));\n    let mut remaining = 4096u32;\n    let mut total_instructions = 0u32;\n    loop {\n        let budget = InstructionBudget::new(remaining).unwrap();\n        let run = program.run(key, budget, &mut ctx, &mut mem);\n        total_instructions += run.instructions;\n        remaining = remaining.saturating_sub(run.instructions);\n        // Artificial shard splits return same-bank `BlockExit::Transfer`; keep\n        // stepping until the 4,096-instruction budget is exhausted or a real\n        // exit (host/external transfer, fault, or checkpoint) is reached.\n        match run.exit {\n            BlockExit::Transfer(next) if next.bank == bank && run.instructions > 0 => {\n                if remaining == 0 {\n                    return BlockRun::new(BlockExit::Checkpoint(next), total_instructions);\n                }\n                key = next;\n            }\n            exit => return BlockRun::new(exit, total_instructions),\n        }\n    }\n}\n\nfn main() {\n    let mut program = BlockProgram::new();\n",
     );
     for bank_index in 0..banks.len() {
         writeln!(
@@ -1146,14 +1164,388 @@ fn render_driver_source(
     source
 }
 
+const RLIB_CACHE_DIR_NAME: &str = "fn64-rom-recompile-rlib-cache-v1";
+const RLIB_CACHE_KEY_DOMAIN: &[u8] = b"fn64-rom-recompile-rlib-cache-v1\0";
+
+/// Single-CGU `-C opt-level=1` shard compilation: outer worker threads already
+/// saturate host cores across units, and `--remap-path-prefix` (supplied by
+/// [`generated_rustc`]) keeps `.rlib` bytes independent of the staging path.
+const SHARD_RUSTC_FLAGS: &[&str] = &[
+    "--edition=2021",
+    "-C",
+    "opt-level=1",
+    "-C",
+    "debuginfo=0",
+    "-C",
+    "codegen-units=1",
+    "--crate-type=rlib",
+];
+
+const DRIVER_RUSTC_FLAGS: &[&str] = &[
+    "--edition=2021",
+    "-C",
+    "opt-level=1",
+    "-C",
+    "debuginfo=0",
+    "-C",
+    "codegen-units=4",
+];
+
+static TEMP_DIR_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn default_rlib_cache_dir() -> PathBuf {
+    std::env::temp_dir().join(RLIB_CACHE_DIR_NAME)
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn create(parent: &Path, prefix: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        loop {
+            let nonce = TEMP_DIR_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = parent.join(format!("{prefix}-{pid}-{nonce}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Ok(Self(candidate)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "creating temporary directory {}: {error}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheDisposition {
+    Hit,
+    Miss,
+}
+
+struct ShardCacheContext {
+    cache_dir: PathBuf,
+    rustc_vv: Vec<u8>,
+    runtime_rlib_fingerprints: Vec<(String, [u8; 32])>,
+    extra_link_flags: Vec<Vec<u8>>,
+}
+
+impl ShardCacheContext {
+    fn new(cache_dir: PathBuf, runtime_link_args: &[std::ffi::OsString]) -> Result<Self, String> {
+        std::fs::create_dir_all(&cache_dir).map_err(|error| {
+            format!(
+                "creating shard rlib cache directory {}: {error}",
+                cache_dir.display()
+            )
+        })?;
+        let rustc_vv_out = Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .map_err(|error| format!("invoking `rustc -vV`: {error}"))?;
+        if !rustc_vv_out.status.success() {
+            return Err(format!(
+                "`rustc -vV` exited {}: {}",
+                rustc_vv_out.status,
+                String::from_utf8_lossy(&rustc_vv_out.stderr).trim()
+            ));
+        }
+
+        let mut runtime_rlib_fingerprints = Vec::new();
+        let mut extra_link_flags = Vec::new();
+        let mut index = 0usize;
+        while index < runtime_link_args.len() {
+            let arg = &runtime_link_args[index];
+            if arg == "--extern" {
+                let spec = runtime_link_args
+                    .get(index + 1)
+                    .ok_or_else(|| "trailing `--extern` in runtime_link_args".to_owned())?;
+                runtime_rlib_fingerprints.push(fingerprint_extern_rlib(spec)?);
+                index += 2;
+            } else if let Some(spec) = strip_os_prefix(arg, "--extern=") {
+                runtime_rlib_fingerprints.push(fingerprint_extern_rlib(&spec)?);
+                index += 1;
+            } else if arg == "-L" {
+                // `-L dependency=<dir>` paths vary across Cargo target/worktree
+                // layouts; transitive crate compatibility is already bound by
+                // hashing the direct `--extern` `.rlib` bytes (whose `.rmeta`
+                // encodes upstream SVHs).
+                if index + 1 >= runtime_link_args.len() {
+                    return Err("trailing `-L` in runtime_link_args".to_owned());
+                }
+                index += 2;
+            } else if strip_os_prefix(arg, "-L").is_some() {
+                index += 1;
+            } else {
+                extra_link_flags.push(arg.as_encoded_bytes().to_vec());
+                index += 1;
+            }
+        }
+
+        Ok(Self {
+            cache_dir,
+            rustc_vv: rustc_vv_out.stdout,
+            runtime_rlib_fingerprints,
+            extra_link_flags,
+        })
+    }
+
+    fn cache_key(&self, compile_flags: &[&str], shard_source: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(RLIB_CACHE_KEY_DOMAIN);
+        update_len_prefixed(&mut hasher, &self.rustc_vv);
+
+        hasher.update((self.runtime_rlib_fingerprints.len() as u64).to_le_bytes());
+        for (crate_name, digest) in &self.runtime_rlib_fingerprints {
+            update_len_prefixed(&mut hasher, crate_name.as_bytes());
+            hasher.update(digest);
+        }
+
+        hasher.update((self.extra_link_flags.len() as u64).to_le_bytes());
+        for flag in &self.extra_link_flags {
+            update_len_prefixed(&mut hasher, flag);
+        }
+
+        update_len_prefixed(&mut hasher, b"--remap-path-prefix=/fn64-generated");
+        hasher.update((compile_flags.len() as u64).to_le_bytes());
+        for flag in compile_flags {
+            update_len_prefixed(&mut hasher, flag.as_bytes());
+        }
+
+        update_len_prefixed(&mut hasher, shard_source.as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+
+    fn compile_or_get_shard(
+        &self,
+        unit_index: usize,
+        shard_source: &str,
+        runtime_link_args: &[std::ffi::OsString],
+    ) -> Result<(PathBuf, CacheDisposition), String> {
+        let key = self.cache_key(SHARD_RUSTC_FLAGS, shard_source);
+        let crate_name = format!("fn64_shard_{}", &key[..16]);
+        let rlib_filename = format!("libfn64_shard_{key}.rlib");
+        let digest_filename = format!("{rlib_filename}.sha256");
+        let cached_rlib_path = self.cache_dir.join(&rlib_filename);
+        let cached_digest_path = self.cache_dir.join(&digest_filename);
+        if validate_cached_rlib(&cached_rlib_path, &cached_digest_path, &key) {
+            return Ok((cached_rlib_path, CacheDisposition::Hit));
+        }
+
+        // Stage inside `cache_dir` (same filesystem for atomic `rename`) under
+        // fixed `shard.rs` / `libfn64_shard_<key>.rlib` basenames so `.rmeta`
+        // source maps and archive member headers stay independent of `unit_index`
+        // and staging path.
+        let staging = TempDirGuard::create(&self.cache_dir, ".staging")?;
+        let shard_source_path = staging.path().join("shard.rs");
+        std::fs::write(&shard_source_path, shard_source)
+            .map_err(|error| format!("writing shard {unit_index} source: {error}"))?;
+        let staging_rlib_path = staging.path().join(&rlib_filename);
+
+        let mut command = generated_rustc(staging.path());
+        command
+            .args(SHARD_RUSTC_FLAGS)
+            .arg("--crate-name")
+            .arg(&crate_name)
+            .args(runtime_link_args)
+            .arg("-o")
+            .arg(&staging_rlib_path)
+            .arg(&shard_source_path);
+        let output = command
+            .output()
+            .map_err(|error| format!("invoking rustc on shard {unit_index}: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "generated shard {unit_index} failed to compile: {}",
+                String::from_utf8_lossy(&output.stderr)
+                    .trim()
+                    .replace('\n', " | ")
+                    .chars()
+                    .take(2000)
+                    .collect::<String>()
+            ));
+        }
+
+        let staged_bytes = std::fs::read(&staging_rlib_path).map_err(|error| {
+            format!("reading staged shard {unit_index} rlib for digest validation: {error}")
+        })?;
+        if staged_bytes.is_empty() {
+            return Err(format!("staged shard {unit_index} rlib is empty"));
+        }
+        let staged_rlib_sha256 = sha256_hex(&staged_bytes);
+        let staging_digest_path = staging.path().join(&digest_filename);
+        std::fs::write(&staging_digest_path, format!("{key} {staged_rlib_sha256}\n")).map_err(
+            |error| format!("writing staged shard {unit_index} digest sidecar: {error}"),
+        )?;
+
+        let publish = |rlib_src: &Path, digest_src: &Path| -> Result<(), String> {
+            let _ = std::fs::rename(rlib_src, &cached_rlib_path);
+            let _ = std::fs::rename(digest_src, &cached_digest_path);
+            Ok(())
+        };
+        publish(&staging_rlib_path, &staging_digest_path)?;
+        if !validate_cached_rlib(&cached_rlib_path, &cached_digest_path, &key) {
+            // Either a corrupt/empty pre-existing file blocked `rename` (e.g.
+            // on Windows) or a racing writer left a mismatched sidecar. Clear
+            // the stale cache entry, rewrite staged artifacts if moved, and
+            // publish once more cleanly.
+            let _ = std::fs::remove_file(&cached_rlib_path);
+            let _ = std::fs::remove_file(&cached_digest_path);
+            if !staging_rlib_path.is_file() {
+                std::fs::write(&staging_rlib_path, &staged_bytes).map_err(|error| {
+                    format!("re-staging shard {unit_index} rlib after invalid cache entry: {error}")
+                })?;
+            }
+            if !staging_digest_path.is_file() {
+                std::fs::write(
+                    &staging_digest_path,
+                    format!("{key} {staged_rlib_sha256}\n"),
+                )
+                .map_err(|error| {
+                    format!(
+                        "re-staging shard {unit_index} digest sidecar after invalid cache entry: {error}"
+                    )
+                })?;
+            }
+            std::fs::rename(&staging_rlib_path, &cached_rlib_path).map_err(|error| {
+                format!(
+                    "publishing validated shard {unit_index} rlib to {}: {error}",
+                    cached_rlib_path.display()
+                )
+            })?;
+            std::fs::rename(&staging_digest_path, &cached_digest_path).map_err(|error| {
+                format!(
+                    "publishing validated shard {unit_index} digest sidecar to {}: {error}",
+                    cached_digest_path.display()
+                )
+            })?;
+            if !validate_cached_rlib(&cached_rlib_path, &cached_digest_path, &key) {
+                return Err(format!(
+                    "cached shard {unit_index} rlib failed post-publish digest validation at {}",
+                    cached_rlib_path.display()
+                ));
+            }
+        }
+        Ok((cached_rlib_path, CacheDisposition::Miss))
+    }
+}
+
+fn validate_cached_rlib(rlib_path: &Path, digest_path: &Path, expected_key: &str) -> bool {
+    let Ok(sidecar) = std::fs::read_to_string(digest_path) else {
+        return false;
+    };
+    let mut parts = sidecar.split_whitespace();
+    let (Some(bound_key), Some(expected_rlib_sha256), None) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if bound_key != expected_key
+        || expected_rlib_sha256.len() != 64
+        || !expected_rlib_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(rlib_path) else {
+        return false;
+    };
+    !bytes.is_empty() && sha256_hex(&bytes) == expected_rlib_sha256
+}
+
+fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn strip_os_prefix(value: &std::ffi::OsStr, prefix: &str) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let rest = value.as_bytes().strip_prefix(prefix.as_bytes())?;
+        Some(std::ffi::OsStr::from_bytes(rest).to_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        let rest = value.to_str()?.strip_prefix(prefix)?;
+        Some(std::ffi::OsString::from(rest))
+    }
+}
+
+fn fingerprint_extern_rlib(spec: &std::ffi::OsStr) -> Result<(String, [u8; 32]), String> {
+    let (name, path) = parse_extern_spec(spec)?;
+    let bytes = std::fs::read(&path).map_err(|error| {
+        format!(
+            "reading runtime rlib `{}` for `--extern {name}`: {error}",
+            path.display()
+        )
+    })?;
+    Ok((name, Sha256::digest(&bytes).into()))
+}
+
+fn parse_extern_spec(spec: &std::ffi::OsStr) -> Result<(String, PathBuf), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = spec.as_bytes();
+        let eq = bytes.iter().position(|&byte| byte == b'=').ok_or_else(|| {
+            format!(
+                "expected `--extern <name>=<path>`, got `{}`",
+                spec.to_string_lossy()
+            )
+        })?;
+        let name = std::str::from_utf8(&bytes[..eq]).map_err(|_| {
+            format!(
+                "non-UTF-8 crate name in `--extern {}`",
+                spec.to_string_lossy()
+            )
+        })?;
+        if name.is_empty() || eq + 1 >= bytes.len() {
+            return Err(format!(
+                "malformed `--extern` specification `{}`",
+                spec.to_string_lossy()
+            ));
+        }
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[eq + 1..]));
+        Ok((name.to_owned(), path))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = spec.to_str().ok_or_else(|| {
+            format!(
+                "non-UTF-8 `--extern` specification `{}`",
+                spec.to_string_lossy()
+            )
+        })?;
+        let (name, path) = text
+            .split_once('=')
+            .ok_or_else(|| format!("expected `--extern <name>=<path>`, got `{text}`"))?;
+        if name.is_empty() || path.is_empty() {
+            return Err(format!("malformed `--extern` specification `{text}`"));
+        }
+        Ok((name.to_owned(), PathBuf::from(path)))
+    }
+}
+
 fn compile_and_run_harness(
     bank_shards: &[Vec<BankShard>],
     banks: &[MaterializedPackedBank],
     runtime_link_args: &[std::ffi::OsString],
 ) -> Result<String, String> {
-    let temp = std::env::temp_dir().join(format!("fn64-rom-recompile-{}", std::process::id()));
-    std::fs::create_dir_all(&temp)
-        .map_err(|error| format!("creating generated-runner temp directory: {error}"))?;
+    let temp = TempDirGuard::create(&std::env::temp_dir(), "fn64-rom-recompile")?;
+    let cache = ShardCacheContext::new(default_rlib_cache_dir(), runtime_link_args)?;
 
     // Flatten in fixed (bank, shard) order -- deterministic across runs
     // since `bank_shards` was built by iterating `materialized` in its own
@@ -1166,23 +1558,24 @@ fn compile_and_run_harness(
     // and one unbounded unit does not finish on real ROMs. Splitting
     // *emission* itself (see MAX_SHARD_WORDS / plan_bank_shards) is what
     // keeps any one shard from being the giant single function that used to
-    // hit rustc's LLVM `-O` cliff regardless of unit grouping; this pass is
-    // the compile-parallelism/incrementality layer on top of that.
+    // hit rustc's LLVM cliff regardless of unit grouping; this pass is the
+    // compile-parallelism/incrementality layer on top of that.
     let units = plan_compile_units(&shards);
 
     // Compile independent shard crates with bounded parallelism so multi-unit
-    // ROMs (NDYE, NK4E, NYWE) don't serialize `rustc -O` onto one core. Each
-    // unit writes its result into its fixed index slot so `shard_rlibs` order
-    // and error reporting remain strictly deterministic.
+    // ROMs (NDYE, NK4E, NYWE) don't serialize `rustc` onto one core. Each unit
+    // writes its result into its fixed index slot so `shard_rlibs` order and
+    // error reporting remain strictly deterministic.
     let worker_count = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1)
-        .clamp(1, 4)
+        .clamp(1, 8)
         .min(units.len().max(1));
     let next_unit = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
-    let results: Vec<std::sync::Mutex<Option<Result<std::path::PathBuf, String>>>> =
-        (0..units.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let results: Vec<std::sync::Mutex<Option<Result<PathBuf, String>>>> = (0..units.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             scope.spawn(|| loop {
@@ -1194,42 +1587,13 @@ fn compile_and_run_harness(
                     break;
                 }
                 let unit = &units[unit_index];
-                let outcome = (|| -> Result<std::path::PathBuf, String> {
-                    let shard_source = render_shard_source(unit, &shards);
-                    let shard_source_path = temp.join(format!("shard_{unit_index}.rs"));
-                    std::fs::write(&shard_source_path, &shard_source)
-                        .map_err(|error| format!("writing shard {unit_index} source: {error}"))?;
-                    // Each shard only references `fn64_cpu_runtime` (the emitted bank
-                    // runners and CodeBank constructors are self-contained); shards
-                    // never call into one another, so only the driver links them all.
-                    let shard_rlib_path = temp.join(format!("libshard_{unit_index}.rlib"));
-                    let mut command = generated_rustc(&temp);
-                    command
-                        .arg("--edition=2021")
-                        .arg("-O")
-                        .arg("--crate-type=rlib")
-                        .arg("--crate-name")
-                        .arg(format!("shard_{unit_index}"))
-                        .args(runtime_link_args)
-                        .arg("-o")
-                        .arg(&shard_rlib_path)
-                        .arg(&shard_source_path);
-                    let output = command.output().map_err(|error| {
-                        format!("invoking rustc on shard {unit_index}: {error}")
-                    })?;
-                    if !output.status.success() {
-                        return Err(format!(
-                            "generated shard {unit_index} failed to compile: {}",
-                            String::from_utf8_lossy(&output.stderr)
-                                .trim()
-                                .replace('\n', " | ")
-                                .chars()
-                                .take(2000)
-                                .collect::<String>()
-                        ));
-                    }
-                    Ok(shard_rlib_path)
-                })();
+                // Each shard only references `fn64_cpu_runtime` (the emitted bank
+                // runners are self-contained); shards never call into one another,
+                // so only the driver links them all.
+                let shard_source = render_shard_source(unit, &shards);
+                let outcome = cache
+                    .compile_or_get_shard(unit_index, &shard_source, runtime_link_args)
+                    .map(|(rlib_path, _disposition)| rlib_path);
                 if outcome.is_err() {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -1257,19 +1621,16 @@ fn compile_and_run_harness(
     }
 
     let driver_source = render_driver_source(&units, &shards, banks);
-    let driver_source_path = temp.join("generated_runner.rs");
+    let driver_source_path = temp.path().join("generated_runner.rs");
     std::fs::write(&driver_source_path, &driver_source)
         .map_err(|error| format!("writing generated runner source: {error}"))?;
-    let binary = temp.join("generated_runner");
-    let mut command = generated_rustc(&temp);
-    command
-        .arg("--edition=2021")
-        .arg("-O")
-        .args(runtime_link_args);
+    let binary = temp.path().join("generated_runner");
+    let mut command = generated_rustc(temp.path());
+    command.args(DRIVER_RUSTC_FLAGS).args(runtime_link_args);
     for (unit_index, shard_rlib_path) in shard_rlibs.iter().enumerate() {
-        command
-            .arg("--extern")
-            .arg(format!("shard_{unit_index}={}", shard_rlib_path.display()));
+        let mut spec = std::ffi::OsString::from(format!("shard_{unit_index}="));
+        spec.push(shard_rlib_path);
+        command.arg("--extern").arg(spec);
     }
     command.arg("-o").arg(&binary).arg(&driver_source_path);
     let output = command
@@ -1298,7 +1659,6 @@ fn compile_and_run_harness(
                 .replace('\n', " | ")
         ));
     }
-    let _ = std::fs::remove_dir_all(&temp);
     Ok(String::from_utf8_lossy(&run.stdout).trim().to_owned())
 }
 
@@ -1322,15 +1682,16 @@ mod tests {
 
     #[test]
     fn generated_library_bytes_are_independent_of_temporary_directory() {
-        let root = std::env::temp_dir().join(format!("fn64-rlib-repro-{}", std::process::id()));
+        let root = TempDirGuard::create(&std::env::temp_dir(), "fn64-rlib-repro").unwrap();
         let compile = |name: &str| {
-            let dir = root.join(name);
+            let dir = root.path().join(name);
             std::fs::create_dir_all(&dir).unwrap();
             let source = dir.join("probe.rs");
             let library = dir.join("libprobe.rlib");
             std::fs::write(&source, "pub fn location() -> &'static str { file!() }").unwrap();
             let result = generated_rustc(&dir)
-                .args(["--crate-type=rlib", "--crate-name", "probe", "-O", "-o"])
+                .args(SHARD_RUSTC_FLAGS)
+                .args(["--crate-name", "probe", "-o"])
                 .arg(&library)
                 .arg(source)
                 .output()
@@ -1343,7 +1704,6 @@ mod tests {
             sha256_hex(&std::fs::read(library).unwrap())
         };
         assert_eq!(compile("first"), compile("second"));
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// One block of `words` MIPS words at `start_va`. The final word is a
@@ -1373,24 +1733,42 @@ mod tests {
         assert_eq!(shards[0].end_va, 0x8000_0400 + 16 * 4);
     }
 
-    /// The path the production bound never reaches: every corpus ROM's blocks
-    /// are far smaller than 16,384 words, so without an explicit bound the
-    /// split loop's second iteration is dead code under test.
+    /// Exercises [`plan_bank_shards`] directly at the production
+    /// `MAX_SHARD_WORDS = 2_048` bound (and [`plan_compile_units`] at
+    /// `MAX_COMPILE_UNIT_WORDS = 4_096`).
     #[test]
     fn an_oversized_block_splits_into_contiguous_non_overlapping_shards() {
-        let shards = plan_bank_shards_with_bound(&bank(0x8000_0400, 20), 0, 8).unwrap();
-        assert_eq!(shards.len(), 3, "20 words at a bound of 8 is 8 + 8 + 4");
+        assert_eq!(MAX_SHARD_WORDS, 2_048);
+        assert_eq!(MAX_COMPILE_UNIT_WORDS, 4_096);
+
+        let total_words = MAX_SHARD_WORDS * 2 + 4;
+        let shards = plan_bank_shards(&bank(0x8000_0400, total_words), 0).unwrap();
+        assert_eq!(
+            shards.len(),
+            3,
+            "4,100 words at MAX_SHARD_WORDS = 2,048 is 2,048 + 2,048 + 4"
+        );
 
         // Contiguous, ascending, half-open, gapless: a PC in the block must
         // route to exactly one shard.
         assert_eq!(shards[0].start_va, 0x8000_0400);
+        assert_eq!(shards[0].end_va, 0x8000_0400 + (MAX_SHARD_WORDS as u32) * 4);
         for pair in shards.windows(2) {
             assert_eq!(
                 pair[0].end_va, pair[1].start_va,
                 "a gap or overlap would make dispatcher routing ambiguous"
             );
         }
-        assert_eq!(shards[2].end_va, 0x8000_0400 + 20 * 4);
+        assert_eq!(
+            shards[1].end_va - shards[1].start_va,
+            (MAX_SHARD_WORDS as u32) * 4
+        );
+        assert_eq!(shards[2].end_va, 0x8000_0400 + (total_words as u32) * 4);
+
+        let units = plan_compile_units(&shards);
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].shard_indices, vec![0, 1]);
+        assert_eq!(units[1].shard_indices, vec![2]);
     }
 
     #[test]
@@ -1417,9 +1795,10 @@ mod tests {
 
     #[test]
     fn driver_source_emits_sorted_binary_search_dispatch_table() {
-        // Two non-adjacent blocks separated by a gap; pass the planned shards
-        // in reverse order to prove `render_driver_source` sorts `SHARDS_0`
-        // ascending and omits gap PCs.
+        // Two non-adjacent blocks of different lengths separated by a gap; pass
+        // the planned shards in reverse order to prove `render_driver_source`
+        // flattens `WORDS_0`/`SPANS_0` cleanly, sorts `SHARDS_0` ascending, and
+        // omits gap PCs.
         let bank = MaterializedPackedBank {
             bank: "boot".to_string(),
             bank_id: 0x1234_5678_9abc_def0,
@@ -1430,7 +1809,7 @@ mod tests {
                 },
                 MaterializedPackedBlock {
                     start_va: 0x8000_0500,
-                    words: vec![0x03e0_0008, 0x0000_0000],
+                    words: vec![0x2408_0001, 0x03e0_0008, 0x0000_0000],
                 },
             ],
         };
@@ -1445,6 +1824,14 @@ mod tests {
         );
         let driver = render_driver_source(&units, &shards, &[bank]);
 
+        assert!(!driver.contains("&[(u32, &[u32])]"));
+        assert!(driver.contains(
+            "const WORDS_0: &[u32] = &[\n    0x03E00008, 0x00000000,\n    0x24080001, 0x03E00008, 0x00000000,\n];"
+        ));
+        assert!(driver.contains(
+            "const SPANS_0: &[(u32, u32, u32)] = &[\n    (0x80000400, 0, 2),\n    (0x80000500, 2, 3),\n];"
+        ));
+        assert!(driver.contains("WORDS_0[start..end].to_vec()"));
         assert!(driver.contains("type ShardRunner = fn("));
         assert!(driver.contains("const SHARDS_0: &[(u32, u32, ShardRunner)] = &["));
         assert!(driver.contains("SHARDS_0.binary_search_by"));
@@ -1452,8 +1839,184 @@ mod tests {
             .find("(0x80000400, 0x80000408, shard_0::run_rom_bank_0_shard_0)")
             .expect("first shard entry present");
         let second_pos = driver
-            .find("(0x80000500, 0x80000508, shard_0::run_rom_bank_0_shard_1)")
+            .find("(0x80000500, 0x8000050C, shard_0::run_rom_bank_0_shard_1)")
             .expect("second shard entry present");
         assert!(first_pos < second_pos, "dispatch table must be ascending");
+    }
+
+    #[test]
+    fn content_hashed_rlib_cache_hits_and_invalidates_when_source_or_dep_changes() {
+        assert_eq!(
+            default_rlib_cache_dir(),
+            std::env::temp_dir().join("fn64-rom-recompile-rlib-cache-v1")
+        );
+
+        let root = TempDirGuard::create(&std::env::temp_dir(), "fn64-rlib-cache-test").unwrap();
+        let cache_dir = root.path().join("cache");
+        let deps_dir = root.path().join("deps");
+        let driver_dir = root.path().join("driver");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        std::fs::create_dir_all(&driver_dir).unwrap();
+
+        let compile_mock_runtime = |seed: u32| -> Vec<std::ffi::OsString> {
+            let seed_dir = deps_dir.join(format!("seed_{seed}"));
+            std::fs::create_dir_all(&seed_dir).unwrap();
+            let rt_src = seed_dir.join("mock_rt.rs");
+            let rt_rlib = seed_dir.join("libmock_rt.rlib");
+            std::fs::write(&rt_src, format!("pub fn seed() -> u32 {{ {seed} }}\n")).unwrap();
+            let out = generated_rustc(&seed_dir)
+                .args(SHARD_RUSTC_FLAGS)
+                .args(["--crate-name", "mock_rt", "-o"])
+                .arg(&rt_rlib)
+                .arg(&rt_src)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut extern_spec = std::ffi::OsString::from("mock_rt=");
+            extern_spec.push(&rt_rlib);
+            let mut dep_spec = std::ffi::OsString::from("dependency=");
+            dep_spec.push(&seed_dir);
+            vec![
+                std::ffi::OsString::from("--extern"),
+                extern_spec,
+                std::ffi::OsString::from("-L"),
+                dep_spec,
+            ]
+        };
+
+        fn link_and_run_driver(
+            driver_dir: &Path,
+            shard_rlib: &Path,
+            runtime_args: &[std::ffi::OsString],
+            expected: u32,
+        ) {
+            let drv_src = driver_dir.join("driver.rs");
+            let drv_bin = driver_dir.join("driver_bin");
+            let body = format!(
+                "fn main() {{ assert_eq!(shard_0::run_rom_bank_0_shard_0(), {expected}); }}\n"
+            );
+            std::fs::write(&drv_src, body).unwrap();
+            let mut extern_shard = std::ffi::OsString::from("shard_0=");
+            extern_shard.push(shard_rlib);
+            let out = generated_rustc(driver_dir)
+                .args(DRIVER_RUSTC_FLAGS)
+                .args(runtime_args)
+                .arg("--extern")
+                .arg(extern_shard)
+                .arg("-o")
+                .arg(&drv_bin)
+                .arg(&drv_src)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let run = Command::new(&drv_bin).output().unwrap();
+            assert!(
+                run.status.success(),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+
+        let runtime_args_v1 = compile_mock_runtime(40);
+        let cache_v1 = ShardCacheContext::new(cache_dir.clone(), &runtime_args_v1).unwrap();
+        let source_v1 = "pub fn run_rom_bank_0_shard_0() -> u32 { mock_rt::seed() + 2 }\n";
+        let (rlib_miss, first_disp) = cache_v1
+            .compile_or_get_shard(0, source_v1, &runtime_args_v1)
+            .unwrap();
+        assert_eq!(first_disp, CacheDisposition::Miss);
+        assert!(rlib_miss.is_file());
+        let first_bytes = std::fs::read(&rlib_miss).unwrap();
+
+        // Staging directories must never linger inside `cache_dir`.
+        for entry in std::fs::read_dir(&cache_dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.starts_with(".staging-"),
+                "leaked staging directory {name}"
+            );
+        }
+
+        // Second compile with identical inputs hits the cache without rewriting.
+        let cache_v1_repeat = ShardCacheContext::new(cache_dir.clone(), &runtime_args_v1).unwrap();
+        let (rlib_hit, second_disp) = cache_v1_repeat
+            .compile_or_get_shard(7, source_v1, &runtime_args_v1)
+            .unwrap();
+        assert_eq!(second_disp, CacheDisposition::Hit);
+        assert_eq!(rlib_hit, rlib_miss);
+        assert_eq!(std::fs::read(&rlib_hit).unwrap(), first_bytes);
+        link_and_run_driver(&driver_dir, &rlib_hit, &runtime_args_v1, 42);
+
+        // Changing shard source invalidates the cache key and produces a new rlib.
+        let source_v2 = "pub fn run_rom_bank_0_shard_0() -> u32 { mock_rt::seed() + 9 }\n";
+        let (rlib_v2, v2_disp) = cache_v1
+            .compile_or_get_shard(0, source_v2, &runtime_args_v1)
+            .unwrap();
+        assert_eq!(v2_disp, CacheDisposition::Miss);
+        assert_ne!(rlib_v2, rlib_miss);
+        link_and_run_driver(&driver_dir, &rlib_v2, &runtime_args_v1, 49);
+
+        // Changing runtime `--extern` `.rlib` bytes also invalidates the cache key.
+        let runtime_args_v2 = compile_mock_runtime(100);
+        let cache_v2 = ShardCacheContext::new(cache_dir.clone(), &runtime_args_v2).unwrap();
+        let (rlib_dep_changed, dep_disp) = cache_v2
+            .compile_or_get_shard(0, source_v1, &runtime_args_v2)
+            .unwrap();
+        assert_eq!(dep_disp, CacheDisposition::Miss);
+        assert_ne!(rlib_dep_changed, rlib_miss);
+        link_and_run_driver(&driver_dir, &rlib_dep_changed, &runtime_args_v2, 102);
+
+        // Replacing a cached `.rlib` with a different compatible library must be
+        // rejected by digest validation and rebuilt cleanly from source.
+        std::fs::copy(&rlib_v2, &rlib_miss).unwrap();
+        let (rlib_rebuilt, rebuild_disp) = cache_v1
+            .compile_or_get_shard(0, source_v1, &runtime_args_v1)
+            .unwrap();
+        assert_eq!(rebuild_disp, CacheDisposition::Miss);
+        assert_eq!(rlib_rebuilt, rlib_miss);
+        assert_eq!(std::fs::read(&rlib_rebuilt).unwrap(), first_bytes);
+        link_and_run_driver(&driver_dir, &rlib_rebuilt, &runtime_args_v1, 42);
+
+        // Removing the digest sidecar also forces a rebuild instead of trusting
+        // an unverified `.rlib`.
+        let sidecar = cache_dir.join(format!(
+            "{}.sha256",
+            rlib_miss.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::remove_file(&sidecar).unwrap();
+        let (rlib_no_sidecar, no_sidecar_disp) = cache_v1
+            .compile_or_get_shard(0, source_v1, &runtime_args_v1)
+            .unwrap();
+        assert_eq!(no_sidecar_disp, CacheDisposition::Miss);
+        assert!(sidecar.is_file());
+        link_and_run_driver(&driver_dir, &rlib_no_sidecar, &runtime_args_v1, 42);
+    }
+
+    #[test]
+    fn driver_probe_steps_across_artificial_same_bank_shard_boundaries() {
+        let total_words = MAX_SHARD_WORDS + 300;
+        let test_bank = bank(0x8000_0400, total_words);
+        let shards = plan_bank_shards(&test_bank, 0).unwrap();
+        assert_eq!(
+            shards.len(),
+            2,
+            "2,348 words must split across two artificial shards"
+        );
+        let units = plan_compile_units(&shards);
+        let driver = render_driver_source(&units, &shards, &[test_bank]);
+        assert!(
+            driver.contains("BlockExit::Transfer(next) if next.bank == bank && run.instructions > 0"),
+            "probe must step across same-bank Transfer edges from artificial shard splits"
+        );
+        assert!(driver.contains("let mut remaining = 4096u32;"));
+        assert!(driver.contains("BlockExit::Checkpoint(next)"));
     }
 }

@@ -64,6 +64,12 @@ thread_local! {
     static PENDING_ATTRIBUTED_EXECUTABLE_WRITES: RefCell<Vec<GuestWriteEvent>> = const {
         RefCell::new(Vec::new())
     };
+    static SCRATCH_EXECUTABLE_WRITES: RefCell<Vec<(u32, u32)>> = const {
+        RefCell::new(Vec::new())
+    };
+    static SCRATCH_ATTRIBUTED_EXECUTABLE_WRITES: RefCell<Vec<GuestWriteEvent>> = const {
+        RefCell::new(Vec::new())
+    };
     static EXECUTABLE_WRITE_RANGES: RefCell<Vec<(u32, u32)>> = const {
         RefCell::new(Vec::new())
     };
@@ -417,6 +423,15 @@ pub(super) struct LiveBlockProgram {
     precompiled_generations: Rc<RefCell<Option<PrecompiledGenerationCatalog>>>,
 }
 
+#[cfg(feature = "dynamic-mapped-runtime")]
+#[derive(Default)]
+struct DynamicExecutionAggregatesV1 {
+    by_unit_id: Vec<Option<DynamicMappedExecutionAggregateV1>>,
+    count: usize,
+    #[cfg(test)]
+    test_slots_by_identity: BTreeMap<fn64_cpu_runtime::DynamicMappedUnitIdentityV1, usize>,
+}
+
 /// Immutable canonical install shared by thread 0 and every spawned OSThread.
 /// It is separate from [`LiveBlockProgram`], whose callback and runtime-builder
 /// seams remain executable only for compatibility and cannot gain authority.
@@ -430,14 +445,7 @@ pub(super) struct CanonicalLiveBlockProgramV1 {
     #[cfg(feature = "dynamic-mapped-runtime")]
     dynamic_withheld_static_key: Rc<Cell<Option<ExecutionKey>>>,
     #[cfg(feature = "dynamic-mapped-runtime")]
-    dynamic_execution_aggregates: Rc<
-        RefCell<
-            BTreeMap<
-                fn64_cpu_runtime::DynamicMappedUnitIdentityV1,
-                DynamicMappedExecutionAggregateV1,
-            >,
-        >,
-    >,
+    dynamic_execution_aggregates: Rc<RefCell<DynamicExecutionAggregatesV1>>,
     #[cfg(feature = "dynamic-mapped-runtime")]
     dynamic_dropped_identity_activations: Rc<Cell<u64>>,
     #[cfg(feature = "dynamic-mapped-runtime")]
@@ -1482,6 +1490,7 @@ impl WatchedExecutableBytesV1 {
 
 struct CanonicalExecutableMutationStateV1 {
     watched: Vec<WatchedExecutableBytesV1>,
+    watched_ranges: Box<[(u32, u32)]>,
     /// The changed set in flight, parked here for the duration of one commit.
     ///
     /// `commit_changed` needs the list both to build the journal entry and to

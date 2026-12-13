@@ -389,7 +389,7 @@ pub use fetch::{
 pub use fetch::{run_mapped_bank, run_mapped_bank_with_memory_port};
 #[cfg(any(feature = "dev-interpreter", feature = "dynamic-mapped-runtime"))]
 pub use fetch::{
-    DynamicMappedErrorV1, DynamicMappedRunV1, DynamicMappedUnitCatalogV1,
+    DynamicMappedErrorV1, DynamicMappedFastRunV1, DynamicMappedRunV1, DynamicMappedUnitCatalogV1,
     DynamicMappedUnitIdentityV1,
 };
 pub use generation::{
@@ -413,7 +413,8 @@ pub use rom_image::{
     shard_words, RomImageError,
 };
 pub use runtime::{
-    call_host_or_recompiled, discard_executable_write_boundary, guest_write_token,
+    call_host_or_recompiled, discard_executable_write_boundary, guest_write_epoch,
+    guest_write_token,
     host_section_resident, notify_bootstrap_or_import_write, notify_cpu_instruction_store,
     notify_function_entry, notify_host_abi_write, notify_pi_dma_write, notify_rdp_renderer_write,
     notify_rsp_execution_or_hle_writeback, notify_si_dma_write, notify_sp_dma_write, pause_self,

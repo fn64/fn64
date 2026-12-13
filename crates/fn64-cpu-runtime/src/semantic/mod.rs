@@ -461,21 +461,19 @@ impl InstructionSource for InstructionUnit<'_> {
         if !key.pc.is_instruction_aligned() {
             return Err(CpuFault::instruction_address_error(key));
         }
-        let index = self
-            .words
-            .iter()
-            .enumerate()
-            .find(|(index, _)| {
-                self.entry.get().wrapping_add(
-                    u32::try_from(*index).expect("instruction unit index exceeds u32") * 4,
-                ) == key.pc.get()
-            })
-            .map(|(index, _)| index);
-        index.map(|index| self.words[index]).ok_or(CpuFault {
+        let pc = key.pc.get();
+        let entry = self.entry.get();
+        if pc == entry {
+            return Ok(self.words[0]);
+        }
+        if self.words.len() == 2 && pc == entry.wrapping_add(4) {
+            return Ok(self.words[1]);
+        }
+        Err(CpuFault {
             at: key,
             kind: CpuFaultKind::UnmappedPc {
-                bank_start: self.entry.get(),
-                bank_end: self.entry.get().wrapping_add(self.words.len() as u32 * 4),
+                bank_start: entry,
+                bank_end: entry.wrapping_add(self.words.len() as u32 * 4),
             },
         })
     }
@@ -483,6 +481,8 @@ impl InstructionSource for InstructionUnit<'_> {
 
 /// Run one already-admitted mapped instruction unit without imposing a
 /// non-wrapping virtual-span geometry on the architectural 32-bit PC.
+#[cfg(any(test, feature = "dev-interpreter"))]
+#[allow(dead_code)]
 pub(crate) fn run_instruction_unit_with_memory_port(
     bank: BankId,
     entry: GuestPc,
@@ -502,6 +502,126 @@ pub(crate) fn run_instruction_unit_with_memory_port(
         bank,
     };
     interp.run(ExecutionKey::new(bank, entry), budget, ctx, mem, port)
+}
+
+/// Run one already-admitted, pre-decoded mapped instruction unit (1 straight
+/// word or 1 branch+delay pair) directly, avoiding redundant `decode()` and
+/// loop-resolve overhead on cached dynamic units.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_predecoded_instruction_unit_with_memory_port(
+    bank: BankId,
+    entry: GuestPc,
+    word0: u32,
+    instr0: Instruction,
+    delay: Option<(u32, Instruction)>,
+    budget: InstructionBudget,
+    ctx: &mut RecompContext,
+    mem: &mut Rdram<'_>,
+    port: &mut MemoryPort<'_>,
+) -> Result<BlockRun, UnsupportedOp> {
+    if !entry.is_instruction_aligned() {
+        return Ok(BlockRun::new(
+            BlockExit::Fault(CpuFault {
+                at: ExecutionKey::new(bank, entry),
+                kind: CpuFaultKind::UnalignedPc,
+            }),
+            0,
+        ));
+    }
+    let word_buf = [word0, delay.map_or(0, |(w, _)| w)];
+    let words = if delay.is_some() {
+        &word_buf[..2]
+    } else {
+        &word_buf[..1]
+    };
+    let instructions = InstructionUnit { bank, entry, words };
+    let interp = Interp {
+        instructions: &instructions,
+        bank,
+    };
+    let pc = entry.get();
+    if instr0.has_delay_slot() {
+        let (delay_word, delay_instr) =
+            delay.expect("pre-decoded branch unit must supply its delay slot");
+        if !budget.can_fit(0, InstructionBudget::CONTROL_TRANSFER_INSTRUCTIONS) {
+            return Ok(BlockRun::new(BlockExit::Checkpoint(interp.key(pc)), 0));
+        }
+        let delay_pc = pc.wrapping_add(4);
+        let attempt_runtime_fetch = 2 < budget.get();
+        return match interp.control_transfer(
+            pc,
+            instr0,
+            delay_pc,
+            delay_word,
+            delay_instr,
+            attempt_runtime_fetch,
+            ctx,
+            mem,
+            port,
+            0,
+        ) {
+            Ok(Step::Exit { exit, retired }) => Ok(BlockRun::new(
+                crate::execution::finalize_executable_write_exit(bank, exit),
+                retired,
+            )),
+            Ok(Step::Fallthrough { .. }) => {
+                unreachable!("a control transfer never falls through")
+            }
+            Err(StepFault::Cpu { fault, attempted }) => {
+                report_memory_fault(ctx, fault, delay_instr, Some(pc));
+                Ok(BlockRun::new(
+                    crate::execution::finalize_executable_write_exit(
+                        bank,
+                        BlockExit::Fault(fault),
+                    ),
+                    attempted,
+                ))
+            }
+            Err(StepFault::Unsupported(op)) => Err(op),
+        };
+    }
+
+    match interp.straight(
+        FaultSite {
+            pc,
+            epc: pc,
+            branch_delay: false,
+        },
+        word0,
+        instr0,
+        ctx,
+        mem,
+        port,
+        0,
+    ) {
+        Ok(Step::Fallthrough { next, retired }) => {
+            if crate::runtime::take_executable_write_boundary() {
+                return Ok(BlockRun::new(
+                    BlockExit::ExecutableWrite {
+                        source_bank: bank,
+                        resume: interp.key(next),
+                    },
+                    retired,
+                ));
+            }
+            Ok(BlockRun::new(
+                BlockExit::ResolveTransfer {
+                    source_bank: bank,
+                    target_pc: GuestPc::new(next),
+                },
+                retired,
+            ))
+        }
+        Ok(Step::Exit { exit, retired }) => Ok(BlockRun::new(
+            crate::execution::finalize_executable_write_exit(bank, exit),
+            retired,
+        )),
+        Err(StepFault::Cpu { fault, attempted }) => {
+            report_memory_fault(ctx, fault, instr0, None);
+            Ok(BlockRun::new(BlockExit::Fault(fault), attempted))
+        }
+        Err(StepFault::Unsupported(op)) => Err(op),
+    }
 }
 
 /// The interpreter bound to one immutable instruction source.
@@ -566,6 +686,7 @@ fn report_memory_fault(
 }
 
 impl Interp<'_> {
+    #[cfg(any(test, feature = "dev-interpreter"))]
     fn run(
         &self,
         entry: ExecutionKey,
@@ -733,6 +854,7 @@ impl Interp<'_> {
 
     /// Resolve an aligned in-bank PC to its instruction word, or the typed
     /// fault the AOT runner's `_ =>` arm would raise (an unmapped hole).
+    #[cfg(any(test, feature = "dev-interpreter"))]
     fn resolve(&self, pc: u32) -> Result<u32, CpuFault> {
         self.instructions.resolve(self.key(pc))
     }
