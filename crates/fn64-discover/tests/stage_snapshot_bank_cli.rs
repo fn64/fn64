@@ -851,40 +851,45 @@ fn snapshot_bank_runner_distinguishes_memory_guard_abort_from_distribution_chang
         .unwrap();
     let runner = repo.join("tools/ghidra/run-snapshot-bank.sh");
 
-    // 1. Out-of-range FN64_GUARD_MIN_FREE_PERCENT fails loudly before launching phases.
+    // 1. Out-of-range and explicit empty FN64_GUARD_MIN_FREE_PERCENT values fail
+    //    loudly before launching phases.
     make_executable(&support.join("analyzeHeadless"), "#!/bin/sh\nexit 0\n");
-    let invalid = Command::new(&runner)
-        .arg("--unseeded-only")
-        .arg(&fixture.snapshot)
-        .arg("boot")
-        .arg(&fixture.bank)
-        .arg(&fixture.workspace)
-        .arg(format!("0x{BASE:08x}"))
-        .env(
-            "FN64_STAGE_SNAPSHOT_BANK",
-            env!("CARGO_BIN_EXE_fn64-discover"),
-        )
-        .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
-        .env("GHIDRA_INSTALL_DIR", &ghidra)
-        .env("GHIDRA_JAVA_HOME", &jdk)
-        .env("FN64_GUARD_MIN_FREE_PERCENT", "101")
-        .output()
-        .unwrap();
-    assert!(!invalid.status.success());
-    let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
-    assert!(
-        invalid_stderr.contains("FN64_GUARD_MIN_FREE_PERCENT must be an integer in 0..100"),
-        "stderr:\n{invalid_stderr}"
-    );
+    for bad_value in ["", "101"] {
+        let invalid = Command::new(&runner)
+            .arg("--unseeded-only")
+            .arg(&fixture.snapshot)
+            .arg("boot")
+            .arg(&fixture.bank)
+            .arg(&fixture.workspace)
+            .arg(format!("0x{BASE:08x}"))
+            .env(
+                "FN64_STAGE_SNAPSHOT_BANK",
+                env!("CARGO_BIN_EXE_fn64-discover"),
+            )
+            .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
+            .env("GHIDRA_INSTALL_DIR", &ghidra)
+            .env("GHIDRA_JAVA_HOME", &jdk)
+            .env("FN64_GUARD_MIN_FREE_PERCENT", bad_value)
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success(), "expected failure for {bad_value:?}");
+        let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
+        assert!(
+            invalid_stderr.contains("FN64_GUARD_MIN_FREE_PERCENT must be an integer in 0..100"),
+            "bad_value={bad_value:?}\nstderr:\n{invalid_stderr}"
+        );
+    }
 
-    // 2. A memory-guard free-memory abort (exit 97) reports the guard abort
-    //    rather than falsely claiming the Ghidra distribution changed (#639).
-    let slow_headless = r#"#!/bin/sh
+    // 2. A memory-guard free-memory abort (exit 97) reports the guard abort from
+    //    the guard-owned JSONL trace even if the child prints a spoofed
+    //    `memory guard: exit=0` line, and never claims the distribution changed (#639).
+    let slow_spoofing_headless = r#"#!/bin/sh
 set -eu
+printf 'memory guard: exit=0\n'
 sleep 2
 exit 0
 "#;
-    make_executable(&support.join("analyzeHeadless"), slow_headless);
+    make_executable(&support.join("analyzeHeadless"), slow_spoofing_headless);
     let guard_abort = Command::new(&runner)
         .arg("--unseeded-only")
         .arg(&fixture.snapshot)
@@ -905,7 +910,7 @@ exit 0
     assert!(!guard_abort.status.success());
     let guard_stderr = String::from_utf8_lossy(&guard_abort.stderr);
     assert!(
-        guard_stderr.contains("aborted by memory guard safety threshold (exit 97)"),
+        guard_stderr.contains("aborted by memory guard safety threshold (free_memory, exit 97)"),
         "stderr:\n{guard_stderr}"
     );
     assert!(
@@ -913,7 +918,44 @@ exit 0
         "memory-guard abort was misreported as distribution change:\n{guard_stderr}"
     );
 
-    // 3. A genuine Ghidra distribution mutation during analysis still fails
+    // 3. A child that omits a trailing newline and exits 97 on its own is still
+    //    classified as a child failure (via guard JSONL `reason: "complete"`), not
+    //    a memory-guard abort.
+    let no_newline_exit97_headless = r#"#!/bin/sh
+set -eu
+printf 'no-trailing-newline-payload'
+exit 97
+"#;
+    make_executable(&support.join("analyzeHeadless"), no_newline_exit97_headless);
+    let child_exit97 = Command::new(&runner)
+        .arg("--unseeded-only")
+        .arg(&fixture.snapshot)
+        .arg("boot")
+        .arg(&fixture.bank)
+        .arg(&fixture.workspace)
+        .arg(format!("0x{BASE:08x}"))
+        .env(
+            "FN64_STAGE_SNAPSHOT_BANK",
+            env!("CARGO_BIN_EXE_fn64-discover"),
+        )
+        .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
+        .env("GHIDRA_INSTALL_DIR", &ghidra)
+        .env("GHIDRA_JAVA_HOME", &jdk)
+        .env("FN64_GUARD_MIN_FREE_PERCENT", "0")
+        .output()
+        .unwrap();
+    assert!(!child_exit97.status.success());
+    let child_exit97_stderr = String::from_utf8_lossy(&child_exit97.stderr);
+    assert!(
+        child_exit97_stderr.contains("unseeded Ghidra analysis failed"),
+        "stderr:\n{child_exit97_stderr}"
+    );
+    assert!(
+        !child_exit97_stderr.contains("aborted by memory guard"),
+        "child exit 97 without trailing newline was misclassified as guard abort:\n{child_exit97_stderr}"
+    );
+
+    // 4. A genuine Ghidra distribution mutation during analysis still fails
     //    loudly with "Ghidra distribution changed during analysis".
     let escaped_extra = ghidra
         .join("unexpected-file.txt")

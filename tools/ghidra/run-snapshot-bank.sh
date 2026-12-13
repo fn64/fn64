@@ -157,7 +157,7 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 # validation by run-snapshot-workspace.py). Synthetic stub tests may override
 # FN64_GUARD_MIN_FREE_PERCENT so ambient macOS memory_pressure -Q dips do not
 # abort tiny test stubs; the actual enforced value is recorded in config/*.json (#639).
-guard_min_free_percent=${FN64_GUARD_MIN_FREE_PERCENT:-40}
+guard_min_free_percent=${FN64_GUARD_MIN_FREE_PERCENT-40}
 case "$guard_min_free_percent" in
     ''|*[!0-9]*|0[0-9]*) fail "FN64_GUARD_MIN_FREE_PERCENT must be an integer in 0..100" ;;
 esac
@@ -330,21 +330,57 @@ run_guarded_phase() {
     return "$guard_status"
 }
 
-# Distinguish memory-guard aborts (which exit 97/98/124 without printing
-# `memory guard: exit=`) from child-command failures so a host free-memory
-# abort during distribution_verify is never misreported as
-# "Ghidra distribution changed during analysis" (#639).
+# Classify guard aborts from the guard-owned structured JSONL trace (`$phase_guard`)
+# rather than grepping the combined child+guard log (`$phase_log`). A child that
+# prints `memory guard: exit=...` or omits a trailing newline cannot spoof or mask
+# the guard's terminal `reason` record (#639).
 fail_guarded_phase() {
     phase_label=$1
     phase_status=$2
     phase_log=$3
     phase_guard=$4
     fallback_message=$5
-    if ! grep -q '^memory guard: exit=' "$phase_log" 2>/dev/null; then
+    guard_terminal_reason=$(python3 - "$phase_guard" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+path = sys.argv[1]
+last_line = ""
+with open(path, "r", encoding="utf-8") as stream:
+    for line in stream:
+        stripped = line.strip()
+        if stripped:
+            last_line = stripped
+if last_line:
+    record = json.loads(last_line)
+    if (
+        isinstance(record, dict)
+        and record.get("schema") == "fn64.memory-guard.sample.v1"
+        and isinstance(record.get("reason"), str)
+    ):
+        print(record["reason"])
+PY
+    )
+    if [ "$guard_terminal_reason" != complete ]; then
         case "$phase_status" in
-            97) fail "$phase_label aborted by memory guard safety threshold (exit 97); see $phase_log and $phase_guard" ;;
-            98) fail "$phase_label aborted by memory guard failure (exit 98); see $phase_log and $phase_guard" ;;
-            124) fail "$phase_label exceeded memory guard wall-time limit (exit 124); see $phase_log and $phase_guard" ;;
+            97)
+                case "$guard_terminal_reason" in
+                    free_memory|tree_rss)
+                        fail "$phase_label aborted by memory guard safety threshold ($guard_terminal_reason, exit 97); see $phase_log and $phase_guard"
+                        ;;
+                    free_memory_unavailable)
+                        fail "$phase_label aborted by memory guard free-memory sampling failure (exit 97); see $phase_log and $phase_guard"
+                        ;;
+                esac
+                ;;
+            98)
+                fail "$phase_label aborted by memory guard failure (exit 98); see $phase_log and $phase_guard"
+                ;;
+            124)
+                if [ "$guard_terminal_reason" = wall_time ]; then
+                    fail "$phase_label exceeded memory guard wall-time limit (exit 124); see $phase_log and $phase_guard"
+                fi
+                ;;
         esac
     fi
     fail "$fallback_message"

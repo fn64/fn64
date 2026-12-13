@@ -389,8 +389,9 @@ Ghidra distribution inventory, and all six memory-guard traces.
 The runner owns exactly one foreground guarded phase at a time. Each guarded
 phase defaults to `FN64_GUARD_MIN_FREE_PERCENT=40` (recorded verbatim in
 `config/*.json`, and required to equal `40` by `run-snapshot-workspace.py`),
-and reports memory-guard aborts (exits 97, 98, or 124) distinctly from tool or
-Ghidra distribution failures. On HUP, INT,
+and uses each phase's guard-owned memory JSONL trace to distinguish
+memory-guard aborts (safety threshold, free-memory sampling failure, wall-time
+limit, or guard failure) from child-command or Ghidra distribution failures. On HUP, INT,
 or TERM it forwards termination to that exact memory-guard process and waits
 for the guard to finish cleaning its isolated process group before exiting or
 allowing another launch. Interrupted attempts retain their logs, memory trace,
