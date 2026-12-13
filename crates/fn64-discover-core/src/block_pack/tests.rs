@@ -712,3 +712,102 @@ fn main() {{
         );
         (rlib, dependency_dirs)
     }
+
+    #[test]
+    fn installed_control_in_delay_slot_detector_flags_back_to_back_controls_only() {
+        let bnel: u32 = 0x5555_5555;
+        let beql: u32 = 0x5334_5533;
+        let eret: u32 = 0x4200_0018;
+        let rom = rom_with(&[NOP, bnel, beql, JR_RA, NOP, JR_RA, eret]);
+        let facts = FactDb::new();
+        let mut cache = MaterializedBackingSpanCacheV1::default();
+
+        // Data-decoded block ending in `bnel` + `beql` in its delay slot.
+        let bad_block = InstalledCodeBlock {
+            bank: "overlay".into(),
+            start_va: ENTRY_PC,
+            end_va: ENTRY_PC + 12,
+            backing: BankBackingSpanV1::RomAffine {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: ROM_BASE,
+                rom_end: ROM_BASE + 12,
+            },
+            terminator: BlockTerminator::BranchLikely {
+                target: ENTRY_PC,
+                fallthrough: ENTRY_PC + 12,
+                link: false,
+            },
+        };
+        assert!(installed_block_has_control_in_delay_slot(
+            &bad_block,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut cache,
+        )
+        .unwrap());
+
+        // `jr $ra; eret` also places a prohibited control transfer in the delay slot.
+        let eret_block = InstalledCodeBlock {
+            bank: "overlay".into(),
+            start_va: ENTRY_PC + 20,
+            end_va: ENTRY_PC + 28,
+            backing: BankBackingSpanV1::RomAffine {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: ROM_BASE + 20,
+                rom_end: ROM_BASE + 28,
+            },
+            terminator: BlockTerminator::Return,
+        };
+        assert!(installed_block_has_control_in_delay_slot(
+            &eret_block,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut cache,
+        )
+        .unwrap());
+
+        // Ordinary valid block (`jr $ra; nop`) must remain admitted.
+        let good_block = InstalledCodeBlock {
+            bank: "overlay".into(),
+            start_va: ENTRY_PC + 12,
+            end_va: ENTRY_PC + 20,
+            backing: BankBackingSpanV1::RomAffine {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: ROM_BASE + 12,
+                rom_end: ROM_BASE + 20,
+            },
+            terminator: BlockTerminator::Return,
+        };
+        assert!(!installed_block_has_control_in_delay_slot(
+            &good_block,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut cache,
+        )
+        .unwrap());
+
+        // A 1-word severed control block (`byte_len < 8`) is NOT dropped here
+        // so `complete_severed_delay_slots` / adjacent lookahead still applies.
+        let severed = InstalledCodeBlock {
+            bank: "overlay".into(),
+            start_va: ENTRY_PC + 12,
+            end_va: ENTRY_PC + 16,
+            backing: BankBackingSpanV1::RomAffine {
+                rom_space: RomAddressSpace::Physical,
+                rom_start: ROM_BASE + 12,
+                rom_end: ROM_BASE + 16,
+            },
+            terminator: BlockTerminator::Return,
+        };
+        assert!(!installed_block_has_control_in_delay_slot(
+            &severed,
+            &rom,
+            &facts,
+            MaterializedImageLimitsV1::default(),
+            &mut cache,
+        )
+        .unwrap());
+    }

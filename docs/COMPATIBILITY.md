@@ -15,7 +15,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 |---|---|
 | Tracked titles | **33** |
 | Without shipped external recomp/decomp | **26** |
-| Cold `gate-rom-recompile` pass rate (of tested) | **23/32 (72%)** |
+| Cold `gate-rom-recompile` pass rate (of tested) | **24/32 (75%)** |
 | Live `fn64-render-wgpu` VI/playable | **23** |
 
 ### Cold Discovery Blocker Breakdown
@@ -23,7 +23,6 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | Blocker Class | Titles |
 |---|---|
 | `Fail (OutsideAllMappings)` | 7 |
-| `Fail (InvalidRangeRelations)` | 1 |
 | `Fail (NoUniqueAdmittedTable)` | 1 |
 
 ## Flagship Showcase
@@ -54,7 +53,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NTME` | Mischief Makers | Treasure / `F3DEX` | Decomp WIP (early decomp) | Fail (OutsideAllMappings) | Blocked | Untested | AOT: OutsideAllMappings surfaced after expanded indirect-transfer discovery; dynamic-mapped-runtime stops on non-architectural guest CpuFault after 491 instructions |
 | `NSKE` | Snowboard Kids | Racdym / Atlus / `F3DEX` | None | Pass | Logos | Live VI | 16/16 cold host bindings; passes cold --release gate-rom-recompile (12.07s) and renders 180 live 640x237 VI frames (18 unique non-uniform, 143 gfx, 141 audio, p95=14.9ms, 0 traps) through the ATLUS logo on fn64-render-wgpu. |
 | `NK2E` | Snowboard Kids 2 | Racdym / Atlus / `F3DEX2` | None | Pass | Logos | Live VI | 16/16 cold host bindings; passes cold --release gate-rom-recompile (9.42s) and renders 180 live 640x237 VI frames (16 unique non-uniform, 141 gfx, 137 audio, p95=5.2ms, 0 traps) through the ATLUS logo on fn64-render-wgpu. |
-| `NBME` | Bomberman 64 | Hudson / `F3DEX` | Decomp WIP (early decomp) | Fail (InvalidRangeRelations) | Blocked | Live VI | AOT: InvalidRangeRelations { record: 0 } during overlay load-recipe recovery; dynamic-mapped-runtime runs 180 live VI fields cleanly with 0 gfx tasks |
+| `NBME` | Bomberman 64 | Hudson / `F3DEX` | Decomp WIP (early decomp) | Pass | Blocked | Live VI | Dynamic-mapped-runtime runs 180 live VI fields cleanly with 0 gfx tasks |
 | `NBCE` | Blast Corps | Rare / `Fast3D` | Decomp WIP (early decomp) | Pass | Blocked | Live VI | 42 live VI interrupts (vi_vsync=0x20d, 1 PI DMA, 1 SI DMA) in 12s on dynamic-mapped-runtime lane with 0 gfx tasks yet |
 | `NOBE` | Ogre Battle 64: Person of Lordly Caliber | Quest / `F3DEX2` | None | Fail (NoUniqueAdmittedTable) | Blocked | Blocked | AOT: InvalidRangeRelations { record: 0 } + NoUniqueAdmittedTable { admitted: 3 }; dynamic-mapped-runtime hits execute_texture_rectangle color-input trap |
 | `NYWE` | Harvest Moon 64 | Natsume / Victor / `F3DEX` | Decomp WIP (harvest-moon-64 (active decomp)) | Pass | Blocked | Live VI | dynamic-mapped-runtime runs 120 live VI fields before hitting texture-rectangle blender IM_RD-disabled framebuffer-color trap |

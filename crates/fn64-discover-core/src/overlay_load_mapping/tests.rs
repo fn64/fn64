@@ -517,3 +517,132 @@ fn load_only_byte_length_source_end_normalizes_and_rejects_raw_end_mismatch() {
         Err(OverlayLoadMappingError::SourceFieldsChanged { record: 0 })
     );
 }
+
+#[test]
+fn destinations_are_loadable_uses_furthest_end_of_shared_slot() {
+    let (mut rom, mut table) = load_only_rom();
+    // Two overlays share slot 0x8010_0000: a short one (0x100 bytes) and a
+    // longer one (0x400 bytes) that reaches past a third slot at 0x8010_0200.
+    // Collapsing by shortest end would falsely mark the table loadable.
+    table.records = vec![
+        CandidateRecord {
+            rom_start: 0x2000,
+            rom_end: 0x2100,
+            vram_dest: 0x8010_0000,
+        },
+        CandidateRecord {
+            rom_start: 0x2100,
+            rom_end: 0x2500,
+            vram_dest: 0x8010_0000,
+        },
+        CandidateRecord {
+            rom_start: 0x2500,
+            rom_end: 0x2600,
+            vram_dest: 0x8010_0200,
+        },
+    ];
+    for (index, record) in table.records.iter().enumerate() {
+        let base = table.table_rom_offset as usize + index * table.record_stride as usize;
+        put(&mut rom, base, record.rom_start);
+        put(&mut rom, base + 4, record.rom_end);
+        put(&mut rom, base + 8, record.vram_dest);
+    }
+
+    let mappings = parse_overlay_load_mappings_v1(&rom, &table).unwrap();
+    assert!(
+        mappings.iter().all(|m| m.load_start.is_none()),
+        "longer sibling reaching into a distinct later slot must fail loadability"
+    );
+}
+
+#[test]
+fn proven_overlay_load_mappings_reconciles_fragments_and_ignores_unproven_records() {
+    let (mut rom, mut first) = load_only_rom();
+    // Add an unproven overlapping candidate record to `first` that would fail
+    // table-wide `destinations_are_loadable` if not filtered to proven banks.
+    first.records.push(CandidateRecord {
+        rom_start: 0x2200,
+        rom_end: 0x2400,
+        vram_dest: 0x8010_0040,
+    });
+    // Second fragment adds a third proven overlay plus an alias of record 1.
+    let mut second = first.clone();
+    second.table_rom_offset = 0x200;
+    second.records = vec![
+        first.records[1],
+        CandidateRecord {
+            rom_start: 0x2600,
+            rom_end: 0x2800,
+            vram_dest: 0x8020_0000,
+        },
+    ];
+    for table in [&first, &second] {
+        for (index, record) in table.records.iter().enumerate() {
+            let base = table.table_rom_offset as usize + index * table.record_stride as usize;
+            put(&mut rom, base, record.rom_start);
+            put(&mut rom, base + 4, record.rom_end);
+            put(&mut rom, base + 8, record.vram_dest);
+        }
+    }
+    let recovery = admitted_tables(vec![first.clone(), second.clone()]);
+    let proven = [
+        (0x2000, 0x2100, 0x8010_0000),
+        (0x2100, 0x2200, 0x8010_0100),
+        (0x2600, 0x2800, 0x8020_0000),
+    ];
+
+    let mappings = proven_overlay_load_mappings_v1(&rom, &recovery, &proven).unwrap();
+    assert_eq!(mappings.len(), 3);
+    assert_eq!(mappings[0].load_start, Some(0x8010_0000));
+    assert_eq!(mappings[1].load_start, Some(0x8010_0100));
+    assert_eq!(
+        mappings[1].descriptor_rom_offset,
+        first.table_rom_offset + first.record_stride,
+        "alias keeps lowest descriptor ROM offset"
+    );
+    assert_eq!(mappings[2].load_start, Some(0x8020_0000));
+
+    // Requesting a VA that disagrees with the admitted descriptor is rejected.
+    let wrong_va = [(0x2000, 0x2100, 0x8010_4000)];
+    assert_eq!(
+        proven_overlay_load_mappings_v1(&rom, &recovery, &wrong_va),
+        Err(OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 })
+    );
+
+    // Contradicting destinations between two admitted tables are rejected.
+    let mut bad_second = second.clone();
+    bad_second.records[0].vram_dest = 0x8010_9000;
+    put(&mut rom, 0x208, 0x8010_9000);
+    let conflicting = admitted_tables(vec![first, bad_second]);
+    assert_eq!(
+        proven_overlay_load_mappings_v1(&rom, &conflicting, &proven),
+        Err(OverlayLoadMappingError::NoUniqueAdmittedTable { admitted: 2 })
+    );
+}
+
+#[test]
+fn arena_invalidation_ranges_merges_nested_slots_and_preserves_disjoint_arenas() {
+    let mapping = |rom_start: u32, len: u32, load_start: u32| OverlayLoadMappingV1 {
+        schema: OVERLAY_LOAD_MAPPING_SCHEMA_V1.to_string(),
+        descriptor_rom_offset: 0x100,
+        rom_start,
+        rom_end: rom_start + len,
+        load_start: Some(load_start),
+        allocation_end: None,
+        loaded_sha256: "0".repeat(64),
+    };
+    let mappings = vec![
+        mapping(0x2000, 0x4000, 0x8010_0000), // [0x8010_0000..0x8010_4000)
+        mapping(0x6000, 0x2000, 0x8010_2000), // nested inside first -> merges to ..0x8010_4000
+        mapping(0x8000, 0x3000, 0x8010_3000), // extends arena to 0x8010_6000
+        mapping(0xc000, 0x1000, 0x8020_0000), // independent arena
+    ];
+
+    let arenas = arena_invalidation_ranges(&mappings).unwrap();
+    assert_eq!(arenas, vec![0x8010_0000..0x8010_6000, 0x8020_0000..0x8020_1000]);
+
+    // Missing load_start is still refused.
+    let mut missing = mappings.clone();
+    missing[0].load_start = None;
+    assert!(arena_invalidation_ranges(&missing).is_none());
+}

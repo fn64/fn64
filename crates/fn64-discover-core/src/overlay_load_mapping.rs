@@ -22,6 +22,7 @@
 //! bank composition and reporting; it is not a recompilation input, and the
 //! absence of a `From` impl is the mechanism that keeps it out.
 
+use crate::hardware_address::direct_mapped_physical_span;
 use crate::overlay_regions::admitted_layout::{
     reconcile_admitted_layouts, OverlayExtent, OverlayLayout,
 };
@@ -178,6 +179,60 @@ pub fn per_slot_invalidation_ranges(
     Some(ranges)
 }
 
+/// Connected-arena invalidation ranges for proven load-only overlays.
+///
+/// Unlike [`per_slot_invalidation_ranges`], which refuses overlapping distinct
+/// load addresses so an unverified table cannot conflate unrelated slots, this
+/// merges overlapping proven intervals `[load_start, proven_reach_end)` into
+/// disjoint connected arenas `[arena_start, arena_end)`.
+///
+/// Intended strictly for overlay sets whose destinations have already been
+/// independently proven (for example, by `scan_recovered_overlay_regions`
+/// matching `delta_vote` or corroborated CFG against descriptor fields) where
+/// a hierarchical overlay loader nests sub-overlays inside a larger mode
+/// overlay's arena. Every overlay in an arena gets `arena_end` as its
+/// conservative invalidation high-water mark so swapping any member clears
+/// everything above its `load_start` in that arena, while disjoint arenas
+/// remain independent.
+///
+/// Returns `None` if `mappings` is empty, any mapping lacks a proven
+/// destination or overflows, or any merged arena fails KSEG direct-mapped
+/// physical span validation.
+pub fn arena_invalidation_ranges(
+    mappings: &[OverlayLoadMappingV1],
+) -> Option<Vec<std::ops::Range<u32>>> {
+    if mappings.is_empty() {
+        return None;
+    }
+    let mut intervals: Vec<(u32, u32)> = Vec::with_capacity(mappings.len());
+    for mapping in mappings {
+        let start = mapping.load_start?;
+        let end = mapping.proven_reach_end()?;
+        if end <= start {
+            return None;
+        }
+        intervals.push((start, end));
+    }
+    intervals.sort_unstable();
+    let mut arenas: Vec<std::ops::Range<u32>> = Vec::new();
+    for (start, end) in intervals {
+        if let Some(last) = arenas.last_mut() {
+            if start < last.end {
+                last.end = last.end.max(end);
+                continue;
+            }
+        }
+        arenas.push(start..end);
+    }
+    if arenas
+        .iter()
+        .any(|arena| direct_mapped_physical_span(arena.start, arena.end).is_none())
+    {
+        return None;
+    }
+    Some(arenas)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayLoadMappingError {
     NoUniqueAdmittedTable {
@@ -216,20 +271,23 @@ pub enum OverlayLoadMappingError {
 /// Returns false only for that partial-overlap shape, so the check costs
 /// nothing for tables that are genuinely load descriptors.
 fn destinations_are_loadable(table: &CandidateTable) -> bool {
-    let mut images: Vec<(u32, u32)> = table
-        .records
-        .iter()
-        .filter_map(|record| {
-            let len = record.rom_end.checked_sub(record.rom_start)?;
-            Some((record.vram_dest, record.vram_dest.checked_add(len)?))
-        })
-        .collect();
-    images.sort_unstable();
-    images.dedup_by_key(|(start, _)| *start);
-    // After collapsing reused slots to one entry per distinct start, anything
-    // genuinely loadable is disjoint. A swapping engine leaves a single entry
-    // and passes trivially; a name table leaves one entry per record, still
-    // overlapping, and fails.
+    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
+    for record in &table.records {
+        let Some(len) = record.rom_end.checked_sub(record.rom_start) else {
+            continue;
+        };
+        let Some(end) = record.vram_dest.checked_add(len) else {
+            continue;
+        };
+        ends.entry(record.vram_dest)
+            .and_modify(|current| *current = (*current).max(end))
+            .or_insert(end);
+    }
+    let images: Vec<(u32, u32)> = ends.into_iter().collect();
+    // After collapsing reused slots to the furthest end per distinct start,
+    // anything genuinely loadable is disjoint. A swapping engine leaves a
+    // single entry and passes trivially; a name table leaves one entry per
+    // record, still overlapping, and fails.
     images.windows(2).all(|pair| pair[1].0 >= pair[0].1)
 }
 
@@ -422,6 +480,209 @@ pub fn admitted_overlay_load_mappings_v1(
         },
         |admitted| OverlayLoadMappingError::NoUniqueAdmittedTable { admitted },
     )
+}
+
+/// Recover load-only mappings for an explicit set of already-proven physical
+/// overlay banks `(rom_start, rom_end, va_start)`.
+///
+/// Unlike [`admitted_overlay_load_mappings_v1`], which validates every raw
+/// candidate record across admitted tables before any bank is proven, this
+/// resolves only the proven `(rom_start, rom_end, va_start)` overlays that
+/// `scan_recovered_overlay_regions` already admitted into `FactDb`:
+///
+/// - Rejects if there are no admitted tables or if any two admitted tables
+///   disagree on the destination of any shared ROM interval (matching
+///   `scan_recovered_overlay_regions`'s contradiction rule).
+/// - Re-reads every matching descriptor record from `rom_bytes` and enforces
+///   the same source-field, destination-field, and ROM-bounds checks as
+///   [`parse_overlay_load_mappings_v1`].
+/// - Requires every requested `(rom_start, rom_end, va_start)` to match an
+///   admitted descriptor record whose normalized destination equals `va_start`,
+///   and checks that the resulting reach stays within `recovery.config`'s
+///   direct-mapped KSEG window.
+/// - Preserves any `[start, start, end]` `allocation_end` proven by a matching
+///   record (taking the furthest reach if stride-aliased tables describe the
+///   same record).
+pub fn proven_overlay_load_mappings_v1(
+    rom_bytes: &[u8],
+    recovery: &OverlayRecovery,
+    proven_overlays: &[(u32, u32, u32)],
+) -> Result<Vec<OverlayLoadMappingV1>, OverlayLoadMappingError> {
+    let mut admitted: Vec<_> = recovery.admissions.iter().filter(|a| a.admitted).collect();
+    let admitted_count = admitted.len();
+    let ambiguous = || OverlayLoadMappingError::NoUniqueAdmittedTable {
+        admitted: admitted_count,
+    };
+    if admitted.is_empty() || proven_overlays.is_empty() {
+        return Err(ambiguous());
+    }
+    admitted.sort_by_key(|a| {
+        let table = &a.table;
+        (
+            table.table_rom_offset,
+            table.record_stride,
+            table.field_rom_start,
+            table.field_rom_end,
+            table.field_vram_dest,
+            table.source_end_field,
+            table.destination_field,
+        )
+    });
+
+    // Reject any destination contradiction across admitted tables, mirroring
+    // `scan_recovered_overlay_regions::contradicting_destination`.
+    let mut agreed_dest: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for admission in &admitted {
+        for record in &admission.table.records {
+            let key = (record.rom_start, record.rom_end);
+            if let Some(&existing) = agreed_dest.get(&key) {
+                if existing != record.vram_dest {
+                    return Err(ambiguous());
+                }
+            } else {
+                agreed_dest.insert(key, record.vram_dest);
+            }
+        }
+    }
+
+    // Require distinct, non-overlapping ROM source intervals across the proven set.
+    let mut requested: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for &(rom_start, rom_end, va_start) in proven_overlays {
+        if rom_end <= rom_start
+            || requested.insert((rom_start, rom_end), va_start).is_some()
+        {
+            return Err(ambiguous());
+        }
+    }
+    let mut previous_end = 0u32;
+    for &(start, end) in requested.keys() {
+        if start < previous_end {
+            return Err(ambiguous());
+        }
+        previous_end = end;
+    }
+
+    // Re-read and verify every admitted occurrence of each requested interval.
+    let mut resolved: BTreeMap<(u32, u32), OverlayLoadMappingV1> = BTreeMap::new();
+    for admission in &admitted {
+        let table = &admission.table;
+        for (record_index, candidate) in table.records.iter().enumerate() {
+            let key = (candidate.rom_start, candidate.rom_end);
+            let Some(&expected_va) = requested.get(&key) else {
+                continue;
+            };
+            let record_delta = u32::try_from(record_index)
+                .ok()
+                .and_then(|index| index.checked_mul(table.record_stride))
+                .ok_or(OverlayLoadMappingError::DescriptorAddressOverflow {
+                    record: record_index,
+                })?;
+            let descriptor_rom_offset = table.table_rom_offset.checked_add(record_delta).ok_or(
+                OverlayLoadMappingError::DescriptorAddressOverflow {
+                    record: record_index,
+                },
+            )?;
+            let read = |field_offset: u32| -> Result<u32, OverlayLoadMappingError> {
+                let offset = descriptor_rom_offset.checked_add(field_offset).ok_or(
+                    OverlayLoadMappingError::DescriptorAddressOverflow {
+                        record: record_index,
+                    },
+                )?;
+                rom_bytes
+                    .get(offset as usize..offset as usize + 4)
+                    .map(|word| u32::from_be_bytes(word.try_into().unwrap()))
+                    .ok_or(OverlayLoadMappingError::DescriptorOutsideRom {
+                        record: record_index,
+                    })
+            };
+
+            let rom_start = read(table.field_rom_start)?;
+            let raw_rom_end = read(table.field_rom_end)?;
+            let Some(rom_end) =
+                normalize_record_source_end(rom_start, raw_rom_end, table.source_end_field)
+            else {
+                return Err(OverlayLoadMappingError::SourceFieldsChanged {
+                    record: record_index,
+                });
+            };
+            if (rom_start, rom_end) != key {
+                return Err(OverlayLoadMappingError::SourceFieldsChanged {
+                    record: record_index,
+                });
+            }
+            if rom_end <= rom_start || rom_end as usize > rom_bytes.len() {
+                return Err(OverlayLoadMappingError::InvalidRomInterval {
+                    record: record_index,
+                });
+            }
+            let raw_dest = read(table.field_vram_dest)?;
+            let descriptor_start = match table.destination_field {
+                DestinationFieldSemantics::Start => Some(raw_dest),
+                DestinationFieldSemantics::ExclusiveEnd => raw_dest.checked_sub(rom_end - rom_start),
+            };
+            if descriptor_start != Some(candidate.vram_dest) {
+                return Err(OverlayLoadMappingError::SourceFieldsChanged {
+                    record: record_index,
+                });
+            }
+            if candidate.vram_dest != expected_va {
+                return Err(ambiguous());
+            }
+
+            let allocation_end = allocation_extent(&read, table)?;
+            let image_end = expected_va
+                .checked_add(rom_end - rom_start)
+                .ok_or_else(ambiguous)?;
+            let reach_end = match allocation_end {
+                Some(end) => image_end.max(end),
+                None => image_end,
+            };
+            if expected_va < recovery.config.vram_lo
+                || reach_end > recovery.config.vram_hi
+                || direct_mapped_physical_span(expected_va, reach_end).is_none()
+            {
+                return Err(ambiguous());
+            }
+
+            let loaded = rom_bytes.get(rom_start as usize..rom_end as usize).ok_or(
+                OverlayLoadMappingError::DescriptorOutsideRom {
+                    record: record_index,
+                },
+            )?;
+            match resolved.get_mut(&key) {
+                Some(existing) => {
+                    if descriptor_rom_offset < existing.descriptor_rom_offset {
+                        existing.descriptor_rom_offset = descriptor_rom_offset;
+                    }
+                    existing.allocation_end = match (existing.allocation_end, allocation_end) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                }
+                None => {
+                    resolved.insert(
+                        key,
+                        OverlayLoadMappingV1 {
+                            schema: OVERLAY_LOAD_MAPPING_SCHEMA_V1.to_string(),
+                            descriptor_rom_offset,
+                            rom_start,
+                            rom_end,
+                            load_start: Some(expected_va),
+                            allocation_end,
+                            loaded_sha256: format!("{:x}", Sha256::digest(loaded)),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    if resolved.len() != requested.len() {
+        return Err(ambiguous());
+    }
+    Ok(resolved.into_values().collect())
 }
 
 #[cfg(test)]
