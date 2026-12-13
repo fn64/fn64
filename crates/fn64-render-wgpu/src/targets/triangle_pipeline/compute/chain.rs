@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use super::super::params::validate_triangle_extent;
-use super::super::readback::{map_and_read_prefix, map_and_read_prefixes, POLL_TIMEOUT};
+use super::super::readback::{map_and_read_prefix, map_and_read_prefixes, wait_for_submission};
 use super::super::{
     TrianglePipelineError, TrianglePipelineRenderer, TriangleTargetExtent, TMEM_SAMPLE_STATUS_OK,
 };
@@ -702,18 +702,14 @@ impl TrianglePipelineRenderer {
         }
         let command_buffer = encoder.finish();
         let timing_encode = compute_chain_timing_lap(&mut timing_mark);
+        let poll_timeout = self.gpu.poll_timeout();
         let submission = self.gpu.queue.submit([command_buffer]);
         let timing_submit = compute_chain_timing_lap(&mut timing_mark);
-        self.gpu
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(POLL_TIMEOUT),
-            })
-            .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))?;
+        wait_for_submission(&self.gpu.device, submission, poll_timeout)?;
         let timing_wait = compute_chain_timing_lap(&mut timing_mark);
         if let Some((_, _, readback)) = &gpu_queries {
-            let bytes = map_and_read_prefix(&self.gpu.device, readback, gpu_query_bytes)?;
+            let bytes =
+                map_and_read_prefix(&self.gpu.device, readback, gpu_query_bytes, poll_timeout)?;
             let resolved_timestamps = bytes
                 .chunks_exact(wgpu::QUERY_SIZE as usize)
                 .map(|word| u64::from_le_bytes(word.try_into().expect("eight timestamp bytes")))
@@ -764,7 +760,7 @@ impl TrianglePipelineRenderer {
             &self.compute_hot_color_buffers[0].target_readback,
             checkpoint_output_bytes,
         ));
-        let mut mapped = map_and_read_prefixes(&self.gpu.device, &readbacks)?;
+        let mut mapped = map_and_read_prefixes(&self.gpu.device, &readbacks, poll_timeout)?;
         let statuses = mapped.remove(0);
         let mut status_offset = 0usize;
         for batch in &prepared {

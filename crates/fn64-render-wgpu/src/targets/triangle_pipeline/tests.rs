@@ -2337,7 +2337,7 @@ mod host_gpu_tests {
         }
         encoder.copy_buffer_to_buffer(&buffer, 0, &readback, 0, buffer.size());
         renderer.queue().submit([encoder.finish()]);
-        let output = map_and_read(device, &readback).unwrap();
+        let output = map_and_read(device, &readback, renderer.poll_timeout()).unwrap();
         for (&(n, w), row) in cases.iter().zip(output.chunks_exact(12)) {
             let expected = crate::raw_dpc::triangle_span::texture_coordinates_s10_5(
                 [i64::from(n), 0, i64::from(w)],
@@ -3853,7 +3853,7 @@ mod host_gpu_tests {
             texture.size(),
         );
         renderer.queue().submit([encoder.finish()]);
-        let padded = map_and_read(renderer.device(), &buffer).unwrap();
+        let padded = map_and_read(renderer.device(), &buffer, renderer.poll_timeout()).unwrap();
         strip_row_padding(&padded, pitch as usize, width as usize * 4, height as usize)
     }
 

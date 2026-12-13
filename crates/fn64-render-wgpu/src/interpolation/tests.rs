@@ -1156,7 +1156,7 @@ fn required_host_gpu_interpolated_triangle_renders_smooth_midpoint_pixels() {
         pipe.device()
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
-                timeout: Some(Duration::from_secs(5)),
+                timeout: Some(pipe.poll_timeout()),
             })
             .unwrap();
         rx.recv().unwrap().unwrap();

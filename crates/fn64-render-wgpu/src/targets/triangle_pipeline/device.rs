@@ -34,9 +34,16 @@ const FRAMEBUFFER_COLOR_DUMMY_BUFFER_SIZE: u64 = 4;
 pub(super) struct GpuDevice {
     pub(super) device: wgpu::Device,
     pub(super) queue: wgpu::Queue,
+    pub(super) device_type: wgpu::DeviceType,
     #[cfg(all(test, feature = "host-gpu-tests"))]
     adapter_info: wgpu::AdapterInfo,
     errors: Arc<BoundedErrorSink>,
+}
+
+impl GpuDevice {
+    pub(super) const fn poll_timeout(&self) -> std::time::Duration {
+        crate::device::adapter_selection::poll_timeout_for_device_type(self.device_type)
+    }
 }
 
 /// Maps a draw's `(Z_CMP, Z_UPD)` enable bits
@@ -144,12 +151,13 @@ impl UninitializedTrianglePipeline {
             uncaptured.record(error.to_string());
         }));
 
-        let _adapter_info = adapter.get_info();
+        let adapter_info = adapter.get_info();
         let gpu = GpuDevice {
             device,
             queue,
+            device_type: adapter_info.device_type,
             #[cfg(all(test, feature = "host-gpu-tests"))]
-            adapter_info: _adapter_info,
+            adapter_info,
             errors,
         };
         TrianglePipelineRenderer::assemble(Some(instance), gpu)
@@ -200,6 +208,7 @@ impl TrianglePipelineRenderer {
         let gpu = GpuDevice {
             device,
             queue,
+            device_type: adapter_info.device_type,
             #[cfg(all(test, feature = "host-gpu-tests"))]
             adapter_info,
             errors,
@@ -610,6 +619,10 @@ impl TrianglePipelineRenderer {
 
     pub(crate) fn queue(&self) -> &wgpu::Queue {
         &self.gpu.queue
+    }
+
+    pub(crate) const fn poll_timeout(&self) -> std::time::Duration {
+        self.gpu.poll_timeout()
     }
 
     /// Uncaptured device errors recorded since construction, with the first message.

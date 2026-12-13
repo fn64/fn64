@@ -826,13 +826,14 @@ fn presentation_gpu_hd_texture_dump_and_override_round_trip() {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
+        let poll_timeout = pipe.poll_timeout();
         pipe.device()
             .poll(wgpu::PollType::Wait {
                 submission_index: None,
-                timeout: Some(Duration::from_secs(5)),
+                timeout: Some(poll_timeout),
             })
             .unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        rx.recv_timeout(poll_timeout).unwrap().unwrap();
         let mapped = slice.get_mapped_range().unwrap();
         let mut rgba = Vec::with_capacity(8 * 8 * 4);
         for row in 0..8usize {

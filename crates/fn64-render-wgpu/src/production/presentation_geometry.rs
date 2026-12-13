@@ -1155,7 +1155,11 @@ fn worker_renderer(
                 return Err(Refusal::UnsupportedScanout);
             }
             let composer = composer.get_or_insert_with(|| {
-                gpu_compose::GpuComposer::new(pipeline.device(), pipeline.queue())
+                gpu_compose::GpuComposer::new(
+                    pipeline.device(),
+                    pipeline.queue(),
+                    pipeline.poll_timeout(),
+                )
             });
             let prepared = composer.prepare(native.rgba8(), &tables, scale);
             let reuse = !shared.raster_reuse_disabled.load(Ordering::Acquire)

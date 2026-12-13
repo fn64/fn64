@@ -9,8 +9,32 @@ use super::{
     COLOR_FORMAT, DEPTH_FORMAT, STATUS_FORMAT,
 };
 
-pub(super) const POLL_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const CALLBACK_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(super) fn wait_for_submission_with<F>(
+    timeout: Duration,
+    poll_fn: F,
+) -> Result<(), TrianglePipelineError>
+where
+    F: FnOnce(Duration) -> Result<wgpu::PollStatus, wgpu::PollError>,
+{
+    poll_fn(timeout)
+        .map(|_| ())
+        .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))
+}
+
+pub(super) fn wait_for_submission(
+    device: &wgpu::Device,
+    submission: wgpu::SubmissionIndex,
+    timeout: Duration,
+) -> Result<(), TrianglePipelineError> {
+    wait_for_submission_with(timeout, |budget| {
+        device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(budget),
+        })
+    })
+}
 
 pub(super) enum TriangleReadbackMode {
     Full,
@@ -65,25 +89,24 @@ impl InFlightTriangleDraw<'_> {
     }
 
     fn read_attachments(self) -> Result<TriangleAttachmentReadback, TrianglePipelineError> {
-        self.renderer
-            .gpu
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(self.submission),
-                timeout: Some(POLL_TIMEOUT),
-            })
-            .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))?;
+        let poll_timeout = self.renderer.gpu.poll_timeout();
+        wait_for_submission(&self.renderer.gpu.device, self.submission, poll_timeout)?;
         self.callback_receiver
             .recv_timeout(CALLBACK_TIMEOUT)
             .map_err(|_| TrianglePipelineError::CompletionCallbackNotObserved)?;
 
-        let color_padded = map_and_read(&self.renderer.gpu.device, &self.color_readback)?;
+        let color_padded =
+            map_and_read(&self.renderer.gpu.device, &self.color_readback, poll_timeout)?;
         let depth_padded = self
             .depth_readback
             .as_ref()
-            .map(|buffer| map_and_read(&self.renderer.gpu.device, buffer))
+            .map(|buffer| map_and_read(&self.renderer.gpu.device, buffer, poll_timeout))
             .transpose()?;
-        let status_padded = map_and_read(&self.renderer.gpu.device, &self.status_readback)?;
+        let status_padded = map_and_read(
+            &self.renderer.gpu.device,
+            &self.status_readback,
+            poll_timeout,
+        )?;
 
         if let Some(poisoned) = self.renderer.poisoned() {
             return Err(poisoned);
@@ -145,14 +168,16 @@ pub(super) fn strip_row_padding(
 pub(super) fn map_and_read(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
+    poll_timeout: Duration,
 ) -> Result<Vec<u8>, TrianglePipelineError> {
-    map_and_read_prefix(device, buffer, buffer.size())
+    map_and_read_prefix(device, buffer, buffer.size(), poll_timeout)
 }
 
 pub(super) fn map_and_read_prefix(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
     bytes: u64,
+    poll_timeout: Duration,
 ) -> Result<Vec<u8>, TrianglePipelineError> {
     let (sender, receiver) = mpsc::sync_channel(1);
     let slice = buffer.slice(..bytes);
@@ -162,7 +187,7 @@ pub(super) fn map_and_read_prefix(
     device
         .poll(wgpu::PollType::Wait {
             submission_index: None,
-            timeout: Some(POLL_TIMEOUT),
+            timeout: Some(poll_timeout),
         })
         .map_err(|error| TrianglePipelineError::Readback(error.to_string()))?;
     receiver
@@ -181,6 +206,7 @@ pub(super) fn map_and_read_prefix(
 pub(super) fn map_and_read_prefixes(
     device: &wgpu::Device,
     buffers: &[(&wgpu::Buffer, u64)],
+    poll_timeout: Duration,
 ) -> Result<Vec<Vec<u8>>, TrianglePipelineError> {
     let mut receivers = Vec::with_capacity(buffers.len());
     for &(buffer, bytes) in buffers {
@@ -195,7 +221,7 @@ pub(super) fn map_and_read_prefixes(
     device
         .poll(wgpu::PollType::Wait {
             submission_index: None,
-            timeout: Some(POLL_TIMEOUT),
+            timeout: Some(poll_timeout),
         })
         .map_err(|error| TrianglePipelineError::Readback(error.to_string()))?;
     let mut outputs = Vec::with_capacity(buffers.len());
@@ -478,5 +504,71 @@ impl TrianglePipelineRenderer {
             submission,
             callback_receiver,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::adapter_selection::{
+        poll_timeout_for_device_type, HARDWARE_POLL_TIMEOUT, SOFTWARE_ADAPTER_POLL_TIMEOUT,
+    };
+
+    #[test]
+    fn slow_software_adapter_submission_exceeding_hardware_budget_succeeds_within_cpu_budget() {
+        let simulated_lavapipe_wait = HARDWARE_POLL_TIMEOUT + Duration::from_secs(5);
+        assert!(simulated_lavapipe_wait < SOFTWARE_ADAPTER_POLL_TIMEOUT);
+
+        // Under the strict hardware budget, a 15 s submission times out loudly.
+        let hardware_result =
+            wait_for_submission_with(poll_timeout_for_device_type(wgpu::DeviceType::DiscreteGpu), |budget| {
+                if budget < simulated_lavapipe_wait {
+                    Err(wgpu::PollError::Timeout)
+                } else {
+                    Ok(wgpu::PollStatus::QueueEmpty)
+                }
+            });
+        assert!(
+            matches!(hardware_result, Err(TrianglePipelineError::ExactSubmissionWait(_))),
+            "hardware adapter must fail loudly when a submission exceeds its 10 s budget: {hardware_result:?}"
+        );
+
+        // Under the software CPU adapter budget (Lavapipe/llvmpipe), the same
+        // 15 s deferred-JIT submission completes cleanly without a false timeout.
+        let mut observed_budget = None;
+        let software_result =
+            wait_for_submission_with(poll_timeout_for_device_type(wgpu::DeviceType::Cpu), |budget| {
+                observed_budget = Some(budget);
+                if budget < simulated_lavapipe_wait {
+                    Err(wgpu::PollError::Timeout)
+                } else {
+                    Ok(wgpu::PollStatus::QueueEmpty)
+                }
+            });
+        assert_eq!(observed_budget, Some(SOFTWARE_ADAPTER_POLL_TIMEOUT));
+        assert!(
+            software_result.is_ok(),
+            "software CPU adapter must accommodate >10 s deferred-JIT wait: {software_result:?}"
+        );
+    }
+
+    #[test]
+    fn genuine_hang_fails_loudly_without_silent_retry_on_every_adapter_class() {
+        for device_type in [wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::Cpu] {
+            let mut polls = 0usize;
+            let result =
+                wait_for_submission_with(poll_timeout_for_device_type(device_type), |_| {
+                    polls += 1;
+                    Err(wgpu::PollError::Timeout)
+                });
+            assert_eq!(
+                polls, 1,
+                "submission wait must never silently retry a genuine timeout on {device_type:?}"
+            );
+            assert!(
+                matches!(result, Err(TrianglePipelineError::ExactSubmissionWait(msg)) if msg.contains("timed out")),
+                "genuine hang on {device_type:?} must surface ExactSubmissionWait loudly"
+            );
+        }
     }
 }

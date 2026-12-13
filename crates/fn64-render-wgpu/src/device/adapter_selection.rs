@@ -62,7 +62,40 @@
 //! `DYLD_FALLBACK_LIBRARY_PATH` is the variable that survives. A Linux CI
 //! runner needs neither -- `libvulkan.so.1` resolves normally there.
 
+use std::time::Duration;
+
 use super::HeadlessBackend;
+
+/// Submission/readback wait budget for hardware GPUs (`DiscreteGpu`,
+/// `IntegratedGpu`, `VirtualGpu`, `Other`). A real GPU draw completes in
+/// milliseconds, so 10 s keeps genuine hangs loud and immediate.
+pub(crate) const HARDWARE_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Submission/readback wait budget for software CPU adapters (`DeviceType::Cpu`,
+/// e.g. Mesa Lavapipe / llvmpipe on GPU-less CI runners).
+///
+/// Root cause (#654): Lavapipe defers fragment-shader LLVM JIT compilation and
+/// software rasterization onto `vkQueueSubmit` worker threads. Under parallel
+/// `cargo nextest` contention on 4-vCPU hosted Linux runners (multiple Lavapipe
+/// test processes plus concurrent `rustc` invocations), the first depth-enabled
+/// graphics-pipeline draw (`depth_enabled_raw_triangle_packet_tracks_exact_coverage`,
+/// where `wants_depth == true` bypasses the CPU/compute fast paths and runs
+/// `triangle_pipeline_fragment_wgsl`) legitimately takes >10 s without hanging
+/// (observed 19.8–23 s total test time: ~10 s setup + exact 10 s timeout).
+/// Keeping a bounded 60 s software deadline prevents false timeouts under CI
+/// load while ensuring a genuine hang still fails loudly.
+pub(crate) const SOFTWARE_ADAPTER_POLL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Select the bounded `wgpu::Device::poll(Wait)` timeout for `device_type`.
+pub(crate) const fn poll_timeout_for_device_type(device_type: wgpu::DeviceType) -> Duration {
+    match device_type {
+        wgpu::DeviceType::Cpu => SOFTWARE_ADAPTER_POLL_TIMEOUT,
+        wgpu::DeviceType::DiscreteGpu
+        | wgpu::DeviceType::IntegratedGpu
+        | wgpu::DeviceType::VirtualGpu
+        | wgpu::DeviceType::Other => HARDWARE_POLL_TIMEOUT,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoAdapter {
@@ -186,5 +219,26 @@ mod tests {
             observed.as_deref() == Some("1"),
             "software_adapter_requested must agree with an exact \"1\" match on the raw variable"
         );
+    }
+
+    #[test]
+    fn software_cpu_adapter_gets_extended_poll_budget_while_hardware_stays_strict() {
+        assert_eq!(
+            poll_timeout_for_device_type(wgpu::DeviceType::Cpu),
+            SOFTWARE_ADAPTER_POLL_TIMEOUT
+        );
+        assert!(SOFTWARE_ADAPTER_POLL_TIMEOUT > HARDWARE_POLL_TIMEOUT);
+        for hardware in [
+            wgpu::DeviceType::DiscreteGpu,
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::DeviceType::VirtualGpu,
+            wgpu::DeviceType::Other,
+        ] {
+            assert_eq!(
+                poll_timeout_for_device_type(hardware),
+                HARDWARE_POLL_TIMEOUT,
+                "{hardware:?} must keep the strict hardware poll timeout"
+            );
+        }
     }
 }

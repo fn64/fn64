@@ -13,7 +13,6 @@ use fn64_render::{RenderError, ResidentPresentationImage};
 use std::sync::Arc;
 use std::time::Duration;
 
-const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Ready slot, presenter staging and one image in flight; anything beyond is
 /// allocated unpooled rather than overwritten while a holder may sample it.
 const POOLED_OUTPUTS: usize = 3;
@@ -29,6 +28,7 @@ pub struct GpuComposedImage {
     texture: wgpu::Texture,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    readback_timeout: Duration,
 }
 
 impl GpuComposedImage {
@@ -83,11 +83,11 @@ impl ResidentPresentationImage for GpuComposedImage {
         self.device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
-                timeout: Some(READBACK_TIMEOUT),
+                timeout: Some(self.readback_timeout),
             })
             .map_err(|error| failed(error.to_string()))?;
         receiver
-            .recv_timeout(READBACK_TIMEOUT)
+            .recv_timeout(self.readback_timeout)
             .map_err(|_| failed("map callback was not observed".into()))?
             .map_err(|error| failed(error.to_string()))?;
         let mapped = buffer
@@ -153,6 +153,7 @@ pub(super) struct PreparedCompose {
 pub(super) struct GpuComposer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    readback_timeout: Duration,
     native_mean: wgpu::ComputePipeline,
     direct: wgpu::ComputePipeline,
     params: wgpu::Buffer,
@@ -163,7 +164,11 @@ pub(super) struct GpuComposer {
 }
 
 impl GpuComposer {
-    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        readback_timeout: Duration,
+    ) -> Self {
         let pipeline = |label, source: &str, entry_point| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
@@ -197,6 +202,7 @@ impl GpuComposer {
         Self {
             device: device.clone(),
             queue: queue.clone(),
+            readback_timeout,
             native_mean,
             direct,
             params,
@@ -240,6 +246,7 @@ impl GpuComposer {
             }),
             device: self.device.clone(),
             queue: self.queue.clone(),
+            readback_timeout: self.readback_timeout,
         });
         if self.pool.len() < POOLED_OUTPUTS {
             self.pool.push(Arc::clone(&image));
@@ -736,14 +743,18 @@ mod tests {
         }
     }
 
-    fn device() -> (wgpu::Device, wgpu::Queue) {
+    fn device() -> (wgpu::Device, wgpu::Queue, Duration) {
         let request = crate::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative);
         let crate::TrianglePipelineDeviceOutcome::Ready(pipeline) =
             pollster::block_on(request.request()).unwrap()
         else {
             panic!("host GPU required")
         };
-        (pipeline.device().clone(), pipeline.queue().clone())
+        (
+            pipeline.device().clone(),
+            pipeline.queue().clone(),
+            pipeline.poll_timeout(),
+        )
     }
 
     fn geometry_texture(
@@ -785,8 +796,8 @@ mod tests {
     /// columns into an `Rgba8UnormSrgb` texture; the copy must be raw bytes.
     #[test]
     fn required_host_composed_image_copies_into_srgb_staging_byte_for_byte() {
-        let (device, queue) = device();
-        let mut composer = GpuComposer::new(&device, &queue);
+        let (device, queue, poll_timeout) = device();
+        let mut composer = GpuComposer::new(&device, &queue, poll_timeout);
         let scene = scenes().into_iter().find(|s| s.name == "gradient").unwrap();
         let (field, key) = field(&scene);
         let scale = 4;
@@ -834,6 +845,7 @@ mod tests {
             texture: staging,
             device: device.clone(),
             queue: queue.clone(),
+            readback_timeout: poll_timeout,
         }
         .read_rgba8()
         .unwrap();
@@ -848,8 +860,8 @@ mod tests {
 
     #[test]
     fn required_host_gpu_compose_matches_cpu_compose_byte_for_byte() {
-        let (device, queue) = device();
-        let mut composer = GpuComposer::new(&device, &queue);
+        let (device, queue, poll_timeout) = device();
+        let mut composer = GpuComposer::new(&device, &queue, poll_timeout);
         for scene in scenes() {
             let (field, key) = field(&scene);
             for scale in [2, 4] {
@@ -909,8 +921,8 @@ mod tests {
     /// clamped-border, origin-offset and VI-phase scene's bilinear axes.
     #[test]
     fn required_host_gpu_direct_compose_matches_cpu_byte_for_byte() {
-        let (device, queue) = device();
-        let mut composer = GpuComposer::new(&device, &queue);
+        let (device, queue, poll_timeout) = device();
+        let mut composer = GpuComposer::new(&device, &queue, poll_timeout);
         let mut blended = 0usize;
         for scene in scenes() {
             let (field, key) = field(&scene);
