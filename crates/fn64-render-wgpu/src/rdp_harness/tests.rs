@@ -360,6 +360,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("OutsideTarget", "requires a triangle wider or taller than the extent; the decoder's own RDRAM bound refuses first"),
         ("UnboundTile", "texture-only"),
         ("MissingResidentBytes", "the harness always publishes a clear first, so the target is always resident"),
+        ("MissingSeedBytes", "the harness always publishes a clear first, so the target is always resident and never brand-new"),
         ("Sample", "texture-only"),
         ("NoiseThresholdUnavailable", "requires a noise-enabled other-mode this harness does not stage"),
         ("OrderedDitherAuthorityUnsettled", "requires an ordered-dither other-mode this harness does not stage"),
@@ -377,7 +378,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
     // The enum's own variant count, written down from its declaration in
     // `targets/texrect.rs`. Adding a variant without classifying it above
     // fails here rather than silently going untested.
-    const DECLARED_VARIANTS: usize = 23;
+    const DECLARED_VARIANTS: usize = 24;
 
     assert_eq!(
         REACHED_BY_THIS_HARNESS.len() + UNREACHABLE_FROM_THE_RAW_TRIANGLE_SEAM.len(),

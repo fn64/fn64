@@ -210,15 +210,15 @@ pub struct RdpTriangleCommand {
     pub texrect_accesses: Option<TriangleAccessSpan>,
 }
 
-/// One `TextureRectangle`-sourced triangle's originating command's
-/// declared `RenderTarget` write-access span, in the owning plan's
-/// ordered access list.
+/// One `TextureRectangle`- or `RawTriangle`-sourced triangle's originating
+/// command's declared `RenderTarget` write-access span (and optional
+/// colour-image seed read), in the owning plan's ordered access list.
 ///
-/// Field-for-field the same pair [`RdpFillRectangleCommand`] carries
-/// (`first_access_index`/`access_count`), named as a struct here because
-/// the whole pair is optional on a triangle where it is mandatory on a
-/// fill -- `Option<TriangleAccessSpan>` makes "declared nothing"
-/// unrepresentable as "declared zero accesses starting at zero".
+/// Field-for-field the same triple [`RdpFillRectangleCommand`] carries
+/// (`first_access_index`/`access_count`/`seed_access_index`), named as a
+/// struct here because the whole span is optional on a triangle where it is
+/// mandatory on a fill -- `Option<TriangleAccessSpan>` makes "declared
+/// nothing" unrepresentable as "declared zero accesses starting at zero".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TriangleAccessSpan {
     /// Index into the owning plan's ordered access list of the
@@ -226,8 +226,12 @@ pub struct TriangleAccessSpan {
     pub first_access_index: u32,
     /// How many consecutive accesses starting at `first_access_index`
     /// belong to it. `1` for a full-image-width rectangle, the
-    /// rectangle's covered pixel-row count otherwise.
+    /// rectangle's or triangle's covered pixel-row count otherwise.
     pub access_count: u32,
+    /// Index into the owning plan's ordered access list of the originating
+    /// command's colour-image SEED read, or `None` when the target is already
+    /// resident (or already initialized earlier in the stream) and needs none.
+    pub seed_access_index: Option<u32>,
 }
 
 /// Neutral carrier for one admitted fill-cycle `FillRectangle` (RDP

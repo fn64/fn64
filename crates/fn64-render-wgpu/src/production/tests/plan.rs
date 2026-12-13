@@ -20,7 +20,7 @@ fn geometry_admits_a_complete_clear_before_the_first_draw_but_refuses_texture_fe
     ]
     .concat();
     let admits = |words: Vec<u32>| {
-        let (_, _, _, geometry) = plan_raw_dpc_inner(
+        let (_, _, _, geometry, _) = plan_raw_dpc_inner(
             &backend.coordinator,
             &backend.rdp_state,
             session.plan_request(capture(words)),
@@ -2584,6 +2584,7 @@ fn scheduled_raw_triangle_carrier_preserves_mutated_wire_coefficients_and_routin
     let span = fn64_render::TriangleAccessSpan {
         first_access_index: 17,
         access_count: 3,
+        seed_access_index: None,
     };
     let mut triangle = fixture_raw_triangle_naming_tile(0);
     triangle.raw_words[5] = MUTATED_DXHDY;
@@ -2616,6 +2617,7 @@ fn scheduled_raw_triangle_carrier_preserves_decode_failure_until_named_error_rou
     triangle.texrect_accesses = Some(fn64_render::TriangleAccessSpan {
         first_access_index: 0,
         access_count: 1,
+        seed_access_index: None,
     });
 
     let mut collector = fixture_raw_triangle_collector();
@@ -2647,6 +2649,7 @@ fn scheduled_raw_triangle_carrier_preserves_missing_opcode_until_named_error_rou
     triangle.texrect_accesses = Some(fn64_render::TriangleAccessSpan {
         first_access_index: 0,
         access_count: 1,
+        seed_access_index: None,
     });
 
     let mut collector = fixture_raw_triangle_collector();

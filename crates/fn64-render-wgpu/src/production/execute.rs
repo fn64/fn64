@@ -2378,11 +2378,12 @@ pub(super) fn stage_and_report(
             // real journal, rejecting any write-bearing packet with
             // `EffectCountMismatch` regardless of how it got routed.
             //
-            // A clipped texrect also completes with no writes, even when
-            // the packet stages no load and carries no other draw.
+            // A clipped texrect or clipped fill also completes with no writes,
+            // even when the packet stages no load and carries no other draw.
             return if collector.plan.triangles.is_empty()
                 && collector.plan.full_sync_sites.is_empty()
                 && !collector.plan.has_empty_texrect
+                && !collector.plan.has_empty_fill
             {
                 Err(WgpuRawDpcExecutionError::NoCompletedLoads)
             } else {

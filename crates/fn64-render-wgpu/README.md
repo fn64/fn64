@@ -96,9 +96,21 @@ integration and differential evidence.
 The CPU fragment terminal uses the per-pixel coverage count to resolve
 `FORCE_BL=0`, `AA_EN=1`, `IM_RD=1`, `B=FramebufferAlpha`, and `CVG_DST_SAVE`
 on combined fills, texture rectangles, and raw triangles. The diagnostic
-GPU triangle pipeline still refuses `FramebufferAlpha`. Fill row planning
-intersects the scissor with the configured positive target height, matching
-the framebuffer bounds in `fn64-render-reference/src/raster/draw.rs`.
+GPU triangle pipeline still refuses `FramebufferAlpha`. Fill row planning (`plan_fill`) intersects the scissor horizontally and
+vertically with `[0, image.width())` and the configured positive target height,
+matching the framebuffer bounds in `fn64-render-reference/src/raster/draw.rs`
+for integer-aligned non-field scissor edges (keeping post-clip `covers_target`
+for full-target `320x240` `CycleType::Fill` clears, retiring 0-pixel
+clipped-fill-only packets via `has_empty_fill` while keeping state-only packets
+refused, and making no silicon scanline stride-wrap, fractional-scissor
+rounding, or `SetScissor` field-mode filtering parity claim). Brand-new
+`ColorTargetKey`s without a resident predecessor emit at most one
+`RdramResource::ColorFramebuffer` guest-RDRAM seed read across partial
+`CycleType::Fill` fills, `OneCycle`/`TwoCycle` combined fills,
+`TextureRectangle` (with positive target height), and `RawTriangle` draws, with
+zero seed-read overhead for targets already resident in `ColorTargetRegistry`,
+written by an earlier member of the same `plan_raw_dpc_task_batch`, or first
+cleared by a full-extent `CycleType::Fill` fill.
 
 ### Depth-buffered raw triangles and durable `SetZImage`
 
@@ -211,8 +223,13 @@ execution capability.
 
 M4.2a separately adds renderer-owned 4 KiB physical TMEM storage, per-byte
 validity, per-byte last-touch generation, a durable generation, and the last
-published load epoch. One move-only packet transaction clones the durable
-candidate once, chains every accepted Load Block/Load Tile in command order,
+published load epoch. `TmemState::load_inputs` remains non-mutating on decode
+failures, consumes an armed `LoadSync` epoch when present, and otherwise mints
+a strictly newer implicit `TmemLoadEpoch` (`next_load_epoch + 1`, committed by
+`commit_load`) so initial un-armed loads and consecutive TMEM loads without an
+intervening `LoadSync` (such as `LoadBlock` followed by `LoadTlut`) stage with
+monotonic epochs. One move-only packet transaction clones the durable
+candidate once, chains every accepted Load Block/Load Tile/Load TLUT in command order,
 and consumes only M4.2.0's exact word/fragments. The state layer never
 recalculates DXT carries, odd-row XOR4 placement, or RGBA32 bank mapping.
 The production raw-DPC executor maps captured source bytes into an eight-lane

@@ -334,9 +334,9 @@ impl core::fmt::Display for FillExecutionError {
             ),
             Self::MissingSeedBytes { key, rectangle } => write!(
                 formatter,
-                "partial FillRectangle {rectangle:?} into brand-new target {key:?} has no seed \
-                 bytes; its unpainted pixels would be fabricated zeros rather than the guest's \
-                 own framebuffer content"
+                "FillRectangle {rectangle:?} into brand-new target {key:?} has no seed \
+                 bytes; untouched, blended, or alpha-rejected pixels would be fabricated zeros \
+                 rather than the guest's own framebuffer content"
             ),
         }
     }
@@ -438,7 +438,6 @@ pub(crate) fn execute_combined_fill_rectangle_owned(
         None if candidate.predecessor().is_some() => {
             return Err(FillExecutionError::MissingResidentBytes { key })
         }
-        None if clipped.covers(extent) => vec![0; full_len],
         None => {
             return Err(FillExecutionError::MissingSeedBytes {
                 key,

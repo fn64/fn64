@@ -167,9 +167,13 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         // untouched so the caller retains ownership without cloning.
         return Ok(crate::targets::PrimitiveClip::Empty);
     };
-    let mut bytes = resident_bytes
-        .take()
-        .ok_or(TexrectExecutionError::MissingResidentBytes { key })?;
+    let mut bytes = resident_bytes.take().ok_or_else(|| {
+        if candidate.predecessor().is_some() {
+            TexrectExecutionError::MissingResidentBytes { key }
+        } else {
+            TexrectExecutionError::MissingSeedBytes { key }
+        }
+    })?;
     let mut coverage_state = coverage.take();
     if let Some(cov) = coverage_state.as_mut() {
         assert_eq!(cov.len(), extent.pixels() as usize);

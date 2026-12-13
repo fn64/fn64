@@ -477,13 +477,11 @@ impl ExactRawDpcPlanWriter {
     /// pushes a texrect's accesses at the point it decodes the command,
     /// and `finish` compares the two lists position by position.
     ///
-    /// Unlike [`Self::push_fill_rectangle`], an empty slice is accepted
-    /// and pushes nothing. A texrect legitimately declares no write when
-    /// its destination is not provable at decode time (no staged
-    /// `SetColorImage`, a flip, an off-image or degenerate extent -- see
-    /// `plan_texture_rectangle`'s own contract); that is the pre-existing
-    /// behavior for every texrect, not an admitted fill's "declares no
-    /// write" decoder bug.
+    /// An empty slice is accepted and pushes nothing. A texrect
+    /// legitimately declares no write when its destination is not provable
+    /// at decode time (no staged `SetColorImage`, a flip, an off-image or
+    /// degenerate extent -- see `plan_texture_rectangle`'s own contract) or
+    /// when scissor/target clipping leaves zero surviving pixels.
     pub fn push_texture_rectangle_accesses(
         &mut self,
         accesses: &[ResourceAccess],
@@ -508,6 +506,12 @@ impl ExactRawDpcPlanWriter {
     /// "collapse to one access" path and there must never be one -- a
     /// collapsed range would claim untouched inter-row bytes as written.
     ///
+    /// An empty `accesses` slice (`fill.access_count == 0`,
+    /// `fill.seed_access_index.is_none()`) records a proven zero-pixel
+    /// `FillRectangle` (reversed, scissored away, or clipped outside target
+    /// bounds) so load-free packets carrying only a clipped fill can still
+    /// retire cleanly as zero-write hardware draws.
+    ///
     /// The caller must hand over the *decoder's own* access slice rather
     /// than re-deriving it. Two independent derivations of the same
     /// access list is exactly the divergence `finish`'s check exists to
@@ -515,24 +519,25 @@ impl ExactRawDpcPlanWriter {
     ///
     /// # Panics
     ///
-    /// Panics if `accesses` is empty (an admitted fill that declares no
-    /// write is a decoder bug, not a no-op to be admitted quietly), or
-    /// if its length disagrees with `fill.access_count`.
+    /// Panics if `accesses.len()` disagrees with `fill.access_count`, or if
+    /// an empty fill carries a `seed_access_index`.
     pub fn push_fill_rectangle(
         &mut self,
         fill: RdpFillRectangleCommand,
         accesses: &[ResourceAccess],
     ) {
-        assert!(
-            !accesses.is_empty(),
-            "an admitted FillRectangle always declares at least one RenderTarget write access"
-        );
         assert_eq!(
             accesses.len() as u32,
             fill.access_count,
             "FillRectangle command's declared access_count disagrees with the access slice \
              being pushed for it"
         );
+        if accesses.is_empty() {
+            assert!(
+                fill.seed_access_index.is_none(),
+                "a zero-access clipped FillRectangle must not declare a seed read"
+            );
+        }
         self.accesses.extend_from_slice(accesses);
         self.commands
             .push(OwnedSemanticCommand::FillRectangle(fill));

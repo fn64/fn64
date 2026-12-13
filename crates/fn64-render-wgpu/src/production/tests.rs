@@ -3089,10 +3089,10 @@ fn one_cycle_extent_of(x0: u32, y0: u32, x1: u32, y1: u32) -> (u32, u32, u32, u3
 /// copy of it.
 fn second_words_for_control() -> Vec<u32> {
     let mut words = Vec::new();
-    words.extend(set_other_mode(2, 0));
-    words.extend(set_combine(0, 0));
-    words.extend(set_tile(7, 1, 0));
-    words.extend(set_tile_size_words(7, 7 << 2, 2 << 2));
+    words.extend(composed_tmem_load_words());
+    words.extend(set_other_mode(0, 0));
+    words.extend(one_cycle_combine_words(FLAT_PRIM_COLOR, FLAT_PRIM_ALPHA));
+    words.extend(set_prim_color(0, 0, ONE_CYCLE_PRIM_WIRE));
     words.extend(texrect_words_in_target(7));
     words
 }

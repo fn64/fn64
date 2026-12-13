@@ -540,14 +540,28 @@ pub(super) fn stage_color_commands(
         assert_eq!(reserved_input, task_input);
 
         let initial_bytes = match task_input {
-            TaskColorInput::DurableRegistry => Some(
-                registry
+            TaskColorInput::DurableRegistry => {
+                if let Some(resident) = registry
                     .residents()
                     .iter()
                     .find(|resident| resident.key() == key)
-                    .map(|resident| resident.device_bytes().device_bytes().to_vec())
-                    .ok_or(crate::targets::TexrectExecutionError::MissingResidentBytes { key })?,
-            ),
+                {
+                    Some(resident.device_bytes().device_bytes().to_vec())
+                } else if candidate.predecessor().is_none() {
+                    Some(
+                        resolve_captured_target_seed_bytes(
+                            &collector.plan,
+                            &collector.reads,
+                            &schedule,
+                        )?
+                        .ok_or(crate::targets::TexrectExecutionError::MissingSeedBytes { key })?,
+                    )
+                } else {
+                    return Err(
+                        crate::targets::TexrectExecutionError::MissingResidentBytes { key }.into(),
+                    );
+                }
+            }
             TaskColorInput::PriorTaskCheckpoint => None,
         };
         collector.deferred_compute = Some(DeferredComputeColor {
@@ -588,7 +602,21 @@ pub(super) fn stage_color_commands(
                         .color_targets
                         .as_mut()
                         .expect("color_target_key populates the registry");
-                    let (candidate, seed) = batch.begin_member(registry, key)?;
+                    let needs_guest_seed = batch.tail.as_ref().is_none_or(|tail| tail.key() != key)
+                        && !registry
+                            .residents()
+                            .iter()
+                            .any(|resident| resident.key() == key);
+                    let guest_seed = if needs_guest_seed {
+                        resolve_captured_target_seed_bytes(
+                            &collector.plan,
+                            &collector.reads,
+                            &schedule,
+                        )?
+                    } else {
+                        None
+                    };
+                    let (candidate, seed) = batch.begin_member(registry, key, guest_seed)?;
                     ordered_seed = seed;
                     (candidate, None)
                 }
@@ -704,6 +732,18 @@ pub(super) fn stage_color_commands(
                             })
                     }
                 });
+                let seed = match seed {
+                    Some(found) => Some(found),
+                    None if candidate.predecessor().is_none() => {
+                        resolve_captured_target_seed_bytes(
+                            &collector.plan,
+                            &collector.reads,
+                            &schedule,
+                        )?
+                        .map(|bytes| (bytes, ColorCoverageState::unknown(candidate.key().extent())))
+                    }
+                    None => None,
+                };
                 match seed {
                     Some((bytes, mut coverage)) => {
                         coverage.reconcile_unknown_from_hidden(
@@ -711,12 +751,12 @@ pub(super) fn stage_color_commands(
                             key,
                             &bytes,
                         );
-                        (Some(bytes), Some(coverage))
+                        Ok::<_, WgpuRawDpcExecutionError>((Some(bytes), Some(coverage)))
                     }
-                    None => (
+                    None => Ok((
                         None,
                         Some(ColorCoverageState::unknown(candidate.key().extent())),
-                    ),
+                    )),
                 }
             } else {
                 let bytes = ordered_seed.map(|(bytes, _)| bytes).or_else(|| {
@@ -740,15 +780,26 @@ pub(super) fn stage_color_commands(
                             .map(|resident| resident.device_bytes().device_bytes().to_vec())
                     }
                 });
-                (bytes, None)
+                let bytes = match bytes {
+                    Some(found) => Some(found),
+                    None if candidate.predecessor().is_none() => {
+                        resolve_captured_target_seed_bytes(
+                            &collector.plan,
+                            &collector.reads,
+                            &schedule,
+                        )?
+                    }
+                    None => None,
+                };
+                Ok((bytes, None))
             }
         },
-    );
+    )?;
 
     if let Some((plan, target_pixels, admission_elapsed)) = replacement {
         let initial = accumulated
             .take()
-            .ok_or(crate::targets::TexrectExecutionError::MissingResidentBytes { key })?;
+            .ok_or_else(|| missing_target_bytes_error(&candidate))?;
         let pipeline = collector
             .compute_replacement_pipeline
             .as_deref_mut()
@@ -910,23 +961,14 @@ pub(super) fn stage_color_commands(
                         let mut cloned_cov;
                         let (input, cov_input) = if own_command_input {
                             if accumulated.is_none() {
-                                return Err(
-                                    crate::targets::TexrectExecutionError::MissingResidentBytes {
-                                        key,
-                                    }
-                                    .into(),
-                                );
+                                return Err(missing_target_bytes_error(&candidate).into());
                             }
                             (&mut accumulated, &mut ordered_coverage)
                         } else {
                             cloned = Some(
                                 accumulated
                                     .as_ref()
-                                    .ok_or(
-                                        crate::targets::TexrectExecutionError::MissingResidentBytes {
-                                            key,
-                                        },
-                                    )?
+                                    .ok_or_else(|| missing_target_bytes_error(&candidate))?
                                     .clone(),
                             );
                             cloned_cov = ordered_coverage.clone();
@@ -966,8 +1008,11 @@ pub(super) fn stage_color_commands(
                     }
                     ColorCommandKind::RawTriangle(index) => {
                         let index = CommandIndex::new(index);
-                        let resident =
-                            color_command_input(&mut accumulated, own_command_input, key)?;
+                        let resident = color_command_input_for_candidate(
+                            &mut accumulated,
+                            own_command_input,
+                            &candidate,
+                        )?;
                         let command_coverage = if own_command_input {
                             ordered_coverage.take()
                         } else {
@@ -1403,21 +1448,32 @@ pub(super) fn own_color_command_input_enabled() -> bool {
     )
 }
 
-pub(super) fn color_command_input<'a>(
+fn missing_target_bytes_error(
+    candidate: &CandidateColorTarget,
+) -> crate::targets::TexrectExecutionError {
+    let key = candidate.key();
+    if candidate.predecessor().is_some() {
+        crate::targets::TexrectExecutionError::MissingResidentBytes { key }
+    } else {
+        crate::targets::TexrectExecutionError::MissingSeedBytes { key }
+    }
+}
+
+pub(super) fn color_command_input_for_candidate<'a>(
     accumulated: &'a mut Option<Vec<u8>>,
     owned: bool,
-    key: crate::targets::ColorTargetKey,
+    candidate: &CandidateColorTarget,
 ) -> Result<Cow<'a, [u8]>, crate::targets::TexrectExecutionError> {
     if owned {
         accumulated
             .take()
             .map(Cow::Owned)
-            .ok_or(crate::targets::TexrectExecutionError::MissingResidentBytes { key })
+            .ok_or_else(|| missing_target_bytes_error(candidate))
     } else {
         accumulated
             .as_deref()
             .map(Cow::Borrowed)
-            .ok_or(crate::targets::TexrectExecutionError::MissingResidentBytes { key })
+            .ok_or_else(|| missing_target_bytes_error(candidate))
     }
 }
 
@@ -1503,6 +1559,44 @@ fn command_color_image(plan: &PlanCollector, kind: ColorCommandKind) -> Option<C
         ColorCommandKind::Texrect(index) => plan.texrect_commands[index].5,
         ColorCommandKind::RawTriangle(index) => plan.raw_triangle_commands[index].color_image,
     }
+}
+
+fn command_seed_access_index(plan: &PlanCollector, kind: ColorCommandKind) -> Option<u32> {
+    match kind {
+        ColorCommandKind::Fill(index) => plan.fills[index].1.seed_access_index,
+        ColorCommandKind::Texrect(index) => {
+            plan.texrect_commands[index].0.and_then(|span| span.seed_access_index)
+        }
+        ColorCommandKind::RawTriangle(index) => {
+            plan.raw_triangle_commands[CommandIndex::new(index)]
+                .span
+                .seed_access_index
+        }
+    }
+}
+
+pub(super) fn resolve_captured_target_seed_bytes(
+    plan: &PlanCollector,
+    reads: &CapturedGuestReadAuthority,
+    schedule: &[(u32, ColorCommandKind)],
+) -> Result<Option<Vec<u8>>, WgpuRawDpcExecutionError> {
+    let Some(access_index) = schedule
+        .iter()
+        .find_map(|&(_, kind)| command_seed_access_index(plan, kind))
+    else {
+        return Ok(None);
+    };
+    let access_position = usize::try_from(access_index)
+        .map_err(|_| WgpuRawDpcExecutionError::MissingFillSeedBytes { access_index })?;
+    let expected = plan
+        .accesses
+        .get(access_position)
+        .copied()
+        .ok_or(WgpuRawDpcExecutionError::MissingFillSeedBytes { access_index })?;
+    let captured = reads
+        .bytes(access_index, expected)
+        .ok_or(WgpuRawDpcExecutionError::MissingFillSeedBytes { access_index })?;
+    Ok(Some(logical_bytes_from_captured_rdram(captured)))
 }
 
 struct PacketDepthEntry {
@@ -1741,6 +1835,14 @@ fn stage_prior_target_run(
                     )
                 })
         });
+    let seed = match seed {
+        Some(found) => Some(found),
+        None if candidate.predecessor().is_none() => {
+            resolve_captured_target_seed_bytes(&collector.plan, &collector.reads, schedule)?
+                .map(|bytes| (bytes, ColorCoverageState::unknown(key.extent())))
+        }
+        None => None,
+    };
     let (mut accumulated, mut ordered_coverage) = match seed {
         Some((bytes, mut coverage)) => {
             coverage.reconcile_unknown_from_hidden(registry.hidden_coverage_ref(), key, &bytes);
@@ -1763,9 +1865,7 @@ fn stage_prior_target_run(
             )?,
             ColorCommandKind::Texrect(index) => {
                 if accumulated.is_none() {
-                    return Err(
-                        crate::targets::TexrectExecutionError::MissingResidentBytes { key }.into(),
-                    );
+                    return Err(missing_target_bytes_error(&candidate).into());
                 }
                 let command_index = collector.plan.texrect_commands[index].3;
                 match tmem {
@@ -1807,7 +1907,8 @@ fn stage_prior_target_run(
             }
             ColorCommandKind::RawTriangle(index) => {
                 let index = CommandIndex::new(index);
-                let resident = color_command_input(&mut accumulated, true, key)?;
+                let resident =
+                    color_command_input_for_candidate(&mut accumulated, true, &candidate)?;
                 let command_coverage = ordered_coverage.take();
                 let scheduled = &collector.plan.raw_triangle_commands[index];
                 let command_index = scheduled.command_index;
@@ -1950,39 +2051,18 @@ pub(super) fn color_target_key_for_image(
     Ok(key)
 }
 
-/// Converts one captured guest-RDRAM range from the storage byte order the
-/// capture delivers into the flat logical order [`crate::DeviceColorBytes`]
-/// is expressed in.
+/// Materializes one captured guest-RDRAM target seed into the flat N64-logical
+/// byte order [`crate::DeviceColorBytes`] and [`RdramHiddenCoverage`] expect.
 ///
-/// **Not cosmetic, and not a guess.** `fn64-runtime`'s RDRAM stores guest
-/// bytes in native words under a per-width XOR byte-lane mapping --
-/// `write_u8` indexes `range(addr, 1, 3)`, i.e. `offset ^ 3` on a
-/// little-endian host (`fn64-runtime/src/rdram.rs:623-627`), which is
-/// exactly why `copy_committed_guest_writes` copies OUT through
-/// `write_logical_bytes` rather than a raw `copy_from_slice`. The ABI's
-/// guest-read capture slices the live allocation directly
-/// (`fn64-abi/src/task_dispatch/rsp_commit.rs`), so what arrives here is
-/// storage order, and reading it as logical bytes byte-swaps every pixel.
-///
-/// The conformance runner records the same trap from the other direction:
-/// a raw slice copy there "reported every pixel as byte-swapped against the
-/// reference backend -- a runner defect that would have been read as a
-/// renderer defect".
-///
-/// This is the inverse of that copy: `logical[i] = storage[i ^ 3]`, applied
-/// within each aligned 4-byte word so a range that is not word-aligned or
-/// not a whole number of words still maps every byte it does carry.
+/// [`CapturedGuestRead`]'s contract (`fn64-render-ir/src/guest_read.rs`) is
+/// already N64-logical byte order: both ABI producers
+/// (`session_dispatch.rs` and `guest_read_arena.rs`) and
+/// [`crate::conformance::ConformanceSession`] unswizzle ABI native-word
+/// storage (`offset ^ 3`) via `RdramView::copy_logical_bytes` at capture time
+/// (commit `4262c610`). Re-applying an `offset ^ 3` swap here would invert
+/// already-logical bytes back into raw storage order, swapping adjacent
+/// RGBA16 columns and byte-reversing every seeded halfword (a defect hidden
+/// when framebuffers are seeded with palindromic `0xffff`).
 pub(super) fn logical_bytes_from_captured_rdram(captured: &[u8]) -> Vec<u8> {
-    captured
-        .iter()
-        .enumerate()
-        .map(|(index, _)| {
-            // The lane swap is defined within each aligned word; `^ 3` on
-            // the index inside the word, not on the whole-buffer index,
-            // so the tail of a partial word is still addressed correctly.
-            let word = index & !3;
-            let lane = (index & 3) ^ 3;
-            captured[word + lane]
-        })
-        .collect()
+    captured.to_vec()
 }

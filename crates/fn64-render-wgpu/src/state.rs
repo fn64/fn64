@@ -897,6 +897,11 @@ pub struct RdpState {
     /// defect predates the texture rung -- it was simply unreachable while
     /// the decoder refused every triangle the ROM emits.
     color_target_height: Option<u32>,
+    /// Host-side planning context: `ColorTargetKey`s already resident in the
+    /// backend's `ColorTargetRegistry` (or written by an earlier member of the
+    /// same `plan_raw_dpc_task_batch`), so brand-new target guest-RDRAM seed
+    /// reads are emitted only once for genuinely non-resident targets.
+    known_resident_targets: Vec<crate::targets::ColorTargetKey>,
 }
 
 impl RdpState {
@@ -910,6 +915,29 @@ impl RdpState {
 
     pub(crate) const fn color_target_height(&self) -> Option<u32> {
         self.color_target_height
+    }
+
+    pub(crate) fn set_known_resident_targets(
+        &mut self,
+        targets: Vec<crate::targets::ColorTargetKey>,
+    ) {
+        self.known_resident_targets = targets;
+    }
+
+    pub(crate) fn record_resident_targets(&mut self, targets: &[crate::targets::ColorTargetKey]) {
+        for &target in targets {
+            if !self.known_resident_targets.contains(&target) {
+                self.known_resident_targets.push(target);
+            }
+        }
+    }
+
+    pub(crate) fn clear_known_resident_targets(&mut self) {
+        self.known_resident_targets.clear();
+    }
+
+    pub(crate) fn is_known_resident_target(&self, key: &crate::targets::ColorTargetKey) -> bool {
+        self.known_resident_targets.contains(key)
     }
 
     pub const fn other_mode(&self) -> Option<OtherMode> {
@@ -1003,6 +1031,7 @@ impl RdpState {
             // `plan_raw_triangle`'s row walk, and a fork that dropped it
             // would declare rows past the target's end.
             color_target_height: self.color_target_height,
+            known_resident_targets: self.known_resident_targets.clone(),
         }
     }
 

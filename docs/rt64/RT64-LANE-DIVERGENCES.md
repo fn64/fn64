@@ -362,6 +362,119 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   `required_host_a_non_canonical_tlut_entry_is_refused_not_guessed`.
   Nothing was changed for D26.
 
+### D27 — brand-new `ColorTargetKey` guest-RDRAM seeding omitted initial `TextureRectangle` and `RawTriangle` draws
+
+- **wgpu** `crates/fn64-render-wgpu/src/raw_dpc/mod.rs`,
+  `crates/fn64-render-wgpu/src/raw_dpc/production_adapter.rs`,
+  `crates/fn64-render-wgpu/src/production/color.rs`,
+  `crates/fn64-render-wgpu/src/production/plan.rs`,
+  `crates/fn64-render-wgpu/src/production/state.rs`, and
+  `crates/fn64-render-wgpu/src/targets/texrect/execute.rs`.
+- **reference** `crates/fn64-render-reference/src/backend/imp.rs` and
+  `crates/fn64-render-reference/src/backend/framebuffer_io.rs` load the active
+  `SetColorImage` from guest RDRAM before executing raw-RDP draws, so untouched
+  pixels preserve guest RDRAM bytes when a packet draws into a target that no
+  prior `FillRectangle` cleared.
+- **Disagreement.** Only partial `FillRectangle` emitted a deferred
+  `RdramResource::ColorFramebuffer` / `AccessPurpose::TmemLoadSource`
+  guest-RDRAM seed read (`docs/rt64/RT64-FILL-PARTIAL-SEED.md`); an initial
+  `TextureRectangle` or non-`ordered_cpu_eligible` `RawTriangle` (such as a
+  depth-enabled draw after clearing only `ZBUF`, or a multi-target packet) on a
+  brand-new `ColorTargetKey` emitted no seed read and refused at execution with
+  `TexrectExecutionError::MissingResidentBytes` when
+  `candidate.predecessor().is_none()`. In addition,
+  `logical_bytes_from_captured_rdram` retained an `offset ^ 3` word-lane swap
+  after commit `4262c610` switched `fn64-abi` and `ConformanceSession`
+  `CapturedGuestRead` delivery to N64-logical byte order, double-swizzling
+  non-palindromic seeded framebuffers (masked by `0xffff` palindromes).
+- **Which lane was right: REFERENCE.**
+- **Status: FIXED.** Planning seeds `known_resident_targets` from
+  `WgpuBackend`'s live `ColorTargetRegistry` residents and advances written
+  targets across `plan_raw_dpc_task_batch` members; `derive_raw_dpc` tracks
+  `seeded_targets` across the stream and emits at most one `ColorFramebuffer`
+  seed read per brand-new target (zero overhead for already-resident targets or
+  targets covered first by a full-extent `CycleType::Fill` `FillRectangle`;
+  full-extent `OneCycle`/`TwoCycle` combined fills still seed so alpha-rejected
+  and blended pixels preserve guest RDRAM bytes).
+  `TriangleAccessSpan::seed_access_index` threads the seed into
+  `stage_color_commands`, `stage_prior_target_run`, and
+  `OrderedCpuColorBatch::begin_member` with `RdramHiddenCoverage`
+  reconciliation; `logical_bytes_from_captured_rdram` preserves
+  `CapturedGuestRead`'s N64-logical byte order; `validate_geometry_after_clear`
+  exempts `RdramResource::ColorFramebuffer` target-seed reads; and
+  `TexrectExecutionError` splits `MissingSeedBytes` (`predecessor.is_none()`)
+  from `MissingResidentBytes` (`predecessor.is_some()`).
+
+### D28 — `plan_fill` rejected `x1 >= image.width()` pre-scissor and load-free clipped-away `FillRectangle` packets failed with `NoCompletedLoads`
+
+- **wgpu** `crates/fn64-render-wgpu/src/raw_dpc/mod.rs` (`plan_fill`),
+  `crates/fn64-render-wgpu/src/raw_dpc/production_adapter.rs`,
+  `crates/fn64-render-wgpu/src/production/plan.rs`,
+  `crates/fn64-render-wgpu/src/production/execute.rs`, and
+  `crates/fn64-render/src/render_ir/production/execute.rs`.
+- **reference** `crates/fn64-render-reference/src/raster/draw.rs` intersects
+  `FillRectangle` horizontally and vertically with the active scissor and
+  `[0, image.width()) x [0, target_height)`, retiring 0-pixel clipped fills as
+  valid hardware no-ops.
+- **Disagreement.** `plan_fill` rejected `x1 >= image.width()`
+  (`FillRectangle exceeds the staged color-image width`) before
+  `clip_rectangle_to_scissor`, refusing both `gDPFillRectangle(0, 0, 320, 240)`
+  on a `320x240` target and overhanging fills clipped back in-bounds by
+  `SetScissor`; furthermore, a load-free XBUS/raw-DPC packet whose only draw
+  was a clipped-away 0-pixel `FillRectangle` failed at execution with
+  `WgpuRawDpcExecutionError::NoCompletedLoads`.
+- **Which lane was right: REFERENCE** for integer-aligned non-field
+  scissor-clipped and `[0, image.width())`-bounded fills (subject to the
+  silicon stride-wrap, fractional-scissor, and field-scissor nonclaims below).
+- **Status: FIXED (with explicit silicon stride-wrap, fractional-scissor, and
+  field-scissor nonclaims).** `plan_fill`
+  removes the pre-scissor `x1 >= image.width()` refusal and clips X to
+  `[0, image.width())` immediately after `clip_rectangle_to_scissor`, keeping
+  `covers_target` computed on the post-clip rectangle so `320x240`
+  `CycleType::Fill` clears count
+  as full covers (`covers_target == true`, zero seed reads). Clipped-away
+  0-pixel fills emit a zero-count `RdpFillRectangleCommand` recording
+  `has_empty_fill` (mirroring `has_empty_texrect`), allowing clipped-fill-only
+  packets to retire cleanly with 0 writes while state-only packets remain
+  rejected with `NoCompletedLoads`. **Explicit nonclaims:**
+  1. Clamping unscissored `x1 >= image.width()` to `image.width() - 1` matches
+     `fn64-render-reference` and RT64's rectangle target-bound intersection; it
+     does **not** claim physical RDP silicon scanline stride-wrap behavior when
+     both `FillRectangle` and `SetScissor` exceed `SetColorImage.width` (a
+     hardware-vector frontier under `docs/RDP-SILICON-VECTORS.md`).
+  2. Parity is bounded to integer-aligned non-field scissor edges
+     (`SetScissor` field mode disabled); fractional-scissor right/bottom
+     rounding retains the pre-existing divergence between
+     `targets/texrect/geometry.rs` (`ceil(q/4)`) and
+     `fn64-render-reference/src/raster/draw.rs` (`ceil(q/4 - 0.5)`).
+  3. Field-mode scissors (`SetScissor` odd/even field filtering enabled) retain
+     the pre-existing divergence: `targets/fill.rs` paints every clipped row
+     and declares full coverage for full-extent `CycleType::Fill` draws,
+     whereas `fn64-render-reference/src/raster/draw.rs` skips rows that do not
+     match the active field parity.
+
+### D29 — `TmemState` refused un-armed and consecutive TMEM loads without an intervening `LoadSync`
+
+- **wgpu** `crates/fn64-render-wgpu/src/tmem/state.rs`
+  (`TmemState::load_inputs` and `commit_load`).
+- **reference** `crates/fn64-render-reference/src/gbi/stream.rs` and
+  `crates/fn64-render-reference/src/gbi/tmem.rs` execute `LoadBlock`,
+  `LoadTile`, and `LoadTlut` in command order even when a guest display list
+  omits an initial `LoadSync` or chains consecutive loads (`LoadBlock` followed
+  by `LoadTlut`) without an intervening `LoadSync`.
+- **Disagreement.** `TmemState::load_inputs` required `self.armed_load_sync` to
+  be `Some(epoch)` (`TMEM load requires a preceding unconsumed LoadSync`),
+  aborting decode whenever a TMEM load lacked its own preceding `LoadSync`.
+- **Which lane was right: REFERENCE.** On hardware `gDPLoadSync` is a pipeline
+  synchronization barrier against in-flight texel reads, not a per-transfer
+  decode token required between back-to-back TMEM loads.
+- **Status: FIXED.** `TmemState::load_inputs(&self, ...)` stays non-mutating
+  (so failed load decodes leave `TmemState` unchanged), consumes
+  `armed_load_sync` when present, and otherwise derives a strictly newer
+  implicit `TmemLoadEpoch` (`next_load_epoch + 1`); `commit_load` advances
+  `self.next_load_epoch = self.next_load_epoch.max(load.epoch().get())` and
+  clears `armed_load_sync`.
+
 ---
 
 **Method note for the next lane.** Three descriptions of one guard disagreed,
