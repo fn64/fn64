@@ -415,7 +415,7 @@ pub(super) fn stage_color_commands(
                         (*command_index, ColorCommandKind::Fill(index))
                     })
                     .chain(plan.texrect_commands.iter().enumerate().map(
-                        |(index, (_, _, _, command_index, _, _))| {
+                        |(index, (_, _, _, command_index, _, _, _))| {
                             (*command_index, ColorCommandKind::Texrect(index))
                         },
                     ))

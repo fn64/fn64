@@ -1027,6 +1027,8 @@ enum BoundColorOperand {
     Const([f32; 3]),
     Texel0Rgb,
     Texel0Alpha,
+    Texel1Rgb,
+    Texel1Alpha,
     ShadeRgb,
     ShadeAlpha,
     CombinedRgb,
@@ -1040,7 +1042,18 @@ impl BoundColorOperand {
         second_cycle_swap: bool,
         allow_combined: bool,
         shade_is_constant: bool,
+        texel1_is_constant: bool,
     ) -> Self {
+        let texel1_rgb = if texel1_is_constant {
+            Self::Const([base.tex_val1[0], base.tex_val1[1], base.tex_val1[2]])
+        } else {
+            Self::Texel1Rgb
+        };
+        let texel1_alpha = if texel1_is_constant {
+            Self::Const([base.tex_val1[3]; 3])
+        } else {
+            Self::Texel1Alpha
+        };
         match selector {
             ColorInput::Combined => {
                 if allow_combined {
@@ -1058,7 +1071,7 @@ impl BoundColorOperand {
             }
             ColorInput::Texel0 => {
                 if second_cycle_swap {
-                    Self::Const([base.tex_val1[0], base.tex_val1[1], base.tex_val1[2]])
+                    texel1_rgb
                 } else {
                     Self::Texel0Rgb
                 }
@@ -1067,12 +1080,12 @@ impl BoundColorOperand {
                 if second_cycle_swap {
                     Self::Texel0Rgb
                 } else {
-                    Self::Const([base.tex_val1[0], base.tex_val1[1], base.tex_val1[2]])
+                    texel1_rgb
                 }
             }
             ColorInput::Texel0Alpha => {
                 if second_cycle_swap {
-                    Self::Const([base.tex_val1[3]; 3])
+                    texel1_alpha
                 } else {
                     Self::Texel0Alpha
                 }
@@ -1081,7 +1094,7 @@ impl BoundColorOperand {
                 if second_cycle_swap {
                     Self::Texel0Alpha
                 } else {
-                    Self::Const([base.tex_val1[3]; 3])
+                    texel1_alpha
                 }
             }
             ColorInput::Primitive => {
@@ -1164,15 +1177,28 @@ impl BoundColorOperand {
     }
 
     #[inline(always)]
-    fn eval(self, texel: [u8; 4], shade: [f32; 4], combined_rgb: [f32; 3], combined_a: f32) -> [f32; 3] {
+    fn eval(
+        self,
+        texel0: [u8; 4],
+        texel1: [u8; 4],
+        shade: [f32; 4],
+        combined_rgb: [f32; 3],
+        combined_a: f32,
+    ) -> [f32; 3] {
         match self {
             Self::Const(v) => v,
             Self::Texel0Rgb => [
-                COMBINER_U8_NORM_F32[texel[0] as usize],
-                COMBINER_U8_NORM_F32[texel[1] as usize],
-                COMBINER_U8_NORM_F32[texel[2] as usize],
+                COMBINER_U8_NORM_F32[texel0[0] as usize],
+                COMBINER_U8_NORM_F32[texel0[1] as usize],
+                COMBINER_U8_NORM_F32[texel0[2] as usize],
             ],
-            Self::Texel0Alpha => [COMBINER_U8_NORM_F32[texel[3] as usize]; 3],
+            Self::Texel0Alpha => [COMBINER_U8_NORM_F32[texel0[3] as usize]; 3],
+            Self::Texel1Rgb => [
+                COMBINER_U8_NORM_F32[texel1[0] as usize],
+                COMBINER_U8_NORM_F32[texel1[1] as usize],
+                COMBINER_U8_NORM_F32[texel1[2] as usize],
+            ],
+            Self::Texel1Alpha => [COMBINER_U8_NORM_F32[texel1[3] as usize]; 3],
             Self::ShadeRgb => [shade[0], shade[1], shade[2]],
             Self::ShadeAlpha => [shade[3]; 3],
             Self::CombinedRgb => combined_rgb,
@@ -1185,6 +1211,7 @@ impl BoundColorOperand {
 enum BoundAlphaOperand {
     Const(f32),
     Texel0Alpha,
+    Texel1Alpha,
     ShadeAlpha,
     CombinedAlpha,
 }
@@ -1196,7 +1223,13 @@ impl BoundAlphaOperand {
         second_cycle_swap: bool,
         allow_combined: bool,
         shade_is_constant: bool,
+        texel1_is_constant: bool,
     ) -> Self {
+        let texel1_alpha = if texel1_is_constant {
+            Self::Const(base.tex_val1[3])
+        } else {
+            Self::Texel1Alpha
+        };
         match selector {
             AlphaInput::Combined => {
                 if allow_combined {
@@ -1207,7 +1240,7 @@ impl BoundAlphaOperand {
             }
             AlphaInput::Texel0 => {
                 if second_cycle_swap {
-                    Self::Const(base.tex_val1[3])
+                    texel1_alpha
                 } else {
                     Self::Texel0Alpha
                 }
@@ -1216,7 +1249,7 @@ impl BoundAlphaOperand {
                 if second_cycle_swap {
                     Self::Texel0Alpha
                 } else {
-                    Self::Const(base.tex_val1[3])
+                    texel1_alpha
                 }
             }
             AlphaInput::Primitive => Self::Const(base.prim_color[3]),
@@ -1258,10 +1291,11 @@ impl BoundAlphaOperand {
     }
 
     #[inline(always)]
-    fn eval(self, texel: [u8; 4], shade: [f32; 4], combined_a: f32) -> f32 {
+    fn eval(self, texel0: [u8; 4], texel1: [u8; 4], shade: [f32; 4], combined_a: f32) -> f32 {
         match self {
             Self::Const(v) => v,
-            Self::Texel0Alpha => COMBINER_U8_NORM_F32[texel[3] as usize],
+            Self::Texel0Alpha => COMBINER_U8_NORM_F32[texel0[3] as usize],
+            Self::Texel1Alpha => COMBINER_U8_NORM_F32[texel1[3] as usize],
             Self::ShadeAlpha => shade[3],
             Self::CombinedAlpha => combined_a,
         }
@@ -1343,31 +1377,31 @@ impl BoundOneCycleRgbOp {
     }
 
     #[inline(always)]
-    fn eval_u8(self, texel: [u8; 4], shade: [f32; 4]) -> [u8; 3] {
+    fn eval_u8(self, texel0: [u8; 4], texel1: [u8; 4], shade: [f32; 4]) -> [u8; 3] {
         match self {
             Self::Const(rgb) => rgb,
-            Self::Texel0Passthrough => [texel[0], texel[1], texel[2]],
+            Self::Texel0Passthrough => [texel0[0], texel0[1], texel0[2]],
             Self::Texel0MulConst(k) => [
-                ((COMBINER_U8_NORM_F32[texel[0] as usize] * k[0]) * 255.0).round() as u8,
-                ((COMBINER_U8_NORM_F32[texel[1] as usize] * k[1]) * 255.0).round() as u8,
-                ((COMBINER_U8_NORM_F32[texel[2] as usize] * k[2]) * 255.0).round() as u8,
+                ((COMBINER_U8_NORM_F32[texel0[0] as usize] * k[0]) * 255.0).round() as u8,
+                ((COMBINER_U8_NORM_F32[texel0[1] as usize] * k[1]) * 255.0).round() as u8,
+                ((COMBINER_U8_NORM_F32[texel0[2] as usize] * k[2]) * 255.0).round() as u8,
             ],
             Self::Texel0MulShadeRgb => [
-                (wrap_clamp(COMBINER_U8_NORM_F32[texel[0] as usize] * shade[0]) * 255.0).round()
+                (wrap_clamp(COMBINER_U8_NORM_F32[texel0[0] as usize] * shade[0]) * 255.0).round()
                     as u8,
-                (wrap_clamp(COMBINER_U8_NORM_F32[texel[1] as usize] * shade[1]) * 255.0).round()
+                (wrap_clamp(COMBINER_U8_NORM_F32[texel0[1] as usize] * shade[1]) * 255.0).round()
                     as u8,
-                (wrap_clamp(COMBINER_U8_NORM_F32[texel[2] as usize] * shade[2]) * 255.0).round()
+                (wrap_clamp(COMBINER_U8_NORM_F32[texel0[2] as usize] * shade[2]) * 255.0).round()
                     as u8,
             ],
             Self::Texel0MulShadeAlpha => {
                 let sa = shade[3];
                 [
-                    (wrap_clamp(COMBINER_U8_NORM_F32[texel[0] as usize] * sa) * 255.0).round()
+                    (wrap_clamp(COMBINER_U8_NORM_F32[texel0[0] as usize] * sa) * 255.0).round()
                         as u8,
-                    (wrap_clamp(COMBINER_U8_NORM_F32[texel[1] as usize] * sa) * 255.0).round()
+                    (wrap_clamp(COMBINER_U8_NORM_F32[texel0[1] as usize] * sa) * 255.0).round()
                         as u8,
-                    (wrap_clamp(COMBINER_U8_NORM_F32[texel[2] as usize] * sa) * 255.0).round()
+                    (wrap_clamp(COMBINER_U8_NORM_F32[texel0[2] as usize] * sa) * 255.0).round()
                         as u8,
                 ]
             }
@@ -1377,10 +1411,10 @@ impl BoundOneCycleRgbOp {
                 (wrap_clamp(shade[2]) * 255.0).round() as u8,
             ],
             Self::General([ca, cb, cc, cd]) => {
-                let a = ca.eval(texel, shade, [0.0; 3], 0.0);
-                let b = cb.eval(texel, shade, [0.0; 3], 0.0);
-                let c = cc.eval(texel, shade, [0.0; 3], 0.0);
-                let d = cd.eval(texel, shade, [0.0; 3], 0.0);
+                let a = ca.eval(texel0, texel1, shade, [0.0; 3], 0.0);
+                let b = cb.eval(texel0, texel1, shade, [0.0; 3], 0.0);
+                let c = cc.eval(texel0, texel1, shade, [0.0; 3], 0.0);
+                let d = cd.eval(texel0, texel1, shade, [0.0; 3], 0.0);
                 [
                     (wrap_clamp((a[0] - b[0]) * c[0] + d[0]) * 255.0).round() as u8,
                     (wrap_clamp((a[1] - b[1]) * c[1] + d[1]) * 255.0).round() as u8,
@@ -1446,19 +1480,19 @@ impl BoundOneCycleAlphaOp {
     }
 
     #[inline(always)]
-    fn eval_u8(self, texel: [u8; 4], shade: [f32; 4]) -> u8 {
+    fn eval_u8(self, texel0: [u8; 4], texel1: [u8; 4], shade: [f32; 4]) -> u8 {
         match self {
             Self::Const(a) => a,
-            Self::Texel0Passthrough => texel[3],
+            Self::Texel0Passthrough => texel0[3],
             Self::Texel0MulConst(k) => {
-                ((COMBINER_U8_NORM_F32[texel[3] as usize] * k) * 255.0).round() as u8
+                ((COMBINER_U8_NORM_F32[texel0[3] as usize] * k) * 255.0).round() as u8
             }
             Self::ShadePassthrough => (wrap_clamp(shade[3]) * 255.0).round() as u8,
             Self::General([aa, ab, ac, ad]) => {
-                let a = aa.eval(texel, shade, 0.0);
-                let b = ab.eval(texel, shade, 0.0);
-                let c = ac.eval(texel, shade, 0.0);
-                let d = ad.eval(texel, shade, 0.0);
+                let a = aa.eval(texel0, texel1, shade, 0.0);
+                let b = ab.eval(texel0, texel1, shade, 0.0);
+                let c = ac.eval(texel0, texel1, shade, 0.0);
+                let d = ad.eval(texel0, texel1, shade, 0.0);
                 (wrap_clamp((a - b) * c + d) * 255.0).round() as u8
             }
         }
@@ -1481,17 +1515,17 @@ struct BoundTwoCycleProgram {
 
 impl BoundTwoCycleProgram {
     #[inline(always)]
-    fn eval_u8(&self, texel: [u8; 4], shade: [f32; 4]) -> [u8; 4] {
+    fn eval_u8(&self, texel0: [u8; 4], texel1: [u8; 4], shade: [f32; 4]) -> [u8; 4] {
         let mut r = 0.0f32;
         let mut g = 0.0f32;
         let mut b = 0.0f32;
         let mut a = 0.0f32;
 
         if self.need_c0_rgb {
-            let ca = self.c0_color[0].eval(texel, shade, [0.0; 3], 0.0);
-            let cb = self.c0_color[1].eval(texel, shade, [0.0; 3], 0.0);
-            let cc = self.c0_color[2].eval(texel, shade, [0.0; 3], 0.0);
-            let cd = self.c0_color[3].eval(texel, shade, [0.0; 3], 0.0);
+            let ca = self.c0_color[0].eval(texel0, texel1, shade, [0.0; 3], 0.0);
+            let cb = self.c0_color[1].eval(texel0, texel1, shade, [0.0; 3], 0.0);
+            let cc = self.c0_color[2].eval(texel0, texel1, shade, [0.0; 3], 0.0);
+            let cd = self.c0_color[3].eval(texel0, texel1, shade, [0.0; 3], 0.0);
             r = (ca[0] - cb[0]) * cc[0] + cd[0];
             g = (ca[1] - cb[1]) * cc[1] + cd[1];
             b = (ca[2] - cb[2]) * cc[2] + cd[2];
@@ -1507,10 +1541,10 @@ impl BoundTwoCycleProgram {
         }
 
         if self.need_c0_alpha {
-            let aa = self.c0_alpha[0].eval(texel, shade, 0.0);
-            let ab = self.c0_alpha[1].eval(texel, shade, 0.0);
-            let ac = self.c0_alpha[2].eval(texel, shade, 0.0);
-            let ad = self.c0_alpha[3].eval(texel, shade, 0.0);
+            let aa = self.c0_alpha[0].eval(texel0, texel1, shade, 0.0);
+            let ab = self.c0_alpha[1].eval(texel0, texel1, shade, 0.0);
+            let ac = self.c0_alpha[2].eval(texel0, texel1, shade, 0.0);
+            let ad = self.c0_alpha[3].eval(texel0, texel1, shade, 0.0);
             a = (aa - ab) * ac + ad;
             a = if self.c1_ac_is_combined {
                 wrap_input_c(a)
@@ -1527,10 +1561,10 @@ impl BoundTwoCycleProgram {
             ]
         } else {
             let comb = [r, g, b];
-            let ca = self.c1_color[0].eval(texel, shade, comb, a);
-            let cb = self.c1_color[1].eval(texel, shade, comb, a);
-            let cc = self.c1_color[2].eval(texel, shade, comb, a);
-            let cd = self.c1_color[3].eval(texel, shade, comb, a);
+            let ca = self.c1_color[0].eval(texel0, texel1, shade, comb, a);
+            let cb = self.c1_color[1].eval(texel0, texel1, shade, comb, a);
+            let cc = self.c1_color[2].eval(texel0, texel1, shade, comb, a);
+            let cd = self.c1_color[3].eval(texel0, texel1, shade, comb, a);
             [
                 (wrap_clamp((ca[0] - cb[0]) * cc[0] + cd[0]) * 255.0).round() as u8,
                 (wrap_clamp((ca[1] - cb[1]) * cc[1] + cd[1]) * 255.0).round() as u8,
@@ -1541,10 +1575,10 @@ impl BoundTwoCycleProgram {
         let out_a = if self.c1_alpha_is_pass2 {
             (wrap_clamp(a) * 255.0).round() as u8
         } else {
-            let aa = self.c1_alpha[0].eval(texel, shade, a);
-            let ab = self.c1_alpha[1].eval(texel, shade, a);
-            let ac = self.c1_alpha[2].eval(texel, shade, a);
-            let ad = self.c1_alpha[3].eval(texel, shade, a);
+            let aa = self.c1_alpha[0].eval(texel0, texel1, shade, a);
+            let ab = self.c1_alpha[1].eval(texel0, texel1, shade, a);
+            let ac = self.c1_alpha[2].eval(texel0, texel1, shade, a);
+            let ad = self.c1_alpha[3].eval(texel0, texel1, shade, a);
             (wrap_clamp((aa - ab) * ac + ad) * 255.0).round() as u8
         };
 
@@ -1582,6 +1616,16 @@ impl PreparedCombiner {
         two_cycle: bool,
         shade_is_constant: bool,
     ) -> Self {
+        Self::new_with_texel1(params, base, two_cycle, shade_is_constant, true)
+    }
+
+    pub(crate) fn new_with_texel1(
+        params: CombineParams,
+        base: CombinerInputs,
+        two_cycle: bool,
+        shade_is_constant: bool,
+        texel1_is_constant: bool,
+    ) -> Self {
         let decode_color_cycle = |bitfield_second: bool, swap: bool, allow_comb: bool| {
             [
                 BoundColorOperand::bind(
@@ -1590,6 +1634,7 @@ impl PreparedCombiner {
                     swap,
                     allow_comb,
                     shade_is_constant,
+                    texel1_is_constant,
                 ),
                 BoundColorOperand::bind(
                     params.decode_color(ColorInputSlot::B, bitfield_second),
@@ -1597,6 +1642,7 @@ impl PreparedCombiner {
                     swap,
                     allow_comb,
                     shade_is_constant,
+                    texel1_is_constant,
                 ),
                 BoundColorOperand::bind(
                     params.decode_color(ColorInputSlot::C, bitfield_second),
@@ -1604,6 +1650,7 @@ impl PreparedCombiner {
                     swap,
                     allow_comb,
                     shade_is_constant,
+                    texel1_is_constant,
                 ),
                 BoundColorOperand::bind(
                     params.decode_color(ColorInputSlot::D, bitfield_second),
@@ -1611,6 +1658,7 @@ impl PreparedCombiner {
                     swap,
                     allow_comb,
                     shade_is_constant,
+                    texel1_is_constant,
                 ),
             ]
         };
@@ -1622,6 +1670,7 @@ impl PreparedCombiner {
                     swap,
                     allow_comb,
                     shade_is_constant,
+                    texel1_is_constant,
                 ),
                 BoundAlphaOperand::bind(
                     params.decode_alpha(AlphaInputSlot::B, bitfield_second),
@@ -1629,6 +1678,7 @@ impl PreparedCombiner {
                     swap,
                     allow_comb,
                     shade_is_constant,
+                    texel1_is_constant,
                 ),
                 BoundAlphaOperand::bind(
                     params.decode_alpha(AlphaInputSlot::C, bitfield_second),
@@ -1636,6 +1686,7 @@ impl PreparedCombiner {
                     swap,
                     allow_comb,
                     shade_is_constant,
+                    texel1_is_constant,
                 ),
                 BoundAlphaOperand::bind(
                     params.decode_alpha(AlphaInputSlot::D, bitfield_second),
@@ -1643,6 +1694,7 @@ impl PreparedCombiner {
                     swap,
                     allow_comb,
                     shade_is_constant,
+                    texel1_is_constant,
                 ),
             ]
         };
@@ -1754,7 +1806,7 @@ impl PreparedCombiner {
                 .all(|op| matches!(op, BoundAlphaOperand::Const(_) | BoundAlphaOperand::CombinedAlpha));
 
         let kind = if all_const {
-            PreparedCombinerKind::Constant(prog.eval_u8([0; 4], [0.0; 4]))
+            PreparedCombinerKind::Constant(prog.eval_u8([0; 4], [0; 4], [0.0; 4]))
         } else {
             PreparedCombinerKind::TwoCycle(prog)
         };
@@ -1771,14 +1823,24 @@ impl PreparedCombiner {
 
     #[inline(always)]
     pub(crate) fn combine_rgba8(&self, texel: [u8; 4], shade: [f32; 4]) -> [u8; 4] {
+        self.combine_rgba8_pair(texel, [0; 4], shade)
+    }
+
+    #[inline(always)]
+    pub(crate) fn combine_rgba8_pair(
+        &self,
+        texel0: [u8; 4],
+        texel1: [u8; 4],
+        shade: [f32; 4],
+    ) -> [u8; 4] {
         match self.kind {
             PreparedCombinerKind::Constant(rgba) => rgba,
             PreparedCombinerKind::OneCycle { rgb, alpha } => {
-                let [r, g, b] = rgb.eval_u8(texel, shade);
-                let a = alpha.eval_u8(texel, shade);
+                let [r, g, b] = rgb.eval_u8(texel0, texel1, shade);
+                let a = alpha.eval_u8(texel0, texel1, shade);
                 [r, g, b, a]
             }
-            PreparedCombinerKind::TwoCycle(ref prog) => prog.eval_u8(texel, shade),
+            PreparedCombinerKind::TwoCycle(ref prog) => prog.eval_u8(texel0, texel1, shade),
         }
     }
 }
@@ -2127,6 +2189,35 @@ mod tests {
                                 assert_eq!(
                                     actual, expected,
                                     "PreparedCombiner mismatch: params=({low:#x},{high:#x}) two_cycle={two_cycle} shade_const={shade_is_constant} texel={texel:?} shade={shade:?}"
+                                );
+                            }
+                        }
+                        let prepared_dynamic_texel1 = PreparedCombiner::new_with_texel1(
+                            params,
+                            base,
+                            two_cycle,
+                            shade_is_constant,
+                            false,
+                        );
+                        for texel0 in texels {
+                            for texel1 in texels {
+                                let shade = base.shade_color;
+                                let inputs = CombinerInputs {
+                                    tex_val0: texel0.map(|v| f32::from(v) / 255.0),
+                                    tex_val1: texel1.map(|v| f32::from(v) / 255.0),
+                                    shade_color: shade,
+                                    ..base
+                                };
+                                let expected = if two_cycle {
+                                    quantize(run_two_cycle(params, inputs).0)
+                                } else {
+                                    quantize(run_one_cycle(params, inputs).0)
+                                };
+                                let actual =
+                                    prepared_dynamic_texel1.combine_rgba8_pair(texel0, texel1, shade);
+                                assert_eq!(
+                                    actual, expected,
+                                    "PreparedCombiner dynamic texel1 mismatch: params=({low:#x},{high:#x}) two_cycle={two_cycle} texel0={texel0:?} texel1={texel1:?}"
                                 );
                             }
                         }

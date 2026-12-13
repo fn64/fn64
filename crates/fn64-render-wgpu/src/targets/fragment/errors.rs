@@ -18,12 +18,12 @@ pub enum TexrectExecutionError {
     ///
     /// The previous text here claimed two-cycle "needs the `Combined` carry
     /// and a second texel, neither of which this executor supplies." That
-    /// was wrong about its own crate on the first count -- `combiner.rs`'s
-    /// `CyclePass::SecondOfTwoCycles` has modeled the carry since the port
-    /// landed -- and wrong about the requirement on the second: `Texel1` is
-    /// refused for texrects by [`Self::UnsupportedColorInput`] because a
-    /// rectangle binds one tile, which is the reference lane's rule too, and
-    /// a two-cycle program that reads only `Texel0` needs no second texel.
+    /// was wrong about its own crate: `combiner.rs`'s
+    /// `CyclePass::SecondOfTwoCycles` models the carry, and
+    /// `execute_texture_rectangle` now binds `tile1 = (tile_index + 1) & 7`
+    /// whenever the combiner references `Texel1`/`Texel1Alpha` (or cycle-1
+    /// swapped `Texel0`), refusing with [`Self::UnboundTile`] if `tile1` is
+    /// unbound.
     ///
     /// The measurement that used to be cited here ("2,520 texrects, all
     /// one-cycle") is a boot-through-attract window
@@ -156,6 +156,13 @@ pub enum TexrectExecutionError {
     /// through. Never defaulted to a zeroed tile, which would silently
     /// sample TMEM word zero.
     UnboundTile,
+    /// Texture-LOD tile selection (`G_TL_LOD` / `other_mode.texture_lod()`)
+    /// selects the active tile pair from magnification/minification LOD level
+    /// (for example repeating the base tile under clamp magnification in
+    /// `fn64-render-reference/src/gbi/types.rs`) rather than unconditionally
+    /// binding `(tile_index + 1) & 7`. Refused by name instead of silently
+    /// sampling the wrong tile.
+    UnsupportedLodTexel1,
     /// A resident target's untouched pixels must come from its prior
     /// generation's real bytes; treating their absence as zero would
     /// discard everything outside the rectangle.
@@ -340,15 +347,15 @@ impl core::fmt::Display for TexrectExecutionError {
             ),
             Self::UnsupportedColorInput { slot, input } => write!(
                 formatter,
-                "execute_texture_rectangle evaluates only TEXEL0/PRIMITIVE/ENVIRONMENT/ONE/ZERO \
-                 color inputs (plus COMBINED in a two-cycle program's second cycle); slot \
-                 {slot:?} selects {input:?}"
+                "execute_texture_rectangle evaluates only TEXEL0/TEXEL1/PRIMITIVE/ENVIRONMENT/\
+                 SHADE/ONE/ZERO color inputs (plus *_ALPHA, PRIM_LOD_FRAC, and COMBINED outside \
+                 a two-cycle program's first cycle); slot {slot:?} selects {input:?}"
             ),
             Self::UnsupportedAlphaInput { slot, input } => write!(
                 formatter,
-                "execute_texture_rectangle evaluates only TEXEL0/PRIMITIVE/ENVIRONMENT/ONE/ZERO \
-                 alpha inputs (plus COMBINED in a two-cycle program's second cycle); slot \
-                 {slot:?} selects {input:?}"
+                "execute_texture_rectangle evaluates only TEXEL0/TEXEL1/PRIMITIVE/ENVIRONMENT/\
+                 SHADE/PRIM_LOD_FRAC/ONE/ZERO alpha inputs (plus COMBINED outside a two-cycle \
+                 program's first cycle); slot {slot:?} selects {input:?}"
             ),
             Self::NoDeclaredRows => formatter.write_str(
                 "execute_texture_rectangle was given no declared destination rows; a texrect \
@@ -388,6 +395,10 @@ impl core::fmt::Display for TexrectExecutionError {
             Self::UnboundTile => formatter.write_str(
                 "execute_texture_rectangle requires a SetTile and SetTileSize staged for the \
                  sampled tile at this texrect's own stream position",
+            ),
+            Self::UnsupportedLodTexel1 => formatter.write_str(
+                "execute_texture_rectangle does not yet model texture-LOD tile selection \
+                 (G_TL_LOD) for TEXEL1/TEXEL1_ALPHA combiner inputs",
             ),
             Self::MissingResidentBytes { key } => write!(
                 formatter,

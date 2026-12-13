@@ -477,7 +477,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     coverage: &mut Option<ColorCoverageState>,
     already_initialized: Option<TargetRectangle>,
 ) -> Result<crate::PrimitiveClip<(CompletedColorTargetWrite, Vec<ResourceAccess>)>, WgpuRawDpcExecutionError> {
-    let (span, triangle_index, tile_index, _, flipped_axes, _) =
+    let (span, triangle_index, tile_index, _, flipped_axes, _, wire_gradients) =
         collector.plan.texrect_commands[index];
     // A texrect that declared no write must not execute: it would write
     // bytes the journal never declared, which `merged_fill_and_tmem_writes`
@@ -507,6 +507,14 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     };
     let tile = crate::targets::TexrectTileBinding::try_from_neutral(descriptor, size)
         .map_err(|_| WgpuRawDpcExecutionError::TexrectUnboundTile { triangle_index })?;
+    let tile1_index = (tile_index + 1) & 7;
+    let tile1 = match collector.plan.triangles[triangle_index].neutral_tiles[usize::from(tile1_index)]
+    {
+        (Some(descriptor1), Some(size1)) => {
+            crate::targets::TexrectTileBinding::try_from_neutral(descriptor1, size1).ok()
+        }
+        _ => None,
+    };
 
     // The two opposite texcoord corners `texture_rectangle_vertices`
     // produced. Its six-vertex texcoord order is
@@ -532,6 +540,9 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         upper_left,
         lower_right,
     )?;
+    if let Some((dsdx, dtdy)) = wire_gradients {
+        draw = draw.with_wire_gradients(dsdx, dtdy, other_mode.cycle_type() == CycleType::Copy);
+    }
     if flipped_axes {
         draw = draw.with_flipped_axes();
     }
@@ -613,11 +624,12 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     // every stream that relies on the boot-time rect. That `None` -> target
     // extent fallback lives in `clip_texrect_pixel_bounds` so planner and
     // executor agree without synthesizing a u16-capped quarter-pixel scissor.
-    let crate::PrimitiveClip::Visible(completed) = crate::targets::execute_texture_rectangle_owned(
+    let outcome = crate::targets::execute_texture_rectangle_owned(
         candidate,
         other_mode,
         draw,
         tile,
+        tile1,
         tmem,
         lut_mode,
         shading,
@@ -626,7 +638,14 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         resident_bytes,
         coverage,
         already_initialized,
-    )? else {
+    )
+    .map_err(|error| match error {
+        crate::targets::TexrectExecutionError::UnboundTile => {
+            WgpuRawDpcExecutionError::TexrectUnboundTile { triangle_index }
+        }
+        other => WgpuRawDpcExecutionError::from(other),
+    })?;
+    let crate::PrimitiveClip::Visible(completed) = outcome else {
         return Ok(crate::PrimitiveClip::Empty);
     };
     Ok(crate::PrimitiveClip::Visible((completed, accesses)))

@@ -63,6 +63,7 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + Sync + ?Sized>(
         other_mode,
         draw,
         tile,
+        None,
         tmem,
         lut_mode,
         shading,
@@ -80,6 +81,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     other_mode: OtherMode,
     draw: TexrectDraw,
     tile: TexrectTileBinding,
+    tile1: Option<TexrectTileBinding>,
     tmem: &S,
     lut_mode: TextureLutMode,
     shading: TexrectShading,
@@ -110,9 +112,23 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // half-drawn one. Skipped in Copy cycle, where the RDP consults no
     // combiner program at all and gating on one would refuse a rectangle
     // the hardware draws.
-    let base_inputs = match evaluation.validated_cycles() {
-        Some(cycles) => Some(shading.validate_combiner_program(cycles)?.base_inputs()),
-        None => None,
+    let (base_inputs, needs_tile1) = match evaluation.validated_cycles() {
+        Some(cycles) => {
+            let validated = shading.validate_combiner_program(cycles)?;
+            (
+                Some(validated.base_inputs()),
+                validated.references_tile1(cycles),
+            )
+        }
+        None => (None, false),
+    };
+    let active_tile1 = if needs_tile1 {
+        if other_mode.texture_lod() {
+            return Err(TexrectExecutionError::UnsupportedLodTexel1);
+        }
+        Some(tile1.ok_or(TexrectExecutionError::UnboundTile)?)
+    } else {
+        None
     };
     // The blender's own admission, run at the same point and for the same
     // reason as the combiner's: before any pixel is produced, so a mode
@@ -134,8 +150,8 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             other_mode.texture_filter()
         }
     };
-    // Rank one specializes sampling. Both samplers use the same fragment terminal.
-    let rank_one = (texture_filter == TextureFilter::Point)
+    // Rank one specializes single-tile sampling. Both samplers use the same fragment terminal.
+    let rank_one = (active_tile1.is_none() && texture_filter == TextureFilter::Point)
         .then(|| {
             RankOneCi4Rgba16::admit(shading.combine(), other_mode, format, lut_mode, tile, draw)
         })
@@ -156,6 +172,28 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             row: 0,
             source,
         })?;
+    let prepared_sampler1 = match active_tile1 {
+        Some(tile1) => {
+            let sampler1 = PreparedTextureSampler::try_new(
+                tile1.descriptor(),
+                tile1.size(),
+                lut_mode,
+                texture_filter,
+            )
+            .map_err(|source| TexrectExecutionError::Sample {
+                column: 0,
+                row: 0,
+                source,
+            })?;
+            let parity1 = if tile1.size().low_t().integer() & 1 == 1 {
+                TmemFirstRowParity::Odd
+            } else {
+                TmemFirstRowParity::Even
+            };
+            Some((sampler1, parity1))
+        }
+        None => None,
+    };
     let extent = key.extent();
     let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
         draw,
@@ -264,11 +302,12 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     });
 
     let prepared_combiner = base_inputs.map(|base| {
-        PreparedCombiner::new(
+        PreparedCombiner::new_with_texel1(
             shading.combine(),
             base,
             matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
             true,
+            !needs_tile1,
         )
     });
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
@@ -315,6 +354,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         first_row_parity,
                         rank_one,
                         prepared_sampler,
+                        prepared_sampler1,
                         tmem,
                         prepared_combiner,
                         prepared_terminal,
@@ -348,6 +388,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         first_row_parity,
                         rank_one,
                         prepared_sampler,
+                        prepared_sampler1,
                         tmem,
                         prepared_combiner,
                         prepared_terminal,
@@ -370,6 +411,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             first_row_parity,
             rank_one,
             prepared_sampler,
+            prepared_sampler1,
             tmem,
             prepared_combiner,
             prepared_terminal,
@@ -427,11 +469,14 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     first_row_parity: TmemFirstRowParity,
     rank_one: Option<RankOneCi4Rgba16>,
     prepared_sampler: Option<PreparedTextureSampler>,
+    prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     tmem: &S,
     prepared_combiner: Option<PreparedCombiner>,
     prepared_terminal: PreparedFragmentTerminal,
 ) -> Result<(), TexrectExecutionError> {
     let mut bound_sampler = prepared_sampler.map(|sampler| sampler.bind(tmem));
+    let mut bound_sampler1 =
+        prepared_sampler1.map(|(sampler, parity)| (sampler.bind(tmem), parity));
     for (band_row_idx, row) in (first_row..row_limit).enumerate() {
         let row_slice = &mut band_bytes[band_row_idx * row_bytes..(band_row_idx + 1) * row_bytes];
         let mut row_cov = band_coverage
@@ -439,13 +484,11 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
             .map(|cov| &mut cov[band_row_idx * row_pixels..(band_row_idx + 1) * row_pixels]);
         for column in first_column..column_limit {
             let (s, t) = draw.coordinates_at(column, row);
-            let request = PointSampleRequest::new(
-                PointSampleCoordinates::new(
-                    TextureCoordinateS10_5::from_raw(s),
-                    TextureCoordinateS10_5::from_raw(t),
-                ),
-                first_row_parity,
+            let coordinates = PointSampleCoordinates::new(
+                TextureCoordinateS10_5::from_raw(s),
+                TextureCoordinateS10_5::from_raw(t),
             );
+            let request = PointSampleRequest::new(coordinates, first_row_parity);
             let sampled_rgba = match rank_one {
                 Some(specialized) => specialized.sample(tmem, s, t).map_err(Into::into),
                 None => bound_sampler
@@ -458,9 +501,19 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
                 row,
                 source,
             })?;
+            let sampled_rgba1 = match bound_sampler1.as_mut() {
+                Some((sampler1, parity1)) => sampler1
+                    .sample(PointSampleRequest::new(coordinates, *parity1))
+                    .map_err(|source| TexrectExecutionError::Sample {
+                        column,
+                        row,
+                        source,
+                    })?,
+                None => [0; 4],
+            };
             let rgba = match prepared_combiner {
                 None => sampled_rgba,
-                Some(combiner) => combiner.combine_rgba8(sampled_rgba, [0.0; 4]),
+                Some(combiner) => combiner.combine_rgba8_pair(sampled_rgba, sampled_rgba1, [0.0; 4]),
             };
             let pixel_x = (draw.left() + column) as usize;
             let offset = pixel_x * bytes_per_pixel;
@@ -906,6 +959,7 @@ mod texrect_timing_census {
                     t_start: 0,
                     s_end: 256,
                     t_end: 256,
+                    wire_gradients: None,
                     flipped_axes: false,
                 },
             }

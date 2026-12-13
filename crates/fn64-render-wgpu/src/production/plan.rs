@@ -187,6 +187,7 @@ pub(super) struct PlanCollector {
         u32,
         bool,
         Option<ColorImage>,
+        Option<(i16, i16)>,
     )>,
     /// One entry per admitted **flat raw triangle** that declared a
     /// destination write: its declared access span, its index into
@@ -399,7 +400,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                     && self
                         .texrect_commands
                         .last()
-                        .is_some_and(|(_, first, _, _, _, _)| *first + 1 == triangle_index);
+                        .is_some_and(|(_, first, _, _, _, _, _)| *first + 1 == triangle_index);
                 self.triangle_commands.push(if second_half {
                     *self
                         .triangle_commands
@@ -452,17 +453,19 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                     let previous_was_first_half = self
                         .texrect_commands
                         .last()
-                        .is_some_and(|(_, first, _, _, _, _)| *first + 1 == triangle_index);
+                        .is_some_and(|(_, first, _, _, _, _, _)| *first + 1 == triangle_index);
                     if !previous_was_first_half {
                         // The tile index is wire word 1 bits 26:24, the
                         // same field `texrect_words_in_target` writes and
-                        // `RawTextureRectangle` decodes. Read from the
-                        // command's own retained `raw_words` rather than
-                        // re-decoded from a second source.
+                        // `RawTextureRectangle` decodes. Word 3 carries the
+                        // signed S5.10 `(dsdx, dtdy)` gradients verbatim.
                         let tile_index = raw_words
                             .get(1)
                             .map(|word| ((word >> 24) & 0x7) as u8)
                             .unwrap_or(0);
+                        let wire_gradients = raw_words
+                            .get(3)
+                            .map(|word| ((word >> 16) as i16, (word & 0xffff) as i16));
                         self.texrect_commands.push((
                             *texrect_accesses,
                             triangle_index,
@@ -472,6 +475,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                                 .first()
                                 .is_some_and(|word| ((word >> 24) & 0x3f) == 0x25),
                             self.draw.color_image,
+                            wire_gradients,
                         ));
                     }
                 }

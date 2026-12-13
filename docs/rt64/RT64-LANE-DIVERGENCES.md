@@ -475,6 +475,104 @@ and the tile's format/size/TLUT codes, so the shape is measured at the abort.
   `self.next_load_epoch = self.next_load_epoch.max(load.epoch().get())` and
   clears `armed_load_sync`.
 
+### D30 — `execute_texture_rectangle` refused `Texel1` and `Texel1Alpha` instead of sampling `(tile_index + 1) & 7` · **MULTI-TITLE TEXRECT PARITY**
+
+- **wgpu** `crates/fn64-render-wgpu/src/targets/fragment/shading.rs:161-188`
+  (`ADMITTED_COLOR_INPUTS` / `ADMITTED_ALPHA_INPUTS`),
+  `crates/fn64-render-wgpu/src/production/convert.rs:503-510` (bound only
+  `tile_index`), `crates/fn64-render-wgpu/src/targets/texrect/execute.rs`
+  (prepared one sampler), and `crates/fn64-render-wgpu/src/combiner.rs`
+  (`PreparedCombiner` folded `Texel1` / cycle-1 swapped `Texel0` to constant
+  `base.tex_val1 = [0.0; 4]`).
+- **reference** `crates/fn64-render-reference/src/gbi/stream.rs:1438-1443`
+  binds `texture1` from `tile.wrapping_add(1) & 7`;
+  `crates/fn64-render-reference/src/backend/validate.rs:479-483` and `:509-513`
+  admit `Texel1` / `Texel1Alpha` / `AlphaSource::Texel1` whenever `texture1` is
+  present and refuse only when `tile + 1` has no decoded image;
+  `crates/fn64-render-reference/src/raster/draw.rs:485-509` samples `tile + 1`
+  through its own tile descriptor, TLUT mode, filter, and clamp/mirror/mask.
+- **Disagreement.** D4's partial update (`e50789de`) misread
+  `validate.rs:479-483` as saying a rectangle binds one tile. On the RDP and in
+  `fn64-render-reference`, a `G_TEXRECT` / `G_TEXRECTFLIP` naming `tile` binds
+  `tile1 = (tile + 1) & 7` as its second tile (`PlannedTriangle::neutral_tiles`
+  in `crates/fn64-render-wgpu/src/production/plan.rs` already snapshots all
+  eight tiles at the command's stream position).
+- **Which lane was right: REFERENCE.**
+- **Status: FIXED (non-LOD `G_TL_TILE` draws; `G_TL_LOD` trapped loudly).**
+  `TexrectShading` admits `ColorInput::Texel1`, `ColorInput::Texel1Alpha`, and
+  `AlphaInput::Texel1` on `TextureRectangle` (`texel1_available = true`) while
+  keeping `texel1_available = false` on single-tile `RawTriangle` and combined
+  `FillRectangle`. Whenever an evaluated combiner slice references `tile1`
+  (any `Texel1` / `Texel1Alpha` selector in `OneCycle` or `TwoCycle`, or a
+  cycle-1 `Texel0` / `Texel0Alpha` selector in `TwoCycle` under RT64's cycle-1
+  `TEXEL0`/`TEXEL1` swap, using the existing narrow selector-reference check
+  including A/B slots), `execute_texture_rectangle_owned` first traps loudly
+  with `TexrectExecutionError::UnsupportedLodTexel1` if `other_mode.texture_lod()`
+  (`G_TL_LOD`) is enabled (where hardware and `fn64-render-reference` select
+  tiles by LOD level rather than always binding `(tile_index + 1) & 7`), and
+  otherwise binds and samples `tile1 = (tile_index + 1) & 7` with its own
+  `PreparedTextureSampler` and `low_t`-derived `TmemFirstRowParity` (across
+  both single-threaded and `band_pool` parallel execution) into
+  `PreparedCombiner::combine_rgba8_pair`. Missing `SetTile`/`SetTileSize` on
+  `tile1` traps loudly with `TexrectUnboundTile` / `UnboundTile`, and an unused
+  `tile1` is never consulted. Pinned byte-for-byte against `ReferenceBackend`
+  by `rdp_harness::tests::cross_backend_differential_texrect_texel1_and_texel1_alpha`
+  (covering `OneCycle`, `TwoCycle` including observable `ColorInput::Texel1Alpha`,
+  `G_TEXRECTFLIP`, `Point`/`Bilinear`, odd `ult` parity on `tile1`,
+  `tile 7 -> tile 0` `CI4` + `G_TT_RGBA16` wraparound, `G_TL_LOD` refusal, and
+  unbound/invalid `tile1` negative controls).
+- **Explicit nonclaims:** Parity is bounded to non-LOD (`G_TL_TILE`) draws;
+  `G_TL_LOD` + `Texel1` traps loudly with `UnsupportedLodTexel1`. Neither
+  `fn64-render-wgpu` (MIT RT64 `rt64_color_combiner.h`) nor
+  `fn64-render-reference` models the silicon horizontal next-pixel `TEXEL1`
+  pipeline prefetch; both sample `tile1` at the current pixel's `(s, t)`. In
+  `TwoCycle` pass 1 (`SecondOfTwoCycles`), `fn64-render-wgpu` preserves RT64's
+  and hardware's cycle-1 `TEXEL0`/`TEXEL1` swap (`Texel0 -> tex_val1`,
+  `Texel1 -> tex_val0`), whereas `fn64-render-reference/src/raster/combiner.rs`
+  does not swap `texel0` and `texel1` in cycle 1. `RawTriangle` and combined
+  `FillRectangle` remain single-tile and refuse `Texel1`/`Texel1Alpha` by name;
+  the diagnostic GPU `triangle_pipeline` fragment shader binds a single texture
+  sample to both inputs.
+
+### D31 — `TexrectDraw` rejected half-open `1024.0` and multi-wrap S10.5 endpoints with `TexcoordOutOfRange` · **MULTI-TITLE TEXRECT PARITY**
+
+- **wgpu** `crates/fn64-render-wgpu/src/targets/texrect/geometry.rs:48-67`
+  narrowed both `upper_left` and half-open `lower_right` endpoints to `i16`
+  before per-pixel stepping, failing with `TexcoordOutOfRange`
+  (`texture rectangle T texcoord 1024 is outside the S10.5 range`) whenever
+  `lrs` or `lrt` reached `32768` (`1024.0 * 32 = i16::MAX + 1`) or stepped
+  below `-32768` (`-1024.0 * 32 = i16::MIN`).
+- **reference** `crates/fn64-render-reference/src/raster/draw.rs:394-398` and
+  `:493-497` step `(s, t)` linearly per pixel and pass each pixel's coordinate
+  through `TextureCoordinateS10_5::from_texels_bounded`
+  (`crates/fn64-render-reference/src/gbi/types.rs:918-935`), which floors to
+  `1/32`-texel units and wraps modulo `2^16` into signed 16-bit S10.5
+  (`(quantized as i64 as u64 & 0xFFFF) as u16 as i16`).
+- **Disagreement — overturns §3's "Different input contracts" dismissal of
+  `TexcoordOutOfRange`.** `raw_dpc/texture_rectangle.rs:383-384` computes
+  `lrs`/`lrt` in `i32` at the **half-open** lower-right edge (`ul + span`), so
+  even a rectangle whose drawn pixels stay strictly inside `[0.0, 1024.0)` (for
+  example 64 pixels at `16.0` texels/pixel: drawn pixels `0.0..=1008.0`,
+  half-open endpoint `1024.0`) produced `scaled = 32768` and aborted before
+  rasterization, as did rectangles wrapping past `+1024.0` or below `-1024.0`.
+- **Which lane was right: REFERENCE.**
+- **Status: FIXED.** `TexrectDraw` retains exact `i32` S10.5 endpoints across
+  IEEE-754 `f32`'s contiguous exact-integer domain (`[-2^24, 2^24]` S10.5 units,
+  covering every 16-byte wire `TextureRectangle` endpoint `|lrs|, |lrt| < 2^21`
+  without loss), threads the un-quantized wire S5.10 `(dsdx, dtdy)` gradients
+  from `PlanCollector::texrect_commands` into `TexrectDraw::with_wire_gradients`
+  so production stepping uses `(gradient * index).div_euclid(divisor)` (`128`
+  for `Copy`-cycle S, `32` for `OneCycle`/`TwoCycle` S and all T) without
+  double-flooring negative fractional gradients against `>> 7` endpoint
+  truncation, and reduces per-pixel modularly into signed 16-bit S10.5
+  (`as i16`). Pinned byte-for-byte against `ReferenceBackend` by
+  `rdp_harness::tests::cross_backend_differential_texrect_s10_5_modular_wrap`
+  across exact `0.0 -> 1024.0` half-open endpoints, positive wraps past
+  `+1024.0` (including clamped sign-flip verification), negative `dsdx`/`dtdy`
+  wraps below `-1024.0` (including 3-pixel spans indivisible by 32 with
+  `dsdx = -1040` at `s = 97` and `s = -32703`), `OneCycle`, `TwoCycle`
+  (`Bilinear`), `Copy` cycle, and `G_TEXRECTFLIP`.
+
 ---
 
 **Method note for the next lane.** Three descriptions of one guard disagreed,

@@ -2151,7 +2151,7 @@ pub(super) fn stage_and_report(
         .plan
         .texrect_commands
         .iter()
-        .any(|(span, _, _, _, _, image)| span.is_some() || (zero_height && image.is_some()));
+        .any(|(span, _, _, _, _, image, _)| span.is_some() || (zero_height && image.is_some()));
     // **A flat raw triangle that declared a write is a colour-target
     // command, and routes exactly like a texrect that declared one.**
     //

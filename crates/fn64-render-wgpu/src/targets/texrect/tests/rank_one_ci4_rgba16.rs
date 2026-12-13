@@ -78,6 +78,7 @@ fn exact_inputs() -> AdmissionInputs {
             t_start: 0,
             s_end: 2048,
             t_end: 2048,
+            wire_gradients: None,
             flipped_axes: false,
         },
     }

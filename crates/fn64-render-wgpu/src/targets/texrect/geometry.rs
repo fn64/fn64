@@ -13,14 +13,21 @@ pub struct TexrectDraw {
     /// Half-open, matching `RectViewportPixels`' own convention.
     pub(super) right: u32,
     pub(super) bottom: u32,
-    pub(super) s_start: i16,
-    pub(super) t_start: i16,
-    pub(super) s_end: i16,
-    pub(super) t_end: i16,
+    pub(super) s_start: i32,
+    pub(super) t_start: i32,
+    pub(super) s_end: i32,
+    pub(super) t_end: i32,
+    pub(super) wire_gradients: Option<(i16, i16, bool)>,
     pub(super) flipped_axes: bool,
 }
 
 impl TexrectDraw {
+    /// Largest absolute S10.5 coordinate (`1/32` texel units) inside IEEE-754
+    /// `f32`'s contiguous exact-integer range (`[-2^24, 2^24]`, i.e.
+    /// `±524_288.0` texels). Every 16-byte wire `TextureRectangle` endpoint
+    /// (`|lrs|, |lrt| < 2^21`) falls well inside this bound.
+    pub const MAX_EXACT_S10_5: i32 = 1 << 24;
+
     /// Recovers the integer S10.5 endpoints from the `f32` texcoords RT64's
     /// `texture_rectangle_vertices` emitted, and validates the pixel extent.
     ///
@@ -28,10 +35,13 @@ impl TexrectDraw {
     /// `u2 = lrs as f32 / 32.0` from `i32` S10.5 values; multiplying by 32
     /// recovers the integer exactly for every value the 12-bit wire field
     /// and the `lrs`/`lrt` accumulation can produce, because those stay far
-    /// inside f32's 24-bit exactly-representable integer range. A
-    /// non-integral product means the caller supplied texcoords this
-    /// executor did not produce, which is a named refusal rather than a
-    /// silent round.
+    /// inside f32's 24-bit exactly-representable integer range. Half-open
+    /// `lower_right` endpoints and multi-wrap gradients routinely reach or
+    /// exceed `1024.0` (`32768 = i16::MAX + 1`) or step below `-1024.0`
+    /// (`-32769 = i16::MIN - 1`), so the un-wrapped `i32` endpoints are
+    /// retained for monotonic linear stepping and wrapped modularly into
+    /// signed 16-bit S10.5 per pixel (`as i16`), matching
+    /// `fn64-render-reference`'s `TextureCoordinateS10_5::from_texels_bounded`.
     pub fn try_from_viewport_and_texcoords(
         viewport: RectViewportPixels,
         upper_left: [f32; 2],
@@ -43,17 +53,16 @@ impl TexrectDraw {
         if viewport.right <= viewport.left || viewport.bottom <= viewport.top {
             return Err(TexrectExecutionError::EmptyViewport { viewport });
         }
-        // `TextureCoordinateS10_5` is an `i16`, so the recovered endpoint
-        // must fit one -- checked, never truncated by an `as` cast.
-        let recover = |value: f32, axis: TexrectAxis| -> Result<i16, TexrectExecutionError> {
+        let max_exact = Self::MAX_EXACT_S10_5 as f32;
+        let recover = |value: f32, axis: TexrectAxis| -> Result<i32, TexrectExecutionError> {
             let scaled = value * 32.0;
             if !scaled.is_finite() || scaled.fract() != 0.0 {
                 return Err(TexrectExecutionError::NonIntegralTexcoord { axis, value });
             }
-            if scaled < f32::from(i16::MIN) || scaled > f32::from(i16::MAX) {
+            if scaled < -max_exact || scaled > max_exact {
                 return Err(TexrectExecutionError::TexcoordOutOfRange { axis, value });
             }
-            Ok(scaled as i16)
+            Ok(scaled as i32)
         };
         Ok(Self {
             left: viewport.left as u32,
@@ -64,8 +73,19 @@ impl TexrectDraw {
             t_start: recover(upper_left[1], TexrectAxis::T)?,
             s_end: recover(lower_right[0], TexrectAxis::S)?,
             t_end: recover(lower_right[1], TexrectAxis::T)?,
+            wire_gradients: None,
             flipped_axes: false,
         })
+    }
+
+    /// Attaches the original wire S5.10 `(dsdx, dtdy)` gradients so per-pixel
+    /// stepping does not lose low-5-bit remainders to `texture_rectangle_vertices`'
+    /// `>> 7` endpoint floor (avoiding double-flooring on negative fractional
+    /// gradients). In `Copy` cycle `dsdx` advances 4 pixels per step (`1/128`
+    /// S10.5 per unit); in `OneCycle`/`TwoCycle` both axes step at `1/32`.
+    pub const fn with_wire_gradients(mut self, dsdx: i16, dtdy: i16, copy_mode: bool) -> Self {
+        self.wire_gradients = Some((dsdx, dtdy, copy_mode));
+        self
     }
 
     /// Selects `TextureRectangleFlip` stepping: S advances down rows and T
@@ -112,17 +132,25 @@ impl TexrectDraw {
     /// the numerator stays exact in `i64` for every value the S10.5 range
     /// and a 12-bit rectangle width can produce.
     ///
-    /// Truncating division (Rust's `/` on integers) matches the RDP's own
-    /// fixed-point coordinate truncation, and is the same direction
-    /// `TextureCoordinateS10_5`'s consumers already assume; it is a
-    /// preserved convention here, not a verified silicon tie-break.
+    /// Euclidean division (flooring toward `-infinity`) matches the RDP's
+    /// arithmetic fixed-point right shift and `fn64-render-reference`'s
+    /// `TextureCoordinateS10_5::from_texels_bounded` `.floor()`, followed by
+    /// modular reduction modulo `2^16` into signed 16-bit S10.5 (`as i16`).
     pub fn s_at(self, column: u32) -> i16 {
-        step_axis(self.s_start, self.s_end, column, self.width())
+        match self.wire_gradients {
+            Some((dsdx, _, copy_mode)) => {
+                step_wire_gradient(self.s_start, dsdx, column, if copy_mode { 128 } else { 32 })
+            }
+            None => step_axis(self.s_start, self.s_end, column, self.width()),
+        }
     }
 
     /// The S10.5 T coordinate sampled at pixel row `row` of this rectangle.
     pub fn t_at(self, row: u32) -> i16 {
-        step_axis(self.t_start, self.t_end, row, self.height())
+        match self.wire_gradients {
+            Some((_, dtdy, _)) => step_wire_gradient(self.t_start, dtdy, row, 32),
+            None => step_axis(self.t_start, self.t_end, row, self.height()),
+        }
     }
 
     /// The S/T pair at one destination pixel, applying opcode `0x25`'s
@@ -130,24 +158,32 @@ impl TexrectDraw {
     #[inline]
     pub fn coordinates_at(self, column: u32, row: u32) -> (i16, i16) {
         if self.flipped_axes {
-            (
-                step_axis(self.s_start, self.s_end, row, self.height()),
-                step_axis(self.t_start, self.t_end, column, self.width()),
-            )
+            match self.wire_gradients {
+                Some((dsdx, dtdy, copy_mode)) => (
+                    step_wire_gradient(self.s_start, dsdx, row, if copy_mode { 128 } else { 32 }),
+                    step_wire_gradient(self.t_start, dtdy, column, 32),
+                ),
+                None => (
+                    step_axis(self.s_start, self.s_end, row, self.height()),
+                    step_axis(self.t_start, self.t_end, column, self.width()),
+                ),
+            }
         } else {
             (self.s_at(column), self.t_at(row))
         }
     }
 }
 
-fn step_axis(start: i16, end: i16, index: u32, span: u32) -> i16 {
+fn step_wire_gradient(start: i32, gradient: i16, index: u32, divisor: i64) -> i16 {
+    let stepped = (i64::from(gradient) * i64::from(index)).div_euclid(divisor);
+    (i64::from(start) + stepped) as i16
+}
+
+fn step_axis(start: i32, end: i32, index: u32, span: u32) -> i16 {
     debug_assert!(span > 0, "an empty span is refused before this point");
     let delta = i64::from(end) - i64::from(start);
-    let stepped = delta * i64::from(index) / i64::from(span);
-    // Both endpoints fit `i16` and `index < span`, so the interpolated
-    // value lies between them and fits too -- `saturating` names the
-    // impossible case rather than wrapping it silently.
-    i16::try_from(i64::from(start) + stepped).unwrap_or(if delta < 0 { i16::MIN } else { i16::MAX })
+    let stepped = (delta * i64::from(index)).div_euclid(i64::from(span));
+    (i64::from(start) + stepped) as i16
 }
 
 /// The RDP's latched scissor rectangle (`G_SETSCISSOR`, opcode `0x2d`), in

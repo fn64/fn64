@@ -273,7 +273,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
         view.plan
             .texrect_commands
             .iter()
-            .all(|(span, _, _, _, _, _)| span.is_some()),
+            .all(|(span, _, _, _, _, _, _)| span.is_some()),
         "the texrect must DECLARE its journal write, or this is not the composed shape \
          the removed refusal named"
     );
@@ -1450,7 +1450,7 @@ fn the_multi_command_fixture_really_carries_three_fills_and_three_texrects() {
         .chain(
             plan.texrect_commands
                 .iter()
-                .map(|(_, _, _, command_index, _, _)| (*command_index, "texrect")),
+                .map(|(_, _, _, command_index, _, _, _)| (*command_index, "texrect")),
         )
         .collect();
     schedule.sort_by_key(|(command_index, _)| *command_index);
@@ -1463,7 +1463,7 @@ fn the_multi_command_fixture_really_carries_three_fills_and_three_texrects() {
     );
     // Every texrect must declare its own journal write run, or it never
     // reaches the executor at all.
-    for (index, (span, _, _, _, _, _)) in plan.texrect_commands.iter().enumerate() {
+    for (index, (span, _, _, _, _, _, _)) in plan.texrect_commands.iter().enumerate() {
         assert!(
             span.is_some(),
             "texrect #{index} must declare a write run, or it is refused before executing"
@@ -4133,6 +4133,7 @@ fn texrect_missing_target_bytes_splits_missing_seed_from_missing_resident() {
         other_mode,
         draw,
         tile,
+        None,
         backend.physical_tmem(),
         crate::TextureLutMode::Disabled,
         shading,
@@ -4157,6 +4158,7 @@ fn texrect_missing_target_bytes_splits_missing_seed_from_missing_resident() {
         other_mode,
         draw,
         tile,
+        None,
         backend.physical_tmem(),
         crate::TextureLutMode::Disabled,
         shading,
