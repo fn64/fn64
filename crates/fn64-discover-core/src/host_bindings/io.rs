@@ -510,6 +510,35 @@ pub fn discover_pi_start_dma_host_binding(
     )
 }
 
+/// Discover the optional `osRecvMesg` entry in one resident image via its
+/// structural recognizer.
+pub fn discover_recv_mesg_host_binding(
+    words: &[u32],
+    va_start: u32,
+) -> Result<Option<HostBinding>, HostBindingDiscoveryError> {
+    discover_optional_host_binding(
+        words,
+        va_start,
+        RECV_MESG_WORDS,
+        HostBindingSymbol::OsRecvMesg,
+        |body, _| is_recv_mesg(body),
+    )
+}
+
+/// Discover the optional `osStartThread` entry in one resident image.
+pub fn discover_start_thread_host_binding(
+    words: &[u32],
+    va_start: u32,
+) -> Result<Option<HostBinding>, HostBindingDiscoveryError> {
+    discover_optional_host_binding(
+        words,
+        va_start,
+        START_THREAD_WORDS,
+        HostBindingSymbol::OsStartThread,
+        |body, _| is_start_thread(body),
+    )
+}
+
 /// Discover the optional `osStopThread` entry in one resident image.
 pub fn discover_stop_thread_host_binding(
     words: &[u32],

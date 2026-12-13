@@ -35,11 +35,14 @@ use super::BOOT_BANK;
 use crate::cfg::{BlockTerminator, Cfg, WordClass};
 use crate::facts::{BankAddr, Fact, FactDb, ProofState, RomAddressSpace};
 use crate::hardware_address::direct_mapped_physical_span;
-use crate::host_bindings::discover_pi_start_dma_host_binding;
+use crate::host_bindings::{
+    discover_pi_start_dma_host_binding, discover_recv_mesg_host_binding,
+    discover_start_thread_host_binding,
+};
 use crate::loaders::VirtualAddress;
 use crate::pi_dma::{
-    infer_pi_start_dma_wrappers, normalize_cart_rom_device_address, slice_load_request_calls,
-    slice_os_pi_start_dma_calls, PiDmaDirection,
+    infer_pi_start_dma_wrappers_with_context, normalize_cart_rom_device_address,
+    slice_load_request_calls, slice_os_pi_start_dma_calls, DmaWrapperContext, PiDmaDirection,
 };
 use crate::resolve::build_cfg_value_set_closed;
 use crate::rom::NormalizedRom;
@@ -484,10 +487,26 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
         }
     }
 
-    let wrappers = infer_pi_start_dma_wrappers(
+    let os_recv_mesg = discover_recv_mesg_host_binding(&boot_words, boot_va_start)
+        .ok()
+        .flatten()
+        .map(|b| b.vram)
+        .filter(|&va| boot_va_start <= va && va < boot_va_end)
+        .map(VirtualAddress::new);
+    let os_start_thread = discover_start_thread_host_binding(&boot_words, boot_va_start)
+        .ok()
+        .flatten()
+        .map(|b| b.vram)
+        .filter(|&va| boot_va_start <= va && va < boot_va_end)
+        .map(VirtualAddress::new);
+    let wrappers = infer_pi_start_dma_wrappers_with_context(
         &boot_words,
         boot_va_start,
         VirtualAddress::new(os_pi_start_dma),
+        DmaWrapperContext {
+            os_recv_mesg,
+            os_start_thread,
+        },
     );
     report.wrappers_verified = wrappers.len();
     for wrapper in wrappers {

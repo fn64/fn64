@@ -95,6 +95,16 @@ pub struct PiStartDmaWrapper {
     pub callers: Vec<u32>,
 }
 
+/// Optional recognized libultra runtime symbols in `boot` that refine
+/// interprocedural helper verification without bypassing CFG soundness checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DmaWrapperContext {
+    /// Uniquely recognized `osRecvMesg` entry in `boot`.
+    pub os_recv_mesg: Option<VirtualAddress>,
+    /// Uniquely recognized `osStartThread` entry in `boot`.
+    pub os_start_thread: Option<VirtualAddress>,
+}
+
 /// Infer 1-level `osPiStartDma(..., OS_READ, ...)` wrappers inside `words`.
 ///
 /// Every admitted wrapper is verified by a two-pass bounded CFG abstract
@@ -112,6 +122,23 @@ pub fn infer_pi_start_dma_wrappers(
     words: &[u32],
     image_va_start: u32,
     os_pi_start_dma: VirtualAddress,
+) -> Vec<PiStartDmaWrapper> {
+    infer_pi_start_dma_wrappers_with_context(
+        words,
+        image_va_start,
+        os_pi_start_dma,
+        DmaWrapperContext::default(),
+    )
+}
+
+/// Same as [`infer_pi_start_dma_wrappers`], supplying recognized `boot`
+/// libultra scheduler entries (`osRecvMesg` / `osStartThread`) so synchronous
+/// DMA wrappers calling CFG-verified `osRecvMesg` can be admitted soundly.
+pub fn infer_pi_start_dma_wrappers_with_context(
+    words: &[u32],
+    image_va_start: u32,
+    os_pi_start_dma: VirtualAddress,
+    context: DmaWrapperContext,
 ) -> Vec<PiStartDmaWrapper> {
     let mut callers = BTreeMap::<u32, Vec<u32>>::new();
     let mut dma_call_indices = Vec::<usize>::new();
@@ -159,6 +186,7 @@ pub fn infer_pi_start_dma_wrappers(
             &words[entry_index..window_end],
             entry_va,
             os_pi_start_dma.get(),
+            context,
         ) {
             wrapper.callers = caller_sites;
             admitted.push(wrapper);
@@ -629,6 +657,13 @@ struct WrapState {
     /// materialized outside `$sp` or stored to memory. Any subsequent helper
     /// call could alias arbitrary frame slots and must clear tracked stack.
     stack_addr_escaped: bool,
+    /// Minimum frame-relative byte offset of any stack address escaped outside
+    /// `$sp` via a known constant offset (`$sp + imm`), or `Some(i32::MIN)` if
+    /// an unknown/non-constant stack-derived address escaped. Checked at every
+    /// `jal` call so no escaped wrapper pointer can ever lie below the callee's
+    /// entry `$sp` (proving the callee's private frame `[callee_sp, 0)` is
+    /// unaliased).
+    min_escaped_stack_offset: Option<i32>,
 }
 
 impl WrapState {
@@ -650,6 +685,7 @@ impl WrapState {
             rem_guard: None,
             exit_proof: None,
             stack_addr_escaped: false,
+            min_escaped_stack_offset: None,
         }
     }
 
@@ -762,6 +798,13 @@ impl WrapState {
             rem_guard: RemGuard::join(&self.rem_guard, &other.rem_guard),
             exit_proof: ExhaustedProof::join(self.exit_proof, other.exit_proof),
             stack_addr_escaped: self.stack_addr_escaped || other.stack_addr_escaped,
+            min_escaped_stack_offset: match (
+                self.min_escaped_stack_offset,
+                other.min_escaped_stack_offset,
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
         }
     }
 
@@ -791,6 +834,13 @@ impl WrapState {
             rem_guard: None,
             exit_proof: None,
             stack_addr_escaped: self.stack_addr_escaped || back.stack_addr_escaped,
+            min_escaped_stack_offset: match (
+                self.min_escaped_stack_offset,
+                back.min_escaped_stack_offset,
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
         }
     }
 
@@ -801,6 +851,10 @@ impl WrapState {
         let Some(slot) = sp.checked_add(offset) else {
             return WrapVal::Unknown;
         };
+        self.stack_word_at_frame_offset(slot)
+    }
+
+    fn stack_word_at_frame_offset(&self, slot: i32) -> WrapVal {
         if slot.rem_euclid(4) != 0 {
             return WrapVal::Unknown;
         }
@@ -896,6 +950,9 @@ enum WrapTerm {
         next: usize,
     },
     Return,
+    /// Non-returning compiler divide-by-zero/overflow guard (`break 6` / `break 7`)
+    /// inside a uniquely recognized `osRecvMesg` body.
+    AbortTrap,
 }
 
 #[derive(Clone, Debug)]
@@ -940,7 +997,7 @@ fn block_successors(block: &WrapBlock, by_start: &BTreeMap<usize, usize>) -> Vec
                 succs.push(idx);
             }
         }
-        WrapTerm::Return => {}
+        WrapTerm::Return | WrapTerm::AbortTrap => {}
     }
     succs
 }
@@ -1006,11 +1063,10 @@ fn reachable_without_dma(
     visited
 }
 
-fn is_exception_or_trap_instruction(inst: &Instruction) -> bool {
+fn is_non_eret_trap_instruction(inst: &Instruction) -> bool {
     matches!(
         inst,
         Instruction::Unknown { .. }
-            | Instruction::Eret
             | Instruction::Syscall { .. }
             | Instruction::Break { .. }
             | Instruction::Tge { .. }
@@ -1026,6 +1082,10 @@ fn is_exception_or_trap_instruction(inst: &Instruction) -> bool {
             | Instruction::Teqi { .. }
             | Instruction::Tnei { .. }
     )
+}
+
+fn is_exception_or_trap_instruction(inst: &Instruction) -> bool {
+    matches!(inst, Instruction::Eret) || is_non_eret_trap_instruction(inst)
 }
 
 fn is_valid_delay_slot(word: u32) -> bool {
@@ -1205,7 +1265,7 @@ fn build_wrapper_cfg(
                             worklist.push_back(*fallthrough);
                         }
                     }
-                    WrapTerm::Return => {}
+                    WrapTerm::Return | WrapTerm::AbortTrap => {}
                 }
                 raw_blocks.insert(start, (end, term));
                 break;
@@ -1408,17 +1468,62 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                         || matches!(state.regs[rt], WrapVal::Stack(_)))
             }
             0x08 | 0x09 | 0x18 | 0x19 => rt != 29 && matches!(state.regs[rs], WrapVal::Stack(_)),
-            0x10..=0x13 => matches!(state.regs[rt], WrapVal::Stack(_)),
+            0x10..=0x13 => {
+                // Only `mtc*`/`dmtc*`/`ctc*` read GPR `rt`; FP arithmetic uses
+                // bits 20:16 as an FPR number (`$f29`), not `$sp`.
+                matches!((word >> 21) & 0x1f, 0x04 | 0x05 | 0x06)
+                    && matches!(state.regs[rt], WrapVal::Stack(_))
+            }
             _ => matches!(state.regs[rs], WrapVal::Stack(_)),
         };
         if escaped {
             state.stack_addr_escaped = true;
+            let escaped_off = if matches!(op, 0x08 | 0x09 | 0x18 | 0x19) && rt != 29 {
+                match state.regs[rs] {
+                    WrapVal::Stack(sp_off) => sp_off.checked_add(imm).unwrap_or(i32::MIN),
+                    _ => i32::MIN,
+                }
+            } else if op == 0x00 && matches!(word & 0x3f, 0x21 | 0x25 | 0x2d) {
+                if rs == 0 {
+                    match state.regs[rt] {
+                        WrapVal::Stack(sp_off) => sp_off,
+                        _ => i32::MIN,
+                    }
+                } else if rt == 0 {
+                    match state.regs[rs] {
+                        WrapVal::Stack(sp_off) => sp_off,
+                        _ => i32::MIN,
+                    }
+                } else {
+                    i32::MIN
+                }
+            } else {
+                i32::MIN
+            };
+            state.min_escaped_stack_offset = Some(
+                state
+                    .min_escaped_stack_offset
+                    .map_or(escaped_off, |prev| prev.min(escaped_off)),
+            );
         }
     }
     if matches!(op, 0x28..=0x2e | 0x38 | 0x3c | 0x3f)
         && matches!(state.regs[rt], WrapVal::Stack(_))
     {
         state.stack_addr_escaped = true;
+        let escaped_off = if matches!(state.regs[rs], WrapVal::Stack(_)) {
+            match state.regs[rt] {
+                WrapVal::Stack(sp_off) => sp_off,
+                _ => i32::MIN,
+            }
+        } else {
+            i32::MIN
+        };
+        state.min_escaped_stack_offset = Some(
+            state
+                .min_escaped_stack_offset
+                .map_or(escaped_off, |prev| prev.min(escaped_off)),
+        );
     }
 
     match op {
@@ -2229,6 +2334,15 @@ fn run_wrapper_pass(
                 if state.regs[31] != WrapVal::Const(return_va) {
                     return None;
                 }
+                if let Some(min_escaped) = state.min_escaped_stack_offset {
+                    match state.regs[29] {
+                        WrapVal::Stack(cur_sp)
+                            if cur_sp
+                                .checked_add(0x10)
+                                .is_some_and(|arg_end| min_escaped >= arg_end) => {}
+                        _ => return None,
+                    }
+                }
                 if *target_va == os_pi_start_dma {
                     dma_call_state = Some(state.clone());
                     state.clobber_call(0x1c);
@@ -2249,7 +2363,7 @@ fn run_wrapper_pass(
                     &mut worklist,
                 );
             }
-            WrapTerm::Return => {
+            WrapTerm::Return | WrapTerm::AbortTrap => {
                 for &word in &window[block.start..block.end - 2] {
                     exec_wrap_word(&mut state, word);
                 }
@@ -2412,6 +2526,14 @@ enum CalleeVal {
     Bottom,
     Initial(u8),
     Sp(i32),
+    /// Caller-supplied pointer argument (`$a0..$a3`) plus a proven non-negative
+    /// byte offset `<= 0x7fff`. Because every wrapper call proves
+    /// `min_escaped_stack_offset >= caller_sp + 0x10` and `!sp_escaped`, stores
+    /// at non-negative offsets from `CallerPtr` cannot alias `[current_sp, 0x10)`.
+    CallerPtr(u32),
+    /// Pointer loaded from a constant static address (e.g. `*__osRunningThread`)
+    /// plus a proven non-negative byte offset `<= 0x7fff`.
+    GlobalPtr(u32),
     Const(u32),
     Unknown,
 }
@@ -2421,6 +2543,8 @@ impl CalleeVal {
         match (self, other) {
             (CalleeVal::Bottom, x) | (x, CalleeVal::Bottom) => x,
             (a, b) if a == b => a,
+            (CalleeVal::CallerPtr(a), CalleeVal::CallerPtr(b)) => CalleeVal::CallerPtr(a.max(b)),
+            (CalleeVal::GlobalPtr(a), CalleeVal::GlobalPtr(b)) => CalleeVal::GlobalPtr(a.max(b)),
             _ => CalleeVal::Unknown,
         }
     }
@@ -2429,7 +2553,8 @@ impl CalleeVal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CalleeState {
     regs: [CalleeVal; 32],
-    /// Only strictly negative offsets (`slot < 0`) inside the callee's own stack frame.
+    /// Aligned 4-byte slots in the callee's active frame and o32 incoming arg
+    /// save area (`slot < 0x10`).
     own_frame: BTreeMap<i32, CalleeVal>,
     sp_escaped: bool,
 }
@@ -2438,6 +2563,9 @@ impl CalleeState {
     fn entry() -> Self {
         let mut regs = [CalleeVal::Unknown; 32];
         regs[0] = CalleeVal::Const(0);
+        for reg in 4..=7 {
+            regs[reg] = CalleeVal::CallerPtr(0);
+        }
         for reg in 16..=23 {
             regs[reg] = CalleeVal::Initial(reg as u8);
         }
@@ -2518,6 +2646,19 @@ impl CalleeState {
                 true
             }
             CalleeVal::Const(_) => true,
+            CalleeVal::CallerPtr(off) | CalleeVal::GlobalPtr(off)
+                if imm >= 0 && off.saturating_add(imm as u32) <= 0x7fff =>
+            {
+                if self.sp_escaped {
+                    return false;
+                }
+                if let CalleeVal::Sp(sp) = self.regs[29] {
+                    self.own_frame.retain(|&slot, _| slot >= sp && slot < 0x10);
+                } else {
+                    self.own_frame.clear();
+                }
+                true
+            }
             _ => {
                 if self.sp_escaped {
                     return false;
@@ -2580,7 +2721,12 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                         || matches!(state.regs[rt], CalleeVal::Sp(_)))
             }
             0x08 | 0x09 | 0x18 | 0x19 => rt != 29 && matches!(state.regs[rs], CalleeVal::Sp(_)),
-            0x10..=0x13 => matches!(state.regs[rt], CalleeVal::Sp(_)),
+            0x10..=0x13 => {
+                // Only `mtc*`/`dmtc*`/`ctc*` read GPR `rt`; FP arithmetic uses
+                // bits 20:16 as an FPR number (`$f29`), not `$sp`.
+                matches!((word >> 21) & 0x1f, 0x04 | 0x05 | 0x06)
+                    && matches!(state.regs[rt], CalleeVal::Sp(_))
+            }
             _ => matches!(state.regs[rs], CalleeVal::Sp(_)),
         };
         if escaped {
@@ -2639,6 +2785,14 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                     CalleeVal::Sp(sp) => sp
                         .checked_add(imm)
                         .map_or(CalleeVal::Unknown, CalleeVal::Sp),
+                    CalleeVal::CallerPtr(off) if imm > 0 => off
+                        .checked_add(imm as u32)
+                        .filter(|&sum| sum <= 0x7fff)
+                        .map_or(CalleeVal::Unknown, CalleeVal::CallerPtr),
+                    CalleeVal::GlobalPtr(off) if imm > 0 => off
+                        .checked_add(imm as u32)
+                        .filter(|&sum| sum <= 0x7fff)
+                        .map_or(CalleeVal::Unknown, CalleeVal::GlobalPtr),
                     CalleeVal::Const(c) => CalleeVal::Const(c.wrapping_add(imm as u32)),
                     _ => CalleeVal::Unknown,
                 }
@@ -2658,13 +2812,15 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
         }
         0x0f => state.set_reg(rt, CalleeVal::Const(uimm << 16)),
         0x23 => {
-            // lw: only negative offsets `< 0` belong to this callee's own frame.
+            // lw: read tracked slots in `[callee_sp, 0x10)` (own frame + o32
+            // incoming arg save area); loads from constant globals yield `GlobalPtr(0)`.
             let value = match state.regs[rs] {
                 CalleeVal::Sp(sp) => sp
                     .checked_add(imm)
-                    .filter(|&slot| slot < 0 && slot.rem_euclid(4) == 0)
+                    .filter(|&slot| slot < 0x10 && slot.rem_euclid(4) == 0)
                     .and_then(|slot| state.own_frame.get(&slot).copied())
                     .unwrap_or(CalleeVal::Unknown),
+                CalleeVal::Const(_) => CalleeVal::GlobalPtr(0),
                 _ => CalleeVal::Unknown,
             };
             state.set_reg(rt, value);
@@ -2685,7 +2841,7 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                     if end > 0x10 {
                         return false;
                     }
-                    if slot < 0 && slot.rem_euclid(4) == 0 {
+                    if slot < 0x10 && slot.rem_euclid(4) == 0 {
                         let val = state.regs[rt];
                         if val == CalleeVal::Unknown {
                             state.own_frame.remove(&slot);
@@ -2697,6 +2853,18 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                     }
                 }
                 CalleeVal::Const(_) => {}
+                CalleeVal::CallerPtr(off) | CalleeVal::GlobalPtr(off)
+                    if imm >= 0 && off.saturating_add(imm as u32) <= 0x7fff =>
+                {
+                    if state.sp_escaped {
+                        return false;
+                    }
+                    if let CalleeVal::Sp(sp) = state.regs[29] {
+                        state.own_frame.retain(|&slot, _| slot >= sp && slot < 0x10);
+                    } else {
+                        state.own_frame.clear();
+                    }
+                }
                 _ => {
                     if state.sp_escaped {
                         return false;
@@ -2751,16 +2919,586 @@ fn va_in_ranges(va: u32, ranges: &[(u32, u32)]) -> bool {
     ranges.iter().any(|&(start, end)| va >= start && va < end)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct YieldSpState {
+    /// Registers directly derived from `$sp` (never allowed as store base or
+    /// moved into HI/LO/COP).
+    sp_direct: u32,
+    /// Registers loaded from memory after a `$sp`-derived register was stored
+    /// to memory (never allowed as store base, so `sw $sp; lw $t1; sw ($t1)`
+    /// is rejected, while restoring `sr`/`hi`/`lo` into COP0/HI/LO is allowed).
+    sp_reloaded: u32,
+    sp_stored: bool,
+}
+
+impl YieldSpState {
+    fn entry() -> Self {
+        Self {
+            sp_direct: 1u32 << 29,
+            sp_reloaded: 0,
+            sp_stored: false,
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            sp_direct: self.sp_direct | other.sp_direct,
+            sp_reloaded: self.sp_reloaded | other.sp_reloaded,
+            sp_stored: self.sp_stored || other.sp_stored,
+        }
+    }
+}
+
+fn step_yield_sp_state(state: &mut YieldSpState, word: u32) -> bool {
+    let op = word >> 26;
+    let rs = ((word >> 21) & 0x1f) as usize;
+    let rt = ((word >> 16) & 0x1f) as usize;
+    let rd = ((word >> 11) & 0x1f) as usize;
+    let bit = |r: usize| -> u32 {
+        if r == 0 {
+            0
+        } else {
+            1u32 << r
+        }
+    };
+    let has = |mask: u32, r: usize| -> bool { r != 0 && (mask & (1u32 << r)) != 0 };
+
+    // Reject ANY store whose base register may hold a `$sp`-derived or
+    // post-store reloaded pointer so a yield primitive cannot overwrite caller
+    // stack locals directly or via `sw $sp; lw $t1; sw ($t1)`.
+    if matches!(
+        op,
+        0x28..=0x2e | 0x38 | 0x39 | 0x3a | 0x3c | 0x3d | 0x3e | 0x3f
+    ) {
+        if has(state.sp_direct | state.sp_reloaded, rs) {
+            return false;
+        }
+        if !matches!(op, 0x39 | 0x3a | 0x3d | 0x3e) && has(state.sp_direct | state.sp_reloaded, rt) {
+            state.sp_stored = true;
+        }
+        // `sc`/`scd` write 0/1 to `rt` (never `$sp`-derived).
+        if matches!(op, 0x38 | 0x3c) {
+            state.sp_direct &= !bit(rt);
+            state.sp_reloaded &= !bit(rt);
+        }
+        return true;
+    }
+
+    match op {
+        0x00 => {
+            let funct = word & 0x3f;
+            if matches!(funct, 0x11 | 0x13) {
+                // `mthi`/`mtlo`: reject moving directly `$sp`-derived values into HI/LO.
+                if has(state.sp_direct, rs) {
+                    return false;
+                }
+            } else if matches!(funct, 0x18..=0x1f) {
+                // `mult`/`div`/`dmult`/`ddiv`: reject directly `$sp`-derived operands into HI/LO.
+                if has(state.sp_direct, rs) || has(state.sp_direct, rt) {
+                    return false;
+                }
+            } else if rd != 0 {
+                let propagate = |mask: u32| match funct {
+                    0x00 | 0x02 | 0x03 | 0x38 | 0x3a | 0x3b | 0x3c | 0x3e | 0x3f => has(mask, rt),
+                    0x04 | 0x06 | 0x07 | 0x14 | 0x16 | 0x17 | 0x20..=0x27 | 0x2c..=0x2f => {
+                        has(mask, rs) || has(mask, rt)
+                    }
+                    _ => false,
+                };
+                if propagate(state.sp_direct) {
+                    state.sp_direct |= bit(rd);
+                } else {
+                    state.sp_direct &= !bit(rd);
+                }
+                if propagate(state.sp_reloaded)
+                    || (state.sp_stored && matches!(funct, 0x10 | 0x12))
+                {
+                    state.sp_reloaded |= bit(rd);
+                } else {
+                    state.sp_reloaded &= !bit(rd);
+                }
+            }
+        }
+        0x08 | 0x09 | 0x0c | 0x0d | 0x0e | 0x18 | 0x19 => {
+            if rt != 0 {
+                if has(state.sp_direct, rs) {
+                    state.sp_direct |= bit(rt);
+                } else {
+                    state.sp_direct &= !bit(rt);
+                }
+                if has(state.sp_reloaded, rs) {
+                    state.sp_reloaded |= bit(rt);
+                } else {
+                    state.sp_reloaded &= !bit(rt);
+                }
+            }
+        }
+        0x0a | 0x0b | 0x0f => {
+            state.sp_direct &= !bit(rt);
+            state.sp_reloaded &= !bit(rt);
+        }
+        0x1a | 0x1b | 0x20..=0x27 | 0x30 | 0x34 | 0x37 => {
+            state.sp_direct &= !bit(rt);
+            if state.sp_stored {
+                state.sp_reloaded |= bit(rt);
+            } else {
+                state.sp_reloaded &= !bit(rt);
+            }
+        }
+        0x10..=0x13 => {
+            let sub = (word >> 21) & 0x1f;
+            if matches!(sub, 0x04 | 0x05 | 0x06) && has(state.sp_direct, rt) {
+                return false;
+            }
+            if matches!(sub, 0x00 | 0x01 | 0x02) {
+                state.sp_direct &= !bit(rt);
+                if state.sp_stored {
+                    state.sp_reloaded |= bit(rt);
+                } else {
+                    state.sp_reloaded &= !bit(rt);
+                }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Verify an internal libultra scheduler yield/dispatch primitive (such as
+/// `__osEnqueueAndYield` -> `__osDispatchThread`) invoked exclusively from a
+/// CFG-and-dataflow-verified `osRecvMesg` (or its verified `osStartThread`
+/// callee).
+///
+/// Proves that the primitive:
+/// - never overlaps `wrapper_ranges` or reaches `os_pi_start_dma` / sibling DMA;
+/// - never executes traps, indirect jumps (`jr`, including `jr $ra`), `jalr`,
+///   branch-and-link, or prohibited delay slots;
+/// - exits strictly via CP0 `eret` (at least one reachable `eret`, zero `jr $ra`);
+/// - never stores through `$sp` or any register derived from `$sp`; and
+/// - calls only nested helpers that pass strict [`verify_returning_callee`].
+#[allow(clippy::too_many_arguments)]
+fn verify_scheduler_yield_primitive(
+    words: &[u32],
+    image_va_start: u32,
+    callee_va: u32,
+    os_pi_start_dma: u32,
+    context: DmaWrapperContext,
+    wrapper_ranges: &[(u32, u32)],
+    depth: usize,
+    active_stack: &mut BTreeSet<u32>,
+) -> bool {
+    if callee_va == os_pi_start_dma || va_in_ranges(callee_va, wrapper_ranges) {
+        return false;
+    }
+    if depth > MAX_CALLEE_DEPTH || !active_stack.insert(callee_va) {
+        return false;
+    }
+
+    let ok = (|| -> bool {
+        let Some(entry_idx) = target_word_index(callee_va, image_va_start, words.len()) else {
+            return false;
+        };
+        let mut worklist = VecDeque::from([entry_idx]);
+        let mut leaders = BTreeSet::from([entry_idx]);
+        let mut raw_blocks = BTreeMap::<usize, (usize, WrapTerm)>::new();
+        let mut nested_calls = BTreeSet::new();
+        let mut saw_eret = false;
+
+        while let Some(start) = worklist.pop_front() {
+            if raw_blocks.contains_key(&start) {
+                continue;
+            }
+            if raw_blocks.len() >= MAX_CALLEE_BLOCKS {
+                return false;
+            }
+            let mut cursor = start;
+            loop {
+                if cursor >= words.len() {
+                    return false;
+                }
+                let pc = image_va_start.wrapping_add((cursor as u32).wrapping_mul(4));
+                if va_in_ranges(pc, wrapper_ranges) {
+                    return false;
+                }
+                let word = words[cursor];
+                let decoded = decode(word);
+                if matches!(decoded, Instruction::Eret) {
+                    saw_eret = true;
+                    raw_blocks.insert(start, (cursor + 1, WrapTerm::Return));
+                    break;
+                }
+                if is_non_eret_trap_instruction(&decoded) {
+                    return false;
+                }
+                let term = match classify_control(word) {
+                    ControlOp::Plain => {
+                        cursor += 1;
+                        if leaders.contains(&cursor) {
+                            Some((cursor, WrapTerm::Fallthrough(cursor)))
+                        } else {
+                            None
+                        }
+                    }
+                    ControlOp::Trap
+                    | ControlOp::Invalid { .. }
+                    | ControlOp::Jalr { .. }
+                    | ControlOp::Jr { .. } => {
+                        return false;
+                    }
+                    ControlOp::J { target } => {
+                        let Some(&delay) = words.get(cursor + 1) else {
+                            return false;
+                        };
+                        if va_in_ranges(pc.wrapping_add(4), wrapper_ranges)
+                            || !is_valid_delay_slot(delay)
+                        {
+                            return false;
+                        }
+                        let target_va = ((pc.wrapping_add(4)) & 0xf000_0000) | (target << 2);
+                        if va_in_ranges(target_va, wrapper_ranges) {
+                            return false;
+                        }
+                        let Some(target_idx) =
+                            target_word_index(target_va, image_va_start, words.len())
+                        else {
+                            return false;
+                        };
+                        Some((cursor + 2, WrapTerm::Jump(target_idx)))
+                    }
+                    ControlOp::UnconditionalBranch { target } => {
+                        let Some(&delay) = words.get(cursor + 1) else {
+                            return false;
+                        };
+                        if va_in_ranges(pc.wrapping_add(4), wrapper_ranges)
+                            || !is_valid_delay_slot(delay)
+                        {
+                            return false;
+                        }
+                        let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                        if va_in_ranges(target_va, wrapper_ranges) {
+                            return false;
+                        }
+                        let Some(target_idx) =
+                            target_word_index(target_va, image_va_start, words.len())
+                        else {
+                            return false;
+                        };
+                        Some((cursor + 2, WrapTerm::Jump(target_idx)))
+                    }
+                    ControlOp::Branch { target, link } | ControlOp::BranchLikely { target, link } => {
+                        if link {
+                            return false;
+                        }
+                        let likely = matches!(classify_control(word), ControlOp::BranchLikely { .. });
+                        let Some(&delay) = words.get(cursor + 1) else {
+                            return false;
+                        };
+                        if va_in_ranges(pc.wrapping_add(4), wrapper_ranges)
+                            || !is_valid_delay_slot(delay)
+                        {
+                            return false;
+                        }
+                        let target_va = pc.wrapping_add(4).wrapping_add(target.wrapping_mul(4));
+                        if va_in_ranges(target_va, wrapper_ranges) {
+                            return false;
+                        }
+                        let Some(target_idx) =
+                            target_word_index(target_va, image_va_start, words.len())
+                        else {
+                            return false;
+                        };
+                        let fallthrough_idx = cursor + 2;
+                        if fallthrough_idx >= words.len() {
+                            return false;
+                        }
+                        Some((
+                            cursor + 2,
+                            WrapTerm::Branch {
+                                target: target_idx,
+                                fallthrough: fallthrough_idx,
+                                likely,
+                            },
+                        ))
+                    }
+                    ControlOp::Jal { target } => {
+                        let Some(&delay) = words.get(cursor + 1) else {
+                            return false;
+                        };
+                        if va_in_ranges(pc.wrapping_add(4), wrapper_ranges)
+                            || !is_valid_delay_slot(delay)
+                        {
+                            return false;
+                        }
+                        let target_va = ((pc.wrapping_add(4)) & 0xf000_0000) | (target << 2);
+                        if target_va == os_pi_start_dma || va_in_ranges(target_va, wrapper_ranges) {
+                            return false;
+                        }
+                        let next_idx = cursor + 2;
+                        if next_idx >= words.len() {
+                            return false;
+                        }
+                        nested_calls.insert(target_va);
+                        Some((
+                            cursor + 2,
+                            WrapTerm::Call {
+                                target_va,
+                                next: next_idx,
+                            },
+                        ))
+                    }
+                };
+                if let Some((end, term)) = term {
+                    match &term {
+                        WrapTerm::Fallthrough(next)
+                        | WrapTerm::Jump(next)
+                        | WrapTerm::Call { next, .. } => {
+                            if leaders.insert(*next) {
+                                worklist.push_back(*next);
+                            }
+                        }
+                        WrapTerm::Branch {
+                            target,
+                            fallthrough,
+                            ..
+                        } => {
+                            if leaders.insert(*target) {
+                                worklist.push_back(*target);
+                            }
+                            if leaders.insert(*fallthrough) {
+                                worklist.push_back(*fallthrough);
+                            }
+                        }
+                        WrapTerm::Return | WrapTerm::AbortTrap => {}
+                    }
+                    raw_blocks.insert(start, (end, term));
+                    break;
+                }
+            }
+        }
+
+        if !saw_eret {
+            return false;
+        }
+        // Every helper called by the yield primitive (e.g. `__osEnqueueThread`,
+        // `__osPopThread`) must pass strict returning-callee verification with
+        // scheduler yield relaxation disabled.
+        for &nested in &nested_calls {
+            if !verify_returning_callee(
+                words,
+                image_va_start,
+                nested,
+                os_pi_start_dma,
+                context,
+                false,
+                wrapper_ranges,
+                depth + 1,
+                active_stack,
+            ) {
+                return false;
+            }
+        }
+
+        // Split interior leaders and run monotone `$sp`-derivation fixpoint.
+        let mut blocks = Vec::new();
+        let mut by_start = BTreeMap::new();
+        for (&start, (end, term)) in &raw_blocks {
+            if let Some(&split) = leaders.range((start + 1)..*end).next() {
+                if !matches!(term, WrapTerm::Fallthrough(_) | WrapTerm::Return) && split == end - 1
+                {
+                    return false;
+                }
+                let block_idx = blocks.len();
+                by_start.insert(start, block_idx);
+                blocks.push(WrapBlock {
+                    start,
+                    end: split,
+                    term: WrapTerm::Fallthrough(split),
+                });
+                if !raw_blocks.contains_key(&split) {
+                    let mut cur = split;
+                    while let Some(&next_split) = leaders.range((cur + 1)..*end).next() {
+                        if !matches!(term, WrapTerm::Fallthrough(_) | WrapTerm::Return)
+                            && next_split == end - 1
+                        {
+                            return false;
+                        }
+                        let idx = blocks.len();
+                        by_start.insert(cur, idx);
+                        blocks.push(WrapBlock {
+                            start: cur,
+                            end: next_split,
+                            term: WrapTerm::Fallthrough(next_split),
+                        });
+                        cur = next_split;
+                    }
+                    let idx = blocks.len();
+                    by_start.insert(cur, idx);
+                    blocks.push(WrapBlock {
+                        start: cur,
+                        end: *end,
+                        term: term.clone(),
+                    });
+                }
+            } else {
+                let block_idx = blocks.len();
+                by_start.insert(start, block_idx);
+                blocks.push(WrapBlock {
+                    start,
+                    end: *end,
+                    term: term.clone(),
+                });
+            }
+        }
+
+        let Some(&entry_block) = by_start.get(&entry_idx) else {
+            return false;
+        };
+        const CALLER_SAVED_MASK: u32 = (1u32 << 1)
+            | (1u32 << 2)
+            | (1u32 << 3)
+            | (1u32 << 4)
+            | (1u32 << 5)
+            | (1u32 << 6)
+            | (1u32 << 7)
+            | (1u32 << 8)
+            | (1u32 << 9)
+            | (1u32 << 10)
+            | (1u32 << 11)
+            | (1u32 << 12)
+            | (1u32 << 13)
+            | (1u32 << 14)
+            | (1u32 << 15)
+            | (1u32 << 24)
+            | (1u32 << 25)
+            | (1u32 << 26)
+            | (1u32 << 27)
+            | (1u32 << 28)
+            | (1u32 << 31);
+        let mut incoming: Vec<Option<YieldSpState>> = vec![None; blocks.len()];
+        incoming[entry_block] = Some(YieldSpState::entry());
+        let mut q = BTreeSet::from([entry_block]);
+        let mut steps = 0usize;
+        let propagate = |succ_start: usize,
+                         out_state: YieldSpState,
+                         by_start: &BTreeMap<usize, usize>,
+                         incoming: &mut [Option<YieldSpState>],
+                         q: &mut BTreeSet<usize>|
+         -> bool {
+            let Some(&succ) = by_start.get(&succ_start) else {
+                return false;
+            };
+            let merged = match incoming[succ] {
+                Some(prev) => prev.join(out_state),
+                None => out_state,
+            };
+            if incoming[succ] != Some(merged) {
+                incoming[succ] = Some(merged);
+                q.insert(succ);
+            }
+            true
+        };
+
+        while let Some(block_idx) = q.pop_first() {
+            steps += 1;
+            if steps > MAX_FIXPOINT_STEPS {
+                return false;
+            }
+            let mut sp_state = incoming[block_idx].expect("queued block has state");
+            let block = &blocks[block_idx];
+            match &block.term {
+                WrapTerm::Fallthrough(next) => {
+                    for &word in &words[block.start..block.end] {
+                        if !step_yield_sp_state(&mut sp_state, word) {
+                            return false;
+                        }
+                    }
+                    if !propagate(*next, sp_state, &by_start, &mut incoming, &mut q) {
+                        return false;
+                    }
+                }
+                WrapTerm::Jump(next) => {
+                    for &word in &words[block.start..block.end - 2] {
+                        if !step_yield_sp_state(&mut sp_state, word) {
+                            return false;
+                        }
+                    }
+                    if !step_yield_sp_state(&mut sp_state, words[block.end - 1]) {
+                        return false;
+                    }
+                    if !propagate(*next, sp_state, &by_start, &mut incoming, &mut q) {
+                        return false;
+                    }
+                }
+                WrapTerm::Branch {
+                    target,
+                    fallthrough,
+                    likely,
+                } => {
+                    for &word in &words[block.start..block.end - 2] {
+                        if !step_yield_sp_state(&mut sp_state, word) {
+                            return false;
+                        }
+                    }
+                    let mut taken = sp_state;
+                    let mut fall = sp_state;
+                    if !step_yield_sp_state(&mut taken, words[block.end - 1]) {
+                        return false;
+                    }
+                    if !*likely && !step_yield_sp_state(&mut fall, words[block.end - 1]) {
+                        return false;
+                    }
+                    if !propagate(*target, taken, &by_start, &mut incoming, &mut q)
+                        || !propagate(*fallthrough, fall, &by_start, &mut incoming, &mut q)
+                    {
+                        return false;
+                    }
+                }
+                WrapTerm::Call { next, .. } => {
+                    for &word in &words[block.start..block.end - 2] {
+                        if !step_yield_sp_state(&mut sp_state, word) {
+                            return false;
+                        }
+                    }
+                    sp_state.sp_direct &= !(1u32 << 31);
+                    sp_state.sp_reloaded &= !(1u32 << 31);
+                    if !step_yield_sp_state(&mut sp_state, words[block.end - 1]) {
+                        return false;
+                    }
+                    sp_state.sp_direct &= !CALLER_SAVED_MASK;
+                    sp_state.sp_reloaded &= !CALLER_SAVED_MASK;
+                    if !propagate(*next, sp_state, &by_start, &mut incoming, &mut q) {
+                        return false;
+                    }
+                }
+                WrapTerm::Return | WrapTerm::AbortTrap => {
+                    // Terminated by `ERET` (no delay slot).
+                    for &word in &words[block.start..block.end - 1] {
+                        if !step_yield_sp_state(&mut sp_state, word) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    })();
+
+    active_stack.remove(&callee_va);
+    ok
+}
+
 /// Verify that a non-DMA `jal callee_va` invoked from a wrapper candidate is a
 /// well-behaved o32 callee that cannot jump/trampoline back into the wrapper,
-/// call `osPiStartDma`, tamper with `$ra`, clobber callee-saved registers
-/// (`$s0..$s7`, `$fp`, `$sp`), or overwrite the caller's preserved stack locals.
+/// call DMA, tamper with `$ra`, clobber callee-saved registers (`$s0..$s7`,
+/// `$fp`, `$sp`), or overwrite the caller's preserved stack locals.
 #[allow(clippy::too_many_arguments)]
 fn verify_returning_callee(
     words: &[u32],
     image_va_start: u32,
     callee_va: u32,
     os_pi_start_dma: u32,
+    context: DmaWrapperContext,
+    allow_scheduler_yield: bool,
     wrapper_ranges: &[(u32, u32)],
     depth: usize,
     active_stack: &mut BTreeSet<u32>,
@@ -2782,6 +3520,8 @@ fn verify_returning_callee(
         let mut nested_calls = BTreeSet::new();
         let mut saw_return = false;
 
+        let is_recognized_recv =
+            depth == 0 && context.os_recv_mesg.map(|v| v.get()) == Some(callee_va);
         while let Some(start) = worklist.pop_front() {
             if raw_blocks.contains_key(&start) {
                 continue;
@@ -2800,6 +3540,17 @@ fn verify_returning_callee(
                 }
                 let word = words[cursor];
                 let decoded = decode(word);
+                // IDO/GCC emits `break 6` (0x1800 = 6144, signed div overflow)
+                // and `break 7` (0x1c00 = 7168, div-by-zero) inside libultra
+                // `osRecvMesg`'s `(mq->first + 1) % mq->msgCount` modulo.
+                // Treat those compiler divide guards as non-returning aborts
+                // ONLY inside uniquely recognized `osRecvMesg`.
+                if is_recognized_recv
+                    && matches!(decoded, Instruction::Break { code: 0x1800 | 0x1c00 })
+                {
+                    raw_blocks.insert(start, (cursor + 1, WrapTerm::AbortTrap));
+                    break;
+                }
                 if is_exception_or_trap_instruction(&decoded) {
                     return false;
                 }
@@ -2952,7 +3703,7 @@ fn verify_returning_callee(
                                 worklist.push_back(*fallthrough);
                             }
                         }
-                        WrapTerm::Return => {}
+                        WrapTerm::Return | WrapTerm::AbortTrap => {}
                     }
                     raw_blocks.insert(start, (end, term));
                     break;
@@ -2963,16 +3714,34 @@ fn verify_returning_callee(
         if !saw_return {
             return false;
         }
+        let child_allow_scheduler = (depth == 0
+            && context.os_recv_mesg.map(|v| v.get()) == Some(callee_va))
+            || (depth == 1
+                && allow_scheduler_yield
+                && context.os_start_thread.map(|v| v.get()) == Some(callee_va));
         for &nested in &nested_calls {
-            if !verify_returning_callee(
+            let nested_ok = verify_returning_callee(
                 words,
                 image_va_start,
                 nested,
                 os_pi_start_dma,
+                context,
+                child_allow_scheduler,
                 wrapper_ranges,
                 depth + 1,
                 active_stack,
-            ) {
+            ) || (child_allow_scheduler
+                && verify_scheduler_yield_primitive(
+                    words,
+                    image_va_start,
+                    nested,
+                    os_pi_start_dma,
+                    context,
+                    wrapper_ranges,
+                    depth + 1,
+                    active_stack,
+                ));
+            if !nested_ok {
                 return false;
             }
         }
@@ -2982,7 +3751,9 @@ fn verify_returning_callee(
         let mut by_start = BTreeMap::new();
         for (&start, (end, term)) in &raw_blocks {
             if let Some(&split) = leaders.range((start + 1)..*end).next() {
-                if !matches!(term, WrapTerm::Fallthrough(_)) && split == end - 1 {
+                if !matches!(term, WrapTerm::Fallthrough(_) | WrapTerm::AbortTrap)
+                    && split == end - 1
+                {
                     return false;
                 }
                 let block_idx = blocks.len();
@@ -2995,7 +3766,9 @@ fn verify_returning_callee(
                 if !raw_blocks.contains_key(&split) {
                     let mut cur = split;
                     while let Some(&next_split) = leaders.range((cur + 1)..*end).next() {
-                        if !matches!(term, WrapTerm::Fallthrough(_)) && next_split == end - 1 {
+                        if !matches!(term, WrapTerm::Fallthrough(_) | WrapTerm::AbortTrap)
+                            && next_split == end - 1
+                        {
                             return false;
                         }
                         let idx = blocks.len();
@@ -3134,6 +3907,13 @@ fn verify_returning_callee(
                     }
                     verified_returns.insert(block_idx);
                 }
+                WrapTerm::AbortTrap => {
+                    for &w in &words[block.start..block.end - 1] {
+                        if !exec_callee_word(&mut state, w) {
+                            return false;
+                        }
+                    }
+                }
             }
         }
 
@@ -3154,6 +3934,7 @@ fn verify_wrapper_candidate(
     window: &[u32],
     entry_va: u32,
     os_pi_start_dma: u32,
+    context: DmaWrapperContext,
 ) -> Option<PiStartDmaWrapper> {
     let cfg = build_wrapper_cfg(window, entry_va, os_pi_start_dma)?;
     let mut forbidden_ranges: Vec<(u32, u32)> = cfg
@@ -3167,12 +3948,8 @@ fn verify_wrapper_candidate(
         })
         .collect();
     // Forbid helpers from reaching `os_pi_start_dma` by ANY path (fallthrough,
-    // tail `j`, branch, or `jal`), not just via `jal`.
+    // tail `j`, branch, or `jal`).
     forbidden_ranges.push((os_pi_start_dma, os_pi_start_dma.saturating_add(4)));
-    // Verify every non-DMA helper call is a disjoint returning o32 callee
-    // (zero unverified trusted-helper bypasses; closes trampoline re-entry,
-    // hidden DMA calls/tail-jumps, `$ra` tampering, `$gp`/`$s*` clobbers,
-    // stack-pointer escapes, and caller-frame writes).
     let mut active_stack = BTreeSet::new();
     for block in &cfg.blocks {
         if let WrapTerm::Call { target_va, .. } = block.term {
@@ -3182,6 +3959,8 @@ fn verify_wrapper_candidate(
                     image_va_start,
                     target_va,
                     os_pi_start_dma,
+                    context,
+                    false,
                     &forbidden_ranges,
                     0,
                     &mut active_stack,
@@ -3193,20 +3972,17 @@ fn verify_wrapper_candidate(
     }
     // Pass 1: acyclic entry iteration — guarantees zero pre-call base offsets.
     let entry_pass = run_wrapper_pass(&cfg, window, entry_va, os_pi_start_dma, false)?;
-    let e_dir = entry_pass.dma_call_state.regs[6];
-    let e_dev = entry_pass.dma_call_state.regs[7];
-    let e_dram = entry_pass.dma_call_state.stack_word(0x10);
-    let e_len = entry_pass.dma_call_state.stack_word(0x14);
-    if e_dir != WrapVal::Const(0) {
+    let e_state = &entry_pass.dma_call_state;
+    if e_state.regs[6] != WrapVal::Const(0) {
         return None;
     }
-    let WrapVal::Arg(dev_reg) = e_dev else {
+    let WrapVal::Arg(dev_reg) = e_state.regs[7] else {
         return None;
     };
-    let WrapVal::Arg(dram_reg) = e_dram else {
+    let WrapVal::Arg(dram_reg) = e_state.stack_word(0x10) else {
         return None;
     };
-    let (size_reg, size_is_end) = match e_len {
+    let (size_reg, size_is_end) = match e_state.stack_word(0x14) {
         WrapVal::Arg(r) | WrapVal::Chunk { reg: r, .. } => (r, false),
         WrapVal::EndMinusStart { start, end }
         | WrapVal::ChunkEndMinusStart { start, end, .. }
@@ -3222,13 +3998,13 @@ fn verify_wrapper_candidate(
 
     // Pass 2: full CFG fixpoint (including all branches and backedges).
     let full_pass = run_wrapper_pass(&cfg, window, entry_va, os_pi_start_dma, true)?;
-    let f_dir = full_pass.dma_call_state.regs[6];
-    let f_dev = full_pass.dma_call_state.regs[7];
-    let f_dram = full_pass.dma_call_state.stack_word(0x10);
-    let f_len = full_pass.dma_call_state.stack_word(0x14);
-    if f_dir != WrapVal::Const(0) {
+    let f_state = &full_pass.dma_call_state;
+    if f_state.regs[6] != WrapVal::Const(0) {
         return None;
     }
+    let f_dev = f_state.regs[7];
+    let f_dram = f_state.stack_word(0x10);
+    let f_len = f_state.stack_word(0x14);
 
     let expected_len_key = LenKey {
         reg: size_reg,
@@ -4202,6 +4978,382 @@ mod tests {
         assert!(
             rejected.is_empty(),
             "wrapper containing two osPiStartDma calls must be rejected"
+        );
+    }
+
+    #[test]
+    fn admits_sync_wrapper_calling_verified_os_recv_mesg_with_yield_and_divide_guards() {
+        const ERET: u32 = 0x4200_0018;
+        const BREAK_OVERFLOW: u32 = (0x1800 << 6) | 0x0d;
+        const BREAK_DIV0: u32 = (0x1c00 << 6) | 0x0d;
+        // `add.s $f0, $f2, $f29` (ft == 29 must NOT trigger false `$sp` escape)
+        const ADD_S_F29: u32 = (0x11 << 26) | (0x10 << 21) | (29 << 16) | (2 << 11);
+        const MTC0_K1_SR: u32 = (0x10 << 26) | (0x04 << 21) | (27 << 16) | (12 << 11);
+
+        let base = 0x8000_0400u32;
+        let wrapper_va = base + 0x20;
+        let pi_va = base + 0x100;
+        let recv_va = base + 0x120;
+        let yield_va = base + 0x200;
+        let enqueue_va = base + 0x280;
+        let start_thread_va = base + 0x2c0;
+        let dispatch_va = base + 0x320;
+
+        let mut words = vec![NOP; 0x100];
+        // Caller -> wrapper
+        words[0] = jal(wrapper_va);
+        words[2] = JR_RA;
+
+        // Wrapper: 1-shot osPiStartDma(..., OS_READ) followed by `osRecvMesg(&mq, &msg, 1)`
+        // where `&mq = $sp + 0x18` (`>= cur_sp + 0x10`) and an FP op using `$f29`.
+        let w = 8;
+        words[w] = i_type(0x09, 29, 29, -0x30);
+        words[w + 1] = i_type(0x2b, 29, 31, 0x2c);
+        words[w + 2] = ADD_S_F29;
+        words[w + 3] = i_type(0x2b, 29, 5, 0x10); // dram
+        words[w + 4] = i_type(0x2b, 29, 6, 0x14); // len
+        words[w + 5] = r_type(4, 0, 7, 0x21); // $a3 = dev
+        words[w + 6] = r_type(0, 0, 6, 0x21); // $a2 = 0 (OS_READ)
+        words[w + 7] = jal(pi_va);
+        words[w + 8] = NOP;
+        words[w + 9] = i_type(0x09, 29, 4, 0x18); // $a0 = &mq (>= cur_sp + 0x10)
+        words[w + 10] = i_type(0x09, 29, 5, 0x20); // $a1 = &msg
+        words[w + 11] = i_type(0x09, 0, 6, 1); // $a2 = OS_MESG_BLOCK
+        words[w + 12] = jal(recv_va);
+        words[w + 13] = NOP;
+        words[w + 14] = i_type(0x23, 29, 31, 0x2c);
+        words[w + 15] = JR_RA;
+        words[w + 16] = i_type(0x09, 29, 29, 0x30);
+
+        // `osRecvMesg`: saves `$ra/$s0/$s1` in private frame and `$a0/$a1` in o32
+        // incoming arg area `[0, 0x10)`, stores through `GlobalPtr` (`*__osRunningThread`)
+        // and `CallerPtr` (`$a0`, `$a1`), contains compiler `break 6`/`break 7` guards,
+        // calls `__osEnqueueAndYield` (`eret`) and `osStartThread` (`jal dispatch_va`).
+        let r = ((recv_va - base) / 4) as usize;
+        words[r] = i_type(0x09, 29, 29, -0x28);
+        words[r + 1] = i_type(0x2b, 29, 31, 0x1c); // $ra at -12
+        words[r + 2] = i_type(0x2b, 29, 16, 0x14); // $s0 at -20
+        words[r + 3] = i_type(0x2b, 29, 17, 0x18); // $s1 at -16
+        words[r + 4] = i_type(0x2b, 29, 4, 0x28); // $a0 at 0 (o32 arg area)
+        words[r + 5] = i_type(0x2b, 29, 5, 0x2c); // $a1 at +4
+        words[r + 6] = i_type(0x0f, 0, 8, 0x800f_u16 as i16); // lui $t0, 0x800f
+        words[r + 7] = i_type(0x23, 8, 8, 0x100); // lw $t0, *__osRunningThread (GlobalPtr)
+        words[r + 8] = i_type(0x09, 0, 9, 8);
+        words[r + 9] = i_type(0x29, 8, 9, 16); // sh $t1, 16($t0)
+        words[r + 10] = i_type(0x05, 6, 0, 2); // bne $a2, $zero, +2 (skip break 7)
+        words[r + 11] = NOP;
+        words[r + 12] = BREAK_DIV0;
+        words[r + 13] = i_type(0x05, 6, 0, 2); // bne $a2, $zero, +2 (skip break 6)
+        words[r + 14] = NOP;
+        words[r + 15] = BREAK_OVERFLOW;
+        words[r + 16] = jal(yield_va);
+        words[r + 17] = NOP;
+        words[r + 18] = i_type(0x23, 29, 16, 0x28); // lw $s0, 0x28($sp) -> CallerPtr(0)
+        words[r + 19] = i_type(0x23, 29, 17, 0x2c); // lw $s1, 0x2c($sp) -> CallerPtr(0)
+        words[r + 20] = i_type(0x2b, 17, 0, 0); // sw $zero, 0($s1)
+        words[r + 21] = i_type(0x2b, 16, 0, 12); // sw $zero, 12($s0)
+        words[r + 22] = jal(start_thread_va);
+        words[r + 23] = NOP;
+        words[r + 24] = i_type(0x23, 29, 31, 0x1c);
+        words[r + 25] = i_type(0x23, 29, 16, 0x14);
+        words[r + 26] = i_type(0x23, 29, 17, 0x18);
+        words[r + 27] = JR_RA;
+        words[r + 28] = i_type(0x09, 29, 29, 0x28);
+
+        // `__osEnqueueAndYield`: saves `$sp` via `sd $sp, 240($a1)` (`sp_stored=true`),
+        // calls strict returning helper `__osEnqueueThread`, loads `sr`/`lo` into
+        // COP0/LO, and exits strictly via `eret`.
+        let y = ((yield_va - base) / 4) as usize;
+        words[y] = i_type(0x0f, 0, 5, 0x800f_u16 as i16);
+        words[y + 1] = i_type(0x23, 5, 5, 0x100);
+        words[y + 2] = i_type(0x3f, 5, 29, 240); // sd $sp, 240($a1)
+        words[y + 3] = jal(enqueue_va);
+        words[y + 4] = NOP;
+        words[y + 5] = i_type(0x37, 26, 27, 264); // ld $k1, 264($k0) (reloaded)
+        words[y + 6] = r_type(27, 0, 0, 0x13); // mtlo $k1 (reloaded OK)
+        words[y + 7] = i_type(0x23, 26, 27, 280); // lw $k1, 280($k0)
+        words[y + 8] = MTC0_K1_SR; // mtc0 $k1, $12 (reloaded OK)
+        words[y + 9] = ERET;
+
+        // `__osEnqueueThread`: strict returning leaf.
+        let eq = ((enqueue_va - base) / 4) as usize;
+        words[eq] = JR_RA;
+        words[eq + 1] = NOP;
+
+        // `osStartThread` (depth 1): saves `$ra`, calls `dispatch_va` (`eret`), restores `$ra`.
+        let st = ((start_thread_va - base) / 4) as usize;
+        words[st] = i_type(0x09, 29, 29, -0x18);
+        words[st + 1] = i_type(0x2b, 29, 31, 0x14);
+        words[st + 2] = jal(dispatch_va);
+        words[st + 3] = NOP;
+        words[st + 4] = i_type(0x23, 29, 31, 0x14);
+        words[st + 5] = JR_RA;
+        words[st + 6] = i_type(0x09, 29, 29, 0x18);
+
+        // `__osDispatchThread`: eret-only primitive.
+        let dp = ((dispatch_va - base) / 4) as usize;
+        words[dp] = ERET;
+
+        // Without context: rejected (callee uses `break` / `eret`).
+        assert!(
+            infer_pi_start_dma_wrappers(&words, base, VirtualAddress::new(pi_va)).is_empty(),
+            "wrapper calling osRecvMesg must require recognized DmaWrapperContext"
+        );
+
+        // With recognized context: admitted!
+        let ctx = DmaWrapperContext {
+            os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+            os_start_thread: Some(VirtualAddress::new(start_thread_va)),
+        };
+        let admitted =
+            infer_pi_start_dma_wrappers_with_context(&words, base, VirtualAddress::new(pi_va), ctx);
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].entry_va, wrapper_va);
+        assert_eq!(admitted[0].device_register, 4);
+        assert_eq!(admitted[0].dram_register, 5);
+        assert_eq!(admitted[0].size_register, 6);
+        assert!(!admitted[0].chunked);
+    }
+
+    #[test]
+    fn rejects_adversarial_recv_mesg_yield_and_caller_ptr_mutations() {
+        const ERET: u32 = 0x4200_0018;
+        const BREAK_DIV0: u32 = (0x1c00 << 6) | 0x0d;
+        const BREAK_ZERO: u32 = 0x0000_000d;
+
+        let base = 0x8000_0400u32;
+        let wrapper_va = base + 0x20;
+        let pi_va = base + 0x100;
+        let recv_va = base + 0x120;
+        let yield_va = base + 0x200;
+
+        let build_valid = || {
+            let mut words = vec![NOP; 0xc0];
+            words[0] = jal(wrapper_va);
+            words[2] = JR_RA;
+            let w = 8;
+            words[w] = i_type(0x09, 29, 29, -0x30);
+            words[w + 1] = i_type(0x2b, 29, 31, 0x2c);
+            words[w + 2] = i_type(0x2b, 29, 5, 0x10);
+            words[w + 3] = i_type(0x2b, 29, 6, 0x14);
+            words[w + 4] = r_type(4, 0, 7, 0x21);
+            words[w + 5] = r_type(0, 0, 6, 0x21);
+            words[w + 6] = jal(pi_va);
+            words[w + 7] = NOP;
+            words[w + 8] = i_type(0x09, 29, 4, 0x18); // &mq >= cur_sp + 0x10
+            words[w + 9] = jal(recv_va);
+            words[w + 10] = NOP;
+            words[w + 11] = i_type(0x23, 29, 31, 0x2c);
+            words[w + 12] = JR_RA;
+            words[w + 13] = i_type(0x09, 29, 29, 0x30);
+
+            let r = ((recv_va - base) / 4) as usize;
+            words[r] = i_type(0x09, 29, 29, -0x20);
+            words[r + 1] = i_type(0x2b, 29, 31, 0x1c);
+            words[r + 2] = i_type(0x2b, 4, 0, 0); // sw $zero, 0($a0) (CallerPtr + 0)
+            words[r + 3] = jal(yield_va);
+            words[r + 4] = NOP;
+            words[r + 5] = i_type(0x23, 29, 31, 0x1c);
+            words[r + 6] = JR_RA;
+            words[r + 7] = i_type(0x09, 29, 29, 0x20);
+
+            let y = ((yield_va - base) / 4) as usize;
+            words[y] = ERET;
+            words
+        };
+        let ctx = DmaWrapperContext {
+            os_recv_mesg: Some(VirtualAddress::new(recv_va)),
+            os_start_thread: None,
+        };
+        assert_eq!(
+            infer_pi_start_dma_wrappers_with_context(
+                &build_valid(),
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .len(),
+            1
+        );
+
+        let w = 8usize;
+        let r = ((recv_va - base) / 4) as usize;
+        let y = ((yield_va - base) / 4) as usize;
+
+        // 1. Negative-offset store through `$a0` (`sw $zero, -4($a0)`) can alias
+        //    callee's saved `$ra` at `-4` and must clear `own_frame` -> reject.
+        let mut neg_caller_ptr = build_valid();
+        neg_caller_ptr[r + 2] = i_type(0x2b, 4, 0, -4);
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &neg_caller_ptr,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "negative offset store through CallerPtr must reject"
+        );
+
+        // 2. Subtracting from `$a0` (`addiu $t0, $a0, -4; sw $zero, 0($t0)`) -> reject.
+        let mut sub_caller_ptr = build_valid();
+        sub_caller_ptr[r + 2] = i_type(0x09, 4, 8, -4);
+        sub_caller_ptr[r + 3] = i_type(0x2b, 8, 0, 0);
+        sub_caller_ptr[r + 4] = jal(yield_va);
+        sub_caller_ptr[r + 5] = NOP;
+        sub_caller_ptr[r + 6] = i_type(0x23, 29, 31, 0x1c);
+        sub_caller_ptr[r + 7] = JR_RA;
+        sub_caller_ptr[r + 8] = i_type(0x09, 29, 29, 0x20);
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &sub_caller_ptr,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "decremented CallerPtr store must reject"
+        );
+
+        // 3. Wrapper escaping `&local` inside outgoing arg area (`$sp + 0x08 < cur_sp + 0x10`) -> reject.
+        let mut low_escape = build_valid();
+        low_escape[w + 8] = i_type(0x09, 29, 4, 0x08);
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &low_escape,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "escaped pointer below cur_sp + 0x10 must reject"
+        );
+
+        // 4. Wrapper storing stack pointer to non-stack address -> reject.
+        let mut heap_escape = build_valid();
+        heap_escape[w + 8] = i_type(0x2b, 16, 29, 0); // sw $sp, 0($s0)
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &heap_escape,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "storing $sp to non-stack address before jal must reject"
+        );
+
+        // 5. Non-divide `break 0` inside `osRecvMesg` -> reject.
+        let mut bad_break = build_valid();
+        bad_break[r + 2] = i_type(0x05, 6, 0, 2);
+        bad_break[r + 3] = NOP;
+        bad_break[r + 4] = BREAK_ZERO;
+        bad_break[r + 5] = i_type(0x23, 29, 31, 0x1c);
+        bad_break[r + 6] = JR_RA;
+        bad_break[r + 7] = i_type(0x09, 29, 29, 0x20);
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &bad_break,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "break 0 inside osRecvMesg must reject"
+        );
+
+        // 6. `break 7` inside a non-`osRecvMesg` callee -> reject.
+        let mut non_recv_break = build_valid();
+        non_recv_break[r + 2] = i_type(0x05, 6, 0, 2);
+        non_recv_break[r + 3] = NOP;
+        non_recv_break[r + 4] = BREAK_DIV0;
+        non_recv_break[r + 5] = i_type(0x23, 29, 31, 0x1c);
+        non_recv_break[r + 6] = JR_RA;
+        non_recv_break[r + 7] = i_type(0x09, 29, 29, 0x20);
+        assert!(
+            infer_pi_start_dma_wrappers(&non_recv_break, base, VirtualAddress::new(pi_va))
+                .is_empty(),
+            "break 7 in non-osRecvMesg callee must reject"
+        );
+
+        // 7. Yield primitive storing through `$sp` directly -> reject.
+        let mut yield_sp_store = build_valid();
+        yield_sp_store[y] = i_type(0x2b, 29, 0, 0);
+        yield_sp_store[y + 1] = ERET;
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &yield_sp_store,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "yield primitive storing through $sp must reject"
+        );
+
+        // 8. Yield primitive storing `$sp` to memory, reloading it, and writing through it -> reject.
+        let mut yield_reload_store = build_valid();
+        yield_reload_store[y] = i_type(0x2b, 8, 29, 0); // sw $sp, 0($t0)
+        yield_reload_store[y + 1] = i_type(0x23, 8, 9, 0); // lw $t1, 0($t0) -> sp_reloaded
+        yield_reload_store[y + 2] = i_type(0x2b, 9, 0, 0); // sw $zero, 0($t1) -> REJECT!
+        yield_reload_store[y + 3] = ERET;
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &yield_reload_store,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "yield primitive laundering $sp through memory store+load+store must reject"
+        );
+
+        // 9. Yield primitive passing `$sp` into `mult` -> reject.
+        let mut yield_mult_sp = build_valid();
+        yield_mult_sp[y] = r_type(29, 8, 0, 0x18); // mult $sp, $t0
+        yield_mult_sp[y + 1] = ERET;
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &yield_mult_sp,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "yield primitive passing $sp into mult must reject"
+        );
+
+        // 10. Yield primitive jumping into wrapper epilogue -> reject.
+        let mut yield_reenter = build_valid();
+        yield_reenter[y] = (0x02 << 26) | (((wrapper_va + 11 * 4) >> 2) & 0x03ff_ffff);
+        yield_reenter[y + 1] = NOP;
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &yield_reenter,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "yield primitive jumping back into wrapper must reject"
+        );
+
+        // 11. Yield primitive containing `jr $ra` alongside `eret` -> reject.
+        let mut yield_jr = build_valid();
+        yield_jr[y] = i_type(0x04, 4, 0, 2); // beq $a0, $zero, +2 -> eret
+        yield_jr[y + 1] = NOP;
+        yield_jr[y + 2] = JR_RA;
+        yield_jr[y + 3] = NOP;
+        yield_jr[y + 4] = ERET;
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &yield_jr,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "yield primitive exiting via jr $ra must reject"
         );
     }
 }
