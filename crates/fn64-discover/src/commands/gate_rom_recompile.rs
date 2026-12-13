@@ -22,6 +22,7 @@
 //!
 //! Environment:
 //! * `FN64_DISCOVER_ROM` — the ROM to certify (required).
+//! * `FN64_BOOT_CAPTURE_RECEIPT` — optional `BootCaptureReceiptV1` JSON path (`#765`).
 //! * `FN64_CARGO_ARTIFACTS` — JSON messages from the Cargo build of this binary.
 //! * `FN64_RECOMPILE_REPORT` — optional content-free JSON receipt path.
 
@@ -33,8 +34,11 @@ use fn64_cpu_runtime_codegen::{
 };
 use fn64_discover::banks::{BankNamePattern, BOOT_BANK};
 use fn64_discover::block_pack::{
-    emit_validated_block_pack_v2, materialize_block_pack, BlockPackError, BlockPackV1,
-    MaterializedPackedBank,
+    emit_validated_block_pack_v2, materialize_block_pack_with_facts, BlockPackError, BlockPackV1,
+    MaterializedPackedBank, BLOCK_PACK_SCHEMA_V2, BLOCK_PACK_SCHEMA_V3,
+};
+use fn64_discover::boot_capture::{
+    admit_boot_capture_receipt, validate_boot_capture_receipt, BootCaptureReceiptV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
     compose_catalog_bound_direct_transfer_fixed_point_v1, CatalogTransferFixedPointLimitsV1,
@@ -166,109 +170,31 @@ fn run_impl() -> Result<(), String> {
         .map_err(|error| format!("automatic discovery rejected the ROM: {error:?}"))?;
     let rom = discovery.rom;
     let facts = discovery.facts;
-
-    let physical = physical_banks(&facts)?;
-    if physical.is_empty() {
-        return Err("discovery proved no physical bank to recompile".to_owned());
-    }
-    // The resident bank is the one containing the ROM entry point; generation
-    // topology needs it named, and a generic ROM cannot assume "boot".
-    let resident = physical
-        .iter()
-        .find(|bank| {
-            rom.header.entry_point >= bank.va_start && rom.header.entry_point < bank.va_end
-        })
-        .map(|bank| bank.bank.clone())
-        .unwrap_or_else(|| physical[0].bank.clone());
-
-    let mut bank_bytes = Vec::with_capacity(physical.len());
-    let mut bank_roots = Vec::with_capacity(physical.len());
-    for bank in &physical {
-        let bytes = rom
-            .bytes
-            .get(bank.rom_start as usize..bank.rom_end as usize)
-            .ok_or_else(|| {
-                format!(
-                    "{} ROM interval [{:#x},{:#x}) is outside the normalized image",
-                    bank.bank, bank.rom_start, bank.rom_end
-                )
-            })?;
-        bank_bytes.push(bytes);
-        bank_roots.push(callable_roots(&facts, bank));
-    }
-    let inputs: Vec<MaterializedBankInput<'_>> = physical
-        .iter()
-        .enumerate()
-        .map(|(index, bank)| MaterializedBankInput {
-            bank: &bank.bank,
-            va_start: bank.va_start,
-            bytes: bank_bytes[index],
-            seed_roots: &bank_roots[index],
-        })
-        .collect();
-
-    // Two composition paths, chosen by what discovery actually proved:
-    //
-    // The single-pass composer (`compose_materialized_banks_validated_v2_with_limits`)
-    // trusts only `proven_function_entries`/`proven_hardware_function_entries`
-    // as CFG-closure authority (see `build_cross_bank_authority_closure` in
-    // `snapshot.rs`), and a hardware entrypoint exists only for the boot bank
-    // (`Fact::FunctionEntryClaim` with `RomHeaderEntrypoint` evidence, proven
-    // from the ROM's own header). An overlay bank has no such entry -- nothing
-    // ever calls it from inside its own byte range -- so every one of its
-    // `FunctionEntryClaim` roots (however many `callable_roots` collects) is
-    // rejected as `EntryNotAuthoritative` and the bank composes with zero
-    // proven blocks, regardless of how many roots were seeded. This is a
-    // proof-propagation gap, not a geometry gap: passing the overlay's whole
-    // bank extent as if it were one flat text region (as this gate did before)
-    // changes nothing here, because the single-pass composer never looks at a
-    // text/data split at all -- `MaterializedBankInput` has none.
-    //
-    // What actually supplies authority into an overlay bank is a PROVEN CALL
-    // FROM the boot bank's own closure landing at the overlay's load address --
-    // exactly what `compose_catalog_bound_direct_transfer_fixed_point_v1`
-    // establishes by iterating composition to a fixed point over dense-AOT
-    // generations wired through a generation topology and capability catalog.
-    // That is the same mechanism `gate_wm2000_recompile` (this gate's
-    // hand-configured, single-game predecessor) already relies on for the
-    // identical AKI-family overlay shape; the only thing that gate hardcodes
-    // and this one must not is the recipe geometry and bank count.
-    // When `RecoveredOverlays` won discovery without proving any overlay banks
-    // (every candidate overlay record remained `Open` or `Conflict`), there is
-    // only the resident `boot` bank to compose; `build_generation_topology_v1`
-    // requires at least one overlay generation, so single-bank boot-only ROMs
-    // stay on the validated single-pass composer.
-    let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
-    let composed =
-        if discovery.selected == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks {
-            compose_catalog_bound_overlay_snapshots(&rom, &facts, &physical, &inputs)?
-        } else {
-        // Generic composition, not the catalog-bound generation fixed point:
-        // the latter requires at least one overlay generation, which a
-        // single-bank (or boot-bank-only) ROM does not have. This is the same
-        // validated multi-bank composition `gate_rom_rebuild` proves across
-        // the corpus, and it yields the same `ValidatedComposedSnapshotsV2`
-        // the block-pack emitter consumes.
-        compose_materialized_banks_validated_v2_with_limits(
-            &rom,
-            &facts,
-            &inputs,
-            MultiBankCompositionLimits::default(),
-        )
-        .map_err(|error| format!("composing snapshot banks: {error}"))?
+    let boot_capture_receipt = match std::env::var("FN64_BOOT_CAPTURE_RECEIPT") {
+        Ok(raw_path) => Some(load_validated_boot_capture_receipt(&raw_path, &rom)?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("FN64_BOOT_CAPTURE_RECEIPT is not valid UTF-8".to_owned());
+        }
     };
-    let snapshots = composed.snapshots();
-    let board = scoreboard(snapshots);
 
-    let CollectedWholeRomPack {
+    let PreparedRomRecompile {
+        resident,
+        composed_bank_count,
+        composed,
+        board,
         whole_pack,
+        pack_json,
+        materialized,
         emitted_bank_snapshot_indices,
         unreached_overlay_banks,
-    } = collect_whole_rom_block_pack(&composed, &rom, &resident)?;
-    let pack_json = serde_json::to_vec(&whole_pack)
-        .map_err(|error| format!("serializing whole-ROM BlockPack: {error}"))?;
-    let materialized = materialize_block_pack(&whole_pack, &rom)
-        .map_err(|error| format!("materializing whole-ROM BlockPack: {error}"))?;
+    } = prepare_rom_recompile(
+        &rom,
+        facts,
+        discovery.selected,
+        boot_capture_receipt.as_ref(),
+    )?;
+    let snapshots = composed.snapshots();
 
     let total_blocks: usize = materialized.iter().map(|bank| bank.blocks.len()).sum();
     let total_words: usize = materialized
@@ -283,7 +209,7 @@ fn run_impl() -> Result<(), String> {
     println!("resident_bank={resident}");
     println!(
         "composed_banks={} emitted_banks={} unreached_overlay_banks=[{}]",
-        physical.len(),
+        composed_bank_count,
         materialized.len(),
         unreached_overlay_banks.join(", "),
     );
@@ -368,7 +294,7 @@ fn run_impl() -> Result<(), String> {
             schema_version: 1,
             normalized_rom_sha256: rom.sha256.clone(),
             internal_name: rom.header.name.clone(),
-            banks: physical.len(),
+            banks: composed_bank_count,
             emitted_banks: materialized.len(),
             unreached_overlay_banks,
             pack_blocks: total_blocks,
@@ -471,13 +397,194 @@ fn collect_whole_rom_block_pack(
             "whole-ROM block pack is missing required resident bank {resident_bank}"
         ));
     }
+    let schema_version = if banks.iter().any(|bank| {
+        bank.blocks.iter().any(|block| {
+            matches!(
+                block.backing,
+                fn64_discover::facts::BankBackingSpanV1::Materialized { .. }
+            )
+        })
+    }) {
+        BLOCK_PACK_SCHEMA_V3
+    } else {
+        BLOCK_PACK_SCHEMA_V2
+    };
 
     Ok(CollectedWholeRomPack {
         whole_pack: BlockPackV1 {
-            schema_version: fn64_discover::block_pack::BLOCK_PACK_SCHEMA_V2,
+            schema_version,
             normalized_rom_sha256: rom.sha256.clone(),
             banks,
         },
+        emitted_bank_snapshot_indices,
+        unreached_overlay_banks,
+    })
+}
+
+struct PreparedRomRecompile {
+    resident: String,
+    composed_bank_count: usize,
+    composed: ValidatedComposedSnapshotsV2,
+    board: ClosureScoreboard,
+    whole_pack: BlockPackV1,
+    pack_json: Vec<u8>,
+    materialized: Vec<MaterializedPackedBank>,
+    emitted_bank_snapshot_indices: Vec<usize>,
+    unreached_overlay_banks: Vec<String>,
+}
+
+fn load_validated_boot_capture_receipt(
+    raw_path: &str,
+    rom: &fn64_discover::NormalizedRom,
+) -> Result<BootCaptureReceiptV1, String> {
+    if raw_path.trim().is_empty() {
+        return Err("FN64_BOOT_CAPTURE_RECEIPT is set to an empty path".to_owned());
+    }
+    let json = std::fs::read_to_string(raw_path)
+        .map_err(|error| format!("reading boot-capture receipt {raw_path}: {error}"))?;
+    let receipt: BootCaptureReceiptV1 = serde_json::from_str(&json)
+        .map_err(|error| format!("parsing boot-capture receipt {raw_path}: {error}"))?;
+    validate_boot_capture_receipt(&receipt, rom)
+        .map_err(|error| format!("validating boot-capture receipt {raw_path}: {error}"))?;
+    Ok(receipt)
+}
+
+fn prepare_rom_recompile(
+    rom: &fn64_discover::NormalizedRom,
+    mut facts: FactDb,
+    selected_strategy: DiscoveryStrategy,
+    boot_capture_receipt: Option<&BootCaptureReceiptV1>,
+) -> Result<PreparedRomRecompile, String> {
+    if let Some(receipt) = boot_capture_receipt {
+        validate_boot_capture_receipt(receipt, rom)
+            .map_err(|error| format!("validating boot-capture receipt: {error}"))?;
+        admit_boot_capture_receipt(rom, &mut facts, receipt)
+            .map_err(|error| format!("admitting boot-capture receipt: {error}"))?;
+    }
+
+    let physical = physical_banks(&facts)?;
+    if physical.is_empty() {
+        return Err("discovery proved no physical bank to recompile".to_owned());
+    }
+    // The resident bank is the one containing the ROM entry point; generation
+    // topology needs it named, and a generic ROM cannot assume "boot".
+    let resident = physical
+        .iter()
+        .find(|bank| {
+            rom.header.entry_point >= bank.va_start && rom.header.entry_point < bank.va_end
+        })
+        .map(|bank| bank.bank.clone())
+        .unwrap_or_else(|| physical[0].bank.clone());
+
+    let captured_count = boot_capture_receipt.map_or(0, |receipt| receipt.banks.len());
+    let total_bank_count = physical.len() + captured_count;
+    let mut bank_bytes = Vec::with_capacity(total_bank_count);
+    let mut bank_roots = Vec::with_capacity(total_bank_count);
+    for bank in &physical {
+        let bytes = rom
+            .bytes
+            .get(bank.rom_start as usize..bank.rom_end as usize)
+            .ok_or_else(|| {
+                format!(
+                    "{} ROM interval [{:#x},{:#x}) is outside the normalized image",
+                    bank.bank, bank.rom_start, bank.rom_end
+                )
+            })?;
+        bank_bytes.push(bytes);
+        bank_roots.push(callable_roots(&facts, bank));
+    }
+
+    if let Some(receipt) = boot_capture_receipt {
+        for captured_bank in &receipt.banks {
+            let mut roots: BTreeSet<u32> = callable_roots_for_span(
+                &facts,
+                &captured_bank.bank,
+                captured_bank.va_start,
+                captured_bank.va_end,
+            )
+            .into_iter()
+            .collect();
+            roots.extend(captured_bank.seed_roots.iter().copied());
+            bank_bytes.push(captured_bank.bytes.as_slice());
+            bank_roots.push(roots.into_iter().collect());
+        }
+    }
+
+    let mut inputs = Vec::with_capacity(total_bank_count);
+    for (index, bank) in physical.iter().enumerate() {
+        inputs.push(MaterializedBankInput {
+            bank: &bank.bank,
+            va_start: bank.va_start,
+            bytes: bank_bytes[index],
+            seed_roots: &bank_roots[index],
+        });
+    }
+    if let Some(receipt) = boot_capture_receipt {
+        let base = physical.len();
+        for (offset, captured_bank) in receipt.banks.iter().enumerate() {
+            inputs.push(MaterializedBankInput {
+                bank: &captured_bank.bank,
+                va_start: captured_bank.va_start,
+                bytes: bank_bytes[base + offset],
+                seed_roots: &bank_roots[base + offset],
+            });
+        }
+    }
+
+    // Two composition paths, chosen by what discovery actually proved:
+    //
+    // The single-pass composer (`compose_materialized_banks_validated_v2_with_limits`)
+    // trusts only `proven_function_entries`/`proven_hardware_function_entries`
+    // as CFG-closure authority (see `build_cross_bank_authority_closure` in
+    // `snapshot.rs`). An AKI-family physical overlay bank has no hardware entry
+    // of its own, so `compose_catalog_bound_overlay_snapshots` iterates
+    // composition to a fixed point over dense-AOT generations wired through a
+    // generation topology and capability catalog. Captured boot banks admitted
+    // via `admit_boot_capture_receipt` carry proven `EvaluatedImageReceiptV1`
+    // backing and authoritative `DeterministicBootCaptureEntry` roots, so they
+    // compose directly through `compose_materialized_banks_validated_v2_with_limits`.
+    let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
+    if selected_strategy == DiscoveryStrategy::RecoveredOverlays
+        && has_overlay_banks
+        && boot_capture_receipt.is_some()
+    {
+        return Err(
+            "combining catalog-bound physical overlay tables with FN64_BOOT_CAPTURE_RECEIPT is not supported"
+                .to_owned(),
+        );
+    }
+    let composed = if selected_strategy == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks
+    {
+        compose_catalog_bound_overlay_snapshots(rom, &facts, &physical, &inputs)?
+    } else {
+        compose_materialized_banks_validated_v2_with_limits(
+            rom,
+            &facts,
+            &inputs,
+            MultiBankCompositionLimits::default(),
+        )
+        .map_err(|error| format!("composing snapshot banks: {error}"))?
+    };
+    let board = scoreboard(composed.snapshots());
+
+    let CollectedWholeRomPack {
+        whole_pack,
+        emitted_bank_snapshot_indices,
+        unreached_overlay_banks,
+    } = collect_whole_rom_block_pack(&composed, rom, &resident)?;
+    let pack_json = serde_json::to_vec(&whole_pack)
+        .map_err(|error| format!("serializing whole-ROM BlockPack: {error}"))?;
+    let materialized = materialize_block_pack_with_facts(&whole_pack, rom, Some(&facts))
+        .map_err(|error| format!("materializing whole-ROM BlockPack: {error}"))?;
+
+    Ok(PreparedRomRecompile {
+        resident,
+        composed_bank_count: inputs.len(),
+        composed,
+        board,
+        whole_pack,
+        pack_json,
+        materialized,
         emitted_bank_snapshot_indices,
         unreached_overlay_banks,
     })
@@ -863,8 +970,17 @@ fn physical_banks(facts: &FactDb) -> Result<Vec<PhysicalBank>, String> {
 }
 
 fn callable_roots(facts: &FactDb, bank: &PhysicalBank) -> Vec<u32> {
+    callable_roots_for_span(facts, &bank.bank, bank.va_start, bank.va_end)
+}
+
+fn callable_roots_for_span(
+    facts: &FactDb,
+    bank_name: &str,
+    va_start: u32,
+    va_end: u32,
+) -> Vec<u32> {
     let mut roots: BTreeSet<u32> = facts
-        .proven_function_entries(&bank.bank)
+        .proven_function_entries(bank_name)
         .into_iter()
         .collect();
     for fact in facts.facts() {
@@ -877,9 +993,9 @@ fn callable_roots(facts: &FactDb, bank: &PhysicalBank) -> Vec<u32> {
         else {
             continue;
         };
-        if target.bank != bank.bank
-            || target.pc < bank.va_start
-            || target.pc >= bank.va_end
+        if target.bank != bank_name
+            || target.pc < va_start
+            || target.pc >= va_end
             || !matches!(
                 proposed_state,
                 ProofState::Candidate | ProofState::Supported | ProofState::Proven
@@ -2618,5 +2734,228 @@ mod tests {
             err.contains("NoProvenBlocks"),
             "unexpected error for empty boot bank: {err}"
         );
+    }
+
+    #[test]
+    fn synthetic_compressed_loader_ingests_boot_capture_receipt_and_emits_zero_unsupported_shards()
+    {
+        use fn64_discover::boot_capture::{
+            run_deterministic_boot_capture, verify_two_run_boot_capture, BootCaptureConfigV1,
+            BootCaptureError, BootCaptureRunSnapshotV1,
+        };
+        use fn64_discover::closure::DestinationReason;
+        use fn64_discover::facts::{
+            function_entry_subject, BankAddr, CandidateDetector, Fact, FunctionEntryEvidence,
+            ProofState, RomAddressSpace,
+        };
+
+        const XOR_KEY: u8 = 0x5a;
+        let put = |buf: &mut [u8], off: usize, word: u32| {
+            buf[off..off + 4].copy_from_slice(&word.to_be_bytes());
+        };
+
+        // Compressed payload decoded at runtime into RDRAM `0x8020_0000`:
+        //   0x8020_0000: addiu $v0, $zero, 42
+        //   0x8020_0004: beq   $v0, $zero, +2 -> 0x8020_0010
+        //   0x8020_0008: nop
+        //   0x8020_000c: addiu $v0, $v0, 1
+        //   0x8020_0010: jr    $ra
+        //   0x8020_0014: nop
+        let payload_words: [u32; 6] = [
+            0x2402_002a,
+            0x1040_0002,
+            0x0000_0000,
+            0x2442_0001,
+            0x03e0_0008,
+            0x0000_0000,
+        ];
+        let payload_bytes: Vec<u8> = payload_words
+            .iter()
+            .flat_map(|word| word.to_be_bytes())
+            .collect();
+        let mut compressed = Vec::new();
+        for &byte in &payload_bytes {
+            compressed.push(1u8);
+            compressed.push(byte ^ XOR_KEY);
+        }
+        compressed.push(0u8);
+        while !compressed.len().is_multiple_of(4) {
+            compressed.push(0u8);
+        }
+
+        let boot_words: [u32; 22] = [
+            0x27bd_fff0, // addiu $sp, $sp, -16
+            0xafbf_000c, // sw    $ra, 12($sp)
+            0x3c04_b000, // lui   $a0, 0xb000
+            0x3484_2000, // ori   $a0, $a0, 0x2000
+            0x3c05_8020, // lui   $a1, 0x8020
+            0x9088_0000, // loop: lbu $t0, 0($a0)
+            0x1100_000a, // beq   $t0, $zero, done (0x8000_0444)
+            0x0000_0000, // nop
+            0x9089_0001, // lbu   $t1, 1($a0)
+            0x3929_005a, // xori  $t1, $t1, 0x005a
+            0x2484_0002, // addiu $a0, $a0, 2
+            0xa0a9_0000, // inner: sb $t1, 0($a1)
+            0x2508_ffff, // addiu $t0, $t0, -1
+            0x1500_fffd, // bne   $t0, $zero, inner
+            0x24a5_0001, // addiu $a1, $a1, 1
+            0x0800_0105, // j     0x8000_0414 (loop)
+            0x0000_0000, // nop
+            0xbc10_0000, // done: cache 0x10, 0($zero)
+            0x8fbf_000c, // lw    $ra, 12($sp)
+            0x27bd_0010, // addiu $sp, $sp, 16
+            0x0808_0000, // j     0x8020_0000
+            0x0000_0000, // nop
+        ];
+
+        let mut raw = vec![0u8; 0x3000];
+        put(&mut raw, 0x00, 0x8037_1240);
+        put(&mut raw, 0x08, 0x8000_0400);
+        for (index, &word) in boot_words.iter().enumerate() {
+            put(&mut raw, 0x1000 + index * 4, word);
+        }
+        raw[0x2000..0x2000 + compressed.len()].copy_from_slice(&compressed);
+
+        // (a) Negative baseline: static discovery alone leaves `0x8020_0000`
+        //     outside all mappings (`OutsideAllMappings`).
+        let auto = fn64_discover::run_discovery_auto(&raw).unwrap();
+        assert!(
+            auto.facts.proven_bank_images().is_empty(),
+            "synthetic zero-IPL3 fixture has no statically proven overlay mapping"
+        );
+        let selected_strategy = auto.selected;
+        let rom = auto.rom;
+
+        let make_boot_facts = || {
+            let mut facts = FactDb::new();
+            let mapping = facts.insert(Fact::RomMapping {
+                bank: BOOT_BANK.to_owned(),
+                rom_space: RomAddressSpace::Physical,
+                rom_start: 0x1000,
+                rom_end: 0x2000,
+                va_start: 0x8000_0400,
+                va_end: 0x8000_1400,
+            });
+            facts
+                .conclude(
+                    format!("bank:{BOOT_BANK}"),
+                    ProofState::Proven,
+                    vec![mapping],
+                    "synthetic_boot_mapping",
+                )
+                .unwrap();
+            let entry = BankAddr::new(BOOT_BANK, 0x8000_0400);
+            let claim = facts.insert(Fact::FunctionEntryClaim {
+                target: entry.clone(),
+                detector: CandidateDetector::HardwareEntrypoint,
+                evidence: FunctionEntryEvidence::RomHeaderEntrypoint,
+                proposed_state: ProofState::Proven,
+            });
+            facts
+                .conclude(
+                    function_entry_subject(&entry),
+                    ProofState::Proven,
+                    vec![mapping, claim],
+                    "synthetic_boot_entry",
+                )
+                .unwrap();
+            facts
+        };
+
+        let baseline =
+            prepare_rom_recompile(&rom, make_boot_facts(), selected_strategy, None).unwrap();
+        assert_eq!(baseline.board.unsupported, 1);
+        let baseline_classified = classified_destinations(baseline.composed.snapshots());
+        assert!(baseline_classified.iter().any(|dest| {
+            dest.va == 0x8020_0000 && dest.reason == DestinationReason::OutsideAllMappings
+        }));
+
+        // (b) Two-run deterministic boot capture produces a bit-exact SHA-256 receipt.
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 2_048,
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt.deterministic_runs, 2);
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
+        assert_eq!(receipt.banks[0].bytes, payload_bytes);
+
+        // (c) Negative control: mutating 1 byte between Run 1 and Run 2 fails loudly.
+        let run1 = BootCaptureRunSnapshotV1 {
+            normalized_rom_sha256: receipt.normalized_rom_sha256.clone(),
+            instruction_budget: receipt.instruction_budget,
+            retired_instructions: receipt.retired_instructions,
+            banks: receipt.banks.clone(),
+        };
+        let mut run2 = run1.clone();
+        run2.banks[0].bytes[0] ^= 0x01;
+        run2.banks[0].bytes_sha256 = sha256_hex(&run2.banks[0].bytes);
+        assert!(matches!(
+            verify_two_run_boot_capture(&run1, &run2),
+            Err(BootCaptureError::NonDeterministicCapture { .. })
+        ));
+
+        // Round-trip through receipt file loader (`FN64_BOOT_CAPTURE_RECEIPT` seam).
+        let temp = TempDirGuard::create(&std::env::temp_dir(), "fn64-boot-capture-gate").unwrap();
+        let receipt_path = temp.path().join("boot_capture_receipt.json");
+        std::fs::write(
+            &receipt_path,
+            serde_json::to_string_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_validated_boot_capture_receipt(
+            receipt_path.to_str().unwrap(),
+            &rom,
+        )
+        .unwrap();
+        assert_eq!(loaded, receipt);
+
+        // Tampered receipt file must be rejected loudly.
+        let mut tampered = receipt.clone();
+        tampered.banks[0].bytes[0] ^= 0xff;
+        let tampered_path = temp.path().join("tampered_receipt.json");
+        std::fs::write(
+            &tampered_path,
+            serde_json::to_string_pretty(&tampered).unwrap(),
+        )
+        .unwrap();
+        assert!(load_validated_boot_capture_receipt(tampered_path.to_str().unwrap(), &rom).is_err());
+
+        // (d) Multi-bank composition + V3 block packing + shard & driver Rust codegen
+        //     succeeds with `0` unsupported destinations!
+        let prepared = prepare_rom_recompile(
+            &rom,
+            make_boot_facts(),
+            selected_strategy,
+            Some(&loaded),
+        )
+        .unwrap();
+        assert_eq!(prepared.composed_bank_count, 2);
+        assert_eq!(prepared.whole_pack.schema_version, BLOCK_PACK_SCHEMA_V3);
+        assert_eq!(
+            prepared.board.unsupported, 0,
+            "captured bank at 0x8020_0000 must discharge the unsupported destination"
+        );
+        assert_eq!(prepared.materialized.len(), 2);
+        assert!(!prepared.pack_json.is_empty());
+
+        let mut all_shards = Vec::new();
+        for (bank_index, bank) in prepared.materialized.iter().enumerate() {
+            let shards = plan_bank_shards(bank, bank_index).unwrap();
+            assert!(!shards.is_empty());
+            all_shards.extend(shards);
+        }
+        let units = plan_compile_units(&all_shards);
+        assert!(!units.is_empty());
+        for unit in &units {
+            let shard_rust = render_shard_source(unit, &all_shards);
+            assert!(shard_rust.contains("pub fn run_rom_bank_"));
+        }
+        let driver_rust = render_driver_source(&units, &all_shards, &prepared.materialized);
+        assert!(driver_rust.contains("0x80000400"));
+        assert!(driver_rust.contains("0x80200000"));
     }
 }

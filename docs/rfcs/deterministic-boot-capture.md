@@ -1,0 +1,100 @@
+# RFC: Deterministic Boot-Capture Pass (`#765`)
+
+Status: Implemented foundation (`crates/fn64-discover-core/src/boot_capture.rs`, `crates/fn64-discover/src/commands/boot_capture.rs`, `crates/fn64-discover/src/commands/gate_rom_recompile.rs`).
+
+Clean-room provenance: VR4300 User's Manual (Chapter 3 MMU/TLB address spaces and translation, Chapter 5 COP0/TLB operations, Chapter 16 instruction semantics), public N64 hardware memory-map documentation (KSEG0/KSEG1 RDRAM, 8 MiB Expansion Pak window, PI Domain 1 cartridge window, PI DMA registers), and fn64's own `docs/DESIGN.md` and `docs/DISCOVER-DESIGN.md`.
+
+## 1. Problem Statement: Why Static ROM Bytes Cannot Close Compressed or TLB-Mapped Boot Code
+
+Standard N64 boot copies a fixed 1 MiB physical cartridge window (`ROM [0x1000, 0x101000)`) into RDRAM as the resident `boot` bank (`crates/fn64-discover-core/src/banks/mod.rs`). Across a large fraction of the residual ~50-ROM N64 corpus tail, `boot` is only a stage-1 loader:
+
+1. **Compressed RDRAM and Expansion Pak main segments (`OutsideAllMappings`):** Stage-1 code reads an encoded stream from cartridge ROM (either via direct PI Domain 1 CPU loads or PI DMA into a staging buffer), decompresses executable MIPS III code into upper 4 MiB RDRAM (`0x8010_0400..0x803f_ffff`) or Expansion Pak RDRAM (`0x8040_0000..0x807f_ffff`), flushes caches (`cache` / `osWritebackDCache` / `osInvalICache`), and transfers control via `j`, `jal`, `jr`, or `jalr`. Because those post-decompression instruction words do not exist at any affine `[rom_start, rom_end)` slice of the normalized ROM — and game-specific codecs (custom LZSS, RLE, bitpackers, modified deflate headers) are not bounded by a fixed container decoder list — static discovery classifies the handoff target as `DestinationReason::OutsideAllMappings` (`DestinationClass::Unsupported`).
+2. **Runtime-installed TLB virtual segments (`KUSEG` / `KSEG2`):** Titles that execute from `KUSEG` (`0x0000_0000..0x7fff_ffff`) or `KSEG2` (`0xc000_0000..0xffff_ffff`) populate COP0 `PageMask`, `EntryHi`, `EntryLo0`, and `EntryLo1` at runtime and commit mappings via `tlbwi` or `tlbwr` (`crates/fn64-discover-core/src/boot_tlb_alias.rs`). When the underlying physical pages are themselves materialized or relocated during boot, static ROM inspection knows neither the materialized physical words nor the live virtual-to-physical translation active at the control transfer.
+
+Shipping a runtime JIT or fallback interpreter in release builds is ruled out by fn64's architecture (`docs/DESIGN.md`): shipped titles must execute **100% typed static Rust** with zero runtime code generation or interpretation.
+
+## 2. Recompile-Time Deterministic Boot Capture
+
+Instead of interpreting dynamic code at play time, fn64 executes the ROM's deterministic early boot corridor **at recompile time only** under a bounded instruction budget, captures the materialized executable RDRAM banks and their virtual mappings, proves bit-exact reproducibility across independent runs, and compiles the captured banks through the standard static AOT pipeline.
+
+### 2.1 Hermetic Bare-Metal Execution Model
+
+`execute_boot_capture_run` in `crates/fn64-discover-core/src/boot_capture.rs` constructs a fresh, headless VR4300 execution environment on an isolated scoped host thread using `fn64-cpu-runtime`'s `DynamicMappedUnitCatalogV1`:
+
+- **Zero host nondeterminism:** No wall-clock reads, no OS randomness, no threads racing on shared memory, and no GPU/audio backend (`wgpu` is absent from `fn64-discover-core` and `fn64-discover`). COP0 `Random` advances strictly by retired guest instruction count (`RecompContext::advance_cop0_random`).
+- **Deterministic initial state:** Fresh 8 MiB zeroed `Rdram` (`0x0080_0000` bytes), standard cold-boot low-memory OS globals (`osTvType`, `osRomBase`, `osResetType`, `osMemSize = 0x0080_0000`), IPL3 boot copy installed at `[boot_phys_start, boot_phys_end)`, fresh `RecompContext` with `initialize_invalid_tlb_entries()` (`K0BASE` distinct invalid entries), kernel-mode `COP0 Status` (`CU0 | CU1 | FR`), stack pointer `$sp = 0x807f_f000`, and thread-return sentinel `$ra = 0xffff_fffc`.
+- **Deterministic cartridge, PIF, RCP MMIO, and VR4300 exception plumbing:**
+  - Direct CPU loads (`lw`, `lhu`, `lh`, `lbu`, `lb`) from PI Domain 1 (`0x9000_0000..0x9fc0_0000` and `0xb000_0000..0xbfc0_0000`) read immutable normalized `.z64` ROM bytes.
+  - 64-byte PIF RAM (`0xbfc0_07c0..0xbfc0_0800`, including the `0xbfc0_07fc` CIC lockout termination write), RDRAM/RCP MMIO (`0xa3f0_0000..0xa490_0000`), and 64DD absent open-bus status (`0xa500_0500..0xa500_0550` returning `0xffff_ffff`) are backed deterministically in thread-local capture state.
+  - Writes to `PI_DRAM_ADDR` (`0xa460_0000`), `PI_CART_ADDR` (`0xa460_0004`), and `PI_WR_LEN` (`0xa460_000c`) synchronously copy the requested cartridge range into `Rdram` at the instruction boundary, attribute the mutation as `WriterChannel::PiDma`, and latch `MI_INTR_PI` (`0x10`). Synchronous 64-byte SI DMA (`0xa480_0000`/`0xa480_0004`/`0xa480_0010`) copies between `Rdram` and PIF RAM and latches `MI_INTR_SI` (`0x02`).
+  - `COP0 Count` advances deterministically by retired guest instruction count (latching `Cause.IP7` on `Compare` match, cleared on `mtc0 Compare`), and `VI_CURRENT` (`0xa440_0010`) / `MI_INTR_VI` (`0x08`) step purely as a function of retired instructions.
+  - Masked RCP interrupts (`MI_INTR & MI_INTR_MASK` -> `Cause.IP2`), timer interrupts (`Cause.IP7`), and guest architectural `CpuFault` exceptions (such as lazy FPU `CoprocessorUnusable`) vector through `CpuFault::enter_exception` into installed guest handlers in `[0x8000_0000, 0x8000_0400)` while excluding the low-memory exception vector / OS globals page (`< 0x0400`) from captured code banks.
+- **Observation across cache, DMA, TLB, and fetch boundaries:**
+  - `set_write_observer` records every committed physical RDRAM word touched by `CpuInstructionStore` or `PiDma` outside `BOOT_BANK`.
+  - `Cache` (`osInvalICache` / `osWritebackDCache`) instructions execute coherently against `Rdram`, while `tlbwi` and `tlbwr` update `RecompContext::tlb_entries`.
+  - Every instruction unit fetched outside `BOOT_BANK` is translated through the live `RecompContext` (`KSEG0`, `KSEG1`, or TLB-mapped `KUSEG`/`KSEG2`), recording `(virtual_pc, physical_address)` and every cross-region or call entry root (`seed_roots`).
+  - Any subsequent write to an already-executed non-`boot` physical word within the capture budget fails closed with `BootCaptureError::CapturedCodeOverwrittenDuringBoot` rather than silently mixing generations.
+
+### 2.2 Span Extraction
+
+At the end of the bounded run (`ThreadReturn`, `Yield`, or `instruction_budget` exhaustion):
+
+1. Contiguous runs of newly written non-`boot` physical RDRAM words that contain at least one executed instruction are identified. Scratch, heap, and stack writes that never execute are discarded.
+2. Each executed physical cluster is projected into its virtual address interval `[va_start, va_end)` using the observed `(virtual_pc, physical_address)` offset and clipped to the maximal word-contiguous span where `RecompContext::translate_instruction_address_diagnostic_v1` preserves exact `va -> pa` translation (`KSEG0`/`KSEG1` direct or active `tlbwi`/`tlbwr` page mappings).
+3. Capturing the complete contiguous written span (not merely the subset of basic blocks taken on one path) ensures untaken branch arms, internal callees, and jump tables decompressed alongside the entry routine are present for static CFG closure.
+
+## 3. Mandatory Two-Run SHA-256 Determinism Gate
+
+A single dynamic run is never accepted as authority. `run_deterministic_boot_capture` executes **two independent runs** (`run1`, `run2`) from fresh allocations and passes both snapshots to `verify_two_run_boot_capture`:
+
+- Enforces identical `normalized_rom_sha256`, `instruction_budget`, `retired_instructions`, bank count, sorted per-bank geometry (`bank`, `va_start`, `va_end`, `physical_start`), raw `bytes`, SHA-256 digests (`bytes_sha256`), and `seed_roots`. Any 1-bit discrepancy fails closed with `BootCaptureError::NonDeterministicCapture`.
+- Enforces structural validity on every captured bank: non-empty 4-byte-aligned `[va_start, va_end)` and `physical_start`, physical extent within 8 MiB RDRAM (`<= 0x0080_0000`), canonical bank identifier distinct from `"boot"`, pairwise disjoint virtual and physical spans, and non-empty sorted 4-byte-aligned `seed_roots` strictly inside `[va_start, va_end)`.
+- Emits `BootCaptureReceiptV1` (`schema = "fn64.boot-capture-receipt.v1"`, `deterministic_runs = 2`).
+
+## 4. Discovery Ingestion and Static Rust Compilation Pipeline
+
+Captured banks enter `fn64-discover-core` through the existing typed evaluated-image architecture rather than a parallel codegen path:
+
+```text
+NormalizedRom (.z64)
+  ├─► fn64-discover boot-capture (2 fresh runs + SHA-256 equality)
+  │     └─► BootCaptureReceiptV1 (out-of-tree local JSON receipt)
+  │
+  └─► gate-rom-recompile (FN64_BOOT_CAPTURE_RECEIPT=<receipt.json>)
+        ├─► validate_boot_capture_receipt + admit_boot_capture_receipt
+        │     ├─► MaterializationEvaluatorV1::DeterministicBootCaptureV1
+        │     ├─► Fact::EvaluatedImage (content-free EvaluatedImageReceiptV1)
+        │     └─► Fact::FunctionEntryClaim (Proven seed_roots)
+        ├─► compose_materialized_banks_validated_v2_with_limits
+        │     └─► ValidatedComposedSnapshotsV2 (re-derives & verifies bytes from ROM)
+        ├─► emit_validated_block_pack_v2 (BLOCK_PACK_SCHEMA_V3, zero bytes on wire)
+        ├─► materialize_block_pack_with_facts (re-verifies per-block SHA-256)
+        └─► fn64-cpu-runtime-codegen dense shards ─► rustc ─► 100% static Rust
+```
+
+1. **Content-free `FactDb` and `BlockPackV1`:** `MaterializationEvaluatorV1::DeterministicBootCaptureV1 { instruction_budget, physical_start, byte_len }` lets `evaluate_materialized_image_v1` and `rederive_materialized_image_v1` (`crates/fn64-discover-core/src/materialized_image.rs`) deterministically re-derive the captured bank bytes directly from `NormalizedRom`. Consequently, neither `FactDb` (`Fact::EvaluatedImage`) nor `BlockPackV1` (`BLOCK_PACK_SCHEMA_V3` `BankBackingSpanV1::Materialized`) embeds raw captured bytes, and tampering with `bytes` or `bytes_sha256` in a receipt JSON is caught by re-derivation mismatch during snapshot composition.
+2. **Cross-bank closure to zero `unsupported`:** With `BOOT_BANK` and the captured bank(s) composed together in `compose_materialized_banks_validated_v2_with_limits`, `boot`'s handoff jump or call into `0x8020_0000` / `0x8040_0000` / `KUSEG` resolves against a proven bank image and proven blocks instead of `OutsideAllMappings`, driving `unsupported` destinations to `0`.
+
+## 5. Play-Time SHA-256 Verification Contract
+
+At play time, zero interpreter or JIT is linked (`production-aot`). Execution begins in compiled static Rust for `BOOT_BANK`, which runs the game's own decompression/loader code natively into live `Rdram` (and executes any `tlbwi`/`tlbwr` setup).
+
+At the handoff transfer into a boot-captured static bank:
+
+1. Before dispatching the compiled static runner for `BootCaptureBankV1`, the runtime snapshots `[physical_start, physical_start + (va_end - va_start))` from live `Rdram` (and verifies that `[va_start, va_end)` translates contiguously to `[physical_start, physical_end)` when `va_start` lies in `KUSEG`/`KSEG2`).
+2. `verify_live_rdram_against_boot_capture_bank` computes the live SHA-256 digest and compares it against the build-time `bytes_sha256` baked into the static bank metadata.
+3. On exact match, execution enters the compiled static Rust shard runner directly. On any mismatch (corrupt dump, unexpected decompression branch, or stale TLB mapping), the runtime triggers a loud trap naming the bank, expected digest, and actual digest — never a silent fallback.
+
+## 6. Generalization Roadmap and Clean-Room / `#455` Invariants
+
+### 6.1 Roadmap Across the ~50-ROM Compressed / Dynamic / TLB Tail
+
+- **Wave 1 (landed here):** Bare-metal deterministic CPU + PI Domain 1 + synchronous PI/SI DMA + PIF RAM + deterministic `MI_INTR`/`VI_CURRENT`/`COP0 Count+Compare` + VR4300 `enter_exception` vectoring + `tlbwi`/`tlbwr` capture runner, two-run SHA-256 gate (`BootCaptureReceiptV1`), `DeterministicBootCaptureV1` evaluated-image re-derivation, `fn64-discover boot-capture` CLI, `FN64_BOOT_CAPTURE_RECEIPT` ingestion in `gate-rom-recompile`, and 100% synthetic compressed-loader CI verification (alongside local out-of-tree end-to-end validation flipping multiple compressed/dynamic N64 ROMs from `OutsideAllMappings` to `0` unsupported destinations and passing `rustc_compiles=true` / `harness_runs=true`).
+- **Wave 2 (span bridging & wider peripheral coverage):** Contiguous-section bridging across small zero-padded alignment gaps in decompressed `.text` regions, final-context TLB span extension across multi-page `tlbwi` setups, and wider early-peripheral/SP-task stepping to close remaining multi-bank compressed/TLB titles.
+- **Wave 3 (multi-generation boot/post-boot epochs):** Epoch-indexed capture for titles that decompress transient setup overlays into an arena before installing the persistent main engine image, feeding `GenerationTopologyV1` and `BackedPrecompiledGenerationCatalogV1` with per-epoch SHA-256 activation guards.
+
+### 6.2 Strict `#455` and Clean-Room Guarantees
+
+- **Zero private ROM bytes or identities in git:** `BootCaptureReceiptV1` files generated from user-owned retail cartridges contain ROM-derived `bytes` and `normalized_rom_sha256` and are strictly local, untracked build inputs (`tools/private_input_admission.py`). All in-tree tests and fixtures synthesize 100% original MIPS III machine code in memory with zero retail ROM bytes or digests.
+- **Portable artifacts stay byte-free:** `EvaluatedImageReceiptV1`, `ProgramSnapshotV1`, and `BlockPackV1` (`BLOCK_PACK_SCHEMA_V3`) store only geometry and SHA-256 commitments, never instruction bytes.
+- **Clean-room compliance:** No GPL emulator or runtime source (ultramodern, librecomp, MAME, ddisasm, m2c) is consulted. All CPU, cache, PI, and TLB behavior derives from the VR4300 manual and fn64's existing `#![forbid(unsafe_code)]` `fn64-cpu-runtime`.

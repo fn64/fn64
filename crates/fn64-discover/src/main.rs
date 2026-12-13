@@ -113,6 +113,7 @@ enum Command {
     ValidateExecutableImageGroup(PassthroughArgs),
     ValidateTrainingWorkspace(PassthroughArgs),
     AttributeKnownFunctions(PassthroughArgs),
+    BootCapture(PassthroughArgs),
     ClassifyCallerless(PassthroughArgs),
 }
 
@@ -179,6 +180,7 @@ const SUBCOMMAND_NAMES: &[&str] = &[
     "validate-executable-image-group",
     "validate-training-workspace",
     "attribute-known-functions",
+    "boot-capture",
     "classify-callerless",
 ];
 
@@ -267,6 +269,7 @@ fn dispatch(command: Command) -> Result<(), CommandError> {
         }
         Command::ValidateTrainingWorkspace(a) => commands::validate_training_workspace::run(a.args),
         Command::AttributeKnownFunctions(a) => commands::attribute_known_functions::run(a.args),
+        Command::BootCapture(a) => commands::boot_capture::run(a.args),
         Command::ClassifyCallerless(a) => commands::classify_callerless::run(a.args),
     }
 }

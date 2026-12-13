@@ -5,6 +5,7 @@
 //! crate per gate. See docs/plans/CLEANUP-2026-09.md Task 2.3.
 
 pub mod attribute_known_functions;
+pub mod boot_capture;
 pub mod candidate_cfg_probe;
 pub mod classify_callerless;
 pub mod compare_computed_flows;
