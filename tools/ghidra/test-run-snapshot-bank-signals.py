@@ -186,6 +186,7 @@ exec {shell_quote(Path(sys.executable))} "$@"
                 "FN64_INGEST_TOOL_CLAIMS": str(self.ingest),
                 "GHIDRA_INSTALL_DIR": str(self.ghidra),
                 "GHIDRA_JAVA_HOME": str(self.jdk),
+                "FN64_GUARD_MIN_FREE_PERCENT": "0",
                 "PATH": self.path,
             }
         )

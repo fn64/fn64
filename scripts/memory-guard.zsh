@@ -148,9 +148,15 @@ collect_group() {
     local process_pid
     local process_pgid
     local process_rss_kib
+    local process_state
     local process_command
 
-    process_snapshot=$(ps -axo pid=,pgid=,rss=,comm= 2>/dev/null) || return 1
+    # Include process state so already-exited zombies waiting on `wait "$root_pid"`
+    # are not counted as live group members. On macOS XNU, `ps` retains exited
+    # direct children as `Z` entries until zsh reaps them; counting zombies forced
+    # a spurious poll-interval sleep on every fast command and could abort an
+    # already-finished phase with exit 97 under ambient host memory pressure (#639).
+    process_snapshot=$(ps -axo pid=,pgid=,rss=,state=,comm= 2>/dev/null) || return 1
     guarded_pids=()
     tree_rss_kib=0
     largest_process_pid=0
@@ -158,13 +164,15 @@ collect_group() {
     largest_process_command=unknown
     for line in ${(f)process_snapshot}; do
         fields=(${=line})
-        (( ${#fields} >= 3 )) || return 1
+        (( ${#fields} >= 4 )) || return 1
         process_pid=$fields[1]
         process_pgid=$fields[2]
         process_rss_kib=$fields[3]
+        process_state=$fields[4]
         [[ "$process_pid" == <-> && "$process_pgid" == <-> && "$process_rss_kib" == <-> ]] || return 1
         (( process_pgid == guard_pgid )) || continue
-        process_command=${fields[4]:-unknown}
+        [[ "$process_state" == Z* ]] && continue
+        process_command=${fields[5]:-unknown}
         guarded_pids+=("$process_pid")
         (( tree_rss_kib += process_rss_kib ))
         if (( process_rss_kib > largest_process_rss_kib )); then
@@ -206,7 +214,7 @@ terminate_group() {
 # bridge are present. Non-interactive zsh cannot enable job-control process
 # groups reliably on macOS, so the system Perl POSIX binding is the small
 # launch boundary.
-ps -axo pid=,pgid=,rss=,comm= >/dev/null 2>&1 || {
+ps -axo pid=,pgid=,rss=,state=,comm= >/dev/null 2>&1 || {
     print -u2 -- "memory guard: process-table access is unavailable; refusing to launch"
     exit 98
 }
@@ -225,17 +233,22 @@ ready_dir=$(mktemp -d "${TMPDIR:-/tmp}/fn64-memory-guard.XXXXXX") || {
 }
 ready_path=$ready_dir/ready
 cleanup_ready() {
-    [[ -n "$ready_path" ]] && rm -f -- "$ready_path"
+    [[ -n "$ready_path" ]] && rm -f -- "$ready_path" "$ready_path.tmp"
     [[ -n "$ready_dir" ]] && rmdir -- "$ready_dir" 2>/dev/null || true
 }
 trap cleanup_ready EXIT
 
+# Publish the readiness file via temp-file + atomic rename so the parent's
+# `[[ ! -f "$ready_path" ]]` loop can never observe an empty file created by
+# `open(">", $ready)` before `print`/`close` complete.
 "$session_helper" -MPOSIX=setsid -e '
     my $ready = shift @ARGV;
+    my $tmp = "$ready.tmp";
     defined(setsid()) or die "setsid: $!\n";
-    open my $handle, ">", $ready or die "ready: $!\n";
+    open my $handle, ">", $tmp or die "ready: $!\n";
     print {$handle} "$$\n" or die "ready write: $!\n";
     close $handle or die "ready close: $!\n";
+    rename $tmp, $ready or die "ready rename: $!\n";
     exec { $ARGV[0] } @ARGV or die "exec: $!\n";
 ' -- "$ready_path" "$@" &
 root_pid=$!

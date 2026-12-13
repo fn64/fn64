@@ -153,6 +153,17 @@ fi
     fail "Ghidra distribution manifest helper must be an executable regular non-symlink file"
 command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 
+# Production runs keep the 40% free-memory floor (also required on receipt
+# validation by run-snapshot-workspace.py). Synthetic stub tests may override
+# FN64_GUARD_MIN_FREE_PERCENT so ambient macOS memory_pressure -Q dips do not
+# abort tiny test stubs; the actual enforced value is recorded in config/*.json (#639).
+guard_min_free_percent=${FN64_GUARD_MIN_FREE_PERCENT:-40}
+case "$guard_min_free_percent" in
+    ''|*[!0-9]*|0[0-9]*) fail "FN64_GUARD_MIN_FREE_PERCENT must be an integer in 0..100" ;;
+esac
+[ "$guard_min_free_percent" -le 100 ] ||
+    fail "FN64_GUARD_MIN_FREE_PERCENT must be an integer in 0..100"
+
 ghidra_version=$(awk -F= '$1 == "application.version" { print $2 }' "$application_properties")
 [ -n "$ghidra_version" ] || fail "could not read Ghidra version"
 
@@ -276,7 +287,7 @@ run_guarded_phase() {
     termination_forwarded=0
     launching_guard=1
     FN64_GUARD_MAX_RSS_MIB=2048 \
-    FN64_GUARD_MIN_FREE_PERCENT=40 \
+    FN64_GUARD_MIN_FREE_PERCENT="$guard_min_free_percent" \
     FN64_GUARD_MAX_SECONDS=180 \
     FN64_GUARD_JSONL="$guard_jsonl" \
         "$bound_guard" "$@" &
@@ -319,6 +330,26 @@ run_guarded_phase() {
     return "$guard_status"
 }
 
+# Distinguish memory-guard aborts (which exit 97/98/124 without printing
+# `memory guard: exit=`) from child-command failures so a host free-memory
+# abort during distribution_verify is never misreported as
+# "Ghidra distribution changed during analysis" (#639).
+fail_guarded_phase() {
+    phase_label=$1
+    phase_status=$2
+    phase_log=$3
+    phase_guard=$4
+    fallback_message=$5
+    if ! grep -q '^memory guard: exit=' "$phase_log" 2>/dev/null; then
+        case "$phase_status" in
+            97) fail "$phase_label aborted by memory guard safety threshold (exit 97); see $phase_log and $phase_guard" ;;
+            98) fail "$phase_label aborted by memory guard failure (exit 98); see $phase_log and $phase_guard" ;;
+            124) fail "$phase_label exceeded memory guard wall-time limit (exit 124); see $phase_log and $phase_guard" ;;
+        esac
+    fi
+    fail "$fallback_message"
+}
+
 trap 'forward_runner_signal HUP' HUP
 trap 'forward_runner_signal INT' INT
 trap 'forward_runner_signal TERM' TERM
@@ -347,7 +378,9 @@ run_guarded_phase distribution_scan "$distribution_scan_guard" \
 distribution_scan_status=$?
 set -e
 [ "$distribution_scan_status" -eq 0 ] ||
-    fail "Ghidra distribution inventory failed; see $distribution_scan_log"
+    fail_guarded_phase distribution_scan "$distribution_scan_status" \
+        "$distribution_scan_log" "$distribution_scan_guard" \
+        "Ghidra distribution inventory failed; see $distribution_scan_log"
 [ -s "$distribution_manifest" ] || fail "Ghidra distribution inventory is empty"
 grep -q '^ghidra-distribution-manifest: sha256=' "$distribution_scan_log" ||
     fail "Ghidra distribution inventory emitted no completion receipt"
@@ -385,7 +418,9 @@ else
 fi
 stage_status=$?
 set -e
-[ "$stage_status" -eq 0 ] || fail "snapshot-bank staging failed; see $stage_log"
+[ "$stage_status" -eq 0 ] ||
+    fail_guarded_phase stage "$stage_status" "$stage_log" "$stage_guard" \
+        "snapshot-bank staging failed; see $stage_log"
 [ -s "$staged_bank" ] || fail "stage_snapshot_bank produced no bank"
 [ -s "$evidence" ] || fail "stage_snapshot_bank produced no evidence"
 grep -q '^stage-snapshot-bank: snapshot=' "$stage_log" ||
@@ -617,11 +652,12 @@ make_config() {
     config=$3
     mode_snapshot_seed=$4
     python3 - "$config" "$mode" "$execution_mode" "$bank" "$va_start" "$va_end" \
-        "$base_seed_decimal" "$mode_snapshot_seed" "$ghidra_version" "$tool_sha" <<'PY'
+        "$base_seed_decimal" "$mode_snapshot_seed" "$ghidra_version" "$tool_sha" \
+        "$guard_min_free_percent" <<'PY'
 import json
 import sys
 
-path, mode, execution_mode, bank, va_start, va_end, base_seed, snapshot_seed, version, tool_sha = sys.argv[1:]
+path, mode, execution_mode, bank, va_start, va_end, base_seed, snapshot_seed, version, tool_sha, min_free_percent = sys.argv[1:]
 value = {
     "schema": "fn64.ghidra-bank-config",
     "schema_version": 1,
@@ -639,7 +675,7 @@ value = {
     "max_cpu": 1,
     "heap_mib": 1024,
     "rss_mib": 2048,
-    "min_free_percent": 40,
+    "min_free_percent": int(min_free_percent),
     "wall_seconds": 180,
     "tool_manifest_sha256": tool_sha,
 }
@@ -758,7 +794,10 @@ run_mode() {
     fi
     analysis_status=$?
     set -e
-    [ "$analysis_status" -eq 0 ] || fail "$mode Ghidra analysis failed; see $analysis_log"
+    [ "$analysis_status" -eq 0 ] ||
+        fail_guarded_phase "analysis_$mode" "$analysis_status" \
+            "$analysis_log" "$analysis_guard" \
+            "$mode Ghidra analysis failed; see $analysis_log"
     [ -s "$jsonl" ] || fail "$mode Ghidra analysis produced no provider JSONL"
     grep -q 'Using Loader: Raw Binary' "$analysis_log" ||
         fail "$mode analysis did not use stock BinaryLoader"
@@ -800,7 +839,9 @@ run_guarded_phase distribution_verify "$distribution_verify_guard" \
 distribution_verify_status=$?
 set -e
 [ "$distribution_verify_status" -eq 0 ] ||
-    fail "Ghidra distribution changed during analysis; see $distribution_verify_log"
+    fail_guarded_phase distribution_verify "$distribution_verify_status" \
+        "$distribution_verify_log" "$distribution_verify_guard" \
+        "Ghidra distribution changed during analysis; see $distribution_verify_log"
 grep -q '^ghidra-distribution-manifest: verified sha256=' "$distribution_verify_log" ||
     fail "Ghidra distribution verification emitted no completion receipt"
 [ "$(hash_file "$distribution_manifest")" = "$distribution_sha" ] ||
@@ -845,7 +886,9 @@ run_guarded_phase ingest "$ingest_guard" \
         >"$ingest_log" 2>&1
 ingest_status=$?
 set -e
-[ "$ingest_status" -eq 0 ] || fail "strict tool-claim ingest failed; see $ingest_log"
+[ "$ingest_status" -eq 0 ] ||
+    fail_guarded_phase ingest "$ingest_status" "$ingest_log" "$ingest_guard" \
+        "strict tool-claim ingest failed; see $ingest_log"
 [ -s "$claims" ] || fail "ingest_tool_claims produced no sidecar"
 grep -q '^ingest-tool-claims: snapshot=' "$ingest_log" ||
     fail "ingest_tool_claims emitted no completion receipt"

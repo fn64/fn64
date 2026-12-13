@@ -516,6 +516,10 @@ echo 'ingest-tool-claims: snapshot=SNAPSHOT_SHA'
         .unwrap()
         .parent()
         .unwrap();
+    // Synthetic stub test (~10 MiB RSS) running under parallel workspace nextest:
+    // disable the ambient host free-memory floor (matching scripts/test-memory-guard.zsh)
+    // so unrelated macOS `memory_pressure -Q` dips below 40% cannot falsely abort
+    // a guarded phase (#639). The enforced threshold is verified in config/*.json below.
     let output = Command::new(repo.join("tools/ghidra/run-snapshot-bank.sh"))
         .arg("--unseeded-only")
         .arg(&fixture.snapshot)
@@ -530,6 +534,7 @@ echo 'ingest-tool-claims: snapshot=SNAPSHOT_SHA'
         .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
         .env("GHIDRA_INSTALL_DIR", &ghidra)
         .env("GHIDRA_JAVA_HOME", &jdk)
+        .env("FN64_GUARD_MIN_FREE_PERCENT", "0")
         .output()
         .unwrap();
     assert!(
@@ -556,6 +561,7 @@ echo 'ingest-tool-claims: snapshot=SNAPSHOT_SHA'
         serde_json::from_slice(&fs::read(attempt.join("config/unseeded.json")).unwrap()).unwrap();
     assert_eq!(config["base_seed"], BASE);
     assert_eq!(config["snapshot_seed"], serde_json::Value::Null);
+    assert_eq!(config["min_free_percent"], 0);
 
     let receipt: serde_json::Value =
         serde_json::from_slice(&fs::read(attempt.join("out/receipt.json")).unwrap()).unwrap();
@@ -668,6 +674,7 @@ echo 'Using Language/Compiler: MIPS:BE:64:64-32addr:o32'
         .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
         .env("GHIDRA_INSTALL_DIR", &ghidra)
         .env("GHIDRA_JAVA_HOME", &jdk)
+        .env("FN64_GUARD_MIN_FREE_PERCENT", "0")
         .output()
         .unwrap();
     assert!(
@@ -699,6 +706,7 @@ echo 'Using Language/Compiler: MIPS:BE:64:64-32addr:o32'
     assert_eq!(discovery_config["role"], "candidate_only");
     assert_eq!(discovery_config["base_seed"], serde_json::Value::Null);
     assert_eq!(discovery_config["snapshot_seed"], serde_json::Value::Null);
+    assert_eq!(discovery_config["min_free_percent"], 0);
     let discovery_request: serde_json::Value =
         serde_json::from_slice(&fs::read(discovery_attempt.join("request.json")).unwrap()).unwrap();
     assert_eq!(
@@ -728,6 +736,7 @@ echo 'Using Language/Compiler: MIPS:BE:64:64-32addr:o32'
         .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
         .env("GHIDRA_INSTALL_DIR", &ghidra)
         .env("GHIDRA_JAVA_HOME", &jdk)
+        .env("FN64_GUARD_MIN_FREE_PERCENT", "0")
         .output()
         .unwrap();
     assert!(
@@ -794,6 +803,7 @@ echo 'Using Language/Compiler: MIPS:BE:64:64-32addr:o32'
         .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
         .env("GHIDRA_INSTALL_DIR", &ghidra)
         .env("GHIDRA_JAVA_HOME", &jdk)
+        .env("FN64_GUARD_MIN_FREE_PERCENT", "0")
         .output()
         .unwrap();
     assert!(!mutated.status.success());
@@ -804,5 +814,149 @@ echo 'Using Language/Compiler: MIPS:BE:64:64-32addr:o32'
         String::from_utf8_lossy(&mutated.stdout),
         String::from_utf8_lossy(&mutated.stderr),
         retained_diagnostics(&fixture.workspace)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_bank_runner_distinguishes_memory_guard_abort_from_distribution_change() {
+    fn make_executable(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let fixture = Fixture::new("runner-guard-vs-dist");
+    let ghidra = fixture.root.join("ghidra");
+    let support = ghidra.join("support");
+    let application = ghidra.join("Ghidra");
+    fs::create_dir_all(&support).unwrap();
+    fs::create_dir_all(&application).unwrap();
+    fs::write(
+        application.join("application.properties"),
+        b"application.version=synthetic\n",
+    )
+    .unwrap();
+
+    let jdk = fixture.root.join("jdk");
+    fs::create_dir_all(jdk.join("bin")).unwrap();
+    make_executable(&jdk.join("bin/java"), "#!/bin/sh\nexit 0\n");
+
+    let ingest = fixture.root.join("fake-ingest");
+    make_executable(&ingest, "#!/bin/sh\nexit 0\n");
+
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let runner = repo.join("tools/ghidra/run-snapshot-bank.sh");
+
+    // 1. Out-of-range FN64_GUARD_MIN_FREE_PERCENT fails loudly before launching phases.
+    make_executable(&support.join("analyzeHeadless"), "#!/bin/sh\nexit 0\n");
+    let invalid = Command::new(&runner)
+        .arg("--unseeded-only")
+        .arg(&fixture.snapshot)
+        .arg("boot")
+        .arg(&fixture.bank)
+        .arg(&fixture.workspace)
+        .arg(format!("0x{BASE:08x}"))
+        .env(
+            "FN64_STAGE_SNAPSHOT_BANK",
+            env!("CARGO_BIN_EXE_fn64-discover"),
+        )
+        .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
+        .env("GHIDRA_INSTALL_DIR", &ghidra)
+        .env("GHIDRA_JAVA_HOME", &jdk)
+        .env("FN64_GUARD_MIN_FREE_PERCENT", "101")
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        invalid_stderr.contains("FN64_GUARD_MIN_FREE_PERCENT must be an integer in 0..100"),
+        "stderr:\n{invalid_stderr}"
+    );
+
+    // 2. A memory-guard free-memory abort (exit 97) reports the guard abort
+    //    rather than falsely claiming the Ghidra distribution changed (#639).
+    let slow_headless = r#"#!/bin/sh
+set -eu
+sleep 2
+exit 0
+"#;
+    make_executable(&support.join("analyzeHeadless"), slow_headless);
+    let guard_abort = Command::new(&runner)
+        .arg("--unseeded-only")
+        .arg(&fixture.snapshot)
+        .arg("boot")
+        .arg(&fixture.bank)
+        .arg(&fixture.workspace)
+        .arg(format!("0x{BASE:08x}"))
+        .env(
+            "FN64_STAGE_SNAPSHOT_BANK",
+            env!("CARGO_BIN_EXE_fn64-discover"),
+        )
+        .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
+        .env("GHIDRA_INSTALL_DIR", &ghidra)
+        .env("GHIDRA_JAVA_HOME", &jdk)
+        .env("FN64_GUARD_MIN_FREE_PERCENT", "100")
+        .output()
+        .unwrap();
+    assert!(!guard_abort.status.success());
+    let guard_stderr = String::from_utf8_lossy(&guard_abort.stderr);
+    assert!(
+        guard_stderr.contains("aborted by memory guard safety threshold (exit 97)"),
+        "stderr:\n{guard_stderr}"
+    );
+    assert!(
+        !guard_stderr.contains("Ghidra distribution changed during analysis"),
+        "memory-guard abort was misreported as distribution change:\n{guard_stderr}"
+    );
+
+    // 3. A genuine Ghidra distribution mutation during analysis still fails
+    //    loudly with "Ghidra distribution changed during analysis".
+    let escaped_extra = ghidra
+        .join("unexpected-file.txt")
+        .to_string_lossy()
+        .replace('\'', "'\"'\"'");
+    let dist_mutating_headless = format!(
+        r#"#!/bin/sh
+set -eu
+printf 'tampered\n' > '{escaped_extra}'
+provider=
+for argument in "$@"; do
+    case "$argument" in
+        */provider.jsonl) provider=$argument ;;
+    esac
+done
+[ -n "$provider" ]
+printf '{{}}\n' > "$provider"
+echo 'Using Loader: Raw Binary'
+echo 'Using Language/Compiler: MIPS:BE:64:64-32addr:o32'
+"#
+    );
+    make_executable(&support.join("analyzeHeadless"), &dist_mutating_headless);
+    let dist_changed = Command::new(&runner)
+        .arg("--unseeded-only")
+        .arg(&fixture.snapshot)
+        .arg("boot")
+        .arg(&fixture.bank)
+        .arg(&fixture.workspace)
+        .arg(format!("0x{BASE:08x}"))
+        .env(
+            "FN64_STAGE_SNAPSHOT_BANK",
+            env!("CARGO_BIN_EXE_fn64-discover"),
+        )
+        .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
+        .env("GHIDRA_INSTALL_DIR", &ghidra)
+        .env("GHIDRA_JAVA_HOME", &jdk)
+        .env("FN64_GUARD_MIN_FREE_PERCENT", "0")
+        .output()
+        .unwrap();
+    assert!(!dist_changed.status.success());
+    let dist_stderr = String::from_utf8_lossy(&dist_changed.stderr);
+    assert!(
+        dist_stderr.contains("Ghidra distribution changed during analysis"),
+        "stderr:\n{dist_stderr}"
     );
 }
