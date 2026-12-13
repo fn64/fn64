@@ -60,16 +60,21 @@ pub fn round_ties_even_f64(v: f64) -> f64 {
 }
 
 impl RecompContext {
-    /// Signed doubleword division. INT64_MIN/-1 produces the architectural
-    /// wrapped quotient and zero remainder. The public VR4300 appendix prints
-    /// only word-sized divide-by-zero results, so DDIV-by-zero traps loudly
-    /// rather than inventing a 64-bit constant.
+    /// Signed doubleword division (`DDIV`).
+    ///
+    /// Provenance:
+    /// - `INT64_MIN / -1` produces the architectural wrapped quotient and zero
+    ///   remainder.
+    /// - VR4300 divide-by-zero (`divisor == 0`) does not raise a hardware
+    ///   exception; per ISC ares (`99a40a48677075c4b6b120ef69c656fe48fbed98`,
+    ///   `ares/n64/cpu/interpreter-ipu.cpp:269-290`), `LO = +1` when
+    ///   `dividend < 0` and `-1` (`u64::MAX`) when `dividend >= 0`, with
+    ///   `HI = dividend as u64`.
     pub fn div_s64(&mut self, dividend: i64, divisor: i64) {
-        assert_ne!(
-            divisor, 0,
-            "DDIV by zero: result is not specified by the public VR4300 manual"
-        );
-        if dividend == i64::MIN && divisor == -1 {
+        if divisor == 0 {
+            self.lo = if dividend < 0 { 1 } else { u64::MAX };
+            self.hi = dividend as u64;
+        } else if dividend == i64::MIN && divisor == -1 {
             self.lo = dividend as u64;
             self.hi = 0;
         } else {
@@ -78,15 +83,21 @@ impl RecompContext {
         }
     }
 
-    /// Unsigned doubleword division. See [`RecompContext::div_s64`] for why a
-    /// zero divisor is a loud uncertainty trap.
+    /// Unsigned doubleword division (`DDIVU`).
+    ///
+    /// Provenance:
+    /// - VR4300 divide-by-zero (`divisor == 0`) does not raise a hardware
+    ///   exception; per ISC ares (`99a40a48677075c4b6b120ef69c656fe48fbed98`,
+    ///   `ares/n64/cpu/interpreter-ipu.cpp:292-302`), `LO = u64::MAX` and
+    ///   `HI = dividend`.
     pub fn div_u64(&mut self, dividend: u64, divisor: u64) {
-        assert_ne!(
-            divisor, 0,
-            "DDIVU by zero: result is not specified by the public VR4300 manual"
-        );
-        self.lo = dividend / divisor;
-        self.hi = dividend % divisor;
+        if divisor == 0 {
+            self.lo = u64::MAX;
+            self.hi = dividend;
+        } else {
+            self.lo = dividend / divisor;
+            self.hi = dividend % divisor;
+        }
     }
 
     fn try_fixed_to_float_raw(

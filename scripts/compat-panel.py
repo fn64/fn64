@@ -193,8 +193,11 @@ class Results:
         counts = {"banks", "pack_blocks", "pack_words", "emitted_code_bytes", "exact_aot_bytes",
                   "block_aot_bytes", "dynamic_mips_destinations", "unsupported_destinations",
                   "total_destinations"}
-        cold.exact_keys(report, {"schema", "schema_version", "normalized_rom_sha256", "internal_name",
-                                 "runner_sha256", "rustc_compiles", "harness_runs", *counts}, "gate")
+        base_keys = {"schema", "schema_version", "normalized_rom_sha256", "internal_name",
+                     "runner_sha256", "rustc_compiles", "harness_runs", *counts}
+        has_bank_breakdown = "emitted_banks" in report or "unreached_overlay_banks" in report
+        expected_keys = {*base_keys, "emitted_banks", "unreached_overlay_banks"} if has_bank_breakdown else base_keys
+        cold.exact_keys(report, expected_keys, "gate")
         check(report["schema"] == "fn64.rom-recompile-report.v1")
         check(cold.require_u64(report["schema_version"], "gate version") == 1)
         check(isinstance(report["internal_name"], str))
@@ -204,6 +207,14 @@ class Results:
         cold.require_digest(report["runner_sha256"], "runner")
         for field in counts:
             cold.require_u64(report[field], field)
+        if has_bank_breakdown:
+            emitted_banks = cold.require_u64(report["emitted_banks"], "emitted_banks")
+            unreached = report["unreached_overlay_banks"]
+            check(isinstance(unreached, list) and all(isinstance(bank, str) and bank for bank in unreached))
+            check(len(set(unreached)) == len(unreached) and unreached == sorted(unreached))
+            check("boot" not in unreached)
+            check(emitted_banks + len(unreached) == report["banks"])
+            check(report["banks"] == 0 or emitted_banks >= 1)
         check(report["emitted_code_bytes"] == 4 * report["pack_words"])
         check(report["dynamic_mips_destinations"] + report["unsupported_destinations"]
               <= report["total_destinations"])

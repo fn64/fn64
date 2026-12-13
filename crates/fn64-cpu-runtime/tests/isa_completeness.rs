@@ -360,9 +360,23 @@ fn vr4300_division_boundaries_and_zero_results() {
 }
 
 #[test]
-#[should_panic(expected = "DDIV by zero: result is not specified")]
-fn ddiv_zero_is_a_loud_manual_uncertainty() {
-    RecompContext::new().div_s64(1, 0);
+fn ddiv_and_ddivu_zero_divisor_match_vr4300_ares_semantics() {
+    let mut ctx = RecompContext::new();
+    ctx.div_s64(7, 0);
+    assert_eq!((ctx.lo, ctx.hi), (u64::MAX, 7));
+    ctx.div_s64(0, 0);
+    assert_eq!((ctx.lo, ctx.hi), (u64::MAX, 0));
+    ctx.div_s64(-7, 0);
+    assert_eq!((ctx.lo, ctx.hi), (1, (-7i64) as u64));
+    ctx.div_s64(i64::MIN, 0);
+    assert_eq!((ctx.lo, ctx.hi), (1, i64::MIN as u64));
+
+    ctx.div_u64(0x0123_4567_89ab_cdef, 0);
+    assert_eq!((ctx.lo, ctx.hi), (u64::MAX, 0x0123_4567_89ab_cdef));
+    ctx.div_u64(0, 0);
+    assert_eq!((ctx.lo, ctx.hi), (u64::MAX, 0));
+    ctx.div_u64(u64::MAX, 0);
+    assert_eq!((ctx.lo, ctx.hi), (u64::MAX, u64::MAX));
 }
 
 #[test]

@@ -370,10 +370,10 @@ fn alu_oracle(a0: u64, a1: u64) -> u64 {
     // dmult a0,a1: signed 128-bit product; mflo = low 64 bits.
     let prod = (a0 as i64 as i128) * (a1 as i64 as i128);
     let t7 = prod as u64;
-    // ddiv: signed 64-bit quotient with INT64_MIN/-1 guard; mflo = quotient.
+    // ddiv: signed 64-bit quotient with INT64_MIN/-1 and divide-by-zero guards; mflo = quotient.
     let (a, b) = (a0 as i64, a1 as i64);
     let t8 = if b == 0 {
-        panic!("DDIV zero result is not specified by the public VR4300 manual")
+        if a < 0 { 1 } else { u64::MAX }
     } else if a == i64::MIN && b == -1 {
         a as u64
     } else {
@@ -397,10 +397,13 @@ fn alu2_oracle(a0: u64, a1: u64) -> u64 {
     let prod = (a0 as u128) * (a1 as u128);
     let t0 = prod as u64;
     let t1 = (prod >> 64) as u64;
-    // ddivu: unsigned. t2 = quotient (mflo), t3 = remainder (mfhi). Caller
-    // never passes a1 == 0.
-    let t2 = a0 / a1;
-    let t3 = a0 % a1;
+    // ddivu: unsigned with VR4300 divide-by-zero semantics (per ISC ares
+    // `99a40a48`). t2 = quotient (mflo), t3 = remainder (mfhi).
+    let (t2, t3) = if a1 == 0 {
+        (u64::MAX, a0)
+    } else {
+        (a0 / a1, a0 % a1)
+    };
     // dsrl by 5 (logical); dsll32 by 7 -> shift by 39; dsra32 by 9 -> shift 41.
     let t4 = a0 >> 5;
     let t5 = a1 << 39;
@@ -566,13 +569,6 @@ fn dword_alu_matches_oracle() {
 
     for &a0 in &samples {
         for &a1 in &samples {
-            // Skip the ddiv-by-zero divisor: both emitter and oracle agree to
-            // leave LO from the preceding dmult, but that overlap is uninter-
-            // esting and the assembly's ddiv writes to $0 anyway; a1 == 0 also
-            // never occurs on the divisor in real code guarded by the source.
-            if a1 == 0 {
-                continue;
-            }
             let mut buf = vec![0u8; 64];
             let mut mem = Rdram::new(&mut buf);
             let mut ctx = RecompContext::new();
@@ -609,9 +605,6 @@ fn dword_alu2_matches_oracle() {
     ];
     for &a0 in &samples {
         for &a1 in &samples {
-            if a1 == 0 {
-                continue; // ddivu divisor guarded by the source; skip.
-            }
             let mut buf = vec![0u8; 64];
             let mut mem = Rdram::new(&mut buf);
             let mut ctx = RecompContext::new();
