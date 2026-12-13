@@ -208,6 +208,21 @@ pub(super) enum AbstractValue {
     Stack { root: u32, offsets: SmallSortedSet<i32> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompareBoundKind {
+    UnsignedLt,
+    UnsignedGtConst,
+    SignedLt,
+    SignedGtConst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CompareBound {
+    pub(super) index_reg: u8,
+    pub(super) upper: u32,
+    pub(super) kind: CompareBoundKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TrackedValue {
     value: AbstractValue,
@@ -220,15 +235,28 @@ pub(super) struct TrackedValue {
     /// diagnostics, while this identity proof must be cleared by arithmetic.
     unchanged_static_word_source: Option<u32>,
     bounded_index: bool,
+    /// True only when this value was loaded via `load_word` from a
+    /// non-static-memory `bounded_index` address across multiple static table
+    /// slots (preserved only across constant/PIC offset arithmetic). Distinguishes
+    /// real jump-table loads from arbitrary arithmetic combining unrelated static
+    /// loads with a bounded mask.
+    from_bounded_table_load: bool,
     through_memory: bool,
     from_static_memory: bool,
-    /// When this value is the 0/1 result of a `sltiu index_reg, upper`, records
-    /// `(index_reg, upper)`. A dominating `beq`/`bne $this,$zero` then proves
-    /// `index_reg < upper` on its guarded edge, even when the `sltiu` and the
-    /// branch land in different basic blocks (a common compiler schedule).
-    /// Cleared the instant `index_reg` is rewritten (see `set_register`), so the
-    /// tag can never refer to a stale index.
-    sltiu_bound: Option<(u8, u32)>,
+    /// True when MIPS-III 64-bit GPR bits `63..=32` are proven zero, so the
+    /// tracked 32-bit value equals the full 64-bit unsigned GPR value.
+    upper32_zero: bool,
+    /// True when MIPS-III 64-bit GPR bit 63 is proven zero (`(gpr as i64) >= 0`).
+    /// Strictly implied by `upper32_zero` and also established by zero-compare
+    /// branches (`bltz`/`bgez`/`blez`/`bgtz`).
+    nonneg_64: bool,
+    /// When this value is the 0/1 result of a bounded integer compare against
+    /// `index_reg`, records the bound a dominating `beq`/`bne`/`beql`/`bnel`
+    /// against `$zero` proves on its guarded edge, even across a block
+    /// boundary. Cleared the instant `index_reg` is rewritten (see
+    /// `set_register`) and stripped on memory spills (`store_word`), so the tag
+    /// can never refer to a stale index.
+    compare_bound: Option<CompareBound>,
 }
 
 impl TrackedValue {
@@ -240,9 +268,12 @@ impl TrackedValue {
             memory_sources: SmallSortedSet::Empty,
             unchanged_static_word_source: None,
             bounded_index: false,
+            from_bounded_table_load: false,
             through_memory: false,
             from_static_memory: false,
-            sltiu_bound: None,
+            upper32_zero: false,
+            nonneg_64: false,
+            compare_bound: None,
         }
     }
 
@@ -254,26 +285,64 @@ impl TrackedValue {
             && self.memory_sources.is_empty()
             && self.unchanged_static_word_source.is_none()
             && !self.bounded_index
+            && !self.from_bounded_table_load
             && !self.through_memory
             && !self.from_static_memory
-            && self.sltiu_bound.is_none()
+            && !self.upper32_zero
+            && !self.nonneg_64
+            && self.compare_bound.is_none()
     }
 
-    /// The 0/1 abstract result of `sltiu index_reg, upper`. Numerically
-    /// unknown -- only the recorded `(index_reg, upper)` bound matters, and it
-    /// is consumed by a dominating `beq`/`bne $pred,$zero`.
-    fn sltiu_flag(index_reg: u8, upper: u32) -> Self {
+    /// The 0/1 abstract result of an integer compare (`sltiu`/`sltu`/`slti`/`slt`).
+    /// Carries `known_zero = 0xffff_fffe`, `upper32_zero = true`, `nonneg_64 = true`,
+    /// and an optional `CompareBound` consumed by a dominating branch against `$zero`.
+    fn compare_flag(compare_bound: Option<CompareBound>) -> Self {
         Self {
             value: AbstractValue::Unknown,
-            known_zero: 0xffff_fffc,
+            known_zero: 0xffff_fffe,
             known_one: 0,
             memory_sources: SmallSortedSet::Empty,
             unchanged_static_word_source: None,
             bounded_index: false,
+            from_bounded_table_load: false,
             through_memory: false,
             from_static_memory: false,
-            sltiu_bound: Some((index_reg, upper)),
+            upper32_zero: true,
+            nonneg_64: true,
+            compare_bound,
         }
+    }
+
+    /// Apply 32-bit sign-extension to bits `63..=32` (MIPS-III 32-bit ALU/load
+    /// semantics): upper 32 bits are zero iff bit 31 is proven zero and the
+    /// value is not a mutable static-memory initial word.
+    fn with_sign_ext32_width(mut self) -> Self {
+        let bit31_zero = !self.from_static_memory && (self.known_zero & 0x8000_0000) != 0;
+        self.upper32_zero = bit31_zero;
+        self.nonneg_64 = bit31_zero;
+        self
+    }
+
+    /// Apply 32-bit zero-extension to bits `63..=32` (MIPS-III `lbu`/`lhu`/
+    /// `lwu`/`andi`/`srl > 0`/`slt*` semantics).
+    fn with_zero_ext32_width(mut self) -> Self {
+        self.upper32_zero = true;
+        self.nonneg_64 = true;
+        self
+    }
+
+    fn non_static_singleton(&self) -> Option<u32> {
+        (!self.from_static_memory)
+            .then(|| self.concrete_values()?.single().copied())
+            .flatten()
+    }
+
+    /// A non-static concrete singleton whose upper 32 GPR bits are proven zero,
+    /// so its full 64-bit unsigned value equals `u64::from(c)`.
+    fn non_static_u32_singleton(&self) -> Option<u32> {
+        (self.upper32_zero)
+            .then(|| self.non_static_singleton())
+            .flatten()
     }
 
     fn constant(value: u32) -> Self {
@@ -310,9 +379,12 @@ impl TrackedValue {
             memory_sources: SmallSortedSet::Empty,
             unchanged_static_word_source: None,
             bounded_index: false,
+            from_bounded_table_load: false,
             through_memory: false,
             from_static_memory: false,
-            sltiu_bound: None,
+            upper32_zero: false,
+            nonneg_64: false,
+            compare_bound: None,
         }
     }
 
@@ -327,9 +399,12 @@ impl TrackedValue {
             memory_sources: SmallSortedSet::Empty,
             unchanged_static_word_source: None,
             bounded_index: false,
+            from_bounded_table_load: false,
             through_memory: false,
             from_static_memory: false,
-            sltiu_bound: None,
+            upper32_zero: false,
+            nonneg_64: false,
+            compare_bound: None,
         }
     }
 
@@ -382,12 +457,15 @@ impl TrackedValue {
                 None
             },
             bounded_index: self.bounded_index && other.bounded_index,
+            from_bounded_table_load: self.from_bounded_table_load && other.from_bounded_table_load,
             through_memory: self.through_memory || other.through_memory,
             from_static_memory: self.from_static_memory || other.from_static_memory,
-            // A joined value is no longer a single sltiu flag; only a value that
-            // both sides agree is the same sltiu result keeps the bound.
-            sltiu_bound: if self.sltiu_bound == other.sltiu_bound {
-                self.sltiu_bound
+            upper32_zero: self.upper32_zero && other.upper32_zero,
+            nonneg_64: self.nonneg_64 && other.nonneg_64,
+            // A joined value keeps its compare bound only when both sides agree
+            // on the exact CompareBound.
+            compare_bound: if self.compare_bound == other.compare_bound {
+                self.compare_bound
             } else {
                 None
             },
@@ -396,9 +474,9 @@ impl TrackedValue {
             joined.memory_sources.clear();
             joined.unchanged_static_word_source = None;
             joined.bounded_index = false;
+            joined.from_bounded_table_load = false;
             joined.through_memory = false;
             joined.from_static_memory = false;
-            joined.sltiu_bound = None;
         }
         joined
     }
@@ -436,9 +514,14 @@ impl TrackedValue {
             return Self::unknown();
         };
         let mut result = Self::concrete(values.iter().copied().map(op));
+        if self.from_static_memory {
+            result.known_zero = 0;
+            result.known_one = 0;
+        }
         result.memory_sources = self.memory_sources.clone();
         result.unchanged_static_word_source = None;
-        result.bounded_index = self.bounded_index;
+        result.bounded_index = !self.from_static_memory && self.bounded_index;
+        result.from_bounded_table_load = false;
         result.through_memory = self.through_memory;
         result.from_static_memory = self.from_static_memory;
         result
@@ -456,14 +539,21 @@ impl TrackedValue {
         op: impl Fn(u32, u32) -> u32,
         known_zero: u32,
         known_one: u32,
+        upper32_zero: bool,
+        nonneg_64: bool,
     ) -> Self {
         let mut result = self.binary(other, op);
+        let from_static_memory = self.from_static_memory || other.from_static_memory;
         result.known_zero = known_zero;
         result.known_one = known_one;
         result.memory_sources = self.memory_sources.union(&other.memory_sources);
         result.unchanged_static_word_source = None;
+        result.bounded_index = !from_static_memory && (self.bounded_index || other.bounded_index);
+        result.from_bounded_table_load = false;
         result.through_memory = self.through_memory || other.through_memory;
-        result.from_static_memory = self.from_static_memory || other.from_static_memory;
+        result.from_static_memory = from_static_memory;
+        result.upper32_zero = upper32_zero;
+        result.nonneg_64 = nonneg_64;
         result
     }
 
@@ -473,6 +563,8 @@ impl TrackedValue {
             |left, right| left & right,
             self.known_zero | other.known_zero,
             self.known_one & other.known_one,
+            self.upper32_zero || other.upper32_zero,
+            self.nonneg_64 || other.nonneg_64,
         )
     }
 
@@ -482,6 +574,8 @@ impl TrackedValue {
             |left, right| left | right,
             self.known_zero & other.known_zero,
             self.known_one | other.known_one,
+            self.upper32_zero && other.upper32_zero,
+            self.nonneg_64 && other.nonneg_64,
         )
     }
 
@@ -491,6 +585,8 @@ impl TrackedValue {
             |left, right| left ^ right,
             (self.known_zero & other.known_zero) | (self.known_one & other.known_one),
             (self.known_zero & other.known_one) | (self.known_one & other.known_zero),
+            self.upper32_zero && other.upper32_zero,
+            self.nonneg_64 && other.nonneg_64,
         )
     }
 
@@ -505,9 +601,14 @@ impl TrackedValue {
                         .iter()
                         .map(|value| value.wrapping_add(immediate as u32)),
                 );
+                if self.from_static_memory {
+                    result.known_zero = 0;
+                    result.known_one = 0;
+                }
                 result.memory_sources = self.memory_sources.clone();
                 result.unchanged_static_word_source = None;
-                result.bounded_index = self.bounded_index;
+                result.bounded_index = !self.from_static_memory && self.bounded_index;
+                result.from_bounded_table_load = self.from_bounded_table_load;
                 result.through_memory = self.through_memory;
                 result.from_static_memory = self.from_static_memory;
                 result
@@ -527,10 +628,13 @@ impl TrackedValue {
                         known_one: 0,
                         memory_sources: self.memory_sources.clone(),
                         unchanged_static_word_source: None,
-                        bounded_index: self.bounded_index,
+                        bounded_index: !self.from_static_memory && self.bounded_index,
+                        from_bounded_table_load: false,
                         through_memory: self.through_memory,
                         from_static_memory: self.from_static_memory,
-                        sltiu_bound: None,
+                        upper32_zero: false,
+                        nonneg_64: false,
+                        compare_bound: None,
                     },
                     None => Self::unknown(),
                 }
@@ -550,11 +654,21 @@ impl TrackedValue {
             .iter()
             .flat_map(|left| right.iter().map(|right| op(*left, *right)));
         let mut result = Self::concrete(values);
+        let from_static_memory = self.from_static_memory || other.from_static_memory;
+        if from_static_memory {
+            result.known_zero = 0;
+            result.known_one = 0;
+        }
         result.memory_sources = self.memory_sources.union(&other.memory_sources);
         result.unchanged_static_word_source = None;
-        result.bounded_index = self.bounded_index || other.bounded_index;
+        result.bounded_index = !from_static_memory && (self.bounded_index || other.bounded_index);
+        // Preserve jump-table provenance across PIC base addition (table_entry + const_gp)
+        // while rejecting arithmetic combining unrelated mutable static words.
+        result.from_bounded_table_load = (self.from_bounded_table_load
+            && other.non_static_singleton().is_some())
+            || (other.from_bounded_table_load && self.non_static_singleton().is_some());
         result.through_memory = self.through_memory || other.through_memory;
-        result.from_static_memory = self.from_static_memory || other.from_static_memory;
+        result.from_static_memory = from_static_memory;
         result
     }
 
@@ -563,9 +677,11 @@ impl TrackedValue {
         result.known_zero = (self.known_zero << shift) | ((1u32 << shift) - 1);
         result.known_one = self.known_one << shift;
         result.memory_sources = self.memory_sources.clone();
+        result.bounded_index = !self.from_static_memory && self.bounded_index;
+        result.from_bounded_table_load = false;
         result.through_memory = self.through_memory;
         result.from_static_memory = self.from_static_memory;
-        result
+        result.with_sign_ext32_width()
     }
 
     fn shift_right(&self, shift: u32) -> Self {
@@ -573,9 +689,11 @@ impl TrackedValue {
         result.known_zero = (self.known_zero >> shift) | (!0u32 << (32 - shift));
         result.known_one = self.known_one >> shift;
         result.memory_sources = self.memory_sources.clone();
+        result.bounded_index = !self.from_static_memory && self.bounded_index;
+        result.from_bounded_table_load = false;
         result.through_memory = self.through_memory;
         result.from_static_memory = self.from_static_memory;
-        result
+        result.with_zero_ext32_width()
     }
 }
 
@@ -593,10 +711,10 @@ const TLB_BLOCKER_PATH_DISAGREEMENT: u8 = 1 << 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AnalysisState {
     pub(super) registers: [TrackedValue; 32],
-    /// Bit `r` is set iff `registers[r].sltiu_bound.is_some()`. Maintained
+    /// Bit `r` is set iff `registers[r].compare_bound.is_some()`. Maintained
     /// strictly on every register mutation so `set_register` skips scanning
-    /// all 32 slots when no `sltiu` flag is live.
-    sltiu_bound_mask: u32,
+    /// all 32 slots when no compare flag is live.
+    compare_bound_mask: u32,
     memory: BTreeMap<MemoryLocation, TrackedValue>,
     /// Lazily boxed when any COP0 TLB register is staged non-unknown, and
     /// canonicalized back to `None` when all five slots are plain `Unknown`.
@@ -611,11 +729,11 @@ pub(super) struct AnalysisState {
 impl AnalysisState {
     fn at_root(root: u32) -> Self {
         let mut registers = [const { TrackedValue::unknown() }; 32];
-        registers[0] = TrackedValue::constant(0);
+        registers[0] = TrackedValue::constant(0).with_zero_ext32_width();
         registers[29] = TrackedValue::stack(root, 0);
         Self {
             registers,
-            sltiu_bound_mask: 0,
+            compare_bound_mask: 0,
             memory: BTreeMap::new(),
             staged_tlb: None,
             proven_tlb_entries: BTreeMap::new(),
@@ -627,36 +745,36 @@ impl AnalysisState {
     fn set_register(&mut self, register: u8, value: TrackedValue) {
         if register != 0 {
             let bit = 1u32 << register;
-            if value.sltiu_bound.is_some() {
-                self.sltiu_bound_mask |= bit;
+            if value.compare_bound.is_some() {
+                self.compare_bound_mask |= bit;
             } else {
-                self.sltiu_bound_mask &= !bit;
+                self.compare_bound_mask &= !bit;
             }
             self.registers[register as usize] = value;
-            // Any pending `sltiu` flag whose index register is the one we just
+            // Any pending compare flag whose index register is the one we just
             // overwrote no longer proves a bound on the new value. Invalidate
             // it so a dominating branch can never refine a stale index.
-            let mut mask = self.sltiu_bound_mask;
+            let mut mask = self.compare_bound_mask;
             while mask != 0 {
                 let idx = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                if let Some((index_reg, _)) = self.registers[idx].sltiu_bound {
-                    if index_reg == register {
-                        self.registers[idx].sltiu_bound = None;
-                        self.sltiu_bound_mask &= !(1u32 << idx);
+                if let Some(bound) = self.registers[idx].compare_bound {
+                    if bound.index_reg == register {
+                        self.registers[idx].compare_bound = None;
+                        self.compare_bound_mask &= !(1u32 << idx);
                     }
                 }
             }
         }
-        self.registers[0] = TrackedValue::constant(0);
+        self.registers[0] = TrackedValue::constant(0).with_zero_ext32_width();
     }
 
     pub(super) fn widened() -> Self {
         let mut registers = [const { TrackedValue::unknown() }; 32];
-        registers[0] = TrackedValue::constant(0);
+        registers[0] = TrackedValue::constant(0).with_zero_ext32_width();
         Self {
             registers,
-            sltiu_bound_mask: 0,
+            compare_bound_mask: 0,
             memory: BTreeMap::new(),
             staged_tlb: None,
             proven_tlb_entries: BTreeMap::new(),
@@ -667,10 +785,48 @@ impl AnalysisState {
 
     fn widened_preserving_tlb(&self) -> Self {
         let mut registers = [const { TrackedValue::unknown() }; 32];
-        registers[0] = TrackedValue::constant(0);
+        registers[0] = TrackedValue::constant(0).with_zero_ext32_width();
         Self {
             registers,
-            sltiu_bound_mask: 0,
+            compare_bound_mask: 0,
+            memory: BTreeMap::new(),
+            staged_tlb: self.staged_tlb.clone(),
+            proven_tlb_entries: self.proven_tlb_entries.clone(),
+            tlb_blocker_flags: self.tlb_blocker_flags,
+            tlb_blockers: self.tlb_blockers.clone(),
+        }
+    }
+
+    /// Selective revisit widening: widen every register that changed since the
+    /// previous visit of the block (and clear tracked memory), while preserving
+    /// loop-invariant registers (e.g. a callee-saved callback pointer across a
+    /// scanning loop). Any kept register that transitively depends on a widened
+    /// register will change on the next visit and widen in turn, and callers
+    /// still fall back to full [`Self::widened_preserving_tlb`] after a bounded
+    /// number of selective steps.
+    fn widened_changed_registers_preserving_tlb(&self, previous: &Self) -> Self {
+        let mut registers = self.registers.clone();
+        registers[0] = TrackedValue::constant(0).with_zero_ext32_width();
+        let mut widened_regs = 0u32;
+        for idx in 1..32 {
+            if registers[idx] != previous.registers[idx] {
+                registers[idx] = TrackedValue::unknown();
+                widened_regs |= 1u32 << idx;
+            }
+        }
+        let mut compare_bound_mask = 0u32;
+        for (idx, reg) in registers.iter_mut().enumerate().skip(1) {
+            if let Some(bound) = reg.compare_bound {
+                if (widened_regs & (1u32 << bound.index_reg)) != 0 {
+                    reg.compare_bound = None;
+                } else {
+                    compare_bound_mask |= 1u32 << idx;
+                }
+            }
+        }
+        Self {
+            registers,
+            compare_bound_mask,
             memory: BTreeMap::new(),
             staged_tlb: self.staged_tlb.clone(),
             proven_tlb_entries: self.proven_tlb_entries.clone(),
@@ -713,10 +869,10 @@ impl AnalysisState {
             if self.registers[index].join_in_place(&other.registers[index]) {
                 changed = true;
                 let bit = 1u32 << index;
-                if self.registers[index].sltiu_bound.is_some() {
-                    self.sltiu_bound_mask |= bit;
+                if self.registers[index].compare_bound.is_some() {
+                    self.compare_bound_mask |= bit;
                 } else {
-                    self.sltiu_bound_mask &= !bit;
+                    self.compare_bound_mask &= !bit;
                 }
             }
         }
@@ -809,9 +965,20 @@ impl AnalysisState {
             Some(existing) if !current.through_memory => existing.intersect_sorted(&range),
             _ => range,
         };
-        let mut refined = TrackedValue::concrete_set(values);
-        refined.bounded_index = true;
+        let mut refined = TrackedValue::concrete_set(values).with_zero_ext32_width();
+        if !matches!(refined.value, AbstractValue::Unknown) {
+            refined.bounded_index = true;
+        }
         self.set_register(register, refined);
+    }
+
+    fn refine_nonnegative(&mut self, register: u8) {
+        if register == 0 {
+            return;
+        }
+        // MIPS-III zero-compare branches (`bltz`/`bgez`/`blez`/`bgtz`) test
+        // full 64-bit sign bit 63 (`(gpr as i64) >= 0`), never bit 31 alone.
+        self.registers[register as usize].nonneg_64 = true;
     }
 
     fn clobber_callers(&mut self) {
@@ -940,11 +1107,39 @@ pub(super) fn read_static_word(bank_bytes: &[u8], va_start: u32, address: u32) -
     Some(u32::from_be_bytes(bytes.try_into().ok()?))
 }
 
+pub(super) struct StaticMemoryTracker<'a> {
+    pub(super) mutated: &'a mut BTreeSet<u32>,
+    pub(super) newly_mutated: Option<&'a mut Vec<u32>>,
+    pub(super) static_reads: Option<&'a mut Vec<u32>>,
+}
+
+impl StaticMemoryTracker<'_> {
+    fn is_mutated(&self, aligned_word_addr: u32) -> bool {
+        self.mutated.contains(&aligned_word_addr)
+    }
+
+    fn record_mutation(&mut self, aligned_word_addr: u32) {
+        if self.mutated.insert(aligned_word_addr) {
+            if let Some(newly) = self.newly_mutated.as_deref_mut() {
+                newly.push(aligned_word_addr);
+            }
+        }
+    }
+
+    fn record_static_read(&mut self, aligned_word_addr: u32) {
+        if let Some(reads) = self.static_reads.as_deref_mut() {
+            reads.push(aligned_word_addr);
+        }
+    }
+}
+
 pub(super) fn load_word(
     state: &AnalysisState,
     address: &TrackedValue,
     bank_bytes: &[u8],
     va_start: u32,
+    mut static_tracker: Option<&mut StaticMemoryTracker<'_>>,
+    blocked_static_addrs: Option<&BTreeSet<u32>>,
 ) -> TrackedValue {
     let Some(locations) = value_locations(address) else {
         return TrackedValue::unknown();
@@ -956,14 +1151,26 @@ pub(super) fn load_word(
     let mut loaded: Option<TrackedValue> = None;
     let mut sources = BTreeSet::new();
     let mut read_static = false;
+    let mut all_admissible_table_slots = true;
     for location in locations {
         let value = match &location {
             MemoryLocation::Concrete(address) => {
                 sources.insert(*address);
+                let aligned = *address & !3;
                 if let Some(value) = state.memory.get(&location).cloned() {
+                    if value.from_static_memory && !value.from_bounded_table_load {
+                        all_admissible_table_slots = false;
+                    }
                     Some(value)
+                } else if blocked_static_addrs.is_some_and(|blocked| blocked.contains(&aligned))
+                    || static_tracker.as_deref().is_some_and(|t| t.is_mutated(aligned))
+                {
+                    None
                 } else {
                     read_static = true;
+                    if let Some(tracker) = static_tracker.as_deref_mut() {
+                        tracker.record_static_read(aligned);
+                    }
                     read_static_word(bank_bytes, va_start, *address).map(|word| {
                         let mut value = TrackedValue::constant(word);
                         // Load-image bytes are candidate initial values, not
@@ -977,7 +1184,10 @@ pub(super) fn load_word(
                     })
                 }
             }
-            MemoryLocation::Stack { .. } => state.memory.get(&location).cloned(),
+            MemoryLocation::Stack { .. } => {
+                all_admissible_table_slots = false;
+                state.memory.get(&location).cloned()
+            }
         };
         let Some(value) = value else {
             return TrackedValue::unknown();
@@ -993,13 +1203,60 @@ pub(super) fn load_word(
         return loaded;
     }
     loaded.memory_sources.extend(sources);
-    loaded.bounded_index |= address.bounded_index;
+    // Spilled predicates never survive memory round-trips (see `store_word`).
+    loaded.compare_bound = None;
+    // Only a multi-slot static read addressed by a non-static bounded index
+    // where every contributing slot has admissible provenance certifies as a
+    // jump table; clear `bounded_index` itself so the loaded value cannot
+    // later masquerade as a bounded index into unrelated arithmetic.
+    loaded.from_bounded_table_load = address.bounded_index
+        && !address.from_static_memory
+        && loaded.memory_sources.len() > 1
+        && read_static
+        && all_admissible_table_slots;
+    loaded.bounded_index = false;
     loaded.through_memory = true;
     loaded.from_static_memory |= read_static;
     loaded
 }
 
-pub(super) fn store_word(state: &mut AnalysisState, address: &TrackedValue, value: TrackedValue) {
+fn record_concrete_store_words(
+    address: &TrackedValue,
+    doubleword: bool,
+    mut static_tracker: Option<&mut StaticMemoryTracker<'_>>,
+) {
+    let Some(tracker) = static_tracker.as_deref_mut() else {
+        return;
+    };
+    if let Some(addrs) = address.concrete_values() {
+        for &addr in addrs.iter() {
+            if doubleword {
+                let dw = addr & !7;
+                tracker.record_mutation(dw);
+                tracker.record_mutation(dw.wrapping_add(4));
+            } else {
+                tracker.record_mutation(addr & !3);
+            }
+        }
+    }
+}
+
+pub(super) fn store_word(
+    state: &mut AnalysisState,
+    address: &TrackedValue,
+    mut value: TrackedValue,
+    static_tracker: Option<&mut StaticMemoryTracker<'_>>,
+) {
+    record_concrete_store_words(address, false, static_tracker);
+    // Relational compare bounds reference live registers that may be rewritten
+    // while the predicate sits in memory; strip them on every store.
+    value.compare_bound = None;
+    if address.from_static_memory {
+        // An address derived from an unproven mutable static load is only an
+        // initial pointer value, never a proven exact store destination.
+        state.memory.clear();
+        return;
+    }
     let Some(locations) = value_locations(address) else {
         // The store may alias any exact stack/global value we retained.
         // Forgetting those values is the only sound bounded response.
@@ -1013,12 +1270,72 @@ pub(super) fn store_word(state: &mut AnalysisState, address: &TrackedValue, valu
     state.memory.insert(locations[0].clone(), value);
 }
 
+fn invalidate_partial_or_wide_store(
+    state: &mut AnalysisState,
+    address: &TrackedValue,
+    doubleword: bool,
+    static_tracker: Option<&mut StaticMemoryTracker<'_>>,
+) {
+    record_concrete_store_words(address, doubleword, static_tracker);
+    if address.from_static_memory {
+        state.memory.clear();
+        return;
+    }
+    let Some(locations) = value_locations(address) else {
+        state.memory.clear();
+        return;
+    };
+    for loc in locations {
+        match loc {
+            MemoryLocation::Concrete(addr) => {
+                if doubleword {
+                    let dw = addr & !7;
+                    state
+                        .memory
+                        .insert(MemoryLocation::Concrete(dw), TrackedValue::unknown());
+                    state.memory.insert(
+                        MemoryLocation::Concrete(dw.wrapping_add(4)),
+                        TrackedValue::unknown(),
+                    );
+                } else {
+                    let aligned = addr & !3;
+                    state
+                        .memory
+                        .insert(MemoryLocation::Concrete(aligned), TrackedValue::unknown());
+                }
+            }
+            MemoryLocation::Stack { root, offset } => {
+                if doubleword {
+                    let dw = offset & !7;
+                    state.memory.remove(&MemoryLocation::Stack {
+                        root,
+                        offset: dw,
+                    });
+                    state.memory.remove(&MemoryLocation::Stack {
+                        root,
+                        offset: dw.wrapping_add(4),
+                    });
+                } else {
+                    let aligned = offset & !3;
+                    state.memory.remove(&MemoryLocation::Stack {
+                        root,
+                        offset: aligned,
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_instruction(
     state: &mut AnalysisState,
     pc: u32,
     word: u32,
     bank_bytes: &[u8],
     va_start: u32,
+    static_tracker: Option<&mut StaticMemoryTracker<'_>>,
+    blocked_static_addrs: Option<&BTreeSet<u32>>,
 ) {
     // `Mtc0`, `Dmtc0`, `Tlbwi`, `Tlbwr`, `Tlbp`, and `Tlbr` are the only
     // decoded instructions this function acts on, and the decoder produces
@@ -1061,43 +1378,69 @@ pub(super) fn execute_instruction(
     match opcode {
         0x00 => match word & 0x3f {
             0x00 if shift == 0 => {
-                state.set_register(rd, state.registers[rt as usize].clone());
+                let value = state.registers[rt as usize].clone().with_sign_ext32_width();
+                state.set_register(rd, value);
             }
             0x00 => {
                 let value = state.registers[rt as usize].shift_left(shift);
                 state.set_register(rd, value);
             }
             0x02 if shift == 0 => {
-                state.set_register(rd, state.registers[rt as usize].clone());
+                let value = state.registers[rt as usize].clone().with_sign_ext32_width();
+                state.set_register(rd, value);
             }
             0x02 => {
                 let value = state.registers[rt as usize].shift_right(shift);
                 state.set_register(rd, value);
             }
-            0x20 | 0x21 | 0x2c | 0x2d if rt == 0 => {
+            0x20 | 0x21 if rt == 0 => {
+                let value = state.registers[rs as usize].clone().with_sign_ext32_width();
+                state.set_register(rd, value);
+            }
+            0x20 | 0x21 if rs == 0 => {
+                let value = state.registers[rt as usize].clone().with_sign_ext32_width();
+                state.set_register(rd, value);
+            }
+            0x20 | 0x21 => {
+                let value = state.registers[rs as usize]
+                    .binary(&state.registers[rt as usize], u32::wrapping_add)
+                    .with_sign_ext32_width();
+                state.set_register(rd, value);
+            }
+            0x2c | 0x2d if rt == 0 => {
                 state.set_register(rd, state.registers[rs as usize].clone());
             }
-            0x20 | 0x21 | 0x2c | 0x2d if rs == 0 => {
+            0x2c | 0x2d if rs == 0 => {
                 state.set_register(rd, state.registers[rt as usize].clone());
             }
-            0x20 | 0x21 | 0x2c | 0x2d => {
+            0x2c | 0x2d => {
                 let value = state.registers[rs as usize]
                     .binary(&state.registers[rt as usize], u32::wrapping_add);
                 state.set_register(rd, value);
             }
-            0x22 | 0x23 | 0x2e | 0x2f if rt == 0 => {
+            0x22 | 0x23 if rt == 0 => {
+                let value = state.registers[rs as usize].clone().with_sign_ext32_width();
+                state.set_register(rd, value);
+            }
+            0x22 | 0x23 => {
+                let value = state.registers[rs as usize]
+                    .binary(&state.registers[rt as usize], u32::wrapping_sub)
+                    .with_sign_ext32_width();
+                state.set_register(rd, value);
+            }
+            0x2e | 0x2f if rt == 0 => {
                 state.set_register(rd, state.registers[rs as usize].clone());
             }
-            0x22 | 0x23 | 0x2e | 0x2f => {
+            0x2e | 0x2f => {
                 let value = state.registers[rs as usize]
                     .binary(&state.registers[rt as usize], u32::wrapping_sub);
                 state.set_register(rd, value);
             }
             0x24 if rt == 0 => {
-                state.set_register(rd, TrackedValue::constant(0));
+                state.set_register(rd, TrackedValue::constant(0).with_zero_ext32_width());
             }
             0x24 if rs == 0 => {
-                state.set_register(rd, TrackedValue::constant(0));
+                state.set_register(rd, TrackedValue::constant(0).with_zero_ext32_width());
             }
             0x24 => {
                 let value = state.registers[rs as usize].bitand(&state.registers[rt as usize]);
@@ -1117,19 +1460,159 @@ pub(super) fn execute_instruction(
                 let value = state.registers[rs as usize].bitxor(&state.registers[rt as usize]);
                 state.set_register(rd, value);
             }
-            0x09 => state.set_register(rd, TrackedValue::constant(pc.wrapping_add(8))),
+            0x2a => {
+                let value = if rs == rt {
+                    TrackedValue::constant(0).with_zero_ext32_width()
+                } else {
+                    let lhs = &state.registers[rs as usize];
+                    let rhs = &state.registers[rt as usize];
+                    let bound = rhs
+                        .non_static_u32_singleton()
+                        .filter(|&c| c > 0 && (c as usize) <= MAX_VALUE_SET && rs != 0)
+                        .map(|c| CompareBound {
+                            index_reg: rs,
+                            upper: c,
+                            kind: CompareBoundKind::SignedLt,
+                        })
+                        .or_else(|| {
+                            lhs.non_static_u32_singleton()
+                                .filter(|&c| (c as usize) < MAX_VALUE_SET && rt != 0)
+                                .map(|c| CompareBound {
+                                    index_reg: rt,
+                                    upper: c + 1,
+                                    kind: CompareBoundKind::SignedGtConst,
+                                })
+                        });
+                    if !lhs.from_static_memory
+                        && !rhs.from_static_memory
+                        && lhs.upper32_zero
+                        && rhs.upper32_zero
+                    {
+                        if let (Some(l), Some(r)) = (lhs.concrete_values(), rhs.concrete_values()) {
+                            if l.len().saturating_mul(r.len()) <= MAX_VALUE_SET {
+                                // Both operands have upper 32 bits proven zero, so their
+                                // full 64-bit signed values are `i64::from(u32)` (>= 0).
+                                let mut res = TrackedValue::concrete(l.iter().flat_map(|&lv| {
+                                    r.iter()
+                                        .map(move |&rv| u32::from(i64::from(lv) < i64::from(rv)))
+                                }))
+                                .with_zero_ext32_width();
+                                res.compare_bound = bound;
+                                res
+                            } else {
+                                TrackedValue::compare_flag(bound)
+                            }
+                        } else {
+                            TrackedValue::compare_flag(bound)
+                        }
+                    } else {
+                        TrackedValue::compare_flag(bound)
+                    }
+                };
+                state.set_register(rd, value);
+            }
+            0x2b => {
+                let value = if rs == rt {
+                    TrackedValue::constant(0).with_zero_ext32_width()
+                } else {
+                    let lhs = &state.registers[rs as usize];
+                    let rhs = &state.registers[rt as usize];
+                    let bound = rhs
+                        .non_static_u32_singleton()
+                        .filter(|&c| c > 0 && (c as usize) <= MAX_VALUE_SET && rs != 0)
+                        .map(|c| CompareBound {
+                            index_reg: rs,
+                            upper: c,
+                            kind: CompareBoundKind::UnsignedLt,
+                        })
+                        .or_else(|| {
+                            lhs.non_static_u32_singleton()
+                                .filter(|&c| (c as usize) < MAX_VALUE_SET && rt != 0)
+                                .map(|c| CompareBound {
+                                    index_reg: rt,
+                                    upper: c + 1,
+                                    kind: CompareBoundKind::UnsignedGtConst,
+                                })
+                        });
+                    if !lhs.from_static_memory
+                        && !rhs.from_static_memory
+                        && lhs.upper32_zero
+                        && rhs.upper32_zero
+                    {
+                        if let (Some(l), Some(r)) = (lhs.concrete_values(), rhs.concrete_values()) {
+                            if l.len().saturating_mul(r.len()) <= MAX_VALUE_SET {
+                                let mut res = TrackedValue::concrete(
+                                    l.iter()
+                                        .flat_map(|&lv| r.iter().map(move |&rv| u32::from(lv < rv))),
+                                )
+                                .with_zero_ext32_width();
+                                res.compare_bound = bound;
+                                res
+                            } else {
+                                TrackedValue::compare_flag(bound)
+                            }
+                        } else {
+                            TrackedValue::compare_flag(bound)
+                        }
+                    } else {
+                        TrackedValue::compare_flag(bound)
+                    }
+                };
+                state.set_register(rd, value);
+            }
+            0x09 => state.set_register(
+                rd,
+                TrackedValue::constant(pc.wrapping_add(8)).with_sign_ext32_width(),
+            ),
             0x08 | 0x0c | 0x0d => {}
             _ if rd != 0 => state.set_register(rd, TrackedValue::unknown()),
             _ => {}
         },
-        0x0f => state.set_register(rt, TrackedValue::constant((word & 0xffff) << 16)),
-        0x08 | 0x09 | 0x18 | 0x19 => {
+        0x0f => state.set_register(
+            rt,
+            TrackedValue::constant((word & 0xffff) << 16).with_sign_ext32_width(),
+        ),
+        0x08 | 0x09 => {
+            let value = state.registers[rs as usize]
+                .add_immediate(immediate)
+                .with_sign_ext32_width();
+            state.set_register(rt, value);
+        }
+        0x18 | 0x19 => {
             let value = state.registers[rs as usize].add_immediate(immediate);
             state.set_register(rt, value);
         }
         0x0c => {
             let mask = word & 0xffff;
-            let value = state.registers[rs as usize].bitand(&TrackedValue::constant(mask));
+            let mask_val = TrackedValue::constant(mask).with_zero_ext32_width();
+            let src = &state.registers[rs as usize];
+            let value = if matches!(src.value, AbstractValue::Unknown) || src.from_static_memory {
+                let base_kz = if src.from_static_memory { 0 } else { src.known_zero };
+                let base_ko = if src.from_static_memory { 0 } else { src.known_one };
+                let free_bits = mask & !base_kz & !base_ko;
+                let forced_one = mask & base_ko & !base_kz;
+                let popcount = free_bits.count_ones();
+                if (1..=6).contains(&popcount) {
+                    let mut out = Vec::with_capacity(1usize << popcount);
+                    out.push(forced_one);
+                    let mut rem = free_bits;
+                    while rem != 0 {
+                        let lsb = 1u32 << rem.trailing_zeros();
+                        rem &= rem - 1;
+                        for idx in 0..out.len() {
+                            out.push(out[idx] | lsb);
+                        }
+                    }
+                    let mut bounded = TrackedValue::concrete_set(SmallSortedSet::from_sorted_vec(out))
+                        .with_zero_ext32_width();
+                    bounded.bounded_index = true;
+                    bounded
+                } else {
+                    src.bitand(&mask_val)
+                }
+            } else {
+                src.bitand(&mask_val)
+            };
             state.set_register(rt, value);
         }
         0x0d => {
@@ -1137,37 +1620,139 @@ pub(super) fn execute_instruction(
             let value = if immediate == 0 {
                 state.registers[rs as usize].clone()
             } else {
-                state.registers[rs as usize].bitor(&TrackedValue::constant(immediate))
+                state.registers[rs as usize]
+                    .bitor(&TrackedValue::constant(immediate).with_zero_ext32_width())
             };
             state.set_register(rt, value);
         }
         0x0e => {
             let immediate = word & 0xffff;
-            let value = state.registers[rs as usize].bitxor(&TrackedValue::constant(immediate));
+            let value = state.registers[rs as usize]
+                .bitxor(&TrackedValue::constant(immediate).with_zero_ext32_width());
             state.set_register(rt, value);
         }
-        0x23 | 0x27 => {
+        0x23 => {
             let address = state.registers[rs as usize].add_immediate(immediate);
-            let value = load_word(state, &address, bank_bytes, va_start);
+            let value = load_word(
+                state,
+                &address,
+                bank_bytes,
+                va_start,
+                static_tracker,
+                blocked_static_addrs,
+            )
+            .with_sign_ext32_width();
+            state.set_register(rt, value);
+        }
+        0x27 => {
+            let address = state.registers[rs as usize].add_immediate(immediate);
+            let value = load_word(
+                state,
+                &address,
+                bank_bytes,
+                va_start,
+                static_tracker,
+                blocked_static_addrs,
+            )
+            .with_zero_ext32_width();
             state.set_register(rt, value);
         }
         0x2b => {
             let address = state.registers[rs as usize].add_immediate(immediate);
             let value = state.registers[rt as usize].clone();
-            store_word(state, &address, value);
+            store_word(state, &address, value, static_tracker);
         }
-        0x03 => state.set_register(31, TrackedValue::constant(pc.wrapping_add(8))),
+        0x28..=0x2a | 0x2e | 0x39 => {
+            let address = state.registers[rs as usize].add_immediate(immediate);
+            invalidate_partial_or_wide_store(state, &address, false, static_tracker);
+        }
+        0x2c | 0x2d | 0x3d | 0x3f => {
+            let address = state.registers[rs as usize].add_immediate(immediate);
+            invalidate_partial_or_wide_store(state, &address, true, static_tracker);
+        }
+        0x38 => {
+            let address = state.registers[rs as usize].add_immediate(immediate);
+            invalidate_partial_or_wide_store(state, &address, false, static_tracker);
+            state.set_register(rt, TrackedValue::unknown());
+        }
+        0x3c => {
+            let address = state.registers[rs as usize].add_immediate(immediate);
+            invalidate_partial_or_wide_store(state, &address, true, static_tracker);
+            state.set_register(rt, TrackedValue::unknown());
+        }
+        0x03 => state.set_register(
+            31,
+            TrackedValue::constant(pc.wrapping_add(8)).with_sign_ext32_width(),
+        ),
         0x01 if matches!(rt, 0x10..=0x13) => {
-            state.set_register(31, TrackedValue::constant(pc.wrapping_add(8)));
+            state.set_register(
+                31,
+                TrackedValue::constant(pc.wrapping_add(8)).with_sign_ext32_width(),
+            );
+        }
+        0x0a => {
+            let src = &state.registers[rs as usize];
+            let bound = (rs != 0 && immediate > 0 && (immediate as usize) <= MAX_VALUE_SET)
+                .then_some(CompareBound {
+                    index_reg: rs,
+                    upper: immediate as u32,
+                    kind: CompareBoundKind::SignedLt,
+                });
+            let value = match (!src.from_static_memory && src.upper32_zero)
+                .then(|| src.concrete_values())
+                .flatten()
+            {
+                Some(vals) => {
+                    let imm_i64 = i64::from(immediate);
+                    let mut res = TrackedValue::concrete(
+                        vals.iter().map(|&v| u32::from(i64::from(v) < imm_i64)),
+                    )
+                    .with_zero_ext32_width();
+                    res.compare_bound = bound;
+                    res
+                }
+                None => TrackedValue::compare_flag(bound),
+            };
+            state.set_register(rt, value);
         }
         0x0b => {
-            // `sltiu $rt, $rs, imm16` -- the standard bounded-switch guard. Its
-            // 0/1 result carries an `$rs < imm16` bound (imm16 zero-extended)
-            // that a dominating `beq`/`bne $rt,$zero` consumes to refine `$rs`,
-            // even across a block boundary. Numerically the flag is unknown.
-            state.set_register(rt, TrackedValue::sltiu_flag(rs, word & 0xffff));
+            let imm_u64 = i64::from(immediate) as u64;
+            let src = &state.registers[rs as usize];
+            let bound = (rs != 0 && immediate > 0 && (immediate as usize) <= MAX_VALUE_SET)
+                .then_some(CompareBound {
+                    index_reg: rs,
+                    upper: immediate as u32,
+                    kind: CompareBoundKind::UnsignedLt,
+                });
+            let value = match (!src.from_static_memory && src.upper32_zero)
+                .then(|| src.concrete_values())
+                .flatten()
+            {
+                Some(vals) => {
+                    let mut res = TrackedValue::concrete(
+                        vals.iter().map(|&v| u32::from(u64::from(v) < imm_u64)),
+                    )
+                    .with_zero_ext32_width();
+                    res.compare_bound = bound;
+                    res
+                }
+                None => TrackedValue::compare_flag(bound),
+            };
+            state.set_register(rt, value);
         }
-        0x0a | 0x20..=0x22 | 0x24..=0x26 | 0x30 | 0x34 | 0x37 | 0x38 | 0x3c => {
+        0x24 => {
+            state.set_register(
+                rt,
+                TrackedValue::known_zero(0xffff_ff00).with_zero_ext32_width(),
+            );
+        }
+        0x25 => {
+            state.set_register(
+                rt,
+                TrackedValue::known_zero(0xffff_0000).with_zero_ext32_width(),
+            );
+        }
+        0x1a | 0x1b | 0x20..=0x22 | 0x26 | 0x30 | 0x34 | 0x37 => {
             state.set_register(rt, TrackedValue::unknown());
         }
         0x10 if rs == 0 && rd == 12 => {
@@ -1211,15 +1796,50 @@ pub(crate) fn written_gpr(word: u32) -> Option<u8> {
     }
 }
 
+/// The guarded successor and register proven non-negative (`>= 0`, sign bit 0)
+/// by a zero-comparison branch (`bltz`/`bltzl`/`bgez`/`bgezl`/`blez`/`blezl`/`bgtz`/`bgtzl`).
+pub(super) fn branch_nonneg_refinement(
+    words: &[(u32, u32)],
+    terminator: &BlockTerminator,
+) -> Option<(u32, u8)> {
+    let (target, fallthrough) = match terminator {
+        BlockTerminator::Branch {
+            target,
+            fallthrough,
+            ..
+        }
+        | BlockTerminator::BranchLikely {
+            target,
+            fallthrough,
+            ..
+        } => (*target, *fallthrough),
+        _ => return None,
+    };
+    if target == fallthrough {
+        return None;
+    }
+    let &(_, branch) = words.get(words.len().checked_sub(2)?)?;
+    let rs = ((branch >> 21) & 0x1f) as u8;
+    if rs == 0 {
+        return None;
+    }
+    let rt = ((branch >> 16) & 0x1f) as u8;
+    match (branch >> 26, rt) {
+        (0x01, 0x00 | 0x02) => Some((fallthrough, rs)), // bltz / bltzl
+        (0x01, 0x01 | 0x03) => Some((target, rs)),      // bgez / bgezl
+        (0x06 | 0x16, 0x00) => Some((fallthrough, rs)), // blez / blezl
+        (0x07 | 0x17, 0x00) => Some((target, rs)),      // bgtz / bgtzl
+        _ => None,
+    }
+}
+
 /// The guarded successor and `(index_register, upper)` bound proved by a block
-/// terminating in `beq`/`bne $pred,$zero` whose `$pred` is the abstract result
-/// of a `sltiu index,upper`. `state` is the register file immediately before
-/// the branch's delay slot -- the point at which `$pred` still holds the value
-/// the branch tested. Reading the bound from `$pred`'s tracked provenance,
-/// rather than by scanning this block's own words, lets the `sltiu` sit in a
-/// dominating predecessor block (a compiler schedule the word-local scan
-/// misses) without ever losing soundness: the tag is cleared the instant its
-/// index register is rewritten, and a join of disagreeing tags drops it.
+/// terminating in `beq`/`bne`/`beql`/`bnel $pred,$zero` whose `$pred` carries a
+/// [`CompareBound`]. `state` is the register file immediately before the
+/// branch's delay slot -- the point at which `$pred` still holds the value the
+/// branch tested. Signed bounds require `index_reg` to be proven non-negative
+/// (`known_zero & 0x8000_0000 != 0`) at the pre-delay point; otherwise they fail
+/// closed.
 pub(super) fn threaded_branch_bound(
     state: &AnalysisState,
     words: &[(u32, u32)],
@@ -1238,9 +1858,12 @@ pub(super) fn threaded_branch_bound(
         } => (*target, *fallthrough),
         _ => return None,
     };
+    if target == fallthrough {
+        return None;
+    }
     let &(_, branch) = words.get(words.len().checked_sub(2)?)?;
     let opcode = branch >> 26;
-    if !matches!(opcode, 0x04 | 0x05) {
+    if !matches!(opcode, 0x04 | 0x05 | 0x14 | 0x15) {
         return None;
     }
     let branch_rs = ((branch >> 21) & 0x1f) as u8;
@@ -1252,11 +1875,48 @@ pub(super) fn threaded_branch_bound(
     } else {
         return None;
     };
-    let (index, upper) = state.registers[predicate as usize].sltiu_bound?;
-    // beq $pred,$zero takes the branch when the sltiu returned 0 (index >=
-    // upper): the in-bounds edge is the fallthrough. bne is the mirror image.
-    let valid_successor = if opcode == 0x04 { fallthrough } else { target };
-    Some((valid_successor, index, upper))
+    if predicate == 0 {
+        return None;
+    }
+    let bound = state.registers[predicate as usize].compare_bound?;
+    let is_beq = matches!(opcode, 0x04 | 0x14);
+    let valid_successor = match bound.kind {
+        CompareBoundKind::UnsignedLt => {
+            if is_beq {
+                fallthrough
+            } else {
+                target
+            }
+        }
+        CompareBoundKind::UnsignedGtConst => {
+            if is_beq {
+                target
+            } else {
+                fallthrough
+            }
+        }
+        CompareBoundKind::SignedLt => {
+            if !state.registers[bound.index_reg as usize].nonneg_64 {
+                return None;
+            }
+            if is_beq {
+                fallthrough
+            } else {
+                target
+            }
+        }
+        CompareBoundKind::SignedGtConst => {
+            if !state.registers[bound.index_reg as usize].nonneg_64 {
+                return None;
+            }
+            if is_beq {
+                target
+            } else {
+                fallthrough
+            }
+        }
+    };
+    Some((valid_successor, bound.index_reg, bound.upper))
 }
 
 pub(super) fn branch_bound(words: &[(u32, u32)], terminator: &BlockTerminator) -> Option<(u32, u8, u32)> {
@@ -1273,9 +1933,12 @@ pub(super) fn branch_bound(words: &[(u32, u32)], terminator: &BlockTerminator) -
         } => (*target, *fallthrough),
         _ => return None,
     };
+    if target == fallthrough {
+        return None;
+    }
     let &(_, branch) = words.get(words.len().checked_sub(2)?)?;
     let opcode = branch >> 26;
-    if !matches!(opcode, 0x04 | 0x05) {
+    if !matches!(opcode, 0x04 | 0x05 | 0x14 | 0x15) {
         return None;
     }
     let branch_rs = ((branch >> 21) & 0x1f) as u8;
@@ -1287,6 +1950,9 @@ pub(super) fn branch_bound(words: &[(u32, u32)], terminator: &BlockTerminator) -
     } else {
         return None;
     };
+    if predicate == 0 {
+        return None;
+    }
     let before_branch = &words[..words.len().saturating_sub(2)];
     let sltiu_index = before_branch
         .iter()
@@ -1296,41 +1962,111 @@ pub(super) fn branch_bound(words: &[(u32, u32)], terminator: &BlockTerminator) -
         return None;
     }
     let index = ((sltiu >> 21) & 0x1f) as u8;
-    if index == predicate
+    if index == 0
+        || index == predicate
         || before_branch[sltiu_index + 1..]
             .iter()
             .any(|(_, word)| written_gpr(*word) == Some(index))
     {
         return None;
     }
-    let upper = sltiu & 0xffff;
-    let valid_successor = if opcode == 0x04 { fallthrough } else { target };
+    let upper = (sltiu & 0xffff) as i16 as i32 as u32;
+    if upper == 0 || (upper as usize) > MAX_VALUE_SET {
+        return None;
+    }
+    let is_beq = matches!(opcode, 0x04 | 0x14);
+    let valid_successor = if is_beq { fallthrough } else { target };
     Some((valid_successor, index, upper))
 }
 
-pub(super) fn block_successors(block: &BasicBlock) -> Vec<u32> {
-    match &block.terminator {
-        BlockTerminator::Fallthrough { next } => vec![*next],
-        BlockTerminator::Tail { target } | BlockTerminator::UnconditionalBranch { target } => {
-            vec![*target]
+/// Compute the edge-specific outgoing state for `block -> successor` when any
+/// likely-branch delay-slot annulment, sign-bit refinement, or compare-bound
+/// refinement applies; returns `None` when the ordinary post-delay state
+/// carries straight across without cloning.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_branch_edge_transfer(
+    pre_delay: Option<&AnalysisState>,
+    post_delay: &AnalysisState,
+    words: &[(u32, u32)],
+    successor: u32,
+    annuls_delay_slot: bool,
+    bound: Option<(u32, u8, u32)>,
+    nonneg: Option<(u32, u8)>,
+    bank_bytes: &[u8],
+    va_start: u32,
+    static_tracker: Option<&mut StaticMemoryTracker<'_>>,
+    blocked_static_addrs: Option<&BTreeSet<u32>>,
+) -> Option<AnalysisState> {
+    let annuls_delay_slot = annuls_delay_slot && pre_delay.is_some();
+    let edge_bound = bound
+        .filter(|&(valid_successor, _, _)| valid_successor == successor)
+        .map(|(_, register, upper)| (register, upper));
+    let edge_nonneg = nonneg
+        .filter(|&(valid_successor, _)| valid_successor == successor)
+        .map(|(_, register)| register);
+    if !annuls_delay_slot && edge_bound.is_none() && edge_nonneg.is_none() {
+        return None;
+    }
+    if let Some(pre) = pre_delay {
+        let mut edge_state = pre.clone();
+        if let Some(register) = edge_nonneg {
+            edge_state.refine_nonnegative(register);
         }
-        BlockTerminator::Call { next, .. } => vec![*next],
+        if let Some((register, upper)) = edge_bound {
+            edge_state.refine_unsigned_upper_bound(register, upper);
+        }
+        if !annuls_delay_slot {
+            if let Some(&(delay_pc, delay_word)) = words.last() {
+                execute_instruction(
+                    &mut edge_state,
+                    delay_pc,
+                    delay_word,
+                    bank_bytes,
+                    va_start,
+                    static_tracker,
+                    blocked_static_addrs,
+                );
+            }
+        }
+        Some(edge_state)
+    } else {
+        let mut outgoing = post_delay.clone();
+        if let Some(register) = edge_nonneg {
+            outgoing.refine_nonnegative(register);
+        }
+        if let Some((register, upper)) = edge_bound {
+            outgoing.refine_unsigned_upper_bound(register, upper);
+        }
+        Some(outgoing)
+    }
+}
+
+/// Outgoing CFG edges as `(successor_va, annuls_delay_slot)`. Keeping the
+/// likely-branch annulment bit on each edge preserves both the executed-slot
+/// and annulled-slot outcomes even when `target == fallthrough`.
+pub(super) fn block_successor_edges(block: &BasicBlock) -> Vec<(u32, bool)> {
+    match &block.terminator {
+        BlockTerminator::Fallthrough { next } => vec![(*next, false)],
+        BlockTerminator::Tail { target } | BlockTerminator::UnconditionalBranch { target } => {
+            vec![(*target, false)]
+        }
+        BlockTerminator::Call { next, .. } => vec![(*next, false)],
         BlockTerminator::Branch {
             target,
             fallthrough,
             ..
-        }
-        | BlockTerminator::BranchLikely {
+        } => vec![(*target, false), (*fallthrough, false)],
+        BlockTerminator::BranchLikely {
             target,
             fallthrough,
             ..
-        } => vec![*target, *fallthrough],
+        } => vec![(*target, false), (*fallthrough, true)],
         BlockTerminator::ResolvedIndirect {
             targets,
             via_call: false,
-        } => targets.clone(),
-        BlockTerminator::ResolvedIndirect { via_call: true, .. } => vec![block.end_va],
-        BlockTerminator::Indirect { via_call: true } => vec![block.end_va],
+        } => targets.iter().copied().map(|t| (t, false)).collect(),
+        BlockTerminator::ResolvedIndirect { via_call: true, .. } => vec![(block.end_va, false)],
+        BlockTerminator::Indirect { via_call: true } => vec![(block.end_va, false)],
         BlockTerminator::Return
         | BlockTerminator::Indirect { via_call: false }
         | BlockTerminator::Trap
@@ -1340,6 +2076,13 @@ pub(super) fn block_successors(block: &BasicBlock) -> Vec<u32> {
         | BlockTerminator::DataFence { .. }
         | BlockTerminator::SelfReferentialBranch { .. } => Vec::new(),
     }
+}
+
+pub(super) fn block_successors(block: &BasicBlock) -> Vec<u32> {
+    block_successor_edges(block)
+        .into_iter()
+        .map(|(successor, _)| successor)
+        .collect()
 }
 
 pub(super) fn resolution_from_value(site_pc: u32, via_call: bool, value: &TrackedValue) -> IndirectResolution {
@@ -1354,7 +2097,7 @@ pub(super) fn resolution_from_value(site_pc: u32, via_call: bool, value: &Tracke
             memory_sources,
         };
     };
-    let is_jump_table = memory_sources.len() > 1 && value.bounded_index;
+    let is_jump_table = memory_sources.len() > 1 && value.from_bounded_table_load;
     if value.from_static_memory && !is_jump_table {
         // Load-image bytes prove only an initial value for arbitrary mutable
         // memory. Without a dominating table bound or an exact tracked store,
@@ -1573,6 +2316,15 @@ pub(super) fn resolve_value_sets_from_roots(
     va_start: u32,
     analysis_roots: &[u32],
 ) -> Vec<IndirectResolution> {
+    resolve_value_sets_from_roots_with_mutations(cfg, bank_bytes, va_start, analysis_roots).0
+}
+
+pub(super) fn resolve_value_sets_from_roots_with_mutations(
+    cfg: &Cfg,
+    bank_bytes: &[u8],
+    va_start: u32,
+    analysis_roots: &[u32],
+) -> (Vec<IndirectResolution>, BTreeSet<u32>) {
     // Interprocedural argument seeds are derived here, once, and then applied
     // to the same forward pass every other consumer already runs. Deriving
     // them inside this entry point means every caller of the resolver benefits
@@ -1580,7 +2332,8 @@ pub(super) fn resolve_value_sets_from_roots(
     // that fails admission simply gets no seed, so the pass is identical to
     // the unseeded one for it.
     let seeds = compute_entry_argument_seeds(cfg, bank_bytes, va_start, analysis_roots);
-    resolve_value_sets_from_roots_observing(
+    let mut mutated_concrete_addrs = BTreeSet::new();
+    let resolutions = resolve_value_sets_from_roots_observing(
         cfg,
         bank_bytes,
         va_start,
@@ -1589,10 +2342,13 @@ pub(super) fn resolve_value_sets_from_roots(
         None,
         None,
         None,
+        Some(&mut mutated_concrete_addrs),
         &seeds,
-    )
+    );
+    (resolutions, mutated_concrete_addrs)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_value_sets_from_roots_observing(
     cfg: &Cfg,
     bank_bytes: &[u8],
@@ -1605,6 +2361,7 @@ pub(super) fn resolve_value_sets_from_roots_observing(
         &[u8],
         &mut BTreeMap<u32, BTreeSet<RawCallBoundaryObservation>>,
     )>,
+    mutated_concrete_addrs: Option<&mut BTreeSet<u32>>,
     entry_seeds: &EntryArgumentSeeds,
 ) -> Vec<IndirectResolution> {
     // Index CFG blocks by dense slot so worklist lookups, incoming states, and
@@ -1622,12 +2379,21 @@ pub(super) fn resolve_value_sets_from_roots_observing(
             .ok()
             .map(|pos| sorted_blocks[pos].1)
     };
+    let delay_alias_map: BTreeMap<u32, (u32, Option<u32>)> = cfg
+        .plain_delay_entry_aliases
+        .iter()
+        .map(|alias| {
+            let word = read_static_word(bank_bytes, va_start, alias.entry_va);
+            (alias.entry_va, (alias.continuation_va, word))
+        })
+        .collect();
     let mut incoming: Vec<Option<AnalysisState>> = vec![None; cfg.blocks.len()];
     let mut worklist = VecDeque::new();
+    let mut local_mutated: BTreeSet<u32> = BTreeSet::new();
+    let mut static_readers: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+    let mut block_newly_mutated: Vec<u32> = Vec::new();
+    let mut block_static_reads: Vec<u32> = Vec::new();
     for &root in analysis_roots {
-        let Some(root_idx) = lookup_block(root) else {
-            continue;
-        };
         let mut root_state = AnalysisState::at_root(root);
         // Interprocedural admission happened in compute_entry_argument_seeds;
         // an absent entry leaves every argument register Unknown, identical
@@ -1639,7 +2405,33 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                 }
             }
         }
-        let changed = match &mut incoming[root_idx] {
+        let target_idx = if let Some(root_idx) = lookup_block(root) {
+            root_idx
+        } else if let Some(&(continuation_va, delay_word)) = delay_alias_map.get(&root) {
+            let Some(cont_idx) = lookup_block(continuation_va) else {
+                continue;
+            };
+            if let Some(word) = delay_word {
+                let mut tracker = StaticMemoryTracker {
+                    mutated: &mut local_mutated,
+                    newly_mutated: None,
+                    static_reads: None,
+                };
+                execute_instruction(
+                    &mut root_state,
+                    root,
+                    word,
+                    bank_bytes,
+                    va_start,
+                    Some(&mut tracker),
+                    None,
+                );
+            }
+            cont_idx
+        } else {
+            continue;
+        };
+        let changed = match &mut incoming[target_idx] {
             Some(existing) => existing.join_in_place(&root_state),
             slot @ None => {
                 *slot = Some(root_state);
@@ -1647,12 +2439,13 @@ pub(super) fn resolve_value_sets_from_roots_observing(
             }
         };
         if changed {
-            worklist.push_back(root_idx);
+            worklist.push_back(target_idx);
         }
     }
 
     let mut resolutions: BTreeMap<u32, IndirectResolution> = BTreeMap::new();
     let mut visits: Vec<usize> = vec![0; cfg.blocks.len()];
+    let mut last_state: Vec<Option<AnalysisState>> = vec![None; cfg.blocks.len()];
     let mut words: Vec<(u32, u32)> = Vec::new();
     while let Some(block_idx) = worklist.pop_front() {
         let block = &cfg.blocks[block_idx];
@@ -1676,7 +2469,15 @@ pub(super) fn resolve_value_sets_from_roots_observing(
         visits[block_idx] += 1;
         let mut widened_visit = false;
         if visits[block_idx] > MAX_BLOCK_REVISITS {
-            let mut widened = state.widened_preserving_tlb();
+            let mut widened = if visits[block_idx] <= MAX_BLOCK_REVISITS + 8 {
+                if let Some(prev) = &last_state[block_idx] {
+                    state.widened_changed_registers_preserving_tlb(prev)
+                } else {
+                    state.widened_preserving_tlb()
+                }
+            } else {
+                state.widened_preserving_tlb()
+            };
             if words.iter().any(|(_, word)| {
                 *word >> 26 == 0x10
                     && matches!(
@@ -1697,13 +2498,15 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                 widened.proven_tlb_entries.clear();
                 widened.tlb_blocker_flags |= TLB_BLOCKER_REVISIT_WIDENED;
             }
-            if state == widened {
+            if last_state[block_idx].as_ref() == Some(&widened) {
+                incoming[block_idx] = Some(widened);
                 continue;
             }
             incoming[block_idx] = Some(widened.clone());
             state = widened;
             widened_visit = true;
         }
+        last_state[block_idx] = Some(state.clone());
         let transfer_pc = block.end_va.checked_sub(8);
         let delay_pc = block.end_va.checked_sub(4);
         let mut before_delay = None;
@@ -1720,10 +2523,10 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                 before_delay = Some(state.clone());
             }
             if Some(pc) == transfer_pc {
-                // The ordinary target verdict meets only real (non-widened)
-                // visits; widening can only lose target precision. The TLB
-                // observer below retains widened visits as explicit blockers,
-                // because an active mapping must agree after every delay slot.
+                // Always meet widened visits into existing resolutions so an
+                // earlier pre-widening exhaustive proof is demoted to Open if
+                // widening exposes new/unknown targets. A first observation
+                // made only on a widened visit stays Open.
                 if let BlockTerminator::Indirect { via_call }
                 | BlockTerminator::ResolvedIndirect { via_call, .. } = &block.terminator
                 {
@@ -1731,18 +2534,29 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                     let candidate =
                         resolution_from_value(pc, *via_call, &state.registers[register]);
                     pending_tlb_transfer = Some(candidate.clone());
-                    if !widened_visit {
-                        resolutions
-                            .entry(pc)
-                            .and_modify(|existing| {
-                                if *existing != candidate {
-                                    existing.state = IndirectProofState::Open;
-                                    existing.kind = None;
-                                    existing.targets.clear();
+                    resolutions
+                        .entry(pc)
+                        .and_modify(|existing| {
+                            if *existing != candidate {
+                                existing.state = IndirectProofState::Open;
+                                existing.kind = None;
+                                existing.targets.clear();
+                            }
+                        })
+                        .or_insert_with(|| {
+                            if widened_visit {
+                                IndirectResolution {
+                                    site_pc: pc,
+                                    via_call: *via_call,
+                                    state: IndirectProofState::Open,
+                                    kind: None,
+                                    targets: Vec::new(),
+                                    memory_sources: candidate.memory_sources.clone(),
                                 }
-                            })
-                            .or_insert(candidate);
-                    }
+                            } else {
+                                candidate
+                            }
+                        });
                 }
             }
             if word >> 26 == 0x2b {
@@ -1786,7 +2600,35 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                         });
                 }
             }
-            execute_instruction(&mut state, pc, word, bank_bytes, va_start);
+            block_newly_mutated.clear();
+            block_static_reads.clear();
+            {
+                let mut tracker = StaticMemoryTracker {
+                    mutated: &mut local_mutated,
+                    newly_mutated: Some(&mut block_newly_mutated),
+                    static_reads: Some(&mut block_static_reads),
+                };
+                execute_instruction(
+                    &mut state,
+                    pc,
+                    word,
+                    bank_bytes,
+                    va_start,
+                    Some(&mut tracker),
+                    None,
+                );
+            }
+            for &read_addr in &block_static_reads {
+                static_readers.entry(read_addr).or_default().insert(block_idx);
+            }
+            for &new_addr in &block_newly_mutated {
+                if let Some(readers) = static_readers.remove(&new_addr) {
+                    for reader_idx in readers {
+                        last_state[reader_idx] = None;
+                        worklist.push_back(reader_idx);
+                    }
+                }
+            }
         }
 
         if let (Some(candidate), Some(tlb_transfers)) =
@@ -1833,6 +2675,7 @@ pub(super) fn resolve_value_sets_from_roots_observing(
             .as_ref()
             .and_then(|pre| threaded_branch_bound(pre, &words, &block.terminator))
             .or_else(|| branch_bound(&words, &block.terminator));
+        let nonneg = branch_nonneg_refinement(&words, &block.terminator);
 
         let is_call = matches!(
             block.terminator,
@@ -1866,49 +2709,71 @@ pub(super) fn resolve_value_sets_from_roots_observing(
             }
             state.clobber_callers();
         }
-        for successor in block_successors(block) {
-            let Some(succ_idx) = lookup_block(successor) else {
-                continue;
+        for (successor, annuls_delay_slot) in block_successor_edges(block) {
+            block_newly_mutated.clear();
+            block_static_reads.clear();
+            let refined = {
+                let mut tracker = StaticMemoryTracker {
+                    mutated: &mut local_mutated,
+                    newly_mutated: Some(&mut block_newly_mutated),
+                    static_reads: Some(&mut block_static_reads),
+                };
+                apply_branch_edge_transfer(
+                    before_delay.as_ref(),
+                    &state,
+                    &words,
+                    successor,
+                    annuls_delay_slot,
+                    bound,
+                    nonneg,
+                    bank_bytes,
+                    va_start,
+                    Some(&mut tracker),
+                    None,
+                )
             };
-            // The state this edge contributes. A not-taken likely branch
-            // annuls its delay slot, so the pre-delay register file is the
-            // outgoing state; a guarded edge refines its proven bound; any
-            // other edge simply carries the block-final `state`, borrowed
-            // rather than cloned when neither applies.
-            let annuls_delay_slot = matches!(
-                block.terminator,
-                BlockTerminator::BranchLikely { fallthrough, .. } if successor == fallthrough
-            ) && before_delay.is_some();
-            let refined = if annuls_delay_slot {
-                before_delay.clone()
-            } else if let Some((_, register, upper)) =
-                bound.filter(|(valid_successor, _, _)| *valid_successor == successor)
-            {
-                // The branch condition is decided before its delay slot.
-                // Refine on the selected edge first, then execute the slot
-                // so a compiler-scheduled `sll index,2` inherits the
-                // proven finite set instead of remaining open.
-                if let (Some(mut pre_delay), Some(&(delay_pc, delay_word))) =
-                    (before_delay.clone(), words.last())
-                {
-                    pre_delay.refine_unsigned_upper_bound(register, upper);
+            let (succ_idx, alias_state) = if let Some(succ_idx) = lookup_block(successor) {
+                (succ_idx, None)
+            } else if let Some(&(continuation_va, delay_word)) = delay_alias_map.get(&successor) {
+                let Some(cont_idx) = lookup_block(continuation_va) else {
+                    continue;
+                };
+                let mut aliased = refined.as_ref().unwrap_or(&state).clone();
+                if let Some(word) = delay_word {
+                    let mut tracker = StaticMemoryTracker {
+                        mutated: &mut local_mutated,
+                        newly_mutated: Some(&mut block_newly_mutated),
+                        static_reads: Some(&mut block_static_reads),
+                    };
                     execute_instruction(
-                        &mut pre_delay,
-                        delay_pc,
-                        delay_word,
+                        &mut aliased,
+                        successor,
+                        word,
                         bank_bytes,
                         va_start,
+                        Some(&mut tracker),
+                        None,
                     );
-                    Some(pre_delay)
-                } else {
-                    let mut outgoing = state.clone();
-                    outgoing.refine_unsigned_upper_bound(register, upper);
-                    Some(outgoing)
                 }
+                (cont_idx, Some(aliased))
             } else {
-                None
+                continue;
             };
-            let outgoing: &AnalysisState = refined.as_ref().unwrap_or(&state);
+            for &read_addr in &block_static_reads {
+                static_readers.entry(read_addr).or_default().insert(block_idx);
+            }
+            for &new_addr in &block_newly_mutated {
+                if let Some(readers) = static_readers.remove(&new_addr) {
+                    for reader_idx in readers {
+                        last_state[reader_idx] = None;
+                        worklist.push_back(reader_idx);
+                    }
+                }
+            }
+            let outgoing: &AnalysisState = alias_state
+                .as_ref()
+                .or(refined.as_ref())
+                .unwrap_or(&state);
             let changed = match &mut incoming[succ_idx] {
                 Some(existing) => existing.join_in_place(outgoing),
                 slot @ None => {
@@ -1920,6 +2785,10 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                 worklist.push_back(succ_idx);
             }
         }
+    }
+
+    if let Some(out) = mutated_concrete_addrs {
+        out.extend(local_mutated);
     }
 
     for site in &cfg.indirect_sites {

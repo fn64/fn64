@@ -1323,3 +1323,1401 @@
             .iter()
             .any(|block| block.start_va == 0x8fff_0100));
     }
+
+    // --- Task #710 Part A: likely branch bounds, sltu/slti/slt bounds +
+    // proven non-negativity, andi small-mask bounded indices, and branch-aware
+    // dominating backslices ---------------------------------------------------
+
+    fn enc_i(op: u32, rs: u8, rt: u8, imm: i16) -> u32 {
+        (op << 26) | ((rs as u32) << 21) | ((rt as u32) << 16) | (imm as u16 as u32)
+    }
+
+    fn enc_u(op: u32, rs: u8, rt: u8, imm: u16) -> u32 {
+        (op << 26) | ((rs as u32) << 21) | ((rt as u32) << 16) | (imm as u32)
+    }
+
+    fn enc_r(rs: u8, rt: u8, rd: u8, shamt: u8, funct: u32) -> u32 {
+        ((rs as u32) << 21)
+            | ((rt as u32) << 16)
+            | ((rd as u32) << 11)
+            | ((shamt as u32) << 6)
+            | funct
+    }
+
+    fn populate_jump_table(bytes: &mut [u8], base_va: u32, table_off: usize, targets: &[u32]) {
+        let jr_ra = 0x03e0_0008u32;
+        for (index, &target) in targets.iter().enumerate() {
+            let slot = table_off + index * 4;
+            bytes[slot..slot + 4].copy_from_slice(&target.to_be_bytes());
+            if let Some(off) = target
+                .checked_sub(base_va)
+                .map(|off| off as usize)
+                .filter(|&off| off + 8 <= bytes.len())
+            {
+                bytes[off..off + 4].copy_from_slice(&jr_ra.to_be_bytes());
+                bytes[off + 4..off + 8].copy_from_slice(&NOP.to_be_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn beql_fallthrough_annuls_clobber_and_refines_switch_bound() {
+        let base = 0x8000_0000u32;
+        let targets = [0x8000_0080u32, 0x8000_0090, 0x8000_00a0];
+        let words = [
+            enc_i(0x0b, 4, 1, 3),            // 0x00: sltiu $at,$a0,3
+            enc_i(0x14, 1, 0, 7),            // 0x04: beql  $at,$zero,default(0x24)
+            enc_i(0x09, 0, 4, -1),           // 0x08: addiu $a0,$zero,-1 (annulled on fallthrough)
+            enc_r(0, 4, 8, 2, 0x00),         // 0x0c: sll   $t0,$a0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x10: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x14: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x18: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x1c: jr    $t9
+            NOP,                             // 0x20: nop
+            0x03e0_0008,                     // 0x24: default: jr $ra
+            NOP,                             // 0x28: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0xc0, 0);
+        populate_jump_table(&mut bytes, base, 0x40, &targets);
+
+        let closure = build_cfg_value_set_closed("beql", &bytes, base, &[base]);
+        let table = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_001c)
+            .unwrap();
+        assert_eq!(table.state, IndirectProofState::Exhaustive);
+        assert_eq!(table.kind, Some(IndirectResolutionKind::JumpTable));
+        assert_eq!(table.targets, targets);
+
+        // Negative control 1: non-likely `beq` executes the delay-slot clobber
+        // `addiu $a0,$zero,-1`, overwriting the refined index before `sll`.
+        let mut non_likely_words = words;
+        non_likely_words[1] = enc_i(0x04, 1, 0, 7); // beq $at,$zero,default
+        let mut non_likely_bytes = asm(&non_likely_words);
+        non_likely_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut non_likely_bytes, base, 0x40, &targets);
+        let non_likely = build_cfg_value_set_closed("beq_clobber", &non_likely_bytes, base, &[base]);
+        let non_likely_site = non_likely
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_001c)
+            .unwrap();
+        assert_eq!(non_likely_site.state, IndirectProofState::Open);
+
+        // Negative control 2: degenerate `beql` with offset +1 (`target == fallthrough`)
+        // enters the body on BOTH outcomes, so it cannot prove the bound.
+        let mut degenerate_words = words;
+        degenerate_words[1] = enc_i(0x14, 1, 0, 1); // target == fallthrough == 0x0c
+        degenerate_words[2] = NOP;
+        let mut degenerate_bytes = asm(&degenerate_words);
+        degenerate_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut degenerate_bytes, base, 0x40, &targets);
+        let degenerate = build_cfg_value_set_closed("beql_degen", &degenerate_bytes, base, &[base]);
+        let degenerate_site = degenerate
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_001c)
+            .unwrap();
+        assert_eq!(degenerate_site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn bnel_taken_refines_switch_bound_and_executes_delay_slot() {
+        let base = 0x8000_0000u32;
+        let targets = [0x8000_0080u32, 0x8000_0090, 0x8000_00a0];
+        let words = [
+            enc_i(0x0b, 4, 1, 3),            // 0x00: sltiu $at,$a0,3
+            enc_i(0x15, 1, 0, 3),            // 0x04: bnel  $at,$zero,in_bounds(0x14)
+            enc_r(0, 4, 8, 2, 0x00),         // 0x08: sll   $t0,$a0,2 (delay slot runs when taken)
+            0x03e0_0008,                     // 0x0c: default: jr $ra
+            NOP,                             // 0x10: nop
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x14: in_bounds: lui $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x18: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x1c: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x20: jr    $t9
+            NOP,                             // 0x24: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0xc0, 0);
+        populate_jump_table(&mut bytes, base, 0x40, &targets);
+
+        let closure = build_cfg_value_set_closed("bnel", &bytes, base, &[base]);
+        let table = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0020)
+            .unwrap();
+        assert_eq!(table.state, IndirectProofState::Exhaustive);
+        assert_eq!(table.kind, Some(IndirectResolutionKind::JumpTable));
+        assert_eq!(table.targets, targets);
+    }
+
+    #[test]
+    fn sltu_lt_and_gt_const_bounds_close_jump_tables_and_reject_static_global_bound() {
+        let base = 0x8000_0000u32;
+        let targets = [0x8000_0080u32, 0x8000_0090, 0x8000_00a0];
+
+        // 1. `sltu $at, $a0, $t2` (`UnsignedLt` with `$t2 = 3`) + `beq $at, $zero, default`.
+        let lt_words = [
+            enc_i(0x09, 0, 10, 3),           // 0x00: addiu $t2,$zero,3
+            enc_r(4, 10, 1, 0, 0x2b),        // 0x04: sltu  $at,$a0,$t2
+            enc_i(0x04, 1, 0, 7),            // 0x08: beq   $at,$zero,default(0x28)
+            NOP,                             // 0x0c: nop
+            enc_r(0, 4, 8, 2, 0x00),         // 0x10: sll   $t0,$a0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x14: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x18: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x1c: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x20: jr    $t9
+            NOP,                             // 0x24: nop
+            0x03e0_0008,                     // 0x28: default: jr $ra
+            NOP,                             // 0x2c: nop
+        ];
+        let mut lt_bytes = asm(&lt_words);
+        lt_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut lt_bytes, base, 0x40, &targets);
+        let lt_closure = build_cfg_value_set_closed("sltu_lt", &lt_bytes, base, &[base]);
+        let lt_site = lt_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0020)
+            .unwrap();
+        assert_eq!(lt_site.state, IndirectProofState::Exhaustive);
+        assert_eq!(lt_site.kind, Some(IndirectResolutionKind::JumpTable));
+        assert_eq!(lt_site.targets, targets);
+
+        // 2. `sltu $at, $t2, $a0` (`UnsignedGtConst` with `$t2 = 2` -> `upper = 3`)
+        //    + `bne $at, $zero, default` (fallthrough has `$a0 <= 2`).
+        let gt_bne_words = [
+            enc_i(0x09, 0, 10, 2),           // 0x00: addiu $t2,$zero,2
+            enc_r(10, 4, 1, 0, 0x2b),        // 0x04: sltu  $at,$t2,$a0
+            enc_i(0x05, 1, 0, 7),            // 0x08: bne   $at,$zero,default(0x28)
+            NOP,                             // 0x0c: nop
+            enc_r(0, 4, 8, 2, 0x00),         // 0x10: sll   $t0,$a0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x14: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x18: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x1c: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x20: jr    $t9
+            NOP,                             // 0x24: nop
+            0x03e0_0008,                     // 0x28: default: jr $ra
+            NOP,                             // 0x2c: nop
+        ];
+        let mut gt_bne_bytes = asm(&gt_bne_words);
+        gt_bne_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut gt_bne_bytes, base, 0x40, &targets);
+        let gt_bne_closure = build_cfg_value_set_closed("sltu_gt_bne", &gt_bne_bytes, base, &[base]);
+        let gt_bne_site = gt_bne_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0020)
+            .unwrap();
+        assert_eq!(gt_bne_site.state, IndirectProofState::Exhaustive);
+        assert_eq!(gt_bne_site.kind, Some(IndirectResolutionKind::JumpTable));
+        assert_eq!(gt_bne_site.targets, targets);
+
+        // 3. `sltu $at, $t2, $a0` + `beql $at, $zero, in_bounds` (taken target has `$a0 <= 2`).
+        let gt_beql_words = [
+            enc_i(0x09, 0, 10, 2),           // 0x00: addiu $t2,$zero,2
+            enc_r(10, 4, 1, 0, 0x2b),        // 0x04: sltu  $at,$t2,$a0
+            enc_i(0x14, 1, 0, 3),            // 0x08: beql  $at,$zero,in_bounds(0x18)
+            enc_r(0, 4, 8, 2, 0x00),         // 0x0c: sll   $t0,$a0,2 (delay slot runs when taken)
+            0x03e0_0008,                     // 0x10: default: jr $ra
+            NOP,                             // 0x14: nop
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x18: in_bounds: lui $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x1c: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x20: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x24: jr    $t9
+            NOP,                             // 0x28: nop
+        ];
+        let mut gt_beql_bytes = asm(&gt_beql_words);
+        gt_beql_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut gt_beql_bytes, base, 0x40, &targets);
+        let gt_beql_closure =
+            build_cfg_value_set_closed("sltu_gt_beql", &gt_beql_bytes, base, &[base]);
+        let gt_beql_site = gt_beql_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0024)
+            .unwrap();
+        assert_eq!(gt_beql_site.state, IndirectProofState::Exhaustive);
+        assert_eq!(gt_beql_site.targets, targets);
+
+        // Negative control: `sltu` upper bound loaded from mutable static memory
+        // must NOT be treated as a compile-time constant bound.
+        let mutable_bound_words = [
+            enc_u(0x0f, 0, 2, 0x8000),       // 0x00: lui   $v0,0x8000
+            enc_i(0x23, 2, 10, 0xb0),        // 0x04: lw    $t2,0xb0($v0) (mutable static global = 3)
+            enc_r(4, 10, 1, 0, 0x2b),        // 0x08: sltu  $at,$a0,$t2
+            enc_i(0x04, 1, 0, 7),            // 0x0c: beq   $at,$zero,default(0x2c)
+            NOP,                             // 0x10: nop
+            enc_r(0, 4, 8, 2, 0x00),         // 0x14: sll   $t0,$a0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x18: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x1c: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x20: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x24: jr    $t9
+            NOP,                             // 0x28: nop
+            0x03e0_0008,                     // 0x2c: default: jr $ra
+            NOP,                             // 0x30: nop
+        ];
+        let mut mutable_bound_bytes = asm(&mutable_bound_words);
+        mutable_bound_bytes.resize(0xc0, 0);
+        mutable_bound_bytes[0xb0..0xb4].copy_from_slice(&3u32.to_be_bytes());
+        populate_jump_table(&mut mutable_bound_bytes, base, 0x40, &targets);
+        let mutable_closure =
+            build_cfg_value_set_closed("sltu_mut_bound", &mutable_bound_bytes, base, &[base]);
+        let mutable_site = mutable_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0024)
+            .unwrap();
+        assert_eq!(mutable_site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn signed_slti_and_slt_close_with_proven_nonnegativity() {
+        let base = 0x8000_0000u32;
+        let targets = [0x8000_0080u32, 0x8000_0090, 0x8000_00a0];
+
+        // 1. Dominating `bltz` fallthrough (`$a0 >= 0`) + `slti $at,$a0,3`.
+        let bltz_words = [
+            enc_i(0x01, 4, 0x00, 9),         // 0x00: bltz  $a0,default(0x28)
+            NOP,                             // 0x04: nop
+            enc_i(0x0a, 4, 1, 3),            // 0x08: slti  $at,$a0,3
+            enc_i(0x04, 1, 0, 6),            // 0x0c: beq   $at,$zero,default(0x28)
+            enc_r(0, 4, 8, 2, 0x00),         // 0x10: sll   $t0,$a0,2 (delay)
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x14: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x18: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x1c: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x20: jr    $t9
+            NOP,                             // 0x24: nop
+            0x03e0_0008,                     // 0x28: default: jr $ra
+            NOP,                             // 0x2c: nop
+        ];
+        let mut bltz_bytes = asm(&bltz_words);
+        bltz_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut bltz_bytes, base, 0x40, &targets);
+        let bltz_closure = build_cfg_value_set_closed("bltz_slti", &bltz_bytes, base, &[base]);
+        let bltz_site = bltz_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0020)
+            .unwrap();
+        assert_eq!(bltz_site.state, IndirectProofState::Exhaustive);
+        assert_eq!(bltz_site.kind, Some(IndirectResolutionKind::JumpTable));
+        assert_eq!(bltz_site.targets, targets);
+
+        // 2. Dominating `bgez` taken (`$a0 >= 0`) + `slt $at,$t2,$a0` (`SignedGtConst`).
+        let bgez_words = [
+            enc_i(0x01, 4, 0x01, 3),         // 0x00: bgez  $a0,check_upper(0x10)
+            enc_i(0x09, 0, 10, 2),           // 0x04: addiu $t2,$zero,2 (delay)
+            0x03e0_0008,                     // 0x08: jr    $ra
+            NOP,                             // 0x0c: nop
+            enc_r(10, 4, 1, 0, 0x2a),        // 0x10: check_upper: slt $at,$t2,$a0 (2 <s $a0)
+            enc_i(0x05, 1, 0, 6),            // 0x14: bne   $at,$zero,default(0x30)
+            enc_r(0, 4, 8, 2, 0x00),         // 0x18: sll   $t0,$a0,2 (delay)
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x1c: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x20: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x24: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x28: jr    $t9
+            NOP,                             // 0x2c: nop
+            0x03e0_0008,                     // 0x30: default: jr $ra
+            NOP,                             // 0x34: nop
+        ];
+        let mut bgez_bytes = asm(&bgez_words);
+        bgez_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut bgez_bytes, base, 0x40, &targets);
+        let bgez_closure = build_cfg_value_set_closed("bgez_slt_gt", &bgez_bytes, base, &[base]);
+        let bgez_site = bgez_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0028)
+            .unwrap();
+        assert_eq!(bgez_site.state, IndirectProofState::Exhaustive);
+        assert_eq!(bgez_site.targets, targets);
+
+        // 3. `lbu`, `lhu`, and `andi 0xff` each establish bit-31 == 0 (`>= 0`)
+        //    so `slt`/`slti` closes the table without a separate sign branch.
+        for (label, nonneg_producer) in [
+            ("lbu_slt", enc_i(0x24, 5, 4, 0)),       // lbu  $a0,0($a1)
+            ("lhu_slt", enc_i(0x25, 5, 4, 0)),       // lhu  $a0,0($a1)
+            ("andi_0xff_slt", enc_u(0x0c, 4, 4, 0x00ff)), // andi $a0,$a0,0xff
+        ] {
+            let words = [
+                nonneg_producer,             // 0x00: establish $a0 >= 0
+                enc_i(0x09, 0, 10, 3),       // 0x04: addiu $t2,$zero,3
+                enc_r(4, 10, 1, 0, 0x2a),    // 0x08: slt   $at,$a0,$t2
+                enc_i(0x04, 1, 0, 6),        // 0x0c: beq   $at,$zero,default(0x28)
+                enc_r(0, 4, 8, 2, 0x00),     // 0x10: sll   $t0,$a0,2
+                enc_u(0x0f, 0, 9, 0x8000),   // 0x14: lui   $t1,0x8000
+                enc_r(9, 8, 9, 0, 0x21),     // 0x18: addu  $t1,$t1,$t0
+                enc_i(0x23, 9, 25, 0x40),    // 0x1c: lw    $t9,0x40($t1)
+                enc_r(25, 0, 0, 0, 0x08),    // 0x20: jr    $t9
+                NOP,                         // 0x24: nop
+                0x03e0_0008,                 // 0x28: default: jr $ra
+                NOP,                         // 0x2c: nop
+            ];
+            let mut bytes = asm(&words);
+            bytes.resize(0xc0, 0);
+            populate_jump_table(&mut bytes, base, 0x40, &targets);
+            let closure = build_cfg_value_set_closed(label, &bytes, base, &[base]);
+            let site = closure
+                .indirect
+                .iter()
+                .find(|r| r.site_pc == 0x8000_0020)
+                .unwrap();
+            assert_eq!(site.state, IndirectProofState::Exhaustive, "{label}");
+            assert_eq!(site.kind, Some(IndirectResolutionKind::JumpTable), "{label}");
+            assert_eq!(site.targets, targets, "{label}");
+        }
+
+        // 4. `bltzl` fallthrough (annulling a clobbering delay slot) and `blez`
+        //    fallthrough (`> 0`, hence `>= 0`) also discharge signed bounds.
+        let bltzl_words = [
+            enc_i(0x01, 4, 0x02, 9),         // 0x00: bltzl $a0,default(0x28)
+            enc_i(0x09, 0, 4, -1),           // 0x04: addiu $a0,$zero,-1 (annulled on fallthrough)
+            enc_i(0x0a, 4, 1, 3),            // 0x08: slti  $at,$a0,3
+            enc_i(0x04, 1, 0, 6),            // 0x0c: beq   $at,$zero,default(0x28)
+            enc_r(0, 4, 8, 2, 0x00),         // 0x10: sll   $t0,$a0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x14: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x18: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x1c: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x20: jr    $t9
+            NOP,                             // 0x24: nop
+            0x03e0_0008,                     // 0x28: default: jr $ra
+            NOP,                             // 0x2c: nop
+        ];
+        let mut bltzl_bytes = asm(&bltzl_words);
+        bltzl_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut bltzl_bytes, base, 0x40, &targets);
+        let bltzl_closure = build_cfg_value_set_closed("bltzl_slti", &bltzl_bytes, base, &[base]);
+        let bltzl_site = bltzl_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0020)
+            .unwrap();
+        assert_eq!(bltzl_site.state, IndirectProofState::Exhaustive);
+        assert_eq!(bltzl_site.targets, targets);
+    }
+
+    #[test]
+    fn signed_slti_and_slt_without_nonnegativity_stay_open() {
+        let base = 0x8000_0000u32;
+        let targets = [0x8000_0080u32, 0x8000_0090, 0x8000_00a0];
+
+        // 1. Bare `slti` on an unconstrained register (could be negative).
+        // 2. Sign-extending `lb` (`0x20`) + `slti` (could be -128..-1).
+        // 3. Sign-extending `lh` (`0x21`) + `slt` `SignedGtConst` (could be -32768..-1).
+        for (label, prefix) in [
+            ("bare_slti", NOP),
+            ("lb_slti", enc_i(0x20, 5, 4, 0)), // lb $a0,0($a1)
+            ("lh_slti", enc_i(0x21, 5, 4, 0)), // lh $a0,0($a1)
+        ] {
+            let words = [
+                prefix,                      // 0x00: no non-negativity guarantee
+                enc_i(0x0a, 4, 1, 3),        // 0x04: slti  $at,$a0,3
+                enc_i(0x04, 1, 0, 6),        // 0x08: beq   $at,$zero,default(0x24)
+                enc_r(0, 4, 8, 2, 0x00),     // 0x0c: sll   $t0,$a0,2
+                enc_u(0x0f, 0, 9, 0x8000),   // 0x10: lui   $t1,0x8000
+                enc_r(9, 8, 9, 0, 0x21),     // 0x14: addu  $t1,$t1,$t0
+                enc_i(0x23, 9, 25, 0x40),    // 0x18: lw    $t9,0x40($t1)
+                enc_r(25, 0, 0, 0, 0x08),    // 0x1c: jr    $t9
+                NOP,                         // 0x20: nop
+                0x03e0_0008,                 // 0x24: default: jr $ra
+                NOP,                         // 0x28: nop
+            ];
+            let mut bytes = asm(&words);
+            bytes.resize(0xc0, 0);
+            populate_jump_table(&mut bytes, base, 0x40, &targets);
+            let closure = build_cfg_value_set_closed(label, &bytes, base, &[base]);
+            let site = closure
+                .indirect
+                .iter()
+                .find(|r| r.site_pc == 0x8000_001c)
+                .unwrap();
+            assert_eq!(site.state, IndirectProofState::Open, "{label}");
+            assert!(site.targets.is_empty(), "{label}");
+        }
+
+        // 4. Bare `slt $at,$t2,$a0` (`SignedGtConst`) without proven non-negativity.
+        let slt_gt_words = [
+            enc_i(0x09, 0, 10, 2),           // 0x00: addiu $t2,$zero,2
+            enc_r(10, 4, 1, 0, 0x2a),        // 0x04: slt   $at,$t2,$a0
+            enc_i(0x05, 1, 0, 6),            // 0x08: bne   $at,$zero,default(0x24)
+            enc_r(0, 4, 8, 2, 0x00),         // 0x0c: sll   $t0,$a0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x10: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x14: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x18: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x1c: jr    $t9
+            NOP,                             // 0x20: nop
+            0x03e0_0008,                     // 0x24: default: jr $ra
+            NOP,                             // 0x28: nop
+        ];
+        let mut slt_gt_bytes = asm(&slt_gt_words);
+        slt_gt_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut slt_gt_bytes, base, 0x40, &targets);
+        let slt_gt_closure = build_cfg_value_set_closed("bare_slt_gt", &slt_gt_bytes, base, &[base]);
+        let slt_gt_site = slt_gt_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_001c)
+            .unwrap();
+        assert_eq!(slt_gt_site.state, IndirectProofState::Open);
+
+        // 5. Mutable static global + `addiu 1` + `slti`: arithmetic on a mutable
+        //    load-image word must NOT synthesize bit-31 == 0 from the initial byte.
+        let static_arith_words = [
+            enc_u(0x0f, 0, 2, 0x8000),       // 0x00: lui   $v0,0x8000
+            enc_i(0x23, 2, 4, 0xb0),         // 0x04: lw    $a0,0xb0($v0) (initial ROM word = 0)
+            enc_i(0x09, 4, 4, 1),            // 0x08: addiu $a0,$a0,1
+            enc_i(0x0a, 4, 1, 3),            // 0x0c: slti  $at,$a0,3
+            enc_i(0x04, 1, 0, 6),            // 0x10: beq   $at,$zero,default(0x2c)
+            enc_r(0, 4, 8, 2, 0x00),         // 0x14: sll   $t0,$a0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x18: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x1c: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x20: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x24: jr    $t9
+            NOP,                             // 0x28: nop
+            0x03e0_0008,                     // 0x2c: default: jr $ra
+            NOP,                             // 0x30: nop
+        ];
+        let mut static_arith_bytes = asm(&static_arith_words);
+        static_arith_bytes.resize(0xc0, 0);
+        populate_jump_table(&mut static_arith_bytes, base, 0x40, &targets);
+        let static_arith_closure =
+            build_cfg_value_set_closed("static_addiu_slti", &static_arith_bytes, base, &[base]);
+        let static_arith_site = static_arith_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0024)
+            .unwrap();
+        assert_eq!(static_arith_site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn self_overwriting_compare_invalidates_bound_and_stays_open() {
+        let base = 0x8000_0000u32;
+        let targets = [0x8000_0080u32, 0x8000_0090, 0x8000_00a0];
+
+        // `sltiu $v0, $v0, 3` overwrites `$v0` with the 0/1 predicate, so it no
+        // longer bounds `$v0` as a switch index.
+        let words = [
+            enc_i(0x0b, 2, 2, 3),            // 0x00: sltiu $v0,$v0,3 (self-overwrite!)
+            enc_i(0x04, 2, 0, 6),            // 0x04: beq   $v0,$zero,default(0x20)
+            enc_r(0, 2, 8, 2, 0x00),         // 0x08: sll   $t0,$v0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x0c: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x10: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x14: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x18: jr    $t9
+            NOP,                             // 0x1c: nop
+            0x03e0_0008,                     // 0x20: default: jr $ra
+            NOP,                             // 0x24: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0xc0, 0);
+        populate_jump_table(&mut bytes, base, 0x40, &targets);
+        let closure = build_cfg_value_set_closed("self_sltiu", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0018)
+            .unwrap();
+        assert_eq!(site.state, IndirectProofState::Open);
+        assert!(site.targets.is_empty());
+
+        // Same negative control for `sltu $v0, $v0, $t2` across a block boundary.
+        let cross_words = [
+            enc_i(0x09, 0, 10, 8),           // 0x00: addiu $t2,$zero,8
+            enc_r(2, 10, 2, 0, 0x2b),        // 0x04: sltu  $v0,$v0,$t2 (self-overwrite!)
+            0x0800_0004,                     // 0x08: j     0x8000_0010
+            NOP,                             // 0x0c: nop
+            enc_i(0x04, 2, 0, 6),            // 0x10: beq   $v0,$zero,default(0x2c)
+            enc_r(0, 2, 8, 2, 0x00),         // 0x14: sll   $t0,$v0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x18: lui   $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x1c: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x20: lw    $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x24: jr    $t9
+            NOP,                             // 0x28: nop
+            0x03e0_0008,                     // 0x2c: default: jr $ra
+            NOP,                             // 0x30: nop
+        ];
+        let mut cross_bytes = asm(&cross_words);
+        cross_bytes.resize(0x120, 0);
+        let eight_targets: Vec<u32> = (0..8).map(|i| 0x8000_0080 + i * 8).collect();
+        populate_jump_table(&mut cross_bytes, base, 0x40, &eight_targets);
+        let cross_closure = build_cfg_value_set_closed("self_sltu", &cross_bytes, base, &[base]);
+        let cross_site = cross_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0024)
+            .unwrap();
+        assert_eq!(cross_site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn andi_small_mask_closes_jump_table_and_demotes_incomplete_slots() {
+        let base = 0x8000_0000u32;
+        let targets: Vec<u32> = (0..8).map(|i| 0x8000_0080 + i * 8).collect();
+
+        // 1. `andi $a0, $a0, 0x7; sll $t0, $a0, 2` -> 8-entry JumpTable.
+        // 2. `sll $t0, $a0, 2; andi $t0, $t0, 0x1c` -> 8-entry JumpTable.
+        for (label, first, second) in [
+            (
+                "andi_7_then_sll_2",
+                enc_u(0x0c, 4, 4, 0x0007),
+                enc_r(0, 4, 8, 2, 0x00),
+            ),
+            (
+                "sll_2_then_andi_1c",
+                enc_r(0, 4, 8, 2, 0x00),
+                enc_u(0x0c, 8, 8, 0x001c),
+            ),
+        ] {
+            let words = [
+                first,                       // 0x00
+                second,                      // 0x04
+                enc_u(0x0f, 0, 9, 0x8000),   // 0x08: lui  $t1,0x8000
+                enc_r(9, 8, 9, 0, 0x21),     // 0x0c: addu $t1,$t1,$t0
+                enc_i(0x23, 9, 25, 0x40),    // 0x10: lw   $t9,0x40($t1)
+                enc_r(25, 0, 0, 0, 0x08),    // 0x14: jr   $t9
+                NOP,                         // 0x18: nop
+            ];
+            let mut bytes = asm(&words);
+            bytes.resize(0x100, 0);
+            populate_jump_table(&mut bytes, base, 0x40, &targets);
+
+            let closure = build_cfg_value_set_closed(label, &bytes, base, &[base]);
+            let site = closure
+                .indirect
+                .iter()
+                .find(|r| r.site_pc == 0x8000_0014)
+                .unwrap();
+            assert_eq!(site.state, IndirectProofState::Exhaustive, "{label}");
+            assert_eq!(site.kind, Some(IndirectResolutionKind::JumpTable), "{label}");
+            assert_eq!(site.targets, targets, "{label}");
+
+            // Negative control: one table slot is 0 (or out-of-bank) -> demoted
+            // to `Bounded` and never admitted into CFG edges.
+            for bad_word in [0u32, 0x8fff_0000] {
+                let mut bad_bytes = bytes.clone();
+                bad_bytes[0x5c..0x60].copy_from_slice(&bad_word.to_be_bytes());
+                let bad_closure =
+                    build_cfg_value_set_closed("andi_bad_slot", &bad_bytes, base, &[base]);
+                let bad_site = bad_closure
+                    .indirect
+                    .iter()
+                    .find(|r| r.site_pc == 0x8000_0014)
+                    .unwrap();
+                assert_eq!(bad_site.state, IndirectProofState::Bounded);
+                assert!(!bad_closure.cfg.blocks.iter().any(|block| matches!(
+                    &block.terminator,
+                    BlockTerminator::ResolvedIndirect { targets, .. } if targets.contains(&bad_word)
+                )));
+            }
+        }
+
+        // Negative control: `andi 0xff` (`popcount == 8 > 6`) does NOT enumerate
+        // 256 byte values as a jump table on its own.
+        let byte_mask_words = [
+            enc_u(0x0c, 4, 4, 0x00ff),       // 0x00: andi $a0,$a0,0xff
+            enc_r(0, 4, 8, 2, 0x00),         // 0x04: sll  $t0,$a0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x08: lui  $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x0c: addu $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x10: lw   $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x14: jr   $t9
+            NOP,                             // 0x18: nop
+        ];
+        let mut byte_mask_bytes = asm(&byte_mask_words);
+        byte_mask_bytes.resize(0x500, 0);
+        let byte_closure =
+            build_cfg_value_set_closed("andi_0xff_open", &byte_mask_bytes, base, &[base]);
+        let byte_site = byte_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0014)
+            .unwrap();
+        assert_eq!(byte_site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn andi_on_static_memory_global_widens_to_full_masked_table() {
+        let base = 0x8000_0000u32;
+        let targets = [
+            0x8000_0080u32,
+            0x8000_0090,
+            0x8000_00a0,
+            0x8000_00b0,
+        ];
+        let words = [
+            enc_u(0x0f, 0, 2, 0x8000),       // 0x00: lui  $v0,0x8000
+            enc_i(0x23, 2, 4, 0xf0),         // 0x04: lw   $a0,0xf0($v0) (initial ROM word = 2)
+            enc_u(0x0c, 4, 4, 0x0003),       // 0x08: andi $a0,$a0,0x3
+            enc_r(0, 4, 8, 2, 0x00),         // 0x0c: sll  $t0,$a0,2
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x10: lui  $t1,0x8000
+            enc_r(9, 8, 9, 0, 0x21),         // 0x14: addu $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x40),        // 0x18: lw   $t9,0x40($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x1c: jr   $t9
+            NOP,                             // 0x20: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0x100, 0);
+        bytes[0xf0..0xf4].copy_from_slice(&2u32.to_be_bytes());
+        populate_jump_table(&mut bytes, base, 0x40, &targets);
+
+        let closure = build_cfg_value_set_closed("andi_static", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_001c)
+            .unwrap();
+        assert_eq!(site.state, IndirectProofState::Exhaustive);
+        assert_eq!(site.kind, Some(IndirectResolutionKind::JumpTable));
+        assert_eq!(site.targets, targets);
+    }
+
+    #[test]
+    fn backslice_resolves_switch_behind_dominating_branch_and_branch_likely_chain() {
+        let base = 0x8000_0000u32;
+        let targets = [0x8000_0090u32, 0x8000_00a0, 0x8000_00b0];
+        // 5-block dominating chain (requires MAX_BACKSLICE_DEPTH >= 5, exercising
+        // Branch non-negativity + cross-block CompareBound + BranchLikely annulment):
+        //   B0 @0x00: lui  $t1,0x8000 ; j 0x0c ; nop
+        //   B1 @0x0c: bltz $a0,default(0x40) ; nop
+        //   B2 @0x14: slti $at,$a0,3 ; j 0x20 ; nop
+        //   B3 @0x20: beql $at,$zero,default(0x40) ; addiu $a0,$zero,-1 (annulled)
+        //   B4 @0x28: sll  $t0,$a0,2 ; addu $t1,$t1,$t0 ; lw $t9,0x60($t1) ; jr $t9 ; nop
+        //   default @0x40: jr $ra ; nop
+        let words = [
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x00: lui   $t1,0x8000
+            0x0800_0003,                     // 0x04: j     0x8000_000c
+            NOP,                             // 0x08: nop
+            enc_i(0x01, 4, 0x00, 10),        // 0x0c: bltz  $a0,default(0x38)
+            NOP,                             // 0x10: nop
+            enc_i(0x0a, 4, 1, 3),            // 0x14: slti  $at,$a0,3
+            0x0800_0008,                     // 0x18: j     0x8000_0020
+            NOP,                             // 0x1c: nop
+            enc_i(0x14, 1, 0, 5),            // 0x20: beql  $at,$zero,default(0x38)
+            enc_i(0x09, 0, 4, -1),           // 0x24: addiu $a0,$zero,-1 (annulled on fallthrough)
+            enc_r(0, 4, 8, 2, 0x00),         // 0x28: sll   $t0,$a0,2
+            enc_r(9, 8, 9, 0, 0x21),         // 0x2c: addu  $t1,$t1,$t0
+            enc_i(0x23, 9, 25, 0x60),        // 0x30: lw    $t9,0x60($t1)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x34: jr    $t9
+            NOP,                             // 0x38: nop (delay slot of jr $t9)
+            0x03e0_0008,                     // 0x3c: default: jr $ra
+            NOP,                             // 0x40: nop
+        ];
+        // Fix branch offsets to target `default` at 0x3c (word index 15):
+        //   bltz at word 3 -> (15 - 3 - 1) = 11
+        //   beql at word 8 -> (15 - 8 - 1) = 6
+        let mut fixed_words = words;
+        fixed_words[3] = enc_i(0x01, 4, 0x00, 11);
+        fixed_words[8] = enc_i(0x14, 1, 0, 6);
+
+        let mut bytes = asm(&fixed_words);
+        bytes.resize(0xe0, 0);
+        populate_jump_table(&mut bytes, base, 0x60, &targets);
+
+        let cfg = crate::cfg::build_cfg_with_indirect(
+            "backslice_branch",
+            &bytes,
+            base,
+            &[base],
+            &BTreeMap::new(),
+        );
+        let site_pc = 0x8000_0034u32;
+        let mut resolutions = vec![IndirectResolution {
+            site_pc,
+            via_call: false,
+            state: IndirectProofState::Open,
+            kind: None,
+            targets: Vec::new(),
+            memory_sources: Vec::new(),
+        }];
+        backslice_open_sites(&cfg, &bytes, base, &mut resolutions);
+        assert_eq!(resolutions[0].state, IndirectProofState::Exhaustive);
+        assert_eq!(resolutions[0].kind, Some(IndirectResolutionKind::JumpTable));
+        assert_eq!(resolutions[0].targets, targets);
+
+        // Negative control 1: if the guard branch has `target == fallthrough`
+        // (offset +1), `dominating_linear_chain` must stop and leave the site Open.
+        let mut ambiguous_words = fixed_words;
+        ambiguous_words[8] = enc_i(0x14, 1, 0, 1); // target == fallthrough == 0x28
+        ambiguous_words[9] = NOP;
+        let mut ambiguous_bytes = asm(&ambiguous_words);
+        ambiguous_bytes.resize(0xe0, 0);
+        populate_jump_table(&mut ambiguous_bytes, base, 0x60, &targets);
+        let ambiguous_cfg = crate::cfg::build_cfg_with_indirect(
+            "backslice_ambig",
+            &ambiguous_bytes,
+            base,
+            &[base],
+            &BTreeMap::new(),
+        );
+        let mut ambiguous_res = vec![IndirectResolution {
+            site_pc,
+            via_call: false,
+            state: IndirectProofState::Open,
+            kind: None,
+            targets: Vec::new(),
+            memory_sources: Vec::new(),
+        }];
+        backslice_open_sites(&ambiguous_cfg, &ambiguous_bytes, base, &mut ambiguous_res);
+        assert_eq!(ambiguous_res[0].state, IndirectProofState::Open);
+
+        // Negative control 2: a loop back-edge into a `proven_roots` entry block
+        // does NOT dominate the entry block, even when it is the sole
+        // intraprocedural predecessor in `predecessor_map`.
+        //   entry @0x00 (proven root): beq $a0,$zero,latch(0x10) ; nop
+        //   site  @0x08: jr $t2 ; nop
+        //   latch @0x10: lui $t2,0x8000 ; addiu $t2,$t2,0x90 ; j entry(0x00) ; nop
+        let root_backedge_words = [
+            enc_i(0x04, 4, 0, 3),            // 0x00: beq   $a0,$zero,0x10
+            NOP,                             // 0x04: nop
+            enc_r(10, 0, 0, 0, 0x08),        // 0x08: jr    $t2
+            NOP,                             // 0x0c: nop
+            enc_u(0x0f, 0, 10, 0x8000),      // 0x10: lui   $t2,0x8000
+            enc_i(0x09, 10, 10, 0x0090),     // 0x14: addiu $t2,$t2,0x90
+            0x0800_0000,                     // 0x18: j     0x8000_0000
+            NOP,                             // 0x1c: nop
+        ];
+        let mut root_bytes = asm(&root_backedge_words);
+        root_bytes.resize(0xc0, 0);
+        root_bytes[0x90..0x94].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        let root_closure =
+            build_cfg_value_set_closed("root_backedge", &root_bytes, base, &[base]);
+        let root_site = root_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0008)
+            .unwrap();
+        assert_eq!(root_site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn selective_revisit_widening_preserves_loop_invariant_constant_and_widens_mutated_register() {
+        let base = 0x8000_0000u32;
+        // Loop header at 0x18 increments `$t0` (`r8`) by 1 on every iteration
+        // (exceeding `MAX_BLOCK_REVISITS = 8`) and adds `$t0` into callee-saved
+        // `$s1` (`r17`), while `$s0` (`r16`) holds a loop-invariant constant
+        // callback `0x8000_0080`. Using callee-saved `$s1` proves the second
+        // `jalr` stays Open due to transitive loop widening rather than call
+        // clobbering of caller-saved temporaries.
+        let words = [
+            enc_u(0x0f, 0, 16, 0x8000),      // 0x00: lui   $s0, 0x8000
+            enc_i(0x09, 16, 16, 0x0080),     // 0x04: addiu $s0, $s0, 0x0080
+            enc_i(0x09, 0, 8, 0),            // 0x08: addiu $t0, $zero, 0
+            enc_u(0x0f, 0, 17, 0x8000),      // 0x0c: lui   $s1, 0x8000
+            enc_i(0x09, 17, 17, 0x0080),     // 0x10: addiu $s1, $s1, 0x0080
+            NOP,                             // 0x14: nop
+            // loop @ 0x18:
+            enc_i(0x09, 8, 8, 1),            // 0x18: addiu $t0, $t0, 1
+            enc_r(17, 8, 17, 0, 0x21),       // 0x1c: addu  $s1, $s1, $t0
+            enc_i(0x05, 4, 0, -3),           // 0x20: bne   $a0, $zero, 0x18
+            NOP,                             // 0x24: nop
+            // exit @ 0x28:
+            enc_r(16, 0, 31, 0, 0x09),       // 0x28: jalr  $s0 (loop-invariant)
+            NOP,                             // 0x2c: nop
+            enc_r(17, 0, 31, 0, 0x09),       // 0x30: jalr  $s1 (loop-mutated callee-saved)
+            NOP,                             // 0x34: nop
+            0x03e0_0008,                     // 0x38: jr    $ra
+            NOP,                             // 0x3c: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0xa0, 0);
+        // Callee stub at 0x8000_0080: jr $ra; nop
+        bytes[0x80..0x84].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        let closure = build_cfg_value_set_closed("selective_widen", &bytes, base, &[base]);
+        let inv = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0028)
+            .expect("invariant jalr site");
+        assert_eq!(inv.state, IndirectProofState::Exhaustive);
+        assert_eq!(inv.kind, Some(IndirectResolutionKind::Constant));
+        assert_eq!(inv.targets, vec![0x8000_0080]);
+
+        let mutated = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0030)
+            .expect("loop-mutated jalr site");
+        assert_eq!(mutated.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn spilled_compare_predicate_cannot_refine_reassigned_index() {
+        let base = 0x8000_0000u32;
+        let table_off = 0x80u16;
+        let words = [
+            enc_i(0x09, 0, 9, 2),                 // 0x00: addiu $t1, $zero, 2
+            enc_r(4, 9, 8, 0, 0x2b),              // 0x04: sltu  $t0, $a0, $t1
+            enc_i(0x2b, 29, 8, 0),                // 0x08: sw    $t0, 0($sp)
+            enc_r(5, 0, 4, 0, 0x25),              // 0x0c: or    $a0, $a1, $zero (overwrite $a0)
+            enc_i(0x23, 29, 8, 0),                // 0x10: lw    $t0, 0($sp) (reload spilled pred)
+            enc_i(0x05, 8, 0, 3),                 // 0x14: bne   $t0, $zero, 0x24
+            NOP,                                  // 0x18: nop
+            0x03e0_0008,                          // 0x1c: jr    $ra
+            NOP,                                  // 0x20: nop
+            // dispatch @ 0x24:
+            enc_r(0, 4, 10, 2, 0x00),             // 0x24: sll   $t2, $a0, 2
+            enc_u(0x0f, 0, 11, 0x8000),           // 0x28: lui   $t3, 0x8000
+            enc_i(0x09, 11, 11, table_off as i16),// 0x2c: addiu $t3, $t3, 0x80
+            enc_r(11, 10, 11, 0, 0x21),           // 0x30: addu  $t3, $t3, $t2
+            enc_i(0x23, 11, 25, 0),               // 0x34: lw    $t9, 0($t3)
+            enc_r(25, 0, 0, 0, 0x08),             // 0x38: jr    $t9
+            NOP,                                  // 0x3c: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0xb0, 0);
+        bytes[0x80..0x84].copy_from_slice(&0x8000_0090u32.to_be_bytes());
+        bytes[0x84..0x88].copy_from_slice(&0x8000_0098u32.to_be_bytes());
+        bytes[0x90..0x94].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0x98..0x9c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure = build_cfg_value_set_closed("spilled_pred", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0038)
+            .expect("dispatch jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn upper32_nonzero_constant_cannot_establish_sltu_bound_or_nonneg() {
+        let base = 0x8000_0000u32;
+        let table_off = 0x80i16;
+        // `lui $t1, 0x8000` -> 0xffff_ffff_8000_0000;
+        // `daddu $t1, $t1, $t1` -> 0xffff_ffff_0000_0000;
+        // `ori $t1, $t1, 3` -> 0xffff_ffff_0000_0003 (low 32 bits == 3, upper 32 != 0).
+        // `sltu $t0, $a0, $t1` admits index >= 3 at runtime, so the switch must stay Open.
+        let words = [
+            enc_u(0x0f, 0, 9, 0x8000),        // 0x00: lui   $t1, 0x8000
+            enc_r(9, 9, 9, 0, 0x2d),          // 0x04: daddu $t1, $t1, $t1
+            enc_u(0x0d, 9, 9, 3),             // 0x08: ori   $t1, $t1, 3
+            enc_r(4, 9, 8, 0, 0x2b),          // 0x0c: sltu  $t0, $a0, $t1
+            enc_i(0x04, 8, 0, 7),             // 0x10: beq   $t0, $zero, 0x30
+            NOP,                              // 0x14: nop
+            enc_r(0, 4, 10, 2, 0x00),         // 0x18: sll   $t2, $a0, 2
+            enc_u(0x0f, 0, 11, 0x8000),       // 0x1c: lui   $t3, 0x8000
+            enc_i(0x09, 11, 11, table_off),   // 0x20: addiu $t3, $t3, 0x80
+            enc_r(11, 10, 11, 0, 0x21),       // 0x24: addu  $t3, $t3, $t2
+            enc_i(0x23, 11, 25, 0),           // 0x28: lw    $t9, 0($t3)
+            enc_r(25, 0, 0, 0, 0x08),         // 0x2c: jr    $t9
+            NOP,                              // 0x30 (actually 0x30 is delay slot -> adjust exit to 0x34)
+            0x03e0_0008,                      // 0x34: jr    $ra
+            NOP,                              // 0x38: nop
+        ];
+        let mut bytes = asm(&words);
+        // Fix beq target at 0x10 to 0x34: (0x34 - 0x14)/4 = 8.
+        bytes[0x10..0x14].copy_from_slice(&enc_i(0x04, 8, 0, 8).to_be_bytes());
+        bytes.resize(0xc0, 0);
+        bytes[0x80..0x84].copy_from_slice(&0x8000_00a0u32.to_be_bytes());
+        bytes[0x84..0x88].copy_from_slice(&0x8000_00a8u32.to_be_bytes());
+        bytes[0x88..0x8c].copy_from_slice(&0x8000_00b0u32.to_be_bytes());
+        bytes[0xa0..0xa4].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0xa8..0xac].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0xb0..0xb4].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure = build_cfg_value_set_closed("upper32_sltu", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_002c)
+            .expect("upper32 sltu jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+
+        // Signed negative control: `srl $a0, $a0, 1` clears bit 31 (`known_zero`
+        // bit 31 == 1) while `or $a0, $a0, $t1` (`$t1 = 0xffff_ffff_0000_0000`)
+        // leaves bit 63 == 1 (`nonneg_64 == false`) with `AbstractValue::Unknown`.
+        // Checking bit 31 instead of `nonneg_64` would falsely refine `$a0` to
+        // `[0, 2)` and certify the 2-slot jump table; checking `nonneg_64` must
+        // keep the site Open.
+        let signed_words = [
+            enc_u(0x0f, 0, 9, 0x8000),        // 0x00: lui   $t1, 0x8000
+            enc_r(9, 9, 9, 0, 0x2d),          // 0x04: daddu $t1, $t1, $t1
+            enc_r(0, 4, 4, 1, 0x02),          // 0x08: srl   $a0, $a0, 1 (bit 31 = 0, Unknown)
+            enc_r(4, 9, 4, 0, 0x25),          // 0x0c: or    $a0, $a0, $t1 (bit 63 = 1, bit 31 = 0!)
+            enc_i(0x0a, 4, 8, 2),             // 0x10: slti  $t0, $a0, 2
+            enc_i(0x04, 8, 0, 8),             // 0x14: beq   $t0, $zero, 0x38
+            NOP,                              // 0x18: nop
+            enc_r(0, 4, 10, 2, 0x00),         // 0x1c: sll   $t2, $a0, 2
+            enc_u(0x0f, 0, 11, 0x8000),       // 0x20: lui   $t3, 0x8000
+            enc_i(0x09, 11, 11, table_off),   // 0x24: addiu $t3, $t3, 0x80
+            enc_r(11, 10, 11, 0, 0x21),       // 0x28: addu  $t3, $t3, $t2
+            enc_i(0x23, 11, 25, 0),           // 0x2c: lw    $t9, 0($t3)
+            enc_r(25, 0, 0, 0, 0x08),         // 0x30: jr    $t9
+            NOP,                              // 0x34: nop
+            0x03e0_0008,                      // 0x38: jr    $ra
+            NOP,                              // 0x3c: nop
+        ];
+        let mut signed_bytes = asm(&signed_words);
+        signed_bytes.resize(0xc0, 0);
+        signed_bytes[0x80..0x84].copy_from_slice(&0x8000_00a0u32.to_be_bytes());
+        signed_bytes[0x84..0x88].copy_from_slice(&0x8000_00a8u32.to_be_bytes());
+        signed_bytes[0xa0..0xa4].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        signed_bytes[0xa8..0xac].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let signed_closure =
+            build_cfg_value_set_closed("upper32_signed", &signed_bytes, base, &[base]);
+        let signed_site = signed_closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0030)
+            .expect("upper32 signed jr site");
+        assert_eq!(signed_site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn coincident_likely_branch_preserves_both_executed_and_annulled_delay_slot() {
+        let base = 0x8000_0000u32;
+        // `beql $a0, $zero, +1` has target == fallthrough == 0x8000_0010.
+        // Taken executes `addiu $t9, $t9, 8` (-> 0x8000_0028); fallthrough
+        // annuls it (-> 0x8000_0020). Both targets must be retained.
+        let words = [
+            enc_u(0x0f, 0, 25, 0x8000),      // 0x00: lui   $t9, 0x8000
+            enc_i(0x09, 25, 25, 0x0020),     // 0x04: addiu $t9, $t9, 0x20
+            enc_i(0x14, 4, 0, 1),            // 0x08: beql  $a0, $zero, 0x10
+            enc_i(0x09, 25, 25, 8),          // 0x0c: addiu $t9, $t9, 8 (delay slot)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x10: jr    $t9
+            NOP,                             // 0x14: nop
+            NOP,                             // 0x18: nop
+            NOP,                             // 0x1c: nop
+            0x03e0_0008,                     // 0x20: jr    $ra
+            NOP,                             // 0x24: nop
+            0x03e0_0008,                     // 0x28: jr    $ra
+            NOP,                             // 0x2c: nop
+        ];
+        let bytes = asm(&words);
+        let closure = build_cfg_value_set_closed("coincident_beql", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0010)
+            .expect("coincident beql jr site");
+        assert_eq!(site.state, IndirectProofState::Exhaustive);
+        assert_eq!(site.kind, Some(IndirectResolutionKind::Constant));
+        assert_eq!(site.targets, vec![0x8000_0020, 0x8000_0028]);
+    }
+
+    #[test]
+    fn revisit_widening_demotes_premature_pre_widening_exhaustive_proof() {
+        let base = 0x8000_0000u32;
+        // Loop header at 0x0c sees `$s1` in 0..=7 for the first 8 visits, so
+        // `($s1 & 8) == 0` and `jalr $t9` sees only `0x8000_0040`. On visit 9
+        // (`$s1` widens to Unknown), `($s1 & 8)` becomes `{0, 8}` and the
+        // widened observation must demote `jalr $t9` from stale `{0x40}` to Open.
+        let words = [
+            enc_u(0x0f, 0, 16, 0x8000),      // 0x00: lui   $s0, 0x8000
+            enc_i(0x09, 16, 16, 0x0040),     // 0x04: addiu $s0, $s0, 0x40
+            enc_i(0x09, 0, 17, 0),           // 0x08: addiu $s1, $zero, 0
+            // loop header @ 0x0c:
+            enc_u(0x0c, 17, 9, 8),           // 0x0c: andi  $t1, $s1, 8
+            enc_r(16, 9, 25, 0, 0x21),       // 0x10: addu  $t9, $s0, $t1
+            enc_r(25, 0, 31, 0, 0x09),       // 0x14: jalr  $t9
+            NOP,                             // 0x18: nop
+            // continuation @ 0x1c:
+            enc_i(0x09, 17, 17, 1),          // 0x1c: addiu $s1, $s1, 1
+            enc_i(0x05, 18, 0, -6),          // 0x20: bne   $s2, $zero, 0x0c
+            NOP,                             // 0x24: nop
+            0x03e0_0008,                     // 0x28: jr    $ra
+            NOP,                             // 0x2c: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0x60, 0);
+        bytes[0x40..0x44].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0x48..0x4c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure = build_cfg_value_set_closed("widen_demote", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0014)
+            .expect("loop jalr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn mutable_static_sum_plus_bounded_andi_does_not_certify_jump_table() {
+        let base = 0x8000_0000u32;
+        // Two unrelated mutable static words (initially A and 0) summed with a
+        // bounded `andi $a0, 4` produce 2 memory sources + a bounded flag, but
+        // never performed an indexed jump-table load. Must remain Open.
+        let words = [
+            enc_u(0x0f, 0, 12, 0x8000),      // 0x00: lui   $t4, 0x8000
+            enc_i(0x23, 12, 8, 0x40),        // 0x04: lw    $t0, 0x40($t4)
+            enc_i(0x23, 12, 9, 0x44),        // 0x08: lw    $t1, 0x44($t4)
+            enc_r(8, 9, 10, 0, 0x21),        // 0x0c: addu  $t2, $t0, $t1
+            enc_u(0x0c, 4, 11, 4),           // 0x10: andi  $t3, $a0, 4
+            enc_r(10, 11, 25, 0, 0x21),      // 0x14: addu  $t9, $t2, $t3
+            enc_r(25, 0, 0, 0, 0x08),        // 0x18: jr    $t9
+            NOP,                             // 0x1c: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0x80, 0);
+        bytes[0x40..0x44].copy_from_slice(&0x8000_0060u32.to_be_bytes());
+        bytes[0x44..0x48].copy_from_slice(&0x0000_0000u32.to_be_bytes());
+        bytes[0x60..0x64].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0x64..0x68].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure = build_cfg_value_set_closed("mutable_arith_andi", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0018)
+            .expect("mutable arith jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn plain_delay_entry_alias_blocks_guard_dominance_in_forward_and_backslice() {
+        let base = 0x8000_0000u32;
+        // Root 1 enters the switch guard at 0x00; Root 2 enters the `beq`
+        // delay slot at 0x08 (forming a PlainDelayEntryAlias with continuation
+        // 0x0c), reaching dispatch at 0x0c without testing `sltiu`. Neither
+        // forward analysis nor backslice may treat the guard as dominating.
+        let words = [
+            enc_i(0x0b, 4, 8, 2),            // 0x00: sltiu $t0, $a0, 2
+            enc_i(0x04, 8, 0, 8),            // 0x04: beq   $t0, $zero, 0x28
+            NOP,                             // 0x08: nop (Root 2 enters here!)
+            // continuation / dispatch @ 0x0c:
+            enc_r(0, 4, 10, 2, 0x00),        // 0x0c: sll   $t2, $a0, 2
+            enc_u(0x0f, 0, 11, 0x8000),      // 0x10: lui   $t3, 0x8000
+            enc_i(0x09, 11, 11, 0x60),       // 0x14: addiu $t3, $t3, 0x60
+            enc_r(11, 10, 11, 0, 0x21),      // 0x18: addu  $t3, $t3, $t2
+            enc_i(0x23, 11, 25, 0),          // 0x1c: lw    $t9, 0($t3)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x20: jr    $t9
+            NOP,                             // 0x24: nop
+            0x03e0_0008,                     // 0x28: jr    $ra
+            NOP,                             // 0x2c: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0x90, 0);
+        bytes[0x60..0x64].copy_from_slice(&0x8000_0070u32.to_be_bytes());
+        bytes[0x64..0x68].copy_from_slice(&0x8000_0078u32.to_be_bytes());
+        bytes[0x70..0x74].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0x78..0x7c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure =
+            build_cfg_value_set_closed("delay_alias_guard", &bytes, base, &[base, base + 8]);
+        assert_eq!(closure.cfg.plain_delay_entry_aliases.len(), 1);
+        assert_eq!(closure.cfg.plain_delay_entry_aliases[0].continuation_va, base + 0x0c);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0020)
+            .expect("delay-aliased jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn backslice_refuses_static_table_bytes_after_reachable_table_overwrite() {
+        let base = 0x8000_0000u32;
+        // Store unknown `$a1` into `table[0]` (0x8000_0080) before a diamond
+        // that rejoins at the switch guard (0x1c). Forward analysis sees the
+        // overwrite and leaves `jr $t9` Open; backslice stops at the merge
+        // (0x1c) and must NOT reread the stale static ROM bytes at 0x8000_0080.
+        let words = [
+            enc_u(0x0f, 0, 12, 0x8000),      // 0x00: lui   $t4, 0x8000
+            enc_i(0x09, 12, 12, 0x80),       // 0x04: addiu $t4, $t4, 0x80
+            enc_i(0x2b, 12, 5, 0),           // 0x08: sw    $a1, 0($t4) (overwrite table[0])
+            enc_i(0x04, 6, 0, 3),            // 0x0c: beq   $a2, $zero, 0x1c
+            NOP,                             // 0x10: nop
+            enc_i(0x04, 0, 0, 1),            // 0x14: b     0x1c
+            NOP,                             // 0x18: nop
+            // merge + switch guard @ 0x1c (2 predecessors: 0x0c and 0x14):
+            enc_i(0x0b, 4, 8, 2),            // 0x1c: sltiu $t0, $a0, 2
+            enc_i(0x04, 8, 0, 8),            // 0x20: beq   $t0, $zero, 0x44
+            NOP,                             // 0x24: nop
+            // dispatch @ 0x28:
+            enc_r(0, 4, 10, 2, 0x00),        // 0x28: sll   $t2, $a0, 2
+            enc_u(0x0f, 0, 11, 0x8000),      // 0x2c: lui   $t3, 0x8000
+            enc_i(0x09, 11, 11, 0x80),       // 0x30: addiu $t3, $t3, 0x80
+            enc_r(11, 10, 11, 0, 0x21),      // 0x34: addu  $t3, $t3, $t2
+            enc_i(0x23, 11, 25, 0),          // 0x38: lw    $t9, 0($t3)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x3c: jr    $t9
+            NOP,                             // 0x40: nop
+            0x03e0_0008,                     // 0x44: jr    $ra
+            NOP,                             // 0x48: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0xb0, 0);
+        bytes[0x80..0x84].copy_from_slice(&0x8000_0090u32.to_be_bytes());
+        bytes[0x84..0x88].copy_from_slice(&0x8000_0098u32.to_be_bytes());
+        bytes[0x90..0x94].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0x98..0x9c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure = build_cfg_value_set_closed("table_overwrite_backslice", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_003c)
+            .expect("overwritten-table jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn ldl_and_ldr_clobber_stale_constant_register_proofs() {
+        let base = 0x8000_0000u32;
+        for opcode in [0x1au32, 0x1bu32] {
+            let words = [
+                enc_i(0x09, 0, 9, 2),            // 0x00: addiu $t1, $zero, 2
+                enc_i(opcode, 5, 9, 0),          // 0x04: ldl/ldr $t1, 0($a1) (clobbers $t1!)
+                enc_r(4, 9, 8, 0, 0x2b),         // 0x08: sltu  $t0, $a0, $t1
+                enc_i(0x04, 8, 0, 8),            // 0x0c: beq   $t0, $zero, 0x30
+                NOP,                             // 0x10: nop
+                enc_r(0, 4, 10, 2, 0x00),        // 0x14: sll   $t2, $a0, 2
+                enc_u(0x0f, 0, 11, 0x8000),      // 0x18: lui   $t3, 0x8000
+                enc_i(0x09, 11, 11, 0x80),       // 0x1c: addiu $t3, $t3, 0x80
+                enc_r(11, 10, 11, 0, 0x21),      // 0x20: addu  $t3, $t3, $t2
+                enc_i(0x23, 11, 25, 0),          // 0x24: lw    $t9, 0($t3)
+                enc_r(25, 0, 0, 0, 0x08),        // 0x28: jr    $t9
+                NOP,                             // 0x2c: nop
+                0x03e0_0008,                     // 0x30: jr    $ra
+                NOP,                             // 0x34: nop
+            ];
+            let mut bytes = asm(&words);
+            bytes.resize(0xb0, 0);
+            bytes[0x80..0x84].copy_from_slice(&0x8000_0090u32.to_be_bytes());
+            bytes[0x84..0x88].copy_from_slice(&0x8000_0098u32.to_be_bytes());
+            bytes[0x90..0x94].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+            bytes[0x98..0x9c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+            let closure = build_cfg_value_set_closed("ldl_ldr_clobber", &bytes, base, &[base]);
+            let site = closure
+                .indirect
+                .iter()
+                .find(|r| r.site_pc == 0x8000_0028)
+                .expect("ldl/ldr jr site");
+            assert_eq!(site.state, IndirectProofState::Open);
+        }
+    }
+
+    #[test]
+    fn forward_analysis_blocks_static_table_resurrection_after_sb_or_one_arm_store() {
+        let base = 0x8000_0000u32;
+        // Case 1: `sb $a1, 3($t4)` mutates byte 3 of `table[0]` in one arm of a
+        // diamond before the switch guard; neither forward nor backslice may
+        // reread the initial ROM word at `table[0]`.
+        let sb_words = [
+            enc_u(0x0f, 0, 12, 0x8000),      // 0x00: lui   $t4, 0x8000
+            enc_i(0x09, 12, 12, 0x80),       // 0x04: addiu $t4, $t4, 0x80
+            enc_i(0x04, 6, 0, 3),            // 0x08: beq   $a2, $zero, 0x18 (skip arm)
+            NOP,                             // 0x0c: nop
+            enc_i(0x28, 12, 5, 3),           // 0x10: sb    $a1, 3($t4) (one-arm partial overwrite!)
+            NOP,                             // 0x14: nop
+            // merge + switch guard @ 0x18:
+            enc_i(0x0b, 4, 8, 2),            // 0x18: sltiu $t0, $a0, 2
+            enc_i(0x04, 8, 0, 8),            // 0x1c: beq   $t0, $zero, 0x40
+            NOP,                             // 0x20: nop
+            enc_r(0, 4, 10, 2, 0x00),        // 0x24: sll   $t2, $a0, 2
+            enc_u(0x0f, 0, 11, 0x8000),      // 0x28: lui   $t3, 0x8000
+            enc_i(0x09, 11, 11, 0x80),       // 0x2c: addiu $t3, $t3, 0x80
+            enc_r(11, 10, 11, 0, 0x21),      // 0x30: addu  $t3, $t3, $t2
+            enc_i(0x23, 11, 25, 0),          // 0x34: lw    $t9, 0($t3)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x38: jr    $t9
+            NOP,                             // 0x3c: nop
+            0x03e0_0008,                     // 0x40: jr    $ra
+            NOP,                             // 0x44: nop
+        ];
+        let mut bytes = asm(&sb_words);
+        bytes.resize(0xb0, 0);
+        bytes[0x80..0x84].copy_from_slice(&0x8000_0090u32.to_be_bytes());
+        bytes[0x84..0x88].copy_from_slice(&0x8000_0098u32.to_be_bytes());
+        bytes[0x90..0x94].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0x98..0x9c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure = build_cfg_value_set_closed("sb_one_arm_overwrite", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0038)
+            .expect("sb one-arm jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn sdr_invalidates_containing_8_byte_doubleword_on_stack() {
+        let base = 0x8000_0000u32;
+        // `sdr $a1, 7($sp)` operates on the 8-byte doubleword at `[0($sp), 8($sp))`
+        // (words 0 and 4), so a callback stored at `0($sp)` must be invalidated.
+        let words = [
+            enc_u(0x0f, 0, 16, 0x8000),      // 0x00: lui   $s0, 0x8000
+            enc_i(0x09, 16, 16, 0x40),       // 0x04: addiu $s0, $s0, 0x40
+            enc_i(0x2b, 29, 16, 0),          // 0x08: sw    $s0, 0($sp)
+            enc_i(0x2d, 29, 5, 7),           // 0x0c: sdr   $a1, 7($sp) (overwrites 0($sp) & 4($sp)!)
+            enc_i(0x23, 29, 25, 0),          // 0x10: lw    $t9, 0($sp)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x14: jr    $t9
+            NOP,                             // 0x18: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0x60, 0);
+        bytes[0x40..0x44].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure = build_cfg_value_set_closed("sdr_doubleword", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0014)
+            .expect("sdr stack callback jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn call_discovered_delay_entry_alias_invalidates_guard_dominance() {
+        let base = 0x8000_0000u32;
+        // Seed roots are `[0x00 (switch), 0x30 (caller)]` only; `caller` does
+        // `jal 0x08` directly into the `beq` delay slot, so CFG discovery adds
+        // `0x08` to `cfg.proven_roots` and records a PlainDelayEntryAlias with
+        // continuation `0x0c`. Forward analysis MUST seed `cfg.proven_roots` so
+        // the unguarded call-discovered alias leaves `jr $t9` Open.
+        let jal_delay = (0x03u32 << 26) | (((base + 0x08) >> 2) & 0x03ff_ffff);
+        let words = [
+            enc_i(0x0b, 4, 8, 2),            // 0x00: sltiu $t0, $a0, 2
+            enc_i(0x04, 8, 0, 8),            // 0x04: beq   $t0, $zero, 0x28
+            NOP,                             // 0x08: nop (target of `jal` from 0x30!)
+            enc_r(0, 4, 10, 2, 0x00),        // 0x0c: sll   $t2, $a0, 2
+            enc_u(0x0f, 0, 11, 0x8000),      // 0x10: lui   $t3, 0x8000
+            enc_i(0x09, 11, 11, 0x60),       // 0x14: addiu $t3, $t3, 0x60
+            enc_r(11, 10, 11, 0, 0x21),      // 0x18: addu  $t3, $t3, $t2
+            enc_i(0x23, 11, 25, 0),          // 0x1c: lw    $t9, 0($t3)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x20: jr    $t9
+            NOP,                             // 0x24: nop
+            0x03e0_0008,                     // 0x28: jr    $ra
+            NOP,                             // 0x2c: nop
+            // caller @ 0x30:
+            jal_delay,                       // 0x30: jal   0x8000_0008
+            NOP,                             // 0x34: nop
+            0x03e0_0008,                     // 0x38: jr    $ra
+            NOP,                             // 0x3c: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0x90, 0);
+        bytes[0x60..0x64].copy_from_slice(&0x8000_0070u32.to_be_bytes());
+        bytes[0x64..0x68].copy_from_slice(&0x8000_0078u32.to_be_bytes());
+        bytes[0x70..0x74].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0x78..0x7c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure =
+            build_cfg_value_set_closed("jal_delay_alias", &bytes, base, &[base, base + 0x30]);
+        assert_eq!(closure.cfg.plain_delay_entry_aliases.len(), 1);
+        assert!(closure.cfg.proven_roots.contains(&(base + 0x08)));
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0020)
+            .expect("jal-aliased jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn mixed_tracked_mutable_global_and_static_slot_cannot_certify_jump_table() {
+        let base = 0x8000_0000u32;
+        // Load an unrelated mutable static global (initially holding 0x8000_0090),
+        // store it into `table[0]` (0x8000_0080), leave `table[1]` (0x8000_0084)
+        // static, then dispatch through bounded 2-slot index. Slot 0 carries an
+        // unproven mutable global, so the mixed load must stay Open.
+        let words = [
+            enc_u(0x0f, 0, 12, 0x8000),      // 0x00: lui   $t4, 0x8000
+            enc_i(0x23, 12, 13, 0x70),       // 0x04: lw    $t5, 0x70($t4) (mutable global)
+            enc_i(0x2b, 12, 13, 0x80),       // 0x08: sw    $t5, 0x80($t4) (store into table[0])
+            enc_i(0x0b, 4, 8, 2),            // 0x0c: sltiu $t0, $a0, 2
+            enc_i(0x04, 8, 0, 8),            // 0x10: beq   $t0, $zero, 0x34
+            NOP,                             // 0x14: nop
+            enc_r(0, 4, 10, 2, 0x00),        // 0x18: sll   $t2, $a0, 2
+            enc_u(0x0f, 0, 11, 0x8000),      // 0x1c: lui   $t3, 0x8000
+            enc_i(0x09, 11, 11, 0x80),       // 0x20: addiu $t3, $t3, 0x80
+            enc_r(11, 10, 11, 0, 0x21),      // 0x24: addu  $t3, $t3, $t2
+            enc_i(0x23, 11, 25, 0),          // 0x28: lw    $t9, 0($t3)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x2c: jr    $t9
+            NOP,                             // 0x30: nop
+            0x03e0_0008,                     // 0x34: jr    $ra
+            NOP,                             // 0x38: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0xb0, 0);
+        bytes[0x70..0x74].copy_from_slice(&0x8000_0090u32.to_be_bytes());
+        bytes[0x80..0x84].copy_from_slice(&0x8000_0090u32.to_be_bytes());
+        bytes[0x84..0x88].copy_from_slice(&0x8000_0098u32.to_be_bytes());
+        bytes[0x90..0x94].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0x98..0x9c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure = build_cfg_value_set_closed("mixed_table_launder", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_002c)
+            .expect("mixed tracked/static jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn delay_slot_sb_in_self_looping_dispatch_invalidates_same_block_static_reader() {
+        let base = 0x8000_0000u32;
+        // An `andi`-indexed two-slot dispatch whose `jr $t9` delay slot runs
+        // `sb $a1, 0x83($t1)`, mutating `table[0]` (`0x8000_0080`), while
+        // `table[0]` initially loops back to `base` (`0x8000_0000`). The
+        // same-block reader must be re-enqueued so the stale exhaustive proof
+        // is demoted to Open.
+        let words = [
+            enc_u(0x0c, 4, 8, 4),            // 0x00: andi  $t0, $a0, 4
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x04: lui   $t1, 0x8000
+            enc_r(9, 8, 10, 0, 0x21),        // 0x08: addu  $t2, $t1, $t0
+            enc_i(0x23, 10, 25, 0x80),       // 0x0c: lw    $t9, 0x80($t2)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x10: jr    $t9
+            enc_i(0x28, 9, 5, 0x83),         // 0x14: sb    $a1, 0x83($t1) (mutates table[0]!)
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0xb0, 0);
+        bytes[0x80..0x84].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+        bytes[0x84..0x88].copy_from_slice(&0x8000_0098u32.to_be_bytes());
+        bytes[0x98..0x9c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure =
+            build_cfg_value_set_closed("self_loop_delay_sb", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0010)
+            .expect("self-looping jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }
+
+    #[test]
+    fn store_through_mutable_static_pointer_cannot_certify_mixed_jump_table() {
+        let base = 0x8000_0000u32;
+        // Load a mutable global pointer at `0x8000_0070` (initially pointing to
+        // `table[0] = 0x8000_0080`), store constant target `C = 0x8000_00a0`
+        // through it, then dispatch through `andi $a0, 4` over `[table[0], table[1]]`
+        // (initially `[A, B]`). Because the pointer is mutable, runtime may write
+        // `C` to `table[1]` instead of `table[0]`, yielding `[A, C]` rather than
+        // `[C, B]`. The site must remain Open.
+        let words = [
+            enc_u(0x0f, 0, 9, 0x8000),       // 0x00: lui   $t1, 0x8000
+            enc_i(0x23, 9, 10, 0x70),        // 0x04: lw    $t2, 0x70($t1) (mutable ptr -> table[0])
+            enc_i(0x09, 9, 11, 0xa0),        // 0x08: addiu $t3, $t1, 0xa0 (constant C)
+            enc_i(0x2b, 10, 11, 0),          // 0x0c: sw    $t3, 0($t2) (store via mutable ptr!)
+            enc_u(0x0c, 4, 8, 4),            // 0x10: andi  $t0, $a0, 4
+            enc_r(9, 8, 12, 0, 0x21),        // 0x14: addu  $t4, $t1, $t0
+            enc_i(0x23, 12, 25, 0x80),       // 0x18: lw    $t9, 0x80($t4)
+            enc_r(25, 0, 0, 0, 0x08),        // 0x1c: jr    $t9
+            NOP,                             // 0x20: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0xb0, 0);
+        bytes[0x70..0x74].copy_from_slice(&0x8000_0080u32.to_be_bytes());
+        bytes[0x80..0x84].copy_from_slice(&0x8000_0090u32.to_be_bytes());
+        bytes[0x84..0x88].copy_from_slice(&0x8000_0098u32.to_be_bytes());
+        bytes[0x90..0x94].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0x98..0x9c].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+        bytes[0xa0..0xa4].copy_from_slice(&0x03e0_0008u32.to_be_bytes());
+
+        let closure =
+            build_cfg_value_set_closed("mutable_ptr_store_jt", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_001c)
+            .expect("mutable-pointer store jr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+    }

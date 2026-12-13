@@ -873,15 +873,29 @@ an `open` result.
 > now one case in a finite abstract interpreter: up to 256 concrete values,
 > register copies/arithmetic/shifts, exact stack/global word stores and loads,
 > and joins across CFG blocks. A block that keeps growing after eight visits
-> widens registers and tracked memory to unknown, which can only turn a site
-> `open`; it cannot invent a target. These limits are mechanism, not tuning
-> against an answer key.
+> selectively widens changed registers and clears tracked memory while keeping
+> loop-invariant registers intact (falling back to full widening after eight
+> selective steps), which can only turn a site `open`; it cannot invent a
+> target. These limits are mechanism, not tuning against an answer key.
 >
-> Switch recovery recognizes a `sltiu` upper bound selected by a dominating
-> `beq`/`bne` edge, including the common compiler schedule where the scaled
-> index (`sll index,2`) occupies the branch delay slot. HI/LO and GP-relative
-> bases then produce a finite set of mapped word addresses; every entry must
-> close to an aligned in-bank code target before the set becomes
+> Switch recovery recognizes unsigned compare bounds (`sltiu`, `sltu` in either
+> operand polarity with 64-bit upper-32-zero provenance), signed compare bounds
+> (`slti`, `slt`) strictly gated on proven 64-bit non-negativity (`lbu`/`lhu`/
+> `lwu`, zero-extending masks, non-negative 32-bit sign-extending ops, or
+> dominating `bltz`/`bgez`/`blez`/`bgtz` edges), and small-mask `andi` indices
+> (`1..=6` free bits, widening `from_static_memory` inputs, with or without a
+> guarding branch) selected by dominating `beq`/`bne`/`beql`/`bnel` edges—
+> stripping relational bounds on memory spills, preserving both taken and
+> annulled outcomes even when a likely branch's target coincides with its
+> fallthrough, and requiring jump-table loads to flow directly from a non-static
+> bounded index address rather than unrelated arithmetic. Open sites are also
+> backward-sliced through up to six blocks (at most five uniquely dominating
+> predecessor blocks, including unambiguous non-linking conditional branches,
+> halted at `proven_roots` and `plain_delay_entry_aliases` continuations) while
+> refusing static-byte fallbacks for any concrete word address written by a
+> reachable store in the forward pass. HI/LO and
+> GP-relative bases then produce a finite set of mapped word addresses; every
+> entry must close to an aligned in-bank code target before the set becomes
 > `exhaustive`. Partially usable finite sets are `bounded` and do not feed the
 > CFG. A recovered `jr` table contributes ordinary intra-owner successors;
 > its cases never enter `proven_roots` or the function-candidate stream. Only
