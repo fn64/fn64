@@ -947,15 +947,15 @@ fn advance_cursor(base: WrapVal, step: ChunkStep) -> WrapVal {
 
 fn step_from_addend(val: WrapVal) -> Option<ChunkStep> {
     match val {
-        WrapVal::Chunk { reg, .. } | WrapVal::Rem { reg, .. } => {
-            Some(ChunkStep::Reg { reg, is_end: false })
+        // Only the clamped `Chunk` (never the un-clamped remaining length `Rem`)
+        // is a valid per-iteration chunk step addend.
+        WrapVal::Chunk { reg, .. } => Some(ChunkStep::Reg { reg, is_end: false }),
+        WrapVal::EndMinusStart { end, .. } | WrapVal::ChunkEndMinusStart { end, .. } => {
+            Some(ChunkStep::Reg {
+                reg: end,
+                is_end: true,
+            })
         }
-        WrapVal::EndMinusStart { end, .. }
-        | WrapVal::ChunkEndMinusStart { end, .. }
-        | WrapVal::RemEndMinusStart { end, .. } => Some(ChunkStep::Reg {
-            reg: end,
-            is_end: true,
-        }),
         WrapVal::Const(c) if is_chunk_cap(c) => Some(ChunkStep::Fixed(c)),
         _ => None,
     }
@@ -969,25 +969,28 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
     let imm = (word & 0xffff) as i16 as i32;
     let uimm = word & 0xffff;
 
-    // Any non-load/store instruction that reads a `WrapVal::Stack(_)` operand
-    // into a register other than `$sp` (e.g. `addiu`, `daddiu`, `daddu`, `or`)
-    // materializes a stack address and escapes the frame even if the computed
-    // value becomes `Unknown`.
-    if !matches!(op, 0x20..=0x3f) {
-        let writes_non_sp = match op {
-            0x00 => rd != 0 && rd != 29,
-            0x08..=0x0f | 0x18..=0x19 => rt != 0 && rt != 29,
-            _ => false,
-        };
-        let reads_stack = match op {
+    // Conservatively mark `stack_addr_escaped` whenever ANY non-memory,
+    // non-branch instruction reads a `WrapVal::Stack(_)` operand without
+    // exclusively updating `$sp` (reg 29). This catches direct escapes
+    // (`addiu`/`daddiu`/`daddu`/`or` into non-`$sp`) AND indirect transfers
+    // through HI/LO (`mthi`/`mtlo`) or coprocessor registers (`mtc*`/`dmtc*`/`ctc*`).
+    let is_mem_op = matches!(op, 0x20..=0x3f);
+    let is_branch_or_jump = matches!(op, 0x01..=0x07 | 0x14..=0x17);
+    if !is_mem_op && !is_branch_or_jump {
+        let escaped = match op {
             0x00 => {
-                matches!(state.regs[rs], WrapVal::Stack(_))
-                    || matches!(state.regs[rt], WrapVal::Stack(_))
+                let funct = word & 0x3f;
+                let updates_sp_only = rd == 29
+                    && matches!(funct, 0x20 | 0x21 | 0x22 | 0x23 | 0x2c | 0x2d | 0x2e | 0x2f);
+                !updates_sp_only
+                    && (matches!(state.regs[rs], WrapVal::Stack(_))
+                        || matches!(state.regs[rt], WrapVal::Stack(_)))
             }
-            0x08..=0x0f | 0x18..=0x19 => matches!(state.regs[rs], WrapVal::Stack(_)),
-            _ => false,
+            0x08 | 0x09 | 0x18 | 0x19 => rt != 29 && matches!(state.regs[rs], WrapVal::Stack(_)),
+            0x10..=0x13 => matches!(state.regs[rt], WrapVal::Stack(_)),
+            _ => matches!(state.regs[rs], WrapVal::Stack(_)),
         };
-        if writes_non_sp && reads_stack {
+        if escaped {
             state.stack_addr_escaped = true;
         }
     }
@@ -2023,6 +2026,7 @@ mod tests {
             DevStepsByFour,
             BothStepByFour,
             DevStepsTwicePerIteration,
+            DevStepsByRemainder,
         }
 
         let make_image = |variant: Variant| {
@@ -2062,6 +2066,7 @@ mod tests {
             words[w + 17] = NOP;
             words[w + 18] = match variant {
                 Variant::DevStepsByFour | Variant::BothStepByFour => i_type(0x09, 16, 16, 4),
+                Variant::DevStepsByRemainder => r_type(16, 18, 16, 0x21),
                 _ => r_type(16, 19, 16, 0x21),
             };
             words[w + 19] = match variant {
@@ -2128,6 +2133,15 @@ mod tests {
             .is_empty(),
             "chunked wrapper advancing dev twice per iteration must be rejected"
         );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::DevStepsByRemainder),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "chunked wrapper advancing dev by full remainder instead of chunk must be rejected"
+        );
     }
 
     #[test]
@@ -2193,6 +2207,36 @@ mod tests {
                 "escaped stack pointer (op {escape_opcode:#x}) across helper must invalidate stack args"
             );
         }
+
+        // Case 3: indirect stack escape through HI (`mthi $sp; mfhi $a0; addiu $a0, $a0, 0x28`)
+        let mut hi_words = vec![NOP; 0x80];
+        hi_words[0] = jal(wrapper_va);
+        hi_words[2] = JR_RA;
+        hi_words[w] = i_type(0x09, 29, 29, -0x28);
+        hi_words[w + 1] = i_type(0x2b, 29, 31, 0x24);
+        hi_words[w + 2] = i_type(0x2b, 29, 4, 0x28);
+        hi_words[w + 3] = i_type(0x2b, 29, 5, 0x2c);
+        hi_words[w + 4] = i_type(0x2b, 29, 6, 0x30);
+        hi_words[w + 5] = r_type(29, 0, 0, 0x11); // mthi $sp
+        hi_words[w + 6] = r_type(0, 0, 4, 0x10); // mfhi $a0
+        hi_words[w + 7] = i_type(0x09, 4, 4, 0x28); // addiu $a0, $a0, 0x28
+        hi_words[w + 8] = jal(helper_va);
+        hi_words[w + 9] = NOP;
+        hi_words[w + 10] = i_type(0x23, 29, 7, 0x28);
+        hi_words[w + 11] = i_type(0x23, 29, 8, 0x2c);
+        hi_words[w + 12] = i_type(0x23, 29, 9, 0x30);
+        hi_words[w + 13] = i_type(0x2b, 29, 8, 0x10);
+        hi_words[w + 14] = i_type(0x2b, 29, 9, 0x14);
+        hi_words[w + 15] = r_type(0, 0, 6, 0x21);
+        hi_words[w + 16] = jal(pi_va);
+        hi_words[w + 17] = NOP;
+        hi_words[w + 18] = i_type(0x23, 29, 31, 0x24);
+        hi_words[w + 19] = JR_RA;
+        hi_words[w + 20] = i_type(0x09, 29, 29, 0x28);
+        assert!(
+            infer_pi_start_dma_wrappers(&hi_words, base, VirtualAddress::new(pi_va)).is_empty(),
+            "indirect stack escape via mthi/mfhi across helper must invalidate stack args"
+        );
     }
 
     #[test]

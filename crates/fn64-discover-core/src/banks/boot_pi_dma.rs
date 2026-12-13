@@ -391,20 +391,13 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
     };
 
     let mut candidates = BTreeMap::<CandidateKey, CandidateLoad>::new();
-    // Retain physical spans of `ToRdram` loads that overlap `boot` so a load
-    // straddling the end of `boot` into an otherwise eligible candidate still
-    // triggers pairwise overlap withholding.
-    let mut boot_overlapping_phys_spans = Vec::<(u32, u32)>::new();
+    // Retain physical RDRAM destination spans of ALL known `ToRdram` loads
+    // whose source or alignment makes them ineligible (including boot-overlapping,
+    // header `<0x1000`, SRAM/FlashRAM, or unaligned loads) so any eligible bank
+    // whose physical destination they touch is still withheld.
+    let mut ineligible_rdram_write_spans = Vec::<(u32, u32)>::new();
     let mut record_candidate =
-        |dev_addr: u32, byte_len: u32, va_start: u32, source: CandidateSource| {
-            let Some((rom_start, rom_end)) =
-                normalize_cart_rom_device_address(dev_addr, byte_len, rom_len)
-            else {
-                return;
-            };
-            if !va_start.is_multiple_of(4) {
-                return;
-            }
+        |dev_addr: Option<u32>, byte_len: u32, va_start: u32, source: CandidateSource| {
             let Some(va_end) = va_start.checked_add(byte_len) else {
                 return;
             };
@@ -414,8 +407,22 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
             if phys.end > RDRAM_WINDOW_BYTES {
                 return;
             }
+            if !va_start.is_multiple_of(4) {
+                ineligible_rdram_write_spans.push((phys.start, phys.end));
+                return;
+            }
+            let Some(dev_addr) = dev_addr else {
+                ineligible_rdram_write_spans.push((phys.start, phys.end));
+                return;
+            };
+            let Some((rom_start, rom_end)) =
+                normalize_cart_rom_device_address(dev_addr, byte_len, rom_len)
+            else {
+                ineligible_rdram_write_spans.push((phys.start, phys.end));
+                return;
+            };
             if spans_overlap(phys.start, phys.end, boot_phys.start, boot_phys.end) {
-                boot_overlapping_phys_spans.push((phys.start, phys.end));
+                ineligible_rdram_write_spans.push((phys.start, phys.end));
                 return;
             }
             let key = CandidateKey {
@@ -457,16 +464,17 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
             if slice.call_pc.get() != call_pc {
                 continue;
             }
-            let (Some(candidate), Some(dram_ptr)) = (slice.candidate(), slice.dram_pointer.proven())
+            if slice.direction.proven() != Some(&PiDmaDirection::ToRdram) {
+                continue;
+            }
+            let (Some(dram_ptr), Some(byte_count)) =
+                (slice.dram_pointer.proven(), slice.byte_count.proven())
             else {
                 continue;
             };
-            if candidate.direction != PiDmaDirection::ToRdram {
-                continue;
-            }
             record_candidate(
-                candidate.device_address.get(),
-                candidate.byte_count.get(),
+                slice.device_address.proven().map(|d| d.get()),
+                byte_count.get(),
                 dram_ptr.get(),
                 CandidateSource::DirectPiStartDma {
                     call_pc,
@@ -513,23 +521,27 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
                 // rejects it as overflowing RDRAM. Read the raw proven operands
                 // directly and subtract `raw_dev` before validating RDRAM bounds
                 // inside `record_candidate`.
-                let (Some(dram_ptr), Some(dev_addr), Some(raw_size)) = (
-                    slice.dram_pointer.proven(),
-                    slice.device_address.proven(),
-                    slice.byte_count.proven(),
-                ) else {
+                let (Some(dram_ptr), Some(raw_size)) =
+                    (slice.dram_pointer.proven(), slice.byte_count.proven())
+                else {
                     continue;
                 };
-                let raw_dev = dev_addr.get();
-                let Some(byte_len) = (if wrapper.size_is_end {
-                    raw_size.get().checked_sub(raw_dev)
+                let (dev_addr, byte_len) = if wrapper.size_is_end {
+                    let Some(dev) = slice.device_address.proven() else {
+                        continue;
+                    };
+                    let Some(len) = raw_size.get().checked_sub(dev.get()) else {
+                        continue;
+                    };
+                    (Some(dev.get()), len)
                 } else {
-                    Some(raw_size.get())
-                }) else {
-                    continue;
+                    (
+                        slice.device_address.proven().map(|d| d.get()),
+                        raw_size.get(),
+                    )
                 };
                 record_candidate(
-                    raw_dev,
+                    dev_addr,
                     byte_len,
                     dram_ptr.get(),
                     CandidateSource::VerifiedWrapper {
@@ -551,8 +563,9 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
     }
 
     // Withhold any candidate whose physical RDRAM span overlaps another
-    // distinct constant `ToRdram` load — including a load that was rejected for
-    // overlapping `boot` but extends beyond `boot` into this candidate.
+    // distinct constant `ToRdram` load — including any ineligible `ToRdram`
+    // load (header/SRAM/unaligned/boot-overlapping) whose known destination
+    // overlaps this candidate.
     let mut non_overlapping = Vec::new();
     for (idx, candidate) in all_candidates.iter().enumerate() {
         let overlaps_other = all_candidates.iter().enumerate().any(|(other_idx, other)| {
@@ -563,7 +576,7 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
                     other.phys_start,
                     other.phys_end,
                 )
-        }) || boot_overlapping_phys_spans
+        }) || ineligible_rdram_write_spans
             .iter()
             .any(|&(b_start, b_end)| {
                 spans_overlap(candidate.phys_start, candidate.phys_end, b_start, b_end)
@@ -1252,61 +1265,61 @@ mod tests {
         let pi_va = BOOT_VA + (pi_off as u32) * 4;
         let pi_callee_va = pi_va + 0x100;
 
-        // Case 1: a load straddling boot's tail (`0x8000_3400..0x8020_0800`,
-        // length `0x1f_d400`) overlaps BOTH boot and eligible bank `0x8020_0000`.
-        // The straddling span must still trigger overlap withholding on `0x8020_0000`.
-        let mut boot = vec![NOP; BOOT_LEN / 4];
-        let mut entry = Vec::new();
-        entry.push(i_type(0x09, 29, 29, -0x30));
-        // Straddling load: rom [0x1000..0x1f_e400) -> VA [0x8000_3400..0x8020_0800)
-        emit_const32(&mut entry, 6, 0);
-        emit_const32(&mut entry, 7, 0x0000_1000);
-        emit_const32(&mut entry, 8, 0x8000_3400);
-        entry.push(i_type(0x2b, 29, 8, 0x10));
-        emit_const32(&mut entry, 9, 0x001f_d400);
-        entry.push(i_type(0x2b, 29, 9, 0x14));
-        entry.push(jal(pi_va));
-        entry.push(NOP);
-        // Eligible bank at 0x8020_0000..0x8020_1000 (overlapped by straddling load!)
-        emit_const32(&mut entry, 6, 0);
-        emit_const32(&mut entry, 7, 0x0010_0000);
-        emit_const32(&mut entry, 8, 0x8020_0000);
-        entry.push(i_type(0x2b, 29, 8, 0x10));
-        emit_const32(&mut entry, 9, 0x1000);
-        entry.push(i_type(0x2b, 29, 9, 0x14));
-        entry.push(jal(pi_va));
-        entry.push(NOP);
-        // Separate direct call at 0x8022_0000 whose `$a2 = 0` is clobbered by `sc $a2`
-        emit_const32(&mut entry, 6, 0);
-        entry.push(i_type(0x38, 29, 6, 0)); // sc $a2, 0($sp) -> clobbers $a2!
-        emit_const32(&mut entry, 7, 0x0010_2000);
-        emit_const32(&mut entry, 8, 0x8022_0000);
-        entry.push(i_type(0x2b, 29, 8, 0x10));
-        emit_const32(&mut entry, 9, 0x1000);
-        entry.push(i_type(0x2b, 29, 9, 0x14));
-        entry.push(jal(pi_va));
-        entry.push(NOP);
-        entry.push(jal(0x8020_0000));
-        entry.push(NOP);
-        entry.push(jal(0x8022_0000));
-        entry.push(NOP);
-        entry.push(JR_RA);
-        entry.push(i_type(0x09, 29, 29, 0x30));
+        // 1a. Header-source load (`0x1000_0000`, ineligible source!) writing into
+        // `0x8020_0000` must STILL withhold the eligible `0x8020_0000` candidate!
+        for straddle_dev in [0x0000_1000u32, 0x1000_0000u32] {
+            let mut boot = vec![NOP; BOOT_LEN / 4];
+            let mut entry = Vec::new();
+            entry.push(i_type(0x09, 29, 29, -0x30));
+            // Straddling / ineligible-source load overlapping `0x8020_0000`
+            emit_const32(&mut entry, 6, 0);
+            emit_const32(&mut entry, 7, straddle_dev);
+            emit_const32(&mut entry, 8, 0x8000_3400);
+            entry.push(i_type(0x2b, 29, 8, 0x10));
+            emit_const32(&mut entry, 9, 0x001f_d400);
+            entry.push(i_type(0x2b, 29, 9, 0x14));
+            entry.push(jal(pi_va));
+            entry.push(NOP);
+            // Eligible bank at 0x8020_0000..0x8020_1000 (overlapped!)
+            emit_const32(&mut entry, 6, 0);
+            emit_const32(&mut entry, 7, 0x0010_0000);
+            emit_const32(&mut entry, 8, 0x8020_0000);
+            entry.push(i_type(0x2b, 29, 8, 0x10));
+            emit_const32(&mut entry, 9, 0x1000);
+            entry.push(i_type(0x2b, 29, 9, 0x14));
+            entry.push(jal(pi_va));
+            entry.push(NOP);
+            // Separate direct call at 0x8022_0000 whose `$a2 = 0` is clobbered by `sc $a2`
+            emit_const32(&mut entry, 6, 0);
+            entry.push(i_type(0x38, 29, 6, 0));
+            emit_const32(&mut entry, 7, 0x0010_2000);
+            emit_const32(&mut entry, 8, 0x8022_0000);
+            entry.push(i_type(0x2b, 29, 8, 0x10));
+            emit_const32(&mut entry, 9, 0x1000);
+            entry.push(i_type(0x2b, 29, 9, 0x14));
+            entry.push(jal(pi_va));
+            entry.push(NOP);
+            entry.push(jal(0x8020_0000));
+            entry.push(NOP);
+            entry.push(jal(0x8022_0000));
+            entry.push(NOP);
+            entry.push(JR_RA);
+            entry.push(i_type(0x09, 29, 29, 0x30));
 
-        boot[..entry.len()].copy_from_slice(&entry);
-        let pi_body = pi_start_dma_body(pi_callee_va);
-        boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
-        boot[pi_off + 0x40] = JR_RA;
+            boot[..entry.len()].copy_from_slice(&entry);
+            let pi_body = pi_start_dma_body(pi_callee_va);
+            boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+            boot[pi_off + 0x40] = JR_RA;
 
-        let valid_fn = [JR_RA, NOP];
-        let (rom, mut db) =
-            build_rom_with_proven_boot(&boot, &[(0x10_0000, &valid_fn), (0x10_2000, &valid_fn)]);
+            let valid_fn = [JR_RA, NOP];
+            let (rom, mut db) =
+                build_rom_with_proven_boot(&boot, &[(0x10_0000, &valid_fn), (0x10_2000, &valid_fn)]);
 
-        let report = scan_boot_pi_dma_banks(&rom, &mut db);
-        // 0x8022_0000 rejected by sc $a2 clobber; 0x8020_0000 withheld by straddling load
-        assert_eq!(report.candidate_loads, 1);
-        assert_eq!(report.overlapping_candidates_withheld, 1);
-        assert_eq!(report.admitted_banks, 0);
+            let report = scan_boot_pi_dma_banks(&rom, &mut db);
+            assert_eq!(report.candidate_loads, 1);
+            assert_eq!(report.overlapping_candidates_withheld, 1);
+            assert_eq!(report.admitted_banks, 0);
+        }
     }
 
     #[test]
