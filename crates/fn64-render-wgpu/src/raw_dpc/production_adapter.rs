@@ -1065,18 +1065,30 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 let triangle_accesses = resource_plan
                     .bind_raw_triangle(command_index)
                     .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
-                // Read off the writer's own access list BEFORE this
-                // command's accesses are appended: `first_access_index` is
-                // where they are about to land.
                 let triangle_span = if triangle_accesses.is_empty() {
                     None
                 } else {
+                    let seed_access_index = resource_plan
+                        .bind_fill_seed(command_index)
+                        .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
+                    if let Some(seed_index) = seed_access_index {
+                        let access = resource_plan
+                            .accesses()
+                            .get(seed_index as usize)
+                            .copied()
+                            .ok_or(PushDecodedRawDpcError::FillAccessSpan(
+                                FillAccessSpanError::AccessSliceOutOfBounds { command_index },
+                            ))?;
+                        writer.push_command_access_at(access, location);
+                    }
+                    let first_access_index = writer.access_count();
+                    writer.push_texture_rectangle_accesses(triangle_accesses, location);
                     Some(fn64_render::TriangleAccessSpan {
-                        first_access_index: writer.access_count(),
+                        first_access_index,
                         access_count: triangle_accesses.len() as u32,
+                        seed_access_index,
                     })
                 };
-                writer.push_texture_rectangle_accesses(triangle_accesses, location);
                 writer.push_triangle(RdpTriangleCommand {
                     location,
                     raw_words: raw_words.into_boxed_slice(),
@@ -1156,15 +1168,36 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 // the second independent derivation `finish`'s
                 // access-for-access check exists to catch.
                 // A zero-count span lets execution retire a load-free empty draw.
-                let texrect_span =
-                    texrect_accesses.map(|accesses| fn64_render::TriangleAccessSpan {
+                let texrect_span = match texrect_accesses {
+                    Some(accesses) if !accesses.is_empty() => {
+                        let seed_access_index = resource_plan
+                            .bind_fill_seed(command_index)
+                            .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
+                        if let Some(seed_index) = seed_access_index {
+                            let access = resource_plan
+                                .accesses()
+                                .get(seed_index as usize)
+                                .copied()
+                                .ok_or(PushDecodedRawDpcError::FillAccessSpan(
+                                    FillAccessSpanError::AccessSliceOutOfBounds { command_index },
+                                ))?;
+                            writer.push_command_access_at(access, location);
+                        }
+                        let first_access_index = writer.access_count();
+                        writer.push_texture_rectangle_accesses(accesses, location);
+                        Some(fn64_render::TriangleAccessSpan {
+                            first_access_index,
+                            access_count: accesses.len() as u32,
+                            seed_access_index,
+                        })
+                    }
+                    Some(_) => Some(fn64_render::TriangleAccessSpan {
                         first_access_index: writer.access_count(),
-                        access_count: accesses.len() as u32,
-                    });
-                writer.push_texture_rectangle_accesses(
-                    texrect_accesses.unwrap_or_default(),
-                    location,
-                );
+                        access_count: 0,
+                        seed_access_index: None,
+                    }),
+                    None => None,
+                };
                 // Both halves carry the identical span: it describes the
                 // originating wire command, not either half's share. A
                 // consumer must attribute it once per command.
@@ -1219,13 +1252,6 @@ fn push_decoded_body<D: DecodedPlanningView>(
                 // Every admitted fill has a declared span. A missing or
                 // malformed span is therefore a decoder/resource-plan
                 // disagreement and remains a loud rejection here.
-                let (span, accesses) = match resource_plan.bind_fill_rectangle(command_index) {
-                    Ok(bound) => bound,
-                    // `plan_fill` declared no accesses for an empty, scissored,
-                    // or target-clipped fill. It has no color effect to emit.
-                    Err(crate::raw_dpc::FillAccessSpanError::FillNotDeclared { .. }) => continue,
-                    Err(error) => return Err(PushDecodedRawDpcError::FillAccessSpan(error)),
-                };
                 let Some(color_image) = current_color_image else {
                     return Err(UnadmittedRawDpcCommand {
                         command_index,
@@ -1248,31 +1274,47 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     .into());
                 }
                 let after = RdpStateIdentity::of_color_image(neutral_image);
-                // **The colour-image seed read, mirrored into the writer at
-                // the same position the decoder pushed it.**
-                //
-                // `finish`'s check is access-for-access against the real
-                // journal, so an access the decoder declared and the writer
-                // omitted is a hard count mismatch -- which is exactly what
-                // this arm produced before the mirror was added ("accumulated
-                // access count is 5; exact journal requires 6").
-                //
-                // Pushed BEFORE `push_fill_rectangle`, because `plan_fill`
-                // pushes the seed before `plan_render_target_rows` pushes the
-                // write span, and the two orders have to agree.
-                let seed_access_index = resource_plan
-                    .bind_fill_seed(command_index)
-                    .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
-                if let Some(seed_index) = seed_access_index {
-                    let access = resource_plan
-                        .accesses()
-                        .get(seed_index as usize)
-                        .copied()
-                        .ok_or(PushDecodedRawDpcError::FillAccessSpan(
-                            FillAccessSpanError::AccessSliceOutOfBounds { command_index },
-                        ))?;
-                    writer.push_command_access_at(access, location);
-                }
+                let (first_access_index, access_count, seed_access_index, accesses): (
+                    u32,
+                    u32,
+                    Option<u32>,
+                    &[fn64_render_ir::ResourceAccess],
+                ) = match resource_plan.bind_fill_rectangle(command_index) {
+                    Ok((span, accesses)) => {
+                        // **The colour-image seed read, mirrored into the writer at
+                        // the same position the decoder pushed it.**
+                        //
+                        // Pushed BEFORE `push_fill_rectangle`, because `plan_fill`
+                        // pushes the seed before `plan_render_target_rows` pushes the
+                        // write span, and the two orders have to agree.
+                        let seed_access_index = resource_plan
+                            .bind_fill_seed(command_index)
+                            .map_err(PushDecodedRawDpcError::FillAccessSpan)?;
+                        if let Some(seed_index) = seed_access_index {
+                            let access = resource_plan
+                                .accesses()
+                                .get(seed_index as usize)
+                                .copied()
+                                .ok_or(PushDecodedRawDpcError::FillAccessSpan(
+                                    FillAccessSpanError::AccessSliceOutOfBounds { command_index },
+                                ))?;
+                            writer.push_command_access_at(access, location);
+                        }
+                        (
+                            span.first_access_index(),
+                            span.count(),
+                            seed_access_index,
+                            accesses,
+                        )
+                    }
+                    // `plan_fill` declared no accesses for an empty, scissored,
+                    // or target-clipped fill. Recording a zero-count fill lets
+                    // load-free packets carrying only a clipped fill retire cleanly.
+                    Err(crate::raw_dpc::FillAccessSpanError::FillNotDeclared { .. }) => {
+                        (writer.access_count(), 0, None, &[])
+                    }
+                    Err(error) => return Err(PushDecodedRawDpcError::FillAccessSpan(error)),
+                };
                 writer.push_fill_rectangle(
                     RdpFillRectangleCommand {
                         location,
@@ -1283,14 +1325,8 @@ fn push_decoded_body<D: DecodedPlanningView>(
                         lower_right_y: rectangle.lower_right_y(),
                         color_image: neutral_image,
                         fill_color: neutral_fill,
-                        first_access_index: span.first_access_index(),
-                        access_count: span.count(),
-                        // A fill that declared a span always declared a seed
-                        // record too -- `plan_fill` pushes both or neither --
-                        // so a missing record is a decoder bug and stays a
-                        // loud rejection rather than being absorbed into
-                        // `None`, which would silently mean "full extent,
-                        // needs no seed".
+                        first_access_index,
+                        access_count,
                         seed_access_index,
                         before: tracker.color_image,
                         after,

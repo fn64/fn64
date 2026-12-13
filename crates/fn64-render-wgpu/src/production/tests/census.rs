@@ -28,6 +28,7 @@ fn command_index_round_trips_and_indexes_scheduled_raw_triangles() {
             span: fn64_render::TriangleAccessSpan {
                 first_access_index: 0,
                 access_count: 0,
+                seed_access_index: None,
             },
             triangle_index: super::TriangleIndex::new(0),
             command_index: 0,
@@ -39,6 +40,7 @@ fn command_index_round_trips_and_indexes_scheduled_raw_triangles() {
             span: fn64_render::TriangleAccessSpan {
                 first_access_index: 0,
                 access_count: 0,
+                seed_access_index: None,
             },
             triangle_index: super::TriangleIndex::new(1),
             command_index: 7,
@@ -65,7 +67,9 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
     let mut registry = crate::targets::ColorTargetRegistry::try_new(layout, 2).unwrap();
     let mut batch = super::OrderedCpuColorBatch::new();
 
-    let (first, first_seed) = batch.begin_member(&mut registry, key).unwrap();
+    let (first, first_seed) = batch
+        .begin_member(&mut registry, key, Some(vec![0; key.range().len() as usize]))
+        .unwrap();
     let (mut first_seed, mut first_coverage) =
         first_seed.expect("first generation has an explicit zero base");
     first_seed.fill(0x11);
@@ -80,7 +84,7 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
         Some(crate::targets::OrderedCpuColorContinuity::start(reservation, &first).unwrap());
     batch.tail = Some(first);
 
-    let (second, second_seed) = batch.begin_member(&mut registry, key).unwrap();
+    let (second, second_seed) = batch.begin_member(&mut registry, key, None).unwrap();
     let (mut second_seed, second_coverage) =
         second_seed.expect("successor consumes the prior CPU accumulator");
     assert_eq!(second_seed.as_ptr(), first_pointer);
@@ -113,7 +117,7 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
 
     // Compute -> CPU: beginning a new CPU segment observes the flushed
     // private resident and reserves its exact successor.
-    let (third, third_seed) = batch.begin_member(&mut registry, key).unwrap();
+    let (third, third_seed) = batch.begin_member(&mut registry, key, None).unwrap();
     assert_eq!(third.generation().get(), 3);
     assert_eq!(
         third_seed, None,
@@ -145,19 +149,21 @@ fn task_guest_read_pool_shares_only_identical_range_and_bytes() {
 
 #[test]
 fn owned_color_command_input_transfers_the_same_allocation() {
-    let mut accumulated = Some(vec![1, 2, 3, 4]);
-    let pointer = accumulated.as_ref().unwrap().as_ptr();
-    let input = super::color_command_input(
-        &mut accumulated,
-        true,
-        crate::targets::ColorTargetKey::try_new(
-            fn64_render_ir::PhysicalAddress::try_new(0x1000).unwrap(),
-            crate::targets::ColorTargetExtent::try_new(1, 2).unwrap(),
-            crate::targets::ColorTargetFormat::Rgba16,
-        )
-        .unwrap(),
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(16 * 1024 * 1024).unwrap();
+    let key = crate::targets::ColorTargetKey::try_new(
+        layout.address(0x1000).unwrap(),
+        crate::targets::ColorTargetExtent::try_new(1, 2).unwrap(),
+        crate::targets::ColorTargetFormat::Rgba16,
     )
     .unwrap();
+    let candidate = crate::targets::ColorTargetRegistry::try_new(layout, 4)
+        .unwrap()
+        .begin_candidate(key)
+        .unwrap();
+    let mut accumulated = Some(vec![1, 2, 3, 4]);
+    let pointer = accumulated.as_ref().unwrap().as_ptr();
+    let input = super::color_command_input_for_candidate(&mut accumulated, true, &candidate)
+        .unwrap();
 
     let std::borrow::Cow::Owned(bytes) = input else {
         panic!("the ownership lane must not downgrade to a borrowed slice");
@@ -172,23 +178,29 @@ fn owned_color_command_input_transfers_the_same_allocation() {
         pointer,
         "ownership transfer must retain the exact allocation"
     );
+    assert!(matches!(
+        super::color_command_input_for_candidate(&mut accumulated, true, &candidate),
+        Err(crate::targets::TexrectExecutionError::MissingSeedBytes { key: err_key }) if err_key == key
+    ));
 }
 
 #[test]
 fn borrowed_color_command_control_leaves_the_accumulator_owned_by_the_schedule() {
-    let mut accumulated = Some(vec![1, 2, 3, 4]);
-    let pointer = accumulated.as_ref().unwrap().as_ptr();
-    let input = super::color_command_input(
-        &mut accumulated,
-        false,
-        crate::targets::ColorTargetKey::try_new(
-            fn64_render_ir::PhysicalAddress::try_new(0x1000).unwrap(),
-            crate::targets::ColorTargetExtent::try_new(1, 2).unwrap(),
-            crate::targets::ColorTargetFormat::Rgba16,
-        )
-        .unwrap(),
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(16 * 1024 * 1024).unwrap();
+    let key = crate::targets::ColorTargetKey::try_new(
+        layout.address(0x1000).unwrap(),
+        crate::targets::ColorTargetExtent::try_new(1, 2).unwrap(),
+        crate::targets::ColorTargetFormat::Rgba16,
     )
     .unwrap();
+    let candidate = crate::targets::ColorTargetRegistry::try_new(layout, 4)
+        .unwrap()
+        .begin_candidate(key)
+        .unwrap();
+    let mut accumulated = Some(vec![1, 2, 3, 4]);
+    let pointer = accumulated.as_ref().unwrap().as_ptr();
+    let input = super::color_command_input_for_candidate(&mut accumulated, false, &candidate)
+        .unwrap();
 
     let std::borrow::Cow::Borrowed(bytes) = input else {
         panic!("the control lane must retain the former borrowed input");
@@ -198,47 +210,143 @@ fn borrowed_color_command_control_leaves_the_accumulator_owned_by_the_schedule()
     assert_eq!(accumulated.unwrap(), [1, 2, 3, 4]);
 }
 
-/// **The seed's byte-lane inversion, pinned against a hand-built pair.**
+/// **Captured guest-RDRAM target seeds preserve N64-logical byte order end-to-end.**
 ///
-/// Mutation-driven: replacing `captured[word + lane]` with
-/// `captured[index]` -- dropping the inversion entirely -- survived the
-/// whole unit suite AND the differential sweep. The sweep misses it
-/// because its fixture seeds every framebuffer halfword to the same
-/// value (`STALE = 0xffff`), which is a palindrome under any byte
-/// permutation, so a swapped seed reads back identical.
-///
-/// This fixture uses four DISTINCT bytes per word, so every one of the
-/// 24 possible permutations gives a different answer.
-///
-/// Expectation derived from `fn64-runtime`'s own mapping, not from the
-/// function: `RdramViewMut::write_u8` indexes `range(addr, 1, 3)`, i.e.
-/// `offset ^ 3` within the word, and this is that inverse. So storage
-/// `[0, 1, 2, 3]` is logical `[3, 2, 1, 0]`.
+/// After commit `4262c610`, every real `CapturedGuestRead` producer (`fn64-abi`
+/// and `ConformanceSession`) captures guest RDRAM via
+/// `RdramView::copy_logical_bytes`, delivering N64-logical bytes directly.
+/// Re-applying a `^ 3` word-lane swap inside `logical_bytes_from_captured_rdram`
+/// double-swizzles non-palindromic framebuffer seeds (hidden by `0xffff`
+/// palindromes), swapping adjacent RGBA16 pixels and byte-reversing each
+/// halfword relative to `ReferenceBackend`.
 #[test]
-fn a_captured_rdram_seed_is_unswizzled_into_logical_order() {
-    assert_eq!(
-        super::logical_bytes_from_captured_rdram(&[0, 1, 2, 3]),
-        vec![3, 2, 1, 0],
-        "one word: logical[i] must be storage[i ^ 3]"
+fn a_captured_rdram_seed_preserves_logical_byte_order_against_reference() {
+    use fn64_render::{RenderBackend as _, RenderConfig};
+    use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
+
+    const W: u32 = 8;
+    const H: u32 = 4;
+    const FB_ADDR: u32 = 0x2000;
+    const FB_BYTES: usize = (W * H * 2) as usize;
+    const RDRAM_BYTES: usize = 0x4000;
+
+    // Non-palindromic valid RGBA5551 halfwords where every 32-bit word has 4
+    // distinct bytes, so any byte-lane permutation (`^ 1`, `^ 2`, `^ 3`)
+    // diverges immediately on untouched pixels.
+    let mut initial_logical = Vec::with_capacity(FB_BYTES);
+    for p in 0..(W * H) {
+        let r = ((p + 1) & 0x1f) as u16;
+        let g = ((p * 3 + 5) & 0x1f) as u16;
+        let b = ((p * 7 + 11) & 0x1f) as u16;
+        let pixel = (r << 11) | (g << 6) | (b << 1) | 1;
+        initial_logical.extend_from_slice(&pixel.to_be_bytes());
+    }
+    for word_bytes in initial_logical.chunks_exact(4) {
+        assert!(
+            word_bytes[0] != word_bytes[1]
+                && word_bytes[0] != word_bytes[2]
+                && word_bytes[0] != word_bytes[3]
+                && word_bytes[1] != word_bytes[2]
+                && word_bytes[1] != word_bytes[3]
+                && word_bytes[2] != word_bytes[3],
+            "fixture must have 4 distinct bytes per word to catch all 24 permutations: {word_bytes:02x?}"
+        );
+    }
+
+    let mut ref_storage = vec![0u8; RDRAM_BYTES];
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(FB_ADDR), &initial_logical);
+    let wgpu_storage = ref_storage.clone();
+
+    // Partial FillRectangle covering only columns 2..=5 on rows 1..=2.
+    let words = vec![
+        0x2f30_0000,
+        0x0000_0000, // Fill cycle
+        (0x3fu32 << 24) | (2 << 19) | (W - 1),
+        FB_ADDR,
+        0x3700_0000,
+        0xf801_07c1,
+        (0x36u32 << 24) | ((5 << 2) << 12) | (2 << 2),
+        ((2 << 2) << 12) | (1 << 2),
+    ];
+
+    // ReferenceBackend over ABI-storage RDRAM.
+    for (i, &w) in words.iter().enumerate() {
+        let off = 0x1000 + i * 4;
+        ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+    ref_backend
+        .create(&RenderConfig {
+            width: W,
+            height: H,
+            tv_type: TvType::default(),
+        })
+        .unwrap();
+    ref_backend
+        .process_rdp_commands(
+            &mut ref_storage,
+            0x1000,
+            0x1000 + (words.len() * 4) as u32,
+            FB_ADDR,
+            true,
+        )
+        .unwrap();
+    let mut expected_logical = vec![0u8; FB_BYTES];
+    RdramView::from_storage(&ref_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut expected_logical);
+
+    // WgpuBackend over identical ABI-storage RDRAM, capturing declared reads
+    // through `RdramView::copy_logical_bytes` identically to `fn64-abi` and
+    // `ConformanceSession`.
+    let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+    wgpu_backend.rdp_state.set_color_target_height(H);
+    wgpu_backend.configured_target_extent =
+        Some(crate::targets::TriangleTargetExtent { width: W, height: H });
+    let planned = wgpu_backend
+        .plan_raw_dpc(session.plan_request(capture(words)))
+        .unwrap();
+    let read_capture = DeferredGuestReadCapture::new(
+        planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                let mut bytes = vec![0u8; read.range().len() as usize];
+                RdramView::from_storage(&wgpu_storage).copy_logical_bytes(
+                    RdramAddr::from_offset(read.range().start().get()),
+                    &mut bytes,
+                );
+                CapturedGuestRead::try_new(*read, bytes).unwrap()
+            })
+            .collect(),
     );
-    // Two words, so a mutant that inverts across the WHOLE buffer
-    // rather than within each word is also caught: whole-buffer
-    // inversion would give [7, 6, 5, 4, 3, 2, 1, 0].
+    let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+    let submission = bound.submission();
+    let prepared = wgpu_backend.execute_raw_dpc(bound).unwrap();
+    let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+    let committed = session
+        .commit_guest_render_target_writes(prepared, staged)
+        .unwrap();
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    let capsule = session.seal_publication(committed, ready).unwrap();
+    wgpu_backend.publish_raw_dpc(capsule);
+
+    let resident_bytes = wgpu_backend
+        .color_targets()
+        .unwrap()
+        .residents()
+        .iter()
+        .find(|resident| resident.key().address().get() == FB_ADDR)
+        .unwrap()
+        .device_bytes()
+        .device_bytes();
+
     assert_eq!(
-        super::logical_bytes_from_captured_rdram(&[0, 1, 2, 3, 4, 5, 6, 7]),
-        vec![3, 2, 1, 0, 7, 6, 5, 4],
-        "the swap is per aligned word, never across the buffer"
-    );
-    // Round trip: applying it twice is the identity, which a mutant
-    // using a different XOR constant (^1 or ^2) would still satisfy --
-    // so this is an additional check, not the load-bearing one above.
-    let storage: Vec<u8> = (0..16).collect();
-    assert_eq!(
-        super::logical_bytes_from_captured_rdram(&super::logical_bytes_from_captured_rdram(
-            &storage
-        )),
-        storage,
-        "the lane swap is its own inverse"
+        resident_bytes, &expected_logical[..],
+        "seeded resident bytes must match ReferenceBackend byte-for-byte on both covered and untouched non-palindromic pixels"
     );
 }
 

@@ -154,6 +154,7 @@ pub(super) struct PlanCollector {
     pub(super) full_sync_sites: Vec<(u32, fn64_render::RdpFullSyncSite)>,
     /// A proven zero-pixel draw can retire a packet with no raster work.
     pub(super) has_empty_texrect: bool,
+    pub(super) has_empty_fill: bool,
     /// The wire command index each admitted triangle was produced at,
     /// parallel to `triangles` and pushed at the same site each
     /// `PlannedTriangle` is.
@@ -240,6 +241,7 @@ impl PlanCollector {
             fills: Vec::new(),
             full_sync_sites: Vec::new(),
             has_empty_texrect: false,
+            has_empty_fill: false,
             triangle_commands: Vec::new(),
             texrect_commands: Vec::new(),
             raw_triangle_commands: Vec::new(),
@@ -479,6 +481,10 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
             // here falls into the catch-all below and panics at execute time
             // rather than failing to compile.
             RawDpcSemanticCommandRef::FillRectangle(fill) => {
+                if fill.access_count == 0 {
+                    self.has_empty_fill = true;
+                    return;
+                }
                 self.fills.push((
                     command_index,
                     fill.clone(),
@@ -557,6 +563,7 @@ pub(super) fn plan_raw_dpc_inner(
         crate::RdpStateDelta,
         PlannedTaskExecution,
         Option<super::presentation_geometry::MemberPlan>,
+        Vec<ColorTargetKey>,
     ),
     String,
 > {
@@ -599,6 +606,7 @@ pub(super) fn plan_raw_dpc_inner(
         )
     });
     let accesses = decoded.resource_plan().accesses().to_vec();
+    let written_targets = decoded.resource_plan().written_targets().to_vec();
     let declared = accesses
         .iter()
         .map(|access| access.region().declared_bytes())
@@ -627,7 +635,7 @@ pub(super) fn plan_raw_dpc_inner(
                 .map_err(|error| format!("raw-DPC plan seal failed: {error}"))?;
             Ok::<_, String>((planned, delta))
         })?;
-    Ok((planned, delta, execution, geometry))
+    Ok((planned, delta, execution, geometry, written_targets))
 }
 
 /// A replay window has one color/depth attachment pair. Check every binding in
@@ -750,8 +758,9 @@ pub(super) fn validate_geometry_after_clear(
         if access.purpose() == fn64_render_ir::AccessPurpose::TmemLoadSource
             && clear_seed_reads.binary_search(&index).is_err()
         {
-            if let ResourceRegion::Rdram { range, .. } = access.region() {
-                if range.start().get() < target.range().end()
+            if let ResourceRegion::Rdram { resource, range } = access.region() {
+                if resource != fn64_render_ir::RdramResource::ColorFramebuffer
+                    && range.start().get() < target.range().end()
                     && target.address().get() < range.end()
                 {
                     return Err(

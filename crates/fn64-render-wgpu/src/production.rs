@@ -161,7 +161,7 @@ use color::{
 };
 #[cfg(test)]
 use color::{
-    color_command_input, compute_raster_replacement_admitted, prefix_before,
+    color_command_input_for_candidate, compute_raster_replacement_admitted, prefix_before,
     task_cpu_phase_hot_program, task_cpu_phase_shape,
 };
 use convert::{durable_neutral_tiles, image_format, pixel_size, project_pending_tmem_per_triangle};

@@ -162,6 +162,12 @@ pub enum TexrectExecutionError {
     MissingResidentBytes {
         key: ColorTargetKey,
     },
+    /// A draw into a brand-new target (`predecessor.is_none()`) arrived with
+    /// no guest-RDRAM seed bytes, so its unpainted pixels would be fabricated
+    /// zeros rather than the guest's own framebuffer content.
+    MissingSeedBytes {
+        key: ColorTargetKey,
+    },
     Sample {
         column: u32,
         row: u32,
@@ -388,6 +394,12 @@ impl core::fmt::Display for TexrectExecutionError {
                 "execute_texture_rectangle requires resident_bytes for already-resident target \
                  {key:?}; treating a resident candidate as if it had no prior content would \
                  silently discard everything outside the rectangle"
+            ),
+            Self::MissingSeedBytes { key } => write!(
+                formatter,
+                "color-target draw into brand-new target {key:?} has no guest-RDRAM seed bytes; \
+                 its unpainted pixels would be fabricated zeros rather than the guest's own \
+                 framebuffer content"
             ),
             Self::Sample {
                 column,

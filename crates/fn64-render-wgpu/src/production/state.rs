@@ -844,6 +844,7 @@ impl OrderedCpuColorBatch {
         &mut self,
         registry: &mut ColorTargetRegistry,
         key: ColorTargetKey,
+        seed_bytes: Option<Vec<u8>>,
     ) -> Result<(CandidateColorTarget, Option<(Vec<u8>, ColorCoverageState)>), TargetError> {
         assert!(
             self.active.is_none(),
@@ -864,10 +865,9 @@ impl OrderedCpuColorBatch {
                 assert_eq!(Some(tail.generation()), candidate.predecessor());
                 Some(tail.into_task_accumulator())
             }
-            TaskColorInput::DurableRegistry if candidate.predecessor().is_none() => Some((
-                vec![0; key.range().len() as usize],
-                ColorCoverageState::unknown(key.extent()),
-            )),
+            TaskColorInput::DurableRegistry if candidate.predecessor().is_none() => {
+                seed_bytes.map(|bytes| (bytes, ColorCoverageState::unknown(key.extent())))
+            }
             TaskColorInput::DurableRegistry => None,
         };
         self.active = Some(reservation);
@@ -1843,6 +1843,19 @@ impl WgpuBackend {
 
         Ok(fixtures)
     }
+
+    fn resident_color_target_keys(&self) -> Vec<ColorTargetKey> {
+        self.color_targets
+            .as_ref()
+            .map(|registry| {
+                registry
+                    .residents()
+                    .iter()
+                    .map(|resident| resident.key())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Named, loud rejection for one `create_inner` call -- kept distinct
@@ -2173,9 +2186,11 @@ impl RawDpcBackend for WgpuBackend {
         request: RawDpcPlanRequest,
     ) -> Result<PlannedRawDpcSubmission, RenderError> {
         let requested = self.geometry.sync();
-        let (planned, delta, _, geometry) = plan_raw_dpc_inner(
+        let mut planning_state = self.rdp_state.fork_for_decode();
+        planning_state.set_known_resident_targets(self.resident_color_target_keys());
+        let (planned, delta, _, geometry, _) = plan_raw_dpc_inner(
             &self.coordinator,
-            &self.rdp_state,
+            &planning_state,
             request,
             requested
                 .zip(self.configured_target_extent)
@@ -2223,11 +2238,12 @@ impl RawDpcBackend for WgpuBackend {
         );
         let requested = self.geometry.sync();
         let mut next_state = self.rdp_state.fork_for_decode();
+        next_state.set_known_resident_targets(self.resident_color_target_keys());
         let mut planned = Vec::with_capacity(requests.len());
         let mut members = VecDeque::with_capacity(requests.len());
         for request in requests {
             let carry_in = RawDpcCarryIn::capture(&next_state);
-            let (member, delta, execution, geometry) = plan_raw_dpc_inner(
+            let (member, delta, execution, geometry, written_targets) = plan_raw_dpc_inner(
                 &self.coordinator,
                 &next_state,
                 request,
@@ -2242,6 +2258,7 @@ impl RawDpcBackend for WgpuBackend {
                 reason,
             })?;
             next_state.apply(&delta);
+            next_state.record_resident_targets(&written_targets);
             members.push_back(PlannedRawDpcTaskMember {
                 carry_in,
                 execution,
@@ -2249,6 +2266,7 @@ impl RawDpcBackend for WgpuBackend {
             });
             planned.push(member);
         }
+        next_state.clear_known_resident_targets();
         self.rdp_state = next_state;
         self.pending_raw_dpc_task_batch = Some(PlannedRawDpcTaskBatch { members });
         Ok(planned)

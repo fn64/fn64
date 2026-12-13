@@ -308,10 +308,14 @@ pub struct RawDpcResourcePlan {
     accesses: Box<[ResourceAccess]>,
     tmem_transfers: Box<[TmemTransferRecord]>,
     fill_spans: Box<[FillAccessSpan]>,
-    /// One entry per admitted `FillRectangle`, naming the declared guest
-    /// read that carries its colour-image seed, or `None` when the fill is
-    /// full-extent and needs none. See [`FillSeedRead`].
+    /// One entry per non-empty color-target command (`FillRectangle`,
+    /// `TextureRectangle`, `RawTriangle`), naming the declared guest read
+    /// that carries its colour-image seed, or `None` when the target needs
+    /// none. See [`FillSeedRead`].
     fill_seeds: Box<[FillSeedRead]>,
+    /// Every distinct `ColorTargetKey` written by a non-empty destination span
+    /// in this decode, in first-touch order.
+    written_targets: Box<[crate::targets::ColorTargetKey]>,
 }
 
 /// The exact ordered `ResourceAccess` run one admitted `FillRectangle`
@@ -429,6 +433,10 @@ impl RawDpcResourcePlan {
         &self.accesses
     }
 
+    pub(crate) fn written_targets(&self) -> &[crate::targets::ColorTargetKey] {
+        &self.written_targets
+    }
+
     /// The exact ordered access slice `plan_fill` pushed for the admitted
     /// `FillRectangle` at decode-order position `command_index`, together
     /// with the span record itself.
@@ -478,14 +486,16 @@ impl RawDpcResourcePlan {
         Ok((span, accesses))
     }
 
-    /// The declared guest read carrying the colour-image seed for the fill
+    /// The declared guest read carrying the colour-image seed for the draw
     /// at decode-order position `command_index`.
     ///
-    /// `Ok(None)` means that fill covers the whole target and legitimately
-    /// declared no seed -- every byte comes from the command itself.
+    /// `Ok(None)` means no guest-RDRAM seed read was needed -- either because
+    /// the command is a full-extent `CycleType::Fill` overwrite, the target is
+    /// already resident or seeded earlier in the packet/batch, or no host
+    /// target height was configured for a decode-only draw.
     /// `Err(FillNotDeclared)` means no seed record exists for the command at
-    /// all, which is a decoder bug rather than a full-extent fill, and is
-    /// kept distinguishable for exactly that reason.
+    /// all, which is a decoder bug rather than a seed-free draw, and is kept
+    /// distinguishable for exactly that reason.
     pub fn bind_fill_seed(&self, command_index: u32) -> Result<Option<u32>, FillAccessSpanError> {
         self.fill_seeds
             .iter()
@@ -1031,6 +1041,7 @@ fn decode_derivation(
     let mut commands = Vec::new();
     let mut fill_spans: Vec<FillAccessSpan> = Vec::new();
     let mut fill_seeds: Vec<FillSeedRead> = Vec::new();
+    let mut seeded_targets: Vec<crate::targets::ColorTargetKey> = Vec::new();
     for (stream_index, stream) in packet.streams().iter().enumerate() {
         let flattened = FlattenedStream::new(workload, stream_index, stream);
         decode_stream(
@@ -1043,6 +1054,7 @@ fn decode_derivation(
             &mut commands,
             &mut fill_spans,
             &mut fill_seeds,
+            &mut seeded_targets,
         )?;
     }
 
@@ -1072,6 +1084,7 @@ fn decode_derivation(
         tmem_transfers,
         fill_spans: fill_spans.into_boxed_slice(),
         fill_seeds: fill_seeds.into_boxed_slice(),
+        written_targets: seeded_targets.into_boxed_slice(),
     };
     Ok(RawDpcDecodeDerivation {
         #[cfg(test)]
@@ -1175,6 +1188,7 @@ fn decode_stream(
     commands: &mut Vec<DecodedRawDpcCommand>,
     fill_spans: &mut Vec<FillAccessSpan>,
     fill_seeds: &mut Vec<FillSeedRead>,
+    seeded_targets: &mut Vec<crate::targets::ColorTargetKey>,
 ) -> Result<(), RawDpcDecodeError> {
     let mut offset = 0usize;
     while offset < stream.bytes.len() {
@@ -1427,6 +1441,7 @@ fn decode_stream(
                     planned,
                     fill_spans,
                     fill_seeds,
+                    seeded_targets,
                 )?;
                 RawDpcCommandKind::FillRectangle(rectangle)
             }
@@ -1538,6 +1553,8 @@ fn decode_stream(
                     state,
                     planned,
                     fill_spans,
+                    fill_seeds,
+                    seeded_targets,
                 )?;
                 RawDpcCommandKind::RawTriangle(triangle)
             }
@@ -1569,6 +1586,8 @@ fn decode_stream(
                     state,
                     planned,
                     fill_spans,
+                    fill_seeds,
+                    seeded_targets,
                 )?;
                 RawDpcCommandKind::TextureRectangle(rectangle)
             }
@@ -1595,6 +1614,7 @@ fn plan_fill(
     planned: &mut Vec<ResourceAccess>,
     fill_spans: &mut Vec<FillAccessSpan>,
     fill_seeds: &mut Vec<FillSeedRead>,
+    seeded_targets: &mut Vec<crate::targets::ColorTargetKey>,
 ) -> Result<(), RawDpcDecodeError> {
     // The cycle type selects how a rectangle's *content* is produced, not
     // whether the command is legal. Three independent authorities agree:
@@ -1694,12 +1714,6 @@ fn plan_fill(
         }
         CycleType::Copy => unreachable!("copy cycle was refused above"),
     };
-    if x1 >= image.width() {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "FillRectangle exceeds the staged color-image width",
-        });
-    }
     // **The scissor narrows what this command WRITES, so it must narrow what
     // the journal DECLARES.**
     //
@@ -1727,6 +1741,10 @@ fn plan_fill(
     let Some(mut rectangle) = clip_rectangle_to_scissor(full_extent, state.scissor()) else {
         return Ok(());
     };
+    if rectangle.x0 >= image.width() {
+        return Ok(());
+    }
+    rectangle.x1 = rectangle.x1.min(image.width() - 1);
     // Match the framebuffer height bound in fn64-render-reference's raster/draw.rs.
     // A configured zero height still reaches ZeroExtent at use.
     if let Some(height) = state.color_target_height().filter(|&height| height > 0) {
@@ -1795,69 +1813,49 @@ fn plan_fill(
     // "color image lies outside installed RDRAM" raised while sizing a
     // zero-pixel read. Preempting it here replaced a specific diagnosis
     // with a misleading one, which is how this arm was found.
-    let covers_target = state
-        .color_target_height()
-        .is_some_and(|height| height == 0)
-        || (rectangle.x0 == 0
-            && rectangle.y0 == 0
-            && rectangle.x1 + 1 == image.width()
-            && state
-                .color_target_height()
-                .is_none_or(|height| rectangle.y1 + 1 == height));
-    let seed = if covers_target {
+    let zero_target_height = state.color_target_height().is_some_and(|height| height == 0);
+    let covers_target = rectangle.x0 == 0
+        && rectangle.y0 == 0
+        && rectangle.x1 + 1 == image.width()
+        && state
+            .color_target_height()
+            .is_none_or(|height| rectangle.y1 + 1 == height);
+    // Only CycleType::Fill guarantees every pixel in the target is overwritten
+    // unconditionally. OneCycle/TwoCycle combined fills run through alpha
+    // compare, coverage, and blending, so alpha-rejected or blended pixels must
+    // still observe pre-existing guest RDRAM bytes instead of fabricated zeros.
+    let guaranteed_full_overwrite = covers_target && other_mode.cycle_type() == CycleType::Fill;
+    let seed = if let Some(target_height) = state.color_target_height().filter(|&height| height > 0)
+    {
+        let key = derive_color_target_key(location, image, target_height, layout)?;
+        let already_resident =
+            state.is_known_resident_target(&key) || seeded_targets.contains(&key);
+        if !seeded_targets.contains(&key) {
+            seeded_targets.push(key);
+        }
+        if guaranteed_full_overwrite || already_resident {
+            None
+        } else {
+            Some(push_color_target_seed_access(
+                location,
+                key.range(),
+                "destination rectangle exceeds the bounded resource-plan access count",
+                planned,
+            )?)
+        }
+    } else if zero_target_height || guaranteed_full_overwrite {
         None
     } else {
-        // A seed is only reachable when the fill does NOT cover the target,
-        // which above requires a known height whenever the rectangle is
-        // otherwise full-image -- but a partial-width fill can reach here
-        // with none, and the seed must still be sized. The colour image's
-        // own last covered row is the honest bound in that case.
-        let height = state.color_target_height().unwrap_or(rectangle.y1 + 1);
-        let pixels =
-            image
-                .width()
-                .checked_mul(height)
-                .ok_or(RawDpcDecodeError::InvalidCommand {
-                    location,
-                    reason: "color image pixel count overflows",
-                })?;
-        let bytes_per_pixel =
-            image
-                .size()
-                .bytes_per_pixel()
-                .ok_or(RawDpcDecodeError::InvalidCommand {
-                    location,
-                    reason: "color image size has no byte width",
-                })?;
-        let start = image.address().get();
-        let end = pixels
-            .checked_mul(bytes_per_pixel)
-            .and_then(|bytes| start.checked_add(bytes))
-            .ok_or(RawDpcDecodeError::InvalidCommand {
-                location,
-                reason: "color image byte range overflows",
-            })?;
-        let range = layout
-            .range(start, end)
-            .map_err(|_| RawDpcDecodeError::InvalidCommand {
-                location,
-                reason: "color image lies outside installed RDRAM",
-            })?;
-        let index =
-            u32::try_from(planned.len()).map_err(|_| RawDpcDecodeError::ResourcePlanOverflow {
-                workload: location.workload,
-            })?;
-        push_access(
-            location.workload,
+        // Decode-only fallback when no host target height was configured:
+        // size the seed against the rectangle's last covered row.
+        let height = rectangle.y1 + 1;
+        let key = derive_color_target_key(location, image, height, layout)?;
+        Some(push_color_target_seed_access(
+            location,
+            key.range(),
+            "destination rectangle exceeds the bounded resource-plan access count",
             planned,
-            AccessMode::Read,
-            AccessPurpose::TmemLoadSource,
-            ResourceRegion::Rdram {
-                resource: RdramResource::ColorFramebuffer,
-                range,
-            },
-        )?;
-        Some(index)
+        )?)
     };
     fill_seeds.push(FillSeedRead {
         command_index,
@@ -1872,6 +1870,87 @@ fn plan_fill(
         planned,
         fill_spans,
     )
+}
+
+fn derive_color_target_key(
+    location: RawDpcCommandLocation,
+    image: ColorImage,
+    height: u32,
+    layout: fn64_render_ir::PhysicalMemoryLayout,
+) -> Result<crate::targets::ColorTargetKey, RawDpcDecodeError> {
+    let format = crate::targets::ColorTargetFormat::try_from_rdp(image.format(), image.size())
+        .map_err(|_| RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "color image size has no byte width",
+        })?;
+    let extent =
+        crate::targets::ColorTargetExtent::try_new(image.width(), height).map_err(|_| {
+            RawDpcDecodeError::InvalidCommand {
+                location,
+                reason: "color image pixel count overflows",
+            }
+        })?;
+    let bytes_per_pixel = format.bytes_per_pixel();
+    let start = image.address().get();
+    let end = extent
+        .pixels()
+        .checked_mul(bytes_per_pixel)
+        .and_then(|bytes| start.checked_add(bytes))
+        .ok_or(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "color image byte range overflows",
+        })?;
+    let _ = layout
+        .range(start, end)
+        .map_err(|_| RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "color image lies outside installed RDRAM",
+        })?;
+    let address = layout
+        .address(start)
+        .map_err(|_| RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "color image lies outside installed RDRAM",
+        })?;
+    crate::targets::ColorTargetKey::try_new(address, extent, format).map_err(|_| {
+        RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "color image lies outside installed RDRAM",
+        }
+    })
+}
+
+fn push_color_target_seed_access(
+    location: RawDpcCommandLocation,
+    range: fn64_render_ir::PhysicalRange,
+    overflow_reason: &'static str,
+    planned: &mut Vec<ResourceAccess>,
+) -> Result<u32, RawDpcDecodeError> {
+    if planned
+        .len()
+        .checked_add(1)
+        .is_none_or(|accesses| accesses > MAX_RESOURCE_ACCESSES)
+    {
+        return Err(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: overflow_reason,
+        });
+    }
+    let index =
+        u32::try_from(planned.len()).map_err(|_| RawDpcDecodeError::ResourcePlanOverflow {
+            workload: location.workload,
+        })?;
+    push_access(
+        location.workload,
+        planned,
+        AccessMode::Read,
+        AccessPurpose::TmemLoadSource,
+        ResourceRegion::Rdram {
+            resource: RdramResource::ColorFramebuffer,
+            range,
+        },
+    )?;
+    Ok(index)
 }
 
 /// Which declared guest read carries the colour-image seed for one admitted
@@ -1941,6 +2020,7 @@ fn clip_rectangle_to_scissor(
 /// A zero-count span marks a proven empty intersection. Missing or unsupported
 /// target state and fractional edges leave the footprint unplanned so the
 /// downstream admission and refusal paths still handle them.
+#[allow(clippy::too_many_arguments)]
 fn plan_texture_rectangle(
     location: RawDpcCommandLocation,
     command_index: u32,
@@ -1949,6 +2029,8 @@ fn plan_texture_rectangle(
     state: &RdpState,
     planned: &mut Vec<ResourceAccess>,
     fill_spans: &mut Vec<FillAccessSpan>,
+    fill_seeds: &mut Vec<FillSeedRead>,
+    seeded_targets: &mut Vec<crate::targets::ColorTargetKey>,
 ) -> Result<(), RawDpcDecodeError> {
     let Some(other_mode) = state.other_mode() else {
         return Ok(());
@@ -2051,6 +2133,45 @@ fn plan_texture_rectangle(
         x1: bounds.right() - 1,
         y1: bounds.bottom() - 1,
     };
+    let seed = if let Some(target_height) = state.color_target_height().filter(|&h| h > 0) {
+        let key = derive_color_target_key(location, image, target_height, layout)?;
+        let already_resident =
+            state.is_known_resident_target(&key) || seeded_targets.contains(&key);
+        let planned_rows = if rectangle.x0 == 0 && rectangle.x1 + 1 == image.width() {
+            1
+        } else {
+            usize::try_from(rectangle.y1 - rectangle.y0 + 1).expect("12-bit coordinates fit usize")
+        };
+        if planned
+            .len()
+            .checked_add(planned_rows + usize::from(!already_resident))
+            .is_none_or(|accesses| accesses > MAX_RESOURCE_ACCESSES)
+        {
+            return Err(RawDpcDecodeError::InvalidCommand {
+                location,
+                reason: "destination rectangle exceeds the bounded resource-plan access count",
+            });
+        }
+        if !seeded_targets.contains(&key) {
+            seeded_targets.push(key);
+        }
+        if already_resident {
+            None
+        } else {
+            Some(push_color_target_seed_access(
+                location,
+                key.range(),
+                "destination rectangle exceeds the bounded resource-plan access count",
+                planned,
+            )?)
+        }
+    } else {
+        None
+    };
+    fill_seeds.push(FillSeedRead {
+        command_index,
+        access_index: seed,
+    });
     plan_render_target_rows(
         location,
         command_index,
@@ -2235,6 +2356,7 @@ pub mod raw_triangle_drop_stats {
 /// "decode succeeds, journal stays silent" shape `plan_texture_rectangle`
 /// uses, because a triangle that declares no write is exactly today's
 /// behaviour and must stay decodable.
+#[allow(clippy::too_many_arguments)]
 fn plan_raw_triangle(
     location: RawDpcCommandLocation,
     command_index: u32,
@@ -2243,6 +2365,8 @@ fn plan_raw_triangle(
     state: &RdpState,
     planned: &mut Vec<ResourceAccess>,
     fill_spans: &mut Vec<FillAccessSpan>,
+    fill_seeds: &mut Vec<FillSeedRead>,
+    seeded_targets: &mut Vec<crate::targets::ColorTargetKey>,
 ) -> Result<(), RawDpcDecodeError> {
     if !raw_triangle_is_executable(triangle) {
         raw_triangle_drop_stats::bump(0);
@@ -2310,16 +2434,6 @@ fn plan_raw_triangle(
         raw_triangle_drop_stats::bump(6);
         return Ok(());
     }
-    if planned
-        .len()
-        .checked_add(rows.len())
-        .is_none_or(|accesses| accesses > MAX_RESOURCE_ACCESSES)
-    {
-        return Err(RawDpcDecodeError::InvalidCommand {
-            location,
-            reason: "raw triangle exceeds the bounded resource-plan access count",
-        });
-    }
     // Every row's range is derived and validated BEFORE any is pushed, so a
     // triangle whose last row leaves installed RDRAM declares nothing at all
     // rather than a truncated prefix that the rasterizer would then overrun.
@@ -2342,6 +2456,36 @@ fn plan_raw_triangle(
         };
         ranges.push(range);
     }
+    let key = derive_color_target_key(location, image, height, layout)?;
+    let already_resident = state.is_known_resident_target(&key) || seeded_targets.contains(&key);
+    let needs_seed = !already_resident;
+    if planned
+        .len()
+        .checked_add(rows.len() + usize::from(needs_seed))
+        .is_none_or(|accesses| accesses > MAX_RESOURCE_ACCESSES)
+    {
+        return Err(RawDpcDecodeError::InvalidCommand {
+            location,
+            reason: "raw triangle exceeds the bounded resource-plan access count",
+        });
+    }
+    if !seeded_targets.contains(&key) {
+        seeded_targets.push(key);
+    }
+    let seed = if needs_seed {
+        Some(push_color_target_seed_access(
+            location,
+            key.range(),
+            "raw triangle exceeds the bounded resource-plan access count",
+            planned,
+        )?)
+    } else {
+        None
+    };
+    fill_seeds.push(FillSeedRead {
+        command_index,
+        access_index: seed,
+    });
     let first_access_index =
         u32::try_from(planned.len()).map_err(|_| RawDpcDecodeError::ResourcePlanOverflow {
             workload: location.workload,

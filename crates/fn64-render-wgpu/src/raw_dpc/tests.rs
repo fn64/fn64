@@ -596,6 +596,7 @@ fn truncation_table_reports_exact_context_for_every_width_class() {
             &mut commands,
             &mut Vec::new(),
             &mut Vec::new(),
+            &mut Vec::new(),
         )
         .unwrap_err();
         assert!(matches!(
@@ -633,6 +634,7 @@ fn unknown_width_is_loud_with_complete_location() {
         &mut RdpState::default(),
         source_identity,
         &mut RdpStateDelta::default(),
+        &mut Vec::new(),
         &mut Vec::new(),
         &mut Vec::new(),
         &mut Vec::new(),
@@ -1232,9 +1234,15 @@ fn hostile_state_mutation_table_is_loud_and_located() {
     ];
     unsupported_image.extend([word(0, FILL_RECTANGLE, 0), 0]);
     cases.push(("unsupported image size", unsupported_image));
-    let mut too_wide = state_words(0);
-    too_wide.extend([word(0, FILL_RECTANGLE, 8 << 12), 0]);
-    cases.push(("wide rectangle", too_wide));
+    let copy_cycle_fill = vec![
+        word(0, SET_OTHER_MODE, 2 << 20),
+        0,
+        word(0, SET_COLOR_IMAGE, 3 << 19 | 1),
+        0,
+        word(0, FILL_RECTANGLE, 4 << 12),
+        0,
+    ];
+    cases.push(("copy-cycle fill rectangle", copy_cycle_fill));
     for (name, words) in cases {
         let submitted = submit(packet(7, words, &[]));
         let workload = submitted.packet().identity();
@@ -2097,20 +2105,85 @@ fn load_block_binds_exact_source_access_owned_bytes_and_one_sync_epoch() {
         word(0, LOAD_BLOCK, 2 << 12 | 1),
         7 << 24 | 9 << 12 | 0x0800,
     ]);
-    assert!(matches!(
-        decode_raw_dpc(
-            submit(packet_with_unplanned_tmem_accesses_in_layout(
-                LAYOUT_BYTES,
-                8,
-                missing_second_sync,
-                &[(0x214, 0x224), (0x214, 0x224)],
-                &[],
-            )),
-            &RdpState::default(),
-        ),
-        Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-            if reason.contains("LoadSync")
-    ));
+    let consecutive = decode_raw_dpc(
+        submit(packet_with_tmem_sources(
+            8,
+            missing_second_sync,
+            &[(0x214, 0x224), (0x214, 0x224)],
+        )),
+        &RdpState::default(),
+    )
+    .expect("consecutive LoadBlock commands without intervening LoadSync mint strictly increasing epochs");
+    let RawDpcCommandKind::LoadBlock(first_load) = consecutive.commands()[3].kind() else {
+        panic!("expected first LoadBlock");
+    };
+    let RawDpcCommandKind::LoadBlock(second_load) = consecutive.commands()[4].kind() else {
+        panic!("expected second LoadBlock");
+    };
+    assert_eq!(first_load.epoch().get(), 1);
+    assert_eq!(second_load.epoch().get(), 2);
+    assert_eq!(consecutive.staged_state().tmem().armed_load_sync(), None);
+}
+
+#[test]
+fn unarmed_and_consecutive_load_block_then_load_tlut_advance_epochs_strictly() {
+    // 1. A failed un-armed load decode must leave TmemState completely unchanged
+    // (load_inputs is non-mutating).
+    let mut base_words = Vec::new();
+    base_words.extend(set_texture_image(0, 0, 2, 8, 0x200));
+    base_words.extend(set_tile(0, 7, 2, 0));
+    let base_decoded = decode_raw_dpc(
+        submit(packet(7, base_words.clone(), &[])),
+        &RdpState::default(),
+    )
+    .unwrap();
+    let mut durable = RdpState::default();
+    durable.apply(base_decoded.state_delta());
+    let before_failed = durable.tmem().clone();
+
+    // LoadTLUT into low TMEM (tile 7 tmem = 0 < 256) fails decode after load_inputs.
+    let bad_tlut = vec![word(0, LOAD_TLUT, 0), 7 << 24 | 15 << 14];
+    assert!(decode_raw_dpc(submit(packet(8, bad_tlut, &[])), &durable).is_err());
+    assert_eq!(durable.tmem(), &before_failed);
+
+    // 2. Initial un-armed LoadBlock -> consecutive un-armed LoadTlut -> explicit
+    // LoadSync + LoadBlock advance epochs strictly (1, 2, 3).
+    let mut words = base_words;
+    words.extend([word(0, LOAD_BLOCK, 2 << 12 | 1), 7 << 24 | 9 << 12 | 0x0800]);
+    words.extend(set_texture_image(0, 0, 2, 1, 0x300));
+    words.extend(set_tile(0, 6, 0, 256));
+    words.extend([word(0, LOAD_TLUT, 0), 6 << 24 | 15 << 14]);
+    words.extend(load_sync(0));
+    words.extend(set_texture_image(0, 0, 2, 8, 0x200));
+    words.extend([word(0, LOAD_BLOCK, 2 << 12 | 1), 7 << 24 | 9 << 12 | 0x0800]);
+
+    let decoded = decode_raw_dpc(
+        submit(packet_with_tmem_sources(
+            9,
+            words,
+            &[(0x214, 0x224), (0x300, 0x320), (0x214, 0x224)],
+        )),
+        &RdpState::default(),
+    )
+    .expect("un-armed initial load + consecutive LoadBlock -> LoadTlut + explicit LoadSync must decode");
+
+    let RawDpcCommandKind::LoadBlock(first_block) = decoded.commands()[2].kind() else {
+        panic!("expected initial un-armed LoadBlock");
+    };
+    let RawDpcCommandKind::LoadTlut(consecutive_tlut) = decoded.commands()[5].kind() else {
+        panic!("expected consecutive un-armed LoadTlut");
+    };
+    let RawDpcCommandKind::LoadSync(explicit_sync) = decoded.commands()[6].kind() else {
+        panic!("expected explicit LoadSync");
+    };
+    let RawDpcCommandKind::LoadBlock(synced_block) = decoded.commands()[8].kind() else {
+        panic!("expected post-LoadSync LoadBlock");
+    };
+    assert_eq!(first_block.epoch().get(), 1);
+    assert_eq!(consecutive_tlut.epoch().get(), 2);
+    assert_eq!(explicit_sync.get(), 3);
+    assert_eq!(synced_block.epoch().get(), 3);
+    assert_eq!(decoded.staged_state().tmem().armed_load_sync(), None);
 }
 
 #[test]
@@ -3825,6 +3898,7 @@ fn failed_fragment_register_packet_leaves_durable_state_unchanged() {
         &mut commands,
         &mut Vec::new(),
         &mut Vec::new(),
+        &mut Vec::new(),
     )
     .unwrap_err();
     assert!(matches!(error, RawDpcDecodeError::TruncatedCommand { .. }));
@@ -4170,9 +4244,16 @@ fn flat_triangle_words(prefix: u8) -> Vec<u32> {
 fn a_flat_raw_triangle_declares_one_exact_access_per_covered_row() {
     let mut words = flat_triangle_state_words(0);
     words.extend(flat_triangle_words(0));
-    // The three hand-derived per-row ranges, in row order. A collapsed
-    // single span would be (4, 44) and this would fail.
-    let submitted = submit(packet(7, words, &[(4, 12), (20, 28), (36, 44)]));
+    // The three hand-derived per-row ranges, in row order, preceded by
+    // one 8x8 RGBA16 (128-byte) guest-RDRAM target seed read on a
+    // brand-new ColorTargetKey. A collapsed single span would be (4, 44)
+    // and this would fail.
+    let submitted = submit(packet_with_seed(
+        7,
+        words,
+        &[(4, 12), (20, 28), (36, 44)],
+        Some((0, 128)),
+    ));
     let decoded = decode_raw_dpc(submitted, &triangle_state()).unwrap();
     assert_eq!(
         decoded.resource_plan().accesses(),
@@ -4190,7 +4271,12 @@ fn a_flat_raw_triangle_declares_one_exact_access_per_covered_row() {
 fn a_flat_raw_triangles_declared_rows_bind_back_as_its_own_span() {
     let mut words = flat_triangle_state_words(0);
     words.extend(flat_triangle_words(0));
-    let submitted = submit(packet(7, words, &[(4, 12), (20, 28), (36, 44)]));
+    let submitted = submit(packet_with_seed(
+        7,
+        words,
+        &[(4, 12), (20, 28), (36, 44)],
+        Some((0, 128)),
+    ));
     let decoded = decode_raw_dpc(submitted, &triangle_state()).unwrap();
     // The triangle is command index 2 (two state commands precede it).
     let accesses = decoded
@@ -4254,7 +4340,7 @@ fn declared_access_count_for_opcode(opcode: u8) -> usize {
     // is the very claim this helper's callers assert.
     //
     let expected: &[(u32, u32)] = &[(4, 12), (20, 28), (36, 44)];
-    let submitted = submit(packet(7, words, expected));
+    let submitted = submit(packet_with_seed(7, words, expected, Some((0, 128))));
     let decoded = decode_raw_dpc(submitted, &triangle_state()).unwrap();
     decoded.resource_plan().accesses().len()
 }
@@ -4262,14 +4348,15 @@ fn declared_access_count_for_opcode(opcode: u8) -> usize {
 #[test]
 fn a_depth_bearing_triangle_declares_per_row_writes() {
     // All four depth-bearing opcodes (0x09, 0x0b, 0x0d, 0x0f) now declare
-    // their exact per-row color writes (1 command decode + 3 covered rows = 4),
-    // matching the depth-free opcodes once the CPU rasterizer gained per-pixel
-    // Z-plane interpolation and durable SetZImage depth-buffer state.
+    // their exact per-row color writes (1 command decode + 1 target seed
+    // + 3 covered rows = 5), matching the depth-free opcodes once the CPU
+    // rasterizer gained per-pixel Z-plane interpolation and durable
+    // SetZImage depth-buffer state.
     for opcode in [0x09u8, 0x0b, 0x0d, 0x0f] {
         assert_eq!(
             declared_access_count_for_opcode(opcode),
-            4,
-            "opcode {opcode:#04x} must declare 1 decode + 3 covered-row writes"
+            5,
+            "opcode {opcode:#04x} must declare 1 decode + 1 target seed + 3 covered-row writes"
         );
     }
 }
@@ -4322,7 +4409,12 @@ fn a_shaded_triangle_declares_the_same_per_row_run_a_flat_one_does() {
     // Eight shade coefficient words = sixteen u32 halves.
     triangle.extend(core::iter::repeat_n(0u32, 16));
     words.extend(triangle);
-    let submitted = submit(packet(7, words, &[(4, 12), (20, 28), (36, 44)]));
+    let submitted = submit(packet_with_seed(
+        7,
+        words,
+        &[(4, 12), (20, 28), (36, 44)],
+        Some((0, 128)),
+    ));
     let decoded = decode_raw_dpc(submitted, &triangle_state()).unwrap();
     assert_eq!(
         decoded.resource_plan().accesses(),
@@ -4381,4 +4473,228 @@ fn a_flat_triangle_reaching_outside_installed_rdram_declares_nothing_at_all() {
         1,
         "one command-decode read and no render-target write"
     );
+}
+
+#[test]
+fn fill_rectangle_clips_x_to_scissor_and_image_width_and_preserves_full_320x240_cover() {
+    // 1. `gDPFillRectangle(0, 0, 320, 240)` on a 320x240 RGBA16 target clips
+    //    `320 -> 319` and `240 -> 239`, counts as a full cover (`covers_target == true`),
+    //    declares 0 seed reads, and collapses to 1 contiguous 153,600-byte write.
+    {
+        const BIG_LAYOUT: u32 = 0x4_0000;
+        const CMD_BASE: u32 = 0x3_0000;
+        const FULL_BYTES: u32 = 320 * 240 * 2;
+        let layout = PhysicalMemoryLayout::try_new(BIG_LAYOUT).unwrap();
+        let words = vec![
+            word(0, SET_OTHER_MODE, 3 << 20),
+            0,
+            word(0, SET_COLOR_IMAGE, (2 << 19) | 319),
+            0,
+            word(0, SET_FILL_COLOR, 0),
+            0x0001_0001,
+            word(0, FILL_RECTANGLE, ((320 << 2) << 12) | (240 << 2)),
+            0,
+        ];
+        let cmd_bytes = (words.len() * 4) as u32;
+        let cmd_range = layout.range(CMD_BASE, CMD_BASE + cmd_bytes).unwrap();
+        let stream = RawCommandStream::Dram(
+            DramCommandStream::try_new(vec![DramCommandChunk::try_new(
+                cmd_range,
+                words,
+                TemporalBoundary::new(1, DpInterruptState::Clear),
+                Vec::new(),
+            )
+            .unwrap()])
+            .unwrap(),
+        );
+        let accesses = vec![
+            ResourceAccess::try_new(
+                OperationId::new(0),
+                AccessMode::Read,
+                AccessPurpose::CommandDecode,
+                ResourceRegion::Rdram {
+                    resource: RdramResource::RawCommands,
+                    range: cmd_range,
+                },
+            )
+            .unwrap(),
+            effect_access(layout, 1, 0, FULL_BYTES),
+        ];
+        let journal = ResourceJournal::try_new(
+            ResourceJournalLimits::try_new(8, BIG_LAYOUT).unwrap(),
+            accesses,
+        )
+        .unwrap();
+        let preflight = WorkloadPacketPreflight::try_new(
+            layout,
+            WorkloadAdmission::RawDpc {
+                transaction_sequence: 7,
+            },
+            vec![stream],
+            journal,
+        )
+        .unwrap();
+        assert!(
+            preflight.guest_read_plan().reads().is_empty(),
+            "full-cover 320x240 clipped fill must declare zero guest-RDRAM seed reads"
+        );
+        let submitted = submit(preflight.finalize(DeferredGuestReadCapture::new(Vec::new())).unwrap());
+        let mut state = RdpState::default();
+        state.set_color_target_height(240);
+        let decoded = decode_raw_dpc(submitted, &state).unwrap();
+        assert_eq!(decoded.resource_plan().bind_fill_seed(3), Ok(None));
+        let writes = decoded.resource_plan().bind_fill_rectangle(3).unwrap();
+        assert_eq!(writes.1.len(), 1, "full-width 320x240 fill collapses to one contiguous write");
+    }
+
+    // 2. Partial right-edge overhang (`x0 = 2, x1 = 12` on 8x4 RGBA16) clips X to `2..=7`
+    //    (12 bytes/row) and declares 1 seed read + 4 row writes.
+    {
+        let mut state = RdpState::default();
+        state.set_color_target_height(4);
+        let words = vec![
+            word(0, SET_OTHER_MODE, 3 << 20),
+            0,
+            word(0, SET_COLOR_IMAGE, (2 << 19) | 7),
+            0,
+            word(0, SET_FILL_COLOR, 0),
+            0xf801_f801,
+            word(0, FILL_RECTANGLE, ((12 << 2) << 12) | (3 << 2)),
+            (2 << 2) << 12,
+        ];
+        let submitted = submit(packet_with_seed(
+            7,
+            words,
+            &[(4, 16), (20, 32), (36, 48), (52, 64)],
+            Some((0, 64)),
+        ));
+        let decoded = decode_raw_dpc(submitted, &state).unwrap();
+        assert_eq!(decoded.resource_plan().bind_fill_seed(3), Ok(Some(1)));
+        assert_eq!(decoded.resource_plan().bind_fill_rectangle(3).unwrap().1.len(), 4);
+    }
+
+    // 3. Scissor-clipped overhang (`x0 = 0, x1 = 20` on 8x4 RGBA16 with scissor `[0, 5) x [0, 4)`)
+    //    clips X to `0..=4` (10 bytes/row) rather than rejecting `x1 >= image.width()`.
+    {
+        let mut state = RdpState::default();
+        state.set_color_target_height(4);
+        let mut words = vec![
+            word(0, SET_OTHER_MODE, 3 << 20),
+            0,
+            word(0, SET_COLOR_IMAGE, (2 << 19) | 7),
+            0,
+            word(0, SET_FILL_COLOR, 0),
+            0x07c1_07c1,
+        ];
+        words.extend(set_scissor_words(0, 0, 0, 0, 20, 16));
+        words.extend([
+            word(0, FILL_RECTANGLE, ((20 << 2) << 12) | (3 << 2)),
+            0,
+        ]);
+        let submitted = submit(packet_with_seed(
+            7,
+            words,
+            &[(0, 10), (16, 26), (32, 42), (48, 58)],
+            Some((0, 64)),
+        ));
+        let decoded = decode_raw_dpc(submitted, &state).unwrap();
+        assert_eq!(decoded.resource_plan().bind_fill_seed(4), Ok(Some(1)));
+        assert_eq!(decoded.resource_plan().bind_fill_rectangle(4).unwrap().1.len(), 4);
+    }
+
+    // 4. Completely off-right `FillRectangle` (`x0 = 8, x1 = 12` on 8x4 RGBA16) clips to 0 pixels
+    //    with 0 seed reads and 0 write accesses.
+    {
+        let mut state = RdpState::default();
+        state.set_color_target_height(4);
+        let words = vec![
+            word(0, SET_OTHER_MODE, 3 << 20),
+            0,
+            word(0, SET_COLOR_IMAGE, (2 << 19) | 7),
+            0,
+            word(0, SET_FILL_COLOR, 0),
+            0x003f_003f,
+            word(0, FILL_RECTANGLE, ((12 << 2) << 12) | (3 << 2)),
+            (8 << 2) << 12,
+        ];
+        let submitted = submit(packet(7, words, &[]));
+        let decoded = decode_raw_dpc(submitted, &state).unwrap();
+        assert_eq!(decoded.resource_plan().accesses().len(), 1);
+        assert_eq!(
+            decoded.resource_plan().bind_fill_rectangle(3),
+            Err(FillAccessSpanError::FillNotDeclared { command_index: 3 })
+        );
+    }
+}
+
+/// An 8x8 RGBA16 color target placed 64 bytes before the end of installed RDRAM
+/// has 4 addressable initial rows (64 bytes) while the full target seed (128
+/// bytes) overhangs installed RDRAM. A visible `RawTriangle` or
+/// `TextureRectangle` covering addressable rows must propagate the named
+/// `derive_color_target_key` error instead of silently dropping the visible draw.
+#[test]
+fn overhanging_color_target_visible_triangle_and_texrect_refuse_instead_of_silently_dropping() {
+    let fb_addr = LAYOUT_BYTES - 0x40;
+    let mut state = RdpState::default();
+    state.set_color_target_height(8);
+
+    // 1. Visible non-textured one-cycle RawTriangle covering rows y = 0..2, x = 0..4.
+    {
+        let mut words = vec![
+            word(0, SET_OTHER_MODE, 0),
+            0,
+            word(0, SET_COLOR_IMAGE, (2 << 19) | 7),
+            fb_addr,
+        ];
+        words.extend(
+            crate::wire_words::EdgeWords {
+                lft: true,
+                yl: crate::wire_words::line(2),
+                ym: crate::wire_words::line(2),
+                yh: crate::wire_words::line(0),
+                xl: crate::wire_words::px(4),
+                xh: crate::wire_words::px(0),
+                xm: crate::wire_words::px(4),
+                ..crate::wire_words::EdgeWords::zeroed()
+            }
+            .words(0, 0x08),
+        );
+        let result = decode_raw_dpc(submit(packet(7, words, &[])), &state);
+        assert!(
+            matches!(
+                result,
+                Err(RawDpcDecodeError::InvalidCommand {
+                    reason: "color image lies outside installed RDRAM",
+                    ..
+                })
+            ),
+            "visible RawTriangle on an overhanging target must fail loudly, got {result:?}"
+        );
+    }
+
+    // 2. Visible Copy-cycle TextureRectangle covering rows y = 0..2, x = 0..4.
+    {
+        let words = vec![
+            word(0, SET_OTHER_MODE, 2 << 20),
+            0,
+            word(0, SET_COLOR_IMAGE, (2 << 19) | 7),
+            fb_addr,
+            // TextureRectangle (0x24): lrx = 4<<2, lry = 2<<2, tile = 0, ulx = 0, uly = 0.
+            word(0, 0x24, ((4 << 2) << 12) | (2 << 2)),
+            0,
+            0,
+            0,
+        ];
+        let result = decode_raw_dpc(submit(packet(8, words, &[])), &state);
+        assert!(
+            matches!(
+                result,
+                Err(RawDpcDecodeError::InvalidCommand {
+                    reason: "color image lies outside installed RDRAM",
+                    ..
+                })
+            ),
+            "visible TextureRectangle on an overhanging target must fail loudly, got {result:?}"
+        );
+    }
 }

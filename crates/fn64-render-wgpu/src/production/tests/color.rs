@@ -2973,56 +2973,103 @@ fn a_fill_composed_with_a_texture_rectangle_and_no_tmem_load_samples_committed_t
 #[test]
 fn a_second_packet_composes_into_the_color_image_the_first_one_declared() {
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.disable_gpu_triangle_draw_for_test();
     configure_fill_target_height(&mut backend);
 
-    // Packet one: declares the color image and fills the whole target.
+    // Packet one: declares the color image and fills the whole target,
+    // deliberately left unpublished so no resident exists in
+    // `color_targets` when Packet two plans.
     let (_, first) = plan_and_execute_fill(&mut backend, &mut session, whole_target_fill_words());
     first.expect("the declaring packet must execute, or carry-in is untested");
-    assert!(
-        backend.rdp_state.color_image().is_some(),
-        "the first packet must leave a durable color image behind, or this test is vacuous"
-    );
-
-    // Packet two: a **texrect and no fill at all**, and no
-    // `SetColorImage` of its own. The absence of a fill is the whole
-    // point: with the key derived from `plan.fills.first()` there is
-    // nothing to derive it from, which is exactly the shape WM2000
-    // aborted on. A second fill would leave the old derivation working
-    // and this test asserting nothing.
-    let (_, second) = plan_and_execute_fill(&mut backend, &mut session, second_words_for_control());
-
-    // **The positive control IS the refusal, and it names the derived
-    // key.** This packet still fails -- the first packet's fill was
-    // staged but never published, so the resident bytes a texrect must
-    // compose over do not exist yet. What matters is *which* refusal:
-    // `MissingResidentBytes` is raised by `execute_scheduled_texrect`,
-    // strictly downstream of `color_target_key`, and it prints the key
-    // that was derived. So a key genuinely was built for a packet
-    // carrying no fill to build one from.
-    //
-    // Asserting the address makes it non-vacuous: it is the *first*
-    // packet's `SetColorImage` address, carried across the submission
-    // boundary. Excluding the "no SetColorImage" message alone would
-    // also pass if some earlier gate refused first.
-    let error = second.expect_err("the unpublished target still refuses for resident bytes");
-    let message = error.to_string();
-    assert!(
-        !message.contains("no SetColorImage current"),
-        "the second packet must resolve the durable register, not refuse for its \
-         absence: {message}"
-    );
     let carried = backend
         .rdp_state
         .color_image()
-        .expect("checked above")
+        .expect("the first packet must leave a durable color image behind, or this test is vacuous")
         .address()
         .get();
-    assert!(
-        message.contains("requires resident_bytes")
-            && message.contains(&format!("address: {carried}")),
-        "the refusal must be the downstream resident-bytes one, naming a key at the \
-         first packet's own color-image address {carried} -- that key is the proof the \
-         durable register was read. Got: {message}"
+
+    // Packet two: a **texrect and no fill at all**, and no
+    // `SetColorImage` of its own. Because Packet one was never published,
+    // Packet two resolves Packet one's durable `SetColorImage` AND emits
+    // one brand-new-target `ColorFramebuffer` guest-RDRAM seed read over
+    // `carried..carried + 256` before executing and publishing cleanly.
+    let planned = backend
+        .plan_raw_dpc(session.plan_request(capture(second_words_for_control())))
+        .expect("packet two resolves Packet one's durable SetColorImage");
+    let reads = planned.guest_read_plan().reads();
+    let fb_reads: Vec<_> = reads
+        .iter()
+        .filter(|read| read.resource() == fn64_render_ir::RdramResource::ColorFramebuffer)
+        .collect();
+    assert_eq!(
+        fb_reads.len(),
+        1,
+        "an unpublished target must declare exactly one guest-RDRAM target seed read"
+    );
+    let fb_read = *fb_reads[0];
+    assert_eq!(
+        (fb_read.range().start().get(), fb_read.range().len()),
+        (carried, FILL_TARGET_WIDTH * FILL_TARGET_HEIGHT * 2),
+        "the seed read must cover Packet one's carried-in SetColorImage range"
+    );
+    let seed_byte = (fb_read.access_index() as u8).wrapping_mul(17).wrapping_add(3);
+    let expected_seed = u16::from_be_bytes([seed_byte, seed_byte]);
+
+    let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+    let submission = bound.submission();
+    let prepared = backend
+        .execute_raw_dpc(bound)
+        .expect("seeded texrect against carried-in SetColorImage executes cleanly");
+    let staged = backend.staged_guest_render_target_writes(submission);
+    let staged_ranges: Vec<(u32, u32)> = staged
+        .iter()
+        .map(|write| match write.access().region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => {
+                (range.start().get(), range.len())
+            }
+            other => panic!("expected RDRAM render-target write, got {other:?}"),
+        })
+        .collect();
+    // One-cycle `texrect_words_in_target` covers x 4..=10 (14 bytes), y 2..=3.
+    assert_eq!(
+        staged_ranges,
+        vec![
+            (carried + (2 * FILL_TARGET_WIDTH + 4) * 2, 14),
+            (carried + (3 * FILL_TARGET_WIDTH + 4) * 2, 14),
+        ]
+    );
+
+    let committed = session
+        .commit_guest_render_target_writes(prepared, staged)
+        .unwrap();
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    let capsule = session.seal_publication(committed, ready).unwrap();
+    backend.publish_raw_dpc(capsule);
+
+    let resident = backend
+        .color_targets()
+        .unwrap()
+        .residents()
+        .iter()
+        .find(|resident| resident.key().address().get() == carried)
+        .expect("published resident at Packet one's carried-in SetColorImage address")
+        .device_bytes()
+        .device_bytes();
+    let [red, green, blue, _] = ONE_CYCLE_PRIM_WIRE.to_be_bytes();
+    let expected_prim =
+        (u16::from(red >> 3) << 11) | (u16::from(green >> 3) << 6) | (u16::from(blue >> 3) << 1) | 1;
+    assert_eq!(
+        u16::from_be_bytes([resident[0], resident[1]]),
+        expected_seed,
+        "untouched pixel (0, 0) must preserve the non-zero guest-RDRAM seed"
+    );
+    let covered_off = ((2 * FILL_TARGET_WIDTH + 4) * 2) as usize;
+    assert_eq!(
+        u16::from_be_bytes([resident[covered_off], resident[covered_off + 1]]),
+        expected_prim,
+        "covered pixel (4, 2) must carry the texrect's one-cycle primitive output"
     );
 }
 
@@ -3623,4 +3670,659 @@ fn depth_enabled_raw_triangle_packet_tracks_exact_coverage() {
         6,
         "depth-enabled RawTriangle packet must preserve exact 6/8 edge coverage"
     );
+}
+
+/// First draw to a brand-new `ColorTargetKey` is a `TextureRectangle` (with an
+/// un-armed `LoadBlock` and no prior `FillRectangle`) over non-zero,
+/// non-palindromic guest RDRAM bytes: untouched pixels preserve exact guest
+/// RDRAM bytes and covered pixels match `fn64-render-reference` byte-for-byte.
+#[test]
+fn brand_new_target_initial_texrect_preserves_nonzero_guest_rdram_matching_reference() {
+    use fn64_render::{RenderBackend as _, RenderConfig};
+    use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
+
+    const W: u32 = FILL_TARGET_WIDTH; // 16
+    const H: u32 = FILL_TARGET_HEIGHT; // 8
+    const FB_ADDR: u32 = FILL_TARGET_ADDRESS; // 0x2000
+    const FB_BYTES: usize = (W * H * 2) as usize;
+    const TEX_ADDR: u32 = 0x0200;
+
+    let mut initial_fb_logical = Vec::with_capacity(FB_BYTES);
+    for p in 0..(W * H) {
+        let r = ((p + 3) & 0x1f) as u16;
+        let g = ((p * 5 + 7) & 0x1f) as u16;
+        let b = ((p * 11 + 13) & 0x1f) as u16;
+        let halfword = (r << 11) | (g << 6) | (b << 1) | 1;
+        initial_fb_logical.extend_from_slice(&halfword.to_be_bytes());
+    }
+    let tex_halfwords: [u16; 24] = core::array::from_fn(|i| match i % 4 {
+        0 => 0xf801,
+        1 => 0x07c1,
+        2 => 0x003f,
+        _ => 0xffe1,
+    });
+    let mut tex_logical = Vec::with_capacity(48);
+    for hw in tex_halfwords {
+        tex_logical.extend_from_slice(&hw.to_be_bytes());
+    }
+
+    let mut ref_storage = vec![0u8; LAYOUT_BYTES as usize];
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(FB_ADDR), &initial_fb_logical);
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(TEX_ADDR), &tex_logical);
+    let mut wgpu_storage = ref_storage.clone();
+
+    // No FillRectangle, and no preceding LoadSync on the LoadBlock (proving
+    // implicit monotonic TmemLoadEpoch + brand-new target texrect seeding).
+    let mut words = Vec::new();
+    words.extend(set_color_image_rgba16());
+    words.extend(set_texture_image(0, 2, 8, TEX_ADDR));
+    words.extend(set_tile(7, 2, 0));
+    words.extend([word(LOAD_BLOCK, 0), 7 << 24 | 23 << 12]);
+    words.extend(set_tile_size_words(7, 7 << 2, 7 << 2));
+    // 1-cycle + G_TC_FILT (6 << 9) + G_CD_DISABLE | G_AD_DISABLE (0xf0), G_RM_OPA_SURF.
+    words.extend([0x2f00_0cf0, 0x0f0a_0000]);
+    // G_CC_DECALRGBA in both cycle slots so ReferenceBackend and WgpuBackend agree in 1-cycle mode.
+    words.extend(set_combine(0x0088_7f10, 0x88fc_f279));
+    words.extend(texrect_words_in_target_stepping(7));
+
+    for (i, &w) in words.iter().enumerate() {
+        let off = COMMAND_START as usize + i * 4;
+        ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+    ref_backend
+        .create(&RenderConfig {
+            width: W,
+            height: H,
+            tv_type: TvType::default(),
+        })
+        .unwrap();
+    ref_backend
+        .process_rdp_commands(
+            &mut ref_storage,
+            COMMAND_START,
+            COMMAND_START + (words.len() * 4) as u32,
+            FB_ADDR,
+            true,
+        )
+        .unwrap();
+    let mut ref_logical = vec![0u8; FB_BYTES];
+    RdramView::from_storage(&ref_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut ref_logical);
+
+    let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+    wgpu_backend.disable_gpu_triangle_draw_for_test();
+    configure_fill_target_height(&mut wgpu_backend);
+    let planned = wgpu_backend
+        .plan_raw_dpc(session.plan_request(capture(words)))
+        .expect("initial texrect on brand-new target plans cleanly");
+    let reads = planned.guest_read_plan().reads();
+    assert_eq!(
+        reads
+            .iter()
+            .map(|r| (r.resource(), r.range().start().get(), r.range().len()))
+            .collect::<Vec<_>>(),
+        vec![
+            (fn64_render_ir::RdramResource::Buffer, TEX_ADDR, 48),
+            (
+                fn64_render_ir::RdramResource::ColorFramebuffer,
+                FB_ADDR,
+                FB_BYTES as u32
+            ),
+        ]
+    );
+    let read_capture = DeferredGuestReadCapture::new(
+        reads
+            .iter()
+            .map(|read| {
+                let mut bytes = vec![0u8; read.range().len() as usize];
+                RdramView::from_storage(&wgpu_storage).copy_logical_bytes(
+                    RdramAddr::from_offset(read.range().start().get()),
+                    &mut bytes,
+                );
+                CapturedGuestRead::try_new(*read, bytes).unwrap()
+            })
+            .collect(),
+    );
+    let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+    let submission = bound.submission();
+    let prepared = wgpu_backend.execute_raw_dpc(bound).unwrap();
+    let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+    let staged_ranges: Vec<_> = staged
+        .iter()
+        .map(|w| match w.access().region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+            other => panic!("expected RDRAM write, got {other:?}"),
+        })
+        .collect();
+    let committed = session
+        .commit_guest_render_target_writes(prepared, staged)
+        .unwrap();
+    let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+    for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+        RdramViewMut::from_storage(&mut wgpu_storage)
+            .write_logical_bytes(RdramAddr::from_offset(range.start().get()), bytes);
+    }
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    let capsule = session.seal_publication(committed, ready).unwrap();
+    wgpu_backend.publish_raw_dpc(capsule);
+
+    let mut wgpu_logical = vec![0u8; FB_BYTES];
+    RdramView::from_storage(&wgpu_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
+    let resident = wgpu_backend
+        .color_targets()
+        .unwrap()
+        .residents()
+        .iter()
+        .find(|r| r.key().address().get() == FB_ADDR)
+        .unwrap()
+        .device_bytes()
+        .device_bytes();
+
+    assert_eq!(wgpu_logical, ref_logical, "guest RDRAM writeback must match ReferenceBackend");
+    assert_eq!(resident, &ref_logical[..], "published resident must match ReferenceBackend");
+    assert_eq!(
+        &resident[0..8],
+        &initial_fb_logical[0..8],
+        "untouched top-left pixels must preserve exact non-zero guest RDRAM bytes"
+    );
+}
+
+/// First draw to a brand-new color `ColorTargetKey` is a depth-enabled (`0x09`)
+/// `RawTriangle` after ONLY clearing `ZBUF` (at a distinct `SetZImage` address)
+/// over non-zero, non-palindromic guest RDRAM color bytes.
+#[test]
+fn brand_new_target_initial_depth_raw_triangle_after_zbuf_clear_preserves_nonzero_guest_rdram() {
+    use fn64_render::{RenderBackend as _, RenderConfig};
+    use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
+
+    const W: u32 = FILL_TARGET_WIDTH; // 16
+    const H: u32 = FILL_TARGET_HEIGHT; // 8
+    const ZBUF_ADDR: u32 = 0x1800;
+    const CBUF_ADDR: u32 = FILL_TARGET_ADDRESS; // 0x2000
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+
+    let mut initial_cbuf_logical = Vec::with_capacity(TARGET_BYTES);
+    for p in 0..(W * H) {
+        let r = ((p * 3 + 2) & 0x1f) as u16;
+        let g = ((p * 7 + 9) & 0x1f) as u16;
+        let b = ((p * 13 + 5) & 0x1f) as u16;
+        let halfword = (r << 11) | (g << 6) | (b << 1) | 1;
+        initial_cbuf_logical.extend_from_slice(&halfword.to_be_bytes());
+    }
+
+    let mut ref_storage = vec![0u8; LAYOUT_BYTES as usize];
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(CBUF_ADDR), &initial_cbuf_logical);
+    let mut wgpu_storage = ref_storage.clone();
+
+    let tri_z_box = |x0: u32, x1: u32, y0: u32, y1: u32, z: i32| -> [u32; 12] {
+        let yh = y0 * 4;
+        let yl = y1 * 4;
+        [
+            (0x09u32 << 24) | (1 << 23) | yl,
+            (yl << 16) | yh,
+            x1 << 16,
+            0,
+            x0 << 16,
+            0,
+            x1 << 16,
+            0,
+            z as u32,
+            0,
+            0,
+            0,
+        ]
+    };
+
+    // Clear ONLY ZBUF (full extent -> 0 seed reads on ZBUF), then switch to
+    // CBUF without clearing CBUF and draw near green (z=0x2000) + occluded far
+    // red (z=0x5000).
+    let mut words = Vec::new();
+    words.extend([0x3eu32 << 24, ZBUF_ADDR]); // SetZImage
+    words.extend(fill_cycle_other_mode(0));
+    words.extend([(0x3fu32 << 24) | (2 << 19) | (W - 1), ZBUF_ADDR]); // SetColorImage(ZBUF)
+    words.extend(set_fill_color(0xfffc_fffc));
+    words.extend(fill_rectangle(0, 0, W - 1, H - 1));
+    words.extend(set_color_image_rgba16()); // SetColorImage(CBUF), NO fill clear!
+    // G_CC_PRIMITIVE in both cycle slots so ReferenceBackend and WgpuBackend agree in 1-cycle mode.
+    words.extend(set_combine(0x00ff_ffff, 0xfffd_f6db));
+    // 1-cycle, G_RM_ZB_OPA_SURF (Z_CMP=0x10 | Z_UPD=0x20, opaque blender 0x0f0a_0000)
+    words.extend([0x2f00_0000, 0x0f0a_0030]);
+    words.extend(set_prim_color(0, 0, 0x00f8_00ff)); // green
+    words.extend(tri_z_box(4, 12, 2, 6, 0x2000 << 16));
+    words.extend(set_prim_color(0, 0, 0xf800_00ff)); // occluded far red
+    words.extend(tri_z_box(6, 10, 3, 5, 0x5000 << 16));
+
+    for (i, &w) in words.iter().enumerate() {
+        let off = COMMAND_START as usize + i * 4;
+        ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+    ref_backend
+        .create(&RenderConfig {
+            width: W,
+            height: H,
+            tv_type: TvType::default(),
+        })
+        .unwrap();
+    ref_backend
+        .process_rdp_commands(
+            &mut ref_storage,
+            COMMAND_START,
+            COMMAND_START + (words.len() * 4) as u32,
+            CBUF_ADDR,
+            true,
+        )
+        .unwrap();
+    let mut ref_logical = vec![0u8; TARGET_BYTES];
+    RdramView::from_storage(&ref_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(CBUF_ADDR), &mut ref_logical);
+
+    let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+    wgpu_backend.disable_gpu_triangle_draw_for_test();
+    configure_fill_target_height(&mut wgpu_backend);
+    let planned = wgpu_backend
+        .plan_raw_dpc(session.plan_request(capture(words)))
+        .expect("ZBUF-only clear + brand-new CBUF depth triangle plans cleanly");
+    let reads = planned.guest_read_plan().reads();
+    assert_eq!(
+        reads
+            .iter()
+            .map(|r| (r.resource(), r.range().start().get(), r.range().len()))
+            .collect::<Vec<_>>(),
+        vec![(
+            fn64_render_ir::RdramResource::ColorFramebuffer,
+            CBUF_ADDR,
+            TARGET_BYTES as u32
+        )],
+        "full-cleared ZBUF emits 0 seed reads; brand-new CBUF emits exactly 1 seed read"
+    );
+
+    let read_capture = DeferredGuestReadCapture::new(
+        reads
+            .iter()
+            .map(|read| {
+                let mut bytes = vec![0u8; read.range().len() as usize];
+                RdramView::from_storage(&wgpu_storage).copy_logical_bytes(
+                    RdramAddr::from_offset(read.range().start().get()),
+                    &mut bytes,
+                );
+                CapturedGuestRead::try_new(*read, bytes).unwrap()
+            })
+            .collect(),
+    );
+    let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+    let submission = bound.submission();
+    let prepared = wgpu_backend.execute_raw_dpc(bound).unwrap();
+    let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+    let staged_ranges: Vec<_> = staged
+        .iter()
+        .map(|w| match w.access().region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+            other => panic!("expected RDRAM write, got {other:?}"),
+        })
+        .collect();
+    let committed = session
+        .commit_guest_render_target_writes(prepared, staged)
+        .unwrap();
+    let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+    for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+        RdramViewMut::from_storage(&mut wgpu_storage)
+            .write_logical_bytes(RdramAddr::from_offset(range.start().get()), bytes);
+    }
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    let capsule = session.seal_publication(committed, ready).unwrap();
+    wgpu_backend.publish_raw_dpc(capsule);
+
+    let mut wgpu_logical = vec![0u8; TARGET_BYTES];
+    RdramView::from_storage(&wgpu_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(CBUF_ADDR), &mut wgpu_logical);
+    let resident = wgpu_backend
+        .color_targets()
+        .unwrap()
+        .residents()
+        .iter()
+        .find(|r| r.key().address().get() == CBUF_ADDR)
+        .unwrap()
+        .device_bytes()
+        .device_bytes();
+
+    assert_eq!(wgpu_logical, ref_logical, "guest RDRAM writeback must match ReferenceBackend");
+    assert_eq!(resident, &ref_logical[..], "published CBUF resident must match ReferenceBackend");
+    // Untouched pixel (1, 1) preserves non-zero guest RDRAM bytes; covered pixel (7, 3) is green (0x07c1), not occluded red.
+    let off_untouched = ((1 * W + 1) * 2) as usize;
+    assert_eq!(
+        &resident[off_untouched..off_untouched + 2],
+        &initial_cbuf_logical[off_untouched..off_untouched + 2]
+    );
+    let off_covered = ((3 * W + 7) * 2) as usize;
+    assert_eq!(u16::from_be_bytes([resident[off_covered], resident[off_covered + 1]]), 0x07c1);
+}
+
+/// Already-resident `ColorTargetKey`s (across published packets, across
+/// subsequent members of `plan_raw_dpc_task_batch`, and after an intra-packet
+/// full-extent `FillRectangle`) emit zero redundant `ColorFramebuffer` seed reads.
+#[test]
+fn already_resident_color_target_emits_zero_redundant_framebuffer_seed_reads() {
+    let count_fb_seeds = |planned: &PlannedRawDpcSubmission| {
+        planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .filter(|r| r.resource() == fn64_render_ir::RdramResource::ColorFramebuffer)
+            .count()
+    };
+
+    // 1. Intra-packet full-extent FillRectangle + partial texrect/triangle on a brand-new backend: 0 seeds.
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    backend.disable_gpu_triangle_draw_for_test();
+    configure_fill_target_height(&mut backend);
+
+    let mut clear_plus_texrect = whole_target_fill_words();
+    clear_plus_texrect.extend(second_words_for_control());
+    let planned_intra = backend
+        .plan_raw_dpc(session.plan_request(capture(clear_plus_texrect)))
+        .unwrap();
+    assert_eq!(
+        count_fb_seeds(&planned_intra),
+        0,
+        "full-extent clear before partial draw in the same packet must emit 0 seed reads"
+    );
+    let bound_intra = finalize_and_submit_pair(&mut session, planned_intra).unwrap();
+    let sub_intra = bound_intra.submission();
+    let prep_intra = backend.execute_raw_dpc(bound_intra).unwrap();
+    let staged_intra = backend.staged_guest_render_target_writes(sub_intra);
+    let comm_intra = session
+        .commit_guest_render_target_writes(prep_intra, staged_intra)
+        .unwrap();
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    backend.publish_raw_dpc(session.seal_publication(comm_intra, ready).unwrap());
+
+    // 2. Subsequent single-packet partial texrect and partial triangle against now-resident target: 0 seeds.
+    let planned_resident_texrect = backend
+        .plan_raw_dpc(session.plan_request(capture(second_words_for_control())))
+        .unwrap();
+    assert_eq!(
+        count_fb_seeds(&planned_resident_texrect),
+        0,
+        "already-resident ColorTargetKey must emit 0 ColorFramebuffer seed reads for texrect"
+    );
+    let _ = finalize_and_submit_pair(&mut session, planned_resident_texrect).unwrap();
+
+    let planned_resident_tri = backend
+        .plan_raw_dpc(session.plan_request(capture(flat_triangle_packet_words())))
+        .unwrap();
+    assert_eq!(
+        count_fb_seeds(&planned_resident_tri),
+        0,
+        "already-resident ColorTargetKey must emit 0 ColorFramebuffer seed reads for triangle"
+    );
+
+    // 3. Task batch on a brand-new backend: member 0 emits 1 seed read, member 1 emits 0 seed reads!
+    let (mut batch_backend, batch_session) = WgpuBackend::try_new().unwrap();
+    batch_backend.disable_gpu_triangle_draw_for_test();
+    configure_fill_target_height(&mut batch_backend);
+
+    let mut member0 = set_color_image_rgba16().to_vec();
+    member0.extend(second_words_for_control());
+    let member1 = flat_triangle_packet_words();
+    let planned_batch = batch_backend
+        .plan_raw_dpc_task_batch(vec![
+            batch_session.plan_request(capture(member0)),
+            batch_session.plan_request(capture(member1)),
+        ])
+        .unwrap();
+    assert_eq!(
+        count_fb_seeds(&planned_batch[0]),
+        1,
+        "first task-batch member touching a brand-new target must declare 1 seed read"
+    );
+    assert_eq!(
+        count_fb_seeds(&planned_batch[1]),
+        0,
+        "second task-batch member touching the same target must declare 0 redundant seed reads"
+    );
+}
+
+/// `execute_texture_rectangle_owned` distinguishes `MissingSeedBytes`
+/// (`candidate.predecessor().is_none()`) from `MissingResidentBytes`
+/// (`candidate.predecessor().is_some()`).
+#[test]
+fn texrect_missing_target_bytes_splits_missing_seed_from_missing_resident() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+
+    let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(LAYOUT_BYTES).unwrap();
+    let key = crate::targets::ColorTargetKey::try_new(
+        layout.address(FILL_TARGET_ADDRESS).unwrap(),
+        crate::targets::ColorTargetExtent::try_new(FILL_TARGET_WIDTH, FILL_TARGET_HEIGHT).unwrap(),
+        crate::targets::ColorTargetFormat::Rgba16,
+    )
+    .unwrap();
+    let fresh_registry = crate::targets::ColorTargetRegistry::try_new(layout, 2).unwrap();
+
+    let tile = composed_fixture_tile();
+    let draw = one_cycle_fixture_draw();
+    let combine_words = one_cycle_combine_words(FLAT_PRIM_COLOR, FLAT_PRIM_ALPHA);
+    let shading = crate::targets::TexrectShading::new(
+        CombineParams::from_wire(combine_words[0], combine_words[1]),
+        Some(Color4::from_wire(ONE_CYCLE_ENV_WIRE)).unwrap(),
+        Some(PrimColor::from_wire(0, ONE_CYCLE_PRIM_WIRE)).unwrap(),
+    );
+    let blend_regs =
+        crate::targets::TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0));
+    let other_mode = OtherMode::from_wire(0, 0);
+
+    // Brand-new candidate (`predecessor == None`) without seed bytes -> MissingSeedBytes.
+    let fresh_candidate = fresh_registry.begin_candidate(key).unwrap();
+    assert!(fresh_candidate.predecessor().is_none());
+    let mut no_bytes = None;
+    let mut no_cov = None;
+    let err_seed = crate::targets::execute_texture_rectangle_owned(
+        &fresh_candidate,
+        other_mode,
+        draw,
+        tile,
+        backend.physical_tmem(),
+        crate::TextureLutMode::Disabled,
+        shading,
+        blend_regs,
+        None,
+        &mut no_bytes,
+        &mut no_cov,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_seed,
+        crate::targets::TexrectExecutionError::MissingSeedBytes { key }
+    );
+
+    // Publish one full generation so the next candidate has `predecessor.is_some()`.
+    publish_one_fill(&mut backend, &mut session, whole_target_fill_words());
+    let resident_candidate = backend.color_targets().unwrap().begin_candidate(key).unwrap();
+    assert!(resident_candidate.predecessor().is_some());
+    let err_resident = crate::targets::execute_texture_rectangle_owned(
+        &resident_candidate,
+        other_mode,
+        draw,
+        tile,
+        backend.physical_tmem(),
+        crate::TextureLutMode::Disabled,
+        shading,
+        blend_regs,
+        None,
+        &mut no_bytes,
+        &mut no_cov,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_resident,
+        crate::targets::TexrectExecutionError::MissingResidentBytes { key }
+    );
+}
+
+/// Consecutive un-armed `LoadBlock` -> `LoadTlut` (zero `LoadSync` commands in
+/// the packet) stage through `PhysicalTmemPacketTransaction` with strictly
+/// increasing implicit `TmemLoadEpoch`s and sample a CI4 TLUT `TextureRectangle`
+/// onto a brand-new `ColorTargetKey` byte-for-byte identically to `ReferenceBackend`.
+#[test]
+fn consecutive_unarmed_load_block_and_load_tlut_stage_and_sample_ci4_matching_reference() {
+    use fn64_render::{RenderBackend as _, RenderConfig};
+    use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
+
+    const W: u32 = FILL_TARGET_WIDTH; // 16
+    const H: u32 = FILL_TARGET_HEIGHT; // 8
+    const FB_ADDR: u32 = FILL_TARGET_ADDRESS; // 0x2000
+    const FB_BYTES: usize = (W * H * 2) as usize;
+    const CI_ADDR: u32 = 0x0200;
+    const TLUT_ADDR: u32 = 0x0300;
+
+    let mut initial_fb = Vec::with_capacity(FB_BYTES);
+    for p in 0..(W * H) {
+        let hw = (((p + 2) & 0x1f) << 11 | ((p * 3 + 1) & 0x1f) << 6 | ((p * 5 + 4) & 0x1f) << 1 | 1) as u16;
+        initial_fb.extend_from_slice(&hw.to_be_bytes());
+    }
+    // 16x2 CI4 indices (16 bytes = 4 RGBA16 transfer words), cycling palette entries 0..4.
+    let ci4_bytes: [u8; 16] = [
+        0x01, 0x23, 0x01, 0x23, 0x01, 0x23, 0x01, 0x23,
+        0x32, 0x10, 0x32, 0x10, 0x32, 0x10, 0x32, 0x10,
+    ];
+    let palette: [u16; 16] = [
+        0xf801, 0x07c1, 0x003f, 0xffe1, 0xf83f, 0x07ff, 0xffff, 0x0001,
+        0x8421, 0x4211, 0xc631, 0x2109, 0xa529, 0x6319, 0xe739, 0x1085,
+    ];
+    let mut tlut_bytes = Vec::with_capacity(32);
+    for entry in palette {
+        tlut_bytes.extend_from_slice(&entry.to_be_bytes());
+    }
+
+    let mut ref_storage = vec![0u8; LAYOUT_BYTES as usize];
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(FB_ADDR), &initial_fb);
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(CI_ADDR), &ci4_bytes);
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(TLUT_ADDR), &tlut_bytes);
+    let mut wgpu_storage = ref_storage.clone();
+
+    // Zero LoadSync commands anywhere in the stream:
+    // 1) un-armed LoadBlock of 8x16-bit words (16 bytes of CI4 texels) into TMEM word 0 via tile 7
+    // 2) consecutive un-armed LoadTlut of 16 RGBA16 palette entries (`sh = 15 << 2 = 60`) into TMEM word 0x100 via tile 6
+    // 3) CI4 SetTile/SetTileSize on tile 0 + 1-cycle G_TT_RGBA16 (`1 << 15` = 0x8000 in high word) texrect
+    let mut words = Vec::new();
+    words.extend(set_color_image_rgba16());
+    words.extend(set_texture_image(0, 2, 1, CI_ADDR));
+    words.extend(set_tile(7, 2, 0));
+    words.extend([word(LOAD_BLOCK, 0), (7 << 24) | (7 << 12)]); // 8 halfwords = 16 bytes, dxt=0
+    words.extend(set_texture_image(0, 2, 1, TLUT_ADDR));
+    words.extend(set_tile(6, 0, 0x100));
+    words.extend([word(0x30, 0), (6 << 24) | (60 << 12)]); // LoadTlut: 16 entries (lrs = 15<<2 = 60)
+    // Bind CI4 tile 0 (`format = CI = 2`, `size = 4b = 0`, `line = 1`, `tmem = 0`).
+    words.extend([word(SET_TILE, (2 << 21) | (1 << 9)), 0]);
+    words.extend(set_tile_size_words(0, 15 << 2, 1 << 2));
+    // 1-cycle + G_TT_RGBA16 (0x8000) + G_TC_FILT (6 << 9) + G_CD_DISABLE | G_AD_DISABLE (0xf0).
+    words.extend([0x2f00_8cf0, 0x0f0a_0000]);
+    words.extend(set_combine(0x0088_7f10, 0x88fc_f279));
+    words.extend([
+        word(0x24, ((12 << 2) << 12) | (4 << 2)),
+        ((4 << 2) << 12) | (2 << 2),
+        0,
+        (0x0400 << 16) | 0x0400,
+    ]);
+
+    for (i, &w) in words.iter().enumerate() {
+        let off = COMMAND_START as usize + i * 4;
+        ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+    ref_backend
+        .create(&RenderConfig {
+            width: W,
+            height: H,
+            tv_type: TvType::default(),
+        })
+        .unwrap();
+    ref_backend
+        .process_rdp_commands(
+            &mut ref_storage,
+            COMMAND_START,
+            COMMAND_START + (words.len() * 4) as u32,
+            FB_ADDR,
+            true,
+        )
+        .unwrap();
+    let mut ref_logical = vec![0u8; FB_BYTES];
+    RdramView::from_storage(&ref_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut ref_logical);
+
+    let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+    wgpu_backend.disable_gpu_triangle_draw_for_test();
+    configure_fill_target_height(&mut wgpu_backend);
+    let planned = wgpu_backend
+        .plan_raw_dpc(session.plan_request(capture(words)))
+        .expect("consecutive un-armed LoadBlock + LoadTlut packet plans cleanly");
+    let read_capture = DeferredGuestReadCapture::new(
+        planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                let mut bytes = vec![0u8; read.range().len() as usize];
+                RdramView::from_storage(&wgpu_storage).copy_logical_bytes(
+                    RdramAddr::from_offset(read.range().start().get()),
+                    &mut bytes,
+                );
+                CapturedGuestRead::try_new(*read, bytes).unwrap()
+            })
+            .collect(),
+    );
+    let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+    let submission = bound.submission();
+    let prepared = wgpu_backend
+        .execute_raw_dpc(bound)
+        .expect("consecutive un-armed LoadBlock + LoadTlut packet executes cleanly");
+    let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+    let staged_ranges: Vec<_> = staged
+        .iter()
+        .map(|w| match w.access().region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+            other => panic!("expected RDRAM write, got {other:?}"),
+        })
+        .collect();
+    let committed = session
+        .commit_guest_render_target_writes(prepared, staged)
+        .unwrap();
+    let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+    for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+        RdramViewMut::from_storage(&mut wgpu_storage)
+            .write_logical_bytes(RdramAddr::from_offset(range.start().get()), bytes);
+    }
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    wgpu_backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+
+    let mut wgpu_logical = vec![0u8; FB_BYTES];
+    RdramView::from_storage(&wgpu_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
+    let resident = wgpu_backend
+        .color_targets()
+        .unwrap()
+        .residents()[0]
+        .device_bytes()
+        .device_bytes();
+    assert_eq!(wgpu_logical, ref_logical);
+    assert_eq!(resident, &ref_logical[..]);
 }

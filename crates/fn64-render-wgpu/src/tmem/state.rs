@@ -87,9 +87,15 @@ impl TmemState {
         tile: TileIndex,
         memory_layout: PhysicalMemoryLayout,
     ) -> Result<(TmemLoadEpoch, TextureImage, TileDescriptor), &'static str> {
-        let epoch = self
-            .armed_load_sync
-            .ok_or("TMEM load requires a preceding unconsumed LoadSync")?;
+        let epoch = match self.armed_load_sync {
+            Some(epoch) => epoch,
+            None => self
+                .next_load_epoch
+                .checked_add(1)
+                .and_then(NonZeroU64::new)
+                .map(TmemLoadEpoch::new)
+                .ok_or("LoadSync epoch overflowed")?,
+        };
         let image = self
             .texture_image
             .ok_or("TMEM load requires staged SetTextureImage state")?;
@@ -106,6 +112,7 @@ impl TmemState {
         let tile = load.tile().array_index();
         self.tiles[tile].size = Some(size);
         self.tiles[tile].last_load_epoch = Some(load.epoch());
+        self.next_load_epoch = self.next_load_epoch.max(load.epoch().get());
         self.last_load = Some(load);
         self.armed_load_sync = None;
     }

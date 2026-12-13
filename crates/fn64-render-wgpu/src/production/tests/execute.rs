@@ -3882,3 +3882,443 @@ fn single_packet_visual_snapshot_tracks_actual_compute_replacement() {
     assert_eq!(snapshot.submission(), cpu);
     assert!(snapshot.coverage().iter().all(|c| (1..=8).contains(c)));
 }
+
+/// `FillRectangle` with `x1 >= image.width()` clips horizontally to scissor and
+/// `[0, image.width())`, matching `fn64-render-reference` byte-for-byte on both
+/// partial-overhang and full-overhang (`0..=W, 0..=H`) fills.
+#[test]
+fn fill_rectangle_exceeding_image_width_clips_and_matches_reference() {
+    use fn64_render::{RenderBackend as _, RenderConfig};
+    use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
+
+    const W: u32 = FILL_TARGET_WIDTH; // 16
+    const H: u32 = FILL_TARGET_HEIGHT; // 8
+    const FB_ADDR: u32 = FILL_TARGET_ADDRESS; // 0x2000
+    const FB_BYTES: usize = (W * H * 2) as usize;
+
+    let mut initial_logical = Vec::with_capacity(FB_BYTES);
+    for p in 0..(W * H) {
+        let r = ((p + 1) & 0x1f) as u16;
+        let g = ((p * 3 + 5) & 0x1f) as u16;
+        let b = ((p * 7 + 9) & 0x1f) as u16;
+        initial_logical.extend_from_slice(&(((r << 11) | (g << 6) | (b << 1) | 1)).to_be_bytes());
+    }
+
+    // Case A: Partial right-edge overhang (`x = 5..=24, y = 1..=5` on 16x8) over non-zero RDRAM.
+    {
+        let mut ref_storage = vec![0u8; LAYOUT_BYTES as usize];
+        RdramViewMut::from_storage(&mut ref_storage)
+            .write_logical_bytes(RdramAddr::from_offset(FB_ADDR), &initial_logical);
+        let mut wgpu_storage = ref_storage.clone();
+
+        let mut words = Vec::new();
+        words.extend(fill_cycle_other_mode(0));
+        words.extend(set_color_image_rgba16());
+        words.extend(set_fill_color(0xf801_07c1));
+        words.extend(fill_rectangle(5, 1, 24, 5));
+
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: TvType::default(),
+            })
+            .unwrap();
+        ref_backend
+            .process_rdp_commands(
+                &mut ref_storage,
+                COMMAND_START,
+                COMMAND_START + (words.len() * 4) as u32,
+                FB_ADDR,
+                true,
+            )
+            .unwrap();
+        let mut ref_logical = vec![0u8; FB_BYTES];
+        RdramView::from_storage(&ref_storage)
+            .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut ref_logical);
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_fill_target_height(&mut wgpu_backend);
+        let planned = wgpu_backend
+            .plan_raw_dpc(session.plan_request(capture(words)))
+            .expect("overhanging FillRectangle plans cleanly");
+        assert_eq!(planned.guest_read_plan().reads().len(), 1);
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let mut bytes = vec![0u8; read.range().len() as usize];
+                    RdramView::from_storage(&wgpu_storage).copy_logical_bytes(
+                        RdramAddr::from_offset(read.range().start().get()),
+                        &mut bytes,
+                    );
+                    CapturedGuestRead::try_new(*read, bytes).unwrap()
+                })
+                .collect(),
+        );
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let submission = bound.submission();
+        let prepared = wgpu_backend.execute_raw_dpc(bound).unwrap();
+        let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        assert_eq!(staged.len(), 5, "5 clipped rows (y = 1..=5), each x = 5..=15 (22 bytes)");
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|w| match w.access().region() {
+                fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+                other => panic!("expected RDRAM write, got {other:?}"),
+            })
+            .collect();
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+        for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+            assert_eq!(range.len(), 22);
+            RdramViewMut::from_storage(&mut wgpu_storage)
+                .write_logical_bytes(RdramAddr::from_offset(range.start().get()), bytes);
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        wgpu_backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+
+        let mut wgpu_logical = vec![0u8; FB_BYTES];
+        RdramView::from_storage(&wgpu_storage)
+            .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
+        let resident = wgpu_backend
+            .color_targets()
+            .unwrap()
+            .residents()[0]
+            .device_bytes()
+            .device_bytes();
+        assert_eq!(wgpu_logical, ref_logical);
+        assert_eq!(resident, &ref_logical[..]);
+    }
+
+    // Case B: Full-extent overhang (`fill_rectangle(0, 0, W, H)`) clips to
+    // `0..=W-1, 0..=H-1` with `covers_target == true` (0 seed reads, 1 collapsed write)
+    // and matches `ReferenceBackend` byte-for-byte.
+    {
+        let mut ref_storage = vec![0u8; LAYOUT_BYTES as usize];
+        RdramViewMut::from_storage(&mut ref_storage)
+            .write_logical_bytes(RdramAddr::from_offset(FB_ADDR), &initial_logical);
+        let mut wgpu_storage = ref_storage.clone();
+
+        let mut words = Vec::new();
+        words.extend(fill_cycle_other_mode(0));
+        words.extend(set_color_image_rgba16());
+        words.extend(set_fill_color(0x003f_ffe1));
+        words.extend(fill_rectangle(0, 0, W, H));
+
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: TvType::default(),
+            })
+            .unwrap();
+        ref_backend
+            .process_rdp_commands(
+                &mut ref_storage,
+                COMMAND_START,
+                COMMAND_START + (words.len() * 4) as u32,
+                FB_ADDR,
+                true,
+            )
+            .unwrap();
+        let mut ref_logical = vec![0u8; FB_BYTES];
+        RdramView::from_storage(&ref_storage)
+            .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut ref_logical);
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_fill_target_height(&mut wgpu_backend);
+        let planned = wgpu_backend
+            .plan_raw_dpc(session.plan_request(capture(words)))
+            .expect("full-extent overhanging FillRectangle plans cleanly");
+        assert!(
+            planned.guest_read_plan().reads().is_empty(),
+            "post-clip full-cover CycleType::Fill fill must declare 0 guest-RDRAM seed reads"
+        );
+        let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+        let submission = bound.submission();
+        let prepared = wgpu_backend.execute_raw_dpc(bound).unwrap();
+        let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].byte_count(), FB_BYTES as u32);
+        let staged_range = match staged[0].access().region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+            other => panic!("expected RDRAM write, got {other:?}"),
+        };
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+        assert_eq!(payloads.len(), 1);
+        RdramViewMut::from_storage(&mut wgpu_storage)
+            .write_logical_bytes(RdramAddr::from_offset(staged_range.start().get()), &payloads[0]);
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        wgpu_backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+
+        let mut wgpu_logical = vec![0u8; FB_BYTES];
+        RdramView::from_storage(&wgpu_storage)
+            .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
+        let resident = wgpu_backend
+            .color_targets()
+            .unwrap()
+            .residents()[0]
+            .device_bytes()
+            .device_bytes();
+        assert_eq!(wgpu_logical, ref_logical);
+        assert_eq!(resident, &ref_logical[..]);
+    }
+}
+
+/// A full-extent `OneCycle` combined `FillRectangle` on a brand-new target
+/// must STILL emit a guest-RDRAM seed read because alpha compare or blending
+/// can leave pre-existing guest pixels untouched. When alpha threshold rejects
+/// every fragment, both `WgpuBackend` and `ReferenceBackend` must preserve the
+/// non-palindromic nonzero guest RDRAM bytes rather than writing fabricated
+/// zeros.
+#[test]
+fn full_extent_alpha_rejected_combined_fill_preserves_nonzero_guest_seed_and_matches_reference() {
+    use fn64_render::{RenderBackend as _, RenderConfig};
+    use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
+
+    const W: u32 = FILL_TARGET_WIDTH;
+    const H: u32 = FILL_TARGET_HEIGHT;
+    const FB_ADDR: u32 = FILL_TARGET_ADDRESS;
+    const FB_BYTES: usize = (W * H * 2) as usize;
+
+    let mut initial_logical = Vec::with_capacity(FB_BYTES);
+    for p in 0..(W * H) {
+        let r = ((p * 5 + 3) & 0x1f) as u16;
+        let g = ((p * 11 + 7) & 0x1f) as u16;
+        let b = ((p * 17 + 1) & 0x1f) as u16;
+        initial_logical.extend_from_slice(&(((r << 11) | (g << 6) | (b << 1) | 1)).to_be_bytes());
+    }
+
+    let mut ref_storage = vec![0u8; LAYOUT_BYTES as usize];
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(FB_ADDR), &initial_logical);
+    let mut wgpu_storage = ref_storage.clone();
+
+    // One-cycle combined fill with ALPHA_COMPARE_EN=1 (bit 0) and DITHER_ALPHA_EN=0 (bit 1):
+    // prim alpha (0x20) < blend alpha (0x80) rejects every pixel.
+    // Populate both cycle 0 and cycle 1 with (ZERO - ZERO) * ZERO + PRIMITIVE (G_CC_PRIMITIVE).
+    let [ca, cb, cc, cd] = FLAT_PRIM_COLOR;
+    let [aa, ab, ac, ad] = FLAT_PRIM_ALPHA;
+    let combine_low = (ca << 20) | (cc << 15) | (aa << 12) | (ac << 9) | (ca << 5) | cc;
+    let combine_high = (cb << 28)
+        | (cb << 24)
+        | (aa << 21)
+        | (ac << 18)
+        | (cd << 15)
+        | (ab << 12)
+        | (ad << 9)
+        | (cd << 6)
+        | (ab << 3)
+        | ad;
+    let mut words = Vec::new();
+    words.extend(crate::wire_words::set_other_mode_bits(0, 0xf0, 0x0000_0001));
+    words.extend(set_color_image_rgba16());
+    words.extend(set_combine(combine_low, combine_high));
+    words.extend(set_prim_color(0, 0, 0xf020_1020));
+    words.extend([word(0x39, 0), 0x0000_0080]); // SetBlendColor (alpha = 0x80).
+    // In OneCycle mode FillRectangle lower-right is exclusive, so (0, 0, W, H) covers 0..=W-1, 0..=H-1.
+    words.extend(fill_rectangle(0, 0, W, H));
+
+    for (i, &w) in words.iter().enumerate() {
+        let off = COMMAND_START as usize + i * 4;
+        ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+    ref_backend
+        .create(&RenderConfig {
+            width: W,
+            height: H,
+            tv_type: TvType::default(),
+        })
+        .unwrap();
+    ref_backend
+        .process_rdp_commands(
+            &mut ref_storage,
+            COMMAND_START,
+            COMMAND_START + (words.len() * 4) as u32,
+            FB_ADDR,
+            true,
+        )
+        .unwrap();
+    let mut ref_logical = vec![0u8; FB_BYTES];
+    RdramView::from_storage(&ref_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut ref_logical);
+    assert_eq!(
+        ref_logical, initial_logical,
+        "reference must preserve nonzero guest pixels when alpha threshold rejects all fragments"
+    );
+
+    let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut wgpu_backend);
+    let planned = wgpu_backend
+        .plan_raw_dpc(session.plan_request(capture(words)))
+        .expect("full-extent combined FillRectangle plans cleanly");
+    assert_eq!(
+        planned.guest_read_plan().reads().len(),
+        1,
+        "full-extent OneCycle combined fill on a brand-new target must still emit a seed read"
+    );
+    let read_capture = DeferredGuestReadCapture::new(
+        planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                let mut bytes = vec![0u8; read.range().len() as usize];
+                RdramView::from_storage(&wgpu_storage).copy_logical_bytes(
+                    RdramAddr::from_offset(read.range().start().get()),
+                    &mut bytes,
+                );
+                CapturedGuestRead::try_new(*read, bytes).unwrap()
+            })
+            .collect(),
+    );
+    let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+    let submission = bound.submission();
+    let prepared = wgpu_backend.execute_raw_dpc(bound).unwrap();
+    let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+    let staged_ranges: Vec<_> = staged
+        .iter()
+        .map(|w| match w.access().region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+            other => panic!("expected RDRAM write, got {other:?}"),
+        })
+        .collect();
+    let committed = session
+        .commit_guest_render_target_writes(prepared, staged)
+        .unwrap();
+    let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+    for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+        RdramViewMut::from_storage(&mut wgpu_storage)
+            .write_logical_bytes(RdramAddr::from_offset(range.start().get()), bytes);
+    }
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    wgpu_backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+
+    let mut wgpu_logical = vec![0u8; FB_BYTES];
+    RdramView::from_storage(&wgpu_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
+    let resident = wgpu_backend
+        .color_targets()
+        .unwrap()
+        .residents()[0]
+        .device_bytes()
+        .device_bytes();
+    assert_eq!(wgpu_logical, ref_logical);
+    assert_eq!(resident, &ref_logical[..]);
+}
+
+/// An XBUS packet whose ONLY draw is a completely off-right or scissored-away
+/// 0-pixel `FillRectangle` retires cleanly with 0 writes (`has_empty_fill`),
+/// whereas an XBUS state-only packet with no draw/load/sync still fails loudly
+/// with `NoCompletedLoads`.
+#[test]
+fn clipped_away_fill_only_xbus_packet_retires_with_zero_writes_while_state_only_refuses() {
+    let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut backend);
+
+    let mut off_right = Vec::new();
+    off_right.extend(fill_cycle_other_mode(0));
+    off_right.extend(set_color_image_rgba16());
+    off_right.extend(set_fill_color(0xf801_f801));
+    off_right.extend(fill_rectangle(
+        FILL_TARGET_WIDTH,
+        0,
+        FILL_TARGET_WIDTH + 4,
+        3,
+    ));
+
+    let mut scissored_away = Vec::new();
+    scissored_away.extend(fill_cycle_other_mode(0));
+    scissored_away.extend(set_color_image_rgba16());
+    scissored_away.extend(set_fill_color(0x07c1_07c1));
+    // Scissor [0, 4) x [0, 4) in quarter-pixels (`16, 16`); fill starts at x = 6.
+    scissored_away.extend([word(0x2d, 0), (16 << 12) | 16]);
+    scissored_away.extend(fill_rectangle(6, 0, 10, 3));
+
+    for (label, words) in [("off-right", off_right), ("scissored-away", scissored_away)] {
+        let planned = backend
+            .plan_raw_dpc(session.plan_request(xbus_capture(words)))
+            .unwrap_or_else(|e| panic!("{label} XBUS clipped-fill packet must plan cleanly: {e}"));
+        assert!(
+            planned.guest_read_plan().reads().is_empty(),
+            "{label} 0-pixel fill must declare 0 guest reads"
+        );
+        assert_eq!(
+            planned.declared_color_write_bytes(),
+            0,
+            "{label} 0-pixel fill must declare 0 color write bytes"
+        );
+        let bound = session
+            .finalize_and_submit(planned, DeferredGuestReadCapture::new(Vec::new()))
+            .unwrap();
+        let submission = bound.submission();
+        let prepared = backend
+            .execute_raw_dpc(bound)
+            .unwrap_or_else(|e| panic!("{label} XBUS clipped-fill packet must retire cleanly: {e}"));
+        assert!(
+            backend
+                .staged_guest_render_target_writes(submission)
+                .is_empty(),
+            "{label} 0-pixel fill must stage 0 render-target writes"
+        );
+        let committed = session
+            .commit_zero_guest_writes(prepared)
+            .expect("0-write clipped fill commits through commit_zero_guest_writes");
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        let capsule = session.seal_publication(committed, ready).unwrap();
+        backend.publish_raw_dpc(capsule);
+    }
+
+    assert!(
+        backend.color_targets().is_none(),
+        "retiring 0-pixel clipped fills must not fabricate a ColorTargetRegistry resident"
+    );
+
+    // Control: a state-only XBUS packet (no draw, no TMEM load, no FullSync)
+    // must STILL fail loudly with `NoCompletedLoads`.
+    let mut state_only = Vec::new();
+    state_only.extend(fill_cycle_other_mode(0));
+    state_only.extend(set_color_image_rgba16());
+    state_only.extend(set_fill_color(0x1234_5678));
+    let planned_state = backend
+        .plan_raw_dpc(session.plan_request(xbus_capture(state_only)))
+        .expect("state-only XBUS packet plans cleanly");
+    let bound_state = session
+        .finalize_and_submit(planned_state, DeferredGuestReadCapture::new(Vec::new()))
+        .unwrap();
+    let err = backend
+        .execute_raw_dpc(bound_state)
+        .expect_err("state-only XBUS packet must still refuse with NoCompletedLoads");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&WgpuRawDpcExecutionError::NoCompletedLoads.to_string()),
+        "expected NoCompletedLoads on state-only XBUS packet, got: {msg}"
+    );
+}
