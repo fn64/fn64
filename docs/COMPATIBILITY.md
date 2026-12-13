@@ -41,7 +41,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NW4E` | WWF No Mercy | AKI / `F3DEX2` | None | Pass | Logos | Live VI | 26/26 cold host bindings (incl. 9/9 FlashRAM); passes cold --release gate-rom-recompile (97.85s) and renders live 640x237 VI frames (600-field baseline; re-verified 180 VI fields, 7 unique non-uniform, 25 gfx, 155 audio, p95=16.7ms, 0 traps) on fn64-render-wgpu (with FN64_ABSENT_N64DD=1, --save-type flash). |
 | `NTEA` | 1080 Snowboarding | Nintendo EAD / `F3DEX` | None | Pass | Blocked | Untested | 0 VI interrupts / 0 gfx tasks on dynamic-mapped-runtime lane after 759 PI DMAs (early-EAD timer/SP/VI boot progression blocked) |
 | `NWRE` | Wave Race 64 | Nintendo EAD / `Fast3D` | Decomp WIP (lloyd/waverace64 (early decomp)) | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings on recovered_overlay_0; dynamic-mapped-runtime hits execute_texture_rectangle color-input trap after 60 VI fields |
-| `CFZE` | F-Zero X | Nintendo EAD / `F3DEX2` | Decomp WIP (blazpl/fzerox (decomp WIP)) | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings in 0x8040xxxx (Expansion Pak / 64DD high-RAM region) |
+| `CFZE` | F-Zero X | Nintendo EAD / `F3DEX2` | Decomp WIP (blazpl/fzerox (decomp WIP)) | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings in 0x8040xxxx (Expansion Pak / 64DD high-RAM region); live VI/gfx/audio verified on dynamic-mapped-runtime lane |
 | `NGUE` | Sin and Punishment | Treasure / `F3DEX2` | None | Pass | Logos | Live VI | Passes cold --release gate-rom-recompile (11.36s); dynamic-mapped-runtime lane renders 180 live VI fields (16 unique non-uniform frames, 71 gfx tasks, 74 audio tasks, 0 traps) on fn64-render-wgpu. Major cult classic with no public recomp. |
 | `NDYE` | Diddy Kong Racing | Rare / `F3DEX` | Decomp WIP (DavidSM64/Diddy-Kong-Racing (high-progress decomp)) | Pass | Blocked | Untested | 0 VI interrupts / 0 gfx tasks on dynamic-mapped-runtime lane (early boot idle before VI configuration) |
 
@@ -59,7 +59,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NOBE` | Ogre Battle 64: Person of Lordly Caliber | Quest / `F3DEX2` | None | Fail (NoUniqueAdmittedTable) | Blocked | Blocked | AOT: InvalidRangeRelations { record: 0 } + NoUniqueAdmittedTable { admitted: 3 }; dynamic-mapped-runtime hits execute_texture_rectangle color-input trap |
 | `NYWE` | Harvest Moon 64 | Natsume / Victor / `F3DEX` | Decomp WIP (harvest-moon-64 (active decomp)) | Pass | Blocked | Live VI | dynamic-mapped-runtime runs 120 live VI fields before hitting texture-rectangle blender IM_RD-disabled framebuffer-color trap |
 | `NK4E` | Kirby 64: The Crystal Shards | HAL Laboratory / `F3DEX2` | Decomp WIP (kirby64 decomp) | Pass | Blocked | Blocked | dynamic-mapped-runtime hits color-target fill rejection in render-wgpu/raw-dpc-execute |
-| `NGME` | Goemon's Great Adventure | Konami / `F3DEX2` | Recomp WIP (community recomp WIP) | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings on unmapped boot/overlay targets |
+| `NGME` | Goemon's Great Adventure | Konami / `F3DEX2` | Recomp WIP (community recomp WIP) | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings on unmapped boot/overlay targets; live VI/gfx verified on dynamic-mapped-runtime lane |
 
 ## Priority 2 — Complex / Later Engine Families
 
@@ -68,7 +68,7 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 | `NJFE` | Jet Force Gemini | Rare / `F3DEX2` | Decomp WIP (early decomp) | Pass | Blocked | Untested | 0 VI interrupts / 0 gfx tasks on dynamic-mapped-runtime lane (clears osCreateThread after forward-branch CFG fix, stalls before VI configuration) |
 | `NFUE` | Conker's Bad Fur Day | Rare / `F3DEX2` | Decomp WIP (mkst/conker (decomp WIP)) | Pass | Blocked | Untested | 0 VI interrupts on dynamic-mapped-runtime lane (tight CPU spin loop during early boot) |
 | `NDOE` | Donkey Kong 64 | Rare / `F3DEX2` | Decomp WIP (dk64 decomp) | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x805fb300 (gzip-compressed 0x149160-byte Expansion Pak code segment from ROM [0x113f0, 0xcbe70)) |
-| `NHVE` | Hybrid Heaven | Konami / `F3DEX2` | None | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings in 0x8012xxxx-0x8013xxxx (unrecovered Konami overlays) |
+| `NHVE` | Hybrid Heaven | Konami / `F3DEX2` | None | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings in 0x8012xxxx-0x8013xxxx (unrecovered Konami overlays); live VI/gfx verified on dynamic-mapped-runtime lane |
 | `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Pass | Logos | Live VI | 28/28 cold host bindings (incl. 9/9 FlashRAM); passes cold --release gate-rom-recompile (112.16s) and renders 72 live VI fields (11 unique non-uniform, 20 gfx, 21 audio, 0 traps) on fn64-render-wgpu with --save-type flash. |
 
 ## Ecosystem Benchmarks (External Recomp/Decomp Exists)
