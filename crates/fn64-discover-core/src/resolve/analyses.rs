@@ -806,12 +806,25 @@ pub(super) fn backslice_site_value(
                 block.terminator,
                 BlockTerminator::BranchLikely { fallthrough, .. } if successor == fallthrough
             );
+            let clobbers_callers = matches!(
+                block.terminator,
+                BlockTerminator::Branch {
+                    fallthrough,
+                    link: true,
+                    ..
+                } | BlockTerminator::BranchLikely {
+                    fallthrough,
+                    link: true,
+                    ..
+                } if successor == fallthrough
+            );
             match apply_branch_edge_transfer(
                 before_delay.as_ref(),
                 &state,
                 &words,
                 successor,
                 annuls_delay_slot,
+                clobbers_callers,
                 bound,
                 nonneg,
                 zero_guard,

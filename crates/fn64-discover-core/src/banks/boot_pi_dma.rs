@@ -6,9 +6,11 @@
 //! 1. `bank:boot` is `Proven` in `db` with a physical `RomMapping`.
 //! 2. `discover_pi_start_dma_host_binding` uniquely recognizes `osPiStartDma`
 //!    in `boot`.
-//! 3. Each DMA call site and its delay slot are `WordClass::ProvenCode` in
-//!    `boot`'s authoritative CFG (seeded from `rom.header.entry_point` plus
-//!    proven `osCreateThread` / semantic-callback entries).
+//! 3. Each DMA call site is an authoritative `Call` block in `boot`'s CFG
+//!    (seeded from `rom.header.entry_point` plus proven `osCreateThread` /
+//!    semantic-callback entries), and its constant arguments are sliced ONLY
+//!    over the single-entry dominating straight-line block chain ending at
+//!    `call_pc` (never crossing merge leaders or branches).
 //! 4. Transfer direction is `PiDmaDirection::ToRdram` (`OS_READ = 0`) and the
 //!    device address normalizes into a 4-byte-aligned cartridge ROM interval
 //!    inside `rom.bytes` (rejecting IPL3 `< 0x1000`, SRAM/FlashRAM
@@ -22,10 +24,12 @@
 //!    call/jump or exhaustive resolved indirect call) from `boot` or an
 //!    already-admitted `BootPiDma` bank lands at a 4-byte-aligned VA inside
 //!    `[va_start, va_end)`.
-//! 7. Clean decode: `resolve::build_cfg_value_set_closed` from the incoming
-//!    authoritative targets produces at least one proven basic block with no
-//!    `InvalidInstruction`, `MissingDelaySlot`, `RanOffEnd`, or prohibited
-//!    control transfer in a delay slot.
+//! 7. Clean decode across ALL incoming roots (including roots discovered in
+//!    later fixed-point rounds): `resolve::build_cfg_value_set_closed` produces
+//!    at least one proven basic block with no `InvalidInstruction`,
+//!    `MissingDelaySlot`, `RanOffEnd`, `SelfReferentialBranch`, prohibited
+//!    control transfer in a delay slot, `rejected_transfer_targets`, or
+//!    `unsupported_delay_entries`.
 
 use super::BOOT_BANK;
 use crate::cfg::{BlockTerminator, Cfg, WordClass};
@@ -46,6 +50,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const RDRAM_WINDOW_BYTES: u32 = 0x0080_0000;
 const MAX_BOOT_PI_DMA_BANKS: usize = 64;
 const MAX_CORROBORATION_ROUNDS: usize = 8;
+const MAX_DOMINATING_SLICE_WORDS: u32 = 64;
 
 /// Summary returned by [`scan_boot_pi_dma_banks`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -108,12 +113,152 @@ fn proven_boot_mapping(db: &FactDb) -> Option<(u32, u32, u32, u32)> {
     })
 }
 
-fn is_proven_call_site(cfg: &Cfg, call_pc: u32) -> bool {
-    let Some(delay_pc) = call_pc.checked_add(4) else {
-        return false;
-    };
-    cfg.word_class.get(&call_pc) == Some(&WordClass::ProvenCode)
-        && cfg.word_class.get(&delay_pc) == Some(&WordClass::ProvenCode)
+/// Precomputed CFG dominance index over `boot` so every DMA call slice is
+/// restricted strictly to instructions that unconditionally dominate `call_pc`.
+struct DominatingChainIndex<'a> {
+    cfg: &'a Cfg,
+    /// Map from `call_pc` to the index of the `BasicBlock` whose `Call`
+    /// terminator sits at `call_pc` (with delay slot at `call_pc + 4`).
+    call_blocks: BTreeMap<u32, usize>,
+    /// Block starts that have an external entry (hardware/thread roots or
+    /// delay-alias continuations) and therefore cannot be crossed backward.
+    external_entries: BTreeSet<u32>,
+    /// Incoming CFG edges into each block start: `(pred_block_idx, straight_cont)`
+    /// where `straight_cont` is `true` only for contiguous `Fallthrough` or
+    /// direct `Call` return continuations (`pred.end_va == succ_start`).
+    in_edges: BTreeMap<u32, Vec<(usize, bool)>>,
+}
+
+impl<'a> DominatingChainIndex<'a> {
+    fn build(cfg: &'a Cfg, boot_roots: &[u32]) -> Self {
+        let mut call_blocks = BTreeMap::new();
+        let mut external_entries: BTreeSet<u32> = boot_roots.iter().copied().collect();
+        external_entries.extend(cfg.proven_roots.iter().copied());
+        for alias in &cfg.plain_delay_entry_aliases {
+            external_entries.insert(alias.entry_va);
+            external_entries.insert(alias.continuation_va);
+        }
+        let mut in_edges: BTreeMap<u32, Vec<(usize, bool)>> = BTreeMap::new();
+
+        for (block_idx, block) in cfg.blocks.iter().enumerate() {
+            match &block.terminator {
+                BlockTerminator::Fallthrough { next } => {
+                    in_edges
+                        .entry(*next)
+                        .or_default()
+                        .push((block_idx, *next == block.end_va));
+                }
+                BlockTerminator::Call { target, next } => {
+                    if let Some(call_pc) = block.end_va.checked_sub(8) {
+                        if cfg.word_class.get(&call_pc) == Some(&WordClass::ProvenCode)
+                            && cfg.word_class.get(&(call_pc + 4)) == Some(&WordClass::ProvenCode)
+                        {
+                            call_blocks.insert(call_pc, block_idx);
+                        }
+                    }
+                    in_edges.entry(*target).or_default().push((block_idx, false));
+                    in_edges
+                        .entry(*next)
+                        .or_default()
+                        .push((block_idx, *next == block.end_va));
+                }
+                BlockTerminator::Tail { target }
+                | BlockTerminator::UnconditionalBranch { target } => {
+                    in_edges.entry(*target).or_default().push((block_idx, false));
+                }
+                BlockTerminator::Branch {
+                    target,
+                    fallthrough,
+                    ..
+                }
+                | BlockTerminator::BranchLikely {
+                    target,
+                    fallthrough,
+                    ..
+                } => {
+                    in_edges.entry(*target).or_default().push((block_idx, false));
+                    in_edges
+                        .entry(*fallthrough)
+                        .or_default()
+                        .push((block_idx, false));
+                }
+                BlockTerminator::ResolvedIndirect { targets, via_call } => {
+                    for &target in targets {
+                        in_edges.entry(target).or_default().push((block_idx, false));
+                    }
+                    if *via_call {
+                        in_edges
+                            .entry(block.end_va)
+                            .or_default()
+                            .push((block_idx, false));
+                    }
+                }
+                BlockTerminator::Indirect { via_call: true } => {
+                    in_edges
+                        .entry(block.end_va)
+                        .or_default()
+                        .push((block_idx, false));
+                }
+                BlockTerminator::Return
+                | BlockTerminator::Indirect { via_call: false }
+                | BlockTerminator::Trap
+                | BlockTerminator::InvalidInstruction { .. }
+                | BlockTerminator::MissingDelaySlot { .. }
+                | BlockTerminator::RanOffEnd
+                | BlockTerminator::DataFence { .. }
+                | BlockTerminator::SelfReferentialBranch { .. } => {}
+            }
+        }
+
+        Self {
+            cfg,
+            call_blocks,
+            external_entries,
+            in_edges,
+        }
+    }
+
+    /// Return all authoritative `Call` PCs in `boot` targeting `callee_va`,
+    /// paired with their contiguous dominating straight-line slice `[start_va, end_va)`.
+    fn dominating_calls_to(&self, callee_va: u32) -> Vec<(u32, u32, u32)> {
+        let mut out = Vec::new();
+        for (&call_pc, &block_idx) in &self.call_blocks {
+            let block = &self.cfg.blocks[block_idx];
+            if !matches!(block.terminator, BlockTerminator::Call { target, .. } if target == callee_va)
+            {
+                continue;
+            }
+            let slice_end = block.end_va;
+            let mut slice_start = block.start_va;
+            let mut visited = BTreeSet::from([block_idx]);
+            loop {
+                if self.external_entries.contains(&slice_start) {
+                    break;
+                }
+                let Some(preds) = self.in_edges.get(&slice_start) else {
+                    break;
+                };
+                if preds.len() != 1 {
+                    break;
+                }
+                let (pred_idx, is_straight_cont) = preds[0];
+                if !is_straight_cont || !visited.insert(pred_idx) {
+                    break;
+                }
+                let pred = &self.cfg.blocks[pred_idx];
+                if pred.end_va != slice_start {
+                    break;
+                }
+                let words = slice_end.saturating_sub(pred.start_va) / 4;
+                if words > MAX_DOMINATING_SLICE_WORDS + 2 {
+                    break;
+                }
+                slice_start = pred.start_va;
+            }
+            out.push((call_pc, slice_start, slice_end));
+        }
+        out
+    }
 }
 
 fn collect_authoritative_outgoing_targets(
@@ -148,7 +293,10 @@ fn collect_authoritative_outgoing_targets(
 }
 
 fn bank_cfg_decodes_cleanly(cfg: &Cfg, bank_bytes: &[u8], va_start: u32) -> bool {
-    if cfg.blocks.is_empty() {
+    if cfg.blocks.is_empty()
+        || !cfg.rejected_transfer_targets.is_empty()
+        || !cfg.unsupported_delay_entries.is_empty()
+    {
         return false;
     }
     for block in &cfg.blocks {
@@ -235,6 +383,7 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
         return report;
     };
     let boot_closure = build_cfg_value_set_closed(BOOT_BANK, boot_bytes, boot_va_start, &boot_roots);
+    let dom_index = DominatingChainIndex::build(&boot_closure.cfg, &boot_roots);
 
     let rom_len = match u32::try_from(rom.bytes.len()) {
         Ok(len) => len,
@@ -282,15 +431,25 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
                 .push(source);
         };
 
-    if let Ok(direct_slices) = slice_os_pi_start_dma_calls(
-        &boot_words,
-        VirtualAddress::new(boot_va_start),
-        VirtualAddress::new(os_pi_start_dma),
-        RDRAM_WINDOW_BYTES,
-    ) {
+    // Direct `osPiStartDma` calls: slice each call ONLY within its dominating
+    // straight-line block chain so incoming branch edges cannot skip argument
+    // setup (e.g. an `OS_WRITE` path bypassing `direction = 0`).
+    for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(os_pi_start_dma) {
+        let start_idx = ((slice_start - boot_va_start) / 4) as usize;
+        let end_idx = ((slice_end - boot_va_start) / 4) as usize;
+        let Some(subslice) = boot_words.get(start_idx..end_idx) else {
+            continue;
+        };
+        let Ok(direct_slices) = slice_os_pi_start_dma_calls(
+            subslice,
+            VirtualAddress::new(slice_start),
+            VirtualAddress::new(os_pi_start_dma),
+            RDRAM_WINDOW_BYTES,
+        ) else {
+            continue;
+        };
         for slice in direct_slices {
-            let call_pc = slice.call_pc.get();
-            if !is_proven_call_site(&boot_closure.cfg, call_pc) {
+            if slice.call_pc.get() != call_pc {
                 continue;
             }
             let (Some(candidate), Some(dram_ptr)) = (slice.candidate(), slice.dram_pointer.proven())
@@ -322,47 +481,61 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
         if boot_closure.cfg.word_class.get(&wrapper.entry_va) != Some(&WordClass::ProvenCode) {
             continue;
         }
-        let Ok(slices) = slice_load_request_calls(
-            &boot_words,
-            VirtualAddress::new(boot_va_start),
-            VirtualAddress::new(wrapper.entry_va),
-            RDRAM_WINDOW_BYTES,
-            wrapper.dram_register,
-            wrapper.device_register,
-            wrapper.size_register,
-        ) else {
-            continue;
-        };
-        for slice in slices {
-            let call_pc = slice.call_pc.get();
-            if !is_proven_call_site(&boot_closure.cfg, call_pc) {
+        for (call_pc, slice_start, slice_end) in dom_index.dominating_calls_to(wrapper.entry_va) {
+            let start_idx = ((slice_start - boot_va_start) / 4) as usize;
+            let end_idx = ((slice_end - boot_va_start) / 4) as usize;
+            let Some(subslice) = boot_words.get(start_idx..end_idx) else {
                 continue;
+            };
+            let Ok(slices) = slice_load_request_calls(
+                subslice,
+                VirtualAddress::new(slice_start),
+                VirtualAddress::new(wrapper.entry_va),
+                RDRAM_WINDOW_BYTES,
+                wrapper.dram_register,
+                wrapper.device_register,
+                wrapper.size_register,
+            ) else {
+                continue;
+            };
+            for slice in slices {
+                if slice.call_pc.get() != call_pc {
+                    continue;
+                }
+                // For `size_is_end` wrappers, `slice.byte_count` holds the raw
+                // exclusive ROM end address (e.g. `0x1010_1000`), NOT a byte
+                // count, so `slice.rdram_address` (and therefore `candidate()`)
+                // rejects it as overflowing RDRAM. Read the raw proven operands
+                // directly and subtract `raw_dev` before validating RDRAM bounds
+                // inside `record_candidate`.
+                let (Some(dram_ptr), Some(dev_addr), Some(raw_size)) = (
+                    slice.dram_pointer.proven(),
+                    slice.device_address.proven(),
+                    slice.byte_count.proven(),
+                ) else {
+                    continue;
+                };
+                let raw_dev = dev_addr.get();
+                let Some(byte_len) = (if wrapper.size_is_end {
+                    raw_size.get().checked_sub(raw_dev)
+                } else {
+                    Some(raw_size.get())
+                }) else {
+                    continue;
+                };
+                record_candidate(
+                    raw_dev,
+                    byte_len,
+                    dram_ptr.get(),
+                    CandidateSource::VerifiedWrapper {
+                        call_pc,
+                        wrapper_va: wrapper.entry_va,
+                        os_pi_start_dma,
+                        chunked: wrapper.chunked,
+                        size_is_end: wrapper.size_is_end,
+                    },
+                );
             }
-            let (Some(candidate), Some(dram_ptr)) = (slice.candidate(), slice.dram_pointer.proven())
-            else {
-                continue;
-            };
-            let raw_dev = candidate.device_address.get();
-            let raw_size = candidate.byte_count.get();
-            let Some(byte_len) = (if wrapper.size_is_end {
-                raw_size.checked_sub(raw_dev)
-            } else {
-                Some(raw_size)
-            }) else {
-                continue;
-            };
-            record_candidate(
-                raw_dev,
-                byte_len,
-                dram_ptr.get(),
-                CandidateSource::VerifiedWrapper {
-                    call_pc,
-                    wrapper_va: wrapper.entry_va,
-                    os_pi_start_dma,
-                    chunked: wrapper.chunked,
-                    size_is_end: wrapper.size_is_end,
-                },
-            );
         }
     }
 
@@ -397,65 +570,94 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
     }
 
     // Bounded fixed-point executable corroboration starting from `boot`'s
-    // authoritative outgoing transfers.
-    let mut outgoing_targets = BTreeSet::new();
-    collect_authoritative_outgoing_targets(
-        &boot_closure.cfg,
-        boot_va_start,
-        boot_va_end,
-        &mut outgoing_targets,
-    );
+    // authoritative outgoing transfers. Whenever a previously admitted bank
+    // receives new incoming roots from another bank in a later round, it is
+    // re-decoded with the full union of its roots; if that re-decode fails,
+    // the bank is poisoned and the fixed point restarts so no downstream bank
+    // inherits authority from a rejected bank.
+    let mut poisoned_indices = BTreeSet::new();
+    let mut final_admitted: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
 
-    let mut admitted_indices = BTreeSet::new();
-    let mut admitted_seed_roots: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for _restart in 0..=non_overlapping.len() {
+        let mut outgoing_targets = BTreeSet::new();
+        collect_authoritative_outgoing_targets(
+            &boot_closure.cfg,
+            boot_va_start,
+            boot_va_end,
+            &mut outgoing_targets,
+        );
+        let mut admitted_seed_roots: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+        let mut needs_restart = false;
 
-    for _round in 0..MAX_CORROBORATION_ROUNDS {
-        let mut added_any = false;
-        for (idx, candidate) in non_overlapping.iter().enumerate() {
-            if admitted_indices.contains(&idx) {
-                continue;
+        for _round in 0..MAX_CORROBORATION_ROUNDS {
+            let mut changed = false;
+            for (idx, candidate) in non_overlapping.iter().enumerate() {
+                if poisoned_indices.contains(&idx) {
+                    continue;
+                }
+                if !admitted_seed_roots.contains_key(&idx)
+                    && admitted_seed_roots.len() >= MAX_BOOT_PI_DMA_BANKS
+                {
+                    continue;
+                }
+                let seeds: BTreeSet<u32> = outgoing_targets
+                    .range(candidate.key.va_start..candidate.key.va_end)
+                    .copied()
+                    .collect();
+                if seeds.is_empty() || admitted_seed_roots.get(&idx) == Some(&seeds) {
+                    continue;
+                }
+                let Some(bank_bytes) = rom
+                    .bytes
+                    .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)
+                else {
+                    poisoned_indices.insert(idx);
+                    if admitted_seed_roots.contains_key(&idx) {
+                        needs_restart = true;
+                        break;
+                    }
+                    continue;
+                };
+                let seed_vec: Vec<u32> = seeds.iter().copied().collect();
+                let probe_name = format!("boot_pidma_probe_{idx}");
+                let closure = build_cfg_value_set_closed(
+                    &probe_name,
+                    bank_bytes,
+                    candidate.key.va_start,
+                    &seed_vec,
+                );
+                if !bank_cfg_decodes_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start) {
+                    poisoned_indices.insert(idx);
+                    if admitted_seed_roots.contains_key(&idx) {
+                        needs_restart = true;
+                        break;
+                    }
+                    continue;
+                }
+                collect_authoritative_outgoing_targets(
+                    &closure.cfg,
+                    candidate.key.va_start,
+                    candidate.key.va_end,
+                    &mut outgoing_targets,
+                );
+                admitted_seed_roots.insert(idx, seeds);
+                changed = true;
             }
-            if admitted_indices.len() >= MAX_BOOT_PI_DMA_BANKS {
+            if needs_restart || !changed {
                 break;
             }
-            let seeds: Vec<u32> = outgoing_targets
-                .range(candidate.key.va_start..candidate.key.va_end)
-                .copied()
-                .collect();
-            if seeds.is_empty() {
-                continue;
-            }
-            let Some(bank_bytes) = rom
-                .bytes
-                .get(candidate.key.rom_start as usize..candidate.key.rom_end as usize)
-            else {
-                continue;
-            };
-            let probe_name = format!("boot_pidma_probe_{idx}");
-            let closure =
-                build_cfg_value_set_closed(&probe_name, bank_bytes, candidate.key.va_start, &seeds);
-            if !bank_cfg_decodes_cleanly(&closure.cfg, bank_bytes, candidate.key.va_start) {
-                continue;
-            }
-            collect_authoritative_outgoing_targets(
-                &closure.cfg,
-                candidate.key.va_start,
-                candidate.key.va_end,
-                &mut outgoing_targets,
-            );
-            admitted_indices.insert(idx);
-            admitted_seed_roots.insert(idx, seeds);
-            added_any = true;
         }
-        if !added_any {
+
+        if !needs_restart {
+            final_admitted = admitted_seed_roots;
             break;
         }
     }
 
-    for (bank_ordinal, idx) in admitted_indices.into_iter().enumerate() {
+    for (bank_ordinal, (idx, seeds)) in final_admitted.into_iter().enumerate() {
         let candidate = &non_overlapping[idx];
         let bank_name = format!("boot_pidma_{bank_ordinal}");
-        let seeds = &admitted_seed_roots[&idx];
+        let first_seed = *seeds.iter().next().expect("admitted bank has >= 1 seed");
         let source_summary = match &candidate.sources[0] {
             CandidateSource::DirectPiStartDma {
                 call_pc,
@@ -477,13 +679,12 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
         let evidence_fact = db.insert(Fact::Evidence {
             subject: BankAddr::new(&bank_name, candidate.key.va_start),
             note: format!(
-                "{source_summary}: ROM [0x{:x},0x{:x}) -> VA [0x{:08x},0x{:08x}) corroborated by {} authoritative target(s) (first 0x{:08x})",
+                "{source_summary}: ROM [0x{:x},0x{:x}) -> VA [0x{:08x},0x{:08x}) corroborated by {} authoritative target(s) (first 0x{first_seed:08x})",
                 candidate.key.rom_start,
                 candidate.key.rom_end,
                 candidate.key.va_start,
                 candidate.key.va_end,
                 seeds.len(),
-                seeds[0],
             ),
         });
         let mapping_fact = db.insert(Fact::RomMapping {
@@ -511,12 +712,15 @@ pub fn scan_boot_pi_dma_banks(rom: &NormalizedRom, db: &mut FactDb) -> BootPiDma
 mod tests {
     use super::*;
     use crate::rom::normalize;
+    use fn64_cpu_runtime::decoder::Instruction;
 
     const BOOT_VA: u32 = 0x8000_0400;
     const BOOT_ROM_START: usize = 0x1000;
     const BOOT_LEN: usize = 0x4000;
     const NOP: u32 = 0;
     const JR_RA: u32 = 0x03e0_0008;
+    /// SPECIAL3 opcode `0x1f`, undefined in MIPS-III (`Instruction::Unknown`).
+    const UNDECODABLE_WORD: u32 = 0x7c00_0000;
 
     fn i_type(op: u32, rs: u32, rt: u32, imm: i16) -> u32 {
         (op << 26) | (rs << 21) | (rt << 16) | (imm as u16 as u32)
@@ -534,35 +738,39 @@ mod tests {
         (0x03 << 26) | ((target >> 2) & 0x03ff_ffff)
     }
 
+    fn j(target: u32) -> u32 {
+        (0x02 << 26) | ((target >> 2) & 0x03ff_ffff)
+    }
+
     /// Clean-room recognized `osPiStartDma` body matching `host_bindings::io`.
     fn pi_start_dma_body(callee_va: u32) -> Vec<u32> {
         let mut words = vec![
-            i_type(0x09, 29, 29, -48), // addiu $sp, $sp, -48
-            i_type(0x0f, 0, 9, -32000), // lui $t1, 0x8300
-            i_type(0x23, 9, 9, 16),     // lw $t1, 16($t1)
-            i_type(0x2b, 29, 31, 44),   // sw $ra, 44($sp)
-            i_type(0x05, 9, 0, 3),      // bne $t1, $zero, +3
+            i_type(0x09, 29, 29, -48),
+            i_type(0x0f, 0, 9, -32000),
+            i_type(0x23, 9, 9, 16),
+            i_type(0x2b, 29, 31, 44),
+            i_type(0x05, 9, 0, 3),
             NOP,
-            NOP, // patched below to unconditional branch
-            i_type(0x09, 0, 2, -1), // addiu $v0, $zero, -1
-            i_type(0x05, 6, 0, 2),  // bne $a2, $zero, +2
-            i_type(0x09, 0, 8, 12), // addiu $t0, $zero, 12
-            i_type(0x09, 0, 8, 11), // addiu $t0, $zero, 11
-            i_type(0x29, 4, 8, 0),  // sh $t0, 0($a0)
-            i_type(0x28, 4, 5, 2),  // sb $a1, 2($a0)
-            i_type(0x28, 4, 0, 3),  // sb $zero, 3($a0)
-            i_type(0x23, 29, 8, 72), // lw $t0, 72($sp)
-            i_type(0x2b, 4, 8, 4),   // sw $t0, 4($a0)
-            i_type(0x23, 29, 8, 64), // lw $t0, 64($sp)
-            i_type(0x2b, 4, 8, 8),   // sw $t0, 8($a0)
-            i_type(0x2b, 4, 7, 12),  // sw $a3, 12($a0)
-            i_type(0x23, 29, 8, 68), // lw $t0, 68($sp)
-            i_type(0x2b, 4, 8, 16),  // sw $t0, 16($a0)
+            NOP,
+            i_type(0x09, 0, 2, -1),
+            i_type(0x05, 6, 0, 2),
+            i_type(0x09, 0, 8, 12),
+            i_type(0x09, 0, 8, 11),
+            i_type(0x29, 4, 8, 0),
+            i_type(0x28, 4, 5, 2),
+            i_type(0x28, 4, 0, 3),
+            i_type(0x23, 29, 8, 72),
+            i_type(0x2b, 4, 8, 4),
+            i_type(0x23, 29, 8, 64),
+            i_type(0x2b, 4, 8, 8),
+            i_type(0x2b, 4, 7, 12),
+            i_type(0x23, 29, 8, 68),
+            i_type(0x2b, 4, 8, 16),
             jal(callee_va),
             NOP,
-            i_type(0x23, 29, 31, 44), // lw $ra, 44($sp)
+            i_type(0x23, 29, 31, 44),
             JR_RA,
-            i_type(0x09, 29, 29, 48), // addiu $sp, $sp, 48
+            i_type(0x09, 29, 29, 48),
         ];
         words[6] = i_type(0x04, 0, 0, (words.len() - 10) as i16);
         words
@@ -620,17 +828,15 @@ mod tests {
 
         let mut boot = vec![NOP; BOOT_LEN / 4];
         let mut entry = Vec::new();
-        // Direct osPiStartDma(&mb, 0, OS_READ=0, 0xb010_0000, 0x8020_0000, 0x1000, &mq)
         entry.push(i_type(0x09, 29, 29, -0x30));
-        emit_const32(&mut entry, 6, 0); // direction = OS_READ
-        emit_const32(&mut entry, 7, 0xb010_0000); // KSEG1 PI_DOM1_ADDR2 -> rom 0x10_0000
-        emit_const32(&mut entry, 8, 0x8020_0000); // dramAddr
+        emit_const32(&mut entry, 6, 0);
+        emit_const32(&mut entry, 7, 0xb010_0000);
+        emit_const32(&mut entry, 8, 0x8020_0000);
         entry.push(i_type(0x2b, 29, 8, 0x10));
-        emit_const32(&mut entry, 9, 0x1000); // byte_count
+        emit_const32(&mut entry, 9, 0x1000);
         entry.push(i_type(0x2b, 29, 9, 0x14));
         entry.push(jal(pi_va));
         entry.push(NOP);
-        // Authoritative call into the DMA'd bank!
         entry.push(jal(0x8020_0000));
         entry.push(NOP);
         entry.push(JR_RA);
@@ -641,7 +847,6 @@ mod tests {
         boot[pi_off_words..pi_off_words + pi_body.len()].copy_from_slice(&pi_body);
         boot[pi_off_words + 0x40] = JR_RA;
 
-        // Clean MIPS target function at ROM 0x10_0000
         let target_fn = [JR_RA, NOP];
         let (rom, mut db) = build_rom_with_proven_boot(&boot, &[(0x10_0000, &target_fn)]);
 
@@ -666,6 +871,11 @@ mod tests {
 
     #[test]
     fn admits_verified_wrapper_and_enforces_all_soundness_rejections() {
+        assert!(matches!(
+            decode(UNDECODABLE_WORD),
+            Instruction::Unknown { .. }
+        ));
+
         let wrapper_off = 0x180usize;
         let wrapper_va = BOOT_VA + (wrapper_off as u32) * 4;
         let pi_off = 0x200usize;
@@ -676,21 +886,21 @@ mod tests {
         let mut entry = Vec::new();
         entry.push(i_type(0x09, 29, 29, -0x30));
 
-        // 1. Valid verified wrapper load (ROM 0x10_0000 -> VA 0x8020_0000, corroborated)
+        // 1. Valid verified wrapper load (ROM 0x10_0000 -> VA 0x8020_0000)
         emit_const32(&mut entry, 4, 0x0010_0000);
         emit_const32(&mut entry, 5, 0x8020_0000);
         emit_const32(&mut entry, 6, 0x1000);
         entry.push(jal(wrapper_va));
         entry.push(NOP);
 
-        // 2. Data-only load (ROM 0x10_2000 -> VA 0x8022_0000, never targeted -> rejected)
+        // 2. Data-only load (ROM 0x10_2000 -> VA 0x8022_0000, never targeted)
         emit_const32(&mut entry, 4, 0x0010_2000);
         emit_const32(&mut entry, 5, 0x8022_0000);
         emit_const32(&mut entry, 6, 0x1000);
         entry.push(jal(wrapper_va));
         entry.push(NOP);
 
-        // 3. Direct FromRdram write (direction = 1 -> rejected)
+        // 3. Direct FromRdram write (direction = 1)
         emit_const32(&mut entry, 6, 1);
         emit_const32(&mut entry, 7, 0x0010_4000);
         emit_const32(&mut entry, 8, 0x8024_0000);
@@ -700,14 +910,14 @@ mod tests {
         entry.push(jal(pi_va));
         entry.push(NOP);
 
-        // 4. SRAM/FlashRAM device address 0x0800_0000 -> rejected
+        // 4. SRAM/FlashRAM device address 0x0800_0000
         emit_const32(&mut entry, 4, 0x0800_0000);
         emit_const32(&mut entry, 5, 0x8026_0000);
         emit_const32(&mut entry, 6, 0x1000);
         entry.push(jal(wrapper_va));
         entry.push(NOP);
 
-        // 5. KSEG1 alias overlapping boot (0xa000_0400 -> physical 0x0000_0400) -> rejected
+        // 5. KSEG1 alias overlapping boot (0xa000_0400 -> physical 0x0000_0400)
         emit_const32(&mut entry, 4, 0x0010_6000);
         emit_const32(&mut entry, 5, 0xa000_0400);
         emit_const32(&mut entry, 6, 0x1000);
@@ -726,14 +936,13 @@ mod tests {
         entry.push(jal(wrapper_va));
         entry.push(NOP);
 
-        // 7. Targeted bank with invalid MIPS instruction -> rejected by clean decode gate
+        // 7. Targeted bank with genuinely undecodable MIPS-III instruction
         emit_const32(&mut entry, 4, 0x0010_e000);
         emit_const32(&mut entry, 5, 0x802a_0000);
         emit_const32(&mut entry, 6, 0x1000);
         entry.push(jal(wrapper_va));
         entry.push(NOP);
 
-        // Authoritative calls into #1 (valid), #3 (FromRdram), #4 (SRAM), #6 (shared), #7 (invalid)
         entry.push(jal(0x8020_0000));
         entry.push(NOP);
         entry.push(jal(0x8024_0000));
@@ -749,25 +958,18 @@ mod tests {
 
         boot[..entry.len()].copy_from_slice(&entry);
 
-        // 1-shot wrapper: dma(dev=$a0, dram=$a1, len=$a2)
         let wrapper = [
             i_type(0x09, 29, 29, -0x20),
             i_type(0x2b, 29, 31, 0x1c),
-            r_type(4, 0, 7, 0x21),       // $a3 = dev
-            r_type(0, 0, 6, 0x21),       // $a2 = OS_READ (0)
-            i_type(0x2b, 29, 5, 0x10),   // sp+0x10 = dram
-            jal(pi_va),                  // jal osPiStartDma
-            i_type(0x2b, 29, 6, 0x14),   // delay: wait -- reg 6 was just zeroed! Use $t0!
+            r_type(4, 0, 7, 0x21),
+            i_type(0x2b, 29, 6, 0x14),
+            i_type(0x2b, 29, 5, 0x10),
+            jal(pi_va),
+            r_type(0, 0, 6, 0x21),
             i_type(0x23, 29, 31, 0x1c),
             JR_RA,
             i_type(0x09, 29, 29, 0x20),
         ];
-        // Fix wrapper so `$a2` (len) is stored before zeroing `$a2`:
-        let mut wrapper = wrapper;
-        wrapper[3] = i_type(0x2b, 29, 6, 0x14); // sp+0x14 = $a2 (len)
-        wrapper[4] = i_type(0x2b, 29, 5, 0x10); // sp+0x10 = $a1 (dram)
-        wrapper[5] = jal(pi_va);
-        wrapper[6] = r_type(0, 0, 6, 0x21); // delay: $a2 = 0 (OS_READ)
         boot[wrapper_off..wrapper_off + wrapper.len()].copy_from_slice(&wrapper);
 
         let pi_body = pi_start_dma_body(pi_callee_va);
@@ -775,7 +977,7 @@ mod tests {
         boot[pi_off + 0x40] = JR_RA;
 
         let valid_fn = [JR_RA, NOP];
-        let invalid_fn = [0xffff_ffffu32, NOP]; // undecodable MIPS word
+        let invalid_fn = [UNDECODABLE_WORD, NOP];
         let (rom, mut db) = build_rom_with_proven_boot(
             &boot,
             &[
@@ -789,10 +991,8 @@ mod tests {
 
         let report = scan_boot_pi_dma_banks(&rom, &mut db);
         assert_eq!(report.wrappers_verified, 1);
-        // Candidates passing physical/ROM/direction/disjoint-from-boot: #1, #2, #6a, #6b, #7 = 5
         assert_eq!(report.candidate_loads, 5);
         assert_eq!(report.overlapping_candidates_withheld, 2);
-        // Only #1 clears executable corroboration + clean decode!
         assert_eq!(report.admitted_banks, 1);
         let mappings = db.proven_rom_mappings();
         assert_eq!(mappings.len(), 2);
@@ -807,5 +1007,201 @@ mod tests {
                 ..
             } if bank == "boot_pidma_0"
         )));
+    }
+
+    #[test]
+    fn rejects_non_dominating_branch_bypassing_direction_argument() {
+        let pi_off = 0x200usize;
+        let pi_va = BOOT_VA + (pi_off as u32) * 4;
+        let pi_callee_va = pi_va + 0x100;
+
+        // Set `$a2 = 1` (OS_WRITE), branch over `addiu $a2, $zero, 0`, then set
+        // the remaining DMA operands at the merge block and call `osPiStartDma`.
+        // Because the merge block has 2 predecessors, the dominating-chain
+        // slicer must NOT read the skipped `$a2 = 0` assignment.
+        let mut boot = vec![NOP; BOOT_LEN / 4];
+        let mut entry = Vec::new();
+        entry.push(i_type(0x09, 29, 29, -0x30)); // 0
+        entry.push(i_type(0x09, 0, 6, 1)); // 1: $a2 = 1 (OS_WRITE)
+        entry.push(i_type(0x05, 4, 0, 2)); // 2: bne $a0, $zero, +2 (lands at 5!)
+        entry.push(NOP); // 3: delay
+        entry.push(i_type(0x09, 0, 6, 0)); // 4: skipped on taken path: $a2 = 0
+        // Merge block at index 5:
+        emit_const32(&mut entry, 7, 0x0010_0000);
+        emit_const32(&mut entry, 8, 0x8020_0000);
+        entry.push(i_type(0x2b, 29, 8, 0x10));
+        emit_const32(&mut entry, 9, 0x1000);
+        entry.push(i_type(0x2b, 29, 9, 0x14));
+        entry.push(jal(pi_va));
+        entry.push(NOP);
+        entry.push(jal(0x8020_0000));
+        entry.push(NOP);
+        entry.push(JR_RA);
+        entry.push(i_type(0x09, 29, 29, 0x30));
+
+        boot[..entry.len()].copy_from_slice(&entry);
+        let pi_body = pi_start_dma_body(pi_callee_va);
+        boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+        boot[pi_off + 0x40] = JR_RA;
+
+        let valid_fn = [JR_RA, NOP];
+        let (rom, mut db) = build_rom_with_proven_boot(&boot, &[(0x10_0000, &valid_fn)]);
+
+        let report = scan_boot_pi_dma_banks(&rom, &mut db);
+        assert_eq!(report.candidate_loads, 0);
+        assert_eq!(report.admitted_banks, 0);
+    }
+
+    #[test]
+    fn end_address_wrapper_participates_in_overlap_detection_with_pi_dom1_addresses() {
+        let wrapper_off = 0x180usize;
+        let wrapper_va = BOOT_VA + (wrapper_off as u32) * 4;
+        let pi_off = 0x200usize;
+        let pi_va = BOOT_VA + (pi_off as u32) * 4;
+        let pi_callee_va = pi_va + 0x100;
+
+        // Two overlapping loads to `0x8020_0000` via an end-address wrapper
+        // passing raw `PI_DOM1_ADDR2` (`0x1010_0000..0x1010_1000` and
+        // `0x1010_2000..0x1010_4000`). Previously `slice.candidate()` rejected
+        // raw end `0x1010_1000` as overflowing 8 MiB RDRAM, allowing a sibling
+        // load into the same slot to slip past overlap withholding.
+        let mut boot = vec![NOP; BOOT_LEN / 4];
+        let mut entry = Vec::new();
+        entry.push(i_type(0x09, 29, 29, -0x30));
+        emit_const32(&mut entry, 4, 0x8020_0000); // dram
+        emit_const32(&mut entry, 5, 0x1010_0000); // rom_start (PI_DOM1_ADDR2)
+        emit_const32(&mut entry, 6, 0x1010_1000); // rom_end
+        entry.push(jal(wrapper_va));
+        entry.push(NOP);
+        emit_const32(&mut entry, 4, 0x8020_0000); // overlapping dram!
+        emit_const32(&mut entry, 5, 0x1010_2000);
+        emit_const32(&mut entry, 6, 0x1010_4000);
+        entry.push(jal(wrapper_va));
+        entry.push(NOP);
+        entry.push(jal(0x8020_0000));
+        entry.push(NOP);
+        entry.push(JR_RA);
+        entry.push(i_type(0x09, 29, 29, 0x30));
+
+        boot[..entry.len()].copy_from_slice(&entry);
+
+        // End-address wrapper: dma(dram=$a0, rom_start=$a1, rom_end=$a2)
+        let wrapper = [
+            i_type(0x09, 29, 29, -0x20),
+            i_type(0x2b, 29, 31, 0x1c),
+            r_type(6, 5, 8, 0x23), // subu $t0, $a2, $a1
+            i_type(0x2b, 29, 4, 0x10),
+            i_type(0x2b, 29, 8, 0x14),
+            r_type(5, 0, 7, 0x21),
+            r_type(0, 0, 6, 0x21),
+            jal(pi_va),
+            NOP,
+            i_type(0x23, 29, 31, 0x1c),
+            JR_RA,
+            i_type(0x09, 29, 29, 0x20),
+        ];
+        boot[wrapper_off..wrapper_off + wrapper.len()].copy_from_slice(&wrapper);
+
+        let pi_body = pi_start_dma_body(pi_callee_va);
+        boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+        boot[pi_off + 0x40] = JR_RA;
+
+        let valid_fn = [JR_RA, NOP];
+        let (rom, mut db) =
+            build_rom_with_proven_boot(&boot, &[(0x10_0000, &valid_fn), (0x10_2000, &valid_fn)]);
+
+        let report = scan_boot_pi_dma_banks(&rom, &mut db);
+        assert_eq!(report.wrappers_verified, 1);
+        assert_eq!(report.candidate_loads, 2);
+        assert_eq!(report.overlapping_candidates_withheld, 2);
+        assert_eq!(report.admitted_banks, 0);
+    }
+
+    #[test]
+    fn rejects_bank_with_rejected_transfer_target_and_rechecks_later_incoming_roots() {
+        let pi_off = 0x200usize;
+        let pi_va = BOOT_VA + (pi_off as u32) * 4;
+        let pi_callee_va = pi_va + 0x100;
+
+        let mut boot = vec![NOP; BOOT_LEN / 4];
+        let mut entry = Vec::new();
+        entry.push(i_type(0x09, 29, 29, -0x30));
+
+        // Bank C (0x8024_0000): jumps directly into consecutive control transfers
+        // (`rejected_transfer_targets` non-empty -> must be rejected!).
+        emit_const32(&mut entry, 6, 0);
+        emit_const32(&mut entry, 7, 0x0010_0000);
+        emit_const32(&mut entry, 8, 0x8024_0000);
+        entry.push(i_type(0x2b, 29, 8, 0x10));
+        emit_const32(&mut entry, 9, 0x1000);
+        entry.push(i_type(0x2b, 29, 9, 0x14));
+        entry.push(jal(pi_va));
+        entry.push(NOP);
+
+        // Bank A (0x8020_0000): root 0x8020_0000 is clean and calls Bank B
+        // (0x8022_0000); Bank B calls a second root 0x8020_0020 inside Bank A
+        // which contains UNDECODABLE_WORD! Re-checking Bank A with the new root
+        // must poison Bank A and restart so NEITHER Bank A nor Bank B (which was
+        // only reachable via Bank A) is admitted.
+        emit_const32(&mut entry, 6, 0);
+        emit_const32(&mut entry, 7, 0x0010_2000);
+        emit_const32(&mut entry, 8, 0x8020_0000);
+        entry.push(i_type(0x2b, 29, 8, 0x10));
+        emit_const32(&mut entry, 9, 0x1000);
+        entry.push(i_type(0x2b, 29, 9, 0x14));
+        entry.push(jal(pi_va));
+        entry.push(NOP);
+
+        emit_const32(&mut entry, 6, 0);
+        emit_const32(&mut entry, 7, 0x0010_4000);
+        emit_const32(&mut entry, 8, 0x8022_0000);
+        entry.push(i_type(0x2b, 29, 8, 0x10));
+        emit_const32(&mut entry, 9, 0x1000);
+        entry.push(i_type(0x2b, 29, 9, 0x14));
+        entry.push(jal(pi_va));
+        entry.push(NOP);
+
+        entry.push(jal(0x8024_0000)); // calls Bank C
+        entry.push(NOP);
+        entry.push(jal(0x8020_0000)); // calls Bank A -> Bank B -> invalid Bank A root
+        entry.push(NOP);
+        entry.push(JR_RA);
+        entry.push(i_type(0x09, 29, 29, 0x30));
+
+        boot[..entry.len()].copy_from_slice(&entry);
+        let pi_body = pi_start_dma_body(pi_callee_va);
+        boot[pi_off..pi_off + pi_body.len()].copy_from_slice(&pi_body);
+        boot[pi_off + 0x40] = JR_RA;
+
+        // Bank C: j 0x8024_0010; nop; ...; 0x8024_0010: jr $ra; jr $ra (control in delay!)
+        let bank_c = [j(0x8024_0010), NOP, NOP, NOP, JR_RA, JR_RA];
+        // Bank A: 0x8020_0000 calls 0x8022_0000 cleanly; 0x8020_0020 is undecodable
+        let bank_a = [
+            jal(0x8022_0000),
+            NOP,
+            JR_RA,
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            NOP,
+            UNDECODABLE_WORD,
+            NOP,
+        ];
+        // Bank B: 0x8022_0000 calls 0x8020_0020 (poisoned second root in Bank A)
+        let bank_b = [jal(0x8020_0020), NOP, JR_RA, NOP];
+
+        let (rom, mut db) = build_rom_with_proven_boot(
+            &boot,
+            &[
+                (0x10_0000, &bank_c),
+                (0x10_2000, &bank_a),
+                (0x10_4000, &bank_b),
+            ],
+        );
+
+        let report = scan_boot_pi_dma_banks(&rom, &mut db);
+        assert_eq!(report.candidate_loads, 3);
+        assert_eq!(report.admitted_banks, 0);
     }
 }

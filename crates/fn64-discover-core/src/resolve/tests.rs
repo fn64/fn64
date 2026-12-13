@@ -2725,33 +2725,102 @@
     #[test]
     fn null_guarded_static_zero_callback_stays_open() {
         let base = 0x8000_0000u32;
-        // Models `if (g_obj != NULL) { g_obj->vtable->fn(); }` where the ROM's
-        // initial static word at 0x8000_0040 is 0. On the `$v1 != 0` edge, the
-        // ROM-initial 0 must be widened to Unknown rather than propagating
-        // through `lw $v0, 0($v1)` and falsely certifying `jalr $v0` as `[0]`.
+        // Models a null-guarded mutable static load (`0x8000_0050`, initially 0)
+        // combined with an in-bank offset `0x8000_0030` before `jalr $v0`.
+        // Without static-zero widening on the `$v1 != 0` edge, `$v1 = 0` would
+        // propagate into `$v0 = 0x8000_0030` (a valid in-bank address!) and
+        // falsely certify `Exhaustive([0x8000_0030])` independently of
+        // `reject_unusable_targets`.
         let words = [
             enc_u(0x0f, 0, 9, 0x8000),  // 0x00: lui   $t1, 0x8000
-            enc_i(0x23, 9, 3, 0x40),    // 0x04: lw    $v1, 0x40($t1) (static 0)
-            enc_i(0x04, 3, 0, 4),       // 0x08: beq   $v1, $zero, 0x1c
+            enc_i(0x23, 9, 3, 0x50),    // 0x04: lw    $v1, 0x50($t1) (static 0)
+            enc_i(0x04, 3, 0, 6),       // 0x08: beq   $v1, $zero, 0x24
             NOP,                        // 0x0c: nop
-            enc_i(0x23, 3, 2, 0),       // 0x10: lw    $v0, 0($v1)
-            enc_r(2, 0, 31, 0, 0x09),   // 0x14: jalr  $v0
-            NOP,                        // 0x18: nop
-            enc_r(31, 0, 0, 0, 0x08),   // 0x1c: jr    $ra
+            enc_u(0x0f, 0, 10, 0x8000), // 0x10: lui   $t2, 0x8000
+            enc_i(0x09, 10, 10, 0x30),  // 0x14: addiu $t2, $t2, 0x30
+            enc_r(10, 3, 2, 0, 0x21),   // 0x18: addu  $v0, $t2, $v1
+            enc_r(2, 0, 31, 0, 0x09),   // 0x1c: jalr  $v0
             NOP,                        // 0x20: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x24: jr    $ra
+            NOP,                        // 0x28: nop
+            NOP,                        // 0x2c: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x30: jr    $ra (in-bank decoy target)
+            NOP,                        // 0x34: nop
         ];
         let mut bytes = asm(&words);
-        bytes.resize(0x50, 0);
+        bytes.resize(0x60, 0);
 
         let closure =
             build_cfg_value_set_closed("null_guard_static_zero", &bytes, base, &[base]);
         let site = closure
             .indirect
             .iter()
-            .find(|r| r.site_pc == 0x8000_0014)
+            .find(|r| r.site_pc == 0x8000_001c)
             .expect("null-guarded jalr site");
         assert_eq!(site.state, IndirectProofState::Open);
         assert!(site.targets.is_empty());
+    }
+
+    #[test]
+    fn branch_and_link_clobbers_caller_saved_before_zero_guard() {
+        let base = 0x8000_0000u32;
+        // Set `$t0 = 0`, invoke `bgezal $zero, helper` where `helper` clobbers
+        // `$t0` to `0xffff_ffff_0000_0000` (non-zero 64-bit, zero low 32 bits),
+        // then guard `$t0` with `beq $t0, $zero, skip`. Because `bgezal` must
+        // clobber caller-saved registers on its fallthrough return edge, `$t0`
+        // becomes Unknown, the nonzero edge (`0x18`) is NOT pruned, the
+        // nonzero-only `jalr` at `0x20` resolves `Exhaustive([0x8000_0040])`,
+        // and the merged `jalr` at `0x28` cannot falsely certify `[0x8000_0038]`
+        // alone.
+        let words = [
+            enc_i(0x09, 0, 8, 0),       // 0x00: addiu $t0, $zero, 0
+            enc_i(0x01, 0, 17, 18),     // 0x04: bgezal $zero, 0x50 (helper)
+            NOP,                        // 0x08: nop
+            enc_u(0x0f, 0, 9, 0x8000),  // 0x0c: lui   $t1, 0x8000
+            enc_i(0x04, 8, 0, 5),       // 0x10: beq   $t0, $zero, 0x28 (merge)
+            enc_i(0x09, 9, 9, 0x38),    // 0x14: addiu $t1, $t1, 0x38 (delay: target A)
+            enc_u(0x0f, 0, 9, 0x8000),  // 0x18: lui   $t1, 0x8000 (nonzero path!)
+            enc_i(0x09, 9, 9, 0x40),    // 0x1c: addiu $t1, $t1, 0x40 (target B)
+            enc_r(9, 0, 31, 0, 0x09),   // 0x20: jalr  $t1 (nonzero-only site)
+            NOP,                        // 0x24: nop
+            enc_r(9, 0, 31, 0, 0x09),   // 0x28: jalr  $t1 (merged site)
+            NOP,                        // 0x2c: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x30: jr    $ra
+            NOP,                        // 0x34: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x38: jr    $ra (target A)
+            NOP,                        // 0x3c: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x40: jr    $ra (target B)
+            NOP,                        // 0x44: nop
+            NOP,                        // 0x48: nop
+            NOP,                        // 0x4c: nop
+            // helper at 0x50: lui $t0, 0x8000; daddu $t0, $t0, $t0; jr $ra; nop
+            enc_u(0x0f, 0, 8, 0x8000),  // 0x50: lui   $t0, 0x8000
+            enc_r(8, 8, 8, 0, 0x2d),    // 0x54: daddu $t0, $t0, $t0
+            enc_r(31, 0, 0, 0, 0x08),   // 0x58: jr    $ra
+            NOP,                        // 0x5c: nop
+        ];
+        let bytes = asm(&words);
+
+        let closure =
+            build_cfg_value_set_closed("bgezal_clobbers_zero_guard", &bytes, base, &[base]);
+        let nonzero_site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0020)
+            .expect("nonzero-branch jalr site after bgezal");
+        assert_eq!(nonzero_site.state, IndirectProofState::Exhaustive);
+        assert_eq!(nonzero_site.targets, vec![0x8000_0040]);
+
+        let merged_site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0028)
+            .expect("merged jalr site after bgezal");
+        assert_ne!(
+            (merged_site.state, merged_site.targets.as_slice()),
+            (IndirectProofState::Exhaustive, &[0x8000_0038][..]),
+            "merged jalr must not falsely drop the nonzero target after bgezal"
+        );
     }
 
     #[test]

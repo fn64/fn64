@@ -623,9 +623,17 @@ fn validate_discovery(discovery: &DiscoveryReceipt) -> Result<(), SnapshotWorksp
     ];
     let tail_ok = match strategies.get(3..) {
         Some([]) => true,
-        Some([DiscoveryStrategyWire::BootPiDma]) => true,
+        Some([DiscoveryStrategyWire::BootPiDma]) => {
+            discovery.selected == DiscoveryStrategyWire::BootPiDma
+                && discovery.outcomes[3].admitted_intervals > 0
+                && discovery.outcomes[3].proven_mappings > discovery.outcomes[0].proven_mappings
+        }
         Some([DiscoveryStrategyWire::UntabledDeltaVote]) => true,
-        Some([DiscoveryStrategyWire::BootPiDma, DiscoveryStrategyWire::UntabledDeltaVote]) => true,
+        Some([DiscoveryStrategyWire::BootPiDma, DiscoveryStrategyWire::UntabledDeltaVote]) => {
+            discovery.selected != DiscoveryStrategyWire::BootPiDma
+                && discovery.outcomes[3].admitted_intervals == 0
+                && discovery.outcomes[3].proven_mappings == discovery.outcomes[0].proven_mappings
+        }
         _ => false,
     };
     if !baseline_ok

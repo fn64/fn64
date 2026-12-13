@@ -2170,6 +2170,7 @@ pub(super) fn apply_branch_edge_transfer(
     words: &[(u32, u32)],
     successor: u32,
     annuls_delay_slot: bool,
+    clobbers_callers: bool,
     bound: Option<(u32, u8, u32)>,
     nonneg: Option<(u32, u8)>,
     zero_guard: Option<(u32, u32, u8)>,
@@ -2189,7 +2190,12 @@ pub(super) fn apply_branch_edge_transfer(
     if matches!(edge_zero, Some((_, ZeroGuardOutcome::Infeasible))) {
         return BranchEdgeTransfer::Infeasible;
     }
-    if !annuls_delay_slot && edge_bound.is_none() && edge_nonneg.is_none() && edge_zero.is_none() {
+    if !annuls_delay_slot
+        && !clobbers_callers
+        && edge_bound.is_none()
+        && edge_nonneg.is_none()
+        && edge_zero.is_none()
+    {
         return BranchEdgeTransfer::Carry;
     }
     if let Some(pre) = pre_delay {
@@ -2216,6 +2222,9 @@ pub(super) fn apply_branch_edge_transfer(
                 );
             }
         }
+        if clobbers_callers {
+            edge_state.clobber_callers();
+        }
         BranchEdgeTransfer::Refined(edge_state)
     } else {
         let mut outgoing = post_delay.clone();
@@ -2224,6 +2233,9 @@ pub(super) fn apply_branch_edge_transfer(
         }
         if let Some((register, upper)) = edge_bound {
             outgoing.refine_unsigned_upper_bound(register, upper);
+        }
+        if clobbers_callers {
+            outgoing.clobber_callers();
         }
         BranchEdgeTransfer::Refined(outgoing)
     }
@@ -2901,6 +2913,18 @@ pub(super) fn resolve_value_sets_from_roots_observing(
         for (successor, annuls_delay_slot) in block_successor_edges(block) {
             block_newly_mutated.clear();
             block_static_reads.clear();
+            let clobbers_callers = matches!(
+                block.terminator,
+                BlockTerminator::Branch {
+                    fallthrough,
+                    link: true,
+                    ..
+                } | BlockTerminator::BranchLikely {
+                    fallthrough,
+                    link: true,
+                    ..
+                } if successor == fallthrough
+            );
             let refined = {
                 let mut tracker = StaticMemoryTracker {
                     mutated: &mut local_mutated,
@@ -2913,6 +2937,7 @@ pub(super) fn resolve_value_sets_from_roots_observing(
                     &words,
                     successor,
                     annuls_delay_slot,
+                    clobbers_callers,
                     bound,
                     nonneg,
                     zero_guard,
