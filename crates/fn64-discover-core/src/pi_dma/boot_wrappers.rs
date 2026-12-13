@@ -286,14 +286,7 @@ impl WrapVal {
                     None => Unknown,
                 }
             }
-            (Arg(l), Chunk { reg: l2, cap }) | (Chunk { reg: l2, cap }, Arg(l)) if l == l2 => {
-                Chunk { reg: l, cap }
-            }
-            (Chunk { reg: l, cap: c1 }, Chunk { reg: l2, cap: c2 })
-            | (Chunk { reg: l, cap: c1 }, Rem { reg: l2, cap: c2, .. })
-            | (Rem { reg: l, cap: c1, .. }, Chunk { reg: l2, cap: c2 })
-                if l == l2 =>
-            {
+            (Chunk { reg: l, cap: c1 }, Chunk { reg: l2, cap: c2 }) if l == l2 => {
                 match merge_optional_cap(c1, c2) {
                     Some(cap) => Chunk { reg: l, cap },
                     None => Unknown,
@@ -372,52 +365,10 @@ impl WrapVal {
                 None => Unknown,
             },
             (
-                EndMinusStart { start, end },
-                ChunkEndMinusStart {
-                    start: s2,
-                    end: e2,
-                    cap,
-                },
-            )
-            | (
-                ChunkEndMinusStart {
-                    start: s2,
-                    end: e2,
-                    cap,
-                },
-                EndMinusStart { start, end },
-            ) if start == s2 && end == e2 => ChunkEndMinusStart { start, end, cap },
-            (
                 ChunkEndMinusStart {
                     start,
                     end,
                     cap: c1,
-                },
-                ChunkEndMinusStart {
-                    start: s2,
-                    end: e2,
-                    cap: c2,
-                },
-            )
-            | (
-                ChunkEndMinusStart {
-                    start,
-                    end,
-                    cap: c1,
-                },
-                RemEndMinusStart {
-                    start: s2,
-                    end: e2,
-                    cap: c2,
-                    ..
-                },
-            )
-            | (
-                RemEndMinusStart {
-                    start,
-                    end,
-                    cap: c1,
-                    ..
                 },
                 ChunkEndMinusStart {
                     start: s2,
@@ -1392,10 +1343,14 @@ fn run_wrapper_pass(
     os_pi_start_dma: u32,
     allow_backedges: bool,
 ) -> Option<PassResult> {
+    // Store per-predecessor-edge incoming states and recompute each block's
+    // entry state cleanly as the join over its active incoming edges, avoiding
+    // stale transient joins (so `Chunk` is only ever formed by joining an
+    // unclamped length with a constant cap, never by joining `Arg` with `Chunk`).
+    let mut edge_in: Vec<BTreeMap<(usize, u8), WrapState>> = vec![BTreeMap::new(); cfg.blocks.len()];
+    edge_in[0].insert((usize::MAX, 0), WrapState::entry());
     let mut incoming: Vec<Option<WrapState>> = vec![None; cfg.blocks.len()];
     incoming[0] = Some(WrapState::entry());
-    // Pop in ascending block order (`BTreeSet`) so forward clamp branches join
-    // before the merge/DMA block executes (no premature visit with raw `Arg`).
     let mut worklist = BTreeSet::from([0usize]);
     let mut dma_call_state: Option<WrapState> = None;
     let mut reduced_in_blocks: BTreeMap<usize, BTreeSet<(u8, ChunkStep)>> = BTreeMap::new();
@@ -1417,10 +1372,13 @@ fn run_wrapper_pass(
                 }
                 propagate_edge(
                     cfg,
+                    block_idx,
+                    0,
                     block.start,
                     *next,
                     &state,
                     allow_backedges,
+                    &mut edge_in,
                     &mut incoming,
                     &mut worklist,
                 );
@@ -1432,10 +1390,13 @@ fn run_wrapper_pass(
                 exec_wrap_word(&mut state, window[block.end - 1], &mut effects);
                 propagate_edge(
                     cfg,
+                    block_idx,
+                    0,
                     block.start,
                     *target,
                     &state,
                     allow_backedges,
+                    &mut edge_in,
                     &mut incoming,
                     &mut worklist,
                 );
@@ -1452,20 +1413,26 @@ fn run_wrapper_pass(
                 exec_wrap_word(&mut taken_state, window[block.end - 1], &mut effects);
                 propagate_edge(
                     cfg,
+                    block_idx,
+                    1,
                     block.start,
                     *target,
                     &taken_state,
                     allow_backedges,
+                    &mut edge_in,
                     &mut incoming,
                     &mut worklist,
                 );
                 let fall_state = if *likely { &state } else { &taken_state };
                 propagate_edge(
                     cfg,
+                    block_idx,
+                    0,
                     block.start,
                     *fallthrough,
                     fall_state,
                     allow_backedges,
+                    &mut edge_in,
                     &mut incoming,
                     &mut worklist,
                 );
@@ -1476,10 +1443,7 @@ fn run_wrapper_pass(
                 }
                 exec_wrap_word(&mut state, window[block.end - 1], &mut effects);
                 if *target_va == os_pi_start_dma {
-                    dma_call_state = Some(match &dma_call_state {
-                        Some(prev) => prev.join(&state),
-                        None => state.clone(),
-                    });
+                    dma_call_state = Some(state.clone());
                     state.clobber_call(0x1c);
                     state.reset_stepped_after_dma_call();
                 } else {
@@ -1487,10 +1451,13 @@ fn run_wrapper_pass(
                 }
                 propagate_edge(
                     cfg,
+                    block_idx,
+                    0,
                     block.start,
                     *next,
                     &state,
                     allow_backedges,
+                    &mut edge_in,
                     &mut incoming,
                     &mut worklist,
                 );
@@ -1517,12 +1484,16 @@ fn run_wrapper_pass(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn propagate_edge(
     cfg: &WrapCfg,
+    source_block_idx: usize,
+    edge_tag: u8,
     source_word_start: usize,
     target_word_start: usize,
     outgoing: &WrapState,
     allow_backedges: bool,
+    edge_in: &mut [BTreeMap<(usize, u8), WrapState>],
     incoming: &mut [Option<WrapState>],
     worklist: &mut BTreeSet<usize>,
 ) {
@@ -1532,22 +1503,33 @@ fn propagate_edge(
     let Some(&succ_idx) = cfg.by_start.get(&target_word_start) else {
         return;
     };
-    let changed = match &mut incoming[succ_idx] {
-        Some(existing) => {
-            let joined = existing.join(outgoing);
-            if *existing == joined {
+    let slot = edge_in[succ_idx].entry((source_block_idx, edge_tag));
+    let edge_changed = match slot {
+        std::collections::btree_map::Entry::Occupied(mut occ) => {
+            if occ.get() == outgoing {
                 false
             } else {
-                *existing = joined;
+                occ.insert(outgoing.clone());
                 true
             }
         }
-        slot @ None => {
-            *slot = Some(outgoing.clone());
+        std::collections::btree_map::Entry::Vacant(vac) => {
+            vac.insert(outgoing.clone());
             true
         }
     };
-    if changed {
+    if !edge_changed {
+        return;
+    }
+    let mut joined: Option<WrapState> = None;
+    for state in edge_in[succ_idx].values() {
+        joined = Some(match joined {
+            Some(prev) => prev.join(state),
+            None => state.clone(),
+        });
+    }
+    if incoming[succ_idx] != joined {
+        incoming[succ_idx] = joined;
         worklist.insert(succ_idx);
     }
 }
@@ -1915,6 +1897,7 @@ mod tests {
             DevStepsTwicePerIteration,
             DevStepsByRemainder,
             DevStepsByOriginalArg,
+            DevStepsByConditionallyClampedArg,
         }
 
         let make_image = |variant: Variant| {
@@ -1937,16 +1920,16 @@ mod tests {
             words[w + 7] = i_type(0x05, 2, 0, 2); // bne $v0, $zero, w+10
             words[w + 8] = r_type(18, 0, 19, 0x21); // (delay) $s3 = rem
             words[w + 9] = i_type(0x09, 0, 19, 0x4000); // $s3 = 0x4000
-            words[w + 10] = if matches!(variant, Variant::BranchToWrite) {
-                i_type(0x05, 7, 0, 2)
-            } else {
-                NOP
+            words[w + 10] = match variant {
+                Variant::BranchToWrite => i_type(0x05, 7, 0, 2),
+                Variant::DevStepsByConditionallyClampedArg => i_type(0x05, 18, 19, 2), // bne $s2, $s3, w+13
+                _ => NOP,
             };
             words[w + 11] = i_type(0x09, 0, 6, 0);
-            words[w + 12] = if matches!(variant, Variant::BranchToWrite) {
-                i_type(0x09, 0, 6, 1)
-            } else {
-                NOP
+            words[w + 12] = match variant {
+                Variant::BranchToWrite => i_type(0x09, 0, 6, 1),
+                Variant::DevStepsByConditionallyClampedArg => r_type(19, 0, 20, 0x21), // $s4 = $s3 only on fallthrough
+                _ => NOP,
             };
             words[w + 13] = r_type(16, 0, 7, 0x21);
             words[w + 14] = i_type(0x2b, 29, 17, 0x10);
@@ -1957,7 +1940,9 @@ mod tests {
             words[w + 19] = match variant {
                 Variant::DevStepsByFour | Variant::BothStepByFour => i_type(0x09, 16, 16, 4),
                 Variant::DevStepsByRemainder => r_type(16, 18, 16, 0x21),
-                Variant::DevStepsByOriginalArg => r_type(16, 20, 16, 0x21),
+                Variant::DevStepsByOriginalArg | Variant::DevStepsByConditionallyClampedArg => {
+                    r_type(16, 20, 16, 0x21)
+                }
                 _ => r_type(16, 19, 16, 0x21),
             };
             words[w + 20] = match variant {
@@ -2041,6 +2026,15 @@ mod tests {
             )
             .is_empty(),
             "chunked wrapper advancing dev by unclamped original len arg must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::DevStepsByConditionallyClampedArg),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "chunked wrapper advancing dev by conditionally-clamped arg must be rejected"
         );
     }
 
