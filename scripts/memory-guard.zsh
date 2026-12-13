@@ -35,6 +35,10 @@ typeset -i elapsed_seconds=0
 typeset -i root_pid=0
 typeset -i guard_pgid=0
 typeset -r session_helper=/usr/bin/perl
+# On Darwin XNU, a process enters SZOMB (`Z*`) only after every thread exits,
+# whereas on Linux a zombie thread-group leader can still have live worker
+# threads (procps-ng MR 306). Restrict zombie-row skipping to Darwin only (#639).
+typeset -ri skip_darwin_zombies=$([[ "$(uname -s)" == Darwin ]] && print 1 || print 0)
 typeset ready_dir=
 typeset ready_path=
 
@@ -148,9 +152,19 @@ collect_group() {
     local process_pid
     local process_pgid
     local process_rss_kib
+    local process_state
     local process_command
 
-    process_snapshot=$(ps -axo pid=,pgid=,rss=,comm= 2>/dev/null) || return 1
+    # On Darwin XNU, `ps` retains exited direct children as `Z` entries until
+    # zsh reaps them; skipping `Z*` on Darwin avoids a spurious poll-interval
+    # sleep on fast commands and prevents exit 97 after child completion (#639).
+    # On Linux, keep every row so a zombie thread-group leader with surviving
+    # worker threads is never dropped.
+    if (( skip_darwin_zombies )); then
+        process_snapshot=$(ps -axo pid=,pgid=,rss=,state=,comm= 2>/dev/null) || return 1
+    else
+        process_snapshot=$(ps -axo pid=,pgid=,rss=,comm= 2>/dev/null) || return 1
+    fi
     guarded_pids=()
     tree_rss_kib=0
     largest_process_pid=0
@@ -158,13 +172,23 @@ collect_group() {
     largest_process_command=unknown
     for line in ${(f)process_snapshot}; do
         fields=(${=line})
-        (( ${#fields} >= 3 )) || return 1
+        if (( skip_darwin_zombies )); then
+            (( ${#fields} >= 4 )) || return 1
+        else
+            (( ${#fields} >= 3 )) || return 1
+        fi
         process_pid=$fields[1]
         process_pgid=$fields[2]
         process_rss_kib=$fields[3]
         [[ "$process_pid" == <-> && "$process_pgid" == <-> && "$process_rss_kib" == <-> ]] || return 1
         (( process_pgid == guard_pgid )) || continue
-        process_command=${fields[4]:-unknown}
+        if (( skip_darwin_zombies )); then
+            process_state=$fields[4]
+            [[ "$process_state" == Z* ]] && continue
+            process_command=${fields[5]:-unknown}
+        else
+            process_command=${fields[4]:-unknown}
+        fi
         guarded_pids+=("$process_pid")
         (( tree_rss_kib += process_rss_kib ))
         if (( process_rss_kib > largest_process_rss_kib )); then
@@ -206,7 +230,11 @@ terminate_group() {
 # bridge are present. Non-interactive zsh cannot enable job-control process
 # groups reliably on macOS, so the system Perl POSIX binding is the small
 # launch boundary.
-ps -axo pid=,pgid=,rss=,comm= >/dev/null 2>&1 || {
+if (( skip_darwin_zombies )); then
+    ps -axo pid=,pgid=,rss=,state=,comm= >/dev/null 2>&1
+else
+    ps -axo pid=,pgid=,rss=,comm= >/dev/null 2>&1
+fi || {
     print -u2 -- "memory guard: process-table access is unavailable; refusing to launch"
     exit 98
 }
@@ -225,17 +253,22 @@ ready_dir=$(mktemp -d "${TMPDIR:-/tmp}/fn64-memory-guard.XXXXXX") || {
 }
 ready_path=$ready_dir/ready
 cleanup_ready() {
-    [[ -n "$ready_path" ]] && rm -f -- "$ready_path"
+    [[ -n "$ready_path" ]] && rm -f -- "$ready_path" "$ready_path.tmp"
     [[ -n "$ready_dir" ]] && rmdir -- "$ready_dir" 2>/dev/null || true
 }
 trap cleanup_ready EXIT
 
+# Publish the readiness file via temp-file + atomic rename so the parent's
+# `[[ ! -f "$ready_path" ]]` loop can never observe an empty file created by
+# `open(">", $ready)` before `print`/`close` complete.
 "$session_helper" -MPOSIX=setsid -e '
     my $ready = shift @ARGV;
+    my $tmp = "$ready.tmp";
     defined(setsid()) or die "setsid: $!\n";
-    open my $handle, ">", $ready or die "ready: $!\n";
+    open my $handle, ">", $tmp or die "ready: $!\n";
     print {$handle} "$$\n" or die "ready write: $!\n";
     close $handle or die "ready close: $!\n";
+    rename $tmp, $ready or die "ready rename: $!\n";
     exec { $ARGV[0] } @ARGV or die "exec: $!\n";
 ' -- "$ready_path" "$@" &
 root_pid=$!
@@ -247,6 +280,10 @@ guard_pgid=$root_pid
 # unproven group identifier.
 while [[ ! -f "$ready_path" ]]; do
     if ! kill -0 "$root_pid" 2>/dev/null; then
+        # Recheck readiness before declaring launch failure in case the child
+        # atomically published `$ready_path` and exited between the loop check
+        # and `kill -0`.
+        [[ -f "$ready_path" ]] && break
         wait "$root_pid" 2>/dev/null || true
         print -u2 -- "memory guard: failed to establish isolated process group; command not launched"
         exit 98
@@ -285,6 +322,7 @@ while true; do
 
     if ! read_free_percent; then
         print -u2 -- "memory guard: cannot read system free percentage; terminating exact group $guard_pgid"
+        record_json_sample free_memory_unavailable
         terminate_group
         wait "$root_pid" 2>/dev/null || true
         exit 97

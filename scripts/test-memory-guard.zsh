@@ -95,4 +95,20 @@ if (( invalid_poll_exit != 2 )); then
     exit 1
 fi
 
+# An already-exited direct child waiting as a zombie must not force a full
+# poll-interval sleep or fail exit-code preservation on macOS XNU (#639).
+zmodload zsh/datetime
+typeset -F fast_start=$EPOCHREALTIME
+FN64_GUARD_POLL_SECONDS=2 run_guard /usr/bin/true
+typeset -ri zombie_skip_exit=$?
+typeset -F fast_elapsed=$(( EPOCHREALTIME - fast_start ))
+if (( zombie_skip_exit != 0 )); then
+    print -u2 -- "memory guard self-test: fast command failed under zombie-skip check (exit $zombie_skip_exit)"
+    exit 1
+fi
+if [[ "$(uname -s)" == Darwin ]] && (( fast_elapsed >= 1.8 )); then
+    print -u2 -- "memory guard self-test: exited direct child zombie stalled guard for ${fast_elapsed}s"
+    exit 1
+fi
+
 print -- "memory guard self-test: PASS"
