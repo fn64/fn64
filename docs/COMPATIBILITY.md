@@ -15,70 +15,71 @@ Edit [`docs/compat.toml`](compat.toml) and run `python3 scripts/compat-registry.
 |---|---|
 | Tracked titles | **33** |
 | Without shipped external recomp/decomp | **26** |
-| Cold `gate-rom-recompile` pass rate (of tested) | **25/32 (78%)** |
-| Live `fn64-render-wgpu` VI/playable | **10** |
+| Cold `gate-rom-recompile` pass rate (of tested) | **23/32 (72%)** |
+| Live `fn64-render-wgpu` VI/playable | **23** |
 
 ### Cold Discovery Blocker Breakdown
 
 | Blocker Class | Titles |
 |---|---|
-| `Fail (OutsideAllMappings)` | 6 |
+| `Fail (OutsideAllMappings)` | 7 |
+| `Fail (InvalidRangeRelations)` | 1 |
 | `Fail (NoUniqueAdmittedTable)` | 1 |
 
 ## Flagship Showcase
 
 | Cart | Title | Engine / uCode | External Ecosystem | fn64 Discover | fn64 Boot | fn64 wgpu | Blocker / Notes |
 |---|---|---|---|---|---|---|---|
-| `NWXE` | WWF WrestleMania 2000 | AKI / `F3DEX2` | None | Pass | Playable | Playable | Primary flagship showcase; boots through menus into full 3D matches on fn64-render-wgpu. |
+| `NWXE` | WWF WrestleMania 2000 | AKI / `F3DEX2` | None | Pass | Playable | Playable | Primary flagship showcase; boots through menus into full 3D matches on fn64-render-wgpu (re-verified cold --release gate-rom-recompile 76.97s and 180 live VI fields / 57 gfx / 164 audio / p95=13.9ms). |
 
 ## Priority 0 — Immediate Queue (Fast Proofs & AKI Family)
 
 | Cart | Title | Engine / uCode | External Ecosystem | fn64 Discover | fn64 Boot | fn64 wgpu | Blocker / Notes |
 |---|---|---|---|---|---|---|---|
-| `NWNE` | WCW vs. nWo: World Tour | AKI / `F3DEX` | None | Pass | 3D Attract | Live VI | 106 live 640x237 VI frames on wgpu (45s clean); crosses both overlay generations into 3D ring attract demo. |
+| `NWNE` | WCW vs. nWo: World Tour | AKI / `F3DEX` | None | Pass | 3D Attract | Live VI | 106 live 640x237 VI frames on wgpu (45s clean); crosses both overlay generations into 3D ring attract demo (re-verified cold --release gate-rom-recompile 52.03s and 180 live VI fields / 69 unique non-uniform / 69 gfx / 176 audio). |
 | `NW2E` | WCW/nWo Revenge | AKI / `F3DEX2` | None | Pass | 3D Attract | Live VI | Retail USA exception-image capture pending (Starrcade v1.01 ran 132 VI frames cleanly) |
-| `NW4E` | WWF No Mercy | AKI / `F3DEX2` | None | Pass | Logos | Live VI | 26/26 cold host bindings (incl. 9/9 FlashRAM: osFlashInit/ReadId/ReadStatus/ClearStatus/AllErase/SectorErase/WriteBuffer/WriteArray/ReadArray); clears osEPiWriteIo device_type=8 and renders 600 live 640x237 VI frames (475 non-black, 70 unique, 239 gfx, 551 audio tasks (silent), 0 traps) through the WWF copyright, THQ, and JAKKS Interactive logos on fn64-render-wgpu (with FN64_ABSENT_N64DD=1, --save-type flash). |
-| `NTEA` | 1080 Snowboarding | Nintendo EAD / `F3DEX` | None | Pass | Blocked | Untested | Early Nintendo EAD libultra host-binding recognizers missing (osPiStartDma, osSetTimer, osSpTaskLoad, osSpTaskYielded) |
-| `NWRE` | Wave Race 64 | Nintendo EAD / `Fast3D` | Decomp WIP (lloyd/waverace64 (early decomp)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings: 9 unmapped ordinary RDRAM targets (0x801dd85c..0x801eb180) after resident-topology fix |
-| `CFZE` | F-Zero X | Nintendo EAD / `F3DEX2` | Decomp WIP (blazpl/fzerox (decomp WIP)) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8040xxxx (Expansion Pak / 64DD high-RAM region) |
-| `NGUE` | Sin and Punishment | Treasure / `F3DEX2` | None | Pass | Untested | Untested | Passes cold --release gate-rom-recompile (1 bank, 2,628 blocks, 16,279 words, 0 unsupported, 37.59s) after classifying architecturally unconditional non-linking MIPS branches (beq $r,$r etc.) so CFG descent does not fall through into the embedded RSP boot microcode at 0x80056e80 (first word j 0x84001064). Major cult classic with no public recomp. |
-| `NDYE` | Diddy Kong Racing | Rare / `F3DEX` | Decomp WIP (DavidSM64/Diddy-Kong-Racing (high-progress decomp)) | Pass | Untested | Untested | Passes cold --release gate-rom-recompile (1 bank, 19,932 blocks, 121,486 words, 0 unsupported, 74.02s) after binary-search driver dispatch and bounded parallel shard compilation removed the generated-runner rustc compile cliff. High demand, no full PC recomp. |
+| `NW4E` | WWF No Mercy | AKI / `F3DEX2` | None | Pass | Logos | Live VI | 26/26 cold host bindings (incl. 9/9 FlashRAM); passes cold --release gate-rom-recompile (97.85s) and renders live 640x237 VI frames (600-field baseline; re-verified 180 VI fields, 7 unique non-uniform, 25 gfx, 155 audio, p95=16.7ms, 0 traps) on fn64-render-wgpu (with FN64_ABSENT_N64DD=1, --save-type flash). |
+| `NTEA` | 1080 Snowboarding | Nintendo EAD / `F3DEX` | None | Pass | Blocked | Untested | 0 VI interrupts / 0 gfx tasks on dynamic-mapped-runtime lane after 759 PI DMAs (early-EAD timer/SP/VI boot progression blocked) |
+| `NWRE` | Wave Race 64 | Nintendo EAD / `Fast3D` | Decomp WIP (lloyd/waverace64 (early decomp)) | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings on recovered_overlay_0; dynamic-mapped-runtime hits execute_texture_rectangle color-input trap after 60 VI fields |
+| `CFZE` | F-Zero X | Nintendo EAD / `F3DEX2` | Decomp WIP (blazpl/fzerox (decomp WIP)) | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings in 0x8040xxxx (Expansion Pak / 64DD high-RAM region); live VI/gfx/audio verified on dynamic-mapped-runtime lane |
+| `NGUE` | Sin and Punishment | Treasure / `F3DEX2` | None | Pass | Logos | Live VI | Passes cold --release gate-rom-recompile (11.36s); dynamic-mapped-runtime lane renders 180 live VI fields (16 unique non-uniform frames, 71 gfx tasks, 74 audio tasks, 0 traps) on fn64-render-wgpu. Major cult classic with no public recomp. |
+| `NDYE` | Diddy Kong Racing | Rare / `F3DEX` | Decomp WIP (DavidSM64/Diddy-Kong-Racing (high-progress decomp)) | Pass | Blocked | Untested | 0 VI interrupts / 0 gfx tasks on dynamic-mapped-runtime lane (early boot idle before VI configuration) |
 
 ## Priority 1 — High-Demand Underserved Titles
 
 | Cart | Title | Engine / uCode | External Ecosystem | fn64 Discover | fn64 Boot | fn64 wgpu | Blocker / Notes |
 |---|---|---|---|---|---|---|---|
-| `NA2J` | Virtual Pro Wrestling 2: Oudou Keishou | AKI / `F3DEX2` | None | Pass | Logos | Live VI | 15/15 cold host bindings; 180 live 640x237 VI frames (83 non-black, 9 unique, 43 gfx, 164 audio) rendering the Asmik Ace logo on fn64-render-wgpu (with FN64_ABSENT_N64DD=1). |
+| `NA2J` | Virtual Pro Wrestling 2: Oudou Keishou | AKI / `F3DEX2` | None | Pass | Logos | Live VI | 15/15 cold host bindings; passes cold --release gate-rom-recompile (108.15s) and renders 180 live 640x237 VI frames (23 unique non-uniform, 31 gfx, 164 audio, 0 traps) through the Asmik Ace logo on fn64-render-wgpu (with FN64_ABSENT_N64DD=1). |
 | `NNSE` | Beetle Adventure Racing! | Paradigm / `F3DEX2` | None | Pass | Logos | Live VI | Controller Pak prompt dismissal input sequence not yet verified past Start |
-| `NTME` | Mischief Makers | Treasure / `F3DEX` | Decomp WIP (early decomp) | Pass | Blocked | Untested | Early libultra host-binding recognizers missing (3/15 bound; __osRunningThread not located) |
-| `NSKE` | Snowboard Kids | Racdym / Atlus / `F3DEX` | None | Pass | Logos | Live VI | 16/16 cold host bindings; 180 live 640x237 VI frames (112 non-black, 19 unique, 143 gfx, 141 audio) rendering the ATLUS logo on fn64-render-wgpu. |
-| `NK2E` | Snowboard Kids 2 | Racdym / Atlus / `F3DEX2` | None | Pass | Logos | Live VI | 16/16 cold host bindings; 180 live 640x237 VI frames (118 non-black, 17 unique, 141 gfx, 137 audio) rendering the ATLUS logo on fn64-render-wgpu. |
-| `NBME` | Bomberman 64 | Hudson / `F3DEX` | Decomp WIP (early decomp) | Pass | Blocked | Blocked | 0 gfx tasks through 300 VI fields (early boot wait loop uninvestigated) |
-| `NBCE` | Blast Corps | Rare / `Fast3D` | Decomp WIP (early decomp) | Pass | Blocked | Untested | Early Rare libultra host-binding recognizers missing (2/15 bound; __osRunningThread not located) |
-| `NOBE` | Ogre Battle 64: Person of Lordly Caliber | Quest / `F3DEX2` | None | Fail (NoUniqueAdmittedTable) | Blocked | Untested | SourceFieldsChanged + NoUniqueAdmittedTable { admitted: 2 } (10-word 0x28 table at 0x387c0 split by <0x1000 records, hierarchical overlapping slots, plus 10 unmapped calls in 0x8017255c-0x80185090) |
-| `NYWE` | Harvest Moon 64 | Natsume / Victor / `F3DEX` | Decomp WIP (harvest-moon-64 (active decomp)) | Pass | Untested | Untested | Passes cold --release gate-rom-recompile (1 bank, 5,720 blocks, 46,307 words, 0 unsupported, 38.48s; 126.16s before driver/shard compile speedup). Beloved sim with no public recomp. |
-| `NK4E` | Kirby 64: The Crystal Shards | HAL Laboratory / `F3DEX2` | Decomp WIP (kirby64 decomp) | Pass | Untested | Untested | Passes cold --release gate-rom-recompile (12 banks via recovered_overlays, 29,492 blocks, 193,617 words, 0 unsupported, 104.81s) after binary-search driver dispatch and bounded parallel shard compilation removed the generated-runner rustc compile cliff. |
-| `NGME` | Goemon's Great Adventure | Konami / `F3DEX2` | Recomp WIP (community recomp WIP) | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings: 3 non-RAM targets (0x857c81cc, 0x86cc27bc, 0x8bb4d684) |
+| `NTME` | Mischief Makers | Treasure / `F3DEX` | Decomp WIP (early decomp) | Fail (OutsideAllMappings) | Blocked | Untested | AOT: OutsideAllMappings surfaced after expanded indirect-transfer discovery; dynamic-mapped-runtime stops on non-architectural guest CpuFault after 491 instructions |
+| `NSKE` | Snowboard Kids | Racdym / Atlus / `F3DEX` | None | Pass | Logos | Live VI | 16/16 cold host bindings; passes cold --release gate-rom-recompile (12.07s) and renders 180 live 640x237 VI frames (18 unique non-uniform, 143 gfx, 141 audio, p95=14.9ms, 0 traps) through the ATLUS logo on fn64-render-wgpu. |
+| `NK2E` | Snowboard Kids 2 | Racdym / Atlus / `F3DEX2` | None | Pass | Logos | Live VI | 16/16 cold host bindings; passes cold --release gate-rom-recompile (9.42s) and renders 180 live 640x237 VI frames (16 unique non-uniform, 141 gfx, 137 audio, p95=5.2ms, 0 traps) through the ATLUS logo on fn64-render-wgpu. |
+| `NBME` | Bomberman 64 | Hudson / `F3DEX` | Decomp WIP (early decomp) | Fail (InvalidRangeRelations) | Blocked | Live VI | AOT: InvalidRangeRelations { record: 0 } during overlay load-recipe recovery; dynamic-mapped-runtime runs 180 live VI fields cleanly with 0 gfx tasks |
+| `NBCE` | Blast Corps | Rare / `Fast3D` | Decomp WIP (early decomp) | Pass | Blocked | Live VI | 42 live VI interrupts (vi_vsync=0x20d, 1 PI DMA, 1 SI DMA) in 12s on dynamic-mapped-runtime lane with 0 gfx tasks yet |
+| `NOBE` | Ogre Battle 64: Person of Lordly Caliber | Quest / `F3DEX2` | None | Fail (NoUniqueAdmittedTable) | Blocked | Blocked | AOT: InvalidRangeRelations { record: 0 } + NoUniqueAdmittedTable { admitted: 3 }; dynamic-mapped-runtime hits execute_texture_rectangle color-input trap |
+| `NYWE` | Harvest Moon 64 | Natsume / Victor / `F3DEX` | Decomp WIP (harvest-moon-64 (active decomp)) | Pass | Blocked | Live VI | dynamic-mapped-runtime runs 120 live VI fields before hitting texture-rectangle blender IM_RD-disabled framebuffer-color trap |
+| `NK4E` | Kirby 64: The Crystal Shards | HAL Laboratory / `F3DEX2` | Decomp WIP (kirby64 decomp) | Pass | Blocked | Blocked | dynamic-mapped-runtime hits color-target fill rejection in render-wgpu/raw-dpc-execute |
+| `NGME` | Goemon's Great Adventure | Konami / `F3DEX2` | Recomp WIP (community recomp WIP) | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings on unmapped boot/overlay targets; live VI/gfx verified on dynamic-mapped-runtime lane |
 
 ## Priority 2 — Complex / Later Engine Families
 
 | Cart | Title | Engine / uCode | External Ecosystem | fn64 Discover | fn64 Boot | fn64 wgpu | Blocker / Notes |
 |---|---|---|---|---|---|---|---|
-| `NJFE` | Jet Force Gemini | Rare / `F3DEX2` | Decomp WIP (early decomp) | Pass | Blocked | Untested | osCreateThread host-binding recognizer missing (17/18 bound; osStartThread hits unregistered handle) |
-| `NFUE` | Conker's Bad Fur Day | Rare / `F3DEX2` | Decomp WIP (mkst/conker (decomp WIP)) | Pass | Blocked | Untested | Early guest MemoryFault after 820 instructions (unmapped boot-stub memory access) |
+| `NJFE` | Jet Force Gemini | Rare / `F3DEX2` | Decomp WIP (early decomp) | Pass | Blocked | Untested | 0 VI interrupts / 0 gfx tasks on dynamic-mapped-runtime lane (clears osCreateThread after forward-branch CFG fix, stalls before VI configuration) |
+| `NFUE` | Conker's Bad Fur Day | Rare / `F3DEX2` | Decomp WIP (mkst/conker (decomp WIP)) | Pass | Blocked | Untested | 0 VI interrupts on dynamic-mapped-runtime lane (tight CPU spin loop during early boot) |
 | `NDOE` | Donkey Kong 64 | Rare / `F3DEX2` | Decomp WIP (dk64 decomp) | Fail (OutsideAllMappings) | Blocked | Untested | Single unmapped target: 0x805fb300 (gzip-compressed 0x149160-byte Expansion Pak code segment from ROM [0x113f0, 0xcbe70)) |
-| `NHVE` | Hybrid Heaven | Konami / `F3DEX2` | None | Fail (OutsideAllMappings) | Blocked | Untested | OutsideAllMappings in 0x8012xxxx-0x8013xxxx (unrecovered Konami overlays) |
-| `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Pass | Logos | Live VI | 28/28 cold host bindings (incl. 9/9 FlashRAM); 77 live 640x237 VI frames (25 non-black, 15 unique, 23 gfx, 24 audio) rendering the Licensed by Nintendo boot screen on fn64-render-wgpu (2026-12-07 baseline; 2026-12-10 A/B with the 6 added FlashRAM shims matched pre-panic behavior identically). |
+| `NHVE` | Hybrid Heaven | Konami / `F3DEX2` | None | Fail (OutsideAllMappings) | Logos | Live VI | AOT: OutsideAllMappings in 0x8012xxxx-0x8013xxxx (unrecovered Konami overlays); live VI/gfx verified on dynamic-mapped-runtime lane |
+| `NM6E` | Mega Man 64 | Capcom / `F3DEX2` | None | Pass | Logos | Live VI | 28/28 cold host bindings (incl. 9/9 FlashRAM); passes cold --release gate-rom-recompile (112.16s) and renders 72 live VI fields (11 unique non-uniform, 20 gfx, 21 audio, 0 traps) on fn64-render-wgpu with --save-type flash. |
 
 ## Ecosystem Benchmarks (External Recomp/Decomp Exists)
 
 | Cart | Title | Engine / uCode | External Ecosystem | fn64 Discover | fn64 Boot | fn64 wgpu | Blocker / Notes |
 |---|---|---|---|---|---|---|---|
-| `NGEE` | GoldenEye 007 | Rare / `Fast3D` | Decomp complete (n64decomp/007) | Pass | Blocked | Untested | Early guest MemoryFault after 1,787 instructions |
-| `NPDE` | Perfect Dark | Rare / `F3DEX2` | Decomp complete (fgsfdsfgs/perfect_dark (PC port)) | Pass | Blocked | Untested | Rare libultra host-binding recognizers missing (0/15 bound in boot bank) |
-| `NB7E` | Banjo-Tooie | Rare / `F3DEX2` | Decomp WIP (banjo-tooie decomp) | Pass | Blocked | Untested | Pending MI Si interrupt level collision during early boot (plus OsSpTaskLoad recognizer missing) |
-| `NBKE` | Banjo-Kazooie | Rare / `F3DEX` | Recomp shipped (BanjoRecomp (N64Recomp)) | Fail (OutsideAllMappings) | Blocked | Untested | Rare compressed overlay table not yet recovered (boot stub only: 2,124 words) |
+| `NGEE` | GoldenEye 007 | Rare / `Fast3D` | Decomp complete (n64decomp/007) | Pass | Blocked | Live VI | 43 live VI interrupts (vi_vsync=0x20d, 1 PI DMA) in 12s on dynamic-mapped-runtime lane with 0 gfx tasks yet |
+| `NPDE` | Perfect Dark | Rare / `F3DEX2` | Decomp complete (fgsfdsfgs/perfect_dark (PC port)) | Pass | Blocked | Untested | 0 VI interrupts on dynamic-mapped-runtime lane (tight CPU spin loop during early boot) |
+| `NB7E` | Banjo-Tooie | Rare / `F3DEX2` | Decomp WIP (banjo-tooie decomp) | Pass | Blocked | Live VI | 49 live VI interrupts (vi_vsync=0x20d, 2 PI DMAs) in 12s on dynamic-mapped-runtime lane with 0 gfx tasks yet |
+| `NBKE` | Banjo-Kazooie | Rare / `F3DEX` | Recomp shipped (BanjoRecomp (N64Recomp)) | Fail (OutsideAllMappings) | Blocked | Live VI | AOT: Rare compressed overlay table not yet recovered (OutsideAllMappings); dynamic-mapped-runtime reaches 49 live VI interrupts with 0 gfx tasks yet |
 | `NSME` | Super Mario 64 | Nintendo EAD / `Fast3D` | Decomp complete (n64decomp/sm64 + sm64ex) | Pass | Logos | Live VI | 3D Mario head (goddard) uses ZMODE_INTER + IM_RD coverage wrap (G_RM_AA_ZB_OPA_INTER, 0x00442478); both fn64-render-wgpu and fn64-render-reference trap loudly on UnsupportedInterpenetratingCoverageAdjustment pending physical hardware silicon capture (docs/RDP-SILICON-VECTORS.md) |
-| `CZLE` | The Legend of Zelda: Ocarina of Time | Nintendo EAD / `F3DEX2` | Decomp complete (zeldaret/oot + Ship of Harkinian) | Pass | Blocked | Blocked | Out-of-tree dynamic-mapped-runtime probe (DiscoverDynamicHostBindingRecognizer + FN64_ABSENT_N64DD=1) reaches LLE RSP DPC range assertion on first gfx task ([0x00155b00, 0x00000a60) in crates/fn64-audio/src/rsp/recomp/runtime/mod.rs; cause not yet attributed); not yet wired into shipping shell/boot-harness (in-tree path still sees 0 gfx tasks) |
-| `NZSE` | The Legend of Zelda: Majora's Mask | Nintendo EAD / `F3DEX2` | Recomp shipped (Zelda64Recomp (N64Recomp)) | Pass | Blocked | Blocked | 0 gfx tasks / 0 VI advances through 170 VI fields (early boot wait loop uninvestigated) |
+| `CZLE` | The Legend of Zelda: Ocarina of Time | Nintendo EAD / `F3DEX2` | Decomp complete (zeldaret/oot + Ship of Harkinian) | Pass | Blocked | Live VI | 180 live VI fields cleanly on dynamic-mapped-runtime lane (p95=1.6ms, 0 traps) with 0 gfx tasks submitted yet; post-decompression dynamic recognizer probe still reaches LLE RSP DPC range assertion |
+| `NZSE` | The Legend of Zelda: Majora's Mask | Nintendo EAD / `F3DEX2` | Recomp shipped (Zelda64Recomp (N64Recomp)) | Pass | Blocked | Live VI | 180 live VI fields cleanly on dynamic-mapped-runtime lane (0 traps) with 0 gfx tasks submitted yet |
 | `NFXE` | Star Fox 64 | Nintendo EAD / `F3DEX` | Recomp shipped (Starfox64Recomp (N64Recomp) + Starship) | Untested | Untested | Untested | Reference external recomp/decomp benchmark (ROM not in local sweep dir). |
