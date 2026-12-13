@@ -350,6 +350,7 @@ enum DiscoveryStrategyWire {
     BootBankOnly,
     RecoveredVrom,
     RecoveredOverlays,
+    BootPiDma,
     UntabledDeltaVote,
 }
 
@@ -620,10 +621,16 @@ fn validate_discovery(discovery: &DiscoveryReceipt) -> Result<(), SnapshotWorksp
         DiscoveryStrategyWire::RecoveredVrom,
         DiscoveryStrategyWire::RecoveredOverlays,
     ];
+    let tail_ok = match strategies.get(3..) {
+        Some([]) => true,
+        Some([DiscoveryStrategyWire::BootPiDma]) => true,
+        Some([DiscoveryStrategyWire::UntabledDeltaVote]) => true,
+        Some([DiscoveryStrategyWire::BootPiDma, DiscoveryStrategyWire::UntabledDeltaVote]) => true,
+        _ => false,
+    };
     if !baseline_ok
         || strategies.get(1..3) != Some(expected_prefix.as_slice())
-        || !matches!(strategies.len(), 3 | 4)
-        || (strategies.len() == 4 && strategies[3] != DiscoveryStrategyWire::UntabledDeltaVote)
+        || !tail_ok
         || !strategies.contains(&discovery.selected)
     {
         return Err(SnapshotWorkspaceError(

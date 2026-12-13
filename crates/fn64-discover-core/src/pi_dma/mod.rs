@@ -1529,6 +1529,11 @@ pub fn infer_physical_end_dma_wrappers(
     inference
 }
 
+pub mod boot_wrappers;
+pub use boot_wrappers::{
+    infer_pi_start_dma_wrappers, normalize_cart_rom_device_address, PiStartDmaWrapper,
+};
+
 #[cfg(test)]
 mod physical_end_wrapper_tests;
 

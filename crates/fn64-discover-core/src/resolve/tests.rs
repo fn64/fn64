@@ -2721,3 +2721,170 @@
             .expect("mutable-pointer store jr site");
         assert_eq!(site.state, IndirectProofState::Open);
     }
+
+    #[test]
+    fn null_guarded_static_zero_callback_stays_open() {
+        let base = 0x8000_0000u32;
+        // Models `if (g_obj != NULL) { g_obj->vtable->fn(); }` where the ROM's
+        // initial static word at 0x8000_0040 is 0. On the `$v1 != 0` edge, the
+        // ROM-initial 0 must be widened to Unknown rather than propagating
+        // through `lw $v0, 0($v1)` and falsely certifying `jalr $v0` as `[0]`.
+        let words = [
+            enc_u(0x0f, 0, 9, 0x8000),  // 0x00: lui   $t1, 0x8000
+            enc_i(0x23, 9, 3, 0x40),    // 0x04: lw    $v1, 0x40($t1) (static 0)
+            enc_i(0x04, 3, 0, 4),       // 0x08: beq   $v1, $zero, 0x1c
+            NOP,                        // 0x0c: nop
+            enc_i(0x23, 3, 2, 0),       // 0x10: lw    $v0, 0($v1)
+            enc_r(2, 0, 31, 0, 0x09),   // 0x14: jalr  $v0
+            NOP,                        // 0x18: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x1c: jr    $ra
+            NOP,                        // 0x20: nop
+        ];
+        let mut bytes = asm(&words);
+        bytes.resize(0x50, 0);
+
+        let closure =
+            build_cfg_value_set_closed("null_guard_static_zero", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0014)
+            .expect("null-guarded jalr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+        assert!(site.targets.is_empty());
+    }
+
+    #[test]
+    fn null_guarded_concrete_zero_or_fn_prunes_null_to_exhaustive() {
+        let base = 0x8000_0000u32;
+        // Join `$v1 = {0, 0x8000_0034}` from register constants, then guard
+        // with `beq $v1, $zero, done` before `jalr $v1`. The non-zero edge
+        // prunes 0 and certifies `[0x8000_0034]`.
+        let words = [
+            enc_i(0x04, 4, 0, 3),       // 0x00: beq   $a0, $zero, 0x10
+            enc_i(0x09, 0, 3, 0),       // 0x04: addiu $v1, $zero, 0
+            enc_u(0x0f, 0, 3, 0x8000),  // 0x08: lui   $v1, 0x8000
+            enc_i(0x09, 3, 3, 0x34),    // 0x0c: addiu $v1, $v1, 0x34
+            enc_i(0x04, 3, 0, 3),       // 0x10: beq   $v1, $zero, 0x20
+            NOP,                        // 0x14: nop
+            enc_r(3, 0, 31, 0, 0x09),   // 0x18: jalr  $v1
+            NOP,                        // 0x1c: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x20: jr    $ra
+            NOP,                        // 0x24: nop
+            NOP,                        // 0x28: nop
+            NOP,                        // 0x2c: nop
+            NOP,                        // 0x30: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x34: jr    $ra (target)
+            NOP,                        // 0x38: nop
+        ];
+        let bytes = asm(&words);
+
+        let closure =
+            build_cfg_value_set_closed("null_guard_prune_concrete", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0018)
+            .expect("null-guarded jalr site");
+        assert_eq!(site.state, IndirectProofState::Exhaustive);
+        assert_eq!(site.targets, vec![0x8000_0034]);
+    }
+
+    #[test]
+    fn null_guarded_constant_zero_skips_infeasible_nonzero_edge() {
+        let base = 0x8000_0000u32;
+        let words = [
+            enc_i(0x09, 0, 3, 0),       // 0x00: addiu $v1, $zero, 0
+            enc_i(0x04, 3, 0, 3),       // 0x04: beq   $v1, $zero, 0x14
+            NOP,                        // 0x08: nop
+            enc_r(3, 0, 31, 0, 0x09),   // 0x0c: jalr  $v1 (dead path)
+            NOP,                        // 0x10: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x14: jr    $ra
+            NOP,                        // 0x18: nop
+        ];
+        let bytes = asm(&words);
+
+        let closure =
+            build_cfg_value_set_closed("null_guard_dead_nonzero", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_000c)
+            .expect("dead jalr site");
+        assert_eq!(site.state, IndirectProofState::Open);
+        assert!(site.targets.is_empty());
+    }
+
+    #[test]
+    fn null_guard_delay_slot_clobber_runs_after_refinement() {
+        let base = 0x8000_0000u32;
+        // `$v1` is `{0, 0x8000_0030}` before `beq $v1, $zero, done`, and the
+        // branch delay slot overwrites `$v1 = 0x8000_0038`. Refinement must
+        // apply pre-delay so the delay slot's write wins on fallthrough.
+        let words = [
+            enc_i(0x04, 4, 0, 3),       // 0x00: beq   $a0, $zero, 0x10
+            enc_i(0x09, 0, 3, 0),       // 0x04: addiu $v1, $zero, 0
+            enc_u(0x0f, 0, 3, 0x8000),  // 0x08: lui   $v1, 0x8000
+            enc_i(0x09, 3, 3, 0x30),    // 0x0c: addiu $v1, $v1, 0x30
+            enc_u(0x0f, 0, 9, 0x8000),  // 0x10: lui   $t1, 0x8000
+            enc_i(0x04, 3, 0, 3),       // 0x14: beq   $v1, $zero, 0x24
+            enc_i(0x09, 9, 3, 0x38),    // 0x18: addiu $v1, $t1, 0x38 (delay slot!)
+            enc_r(3, 0, 31, 0, 0x09),   // 0x1c: jalr  $v1
+            NOP,                        // 0x20: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x24: jr    $ra
+            NOP,                        // 0x28: nop
+            NOP,                        // 0x2c: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x30: jr    $ra (unused target A)
+            NOP,                        // 0x34: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x38: jr    $ra (delay-slot target B)
+            NOP,                        // 0x3c: nop
+        ];
+        let bytes = asm(&words);
+
+        let closure =
+            build_cfg_value_set_closed("null_guard_delay_clobber", &bytes, base, &[base]);
+        let site = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_001c)
+            .expect("delay-slot overwritten jalr site");
+        assert_eq!(site.state, IndirectProofState::Exhaustive);
+        assert_eq!(site.targets, vec![0x8000_0038]);
+    }
+
+    #[test]
+    fn nonzero_kuseg_constant_jalr_remains_exhaustive_and_null_constant_demotes_to_bounded() {
+        let base = 0x8000_0000u32;
+        // Non-zero KUSEG constant calls (e.g. TLB-mapped boot stubs) must stay
+        // Exhaustive so unmapped TLB calls stay loud as OutsideAllMappings,
+        // while an unguarded constant null `jalr` (target 0x0) demotes to Bounded.
+        let words = [
+            enc_u(0x0f, 0, 8, 0x0010),  // 0x00: lui   $t0, 0x0010
+            enc_u(0x0d, 8, 8, 0x0400),  // 0x04: ori   $t0, $t0, 0x0400
+            enc_r(8, 0, 31, 0, 0x09),   // 0x08: jalr  $t0 (0x0010_0400)
+            NOP,                        // 0x0c: nop
+            enc_i(0x09, 0, 9, 0),       // 0x10: addiu $t1, $zero, 0
+            enc_r(9, 0, 31, 0, 0x09),   // 0x14: jalr  $t1 (0x0000_0000)
+            NOP,                        // 0x18: nop
+            enc_r(31, 0, 0, 0, 0x08),   // 0x1c: jr    $ra
+            NOP,                        // 0x20: nop
+        ];
+        let bytes = asm(&words);
+
+        let closure =
+            build_cfg_value_set_closed("kuseg_vs_null_jalr", &bytes, base, &[base]);
+        let kuseg = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0008)
+            .expect("kuseg jalr site");
+        assert_eq!(kuseg.state, IndirectProofState::Exhaustive);
+        assert_eq!(kuseg.targets, vec![0x0010_0400]);
+
+        let null_call = closure
+            .indirect
+            .iter()
+            .find(|r| r.site_pc == 0x8000_0014)
+            .expect("null jalr site");
+        assert_eq!(null_call.state, IndirectProofState::Bounded);
+    }
