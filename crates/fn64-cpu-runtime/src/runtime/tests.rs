@@ -749,10 +749,42 @@ fn libultra_invalid_tlb_layout_does_not_create_a_zero_address_multi_match() {
         Err(DataAccessError::Tlb(TlbFault {
             vaddr: 4,
             access: DataAccessKind::Load,
-            kind: TlbFaultKind::Invalid,
+            kind: TlbFaultKind::Refill,
             extended: false,
         }))
     );
+
+    // Probe slot 0's original VPN2 (0x8000_0000) and slot 1's VPN2
+    // (0x8000_2000) BEFORE overwriting slot 0: 32-bit MTC0 EntryHi
+    // zero-extends K0BASE, so TLBP misses the sign-extended KSEG0-parked slots.
+    ctx.cop0_entry_hi = 0x0000_0000_8000_0000;
+    ctx.tlbp_probe();
+    assert_eq!(ctx.cop0_index, 0x8000_0000);
+    ctx.cop0_entry_hi = 0x0000_0000_8000_2000;
+    ctx.tlbp_probe();
+    assert_eq!(ctx.cop0_index, 0x8000_0000);
+
+    // Mapping a large (>= 16 KiB) KUSEG page at 0x0000_0000 must not collide
+    // with the remaining KSEG0-parked invalid entries 1..31.
+    ctx.tlb_entries[0] = TlbEntryRaw {
+        page_mask: 0x0001_e000, // 64 KiB page pair (128 KiB virtual span)
+        entry_hi: 0x0000_0000,
+        entry_lo0: (0x0010_0000 >> 6) | 0x7, // V=1, D=1, G=1
+        entry_lo1: (0x0011_0000 >> 6) | 0x7,
+    };
+    assert_eq!(
+        ctx.translate_data_address(0x0000_4004, DataAccessKind::Load),
+        Ok(TranslatedDataAddress::Mapped(0x0010_4004))
+    );
+
+    // Probing the installed KUSEG entry finds index 0; remaining parked slot 1
+    // still misses a zero-extended 32-bit K0BASE probe.
+    ctx.cop0_entry_hi = 0x0000_0000_0000_0000;
+    ctx.tlbp_probe();
+    assert_eq!(ctx.cop0_index, 0);
+    ctx.cop0_entry_hi = 0x0000_0000_8000_2000;
+    ctx.tlbp_probe();
+    assert_eq!(ctx.cop0_index, 0x8000_0000);
 }
 
 #[test]

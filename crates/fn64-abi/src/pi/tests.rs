@@ -1884,3 +1884,180 @@ fn __os_epi_start_dma_no_rom_abort_subprocess_entry() {
         unsafe { osEPiStartDma_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
     }
 }
+
+#[test]
+fn hardware_probe_windows_return_expected_values_and_unmapped_regions_still_reject() {
+    let mut rom = vec![0u8; 0x1000];
+    rom[0..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    load_rom(rom);
+    set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+        fn64_runtime::SaveType::SramBanked,
+    )));
+
+    // 1. Unpopulated RDRAM (0x0080_0000..0x03F0_0000) in KSEG0 and KSEG1:
+    // reads return 0, writes are discarded (osGetMemSize hardware probe).
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a080_0000), Some(0));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_8080_0000), Some(0));
+    assert!(write_raw_mmio_word(0xffff_ffff_a080_0000, 0xdead_beef));
+    assert!(write_raw_mmio_word(0xffff_ffff_8080_0000, 0xdead_beef));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a080_0000), Some(0));
+
+    // 2. PI Domain 1 Address 3 (IS-Viewer / devkit debug window 0x1FF0_0000):
+    // reads return AD16 open-bus ((phys & 0xFFFF) repeated across both halfwords),
+    // writes are discarded.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_bff0_0000), Some(0x0000_0000));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_bff0_1234), Some(0x1234_1234));
+    assert!(write_raw_mmio_word(0xffff_ffff_bff0_0000, 0x4953_3634));
+
+    // 3. PI Domain 1 Address 2 (Cart ROM): in-range returns ROM bytes,
+    // completely beyond-ROM programmed reads return AD16 open-bus (e.g.
+    // 0x10FF_B000 -> 0xB000_B000), direct writes are discarded.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_b000_0000), Some(0x1234_5678));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_b0ff_b000), Some(0xb000_b000));
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_b1ff_fff0), Some(0xfff0_fff0));
+    assert!(write_raw_mmio_word(0xffff_ffff_b0ff_b000, 0x1122_3344));
+
+    // osPiReadIo completely past end of ROM returns AD16 open-bus.
+    let mut rdram = vec![0u8; 0x1000];
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 0x00ff_b000;
+    ctx.r5 = 0x8000_0200;
+    unsafe { osPiReadIo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    assert_eq!(ctx.r2, 0);
+    let read_word = u32::from_ne_bytes(rdram[0x200..0x204].try_into().unwrap());
+    assert_eq!(read_word, 0xb000_b000);
+
+    // 4. PI Domain 2 Address 2 (SRAM direct CPU read at 0xA800_0000):
+    // Fresh SRAM initializes to 0xFF (0xFFFF_FFFF) and records save evidence.
+    let sram_reads_before = crate::copy_save_operations()
+        .into_iter()
+        .filter(|op| op.device == fn64_runtime::SaveType::SramBanked)
+        .count();
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a800_0000), Some(0xffff_ffff));
+    let sram_reads_after = crate::copy_save_operations()
+        .into_iter()
+        .filter(|op| op.device == fn64_runtime::SaveType::SramBanked)
+        .count();
+    assert_eq!(sram_reads_after, sram_reads_before + 1);
+
+    // 5. Negative control: unmodeled RDRAM/RCP gap (0x0490_0000) stays None / false.
+    assert_eq!(read_raw_mmio_word(0xffff_ffff_a490_0000), None);
+    assert!(!write_raw_mmio_word(0xffff_ffff_a490_0000, 0x1234));
+}
+
+#[test]
+#[should_panic(expected = "128 KiB FlashRAM is installed is not modeled")]
+fn direct_cpu_read_of_pi_dom2_addr2_traps_loudly_when_flashram_installed() {
+    load_rom(vec![0u8; 0x1000]);
+    set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+        fn64_runtime::SaveType::FlashRam,
+    )));
+    let _ = read_raw_mmio_word(0xffff_ffff_a800_0000);
+}
+
+#[test]
+fn os_pi_read_io_rejects_out_of_window_misaligned_and_partial_eof_offsets() {
+    // 1. Aligned out-of-window offset (0x0FC0_0000, first byte past 252 MiB
+    // PI_DOM1_ADDR2) aborts loudly.
+    assert_subprocess_aborts("pi::tests::__os_pi_read_io_oob_window_abort_subprocess_entry");
+    // 2. Misaligned offset (0x00FF_B002) aborts loudly.
+    assert_subprocess_aborts("pi::tests::__os_pi_read_io_misaligned_abort_subprocess_entry");
+    // 3. Partial EOF straddle via programmed I/O (osPiReadIo_recomp) aborts loudly.
+    assert_subprocess_aborts("pi::tests::__os_pi_read_io_partial_eof_abort_subprocess_entry");
+    // 4. Partial EOF straddle via raw MMIO (offset = len - 2 on a 6-byte ROM) traps loudly.
+    load_rom(vec![0xaa; 6]);
+    let partial = std::panic::catch_unwind(|| read_raw_mmio_word(0xffff_ffff_b000_0004));
+    assert!(
+        partial.is_err(),
+        "partial EOF cart read straddling ROM end must trap loudly"
+    );
+}
+
+#[test]
+#[ignore]
+fn __os_pi_read_io_oob_window_abort_subprocess_entry() {
+    if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
+        load_rom(vec![0u8; 0x1000]);
+        let mut rdram = vec![0u8; 0x1000];
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 0x0fc0_0000;
+        ctx.r5 = 0x8000_0200;
+        unsafe { osPiReadIo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    }
+}
+
+#[test]
+#[ignore]
+fn __os_pi_read_io_misaligned_abort_subprocess_entry() {
+    if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
+        load_rom(vec![0u8; 0x1000]);
+        let mut rdram = vec![0u8; 0x1000];
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 0x00ff_b002;
+        ctx.r5 = 0x8000_0200;
+        unsafe { osPiReadIo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    }
+}
+
+#[test]
+#[ignore]
+fn __os_pi_read_io_partial_eof_abort_subprocess_entry() {
+    if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
+        load_rom(vec![0xaa; 6]);
+        let mut rdram = vec![0u8; 0x1000];
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 4;
+        ctx.r5 = 0x8000_0200;
+        unsafe { osPiReadIo_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    }
+}
+
+static ABSENT_N64DD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn absent_n64dd_asic_dom2_addr1_traps_loudly_when_disabled() {
+    let _guard = ABSENT_N64DD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prev = std::env::var_os("FN64_ABSENT_N64DD");
+    std::env::remove_var("FN64_ABSENT_N64DD");
+    let result = std::panic::catch_unwind(|| read_raw_mmio_word(0xffff_ffff_a500_0508));
+    match prev {
+        Some(value) => std::env::set_var("FN64_ABSENT_N64DD", value),
+        None => std::env::remove_var("FN64_ABSENT_N64DD"),
+    }
+    let payload = result.expect_err("PI_DOM2_ADDR1 read must trap when FN64_ABSENT_N64DD is unset");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        message.contains("PI domain-2 address 1"),
+        "unexpected panic message: {message}"
+    );
+}
+
+#[test]
+fn absent_n64dd_asic_dom2_addr1_returns_nonzero_open_bus_when_enabled() {
+    let _guard = ABSENT_N64DD_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prev = std::env::var_os("FN64_ABSENT_N64DD");
+    std::env::set_var("FN64_ABSENT_N64DD", "1");
+    let result = std::panic::catch_unwind(|| {
+        let status = read_raw_mmio_word(0xffff_ffff_a500_0508);
+        assert_eq!(status, Some(0x0508_0508));
+        assert_ne!(status.unwrap() & 0x00ff_0000, 0);
+        assert!(write_raw_mmio_word(0xffff_ffff_a500_0508, 0));
+        // Existing PI_DOM1_ADDR1 contract remains 0.
+        assert_eq!(read_raw_mmio_word(0xffff_ffff_a600_0000), Some(0));
+    });
+    match prev {
+        Some(value) => std::env::set_var("FN64_ABSENT_N64DD", value),
+        None => std::env::remove_var("FN64_ABSENT_N64DD"),
+    }
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}

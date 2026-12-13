@@ -10,6 +10,46 @@ pub(crate) fn require_no_mmio_write_effect(
     }
 }
 
+fn canonical_direct_physical(vaddr: u64) -> Option<u32> {
+    let upper = vaddr >> 32;
+    let low = vaddr as u32;
+    ((upper == 0 || upper == u32::MAX as u64) && (0x8000_0000..0xC000_0000).contains(&low))
+        .then_some(low & 0x1FFF_FFFF)
+}
+
+/// Multiplexed N64 AD16 PI bus open-bus word for unpopulated peripheral reads
+/// (ISC ares `ares/n64/pi/bus.hpp` lines 27-68): latches the low 16-bit
+/// physical address once and returns that latch across both unclaimed
+/// halfwords of a 32-bit word read.
+pub(crate) fn pi_open_bus_word(physical: u32) -> u32 {
+    let lo = physical & 0xFFFF;
+    (lo << 16) | lo
+}
+
+/// Unpopulated RDRAM slots above the 8 MiB Expansion Pak ceiling and below
+/// RDRAM MMIO registers (`0x0080_0000..0x03F0_0000`, public N64brew Memory
+/// Map / ISC ares). Retail `osGetMemSize` and boot stubs probe `0xA080_0000` /
+/// `0x8080_0000`; hardware ignores writes and reads `0`.
+fn is_unpopulated_rdram_window(vaddr: u64) -> bool {
+    canonical_direct_physical(vaddr)
+        .is_some_and(|physical| (0x0080_0000..0x03F0_0000).contains(&physical))
+}
+
+/// Absent PI Domain 1 Address 3 window (`0x1FD0_0000..=0x1FFF_FFFF`, e.g.
+/// IS-Viewer / devkit debug buffer at `0x1FF0_0000`). Retail cartridges have
+/// no device mapped here; reads return PI open-bus and writes are discarded.
+fn pi_dom1_addr3_physical(vaddr: u64) -> Option<u32> {
+    canonical_direct_physical(vaddr).filter(|physical| (0x1FD0_0000..=0x1FFF_FFFF).contains(physical))
+}
+
+/// Direct cached/uncached CPU views of PI Domain 2 Address 2
+/// (`0x0800_0000..=0x0FFF_FFFF`, cartridge SRAM / FlashRAM window).
+fn pi_dom2_addr2_offset(vaddr: u64) -> Option<u32> {
+    canonical_direct_physical(vaddr)
+        .filter(|physical| PI_DOM2_ADDR2.contains(physical))
+        .map(|physical| physical - 0x0800_0000)
+}
+
 /// Shared raw word path for typed block execution and the generated-C MMIO
 /// proxy. Non-device RCP registers remain in `MmioSpace`; modeled timed
 /// devices are intercepted by `DeviceFabric` first.
@@ -93,11 +133,18 @@ pub(crate) fn cartridge_rom_window_offset(vaddr: u64) -> Option<u32> {
 /// still fires by default, and this only takes effect when a caller asserts
 /// the cartridge-only configuration it names.
 fn read_absent_n64dd_asic(vaddr: u64) -> Option<u32> {
-    let physical = (vaddr as u32) & 0x1FFF_FFFF;
-    if !crate::pi::mmio::PI_DOM1_ADDR1.contains(&physical) {
-        return None;
+    let physical = canonical_direct_physical(vaddr)?;
+    if crate::pi::mmio::PI_DOM1_ADDR1.contains(&physical) {
+        return absent_n64dd_enabled().then_some(0);
     }
-    absent_n64dd_enabled().then_some(0)
+    // PI_DOM2_ADDR1 (0x0500_0000..=0x05ff_ffff) hosts the 64DD ASIC registers
+    // (e.g. ASIC_STATUS at 0x0500_0508). Returning AD16 open-bus (0x0508_0508)
+    // leaves bits 23:16 nonzero so retail 64DD probes conclude no drive is
+    // attached instead of misinterpreting 0 as a ready ASIC.
+    if crate::pi::mmio::PI_DOM2_ADDR1.contains(&physical) {
+        return absent_n64dd_enabled().then(|| pi_open_bus_word(physical));
+    }
+    None
 }
 
 fn absent_n64dd_enabled() -> bool {
@@ -105,24 +152,41 @@ fn absent_n64dd_enabled() -> bool {
 }
 
 fn trap_absent_pi_domain1_device(vaddr: u64) {
-    let low = vaddr as u32;
-    let physical = low & 0x1FFF_FFFF;
-    if !crate::pi::mmio::PI_DOM1_ADDR1.contains(&physical) {
+    let Some(physical) = canonical_direct_physical(vaddr) else {
         return;
-    }
-    let message = format!(
-        "CPU read of PI domain-1 address 1 at {vaddr:#018x} (physical          {physical:#010x}): this window is the N64DD, which no cartridge-only          ROM provides. Reads here have no modelled device; open-bus behaviour          is unmeasured and is not invented here."
-    );
-    fn64_runtime::record_unsupported_event(
-        fn64_runtime::UnsupportedSubsystem::Abi,
-        "abi.pi.absent-domain1-device",
-        &message,
-        Some(Cycles::new(with_host(|host| {
+    };
+    if crate::pi::mmio::PI_DOM1_ADDR1.contains(&physical) {
+        let now = Some(Cycles::new(with_host(|host| {
             host.device_fabric.now().get()
-        }))),
-        fn64_runtime::UnsupportedDisposition::LoudTrap,
-    );
-    panic!("{message}");
+        })));
+        let message = format!(
+            "CPU read of PI domain-1 address 1 at {vaddr:#018x} (physical          {physical:#010x}): this window is the N64DD, which no cartridge-only          ROM provides. Reads here have no modelled device; open-bus behaviour          is unmeasured and is not invented here."
+        );
+        fn64_runtime::record_unsupported_event(
+            fn64_runtime::UnsupportedSubsystem::Abi,
+            "abi.pi.absent-domain1-device",
+            &message,
+            now,
+            fn64_runtime::UnsupportedDisposition::LoudTrap,
+        );
+        panic!("{message}");
+    }
+    if crate::pi::mmio::PI_DOM2_ADDR1.contains(&physical) {
+        let now = Some(Cycles::new(with_host(|host| {
+            host.device_fabric.now().get()
+        })));
+        let message = format!(
+            "CPU read of PI domain-2 address 1 at {vaddr:#018x} (physical          {physical:#010x}): this window is the N64DD ASIC, which no cartridge-only          ROM provides. Reads here have no modelled device; open-bus behaviour          is unmeasured and is not invented here."
+        );
+        fn64_runtime::record_unsupported_event(
+            fn64_runtime::UnsupportedSubsystem::Abi,
+            "abi.pi.absent-domain2-device",
+            &message,
+            now,
+            fn64_runtime::UnsupportedDisposition::LoudTrap,
+        );
+        panic!("{message}");
+    }
 }
 
 pub(crate) fn read_raw_mmio_word(vaddr: u64) -> Option<u32> {
@@ -132,6 +196,9 @@ pub(crate) fn read_raw_mmio_word(vaddr: u64) -> Option<u32> {
             let value = read_live_rcp_interrupt_mmio(vaddr);
             eprintln!("[boot-probe] raw SI read {low:#010x} -> {value:?}");
         }
+    }
+    if is_unpopulated_rdram_window(vaddr) {
+        return Some(0);
     }
     if let Some(offset) = pif_ram_window_offset(vaddr) {
         return Some(with_host(|host| {
@@ -144,12 +211,55 @@ pub(crate) fn read_raw_mmio_word(vaddr: u64) -> Option<u32> {
                 host.rom_installed,
                 "direct cartridge ROM read at {vaddr:#018x} requires load_rom first"
             );
-            let mut bytes = [0u8; 4];
-            host.device_fabric
-                .pi_dma()
-                .read_rom_bytes(offset, &mut bytes);
-            u32::from_be_bytes(bytes)
+            let pi_dma = host.device_fabric.pi_dma();
+            if (offset as usize) >= pi_dma.rom_len() {
+                // Completely beyond populated mask ROM in PI_DOM1_ADDR2 (e.g.
+                // retail SN64 probe at 0x10FF_B000 on 4/8/12 MiB carts): PI
+                // returns AD16 open-bus without faulting. Partial EOF straddles
+                // still route to `read_rom_bytes` and trap loudly.
+                pi_open_bus_word(0x1000_0000u32.wrapping_add(offset))
+            } else {
+                let mut bytes = [0u8; 4];
+                pi_dma.read_rom_bytes(offset, &mut bytes);
+                u32::from_be_bytes(bytes)
+            }
         }));
+    }
+    if let Some(physical) = pi_dom1_addr3_physical(vaddr) {
+        return Some(pi_open_bus_word(physical));
+    }
+    if let Some(offset) = pi_dom2_addr2_offset(vaddr) {
+        let (word, recorded_sram) = with_host(|host| {
+            if !host.rom_installed {
+                return (pi_open_bus_word(0x0800_0000u32.wrapping_add(offset)), false);
+            }
+            match host.device_fabric.pi_dma().save_len() {
+                Some(len) if len == fn64_runtime::SaveType::SramBanked.byte_len() => {
+                    let mut bytes = [0u8; 4];
+                    host.device_fabric
+                        .pi_dma_mut()
+                        .sram_read_into(offset, &mut bytes);
+                    (u32::from_be_bytes(bytes), true)
+                }
+                Some(len) if len == fn64_runtime::SaveType::FlashRam.byte_len() => {
+                    panic!(
+                        "direct CPU read of PI domain-2 address 2 at {vaddr:#018x} while 128 KiB \
+                         FlashRAM is installed is not modeled; FlashRAM reads depend on device \
+                         mode and must use osFlash* APIs"
+                    );
+                }
+                _ => (pi_open_bus_word(0x0800_0000u32.wrapping_add(offset)), false),
+            }
+        });
+        if recorded_sram {
+            crate::record_save_operation(
+                fn64_runtime::SaveType::SramBanked,
+                fn64_runtime::SaveOperationKind::Read,
+                offset as usize,
+                4,
+            );
+        }
+        return Some(word);
     }
     if let Some(value) = read_live_device_mmio(vaddr) {
         return Some(value);
@@ -175,6 +285,9 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
     if offset < fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32 {
         return false;
     }
+    if is_unpopulated_rdram_window(vaddr) {
+        return true;
+    }
     if crate::boot_probe_enabled() {
         let low = vaddr as u32;
         if (VI_MMIO_BASE..VI_MMIO_END).contains(&low) {
@@ -196,6 +309,19 @@ pub(crate) fn write_raw_mmio_word(vaddr: u64, value: u32) -> bool {
                 })
         });
         return true;
+    }
+    if pi_dom1_addr3_physical(vaddr).is_some() || cartridge_rom_window_offset(vaddr).is_some() {
+        // Retail hardware discards direct CPU writes to absent PI Domain 1
+        // Address 3 (IS-Viewer/devkit) and read-only cartridge mask ROM.
+        return true;
+    }
+    if let Some(physical) = canonical_direct_physical(vaddr) {
+        if (crate::pi::mmio::PI_DOM1_ADDR1.contains(&physical)
+            || crate::pi::mmio::PI_DOM2_ADDR1.contains(&physical))
+            && absent_n64dd_enabled()
+        {
+            return true;
+        }
     }
     if write_live_device_mmio(vaddr, value) {
         return true;
@@ -1251,7 +1377,17 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
                 dma.save_len() == Some(fn64_runtime::SaveType::SramBanked.byte_len())
             }
             fn64_runtime::PiDeviceAddress::RomOffset(offset) => {
-                dma.read_rom_bytes(offset, &mut buf);
+                let max_word_offset = (*PI_DOM1_ADDR2.end() - *PI_DOM1_ADDR2.start()) - 3;
+                assert!(
+                    offset & 3 == 0 && offset <= max_word_offset,
+                    "osEPiReadIo_recomp: cartridge ROM offset {offset:#010x} must be 4-byte aligned \
+                     within PI_DOM1_ADDR2 (0..={max_word_offset:#010x})"
+                );
+                if (offset as usize) >= dma.rom_len() {
+                    buf = pi_open_bus_word(0x1000_0000u32 + offset).to_be_bytes();
+                } else {
+                    dma.read_rom_bytes(offset, &mut buf);
+                }
                 false
             }
         };

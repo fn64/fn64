@@ -1334,6 +1334,7 @@ unsafe fn boot_thread0_config(
                 let bytes = unsafe { std::slice::from_raw_parts_mut(rdram_ptr, rdram_len) };
                 let mut mem = Rdram::new(bytes);
                 let mut ctx = RsContext::new();
+                ctx.initialize_invalid_tlb_entries();
                 if let Some(context) = boot_context.as_ref() {
                     ctx.restore_boot_context(context)
                         .unwrap_or_else(|error| panic!("restoring function-lane BootContext: {error}"));
@@ -1769,6 +1770,7 @@ unsafe fn boot_thread0_catalog_live_v1(
                     let bytes = unsafe { std::slice::from_raw_parts_mut(rdram_ptr, rdram_len) };
                     let mut mem = Rdram::new(bytes);
                     let mut ctx = RsContext::new();
+                ctx.initialize_invalid_tlb_entries();
                     ctx.restore_boot_context(&boot_context)
                         .unwrap_or_else(|error| panic!("restoring catalog BootContext: {error}"));
                     validate_restored_catalog_boot_context(entry, &boot_context, &ctx);
@@ -1879,6 +1881,7 @@ unsafe fn boot_thread0_block_program_config(
                     let bytes = unsafe { std::slice::from_raw_parts_mut(rdram_ptr, rdram_len) };
                     let mut mem = Rdram::new(bytes);
                     let mut ctx = RsContext::new();
+                ctx.initialize_invalid_tlb_entries();
                     ctx.restore_boot_context(&boot_context)
                         .unwrap_or_else(|error| {
                             panic!("restoring block-lane BootContext: {error}")

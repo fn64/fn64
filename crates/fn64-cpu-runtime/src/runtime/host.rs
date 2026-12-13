@@ -904,10 +904,14 @@ impl<'a> Rdram<'a> {
     /// which is uncached precisely because it is device space. Testing the
     /// segment first keeps the MMIO-before-memory ordering intact while making
     /// the common case two compares.
+    /// Fast-reject canonical KSEG0/KSEG1 RDRAM (`physical < RDRAM_LEN`), which
+    /// can never alias an MMIO or peripheral window, while routing all higher
+    /// KSEG0/KSEG1 physical windows (RCP MMIO, PI domains, PIF RAM, unpopulated
+    /// RDRAM slots) through the installed MMIO hook.
     #[inline(always)]
     fn may_be_mmio(vaddr: u64) -> bool {
-        let segment = vaddr as u32;
-        (0xA000_0000..0xC000_0000).contains(&segment)
+        let low = vaddr as u32;
+        (0x8000_0000..0xC000_0000).contains(&low) && (low & 0x1FFF_FFFF) >= RDRAM_LEN as u32
     }
 
     #[inline]

@@ -1012,17 +1012,20 @@ impl RecompContext {
     }
 
     /// Install the unique invalid 4 KiB entry layout established before
-    /// libultra starts application OSThreads.
+    /// libultra starts application OSThreads (`osUnmapTLBAll` / `K0BASE`).
     ///
-    /// Zeroing all raw entries is not an invalid TLB: it creates 32 matching
-    /// VPN2/ASID entries for address zero, an architecturally undefined
-    /// multiple-match condition. Distinct VPN2 values with V clear preserve
-    /// the intended invalid/refill behavior without inventing a translation.
+    /// Zeroing all raw entries creates 32 matching VPN2/ASID entries at address
+    /// zero, and parking them at `(index << 13)` in KUSEG collides whenever a
+    /// guest maps a `>= 16 KiB` TLB page at `0x0000_0000`. Parking distinct
+    /// invalid entries in unmapped KSEG0 (`0xffff_ffff_8000_0000 | (index << 13)`)
+    /// matches libultra `K0BASE`, yields `TlbFaultKind::Refill` on unmapped
+    /// KUSEG/KSEG2 accesses, and never collides with any guest TLB mapping.
     pub fn initialize_invalid_tlb_entries(&mut self) {
+        const K0BASE_SIGN_EXTENDED: u64 = 0xffff_ffff_8000_0000;
         for (index, entry) in self.tlb_entries.iter_mut().enumerate() {
             *entry = TlbEntryRaw {
                 page_mask: 0,
-                entry_hi: (index as u64) << 13,
+                entry_hi: K0BASE_SIGN_EXTENDED | ((index as u64) << 13),
                 entry_lo0: 0,
                 entry_lo1: 0,
             };

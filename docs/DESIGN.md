@@ -1582,7 +1582,12 @@ header entry for the cold-panel GoldenEye and Perfect Dark inputs, but each
 successful-TLBWI/TLBWR-since-power mask was `0x00000000`. All 32
 captured values therefore came from ares's zero-reset policy and cannot supply
 hardware authority. Production translation still traps loudly on invalid
-PageMask encodings and undefined multiple matches.
+PageMask encodings and undefined multiple matches; fresh execution contexts on
+boot thread 0 and spawned OSThreads call `initialize_invalid_tlb_entries()`,
+parking all 32 invalid entries at distinct KSEG0 VPN2s (`0xffff_ffff_8000_0000 | (index << 13)`,
+matching libultra `osUnmapTLBAll` / `K0BASE`) so unmapped KUSEG/KSEG2 accesses
+raise `TlbFaultKind::Refill` and large `>= 16 KiB` KUSEG `0x0000_0000` mappings
+never collide with unmapped slots.
 `fn64-cpu-runtime` keeps the interpreter and `dynamic_mips` fallback behind the
 `dev-interpreter` feature. The final WM host selects `production-aot`, which
 implies `aot-runtime` and is compile-time incompatible with `dev-interpreter`;
@@ -3628,16 +3633,29 @@ without making a renderer or audio callback another source of emulated time.
   paths, and RSP HLE/LLE task runners therefore share one explicit bounds
   authority. Re-registering the identical pointer/length is idempotent;
   replacing a live allocation traps because retained device/task authority may
-  still name the original bytes. Raw-MMIO interception ends at the public RCP/SI boundary
-  `0xA4900000`; cartridge-domain KSEG1 addresses at `0xA5000000` and above
-  remain ordinary generated-code backing rather than being misdecoded as
-  registers. The C proxy and typed Rust lane share one classifier: physical
-  RDRAM aliases use the common 8 MiB prefix, while other canonical KSEG0/KSEG1
-  addresses use N64Recomp's sparse `low32(address) - 0x80000000` offset and
-  succeed only when the host supplied that complete range. This compatibility
-  backing is not evidence that a cartridge-domain device is attached; in
-  particular, completing the cart-only `osDriveRomInit` probe does not claim
-  mounted 64DD IPL-ROM storage or DMA support.
+  still name the original bytes. On the typed Rust lane's byte, halfword, and
+  word accesses (checked 64-bit doublewords and the generated-C `fn64_mmio_proxy.h`
+  RCP/PIF proxy remain unchanged), raw-MMIO interception handles RCP/SI registers
+  through `0xA4900000` plus retail hardware-probe windows above the 8 MiB
+  backed RDRAM ceiling (`Rdram::may_be_mmio` fast-rejects KSEG0/KSEG1 physical
+  `< 8 MiB` and routes higher canonical KSEG0/KSEG1 windows to the MMIO hooks):
+  unpopulated RDRAM (`0x0080_0000..0x03F0_0000`, reads return `0`, writes
+  discarded), absent PI Domain 1 Address 3 (`0x1FD0_0000..=0x1FFF_FFFF`, e.g.
+  IS-Viewer `0x1FF0_0000`, ISC ares AD16 repeated-halfword open-bus reads and
+  discarded writes), completely beyond-ROM 4-byte-aligned programmed I/O reads
+  in PI Domain 1 Address 2 (`0x1000_0000..=0x1FBF_FFFF`, AD16 open-bus while
+  partial EOF straddles and PI DMA `InMemoryRom::read_into` stay strict), direct
+  PI Domain 2 Address 2 SRAM reads (with save-operation recording) or open-bus
+  when unpopulated (trapping loudly if 128 KiB FlashRAM is installed), and
+  absent 64DD ASIC/IPL windows (`PI_DOM2_ADDR1` AD16 open-bus and `PI_DOM1_ADDR1`
+  `0` when `FN64_ABSENT_N64DD=1`, trapping loudly on reads when unset). The C proxy and
+  typed Rust lane share one classifier: physical RDRAM aliases use the common
+  8 MiB prefix, while other canonical KSEG0/KSEG1 addresses use N64Recomp's
+  sparse `low32(address) - 0x80000000` offset and succeed only when the host
+  supplied that complete range. This compatibility backing is not evidence that
+  a cartridge-domain device is attached; in particular, completing the cart-only
+  `osDriveRomInit` or `ASIC_STATUS` probe does not claim mounted 64DD IPL-ROM
+  storage or DMA support.
 - **Why rung-18-class races become unrepresentable, precisely.** Rung 18's
   actual root cause was not "the mutex was in the wrong place" — a mutex
   *was* added at exactly the TOCTOU the original hypothesis named, verified
