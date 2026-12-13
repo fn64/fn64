@@ -2019,7 +2019,7 @@ fn absent_n64dd_asic_dom2_addr1_traps_loudly_when_disabled() {
     let _guard = ABSENT_N64DD_ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let prev = std::env::var_os("FN64_ABSENT_N64DD");
+    let prev = crate::diag_env::diag_env("FN64_ABSENT_N64DD");
     std::env::remove_var("FN64_ABSENT_N64DD");
     let result = std::panic::catch_unwind(|| read_raw_mmio_word(0xffff_ffff_a500_0508));
     match prev {
@@ -2043,7 +2043,7 @@ fn absent_n64dd_asic_dom2_addr1_returns_nonzero_open_bus_when_enabled() {
     let _guard = ABSENT_N64DD_ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let prev = std::env::var_os("FN64_ABSENT_N64DD");
+    let prev = crate::diag_env::diag_env("FN64_ABSENT_N64DD");
     std::env::set_var("FN64_ABSENT_N64DD", "1");
     let result = std::panic::catch_unwind(|| {
         let status = read_raw_mmio_word(0xffff_ffff_a500_0508);
