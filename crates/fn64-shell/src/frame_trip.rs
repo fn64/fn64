@@ -310,7 +310,8 @@ mod tests {
     /// case that `.ok()` used to collapse into record mode.
     #[test]
     fn a_directory_baseline_is_unreadable_not_recording() {
-        let t = FrameTrip::at(std::path::PathBuf::from("/tmp"), 4);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let t = FrameTrip::at(dir.path().to_path_buf(), 4);
         assert!(matches!(t.baseline, Baseline::Unreadable(_)));
     }
 

@@ -223,8 +223,9 @@ mod tests {
                 .to_string()
                 .contains("absolute")
         );
+        let abs_output = std::env::temp_dir().join("run");
         assert!(
-            DeviceTimingTraceSink::from_values(Some("/tmp/run".as_ref()), None, None)
+            DeviceTimingTraceSink::from_values(Some(abs_output.as_os_str()), None, None)
                 .unwrap_err()
                 .to_string()
                 .contains(TRACE_ID_ENV)

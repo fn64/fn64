@@ -271,7 +271,9 @@ mod tests {
     fn rows_are_signed_from_census_origin_with_final_cut_accounting() {
         let mut seq = AudioUnderrunSeq::from_values(Some("1"), true).unwrap();
         let before = Instant::now();
-        let origin = before + Duration::from_nanos(100);
+        // Use microsecond offsets so Windows QPC (100 ns tick granularity)
+        // represents every Instant + Duration step without truncation.
+        let origin = before + Duration::from_micros(100);
         seq.record(
             &[row(
                 1,
@@ -286,7 +288,7 @@ mod tests {
         seq.record(
             &[row(
                 3,
-                origin + Duration::from_nanos(50),
+                origin + Duration::from_micros(50),
                 AudioUnderrunReason::ProducerContention,
                 0,
                 None,
@@ -294,11 +296,11 @@ mod tests {
             )],
             1,
         );
-        seq.mark_final_cut(origin + Duration::from_nanos(60));
+        seq.mark_final_cut(origin + Duration::from_micros(60));
         seq.record(
             &[row(
                 4,
-                origin + Duration::from_nanos(70),
+                origin + Duration::from_micros(70),
                 AudioUnderrunReason::RingShort,
                 5,
                 Some(5),
@@ -308,18 +310,18 @@ mod tests {
         );
         let text = seq.report_once(Some(origin)).unwrap();
         assert!(text.contains(
-            "[audio-underrun-seq] sequence=1 callback_since_origin_ns=-100 reason=ring_empty \
+            "[audio-underrun-seq] sequence=1 callback_since_origin_ns=-100000 reason=ring_empty \
              requested_sample_slots=8 delivered_sample_slots=0 missing_sample_slots=8 \
              ring_sample_slots_before=0 phase=waiting\n"
         ));
         assert!(text.contains(
-            "sequence=3 callback_since_origin_ns=50 reason=producer_contention \
+            "sequence=3 callback_since_origin_ns=50000 reason=producer_contention \
              requested_sample_slots=8 delivered_sample_slots=0 missing_sample_slots=8 \
              ring_sample_slots_before=unknown phase=guest_step\n"
         ));
-        assert!(text.contains("sequence=4 callback_since_origin_ns=70 reason=ring_short"));
+        assert!(text.contains("sequence=4 callback_since_origin_ns=70000 reason=ring_short"));
         assert!(text.contains(
-            "rows=3 missing_sample_slots=19 final_cut_since_origin_ns=60 rows_through_final_cut=2 \
+            "rows=3 missing_sample_slots=19 final_cut_since_origin_ns=60000 rows_through_final_cut=2 \
              missing_sample_slots_through_final_cut=16 telemetry_lost=1 lossy_drains=1 \
              retention_overflow=0\n"
         ));
