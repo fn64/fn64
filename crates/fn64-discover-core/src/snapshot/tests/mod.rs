@@ -45,8 +45,9 @@
         words[32] = 0x8fab_0028;
         words[34] = 0xae6a_00f0;
         words[35] = 0xae6b_00f4;
-        words[39] = jal(pc + 0x1000);
-        words[41] = JR_RA;
+        words[38] = jal(pc + 0x1000);
+        words[40] = JR_RA;
+        words[41] = 0;
         words
     }
 

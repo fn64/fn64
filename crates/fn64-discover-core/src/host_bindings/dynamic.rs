@@ -60,8 +60,8 @@ use super::sp_task::{
     SP_TASK_YIELD_MAX_WORDS,
 };
 use super::thread::{
-    CREATE_THREAD_MAX_WORDS, GET_THREAD_PRI_WORDS, SET_THREAD_PRI_WORDS, START_THREAD_WORDS,
-    STOP_THREAD_WORDS,
+    create_thread_matched_word_count, CREATE_THREAD_MAX_WORDS, GET_THREAD_PRI_WORDS,
+    SET_THREAD_PRI_WORDS, START_THREAD_WORDS, STOP_THREAD_WORDS,
 };
 use super::timer::SET_TIMER_WORDS;
 
@@ -215,9 +215,14 @@ fn trimmed_body_words(window: &[u32], symbol: HostBindingSymbol) -> usize {
     };
 
     let trimmed = match symbol {
+        // `osCreateThread` can forward-branch past an early `jr $ra`, so its
+        // dynamic invalidation span must cover the full CFG path through the
+        // matched return and its delay slot.
+        HostBindingSymbol::OsCreateThread => {
+            create_thread_matched_word_count(window).unwrap_or(window.len())
+        }
         // Recognizers whose predicates stop at the first `jr $ra` + delay slot.
         HostBindingSymbol::OsCreateMesgQueue
-        | HostBindingSymbol::OsCreateThread
         | HostBindingSymbol::OsGetThreadPri
         | HostBindingSymbol::OsSiDeviceBusy
         | HostBindingSymbol::OsSpTaskLoad

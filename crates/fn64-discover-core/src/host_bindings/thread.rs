@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 enum CreateThreadValue {
     Unknown,
     Zero,
-    NonZeroConstant,
+    NonZeroConstant(i32),
     Thread,
     Id,
     Entry,
@@ -23,91 +23,142 @@ enum CreateThreadValue {
     Priority,
 }
 
-pub(super) fn is_create_thread(words: &[u32]) -> bool {
-    const MIN_WORDS: usize = 42;
-    if words.len() < MIN_WORDS || !is_addiu(words[0], 29, 29, imm(words[0])) || imm(words[0]) >= 0 {
-        return false;
+fn store_byte_range(opcode: u32, offset: i16) -> Option<(i32, i32)> {
+    let off = i32::from(offset);
+    match opcode {
+        0x28 => Some((off, off + 1)),
+        0x29 => Some((off, off + 2)),
+        0x2b | 0x39 => Some((off, off + 4)),
+        0x3d | 0x3f => Some((off, off + 8)),
+        0x2a | 0x2e => {
+            let aligned = off & !3;
+            Some((aligned, aligned + 4))
+        }
+        0x2c | 0x2d => {
+            let aligned = off & !7;
+            Some((aligned, aligned + 8))
+        }
+        _ => None,
     }
-    let frame_size = i32::from(imm(words[0])).unsigned_abs();
-    let (Ok(stack_arg_offset), Ok(priority_offset)) = (
-        i16::try_from(frame_size + 16),
-        i16::try_from(frame_size + 20),
-    ) else {
-        return false;
-    };
-    let mut registers = [CreateThreadValue::Unknown; 32];
-    registers[0] = CreateThreadValue::Zero;
-    registers[4] = CreateThreadValue::Thread;
-    registers[5] = CreateThreadValue::Id;
-    registers[6] = CreateThreadValue::Entry;
-    registers[7] = CreateThreadValue::Argument;
-    let mut stack = BTreeMap::new();
-    let mut fields = BTreeMap::new();
-    let mut saw_late_call = false;
-    let mut saw_return = false;
-    let mut saw_stack_argument_load = false;
-    let mut clobber_after_instruction = false;
+}
 
-    for (index, &word) in words.iter().enumerate() {
-        if is_jr_ra(word) {
-            saw_return = true;
-            break;
+fn known_const_value(value: CreateThreadValue) -> Option<i32> {
+    match value {
+        CreateThreadValue::Zero => Some(0),
+        CreateThreadValue::NonZeroConstant(constant) => Some(constant),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct CreateThreadState {
+    registers: [CreateThreadValue; 32],
+    stack: BTreeMap<i16, CreateThreadValue>,
+    fields: BTreeMap<(u32, i16), CreateThreadValue>,
+    saw_late_call: bool,
+    saw_stack_argument_load: bool,
+}
+
+const ERET: u32 = 0x4200_0018;
+
+impl CreateThreadState {
+    fn initial(stack_arg_offset: i16, priority_offset: i16) -> Self {
+        let mut registers = [CreateThreadValue::Unknown; 32];
+        registers[0] = CreateThreadValue::Zero;
+        registers[4] = CreateThreadValue::Thread;
+        registers[5] = CreateThreadValue::Id;
+        registers[6] = CreateThreadValue::Entry;
+        registers[7] = CreateThreadValue::Argument;
+        let mut stack = BTreeMap::new();
+        stack.insert(stack_arg_offset, CreateThreadValue::StackArgument);
+        stack.insert(priority_offset, CreateThreadValue::Priority);
+        Self {
+            registers,
+            stack,
+            fields: BTreeMap::new(),
+            saw_late_call: false,
+            saw_stack_argument_load: false,
         }
-        if jal_field(word).is_some() {
-            if clobber_after_instruction {
-                return false;
-            }
-            saw_late_call |= index >= 24;
-            clobber_after_instruction = true;
-            continue;
-        }
+    }
+
+    fn step_plain(&mut self, word: u32) {
         match op(word) {
-            0x2b | 0x29 => {
-                let source = registers[rt(word) as usize];
+            opcode if let Some((start, end)) = store_byte_range(opcode, imm(word)) => {
+                let source = self.registers[rt(word) as usize];
                 if rs(word) == 29 {
-                    if op(word) == 0x2b {
-                        stack.insert(imm(word), source);
+                    self.stack.retain(|&slot_off, _| {
+                        let ps = i32::from(slot_off);
+                        let pe = ps + 4;
+                        pe <= start || end <= ps
+                    });
+                    if opcode == 0x2b {
+                        self.stack.insert(imm(word), source);
                     }
-                } else if registers[rs(word) as usize] == CreateThreadValue::Thread {
-                    fields.insert((op(word), imm(word)), source);
+                } else if self.registers[rs(word) as usize] == CreateThreadValue::Thread {
+                    self.fields.retain(|&(prev_op, prev_off), _| {
+                        let Some((ps, pe)) = store_byte_range(prev_op, prev_off) else {
+                            return false;
+                        };
+                        pe <= start || end <= ps
+                    });
+                    if matches!(opcode, 0x2b | 0x29) {
+                        self.fields.insert((opcode, imm(word)), source);
+                    }
                 }
             }
             0x23 => {
                 let value = if rs(word) == 29 {
-                    match imm(word) {
-                        offset if offset == stack_arg_offset => {
-                            saw_stack_argument_load = true;
-                            CreateThreadValue::StackArgument
-                        }
-                        offset if offset == priority_offset => CreateThreadValue::Priority,
-                        offset => stack
-                            .get(&offset)
-                            .copied()
-                            .unwrap_or(CreateThreadValue::Unknown),
+                    let loaded = self
+                        .stack
+                        .get(&imm(word))
+                        .copied()
+                        .unwrap_or(CreateThreadValue::Unknown);
+                    if loaded == CreateThreadValue::StackArgument {
+                        self.saw_stack_argument_load = true;
                     }
+                    loaded
                 } else {
                     CreateThreadValue::Unknown
                 };
                 if rt(word) != 0 {
-                    registers[rt(word) as usize] = value;
+                    self.registers[rt(word) as usize] = value;
                 }
             }
             0 => {
                 let destination = rd(word) as usize;
                 if destination != 0 {
-                    registers[destination] =
+                    self.registers[destination] =
                         if matches!(word & 0x3f, 0x21 | 0x25) && (rs(word) == 0 || rt(word) == 0) {
                             let source = if rs(word) == 0 { rt(word) } else { rs(word) };
-                            registers[source as usize]
+                            self.registers[source as usize]
                         } else {
                             CreateThreadValue::Unknown
                         };
                 }
             }
-            0x09 | 0x0d => {
+            0x09 => {
                 if rt(word) != 0 {
-                    registers[rt(word) as usize] = if rs(word) == 0 && imm(word) != 0 {
-                        CreateThreadValue::NonZeroConstant
+                    self.registers[rt(word) as usize] = if rs(word) == 0 {
+                        let constant = i32::from(imm(word));
+                        if constant == 0 {
+                            CreateThreadValue::Zero
+                        } else {
+                            CreateThreadValue::NonZeroConstant(constant)
+                        }
+                    } else {
+                        CreateThreadValue::Unknown
+                    };
+                }
+            }
+            0x0d => {
+                if rt(word) != 0 {
+                    self.registers[rt(word) as usize] = if rs(word) == 0 {
+                        let constant = i32::from(imm(word) as u16);
+                        if constant == 0 {
+                            CreateThreadValue::Zero
+                        } else {
+                            CreateThreadValue::NonZeroConstant(constant)
+                        }
                     } else {
                         CreateThreadValue::Unknown
                     };
@@ -115,7 +166,7 @@ pub(super) fn is_create_thread(words: &[u32]) -> bool {
             }
             0x0f => {
                 if rt(word) != 0 {
-                    registers[rt(word) as usize] = CreateThreadValue::Unknown;
+                    self.registers[rt(word) as usize] = CreateThreadValue::Unknown;
                 }
             }
             opcode
@@ -125,53 +176,332 @@ pub(super) fn is_create_thread(words: &[u32]) -> bool {
                 ) =>
             {
                 if rt(word) != 0 {
-                    registers[rt(word) as usize] = CreateThreadValue::Unknown;
+                    self.registers[rt(word) as usize] = CreateThreadValue::Unknown;
                 }
             }
-            0x1c => {
-                if rd(word) != 0 {
-                    registers[rd(word) as usize] = CreateThreadValue::Unknown;
+            _ => {
+                if let Some(register) = written_gpr(word) {
+                    self.registers[usize::from(register)] = CreateThreadValue::Unknown;
+                }
+            }
+        }
+    }
+
+    fn clobber_caller_saved(&mut self) {
+        for register in 2..=15 {
+            self.registers[register] = CreateThreadValue::Unknown;
+        }
+        self.registers[24] = CreateThreadValue::Unknown;
+        self.registers[25] = CreateThreadValue::Unknown;
+        self.registers[31] = CreateThreadValue::Unknown;
+    }
+
+    fn is_complete(&self) -> bool {
+        let sw = |offset| self.fields.get(&(0x2b, offset)).copied();
+        let sh = |offset| self.fields.get(&(0x29, offset)).copied();
+        self.saw_late_call
+            && self.saw_stack_argument_load
+            && sw(0) == Some(CreateThreadValue::Zero)
+            && sw(4) == Some(CreateThreadValue::Priority)
+            && sw(8) == Some(CreateThreadValue::Zero)
+            && matches!(sh(0x10), Some(CreateThreadValue::NonZeroConstant(_)))
+            && sh(0x12) == Some(CreateThreadValue::Zero)
+            && sw(0x14) == Some(CreateThreadValue::Id)
+            && sw(0x18) == Some(CreateThreadValue::Zero)
+            && sw(0x38).is_some()
+            && sw(0x3c) == Some(CreateThreadValue::Argument)
+            && sw(0xf0).is_some()
+            // The saved SP is the fifth argument minus the ABI call frame. The
+            // exact subtraction schedule varies; requiring both context halves
+            // plus the independently tagged fifth-argument load above avoids
+            // baking one arithmetic sequence into this recognizer.
+            && sw(0xf4).is_some()
+            && sw(0x100).is_some()
+            && sw(0x104).is_some()
+            && sw(0x118).is_some()
+            && sw(0x11c) == Some(CreateThreadValue::Entry)
+            && sw(0x128).is_some()
+            && sw(0x12c).is_some()
+    }
+}
+
+fn is_create_thread_int_branch(word: u32, control: ControlOp) -> Option<bool> {
+    if !matches!(
+        control,
+        ControlOp::UnconditionalBranch { .. }
+            | ControlOp::Branch { link: false, .. }
+            | ControlOp::BranchLikely { link: false, .. }
+    ) {
+        return None;
+    }
+    match op(word) {
+        0x01 if matches!(rt(word), 0 | 1) => Some(false),
+        0x01 if matches!(rt(word), 2 | 3) => Some(true),
+        0x04 | 0x05 => Some(false),
+        0x06 | 0x07 if rt(word) == 0 => Some(false),
+        0x14 | 0x15 => Some(true),
+        0x16 | 0x17 if rt(word) == 0 => Some(true),
+        _ => None,
+    }
+}
+
+fn create_thread_branch_feasibility(word: u32, state: &CreateThreadState) -> (bool, bool) {
+    let lhs = known_const_value(state.registers[rs(word) as usize]);
+    let rhs = known_const_value(state.registers[rt(word) as usize]);
+    match op(word) {
+        0x04 | 0x14 => {
+            if rs(word) == rt(word) {
+                (true, false)
+            } else if let (Some(a), Some(b)) = (lhs, rhs) {
+                (a == b, a != b)
+            } else {
+                (true, true)
+            }
+        }
+        0x05 | 0x15 => {
+            if rs(word) == rt(word) {
+                (false, true)
+            } else if let (Some(a), Some(b)) = (lhs, rhs) {
+                (a != b, a == b)
+            } else {
+                (true, true)
+            }
+        }
+        0x06 | 0x16 => match lhs {
+            Some(a) => (a <= 0, a > 0),
+            None => (true, true),
+        },
+        0x07 | 0x17 => match lhs {
+            Some(a) => (a > 0, a <= 0),
+            None => (true, true),
+        },
+        0x01 if matches!(rt(word), 0 | 2) => match lhs {
+            Some(a) => (a < 0, a >= 0),
+            None => (true, true),
+        },
+        0x01 => match lhs {
+            Some(a) => (a >= 0, a < 0),
+            None => (true, true),
+        },
+        _ => (false, false),
+    }
+}
+
+pub(super) fn is_create_thread(words: &[u32]) -> bool {
+    create_thread_matched_word_count(words).is_some()
+}
+
+pub(super) fn create_thread_matched_word_count(words: &[u32]) -> Option<usize> {
+    const MIN_WORDS: usize = 42;
+    const MAX_BRANCH_DEPTH: usize = 5;
+    const MAX_BRANCH_SPLITS: usize = 31;
+
+    if words.len() < MIN_WORDS || !is_addiu(words[0], 29, 29, imm(words[0])) || imm(words[0]) >= 0 {
+        return None;
+    }
+    let frame_size = i32::from(imm(words[0])).unsigned_abs();
+    let (Ok(stack_arg_offset), Ok(priority_offset)) = (
+        i16::try_from(frame_size + 16),
+        i16::try_from(frame_size + 20),
+    ) else {
+        return None;
+    };
+
+    let is_negative_frame_prologue =
+        |word: u32| is_addiu(word, 29, 29, imm(word)) && imm(word) < 0;
+    let is_plain_body_word = |word: u32| {
+        classify_control(word) == ControlOp::Plain
+            && word != ERET
+            && !is_negative_frame_prologue(word)
+    };
+
+    struct CreateThreadWorkItem {
+        index: usize,
+        state: CreateThreadState,
+        branch_depth: usize,
+        /// Start of the skipped interval `branch_index + 2..index` for a taken
+        /// forward branch. Checked lazily when `index` becomes the global
+        /// minimum so no word at `>= matched_word_count` is ever inspected
+        /// before an earlier return has been evaluated.
+        skipped_prologue_from: Option<usize>,
+    }
+
+    let mut worklist = vec![CreateThreadWorkItem {
+        index: 1,
+        state: CreateThreadState::initial(stack_arg_offset, priority_offset),
+        branch_depth: 0,
+        skipped_prologue_from: None,
+    }];
+    let mut branch_splits = 0usize;
+
+    // Topological sweep by increasing word index: every transition strictly
+    // advances `index`, so returning `Some(k + 2)` guarantees zero words at
+    // `>= k + 2` were inspected by any path.
+    while let Some((best_pos, _)) = worklist
+        .iter()
+        .enumerate()
+        .min_by_key(|(pos, item)| (item.index, *pos))
+    {
+        let CreateThreadWorkItem {
+            index,
+            mut state,
+            branch_depth,
+            skipped_prologue_from,
+        } = worklist.remove(best_pos);
+
+        if let Some(from) = skipped_prologue_from {
+            if index >= words.len()
+                || words[from..index]
+                    .iter()
+                    .any(|&mid| is_negative_frame_prologue(mid))
+            {
+                continue;
+            }
+        }
+
+        let Some(&word) = words.get(index) else {
+            continue;
+        };
+        let control = classify_control(word);
+        match control {
+            ControlOp::Plain => {
+                if word == ERET || is_negative_frame_prologue(word) {
+                    continue;
+                }
+                state.step_plain(word);
+                worklist.push(CreateThreadWorkItem {
+                    index: index + 1,
+                    state,
+                    branch_depth,
+                    skipped_prologue_from: None,
+                });
+            }
+            ControlOp::Jr { rs: 31 } => {
+                let Some(&slot) = words.get(index + 1) else {
+                    continue;
+                };
+                if !is_plain_body_word(slot) {
+                    continue;
+                }
+                state.step_plain(slot);
+                if index + 2 >= MIN_WORDS && state.is_complete() {
+                    return Some(index + 2);
+                }
+            }
+            ControlOp::Jal { .. } => {
+                let Some(&slot) = words.get(index + 1) else {
+                    continue;
+                };
+                if !is_plain_body_word(slot) {
+                    continue;
+                }
+                state.saw_late_call |= index >= 24;
+                // `jal` writes `$ra` before its delay slot executes.
+                state.registers[31] = CreateThreadValue::Unknown;
+                state.step_plain(slot);
+                state.clobber_caller_saved();
+                worklist.push(CreateThreadWorkItem {
+                    index: index + 2,
+                    state,
+                    branch_depth,
+                    skipped_prologue_from: None,
+                });
+            }
+            _ if let Some(is_likely) = is_create_thread_int_branch(word, control) => {
+                let Some(&slot) = words.get(index + 1) else {
+                    continue;
+                };
+                if !is_plain_body_word(slot) {
+                    continue;
+                }
+                let Some(target) = (index + 1).checked_add_signed(isize::from(imm(word))) else {
+                    continue;
+                };
+                if target <= index + 1 {
+                    continue;
+                }
+                let (can_take, can_fallthrough) = create_thread_branch_feasibility(word, &state);
+                match (can_take, can_fallthrough) {
+                    (true, false) => {
+                        state.step_plain(slot);
+                        worklist.push(CreateThreadWorkItem {
+                            index: target,
+                            state,
+                            branch_depth,
+                            skipped_prologue_from: Some(index + 2),
+                        });
+                    }
+                    (false, true) => {
+                        if !is_likely {
+                            state.step_plain(slot);
+                        }
+                        worklist.push(CreateThreadWorkItem {
+                            index: index + 2,
+                            state,
+                            branch_depth,
+                            skipped_prologue_from: None,
+                        });
+                    }
+                    (true, true) if !is_likely => {
+                        state.step_plain(slot);
+                        if target == index + 2 {
+                            worklist.push(CreateThreadWorkItem {
+                                index: index + 2,
+                                state,
+                                branch_depth,
+                                skipped_prologue_from: None,
+                            });
+                        } else {
+                            if branch_depth >= MAX_BRANCH_DEPTH
+                                || branch_splits >= MAX_BRANCH_SPLITS
+                            {
+                                continue;
+                            }
+                            branch_splits += 1;
+                            worklist.push(CreateThreadWorkItem {
+                                index: index + 2,
+                                state: state.clone(),
+                                branch_depth: branch_depth + 1,
+                                skipped_prologue_from: None,
+                            });
+                            worklist.push(CreateThreadWorkItem {
+                                index: target,
+                                state,
+                                branch_depth: branch_depth + 1,
+                                skipped_prologue_from: Some(index + 2),
+                            });
+                        }
+                    }
+                    (true, true) => {
+                        if branch_depth >= MAX_BRANCH_DEPTH
+                            || branch_splits >= MAX_BRANCH_SPLITS
+                        {
+                            continue;
+                        }
+                        branch_splits += 1;
+                        let mut taken_state = state.clone();
+                        taken_state.step_plain(slot);
+                        worklist.push(CreateThreadWorkItem {
+                            index: index + 2,
+                            state,
+                            branch_depth: branch_depth + 1,
+                            skipped_prologue_from: None,
+                        });
+                        worklist.push(CreateThreadWorkItem {
+                            index: target,
+                            state: taken_state,
+                            branch_depth: branch_depth + 1,
+                            skipped_prologue_from: Some(index + 2),
+                        });
+                    }
+                    (false, false) => {}
                 }
             }
             _ => {}
         }
-        if clobber_after_instruction {
-            for register in 2..=15 {
-                registers[register] = CreateThreadValue::Unknown;
-            }
-            registers[24] = CreateThreadValue::Unknown;
-            registers[25] = CreateThreadValue::Unknown;
-            registers[31] = CreateThreadValue::Unknown;
-            clobber_after_instruction = false;
-        }
     }
 
-    let sw = |offset| fields.get(&(0x2b, offset)).copied();
-    let sh = |offset| fields.get(&(0x29, offset)).copied();
-    saw_return
-        && saw_late_call
-        && saw_stack_argument_load
-        && sw(0) == Some(CreateThreadValue::Zero)
-        && sw(4) == Some(CreateThreadValue::Priority)
-        && sw(8) == Some(CreateThreadValue::Zero)
-        && sh(0x10) == Some(CreateThreadValue::NonZeroConstant)
-        && sh(0x12) == Some(CreateThreadValue::Zero)
-        && sw(0x14) == Some(CreateThreadValue::Id)
-        && sw(0x18) == Some(CreateThreadValue::Zero)
-        && sw(0x38).is_some()
-        && sw(0x3c) == Some(CreateThreadValue::Argument)
-        && sw(0xf0).is_some()
-        // The saved SP is the fifth argument minus the ABI call frame. The
-        // exact subtraction schedule varies; requiring both context halves
-        // plus the independently tagged fifth-argument load above avoids
-        // baking one arithmetic sequence into this recognizer.
-        && sw(0xf4).is_some()
-        && sw(0x100).is_some()
-        && sw(0x104).is_some()
-        && sw(0x118).is_some()
-        && sw(0x11c) == Some(CreateThreadValue::Entry)
-        && sw(0x128).is_some()
-        && sw(0x12c).is_some()
+    None
 }
 
 pub(super) fn is_start_thread(words: &[u32]) -> bool {
@@ -390,7 +720,7 @@ fn is_start_thread_register_resident(words: &[u32]) -> bool {
         && is_sh(words[14], 2, 16, 0x10)
 }
 
-pub(super) const CREATE_THREAD_MAX_WORDS: usize = 96;
+pub(super) const CREATE_THREAD_MAX_WORDS: usize = 128;
 pub(super) const GET_THREAD_PRI_WORDS: usize = 6;
 pub(super) const SET_THREAD_PRI_WORDS: usize = 20;
 pub(super) const START_THREAD_WORDS: usize = 84;
