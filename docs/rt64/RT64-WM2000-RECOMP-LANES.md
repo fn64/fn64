@@ -149,11 +149,13 @@ It operates by scanning `RECOMPILED_DIR/*.c`; with no generated C, there is
 nothing to mend.
 
 **The 40 `static_<section>_<vram>` registrations.** The receiving callback
-`fn64_register_section_local_func` (`crates/fn64-boot-harness/src/lib.rs:1571`)
-is `extern "C"` behind `#[cfg(feature = "c-bridge")]`, as is
-`register_linked_sections`. The rs lane registers sections from
-`recompiled::RECOMPILED_SECTION_GEOMETRY` instead
-(`crates/fn64-shell/src/main.rs:328`).
+`fn64_register_section_local_func` and `register_linked_sections_with` live in
+`crates/fn64-boot-harness/src/lib.rs`, while the raw `extern "C"`
+`fn64_bridge_*` declarations are behind `#[cfg(feature = "c-bridge")]` in
+`fn64-boot-harness` (and behind `cfg(all(fn64_game_linked, not(fn64_cpu_runtime)))`
+in `fn64-shell`). The rs lane never compiles the generated C registration unit
+and registers sections from `recompiled::RECOMPILED_SECTION_GEOMETRY` instead
+(`crates/fn64-shell/src/main.rs`).
 
 **Measured, not asserted — the rs lane does not have this defect.** WM2000's
 generated C defines 2,449 `RECOMP_FUNC` bodies, of which **40** are

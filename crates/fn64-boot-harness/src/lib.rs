@@ -28,7 +28,6 @@ mod native_program_identity;
 
 pub use native_program_identity::native_program_archives_sha256;
 
-#[cfg(feature = "c-bridge")]
 use std::collections::HashMap;
 
 pub use fn64_runtime::rdram::DEFAULT_RDRAM_SIZE;
@@ -229,6 +228,20 @@ pub fn seed_resident_sections(rdram: &mut [u8], rom: &[u8], sections: &[(u32, u3
     }
 }
 
+/// Entry points exported by a linked `bridge/section_bridge.c` and generated
+/// `RecompiledFuncs` archive.
+///
+/// Passing these function pointers explicitly via [`register_linked_sections_with`]
+/// keeps `fn64-boot-harness` free of unresolved `extern "C"` references when a
+/// downstream crate (such as content-free `fn64-shell` on Windows MSVC) disables
+/// the `c-bridge` feature because no C bridge is compiled into the binary.
+#[derive(Clone, Copy)]
+pub struct LinkedCBridge {
+    pub register_all_sections: unsafe extern "C" fn(),
+    pub num_sections: unsafe extern "C" fn() -> usize,
+    pub register_section_local_funcs: unsafe extern "C" fn(),
+}
+
 #[cfg(feature = "c-bridge")]
 #[allow(improper_ctypes)]
 extern "C" {
@@ -239,7 +252,6 @@ extern "C" {
 }
 
 /// One section registered from the generated `section_table[]`.
-#[cfg(feature = "c-bridge")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegisteredSection {
     pub source_index: usize,
@@ -251,7 +263,6 @@ pub struct RegisteredSection {
 }
 
 /// Result of walking and registering one linked generated section table.
-#[cfg(feature = "c-bridge")]
 #[derive(Debug)]
 pub struct SectionRegistration {
     reported_count: usize,
@@ -259,7 +270,6 @@ pub struct SectionRegistration {
     section_local_count: usize,
 }
 
-#[cfg(feature = "c-bridge")]
 impl SectionRegistration {
     /// Number of entries reported by the generated `section_table[]`.
     pub fn reported_count(&self) -> usize {
@@ -286,16 +296,13 @@ impl SectionRegistration {
     }
 }
 
-#[cfg(feature = "c-bridge")]
 type SectionEntry = (u32, u32, u32, Vec<(u32, u32, fn64_abi::RecompFunc)>);
 
-#[cfg(feature = "c-bridge")]
 #[derive(Default)]
 struct SectionBuilder {
     sections: HashMap<usize, SectionEntry>,
 }
 
-#[cfg(feature = "c-bridge")]
 thread_local! {
     static SECTION_BUILDER: std::cell::RefCell<SectionBuilder> =
         std::cell::RefCell::new(SectionBuilder::default());
@@ -306,7 +313,6 @@ thread_local! {
 /// The C bridge emits one callback per `FuncEntry`; `fn64-abi` accepts a
 /// complete function list per section, so this process-global accumulator is
 /// the single adapter between those contracts.
-#[cfg(feature = "c-bridge")]
 #[no_mangle]
 extern "C" fn fn64_register_func(
     section_index: usize,
@@ -328,7 +334,6 @@ extern "C" fn fn64_register_func(
 }
 
 // Count of section-local registrations received from the generated unit.
-#[cfg(feature = "c-bridge")]
 thread_local! {
     static SECTION_LOCAL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -340,7 +345,6 @@ thread_local! {
 /// table, so this is the only registration they get. See
 /// `fn64_abi::register_section_local_function` for why they are registered for
 /// execution evidence only and never published to `get_function`.
-#[cfg(feature = "c-bridge")]
 #[no_mangle]
 extern "C" fn fn64_register_section_local_func(
     section_index: u32,
@@ -353,21 +357,21 @@ extern "C" fn fn64_register_section_local_func(
     SECTION_LOCAL_COUNT.with(|count| count.set(count.get() + 1));
 }
 
-/// Walk the linked generated section table and register every section with
-/// `fn64-abi` in generated-index order.
+/// Walk the linked generated section table via an explicit [`LinkedCBridge`]
+/// and register every section with `fn64-abi` in generated-index order.
 ///
-/// This is safe for harness callers because the bundled C bridge obtains all
-/// function pointers from file-scope generated `FuncEntry` definitions,
-/// satisfying `fn64_abi::register_section`'s process-lifetime requirement.
-#[cfg(feature = "c-bridge")]
-pub fn register_linked_sections() -> SectionRegistration {
+/// # Safety
+/// The function pointers in `bridge` must come from a linked `section_bridge.c`
+/// and generated section-local registration unit whose callbacks supply
+/// process-lifetime `RECOMP_FUNC` pointers synchronously on the calling thread.
+pub unsafe fn register_linked_sections_with(bridge: LinkedCBridge) -> SectionRegistration {
     SECTION_BUILDER.with(|cell| cell.borrow_mut().sections.clear());
 
-    // SAFETY: these two symbols are defined by the bundled bridge compiled
-    // against the linked generated table. Its walk invokes the callback above
-    // synchronously and its count is a plain read of generated `num_sections`.
-    unsafe { fn64_bridge_register_all_sections() };
-    let reported_count = unsafe { fn64_bridge_num_sections() };
+    // SAFETY: caller guarantees `bridge` points to the linked C bridge, which
+    // invokes `fn64_register_func` synchronously and reads `num_sections`.
+    unsafe { (bridge.register_all_sections)() };
+    // SAFETY: same contract as `register_all_sections` above.
+    let reported_count = unsafe { (bridge.num_sections)() };
 
     let sections = SECTION_BUILDER.with(|cell| {
         let builder = cell.borrow();
@@ -395,15 +399,36 @@ pub fn register_linked_sections() -> SectionRegistration {
     // Section-local bodies are registered only AFTER their owning sections, so
     // the link-vram-to-offset conversion can read the registered geometry.
     SECTION_LOCAL_COUNT.with(|count| count.set(0));
-    // SAFETY: defined by the build-generated registration unit compiled
-    // alongside the bridge; it invokes the callback above synchronously.
-    unsafe { fn64_bridge_register_section_local_funcs() };
+    // SAFETY: caller guarantees `bridge.register_section_local_funcs` points to
+    // the linked build-generated registration unit and invokes its callback
+    // synchronously.
+    unsafe { (bridge.register_section_local_funcs)() };
     let section_local_count = SECTION_LOCAL_COUNT.with(|count| count.get());
 
     SectionRegistration {
         reported_count,
         sections,
         section_local_count,
+    }
+}
+
+/// Walk the linked generated section table and register every section with
+/// `fn64-abi` in generated-index order.
+///
+/// This is safe for harness callers because the bundled C bridge obtains all
+/// function pointers from file-scope generated `FuncEntry` definitions,
+/// satisfying `fn64_abi::register_section`'s process-lifetime requirement.
+#[cfg(feature = "c-bridge")]
+pub fn register_linked_sections() -> SectionRegistration {
+    // SAFETY: when `c-bridge` is enabled, the downstream harness links
+    // `bridge/section_bridge.c` and the generated section-local registration
+    // unit, supplying process-lifetime `RECOMP_FUNC` pointers synchronously.
+    unsafe {
+        register_linked_sections_with(LinkedCBridge {
+            register_all_sections: fn64_bridge_register_all_sections,
+            num_sections: fn64_bridge_num_sections,
+            register_section_local_funcs: fn64_bridge_register_section_local_funcs,
+        })
     }
 }
 

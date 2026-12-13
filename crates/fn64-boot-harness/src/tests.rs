@@ -200,3 +200,56 @@ fn os_set_time_does_not_make_hardware_vi_deadlines_overdue() {
     );
     assert!(fn64_abi::next_vi_deadline().is_some_and(|next| next > first));
 }
+
+#[test]
+fn explicit_c_bridge_registers_sections_and_section_locals_without_c_bridge_feature() {
+    extern "C" fn synthetic_section_func(_rdram: *mut u8, _ctx: *mut fn64_abi::RecompContext) {
+        std::hint::black_box(1u32);
+    }
+
+    extern "C" fn synthetic_local_func(_rdram: *mut u8, _ctx: *mut fn64_abi::RecompContext) {
+        std::hint::black_box(2u32);
+    }
+
+    unsafe extern "C" fn register_all_sections() {
+        fn64_register_func(
+            0,
+            0x1000,
+            0x8000_0400,
+            0x200,
+            0x0,
+            0x40,
+            synthetic_section_func,
+        );
+    }
+
+    unsafe extern "C" fn num_sections() -> usize {
+        1
+    }
+
+    unsafe extern "C" fn register_section_local_funcs() {
+        fn64_register_section_local_func(0, 0x8000_0480, synthetic_local_func);
+    }
+
+    let _ = fn64_abi::teardown_and_reset_session();
+    // SAFETY: every function pointer above is a distinct static Rust `extern "C"`
+    // item valid for the process lifetime and invokes the callbacks synchronously.
+    let registration = unsafe {
+        register_linked_sections_with(LinkedCBridge {
+            register_all_sections,
+            num_sections,
+            register_section_local_funcs,
+        })
+    };
+
+    assert_eq!(registration.reported_count(), 1);
+    assert_eq!(registration.sections().len(), 1);
+    assert_eq!(registration.sections()[0].source_index, 0);
+    assert_eq!(registration.sections()[0].rom_addr, 0x1000);
+    assert_eq!(registration.sections()[0].ram_addr, 0x8000_0400);
+    assert_eq!(registration.sections()[0].size, 0x200);
+    assert_eq!(registration.sections()[0].function_count, 1);
+    assert!(registration.registry_index(0).is_some());
+    assert_eq!(registration.section_local_count(), 1);
+    let _ = fn64_abi::teardown_and_reset_session();
+}

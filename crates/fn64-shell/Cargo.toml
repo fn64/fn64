@@ -28,7 +28,13 @@ sha2 = "0.10"
 fn64-runtime = { path = "../fn64-runtime" }
 fn64-timing-trace = { path = "../fn64-timing-trace" }
 fn64-abi = { path = "../fn64-abi" }
-fn64-boot-harness = { path = "../fn64-boot-harness" }
+# Disable `fn64-boot-harness`'s default `c-bridge` feature here so content-free
+# builds (RECOMPILED_DIR unset, no `section_bridge.c` compiled) do not pull
+# unresolved `fn64_bridge_*` externs into Windows MSVC debug links (LNK2019).
+# When RECOMPILED_DIR is set, `src/main.rs::c_bridge` binds the externs under
+# `cfg(all(fn64_game_linked, not(fn64_cpu_runtime)))` and calls
+# `fn64_boot_harness::register_linked_sections_with`.
+fn64-boot-harness = { path = "../fn64-boot-harness", default-features = false }
 fn64-rom-intake = { path = "../fn64-rom-intake" }
 # Platform-agnostic multi-title app core: title registry, standalone-vs-library
 # launch policy, and the AppFlow switch state machine (Stage 8b).

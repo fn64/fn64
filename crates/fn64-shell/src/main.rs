@@ -329,6 +329,104 @@ mod host_lookup {
     include!(concat!(env!("OUT_DIR"), "/host_lookup.rs"));
 }
 
+/// Generated-C bridge entry points for `fn64-shell`.
+///
+/// The C `extern "C"` declarations exist only when `build.rs` actually compiled
+/// `bridge/section_bridge.c` and the generated `RecompiledFuncs` archive
+/// (`cfg(all(fn64_game_linked, not(fn64_cpu_runtime)))`). Content-free and
+/// `rs`-lane builds omit those externs so Windows MSVC links succeed without a
+/// C toolchain, while trapping loudly with the missing symbol names if any
+/// bridge entry point is ever reached without a linked C game.
+#[cfg_attr(
+    not(all(fn64_game_linked, not(fn64_cpu_runtime))),
+    allow(dead_code)
+)]
+mod c_bridge {
+    #[cfg(all(fn64_game_linked, not(fn64_cpu_runtime)))]
+    #[allow(improper_ctypes)]
+    extern "C" {
+        fn fn64_bridge_register_all_sections();
+        fn fn64_bridge_num_sections() -> usize;
+        fn fn64_bridge_register_section_local_funcs();
+        fn recomp_entrypoint(rdram: *mut u8, ctx: *mut fn64_abi::RecompContext);
+    }
+
+    #[cfg(all(fn64_game_linked, not(fn64_cpu_runtime)))]
+    pub(crate) fn register_linked_sections() -> fn64_boot_harness::SectionRegistration {
+        // SAFETY: `build.rs` emits `fn64_game_linked` without `fn64_cpu_runtime`
+        // only after compiling `bridge/section_bridge.c` into `fn64_shell_bridge`
+        // and the generated `RecompiledFuncs` + section-local registration unit
+        // into `fn64_shell_recompiled`.
+        unsafe {
+            fn64_boot_harness::register_linked_sections_with(fn64_boot_harness::LinkedCBridge {
+                register_all_sections: fn64_bridge_register_all_sections,
+                num_sections: fn64_bridge_num_sections,
+                register_section_local_funcs: fn64_bridge_register_section_local_funcs,
+            })
+        }
+    }
+
+    #[cfg(not(all(fn64_game_linked, not(fn64_cpu_runtime))))]
+    pub(crate) fn register_linked_sections() -> fn64_boot_harness::SectionRegistration {
+        panic!(
+            "fn64-shell c_bridge: unlinked C bridge symbols reached without a linked C game \
+             (fn64_bridge_register_all_sections, fn64_bridge_num_sections, \
+             fn64_bridge_register_section_local_funcs)"
+        );
+    }
+
+    #[cfg(all(fn64_game_linked, not(fn64_cpu_runtime)))]
+    pub(crate) fn c_recomp_entrypoint() -> fn64_abi::RecompFunc {
+        recomp_entrypoint
+    }
+
+    #[cfg(not(all(fn64_game_linked, not(fn64_cpu_runtime))))]
+    pub(crate) fn c_recomp_entrypoint() -> fn64_abi::RecompFunc {
+        panic!("fn64-shell c_bridge: unlinked C entrypoint `recomp_entrypoint` reached without a linked C game");
+    }
+
+    #[cfg(all(test, not(all(fn64_game_linked, not(fn64_cpu_runtime)))))]
+    mod tests {
+        #[test]
+        fn register_linked_sections_traps_loudly_naming_bridge_symbols() {
+            let panic = std::panic::catch_unwind(super::register_linked_sections)
+                .expect_err("content-free/non-C register_linked_sections must panic loudly");
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .expect("panic payload must carry diagnostic text");
+            assert!(
+                message.contains("fn64_bridge_register_all_sections"),
+                "expected symbol name in panic message: {message}"
+            );
+            assert!(
+                message.contains("fn64_bridge_num_sections"),
+                "expected symbol name in panic message: {message}"
+            );
+            assert!(
+                message.contains("fn64_bridge_register_section_local_funcs"),
+                "expected symbol name in panic message: {message}"
+            );
+        }
+
+        #[test]
+        fn c_recomp_entrypoint_traps_loudly_naming_entrypoint_symbol() {
+            let panic = std::panic::catch_unwind(super::c_recomp_entrypoint)
+                .expect_err("content-free/non-C c_recomp_entrypoint must panic loudly");
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .expect("panic payload must carry diagnostic text");
+            assert!(
+                message.contains("recomp_entrypoint"),
+                "expected symbol name in panic message: {message}"
+            );
+        }
+    }
+}
+
 /// Presentation heartbeats, decoupled from when their frames are presented.
 /// Pure so that both build lanes test it; only the linked `game` uses it.
 #[cfg_attr(not(fn64_game_linked), allow(dead_code))]
@@ -1112,7 +1210,7 @@ mod game {
 
             #[cfg(not(fn64_cpu_runtime))]
             {
-                let registration = fn64_boot_harness::register_linked_sections();
+                let registration = crate::c_bridge::register_linked_sections();
                 println!(
                     "[fn64-shell] bridge reports {} sections",
                     registration.reported_count()
@@ -1586,7 +1684,7 @@ mod game {
                 fn64_abi::boot_thread0(
                     rdram_ptr,
                     rdram.len(),
-                    fn64_boot_harness::c_recomp_entrypoint(),
+                    crate::c_bridge::c_recomp_entrypoint(),
                     0,
                     10,
                 );
