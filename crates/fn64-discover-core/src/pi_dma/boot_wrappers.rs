@@ -827,8 +827,101 @@ struct WrapBlock {
 struct WrapCfg {
     blocks: Vec<WrapBlock>,
     by_start: BTreeMap<usize, usize>,
-    dma_call_block: usize,
     dma_call_pc: u32,
+    /// `(pred, succ)` edges where `succ` dominates `pred` in the CFG.
+    natural_backedges: BTreeSet<(usize, usize)>,
+    /// Subset of `natural_backedges` that are genuine DMA-loop backedges:
+    /// `succ` dominates both `pred` and `dma_call_block`, and every path from
+    /// `succ` to `pred` passes through `dma_call_block`.
+    dma_loop_backedges: BTreeSet<(usize, usize)>,
+    /// Blocks in the strongly-connected DMA loop containing `dma_call_block`.
+    dma_loop_blocks: BTreeSet<usize>,
+}
+
+fn block_successors(block: &WrapBlock, by_start: &BTreeMap<usize, usize>) -> Vec<usize> {
+    let mut succs = Vec::new();
+    match block.term {
+        WrapTerm::Fallthrough(t) | WrapTerm::Jump(t) | WrapTerm::Call { next: t, .. } => {
+            if let Some(&idx) = by_start.get(&t) {
+                succs.push(idx);
+            }
+        }
+        WrapTerm::Branch {
+            target,
+            fallthrough,
+            ..
+        } => {
+            if let Some(&idx) = by_start.get(&target) {
+                succs.push(idx);
+            }
+            if let Some(&idx) = by_start.get(&fallthrough) {
+                succs.push(idx);
+            }
+        }
+        WrapTerm::Return => {}
+    }
+    succs
+}
+
+fn compute_dominators(blocks: &[WrapBlock], by_start: &BTreeMap<usize, usize>) -> Vec<BTreeSet<usize>> {
+    let n = blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, block) in blocks.iter().enumerate() {
+        for succ in block_successors(block, by_start) {
+            preds[succ].push(idx);
+        }
+    }
+    let all_blocks: BTreeSet<usize> = (0..n).collect();
+    let mut dom: Vec<BTreeSet<usize>> = vec![all_blocks; n];
+    if n == 0 {
+        return dom;
+    }
+    dom[0] = BTreeSet::from([0usize]);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 1..n {
+            if preds[b].is_empty() {
+                continue;
+            }
+            let mut iter = preds[b].iter();
+            let first = *iter.next().unwrap();
+            let mut next_dom = dom[first].clone();
+            for &p in iter {
+                next_dom.retain(|node| dom[p].contains(node));
+            }
+            next_dom.insert(b);
+            if next_dom != dom[b] {
+                dom[b] = next_dom;
+                changed = true;
+            }
+        }
+    }
+    dom
+}
+
+fn reachable_without_dma(
+    blocks: &[WrapBlock],
+    by_start: &BTreeMap<usize, usize>,
+    dma_call_block: usize,
+    start: usize,
+) -> BTreeSet<usize> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::from([start]);
+    while let Some(b) = queue.pop_front() {
+        if !visited.insert(b) {
+            continue;
+        }
+        if b == dma_call_block {
+            continue;
+        }
+        for succ in block_successors(&blocks[b], by_start) {
+            if !visited.contains(&succ) {
+                queue.push_back(succ);
+            }
+        }
+    }
+    visited
 }
 
 fn target_word_index(target_va: u32, entry_va: u32, word_count: usize) -> Option<usize> {
@@ -1086,11 +1179,35 @@ fn build_wrapper_cfg(
             && b.end == dma_call_word_idx + 2
     })?;
 
+    let dom = compute_dominators(&blocks, &by_start);
+    let mut natural_backedges = BTreeSet::new();
+    let mut dma_loop_backedges = BTreeSet::new();
+    let mut reach_cache: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (pred, block) in blocks.iter().enumerate() {
+        for succ in block_successors(block, &by_start) {
+            if dom[pred].contains(&succ) {
+                natural_backedges.insert((pred, succ));
+                if dom[dma_call_block].contains(&succ) {
+                    let without_dma = reach_cache
+                        .entry(succ)
+                        .or_insert_with(|| reachable_without_dma(&blocks, &by_start, dma_call_block, succ));
+                    if !without_dma.contains(&pred) {
+                        dma_loop_backedges.insert((pred, succ));
+                    }
+                }
+            }
+        }
+    }
+
+    let dma_loop_blocks = blocks_in_dma_loop(&blocks, &by_start, dma_call_block).unwrap_or_default();
+
     Some(WrapCfg {
         blocks,
         by_start,
-        dma_call_block,
         dma_call_pc,
+        natural_backedges,
+        dma_loop_backedges,
+        dma_loop_blocks,
     })
 }
 
@@ -1915,7 +2032,7 @@ fn propagate_edge(
     cfg: &WrapCfg,
     source_block_idx: usize,
     edge_tag: u8,
-    source_word_start: usize,
+    _source_word_start: usize,
     target_word_start: usize,
     outgoing: &WrapState,
     allow_backedges: bool,
@@ -1923,12 +2040,12 @@ fn propagate_edge(
     incoming: &mut [Option<WrapState>],
     worklist: &mut BTreeSet<usize>,
 ) {
-    if !allow_backedges && target_word_start <= source_word_start {
-        return;
-    }
     let Some(&succ_idx) = cfg.by_start.get(&target_word_start) else {
         return;
     };
+    if !allow_backedges && cfg.natural_backedges.contains(&(source_block_idx, succ_idx)) {
+        return;
+    }
     let slot = edge_in[succ_idx].entry((source_block_idx, edge_tag));
     let edge_changed = match slot {
         std::collections::btree_map::Entry::Occupied(mut occ) => {
@@ -1947,29 +2064,59 @@ fn propagate_edge(
     if !edge_changed {
         return;
     }
-    let succ_start = cfg.blocks[succ_idx].start;
-    let mut fwd_joined: Option<WrapState> = None;
-    let mut back_joined: Option<WrapState> = None;
+    let mut entry_edges: Vec<(usize, &WrapState)> = Vec::new();
+    let mut dma_backedges: Vec<&WrapState> = Vec::new();
+    let mut has_other_backedge = false;
     for (&(pred_idx, _), state) in &edge_in[succ_idx] {
-        let is_backedge = pred_idx != usize::MAX && cfg.blocks[pred_idx].start >= succ_start;
-        let acc = if is_backedge {
-            &mut back_joined
+        if pred_idx != usize::MAX && cfg.dma_loop_backedges.contains(&(pred_idx, succ_idx)) {
+            dma_backedges.push(state);
+        } else if pred_idx != usize::MAX && cfg.natural_backedges.contains(&(pred_idx, succ_idx)) {
+            has_other_backedge = true;
+            entry_edges.push((pred_idx, state));
         } else {
-            &mut fwd_joined
-        };
-        *acc = Some(match acc.take() {
-            Some(prev) => prev.join_strict(state),
-            None => state.clone(),
-        });
-    }
-    let joined = match (fwd_joined, back_joined) {
-        (Some(mut fwd), None) => {
-            synthesize_min_clamp_chunks(succ_idx, &edge_in[succ_idx], &mut fwd);
-            Some(fwd)
+            entry_edges.push((pred_idx, state));
         }
-        (None, Some(back)) => Some(back),
-        (Some(fwd), Some(back)) => Some(fwd.join_loop_header(&back)),
-        (None, None) => None,
+    }
+    let all_entries_outside_loop = entry_edges
+        .iter()
+        .all(|&(pred, _)| pred == usize::MAX || !cfg.dma_loop_blocks.contains(&pred));
+    let use_loop_header_join = !dma_backedges.is_empty()
+        && !has_other_backedge
+        && !entry_edges.is_empty()
+        && all_entries_outside_loop;
+    let joined = if use_loop_header_join {
+        let mut fwd_joined: Option<WrapState> = None;
+        for &(_, state) in &entry_edges {
+            fwd_joined = Some(match fwd_joined {
+                Some(prev) => prev.join_strict(state),
+                None => state.clone(),
+            });
+        }
+        let mut back_joined: Option<WrapState> = None;
+        for &state in &dma_backedges {
+            back_joined = Some(match back_joined {
+                Some(prev) => prev.join_strict(state),
+                None => state.clone(),
+            });
+        }
+        match (fwd_joined, back_joined) {
+            (Some(fwd), Some(back)) => Some(fwd.join_loop_header(&back)),
+            _ => None,
+        }
+    } else {
+        let mut all_joined: Option<WrapState> = None;
+        for state in edge_in[succ_idx].values() {
+            all_joined = Some(match all_joined {
+                Some(prev) => prev.join_strict(state),
+                None => state.clone(),
+            });
+        }
+        if dma_backedges.is_empty() && !has_other_backedge {
+            if let Some(joined_state) = all_joined.as_mut() {
+                synthesize_min_clamp_chunks(succ_idx, &edge_in[succ_idx], joined_state);
+            }
+        }
+        all_joined
     };
     if incoming[succ_idx] != joined {
         incoming[succ_idx] = joined;
@@ -1977,66 +2124,36 @@ fn propagate_edge(
     }
 }
 
-fn blocks_in_dma_loop(cfg: &WrapCfg) -> Option<BTreeSet<usize>> {
-    let WrapTerm::Call { next, .. } = cfg.blocks[cfg.dma_call_block].term else {
+fn blocks_in_dma_loop(
+    blocks: &[WrapBlock],
+    by_start: &BTreeMap<usize, usize>,
+    dma_call_block: usize,
+) -> Option<BTreeSet<usize>> {
+    let WrapTerm::Call { next, .. } = blocks[dma_call_block].term else {
         return None;
     };
-    let &next_block = cfg.by_start.get(&next)?;
+    let &next_block = by_start.get(&next)?;
     let mut from_next = BTreeSet::new();
     let mut queue = VecDeque::from([next_block]);
     while let Some(b) = queue.pop_front() {
         if !from_next.insert(b) {
             continue;
         }
-        match cfg.blocks[b].term {
-            WrapTerm::Fallthrough(t) | WrapTerm::Jump(t) | WrapTerm::Call { next: t, .. } => {
-                if let Some(&idx) = cfg.by_start.get(&t) {
-                    queue.push_back(idx);
-                }
-            }
-            WrapTerm::Branch {
-                target,
-                fallthrough,
-                ..
-            } => {
-                if let Some(&idx) = cfg.by_start.get(&target) {
-                    queue.push_back(idx);
-                }
-                if let Some(&idx) = cfg.by_start.get(&fallthrough) {
-                    queue.push_back(idx);
-                }
-            }
-            WrapTerm::Return => {}
+        for idx in block_successors(&blocks[b], by_start) {
+            queue.push_back(idx);
         }
     }
-    if !from_next.contains(&cfg.dma_call_block) {
+    if !from_next.contains(&dma_call_block) {
         return None;
     }
     let mut rev: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for &b in &from_next {
-        match cfg.blocks[b].term {
-            WrapTerm::Fallthrough(t) | WrapTerm::Jump(t) | WrapTerm::Call { next: t, .. } => {
-                if let Some(&idx) = cfg.by_start.get(&t) {
-                    rev.entry(idx).or_default().push(b);
-                }
-            }
-            WrapTerm::Branch {
-                target,
-                fallthrough,
-                ..
-            } => {
-                if let Some(&idx) = cfg.by_start.get(&target) {
-                    rev.entry(idx).or_default().push(b);
-                }
-                if let Some(&idx) = cfg.by_start.get(&fallthrough) {
-                    rev.entry(idx).or_default().push(b);
-                }
-            }
-            WrapTerm::Return => {}
+        for idx in block_successors(&blocks[b], by_start) {
+            rev.entry(idx).or_default().push(b);
         }
     }
     let mut loop_blocks = BTreeSet::new();
-    let mut bq = VecDeque::from([cfg.dma_call_block]);
+    let mut bq = VecDeque::from([dma_call_block]);
     while let Some(b) = bq.pop_front() {
         if !loop_blocks.insert(b) {
             continue;
@@ -2097,7 +2214,7 @@ fn verify_wrapper_candidate(
         return None;
     }
 
-    let in_dma_loop = blocks_in_dma_loop(&cfg).is_some();
+    let in_dma_loop = !cfg.dma_loop_blocks.is_empty();
     let chunked = if in_dma_loop {
         // Chunked loop: both cursors must advance by the EXACT SAME verified
         // `min(rem, cap)` chunk step passed to `osPiStartDma`, and the loop's
@@ -2365,6 +2482,7 @@ mod tests {
             DeadZeroReductionWithFixedDecrement,
             JalDelaySlotUsesClobberedRa,
             AdvancesStaleOriginalDevArg,
+            BackwardIntraIterationStaleDevJoin,
         }
 
         let make_image = |variant: Variant| {
@@ -2385,7 +2503,8 @@ mod tests {
                 Variant::DevStepsByInverseClampMax => r_type(18, 0, 20, 0x21), // $s4 = $s2
                 Variant::ValidPreBranchCopy => r_type(18, 0, 19, 0x21),        // $s3 = $s2
                 Variant::ValidReversedSltu => i_type(0x09, 0, 8, 0x4000),      // $t0 = 0x4000
-                Variant::AdvancesStaleOriginalDevArg => r_type(4, 0, 20, 0x21), // $s4 = original dev ($a0)
+                Variant::AdvancesStaleOriginalDevArg
+                | Variant::BackwardIntraIterationStaleDevJoin => r_type(4, 0, 20, 0x21), // $s4 = original dev ($a0)
                 _ => r_type(6, 0, 20, 0x21), // $s4 = original unclamped len
             };
             // Loop header at w + 6 (or w + 5 for InverseClampMax/ValidPreBranchCopy):
@@ -2414,6 +2533,7 @@ mod tests {
                 Variant::DevStepsByConditionallyClampedArg | Variant::DevStepsByInverseClampMax => {
                     i_type(0x05, 18, 19, 2) // bne $s2, $s3, w+13
                 }
+                Variant::BackwardIntraIterationStaleDevJoin => i_type(0x05, 18, 19, 16), // bne $s2, $s3, w+27
                 _ => NOP,
             };
             words[w + 11] = i_type(0x09, 0, 6, 0);
@@ -2422,9 +2542,13 @@ mod tests {
                 Variant::DevStepsByConditionallyClampedArg => r_type(19, 0, 20, 0x21), // $s4 = $s3 only on fallthrough
                 Variant::DevStepsByInverseClampMax => i_type(0x09, 0, 20, 0x4000), // $s4 = 0x4000 when rem <= 0x4000 -> max(rem, 0x4000)!
                 Variant::JalDelaySlotUsesClobberedRa => r_type(19, 0, 31, 0x21), // $ra = $s3 (overwritten by jal before delay slot!)
+                Variant::BackwardIntraIterationStaleDevJoin => r_type(20, 0, 7, 0x21), // $a3 = original dev ($s4) on final chunk
                 _ => NOP,
             };
-            words[w + 13] = r_type(16, 0, 7, 0x21);
+            words[w + 13] = match variant {
+                Variant::BackwardIntraIterationStaleDevJoin => NOP,
+                _ => r_type(16, 0, 7, 0x21),
+            };
             words[w + 14] = i_type(0x2b, 29, 17, 0x10);
             words[w + 15] = jal(pi_va);
             words[w + 16] = match variant {
@@ -2473,6 +2597,11 @@ mod tests {
             words[w + 24] = i_type(0x23, 29, 31, 0x2c);
             words[w + 25] = JR_RA;
             words[w + 26] = i_type(0x09, 29, 29, 0x30);
+            if matches!(variant, Variant::BackwardIntraIterationStaleDevJoin) {
+                let target_va = wrapper_va + 13 * 4;
+                words[w + 27] = (0x02 << 26) | ((target_va >> 2) & 0x03ff_ffff); // j w+13
+                words[w + 28] = r_type(16, 0, 7, 0x21); // (delay) $a3 = $s0 (current dev)
+            }
             words
         };
 
@@ -2637,6 +2766,15 @@ mod tests {
             )
             .is_empty(),
             "chunked wrapper advancing stale original dev arg instead of loop cursor must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::BackwardIntraIterationStaleDevJoin),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "backward intra-iteration jump joining stale dev arg with cursor must be rejected"
         );
     }
 
