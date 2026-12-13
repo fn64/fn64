@@ -1,5 +1,5 @@
 use super::super::params::validate_triangle_extent;
-use super::super::readback::{map_and_read_prefix, POLL_TIMEOUT};
+use super::super::readback::{map_and_read_prefix, wait_for_submission};
 use super::super::{TrianglePipelineError, TrianglePipelineRenderer, TMEM_SAMPLE_STATUS_OK};
 #[cfg(all(test, feature = "host-gpu-tests"))]
 use super::{ComputeCoverageTriangle, TriangleTargetExtent};
@@ -244,14 +244,9 @@ impl TrianglePipelineRenderer {
                 batch.status_bytes,
             );
         }
+        let poll_timeout = self.gpu.poll_timeout();
         let submission = self.gpu.queue.submit([encoder.finish()]);
-        self.gpu
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(POLL_TIMEOUT),
-            })
-            .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))?;
+        wait_for_submission(&self.gpu.device, submission, poll_timeout)?;
         let mut outputs = Vec::with_capacity(prepared.len());
         for (index, batch) in prepared.iter().enumerate() {
             let buffers = &self.compute_hot_color_buffers[index];
@@ -259,6 +254,7 @@ impl TrianglePipelineRenderer {
                 &self.gpu.device,
                 &buffers.status_readback,
                 batch.status_bytes,
+                poll_timeout,
             )?;
             if let Some((pixel, status)) = statuses
                 .chunks_exact(4)
@@ -276,6 +272,7 @@ impl TrianglePipelineRenderer {
                 &self.gpu.device,
                 &buffers.target_readback,
                 batch.target_bytes,
+                poll_timeout,
             )?;
             bytes.truncate(batch.expected_bytes);
             outputs.push(bytes);

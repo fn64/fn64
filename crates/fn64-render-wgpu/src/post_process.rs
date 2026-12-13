@@ -1996,12 +1996,16 @@ mod gpu_tests {
     use super::*;
     use std::time::Duration;
 
-    fn gpu_device() -> (wgpu::Device, wgpu::Queue) {
+    fn gpu_device() -> (wgpu::Device, wgpu::Queue, Duration) {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
             .expect("host graphics adapter");
-        pollster::block_on(adapter.request_device(&Default::default()))
-            .expect("host graphics device")
+        let poll_timeout = crate::device::adapter_selection::poll_timeout_for_device_type(
+            adapter.get_info().device_type,
+        );
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
+            .expect("host graphics device");
+        (device, queue, poll_timeout)
     }
 
     fn render_chain_rgba8(
@@ -2009,7 +2013,7 @@ mod gpu_tests {
         target: (u32, u32),
         config: PostProcessConfig,
     ) -> Vec<u8> {
-        let (device, queue) = gpu_device();
+        let (device, queue, timeout) = gpu_device();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let (sw, sh, rgba) = source;
         let field = device.create_texture(&wgpu::TextureDescriptor {
@@ -2088,7 +2092,6 @@ mod gpu_tests {
         readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
-        let timeout = Duration::from_secs(10);
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
@@ -2181,7 +2184,7 @@ mod gpu_tests {
 
     #[test]
     fn hdr_scrgb_and_full_composed_chain_execute_cleanly_on_rgba16float() {
-        let (device, queue) = gpu_device();
+        let (device, queue, timeout) = gpu_device();
         let src_format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let hdr_format = wgpu::TextureFormat::Rgba16Float;
         let field = device.create_texture(&wgpu::TextureDescriptor {
@@ -2269,7 +2272,6 @@ mod gpu_tests {
         readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
-        let timeout = Duration::from_secs(10);
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
@@ -2289,7 +2291,7 @@ mod gpu_tests {
 
     #[test]
     fn hdr_overlay_compositing_keeps_ui_white_at_sdr_reference_on_scrgb_and_bt2100_pq() {
-        let (device, queue) = gpu_device();
+        let (device, queue, timeout) = gpu_device();
         let field = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -2441,7 +2443,6 @@ mod gpu_tests {
         scrgb_buf
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
-        let timeout = Duration::from_secs(10);
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),

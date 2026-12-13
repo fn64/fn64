@@ -1,7 +1,7 @@
 use std::sync::mpsc;
 
 use super::super::params::validate_triangle_extent;
-use super::super::readback::{map_and_read, CALLBACK_TIMEOUT, POLL_TIMEOUT};
+use super::super::readback::{map_and_read, wait_for_submission, CALLBACK_TIMEOUT};
 use super::super::{
     ComputeRasterSample, TrianglePipelineError, TrianglePipelineRenderer, TriangleTargetExtent,
 };
@@ -132,18 +132,13 @@ impl TrianglePipelineRenderer {
         encoder.on_submitted_work_done(move || {
             let _ = callback_sender.try_send(());
         });
+        let poll_timeout = self.gpu.poll_timeout();
         let submission = self.gpu.queue.submit([encoder.finish()]);
-        self.gpu
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(POLL_TIMEOUT),
-            })
-            .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))?;
+        wait_for_submission(&self.gpu.device, submission, poll_timeout)?;
         callback_receiver
             .recv_timeout(CALLBACK_TIMEOUT)
             .map_err(|_| TrianglePipelineError::CompletionCallbackNotObserved)?;
-        let mut output = map_and_read(&self.gpu.device, &readback)?;
+        let mut output = map_and_read(&self.gpu.device, &readback, poll_timeout)?;
         output.truncate(expected_bytes);
         Ok(output)
     }
@@ -288,18 +283,13 @@ impl TrianglePipelineRenderer {
         encoder.on_submitted_work_done(move || {
             let _ = callback_sender.try_send(());
         });
+        let poll_timeout = self.gpu.poll_timeout();
         let submission = self.gpu.queue.submit([encoder.finish()]);
-        self.gpu
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(POLL_TIMEOUT),
-            })
-            .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))?;
+        wait_for_submission(&self.gpu.device, submission, poll_timeout)?;
         callback_receiver
             .recv_timeout(CALLBACK_TIMEOUT)
             .map_err(|_| TrianglePipelineError::CompletionCallbackNotObserved)?;
-        let bytes = map_and_read(&self.gpu.device, &readback)?;
+        let bytes = map_and_read(&self.gpu.device, &readback, poll_timeout)?;
         Ok(bytes
             .chunks_exact(72)
             .map(|sample| {

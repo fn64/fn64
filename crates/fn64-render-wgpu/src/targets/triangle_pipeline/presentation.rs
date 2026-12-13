@@ -2,7 +2,7 @@ use super::device::create_triangle_pipelines;
 use super::fixture_upload::FixtureLayout;
 use super::hd_textures::HdTextureGpuCache;
 use super::params::validate_triangle_extent;
-use super::readback::{map_and_read, POLL_TIMEOUT};
+use super::readback::{map_and_read, wait_for_submission};
 use super::submit::{FixturePipelineKind, FixtureRunTargets};
 use super::{
     PresentationRaster, PresentationStatusFailure, TriangleFixture, TrianglePipelineError,
@@ -507,14 +507,9 @@ impl TrianglePipelineRenderer {
             span.presentation = true;
             span.multisampled = want_msaa;
         }
-        self.gpu
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(POLL_TIMEOUT),
-            })
-            .map_err(|error| TrianglePipelineError::ExactSubmissionWait(error.to_string()))?;
-        let packed = map_and_read(&self.gpu.device, &first_failure_readback)?;
+        let poll_timeout = self.gpu.poll_timeout();
+        wait_for_submission(&self.gpu.device, submission, poll_timeout)?;
+        let packed = map_and_read(&self.gpu.device, &first_failure_readback, poll_timeout)?;
         if let Some(poisoned) = self.poisoned() {
             return Err(poisoned);
         }

@@ -35,6 +35,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      # Cap Mesa Lavapipe's per-process LLVM worker thread pool on 4-vCPU
+      # runners (#654): without this, parallel nextest wgpu processes each
+      # spawn nproc LLVM threads and 4x-oversubscribe the runner during
+      # deferred fragment-shader JIT compilation.
+      LP_NUM_THREADS: "2"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
