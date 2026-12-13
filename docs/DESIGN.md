@@ -2961,18 +2961,50 @@ without making a renderer or audio callback another source of emulated time.
   `osAiSetFrequency` remains ABI/backend metadata rather than a device-clock
   input. The shim computes its divisor with exact integer round-to-nearest and
   admits fn64's bounded 132..=16384 range without mutating state on rejection.
-  Typed starts reject unaligned or out-of-field DRAM/LEN values and 24-bit
-  range overflow; raw register writes apply their public masks first.
-  Per public `rcp.h`, retiring the current slot while a next slot exists raises
-  MI AI and returns OS_EVENT_AI after promotion makes FIFO FULL transition
-  1-to-0. A lone/final BUSY transition does not fabricate that edge. This is
-  guest-time ordering, not a claim of hardware-verified AI bus timing. DACRATE
-  and BITRATE writes while either FIFO slot is occupied fail with named faults
-  because their active-transfer hardware behavior is not yet admitted. Its DAC
-  divisor uses the same IPL-selected NTSC/PAL/MPAL video clock as VI. Exact AI bus
-  clock-domain phase, per-edge `AI_LEN` decrement timing, other interrupt
-  causes, hardware counter edge behavior, and native-C instruction-interior
-  observation remain open. SP, SI, VI, PI,
+  Typed starts (`DeviceFabric::start_ai_dma`) reject zero (`ZeroLengthAiDma`),
+  unaligned, or out-of-field DRAM/LEN values and 24-bit range overflow; raw
+  register writes apply their public masks first. As fn64's existing nonzero
+  completion policy, every completed nonzero AI DMA raises `MI_INTR_AI` and
+  delivers `OS_EVENT_AI` whether or not a successor is queued behind it, so
+  single-buffered `osAiSetNextBuffer` guests wake on their completion (whereas
+  ISC ares raises `MI_INTR_AI` on empty-FIFO admission and FIFO promotion
+  rather than lone nonzero retirement). Live `AI_DACRATE` writes retime only
+  the undrained bytes of an occupied FIFO (ISC ares `fc834543`,
+  `ares/n64/ai/io.cpp` and `ares/n64/ai/ai.cpp`), while `AI_BITRATE` latches
+  precision without changing DAC timing. When a raw `AI_LEN_REG` write masks to
+  zero (`(value & 0x0003_FFF8) == 0`), `DeviceFabric` follows ISC ares's FIFO
+  occupancy and interrupt semantics (`ares/n64/ai/io.cpp` lines 36–48 and
+  `ares/n64/ai/ai.cpp` lines 35–58, commit `99a40a48`) once the IPL television clock is
+  configured (`AiClockUnconfigured` otherwise): a full two-slot FIFO ignores
+  the write; an empty FIFO occupies slot 0 (`AI_STATUS_BUSY`, `AI_LEN == 0`)
+  and asserts `MI_INTR_AI` immediately; and a one-slot FIFO occupies slot 1
+  (`AI_STATUS_FULL`) without aborting slot 0, asserting `MI_INTR_AI` when slot
+  0 retires and promotes slot 1. To schedule deterministic retirement in guest
+  time, fn64 uses its own one-DAC-sample-tick formula
+  (`ceil(CPU_CLOCK_HZ * (DACRATE + 1) / VI_CLOCK)`, at least one CPU cycle,
+  including fn64's boot-default `DACRATE == 0`, whereas ISC ares initializes
+  its DAC to 44,100 Hz) so `deadline > started_at` never collides with the
+  `deadline == started_at` `AI_CONTROL`-dormant sentinel. Because ISC ares
+  gates only nonzero RDRAM word fetches on `dmaEnable` (`AI_CONTROL & 1`),
+  disabling `AI_CONTROL` is refused (`AiControlWhileBusy`) only while slot 0
+  holds a nonzero transfer, and zero-length slot 0 retires on its sample tick
+  regardless of `AI_CONTROL`, reads zero RDRAM bytes, delivers zero PCM samples
+  or host start/retime events to `AudioBackend`, records no nonzero DMA
+  trace/closure completion, raises `MI_INTR_AI` directly without synthesizing
+  a HostKernel `OS_EVENT_AI` completion notification, and does not re-assert
+  `MI_INTR_AI` when retiring without a queued successor. Per the public
+  libultra `osAiSetNextBuffer` manual, valid guest buffers are 8-byte-aligned
+  multiples of 8 bytes and a full FIFO returns `-1` before any register write;
+  as fn64 compatibility behavior, when a FIFO slot is free
+  `osAiSetNextBuffer_recomp` routes `(size & 0x0003_FFF8) == 0` (including
+  sub-8-byte sizes) through the same shared masked-zero FIFO path, enables
+  `AI_CONTROL`, latches `AI_DRAM_ADDR` and `AI_LEN`, returns `0`, and pushes
+  zero PCM bytes to `AudioBackend`. This is deterministic reference-derived
+  guest-time ordering, not a silicon-level cycle-exact AI bus or DAC-phase
+  timing claim. Its DAC divisor uses the same IPL-selected NTSC/PAL/MPAL video
+  clock as VI. Exact AI bus clock-domain phase, per-edge `AI_LEN` decrement
+  timing, other interrupt causes, hardware counter edge behavior, and native-C
+  instruction-interior observation remain open. SP, SI, VI, PI,
   AI, and DP pending bits and masks are
   one level-sensitive gate. Typed raw writes apply the acknowledgement commands
   documented by the public `rcp.h` register definitions: SP status bits 3/4,

@@ -357,6 +357,14 @@ use super::*;
             (
                 AiDmaRequest {
                     dram_addr: RdramAddr::from_offset(0x1000),
+                    len: 0,
+                    sample_rate_hz: 1,
+                },
+                DeviceFault::ZeroLengthAiDma,
+            ),
+            (
+                AiDmaRequest {
+                    dram_addr: RdramAddr::from_offset(0x1000),
                     len: 1,
                     sample_rate_hz: 1,
                 },
@@ -389,6 +397,20 @@ use super::*;
             assert_eq!(fabric.start_ai_dma(request), Err(expected));
             assert_eq!(fabric.evidence_snapshot(), before);
         }
+
+        let mut configured = fabric();
+        configured.configure_tv_type(TvType::Ntsc).unwrap();
+        configured.write_mmio(AI_CONTROL_REG, 1).unwrap();
+        let before_configured = configured.evidence_snapshot();
+        assert_eq!(
+            configured.start_ai_dma(AiDmaRequest {
+                dram_addr: RdramAddr::from_offset(0x1000),
+                len: 0,
+                sample_rate_hz: TvType::Ntsc.vi_clock_hz(),
+            }),
+            Err(DeviceFault::ZeroLengthAiDma)
+        );
+        assert_eq!(configured.evidence_snapshot(), before_configured);
     }
 
 
@@ -421,15 +443,9 @@ use super::*;
         fabric.configure_tv_type(TvType::Ntsc).unwrap();
         fabric.write_mmio(AI_CONTROL_REG, 1).unwrap();
         fabric.write_mmio(AI_DRAM_ADDR_REG, 0x1007).unwrap();
-        let before = fabric.evidence_snapshot();
 
-        assert_eq!(
-            fabric.write_mmio(AI_LEN_REG, 1),
-            Err(DeviceFault::ZeroLengthAiDma)
-        );
-        assert_eq!(fabric.evidence_snapshot(), before);
         assert!(matches!(
-            fabric.write_mmio(AI_LEN_REG, 9),
+            fabric.write_mmio(AI_LEN_REG, (!AI_LEN_MASK) | 9),
             Ok(DeviceMmioWriteEffect::AiDmaAccepted(AiDmaAdmission {
                 request: AiDmaRequest {
                     dram_addr,
@@ -439,6 +455,355 @@ use super::*;
                 ..
             })) if dram_addr == RdramAddr::from_offset(0x1000)
         ));
+    }
+
+    #[test]
+    fn raw_ai_len_masked_zero_empty_fifo_raises_mi_immediately_and_retires_without_pcm_read() {
+        let mut unconfigured = fabric();
+        let before_unconfigured = unconfigured.evidence_snapshot();
+        assert_eq!(
+            unconfigured.write_mmio(AI_LEN_REG, 0),
+            Err(DeviceFault::AiClockUnconfigured)
+        );
+        assert_eq!(unconfigured.evidence_snapshot(), before_unconfigured);
+
+        for raw_len in [0, 1, 2, 3, 4, 5, 6, 7, !AI_LEN_MASK & !7u32] {
+            for (dacrate, control, expected_ticks) in [(0, 0, 2), (0, 1, 2), (1_520, 1, 2_930)] {
+                let mut fabric = fabric();
+                fabric.configure_tv_type(TvType::Ntsc).unwrap();
+                if dacrate != 0 {
+                    fabric.write_mmio(AI_DACRATE_REG, dacrate).unwrap();
+                }
+                if control != 0 {
+                    fabric.write_mmio(AI_CONTROL_REG, control).unwrap();
+                }
+                fabric.write_mmio(AI_DRAM_ADDR_REG, 0x1000).unwrap();
+
+                assert_eq!(
+                    fabric.write_mmio(AI_LEN_REG, raw_len).unwrap(),
+                    DeviceMmioWriteEffect::None,
+                    "raw={raw_len:#010x} dacrate={dacrate} control={control}"
+                );
+                assert!(
+                    fabric.interrupt_pending(InterruptSource::Ai),
+                    "empty-FIFO masked-zero AI_LEN must assert MI_INTR_AI immediately"
+                );
+                let expected_enabled = if control != 0 { AI_STATUS_ENABLED } else { 0 };
+                assert_eq!(fabric.ai_status(), expected_enabled | AI_STATUS_BUSY);
+                assert_eq!(fabric.read_mmio(AI_LEN_REG).unwrap(), 0);
+                let current = fabric.current_ai.expect("slot 0 must be occupied");
+                assert_eq!(current.request.len, 0);
+                assert_ne!(
+                    current.deadline, current.started_at,
+                    "active zero-length slot must not collide with the CONTROL-dormant sentinel"
+                );
+                assert_eq!(current.deadline, at(expected_ticks));
+
+                // Acknowledge MI_INTR_AI before the sample-tick retirement: a lone
+                // retiring zero-length slot (`--dmaCount == 0`) must not re-raise MI.
+                fabric.write_mmio(AI_STATUS_REG, 0).unwrap();
+                assert!(!fabric.interrupt_pending(InterruptSource::Ai));
+
+                let mut empty_rdram = Rdram::new(0);
+                assert!(fabric
+                    .advance_to(at(expected_ticks - 1), &mut empty_rdram)
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(fabric.ai_status(), expected_enabled | AI_STATUS_BUSY);
+                assert_eq!(fabric.read_mmio(AI_LEN_REG).unwrap(), 0);
+
+                assert!(fabric
+                    .advance_to(at(expected_ticks), &mut empty_rdram)
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(fabric.ai_status(), expected_enabled);
+                assert!(!fabric.interrupt_pending(InterruptSource::Ai));
+                assert_eq!(fabric.trace_summary().ai_dma_started, 0);
+                assert!(!fabric.trace().iter().any(|event| matches!(
+                    event.kind,
+                    DeviceTraceKind::AiDmaStarted(_) | DeviceTraceKind::AiDmaComplete(_)
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn raw_ai_len_masked_zero_does_not_collide_with_control_enable_or_dacrate_retiming() {
+        let mut fabric = fabric();
+        fabric.configure_tv_type(TvType::Ntsc).unwrap();
+        fabric.write_mmio(AI_LEN_REG, 0).unwrap();
+        let scheduled_before = fabric.evidence_snapshot().scheduled_events.len();
+
+        // Enabling AI_CONTROL after a boot-time masked-zero write must not
+        // treat the already-scheduled zero-length slot as CONTROL-dormant.
+        assert_eq!(
+            fabric.write_mmio(AI_CONTROL_REG, 1).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(
+            fabric.evidence_snapshot().scheduled_events.len(),
+            scheduled_before
+        );
+        assert_eq!(
+            fabric.write_mmio(AI_DACRATE_REG, 1_520).unwrap(),
+            DeviceMmioWriteEffect::AiFrequencyChanged {
+                sample_rate_hz: 32_006,
+                affected_dma_ids: [None, None],
+            }
+        );
+        let retimed_deadline = fabric.current_ai.unwrap().deadline;
+        assert_eq!(retimed_deadline, at(2_930));
+        assert_eq!(
+            fabric.write_mmio(AI_CONTROL_REG, 0).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+
+        fabric.write_mmio(AI_STATUS_REG, 0).unwrap();
+        let mut empty_rdram = Rdram::new(0);
+        assert!(fabric
+            .advance_to(retimed_deadline, &mut empty_rdram)
+            .unwrap()
+            .is_empty());
+        assert_eq!(fabric.ai_status(), 0);
+        assert!(!fabric.interrupt_pending(InterruptSource::Ai));
+    }
+
+    #[test]
+    fn raw_ai_len_masked_zero_queues_behind_active_slot_promotes_and_ignores_full_fifo() {
+        for raw_zero in [0, 1, 7, !AI_LEN_MASK] {
+            let mut fabric = fabric();
+            fabric.configure_tv_type(TvType::Ntsc).unwrap();
+            fabric.write_mmio(AI_DACRATE_REG, 1_520).unwrap();
+            fabric.write_mmio(AI_CONTROL_REG, 1).unwrap();
+            fabric.write_mmio(AI_DRAM_ADDR_REG, 0x1000).unwrap();
+            fabric.write_mmio(AI_LEN_REG, 0x80).unwrap();
+
+            let slot0_current = fabric.current_ai.unwrap();
+            let slot0_deadline = slot0_current.deadline;
+            assert_eq!(slot0_deadline, at(93_732));
+            assert!(!fabric.interrupt_pending(InterruptSource::Ai));
+
+            // 1-occupied-slot FIFO: enqueues masked-zero slot 1, sets FULL,
+            // does not abort slot 0, and does not assert MI_INTR_AI early.
+            fabric.write_mmio(AI_DRAM_ADDR_REG, 0x2000).unwrap();
+            assert_eq!(
+                fabric.write_mmio(AI_LEN_REG, raw_zero).unwrap(),
+                DeviceMmioWriteEffect::None
+            );
+            assert_eq!(fabric.current_ai, Some(slot0_current));
+            assert_eq!(fabric.ai_length(), 0x80);
+            assert_eq!(
+                fabric.ai_status(),
+                AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL
+            );
+            assert!(!fabric.interrupt_pending(InterruptSource::Ai));
+
+            // Full FIFO (2 occupied slots): raw masked-zero AI_LEN write is ignored,
+            // while typed start_ai_dma still enforces ZeroLengthAiDma and AiFull.
+            let full_before = fabric.evidence_snapshot();
+            assert_eq!(
+                fabric.write_mmio(AI_LEN_REG, raw_zero).unwrap(),
+                DeviceMmioWriteEffect::None
+            );
+            assert_eq!(fabric.evidence_snapshot(), full_before);
+            assert_eq!(
+                fabric.start_ai_dma(AiDmaRequest {
+                    dram_addr: RdramAddr::from_offset(0x3000),
+                    len: 0,
+                    sample_rate_hz: 32_006,
+                }),
+                Err(DeviceFault::ZeroLengthAiDma)
+            );
+            assert_eq!(
+                fabric.start_ai_dma(AiDmaRequest {
+                    dram_addr: RdramAddr::from_offset(0x3000),
+                    len: 8,
+                    sample_rate_hz: 32_006,
+                }),
+                Err(DeviceFault::AiFull)
+            );
+            assert_eq!(fabric.evidence_snapshot(), full_before);
+
+            let mut empty_rdram = Rdram::new(0);
+            assert!(fabric
+                .advance_to(at(slot0_deadline.get() - 1), &mut empty_rdram)
+                .unwrap()
+                .is_empty());
+            assert!(fabric.ai_length() > 0);
+            assert!(!fabric.interrupt_pending(InterruptSource::Ai));
+
+            // Slot 0 finishes and promotes masked-zero slot 1: MI_INTR_AI rises,
+            // FULL clears while BUSY stays set for one DAC sample tick, and no
+            // host AiDmaStarted notification is fabricated for the 0-byte slot.
+            let promoted_notifications =
+                fabric.advance_to(slot0_deadline, &mut empty_rdram).unwrap();
+            assert_eq!(
+                promoted_notifications,
+                vec![DeviceNotification::AiDmaComplete(slot0_current.request)]
+            );
+            assert!(fabric.interrupt_pending(InterruptSource::Ai));
+            assert_eq!(fabric.ai_status(), AI_STATUS_ENABLED | AI_STATUS_BUSY);
+            assert_eq!(fabric.ai_length(), 0);
+            let slot1_deadline = fabric.current_ai.unwrap().deadline;
+            assert_eq!(slot1_deadline, at(slot0_deadline.get() + 2_930));
+
+            fabric.write_mmio(AI_STATUS_REG, 0).unwrap();
+            assert!(!fabric.interrupt_pending(InterruptSource::Ai));
+            assert!(fabric
+                .advance_to(slot1_deadline, &mut empty_rdram)
+                .unwrap()
+                .is_empty());
+            assert_eq!(fabric.ai_status(), AI_STATUS_ENABLED);
+            assert!(!fabric.interrupt_pending(InterruptSource::Ai));
+        }
+
+        // Two consecutive masked-zero raw AI_LEN writes also promote cleanly and
+        // assert MI_INTR_AI once on empty-FIFO admission and once on promotion.
+        let mut double_zero = fabric();
+        double_zero.configure_tv_type(TvType::Ntsc).unwrap();
+        double_zero.write_mmio(AI_CONTROL_REG, 1).unwrap();
+        double_zero.write_mmio(AI_LEN_REG, 0).unwrap();
+        assert!(double_zero.interrupt_pending(InterruptSource::Ai));
+        double_zero.write_mmio(AI_STATUS_REG, 0).unwrap();
+        assert!(!double_zero.interrupt_pending(InterruptSource::Ai));
+
+        double_zero.write_mmio(AI_LEN_REG, 7).unwrap();
+        assert_eq!(
+            double_zero.ai_status(),
+            AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL
+        );
+        assert!(!double_zero.interrupt_pending(InterruptSource::Ai));
+
+        let mut empty_rdram = Rdram::new(0);
+        let first_tick = double_zero.current_ai.unwrap().deadline;
+        assert!(double_zero
+            .advance_to(first_tick, &mut empty_rdram)
+            .unwrap()
+            .is_empty());
+        assert!(double_zero.interrupt_pending(InterruptSource::Ai));
+        assert_eq!(double_zero.ai_status(), AI_STATUS_ENABLED | AI_STATUS_BUSY);
+
+        double_zero.write_mmio(AI_STATUS_REG, 0).unwrap();
+        let second_tick = double_zero.current_ai.unwrap().deadline;
+        assert!(double_zero
+            .advance_to(second_tick, &mut empty_rdram)
+            .unwrap()
+            .is_empty());
+        assert_eq!(double_zero.ai_status(), AI_STATUS_ENABLED);
+        assert!(!double_zero.interrupt_pending(InterruptSource::Ai));
+    }
+
+    #[test]
+    fn ai_control_disable_with_zero_current_and_queued_nonzero_promotes_dormant_then_starts_once() {
+        let mut fabric = fabric();
+        fabric.configure_tv_type(TvType::Ntsc).unwrap();
+        fabric.write_mmio(AI_DACRATE_REG, 1_520).unwrap();
+        fabric.write_mmio(AI_CONTROL_REG, 1).unwrap();
+        fabric.write_mmio(AI_DRAM_ADDR_REG, 0x1000).unwrap();
+
+        // CONTROL=1 -> LEN=0 -> LEN=8 -> CONTROL=0 before the first sample tick.
+        assert_eq!(
+            fabric.write_mmio(AI_LEN_REG, 0).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert!(fabric.interrupt_pending(InterruptSource::Ai));
+        fabric.write_mmio(AI_STATUS_REG, 0).unwrap();
+
+        fabric.write_mmio(AI_DRAM_ADDR_REG, 0x2000).unwrap();
+        let admission = match fabric.write_mmio(AI_LEN_REG, 8).unwrap() {
+            DeviceMmioWriteEffect::AiDmaAccepted(admission) => admission,
+            other => panic!("expected queued nonzero AI admission, got {other:?}"),
+        };
+        assert!(
+            admission.start.is_none(),
+            "queued nonzero buffer must not start immediately behind slot 0"
+        );
+        assert_eq!(
+            fabric.ai_status(),
+            AI_STATUS_ENABLED | AI_STATUS_BUSY | AI_STATUS_FULL
+        );
+
+        // Disabling CONTROL while slot 0 is zero-length must succeed cleanly
+        // even with a nonzero buffer queued in slot 1 (ISC ares io.cpp:45-48).
+        assert_eq!(
+            fabric.write_mmio(AI_CONTROL_REG, 0).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        assert_eq!(fabric.ai_status(), AI_STATUS_BUSY | AI_STATUS_FULL);
+
+        // Zero slot retires on its sample tick, promotes the queued nonzero
+        // buffer as dormant (deadline == started_at), raises MI_INTR_AI, and
+        // emits no AiDmaStarted notification while CONTROL is disabled.
+        let zero_deadline = fabric.current_ai.unwrap().deadline;
+        let mut empty_rdram = Rdram::new(0);
+        assert!(fabric
+            .advance_to(zero_deadline, &mut empty_rdram)
+            .unwrap()
+            .is_empty());
+        assert!(fabric.interrupt_pending(InterruptSource::Ai));
+        assert_eq!(fabric.ai_status(), AI_STATUS_BUSY);
+        assert_eq!(fabric.ai_length(), 8);
+        let dormant = fabric.current_ai.unwrap();
+        assert_eq!(dormant.id, admission.id);
+        assert_eq!(dormant.request.len, 8);
+        assert_eq!(dormant.started_at, dormant.deadline);
+        assert_eq!(fabric.next_deadline(), None);
+
+        // Re-enabling CONTROL starts the promoted dormant buffer once with its
+        // matching admission ID and schedules completion.
+        let started = match fabric.write_mmio(AI_CONTROL_REG, 1).unwrap() {
+            DeviceMmioWriteEffect::AiDmaStarted(start) => start,
+            other => panic!("expected AiDmaStarted on CONTROL re-enable, got {other:?}"),
+        };
+        assert_eq!(started.id, admission.id);
+        assert_eq!(started.request, admission.request);
+        assert_eq!(started.started_at, zero_deadline);
+        assert_eq!(started.dacrate, 1_520);
+
+        fabric.write_mmio(AI_STATUS_REG, 0).unwrap();
+        let finish_deadline = fabric.current_ai.unwrap().deadline;
+        let completed = fabric
+            .advance_to(finish_deadline, &mut empty_rdram)
+            .unwrap();
+        assert_eq!(
+            completed,
+            vec![DeviceNotification::AiDmaComplete(admission.request)]
+        );
+        assert!(fabric.interrupt_pending(InterruptSource::Ai));
+        assert_eq!(fabric.ai_status(), AI_STATUS_ENABLED);
+    }
+
+    #[test]
+    fn queued_nonzero_behind_zero_with_control_disabled_defers_deadline_overflow_until_enable() {
+        let mut fabric = fabric();
+        fabric.configure_tv_type(TvType::Ntsc).unwrap();
+        let mut empty_rdram = Rdram::new(0);
+        fabric
+            .advance_to(at(u64::MAX - 3), &mut empty_rdram)
+            .unwrap();
+        fabric.write_mmio(AI_DRAM_ADDR_REG, 0x1000).unwrap();
+
+        // At boot-default NTSC DACRATE=0, a zero slot takes 2 cycles (fits before u64::MAX),
+        // while an 8-byte successor takes 4 cycles (would overflow if preflighted at admission).
+        assert_eq!(
+            fabric.write_mmio(AI_LEN_REG, 0).unwrap(),
+            DeviceMmioWriteEffect::None
+        );
+        let admission = match fabric.write_mmio(AI_LEN_REG, 8).unwrap() {
+            DeviceMmioWriteEffect::AiDmaAccepted(admission) => admission,
+            other => panic!("expected queued admission while CONTROL=0, got {other:?}"),
+        };
+        assert!(admission.start.is_none());
+
+        let zero_deadline = fabric.current_ai.unwrap().deadline;
+        assert!(fabric
+            .advance_to(zero_deadline, &mut empty_rdram)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            fabric.write_mmio(AI_CONTROL_REG, 1),
+            Err(DeviceFault::DeadlineOverflow)
+        );
     }
 
 
