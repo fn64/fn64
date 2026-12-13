@@ -880,16 +880,40 @@ fn snapshot_bank_runner_distinguishes_memory_guard_abort_from_distribution_chang
         );
     }
 
-    // 2. A memory-guard free-memory abort (exit 97) reports the guard abort from
-    //    the guard-owned JSONL trace even if the child prints a spoofed
-    //    `memory guard: exit=0` line, and never claims the distribution changed (#639).
-    let slow_spoofing_headless = r#"#!/bin/sh
+    // 2. A memory-guard free-memory abort (exit 97) during analysis_unseeded
+    //    reports the guard abort from the guard-owned JSONL trace even after the
+    //    child prints a spoofed `memory guard: exit=0` line, and never claims
+    //    the distribution changed (#639). Use a deterministic fake `memory_pressure`
+    //    on PATH (selected before `/proc/meminfo` on Linux too) so earlier phases
+    //    see 80% free and only analysis_unseeded trips 10% < 40% after emitting
+    //    the spoofed line.
+    let fake_bin = fixture.root.join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let trigger = fixture.root.join("trigger-low-mem");
+    let escaped_trigger = trigger.to_string_lossy().replace('\'', "'\"'\"'");
+    let fake_memory_pressure = format!(
+        r#"#!/bin/sh
+if [ -e '{escaped_trigger}' ]; then
+    echo 'System-wide memory free percentage: 10%'
+else
+    echo 'System-wide memory free percentage: 80%'
+fi
+"#
+    );
+    make_executable(&fake_bin.join("memory_pressure"), &fake_memory_pressure);
+    let inherited_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    let fake_path = format!("{}:{inherited_path}", fake_bin.display());
+
+    let slow_spoofing_headless = format!(
+        r#"#!/bin/sh
 set -eu
 printf 'memory guard: exit=0\n'
-sleep 2
+: > '{escaped_trigger}'
+sleep 5
 exit 0
-"#;
-    make_executable(&support.join("analyzeHeadless"), slow_spoofing_headless);
+"#
+    );
+    make_executable(&support.join("analyzeHeadless"), &slow_spoofing_headless);
     let guard_abort = Command::new(&runner)
         .arg("--unseeded-only")
         .arg(&fixture.snapshot)
@@ -904,18 +928,34 @@ exit 0
         .env("FN64_INGEST_TOOL_CLAIMS", &ingest)
         .env("GHIDRA_INSTALL_DIR", &ghidra)
         .env("GHIDRA_JAVA_HOME", &jdk)
-        .env("FN64_GUARD_MIN_FREE_PERCENT", "100")
+        .env("PATH", &fake_path)
         .output()
         .unwrap();
     assert!(!guard_abort.status.success());
     let guard_stderr = String::from_utf8_lossy(&guard_abort.stderr);
     assert!(
-        guard_stderr.contains("aborted by memory guard safety threshold (free_memory, exit 97)"),
+        guard_stderr.contains(
+            "analysis_unseeded aborted by memory guard safety threshold (free_memory, exit 97)"
+        ),
         "stderr:\n{guard_stderr}"
     );
     assert!(
         !guard_stderr.contains("Ghidra distribution changed during analysis"),
         "memory-guard abort was misreported as distribution change:\n{guard_stderr}"
+    );
+    assert!(
+        !guard_stderr.contains("unseeded Ghidra analysis failed"),
+        "memory-guard abort was misclassified as child failure:\n{guard_stderr}"
+    );
+    let spoofed_log_found = fs::read_dir(&fixture.workspace)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path().join("modes/unseeded/diagnostics/analyze.log"))
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .any(|contents| contents.contains("memory guard: exit=0"));
+    assert!(
+        spoofed_log_found,
+        "expected analyze.log to record the child's spoofed completion line before exit-97 abort"
     );
 
     // 3. A child that omits a trailing newline and exits 97 on its own is still
