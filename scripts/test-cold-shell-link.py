@@ -79,8 +79,9 @@ def create_thread_words(call_vram: int, corrupt_osid: bool = False) -> list[int]
     ]
     words[32] = 0x8FAB0028
     words[34:36] = [0xAE6A00F0, 0xAE6B00F4]
-    words[39] = jal(call_vram)
-    words[41] = JR_RA
+    words[38] = jal(call_vram)
+    words[40] = JR_RA
+    words[41] = 0
     if corrupt_osid:
         words[14] ^= 1
     return words

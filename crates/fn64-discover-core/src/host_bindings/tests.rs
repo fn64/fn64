@@ -1180,8 +1180,9 @@
         words[32] = 0x8fab_0028;
         words[34] = 0xae6a_00f0;
         words[35] = 0xae6b_00f4;
-        words[39] = jal(pc + 39 * 4, pc + 0x1000);
-        words[41] = 0x03e0_0008;
+        words[38] = jal(pc + 38 * 4, pc + 0x1000);
+        words[40] = 0x03e0_0008;
+        words[41] = 0;
         words
     }
 
@@ -1568,10 +1569,10 @@
 
         for offset in [
             0usize, 2, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 32,
-            34, 35, 39, 41,
+            34, 35, 38, 40,
         ] {
             let mut broken = words.clone();
-            if offset == 39 {
+            if offset == 38 {
                 broken[create_thread_index + offset] = 0;
             } else {
                 broken[create_thread_index + offset] ^= 1;
@@ -3111,8 +3112,9 @@ mod external_reference_fallback {
         words[32] = 0x8fab_0028;
         words[34] = 0xae6a_00f0;
         words[35] = 0xae6b_00f4;
-        words[39] = jal(pc + 39 * 4, pc + 0x1000);
-        words[41] = 0x03e0_0008;
+        words[38] = jal(pc + 38 * 4, pc + 0x1000);
+        words[40] = 0x03e0_0008;
+        words[41] = 0;
         words
     }
 
@@ -4470,5 +4472,728 @@ mod standalone_message_bindings {
             0x27bd_0018,
         ];
         assert!(!is_sp_task_start_go(&interrupted_jalr, busy, set_status));
+    }
+}
+mod os_create_thread_forward_cfg_and_window {
+    use super::*;
+
+    const BASE: u32 = 0x8004_0000;
+
+    fn i_type(opcode: u32, rt: u32, rs: u32, imm: i16) -> u32 {
+        (opcode << 26) | (rs << 21) | (rt << 16) | u32::from(imm as u16)
+    }
+
+    fn r_type(rs: u32, rt: u32, rd: u32, sa: u32, funct: u32) -> u32 {
+        (rs << 21) | (rt << 16) | (rd << 11) | (sa << 6) | funct
+    }
+
+    fn addiu(rt: u32, rs: u32, imm: i16) -> u32 {
+        i_type(0x09, rt, rs, imm)
+    }
+
+    fn ori(rt: u32, rs: u32, imm: u16) -> u32 {
+        i_type(0x0d, rt, rs, imm as i16)
+    }
+
+    fn lui(rt: u32, imm: u16) -> u32 {
+        i_type(0x0f, rt, 0, imm as i16)
+    }
+
+    fn lw(rt: u32, base: u32, offset: i16) -> u32 {
+        i_type(0x23, rt, base, offset)
+    }
+
+    fn sw(rt: u32, base: u32, offset: i16) -> u32 {
+        i_type(0x2b, rt, base, offset)
+    }
+
+    fn sh(rt: u32, base: u32, offset: i16) -> u32 {
+        i_type(0x29, rt, base, offset)
+    }
+
+    fn bgez(rs: u32, offset: i16) -> u32 {
+        i_type(0x01, 0x01, rs, offset)
+    }
+
+    fn bgezl(rs: u32, offset: i16) -> u32 {
+        i_type(0x01, 0x03, rs, offset)
+    }
+
+    fn bltz(rs: u32, offset: i16) -> u32 {
+        i_type(0x01, 0x00, rs, offset)
+    }
+
+    fn beq(rs: u32, rt: u32, offset: i16) -> u32 {
+        i_type(0x04, rt, rs, offset)
+    }
+
+    fn bne(rs: u32, rt: u32, offset: i16) -> u32 {
+        i_type(0x05, rt, rs, offset)
+    }
+
+    fn beql(rs: u32, rt: u32, offset: i16) -> u32 {
+        i_type(0x14, rt, rs, offset)
+    }
+
+    fn addu(rd: u32, rs: u32, rt: u32) -> u32 {
+        r_type(rs, rt, rd, 0, 0x21)
+    }
+
+    fn subu(rd: u32, rs: u32, rt: u32) -> u32 {
+        r_type(rs, rt, rd, 0, 0x23)
+    }
+
+    fn sra(rd: u32, rt: u32, sa: u32) -> u32 {
+        r_type(0, rt, rd, sa, 0x03)
+    }
+
+    const JR_RA: u32 = 0x03e0_0008;
+
+    fn jal_at(pc: u32, target: u32) -> u32 {
+        assert_eq!((pc + 4) & 0xf000_0000, target & 0xf000_0000);
+        0x0c00_0000 | ((target >> 2) & 0x03ff_ffff)
+    }
+
+    const INITIAL_ID_STORE_INDEX: usize = 4;
+    const FORWARD_BGEZ_INDEX: usize = 33;
+
+    /// Synthetic `osCreateThread` with a forward `bgez $a1, +5` guarding a
+    /// negative-ID adjustment block before `__osDisableInt`.
+    fn forward_branched_create_thread(entry_pc: u32) -> Vec<u32> {
+        let words = vec![
+            addiu(29, 29, -24),    // 0: frame = 24 (sp arg @ 0x28, pri @ 0x2c)
+            sw(31, 29, 20),        // 1: sw $ra, 0x14($sp)
+            sw(16, 29, 16),        // 2: sw $s0, 0x10($sp)
+            addu(16, 4, 0),        // 3: move $s0, $a0
+            sw(5, 4, 0x14),        // 4: sw $a1, 0x14($a0) (t->id = id)
+            sw(0, 4, 0x00),        // 5: sw $zero, 0x00($a0)
+            sw(0, 4, 0x08),        // 6: sw $zero, 0x08($a0)
+            lw(8, 29, 0x2c),       // 7: lw $t0, 0x2c($sp) (pri)
+            sw(8, 4, 0x04),        // 8: sw $t0, 0x04($a0)
+            addiu(2, 0, 1),        // 9: addiu $v0, $zero, 1
+            sh(2, 4, 0x10),        // 10: sh $v0, 0x10($a0)
+            sw(0, 4, 0x18),        // 11: sw $zero, 0x18($a0)
+            sw(6, 4, 0x11c),       // 12: sw $a2, 0x11c($a0)
+            sra(10, 7, 31),        // 13: sra $t2, $a3, 31
+            sw(10, 4, 0x38),       // 14: sw $t2, 0x38($a0)
+            sw(7, 4, 0x3c),        // 15: sw $a3, 0x3c($a0)
+            lw(12, 29, 0x28),      // 16: lw $t4, 0x28($sp) (stack arg)
+            addiu(12, 12, -16),    // 17: addiu $t4, $t4, -16
+            sra(13, 12, 31),       // 18: sra $t5, $t4, 31
+            sw(13, 4, 0xf0),       // 19: sw $t5, 0xf0($a0)
+            sw(12, 4, 0xf4),       // 20: sw $t4, 0xf4($a0)
+            lui(14, 0x8004),       // 21: lui $t6, 0x8004
+            addiu(14, 14, 0x2340), // 22: addiu $t6, $t6, 0x2340
+            sra(15, 14, 31),       // 23: sra $t7, $t6, 31
+            sw(15, 4, 0x100),      // 24: sw $t7, 0x100($a0)
+            sw(14, 4, 0x104),      // 25: sw $t6, 0x104($a0)
+            ori(24, 0, 0xff03),    // 26: ori $t8, $zero, 0xff03
+            sw(24, 4, 0x118),      // 27: sw $t8, 0x118($a0)
+            lui(25, 0x0100),       // 28: lui $t9, 0x0100
+            ori(25, 25, 0x0800),   // 29: ori $t9, $t9, 0x0800
+            sw(25, 4, 0x128),      // 30: sw $t9, 0x128($a0)
+            addiu(3, 0, 0x3f),     // 31: addiu $v1, $zero, 0x3f
+            sw(3, 4, 0x12c),       // 32: sw $v1, 0x12c($a0)
+            bgez(5, 5),            // 33: bgez $a1, +5 -> word 39
+            sh(0, 4, 0x12),        // 34: delay slot: sh $zero, 0x12($a0)
+            subu(9, 0, 5),         // 35: fallthrough: subu $t1, $zero, $a1
+            sw(9, 4, 0x14),        // 36: fallthrough: sw $t1, 0x14($a0)
+            ori(11, 24, 0x0004),   // 37: fallthrough: ori $t3, $t8, 4
+            sw(11, 4, 0x118),      // 38: fallthrough: sw $t3, 0x118($a0)
+            jal_at(entry_pc + 39 * 4, entry_pc + 0x1000), // 39: join at jal __osDisableInt
+            0,                     // 40: nop
+            addu(4, 2, 0),         // 41: move $a0, $v0
+            lui(8, 0x8005),        // 42: lui $t0, 0x8005
+            lw(9, 8, 0x0100),      // 43: lw $t1, 0x0100($t0)
+            sw(9, 16, 0x0c),       // 44: sw $t1, 0x0c($s0)
+            jal_at(entry_pc + 45 * 4, entry_pc + 0x1020), // 45: jal __osRestoreInt
+            sw(16, 8, 0x0100),     // 46: sw $s0, 0x0100($t0)
+            lw(31, 29, 20),        // 47: lw $ra, 0x14($sp)
+            lw(16, 29, 16),        // 48: lw $s0, 0x10($sp)
+            JR_RA,                 // 49: jr $ra
+            addiu(29, 29, 24),     // 50: addiu $sp, $sp, 24
+        ];
+        assert_eq!(words[INITIAL_ID_STORE_INDEX], sw(5, 4, 0x14));
+        assert_eq!(words[FORWARD_BGEZ_INDEX], bgez(5, 5));
+        words
+    }
+
+    /// Synthetic unoptimized (`-O0` stack-homing) `osCreateThread` whose
+    /// body spans `total_words` (e.g. 112 words in `106..=120`).
+    fn unoptimized_create_thread(entry_pc: u32, total_words: usize) -> Vec<u32> {
+        let mut words = vec![
+            addiu(29, 29, -48), // frame = 48 (a0..a3 @ 48..60, sp arg @ 64, pri @ 68)
+            sw(31, 29, 28),
+            sw(4, 29, 48),
+            sw(5, 29, 52),
+            sw(6, 29, 56),
+            sw(7, 29, 60),
+            // Clobber $a0..$a3 in registers so recognition must follow the
+            // stack-homed copies across the unoptimized body.
+            addiu(4, 0, 0),
+            addiu(5, 0, 0),
+            addiu(6, 0, 0),
+            addiu(7, 0, 0),
+            // t->id = id
+            lw(14, 29, 48),
+            0,
+            lw(15, 29, 52),
+            0,
+            sw(15, 14, 0x14),
+            // t->priority = pri (offset 68 = 48 + 20)
+            lw(24, 29, 48),
+            0,
+            lw(25, 29, 68),
+            0,
+            sw(25, 24, 0x04),
+            // t->next = 0, t->queue = 0, t->fp = 0
+            lw(8, 29, 48),
+            0,
+            sw(0, 8, 0x00),
+            lw(9, 29, 48),
+            0,
+            sw(0, 9, 0x08),
+            lw(10, 29, 48),
+            0,
+            sw(0, 10, 0x18),
+            // t->state = 1, t->flags = 0
+            addiu(11, 0, 1),
+            lw(12, 29, 48),
+            0,
+            sh(11, 12, 0x10),
+            lw(13, 29, 48),
+            0,
+            sh(0, 13, 0x12),
+            // t->context.pc = entry
+            lw(14, 29, 48),
+            0,
+            lw(15, 29, 56),
+            0,
+            sw(15, 14, 0x11c),
+            // t->context.a0 = (s64)(s32)arg
+            lw(8, 29, 60),
+            0,
+            sra(9, 8, 31),
+            lw(10, 29, 48),
+            0,
+            sw(9, 10, 0x38),
+            sw(8, 10, 0x3c),
+            // t->context.sp = (s64)((s32)sp - 16) (offset 64 = 48 + 16)
+            lw(11, 29, 64),
+            0,
+            addiu(11, 11, -16),
+            sw(11, 29, 24),
+            lw(12, 29, 24),
+            0,
+            sra(13, 12, 31),
+            lw(14, 29, 48),
+            0,
+            sw(13, 14, 0xf0),
+            sw(12, 14, 0xf4),
+            // t->context.ra = (s64)(s32)__osCleanupThread
+            lui(15, 0x8004),
+            addiu(15, 15, 0x3400),
+            sra(24, 15, 31),
+            lw(25, 29, 48),
+            0,
+            sw(24, 25, 0x100),
+            sw(15, 25, 0x104),
+            // t->context.sr, fpcsr, rcp
+            ori(8, 0, 0xff03),
+            lw(9, 29, 48),
+            0,
+            sw(8, 9, 0x118),
+            lui(10, 0x0100),
+            ori(10, 10, 0x0800),
+            lw(11, 29, 48),
+            0,
+            sw(10, 11, 0x128),
+            addiu(12, 0, 0x3f),
+            lw(13, 29, 48),
+            0,
+            sw(12, 13, 0x12c),
+        ];
+        assert!(
+            total_words >= words.len() + 17,
+            "total_words={total_words} too small for epilogue"
+        );
+        while words.len() + 17 < total_words {
+            words.push(0);
+        }
+        let disable_idx = words.len();
+        words.extend([
+            jal_at(entry_pc + disable_idx as u32 * 4, entry_pc + 0x1000),
+            0,
+            sw(2, 29, 20),
+            lui(14, 0x8005),
+            lw(15, 14, 0x0100),
+            0,
+            lw(24, 29, 48),
+            0,
+            sw(15, 24, 0x0c),
+            sw(24, 14, 0x0100),
+            lw(4, 29, 20),
+        ]);
+        let restore_idx = words.len();
+        words.extend([
+            jal_at(entry_pc + restore_idx as u32 * 4, entry_pc + 0x1020),
+            0,
+            lw(31, 29, 28),
+            addiu(29, 29, 48),
+            JR_RA,
+            0,
+        ]);
+        assert_eq!(words.len(), total_words);
+        words
+    }
+
+    #[test]
+    fn forward_bgez_conditional_id_adjustment_is_uniquely_recognized() {
+        let prefix = 6usize;
+        let entry_vram = BASE + prefix as u32 * 4;
+        let mut image = vec![0u32; prefix];
+        image.extend(forward_branched_create_thread(entry_vram));
+        image.extend([0u32; 16]);
+
+        assert_eq!(
+            discover_os_create_thread_host_binding(&image, BASE).unwrap(),
+            HostBinding {
+                symbol: HostBindingSymbol::OsCreateThread,
+                vram: entry_vram,
+            }
+        );
+    }
+
+    #[test]
+    fn unoptimized_112_word_create_thread_is_uniquely_recognized_within_128_word_window() {
+        assert_eq!(
+            host_binding_recognizer_window_words(HostBindingSymbol::OsCreateThread),
+            128
+        );
+
+        let prefix = 8usize;
+        let entry_vram = BASE + prefix as u32 * 4;
+        let routine = unoptimized_create_thread(entry_vram, 112);
+        assert!((106..=120).contains(&routine.len()));
+
+        let mut image = vec![0u32; prefix];
+        image.extend(&routine);
+        image.extend([0u32; 20]);
+
+        assert_eq!(
+            discover_os_create_thread_host_binding(&image, BASE).unwrap(),
+            HostBinding {
+                symbol: HostBindingSymbol::OsCreateThread,
+                vram: entry_vram,
+            }
+        );
+
+        // External-reference fallback shape validation also uses the
+        // 128-word window when ambiguity forces fallback.
+        let second_vram = BASE + image.len() as u32 * 4;
+        let mut ambiguous_image = image.clone();
+        ambiguous_image.extend(unoptimized_create_thread(second_vram, 112));
+        let external = ExternalSymbolTable::new("synthetic-unoptimized-112")
+            .with(HostBindingSymbol::OsCreateThread, entry_vram);
+        let resolved = discover_wm_block_runtime_host_bindings_with_external_reference(
+            &ambiguous_image,
+            BASE,
+            &external,
+        )
+        .unwrap();
+        assert!(resolved.contains(&ResolvedHostBinding {
+            symbol: HostBindingSymbol::OsCreateThread,
+            vram: entry_vram,
+            provenance: ResolutionProvenance::ExternalReferenceValidated {
+                source: "synthetic-unoptimized-112".into(),
+            },
+        }));
+
+        // A routine whose `jr $ra` falls past word 128 stays out of window.
+        let oversized = unoptimized_create_thread(entry_vram, 134);
+        let mut oversized_image = vec![0u32; prefix];
+        oversized_image.extend(oversized);
+        assert!(matches!(
+            discover_os_create_thread_host_binding(&oversized_image, BASE),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                symbol: HostBindingSymbol::OsCreateThread,
+                candidates,
+            }) if candidates.is_empty()
+        ));
+    }
+
+    #[test]
+    fn unconditional_id_overwrite_when_bgez_is_replaced_by_nop_is_rejected() {
+        let prefix = 4usize;
+        let entry_vram = BASE + prefix as u32 * 4;
+        let mut routine = forward_branched_create_thread(entry_vram);
+        routine[FORWARD_BGEZ_INDEX] = 0;
+
+        let mut image = vec![0u32; prefix];
+        image.extend(routine);
+        image.extend([0u32; 8]);
+
+        assert!(matches!(
+            discover_os_create_thread_host_binding(&image, BASE),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                symbol: HostBindingSymbol::OsCreateThread,
+                candidates,
+            }) if candidates.is_empty()
+        ));
+
+        // Architecturally never-taken forward branches (`bne $zero, $zero`
+        // and `bltz $zero`) also cannot bypass the overwrite.
+        for never_taken in [bne(0, 0, 5), bltz(0, 5)] {
+            let mut dead_branch = forward_branched_create_thread(entry_vram);
+            dead_branch[FORWARD_BGEZ_INDEX] = never_taken;
+            let mut dead_image = vec![0u32; prefix];
+            dead_image.extend(dead_branch);
+            assert!(matches!(
+                discover_os_create_thread_host_binding(&dead_image, BASE),
+                Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                    symbol: HostBindingSymbol::OsCreateThread,
+                    candidates,
+                }) if candidates.is_empty()
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_initial_id_store_even_with_forward_branch_is_rejected() {
+        let prefix = 4usize;
+        let entry_vram = BASE + prefix as u32 * 4;
+        let mut routine = forward_branched_create_thread(entry_vram);
+        routine[INITIAL_ID_STORE_INDEX] = 0;
+
+        let mut image = vec![0u32; prefix];
+        image.extend(routine);
+        image.extend([0u32; 8]);
+
+        assert!(matches!(
+            discover_os_create_thread_host_binding(&image, BASE),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                symbol: HostBindingSymbol::OsCreateThread,
+                candidates,
+            }) if candidates.is_empty()
+        ));
+    }
+
+    #[test]
+    fn duplicate_forward_branched_create_thread_fails_closed_as_ambiguous() {
+        let first_idx = 4usize;
+        let second_idx = 72usize;
+        let first_vram = BASE + first_idx as u32 * 4;
+        let second_vram = BASE + second_idx as u32 * 4;
+        let first = forward_branched_create_thread(first_vram);
+        let second = forward_branched_create_thread(second_vram);
+
+        let mut image = vec![0u32; second_idx + second.len() + 8];
+        image[first_idx..first_idx + first.len()].copy_from_slice(&first);
+        image[second_idx..second_idx + second.len()].copy_from_slice(&second);
+
+        assert_eq!(
+            discover_os_create_thread_host_binding(&image, BASE),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                symbol: HostBindingSymbol::OsCreateThread,
+                candidates: vec![first_vram, second_vram],
+            })
+        );
+    }
+
+    #[test]
+    fn branch_likely_delay_annulment_and_malformed_branch_shapes_are_enforced() {
+        let entry_vram = BASE + 16;
+
+        // 1. `bgezl $a1, +5` executes its delay slot (`sh $zero, 0x12($a0)`)
+        // on the taken path and skips the `+0x14` overwrite.
+        let mut likely_taken = forward_branched_create_thread(entry_vram);
+        likely_taken[FORWARD_BGEZ_INDEX] = bgezl(5, 5);
+        let mut img = vec![0u32; 4];
+        img.extend(&likely_taken);
+        assert_eq!(
+            discover_os_create_thread_host_binding(&img, BASE).unwrap(),
+            HostBinding {
+                symbol: HostBindingSymbol::OsCreateThread,
+                vram: entry_vram,
+            }
+        );
+
+        // 2. `beql $a1, $zero, +5` whose delay slot overwrites `0x14($a0)`:
+        // fallthrough annuls the delay slot and reaches a non-overwriting
+        // path, whereas non-likely `beq` executes the delay slot on both
+        // edges and is rejected.
+        let mut base_clean = forward_branched_create_thread(entry_vram);
+        base_clean[FORWARD_BGEZ_INDEX] = beql(5, 0, 5);
+        base_clean[FORWARD_BGEZ_INDEX + 1] = sw(15, 4, 0x14);
+        base_clean[35] = sh(0, 4, 0x12);
+        base_clean[36] = 0;
+        base_clean[37] = 0;
+        base_clean[38] = 0;
+        let mut annul_img = vec![0u32; 4];
+        annul_img.extend(&base_clean);
+        assert_eq!(
+            discover_os_create_thread_host_binding(&annul_img, BASE).unwrap(),
+            HostBinding {
+                symbol: HostBindingSymbol::OsCreateThread,
+                vram: entry_vram,
+            }
+        );
+
+        base_clean[FORWARD_BGEZ_INDEX] = beq(5, 0, 5);
+        let mut non_likely_img = vec![0u32; 4];
+        non_likely_img.extend(&base_clean);
+        assert!(matches!(
+            discover_os_create_thread_host_binding(&non_likely_img, BASE),
+            Err(HostBindingDiscoveryError::NonUniqueSemanticMatch {
+                symbol: HostBindingSymbol::OsCreateThread,
+                candidates,
+            }) if candidates.is_empty()
+        ));
+
+        // 3. `jal` or branch in a branch delay slot, or backward branch, is rejected.
+        // First establish a passing control where `sh $zero, 0x12($a0)` is staged before the
+        // branch and the delay slot is a plain `nop`, so mutating the slot isolates slot rejection.
+        let mut slot_control = forward_branched_create_thread(entry_vram);
+        slot_control[32] = sh(0, 4, 0x12);
+        slot_control[31] = sw(3, 4, 0x12c);
+        slot_control[FORWARD_BGEZ_INDEX + 1] = 0;
+        assert!(
+            super::super::thread::is_create_thread(&slot_control),
+            "plain nop branch delay slot must match as positive control"
+        );
+
+        let mut jal_in_slot = slot_control.clone();
+        jal_in_slot[FORWARD_BGEZ_INDEX + 1] = jal_at(entry_vram + 34 * 4, entry_vram + 0x1040);
+        assert!(!super::super::thread::is_create_thread(&jal_in_slot));
+
+        let mut branch_in_slot = slot_control.clone();
+        branch_in_slot[FORWARD_BGEZ_INDEX + 1] = bgez(5, 2);
+        assert!(!super::super::thread::is_create_thread(&branch_in_slot));
+
+        let mut backward = slot_control;
+        backward[FORWARD_BGEZ_INDEX] = bgez(5, -2);
+        assert!(!super::super::thread::is_create_thread(&backward));
+    }
+
+    #[test]
+    fn signed_constant_feasibility_overlapping_stores_return_slot_and_dynamic_backing() {
+        let entry_vram = BASE + 16;
+
+        // B1: Signed constant branch feasibility (word 9 sets `$v0 = +1`).
+        // `bltz $v0, +5` is architecturally never taken -> fallthrough clobbers `+0x14` -> rejected.
+        let mut bltz_pos = forward_branched_create_thread(entry_vram);
+        bltz_pos[FORWARD_BGEZ_INDEX] = bltz(2, 5);
+        assert!(
+            !super::super::thread::is_create_thread(&bltz_pos),
+            "impossible bltz on positive constant +1 must be pruned"
+        );
+        // `bgez $v0, +5` is architecturally always taken -> skips overwrite -> accepted.
+        let mut bgez_pos = forward_branched_create_thread(entry_vram);
+        bgez_pos[FORWARD_BGEZ_INDEX] = bgez(2, 5);
+        assert!(
+            super::super::thread::is_create_thread(&bgez_pos),
+            "always-taken bgez on positive constant +1 must match"
+        );
+        // Negative constant `-1` in `$t8` (word 26): `bltz $t8, +5` always taken (matches),
+        // `bgez $t8, +5` never taken (rejected).
+        let mut bltz_neg = forward_branched_create_thread(entry_vram);
+        bltz_neg[26] = addiu(24, 0, -1);
+        bltz_neg[FORWARD_BGEZ_INDEX] = bltz(24, 5);
+        assert!(super::super::thread::is_create_thread(&bltz_neg));
+        let mut bgez_neg = bltz_neg.clone();
+        bgez_neg[FORWARD_BGEZ_INDEX] = bgez(24, 5);
+        assert!(!super::super::thread::is_create_thread(&bgez_neg));
+
+        // B2: Dynamic recognition backing span must cover the matched CFG path through the final
+        // `jr $ra` + delay slot (51 words), NOT stop at an early `jr $ra` inside a skipped arm (37).
+        let mut early_jr = forward_branched_create_thread(entry_vram);
+        early_jr[35] = JR_RA;
+        early_jr[36] = 0;
+        let expected_len = early_jr.len();
+        assert_eq!(expected_len, 51);
+        assert_eq!(
+            super::super::thread::create_thread_matched_word_count(&early_jr),
+            Some(expected_len)
+        );
+        let mut dyn_img = vec![0u32; 4];
+        dyn_img.extend(&early_jr);
+        let recognized = super::super::dynamic::recognize_dynamic_code_generation_host_bindings(
+            &super::super::dynamic::DynamicCodeGenerationImage {
+                va_start: BASE,
+                words: &dyn_img,
+                already_bound: &[],
+            },
+        )
+        .unwrap();
+        let binding = recognized
+            .bindings
+            .iter()
+            .find(|b| b.symbol == HostBindingSymbol::OsCreateThread)
+            .expect("dynamic recognition must bind forward-branched osCreateThread");
+        assert_eq!(binding.vram, entry_vram);
+        assert_eq!(
+            binding.backing_words as usize,
+            expected_len,
+            "dynamic backing_words must span the full matched CFG path past the skipped early jr $ra"
+        );
+
+        // B3: Missing or malformed `jr $ra` delay slot is rejected; exact 128 vs 129 boundary.
+        let mut missing_ret_slot = forward_branched_create_thread(entry_vram);
+        missing_ret_slot.pop(); // ends directly at `JR_RA` with no delay slot
+        assert!(!super::super::thread::is_create_thread(&missing_ret_slot));
+
+        let mut malformed_ret_slot = forward_branched_create_thread(entry_vram);
+        let last = malformed_ret_slot.len() - 1;
+        malformed_ret_slot[last] = jal_at(entry_vram + (last as u32) * 4, entry_vram + 0x1040);
+        assert!(!super::super::thread::is_create_thread(&malformed_ret_slot));
+
+        let exact_128 = unoptimized_create_thread(entry_vram, 128);
+        assert_eq!(exact_128.len(), 128);
+        assert_eq!(
+            super::super::thread::create_thread_matched_word_count(&exact_128),
+            Some(128)
+        );
+        let over_129 = unoptimized_create_thread(entry_vram, 129);
+        assert_eq!(over_129.len(), 129);
+        assert!(!super::super::thread::is_create_thread(&over_129[..128]));
+
+        // B4: Overlapping stores invalidate prior field evidence (`sh +0x14` clobbers `sw +0x14`;
+        // `sw +0x10` clobbers `sh +0x10` and `sh +0x12`).
+        let mut half_clobber_id = forward_branched_create_thread(entry_vram);
+        half_clobber_id[FORWARD_BGEZ_INDEX] = 0; // nop
+        half_clobber_id[36] = sh(0, 4, 0x14);
+        assert!(
+            !super::super::thread::is_create_thread(&half_clobber_id),
+            "unconditional sh +0x14 must invalidate prior sw +0x14 Id evidence"
+        );
+        let mut word_clobber_state = forward_branched_create_thread(entry_vram);
+        word_clobber_state[FORWARD_BGEZ_INDEX] = 0; // nop
+        word_clobber_state[36] = sw(0, 4, 0x10);
+        assert!(
+            !super::super::thread::is_create_thread(&word_clobber_state),
+            "unconditional sw +0x10 must invalidate prior sh +0x10/sh +0x12 evidence"
+        );
+
+        // NB2: Forward branch skipping an intervening negative-frame prologue is rejected.
+        let mut skip_prologue = vec![
+            addiu(29, 29, -24),
+            bgez(5, 3), // jumps over index 3..=4 into body at index 5
+            0,
+            JR_RA,
+            addiu(29, 29, -24), // intervening prologue
+        ];
+        skip_prologue.extend_from_slice(&forward_branched_create_thread(entry_vram)[1..]);
+        assert!(
+            !super::super::thread::is_create_thread(&skip_prologue),
+            "forward branch skipping an intervening negative-frame prologue must be rejected"
+        );
+
+        // NB3: Branch depth exceeding MAX_BRANCH_DEPTH (5) fails closed.
+        let deep = forward_branched_create_thread(entry_vram);
+        // Splice 6 nested forward `bgez $a1, +2` hops (depth 6) right before word 39 (`jal`).
+        let mut deep_words = deep[..39].to_vec();
+        for _ in 0..6 {
+            deep_words.push(bgez(5, 2)); // taken -> +2 (skips 1 nop), fallthrough -> +1
+            deep_words.push(0); // delay slot
+            deep_words.push(0); // skipped word
+        }
+        let shift = 6 * 3;
+        for &w in &deep[39..] {
+            deep_words.push(w);
+        }
+        // Fix jal targets (relative PCs stayed in same 256 MiB region) and bgez offset at 33.
+        deep_words[39 + shift] = jal_at(entry_vram + ((39 + shift) as u32) * 4, entry_vram + 0x1000);
+        deep_words[45 + shift] = jal_at(entry_vram + ((45 + shift) as u32) * 4, entry_vram + 0x1020);
+        assert!(
+            !super::super::thread::is_create_thread(&deep_words),
+            "branch depth > MAX_BRANCH_DEPTH (5) must fail closed"
+        );
+
+        // Round-2 B4: Overwriting an incoming stack argument (`0x2c($sp)` = priority,
+        // `0x28($sp)` = stack arg) before loading it invalidates its seeded provenance.
+        let mut clobbered_pri_arg = forward_branched_create_thread(entry_vram);
+        clobbered_pri_arg[2] = sw(0, 29, 0x2c);
+        assert!(
+            !super::super::thread::is_create_thread(&clobbered_pri_arg),
+            "overwriting priority stack slot before load must invalidate Priority provenance"
+        );
+        let mut clobbered_sp_arg = forward_branched_create_thread(entry_vram);
+        clobbered_sp_arg[2] = sw(0, 29, 0x28);
+        assert!(
+            !super::super::thread::is_create_thread(&clobbered_sp_arg),
+            "overwriting stack-arg slot before load must invalidate StackArgument provenance"
+        );
+
+        // Round-2 B3: `eret` (0x4200_0018) is rejected in both the body and `jr $ra` delay slot.
+        let mut eret_ret_slot = forward_branched_create_thread(entry_vram);
+        eret_ret_slot[50] = 0x4200_0018;
+        assert!(
+            !super::super::thread::is_create_thread(&eret_ret_slot),
+            "eret in jr $ra delay slot must be rejected"
+        );
+        let mut eret_body = forward_branched_create_thread(entry_vram);
+        eret_body[40] = 0x4200_0018;
+        assert!(
+            !super::super::thread::is_create_thread(&eret_body),
+            "eret in plain body / jal delay slot must be rejected"
+        );
+
+        // Round-2/3 B2: Min-index topological sweep guarantees earlier fallthrough returns
+        // at word 51 never inspect words beyond index 50, even when a taken branch target
+        // at word 53 itself carries a valid `[jr $ra, nop]` return at word 55.
+        let mut trailing_branch = forward_branched_create_thread(entry_vram);
+        trailing_branch[41] = bgez(5, 11); // taken -> word 53; fallthrough -> returns at 51
+        trailing_branch.extend([0u32, 0, JR_RA, 0]); // words 51, 52, 53 (jr $ra), 54 (nop)
+        assert_eq!(
+            super::super::thread::create_thread_matched_word_count(&trailing_branch),
+            Some(51),
+            "fallthrough return at 51 must be evaluated before the taken edge at 53"
+        );
+        assert_eq!(
+            super::super::thread::create_thread_matched_word_count(&trailing_branch[..51]),
+            Some(51),
+            "truncating to matched_word_count must yield the identical match"
+        );
+        let mut trailing_with_prologue = trailing_branch.clone();
+        trailing_with_prologue[51] = addiu(29, 29, -24);
+        assert_eq!(
+            super::super::thread::create_thread_matched_word_count(&trailing_with_prologue),
+            Some(51),
+            "mutating word 51 outside the recorded backing span must not alter fallthrough recognition"
+        );
+        // Conversely, when fallthrough fails before returning (eret at word 49), the taken
+        // path to word 53 returns Some(55) (covering word 51 in its backing span) and is
+        // rejected if word 51 holds an intervening negative-frame prologue.
+        let mut taken_only = trailing_branch.clone();
+        taken_only[49] = 0x4200_0018;
+        assert_eq!(
+            super::super::thread::create_thread_matched_word_count(&taken_only),
+            Some(55),
+            "when only the taken path matches, backing span must extend through word 55"
+        );
+        taken_only[51] = addiu(29, 29, -24);
+        assert_eq!(
+            super::super::thread::create_thread_matched_word_count(&taken_only),
+            None,
+            "taken path must still reject an intervening negative-frame prologue at word 51"
+        );
+
+        // Round-3 min-words-return-span: a complete return before MIN_WORDS (42) must be
+        // rejected even inside a >=42-word slice so `Some(n)` universally implies `[..n] == Some(n)`.
+        let mut short_return = forward_branched_create_thread(entry_vram);
+        short_return[33] = sh(0, 4, 0x12);
+        short_return[34] = jal_at(entry_vram + 34 * 4, entry_vram + 0x1000);
+        short_return[35] = 0;
+        short_return[36] = JR_RA;
+        short_return[37] = 0;
+        assert_eq!(
+            super::super::thread::create_thread_matched_word_count(&short_return),
+            None,
+            "returns shorter than MIN_WORDS (42) must not match inside a larger slice"
+        );
+        assert_eq!(
+            super::super::thread::create_thread_matched_word_count(&short_return[..38]),
+            None
+        );
     }
 }
