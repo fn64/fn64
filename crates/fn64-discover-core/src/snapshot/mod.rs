@@ -814,6 +814,31 @@ fn semantic_callable_root_set(entries: &BTreeSet<SemanticCallableEntry>) -> BTre
 /// o32 argument must reach a reachable `jalr` target through exact register or
 /// stack flow. Pointer slices are cached per `(callee, argument)`; only call
 /// and delay words proven by the current authority closure are admitted.
+/// Derive the complete authoritative code roots for the proven `boot` bank:
+/// `entry_point` plus every in-bank `osCreateThread` and semantic callback
+/// entry reachable from it. Returns `None` on ambiguous `osCreateThread` or
+/// analysis error so callers fail closed.
+pub(crate) fn derive_boot_authority_roots(
+    bytes: &[u8],
+    va_start: u32,
+    va_end: u32,
+    entry_point: u32,
+) -> Option<Vec<u32>> {
+    let entries = derive_semantic_callable_argument_roots(
+        crate::banks::BOOT_BANK,
+        bytes,
+        va_start,
+        va_end,
+        &[entry_point],
+    )
+    .ok()?;
+    let mut roots = BTreeSet::from([entry_point]);
+    for entry in entries {
+        roots.insert(entry.target.pc);
+    }
+    Some(roots.into_iter().collect())
+}
+
 fn derive_semantic_callable_argument_roots(
     bank: &str,
     bytes: &[u8],

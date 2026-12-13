@@ -906,6 +906,10 @@ pub enum DiscoveryStrategy {
     /// Mechanically recovered overlay descriptor table addressing physical
     /// ROM (AKI-class).
     RecoveredOverlays,
+    /// Mechanically recovered non-overlapping physical code banks loaded from
+    /// `boot` via constant `osPiStartDma` or CFG-verified 1-level wrapper calls
+    /// and corroborated by authoritative cross-bank transfers.
+    BootPiDma,
     /// Load addresses inferred from `jal` statistics with NO table of any kind
     /// ([`delta_vote::prove_region`] over the ledger's unclaimed runs). Weakest
     /// evidence class here and
@@ -921,6 +925,7 @@ impl DiscoveryStrategy {
             Self::BootBankOnly => "boot_bank_only",
             Self::RecoveredVrom => "recovered_vrom",
             Self::RecoveredOverlays => "recovered_overlays",
+            Self::BootPiDma => "boot_pi_dma",
             Self::UntabledDeltaVote => "untabled_delta_vote",
         }
     }
@@ -1318,6 +1323,40 @@ pub fn run_discovery_auto_with_limits(
         ));
     }
 
+    // When neither table-based overlay family corroborated, attempt bounded
+    // physical-bank recovery from constant `osPiStartDma` and CFG-verified
+    // 1-level wrapper calls inside `boot`, requiring executable corroboration
+    // and physical RDRAM disjointness.
+    if best.is_none() {
+        let mut boot_pi_dma_db = baseline_db.clone();
+        let boot_pi_dma_report = banks::scan_boot_pi_dma_banks(&rom, &mut boot_pi_dma_db);
+        let boot_pi_dma_mappings = boot_pi_dma_db.proven_rom_mappings().len();
+        outcomes.push(StrategyOutcome {
+            strategy: DiscoveryStrategy::BootPiDma,
+            candidate_tables: 0,
+            admitted_tables: 0,
+            admitted_intervals: boot_pi_dma_report.admitted_banks,
+            decoded_file_limit_hits: 0,
+            proven_mappings: boot_pi_dma_mappings,
+            supported_mappings: 0,
+            request_dma_open_rows: 0,
+            request_dma_incomplete: false,
+            request_dma_input_limit_hit: false,
+            physical_wrapper_candidates_examined: 0,
+            wrapper_semantic_proof_unavailable: 0,
+            physical_wrapper_candidate_limit_hit: false,
+            wrapper_shape_rejections: WrapperRejectionCounts::default(),
+        });
+        if boot_pi_dma_mappings > baseline_mappings {
+            best = Some((
+                DiscoveryStrategy::BootPiDma,
+                boot_pi_dma_db,
+                boot_pi_dma_mappings,
+                0,
+            ));
+        }
+    }
+
     // Last resort: infer load addresses from the instruction encoding itself.
     //
     // Every strategy above recognises a STRUCTURE and is bound to the engine
@@ -1631,6 +1670,7 @@ mod tests {
                 DiscoveryStrategy::BootBankOpen,
                 DiscoveryStrategy::RecoveredVrom,
                 DiscoveryStrategy::RecoveredOverlays,
+                DiscoveryStrategy::BootPiDma,
                 DiscoveryStrategy::UntabledDeltaVote,
             ],
             "every strategy attempted must report an outcome, in evaluation order"

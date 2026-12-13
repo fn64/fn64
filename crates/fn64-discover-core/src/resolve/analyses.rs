@@ -801,24 +801,41 @@ pub(super) fn backslice_site_value(
                 .and_then(|pre| threaded_branch_bound(pre, &words, &block.terminator))
                 .or_else(|| branch_bound(&words, &block.terminator));
             let nonneg = branch_nonneg_refinement(&words, &block.terminator);
+            let zero_guard = branch_zero_refinement(&words, &block.terminator);
             let annuls_delay_slot = matches!(
                 block.terminator,
                 BlockTerminator::BranchLikely { fallthrough, .. } if successor == fallthrough
             );
-            if let Some(refined) = apply_branch_edge_transfer(
+            let clobbers_callers = matches!(
+                block.terminator,
+                BlockTerminator::Branch {
+                    fallthrough,
+                    link: true,
+                    ..
+                } | BlockTerminator::BranchLikely {
+                    fallthrough,
+                    link: true,
+                    ..
+                } if successor == fallthrough
+            );
+            match apply_branch_edge_transfer(
                 before_delay.as_ref(),
                 &state,
                 &words,
                 successor,
                 annuls_delay_slot,
+                clobbers_callers,
                 bound,
                 nonneg,
+                zero_guard,
                 bank_bytes,
                 va_start,
                 None,
                 Some(mutated_concrete_addrs),
             ) {
-                state = refined;
+                BranchEdgeTransfer::Carry => {}
+                BranchEdgeTransfer::Refined(refined) => state = refined,
+                BranchEdgeTransfer::Infeasible => return TrackedValue::unknown(),
             }
         }
     }

@@ -742,10 +742,9 @@ fn reject_unusable_targets(resolutions: &mut [IndirectResolution], va_start: u32
         let allow_cross_bank =
             resolution.via_call && resolution.kind != Some(IndirectResolutionKind::JumpTable);
         let targets_are_usable = !resolution.targets.is_empty()
-            && resolution
-                .targets
-                .iter()
-                .all(|target| target.is_multiple_of(4) && (allow_cross_bank || in_bank(*target)));
+            && resolution.targets.iter().all(|target| {
+                *target != 0 && target.is_multiple_of(4) && (allow_cross_bank || in_bank(*target))
+            });
         if !targets_are_usable {
             resolution.state = IndirectProofState::Bounded;
         }

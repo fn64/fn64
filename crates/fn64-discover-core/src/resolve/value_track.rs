@@ -250,6 +250,13 @@ pub(super) struct TrackedValue {
     /// Strictly implied by `upper32_zero` and also established by zero-compare
     /// branches (`bltz`/`bgez`/`blez`/`bgtz`).
     nonneg_64: bool,
+    /// True when every represented 64-bit GPR value satisfies
+    /// `(gpr == 0) <=> ((gpr as u32) == 0)` — i.e., every value is either
+    /// 32-bit zero-extended (`upper32 == 0`) or 32-bit sign-extended
+    /// (`upper32 == sign_ext32(low32)`). Required before a 64-bit branch
+    /// against `$zero` (`beq`/`bne`/`beql`/`bnel`) may prune or prove
+    /// infeasibility on the tracked 32-bit value set.
+    zero_equiv_32: bool,
     /// When this value is the 0/1 result of a bounded integer compare against
     /// `index_reg`, records the bound a dominating `beq`/`bne`/`beql`/`bnel`
     /// against `$zero` proves on its guarded edge, even across a block
@@ -273,6 +280,7 @@ impl TrackedValue {
             from_static_memory: false,
             upper32_zero: false,
             nonneg_64: false,
+            zero_equiv_32: false,
             compare_bound: None,
         }
     }
@@ -290,6 +298,7 @@ impl TrackedValue {
             && !self.from_static_memory
             && !self.upper32_zero
             && !self.nonneg_64
+            && !self.zero_equiv_32
             && self.compare_bound.is_none()
     }
 
@@ -309,6 +318,7 @@ impl TrackedValue {
             from_static_memory: false,
             upper32_zero: true,
             nonneg_64: true,
+            zero_equiv_32: true,
             compare_bound,
         }
     }
@@ -320,6 +330,7 @@ impl TrackedValue {
         let bit31_zero = !self.from_static_memory && (self.known_zero & 0x8000_0000) != 0;
         self.upper32_zero = bit31_zero;
         self.nonneg_64 = bit31_zero;
+        self.zero_equiv_32 = true;
         self
     }
 
@@ -328,7 +339,12 @@ impl TrackedValue {
     fn with_zero_ext32_width(mut self) -> Self {
         self.upper32_zero = true;
         self.nonneg_64 = true;
+        self.zero_equiv_32 = true;
         self
+    }
+
+    fn is_exact_zero_64(&self) -> bool {
+        self.upper32_zero && self.non_static_singleton() == Some(0)
     }
 
     fn non_static_singleton(&self) -> Option<u32> {
@@ -384,6 +400,7 @@ impl TrackedValue {
             from_static_memory: false,
             upper32_zero: false,
             nonneg_64: false,
+            zero_equiv_32: false,
             compare_bound: None,
         }
     }
@@ -404,6 +421,7 @@ impl TrackedValue {
             from_static_memory: false,
             upper32_zero: false,
             nonneg_64: false,
+            zero_equiv_32: false,
             compare_bound: None,
         }
     }
@@ -462,6 +480,7 @@ impl TrackedValue {
             from_static_memory: self.from_static_memory || other.from_static_memory,
             upper32_zero: self.upper32_zero && other.upper32_zero,
             nonneg_64: self.nonneg_64 && other.nonneg_64,
+            zero_equiv_32: self.zero_equiv_32 && other.zero_equiv_32,
             // A joined value keeps its compare bound only when both sides agree
             // on the exact CompareBound.
             compare_bound: if self.compare_bound == other.compare_bound {
@@ -541,6 +560,7 @@ impl TrackedValue {
         known_one: u32,
         upper32_zero: bool,
         nonneg_64: bool,
+        zero_equiv_32: bool,
     ) -> Self {
         let mut result = self.binary(other, op);
         let from_static_memory = self.from_static_memory || other.from_static_memory;
@@ -554,39 +574,52 @@ impl TrackedValue {
         result.from_static_memory = from_static_memory;
         result.upper32_zero = upper32_zero;
         result.nonneg_64 = nonneg_64;
+        result.zero_equiv_32 = zero_equiv_32;
         result
     }
 
     fn bitand(&self, other: &Self) -> Self {
+        let upper32_zero = self.upper32_zero || other.upper32_zero;
         self.bitwise(
             other,
             |left, right| left & right,
             self.known_zero | other.known_zero,
             self.known_one & other.known_one,
-            self.upper32_zero || other.upper32_zero,
+            upper32_zero,
             self.nonneg_64 || other.nonneg_64,
+            upper32_zero,
         )
     }
 
     fn bitor(&self, other: &Self) -> Self {
+        let upper32_zero = self.upper32_zero && other.upper32_zero;
+        let zero_equiv_32 = upper32_zero
+            || (self.is_exact_zero_64() && other.zero_equiv_32)
+            || (other.is_exact_zero_64() && self.zero_equiv_32);
         self.bitwise(
             other,
             |left, right| left | right,
             self.known_zero & other.known_zero,
             self.known_one | other.known_one,
-            self.upper32_zero && other.upper32_zero,
+            upper32_zero,
             self.nonneg_64 && other.nonneg_64,
+            zero_equiv_32,
         )
     }
 
     fn bitxor(&self, other: &Self) -> Self {
+        let upper32_zero = self.upper32_zero && other.upper32_zero;
+        let zero_equiv_32 = upper32_zero
+            || (self.is_exact_zero_64() && other.zero_equiv_32)
+            || (other.is_exact_zero_64() && self.zero_equiv_32);
         self.bitwise(
             other,
             |left, right| left ^ right,
             (self.known_zero & other.known_zero) | (self.known_one & other.known_one),
             (self.known_zero & other.known_one) | (self.known_one & other.known_zero),
-            self.upper32_zero && other.upper32_zero,
+            upper32_zero,
             self.nonneg_64 && other.nonneg_64,
+            zero_equiv_32,
         )
     }
 
@@ -634,6 +667,7 @@ impl TrackedValue {
                         from_static_memory: self.from_static_memory,
                         upper32_zero: false,
                         nonneg_64: false,
+                        zero_equiv_32: false,
                         compare_bound: None,
                     },
                     None => Self::unknown(),
@@ -1979,10 +2013,156 @@ pub(super) fn branch_bound(words: &[(u32, u32)], terminator: &BlockTerminator) -
     Some((valid_successor, index, upper))
 }
 
+/// Identify `beq`/`bne`/`beql`/`bnel` comparing a non-zero register against
+/// `$zero`, returning `(zero_successor, nonzero_successor, register)`.
+///
+/// Skips `target == fallthrough` because both outcomes land at the same PC.
+pub(super) fn branch_zero_refinement(
+    words: &[(u32, u32)],
+    terminator: &BlockTerminator,
+) -> Option<(u32, u32, u8)> {
+    let (target, fallthrough) = match terminator {
+        BlockTerminator::Branch {
+            target,
+            fallthrough,
+            ..
+        }
+        | BlockTerminator::BranchLikely {
+            target,
+            fallthrough,
+            ..
+        } => (*target, *fallthrough),
+        _ => return None,
+    };
+    if target == fallthrough {
+        return None;
+    }
+    let &(_, branch) = words.get(words.len().checked_sub(2)?)?;
+    let opcode = branch >> 26;
+    if !matches!(opcode, 0x04 | 0x05 | 0x14 | 0x15) {
+        return None;
+    }
+    let branch_rs = ((branch >> 21) & 0x1f) as u8;
+    let branch_rt = ((branch >> 16) & 0x1f) as u8;
+    let register = if branch_rs == 0 {
+        branch_rt
+    } else if branch_rt == 0 {
+        branch_rs
+    } else {
+        return None;
+    };
+    if register == 0 {
+        return None;
+    }
+    let is_beq = matches!(opcode, 0x04 | 0x14);
+    let (zero_succ, nonzero_succ) = if is_beq {
+        (target, fallthrough)
+    } else {
+        (fallthrough, target)
+    };
+    Some((zero_succ, nonzero_succ, register))
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum BranchEdgeTransfer {
+    /// Ordinary post-delay state carries across without cloning.
+    Carry,
+    /// Edge-specific refined outgoing state.
+    Refined(AnalysisState),
+    /// Branch condition is provably impossible on this edge; do not enqueue.
+    Infeasible,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZeroGuardOutcome {
+    WidenUnknown,
+    RemoveZero,
+    Infeasible,
+}
+
+fn evaluate_zero_guard(
+    state: &AnalysisState,
+    successor: u32,
+    zero_guard: Option<(u32, u32, u8)>,
+) -> Option<(u8, ZeroGuardOutcome)> {
+    let (zero_succ, nonzero_succ, register) = zero_guard?;
+    let value = &state.registers[register as usize];
+    if successor == zero_succ {
+        if !value.from_static_memory {
+            let impossible_by_bits = value.known_one != 0;
+            let impossible_by_set = value.zero_equiv_32
+                && value
+                    .concrete_values()
+                    .is_some_and(|set| !set.iter().any(|&v| v == 0));
+            if impossible_by_bits || impossible_by_set {
+                return Some((register, ZeroGuardOutcome::Infeasible));
+            }
+        }
+        None
+    } else if successor == nonzero_succ {
+        let has_zero = value
+            .concrete_values()
+            .is_some_and(|set| set.iter().any(|&v| v == 0));
+        if !has_zero {
+            return None;
+        }
+        if value.from_static_memory {
+            // Static-memory values are ROM-initial words that runtime writes
+            // may replace with non-zero pointers. Never mark the non-zero edge
+            // infeasible; widen to Unknown so the stale ROM-initial 0 cannot
+            // poison a null-guarded dereference (`if (p != NULL) p->fn();`).
+            Some((register, ZeroGuardOutcome::WidenUnknown))
+        } else if value.zero_equiv_32 {
+            let set = value.concrete_values().expect("checked above");
+            if set.len() == 1 {
+                Some((register, ZeroGuardOutcome::Infeasible))
+            } else {
+                Some((register, ZeroGuardOutcome::RemoveZero))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn apply_zero_guard_outcome(state: &mut AnalysisState, register: u8, outcome: ZeroGuardOutcome) {
+    match outcome {
+        ZeroGuardOutcome::Infeasible => {}
+        ZeroGuardOutcome::WidenUnknown => {
+            state.set_register(register, TrackedValue::unknown());
+        }
+        ZeroGuardOutcome::RemoveZero => {
+            let current = &state.registers[register as usize];
+            if let Some(set) = current.concrete_values() {
+                let remaining: Vec<u32> = set.iter().copied().filter(|&v| v != 0).collect();
+                if !remaining.is_empty() {
+                    let mut refined =
+                        TrackedValue::concrete_set(SmallSortedSet::from_sorted_vec(remaining));
+                    refined.memory_sources = current.memory_sources.clone();
+                    refined.bounded_index = current.bounded_index;
+                    refined.from_bounded_table_load = current.from_bounded_table_load;
+                    refined.through_memory = current.through_memory;
+                    refined.from_static_memory = false;
+                    refined.zero_equiv_32 = current.zero_equiv_32;
+                    refined.upper32_zero = current.upper32_zero
+                        || (current.zero_equiv_32 && (refined.known_zero & 0x8000_0000) != 0);
+                    refined.nonneg_64 = current.nonneg_64 || refined.upper32_zero;
+                    refined.compare_bound = current.compare_bound;
+                    state.registers[register as usize] = refined;
+                }
+            }
+        }
+    }
+}
+
 /// Compute the edge-specific outgoing state for `block -> successor` when any
-/// likely-branch delay-slot annulment, sign-bit refinement, or compare-bound
-/// refinement applies; returns `None` when the ordinary post-delay state
-/// carries straight across without cloning.
+/// likely-branch delay-slot annulment, sign-bit refinement, zero-guard
+/// refinement, or compare-bound refinement applies; returns
+/// [`BranchEdgeTransfer::Carry`] when the ordinary post-delay state carries
+/// straight across without cloning, or [`BranchEdgeTransfer::Infeasible`] when
+/// the branch condition is provably impossible on this edge.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_branch_edge_transfer(
     pre_delay: Option<&AnalysisState>,
@@ -1990,13 +2170,15 @@ pub(super) fn apply_branch_edge_transfer(
     words: &[(u32, u32)],
     successor: u32,
     annuls_delay_slot: bool,
+    clobbers_callers: bool,
     bound: Option<(u32, u8, u32)>,
     nonneg: Option<(u32, u8)>,
+    zero_guard: Option<(u32, u32, u8)>,
     bank_bytes: &[u8],
     va_start: u32,
     static_tracker: Option<&mut StaticMemoryTracker<'_>>,
     blocked_static_addrs: Option<&BTreeSet<u32>>,
-) -> Option<AnalysisState> {
+) -> BranchEdgeTransfer {
     let annuls_delay_slot = annuls_delay_slot && pre_delay.is_some();
     let edge_bound = bound
         .filter(|&(valid_successor, _, _)| valid_successor == successor)
@@ -2004,16 +2186,50 @@ pub(super) fn apply_branch_edge_transfer(
     let edge_nonneg = nonneg
         .filter(|&(valid_successor, _)| valid_successor == successor)
         .map(|(_, register)| register);
-    if !annuls_delay_slot && edge_bound.is_none() && edge_nonneg.is_none() {
-        return None;
+    let edge_zero = pre_delay.and_then(|pre| evaluate_zero_guard(pre, successor, zero_guard));
+    if matches!(edge_zero, Some((_, ZeroGuardOutcome::Infeasible))) {
+        return BranchEdgeTransfer::Infeasible;
+    }
+    if !annuls_delay_slot
+        && !clobbers_callers
+        && edge_bound.is_none()
+        && edge_nonneg.is_none()
+        && edge_zero.is_none()
+    {
+        return BranchEdgeTransfer::Carry;
     }
     if let Some(pre) = pre_delay {
         let mut edge_state = pre.clone();
+        if let Some((register, outcome)) = edge_zero {
+            apply_zero_guard_outcome(&mut edge_state, register, outcome);
+        }
         if let Some(register) = edge_nonneg {
             edge_state.refine_nonnegative(register);
         }
         if let Some((register, upper)) = edge_bound {
             edge_state.refine_unsigned_upper_bound(register, upper);
+        }
+        if clobbers_callers && annuls_delay_slot {
+            // Linked likely branch (`bgezall`/`bltzall`) fallthrough merges two
+            // real executions: (1) not-taken with delay slot annulled, and
+            // (2) taken with delay slot executed, callee called, and returned
+            // to fallthrough. Joining both prevents a callee-saved write in the
+            // taken delay slot from being lost on return.
+            let mut not_taken = edge_state.clone();
+            if let Some(&(delay_pc, delay_word)) = words.last() {
+                execute_instruction(
+                    &mut edge_state,
+                    delay_pc,
+                    delay_word,
+                    bank_bytes,
+                    va_start,
+                    static_tracker,
+                    blocked_static_addrs,
+                );
+            }
+            edge_state.clobber_callers();
+            not_taken.join_in_place(&edge_state);
+            return BranchEdgeTransfer::Refined(not_taken);
         }
         if !annuls_delay_slot {
             if let Some(&(delay_pc, delay_word)) = words.last() {
@@ -2028,7 +2244,10 @@ pub(super) fn apply_branch_edge_transfer(
                 );
             }
         }
-        Some(edge_state)
+        if clobbers_callers {
+            edge_state.clobber_callers();
+        }
+        BranchEdgeTransfer::Refined(edge_state)
     } else {
         let mut outgoing = post_delay.clone();
         if let Some(register) = edge_nonneg {
@@ -2037,7 +2256,10 @@ pub(super) fn apply_branch_edge_transfer(
         if let Some((register, upper)) = edge_bound {
             outgoing.refine_unsigned_upper_bound(register, upper);
         }
-        Some(outgoing)
+        if clobbers_callers {
+            outgoing.clobber_callers();
+        }
+        BranchEdgeTransfer::Refined(outgoing)
     }
 }
 
@@ -2676,6 +2898,7 @@ pub(super) fn resolve_value_sets_from_roots_observing(
             .and_then(|pre| threaded_branch_bound(pre, &words, &block.terminator))
             .or_else(|| branch_bound(&words, &block.terminator));
         let nonneg = branch_nonneg_refinement(&words, &block.terminator);
+        let zero_guard = branch_zero_refinement(&words, &block.terminator);
 
         let is_call = matches!(
             block.terminator,
@@ -2712,25 +2935,43 @@ pub(super) fn resolve_value_sets_from_roots_observing(
         for (successor, annuls_delay_slot) in block_successor_edges(block) {
             block_newly_mutated.clear();
             block_static_reads.clear();
+            let clobbers_callers = matches!(
+                block.terminator,
+                BlockTerminator::Branch {
+                    fallthrough,
+                    link: true,
+                    ..
+                } | BlockTerminator::BranchLikely {
+                    fallthrough,
+                    link: true,
+                    ..
+                } if successor == fallthrough
+            );
             let refined = {
                 let mut tracker = StaticMemoryTracker {
                     mutated: &mut local_mutated,
                     newly_mutated: Some(&mut block_newly_mutated),
                     static_reads: Some(&mut block_static_reads),
                 };
-                apply_branch_edge_transfer(
+                match apply_branch_edge_transfer(
                     before_delay.as_ref(),
                     &state,
                     &words,
                     successor,
                     annuls_delay_slot,
+                    clobbers_callers,
                     bound,
                     nonneg,
+                    zero_guard,
                     bank_bytes,
                     va_start,
                     Some(&mut tracker),
                     None,
-                )
+                ) {
+                    BranchEdgeTransfer::Carry => None,
+                    BranchEdgeTransfer::Refined(edge_state) => Some(edge_state),
+                    BranchEdgeTransfer::Infeasible => continue,
+                }
             };
             let (succ_idx, alias_state) = if let Some(succ_idx) = lookup_block(successor) {
                 (succ_idx, None)

@@ -1789,6 +1789,9 @@ fn decompress_yaz0(
     Ok(output)
 }
 
+mod boot_pi_dma;
+pub use boot_pi_dma::{scan_boot_pi_dma_banks, BootPiDmaReport};
+
 mod request_dma;
 pub use request_dma::*;
 

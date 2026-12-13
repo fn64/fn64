@@ -970,6 +970,12 @@ fn execute(state: &mut SliceState, pc: VirtualAddress, word: u32) {
         0x2b => store_word(state, pc, rs, rt, immediate),
         0x28..=0x2f | 0x38..=0x3f => {
             state.clobber_memory(SliceBlocker::PotentialStackAlias { pc });
+            if matches!(op, 0x38 | 0x3c) {
+                state.set_register(
+                    rt,
+                    Value::open(SliceBlocker::UnsupportedRegisterWrite { pc, register: rt }),
+                );
+            }
         }
         _ => {
             if let Some(register) = written_gpr(word) {
@@ -1528,6 +1534,11 @@ pub fn infer_physical_end_dma_wrappers(
     }
     inference
 }
+
+pub mod boot_wrappers;
+pub use boot_wrappers::{
+    infer_pi_start_dma_wrappers, normalize_cart_rom_device_address, PiStartDmaWrapper,
+};
 
 #[cfg(test)]
 mod physical_end_wrapper_tests;
