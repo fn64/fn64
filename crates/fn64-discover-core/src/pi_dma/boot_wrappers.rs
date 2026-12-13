@@ -164,13 +164,49 @@ pub fn infer_pi_start_dma_wrappers(
     admitted
 }
 
+/// Identifies the exact value being compared against a chunk cap (`rem <= cap`
+/// vs `rem >= cap`), distinguishing the loop's reduced remaining length
+/// (`from_rem == true`) from an unreduced entry argument (`from_rem == false`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RemSubject {
+    Arg { reg: u8, from_rem: bool },
+    EndMinusStart { start: u8, end: u8, from_rem: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpKind {
+    /// `tested < bound`
+    LtConst,
+    /// `bound < tested` (i.e. `tested > bound`)
+    GtConst,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ClampSlot {
+    Reg(u8),
+    Stack(i32),
+}
+
+/// Identifies the exact merge site and storage slot where a verified
+/// `min(rem, cap)` chunk value was synthesized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ClampOrigin {
+    merge_block: usize,
+    slot: ClampSlot,
+}
+
 /// The exact step size advancing cursors and reducing remaining byte count in a
 /// chunked DMA loop. Both `dev` and `dram` cursors, the DMA `nbytes` argument,
-/// and the loop size reduction must agree on one contiguous step.
+/// and the loop size reduction must agree on one contiguous verified step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ChunkStep {
     Fixed(u32),
-    Reg { reg: u8, is_end: bool },
+    Chunk {
+        reg: u8,
+        is_end: bool,
+        cap: u32,
+        origin: ClampOrigin,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,11 +227,23 @@ enum WrapVal {
         start: u8,
         end: u8,
     },
-    /// Clamped chunk size `min(rem, cap)` passed to `osPiStartDma` and added
-    /// to cursors / subtracted from remainder.
+    /// Result of comparing a remaining-length subject against a chunk cap via
+    /// `slti`/`sltiu`/`slt`/`sltu`. `tested_regs` tracks GPRs still guaranteed
+    /// equal to the compared value.
+    Cmp {
+        subject: RemSubject,
+        bound: u32,
+        kind: CmpKind,
+        tested_regs: u32,
+    },
+    /// Verified `min(rem, cap)` chunk size synthesized at a controlling
+    /// min-clamp branch merge (`origin`), passed to `osPiStartDma` and added to
+    /// cursors / subtracted from remainder.
     Chunk {
         reg: u8,
-        cap: Option<u32>,
+        cap: u32,
+        origin: ClampOrigin,
+        from_rem: bool,
     },
     /// Remaining length tracked across loop iterations; `reduced == true` means
     /// it was already reduced ONCE since the preceding `osPiStartDma` call.
@@ -207,7 +255,9 @@ enum WrapVal {
     ChunkEndMinusStart {
         start: u8,
         end: u8,
-        cap: Option<u32>,
+        cap: u32,
+        origin: ClampOrigin,
+        from_rem: bool,
     },
     RemEndMinusStart {
         start: u8,
@@ -216,6 +266,148 @@ enum WrapVal {
         reduced: bool,
     },
     Unknown,
+}
+
+/// Path-local guard established by a controlling branch testing a `WrapVal::Cmp`
+/// against a valid chunk cap. Only a merge whose incoming edges pair matching
+/// `Le` (with the tested remainder) and `Ge` (with `Const(cap)`) from the exact
+/// same `branch_block` synthesizes a verified `Chunk`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RemGuard {
+    Le {
+        branch_block: usize,
+        subject: RemSubject,
+        cap: u32,
+        regs: u32,
+        stack_slots: BTreeSet<i32>,
+    },
+    Ge {
+        branch_block: usize,
+        subject: RemSubject,
+        cap: u32,
+    },
+}
+
+impl RemGuard {
+    fn key(&self) -> (usize, RemSubject, u32) {
+        match *self {
+            RemGuard::Le {
+                branch_block,
+                subject,
+                cap,
+                ..
+            }
+            | RemGuard::Ge {
+                branch_block,
+                subject,
+                cap,
+            } => (branch_block, subject, cap),
+        }
+    }
+
+    fn join(a: &Option<Self>, b: &Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (
+                Some(RemGuard::Le {
+                    branch_block: b1,
+                    subject: s1,
+                    cap: c1,
+                    regs: r1,
+                    stack_slots: st1,
+                }),
+                Some(RemGuard::Le {
+                    branch_block: b2,
+                    subject: s2,
+                    cap: c2,
+                    regs: r2,
+                    stack_slots: st2,
+                }),
+            ) if b1 == b2 && s1 == s2 && c1 == c2 => {
+                let regs = r1 & r2;
+                let stack_slots: BTreeSet<i32> = st1.intersection(st2).copied().collect();
+                if regs == 0 && stack_slots.is_empty() {
+                    None
+                } else {
+                    Some(RemGuard::Le {
+                        branch_block: *b1,
+                        subject: *s1,
+                        cap: *c1,
+                        regs,
+                        stack_slots,
+                    })
+                }
+            }
+            (
+                Some(RemGuard::Ge {
+                    branch_block: b1,
+                    subject: s1,
+                    cap: c1,
+                }),
+                Some(RemGuard::Ge {
+                    branch_block: b2,
+                    subject: s2,
+                    cap: c2,
+                }),
+            ) if b1 == b2 && s1 == s2 && c1 == c2 => Some(RemGuard::Ge {
+                branch_block: *b1,
+                subject: *s1,
+                cap: *c1,
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn rem_subject_of(val: WrapVal) -> Option<RemSubject> {
+    match val {
+        WrapVal::Arg(reg) => Some(RemSubject::Arg {
+            reg,
+            from_rem: false,
+        }),
+        WrapVal::Rem { reg, .. } => Some(RemSubject::Arg {
+            reg,
+            from_rem: true,
+        }),
+        WrapVal::EndMinusStart { start, end } => Some(RemSubject::EndMinusStart {
+            start,
+            end,
+            from_rem: false,
+        }),
+        WrapVal::RemEndMinusStart { start, end, .. } => Some(RemSubject::EndMinusStart {
+            start,
+            end,
+            from_rem: true,
+        }),
+        _ => None,
+    }
+}
+
+fn is_valid_lt_bound(bound: u32) -> bool {
+    is_chunk_cap(bound) || (bound > 1 && is_chunk_cap(bound - 1))
+}
+
+fn is_valid_gt_bound(bound: u32) -> bool {
+    is_chunk_cap(bound) || is_chunk_cap(bound.wrapping_add(1))
+}
+
+fn cap_from_lt_bound(bound: u32) -> Option<u32> {
+    if is_chunk_cap(bound) {
+        Some(bound)
+    } else if bound > 1 && is_chunk_cap(bound - 1) {
+        Some(bound - 1)
+    } else {
+        None
+    }
+}
+
+fn cap_from_gt_bound(bound: u32) -> Option<u32> {
+    if is_chunk_cap(bound) {
+        Some(bound)
+    } else if is_chunk_cap(bound.wrapping_add(1)) {
+        Some(bound.wrapping_add(1))
+    } else {
+        None
+    }
 }
 
 fn is_chunk_cap(c: u32) -> bool {
@@ -268,30 +460,56 @@ impl WrapVal {
                 },
                 None => Unknown,
             },
-            // Joining a remaining-length value with a constant chunk cap models
-            // `chunk = min(rem, cap)`, producing a clamped `Chunk`.
-            (Arg(l), Const(c)) | (Const(c), Arg(l)) if is_chunk_cap(c) => Chunk {
+            // `Chunk` / `ChunkEndMinusStart` are NEVER fabricated by an
+            // arbitrary `(Arg|Rem, Const)` join (which would admit `max(rem, cap)`
+            // or unrelated branches). They are synthesized exclusively at a
+            // verified min-clamp merge in `synthesize_min_clamp_chunks` and
+            // only join with an identical `(reg, cap, origin)` chunk.
+            (
+                Cmp {
+                    subject: s1,
+                    bound: b1,
+                    kind: k1,
+                    tested_regs: r1,
+                },
+                Cmp {
+                    subject: s2,
+                    bound: b2,
+                    kind: k2,
+                    tested_regs: r2,
+                },
+            ) if s1 == s2 && b1 == b2 && k1 == k2 => {
+                let regs = r1 & r2;
+                if regs != 0 {
+                    Cmp {
+                        subject: s1,
+                        bound: b1,
+                        kind: k1,
+                        tested_regs: regs,
+                    }
+                } else {
+                    Unknown
+                }
+            }
+            (
+                Chunk {
+                    reg: l,
+                    cap: c1,
+                    origin: o1,
+                    from_rem: f1,
+                },
+                Chunk {
+                    reg: l2,
+                    cap: c2,
+                    origin: o2,
+                    from_rem: f2,
+                },
+            ) if l == l2 && c1 == c2 && o1 == o2 => Chunk {
                 reg: l,
-                cap: Some(c),
+                cap: c1,
+                origin: o1,
+                from_rem: f1 && f2,
             },
-            (Chunk { reg: l, cap } | Rem { reg: l, cap, .. }, Const(c))
-            | (Const(c), Chunk { reg: l, cap } | Rem { reg: l, cap, .. })
-                if is_chunk_cap(c) =>
-            {
-                match merge_optional_cap(cap, Some(c)) {
-                    Some(merged) => Chunk {
-                        reg: l,
-                        cap: merged,
-                    },
-                    None => Unknown,
-                }
-            }
-            (Chunk { reg: l, cap: c1 }, Chunk { reg: l2, cap: c2 }) if l == l2 => {
-                match merge_optional_cap(c1, c2) {
-                    Some(cap) => Chunk { reg: l, cap },
-                    None => Unknown,
-                }
-            }
             // EndMinusStart / RemEndMinusStart / ChunkEndMinusStart counterparts
             (
                 EndMinusStart { start, end },
@@ -338,46 +556,27 @@ impl WrapVal {
                 },
                 None => Unknown,
             },
-            (EndMinusStart { start, end }, Const(c)) | (Const(c), EndMinusStart { start, end })
-                if is_chunk_cap(c) =>
-            {
-                ChunkEndMinusStart {
-                    start,
-                    end,
-                    cap: Some(c),
-                }
-            }
-            (
-                ChunkEndMinusStart { start, end, cap }
-                | RemEndMinusStart { start, end, cap, .. },
-                Const(c),
-            )
-            | (
-                Const(c),
-                ChunkEndMinusStart { start, end, cap }
-                | RemEndMinusStart { start, end, cap, .. },
-            ) if is_chunk_cap(c) => match merge_optional_cap(cap, Some(c)) {
-                Some(merged) => ChunkEndMinusStart {
-                    start,
-                    end,
-                    cap: merged,
-                },
-                None => Unknown,
-            },
             (
                 ChunkEndMinusStart {
                     start,
                     end,
                     cap: c1,
+                    origin: o1,
+                    from_rem: f1,
                 },
                 ChunkEndMinusStart {
                     start: s2,
                     end: e2,
                     cap: c2,
+                    origin: o2,
+                    from_rem: f2,
                 },
-            ) if start == s2 && end == e2 => match merge_optional_cap(c1, c2) {
-                Some(cap) => ChunkEndMinusStart { start, end, cap },
-                None => Unknown,
+            ) if start == s2 && end == e2 && c1 == c2 && o1 == o2 => ChunkEndMinusStart {
+                start,
+                end,
+                cap: c1,
+                origin: o1,
+                from_rem: f1 && f2,
             },
             // Join initial `Arg(p)` with `Cursor` preserving `stepped`:
             // `stepped: false` after DMA reset joins `Arg(p)` cleanly for the next
@@ -452,6 +651,12 @@ impl WrapVal {
 struct WrapState {
     regs: [WrapVal; 32],
     stack: BTreeMap<i32, WrapVal>,
+    /// Equivalence classes of GPRs guaranteed to hold the exact same 32-bit
+    /// runtime value on all paths reaching this state (`copy_of[r]` always has
+    /// bit `r` set).
+    copy_of: [u32; 32],
+    /// Path-local `rem <= cap` / `rem >= cap` guard from a controlling branch.
+    rem_guard: Option<RemGuard>,
     /// True once any stack address (`&local` / `$sp + imm`) has been
     /// materialized outside `$sp` or stored to memory. Any subsequent helper
     /// call could alias arbitrary frame slots and must clear tracked stack.
@@ -466,10 +671,44 @@ impl WrapState {
             regs[reg] = WrapVal::Arg(reg as u8);
         }
         regs[29] = WrapVal::Stack(0);
+        let mut copy_of = [0u32; 32];
+        for (idx, mask) in copy_of.iter_mut().enumerate() {
+            *mask = 1u32 << idx;
+        }
         Self {
             regs,
             stack: BTreeMap::new(),
+            copy_of,
+            rem_guard: None,
             stack_addr_escaped: false,
+        }
+    }
+
+    fn detach_reg_aliases(&mut self, reg: usize) {
+        let bit = 1u32 << reg;
+        let old_group = self.copy_of[reg];
+        if old_group != bit {
+            let remaining = old_group & !bit;
+            let mut bits = remaining;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                self.copy_of[b] = remaining;
+                bits &= bits - 1;
+            }
+            self.copy_of[reg] = bit;
+        }
+        for slot in &mut self.regs {
+            if let WrapVal::Cmp { tested_regs, .. } = slot {
+                *tested_regs &= !bit;
+            }
+        }
+        for slot in self.stack.values_mut() {
+            if let WrapVal::Cmp { tested_regs, .. } = slot {
+                *tested_regs &= !bit;
+            }
+        }
+        if let Some(RemGuard::Le { regs, .. }) = &mut self.rem_guard {
+            *regs &= !bit;
         }
     }
 
@@ -477,10 +716,55 @@ impl WrapState {
         if reg == 0 {
             return;
         }
+        self.detach_reg_aliases(reg);
         if reg != 29 && matches!(value, WrapVal::Stack(_)) {
             self.stack_addr_escaped = true;
         }
         self.regs[reg] = value;
+    }
+
+    fn move_reg(&mut self, dst: usize, src: usize) {
+        if dst == 0 || dst == src {
+            return;
+        }
+        if src == 0 {
+            self.set_reg(dst, WrapVal::Const(0));
+            return;
+        }
+        let value = self.regs[src];
+        self.detach_reg_aliases(dst);
+        if dst != 29 && matches!(value, WrapVal::Stack(_)) {
+            self.stack_addr_escaped = true;
+        }
+        self.regs[dst] = value;
+        let src_bit = 1u32 << src;
+        let dst_bit = 1u32 << dst;
+        let group = self.copy_of[src] | dst_bit;
+        let mut bits = group;
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            self.copy_of[b] = group;
+            bits &= bits - 1;
+        }
+        for slot in &mut self.regs {
+            if let WrapVal::Cmp { tested_regs, .. } = slot {
+                if (*tested_regs & src_bit) != 0 {
+                    *tested_regs |= dst_bit;
+                }
+            }
+        }
+        for slot in self.stack.values_mut() {
+            if let WrapVal::Cmp { tested_regs, .. } = slot {
+                if (*tested_regs & src_bit) != 0 {
+                    *tested_regs |= dst_bit;
+                }
+            }
+        }
+        if let Some(RemGuard::Le { regs, .. }) = &mut self.rem_guard {
+            if (*regs & src_bit) != 0 {
+                *regs |= dst_bit;
+            }
+        }
     }
 
     fn join(&self, other: &Self) -> Self {
@@ -498,9 +782,15 @@ impl WrapState {
                 }
             }
         }
+        let mut copy_of = [0u32; 32];
+        for (idx, slot) in copy_of.iter_mut().enumerate() {
+            *slot = (self.copy_of[idx] & other.copy_of[idx]) | (1u32 << idx);
+        }
         Self {
             regs,
             stack,
+            copy_of,
+            rem_guard: RemGuard::join(&self.rem_guard, &other.rem_guard),
             stack_addr_escaped: self.stack_addr_escaped || other.stack_addr_escaped,
         }
     }
@@ -525,16 +815,25 @@ impl WrapState {
         for slot in self.stack.values_mut() {
             *slot = slot.reset_after_dma_call();
         }
+        self.rem_guard = None;
+    }
+
+    fn clear_stack(&mut self) {
+        self.stack.clear();
+        if let Some(RemGuard::Le { stack_slots, .. }) = &mut self.rem_guard {
+            stack_slots.clear();
+        }
     }
 
     fn clobber_call(&mut self, callee_arg_area_bytes: i32) {
         for reg in [
             1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 31,
         ] {
+            self.detach_reg_aliases(reg);
             self.regs[reg] = WrapVal::Unknown;
         }
         if self.stack_addr_escaped {
-            self.stack.clear();
+            self.clear_stack();
             return;
         }
         // Without an escaped stack pointer, MIPS o32 permits a callee to write
@@ -543,21 +842,27 @@ impl WrapState {
         if let WrapVal::Stack(sp) = self.regs[29] {
             if let Some(preserved_floor) = sp.checked_add(callee_arg_area_bytes) {
                 self.stack.retain(|&offset, _| offset >= preserved_floor);
+                if let Some(RemGuard::Le { stack_slots, .. }) = &mut self.rem_guard {
+                    stack_slots.retain(|&offset| offset >= preserved_floor);
+                }
             } else {
-                self.stack.clear();
+                self.clear_stack();
             }
         } else {
-            self.stack.clear();
+            self.clear_stack();
         }
     }
 
     fn invalidate_stack_range(&mut self, start: i32, byte_len: i32) {
         let Some(end) = start.checked_add(byte_len) else {
-            self.stack.clear();
+            self.clear_stack();
             return;
         };
         self.stack
             .retain(|&slot, _| slot + 4 <= start || slot >= end);
+        if let Some(RemGuard::Le { stack_slots, .. }) = &mut self.rem_guard {
+            stack_slots.retain(|&slot| slot + 4 <= start || slot >= end);
+        }
     }
 
     fn apply_store_invalidation(&mut self, base: WrapVal, imm: i32, align_mask: i32, width: i32) {
@@ -566,11 +871,11 @@ impl WrapState {
                 if let Some(slot) = sp.checked_add(imm) {
                     self.invalidate_stack_range(slot & align_mask, width);
                 } else {
-                    self.stack.clear();
+                    self.clear_stack();
                 }
             }
             WrapVal::Const(_) => {}
-            _ => self.stack.clear(),
+            _ => self.clear_stack(),
         }
     }
 }
@@ -898,13 +1203,24 @@ fn advance_cursor(base: WrapVal, step: ChunkStep) -> WrapVal {
 
 fn step_from_addend(val: WrapVal) -> Option<ChunkStep> {
     match val {
-        // Only a clamped `Chunk` / `ChunkEndMinusStart` (never raw `Arg`,
-        // `EndMinusStart`, or un-clamped `Rem`) or matching fixed cap is a
-        // valid per-iteration chunk step addend.
-        WrapVal::Chunk { reg, .. } => Some(ChunkStep::Reg { reg, is_end: false }),
-        WrapVal::ChunkEndMinusStart { end, .. } => Some(ChunkStep::Reg {
+        // Only a verified min-clamp `Chunk` / `ChunkEndMinusStart` (never raw
+        // `Arg`, `EndMinusStart`, un-clamped `Rem`, or unverified joins) or a
+        // matching fixed cap is a valid per-iteration chunk step addend.
+        WrapVal::Chunk {
+            reg, cap, origin, ..
+        } => Some(ChunkStep::Chunk {
+            reg,
+            is_end: false,
+            cap,
+            origin,
+        }),
+        WrapVal::ChunkEndMinusStart {
+            end, cap, origin, ..
+        } => Some(ChunkStep::Chunk {
             reg: end,
             is_end: true,
+            cap,
+            origin,
         }),
         WrapVal::Const(c) if is_chunk_cap(c) => Some(ChunkStep::Fixed(c)),
         _ => None,
@@ -951,33 +1267,78 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
             match funct {
                 0x21 | 0x25 | 0x2d => {
                     // addu / or / daddu
+                    if rs == 0 {
+                        state.move_reg(rd, rt);
+                    } else if rt == 0 {
+                        state.move_reg(rd, rs);
+                    } else {
+                        let a = state.regs[rs];
+                        let b = state.regs[rt];
+                        let value = if funct == 0x21 {
+                            match (a, b) {
+                                (WrapVal::Const(x), WrapVal::Const(y)) => {
+                                    WrapVal::Const(x.wrapping_add(y))
+                                }
+                                (WrapVal::Arg(_) | WrapVal::Cursor { .. }, other)
+                                    if step_from_addend(other).is_some() =>
+                                {
+                                    advance_cursor(a, step_from_addend(other).unwrap())
+                                }
+                                (other, WrapVal::Arg(_) | WrapVal::Cursor { .. })
+                                    if step_from_addend(other).is_some() =>
+                                {
+                                    advance_cursor(b, step_from_addend(other).unwrap())
+                                }
+                                _ => WrapVal::Unknown,
+                            }
+                        } else if funct == 0x25 {
+                            match (a, b) {
+                                (WrapVal::Const(x), WrapVal::Const(y)) => WrapVal::Const(x | y),
+                                _ => WrapVal::Unknown,
+                            }
+                        } else {
+                            WrapVal::Unknown
+                        };
+                        state.set_reg(rd, value);
+                    }
+                }
+                0x2a | 0x2b => {
+                    // slt / sltu
                     let a = state.regs[rs];
                     let b = state.regs[rt];
-                    let value = if rs == 0 {
-                        b
-                    } else if rt == 0 {
-                        a
-                    } else if funct == 0x21 {
-                        match (a, b) {
-                            (WrapVal::Const(x), WrapVal::Const(y)) => {
-                                WrapVal::Const(x.wrapping_add(y))
+                    let value = if let (Some(subject), WrapVal::Const(bound)) =
+                        (rem_subject_of(a), b)
+                    {
+                        if is_valid_lt_bound(bound) {
+                            let tested_regs = state.copy_of[rs] & !(1u32 << rd);
+                            if tested_regs != 0 {
+                                WrapVal::Cmp {
+                                    subject,
+                                    bound,
+                                    kind: CmpKind::LtConst,
+                                    tested_regs,
+                                }
+                            } else {
+                                WrapVal::Unknown
                             }
-                            (WrapVal::Arg(_) | WrapVal::Cursor { .. }, other)
-                                if step_from_addend(other).is_some() =>
-                            {
-                                advance_cursor(a, step_from_addend(other).unwrap())
-                            }
-                            (other, WrapVal::Arg(_) | WrapVal::Cursor { .. })
-                                if step_from_addend(other).is_some() =>
-                            {
-                                advance_cursor(b, step_from_addend(other).unwrap())
-                            }
-                            _ => WrapVal::Unknown,
+                        } else {
+                            WrapVal::Unknown
                         }
-                    } else if funct == 0x25 {
-                        match (a, b) {
-                            (WrapVal::Const(x), WrapVal::Const(y)) => WrapVal::Const(x | y),
-                            _ => WrapVal::Unknown,
+                    } else if let (WrapVal::Const(bound), Some(subject)) = (a, rem_subject_of(b)) {
+                        if is_valid_gt_bound(bound) {
+                            let tested_regs = state.copy_of[rt] & !(1u32 << rd);
+                            if tested_regs != 0 {
+                                WrapVal::Cmp {
+                                    subject,
+                                    bound,
+                                    kind: CmpKind::GtConst,
+                                    tested_regs,
+                                }
+                            } else {
+                                WrapVal::Unknown
+                            }
+                        } else {
+                            WrapVal::Unknown
                         }
                     } else {
                         WrapVal::Unknown
@@ -988,6 +1349,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                     // subu
                     let a = state.regs[rs];
                     let b = state.regs[rt];
+                    let mut reduced_rem = false;
                     let value = match (a, b) {
                         (WrapVal::Const(x), WrapVal::Const(y)) => {
                             WrapVal::Const(x.wrapping_sub(y))
@@ -995,13 +1357,28 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                         (WrapVal::Arg(end), WrapVal::Arg(start)) if end != start => {
                             WrapVal::EndMinusStart { start, end }
                         }
-                        (WrapVal::Arg(l), WrapVal::Chunk { reg: l2, cap }) if l == l2 => {
-                            effects
-                                .reduced_steps
-                                .insert((l, ChunkStep::Reg { reg: l, is_end: false }));
+                        (
+                            WrapVal::Arg(l),
+                            WrapVal::Chunk {
+                                reg: l2,
+                                cap,
+                                origin,
+                                ..
+                            },
+                        ) if l == l2 => {
+                            reduced_rem = true;
+                            effects.reduced_steps.insert((
+                                l,
+                                ChunkStep::Chunk {
+                                    reg: l,
+                                    is_end: false,
+                                    cap,
+                                    origin,
+                                },
+                            ));
                             WrapVal::Rem {
                                 reg: l,
-                                cap,
+                                cap: Some(cap),
                                 reduced: true,
                             }
                         }
@@ -1011,15 +1388,27 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                                 cap: c1,
                                 reduced: false,
                             },
-                            WrapVal::Chunk { reg: l2, cap: c2 },
+                            WrapVal::Chunk {
+                                reg: l2,
+                                cap: c2,
+                                origin,
+                                ..
+                            },
                         ) if l == l2 => {
-                            if let Some(cap) = merge_optional_cap(c1, c2) {
-                                effects
-                                    .reduced_steps
-                                    .insert((l, ChunkStep::Reg { reg: l, is_end: false }));
+                            if let Some(cap_opt) = merge_optional_cap(c1, Some(c2)) {
+                                reduced_rem = true;
+                                effects.reduced_steps.insert((
+                                    l,
+                                    ChunkStep::Chunk {
+                                        reg: l,
+                                        is_end: false,
+                                        cap: c2,
+                                        origin,
+                                    },
+                                ));
                                 WrapVal::Rem {
                                     reg: l,
-                                    cap,
+                                    cap: cap_opt,
                                     reduced: true,
                                 }
                             } else {
@@ -1027,6 +1416,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                             }
                         }
                         (WrapVal::Arg(l), WrapVal::Const(c)) if is_chunk_cap(c) => {
+                            reduced_rem = true;
                             effects.reduced_steps.insert((l, ChunkStep::Fixed(c)));
                             WrapVal::Rem {
                                 reg: l,
@@ -1043,6 +1433,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                             WrapVal::Const(c),
                         ) if is_chunk_cap(c) => {
                             if let Some(merged) = merge_optional_cap(cap, Some(c)) {
+                                reduced_rem = true;
                                 effects.reduced_steps.insert((l, ChunkStep::Fixed(c)));
                                 WrapVal::Rem {
                                     reg: l,
@@ -1059,19 +1450,24 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                                 start: s2,
                                 end: e2,
                                 cap,
+                                origin,
+                                ..
                             },
                         ) if start == s2 && end == e2 => {
+                            reduced_rem = true;
                             effects.reduced_steps.insert((
                                 end,
-                                ChunkStep::Reg {
+                                ChunkStep::Chunk {
                                     reg: end,
                                     is_end: true,
+                                    cap,
+                                    origin,
                                 },
                             ));
                             WrapVal::RemEndMinusStart {
                                 start,
                                 end,
-                                cap,
+                                cap: Some(cap),
                                 reduced: true,
                             }
                         }
@@ -1086,20 +1482,25 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                                 start: s2,
                                 end: e2,
                                 cap: c2,
+                                origin,
+                                ..
                             },
                         ) if start == s2 && end == e2 => {
-                            if let Some(cap) = merge_optional_cap(c1, c2) {
+                            if let Some(cap_opt) = merge_optional_cap(c1, Some(c2)) {
+                                reduced_rem = true;
                                 effects.reduced_steps.insert((
                                     end,
-                                    ChunkStep::Reg {
+                                    ChunkStep::Chunk {
                                         reg: end,
                                         is_end: true,
+                                        cap: c2,
+                                        origin,
                                     },
                                 ));
                                 WrapVal::RemEndMinusStart {
                                     start,
                                     end,
-                                    cap,
+                                    cap: cap_opt,
                                     reduced: true,
                                 }
                             } else {
@@ -1109,6 +1510,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                         (WrapVal::EndMinusStart { start, end }, WrapVal::Const(c))
                             if is_chunk_cap(c) =>
                         {
+                            reduced_rem = true;
                             effects.reduced_steps.insert((end, ChunkStep::Fixed(c)));
                             WrapVal::RemEndMinusStart {
                                 start,
@@ -1127,6 +1529,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                             WrapVal::Const(c),
                         ) if is_chunk_cap(c) => {
                             if let Some(merged) = merge_optional_cap(cap, Some(c)) {
+                                reduced_rem = true;
                                 effects.reduced_steps.insert((end, ChunkStep::Fixed(c)));
                                 WrapVal::RemEndMinusStart {
                                     start,
@@ -1140,6 +1543,9 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                         }
                         _ => WrapVal::Unknown,
                     };
+                    if reduced_rem {
+                        state.rem_guard = None;
+                    }
                     state.set_reg(rd, value);
                 }
                 // Non-GPR-writing SPECIAL instructions (jr/sync/mult*/div*/mtlo/mthi/traps)
@@ -1151,96 +1557,128 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
         }
         0x08 | 0x09 => {
             // addi / addiu
-            let value = match state.regs[rs] {
-                WrapVal::Stack(sp) => sp
-                    .checked_add(imm)
-                    .map_or(WrapVal::Unknown, WrapVal::Stack),
-                WrapVal::Const(c) => WrapVal::Const(c.wrapping_add(imm as u32)),
-                val @ (WrapVal::Arg(_)
-                | WrapVal::Cursor { .. }
-                | WrapVal::Chunk { .. }
-                | WrapVal::Rem { .. }
-                | WrapVal::EndMinusStart { .. }
-                | WrapVal::ChunkEndMinusStart { .. }
-                | WrapVal::RemEndMinusStart { .. })
-                    if imm == 0 =>
-                {
-                    val
-                }
-                base @ (WrapVal::Arg(_) | WrapVal::Cursor { .. })
-                    if imm > 0 && is_chunk_cap(imm as u32) =>
-                {
-                    advance_cursor(base, ChunkStep::Fixed(imm as u32))
-                }
-                WrapVal::Arg(l) if imm < 0 && is_chunk_cap(imm.unsigned_abs()) => {
-                    let step = imm.unsigned_abs();
-                    effects.reduced_steps.insert((l, ChunkStep::Fixed(step)));
-                    WrapVal::Rem {
-                        reg: l,
-                        cap: Some(step),
-                        reduced: true,
+            if imm == 0 {
+                state.move_reg(rt, rs);
+            } else {
+                let mut reduced_rem = false;
+                let value = match state.regs[rs] {
+                    WrapVal::Stack(sp) => sp
+                        .checked_add(imm)
+                        .map_or(WrapVal::Unknown, WrapVal::Stack),
+                    WrapVal::Const(c) => WrapVal::Const(c.wrapping_add(imm as u32)),
+                    base @ (WrapVal::Arg(_) | WrapVal::Cursor { .. })
+                        if imm > 0 && is_chunk_cap(imm as u32) =>
+                    {
+                        advance_cursor(base, ChunkStep::Fixed(imm as u32))
                     }
-                }
-                WrapVal::Rem {
-                    reg: l,
-                    cap,
-                    reduced: false,
-                } if imm < 0 && is_chunk_cap(imm.unsigned_abs()) => {
-                    let step = imm.unsigned_abs();
-                    if let Some(merged) = merge_optional_cap(cap, Some(step)) {
+                    WrapVal::Arg(l) if imm < 0 && is_chunk_cap(imm.unsigned_abs()) => {
+                        let step = imm.unsigned_abs();
+                        reduced_rem = true;
                         effects.reduced_steps.insert((l, ChunkStep::Fixed(step)));
                         WrapVal::Rem {
                             reg: l,
-                            cap: merged,
+                            cap: Some(step),
                             reduced: true,
                         }
-                    } else {
-                        WrapVal::Unknown
                     }
-                }
-                WrapVal::EndMinusStart { start, end }
-                    if imm < 0 && is_chunk_cap(imm.unsigned_abs()) =>
-                {
-                    let step = imm.unsigned_abs();
-                    effects.reduced_steps.insert((end, ChunkStep::Fixed(step)));
-                    WrapVal::RemEndMinusStart {
-                        start,
-                        end,
-                        cap: Some(step),
-                        reduced: true,
+                    WrapVal::Rem {
+                        reg: l,
+                        cap,
+                        reduced: false,
+                    } if imm < 0 && is_chunk_cap(imm.unsigned_abs()) => {
+                        let step = imm.unsigned_abs();
+                        if let Some(merged) = merge_optional_cap(cap, Some(step)) {
+                            reduced_rem = true;
+                            effects.reduced_steps.insert((l, ChunkStep::Fixed(step)));
+                            WrapVal::Rem {
+                                reg: l,
+                                cap: merged,
+                                reduced: true,
+                            }
+                        } else {
+                            WrapVal::Unknown
+                        }
                     }
-                }
-                WrapVal::RemEndMinusStart {
-                    start,
-                    end,
-                    cap,
-                    reduced: false,
-                } if imm < 0 && is_chunk_cap(imm.unsigned_abs()) => {
-                    let step = imm.unsigned_abs();
-                    if let Some(merged) = merge_optional_cap(cap, Some(step)) {
+                    WrapVal::EndMinusStart { start, end }
+                        if imm < 0 && is_chunk_cap(imm.unsigned_abs()) =>
+                    {
+                        let step = imm.unsigned_abs();
+                        reduced_rem = true;
                         effects.reduced_steps.insert((end, ChunkStep::Fixed(step)));
                         WrapVal::RemEndMinusStart {
                             start,
                             end,
-                            cap: merged,
+                            cap: Some(step),
                             reduced: true,
+                        }
+                    }
+                    WrapVal::RemEndMinusStart {
+                        start,
+                        end,
+                        cap,
+                        reduced: false,
+                    } if imm < 0 && is_chunk_cap(imm.unsigned_abs()) => {
+                        let step = imm.unsigned_abs();
+                        if let Some(merged) = merge_optional_cap(cap, Some(step)) {
+                            reduced_rem = true;
+                            effects.reduced_steps.insert((end, ChunkStep::Fixed(step)));
+                            WrapVal::RemEndMinusStart {
+                                start,
+                                end,
+                                cap: merged,
+                                reduced: true,
+                            }
+                        } else {
+                            WrapVal::Unknown
+                        }
+                    }
+                    _ => WrapVal::Unknown,
+                };
+                if reduced_rem {
+                    state.rem_guard = None;
+                }
+                state.set_reg(rt, value);
+            }
+        }
+        0x0a | 0x0b => {
+            // slti / sltiu
+            let value = if imm > 0 {
+                let bound = imm as u32;
+                if let Some(subject) = rem_subject_of(state.regs[rs]) {
+                    if is_valid_lt_bound(bound) {
+                        let tested_regs = state.copy_of[rs] & !(1u32 << rt);
+                        if tested_regs != 0 {
+                            WrapVal::Cmp {
+                                subject,
+                                bound,
+                                kind: CmpKind::LtConst,
+                                tested_regs,
+                            }
+                        } else {
+                            WrapVal::Unknown
                         }
                     } else {
                         WrapVal::Unknown
                     }
+                } else {
+                    WrapVal::Unknown
                 }
-                _ => WrapVal::Unknown,
+            } else {
+                WrapVal::Unknown
             };
             state.set_reg(rt, value);
         }
         0x0d => {
             // ori
-            let value = match state.regs[rs] {
-                WrapVal::Const(c) => WrapVal::Const(c | uimm),
-                val if uimm == 0 => val,
-                _ => WrapVal::Unknown,
-            };
-            state.set_reg(rt, value);
+            if uimm == 0 {
+                state.move_reg(rt, rs);
+            } else {
+                let value = match state.regs[rs] {
+                    WrapVal::Const(c) => WrapVal::Const(c | uimm),
+                    _ => WrapVal::Unknown,
+                };
+                state.set_reg(rt, value);
+            }
         }
         0x0f => {
             // lui
@@ -1248,21 +1686,36 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
         }
         0x23 => {
             // lw
+            let mut from_le_slot = false;
             let value = match state.regs[rs] {
                 WrapVal::Stack(sp) => sp
                     .checked_add(imm)
                     .filter(|slot| slot.rem_euclid(4) == 0)
-                    .and_then(|slot| state.stack.get(&slot).copied())
+                    .map(|slot| {
+                        if let Some(RemGuard::Le { stack_slots, .. }) = &state.rem_guard {
+                            from_le_slot = stack_slots.contains(&slot);
+                        }
+                        state.stack.get(&slot).copied().unwrap_or(WrapVal::Unknown)
+                    })
                     .unwrap_or(WrapVal::Unknown),
                 _ => WrapVal::Unknown,
             };
             state.set_reg(rt, value);
+            if from_le_slot && rt != 0 {
+                if let Some(RemGuard::Le { regs, .. }) = &mut state.rem_guard {
+                    *regs |= 1u32 << rt;
+                }
+            }
         }
         0x2b => {
             // sw
             if matches!(state.regs[rt], WrapVal::Stack(_)) {
                 state.stack_addr_escaped = true;
             }
+            let rt_is_le = matches!(
+                &state.rem_guard,
+                Some(RemGuard::Le { regs, .. }) if (*regs & (1u32 << rt)) != 0
+            );
             match state.regs[rs] {
                 WrapVal::Stack(sp) => {
                     if let Some(slot) = sp.checked_add(imm) {
@@ -1273,18 +1726,25 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
                             } else {
                                 state.stack.insert(slot, val);
                             }
+                            if let Some(RemGuard::Le { stack_slots, .. }) = &mut state.rem_guard {
+                                if rt_is_le {
+                                    stack_slots.insert(slot);
+                                } else {
+                                    stack_slots.remove(&slot);
+                                }
+                            }
                         } else {
                             state.invalidate_stack_range(slot, 4);
                         }
                     } else {
-                        state.stack.clear();
+                        state.clear_stack();
                     }
                 }
                 WrapVal::Const(_) => {
                     // Static global store (e.g. global OSIoMesg); disjoint from stack.
                 }
                 _ => {
-                    state.stack.clear();
+                    state.clear_stack();
                 }
             }
         }
@@ -1319,7 +1779,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
         0x39 | 0x3a => state.apply_store_invalidation(state.regs[rs], imm, !0, 4),
         0x3d | 0x3e => state.apply_store_invalidation(state.regs[rs], imm, !0, 8),
         // Other GPR-writing I-type / load / ll / lld / ld instructions.
-        0x0a | 0x0b | 0x0c | 0x0e | 0x18..=0x27 | 0x30 | 0x34 | 0x37 => {
+        0x0c | 0x0e | 0x18..=0x27 | 0x30 | 0x34 | 0x37 => {
             state.set_reg(rt, WrapVal::Unknown);
         }
         0x10 | 0x11 | 0x12 => {
@@ -1329,6 +1789,180 @@ fn exec_wrap_word(state: &mut WrapState, word: u32, effects: &mut StepEffects) {
             }
         }
         _ => {}
+    }
+}
+
+fn extract_branch_rem_guards(
+    branch_word: u32,
+    branch_block: usize,
+    state: &WrapState,
+) -> Option<(RemGuard, RemGuard)> {
+    let op = branch_word >> 26;
+    let rs = ((branch_word >> 21) & 0x1f) as usize;
+    let rt = ((branch_word >> 16) & 0x1f) as usize;
+
+    let (cmp_val, taken_when_true) = match op {
+        // beq / beql against $zero: taken when cmp == 0 (false)
+        0x04 | 0x14 if rt == 0 => (state.regs[rs], false),
+        0x04 | 0x14 if rs == 0 => (state.regs[rt], false),
+        // bne / bnel against $zero: taken when cmp != 0 (true)
+        0x05 | 0x15 if rt == 0 => (state.regs[rs], true),
+        0x05 | 0x15 if rs == 0 => (state.regs[rt], true),
+        // blez / blezl on 0/1 slt* result: <= 0 <=> == 0 (false)
+        0x06 | 0x16 if rt == 0 => (state.regs[rs], false),
+        // bgtz / bgtzl on 0/1 slt* result: > 0 <=> == 1 (true)
+        0x07 | 0x17 if rt == 0 => (state.regs[rs], true),
+        _ => return None,
+    };
+
+    let WrapVal::Cmp {
+        subject,
+        bound,
+        kind,
+        tested_regs,
+    } = cmp_val
+    else {
+        return None;
+    };
+    if tested_regs == 0 {
+        return None;
+    }
+
+    let (true_guard, false_guard) = match kind {
+        CmpKind::LtConst => {
+            let cap = cap_from_lt_bound(bound)?;
+            (
+                RemGuard::Le {
+                    branch_block,
+                    subject,
+                    cap,
+                    regs: tested_regs,
+                    stack_slots: BTreeSet::new(),
+                },
+                RemGuard::Ge {
+                    branch_block,
+                    subject,
+                    cap,
+                },
+            )
+        }
+        CmpKind::GtConst => {
+            let cap = cap_from_gt_bound(bound)?;
+            (
+                RemGuard::Ge {
+                    branch_block,
+                    subject,
+                    cap,
+                },
+                RemGuard::Le {
+                    branch_block,
+                    subject,
+                    cap,
+                    regs: tested_regs,
+                    stack_slots: BTreeSet::new(),
+                },
+            )
+        }
+    };
+
+    if taken_when_true {
+        Some((true_guard, false_guard))
+    } else {
+        Some((false_guard, true_guard))
+    }
+}
+
+fn synthesize_min_clamp_chunks(
+    merge_block: usize,
+    edges: &BTreeMap<(usize, u8), WrapState>,
+    joined: &mut WrapState,
+) {
+    if edges.len() < 2 {
+        return;
+    }
+    let mut common_key: Option<(usize, RemSubject, u32)> = None;
+    let mut saw_le = false;
+    let mut saw_ge = false;
+    for state in edges.values() {
+        let Some(guard) = &state.rem_guard else {
+            return;
+        };
+        let key = guard.key();
+        match common_key {
+            None => common_key = Some(key),
+            Some(existing) if existing == key => {}
+            Some(_) => return,
+        }
+        match guard {
+            RemGuard::Le { .. } => saw_le = true,
+            RemGuard::Ge { .. } => saw_ge = true,
+        }
+    }
+    if !saw_le || !saw_ge {
+        return;
+    }
+    let Some((_, subject, cap)) = common_key else {
+        return;
+    };
+
+    let make_chunk = |slot: ClampSlot| -> WrapVal {
+        let origin = ClampOrigin { merge_block, slot };
+        match subject {
+            RemSubject::Arg { reg, from_rem } => WrapVal::Chunk {
+                reg,
+                cap,
+                origin,
+                from_rem,
+            },
+            RemSubject::EndMinusStart {
+                start,
+                end,
+                from_rem,
+            } => WrapVal::ChunkEndMinusStart {
+                start,
+                end,
+                cap,
+                origin,
+                from_rem,
+            },
+        }
+    };
+
+    // GPR min-clamp synthesis: every `Le` edge must supply a verified copy of
+    // the tested remainder and every `Ge` edge must supply `Const(cap)`.
+    for reg in 1usize..32 {
+        let bit = 1u32 << reg;
+        let all_match = edges.values().all(|state| match &state.rem_guard {
+            Some(RemGuard::Le { regs, .. }) => {
+                (*regs & bit) != 0 && rem_subject_of(state.regs[reg]) == Some(subject)
+            }
+            Some(RemGuard::Ge { .. }) => state.regs[reg] == WrapVal::Const(cap),
+            None => false,
+        });
+        if all_match {
+            joined.regs[reg] = make_chunk(ClampSlot::Reg(reg as u8));
+        }
+    }
+
+    // Stack-slot min-clamp synthesis (for spilled `chunk = min(rem, cap)`).
+    if let Some(first) = edges.values().next() {
+        let candidate_slots: Vec<i32> = first.stack.keys().copied().collect();
+        for off in candidate_slots {
+            let all_match = edges.values().all(|state| match &state.rem_guard {
+                Some(RemGuard::Le { stack_slots, .. }) => {
+                    stack_slots.contains(&off)
+                        && state
+                            .stack
+                            .get(&off)
+                            .is_some_and(|&v| rem_subject_of(v) == Some(subject))
+                }
+                Some(RemGuard::Ge { .. }) => state.stack.get(&off) == Some(&WrapVal::Const(cap)),
+                None => false,
+            });
+            if all_match {
+                joined.stack.insert(off, make_chunk(ClampSlot::Stack(off)));
+            }
+        }
     }
 }
 
@@ -1409,8 +2043,19 @@ fn run_wrapper_pass(
                 for &word in &window[block.start..block.end - 2] {
                     exec_wrap_word(&mut state, word, &mut effects);
                 }
+                let branch_word = window[block.end - 2];
+                let delay_word = window[block.end - 1];
+                let guards = extract_branch_rem_guards(branch_word, block_idx, &state);
                 let mut taken_state = state.clone();
-                exec_wrap_word(&mut taken_state, window[block.end - 1], &mut effects);
+                let mut fall_state = state;
+                if let Some((taken_guard, fall_guard)) = guards {
+                    taken_state.rem_guard = Some(taken_guard);
+                    fall_state.rem_guard = Some(fall_guard);
+                }
+                exec_wrap_word(&mut taken_state, delay_word, &mut effects);
+                if !*likely {
+                    exec_wrap_word(&mut fall_state, delay_word, &mut effects);
+                }
                 propagate_edge(
                     cfg,
                     block_idx,
@@ -1423,14 +2068,13 @@ fn run_wrapper_pass(
                     &mut incoming,
                     &mut worklist,
                 );
-                let fall_state = if *likely { &state } else { &taken_state };
                 propagate_edge(
                     cfg,
                     block_idx,
                     0,
                     block.start,
                     *fallthrough,
-                    fall_state,
+                    &fall_state,
                     allow_backedges,
                     &mut edge_in,
                     &mut incoming,
@@ -1470,11 +2114,10 @@ fn run_wrapper_pass(
             }
         }
 
-        if !effects.reduced_steps.is_empty() {
-            reduced_in_blocks
-                .entry(block_idx)
-                .or_default()
-                .extend(effects.reduced_steps);
+        if effects.reduced_steps.is_empty() {
+            reduced_in_blocks.remove(&block_idx);
+        } else {
+            reduced_in_blocks.insert(block_idx, effects.reduced_steps);
         }
     }
 
@@ -1527,6 +2170,9 @@ fn propagate_edge(
             Some(prev) => prev.join(state),
             None => state.clone(),
         });
+    }
+    if let Some(joined_state) = joined.as_mut() {
+        synthesize_min_clamp_chunks(succ_idx, &edge_in[succ_idx], joined_state);
     }
     if incoming[succ_idx] != joined {
         incoming[succ_idx] = joined;
@@ -1678,31 +2324,47 @@ fn verify_wrapper_candidate(
         if d_base != dev_reg || m_base != dram_reg || dev_step != dram_step {
             return None;
         }
-        let dma_chunk_cap = if size_is_end {
+        // In a chunked loop, `f_len` MUST be a verified min-clamp `Chunk`
+        // derived from the loop's reduced remaining length (`from_rem == true`),
+        // never an unclamped `Rem` or unreduced entry `Arg`.
+        let (dma_chunk_cap, dma_chunk_origin) = if size_is_end {
             match f_len {
-                WrapVal::ChunkEndMinusStart { start, end, cap }
-                | WrapVal::RemEndMinusStart {
-                    start, end, cap, ..
-                } if start == dev_reg && end == size_reg => cap,
+                WrapVal::ChunkEndMinusStart {
+                    start,
+                    end,
+                    cap,
+                    origin,
+                    from_rem: true,
+                } if start == dev_reg && end == size_reg => (cap, origin),
                 _ => return None,
             }
         } else {
             match f_len {
-                WrapVal::Chunk { reg, cap } | WrapVal::Rem { reg, cap, .. } if reg == size_reg => {
-                    cap
-                }
+                WrapVal::Chunk {
+                    reg,
+                    cap,
+                    origin,
+                    from_rem: true,
+                } if reg == size_reg => (cap, origin),
                 _ => return None,
             }
         };
+        let expected_chunk_step = ChunkStep::Chunk {
+            reg: size_reg,
+            is_end: size_is_end,
+            cap: dma_chunk_cap,
+            origin: dma_chunk_origin,
+        };
         let step_matches_dma = match dev_step {
-            ChunkStep::Reg { reg, is_end } => reg == size_reg && is_end == size_is_end,
-            ChunkStep::Fixed(c) => dma_chunk_cap == Some(c),
+            ChunkStep::Chunk { .. } => dev_step == expected_chunk_step,
+            ChunkStep::Fixed(c) => c == dma_chunk_cap,
         };
         let reduces_by_same_step = loop_blocks.iter().any(|b| {
-            full_pass
-                .reduced_in_blocks
-                .get(b)
-                .is_some_and(|steps| steps.contains(&(size_reg, dev_step)))
+            full_pass.reduced_in_blocks.get(b).is_some_and(|steps| {
+                steps.contains(&(size_reg, dev_step))
+                    || (matches!(dev_step, ChunkStep::Fixed(_))
+                        && steps.contains(&(size_reg, expected_chunk_step)))
+            })
         });
         if !step_matches_dma || !reduces_by_same_step {
             return None;
@@ -1891,6 +2553,8 @@ mod tests {
 
         enum Variant {
             Valid,
+            ValidPreBranchCopy,
+            ValidReversedSltu,
             BranchToWrite,
             DevStepsByFour,
             BothStepByFour,
@@ -1898,6 +2562,10 @@ mod tests {
             DevStepsByRemainder,
             DevStepsByOriginalArg,
             DevStepsByConditionallyClampedArg,
+            DevStepsByInverseClampMax,
+            AllUseInverseClampMax,
+            ClampOnUnrelatedCondition,
+            ClampsOriginalArgInsteadOfRem,
         }
 
         let make_image = |variant: Variant| {
@@ -1913,22 +2581,46 @@ mod tests {
             words[w + 2] = r_type(4, 0, 16, 0x21); // $s0 = dev
             words[w + 3] = r_type(5, 0, 17, 0x21); // $s1 = dram
             words[w + 4] = r_type(6, 0, 18, 0x21); // $s2 = rem
-            // Save original unclamped `$a2` in `$s4` (reg 20) for the negative test
-            words[w + 5] = r_type(6, 0, 20, 0x21); // $s4 = original unclamped len
-            // Loop header at w + 6:
-            words[w + 6] = i_type(0x0b, 18, 2, 0x4001); // sltiu $v0, $s2, 0x4001
-            words[w + 7] = i_type(0x05, 2, 0, 2); // bne $v0, $zero, w+10
-            words[w + 8] = r_type(18, 0, 19, 0x21); // (delay) $s3 = rem
+            // Save original unclamped `$a2` (or loop `rem` for InverseClampMax) in `$s4` (reg 20)
+            words[w + 5] = match variant {
+                Variant::DevStepsByInverseClampMax => r_type(18, 0, 20, 0x21), // $s4 = $s2
+                Variant::ValidPreBranchCopy => r_type(18, 0, 19, 0x21),        // $s3 = $s2
+                Variant::ValidReversedSltu => i_type(0x09, 0, 8, 0x4000),      // $t0 = 0x4000
+                _ => r_type(6, 0, 20, 0x21), // $s4 = original unclamped len
+            };
+            // Loop header at w + 6 (or w + 5 for InverseClampMax/ValidPreBranchCopy):
+            words[w + 6] = match variant {
+                Variant::ValidReversedSltu => r_type(8, 18, 2, 0x2b), // sltu $v0, $t0, $s2 (0x4000 < rem)
+                Variant::ClampsOriginalArgInsteadOfRem => i_type(0x0b, 20, 2, 0x4001), // sltiu $v0, $s4, 0x4001
+                _ => i_type(0x0b, 18, 2, 0x4001), // sltiu $v0, $s2, 0x4001
+            };
+            words[w + 7] = match variant {
+                // Inverted polarity: takes w+10 when rem > 0x4000 -> $s3 = max(rem, 0x4000)!
+                Variant::AllUseInverseClampMax => i_type(0x04, 2, 0, 2), // beq $v0, $zero, w+10
+                // Valid reversed sltu: beq when !(0x4000 < rem), i.e. rem <= 0x4000
+                Variant::ValidReversedSltu => i_type(0x04, 2, 0, 2), // beq $v0, $zero, w+10
+                // Unrelated branch condition ($a3 != 0)
+                Variant::ClampOnUnrelatedCondition => i_type(0x05, 7, 0, 2), // bne $a3, $zero, w+10
+                _ => i_type(0x05, 2, 0, 2), // bne $v0, $zero, w+10
+            };
+            words[w + 8] = match variant {
+                Variant::ValidPreBranchCopy => NOP, // $s3 already copied at w+5
+                Variant::ClampsOriginalArgInsteadOfRem => r_type(20, 0, 19, 0x21), // $s3 = $s4 (unreduced arg!)
+                _ => r_type(18, 0, 19, 0x21), // (delay) $s3 = rem
+            };
             words[w + 9] = i_type(0x09, 0, 19, 0x4000); // $s3 = 0x4000
             words[w + 10] = match variant {
                 Variant::BranchToWrite => i_type(0x05, 7, 0, 2),
-                Variant::DevStepsByConditionallyClampedArg => i_type(0x05, 18, 19, 2), // bne $s2, $s3, w+13
+                Variant::DevStepsByConditionallyClampedArg | Variant::DevStepsByInverseClampMax => {
+                    i_type(0x05, 18, 19, 2) // bne $s2, $s3, w+13
+                }
                 _ => NOP,
             };
             words[w + 11] = i_type(0x09, 0, 6, 0);
             words[w + 12] = match variant {
                 Variant::BranchToWrite => i_type(0x09, 0, 6, 1),
                 Variant::DevStepsByConditionallyClampedArg => r_type(19, 0, 20, 0x21), // $s4 = $s3 only on fallthrough
+                Variant::DevStepsByInverseClampMax => i_type(0x09, 0, 20, 0x4000), // $s4 = 0x4000 when rem <= 0x4000 -> max(rem, 0x4000)!
                 _ => NOP,
             };
             words[w + 13] = r_type(16, 0, 7, 0x21);
@@ -1940,9 +2632,9 @@ mod tests {
             words[w + 19] = match variant {
                 Variant::DevStepsByFour | Variant::BothStepByFour => i_type(0x09, 16, 16, 4),
                 Variant::DevStepsByRemainder => r_type(16, 18, 16, 0x21),
-                Variant::DevStepsByOriginalArg | Variant::DevStepsByConditionallyClampedArg => {
-                    r_type(16, 20, 16, 0x21)
-                }
+                Variant::DevStepsByOriginalArg
+                | Variant::DevStepsByConditionallyClampedArg
+                | Variant::DevStepsByInverseClampMax => r_type(16, 20, 16, 0x21),
                 _ => r_type(16, 19, 16, 0x21),
             };
             words[w + 20] = match variant {
@@ -1950,7 +2642,14 @@ mod tests {
                 _ => r_type(17, 19, 17, 0x21),
             };
             words[w + 21] = r_type(18, 19, 18, 0x23);
-            words[w + 22] = i_type(0x05, 18, 0, -17);
+            words[w + 22] = match variant {
+                Variant::DevStepsByInverseClampMax
+                | Variant::ValidPreBranchCopy
+                | Variant::ValidReversedSltu => {
+                    i_type(0x05, 18, 0, -18) // back to w+5
+                }
+                _ => i_type(0x05, 18, 0, -17), // back to w+6
+            };
             words[w + 23] = match variant {
                 Variant::DevStepsTwicePerIteration => r_type(16, 19, 16, 0x21),
                 _ => NOP,
@@ -1961,17 +2660,23 @@ mod tests {
             words
         };
 
-        let ok = infer_pi_start_dma_wrappers(
-            &make_image(Variant::Valid),
-            base,
-            VirtualAddress::new(pi_va),
-        );
-        assert_eq!(ok.len(), 1);
-        assert!(ok[0].chunked);
-        assert!(!ok[0].size_is_end);
-        assert_eq!(ok[0].device_register, 4);
-        assert_eq!(ok[0].dram_register, 5);
-        assert_eq!(ok[0].size_register, 6);
+        for valid_variant in [
+            Variant::Valid,
+            Variant::ValidPreBranchCopy,
+            Variant::ValidReversedSltu,
+        ] {
+            let ok = infer_pi_start_dma_wrappers(
+                &make_image(valid_variant),
+                base,
+                VirtualAddress::new(pi_va),
+            );
+            assert_eq!(ok.len(), 1);
+            assert!(ok[0].chunked);
+            assert!(!ok[0].size_is_end);
+            assert_eq!(ok[0].device_register, 4);
+            assert_eq!(ok[0].dram_register, 5);
+            assert_eq!(ok[0].size_register, 6);
+        }
 
         assert!(
             infer_pi_start_dma_wrappers(
@@ -2035,6 +2740,42 @@ mod tests {
             )
             .is_empty(),
             "chunked wrapper advancing dev by conditionally-clamped arg must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::DevStepsByInverseClampMax),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "chunked wrapper advancing dev by inverse clamp max(rem, cap) must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::AllUseInverseClampMax),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "chunked wrapper using inverse clamp max(rem, cap) for DMA and steps must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::ClampOnUnrelatedCondition),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "chunked wrapper clamping on an unrelated branch condition must be rejected"
+        );
+        assert!(
+            infer_pi_start_dma_wrappers(
+                &make_image(Variant::ClampsOriginalArgInsteadOfRem),
+                base,
+                VirtualAddress::new(pi_va),
+            )
+            .is_empty(),
+            "chunked wrapper clamping unreduced original arg instead of loop remainder must be rejected"
         );
     }
 
