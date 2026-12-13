@@ -3,12 +3,18 @@
 
 from __future__ import annotations
 
-import importlib.util
 import contextlib
+import hashlib
+import importlib.util
 import io
 import json
+import os
+import signal
+import struct
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -361,6 +367,275 @@ class DiscoveryRunTests(unittest.TestCase):
             with self.assertRaisesRegex(FRONTIER.FrontierError, "hash does not match"):
                 FRONTIER.run_discovery(executable, root / "sample.z64", 5)
 
+    def assert_process_gone(self, pid: int) -> None:
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.02)
+        self.fail(f"process {pid} survived teardown")
+
+    def test_timeout_tears_down_grandchild_holding_stdout_open(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            pid_file = root / "pids.json"
+            ready_file = root / "grandchild.ready"
+            executable = root / "discover"
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, subprocess, sys, time\n"
+                f"ready = pathlib.Path({str(ready_file)!r})\n"
+                f"pid_file = pathlib.Path({str(pid_file)!r})\n"
+                "child = subprocess.Popen(\n"
+                "    [\n"
+                "        sys.executable,\n"
+                "        '-c',\n"
+                "        'import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(\"1\"); time.sleep(60)',\n"
+                "        str(ready),\n"
+                "    ],\n"
+                "    stdout=None,\n"
+                "    stderr=None,\n"
+                ")\n"
+                "while not ready.exists():\n"
+                "    time.sleep(0.005)\n"
+                "tmp = pid_file.with_name('pids.json.tmp')\n"
+                "tmp.write_text(json.dumps({'leader': os.getpid(), 'grandchild': child.pid}))\n"
+                "tmp.replace(pid_file)\n"
+                "sys.stdout.write('partial output holding pipe open\\n')\n"
+                "sys.stdout.flush()\n"
+                "time.sleep(60)\n"
+            )
+            executable.chmod(0o755)
+            started = time.monotonic()
+            with self.assertRaisesRegex(FRONTIER.FrontierError, "exceeded"):
+                FRONTIER.run_discovery(executable, root / "sample.z64", 0.35)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 4.0)
+            pids = json.loads(pid_file.read_text())
+            self.assert_process_gone(pids["leader"])
+            self.assert_process_gone(pids["grandchild"])
+            self.assertFalse(FRONTIER.group_has_members(pids["leader"]))
+            self.assertEqual(FRONTIER._ACTIVE_PROCESSES, {})
+
+    def test_uncooperative_sigterm_ignoring_child_timeout_escalates_to_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            pid_file = root / "pids.json"
+            ready_file = root / "grandchild.ready"
+            executable = root / "discover"
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"ready = pathlib.Path({str(ready_file)!r})\n"
+                f"pid_file = pathlib.Path({str(pid_file)!r})\n"
+                "child = subprocess.Popen(\n"
+                "    [\n"
+                "        sys.executable,\n"
+                "        '-c',\n"
+                "        'import pathlib, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path(sys.argv[1]).write_text(\"1\"); time.sleep(60)',\n"
+                "        str(ready),\n"
+                "    ],\n"
+                "    stdout=None,\n"
+                "    stderr=None,\n"
+                ")\n"
+                "while not ready.exists():\n"
+                "    time.sleep(0.005)\n"
+                "tmp = pid_file.with_name('pids.json.tmp')\n"
+                "tmp.write_text(json.dumps({'leader': os.getpid(), 'grandchild': child.pid}))\n"
+                "tmp.replace(pid_file)\n"
+                "time.sleep(60)\n"
+            )
+            executable.chmod(0o755)
+            started = time.monotonic()
+            with self.assertRaisesRegex(FRONTIER.FrontierError, "exceeded"):
+                FRONTIER.run_discovery(executable, root / "sample.z64", 0.35)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 4.0)
+            pids = json.loads(pid_file.read_text())
+            self.assert_process_gone(pids["leader"])
+            self.assert_process_gone(pids["grandchild"])
+            self.assertFalse(FRONTIER.group_has_members(pids["leader"]))
+            self.assertEqual(FRONTIER._ACTIVE_PROCESSES, {})
+
+    def test_leader_exit_with_grandchild_holding_stdout_does_not_hang_or_poll_dead_pid(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            pid_file = root / "pids.json"
+            ready_file = root / "grandchild.ready"
+            executable = root / "discover"
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, subprocess, sys, time\n"
+                f"ready = pathlib.Path({str(ready_file)!r})\n"
+                f"pid_file = pathlib.Path({str(pid_file)!r})\n"
+                "child = subprocess.Popen(\n"
+                "    [\n"
+                "        sys.executable,\n"
+                "        '-c',\n"
+                "        'import pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(\"1\"); time.sleep(60)',\n"
+                "        str(ready),\n"
+                "    ],\n"
+                "    stdout=None,\n"
+                "    stderr=None,\n"
+                ")\n"
+                "while not ready.exists():\n"
+                "    time.sleep(0.005)\n"
+                "tmp = pid_file.with_name('pids.json.tmp')\n"
+                "tmp.write_text(json.dumps({'leader': os.getpid(), 'grandchild': child.pid}))\n"
+                "tmp.replace(pid_file)\n"
+                "sys.exit(0)\n"
+            )
+            executable.chmod(0o755)
+            observed_polls: list[int | None] = []
+            original_sample = FRONTIER.sample_rss_bytes
+
+            def recording_sample(pid: int) -> int | None:
+                active = FRONTIER._ACTIVE_PROCESSES.get(pid)
+                observed_polls.append(None if active is None else active.poll())
+                return original_sample(pid)
+
+            with mock.patch.object(
+                FRONTIER, "sample_rss_bytes", side_effect=recording_sample
+            ):
+                started = time.monotonic()
+                with self.assertRaisesRegex(FRONTIER.FrontierError, "surviving child"):
+                    FRONTIER.run_discovery(executable, root / "sample.z64", 10)
+                elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 3.0)
+            self.assertTrue(all(status is None for status in observed_polls))
+            pids = json.loads(pid_file.read_text())
+            self.assert_process_gone(pids["leader"])
+            self.assert_process_gone(pids["grandchild"])
+            self.assertFalse(FRONTIER.group_has_members(pids["leader"]))
+
+    def test_sigterm_abort_tears_down_active_worker_process_groups(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            catalog = root / "catalog.jsonl"
+            catalog.write_text(
+                json.dumps(catalog_record(normalized_rom_sha256="a" * 64, stable_id="a")) + "\n"
+                + json.dumps(catalog_record(normalized_rom_sha256="b" * 64, stable_id="b")) + "\n"
+            )
+            rom_dir = root / "roms"
+            rom_dir.mkdir()
+            (rom_dir / "alpha.z64").write_bytes(b"a")
+            (rom_dir / "beta.z64").write_bytes(b"b")
+            pid_dir = root / "pids"
+            pid_dir.mkdir()
+            executable = root / "discover"
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "rom_name = pathlib.Path(sys.argv[1]).stem\n"
+                f"pid_dir = pathlib.Path({str(pid_dir)!r})\n"
+                "ready = pid_dir / f'{rom_name}.ready'\n"
+                "child = subprocess.Popen(\n"
+                "    [sys.executable, '-c', "
+                "f'import pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path({str(ready)!r}).write_text(\"1\"); time.sleep(60)']\n"
+                ")\n"
+                "while not ready.exists():\n"
+                "    time.sleep(0.005)\n"
+                "record = pid_dir / f'{rom_name}.json'\n"
+                "tmp = pid_dir / f'{rom_name}.tmp'\n"
+                "tmp.write_text(json.dumps({'leader': os.getpid(), 'grandchild': child.pid}))\n"
+                "tmp.replace(record)\n"
+                "time.sleep(60)\n"
+            )
+            executable.chmod(0o755)
+            output = root / "frontier.jsonl"
+            sweep = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--catalog",
+                    str(catalog),
+                    "--binary",
+                    str(executable),
+                    "--rom-dir",
+                    str(rom_dir),
+                    "--output",
+                    str(output),
+                    "--jobs",
+                    "2",
+                    "--timeout-seconds",
+                    "30",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            recorded: list[dict[str, int]] = []
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    files = sorted(pid_dir.glob("*.json"))
+                    if len(files) == 2:
+                        recorded = [json.loads(item.read_text()) for item in files]
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(len(recorded), 2, "workers did not start both children")
+                sweep.send_signal(signal.SIGTERM)
+                stdout, stderr = sweep.communicate(timeout=10)
+            finally:
+                if sweep.poll() is None:
+                    sweep.kill()
+                    sweep.communicate()
+            self.assertEqual(sweep.returncode, 128 + int(signal.SIGTERM), stderr)
+            self.assertEqual(stdout, "")
+            self.assertIn("aborted by SIGTERM", stderr)
+            self.assertNotIn("Traceback", stderr)
+            self.assertFalse(output.exists())
+            for entry in recorded:
+                self.assert_process_gone(entry["leader"])
+                self.assert_process_gone(entry["grandchild"])
+                self.assertFalse(FRONTIER.group_has_members(entry["leader"]))
+
+    def test_fast_child_avoids_one_second_sleep_and_post_exit_ps(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            executable = root / "discover"
+            emitted_summary = {
+                "schema_version": 2,
+                "normalized_rom_sha256": "a" * 64,
+                "owner_proof": owner_proof(),
+            }
+            encoded_summary = json.dumps(
+                emitted_summary, separators=(",", ":"), ensure_ascii=False
+            )
+            receipt = json.dumps(
+                {
+                    "summary": emitted_summary,
+                    "receipt_sha256": hashlib.sha256(encoded_summary.encode()).hexdigest(),
+                },
+                separators=(",", ":"),
+            )
+            executable.write_text(f"#!/bin/sh\nprintf '%s\\n' '{receipt}'\n")
+            executable.chmod(0o755)
+            observed_polls: list[int | None] = []
+            original_sample = FRONTIER.sample_rss_bytes
+
+            def recording_sample(pid: int) -> int | None:
+                active = FRONTIER._ACTIVE_PROCESSES.get(pid)
+                observed_polls.append(None if active is None else active.poll())
+                return original_sample(pid)
+
+            with mock.patch.object(
+                FRONTIER, "sample_rss_bytes", side_effect=recording_sample
+            ) as mocked_rss:
+                started = time.monotonic()
+                result = FRONTIER.run_discovery(executable, root / "sample.z64", 5)
+                elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.8)
+            self.assertTrue(all(status is None for status in observed_polls))
+            if result["wall_seconds"] < FRONTIER.FAST_EXIT_WAIT_SECONDS * 0.8:
+                self.assertEqual(mocked_rss.call_count, 0)
+
 
 class ParallelismTests(unittest.TestCase):
     def test_summaries_key_on_digest_so_completion_order_cannot_reorder_output(self) -> None:
@@ -465,6 +740,377 @@ class OutputTests(unittest.TestCase):
             self.assertEqual(
                 record["identity_scope"], "path_free_basename_not_verified_digest"
             )
+
+
+class CheckpointTests(unittest.TestCase):
+    @staticmethod
+    def _synthetic_z64(seed: bytes) -> tuple[bytes, str]:
+        payload = struct.pack(">I", FRONTIER.MAGIC_Z64) + seed.ljust(
+            FRONTIER.MIN_NORMALIZED_ROM_BYTES - 4, b"\x00"
+        )
+        return payload, hashlib.sha256(payload).hexdigest()
+
+    @staticmethod
+    def _write_mock_discover(
+        executable: Path,
+        log_path: Path,
+        *,
+        proven_ranges: int,
+    ) -> str:
+        proof = owner_proof()
+        proof["executable_ranges"]["proven_range_count"] = proven_ranges
+        proof["banks"][0]["executable_ranges"]["proven_range_count"] = proven_ranges
+        template = summary(schema_version=2, owner_proof=proof)
+        executable.write_text(
+            f"#!{sys.executable}\n"
+            f"# binary-marker-proven-ranges={proven_ranges}\n"
+            "import hashlib, json, pathlib, sys\n"
+            "rom_path = pathlib.Path(sys.argv[1])\n"
+            f"log_path = pathlib.Path({str(log_path)!r})\n"
+            "with log_path.open('a', encoding='utf-8') as handle:\n"
+            "    handle.write(rom_path.name + '\\n')\n"
+            "raw = rom_path.read_bytes()\n"
+            "if raw[:4] == b'\\x37\\x80\\x40\\x12':\n"
+            "    raw = b''.join(raw[i:i+2][::-1] for i in range(0, len(raw), 2))\n"
+            "digest = hashlib.sha256(raw).hexdigest()\n"
+            f"summary_obj = json.loads({json.dumps(template)!r})\n"
+            "summary_obj['normalized_rom_sha256'] = digest\n"
+            "encoded_summary = json.dumps(summary_obj, separators=(',', ':'), ensure_ascii=False)\n"
+            "receipt = {\n"
+            "    'summary': summary_obj,\n"
+            "    'receipt_sha256': hashlib.sha256(encoded_summary.encode('utf-8')).hexdigest(),\n"
+            "}\n"
+            "print(json.dumps(receipt, separators=(',', ':'), ensure_ascii=False))\n"
+        )
+        executable.chmod(0o755)
+        return FRONTIER.sha256_file(executable)
+
+    def test_checkpoint_rejects_relative_and_in_repo_paths(self) -> None:
+        with self.assertRaises(FRONTIER.FrontierError):
+            FRONTIER.validate_checkpoint_path("relative-checkpoint.jsonl")
+        in_repo = FRONTIER.REPO_ROOT.resolve() / "checkpoint-inside-repo.jsonl"
+        with self.assertRaisesRegex(FRONTIER.FrontierError, "outside the repository"):
+            FRONTIER.validate_checkpoint_path(str(in_repo))
+
+    def test_checkpoint_rejects_malformed_or_nonfinite_records(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            ckpt = root / "bad.jsonl"
+            valid_summary = summary(
+                digest="a" * 64, schema_version=2, owner_proof=owner_proof()
+            )
+            base = {
+                "schema": FRONTIER.CHECKPOINT_SCHEMA,
+                "normalized_rom_sha256": "a" * 64,
+                "discovery_binary_sha256": "b" * 64,
+                "summary": valid_summary,
+                "wall_seconds": 0.5,
+                "sampled_peak_rss_bytes": None,
+            }
+            ckpt.write_text(
+                json.dumps(base).replace("0.5", "NaN") + "\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(FRONTIER.FrontierError, "non-finite"):
+                FRONTIER.CheckpointStore.load(ckpt, "b" * 64)
+
+            ckpt.write_text(
+                '{"schema":"fn64.rom-frontier-checkpoint.v1","schema":"dup"}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(FRONTIER.FrontierError, "duplicate field"):
+                FRONTIER.CheckpointStore.load(ckpt, "b" * 64)
+
+    def test_checkpoint_resumes_completed_roms_and_invalidates_on_binary_change(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            rom_dir = root / "roms"
+            rom_dir.mkdir()
+            alpha_bytes, alpha_digest = self._synthetic_z64(b"ALPHA-ROM")
+            beta_z64, beta_digest = self._synthetic_z64(b"BETA-ROM")
+            # Store beta as byte-swapped .v64 to prove normalized-digest matching too.
+            beta_v64 = b"".join(
+                beta_z64[index : index + 2][::-1]
+                for index in range(0, len(beta_z64), 2)
+            )
+            (rom_dir / "alpha.z64").write_bytes(alpha_bytes)
+            (rom_dir / "beta.v64").write_bytes(beta_v64)
+
+            catalog_path = root / "catalog.jsonl"
+            catalog_path.write_text(
+                json.dumps(
+                    catalog_record(
+                        normalized_rom_sha256=alpha_digest,
+                        stable_id="alpha",
+                        internal_name="ALPHA",
+                    )
+                )
+                + "\n"
+                + json.dumps(
+                    catalog_record(
+                        normalized_rom_sha256=beta_digest,
+                        stable_id="beta",
+                        internal_name="BETA",
+                    )
+                )
+                + "\n"
+            )
+
+            invocations = root / "invocations.log"
+            executable = root / "discover"
+            binary_v1_sha = self._write_mock_discover(
+                executable, invocations, proven_ranges=1
+            )
+            checkpoint_path = root / "frontier-checkpoint.jsonl"
+
+            def run_cli(out_name: str, extra: list[str] | None = None) -> Path:
+                out_path = root / out_name
+                argv = [
+                    str(SCRIPT),
+                    "--catalog",
+                    str(catalog_path),
+                    "--binary",
+                    str(executable),
+                    "--rom-dir",
+                    str(rom_dir),
+                    "--checkpoint",
+                    str(checkpoint_path),
+                    "--output",
+                    str(out_path),
+                    "--jobs",
+                    "2",
+                    *(extra or []),
+                ]
+                with (
+                    mock.patch.object(sys, "argv", argv),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(FRONTIER.main(), 0)
+                return out_path
+
+            # 1. Partial run (--limit 1): discovers alpha only and checkpoints it.
+            out_partial = run_cli("out-partial.jsonl", ["--limit", "1"])
+            self.assertEqual(invocations.read_text().splitlines(), ["alpha.z64"])
+            self.assertEqual(len(out_partial.read_text().splitlines()), 1)
+            ckpt_text = checkpoint_path.read_text()
+            self.assertNotIn("alpha.z64", ckpt_text)
+            self.assertNotIn(str(root), ckpt_text)
+
+            # 2. Resume full corpus with same binary: skips alpha, runs only beta.v64.
+            invocations.write_text("")
+            out_resumed = run_cli("out-resumed.jsonl")
+            self.assertEqual(invocations.read_text().splitlines(), ["beta.v64"])
+            resumed_rows = [
+                json.loads(line) for line in out_resumed.read_text().splitlines()
+            ]
+            self.assertEqual(
+                [row["internal_name"] for row in resumed_rows], ["ALPHA", "BETA"]
+            )
+            self.assertEqual(
+                [row["measurement_source"] for row in resumed_rows],
+                ["checkpoint", "live"],
+            )
+            for row in resumed_rows:
+                self.assertEqual(row["discovery_binary_sha256"], binary_v1_sha)
+                self.assertEqual(
+                    row["owner_proof"]["executable_ranges"]["proven_range_count"], 1
+                )
+
+            # 3. Full rerun with same binary: skips both completed ROMs (0 invocations).
+            invocations.write_text("")
+            out_cached = run_cli("out-cached.jsonl")
+            self.assertEqual(invocations.read_text().splitlines(), [])
+            self.assertEqual(len(out_cached.read_text().splitlines()), 2)
+
+            # 4. Change binary digest: invalidates stale checkpoint rows and re-runs all ROMs.
+            invocations.write_text("")
+            binary_v2_sha = self._write_mock_discover(
+                executable, invocations, proven_ranges=2
+            )
+            self.assertNotEqual(binary_v1_sha, binary_v2_sha)
+            out_rebuilt = run_cli("out-rebuilt.jsonl")
+            self.assertEqual(
+                sorted(invocations.read_text().splitlines()),
+                ["alpha.z64", "beta.v64"],
+            )
+            rebuilt_rows = [
+                json.loads(line) for line in out_rebuilt.read_text().splitlines()
+            ]
+            self.assertEqual(len(rebuilt_rows), 2)
+            for row in rebuilt_rows:
+                self.assertEqual(row["discovery_binary_sha256"], binary_v2_sha)
+                self.assertEqual(
+                    row["owner_proof"]["executable_ranges"]["proven_range_count"], 2
+                )
+            ckpt_rows = [
+                json.loads(line) for line in checkpoint_path.read_text().splitlines()
+            ]
+            self.assertEqual(len(ckpt_rows), 2)
+            self.assertTrue(
+                all(row["discovery_binary_sha256"] == binary_v2_sha for row in ckpt_rows)
+            )
+            self.assertNotIn("alpha.z64", checkpoint_path.read_text())
+            self.assertNotIn("beta.v64", checkpoint_path.read_text())
+
+    def test_abort_signal_while_main_holds_supervisor_lock_does_not_deadlock(
+        self,
+    ) -> None:
+        # Regression test for B1: main thread holding _SUPERVISOR_LOCK when
+        # SIGTERM arrives must not self-deadlock inside _handle_abort.
+        with FRONTIER.install_abort_handlers():
+            with self.assertRaises(FRONTIER.FrontierSignalAbort) as raised:
+                with FRONTIER._SUPERVISOR_LOCK:
+                    os.kill(os.getpid(), signal.SIGTERM)
+        self.assertEqual(raised.exception.signum, int(signal.SIGTERM))
+
+    def test_sighup_aborts_sweep_and_tears_down_session_isolated_children(
+        self,
+    ) -> None:
+        if not hasattr(signal, "SIGHUP"):
+            self.skipTest("SIGHUP unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            rom_dir = root / "roms"
+            rom_dir.mkdir()
+            rom_bytes, digest = self._synthetic_z64(b"SIGHUP-ROM")
+            (rom_dir / "alpha.z64").write_bytes(rom_bytes)
+            catalog_path = root / "catalog.jsonl"
+            catalog_path.write_text(
+                json.dumps(
+                    catalog_record(
+                        normalized_rom_sha256=digest,
+                        stable_id="alpha",
+                        internal_name="ALPHA",
+                    )
+                )
+                + "\n"
+            )
+            pid_file = root / "child.pid"
+            executable = root / "slow-discover"
+            executable.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(f'{{os.getpid()}} {{gc.pid}}')\n"
+                "time.sleep(60)\n"
+            )
+            executable.chmod(0o755)
+            output = root / "out.jsonl"
+            sweep = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--catalog",
+                    str(catalog_path),
+                    "--binary",
+                    str(executable),
+                    "--rom-dir",
+                    str(rom_dir),
+                    "--output",
+                    str(output),
+                    "--jobs",
+                    "1",
+                    "--timeout-seconds",
+                    "30",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            leader_pid = grandchild_pid = 0
+            try:
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and not pid_file.exists():
+                    time.sleep(0.02)
+                self.assertTrue(pid_file.exists(), "child did not record PIDs")
+                leader_pid, grandchild_pid = (
+                    int(part) for part in pid_file.read_text().split()
+                )
+                sweep.send_signal(signal.SIGHUP)
+                _out, err = sweep.communicate(timeout=10)
+            finally:
+                if sweep.poll() is None:
+                    sweep.kill()
+                    sweep.communicate()
+                for pid in (leader_pid, grandchild_pid):
+                    if pid > 1:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+            self.assertEqual(sweep.returncode, 128 + int(signal.SIGHUP), err)
+            self.assertIn("aborted by SIGHUP", err)
+            self.assertFalse(output.exists())
+            self.assertFalse(FRONTIER.group_has_members(leader_pid))
+
+    def test_checkpoint_rejects_case_variant_inside_repo_and_detects_binary_swap(
+        self,
+    ) -> None:
+        # Case-variant check on case-insensitive filesystems (APFS) via (st_dev, st_ino).
+        repo_path = FRONTIER.REPO_ROOT.resolve()
+        swapped = Path(str(repo_path).swapcase())
+        if swapped.exists() and swapped.stat().st_ino == repo_path.stat().st_ino:
+            with self.assertRaisesRegex(
+                FRONTIER.FrontierError, "outside the repository"
+            ):
+                FRONTIER.validate_checkpoint_path(str(swapped / "ckpt.jsonl"))
+
+        # Mid-sweep binary swap must fail loudly before publishing output.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            rom_dir = root / "roms"
+            rom_dir.mkdir()
+            alpha_bytes, alpha_digest = self._synthetic_z64(b"SWAP-ROM")
+            (rom_dir / "alpha.z64").write_bytes(alpha_bytes)
+            catalog_path = root / "catalog.jsonl"
+            catalog_path.write_text(
+                json.dumps(
+                    catalog_record(
+                        normalized_rom_sha256=alpha_digest,
+                        stable_id="alpha",
+                        internal_name="ALPHA",
+                    )
+                )
+                + "\n"
+            )
+            invocations = root / "invocations.log"
+            executable = root / "discover"
+            self._write_mock_discover(executable, invocations, proven_ranges=1)
+            real_run = FRONTIER.run_discovery
+
+            def run_then_swap(binary: Path, rom_path: Path, timeout_seconds: int | float):
+                res = real_run(binary, rom_path, timeout_seconds)
+                self._write_mock_discover(executable, invocations, proven_ranges=2)
+                return res
+
+            out_path = root / "out-swapped.jsonl"
+            argv = [
+                str(SCRIPT),
+                "--catalog",
+                str(catalog_path),
+                "--binary",
+                str(executable),
+                "--rom-dir",
+                str(rom_dir),
+                "--output",
+                str(out_path),
+                "--jobs",
+                "1",
+            ]
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(FRONTIER, "run_discovery", side_effect=run_then_swap),
+                mock.patch.object(sys, "argv", argv),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr_buf),
+            ):
+                rc = FRONTIER.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("binary changed during sweep", stderr_buf.getvalue())
+            self.assertFalse(out_path.exists())
 
 
 if __name__ == "__main__":

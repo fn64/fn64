@@ -14,24 +14,41 @@ discovery receipts, both of which are already path-free.
 from __future__ import annotations
 
 import argparse
+import array
 import collections
 import concurrent.futures
+import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 
 FRONTIER_SCHEMA = "fn64.rom-frontier.v2"
 FAILURE_SCHEMA = "fn64.rom-frontier-failure.v1"
 CATALOG_SCHEMA = "fn64.rom-catalog.v1"
+CHECKPOINT_SCHEMA = "fn64.rom-frontier-checkpoint.v1"
 RSS_SAMPLE_INTERVAL_SECONDS = 1.0
+FAST_EXIT_WAIT_SECONDS = 0.1
+TEARDOWN_GRACE_SECONDS = 0.2
+TEARDOWN_TIMEOUT_SECONDS = 5.0
+COMMUNICATE_DRAIN_TIMEOUT_SECONDS = 0.5
+MAGIC_Z64 = 0x8037_1240
+MAGIC_N64 = 0x4012_3780
+MAGIC_V64 = 0x3780_4012
+MIN_NORMALIZED_ROM_BYTES = 0x1000
+HEX256 = re.compile(r"[0-9a-f]{64}\Z")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # A boot bank whose call targets vastly outnumber its resident returns is a
 # loader stub: its code is streamed in, so no boot-bank-only strategy can
@@ -47,6 +64,228 @@ COMPRESSED_ENTROPY_FLOOR = 7.0
 
 class FrontierError(Exception):
     """A loud, actionable failure. Never a silent skip."""
+
+
+class FrontierSignalAbort(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"aborted by signal {signum}")
+        self.signum = signum
+
+
+_SUPERVISOR_LOCK = threading.Lock()
+_ACTIVE_PROCESSES: dict[int, subprocess.Popen[bytes]] = {}
+_ABORT_SIGNAL: int | None = None
+_ABORT_HANDLER_DEPTH = 0
+_ABORT_SIGNALS = tuple(
+    sig
+    for sig in (
+        signal.SIGTERM,
+        signal.SIGINT,
+        getattr(signal, "SIGHUP", None),
+        getattr(signal, "SIGQUIT", None),
+    )
+    if sig is not None
+)
+
+
+def group_has_members(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def close_process_pipes(process: subprocess.Popen[bytes]) -> None:
+    for stream in (process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def drain_and_close_pipes(
+    process: subprocess.Popen[bytes],
+    *,
+    timeout: float = COMMUNICATE_DRAIN_TIMEOUT_SECONDS,
+) -> tuple[bytes, bytes]:
+    stdout = b""
+    stderr = b""
+    try:
+        out, err = process.communicate(timeout=timeout)
+        stdout = out or b""
+        stderr = err or b""
+    except subprocess.TimeoutExpired as expired:
+        stdout = expired.stdout or b""
+        stderr = expired.stderr or b""
+    except (OSError, ValueError):
+        pass
+    finally:
+        close_process_pipes(process)
+    return stdout, stderr
+
+
+def terminate_process_group(
+    process: subprocess.Popen[bytes],
+    *,
+    grace_seconds: float = TEARDOWN_GRACE_SECONDS,
+    teardown_timeout: float = TEARDOWN_TIMEOUT_SECONDS,
+) -> bool:
+    """Escalate SIGTERM -> bounded wait -> SIGKILL across the child process group."""
+    pgid = process.pid
+    if pgid <= 1 or pgid == os.getpgrp():
+        raise FrontierError("refusing to signal a non-isolated process group")
+    started = time.monotonic()
+    still_alive = True
+    try:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            still_alive = False
+        except PermissionError:
+            # Darwin's killpg1() returns EPERM when all remaining pgrp members are SZOMB.
+            pass
+        if still_alive and grace_seconds > 0:
+            grace_deadline = started + min(grace_seconds, teardown_timeout)
+            while time.monotonic() < grace_deadline:
+                process.poll()
+                if not group_has_members(pgid):
+                    still_alive = False
+                    break
+                time.sleep(0.01)
+    finally:
+        if still_alive:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                still_alive = False
+            except PermissionError:
+                pass
+    # Reap the leader before re-checking group_has_members(): Darwin's killpg1()
+    # returns EPERM when all remaining pgrp members are zombies, preventing WNOWAIT.
+    reaped = True
+    try:
+        remaining = max(0.05, teardown_timeout - (time.monotonic() - started))
+        process.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        reaped = False
+    deadline = started + teardown_timeout
+    while group_has_members(pgid):
+        if time.monotonic() >= deadline:
+            reaped = False
+            break
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            pass
+        time.sleep(0.01)
+    drain_and_close_pipes(process)
+    return reaped
+
+
+def signal_active_children(*, grace_seconds: float = TEARDOWN_GRACE_SECONDS) -> None:
+    """Signal active child PGIDs without touching worker-owned Popen objects."""
+    with _SUPERVISOR_LOCK:
+        active_pgids = list(_ACTIVE_PROCESSES)
+    current_pgrp = os.getpgrp()
+    valid_pgids = [pgid for pgid in active_pgids if pgid > 1 and pgid != current_pgrp]
+    if not valid_pgids:
+        return
+    for pgid in valid_pgids:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    if grace_seconds > 0:
+        deadline = time.monotonic() + grace_seconds
+        while time.monotonic() < deadline:
+            if not any(group_has_members(pgid) for pgid in valid_pgids):
+                return
+            time.sleep(0.01)
+    for pgid in valid_pgids:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def terminate_active_children() -> None:
+    with _SUPERVISOR_LOCK:
+        active = list(_ACTIVE_PROCESSES.values())
+    if not active:
+        return
+    for process in active:
+        pgid = process.pid
+        if pgid > 1 and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+    for process in active:
+        try:
+            terminate_process_group(process)
+        except FrontierError:
+            close_process_pipes(process)
+
+
+@contextlib.contextmanager
+def install_abort_handlers() -> Iterator[None]:
+    """Install SIGTERM/SIGINT/SIGHUP/SIGQUIT handlers that abort and signal active PGIDs."""
+    global _ABORT_HANDLER_DEPTH, _ABORT_SIGNAL
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    if _ABORT_HANDLER_DEPTH > 0:
+        _ABORT_HANDLER_DEPTH += 1
+        try:
+            yield
+        finally:
+            _ABORT_HANDLER_DEPTH -= 1
+        return
+
+    with _SUPERVISOR_LOCK:
+        _ABORT_SIGNAL = None
+    triggered = False
+
+    def _handle_abort(signum: int, _frame: Any) -> None:
+        nonlocal triggered
+        global _ABORT_SIGNAL
+        if triggered:
+            return
+        triggered = True
+        # Stay lock-free in the signal handler to prevent main-thread self-deadlock
+        # if a signal arrives while main holds _SUPERVISOR_LOCK. Setting _ABORT_SIGNAL
+        # before snapshotting _ACTIVE_PROCESSES pairs with the worker's
+        # "insert under lock, then re-read _ABORT_SIGNAL" sequence under the GIL.
+        _ABORT_SIGNAL = signum
+        active_pgids = tuple(_ACTIVE_PROCESSES)
+        current_pgrp = os.getpgrp()
+        for pgid in active_pgids:
+            if pgid > 1 and pgid != current_pgrp:
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        raise FrontierSignalAbort(signum)
+
+    previous_handlers = {sig: signal.getsignal(sig) for sig in _ABORT_SIGNALS}
+    for sig in _ABORT_SIGNALS:
+        signal.signal(sig, _handle_abort)
+    _ABORT_HANDLER_DEPTH = 1
+    try:
+        yield
+    finally:
+        _ABORT_HANDLER_DEPTH = 0
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+        terminate_active_children()
+        with _SUPERVISOR_LOCK:
+            _ABORT_SIGNAL = None
 
 
 def canonical_sorted(value: Any) -> bytes:
@@ -93,7 +332,12 @@ def publish_records(path: Path, records: Iterable[dict[str, Any]]) -> None:
         flags |= os.O_NOFOLLOW
     descriptor = os.open(temporary, flags, 0o644)
     try:
-        os.write(descriptor, payload)
+        offset = 0
+        while offset < len(payload):
+            written = os.write(descriptor, payload[offset:])
+            if written <= 0:
+                raise FrontierError("writing durable output made no progress")
+            offset += written
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -103,6 +347,110 @@ def publish_records(path: Path, records: Iterable[dict[str, Any]]) -> None:
         raise FrontierError("refusing to overwrite existing output destination") from error
     finally:
         os.unlink(temporary)
+
+
+def validate_checkpoint_path(path_text: str) -> Path:
+    path = Path(path_text)
+    if not path.is_absolute() or ".." in path.parts or path.name in ("", ".", ".."):
+        raise FrontierError("checkpoint must be an absolute file path without '..'")
+    parent = path.parent
+    try:
+        if parent.resolve(strict=True) != parent:
+            raise FrontierError("checkpoint parent must be canonical and contain no symlinks")
+        parent_info = parent.lstat()
+    except OSError as error:
+        raise FrontierError("cannot inspect checkpoint parent") from error
+    if not stat.S_ISDIR(parent_info.st_mode):
+        raise FrontierError("checkpoint parent must be an existing directory")
+    repo_stat = REPO_ROOT.resolve().stat()
+    repo_id = (repo_stat.st_dev, repo_stat.st_ino)
+    for ancestor in (parent, *parent.parents):
+        try:
+            ancestor_stat = ancestor.stat()
+        except OSError as error:
+            raise FrontierError("cannot inspect checkpoint parent") from error
+        if (ancestor_stat.st_dev, ancestor_stat.st_ino) == repo_id:
+            raise FrontierError("checkpoint must be outside the repository")
+    try:
+        existing = path.lstat()
+    except FileNotFoundError:
+        return path
+    except OSError as error:
+        raise FrontierError("cannot inspect checkpoint path") from error
+    if not stat.S_ISREG(existing.st_mode):
+        raise FrontierError("checkpoint path must be a regular file")
+    return path
+
+
+def _swap_words_32(chunk: bytes) -> bytes:
+    if array.array("I").itemsize == 4:
+        words = array.array("I")
+        words.frombytes(chunk)
+        words.byteswap()
+        return words.tobytes()
+    return b"".join(chunk[index : index + 4][::-1] for index in range(0, len(chunk), 4))
+
+
+def _swap_halves_16(chunk: bytes) -> bytes:
+    if array.array("H").itemsize == 2:
+        halves = array.array("H")
+        halves.frombytes(chunk)
+        halves.byteswap()
+        return halves.tobytes()
+    return b"".join(chunk[index : index + 2][::-1] for index in range(0, len(chunk), 2))
+
+
+def rom_digests(path: Path) -> tuple[str | None, str]:
+    """Stream (normalized_rom_sha256_or_none, raw_file_sha256) without retaining ROM bytes."""
+    raw_hasher = hashlib.sha256()
+    norm_hasher: Any = None
+    byte_order: str | None = None
+    total_bytes = 0
+    try:
+        with path.open("rb") as source:
+            first = source.read(1024 * 1024)
+            if not first:
+                return None, raw_hasher.hexdigest()
+            raw_hasher.update(first)
+            total_bytes += len(first)
+            if len(first) >= 4:
+                magic = int.from_bytes(first[:4], "big")
+                if magic == MAGIC_Z64:
+                    byte_order = "z64"
+                elif magic == MAGIC_N64 and len(first) % 4 == 0:
+                    byte_order = "n64"
+                    norm_hasher = hashlib.sha256()
+                    norm_hasher.update(_swap_words_32(first))
+                elif magic == MAGIC_V64 and len(first) % 2 == 0:
+                    byte_order = "v64"
+                    norm_hasher = hashlib.sha256()
+                    norm_hasher.update(_swap_halves_16(first))
+            while chunk := source.read(1024 * 1024):
+                raw_hasher.update(chunk)
+                total_bytes += len(chunk)
+                if norm_hasher is not None:
+                    if byte_order == "n64":
+                        if len(chunk) % 4 != 0:
+                            norm_hasher = None
+                            byte_order = None
+                        else:
+                            norm_hasher.update(_swap_words_32(chunk))
+                    elif byte_order == "v64":
+                        if len(chunk) % 2 != 0:
+                            norm_hasher = None
+                            byte_order = None
+                        else:
+                            norm_hasher.update(_swap_halves_16(chunk))
+    except OSError as error:
+        raise FrontierError(f"{path.name} could not be read for digest check") from error
+    raw_digest = raw_hasher.hexdigest()
+    if total_bytes < MIN_NORMALIZED_ROM_BYTES:
+        return None, raw_digest
+    if byte_order == "z64":
+        return raw_digest, raw_digest
+    if norm_hasher is not None:
+        return norm_hasher.hexdigest(), raw_digest
+    return None, raw_digest
 
 
 def load_catalog(path: Path) -> list[dict[str, Any]]:
@@ -189,8 +537,13 @@ def encoded_summary_from_receipt(line: str) -> bytes:
     raise FrontierError("summary receipt summary is truncated")
 
 
-def run_discovery(binary: Path, rom_path: Path, timeout_seconds: int) -> dict[str, Any]:
-    """Run owner proof and return its summary plus attributable cost."""
+def run_discovery(
+    binary: Path, rom_path: Path, timeout_seconds: int | float
+) -> dict[str, Any]:
+    """Run owner proof in an isolated session and return its summary plus cost."""
+    with _SUPERVISOR_LOCK:
+        if _ABORT_SIGNAL is not None:
+            raise FrontierSignalAbort(_ABORT_SIGNAL)
     started = time.monotonic()
     try:
         process = subprocess.Popen(
@@ -198,26 +551,84 @@ def run_discovery(binary: Path, rom_path: Path, timeout_seconds: int) -> dict[st
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            start_new_session=True,
         )
     except OSError as error:
         raise FrontierError(f"{rom_path.name} discovery could not start") from error
 
-    peak_rss_bytes = sample_rss_bytes(process.pid)
-    while True:
-        remaining = timeout_seconds - (time.monotonic() - started)
-        if remaining <= 0:
-            process.kill()
-            process.communicate()
-            raise FrontierError(f"{rom_path.name} exceeded {timeout_seconds}s")
-        try:
-            stdout, _stderr = process.communicate(
-                timeout=min(RSS_SAMPLE_INTERVAL_SECONDS, remaining)
+    # Close the spawn/signal interleaving: register process.pid under _SUPERVISOR_LOCK
+    # and re-read _ABORT_SIGNAL so a child forked concurrently with SIGTERM/SIGINT
+    # cannot miss the handler's active-PGID broadcast.
+    with _SUPERVISOR_LOCK:
+        _ACTIVE_PROCESSES[process.pid] = process
+        abort_signum = _ABORT_SIGNAL
+
+    peak_rss_bytes: int | None = None
+    stdout = b""
+    initial_poll = True
+    try:
+        if abort_signum is not None:
+            terminate_process_group(process)
+            raise FrontierSignalAbort(abort_signum)
+
+        while True:
+            with _SUPERVISOR_LOCK:
+                abort_signum = _ABORT_SIGNAL
+            if abort_signum is not None:
+                terminate_process_group(process)
+                raise FrontierSignalAbort(abort_signum)
+
+            remaining = timeout_seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                terminate_process_group(process)
+                raise FrontierError(f"{rom_path.name} exceeded {timeout_seconds}s")
+
+            wait_slice = min(
+                FAST_EXIT_WAIT_SECONDS if initial_poll else RSS_SAMPLE_INTERVAL_SECONDS,
+                remaining,
             )
-            break
-        except subprocess.TimeoutExpired:
-            rss_bytes = sample_rss_bytes(process.pid)
-            if rss_bytes is not None:
-                peak_rss_bytes = max(peak_rss_bytes or 0, rss_bytes)
+            try:
+                out, _stderr = process.communicate(timeout=wait_slice)
+                stdout = out or b""
+                break
+            except subprocess.TimeoutExpired:
+                initial_poll = False
+                if process.poll() is None:
+                    rss_bytes = sample_rss_bytes(process.pid)
+                    if rss_bytes is not None:
+                        peak_rss_bytes = max(peak_rss_bytes or 0, rss_bytes)
+                else:
+                    # Leader already exited while a descendant kept stdout/stderr open.
+                    try:
+                        out, _stderr = process.communicate(
+                            timeout=min(
+                                COMMUNICATE_DRAIN_TIMEOUT_SECONDS,
+                                max(0.05, timeout_seconds - (time.monotonic() - started)),
+                            )
+                        )
+                        stdout = out or b""
+                        break
+                    except subprocess.TimeoutExpired:
+                        terminate_process_group(process)
+                        raise FrontierError(
+                            f"{rom_path.name} discovery left surviving child holding output open"
+                        ) from None
+
+        if group_has_members(process.pid):
+            terminate_process_group(process)
+            raise FrontierError(
+                f"{rom_path.name} discovery left surviving child processes"
+            )
+    except BaseException:
+        if process.poll() is None or group_has_members(process.pid):
+            terminate_process_group(process)
+        else:
+            close_process_pipes(process)
+        raise
+    finally:
+        with _SUPERVISOR_LOCK:
+            _ACTIVE_PROCESSES.pop(process.pid, None)
+        close_process_pipes(process)
 
     wall_seconds = round(time.monotonic() - started, 6)
     if process.returncode != 0:
@@ -243,6 +654,7 @@ def run_discovery(binary: Path, rom_path: Path, timeout_seconds: int) -> dict[st
                 "summary": summary,
                 "wall_seconds": wall_seconds,
                 "peak_rss_bytes": peak_rss_bytes,
+                "measurement_source": "live",
             }
     raise FrontierError(f"{rom_path.name} produced no summary record")
 
@@ -459,6 +871,262 @@ def validate_owner_proof(value: Any, digest: str) -> dict[str, Any]:
     return value
 
 
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+class CheckpointStore:
+    """Path-free JSONL cache binding (normalized_rom_sha256, discovery_binary_sha256)."""
+
+    def __init__(self, path: Path, binary_sha256: str) -> None:
+        if not HEX256.fullmatch(binary_sha256):
+            raise FrontierError("binary digest must be a lowercase SHA-256")
+        self.path = path
+        self.binary_sha256 = binary_sha256
+        self.invalidated_stale_rows = 0
+        self._lock = threading.Lock()
+        self._by_normalized: dict[str, dict[str, Any]] = {}
+        self._by_input: dict[str, dict[str, Any] | None] = {}
+        self._dirty = False
+
+    def _index_input_locked(self, input_digest: str | None, record: dict[str, Any]) -> None:
+        if input_digest is None or input_digest == EMPTY_SHA256:
+            return
+        existing = self._by_input.get(input_digest)
+        if input_digest in self._by_input and (
+            existing is None
+            or existing["normalized_rom_sha256"] != record["normalized_rom_sha256"]
+        ):
+            self._by_input[input_digest] = None
+            return
+        self._by_input[input_digest] = record
+
+    @classmethod
+    def load(
+        cls,
+        path: Path,
+        binary_sha256: str,
+    ) -> CheckpointStore:
+        validated_path = validate_checkpoint_path(str(path))
+        store = cls(validated_path, binary_sha256)
+        if not validated_path.exists():
+            return store
+        try:
+            lines = validated_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as error:
+            raise FrontierError("cannot read checkpoint file") from error
+
+        def reject_duplicate_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            obj: dict[str, Any] = {}
+            for key, val in pairs:
+                if key in obj:
+                    raise FrontierError(f"checkpoint contains duplicate field {key!r}")
+                obj[key] = val
+            return obj
+
+        def reject_nonfinite(token: str) -> Any:
+            raise FrontierError(f"checkpoint contains non-finite number {token}")
+
+        allowed_fields = {
+            "schema",
+            "normalized_rom_sha256",
+            "discovery_binary_sha256",
+            "input_sha256",
+            "summary",
+            "wall_seconds",
+            "sampled_peak_rss_bytes",
+        }
+        required_fields = allowed_fields - {"input_sha256"}
+        for line_number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(
+                    line,
+                    object_pairs_hook=reject_duplicate_fields,
+                    parse_constant=reject_nonfinite,
+                )
+            except json.JSONDecodeError as error:
+                raise FrontierError(
+                    f"checkpoint line {line_number} is not valid JSON"
+                ) from error
+            if not isinstance(record, dict):
+                raise FrontierError(f"checkpoint line {line_number} must be an object")
+            keys = set(record)
+            if not required_fields.issubset(keys) or not keys.issubset(allowed_fields):
+                raise FrontierError(f"checkpoint line {line_number} has unexpected fields")
+            if record["schema"] != CHECKPOINT_SCHEMA:
+                raise FrontierError(
+                    f"checkpoint line {line_number} is not {CHECKPOINT_SCHEMA}"
+                )
+            norm_digest = record["normalized_rom_sha256"]
+            row_binary = record["discovery_binary_sha256"]
+            if not isinstance(norm_digest, str) or not HEX256.fullmatch(norm_digest):
+                raise FrontierError(
+                    f"checkpoint line {line_number} has invalid normalized_rom_sha256"
+                )
+            if not isinstance(row_binary, str) or not HEX256.fullmatch(row_binary):
+                raise FrontierError(
+                    f"checkpoint line {line_number} has invalid discovery_binary_sha256"
+                )
+            input_digest = record.get("input_sha256")
+            if input_digest is not None and (
+                not isinstance(input_digest, str) or not HEX256.fullmatch(input_digest)
+            ):
+                raise FrontierError(
+                    f"checkpoint line {line_number} has invalid input_sha256"
+                )
+            wall_seconds = record["wall_seconds"]
+            if (
+                isinstance(wall_seconds, bool)
+                or not isinstance(wall_seconds, (int, float))
+                or wall_seconds < 0
+            ):
+                raise FrontierError(
+                    f"checkpoint line {line_number} has invalid wall_seconds"
+                )
+            peak_rss = record["sampled_peak_rss_bytes"]
+            if peak_rss is not None and (
+                isinstance(peak_rss, bool) or not isinstance(peak_rss, int) or peak_rss < 0
+            ):
+                raise FrontierError(
+                    f"checkpoint line {line_number} has invalid sampled_peak_rss_bytes"
+                )
+            summary = record["summary"]
+            if (
+                not isinstance(summary, dict)
+                or summary.get("schema_version") != 2
+                or summary.get("normalized_rom_sha256") != norm_digest
+                or "owner_proof" not in summary
+            ):
+                raise FrontierError(
+                    f"checkpoint line {line_number} has invalid v2 owner-proof summary"
+                )
+            validate_owner_proof(summary["owner_proof"], norm_digest)
+
+            if row_binary != binary_sha256:
+                store.invalidated_stale_rows += 1
+                store._dirty = True
+                continue
+            if norm_digest in store._by_normalized:
+                raise FrontierError(
+                    f"checkpoint line {line_number} duplicates {norm_digest}"
+                )
+            store._by_normalized[norm_digest] = record
+            store._index_input_locked(input_digest, record)
+
+        if store.invalidated_stale_rows > 0:
+            store._write_locked(fsync=True)
+        return store
+
+    def lookup(self, rom_path: Path) -> tuple[dict[str, Any] | None, str]:
+        norm_digest, raw_digest = rom_digests(rom_path)
+        with self._lock:
+            entry = None
+            if norm_digest is not None:
+                entry = self._by_normalized.get(norm_digest)
+            else:
+                entry = self._by_normalized.get(raw_digest)
+                if entry is None:
+                    entry = self._by_input.get(raw_digest)
+            if entry is None:
+                return None, raw_digest
+            if entry["discovery_binary_sha256"] != self.binary_sha256:
+                return None, raw_digest
+            return (
+                {
+                    "summary": entry["summary"],
+                    "wall_seconds": entry["wall_seconds"],
+                    "peak_rss_bytes": entry["sampled_peak_rss_bytes"],
+                    "measurement_source": "checkpoint",
+                },
+                raw_digest,
+            )
+
+    def record(
+        self,
+        norm_digest: str,
+        input_sha256: str,
+        result: dict[str, Any],
+    ) -> None:
+        if not HEX256.fullmatch(norm_digest) or not HEX256.fullmatch(input_sha256):
+            raise FrontierError("checkpoint requires lowercase SHA-256 digests")
+        summary = result["summary"]
+        validate_owner_proof(summary["owner_proof"], norm_digest)
+        entry = {
+            "schema": CHECKPOINT_SCHEMA,
+            "normalized_rom_sha256": norm_digest,
+            "discovery_binary_sha256": self.binary_sha256,
+            "input_sha256": input_sha256,
+            "summary": summary,
+            "wall_seconds": result["wall_seconds"],
+            "sampled_peak_rss_bytes": result["peak_rss_bytes"],
+        }
+        with self._lock:
+            self._by_normalized[norm_digest] = entry
+            self._index_input_locked(input_sha256, entry)
+            self._dirty = True
+            self._write_locked(fsync=False)
+
+    def flush(self) -> None:
+        with self._lock:
+            if self._dirty:
+                self._write_locked(fsync=True)
+
+    def _write_locked(self, *, fsync: bool) -> None:
+        ordered = [
+            self._by_normalized[key] for key in sorted(self._by_normalized)
+        ]
+        payload = b"".join(canonical_sorted(row) + b"\n" for row in ordered)
+        temporary = self.path.parent / (
+            f".{self.path.name}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(temporary, flags, 0o600)
+        try:
+            offset = 0
+            while offset < len(payload):
+                written = os.write(descriptor, payload[offset:])
+                if written <= 0:
+                    raise FrontierError("writing checkpoint made no progress")
+                offset += written
+            if fsync:
+                os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            os.replace(temporary, self.path)
+            if fsync:
+                self._dirty = False
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def discover_with_checkpoint(
+    binary: Path,
+    rom_path: Path,
+    timeout_seconds: int | float,
+    checkpoint: CheckpointStore | None,
+    catalog_digests: set[str],
+) -> dict[str, Any]:
+    if checkpoint is None:
+        return run_discovery(binary, rom_path, timeout_seconds)
+    cached, raw_digest = checkpoint.lookup(rom_path)
+    if cached is not None:
+        return cached
+    result = run_discovery(binary, rom_path, timeout_seconds)
+    summary = result["summary"]
+    norm_digest = summary.get("normalized_rom_sha256")
+    if (
+        isinstance(norm_digest, str)
+        and HEX256.fullmatch(norm_digest)
+        and norm_digest in catalog_digests
+    ):
+        checkpoint.record(norm_digest, raw_digest, result)
+    return result
+
+
 def join(
     catalog: list[dict[str, Any]],
     summaries: dict[str, dict[str, Any]],
@@ -544,6 +1212,8 @@ def join(
             row["rss_scope"] = "direct_process"
             row["rss_sample_interval_seconds"] = RSS_SAMPLE_INTERVAL_SECONDS
             row["discovery_binary_sha256"] = measurement["discovery_binary_sha256"]
+            if "measurement_source" in measurement:
+                row["measurement_source"] = measurement["measurement_source"]
         rows.append(row)
     if not rows:
         raise FrontierError("no catalog record joined a discovery summary")
@@ -696,6 +1366,10 @@ def parser() -> argparse.ArgumentParser:
         "--failures-output",
         help="absolute JSONL path for path-free failed-ROM diagnostics",
     )
+    result.add_argument(
+        "--checkpoint",
+        help="absolute JSONL cache path outside the repository, keyed by (normalized_rom_sha256, binary_sha256)",
+    )
     result.add_argument("--timeout-seconds", type=int, default=600)
     result.add_argument(
         "--jobs",
@@ -726,13 +1400,23 @@ def main() -> int:
         failures_path = (
             validate_output_destination(args.failures_output) if args.failures_output else None
         )
+        checkpoint_path = (
+            validate_checkpoint_path(args.checkpoint) if args.checkpoint else None
+        )
         if output_path is not None and failures_path == output_path:
             raise FrontierError("output and failures-output must be different files")
+        if checkpoint_path is not None and checkpoint_path in (output_path, failures_path):
+            raise FrontierError(
+                "checkpoint must be distinct from output and failures-output"
+            )
 
         catalog = load_catalog(Path(args.catalog))
-        if args.limit is not None:
-            catalog = catalog[: args.limit]
         catalog_digests = {record["normalized_rom_sha256"] for record in catalog}
+        checkpoint = (
+            CheckpointStore.load(checkpoint_path, binary_sha256)
+            if checkpoint_path is not None
+            else None
+        )
 
         rom_paths = [
             path
@@ -748,49 +1432,77 @@ def main() -> int:
         summaries: dict[str, dict[str, Any]] = {}
         measurements: dict[str, dict[str, Any]] = {}
         failures: list[dict[str, Any]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            pending = {
-                pool.submit(run_discovery, binary, path, args.timeout_seconds): (index, path)
-                for index, path in enumerate(rom_paths)
-            }
-            for future in concurrent.futures.as_completed(pending):
-                try:
-                    result = future.result()
-                except FrontierError as error:
-                    # One unreadable ROM must not discard the whole sweep, but
-                    # it is still reported rather than silently dropped.
-                    failures.append(
-                        {
-                            "schema": FAILURE_SCHEMA,
-                            "input_index": pending[future][0],
-                            "input_name": pending[future][1].name,
-                            "identity_scope": "path_free_basename_not_verified_digest",
-                            "error": str(error),
-                        }
-                    )
-                    continue
-                summary = result["summary"]
-                digest = summary.get("normalized_rom_sha256")
-                if digest not in catalog_digests or digest in summaries:
-                    failures.append(
-                        {
-                            "schema": FAILURE_SCHEMA,
-                            "input_index": pending[future][0],
-                            "input_name": pending[future][1].name,
-                            "identity_scope": "path_free_basename_not_verified_digest",
-                            "error": (
-                                f"{pending[future][1].name} summary digest is not a unique "
-                                "catalog member"
-                            ),
-                        }
-                    )
-                    continue
-                summaries[digest] = summary
-                measurements[digest] = {
-                    "wall_seconds": result["wall_seconds"],
-                    "sampled_peak_rss_bytes": result["peak_rss_bytes"],
-                    "discovery_binary_sha256": binary_sha256,
+        with install_abort_handlers():
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs)
+            try:
+                pending = {
+                    pool.submit(
+                        discover_with_checkpoint,
+                        binary,
+                        path,
+                        args.timeout_seconds,
+                        checkpoint,
+                        catalog_digests,
+                    ): (index, path)
+                    for index, path in enumerate(rom_paths)
                 }
+                for future in concurrent.futures.as_completed(pending):
+                    try:
+                        result = future.result()
+                    except FrontierError as error:
+                        # One unreadable ROM must not discard the whole sweep, but
+                        # it is still reported rather than silently dropped.
+                        failures.append(
+                            {
+                                "schema": FAILURE_SCHEMA,
+                                "input_index": pending[future][0],
+                                "input_name": pending[future][1].name,
+                                "identity_scope": "path_free_basename_not_verified_digest",
+                                "error": str(error),
+                            }
+                        )
+                        continue
+                    summary = result["summary"]
+                    digest = summary.get("normalized_rom_sha256")
+                    if digest not in catalog_digests or digest in summaries:
+                        failures.append(
+                            {
+                                "schema": FAILURE_SCHEMA,
+                                "input_index": pending[future][0],
+                                "input_name": pending[future][1].name,
+                                "identity_scope": "path_free_basename_not_verified_digest",
+                                "error": (
+                                    f"{pending[future][1].name} summary digest is not a unique "
+                                    "catalog member"
+                                ),
+                            }
+                        )
+                        continue
+                    summaries[digest] = summary
+                    measurements[digest] = {
+                        "wall_seconds": result["wall_seconds"],
+                        "sampled_peak_rss_bytes": result["peak_rss_bytes"],
+                        "discovery_binary_sha256": binary_sha256,
+                        "measurement_source": result.get("measurement_source", "live"),
+                    }
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                signal_active_children()
+                pool.shutdown(wait=True, cancel_futures=True)
+                terminate_active_children()
+                raise
+            else:
+                pool.shutdown(wait=True)
+            finally:
+                if checkpoint is not None:
+                    try:
+                        binary_unchanged = sha256_file(binary) == binary_sha256
+                    except FrontierError:
+                        binary_unchanged = False
+                    if binary_unchanged:
+                        checkpoint.flush()
+        if sha256_file(binary) != binary_sha256:
+            raise FrontierError("discovery binary changed during sweep")
         failures.sort(key=lambda failure: failure["input_name"])
         for failure in failures:
             print(f"rom-frontier: {failure['error']}", file=sys.stderr)
@@ -806,6 +1518,16 @@ def main() -> int:
         if failures_path is not None:
             publish_records(failures_path, failures)
         return 0
+    except FrontierSignalAbort as abort:
+        try:
+            signal_name = signal.Signals(abort.signum).name
+        except ValueError:
+            signal_name = f"signal_{abort.signum}"
+        print(f"rom-frontier: aborted by {signal_name}", file=sys.stderr)
+        return 128 + abort.signum
+    except KeyboardInterrupt:
+        print("rom-frontier: aborted by SIGINT", file=sys.stderr)
+        return 128 + int(signal.SIGINT)
     except FrontierError as error:
         print(f"rom-frontier: {error}", file=sys.stderr)
         return 1

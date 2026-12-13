@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,20 +51,66 @@ class PanelFixture:
 
     def dispatcher(self) -> str:
         return f"""#!{sys.executable}
-import hashlib,json,os,subprocess,sys,time
+import hashlib,json,os,signal,subprocess,sys,time
 from pathlib import Path
 assert sys.argv[1]=='__cold-rom-child' and len(sys.argv)==4
 mode=Path(sys.argv[2]).read_text(); expected=sys.argv[3]
 pid_path=Path({str(self.pid_path)!r}); counter_path=Path({str(self.counter_path)!r})
+def write_atomic(path, text):
+ tmp=path.with_name(path.name+'.tmp')
+ tmp.write_text(text)
+ tmp.replace(path)
 if mode=='fail': sys.exit(9)
 if mode=='hang':
- child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); pid_path.write_text(str(child.pid)); time.sleep(60)
+ child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); write_atomic(pid_path,str(child.pid)); time.sleep(60)
+if mode=='ignore-sigterm':
+ signal.signal(signal.SIGTERM, signal.SIG_IGN)
+ ready=pid_path.with_name('grandchild.ready')
+ child=subprocess.Popen([sys.executable,'-c',f'import pathlib,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); pathlib.Path({{str(ready)!r}}).write_text("1"); time.sleep(60)'])
+ while not ready.exists(): time.sleep(0.005)
+ write_atomic(pid_path, json.dumps({{'leader': os.getpid(), 'grandchild': child.pid}}))
+ time.sleep(60)
+if mode=='sigstop-self':
+ ready=pid_path.with_name('grandchild.ready')
+ child=subprocess.Popen([sys.executable,'-c',f'import os,pathlib,signal,time; pathlib.Path({{str(ready)!r}}).write_text("1"); os.kill(os.getpid(), signal.SIGSTOP); time.sleep(60)'])
+ while not ready.exists(): time.sleep(0.005)
+ write_atomic(pid_path, json.dumps({{'leader': os.getpid(), 'grandchild': child.pid}}))
+ os.kill(os.getpid(), signal.SIGSTOP)
+ time.sleep(60)
+if mode=='parent-death-watch':
+ import importlib.util
+ spec=importlib.util.spec_from_file_location('panel_mod',{str(SCRIPT)!r})
+ panel_mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(panel_mod)
+ fd=panel_mod.parent_death_fd()
+ assert fd is not None
+ assert os.getsid(0)==os.getpid() and os.getpgrp()==os.getpid()
+ assert os.get_inheritable(fd)
+ os.fstat(fd)
+ eof_path=pid_path.with_name('grandchild.eof')
+ ready=pid_path.with_name('grandchild.ready')
+ nested_code=(
+  f'import os,pathlib; fd=int(os.environ["FN64_PARENT_DEATH_FD"]); os.fstat(fd); '
+  f'pathlib.Path({{str(ready)!r}}).write_text("1"); '
+  f'data=os.read(fd,1); '
+  f'pathlib.Path({{str(eof_path)!r}}).write_text("eof" if data==b"" else "unexpected")'
+ )
+ inherited=subprocess.Popen([sys.executable,'-c',nested_code],env={{'FN64_PARENT_DEATH_FD':str(fd)}},pass_fds=(fd,),start_new_session=True)
+ sleeper=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])
+ watcher=panel_mod.start_parent_death_watchdog()
+ assert watcher is not None
+ while not ready.exists(): time.sleep(0.005)
+ write_atomic(pid_path, json.dumps({{'leader': os.getpid(), 'inherited': inherited.pid, 'sleeper': sleeper.pid, 'fd': fd}}))
+ time.sleep(60)
 if mode=='output':
  sys.stdout.write('x'*({PANEL.MAX_SUBPROCESS_OUTPUT_BYTES}+1)); sys.stdout.flush(); time.sleep(60)
 if mode=='rss':
- child=subprocess.Popen([sys.executable,'-c','import time; allocation=bytearray(64*1024*1024); time.sleep(60)']); pid_path.write_text(str(child.pid)); time.sleep(60)
+ child=subprocess.Popen([sys.executable,'-c','import time; allocation=bytearray(64*1024*1024); time.sleep(60)']); write_atomic(pid_path,str(child.pid)); time.sleep(60)
 if mode=='survivor':
- child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); pid_path.write_text(str(child.pid))
+ child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); write_atomic(pid_path,str(child.pid))
+if mode=='natural-with-child':
+ child=subprocess.Popen([sys.executable,'-c','import sys; sys.exit(0)'])
+ child.wait(timeout=5)
+ write_atomic(pid_path, json.dumps({{'leader': os.getpid(), 'grandchild': child.pid}}))
 schema='fn64.cold-rom-measurement.v1' if mode=='schema' else 'fn64.cold-rom-measurement.v2'
 limits={{'max_rom_input_bytes':67108864,'max_decoded_vrom_file_bytes':67108864,'max_banks':4096,'max_aggregate_materialized_bytes':67108864,'max_projected_fact_rows':4000000,'max_projected_fact_bytes':268435456,'max_cross_bank_authority_records':1048576}}
 outcome={{'strategy':'boot_bank_open','candidate_tables':0,'admitted_tables':0,'admitted_intervals':0,'decoded_file_limit_hits':0,'proven_mappings':0,'supported_mappings':0,'request_dma_open_rows':0,'request_dma_incomplete':False,'request_dma_input_limit_hit':False,'physical_wrapper_candidates_examined':0,'wrapper_semantic_proof_unavailable':0,'physical_wrapper_candidate_limit_hit':False}}
@@ -418,6 +465,237 @@ class ColdCoveragePanelTests(unittest.TestCase):
             self.bounded_direct("survivor")
         pid = int(self.fixture.pid_path.read_text())
         self.assert_process_gone(pid)
+
+    def wait_for_pid_record(self, timeout: float = 5.0) -> dict[str, int]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.fixture.pid_path.exists():
+                return json.loads(self.fixture.pid_path.read_text())
+            time.sleep(0.01)
+        self.fail("timed out waiting for child PID record")
+
+    def test_natural_completion_verifies_zero_surviving_group_members(self):
+        result = self.bounded_direct("natural-with-child")
+        receipt = PANEL.parse_receipt(result.stdout, self.fixture.digests["alpha"])
+        self.assertEqual(
+            receipt["measurement"]["normalized_rom_sha256"],
+            self.fixture.digests["alpha"],
+        )
+        pids = json.loads(self.fixture.pid_path.read_text())
+        self.assert_process_gone(pids["leader"])
+        self.assert_process_gone(pids["grandchild"])
+        self.assertFalse(PANEL.group_has_members(pids["leader"]))
+        self.assertEqual(PANEL.sample_process_group(pids["leader"]), (0, 0))
+
+    def test_sigterm_ignoring_child_escalates_to_sigkill(self):
+        with self.assertRaisesRegex(PANEL.PanelError, "timeout"):
+            self.bounded_direct("ignore-sigterm", timeout_seconds=1.0)
+        pids = json.loads(self.fixture.pid_path.read_text())
+        self.assert_process_gone(pids["leader"])
+        self.assert_process_gone(pids["grandchild"])
+        self.assertFalse(PANEL.group_has_members(pids["leader"]))
+
+    def test_sigstopped_child_escalates_to_sigkill(self):
+        with self.assertRaisesRegex(PANEL.PanelError, "timeout"):
+            self.bounded_direct("sigstop-self", timeout_seconds=1.0)
+        pids = json.loads(self.fixture.pid_path.read_text())
+        self.assert_process_gone(pids["leader"])
+        self.assert_process_gone(pids["grandchild"])
+        self.assertFalse(PANEL.group_has_members(pids["leader"]))
+
+    def test_panel_sigterm_abort_tears_down_active_child_group(self):
+        self.fixture.roms["alpha"].write_text("ignore-sigterm")
+        output = self.fixture.root / "aborted-panel.jsonl"
+        panel_process = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--manifest",
+                str(self.fixture.manifest),
+                "--binary",
+                str(self.fixture.binary),
+                "--output",
+                str(output),
+                "--repetitions",
+                "1",
+                "--timeout-seconds",
+                "30",
+                "--max-rss-mib",
+                "512",
+                "--min-free-percent",
+                "0",
+                "--poll-milliseconds",
+                "25",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            pids = self.wait_for_pid_record()
+            panel_process.send_signal(signal.SIGTERM)
+            stdout, stderr = panel_process.communicate(timeout=10)
+        finally:
+            if panel_process.poll() is None:
+                panel_process.kill()
+                panel_process.communicate()
+        self.assertEqual(panel_process.returncode, 128 + int(signal.SIGTERM), stderr)
+        self.assertEqual(stdout, "")
+        self.assertIn("aborted by SIGTERM", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertFalse(output.exists())
+        self.assert_process_gone(pids["leader"])
+        self.assert_process_gone(pids["grandchild"])
+        self.assertFalse(PANEL.group_has_members(pids["leader"]))
+
+    def test_parent_death_pipe_delivers_eof_across_new_session_on_supervisor_sigkill(self):
+        self.fixture.roms["alpha"].write_text("parent-death-watch")
+        scratch = self.fixture.root / "scratch-parent-death"
+        scratch.mkdir(mode=0o700)
+        supervisor_code = (
+            "import importlib.util, pathlib, sys\n"
+            f"spec = importlib.util.spec_from_file_location('p', {str(SCRIPT)!r})\n"
+            "mod = importlib.util.module_from_spec(spec); sys.modules['p'] = mod; spec.loader.exec_module(mod)\n"
+            "mod.run_bounded(\n"
+            f"    [{str(self.fixture.binary)!r}, '__cold-rom-child', {str(self.fixture.roms['alpha'])!r}, {self.fixture.digests['alpha']!r}],\n"
+            "    stable_id='alpha',\n"
+            f"    scratch=pathlib.Path({str(scratch)!r}),\n"
+            "    timeout_seconds=60.0,\n"
+            "    max_rss_bytes=512 * 1024 * 1024,\n"
+            "    min_free_percent=0,\n"
+            "    poll_milliseconds=25,\n"
+            ")\n"
+        )
+        supervisor = subprocess.Popen(
+            [sys.executable, "-c", supervisor_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        pids: dict[str, int] = {}
+        try:
+            pids = self.wait_for_pid_record()
+            os.kill(supervisor.pid, signal.SIGKILL)
+            supervisor.wait(timeout=5)
+            self.assertEqual(supervisor.returncode, -int(signal.SIGKILL))
+            self.assert_process_gone(pids["leader"])
+            self.assert_process_gone(pids["inherited"])
+            self.assert_process_gone(pids["sleeper"])
+            self.assertFalse(PANEL.group_has_members(pids["leader"]))
+            self.assertFalse(PANEL.group_has_members(pids["inherited"]))
+            eof_path = self.fixture.pid_path.with_name("grandchild.eof")
+            self.assertEqual(eof_path.read_text(), "eof")
+        finally:
+            if supervisor.poll() is None:
+                supervisor.kill()
+                supervisor.wait()
+            for key in ("leader", "inherited"):
+                if key in pids and PANEL.group_has_members(pids[key]):
+                    try:
+                        os.killpg(pids[key], signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+
+    def test_short_lived_child_skips_redundant_free_memory_polls(self):
+        with (
+            mock.patch.object(
+                PANEL, "FREE_MEMORY_MIN_INTERVAL_NS", 60_000_000_000
+            ),
+            mock.patch.object(
+                PANEL, "free_memory_percent", wraps=PANEL.free_memory_percent
+            ) as mocked_free,
+        ):
+            result = self.bounded_direct("ok", poll_milliseconds=25)
+        self.assertEqual(mocked_free.call_count, 1)
+        self.assertGreaterEqual(result.wall_ms, 0)
+
+    def test_signal_arriving_during_popen_is_deferred_until_process_recorded(self):
+        real_popen = PANEL.subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def popen_with_mid_spawn_sigterm(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            if kwargs.get("start_new_session"):
+                spawned.append(proc)
+                # Signal arrives after child spawn, before `process = ...` completes.
+                os.kill(os.getpid(), signal.SIGTERM)
+            return proc
+
+        with (
+            mock.patch.object(
+                PANEL.subprocess, "Popen", side_effect=popen_with_mid_spawn_sigterm
+            ),
+            self.assertRaises(PANEL.PanelSignalAbort) as raised,
+        ):
+            self.bounded_direct("ignore-sigterm", timeout_seconds=10.0)
+        self.assertEqual(raised.exception.signum, int(signal.SIGTERM))
+        self.assertEqual(len(spawned), 1)
+        self.assert_process_gone(spawned[0].pid)
+        self.assertFalse(PANEL.group_has_members(spawned[0].pid))
+
+    def test_panel_sighup_abort_tears_down_active_child_group(self):
+        if not hasattr(signal, "SIGHUP"):
+            self.skipTest("SIGHUP unavailable")
+        self.fixture.roms["alpha"].write_text("ignore-sigterm")
+        output = self.fixture.root / "aborted-sighup.jsonl"
+        panel_process = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--manifest",
+                str(self.fixture.manifest),
+                "--binary",
+                str(self.fixture.binary),
+                "--output",
+                str(output),
+                "--repetitions",
+                "1",
+                "--timeout-seconds",
+                "30",
+                "--max-rss-mib",
+                "512",
+                "--min-free-percent",
+                "0",
+                "--poll-milliseconds",
+                "25",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            pids = self.wait_for_pid_record()
+            panel_process.send_signal(signal.SIGHUP)
+            stdout, stderr = panel_process.communicate(timeout=10)
+        finally:
+            if panel_process.poll() is None:
+                panel_process.kill()
+                panel_process.communicate()
+        self.assertEqual(panel_process.returncode, 128 + int(signal.SIGHUP), stderr)
+        self.assertEqual(stdout, "")
+        self.assertIn("aborted by SIGHUP", stderr)
+        self.assertFalse(output.exists())
+        self.assert_process_gone(pids["leader"])
+        self.assert_process_gone(pids["grandchild"])
+        self.assertFalse(PANEL.group_has_members(pids["leader"]))
+
+    def test_parent_death_watchdog_ignores_stale_ebadf_without_self_kill(self):
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        os.close(w_fd)
+        with (
+            mock.patch.dict(os.environ, {PANEL.PARENT_DEATH_ENV: str(r_fd)}),
+            mock.patch.object(PANEL.os, "killpg") as mocked_killpg,
+            mock.patch.object(PANEL.os, "_exit") as mocked_exit,
+        ):
+            watcher = PANEL.start_parent_death_watchdog()
+            self.assertIsNotNone(watcher)
+            watcher.join(timeout=2.0)
+            self.assertFalse(watcher.is_alive())
+        mocked_killpg.assert_not_called()
+        mocked_exit.assert_not_called()
 
     def test_group_teardown_wait_is_bounded(self):
         process = mock.Mock()

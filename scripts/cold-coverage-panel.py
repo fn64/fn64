@@ -9,6 +9,7 @@ only stable identifiers, digests, measurements, and resource observations.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -21,7 +22,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,7 +59,11 @@ DEFAULT_TIMEOUT_SECONDS = 600
 DEFAULT_MAX_RSS_MIB = 2048
 DEFAULT_MIN_FREE_PERCENT = 40
 DEFAULT_POLL_MILLISECONDS = 250
+TEARDOWN_GRACE_SECONDS = 0.2
 TEARDOWN_TIMEOUT_SECONDS = 5
+FREE_MEMORY_SAMPLE_EVERY_TICKS = 4
+FREE_MEMORY_MIN_INTERVAL_NS = 1_000_000_000
+PARENT_DEATH_ENV = "FN64_PARENT_DEATH_FD"
 MEMORY_LIMIT_STARTUP_HEADROOM_BYTES = 256 * 1024 * 1024
 U64_MAX = (1 << 64) - 1
 HEX256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -153,6 +160,112 @@ STAGE1_SUMMARY_FIELDS = {
 
 class PanelError(RuntimeError):
     pass
+
+
+class PanelSignalAbort(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"aborted by signal {signum}")
+        self.signum = signum
+
+
+_ABORT_HANDLER_DEPTH = 0
+_ABORT_SIGNALS = tuple(
+    sig
+    for sig in (
+        signal.SIGTERM,
+        signal.SIGINT,
+        getattr(signal, "SIGHUP", None),
+        getattr(signal, "SIGQUIT", None),
+    )
+    if sig is not None
+)
+
+
+@contextlib.contextmanager
+def install_abort_handlers() -> Iterator[None]:
+    """Route SIGTERM/SIGINT/SIGHUP/SIGQUIT through BaseException so active child groups tear down."""
+    global _ABORT_HANDLER_DEPTH
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    if _ABORT_HANDLER_DEPTH > 0:
+        _ABORT_HANDLER_DEPTH += 1
+        try:
+            yield
+        finally:
+            _ABORT_HANDLER_DEPTH -= 1
+        return
+
+    triggered = False
+
+    def _handle_abort(signum: int, _frame: Any) -> None:
+        nonlocal triggered
+        if triggered:
+            return
+        triggered = True
+        raise PanelSignalAbort(signum)
+
+    previous_handlers = {sig: signal.getsignal(sig) for sig in _ABORT_SIGNALS}
+    for sig in _ABORT_SIGNALS:
+        signal.signal(sig, _handle_abort)
+    _ABORT_HANDLER_DEPTH = 1
+    try:
+        yield
+    finally:
+        _ABORT_HANDLER_DEPTH = 0
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+
+
+def parent_death_fd() -> int | None:
+    raw = os.environ.get(PARENT_DEATH_ENV)
+    if raw is None or not raw.isascii() or not raw.isdecimal():
+        return None
+    return int(raw)
+
+
+def start_parent_death_watchdog(
+    *,
+    kill_process_group: bool = True,
+) -> threading.Thread | None:
+    """Terminate the current process group on parent-death pipe EOF.
+
+    Supervisor-side protocol helper for cooperative descendants/wrappers; native
+    binaries that do not read FN64_PARENT_DEATH_FD are not covered by this pipe
+    on sudden supervisor SIGKILL.
+    """
+    fd = parent_death_fd()
+    if fd is None:
+        return None
+
+    def _watch() -> None:
+        try:
+            while True:
+                try:
+                    chunk = os.read(fd, 1)
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    break
+        except OSError:
+            # A stale or closed inherited env var (e.g. EBADF) is not parent EOF.
+            return
+        if kill_process_group:
+            pgid = os.getpgrp()
+            if pgid > 1:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+        os._exit(128 + signal.SIGKILL)
+
+    watcher = threading.Thread(
+        target=_watch,
+        name="fn64-parent-death-watchdog",
+        daemon=True,
+    )
+    watcher.start()
+    return watcher
 
 
 @dataclass(frozen=True)
@@ -862,7 +975,9 @@ def free_memory_percent() -> int:
     return percent
 
 
-def sample_resources(pgid: int | None) -> tuple[int, int, int]:
+def sample_process_group(pgid: int | None) -> tuple[int, int]:
+    if pgid is None:
+        return 0, 0
     process_table = command_output(["/bin/ps", "-axo", "pid=,pgid=,rss="], "process_table")
     rss_bytes = 0
     members = 0
@@ -873,10 +988,25 @@ def sample_resources(pgid: int | None) -> tuple[int, int, int]:
         ):
             raise PanelError("resource sampling failed: process_table")
         _pid, process_pgid, process_rss_kib = (int(field) for field in fields)
-        if pgid is not None and process_pgid == pgid:
+        if process_pgid == pgid:
             members += 1
             rss_bytes += process_rss_kib * 1024
+    return rss_bytes, members
+
+
+def sample_resources(pgid: int | None) -> tuple[int, int, int]:
+    rss_bytes, members = sample_process_group(pgid)
     return rss_bytes, free_memory_percent(), members
+
+
+def group_has_members(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 def hard_memory_limit(max_rss_bytes: int) -> tuple[str, int | None]:
@@ -902,18 +1032,58 @@ def apply_child_resource_limits(
         resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
 
 
-def kill_group(process: subprocess.Popen[bytes]) -> bool:
-    if process.pid <= 1 or process.pid == os.getpgrp():
+def kill_group(
+    process: subprocess.Popen[bytes],
+    *,
+    grace_seconds: float = TEARDOWN_GRACE_SECONDS,
+) -> bool:
+    pgid = process.pid
+    if pgid <= 1 or pgid == os.getpgrp():
         raise PanelError("refusing to signal a non-isolated process group")
+    started = time.monotonic()
+    still_alive = True
     try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            still_alive = False
+        except PermissionError:
+            # Darwin's killpg1() returns EPERM when all remaining pgrp members are SZOMB.
+            pass
+        if still_alive and grace_seconds > 0:
+            grace_deadline = started + min(grace_seconds, TEARDOWN_TIMEOUT_SECONDS)
+            while time.monotonic() < grace_deadline:
+                process.poll()
+                if not group_has_members(pgid):
+                    still_alive = False
+                    break
+                time.sleep(0.01)
+    finally:
+        if still_alive:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                still_alive = False
+            except PermissionError:
+                pass
+    # Reap the leader before re-checking group_has_members(): Darwin's killpg1()
+    # returns EPERM when all remaining pgrp members are zombies, preventing WNOWAIT.
     try:
         process.wait(timeout=TEARDOWN_TIMEOUT_SECONDS)
-        return True
     except subprocess.TimeoutExpired:
         return False
+    deadline = started + TEARDOWN_TIMEOUT_SECONDS
+    while group_has_members(pgid):
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            pass
+        time.sleep(0.01)
+    return True
 
 
 def run_bounded(
@@ -940,128 +1110,185 @@ def run_bounded(
     stderr_path = scratch / f"child-{os.getpid()}-{nonce}.stderr"
     stdout_fd = -1
     stderr_fd = -1
+    death_read_fd = -1
+    death_write_fd = -1
     process: subprocess.Popen[bytes] | None = None
     peak_rss_bytes = 0
     started_ns = 0
     termination_attempted = False
     memory_kind, memory_bytes = hard_memory_limit(max_rss_bytes)
 
+    def close_death_write_fd() -> None:
+        nonlocal death_write_fd
+        if death_write_fd >= 0:
+            os.close(death_write_fd)
+            death_write_fd = -1
+
     def terminate_child() -> None:
         nonlocal termination_attempted
         termination_attempted = True
+        close_death_write_fd()
         if process is not None and not kill_group(process):
             raise PanelError(f"{stable_id} failed: teardown_timeout")
 
-    try:
-        stdout_fd = os.open(stdout_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with install_abort_handlers():
         try:
-            _rss, free_percent, _members = sample_resources(None)
-        except PanelError:
-            raise PanelError(f"{stable_id} failed: resource_sampling") from None
-        if free_percent < min_free_percent:
-            raise PanelError(f"{stable_id} failed: memory_free_floor")
-        try:
-            process = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=stdout_fd,
-                stderr=stderr_fd,
-                cwd=scratch,
-                env={},
-                start_new_session=True,
-                preexec_fn=lambda: apply_child_resource_limits(
-                    MAX_SUBPROCESS_OUTPUT_BYTES, memory_kind, memory_bytes
-                ),
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            raise PanelError(f"{stable_id} failed: launch") from error
+            stdout_fd = os.open(stdout_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                free_percent = free_memory_percent()
+            except PanelError:
+                raise PanelError(f"{stable_id} failed: resource_sampling") from None
+            if free_percent < min_free_percent:
+                raise PanelError(f"{stable_id} failed: memory_free_floor")
+            death_read_fd, death_write_fd = os.pipe()
 
-        started_ns = time.monotonic_ns()
-        next_sample_ns = started_ns
-        poll_ns = poll_milliseconds * 1_000_000
-        while True:
-            now_ns = time.monotonic_ns()
-            if now_ns - started_ns > int(timeout_seconds * 1_000_000_000):
-                terminate_child()
-                raise PanelError(f"{stable_id} failed: timeout")
+            def _prepare_child() -> None:
+                if hasattr(signal, "pthread_sigmask"):
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, _ABORT_SIGNALS)
+                apply_child_resource_limits(
+                    MAX_SUBPROCESS_OUTPUT_BYTES, memory_kind, memory_bytes
+                )
+
+            # Close the main-thread fork/assignment race: hold abort signals
+            # pending across Popen() until `process` is assigned so an abort
+            # during _execute_child cannot bypass terminate_child().
+            previous_mask = (
+                signal.pthread_sigmask(signal.SIG_BLOCK, _ABORT_SIGNALS)
+                if hasattr(signal, "pthread_sigmask")
+                and threading.current_thread() is threading.main_thread()
+                else None
+            )
+            try:
+                try:
+                    process = subprocess.Popen(
+                        argv,
+                        stdin=subprocess.DEVNULL,
+                        stdout=stdout_fd,
+                        stderr=stderr_fd,
+                        cwd=scratch,
+                        env={PARENT_DEATH_ENV: str(death_read_fd)},
+                        pass_fds=(death_read_fd,),
+                        start_new_session=True,
+                        preexec_fn=_prepare_child,
+                    )
+                except (OSError, subprocess.SubprocessError) as error:
+                    raise PanelError(f"{stable_id} failed: launch") from error
+            finally:
+                if previous_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            os.close(death_read_fd)
+            death_read_fd = -1
+
+            started_ns = time.monotonic_ns()
+            next_sample_ns = started_ns
+            poll_ns = poll_milliseconds * 1_000_000
+            free_sample_interval_ns = max(
+                FREE_MEMORY_SAMPLE_EVERY_TICKS * poll_ns,
+                FREE_MEMORY_MIN_INTERVAL_NS,
+            )
+            next_free_sample_ns = started_ns + free_sample_interval_ns
+            sampled_live = False
+            while True:
+                now_ns = time.monotonic_ns()
+                if now_ns - started_ns > int(timeout_seconds * 1_000_000_000):
+                    terminate_child()
+                    raise PanelError(f"{stable_id} failed: timeout")
+                if (
+                    os.fstat(stdout_fd).st_size > MAX_SUBPROCESS_OUTPUT_BYTES
+                    or os.fstat(stderr_fd).st_size > MAX_SUBPROCESS_OUTPUT_BYTES
+                ):
+                    terminate_child()
+                    raise PanelError(f"{stable_id} failed: output_limit")
+                if not sampled_live or (
+                    process.poll() is None and now_ns >= next_sample_ns
+                ):
+                    try:
+                        rss_bytes, members = sample_process_group(process.pid)
+                        if now_ns >= next_free_sample_ns:
+                            free_percent = free_memory_percent()
+                            next_free_sample_ns = now_ns + free_sample_interval_ns
+                    except PanelError:
+                        terminate_child()
+                        raise PanelError(f"{stable_id} failed: resource_sampling") from None
+                    sampled_live = True
+                    peak_rss_bytes = max(peak_rss_bytes, rss_bytes)
+                    if rss_bytes > max_rss_bytes:
+                        terminate_child()
+                        raise PanelError(f"{stable_id} failed: memory_rss_limit")
+                    if free_percent < min_free_percent:
+                        terminate_child()
+                        raise PanelError(f"{stable_id} failed: memory_free_floor")
+                    if process.poll() is None and members == 0:
+                        terminate_child()
+                        raise PanelError(f"{stable_id} failed: resource_sampling")
+                    next_sample_ns = now_ns + poll_ns
+
+                returncode = process.poll()
+                if returncode is not None:
+                    now_ns = time.monotonic_ns()
+                    try:
+                        rss_bytes, members = sample_process_group(process.pid)
+                        if now_ns >= next_free_sample_ns:
+                            free_percent = free_memory_percent()
+                    except PanelError:
+                        terminate_child()
+                        raise PanelError(f"{stable_id} failed: resource_sampling") from None
+                    peak_rss_bytes = max(peak_rss_bytes, rss_bytes)
+                    if rss_bytes > max_rss_bytes:
+                        terminate_child()
+                        raise PanelError(f"{stable_id} failed: memory_rss_limit")
+                    if free_percent < min_free_percent:
+                        terminate_child()
+                        raise PanelError(f"{stable_id} failed: memory_free_floor")
+                    if members != 0 or group_has_members(process.pid):
+                        terminate_child()
+                        raise PanelError(f"{stable_id} failed: child_survivors")
+                    if returncode != 0:
+                        if (
+                            os.fstat(stdout_fd).st_size >= MAX_SUBPROCESS_OUTPUT_BYTES
+                            or os.fstat(stderr_fd).st_size >= MAX_SUBPROCESS_OUTPUT_BYTES
+                        ):
+                            raise PanelError(f"{stable_id} failed: output_limit")
+                        raise PanelError(f"{stable_id} failed: child_exit_{returncode}")
+                    break
+                sleep_seconds = min(
+                    0.05, max(0.0, (next_sample_ns - time.monotonic_ns()) / 1e9)
+                )
+                if sleep_seconds > 0:
+                    try:
+                        process.wait(timeout=sleep_seconds)
+                    except subprocess.TimeoutExpired:
+                        pass
+
             if (
                 os.fstat(stdout_fd).st_size > MAX_SUBPROCESS_OUTPUT_BYTES
                 or os.fstat(stderr_fd).st_size > MAX_SUBPROCESS_OUTPUT_BYTES
             ):
-                terminate_child()
                 raise PanelError(f"{stable_id} failed: output_limit")
-            if now_ns >= next_sample_ns:
-                try:
-                    rss_bytes, free_percent, members = sample_resources(process.pid)
-                except PanelError:
-                    terminate_child()
-                    raise PanelError(f"{stable_id} failed: resource_sampling") from None
-                peak_rss_bytes = max(peak_rss_bytes, rss_bytes)
-                if rss_bytes > max_rss_bytes:
-                    terminate_child()
-                    raise PanelError(f"{stable_id} failed: memory_rss_limit")
-                if free_percent < min_free_percent:
-                    terminate_child()
-                    raise PanelError(f"{stable_id} failed: memory_free_floor")
-                if process.poll() is None and members == 0:
-                    terminate_child()
-                    raise PanelError(f"{stable_id} failed: resource_sampling")
-                next_sample_ns = now_ns + poll_ns
-
-            returncode = process.poll()
-            if returncode is not None:
-                try:
-                    rss_bytes, free_percent, members = sample_resources(process.pid)
-                except PanelError:
-                    terminate_child()
-                    raise PanelError(f"{stable_id} failed: resource_sampling") from None
-                peak_rss_bytes = max(peak_rss_bytes, rss_bytes)
-                if rss_bytes > max_rss_bytes:
-                    terminate_child()
-                    raise PanelError(f"{stable_id} failed: memory_rss_limit")
-                if free_percent < min_free_percent:
-                    terminate_child()
-                    raise PanelError(f"{stable_id} failed: memory_free_floor")
-                if members != 0:
-                    terminate_child()
-                    raise PanelError(f"{stable_id} failed: child_survivors")
-                if returncode != 0:
-                    if (
-                        os.fstat(stdout_fd).st_size >= MAX_SUBPROCESS_OUTPUT_BYTES
-                        or os.fstat(stderr_fd).st_size >= MAX_SUBPROCESS_OUTPUT_BYTES
-                    ):
-                        raise PanelError(f"{stable_id} failed: output_limit")
-                    raise PanelError(f"{stable_id} failed: child_exit_{returncode}")
-                break
-            sleep_seconds = min(0.05, max(0.0, (next_sample_ns - time.monotonic_ns()) / 1e9))
-            time.sleep(sleep_seconds)
-
-        if (
-            os.fstat(stdout_fd).st_size > MAX_SUBPROCESS_OUTPUT_BYTES
-            or os.fstat(stderr_fd).st_size > MAX_SUBPROCESS_OUTPUT_BYTES
-        ):
-            raise PanelError(f"{stable_id} failed: output_limit")
-        os.close(stdout_fd)
-        stdout_fd = -1
-        output = stable_read(stdout_path, "child stdout", MAX_SUBPROCESS_OUTPUT_BYTES)
-        wall_ms = (time.monotonic_ns() - started_ns + 999_999) // 1_000_000
-        return ChildResult(output, wall_ms, peak_rss_bytes)
-    except BaseException:
-        if (
-            process is not None
-            and process.poll() is None
-            and not termination_attempted
-        ):
-            terminate_child()
-        raise
-    finally:
-        if stdout_fd >= 0:
             os.close(stdout_fd)
-        if stderr_fd >= 0:
-            os.close(stderr_fd)
-        stdout_path.unlink(missing_ok=True)
-        stderr_path.unlink(missing_ok=True)
+            stdout_fd = -1
+            output = stable_read(stdout_path, "child stdout", MAX_SUBPROCESS_OUTPUT_BYTES)
+            wall_ms = (time.monotonic_ns() - started_ns + 999_999) // 1_000_000
+            return ChildResult(output, wall_ms, peak_rss_bytes)
+        except BaseException:
+            if (
+                process is not None
+                and not termination_attempted
+                and (process.poll() is None or group_has_members(process.pid))
+            ):
+                terminate_child()
+            raise
+        finally:
+            if death_read_fd >= 0:
+                os.close(death_read_fd)
+            close_death_write_fd()
+            if stdout_fd >= 0:
+                os.close(stdout_fd)
+            if stderr_fd >= 0:
+                os.close(stderr_fd)
+            stdout_path.unlink(missing_ok=True)
+            stderr_path.unlink(missing_ok=True)
 
 
 def parse_receipt(data: bytes, expected_digest: str) -> dict[str, Any]:
@@ -1114,73 +1341,78 @@ def run_panel(args: argparse.Namespace) -> list[dict[str, Any]]:
     retained: dict[str, dict[str, Any]] = {}
     panel_walls = [0] * repetitions
     panel_peaks = [0] * repetitions
-    try:
-        for entry in entries:
-            first_receipt_bytes: bytes | None = None
-            first_receipt: dict[str, Any] | None = None
-            walls: list[int] = []
-            peaks: list[int] = []
-            for run_index in range(1, repetitions + 1):
-                current_executable = inspect_regular(
-                    executable, "fn64-discover executable", MAX_EXECUTABLE_BYTES
-                )
-                if not same_file_snapshot(executable_snapshot, current_executable):
-                    raise PanelError("fn64-discover executable changed during panel")
-                result = run_bounded(
-                    [
-                        str(executable),
-                        "__cold-rom-child",
-                        str(entry.rom_path),
-                        entry.expected_normalized_rom_sha256,
-                    ],
-                    stable_id=entry.stable_id,
-                    scratch=scratch,
-                    timeout_seconds=timeout_seconds,
-                    max_rss_bytes=max_rss_mib * 1024 * 1024,
-                    min_free_percent=args.min_free_percent,
-                    poll_milliseconds=args.poll_milliseconds,
-                )
-                current_executable = inspect_regular(
-                    executable, "fn64-discover executable", MAX_EXECUTABLE_BYTES
-                )
-                if not same_file_snapshot(executable_snapshot, current_executable):
-                    raise PanelError("fn64-discover executable changed during panel")
-                receipt = parse_receipt(result.stdout, entry.expected_normalized_rom_sha256)
-                receipt_bytes = canonical_sorted(receipt)
-                if first_receipt_bytes is None:
-                    first_receipt_bytes = receipt_bytes
-                    first_receipt = receipt
-                elif receipt_bytes != first_receipt_bytes:
-                    raise PanelError(f"{entry.stable_id} failed: nondeterministic_receipt")
-                walls.append(result.wall_ms)
-                peaks.append(result.peak_rss_bytes)
-                panel_walls[run_index - 1] += result.wall_ms
-                panel_peaks[run_index - 1] = max(
-                    panel_peaks[run_index - 1], result.peak_rss_bytes
-                )
-                observations.append(
-                    {
-                        "schema": OBSERVATION_SCHEMA,
-                        "schema_version": 1,
-                        "stable_id": entry.stable_id,
-                        "normalized_rom_sha256": entry.expected_normalized_rom_sha256,
-                        "run_index": run_index,
-                        "wall_ms": result.wall_ms,
-                        "peak_rss_bytes": result.peak_rss_bytes,
-                        "receipt_sha256": receipt["receipt_sha256"],
-                    }
-                )
-            assert first_receipt is not None
-            retained[entry.stable_id] = {
-                "stable_id": entry.stable_id,
-                "normalized_rom_sha256": entry.expected_normalized_rom_sha256,
-                "receipt_sha256": first_receipt["receipt_sha256"],
-                "receipt": first_receipt,
-                "wall_ms_distribution": sorted(walls),
-                "peak_rss_bytes_distribution": sorted(peaks),
-            }
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+    with install_abort_handlers():
+        try:
+            for entry in entries:
+                first_receipt_bytes: bytes | None = None
+                first_receipt: dict[str, Any] | None = None
+                walls: list[int] = []
+                peaks: list[int] = []
+                for run_index in range(1, repetitions + 1):
+                    current_executable = inspect_regular(
+                        executable, "fn64-discover executable", MAX_EXECUTABLE_BYTES
+                    )
+                    if not same_file_snapshot(executable_snapshot, current_executable):
+                        raise PanelError("fn64-discover executable changed during panel")
+                    result = run_bounded(
+                        [
+                            str(executable),
+                            "__cold-rom-child",
+                            str(entry.rom_path),
+                            entry.expected_normalized_rom_sha256,
+                        ],
+                        stable_id=entry.stable_id,
+                        scratch=scratch,
+                        timeout_seconds=timeout_seconds,
+                        max_rss_bytes=max_rss_mib * 1024 * 1024,
+                        min_free_percent=args.min_free_percent,
+                        poll_milliseconds=args.poll_milliseconds,
+                    )
+                    current_executable = inspect_regular(
+                        executable, "fn64-discover executable", MAX_EXECUTABLE_BYTES
+                    )
+                    if not same_file_snapshot(executable_snapshot, current_executable):
+                        raise PanelError("fn64-discover executable changed during panel")
+                    receipt = parse_receipt(
+                        result.stdout, entry.expected_normalized_rom_sha256
+                    )
+                    receipt_bytes = canonical_sorted(receipt)
+                    if first_receipt_bytes is None:
+                        first_receipt_bytes = receipt_bytes
+                        first_receipt = receipt
+                    elif receipt_bytes != first_receipt_bytes:
+                        raise PanelError(
+                            f"{entry.stable_id} failed: nondeterministic_receipt"
+                        )
+                    walls.append(result.wall_ms)
+                    peaks.append(result.peak_rss_bytes)
+                    panel_walls[run_index - 1] += result.wall_ms
+                    panel_peaks[run_index - 1] = max(
+                        panel_peaks[run_index - 1], result.peak_rss_bytes
+                    )
+                    observations.append(
+                        {
+                            "schema": OBSERVATION_SCHEMA,
+                            "schema_version": 1,
+                            "stable_id": entry.stable_id,
+                            "normalized_rom_sha256": entry.expected_normalized_rom_sha256,
+                            "run_index": run_index,
+                            "wall_ms": result.wall_ms,
+                            "peak_rss_bytes": result.peak_rss_bytes,
+                            "receipt_sha256": receipt["receipt_sha256"],
+                        }
+                    )
+                assert first_receipt is not None
+                retained[entry.stable_id] = {
+                    "stable_id": entry.stable_id,
+                    "normalized_rom_sha256": entry.expected_normalized_rom_sha256,
+                    "receipt_sha256": first_receipt["receipt_sha256"],
+                    "receipt": first_receipt,
+                    "wall_ms_distribution": sorted(walls),
+                    "peak_rss_bytes_distribution": sorted(peaks),
+                }
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
 
     final_executable_sha256, final_executable_snapshot = stable_file_sha256(
         executable, "fn64-discover executable", MAX_EXECUTABLE_BYTES
@@ -1245,6 +1477,16 @@ def main() -> int:
         else:
             publish_records(output_path, records)
         return 0
+    except PanelSignalAbort as abort:
+        try:
+            signal_name = signal.Signals(abort.signum).name
+        except ValueError:
+            signal_name = f"signal_{abort.signum}"
+        print(f"cold-coverage-panel: aborted by {signal_name}", file=sys.stderr)
+        return 128 + abort.signum
+    except KeyboardInterrupt:
+        print("cold-coverage-panel: aborted by SIGINT", file=sys.stderr)
+        return 128 + int(signal.SIGINT)
     except PanelError as error:
         print(f"cold-coverage-panel: {error}", file=sys.stderr)
         return 1
