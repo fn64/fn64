@@ -25,7 +25,9 @@
 use crate::overlay_regions::admitted_layout::{
     reconcile_admitted_layouts, OverlayExtent, OverlayLayout,
 };
-use crate::overlay_regions::{CandidateTable, DestinationFieldSemantics, OverlayRecovery};
+use crate::overlay_regions::{
+    normalize_record_source_end, CandidateTable, DestinationFieldSemantics, OverlayRecovery,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -316,7 +318,14 @@ pub fn parse_overlay_load_mappings_v1(
         };
 
         let rom_start = read(table.field_rom_start)?;
-        let rom_end = read(table.field_rom_end)?;
+        let raw_rom_end = read(table.field_rom_end)?;
+        let Some(rom_end) =
+            normalize_record_source_end(rom_start, raw_rom_end, table.source_end_field)
+        else {
+            return Err(OverlayLoadMappingError::SourceFieldsChanged {
+                record: record_index,
+            });
+        };
         if (rom_start, rom_end) != (candidate.rom_start, candidate.rom_end) {
             return Err(OverlayLoadMappingError::SourceFieldsChanged {
                 record: record_index,

@@ -671,11 +671,12 @@ fn contradicting_destination(
     None
 }
 
-/// One deduplicated overlay record plus the table it was recovered from.
+/// One deduplicated overlay record plus the table and index it was recovered from.
 struct MergedOverlayRecord<'a> {
     record: crate::overlay_regions::CandidateRecord,
     delta_outcome: Option<(u32, u32)>,
     table: &'a crate::overlay_regions::CandidateTable,
+    table_record_index: usize,
 }
 
 /// Union the admitted tables' records, one entry per distinct source interval,
@@ -687,9 +688,16 @@ struct MergedOverlayRecord<'a> {
 fn merge_admitted_overlay_records<'a>(
     admitted: &[&'a crate::overlay_regions::TableAdmission],
 ) -> Vec<MergedOverlayRecord<'a>> {
-    let mut by_source: std::collections::BTreeMap<(u32, u32), MergedOverlayRecord<'a>> = std::collections::BTreeMap::new();
+    let mut by_source: std::collections::BTreeMap<(u32, u32), MergedOverlayRecord<'a>> =
+        std::collections::BTreeMap::new();
     for admission in admitted {
-        for (record, delta_outcome) in admission.table.records.iter().zip(&admission.region_deltas) {
+        for (table_record_index, (record, delta_outcome)) in admission
+            .table
+            .records
+            .iter()
+            .zip(&admission.region_deltas)
+            .enumerate()
+        {
             let key = (record.rom_start, record.rom_end);
             match by_source.entry(key) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -697,6 +705,7 @@ fn merge_admitted_overlay_records<'a>(
                         record: *record,
                         delta_outcome: *delta_outcome,
                         table: &admission.table,
+                        table_record_index,
                     });
                 }
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
@@ -705,6 +714,7 @@ fn merge_admitted_overlay_records<'a>(
                             record: *record,
                             delta_outcome: *delta_outcome,
                             table: &admission.table,
+                            table_record_index,
                         });
                     }
                 }
@@ -862,8 +872,15 @@ pub fn scan_recovered_overlay_regions(
 
     let mut accepted_banks = Vec::new();
     let mut table_evidence = vec![selection];
-    for (index, MergedOverlayRecord { record, delta_outcome, table, .. }) in
-        merged.iter().enumerate()
+    for (
+        index,
+        MergedOverlayRecord {
+            record,
+            delta_outcome,
+            table,
+            table_record_index,
+        },
+    ) in merged.iter().enumerate()
     {
         let (record, delta_outcome) = (record, delta_outcome);
         let index = index as u32;
@@ -880,8 +897,28 @@ pub fn scan_recovered_overlay_regions(
             );
             continue;
         };
+        let descriptor_source_matches = u32::try_from(*table_record_index)
+            .ok()
+            .and_then(|record_idx| record_idx.checked_mul(table.record_stride))
+            .and_then(|record_delta| table.table_rom_offset.checked_add(record_delta))
+            .and_then(|base| {
+                let raw_rom_start = rom.read_u32(
+                    usize::try_from(base.checked_add(table.field_rom_start)?).ok()?,
+                )?;
+                let raw_rom_end = rom.read_u32(
+                    usize::try_from(base.checked_add(table.field_rom_end)?).ok()?,
+                )?;
+                let normalized_rom_end = crate::overlay_regions::normalize_record_source_end(
+                    raw_rom_start,
+                    raw_rom_end,
+                    table.source_end_field,
+                )?;
+                Some(raw_rom_start == record.rom_start && normalized_rom_end == record.rom_end)
+            })
+            .unwrap_or(false);
         let destination_end = record.vram_dest.checked_add(byte_len);
-        let interval_valid = byte_len != 0
+        let interval_valid = descriptor_source_matches
+            && byte_len != 0
             && record.rom_end <= rom.len() as u32
             && record.rom_start.is_multiple_of(4)
             && record.rom_end.is_multiple_of(4)
@@ -911,10 +948,11 @@ pub fn scan_recovered_overlay_regions(
         let provenance = db.insert(Fact::Evidence {
             subject: BankAddr::new(&bank, record.vram_dest),
             note: format!(
-                "uniquely admitted ROM-only descriptor table at 0x{:x}, record {index}: ROM [0x{:x},0x{:x}) -> normalized descriptor VA 0x{:08x} (field={}); {delta_note}",
+                "uniquely admitted ROM-only descriptor table at 0x{:x}, record {table_record_index}: ROM [0x{:x},0x{:x}) (source_end={}) -> normalized descriptor VA 0x{:08x} (field={}); {delta_note}",
                 table.table_rom_offset,
                 record.rom_start,
                 record.rom_end,
+                table.source_end_field.label(),
                 record.vram_dest,
                 table.destination_field.label(),
             ),

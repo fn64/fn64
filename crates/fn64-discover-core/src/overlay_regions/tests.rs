@@ -42,6 +42,7 @@
             field_rom_start: 0,
             field_rom_end: 4,
             field_vram_dest: 8,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
             destination_field: DestinationFieldSemantics::Start,
             records,
         };
@@ -217,73 +218,77 @@
         config: &SearchConfig,
     ) -> Vec<CandidateTable> {
         let rom_len = rom_bytes.len() as u32;
+        if rom_bytes.len() < 12 {
+            return Vec::new();
+        }
         let mut raw = Vec::new();
-        for &stride in &config.strides {
-            if stride < 12 || !stride.is_multiple_of(4) {
-                continue;
-            }
-            let max_field_start = stride - 12;
-            let mut field_rom_start = 0u32;
-            while field_rom_start <= max_field_start {
-                let field_rom_end = field_rom_start + 4;
-                let field_vram_dest = field_rom_start + 8;
-                for destination_field in [
-                    DestinationFieldSemantics::Start,
-                    DestinationFieldSemantics::ExclusiveEnd,
-                ] {
-                    let mut offset = config.min_rom_offset;
-                    let last_table_start =
-                        rom_len.saturating_sub(stride.saturating_mul(config.min_records));
-                    while offset <= last_table_start {
-                        let read_rec = |base: u32| -> Option<CandidateRecord> {
-                            let raw = CandidateRecord {
-                                rom_start: read_u32_be(
+        for layout in &DESCRIPTOR_FIELD_LAYOUTS {
+            for &stride in &config.strides {
+                if stride < layout.span || !stride.is_multiple_of(4) || rom_len < stride {
+                    continue;
+                }
+                let max_base = stride - layout.span;
+                let mut base_field = 0u32;
+                while base_field <= max_base {
+                    let field_rom_start = base_field + layout.rel_rom_start;
+                    let field_rom_end = base_field + layout.rel_rom_end;
+                    let field_vram_dest = base_field + layout.rel_vram_dest;
+                    for &destination_field in layout.destination_fields {
+                        let mut offset = config.min_rom_offset;
+                        let last_table_start =
+                            rom_len.saturating_sub(stride.saturating_mul(config.min_records));
+                        while offset <= last_table_start {
+                            let first = parse_valid_layout_record(
+                                rom_bytes,
+                                rom_len,
+                                config,
+                                offset + base_field,
+                                layout,
+                                destination_field,
+                            );
+                            if first.is_none() {
+                                offset += 4;
+                                continue;
+                            }
+                            let mut records = Vec::new();
+                            let mut base = offset;
+                            while base <= rom_len.saturating_sub(stride) {
+                                match parse_valid_layout_record(
                                     rom_bytes,
-                                    (base + field_rom_start) as usize,
-                                )?,
-                                rom_end: read_u32_be(rom_bytes, (base + field_rom_end) as usize)?,
-                                vram_dest: read_u32_be(
-                                    rom_bytes,
-                                    (base + field_vram_dest) as usize,
-                                )?,
-                            };
-                            normalize_record_destination(raw, destination_field)
-                        };
-                        let first = read_rec(offset);
-                        if !first.is_some_and(|record| record_valid(&record, rom_len, config, rom_bytes)) {
-                            offset += 4;
-                            continue;
-                        }
-                        let mut records = Vec::new();
-                        let mut base = offset;
-                        while base <= rom_len.saturating_sub(stride) {
-                            match read_rec(base) {
-                                Some(record) if record_valid(&record, rom_len, config, rom_bytes) => {
-                                    records.push(record);
-                                    base += stride;
+                                    rom_len,
+                                    config,
+                                    base + base_field,
+                                    layout,
+                                    destination_field,
+                                ) {
+                                    Some(record) => {
+                                        records.push(record);
+                                        base += stride;
+                                    }
+                                    None => break,
                                 }
-                                _ => break,
+                            }
+                            if records.len() as u32 >= config.min_records
+                                && intervals_non_overlapping(&records)
+                            {
+                                raw.push(CandidateTable {
+                                    table_rom_offset: offset,
+                                    record_stride: stride,
+                                    field_rom_start,
+                                    field_rom_end,
+                                    field_vram_dest,
+                                    source_end_field: layout.source_end_field,
+                                    destination_field,
+                                    records,
+                                });
+                                offset = base;
+                            } else {
+                                offset += 4;
                             }
                         }
-                        if records.len() as u32 >= config.min_records
-                            && intervals_non_overlapping(&records)
-                        {
-                            raw.push(CandidateTable {
-                                table_rom_offset: offset,
-                                record_stride: stride,
-                                field_rom_start,
-                                field_rom_end,
-                                field_vram_dest,
-                                destination_field,
-                                records,
-                            });
-                            offset = base;
-                        } else {
-                            offset += 4;
-                        }
                     }
+                    base_field += 4;
                 }
-                field_rom_start += 4;
             }
         }
         canonicalize(raw)
@@ -474,6 +479,7 @@
                 field_rom_start: 0,
                 field_rom_end: 4,
                 field_vram_dest: 8,
+                source_end_field: SourceEndSemantics::ExclusiveEnd,
                 destination_field: DestinationFieldSemantics::Start,
                 records,
             }
@@ -568,6 +574,7 @@
                     field_rom_start: 0,
                     field_rom_end: 4,
                     field_vram_dest: 8,
+                    source_end_field: SourceEndSemantics::ExclusiveEnd,
                     destination_field,
                     records: vec![CandidateRecord {
                         rom_start,
@@ -1068,6 +1075,7 @@
             field_rom_start: 0x4,
             field_rom_end: 0x8,
             field_vram_dest: 0xc,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
             destination_field: DestinationFieldSemantics::Start,
             records: (0..4)
                 .map(|i| CandidateRecord {
@@ -1179,6 +1187,7 @@
             field_rom_start: 0x4,
             field_rom_end: 0x8,
             field_vram_dest: 0xc,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
             destination_field: DestinationFieldSemantics::Start,
             // Chained: each record's end opens the next record's start.
             records: (0..6)
@@ -1224,6 +1233,7 @@
             field_rom_start: 0x4,
             field_rom_end: 0x8,
             field_vram_dest: 0xc,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
             destination_field: DestinationFieldSemantics::Start,
             // Deliberate gaps: this proposes no contiguous span.
             records: (0..6)
@@ -1246,5 +1256,416 @@
             kept.len(),
             2,
             "without the chained shape, shared records are not evidence of misreading"
+        );
+    }
+
+    #[test]
+    fn recovers_vram_first_gapped_and_makerom_segment_layouts() {
+        let regions = [
+            (0x10000u32, 0x14000u32, 0x8010_0000u32),
+            (0x14000u32, 0x18000u32, 0x8014_0000u32),
+            (0x18000u32, 0x1c000u32, 0x8018_0000u32),
+        ];
+        // Layout 2: (vram_dest, rom_start, rom_end), stride 0x10
+        // Layout 3: (rom_start, rom_end, _, vram_dest), stride 0x10
+        // Layout 4: (vram_start, vram_end_with_bss, rom_start, rom_end), stride 0x10
+        for mode in ["vrr", "rr_x_v", "makerom_bss"] {
+            let mut rom = RomBuilder::new(0x28_000);
+            for (i, &(rs, re, vram)) in regions.iter().enumerate() {
+                let len = re - rs;
+                rom.plant_admissible_region(rs, len, vram);
+                let base = 0x2000 + i as u32 * 0x10;
+                match mode {
+                    "vrr" => {
+                        rom.put_u32(base, vram);
+                        rom.put_u32(base + 4, rs);
+                        rom.put_u32(base + 8, re);
+                    }
+                    "rr_x_v" => {
+                        rom.put_u32(base, rs);
+                        rom.put_u32(base + 4, re);
+                        rom.put_u32(base + 8, 0xdead_beef);
+                        rom.put_u32(base + 12, vram);
+                    }
+                    "makerom_bss" => {
+                        rom.put_u32(base, vram);
+                        rom.put_u32(base + 4, vram + len + 0x400);
+                        rom.put_u32(base + 8, rs);
+                        rom.put_u32(base + 12, re);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let config = SearchConfig::aki_family();
+            let recovery = recover_overlay_regions(&rom.bytes, &config, &DeltaVoteConfig::default(), 2);
+            let admitted: Vec<_> = recovery.admissions.iter().filter(|a| a.admitted).collect();
+            assert_eq!(admitted.len(), 1, "mode={mode} must uniquely admit");
+            assert_eq!(admitted[0].mapped_regions, 3);
+            assert_eq!(admitted[0].table.source_end_field, SourceEndSemantics::ExclusiveEnd);
+            assert_eq!(admitted[0].table.destination_field, DestinationFieldSemantics::Start);
+            assert_eq!(
+                enumerate_family_tables(&rom.bytes, &config),
+                enumerate_family_tables_reference(&rom.bytes, &config),
+                "sparse pre-index must match reference scan for mode={mode}"
+            );
+            rom.put_u32(0, 0x8037_1240);
+            let norm = crate::rom::normalize(&rom.bytes).unwrap();
+            let mut db = crate::facts::FactDb::new();
+            let banks = crate::banks::scan_recovered_overlay_regions(
+                &norm,
+                &recovery,
+                "recovered_overlays",
+                &crate::banks::BankNamePattern::new("overlay_", 0, ""),
+                &mut db,
+            );
+            assert_eq!(banks, ["overlay_0", "overlay_1", "overlay_2"]);
+        }
+
+        // Negative control for makerom: vram_end < vram_start + byte_len rejects Layout 4.
+        let mut bad = RomBuilder::new(0x28_000);
+        for (i, &(rs, re, vram)) in regions.iter().enumerate() {
+            bad.plant_admissible_region(rs, re - rs, vram);
+            let base = 0x2000 + i as u32 * 0x10;
+            bad.put_u32(base, vram);
+            bad.put_u32(base + 4, vram + 0x100); // smaller than byte_len 0x4000
+            bad.put_u32(base + 8, rs);
+            bad.put_u32(base + 12, re);
+        }
+        let bad_recovery = recover_overlay_regions(
+            &bad.bytes,
+            &SearchConfig::aki_family(),
+            &DeltaVoteConfig::default(),
+            2,
+        );
+        // Layout 4 (`field_vram_dest == 0, field_rom_start == 8, field_rom_end == 12`)
+        // must never even be enumerated when `vram_end < vram_start + byte_len`.
+        assert!(
+            !bad_recovery.candidate_tables.iter().any(|t| {
+                t.field_vram_dest == 0 && t.field_rom_start == 8 && t.field_rom_end == 12
+            }),
+            "makerom layout must reject vram_end < vram_start + byte_len"
+        );
+        // Downstream bank scanning must prove zero overlays from the malformed table.
+        bad.put_u32(0, 0x8037_1240);
+        let bad_norm = crate::rom::normalize(&bad.bytes).unwrap();
+        let mut bad_db = crate::facts::FactDb::new();
+        let bad_banks = crate::banks::scan_recovered_overlay_regions(
+            &bad_norm,
+            &bad_recovery,
+            "recovered_overlays",
+            &crate::banks::BankNamePattern::new("overlay_", 0, ""),
+            &mut bad_db,
+        );
+        assert!(bad_banks.is_empty());
+    }
+
+    #[test]
+    fn recovers_byte_length_descriptor_layouts_and_rejects_in_overlay_recipe() {
+        let regions = [
+            (0x10000u32, 0x4000u32, 0x8010_0000u32),
+            (0x14000u32, 0x4000u32, 0x8014_0000u32),
+            (0x18000u32, 0x4000u32, 0x8018_0000u32),
+        ];
+        for vram_first in [false, true] {
+            let mut rom = RomBuilder::new(0x28_000);
+            for (i, &(rs, len, vram)) in regions.iter().enumerate() {
+                rom.plant_admissible_region(rs, len, vram);
+                let base = 0x2000 + i as u32 * 0x24;
+                if vram_first {
+                    rom.put_u32(base, vram);
+                    rom.put_u32(base + 4, rs);
+                    rom.put_u32(base + 8, len);
+                } else {
+                    rom.put_u32(base, rs);
+                    rom.put_u32(base + 4, len);
+                    rom.put_u32(base + 8, vram);
+                }
+            }
+            let config = SearchConfig::aki_family();
+            let recovery = recover_overlay_regions(&rom.bytes, &config, &DeltaVoteConfig::default(), 2);
+            let admitted: Vec<_> = recovery.admissions.iter().filter(|a| a.admitted).collect();
+            assert_eq!(admitted.len(), 1);
+            assert_eq!(admitted[0].table.source_end_field, SourceEndSemantics::ByteLength);
+            assert_eq!(admitted[0].mapped_regions, 3);
+            rom.put_u32(0, 0x8037_1240);
+            let norm = crate::rom::normalize(&rom.bytes).unwrap();
+            let mut db = crate::facts::FactDb::new();
+            let banks = crate::banks::scan_recovered_overlay_regions(
+                &norm,
+                &recovery,
+                "recovered_overlays",
+                &crate::banks::BankNamePattern::new("overlay_", 0, ""),
+                &mut db,
+            );
+            assert_eq!(banks, ["overlay_0", "overlay_1", "overlay_2"]);
+            let mappings =
+                crate::overlay_load_mapping::admitted_overlay_load_mappings_v1(&rom.bytes, &recovery)
+                    .unwrap();
+            assert_eq!(mappings.len(), 3);
+            assert!(
+                crate::overlay_recipe::admitted_overlay_load_recipes_v1(&rom.bytes, &recovery)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn equally_supported_source_end_semantics_admit_neither() {
+        let mut rom = RomBuilder::new(0x30_000);
+        let specs = [
+            (SourceEndSemantics::ExclusiveEnd, 0x8000u32, 0x8010_0000u32),
+            (SourceEndSemantics::ByteLength, 0x18000, 0x8020_0000),
+        ];
+        let tables = specs
+            .into_iter()
+            .enumerate()
+            .map(|(index, (source_end_field, rom_start, va_start))| {
+                rom.plant_admissible_region(rom_start, 0x8000, va_start);
+                CandidateTable {
+                    table_rom_offset: 0x2000 + index as u32 * 0x10,
+                    record_stride: 0x10,
+                    field_rom_start: 0,
+                    field_rom_end: 4,
+                    field_vram_dest: 8,
+                    source_end_field,
+                    destination_field: DestinationFieldSemantics::Start,
+                    records: vec![CandidateRecord {
+                        rom_start,
+                        rom_end: rom_start + 0x8000,
+                        vram_dest: va_start,
+                    }],
+                }
+            })
+            .collect();
+        let recovery = admit_overlay_region_tables(
+            &rom.bytes,
+            &SearchConfig::aki_family(),
+            &DeltaVoteConfig::default(),
+            1,
+            tables,
+        );
+        assert!(recovery.admissions.iter().all(|a| !a.admitted));
+    }
+
+    #[test]
+    fn zero_bss_four_word_table_corroborates_canonical_start_semantics() {
+        let regions = [
+            (0x10000u32, 0x14000u32, 0x8010_0000u32),
+            (0x14000u32, 0x18000u32, 0x8014_0000u32),
+            (0x18000u32, 0x1c000u32, 0x8018_0000u32),
+        ];
+        for vram_first in [false, true] {
+            let mut rom = RomBuilder::new(0x28_000);
+            for (index, &(rom_start, rom_end, vram_start)) in regions.iter().enumerate() {
+                let len = rom_end - rom_start;
+                rom.plant_admissible_region(rom_start, len, vram_start);
+                let vram_end = vram_start + len;
+                let base = 0x2000 + index as u32 * 0x10;
+                if vram_first {
+                    rom.put_u32(base, vram_start);
+                    rom.put_u32(base + 4, vram_end);
+                    rom.put_u32(base + 8, rom_start);
+                    rom.put_u32(base + 12, rom_end);
+                } else {
+                    rom.put_u32(base, rom_start);
+                    rom.put_u32(base + 4, rom_end);
+                    rom.put_u32(base + 8, vram_start);
+                    rom.put_u32(base + 12, vram_end);
+                }
+            }
+            let recovery = recover_overlay_regions(
+                &rom.bytes,
+                &SearchConfig::aki_family(),
+                &DeltaVoteConfig::default(),
+                2,
+            );
+            let admitted: Vec<_> = recovery.admissions.iter().filter(|a| a.admitted).collect();
+            assert_eq!(admitted.len(), 1, "zero-BSS 4-word table (vram_first={vram_first}) must corroborate into one canonical admission");
+            assert_eq!(admitted[0].table.source_end_field, SourceEndSemantics::ExclusiveEnd);
+            assert_eq!(admitted[0].table.destination_field, DestinationFieldSemantics::Start);
+            assert_eq!(admitted[0].mapped_regions, 3);
+        }
+    }
+
+    #[test]
+    fn complete_table_with_conflicting_destinations_cannot_suppress_partial_agreeing_table() {
+        let mut rom = RomBuilder::new(0x38_000);
+        // Real 3-record table: 2 code regions + 1 data-only region (unmapped by delta_vote).
+        rom.plant_admissible_region(0x10000, 0x4000, 0x8010_0000);
+        rom.plant_admissible_region(0x14000, 0x4000, 0x8014_0000);
+        // 0x18000..0x1c000 stays zeroed (data-only).
+        let partial_real = CandidateTable {
+            table_rom_offset: 0x2000,
+            record_stride: 0x10,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 8,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![
+                CandidateRecord {
+                    rom_start: 0x10000,
+                    rom_end: 0x14000,
+                    vram_dest: 0x8010_0000,
+                },
+                CandidateRecord {
+                    rom_start: 0x14000,
+                    rom_end: 0x18000,
+                    vram_dest: 0x8014_0000,
+                },
+                CandidateRecord {
+                    rom_start: 0x18000,
+                    rom_end: 0x1c000,
+                    vram_dest: 0x8018_0000,
+                },
+            ],
+        };
+        // Misread sibling-column table over the 2 code regions with WRONG destinations.
+        let complete_conflicting = CandidateTable {
+            table_rom_offset: 0x2000,
+            record_stride: 0x10,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 12,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![
+                CandidateRecord {
+                    rom_start: 0x10000,
+                    rom_end: 0x14000,
+                    vram_dest: 0x8020_0000, // disagrees with delta_vote (0x8010_0000)
+                },
+                CandidateRecord {
+                    rom_start: 0x14000,
+                    rom_end: 0x18000,
+                    vram_dest: 0x8024_0000, // disagrees with delta_vote (0x8014_0000)
+                },
+            ],
+        };
+        let recovery = admit_overlay_region_tables(
+            &rom.bytes,
+            &SearchConfig::aki_family(),
+            &DeltaVoteConfig::default(),
+            2,
+            vec![partial_real.clone(), complete_conflicting],
+        );
+        let admitted: Vec<_> = recovery.admissions.iter().filter(|a| a.admitted).collect();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].table, partial_real);
+    }
+
+    #[test]
+    fn small_complete_table_cannot_suppress_larger_partial_table_with_more_agreements() {
+        let mut rom = RomBuilder::new(0x48_000);
+        // Large partial table: 3 agreeing code regions + 1 data-only region (3/4 mapped).
+        rom.plant_admissible_region(0x10000, 0x4000, 0x8010_0000);
+        rom.plant_admissible_region(0x14000, 0x4000, 0x8014_0000);
+        rom.plant_admissible_region(0x18000, 0x4000, 0x8018_0000);
+        // Small disjoint 2/2 complete table (2 agreeing code regions).
+        rom.plant_admissible_region(0x20000, 0x4000, 0x8020_0000);
+        rom.plant_admissible_region(0x24000, 0x4000, 0x8024_0000);
+        let large_partial = CandidateTable {
+            table_rom_offset: 0x2000,
+            record_stride: 0x10,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 8,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![
+                CandidateRecord { rom_start: 0x10000, rom_end: 0x14000, vram_dest: 0x8010_0000 },
+                CandidateRecord { rom_start: 0x14000, rom_end: 0x18000, vram_dest: 0x8014_0000 },
+                CandidateRecord { rom_start: 0x18000, rom_end: 0x1c000, vram_dest: 0x8018_0000 },
+                CandidateRecord { rom_start: 0x1c000, rom_end: 0x20000, vram_dest: 0x801c_0000 },
+            ],
+        };
+        let small_complete = CandidateTable {
+            table_rom_offset: 0x3000,
+            record_stride: 0x10,
+            field_rom_start: 0,
+            field_rom_end: 4,
+            field_vram_dest: 8,
+            source_end_field: SourceEndSemantics::ExclusiveEnd,
+            destination_field: DestinationFieldSemantics::Start,
+            records: vec![
+                CandidateRecord { rom_start: 0x20000, rom_end: 0x24000, vram_dest: 0x8020_0000 },
+                CandidateRecord { rom_start: 0x24000, rom_end: 0x28000, vram_dest: 0x8024_0000 },
+            ],
+        };
+        let recovery = admit_overlay_region_tables(
+            &rom.bytes,
+            &SearchConfig::aki_family(),
+            &DeltaVoteConfig::default(),
+            2,
+            vec![large_partial.clone(), small_complete.clone()],
+        );
+        let admitted: Vec<_> = recovery
+            .admissions
+            .iter()
+            .filter(|a| a.admitted)
+            .map(|a| &a.table)
+            .collect();
+        assert!(admitted.contains(&&large_partial));
+        assert!(admitted.contains(&&small_complete));
+    }
+
+    #[test]
+    fn rejects_records_whose_loaded_destination_exceeds_vram_hi() {
+        // Both byte-length and exclusive-end physical layouts must enforce
+        // `vram_dest + byte_len <= config.vram_hi` (0x8080_0000 for aki_family),
+        // not merely `vram_dest < config.vram_hi`.
+        let mut rom = RomBuilder::new(0x50_000);
+        // Valid region within 0x8000_0000..=0x8080_0000.
+        rom.plant_admissible_region(0x10_000, 0x4_000, 0x8010_0000);
+        // Destination starts inside RDRAM (0x807f_0000) but its 0x20000-byte
+        // span ends at 0x8081_0000 > config.vram_hi (0x8080_0000).
+        rom.plant_admissible_region(0x20_000, 0x20_000, 0x807f_0000);
+
+        // Layout 5: (rom_start, rom_len, vram_dest)
+        rom.put_u32(0x2000, 0x10_000);
+        rom.put_u32(0x2004, 0x4_000);
+        rom.put_u32(0x2008, 0x8010_0000);
+        rom.put_u32(0x200c, 0x20_000);
+        rom.put_u32(0x2010, 0x20_000);
+        rom.put_u32(0x2014, 0x807f_0000);
+
+        // Layout 1: (rom_start, rom_end, vram_dest)
+        rom.put_u32(0x3000, 0x10_000);
+        rom.put_u32(0x3004, 0x14_000);
+        rom.put_u32(0x3008, 0x8010_0000);
+        rom.put_u32(0x300c, 0x20_000);
+        rom.put_u32(0x3010, 0x40_000);
+        rom.put_u32(0x3014, 0x807f_0000);
+
+        let config = SearchConfig::aki_family();
+        let tables = enumerate_family_tables(&rom.bytes, &config);
+        assert!(
+            tables
+                .iter()
+                .all(|t| t.destination_field != DestinationFieldSemantics::Start),
+            "Start-addressed records overhanging config.vram_hi must not enumerate: {tables:?}"
+        );
+        assert!(
+            tables.iter().flat_map(|t| &t.records).all(|r| r
+                .vram_dest
+                .checked_add(r.byte_len())
+                .is_some_and(|end| end <= config.vram_hi)),
+            "every enumerated record's loaded range must fit within config.vram_hi: {tables:?}"
+        );
+        let recovery = recover_overlay_regions(&rom.bytes, &config, &DeltaVoteConfig::default(), 2);
+        assert!(recovery.admissions.iter().all(|a| !a.admitted));
+
+        // Exact boundary (0x807e_0000 + 0x20_000 == 0x8080_0000 == config.vram_hi)
+        // remains admissible.
+        rom.put_u32(0x2014, 0x807e_0000);
+        let tables_at_boundary = enumerate_family_tables(&rom.bytes, &config);
+        assert!(
+            tables_at_boundary.iter().any(|t| {
+                t.table_rom_offset == 0x2000
+                    && t.source_end_field == SourceEndSemantics::ByteLength
+                    && t.records.len() == 2
+                    && t.records[1].vram_dest == 0x807e_0000
+            }),
+            "exact vram_hi boundary must remain admissible"
         );
     }

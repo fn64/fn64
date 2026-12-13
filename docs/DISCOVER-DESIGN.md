@@ -302,6 +302,27 @@ digest.
 > precision rises 13.579582 points. Ten complete gate runs have byte-identical
 > stdout, SHA-256
 > `9b0dc15f92aac10586edf98a02873c0acfc57f4ff6f00f857546fcb1ec1c4440`.
+>
+> Implementation status (generalized physical descriptor layouts, 2026-12-13):
+> `overlay_regions::enumerate_family_tables` now enumerates six typed 3-word and
+> 4-word physical descriptor layouts across 4-byte aligned strides `0x0c..=0x48`
+> (inherited intentionally by `SearchConfig::vrom_family()`):
+> `(rom_start, rom_end, vram_dest)`, `(vram_dest, rom_start, rom_end)`,
+> `(rom_start, rom_end, _, vram_dest)`, `(vram_start, vram_end, rom_start, rom_end)`,
+> `(rom_start, rom_len, vram_dest)`, and `(vram_dest, rom_start, rom_len)`.
+> Every physical layout validates `vram_dest + byte_len <= config.vram_hi` and
+> retains `SourceEndSemantics` (`ExclusiveEnd` / `ByteLength`) alongside
+> `DestinationFieldSemantics` (`Start` / `ExclusiveEnd`) through `banks`,
+> `overlay_load_mapping`, and `overlay_recipe` (which strictly rejects
+> `ByteLength`). Physical enumeration currently produces three of the four
+> `(SourceEndSemantics, DestinationFieldSemantics)` pairs (`(ByteLength, ExclusiveEnd)`
+> is unenumerated), while `admit_overlay_region_tables` handles all four via
+> exact delta-vote agreement (treating identical proven `(rom_start, rom_end, vram_dest)`
+> sets as corroboration and refusing ties over distinct sets); complete
+> tables suppress only partial tables with no more agreeing regions.
+> `pi_dma::branch_target` also decodes J-type `j` (`0x02`) using region targets
+> instead of I-type offsets, excludes `jal` (`0x03`), and requires loop targets
+> to remain inside `[entry_va, nested_dma_call]`.
 
 A ROM offset is not inherently tied to one runtime address. Discover candidate
 ROM-to-RDRAM mappings from:

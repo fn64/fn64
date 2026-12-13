@@ -1,5 +1,5 @@
 use super::*;
-use crate::overlay_regions::{CandidateRecord, DestinationFieldSemantics};
+use crate::overlay_regions::{CandidateRecord, DestinationFieldSemantics, SourceEndSemantics};
 
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
@@ -21,6 +21,7 @@ fn load_only_rom() -> (Vec<u8>, CandidateTable) {
         field_rom_start: 0x0,
         field_rom_end: 0x4,
         field_vram_dest: 0x8,
+        source_end_field: SourceEndSemantics::ExclusiveEnd,
         destination_field: DestinationFieldSemantics::Start,
         records: vec![
             CandidateRecord {
@@ -279,6 +280,7 @@ fn a_repeated_start_and_bound_prove_an_allocation_extent() {
         field_rom_start: 0x14,
         field_rom_end: 0x18,
         field_vram_dest: 0x1c,
+        source_end_field: SourceEndSemantics::ExclusiveEnd,
         destination_field: DestinationFieldSemantics::Start,
         records: vec![CandidateRecord {
             rom_start: 0x2000,
@@ -315,6 +317,7 @@ fn two_unrepeated_ascending_words_are_not_an_extent() {
         field_rom_start: 0x14,
         field_rom_end: 0x18,
         field_vram_dest: 0x1c,
+        source_end_field: SourceEndSemantics::ExclusiveEnd,
         destination_field: DestinationFieldSemantics::Start,
         records: vec![CandidateRecord {
             rom_start: 0x2000,
@@ -477,5 +480,40 @@ fn a_load_only_mapping_carries_no_section_extents() {
         mapping.schema,
         crate::overlay_recipe::OVERLAY_RECIPE_SCHEMA_V1,
         "the schema string must distinguish this from a proven recipe"
+    );
+}
+
+#[test]
+fn load_only_byte_length_source_end_normalizes_and_rejects_raw_end_mismatch() {
+    let (mut rom, mut table) = load_only_rom();
+    table.source_end_field = SourceEndSemantics::ByteLength;
+    for (index, record) in table.records.iter().enumerate() {
+        let field =
+            table.table_rom_offset + index as u32 * table.record_stride + table.field_rom_end;
+        put(&mut rom, field as usize, record.byte_len());
+    }
+
+    let mappings = parse_overlay_load_mappings_v1(&rom, &table).unwrap();
+    assert_eq!(mappings.len(), 2);
+    assert_eq!(mappings[0].rom_start, 0x2000);
+    assert_eq!(mappings[0].rom_end, 0x2100);
+    assert_eq!(mappings[0].loaded_byte_len(), 0x100);
+    assert_eq!(mappings[0].load_start, Some(0x8010_0000));
+    assert_eq!(mappings[1].rom_start, 0x2100);
+    assert_eq!(mappings[1].rom_end, 0x2200);
+
+    // Putting the raw exclusive end in a ByteLength table must fail the
+    // descriptor re-read check rather than silently trusting `CandidateRecord`.
+    put(&mut rom, 0x104, table.records[0].rom_end);
+    assert_eq!(
+        parse_overlay_load_mappings_v1(&rom, &table),
+        Err(OverlayLoadMappingError::SourceFieldsChanged { record: 0 })
+    );
+
+    // Overflowing `rom_start + raw_len` also fails cleanly.
+    put(&mut rom, 0x104, u32::MAX);
+    assert_eq!(
+        parse_overlay_load_mappings_v1(&rom, &table),
+        Err(OverlayLoadMappingError::SourceFieldsChanged { record: 0 })
     );
 }

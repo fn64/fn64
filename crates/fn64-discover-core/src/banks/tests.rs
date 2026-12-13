@@ -388,6 +388,7 @@
             field_rom_start: 0x18,
             field_rom_end: 0x1c,
             field_vram_dest: 0x20,
+            source_end_field: crate::overlay_regions::SourceEndSemantics::ExclusiveEnd,
             destination_field: crate::overlay_regions::DestinationFieldSemantics::Start,
             records: vec![crate::overlay_regions::CandidateRecord {
                 rom_start,
@@ -400,6 +401,42 @@
             region_deltas: vec![Some((inferred_va.wrapping_sub(rom_start), inferred_va))],
             mapped_regions: 1,
             admitted: true,
+        }
+    }
+
+    fn plant_recovery_descriptors(
+        rom: &mut NormalizedRom,
+        recovery: &crate::overlay_regions::OverlayRecovery,
+    ) {
+        for admission in &recovery.admissions {
+            let table = &admission.table;
+            for (index, record) in table.records.iter().enumerate() {
+                let base =
+                    (table.table_rom_offset + index as u32 * table.record_stride) as usize;
+                let raw_end = match table.source_end_field {
+                    crate::overlay_regions::SourceEndSemantics::ExclusiveEnd => record.rom_end,
+                    crate::overlay_regions::SourceEndSemantics::ByteLength => {
+                        record.rom_end - record.rom_start
+                    }
+                };
+                let raw_dest = match table.destination_field {
+                    crate::overlay_regions::DestinationFieldSemantics::Start => record.vram_dest,
+                    crate::overlay_regions::DestinationFieldSemantics::ExclusiveEnd => {
+                        record.vram_dest + (record.rom_end - record.rom_start)
+                    }
+                };
+                write_u32(
+                    &mut rom.bytes,
+                    base + table.field_rom_start as usize,
+                    record.rom_start,
+                );
+                write_u32(&mut rom.bytes, base + table.field_rom_end as usize, raw_end);
+                write_u32(
+                    &mut rom.bytes,
+                    base + table.field_vram_dest as usize,
+                    raw_dest,
+                );
+            }
         }
     }
 
@@ -420,13 +457,14 @@
 
     #[test]
     fn unique_recovered_table_with_matching_delta_proves_load_image() {
-        let rom = make_test_rom(0x8000_0400, 0x5000);
+        let mut rom = make_test_rom(0x8000_0400, 0x5000);
         let recovery = recovery_with(vec![recovered_table(
             0x1800,
             0x2000,
             0x8010_0000,
             0x8010_0000,
         )]);
+        plant_recovery_descriptors(&mut rom, &recovery);
         let mut db = FactDb::new();
         let banks = scan_recovered_overlay_regions(
             &rom,
@@ -462,13 +500,14 @@
 
     #[test]
     fn recovered_delta_disagreeing_with_descriptor_stays_conflict() {
-        let rom = make_test_rom(0x8000_0400, 0x5000);
+        let mut rom = make_test_rom(0x8000_0400, 0x5000);
         let recovery = recovery_with(vec![recovered_table(
             0x1800,
             0x2000,
             0x8010_0000,
             0x8010_1000,
         )]);
+        plant_recovery_descriptors(&mut rom, &recovery);
         let mut db = FactDb::new();
         let banks = scan_recovered_overlay_regions(
             &rom,
@@ -491,11 +530,12 @@
         // Several admitted tables are fragments or stride aliases of one
         // descriptor array unless they actually disagree. These two claim
         // disjoint ROM sources at disjoint destinations, so both map.
-        let rom = make_test_rom(0x8000_0400, 0x5000);
+        let mut rom = make_test_rom(0x8000_0400, 0x5000);
         let recovery = recovery_with(vec![
             recovered_table(0x1800, 0x2000, 0x8010_0000, 0x8010_0000),
             recovered_table(0x1900, 0x3000, 0x8020_0000, 0x8020_0000),
         ]);
+        plant_recovery_descriptors(&mut rom, &recovery);
         let mut db = FactDb::new();
         let banks = scan_recovered_overlay_regions(
             &rom,
@@ -680,4 +720,54 @@
             }
         ));
         assert!(db.proven_rom_mappings().is_empty());
+    }
+
+    #[test]
+    fn byte_length_recovered_table_normalizes_source_end_and_rejects_mismatch() {
+        let mut rom = make_test_rom(0x8000_0400, 0x6000);
+        let mut admission = recovered_table(0x1800, 0x2000, 0x8010_0000, 0x8010_0000);
+        // `(vram_dest, rom_start, rom_len)` field order with ByteLength semantics.
+        admission.table.record_stride = 0x0c;
+        admission.table.field_vram_dest = 0;
+        admission.table.field_rom_start = 4;
+        admission.table.field_rom_end = 8;
+        admission.table.source_end_field = crate::overlay_regions::SourceEndSemantics::ByteLength;
+        let recovery = recovery_with(vec![admission]);
+        plant_recovery_descriptors(&mut rom, &recovery);
+
+        let mut db = FactDb::new();
+        let banks = scan_recovered_overlay_regions(
+            &rom,
+            &recovery,
+            "recovered_overlays",
+            &BankNamePattern::new("overlay_", 0, ""),
+            &mut db,
+        );
+        assert_eq!(banks, ["overlay_0"]);
+        assert_eq!(
+            db.conclusion("bank:overlay_0").unwrap().state,
+            ProofState::Proven
+        );
+        assert!(db.facts().iter().any(|fact| matches!(
+            fact,
+            Fact::Evidence { note, .. } if note.contains("source_end=length")
+        )));
+
+        // Corrupting the raw byte-length word in ROM so `rom_start + raw_len != candidate.rom_end`
+        // must reject the record rather than silently trusting `CandidateRecord`.
+        write_u32(&mut rom.bytes, 0x1800 + 8, 0x3000);
+        let mut db_bad = FactDb::new();
+        let bad_banks = scan_recovered_overlay_regions(
+            &rom,
+            &recovery,
+            "recovered_overlays",
+            &BankNamePattern::new("overlay_", 0, ""),
+            &mut db_bad,
+        );
+        assert!(bad_banks.is_empty());
+        assert_eq!(
+            db_bad.conclusion("bank:overlay_0").unwrap().state,
+            ProofState::Rejected
+        );
+        assert!(db_bad.proven_rom_mappings().is_empty());
     }

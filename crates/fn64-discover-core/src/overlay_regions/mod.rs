@@ -138,7 +138,8 @@ impl SearchConfig {
             vram_lo: 0x8000_0000,
             vram_hi: 0x8080_0000,
             strides: vec![
-                0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x38, 0x40,
+                0x0c, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c,
+                0x40, 0x44, 0x48,
             ],
             min_records: 2,
         }
@@ -166,6 +167,9 @@ impl SearchConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRecord {
     pub rom_start: u32,
+    /// Normalized exclusive ROM end. [`CandidateTable::source_end_field`]
+    /// records whether the source field held this value directly or held the
+    /// byte length.
     pub rom_end: u32,
     /// Normalized destination start. [`CandidateTable::destination_field`]
     /// records whether the source field held this value directly or held the
@@ -181,7 +185,29 @@ impl CandidateRecord {
     }
 }
 
-/// Meaning of the third address field in a physical overlay descriptor.
+/// Meaning of the source-extent field in a physical overlay descriptor.
+///
+/// Keeping the interpretation on the candidate table lets byte-length
+/// descriptors normalize into exclusive `[rom_start, rom_end)` intervals while
+/// downstream consumers still verify the raw descriptor word they came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceEndSemantics {
+    #[default]
+    ExclusiveEnd,
+    ByteLength,
+}
+
+impl SourceEndSemantics {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ExclusiveEnd => "end",
+            Self::ByteLength => "length",
+        }
+    }
+}
+
+/// Meaning of the destination address field in a physical overlay descriptor.
 ///
 /// Both layouts occur in ROMs. Keeping the interpretation on the candidate
 /// table prevents an end address from being silently treated as a start while
@@ -204,11 +230,11 @@ impl DestinationFieldSemantics {
 }
 
 /// A candidate table: where it sits, its shape, and the records it yields.
-/// Identity for canonicalization is the destination-field semantics plus the
-/// normalized record geometry, not the `(offset, field)` phase -- a table read
-/// at `+0` with `field_rom_start = 0` and the same table read one word earlier
-/// with `field_rom_start = 4` describe the identical overlays and must not both
-/// count.
+/// Identity for canonicalization is the source-end/destination-field semantics
+/// plus the normalized record geometry, not the `(offset, field)` phase -- a
+/// table read at `+0` with `field_rom_start = 0` and the same table read one
+/// word earlier with `field_rom_start = 4` describe the identical overlays and
+/// must not both count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateTable {
     pub table_rom_offset: u32,
@@ -216,6 +242,8 @@ pub struct CandidateTable {
     pub field_rom_start: u32,
     pub field_rom_end: u32,
     pub field_vram_dest: u32,
+    #[serde(default)]
+    pub source_end_field: SourceEndSemantics,
     #[serde(default)]
     pub destination_field: DestinationFieldSemantics,
     pub records: Vec<CandidateRecord>,
@@ -264,6 +292,10 @@ fn record_valid(
         && rec.byte_len() <= config.max_region_len
         && rec.vram_dest >= config.vram_lo
         && rec.vram_dest < config.vram_hi
+        && rec
+            .vram_dest
+            .checked_add(rec.byte_len())
+            .is_some_and(|vram_end| vram_end <= config.vram_hi)
         && rec.vram_dest.is_multiple_of(4);
     structurally_valid
         && (rec.byte_len() >= config.min_region_len
@@ -302,6 +334,17 @@ fn image_declares_its_own_length(
     word(0) == Some(IMAGE_HEADER_MAGIC) && word(3) == Some(byte_len)
 }
 
+pub fn normalize_record_source_end(
+    rom_start: u32,
+    raw_end_or_len: u32,
+    semantics: SourceEndSemantics,
+) -> Option<u32> {
+    match semantics {
+        SourceEndSemantics::ExclusiveEnd => Some(raw_end_or_len),
+        SourceEndSemantics::ByteLength => rom_start.checked_add(raw_end_or_len),
+    }
+}
+
 fn normalize_record_destination(
     mut record: CandidateRecord,
     semantics: DestinationFieldSemantics,
@@ -311,6 +354,139 @@ fn normalize_record_destination(
         DestinationFieldSemantics::Start => record.vram_dest,
         DestinationFieldSemantics::ExclusiveEnd => record.vram_dest.checked_sub(byte_len)?,
     };
+    Some(record)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DescriptorFieldLayout {
+    pub span: u32,
+    pub rel_rom_start: u32,
+    pub rel_rom_end: u32,
+    pub rel_vram_dest: u32,
+    pub rel_vram_end_bound: Option<u32>,
+    pub source_end_field: SourceEndSemantics,
+    pub destination_fields: &'static [DestinationFieldSemantics],
+}
+
+pub(crate) const DESCRIPTOR_FIELD_LAYOUTS: [DescriptorFieldLayout; 6] = [
+    // 1. (rom_start, rom_end, vram_dest) -- classic AKI layout
+    DescriptorFieldLayout {
+        span: 12,
+        rel_rom_start: 0,
+        rel_rom_end: 4,
+        rel_vram_dest: 8,
+        rel_vram_end_bound: None,
+        source_end_field: SourceEndSemantics::ExclusiveEnd,
+        destination_fields: &[
+            DestinationFieldSemantics::Start,
+            DestinationFieldSemantics::ExclusiveEnd,
+        ],
+    },
+    // 2. (vram_dest, rom_start, rom_end)
+    DescriptorFieldLayout {
+        span: 12,
+        rel_rom_start: 4,
+        rel_rom_end: 8,
+        rel_vram_dest: 0,
+        rel_vram_end_bound: None,
+        source_end_field: SourceEndSemantics::ExclusiveEnd,
+        destination_fields: &[
+            DestinationFieldSemantics::Start,
+            DestinationFieldSemantics::ExclusiveEnd,
+        ],
+    },
+    // 3. (rom_start, rom_end, _, vram_dest)
+    DescriptorFieldLayout {
+        span: 16,
+        rel_rom_start: 0,
+        rel_rom_end: 4,
+        rel_vram_dest: 12,
+        rel_vram_end_bound: None,
+        source_end_field: SourceEndSemantics::ExclusiveEnd,
+        destination_fields: &[
+            DestinationFieldSemantics::Start,
+            DestinationFieldSemantics::ExclusiveEnd,
+        ],
+    },
+    // 4. (vram_start, vram_end, rom_start, rom_end) -- makerom segment linker descriptor
+    DescriptorFieldLayout {
+        span: 16,
+        rel_rom_start: 8,
+        rel_rom_end: 12,
+        rel_vram_dest: 0,
+        rel_vram_end_bound: Some(4),
+        source_end_field: SourceEndSemantics::ExclusiveEnd,
+        destination_fields: &[DestinationFieldSemantics::Start],
+    },
+    // 5. (rom_start, rom_len, vram_dest)
+    DescriptorFieldLayout {
+        span: 12,
+        rel_rom_start: 0,
+        rel_rom_end: 4,
+        rel_vram_dest: 8,
+        rel_vram_end_bound: None,
+        source_end_field: SourceEndSemantics::ByteLength,
+        destination_fields: &[DestinationFieldSemantics::Start],
+    },
+    // 6. (vram_dest, rom_start, rom_len)
+    DescriptorFieldLayout {
+        span: 12,
+        rel_rom_start: 4,
+        rel_rom_end: 8,
+        rel_vram_dest: 0,
+        rel_vram_end_bound: None,
+        source_end_field: SourceEndSemantics::ByteLength,
+        destination_fields: &[DestinationFieldSemantics::Start],
+    },
+];
+
+fn parse_valid_layout_record(
+    rom_bytes: &[u8],
+    rom_len: u32,
+    config: &SearchConfig,
+    tuple_offset: u32,
+    layout: &DescriptorFieldLayout,
+    destination_field: DestinationFieldSemantics,
+) -> Option<CandidateRecord> {
+    let rom_start = read_u32_be(
+        rom_bytes,
+        tuple_offset.checked_add(layout.rel_rom_start)? as usize,
+    )?;
+    if rom_start < config.min_rom_offset || rom_start >= rom_len || !rom_start.is_multiple_of(4) {
+        return None;
+    }
+    let raw_end_or_len = read_u32_be(
+        rom_bytes,
+        tuple_offset.checked_add(layout.rel_rom_end)? as usize,
+    )?;
+    let rom_end = normalize_record_source_end(rom_start, raw_end_or_len, layout.source_end_field)?;
+    if rom_end <= rom_start
+        || rom_end > rom_len
+        || !rom_end.is_multiple_of(4)
+        || (rom_end - rom_start) > config.max_region_len
+    {
+        return None;
+    }
+    let vram_dest = read_u32_be(
+        rom_bytes,
+        tuple_offset.checked_add(layout.rel_vram_dest)? as usize,
+    )?;
+    let raw = CandidateRecord {
+        rom_start,
+        rom_end,
+        vram_dest,
+    };
+    let record = normalize_record_destination(raw, destination_field)?;
+    if !record_valid(&record, rom_len, config, rom_bytes) {
+        return None;
+    }
+    if let Some(rel_vram_end) = layout.rel_vram_end_bound {
+        let vram_end = read_u32_be(rom_bytes, tuple_offset.checked_add(rel_vram_end)? as usize)?;
+        let min_vram_end = record.vram_dest.checked_add(record.byte_len())?;
+        if vram_end < min_vram_end || vram_end > config.vram_hi || !vram_end.is_multiple_of(4) {
+            return None;
+        }
+    }
     Some(record)
 }
 
@@ -339,105 +515,134 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
 /// to disambiguate.
 pub fn enumerate_family_tables(rom_bytes: &[u8], config: &SearchConfig) -> Vec<CandidateTable> {
     let rom_len = rom_bytes.len() as u32;
+    if rom_bytes.len() < 12 {
+        return Vec::new();
+    }
     let mut raw: Vec<CandidateTable> = Vec::new();
 
-    // A candidate record's three adjacent words do not depend on the table
-    // stride or field phase. Index the sparse set of valid triples once. The
-    // exhaustive search below still visits every stride/phase combination,
-    // but it no longer rereads and revalidates the whole ROM for each one.
-    let last_record_start = rom_bytes.len().saturating_sub(12);
-    let valid_record_offsets = (config.min_rom_offset as usize..=last_record_start)
-        .step_by(4)
-        .filter_map(|offset| {
-            let raw = CandidateRecord {
-                rom_start: read_u32_be(rom_bytes, offset)?,
-                rom_end: read_u32_be(rom_bytes, offset + 4)?,
-                vram_dest: read_u32_be(rom_bytes, offset + 8)?,
-            };
-            [
-                DestinationFieldSemantics::Start,
-                DestinationFieldSemantics::ExclusiveEnd,
-            ]
-            .into_iter()
-            .filter_map(|semantics| normalize_record_destination(raw, semantics))
-            .any(|record| record_valid(&record, rom_len, config, rom_bytes))
-            .then_some(offset as u32)
+    // A candidate record's tuple words do not depend on the table stride or
+    // field phase. Pre-index the sparse set of valid tuple offsets per layout
+    // in a single sequential pass over the ROM so 64 MiB images stay fast while
+    // every stride/phase combination is still visited exhaustively.
+    let mut valid_offsets_per_layout: [Vec<u32>; DESCRIPTOR_FIELD_LAYOUTS.len()] =
+        std::array::from_fn(|_| Vec::new());
+    let last_12 = rom_bytes.len() - 12;
+    let last_16 = rom_bytes.len().saturating_sub(16);
+    let plausible_rom_start = |word: u32| -> bool {
+        word >= config.min_rom_offset && word < rom_len && word.is_multiple_of(4)
+    };
+    let layout_has_valid_record = |offset: u32, layout: &DescriptorFieldLayout| -> bool {
+        layout.destination_fields.iter().any(|&semantics| {
+            parse_valid_layout_record(rom_bytes, rom_len, config, offset, layout, semantics)
+                .is_some()
         })
-        .collect::<Vec<_>>();
-    let read_valid_record =
-        |offset: u32, semantics: DestinationFieldSemantics| -> Option<CandidateRecord> {
-            let offset = offset as usize;
-            let raw = CandidateRecord {
-                rom_start: read_u32_be(rom_bytes, offset)?,
-                rom_end: read_u32_be(rom_bytes, offset + 4)?,
-                vram_dest: read_u32_be(rom_bytes, offset + 8)?,
-            };
-            let record = normalize_record_destination(raw, semantics)?;
-            record_valid(&record, rom_len, config, rom_bytes).then_some(record)
-        };
+    };
 
-    for &stride in &config.strides {
-        if stride < 12 || !stride.is_multiple_of(4) {
-            continue;
-        }
-        // rom_end must immediately follow rom_start (adjacent u32 fields), and
-        // vram_dest must immediately follow rom_end -- the AKI family layout.
-        // The field_rom_start slides across the record so a table whose first
-        // field is not a rom_start is still found at the right phase.
-        let max_field_start = stride - 12; // room for start, end, vram
-        let mut field_rom_start = 0u32;
-        while field_rom_start <= max_field_start {
-            let field_rom_end = field_rom_start + 4;
-            let field_vram_dest = field_rom_start + 8;
-
-            for destination_field in [
-                DestinationFieldSemantics::Start,
-                DestinationFieldSemantics::ExclusiveEnd,
-            ] {
-                let last_table_start =
-                    rom_len.saturating_sub(stride.saturating_mul(config.min_records));
-                let mut next_offset = config.min_rom_offset;
-                for &record_offset in &valid_record_offsets {
-                    let Some(offset) = record_offset.checked_sub(field_rom_start) else {
-                        continue;
-                    };
-                    if offset < next_offset || offset > last_table_start {
-                        continue;
-                    }
-
-                    let mut records = Vec::new();
-                    let mut base = offset;
-                    while base <= rom_len.saturating_sub(stride) {
-                        match read_valid_record(base + field_rom_start, destination_field) {
-                            Some(rec) => {
-                                records.push(rec);
-                                base += stride;
-                            }
-                            _ => break,
-                        }
-                    }
-
-                    if records.len() as u32 >= config.min_records
-                        && intervals_non_overlapping(&records)
-                    {
-                        raw.push(CandidateTable {
-                            table_rom_offset: offset,
-                            record_stride: stride,
-                            field_rom_start,
-                            field_rom_end,
-                            field_vram_dest,
-                            destination_field,
-                            records,
-                        });
-                        // Skip past the consumed run: overlapping sub-runs of
-                        // the same table are not independent discoveries.
-                        next_offset = base;
-                    } else {
-                        next_offset = offset + 4;
-                    }
+    for offset in (config.min_rom_offset as usize..=last_12).step_by(4) {
+        let offset_u32 = offset as u32;
+        let w0 = u32::from_be_bytes(rom_bytes[offset..offset + 4].try_into().unwrap());
+        let w1 = u32::from_be_bytes(rom_bytes[offset + 4..offset + 8].try_into().unwrap());
+        if plausible_rom_start(w0) {
+            for layout_index in [0usize, 4] {
+                if layout_has_valid_record(offset_u32, &DESCRIPTOR_FIELD_LAYOUTS[layout_index]) {
+                    valid_offsets_per_layout[layout_index].push(offset_u32);
                 }
             }
-            field_rom_start += 4;
+            if offset <= last_16
+                && layout_has_valid_record(offset_u32, &DESCRIPTOR_FIELD_LAYOUTS[2])
+            {
+                valid_offsets_per_layout[2].push(offset_u32);
+            }
+        }
+        if plausible_rom_start(w1) {
+            for layout_index in [1usize, 5] {
+                if layout_has_valid_record(offset_u32, &DESCRIPTOR_FIELD_LAYOUTS[layout_index]) {
+                    valid_offsets_per_layout[layout_index].push(offset_u32);
+                }
+            }
+        }
+        if offset <= last_16 {
+            let w2 = u32::from_be_bytes(rom_bytes[offset + 8..offset + 12].try_into().unwrap());
+            if plausible_rom_start(w2)
+                && layout_has_valid_record(offset_u32, &DESCRIPTOR_FIELD_LAYOUTS[3])
+            {
+                valid_offsets_per_layout[3].push(offset_u32);
+            }
+        }
+    }
+
+    for (layout, valid_record_offsets) in DESCRIPTOR_FIELD_LAYOUTS
+        .iter()
+        .zip(&valid_offsets_per_layout)
+    {
+        if valid_record_offsets.is_empty() {
+            continue;
+        }
+        for &stride in &config.strides {
+            if stride < layout.span || !stride.is_multiple_of(4) || rom_len < stride {
+                continue;
+            }
+            let max_base_field = stride - layout.span;
+            let mut base_field = 0u32;
+            while base_field <= max_base_field {
+                let field_rom_start = base_field + layout.rel_rom_start;
+                let field_rom_end = base_field + layout.rel_rom_end;
+                let field_vram_dest = base_field + layout.rel_vram_dest;
+
+                for &destination_field in layout.destination_fields {
+                    let last_table_start =
+                        rom_len.saturating_sub(stride.saturating_mul(config.min_records));
+                    let mut next_offset = config.min_rom_offset;
+                    for &record_offset in valid_record_offsets {
+                        let Some(offset) = record_offset.checked_sub(base_field) else {
+                            continue;
+                        };
+                        if offset < next_offset || offset > last_table_start {
+                            continue;
+                        }
+
+                        let mut records = Vec::new();
+                        let mut base = offset;
+                        while base <= rom_len.saturating_sub(stride) {
+                            match parse_valid_layout_record(
+                                rom_bytes,
+                                rom_len,
+                                config,
+                                base + base_field,
+                                layout,
+                                destination_field,
+                            ) {
+                                Some(rec) => {
+                                    records.push(rec);
+                                    base += stride;
+                                }
+                                None => break,
+                            }
+                        }
+
+                        if records.len() as u32 >= config.min_records
+                            && intervals_non_overlapping(&records)
+                        {
+                            raw.push(CandidateTable {
+                                table_rom_offset: offset,
+                                record_stride: stride,
+                                field_rom_start,
+                                field_rom_end,
+                                field_vram_dest,
+                                source_end_field: layout.source_end_field,
+                                destination_field,
+                                records,
+                            });
+                            // Skip past the consumed run: overlapping sub-runs of
+                            // the same table are not independent discoveries.
+                            next_offset = base;
+                        } else {
+                            next_offset = offset + 4;
+                        }
+                    }
+                }
+                base_field += 4;
+            }
         }
     }
 
@@ -445,16 +650,25 @@ pub fn enumerate_family_tables(rom_bytes: &[u8], config: &SearchConfig) -> Vec<C
 }
 
 /// Collapse phase aliases: keep one table per distinct normalized geometry and
-/// destination-field semantics, choosing the lowest `table_rom_offset` (then
-/// the smallest field layout) as the canonical representative. Deterministic.
+/// source/destination field semantics, choosing the lowest `table_rom_offset`
+/// (then the smallest stride and field offsets) as the canonical
+/// representative. Deterministic.
 fn canonicalize(mut raw: Vec<CandidateTable>) -> Vec<CandidateTable> {
     raw.sort_by(|a, b| {
         a.table_rom_offset
             .cmp(&b.table_rom_offset)
             .then(a.record_stride.cmp(&b.record_stride))
             .then(a.field_rom_start.cmp(&b.field_rom_start))
+            .then(a.field_rom_end.cmp(&b.field_rom_end))
+            .then(a.field_vram_dest.cmp(&b.field_vram_dest))
+            .then(a.source_end_field.cmp(&b.source_end_field))
+            .then(a.destination_field.cmp(&b.destination_field))
     });
-    let mut seen: BTreeSet<(DestinationFieldSemantics, Vec<(u32, u32, u32)>)> = BTreeSet::new();
+    let mut seen: BTreeSet<(
+        SourceEndSemantics,
+        DestinationFieldSemantics,
+        Vec<(u32, u32, u32)>,
+    )> = BTreeSet::new();
     let mut out = Vec::new();
     for table in raw {
         let geometry = table
@@ -462,7 +676,7 @@ fn canonicalize(mut raw: Vec<CandidateTable>) -> Vec<CandidateTable> {
             .iter()
             .map(|record| (record.rom_start, record.rom_end, record.vram_dest))
             .collect();
-        if seen.insert((table.destination_field, geometry)) {
+        if seen.insert((table.source_end_field, table.destination_field, geometry)) {
             out.push(table);
         }
     }
@@ -510,6 +724,7 @@ fn collapse_stride_aliases(tables: Vec<CandidateTable>) -> Vec<CandidateTable> {
         .filter(|(index, table)| {
             !tables.iter().enumerate().any(|(other_index, other)| {
                 other_index != *index
+                    && other.source_end_field == table.source_end_field
                     && other.destination_field == table.destination_field
                     && other.record_stride < table.record_stride
                     && table.record_stride.is_multiple_of(other.record_stride)
@@ -1118,6 +1333,18 @@ pub fn recover_overlay_regions(
 /// Corpus-wide this splits the 26 into 15 collapsible and 11 that stay
 /// ambiguous. Sharing is the discriminator; a subset test would NOT work,
 /// because Knife Edge's tables overlap without either containing the other.
+fn delta_destination_agreements(admission: &TableAdmission) -> usize {
+    admission
+        .table
+        .records
+        .iter()
+        .zip(&admission.region_deltas)
+        .filter(|(record, outcome)| {
+            outcome.is_some_and(|(_, va_start)| va_start == record.vram_dest)
+        })
+        .count()
+}
+
 fn collapse_overlapping_admissions(admissions: &mut [TableAdmission]) {
     let live: Vec<usize> = admissions
         .iter()
@@ -1139,8 +1366,10 @@ fn collapse_overlapping_admissions(admissions: &mut [TableAdmission]) {
             if dropped[left] || dropped[right] {
                 continue;
             }
-            if admissions[live[left]].table.destination_field
-                != admissions[live[right]].table.destination_field
+            if admissions[live[left]].table.source_end_field
+                != admissions[live[right]].table.source_end_field
+                || admissions[live[left]].table.destination_field
+                    != admissions[live[right]].table.destination_field
             {
                 continue;
             }
@@ -1150,15 +1379,18 @@ fn collapse_overlapping_admissions(admissions: &mut [TableAdmission]) {
             if !shares {
                 continue;
             }
-            // Keep the table that maps more regions; on a tie keep the one
-            // with more records, then the earlier one, so the choice is a
-            // deterministic function of the ROM rather than of iteration
-            // order.
+            // Keep the table whose normalized destination agrees with more
+            // mapped regions, then the one that maps more regions overall; on
+            // a tie keep the one with more records, then the earlier one, so
+            // the choice is a deterministic function of the ROM rather than of
+            // iteration order.
             let left_key = (
+                delta_destination_agreements(&admissions[live[left]]),
                 admissions[live[left]].mapped_regions,
                 admissions[live[left]].table.records.len(),
             );
             let right_key = (
+                delta_destination_agreements(&admissions[live[right]]),
                 admissions[live[right]].mapped_regions,
                 admissions[live[right]].table.records.len(),
             );
@@ -1211,17 +1443,25 @@ pub fn admit_overlay_region_tables(
         .collect();
 
     // Select the raw field interpretation before descriptor-CFG fallback.
-    // Otherwise the start and end hypotheses for the same source interval
-    // overlap by construction and reject each other as non-unique. Exact
-    // delta agreement is independent of the descriptor field and therefore
-    // breaks that ambiguity. A nonzero tie has no unique interpretation and
-    // admits neither. With no delta agreement at all, retain the established
-    // start-address interpretation so descriptor-only corroboration keeps its
-    // prior proof boundary; an end-address layout requires positive evidence.
-    let agreements = |semantics| {
+    // Otherwise competing source-end / destination-field hypotheses overlap by
+    // construction and reject each other as non-unique. Exact delta agreement
+    // is independent of the descriptor fields and therefore breaks that
+    // ambiguity across all four `(SourceEndSemantics, DestinationFieldSemantics)`
+    // pairs. A nonzero tie across *distinct* proven interval sets has no unique
+    // interpretation and admits neither; when tied winners prove the *exact same*
+    // `(rom_start, rom_end, vram_dest)` set (for example a zero-BSS 4-word table
+    // carrying both `vram_start` and `vram_end`), they corroborate one geometry
+    // and select the canonical `(ExclusiveEnd, Start)` representation.
+    // With no delta agreement at all, retain the established `(ExclusiveEnd,
+    // Start)` interpretation so descriptor-only corroboration keeps its prior
+    // proof boundary; non-default semantics require positive evidence.
+    let agreements = |source_end: SourceEndSemantics, dest_field: DestinationFieldSemantics| {
         admissions
             .iter()
-            .filter(|admission| admission.table.destination_field == semantics)
+            .filter(|admission| {
+                admission.table.source_end_field == source_end
+                    && admission.table.destination_field == dest_field
+            })
             .flat_map(|admission| admission.table.records.iter().zip(&admission.region_deltas))
             .filter_map(|(record, outcome)| {
                 outcome
@@ -1230,15 +1470,45 @@ pub fn admit_overlay_region_tables(
             })
             .collect::<BTreeSet<_>>()
     };
-    let start_agreements = agreements(DestinationFieldSemantics::Start);
-    let end_agreements = agreements(DestinationFieldSemantics::ExclusiveEnd);
-    let selected_destination_field = match start_agreements.len().cmp(&end_agreements.len()) {
-        std::cmp::Ordering::Greater => Some(DestinationFieldSemantics::Start),
-        std::cmp::Ordering::Less => Some(DestinationFieldSemantics::ExclusiveEnd),
-        std::cmp::Ordering::Equal if start_agreements.is_empty() => {
-            Some(DestinationFieldSemantics::Start)
+    let semantics_agreements = [
+        (
+            SourceEndSemantics::ExclusiveEnd,
+            DestinationFieldSemantics::Start,
+        ),
+        (
+            SourceEndSemantics::ExclusiveEnd,
+            DestinationFieldSemantics::ExclusiveEnd,
+        ),
+        (
+            SourceEndSemantics::ByteLength,
+            DestinationFieldSemantics::Start,
+        ),
+        (
+            SourceEndSemantics::ByteLength,
+            DestinationFieldSemantics::ExclusiveEnd,
+        ),
+    ]
+    .map(|pair| (pair, agreements(pair.0, pair.1)));
+    let max_agreements = semantics_agreements
+        .iter()
+        .map(|(_, set)| set.len())
+        .max()
+        .unwrap_or(0);
+    let selected_field_semantics = if max_agreements == 0 {
+        Some((
+            SourceEndSemantics::ExclusiveEnd,
+            DestinationFieldSemantics::Start,
+        ))
+    } else {
+        let winners: Vec<_> = semantics_agreements
+            .iter()
+            .filter(|(_, set)| set.len() == max_agreements)
+            .collect();
+        if winners.iter().all(|(_, set)| *set == winners[0].1) {
+            Some(winners[0].0)
+        } else {
+            None
         }
-        std::cmp::Ordering::Equal => None,
     };
 
     // Descriptor corroboration is offered to EVERY candidate table, not only
@@ -1255,7 +1525,11 @@ pub fn admit_overlay_region_tables(
     let mut raw_mappings = BTreeSet::new();
     let mut fallbacks = Vec::new();
     for (admission_index, admission) in admissions.iter().enumerate() {
-        if Some(admission.table.destination_field) != selected_destination_field {
+        if Some((
+            admission.table.source_end_field,
+            admission.table.destination_field,
+        )) != selected_field_semantics
+        {
             continue;
         }
         for (record_index, (record, outcome)) in admission
@@ -1306,7 +1580,10 @@ pub fn admit_overlay_region_tables(
     // fragment mapped-region floor within the selected interpretation.
     for admission in &mut admissions {
         admission.admitted = admission.mapped_regions >= min_mapped_regions
-            && Some(admission.table.destination_field) == selected_destination_field;
+            && Some((
+                admission.table.source_end_field,
+                admission.table.destination_field,
+            )) == selected_field_semantics;
     }
 
     // A fully-mapped table outranks a partially-mapped one. Lowering the
@@ -1320,14 +1597,27 @@ pub fn admit_overlay_region_tables(
     // NWXE recall by 122 functions).
     //
     // Completeness, not length, is the discriminator: a short table that maps
-    // every record it declares is exactly the two-overlay shape this floor
-    // exists to admit.
-    let any_complete = admissions
+    // every record it declares AND agrees with every declared destination is
+    // exactly the two-overlay shape this floor exists to admit. Requiring
+    // destination agreement prevents a misread sibling column (e.g. a gapped
+    // layout reading a non-destination pointer word over code intervals whose
+    // delta votes all disagree with that word) from suppressing a real partial
+    // table that mixes code and data records.
+    let is_complete_agreeing = |admission: &TableAdmission| {
+        admission.admitted
+            && admission.mapped_regions as usize == admission.table.records.len()
+            && delta_destination_agreements(admission) == admission.table.records.len()
+    };
+    if let Some(max_complete_mapped) = admissions
         .iter()
-        .any(|admission| admission.admitted && admission.mapped_regions as usize == admission.table.records.len());
-    if any_complete {
+        .filter(|admission| is_complete_agreeing(admission))
+        .map(|admission| admission.mapped_regions)
+        .max()
+    {
         for admission in &mut admissions {
-            if admission.mapped_regions as usize != admission.table.records.len() {
+            if !is_complete_agreeing(admission)
+                && delta_destination_agreements(admission) <= max_complete_mapped as usize
+            {
                 admission.admitted = false;
             }
         }

@@ -16,6 +16,10 @@
         (0x03 << 26) | ((target >> 2) & 0x03ff_ffff)
     }
 
+    fn j(target: u32) -> u32 {
+        (0x02 << 26) | ((target >> 2) & 0x03ff_ffff)
+    }
+
     fn wrapper_image() -> Vec<u32> {
         vec![
             jal(WRAPPER),
@@ -141,4 +145,90 @@
         let report = infer_physical_end_dma_wrappers(&image, START);
         assert_eq!(report.candidates_examined, 0);
         assert!(report.admitted.is_empty());
+    }
+
+    #[test]
+    fn admits_backward_j_loop_with_accurate_j_type_region_target() {
+        // Check J-type region upper-nibble semantics directly, including a jump
+        // at the end of a 256 MiB segment whose delay slot (`pc + 4`) crosses
+        // into the next 256 MiB region, and ensure `jal` (`0x03`) never counts
+        // as a loop branch.
+        assert_eq!(
+            branch_target(0x8fff_fffc, j(0x9000_0040)),
+            Some(0x9000_0040)
+        );
+        assert_eq!(branch_target(0x8000_108c, jal(0x8000_1048)), None);
+        assert_eq!(branch_target(0x8000_108c, jal(0x8002_0000)), None);
+
+        // At `START = 0x8000_1000`, `loop_header = 0x8000_1048` encodes low-16
+        // word index `0x0412` (positive as `i16`!), which an I-type decoder
+        // would misread as a forward branch. Also test in a non-`0x8000_0000`
+        // 256 MiB region (`0x9000_1000`) to verify upper-bits preservation.
+        for base in [START, 0x9000_1000u32] {
+            let wrapper_va = base + 0x20;
+            let inner_dma = base + 0x800;
+            let loop_header = base + 18 * 4;
+            let mut image = wrapper_image();
+            image[0] = jal(wrapper_va);
+            image[2] = jal(wrapper_va);
+            image[23] = jal(inner_dma);
+            image[35] = j(loop_header);
+
+            let report = infer_physical_end_dma_wrappers(&image, base);
+            assert_eq!(
+                report.admitted,
+                [PhysicalEndDmaWrapper {
+                    entry_va: wrapper_va,
+                    callers: vec![base, base + 8],
+                    nested_dma_call_pc: base + 23 * 4,
+                }]
+            );
+            assert_eq!(report.rejections, WrapperRejectionCensus::default());
+        }
+    }
+
+    #[test]
+    fn rejects_forward_j_whose_low_16_bits_are_negative_as_i16() {
+        // `0x8002_0000 >> 2` is `0x0000_8000`, whose low 16 bits (`0x8000`) are
+        // `-32768` as `i16`. Decoding `j` (`0x02`) as PC-relative I-type
+        // previously produced `pc + 4 - 0x20000 <= nested_dma_call_pc` and
+        // falsely admitted this forward jump as a backward loop.
+        let forward_target = 0x8002_0000u32;
+        assert!(((forward_target >> 2) as u16 as i16) < 0);
+        assert!(forward_target > START + 23 * 4);
+
+        let mut forward_j = wrapper_image();
+        forward_j[35] = j(forward_target);
+
+        let report = infer_physical_end_dma_wrappers(&forward_j, START);
+        assert!(report.admitted.is_empty());
+        assert_eq!(
+            report.rejections,
+            WrapperRejectionCensus {
+                no_backward_loop: 1,
+                ..WrapperRejectionCensus::default()
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_j_targeting_before_wrapper_entry() {
+        // `START + 16` sits before `WRAPPER = START + 0x20` (at the caller's
+        // `jr $ra`), so `j(START + 16)` is a tail transfer out of the wrapper
+        // rather than a backward loop back into the wrapper body.
+        let before_entry = START + 16;
+        assert!(before_entry < WRAPPER);
+
+        let mut tail_j = wrapper_image();
+        tail_j[35] = j(before_entry);
+
+        let report = infer_physical_end_dma_wrappers(&tail_j, START);
+        assert!(report.admitted.is_empty());
+        assert_eq!(
+            report.rejections,
+            WrapperRejectionCensus {
+                no_backward_loop: 1,
+                ..WrapperRejectionCensus::default()
+            }
+        );
     }
