@@ -28,15 +28,15 @@ use crate::raw_dpc::{
 };
 use crate::state::{
     Color4, ColorImage, CycleType, DepthMode as StateDepthMode, FillColor, OtherMode, PrimColor,
-    PrimDepth, RdpState, RdpStateDelta, ZImage,
+    PrimDepth, RdpState, RdpStateDelta, SetConvertState, SetKeyGbState, SetKeyRState, ZImage,
 };
 use crate::targets::DepthCell;
 use crate::targets::rdp_raster::cpu::CpuRdpRasterBackend;
 use crate::targets::rdp_raster::session::{DepthAttachmentSeed, GpuRdpRasterSession};
 use crate::targets::rdp_raster::{
     DepthSeed, RdpBatchDepthAttachment, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp,
-    RdpRasterBackend, RdpRawTriangleOp, RdpTexRectOp, RdpTriangleTexture, SurfaceSeed,
-    TmemSnapshot, ZBufferKey,
+    RdpRasterBackend, RdpRasterError, RdpRawTriangleOp, RdpTexRectOp, RdpTriangleTexture,
+    SurfaceSeed, TmemSnapshot, ZBufferKey,
 };
 use crate::targets::texrect::{clip_texrect_extent_for_cycle, TexrectDraw};
 use crate::targets::{
@@ -259,6 +259,9 @@ fn build_hle_rdp_batches(
                 let Some(key) = current_key else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
+                if current_other_mode.combine_key() {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                }
                 if current_other_mode.texture_filter() == TextureFilter::Average {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 }
@@ -347,6 +350,9 @@ fn build_hle_rdp_batches(
                     None
                 };
 
+                if current_other_mode.combine_key() {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                }
                 let blend_registers = TexrectBlendRegisters::new(
                     working_state.blend_color(),
                     working_state.fog_color(),
@@ -389,6 +395,9 @@ fn build_hle_rdp_batches(
                 let Some(key) = current_key else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
+                if current_other_mode.combine_key() {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                }
                 let mut raw_bytes = [0u8; 16];
                 raw_bytes[0..4].copy_from_slice(&w0.to_be_bytes());
                 raw_bytes[4..8].copy_from_slice(&w1.to_be_bytes());
@@ -486,6 +495,9 @@ fn build_hle_rdp_batches(
                     working_state.env_color(),
                     working_state.prim_color(),
                 );
+                if current_other_mode.combine_key() {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                }
                 let blend_registers = TexrectBlendRegisters::new(
                     working_state.blend_color(),
                     working_state.fog_color(),
@@ -554,6 +566,22 @@ fn build_hle_rdp_batches(
             }
             // SyncPipe (0x27), SyncTile (0x28), SyncFull (0x29)
             0x27..=0x29 => {}
+            // SetKeyGB (0x2a), SetKeyR (0x2b), SetConvert (0x2c) — state latches matching raw_dpc.
+            0x2a => {
+                let mut delta = RdpStateDelta::default();
+                delta.set_key_gb(SetKeyGbState::from_wire(w0, w1));
+                working_state.apply(&delta);
+            }
+            0x2b => {
+                let mut delta = RdpStateDelta::default();
+                delta.set_key_r(SetKeyRState::from_wire(w1));
+                working_state.apply(&delta);
+            }
+            0x2c => {
+                let mut delta = RdpStateDelta::default();
+                delta.set_convert(SetConvertState::from_wire(w0, w1));
+                working_state.apply(&delta);
+            }
             // SetScissor (0x2d)
             0x2d => {
                 let scissor = decode_scissor(w0, w1);
@@ -581,6 +609,9 @@ fn build_hle_rdp_batches(
                 let Some(key) = current_key else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
+                if current_other_mode.combine_key() {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                }
                 let Some(fill_color) = current_fill_color else {
                     return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                 };
@@ -702,7 +733,7 @@ fn build_hle_rdp_batches(
     let mut batches = Vec::with_capacity(runs.len());
     for (key, z_key, cmds) in runs {
         let batch = RdpDrawBatch::try_new(key, cmds)
-            .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
+            .map_err(|_| HleFallbackReason::RasterExecutionRejected)?;
         batches.push(TargetBatchRun { key, z_key, batch });
     }
     Ok((batches, working_state, working_physical_tmem))
@@ -866,7 +897,7 @@ pub(crate) fn execute_lowered_display_list_inner(
 
     for (run_idx, run) in runs.into_iter().enumerate() {
         if fail_on_run_index == Some(run_idx) {
-            return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 });
+            return Err(HleFallbackReason::RasterExecutionRejected);
         }
 
         let key = run.key;
@@ -913,7 +944,7 @@ pub(crate) fn execute_lowered_display_list_inner(
             Some(hidden) => hidden.project(key, &seed_bytes),
             None => seed_coverage_from_visible_bits(key, &seed_bytes),
         };
-        let seed = SurfaceSeed::Existing {
+        let make_seed = || SurfaceSeed::Existing {
             bytes: &seed_bytes,
             coverage: &seed_cov,
         };
@@ -933,6 +964,45 @@ pub(crate) fn execute_lowered_display_list_inner(
             out
         };
 
+        type RasterRunOutput = (Vec<u8>, ColorCoverageState, Option<(Vec<u8>, Vec<DepthCell>)>);
+        let run_on_cpu = |seed: SurfaceSeed<'_>| -> Result<RasterRunOutput, HleFallbackReason> {
+            let mut cpu = CpuRdpRasterBackend::new();
+            let mut surf = cpu
+                .create_surface(key, seed)
+                .map_err(|_| HleFallbackReason::RasterExecutionRejected)?;
+            let mut z_handle = match z_binding {
+                Some((zk, _)) => Some(
+                    cpu.create_z_buffer(zk, DepthSeed::ExistingCells(&z_seed_cells))
+                        .map_err(|_| HleFallbackReason::RasterExecutionRejected)?,
+                ),
+                None => None,
+            };
+            let depth_attach = match z_handle.as_mut() {
+                Some(zh) => RdpBatchDepthAttachment::Bound(zh),
+                None => RdpBatchDepthAttachment::None,
+            };
+            let fences = cpu
+                .submit_batch(&mut surf, depth_attach, &run.batch)
+                .map_err(|_| HleFallbackReason::RasterExecutionRejected)?;
+            let color_rb = cpu
+                .readback_surface(&surf, fences.color_fence())
+                .map_err(|_| HleFallbackReason::RasterExecutionRejected)?;
+            let z_rb = match (z_handle.as_ref(), fences.depth_fence()) {
+                (Some(zh), Some(df)) => {
+                    let z = cpu
+                        .readback_z_buffer(zh, df)
+                        .map_err(|_| HleFallbackReason::RasterExecutionRejected)?;
+                    let packed = pack_depth_cells(&z.cells);
+                    Some((packed, z.cells))
+                }
+                (None, Some(_)) => {
+                    return Err(HleFallbackReason::RasterExecutionRejected);
+                }
+                (_, None) => None,
+            };
+            Ok((color_rb.bytes, color_rb.coverage, z_rb))
+        };
+
         let (result_bytes, result_coverage, result_depth) =
             if let Some(session) = hle_gpu_session.as_deref_mut() {
                 session.invalidate(key);
@@ -947,83 +1017,52 @@ pub(crate) fn execute_lowered_display_list_inner(
                     },
                     None => DepthAttachmentSeed::None,
                 };
-                let res = session
-                    .submit_batch(seed, depth_seed, &run.batch)
-                    .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })
-                    .and_then(|fences| {
+                let gpu_attempt = session.submit_batch(make_seed(), depth_seed, &run.batch);
+                let res = match gpu_attempt {
+                    Ok(fences) => {
                         let rb = session
                             .materialize_lazy(key)
                             .ok()
                             .flatten()
-                            .ok_or(HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
-                        let z_rb = match (z_binding, fences.depth_fence()) {
-                            (Some((zk, _)), Some(_)) => {
-                                let z = session
-                                    .materialize_z_lazy(zk)
-                                    .ok()
-                                    .flatten()
-                                    .ok_or(HleFallbackReason::UnsupportedRdpOpcode {
-                                        opcode: 0x36,
-                                    })?;
-                                let packed = pack_depth_cells(&z.cells);
-                                Some((packed, z.cells))
-                            }
-                            (None, Some(_)) => {
-                                return Err(HleFallbackReason::UnsupportedRdpOpcode {
-                                    opcode: 0x36,
-                                });
-                            }
-                            (_, None) => None,
-                        };
-                        Ok((rb.bytes, rb.coverage, z_rb))
-                    });
+                            .ok_or(HleFallbackReason::RasterExecutionRejected);
+                        rb.and_then(|rb| {
+                            let z_rb = match (z_binding, fences.depth_fence()) {
+                                (Some((zk, _)), Some(_)) => {
+                                    let z = session
+                                        .materialize_z_lazy(zk)
+                                        .ok()
+                                        .flatten()
+                                        .ok_or(HleFallbackReason::RasterExecutionRejected)?;
+                                    let packed = pack_depth_cells(&z.cells);
+                                    Some((packed, z.cells))
+                                }
+                                (None, Some(_)) => {
+                                    return Err(HleFallbackReason::RasterExecutionRejected);
+                                }
+                                (_, None) => None,
+                            };
+                            Ok(Some((rb.bytes, rb.coverage, z_rb)))
+                        })
+                    }
+                    Err(RdpRasterError::GpuUnsupported(_)) => Ok(None),
+                    Err(_) => Err(HleFallbackReason::RasterExecutionRejected),
+                };
                 // Always evict from the isolated HLE session so each run starts clean.
                 session.invalidate(key);
                 if let Some((zk, _)) = z_binding {
                     session.invalidate_z(zk);
                 }
-                res?
+                match res? {
+                    Some(gpu_out) => gpu_out,
+                    None => run_on_cpu(make_seed())?,
+                }
             } else {
-                let mut cpu = CpuRdpRasterBackend::new();
-                let mut surf = cpu
-                    .create_surface(key, seed)
-                    .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
-                let mut z_handle = match z_binding {
-                    Some((zk, _)) => Some(
-                        cpu.create_z_buffer(zk, DepthSeed::ExistingCells(&z_seed_cells))
-                            .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?,
-                    ),
-                    None => None,
-                };
-                let depth_attach = match z_handle.as_mut() {
-                    Some(zh) => RdpBatchDepthAttachment::Bound(zh),
-                    None => RdpBatchDepthAttachment::None,
-                };
-                let fences = cpu
-                    .submit_batch(&mut surf, depth_attach, &run.batch)
-                    .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
-                let color_rb = cpu
-                    .readback_surface(&surf, fences.color_fence())
-                    .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
-                let z_rb = match (z_handle.as_ref(), fences.depth_fence()) {
-                    (Some(zh), Some(df)) => {
-                        let z = cpu
-                            .readback_z_buffer(zh, df)
-                            .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
-                        let packed = pack_depth_cells(&z.cells);
-                        Some((packed, z.cells))
-                    }
-                    (None, Some(_)) => {
-                        return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 });
-                    }
-                    (_, None) => None,
-                };
-                (color_rb.bytes, color_rb.coverage, z_rb)
+                run_on_cpu(make_seed())?
             };
 
         let hidden_publication =
             HiddenCoveragePublication::try_new(key, &result_bytes, &result_coverage)
-                .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
+                .map_err(|_| HleFallbackReason::RasterExecutionRejected)?;
         if let Some(local_hidden) = task_hidden_coverage.as_mut() {
             hidden_publication.apply_ref(local_hidden);
         }
@@ -1049,9 +1088,7 @@ pub(crate) fn execute_lowered_display_list_inner(
         }
 
         if let Some((z_bytes, z_cells)) = result_depth {
-            let (zk, zr) = z_binding.ok_or(HleFallbackReason::UnsupportedRdpOpcode {
-                opcode: 0x36,
-            })?;
+            let (zk, zr) = z_binding.ok_or(HleFallbackReason::RasterExecutionRejected)?;
             let z_entry = StagedHleWrite::Depth(StagedHleDepthWrite {
                 key: zk,
                 range: zr,
