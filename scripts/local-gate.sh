@@ -63,4 +63,16 @@ printf '\n== python3 scripts/ci-feature-lanes.py %s\n' "${lane_args[*]}"
 python3 scripts/ci-feature-lanes.py "${lane_args[@]}"
 count=$((count + 1))
 
+# Windows compiles here, not on GitHub (docs/CI.md): type-check the workspace for
+# the MSVC target. It does not link or run anything, so it needs no Windows host.
+# Full mode only; the first build of a checkout is cold, later ones take seconds.
+if [[ $fast -eq 0 ]]; then
+  win_target=x86_64-pc-windows-msvc
+  rustup target list --installed | grep -qx "$win_target" \
+    || { echo "local-gate: missing rust target $win_target; run: rustup target add $win_target" >&2; exit 1; }
+  printf '\n== cargo check --workspace --target %s\n' "$win_target"
+  cargo check --workspace --target "$win_target" -q
+  count=$((count + 1))
+fi
+
 printf '\n== local gate PASS at %s (%d steps)\n' "$(git rev-parse --short HEAD)" "$count"

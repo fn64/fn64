@@ -1,5 +1,5 @@
 # Every portable crate x feature configuration, built and tested on Linux.
-# Windows is paused (docs/CI.md); windows-manual.yml runs it on demand. fn64 is not a macOS program: only Metal/CoreAudio/AppKit code is
+# Windows is paused (docs/CI.md). fn64 is not a macOS program: only Metal/CoreAudio/AppKit code is
 # macOS-specific, and ci.yml's desktop job covers just that.
 #
 # What runs where is data, not YAML: .github/ci/feature-lanes.json, driven by

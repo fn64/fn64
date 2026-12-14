@@ -4,15 +4,15 @@
 Data lives in .github/ci/feature-lanes.json; .github/workflows/portable-tests.yml
 only fans it out over runners.
 
-    ci-feature-lanes.py matrix [--kind required|tracked] [--manual]   JSON for a workflow matrix
+    ci-feature-lanes.py matrix [--kind required|tracked]   JSON for a workflow matrix
     ci-feature-lanes.py run LANE --os OS [--shard I/N] [--tracked]
     ci-feature-lanes.py local [--fast]                     run the lanes on this host (scripts/local-gate.sh)
     ci-feature-lanes.py lint                               coverage check
     ci-feature-lanes.py --self-test
 
-`oses` are the runners every push builds on. `manual_oses` are runners paused
-from push and nightly (Windows, see docs/CI.md); only `matrix --manual`, used by
-windows-manual.yml, emits them. The lint and tracked entries cover both lists.
+`oses` are the runners every push builds on. `paused_oses` run nowhere on GitHub
+(Windows, see docs/CI.md); the matrix never emits them, but the lint and tracked
+entries still cover them so the data is intact when they are re-enabled.
 
 A command may carry `tracked` entries: {"os": ..., "issue": N, "filter": "<nextest filterset>"}.
 Tracked failures are known bugs with an issue each. They are never skipped and never
@@ -87,13 +87,13 @@ def effective_shards(lane: dict, os_name: str, tracked: bool) -> int:
 
 
 def all_oses(data: dict) -> list[str]:
-    return data["oses"] + data.get("manual_oses", [])
+    return data["oses"] + data.get("paused_oses", [])
 
 
-def matrix(data: dict, kind: str, manual: bool = False) -> list[dict]:
+def matrix(data: dict, kind: str) -> list[dict]:
     """One cell per (os, lane, shard) that has something to run in this mode."""
     cells = []
-    for os_name in (data.get("manual_oses", []) if manual else data["oses"]):
+    for os_name in data["oses"]:
         for lane in data["lanes"]:
             count = effective_shards(lane, os_name, kind == "tracked")
             for shard in range(1, count + 1):
@@ -385,14 +385,9 @@ def self_test() -> int:
     assert plan_command(cmds[1], "a", False, "1/1")[0][-1] == "q"
     assert plan_command(cmds[2], "b", False, "1/1") == []
     assert plan_command(cmds[2], "b", True, "1/1") == [["nextest", "run", "--profile", "ci", "-p", "r"]]
-    manual = dict(data, oses=["a"], manual_oses=["b"])
-    assert matrix(manual, "required") == [
-        {"os": "a", "lane": "x", "shard": "1/2"},
-        {"os": "a", "lane": "x", "shard": "2/2"},
-    ], matrix(manual, "required")
-    assert [m["os"] for m in matrix(manual, "required", manual=True)] == ["b", "b"]
-    assert matrix(manual, "tracked") == [] and len(matrix(manual, "tracked", manual=True)) == 2
-    assert matrix(dict(data, oses=["a"]), "required", manual=True) == []
+    paused = dict(data, oses=["a"], paused_oses=["b"])
+    assert [m["os"] for m in matrix(paused, "required")] == ["a", "a"], matrix(paused, "required")
+    assert matrix(paused, "tracked") == []
     meta = {"packages": [{"name": "p", "features": {"default": [], "f": [], "g": []}}]}
     data2 = {
         "oses": ["a"],
@@ -417,7 +412,6 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd")
     m = sub.add_parser("matrix")
     m.add_argument("--kind", choices=["required", "tracked"], required=True)
-    m.add_argument("--manual", action="store_true", help="emit the manual_oses cells (windows-manual.yml)")
     r = sub.add_parser("run")
     r.add_argument("lane")
     r.add_argument("--os", required=True)
@@ -431,7 +425,7 @@ def main() -> int:
         return self_test()
     data = load()
     if ns.cmd == "matrix":
-        print(json.dumps(matrix(data, ns.kind, ns.manual)))
+        print(json.dumps(matrix(data, ns.kind)))
         return 0
     if ns.cmd == "run":
         return run_lane(data, ns.lane, ns.os, ns.shard, ns.tracked)

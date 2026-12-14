@@ -3,7 +3,7 @@
 #   1. Full local gate on the branch (outside the lock, so lanes don't queue on it).
 #   2. Under ship-lock: rebase onto origin/main; if main moved, rerun the --fast
 #      gate on the rebased tree; fast-forward push HEAD to main.
-# GitHub CI still runs on the push as a Linux signal (Windows is manual, docs/CI.md); nothing waits on it.
+# GitHub CI still runs on the push as a Linux signal (Windows is paused, docs/CI.md); nothing waits on it.
 #
 # Usage: scripts/land.sh [--holder NAME] [--skip-full-gate]
 #   The landing runs in its own process group; pidfile <git-common-dir>/fn64-gate-runs/<holder>.pid.
