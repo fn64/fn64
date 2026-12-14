@@ -1283,7 +1283,10 @@ fn missing_authoritative_poll_retries_do_not_step_the_hle_renderer() {
     while hle_render_needs_progress() {
         remaining_after_wait += 1;
         crate::task_dispatch::advance_hle_render_task();
-        assert!(remaining_after_wait < 64, "HLE continuation failed to terminate");
+        assert!(
+            remaining_after_wait < 64,
+            "HLE continuation failed to terminate"
+        );
     }
     assert!(
         remaining_after_wait > 0,
@@ -2360,7 +2363,10 @@ fn an_rdp_command_split_across_an_xbus_ring_wrap_is_classified_and_traps() {
     assert_eq!(runs.len(), 2, "the wrap is a fresh START");
     assert!(runs.iter().all(|run| run.xbus));
     let bridged = [runs[0].words.as_slice(), &runs[1].words[..2]].concat();
-    assert_eq!(bridged, TEXRECT, "tail ++ head is exactly the written command");
+    assert_eq!(
+        bridged, TEXRECT,
+        "tail ++ head is exactly the written command"
+    );
 
     let incomplete = scan_coalesced_run(&runs, 0)
         .expect("run 0 exists")
@@ -2394,9 +2400,15 @@ fn an_rdp_command_split_across_an_xbus_ring_wrap_is_classified_and_traps() {
     assert_eq!(whole.command_count(), 2);
 
     let message = incomplete_run_panic_message(&runs, 0);
-    assert!(message.contains("run 1/2 [0x00000f10, 0x00000f18) (xbus=true)"), "{message}");
+    assert!(
+        message.contains("run 1/2 [0x00000f10, 0x00000f18) (xbus=true)"),
+        "{message}"
+    );
     assert!(message.contains("fresh START 0x00000ba8"), "{message}");
-    assert!(message.contains("bridged after this tail it is Whole"), "{message}");
+    assert!(
+        message.contains("bridged after this tail it is Whole"),
+        "{message}"
+    );
 }
 
 /// The RDRAM half of Case A: one rule for both sources.
@@ -2419,7 +2431,10 @@ fn an_rdp_command_split_across_an_rdram_start_rewrite_is_classified_and_traps() 
         .expect("run 0 exists")
         .expect_err("the FIFO tail is half a command");
     assert_eq!(incomplete.command_start, 0x1ff8);
-    assert_eq!((incomplete.bytes_available, incomplete.bytes_required), (8, 16));
+    assert_eq!(
+        (incomplete.bytes_available, incomplete.bytes_required),
+        (8, 16)
+    );
     assert_eq!(
         incomplete.continuation,
         IncompleteRunContinuation::FreshStart {
@@ -2448,7 +2463,10 @@ fn a_task_final_truncated_command_still_traps() {
     let incomplete = scan_coalesced_run(&runs, 0)
         .expect("run 0 exists")
         .expect_err("truncated tail");
-    assert_eq!(incomplete.continuation, IncompleteRunContinuation::TaskFinal);
+    assert_eq!(
+        incomplete.continuation,
+        IncompleteRunContinuation::TaskFinal
+    );
     assert_eq!(incomplete.command_start, 0x108);
     let message = incomplete_run_panic_message(&runs, 0);
     assert!(message.contains("task's final run"), "{message}");
@@ -2550,7 +2568,8 @@ fn contiguous_source_switch_and_divergent_bridged_decode_are_classified_accurate
         "contiguous source switch must not claim a fresh START: {message}"
     );
     assert!(
-        message.contains("decoded alone it is EndsInsideCommand, bridged after this tail it is Whole"),
+        message
+            .contains("decoded alone it is EndsInsideCommand, bridged after this tail it is Whole"),
         "{message}"
     );
 }
@@ -2578,8 +2597,22 @@ fn assemble_closed_dp_streams_bridges_rdram_xbus_and_chained_ring_wraps() {
     let stream = &closed[0];
     assert_eq!(stream.source, fn64_render::RawDpcSource::Rdram);
     assert_eq!(stream.segments.len(), 2);
-    assert_eq!((stream.segments[0].start, stream.segments[0].end, stream.segments[0].full_sync_sites), (0x274ca0, 0x274cb0, 0));
-    assert_eq!((stream.segments[1].start, stream.segments[1].end, stream.segments[1].full_sync_sites), (0x272cb0, 0x272cc0, 1));
+    assert_eq!(
+        (
+            stream.segments[0].start,
+            stream.segments[0].end,
+            stream.segments[0].full_sync_sites
+        ),
+        (0x274ca0, 0x274cb0, 0)
+    );
+    assert_eq!(
+        (
+            stream.segments[1].start,
+            stream.segments[1].end,
+            stream.segments[1].full_sync_sites
+        ),
+        (0x272cb0, 0x272cc0, 1)
+    );
     assert_eq!(stream.final_segment_range(), (0x272cb0, 0x272cc0));
     assert_eq!(stream.temporal_span(), 4); // 2 segments + 2 * 1 FullSync
     assert_eq!(
@@ -2612,8 +2645,76 @@ fn assemble_closed_dp_streams_bridges_rdram_xbus_and_chained_ring_wraps() {
     assert_eq!(xbus_closed[0].final_segment_range(), (0x09e0, 0x09f0));
     assert_eq!(xbus_closed[0].temporal_span(), 2);
 
-    // 3. Chained 3-segment wrap (two back-to-back splits).
+    // 3. Chained 3-segment wrap (two back-to-back splits) with FullSync in the
+    // first segment, another in the middle segment, and shifted read-epoch
+    // boundaries verified across all 3 segments.
     let chained_runs = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x2ff0,
+            0x3000,
+            [full_sync.as_slice(), &TEXRECT[..2]].concat(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x2000,
+            0x2018,
+            [&TEXRECT[2..], full_sync.as_slice(), &TEXRECT[..2]].concat(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x1000,
+            0x1008,
+            TEXRECT[2..].to_vec(),
+        ),
+    ]);
+    let chained = assemble_closed_dp_streams(chained_runs).expect("chained wrap bridges cleanly");
+    assert_eq!(chained.len(), 1);
+    assert_eq!(chained[0].segments.len(), 3);
+    assert_eq!(chained[0].workload.command_count(), 4);
+    assert_eq!(
+        chained[0]
+            .segments
+            .iter()
+            .map(|s| s.full_sync_sites)
+            .collect::<Vec<_>>(),
+        vec![1, 1, 0]
+    );
+    assert_eq!(chained[0].temporal_span(), 3 + 2 * 2);
+    assert_eq!(
+        chained[0]
+            .read_epoch_boundaries
+            .iter()
+            .map(|b| b.command_end_byte_offset)
+            .collect::<Vec<_>>(),
+        vec![16, 40, 48]
+    );
+    assert_eq!(chained[0].final_segment_range(), (0x1000, 0x1008));
+
+    // 3b. Failing 3-run chain (chain_last_rel > 0): run 0 + run 1 complete
+    // cmd 1 and open cmd 2 at 0x2008, then end at TaskFinal (and separately
+    // fail with malformed 3rd run). Verifies multi-segment physical_command_start.
+    let failing_chain_final = coalesce_dp_submissions(vec![
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x2ff8,
+            0x3000,
+            TEXRECT[..2].to_vec(),
+        ),
+        fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
+            0x2000,
+            0x2010,
+            [&TEXRECT[2..], &TEXRECT[..2]].concat(),
+        ),
+    ]);
+    let chain_final_err = assemble_closed_dp_streams(failing_chain_final)
+        .err()
+        .expect("3-way chain ending at TaskFinal must fail");
+    assert_eq!(chain_final_err.run_index, 1);
+    assert_eq!(chain_final_err.run_count, 2);
+    assert_eq!(chain_final_err.command_start, 0x2008);
+    assert_eq!(
+        chain_final_err.continuation,
+        IncompleteRunContinuation::TaskFinal
+    );
+
+    let failing_chain_malformed = coalesce_dp_submissions(vec![
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x2ff8,
             0x3000,
@@ -2626,15 +2727,24 @@ fn assemble_closed_dp_streams_bridges_rdram_xbus_and_chained_ring_wraps() {
         ),
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(
             0x1000,
-            0x1008,
-            TEXRECT[2..].to_vec(),
+            0x1010,
+            vec![0x1000_0000, 0, 0x1000_0000, 0],
         ),
     ]);
-    let chained = assemble_closed_dp_streams(chained_runs).expect("chained wrap bridges cleanly");
-    assert_eq!(chained.len(), 1);
-    assert_eq!(chained[0].segments.len(), 3);
-    assert_eq!(chained[0].workload.command_count(), 2);
-    assert_eq!(chained[0].final_segment_range(), (0x1000, 0x1008));
+    let chain_malformed_err = assemble_closed_dp_streams(failing_chain_malformed)
+        .err()
+        .expect("3-way chain with malformed 3rd run must fail");
+    assert_eq!(chain_malformed_err.run_index, 1);
+    assert_eq!(chain_malformed_err.run_count, 3);
+    assert_eq!(chain_malformed_err.command_start, 0x2008);
+    assert!(matches!(
+        chain_malformed_err.continuation,
+        IncompleteRunContinuation::FreshStart {
+            next_start: 0x1000,
+            bridged: RunDecode::Malformed,
+            ..
+        }
+    ));
 
     // 4. Negative controls: TaskFinal, cross-source switch, and malformed
     // continuation MUST still fail loudly.
@@ -2713,10 +2823,8 @@ fn task_batch_executes_ring_wrapped_texrect_and_advances_dpc_registers_to_post_w
         .map(|i| (((i + 1) & 0x1f) << 11) | (((i * 2 + 1) & 0x1f) << 6) | 1)
         .flat_map(u16::to_be_bytes)
         .collect();
-    fn64_runtime::RdramViewMut::from_storage(&mut rdram).write_logical_bytes(
-        fn64_runtime::RdramAddr::from_offset(tex_addr),
-        &texels,
-    );
+    fn64_runtime::RdramViewMut::from_storage(&mut rdram)
+        .write_logical_bytes(fn64_runtime::RdramAddr::from_offset(tex_addr), &texels);
 
     let (mut backend, session) = fn64_render_wgpu::WgpuBackend::try_new().unwrap();
     let _ = fn64_render::RenderBackend::create(
@@ -2767,18 +2875,14 @@ fn task_batch_executes_ring_wrapped_texrect_and_advances_dpc_registers_to_post_w
     let seg1_end = seg1_start + (part1.len() * 4) as u32;
 
     let mut scratch = vec![0u8; 0x100];
-    let history = fn64_audio::rsp::runtime::RspMachine::new(&mut scratch)
-        .take_deferred_dpc_history();
+    let history =
+        fn64_audio::rsp::runtime::RspMachine::new(&mut scratch).take_deferred_dpc_history();
     let runs = coalesce_dp_submissions(vec![
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(seg0_start, seg0_end, part0),
         fn64_audio::rsp::runtime::RspDpSubmission::from_rdram_words(seg1_start, seg1_end, part1),
     ]);
-    let dispatch = dispatch_raw_dpc_task_batch_via_session(
-        rdram.as_mut_ptr(),
-        runs,
-        &history,
-        None,
-    );
+    let dispatch =
+        dispatch_raw_dpc_task_batch_via_session(rdram.as_mut_ptr(), runs, &history, None);
     let (full_sync, observations) = match dispatch {
         RawDpcTaskBatchDispatch::Complete(sync, obs, _, _) => (sync, obs),
         RawDpcTaskBatchDispatch::Pending(pending) => {
@@ -2795,12 +2899,18 @@ fn task_batch_executes_ring_wrapped_texrect_and_advances_dpc_registers_to_post_w
     let (dpc_start, dpc_end, dpc_current) = with_host(|host| {
         let f = &mut host.device_fabric;
         (
-            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0000)).unwrap(),
-            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0004)).unwrap(),
-            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0008)).unwrap(),
+            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0000))
+                .unwrap(),
+            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0004))
+                .unwrap(),
+            f.read_mmio(fn64_runtime::MmioAddr::new(0xA410_0008))
+                .unwrap(),
         )
     });
-    assert_eq!((dpc_start, dpc_end, dpc_current), (seg1_start, seg1_end, seg1_end));
+    assert_eq!(
+        (dpc_start, dpc_end, dpc_current),
+        (seg1_start, seg1_end, seg1_end)
+    );
 
     // Verify real non-zero RGBA16 texels reached guest RDRAM at fb_addr.
     let row0 = fn64_runtime::RdramView::from_storage(&rdram)

@@ -19,8 +19,8 @@ pub(crate) use production_adapter::push_planning_decoded_raw_dpc;
 pub use texture_rectangle::{
     texture_rectangle_vertices, RawTextureRectangle, TextureRectangleVertex,
 };
-pub use triangle::{RawTriangle, TriangleDecodeError};
 pub(crate) use triangle::{triangle_word_count, TriangleFlags};
+pub use triangle::{RawTriangle, TriangleDecodeError};
 pub use triangle_draw_data::{
     bound_tile_index, neutral_vertex_to_raster_vertex, tmem_load_tile_size,
     MissingTriangleDrawState, RetrievedTriangleDraw,
@@ -333,9 +333,12 @@ pub(crate) struct PacketTargetLedger {
 
 impl PacketTargetLedger {
     fn holds_current_bytes(&self, state: &RdpState, key: crate::targets::ColorTargetKey) -> bool {
-        match self.touched.iter().rev().find(|touched| {
-            crate::targets::physical_ranges_overlap(touched.range(), key.range())
-        }) {
+        match self
+            .touched
+            .iter()
+            .rev()
+            .find(|touched| crate::targets::physical_ranges_overlap(touched.range(), key.range()))
+        {
             Some(latest) => *latest == key,
             None => state.is_known_resident_target(&key),
         }
@@ -876,9 +879,7 @@ pub enum RawDpcDecodeError {
         reason: &'static str,
     },
     #[error("{location}: command has no admitted public width")]
-    UnknownCommandWidth {
-        location: RawDpcCommandLocation,
-    },
+    UnknownCommandWidth { location: RawDpcCommandLocation },
     #[error("{location}: {width}-byte command is truncated with {available} bytes available")]
     TruncatedCommand {
         location: RawDpcCommandLocation,
@@ -1850,7 +1851,9 @@ fn plan_fill(
     // "color image lies outside installed RDRAM" raised while sizing a
     // zero-pixel read. Preempting it here replaced a specific diagnosis
     // with a misleading one, which is how this arm was found.
-    let zero_target_height = state.color_target_height().is_some_and(|height| height == 0);
+    let zero_target_height = state
+        .color_target_height()
+        .is_some_and(|height| height == 0);
     let covers_target = rectangle.x0 == 0
         && rectangle.y0 == 0
         && rectangle.x1 + 1 == image.width()
@@ -1865,8 +1868,7 @@ fn plan_fill(
     let seed = if let Some(target_height) = state.color_target_height().filter(|&height| height > 0)
     {
         let key = derive_color_target_key(location, image, target_height, layout)?;
-        let already_resident =
-            seeded_targets.holds_current_bytes(state, key);
+        let already_resident = seeded_targets.holds_current_bytes(state, key);
         seeded_targets.record(key);
         if guaranteed_full_overwrite || already_resident {
             None
@@ -2212,8 +2214,7 @@ fn plan_texture_rectangle(
     };
     let seed = if let Some(target_height) = state.color_target_height().filter(|&h| h > 0) {
         let key = derive_color_target_key(location, image, target_height, layout)?;
-        let already_resident =
-            seeded_targets.holds_current_bytes(state, key);
+        let already_resident = seeded_targets.holds_current_bytes(state, key);
         let planned_rows = if rectangle.x0 == 0 && rectangle.x1 + 1 == image.width() {
             1
         } else {

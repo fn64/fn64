@@ -72,7 +72,9 @@ pub(super) fn build_owned_raw_dpc_capture_with_segment_syncs(
                 cursor,
                 fn64_render::ir::DpInterruptState::Clear,
             );
-            cursor = cursor.checked_add(1).expect("ring-wrapped DPC sequence overflow");
+            cursor = cursor
+                .checked_add(1)
+                .expect("ring-wrapped DPC sequence overflow");
             for _ in 0..sites {
                 let sync_seq = cursor;
                 let intr_seq = cursor
@@ -112,8 +114,12 @@ pub(super) fn build_task_batch_capture(
     usize,
 ) {
     let (submission, segment_full_syncs, observations) = stream.into_submission_and_metadata();
-    let (capture, full_sync_sites) =
-        build_owned_raw_dpc_capture_with_segment_syncs(real, submission, &segment_full_syncs, token);
+    let (capture, full_sync_sites) = build_owned_raw_dpc_capture_with_segment_syncs(
+        real,
+        submission,
+        &segment_full_syncs,
+        token,
+    );
     (capture, observations, full_sync_sites)
 }
 

@@ -426,7 +426,8 @@ pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
         .as_ref()
         .map(|workloads| Vec::with_capacity(workloads.len()));
     let mut full_sync_count = 0usize;
-    for (member_index, (mut stream, reserved)) in closed_streams.into_iter().zip(&reserved).enumerate()
+    for (member_index, (mut stream, reserved)) in
+        closed_streams.into_iter().zip(&reserved).enumerate()
     {
         if let Some(members) = timing_members.as_mut() {
             let member_ordinal =

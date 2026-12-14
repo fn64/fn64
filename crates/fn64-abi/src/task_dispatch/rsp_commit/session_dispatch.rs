@@ -226,7 +226,6 @@ fn dispatch_owned_raw_dpc_capture_via_session(
         &[CommandReadEpochBoundary],
     )>,
 ) -> fn64_render::DpFullSyncStatus {
-
     crate::session_phase_census::note_submission();
     let planned =
         crate::session_phase_census::timed(crate::session_phase_census::Phase::Plan, || {

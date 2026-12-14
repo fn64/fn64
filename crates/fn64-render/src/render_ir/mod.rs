@@ -130,7 +130,10 @@ pub fn preflight_raw_dpc_capture(
         !capture.is_ring_wrapped(),
         "ring-wrapped submissions must be preflighted via preflight_owned_raw_dpc_capture"
     );
-    let timelines = [RawDpcChunkTimeline::new(cmd_end, full_sync_boundaries.len())];
+    let timelines = [RawDpcChunkTimeline::new(
+        cmd_end,
+        full_sync_boundaries.len(),
+    )];
     preflight_raw_dpc_capture_with_timelines_impl(
         memory_layout,
         transaction_sequence,

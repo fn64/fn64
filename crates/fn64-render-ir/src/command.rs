@@ -393,6 +393,11 @@ impl DramCommandStream {
     /// Construct a DRAM command stream whose consecutive chunks may restart at
     /// a fresh `DP_START` (e.g. an RDRAM FIFO ring-buffer wrap splitting a
     /// multi-word RDP command across the ring boundary).
+    ///
+    /// Nonclaim: this constructor validates alignment, layout bounds, command
+    /// decoding, and temporal monotonicity across non-adjacent chunk restarts
+    /// without enforcing hardware ring bounds; distinguishing a real FIFO wrap
+    /// from an arbitrary `DP_START` jump belongs to the ABI coalescer/bridger.
     pub fn try_new_ring_wrapped(chunks: Vec<DramCommandChunk>) -> Result<Self, ValidationError> {
         Self::try_new_with_continuity(chunks, RawStreamContinuity::RingWrapped)
     }
@@ -439,9 +444,9 @@ impl DramCommandStream {
 
     pub fn contiguous_source_ranges(&self) -> Vec<RawStreamSourceRange> {
         coalesce_source_ranges(
-            self.chunks
-                .iter()
-                .map(|chunk| RawStreamSourceRange::new(chunk.range.start().get(), chunk.range.end())),
+            self.chunks.iter().map(|chunk| {
+                RawStreamSourceRange::new(chunk.range.start().get(), chunk.range.end())
+            }),
         )
     }
 
@@ -479,6 +484,11 @@ impl XbusCommandStream {
     /// Construct an XBUS DMEM command stream whose consecutive chunks may
     /// restart at a fresh `DP_START` (e.g. a DMEM ring-buffer wrap splitting a
     /// multi-word RDP command across the ring boundary).
+    ///
+    /// Nonclaim: this constructor validates alignment, DMEM bounds, command
+    /// decoding, and temporal monotonicity across non-adjacent chunk restarts
+    /// without enforcing hardware ring bounds; distinguishing a real DMEM wrap
+    /// from an arbitrary `DP_START` jump belongs to the ABI coalescer/bridger.
     pub fn try_new_ring_wrapped(chunks: Vec<XbusCommandChunk>) -> Result<Self, ValidationError> {
         Self::try_new_with_continuity(chunks, RawStreamContinuity::RingWrapped)
     }

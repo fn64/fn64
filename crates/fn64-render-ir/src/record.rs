@@ -8,9 +8,9 @@ use crate::{
     ContentDigest, DmemRange, DpInterruptState, FullSyncOccurrence, GuestReadPlanIdentity,
     GuestReadSetIdentity, HostResource, JournalIdentity, MicrocodeAdmissionIdentity, OperationId,
     PhysicalMemoryLayout, RawCommandStream, RawStreamContinuity, RawStreamIdentity, RawStreamKind,
-    RawStreamSourceRange, RecordIdentity, ResourceAccess, ResourceJournal, ResourceJournalLimits,
-    ResourceRegion, TmemRange, ValidationError, WorkloadAdmission, WorkloadIdentity,
-    WorkloadPacket, RdramResource,
+    RawStreamSourceRange, RdramResource, RecordIdentity, ResourceAccess, ResourceJournal,
+    ResourceJournalLimits, ResourceRegion, TmemRange, ValidationError, WorkloadAdmission,
+    WorkloadIdentity, WorkloadPacket,
 };
 
 pub const WORKLOAD_RECORD_SCHEMA: &str = "fn64.render-ir.record.v3";
@@ -174,7 +174,10 @@ impl RawStreamRecord {
                 {
                     return Err(invalid(
                         "raw stream length",
-                        format!("ring-wrapped stream byte length {} is invalid", self.byte_len),
+                        format!(
+                            "ring-wrapped stream byte length {} is invalid",
+                            self.byte_len
+                        ),
                     ));
                 }
             }
@@ -305,9 +308,13 @@ impl RawStreamRecord {
             if sync.ordinal as usize != index
                 || sync.stream_byte_offset >= self.byte_len
                 || sync.source_address < chunk_start
-                || sync.source_address + 8 > chunk_end
+                || sync
+                    .source_address
+                    .checked_add(8)
+                    .is_none_or(|sync_end| sync_end > chunk_end)
                 || sync.chunk_byte_offset != sync.source_address - chunk_start
-                || sync.stream_byte_offset != chunk_stream_start + sync.chunk_byte_offset
+                || chunk_stream_start.checked_add(sync.chunk_byte_offset)
+                    != Some(sync.stream_byte_offset)
                 || !sync.stream_byte_offset.is_multiple_of(8)
             {
                 return Err(invalid(
@@ -1365,8 +1372,14 @@ mod tests {
         assert_eq!(dram_stream.contiguous_source_ranges().len(), 2);
         assert_eq!(dram_stream.full_sync_occurrences().len(), 1);
         assert_eq!(dram_stream.full_sync_occurrences()[0].chunk_index, 1);
-        assert_eq!(dram_stream.full_sync_occurrences()[0].source_address, 0x1008);
-        assert_eq!(dram_stream.full_sync_occurrences()[0].stream_byte_offset, 16);
+        assert_eq!(
+            dram_stream.full_sync_occurrences()[0].source_address,
+            0x1008
+        );
+        assert_eq!(
+            dram_stream.full_sync_occurrences()[0].stream_byte_offset,
+            16
+        );
 
         let accesses = vec![
             ResourceAccess::try_new(
@@ -1484,5 +1497,140 @@ mod tests {
                 .identity(),
             xbus_packet.identity()
         );
+    }
+
+    #[test]
+    fn hostile_ring_wrapped_records_reject_overflow_truncation_and_inconsistent_chunks() {
+        let layout = PhysicalMemoryLayout::try_new(0x8000).unwrap();
+        let c0 = crate::DramCommandChunk::try_new(
+            layout.range(0x1ff8, 0x2000).unwrap(),
+            vec![0xe400_0000, 0x0000_0000],
+            crate::TemporalBoundary::new(10, DpInterruptState::Clear),
+            vec![],
+        )
+        .unwrap();
+        let c1 = crate::DramCommandChunk::try_new(
+            layout.range(0x1000, 0x1010).unwrap(),
+            vec![0x0000_0000, 0x0400_0400, 0xe900_0000, 0x0000_0000],
+            crate::TemporalBoundary::new(11, DpInterruptState::Clear),
+            vec![crate::FullSyncBoundary::new(
+                12,
+                13,
+                DpInterruptState::Clear,
+                DpInterruptState::Clear,
+            )],
+        )
+        .unwrap();
+        let stream = RawCommandStream::Dram(
+            crate::DramCommandStream::try_new_ring_wrapped(vec![c0, c1]).unwrap(),
+        );
+        let accesses = vec![
+            ResourceAccess::try_new(
+                OperationId::new(0),
+                AccessMode::Read,
+                AccessPurpose::CommandDecode,
+                ResourceRegion::Rdram {
+                    resource: RdramResource::RawCommands,
+                    range: layout.range(0x1ff8, 0x2000).unwrap(),
+                },
+            )
+            .unwrap(),
+            ResourceAccess::try_new(
+                OperationId::new(0),
+                AccessMode::Read,
+                AccessPurpose::CommandDecode,
+                ResourceRegion::Rdram {
+                    resource: RdramResource::RawCommands,
+                    range: layout.range(0x1000, 0x1010).unwrap(),
+                },
+            )
+            .unwrap(),
+        ];
+        let journal =
+            ResourceJournal::try_new(ResourceJournalLimits::try_new(8, 24).unwrap(), accesses)
+                .unwrap();
+        let packet = crate::WorkloadPacketPreflight::try_new(
+            layout,
+            WorkloadAdmission::RawDpc {
+                transaction_sequence: 10,
+            },
+            vec![stream],
+            journal,
+        )
+        .unwrap()
+        .finalize(crate::DeferredGuestReadCapture::empty())
+        .unwrap();
+        let base_stream = RawStreamRecord::from_stream(&packet.streams()[0]);
+
+        // 1. Overflowing FullSync source_address (0xFFFF_FFFC + 8 wraps u32).
+        let mut overflow_addr = base_stream.clone();
+        overflow_addr.full_syncs[0].source_address = 0xFFFF_FFFC;
+        assert!(matches!(
+            overflow_addr.validate(layout),
+            Err(ValidationError::RecordInvalidField {
+                field: "FullSync occurrence",
+                ..
+            })
+        ));
+
+        // 2. Overflowing chunk_byte_offset (chunk_stream_start + offset wraps u32).
+        let mut overflow_off = base_stream.clone();
+        overflow_off.full_syncs[0].chunk_byte_offset = u32::MAX - 7;
+        overflow_off.full_syncs[0].stream_byte_offset = 0;
+        assert!(matches!(
+            overflow_off.validate(layout),
+            Err(ValidationError::RecordInvalidField {
+                field: "FullSync occurrence",
+                ..
+            })
+        ));
+
+        // 3. Reversed/inconsistent chunk_start (>= source_address).
+        let mut bad_chunk_start = base_stream.clone();
+        bad_chunk_start.chunk_starts[1] = 0x1010;
+        assert!(matches!(
+            bad_chunk_start.validate(layout),
+            Err(ValidationError::RecordInvalidField {
+                field: "raw stream chunk bounds",
+                ..
+            })
+        ));
+
+        // 4. Tag 3/4 claiming RingWrapped with contiguous chunks (missing wrap).
+        let mut no_wrap = base_stream.clone();
+        no_wrap.chunk_starts = Box::new([0x1000, 0x1008]);
+        no_wrap.cmd_ends[0].source_address = 0x1008;
+        no_wrap.cmd_ends[1].source_address = 0x1018;
+        no_wrap.start = 0x1000;
+        no_wrap.end = 0x1018;
+        assert!(matches!(
+            no_wrap.validate(layout),
+            Err(ValidationError::RecordInvalidField {
+                field: "raw stream continuity",
+                ..
+            })
+        ));
+
+        // 5. Total chunk length != byte_len.
+        let mut bad_len = base_stream.clone();
+        bad_len.byte_len = 32;
+        assert!(matches!(
+            bad_len.validate(layout),
+            Err(ValidationError::RecordInvalidField {
+                field: "raw stream length",
+                ..
+            })
+        ));
+
+        // 6. Truncated ring-wrapped wire entry fails decode loudly.
+        let encoded = WorkloadRecord::from_packet(&packet).encode();
+        let stream_header_len = MAGIC.len() + 2 + 32 + 4 + 1 + 8 + 4 + 1 + 32 + 3 * 4 + 4;
+        let mut truncated = encoded[..stream_header_len + 6].to_vec();
+        let integrity = record_digest(&truncated).as_bytes();
+        truncated.extend_from_slice(&integrity);
+        assert!(matches!(
+            WorkloadRecord::decode(&truncated),
+            Err(ValidationError::RecordTruncated { .. })
+        ));
     }
 }

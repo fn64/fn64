@@ -320,7 +320,9 @@ pub(crate) unsafe fn dispatch_lle_task(
         && !coalesced_dp_runs.is_empty()
         && crate::task_dispatch::async_lle_render_pending()
     {
-        crate::task_dispatch::join_async_lle_render_task(crate::RenderBatchJoinCause::LaterGraphics);
+        crate::task_dispatch::join_async_lle_render_task(
+            crate::RenderBatchJoinCause::LaterGraphics,
+        );
     }
 
     // Route ANY non-empty coalesced DP run list (including single-run RDRAM

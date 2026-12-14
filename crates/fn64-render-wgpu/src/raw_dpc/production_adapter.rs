@@ -45,11 +45,11 @@ use fn64_render::{
 use fn64_render_ir::PhysicalMemoryLayout;
 
 use super::PlanningDecodedRawDpc;
-#[cfg(test)]
-use crate::DecodedRawDpc;
 use crate::raw_dpc::FillAccessSpanError;
 use crate::raw_dpc::{decode_triangle_vertices, texture_rectangle_vertices};
 use crate::state::{OtherMode, RdpStateDelta};
+#[cfg(test)]
+use crate::DecodedRawDpc;
 use crate::{
     ImageFormat, PixelSize, RawDpcCommandKind, RawDpcResourcePlan, TextureImage, TileAddressMode,
     TileDescriptor, TileIndex, TileSize, TmemLoad, TmemLoadKind, TmemTransferLayout,
@@ -584,10 +584,7 @@ fn neutral_location(
 /// one of them via `decode_tmem_command` -- so this never needs
 /// `raw_rdp_command_width` to size a variable-width read; it only asserts
 /// that fixed shape holds.
-fn tmem_command_raw_words(
-    capture_words: &[u32],
-    old: crate::RawDpcCommandLocation,
-) -> Vec<u32> {
+fn tmem_command_raw_words(capture_words: &[u32], old: crate::RawDpcCommandLocation) -> Vec<u32> {
     assert_eq!(
         old.stream_byte_offset() % 4,
         0,
@@ -703,9 +700,9 @@ pub fn push_decoded_raw_dpc(
     decoded: &DecodedRawDpc,
     capture_words: &[u32],
     layout: PhysicalMemoryLayout,
-    submission_start: u32,
+    _submission_start: u32,
 ) -> Result<(), PushDecodedRawDpcError> {
-    push_decoded_body(writer, decoded, capture_words, layout, submission_start)
+    push_decoded_body(writer, decoded, capture_words, layout)
 }
 
 fn push_decoded_body<D: DecodedPlanningView>(
@@ -713,7 +710,6 @@ fn push_decoded_body<D: DecodedPlanningView>(
     decoded: &D,
     capture_words: &[u32],
     layout: PhysicalMemoryLayout,
-    _submission_start: u32,
 ) -> Result<(), PushDecodedRawDpcError> {
     let resource_plan: &RawDpcResourcePlan = decoded.resource_plan();
     let mut tracker = StateIdentityTracker::default();
@@ -1398,9 +1394,8 @@ pub(crate) fn push_planning_decoded_raw_dpc(
     decoded: PlanningDecodedRawDpc,
     capture_words: &[u32],
     layout: PhysicalMemoryLayout,
-    submission_start: u32,
 ) -> Result<RdpStateDelta, PushDecodedRawDpcError> {
-    push_decoded_body(writer, &decoded, capture_words, layout, submission_start)?;
+    push_decoded_body(writer, &decoded, capture_words, layout)?;
     Ok(decoded.into_state_delta())
 }
 
@@ -4033,7 +4028,9 @@ mod tests {
         assert_eq!(plan.triangles[0].source, TriangleSource::TextureRectangle);
         assert_eq!(plan.triangles[0].viewport, None);
         assert_eq!(
-            plan.triangles[0].texrect_accesses.map(|span| span.access_count),
+            plan.triangles[0]
+                .texrect_accesses
+                .map(|span| span.access_count),
             Some(0),
             "reversed/empty texrect marker must carry access_count == 0"
         );

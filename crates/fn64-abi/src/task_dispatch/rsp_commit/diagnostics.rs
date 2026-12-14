@@ -543,15 +543,16 @@ pub(crate) fn scan_coalesced_run(
             } => (command_start, bytes_required, bytes_available),
         };
     let tail = &run.words[command_start / size_of::<u32>()..];
-    let continuation = runs.get(index + 1).map_or(
-        IncompleteRunContinuation::TaskFinal,
-        |next| IncompleteRunContinuation::FreshStart {
-            next_start: next.start,
-            next_xbus: next.xbus,
-            next_alone: RunDecode::of(&next.words),
-            bridged: RunDecode::of(&[tail, next.words.as_slice()].concat()),
-        },
-    );
+    let continuation = runs
+        .get(index + 1)
+        .map_or(IncompleteRunContinuation::TaskFinal, |next| {
+            IncompleteRunContinuation::FreshStart {
+                next_start: next.start,
+                next_xbus: next.xbus,
+                next_alone: RunDecode::of(&next.words),
+                bridged: RunDecode::of(&[tail, next.words.as_slice()].concat()),
+            }
+        });
     Some(Err(IncompleteCoalescedRun {
         run_index: index,
         run_count: runs.len(),
@@ -627,8 +628,8 @@ impl ClosedDpStream {
     pub(crate) fn temporal_span(&self) -> u64 {
         let segment_count =
             u64::try_from(self.segments.len()).expect("ClosedDpStream segment count fits u64");
-        let full_syncs = u64::try_from(self.workload.sync_sites().full())
-            .expect("FullSync site count fits u64");
+        let full_syncs =
+            u64::try_from(self.workload.sync_sites().full()).expect("FullSync site count fits u64");
         segment_count
             .checked_add(
                 full_syncs
@@ -732,7 +733,15 @@ impl ClosedDpStream {
 fn count_full_sync_sites_per_segment(words: &[u32], segment_byte_lens: &[usize]) -> Vec<usize> {
     const RDP_SYNC_FULL: u8 = 0x29;
     let total_bytes = words.len() * size_of::<u32>();
-    debug_assert_eq!(segment_byte_lens.iter().sum::<usize>(), total_bytes);
+    assert!(
+        segment_byte_lens.iter().all(|&len| len > 0),
+        "every closed DPC segment must be non-empty"
+    );
+    assert_eq!(
+        segment_byte_lens.iter().sum::<usize>(),
+        total_bytes,
+        "closed DPC segment lengths must sum exactly to stream byte length"
+    );
     let mut counts = vec![0usize; segment_byte_lens.len()];
     let mut byte_offset = 0usize;
     let mut seg_index = 0usize;
@@ -946,15 +955,17 @@ fn build_incomplete_chain_diagnostic(
         }
         consumed += seg_len;
     }
-    let continuation = remaining.get(chain_last_rel + 1).map_or(
-        IncompleteRunContinuation::TaskFinal,
-        |next| IncompleteRunContinuation::FreshStart {
-            next_start: next.start,
-            next_xbus: next.xbus,
-            next_alone: RunDecode::of(&next.words),
-            bridged: RunDecode::of(&[tail, next.words.as_slice()].concat()),
-        },
-    );
+    let continuation =
+        remaining
+            .get(chain_last_rel + 1)
+            .map_or(IncompleteRunContinuation::TaskFinal, |next| {
+                IncompleteRunContinuation::FreshStart {
+                    next_start: next.start,
+                    next_xbus: next.xbus,
+                    next_alone: RunDecode::of(&next.words),
+                    bridged: RunDecode::of(&[tail, next.words.as_slice()].concat()),
+                }
+            });
     IncompleteCoalescedRun {
         run_index: start_index + chain_last_rel,
         run_count,

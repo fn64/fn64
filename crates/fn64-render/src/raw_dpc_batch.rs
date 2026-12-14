@@ -90,11 +90,7 @@ pub struct RawDpcRdramSegment {
 }
 
 impl RawDpcRdramSegment {
-    pub fn try_new(
-        start: u32,
-        end: u32,
-        words: Vec<u32>,
-    ) -> Result<Self, RawDpcSubmissionError> {
+    pub fn try_new(start: u32, end: u32, words: Vec<u32>) -> Result<Self, RawDpcSubmissionError> {
         let range = RawDpcSourceSegment::try_new(RawDpcSource::Rdram, start, end)?;
         let expected = range.byte_len() as usize / size_of::<u32>();
         if words.len() != expected {
@@ -127,11 +123,7 @@ pub struct RawDpcXbusSegment {
 }
 
 impl RawDpcXbusSegment {
-    pub fn try_new(
-        start: u32,
-        end: u32,
-        payload: Vec<u8>,
-    ) -> Result<Self, RawDpcSubmissionError> {
+    pub fn try_new(start: u32, end: u32, payload: Vec<u8>) -> Result<Self, RawDpcSubmissionError> {
         let range = RawDpcSourceSegment::try_new(RawDpcSource::XbusDmem, start, end)?;
         let expected = range.byte_len() as usize;
         if payload.len() != expected {
@@ -254,60 +246,80 @@ impl OwnedRawDpcSubmission {
 
     /// Construct a ring-wrapped RDRAM submission spanning one or more
     /// same-source `DP_START..DP_END` segments.
+    ///
+    /// Adjacent segments (`prev.end == next.start`) are coalesced before
+    /// selecting `Single` vs `RingWrapped`, so `RingWrapped` is constructed
+    /// iff at least one genuine non-adjacent `DP_START` restart exists — making
+    /// a contiguous stream with a `RingWrapped` identity unrepresentable.
     pub fn from_ring_wrapped_rdram(
         segments: Vec<RawDpcRdramSegment>,
     ) -> Result<Self, RawDpcSubmissionError> {
         if segments.is_empty() {
             return Err(RawDpcSubmissionError::EmptySegments);
         }
-        if segments.len() == 1 {
-            let segment = segments.into_iter().next().expect("nonempty");
-            return Ok(Self {
-                source: RawDpcSource::Rdram,
-                segments: RawDpcSegments::Single(segment.range),
-                commands: RawDpcCommands::Rdram(segment.words),
-            });
-        }
         let total_words = segments.iter().map(|segment| segment.words.len()).sum();
-        let mut ranges = Vec::with_capacity(segments.len());
+        let mut ranges: Vec<RawDpcSourceSegment> = Vec::with_capacity(segments.len());
         let mut words = Vec::with_capacity(total_words);
         for segment in segments {
-            ranges.push(segment.range);
+            if let Some(last) = ranges.last_mut() {
+                if last.end == segment.range.start {
+                    last.end = segment.range.end;
+                } else {
+                    ranges.push(segment.range);
+                }
+            } else {
+                ranges.push(segment.range);
+            }
             words.extend_from_slice(&segment.words);
         }
+        let segments = if ranges.len() == 1 {
+            RawDpcSegments::Single(ranges[0])
+        } else {
+            RawDpcSegments::RingWrapped(ranges.into_boxed_slice())
+        };
         Ok(Self {
             source: RawDpcSource::Rdram,
-            segments: RawDpcSegments::RingWrapped(ranges.into_boxed_slice()),
+            segments,
             commands: RawDpcCommands::Rdram(words.into_boxed_slice()),
         })
     }
 
     /// Construct a ring-wrapped XBUS DMEM submission spanning one or more
     /// same-source `DP_START..DP_END` segments.
+    ///
+    /// Adjacent segments (`prev.end == next.start`) are coalesced before
+    /// selecting `Single` vs `RingWrapped`, so `RingWrapped` is constructed
+    /// iff at least one genuine non-adjacent `DP_START` restart exists — making
+    /// a contiguous stream with a `RingWrapped` identity unrepresentable.
     pub fn from_ring_wrapped_xbus(
         segments: Vec<RawDpcXbusSegment>,
     ) -> Result<Self, RawDpcSubmissionError> {
         if segments.is_empty() {
             return Err(RawDpcSubmissionError::EmptySegments);
         }
-        if segments.len() == 1 {
-            let segment = segments.into_iter().next().expect("nonempty");
-            return Ok(Self {
-                source: RawDpcSource::XbusDmem,
-                segments: RawDpcSegments::Single(segment.range),
-                commands: RawDpcCommands::XbusDmem(segment.payload),
-            });
-        }
         let total_bytes = segments.iter().map(|segment| segment.payload.len()).sum();
-        let mut ranges = Vec::with_capacity(segments.len());
+        let mut ranges: Vec<RawDpcSourceSegment> = Vec::with_capacity(segments.len());
         let mut payload = Vec::with_capacity(total_bytes);
         for segment in segments {
-            ranges.push(segment.range);
+            if let Some(last) = ranges.last_mut() {
+                if last.end == segment.range.start {
+                    last.end = segment.range.end;
+                } else {
+                    ranges.push(segment.range);
+                }
+            } else {
+                ranges.push(segment.range);
+            }
             payload.extend_from_slice(&segment.payload);
         }
+        let segments = if ranges.len() == 1 {
+            RawDpcSegments::Single(ranges[0])
+        } else {
+            RawDpcSegments::RingWrapped(ranges.into_boxed_slice())
+        };
         Ok(Self {
             source: RawDpcSource::XbusDmem,
-            segments: RawDpcSegments::RingWrapped(ranges.into_boxed_slice()),
+            segments,
             commands: RawDpcCommands::XbusDmem(payload.into_boxed_slice()),
         })
     }
@@ -1009,7 +1021,10 @@ mod tests {
         // Two sites are counted as two, not collapsed to a boolean.
         let mut two = words(0x29);
         two.extend(words(0x29));
-        assert_eq!(crate::count_raw_rdp_full_sync_sites(&two).unwrap(), crate::RawRdpScan::Complete(2));
+        assert_eq!(
+            crate::count_raw_rdp_full_sync_sites(&two).unwrap(),
+            crate::RawRdpScan::Complete(2)
+        );
 
         // The real claim. A 0x08 triangle is a 32-byte (8-word) command whose
         // seven payload words are coefficients, not opcodes. Plant a
@@ -1027,7 +1042,10 @@ mod tests {
             "a triangle coefficient spelling 0x29 is payload, not a FullSync site"
         );
         triangle.extend(words(0x29));
-        assert_eq!(crate::count_raw_rdp_full_sync_sites(&triangle).unwrap(), crate::RawRdpScan::Complete(1));
+        assert_eq!(
+            crate::count_raw_rdp_full_sync_sites(&triangle).unwrap(),
+            crate::RawRdpScan::Complete(1)
+        );
     }
 
     #[test]
@@ -1291,5 +1309,19 @@ mod tests {
         .unwrap();
         assert_eq!(capture.chunk_timelines().len(), 2);
         assert_eq!(capture.full_sync_boundaries().len(), 1);
+
+        // Adjacent segments coalesce to Single with identical identity to from_rdram_words.
+        let adj0 = RawDpcRdramSegment::try_new(0x1000, 0x1008, vec![0xe400_0000, 0]).unwrap();
+        let adj1 = RawDpcRdramSegment::try_new(0x1008, 0x1010, vec![0, 0x0400_0400]).unwrap();
+        let coalesced = OwnedRawDpcSubmission::from_ring_wrapped_rdram(vec![adj0, adj1]).unwrap();
+        let direct = OwnedRawDpcSubmission::from_rdram_words(
+            0x1000,
+            0x1010,
+            vec![0xe400_0000, 0, 0, 0x0400_0400],
+        )
+        .unwrap();
+        assert!(!coalesced.is_ring_wrapped());
+        assert_eq!(coalesced.segments().len(), 1);
+        assert_eq!(coalesced.identity(), direct.identity());
     }
 }

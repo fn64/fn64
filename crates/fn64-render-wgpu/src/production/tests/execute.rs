@@ -482,7 +482,12 @@ fn task_batch_privately_chains_a_whole_target_then_partial_fill_before_ordered_p
 #[test]
 fn task_batch_multi_target_and_aba_switch_chain_generations_and_payloads() {
     const SECOND_TARGET_ADDRESS: u32 = FILL_TARGET_ADDRESS + 0x400;
-    let set_color_at = |addr: u32| [word(SET_COLOR_IMAGE, 2 << 19 | (FILL_TARGET_WIDTH - 1)), addr];
+    let set_color_at = |addr: u32| {
+        [
+            word(SET_COLOR_IMAGE, 2 << 19 | (FILL_TARGET_WIDTH - 1)),
+            addr,
+        ]
+    };
     let (mut backend, mut session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
 
@@ -496,20 +501,40 @@ fn task_batch_multi_target_and_aba_switch_chain_generations_and_payloads() {
     member1.extend(fill_cycle_other_mode(0));
     member1.extend(set_color_at(FILL_TARGET_ADDRESS));
     member1.extend(set_fill_color(0x1111_1111));
-    member1.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+    member1.extend(fill_rectangle(
+        0,
+        0,
+        FILL_TARGET_WIDTH - 1,
+        FILL_TARGET_HEIGHT - 1,
+    ));
     member1.extend(set_color_at(SECOND_TARGET_ADDRESS));
     member1.extend(set_fill_color(0x2222_2222));
-    member1.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+    member1.extend(fill_rectangle(
+        0,
+        0,
+        FILL_TARGET_WIDTH - 1,
+        FILL_TARGET_HEIGHT - 1,
+    ));
     member1.extend(set_color_at(FILL_TARGET_ADDRESS));
     member1.extend(set_fill_color(0x3333_3333));
-    member1.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+    member1.extend(fill_rectangle(
+        0,
+        0,
+        FILL_TARGET_WIDTH - 1,
+        FILL_TARGET_HEIGHT - 1,
+    ));
 
     // Member 2: follow-up fill on B (which was only a prior_target of Member 1!)
     let mut member2 = Vec::new();
     member2.extend(fill_cycle_other_mode(0));
     member2.extend(set_color_at(SECOND_TARGET_ADDRESS));
     member2.extend(set_fill_color(0x4444_4444));
-    member2.extend(fill_rectangle(0, 0, FILL_TARGET_WIDTH - 1, FILL_TARGET_HEIGHT - 1));
+    member2.extend(fill_rectangle(
+        0,
+        0,
+        FILL_TARGET_WIDTH - 1,
+        FILL_TARGET_HEIGHT - 1,
+    ));
 
     let requests = vec![
         session.plan_request(capture(member0)),
@@ -562,8 +587,16 @@ fn task_batch_multi_target_and_aba_switch_chain_generations_and_payloads() {
         .iter()
         .find(|r| r.key().address().get() == SECOND_TARGET_ADDRESS)
         .expect("target B must be resident");
-    assert_eq!(target_a.generation().get(), 3, "A: member0(1) -> member1.run0(2) -> member1.final(3)");
-    assert_eq!(target_b.generation().get(), 2, "B: member1.run1(1) -> member2(2)");
+    assert_eq!(
+        target_a.generation().get(),
+        3,
+        "A: member0(1) -> member1.run0(2) -> member1.final(3)"
+    );
+    assert_eq!(
+        target_b.generation().get(),
+        2,
+        "B: member1.run1(1) -> member2(2)"
+    );
     assert!(!backend.has_pending_fill_publication());
 }
 
@@ -1631,7 +1664,7 @@ fn execute_fractional_one_and_two_cycle_texrect_matches_reference_byte_for_byte(
         }
     }
     let seed_fb: Vec<u8> = (0..(W * H))
-        .flat_map(|i| (((i as u16).wrapping_mul(0x1357) | 1)).to_be_bytes())
+        .flat_map(|i| ((i as u16).wrapping_mul(0x1357) | 1).to_be_bytes())
         .collect();
 
     // G_CC_DECALRGBA (TEXEL0 in both cycles) so 1-cycle and 2-cycle both
@@ -1669,7 +1702,10 @@ fn execute_fractional_one_and_two_cycle_texrect_matches_reference_byte_for_byte(
         words.extend([word(0x35, (2 << 19) | (1 << 9)), (2 << 14) | (2 << 4)]);
         words.extend(set_tile_size_words(0, 3 << 2, 3 << 2));
         // Bind tile 1 identically for TwoCycle TEXEL1/second-cycle sampling.
-        words.extend([word(0x35, (2 << 19) | (1 << 9)), (1 << 24) | (2 << 14) | (2 << 4)]);
+        words.extend([
+            word(0x35, (2 << 19) | (1 << 9)),
+            (1 << 24) | (2 << 14) | (2 << 4),
+        ]);
         words.extend(set_tile_size_words(1, 3 << 2, 3 << 2));
         // TextureRectangle / TextureRectangleFlip (dsdx=1024, dtdy=1024 -> 1.0 texel/px)
         words.extend([
@@ -1785,7 +1821,7 @@ fn execute_fractional_scissor_texrect_matches_reference_for_residues_1_and_2() {
         }
     }
     let seed_fb: Vec<u8> = (0..(W * H))
-        .flat_map(|i| (((i as u16).wrapping_mul(0x1357) | 1)).to_be_bytes())
+        .flat_map(|i| ((i as u16).wrapping_mul(0x1357) | 1).to_be_bytes())
         .collect();
     let decal_combine = [word(0x3c, 0x0088_7f10), 0x88fc_f279];
 
@@ -1811,17 +1847,17 @@ fn execute_fractional_scissor_texrect_matches_reference_for_residues_1_and_2() {
         let mut words = Vec::new();
         words.extend([word(0x2f, cycle_bits | 0x0000_0cf0), 0x0f0a_0000]);
         words.extend(set_color_image_rgba16());
-        words.extend([
-            word(0x2d, (sc_ulx << 12) | sc_uly),
-            (sc_lrx << 12) | sc_lry,
-        ]);
+        words.extend([word(0x2d, (sc_ulx << 12) | sc_uly), (sc_lrx << 12) | sc_lry]);
         words.extend(decal_combine);
         words.extend(set_texture_image(0, 2, 4, TEX_ADDR));
         words.extend(set_tile(0, 0, 0));
         words.extend([word(LOAD_BLOCK, 0), (15 << 12) | 2048]);
         words.extend([word(0x35, (2 << 19) | (1 << 9)), (2 << 14) | (2 << 4)]);
         words.extend(set_tile_size_words(0, 3 << 2, 3 << 2));
-        words.extend([word(0x35, (2 << 19) | (1 << 9)), (1 << 24) | (2 << 14) | (2 << 4)]);
+        words.extend([
+            word(0x35, (2 << 19) | (1 << 9)),
+            (1 << 24) | (2 << 14) | (2 << 4),
+        ]);
         words.extend(set_tile_size_words(1, 3 << 2, 3 << 2));
         // Wide fractional rectangle [1.25..10.75] x [0.25..6.75] clipped by scissor.
         words.extend([
@@ -1997,8 +2033,12 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
         for col in 0..4u16 {
             let a0 = (row ^ col) & 1;
             let a1 = (row + col + 1) & 1;
-            let p0 = (((col * 5 + 10) & 0x1f) << 11) | (((row * 3 + 2) & 0x1f) << 6) | (2 << 1) | a0;
-            let p1 = ((2 & 0x1f) << 11) | (((col * 5 + 8) & 0x1f) << 6) | (((row * 5 + 12) & 0x1f) << 1) | a1;
+            let p0 =
+                (((col * 5 + 10) & 0x1f) << 11) | (((row * 3 + 2) & 0x1f) << 6) | (2 << 1) | a0;
+            let p1 = ((2 & 0x1f) << 11)
+                | (((col * 5 + 8) & 0x1f) << 6)
+                | (((row * 5 + 12) & 0x1f) << 1)
+                | a1;
             if row < 4 {
                 tex0_logical.extend_from_slice(&p0.to_be_bytes());
             }
@@ -2006,7 +2046,7 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
         }
     }
     let seed_fb: Vec<u8> = (0..(W * H))
-        .flat_map(|i| (((i as u16).wrapping_mul(0x1357) | 1)).to_be_bytes())
+        .flat_map(|i| ((i as u16).wrapping_mul(0x1357) | 1).to_be_bytes())
         .collect();
 
     // 2-cycle combiner:
@@ -2041,7 +2081,10 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
         let lod_bit = if enable_lod { 1 << 16 } else { 0 };
         // TwoCycle (1 << 20) + texture_convert (bits 9..=11) + G_CD_DISABLE | G_AD_DISABLE (0xf0), G_RM_OPA_SURF.
         words.extend([
-            word(0x2f, (1 << 20) | lod_bit | ((tex_convert & 7) << 9) | 0x0000_00f0),
+            word(
+                0x2f,
+                (1 << 20) | lod_bit | ((tex_convert & 7) << 9) | 0x0000_00f0,
+            ),
             0x0f0a_0000,
         ]);
         words.extend(set_color_image_rgba16());
@@ -2106,7 +2149,10 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
     // 1. Differential parity against ReferenceBackend across:
     //    - (a) tile 0 -> tile 1, even tile1 origin
     //    - (b) tile 7 -> tile 0 wraparound, odd tile1 ult origin (1 texel = 1 << 2)
-    for (label, base_tile, tile1_ult_10_2) in [("tile0_to_1", 0u8, 0u32), ("tile7_wrap_odd_ult", 7u8, 1 << 2)] {
+    for (label, base_tile, tile1_ult_10_2) in [
+        ("tile0_to_1", 0u8, 0u32),
+        ("tile7_wrap_odd_ult", 7u8, 1 << 2),
+    ] {
         let mut ref_storage = vec![0u8; 0x0004_0000];
         RdramViewMut::from_storage(&mut ref_storage)
             .write_logical_bytes(RdramAddr::from_offset(FB_ADDR), &seed_fb);
@@ -2231,7 +2277,9 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
             })
             .collect(),
     );
-    let lod_bound = lod_session.finalize_and_submit(lod_planned, lod_reads).unwrap();
+    let lod_bound = lod_session
+        .finalize_and_submit(lod_planned, lod_reads)
+        .unwrap();
     let lod_err = lod_backend
         .execute_raw_dpc(lod_bound)
         .expect_err("TEXEL1 with texture_lod enabled must fail loudly")
@@ -2318,7 +2366,8 @@ fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_un
     // 5. GPU CombinerProgram::try_new_for_triangle must reject 2-cycle second-pass TEXEL0
     //    (which swaps to tile1 in the combiner) so it cannot silently read zeroed tex_val1.
     //    Cycle 1: (0 - 0) * 0 + TEXEL0; Cycle 2: (0 - 0) * 0 + TEXEL0 (swaps to tile1).
-    let second_pass_texel0_hi: u32 = (15 << 20) | (31 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
+    let second_pass_texel0_hi: u32 =
+        (15 << 20) | (31 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
     let second_pass_texel0_lo: u32 = (15 << 28)
         | (15 << 24)
         | (7 << 21)
@@ -4741,7 +4790,7 @@ fn fill_rectangle_exceeding_image_width_clips_and_matches_reference() {
         let r = ((p + 1) & 0x1f) as u16;
         let g = ((p * 3 + 5) & 0x1f) as u16;
         let b = ((p * 7 + 9) & 0x1f) as u16;
-        initial_logical.extend_from_slice(&(((r << 11) | (g << 6) | (b << 1) | 1)).to_be_bytes());
+        initial_logical.extend_from_slice(&((r << 11) | (g << 6) | (b << 1) | 1).to_be_bytes());
     }
 
     // Case A: Partial right-edge overhang (`x = 5..=24, y = 1..=5` on 16x8) over non-zero RDRAM.
@@ -4807,7 +4856,11 @@ fn fill_rectangle_exceeding_image_width_clips_and_matches_reference() {
         let submission = bound.submission();
         let prepared = wgpu_backend.execute_raw_dpc(bound).unwrap();
         let staged = wgpu_backend.staged_guest_render_target_writes(submission);
-        assert_eq!(staged.len(), 5, "5 clipped rows (y = 1..=5), each x = 5..=15 (22 bytes)");
+        assert_eq!(
+            staged.len(),
+            5,
+            "5 clipped rows (y = 1..=5), each x = 5..=15 (22 bytes)"
+        );
         let staged_ranges: Vec<_> = staged
             .iter()
             .map(|w| match w.access().region() {
@@ -4832,10 +4885,7 @@ fn fill_rectangle_exceeding_image_width_clips_and_matches_reference() {
         let mut wgpu_logical = vec![0u8; FB_BYTES];
         RdramView::from_storage(&wgpu_storage)
             .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
-        let resident = wgpu_backend
-            .color_targets()
-            .unwrap()
-            .residents()[0]
+        let resident = wgpu_backend.color_targets().unwrap().residents()[0]
             .device_bytes()
             .device_bytes();
         assert_eq!(wgpu_logical, ref_logical);
@@ -4906,8 +4956,10 @@ fn fill_rectangle_exceeding_image_width_clips_and_matches_reference() {
             .unwrap();
         let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
         assert_eq!(payloads.len(), 1);
-        RdramViewMut::from_storage(&mut wgpu_storage)
-            .write_logical_bytes(RdramAddr::from_offset(staged_range.start().get()), &payloads[0]);
+        RdramViewMut::from_storage(&mut wgpu_storage).write_logical_bytes(
+            RdramAddr::from_offset(staged_range.start().get()),
+            &payloads[0],
+        );
         let mut fabric = admitted_fabric();
         let token = fabric.pending_dpc_submission().unwrap().token;
         let ready = fabric.prepare_dpc_commit(token).unwrap();
@@ -4916,10 +4968,7 @@ fn fill_rectangle_exceeding_image_width_clips_and_matches_reference() {
         let mut wgpu_logical = vec![0u8; FB_BYTES];
         RdramView::from_storage(&wgpu_storage)
             .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
-        let resident = wgpu_backend
-            .color_targets()
-            .unwrap()
-            .residents()[0]
+        let resident = wgpu_backend.color_targets().unwrap().residents()[0]
             .device_bytes()
             .device_bytes();
         assert_eq!(wgpu_logical, ref_logical);
@@ -4948,7 +4997,7 @@ fn full_extent_alpha_rejected_combined_fill_preserves_nonzero_guest_seed_and_mat
         let r = ((p * 5 + 3) & 0x1f) as u16;
         let g = ((p * 11 + 7) & 0x1f) as u16;
         let b = ((p * 17 + 1) & 0x1f) as u16;
-        initial_logical.extend_from_slice(&(((r << 11) | (g << 6) | (b << 1) | 1)).to_be_bytes());
+        initial_logical.extend_from_slice(&((r << 11) | (g << 6) | (b << 1) | 1).to_be_bytes());
     }
 
     let mut ref_storage = vec![0u8; LAYOUT_BYTES as usize];
@@ -4978,7 +5027,7 @@ fn full_extent_alpha_rejected_combined_fill_preserves_nonzero_guest_seed_and_mat
     words.extend(set_combine(combine_low, combine_high));
     words.extend(set_prim_color(0, 0, 0xf020_1020));
     words.extend([word(0x39, 0), 0x0000_0080]); // SetBlendColor (alpha = 0x80).
-    // In OneCycle mode FillRectangle lower-right is exclusive, so (0, 0, W, H) covers 0..=W-1, 0..=H-1.
+                                                // In OneCycle mode FillRectangle lower-right is exclusive, so (0, 0, W, H) covers 0..=W-1, 0..=H-1.
     words.extend(fill_rectangle(0, 0, W, H));
 
     for (i, &w) in words.iter().enumerate() {
@@ -5062,10 +5111,7 @@ fn full_extent_alpha_rejected_combined_fill_preserves_nonzero_guest_seed_and_mat
     let mut wgpu_logical = vec![0u8; FB_BYTES];
     RdramView::from_storage(&wgpu_storage)
         .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
-    let resident = wgpu_backend
-        .color_targets()
-        .unwrap()
-        .residents()[0]
+    let resident = wgpu_backend.color_targets().unwrap().residents()[0]
         .device_bytes()
         .device_bytes();
     assert_eq!(wgpu_logical, ref_logical);
@@ -5117,9 +5163,9 @@ fn clipped_away_fill_only_xbus_packet_retires_with_zero_writes_while_state_only_
             .finalize_and_submit(planned, DeferredGuestReadCapture::new(Vec::new()))
             .unwrap();
         let submission = bound.submission();
-        let prepared = backend
-            .execute_raw_dpc(bound)
-            .unwrap_or_else(|e| panic!("{label} XBUS clipped-fill packet must retire cleanly: {e}"));
+        let prepared = backend.execute_raw_dpc(bound).unwrap_or_else(|e| {
+            panic!("{label} XBUS clipped-fill packet must retire cleanly: {e}")
+        });
         assert!(
             backend
                 .staged_guest_render_target_writes(submission)
@@ -5225,7 +5271,9 @@ fn ring_wrapped_split_texture_rectangle_matches_contiguous_stream_byte_for_byte(
         .plan_raw_dpc(ref_session.plan_request(ref_capture))
         .expect("contiguous texrect plans");
     let ref_reads = capture_reads(ref_planned.guest_read_plan());
-    let ref_bound = ref_session.finalize_and_submit(ref_planned, ref_reads).unwrap();
+    let ref_bound = ref_session
+        .finalize_and_submit(ref_planned, ref_reads)
+        .unwrap();
     let ref_sub = ref_bound.submission();
     let ref_prepared = ref_backend.execute_raw_dpc(ref_bound).unwrap();
     let ref_writes = ref_backend.staged_guest_render_target_writes(ref_sub);
