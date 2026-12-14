@@ -2325,3 +2325,73 @@ fn os_epi_io_handles_absent_dom1_addr3_is_viewer_open_bus_and_discard() {
         "non-CART handle in PI_DOM1_ADDR3 must trap loudly"
     );
 }
+
+#[test]
+fn configure_kernel_authority_requires_fresh_executor_and_allows_pre_boot_switch() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+    assert_eq!(
+        executor_control_evidence_snapshot().kernel_authority,
+        fn64_runtime::KernelAuthorityEvidenceSnapshot::GuestKernel
+    );
+    crate::configure_kernel_authority(fn64_runtime::KernelAuthority::default());
+    assert_eq!(
+        executor_control_evidence_snapshot().kernel_authority,
+        fn64_runtime::KernelAuthorityEvidenceSnapshot::HostKernel
+    );
+
+    with_executor(|exec| exec.create_mesg_queue(RdramAddr::from_offset(0x300), 1));
+    let mid_session = std::panic::catch_unwind(|| {
+        crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+    });
+    assert!(
+        mid_session.is_err(),
+        "configure_kernel_authority must trap loudly once executor state is non-fresh"
+    );
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+}
+
+#[test]
+fn guest_kernel_raw_ai_and_si_dma_raise_mi_without_host_event_delivery() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+    with_host(|host| *host = HostState::default());
+    crate::configure_tv_type(fn64_runtime::TvType::Ntsc);
+    load_rom(vec![0; 0x100]);
+    let mut rdram = vec![0u8; 0x1000];
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+
+    // Raw AI DMA completion under GuestKernel raises MI_INTR_AI without
+    // panicking on HostKernel OsEvent delivery.
+    set_mi_interrupt_mask(
+        fn64_runtime::InterruptSource::Ai.bit() | fn64_runtime::InterruptSource::Si.bit(),
+    );
+    assert!(write_raw_mmio_word(0xA450_0000, 0x0000_0200)); // AI_DRAM_ADDR
+    assert!(write_raw_mmio_word(0xA450_0008, 0x0000_0001)); // AI_CONTROL (DMA enable)
+    assert!(write_raw_mmio_word(0xA450_0010, 0x0000_0400)); // AI_DACRATE
+    assert!(write_raw_mmio_word(0xA450_0014, 0x0000_000f)); // AI_BITRATE
+    assert!(write_raw_mmio_word(0xA450_0004, 0x0000_0008)); // AI_LEN (8 bytes)
+    advance_virtual_time(sim_time() + 100_000);
+    assert_ne!(
+        device_snapshot().mi_pending & fn64_runtime::InterruptSource::Ai.bit(),
+        0,
+        "raw AI DMA completion under GuestKernel must assert MI_INTR_AI"
+    );
+    assert!(cpu_interrupt_pending());
+    assert!(write_raw_mmio_word(0xA450_000C, 1)); // AI_STATUS clear MI_INTR_AI
+
+    // Raw SI DMA completion (ProcessRdram) under GuestKernel raises MI_INTR_SI
+    // without panicking on HostKernel OsEvent delivery.
+    assert!(write_raw_mmio_word(0xA480_0000, 0x0000_0400)); // SI_DRAM_ADDR
+    assert!(write_raw_mmio_word(0xA480_0004, 0x1FC0_07C0)); // SI_PIF_ADDR_RD64B
+    advance_virtual_time(sim_time() + 100_000);
+    assert_ne!(
+        device_snapshot().mi_pending & fn64_runtime::InterruptSource::Si.bit(),
+        0,
+        "raw SI DMA completion under GuestKernel must assert MI_INTR_SI"
+    );
+    assert!(cpu_interrupt_pending());
+    assert!(write_raw_mmio_word(0xA480_0018, 1)); // SI_STATUS clear MI_INTR_SI
+
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+}

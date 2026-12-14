@@ -851,10 +851,12 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                     }
                 }
                 DeviceNotification::AiDmaComplete(_) => {
-                    const OS_EVENT_AI: u32 = 6;
-                    events.push(ReadyNotification::External(ExternalEvent::OsEvent(
-                        OS_EVENT_AI,
-                    )));
+                    if host_owns_interrupts {
+                        const OS_EVENT_AI: u32 = 6;
+                        events.push(ReadyNotification::External(ExternalEvent::OsEvent(
+                            OS_EVENT_AI,
+                        )));
+                    }
                 }
                 DeviceNotification::AiDmaStarted(start) => {
                     crate::task_dispatch::notify_audio_dma_started(start);
@@ -883,8 +885,15 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                                 msg: transaction.message,
                             }));
                         }
-                        PendingSiCompletionOwner::ProcessRdram { .. }
-                        | PendingSiCompletionOwner::OsEvent => {
+                        PendingSiCompletionOwner::ProcessRdram { .. } => {
+                            if host_owns_interrupts {
+                                const OS_EVENT_SI: u32 = 5;
+                                events.push(ReadyNotification::External(ExternalEvent::OsEvent(
+                                    OS_EVENT_SI,
+                                )));
+                            }
+                        }
+                        PendingSiCompletionOwner::OsEvent => {
                             const OS_EVENT_SI: u32 = 5;
                             events.push(ReadyNotification::External(ExternalEvent::OsEvent(
                                 OS_EVENT_SI,
@@ -960,11 +969,13 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                             host.device_fabric.now(),
                         );
                     }
-                    let code = match completion {
-                        fn64_runtime::RcpTaskCompletion::Sp => 4,
-                        fn64_runtime::RcpTaskCompletion::Dp => 9,
-                    };
-                    events.push(ReadyNotification::External(ExternalEvent::OsEvent(code)));
+                    if host_owns_interrupts {
+                        let code = match completion {
+                            fn64_runtime::RcpTaskCompletion::Sp => 4,
+                            fn64_runtime::RcpTaskCompletion::Dp => 9,
+                        };
+                        events.push(ReadyNotification::External(ExternalEvent::OsEvent(code)));
+                    }
                 }
             }
         }
