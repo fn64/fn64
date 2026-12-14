@@ -26,15 +26,16 @@ def _to_big_endian(chunk: bytes, order: str) -> bytes:
     return bytes(out)
 
 
-def normalized_sha256(path: Path) -> tuple[str, str]:
-    """(sha256 of the big-endian image, the byte order found on disk). Refuses
-    what rom.rs refuses: short, not word-aligned, or unknown header magic."""
+def normalized_sha256(path: Path) -> tuple[str, str, str]:
+    """(sha256 of the big-endian image, the byte order found on disk, sha256 of
+    the bytes as stored). Refuses what rom.rs refuses: short, not
+    word-aligned, or unknown header magic."""
     size = path.stat().st_size
     if size < HEADER_LEN:
         raise RomKeyError(f"{size} bytes, smaller than a ROM header")
     if size % 4:
         raise RomKeyError(f"{size} bytes, not word-aligned")
-    h = hashlib.sha256()
+    h, raw = hashlib.sha256(), hashlib.sha256()
     with path.open("rb") as f:
         first = f.read(4)
         order = _ORDER.get(int.from_bytes(first, "big"))
@@ -42,5 +43,6 @@ def normalized_sha256(path: Path) -> tuple[str, str]:
             raise RomKeyError(f"unknown header magic 0x{first.hex()}")
         f.seek(0)
         while chunk := f.read(_CHUNK):
+            raw.update(chunk)
             h.update(_to_big_endian(chunk, order))
-    return h.hexdigest(), order
+    return h.hexdigest(), order, raw.hexdigest()

@@ -3,10 +3,12 @@ Stage D directories) into ledger Results. Stage fields are filled only where
 the run kind measures them; everything a lane wrote is kept in `raw`."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable
-from pathlib import Path
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 
 import signature as sig
 from store import Result
@@ -21,6 +23,60 @@ RAW_DROP = ("census", "heartbeats", "summary", "closure", "report", "bank_info",
 
 class SourceError(Exception):
     """A lane output the ledger refuses to guess about."""
+
+
+class Snapshot:
+    """Every byte a source contributes, read once, so the digest that names the
+    run and the rows parsed into it come from the same bytes even if a lane
+    rewrites the source meanwhile. The digest covers the per-ROM measurement
+    files (a JSONL's bytes; a reel's play records; Stage D's verdicts.json)
+    and is defined exactly as it was before snapshots, so earlier runs still
+    match; sidecars (signatures.json, Stage D run.json) ride along unhashed."""
+
+    IDENTITY = ("roms/*/play/record.json", "verdicts.json")
+    SIDECARS = ("signatures.json", "runs/*/driven/run.json")
+
+    def __init__(self, root: Path, files: dict[str, bytes], single: bool):
+        self.root, self.files, self.single = root, files, single
+
+    @classmethod
+    def read(cls, path: Path) -> "Snapshot":
+        if path.is_file():
+            return cls(path, {path.name: path.read_bytes()}, True)
+        if not path.is_dir():
+            raise SourceError(f"{path} does not exist")
+        files = {}
+        for pattern in cls.IDENTITY + cls.SIDECARS:
+            for f in path.glob(pattern):
+                if f.is_file():
+                    files[f.relative_to(path).as_posix()] = f.read_bytes()
+        return cls(path, files, False)
+
+    def digest(self) -> str:
+        h = hashlib.sha256()
+        if self.single:
+            h.update(next(iter(self.files.values())))
+            return h.hexdigest()
+        names = sorted(self.glob(self.IDENTITY[0]), key=lambda n: PurePosixPath(n).parts) + self.glob(self.IDENTITY[1])
+        for name in names:
+            h.update(name.encode())
+            h.update(self.files[name])
+        return h.hexdigest()
+
+    def glob(self, pattern: str) -> list[str]:
+        return sorted(n for n in self.files if fnmatchcase(n, pattern) and n.count("/") == pattern.count("/"))
+
+    def has(self, name: str) -> bool:
+        return name in self.files
+
+    def text(self, name: str) -> str:
+        return self.files[name].decode("utf-8")
+
+    def json(self, name: str):
+        try:
+            return json.loads(self.text(name))
+        except (ValueError, UnicodeDecodeError) as err:
+            raise SourceError(f"{name}: not JSON ({err})") from None
 
 
 RomResolver = Callable[[dict], str]
@@ -45,6 +101,9 @@ def make_resolver(index_shas: Iterable[str], idx_map: dict[int, str] | None = No
         return hits[0]
 
     def resolve(row: dict) -> str:
+        return _resolve(row)
+
+    def _resolve(row: dict) -> str:
         for key in ("sha256", "rom_sha256", "normalized_rom_sha256", "rom", "sha256_prefix"):
             value = row.get(key)
             if isinstance(value, str) and value:
@@ -55,6 +114,7 @@ def make_resolver(index_shas: Iterable[str], idx_map: dict[int, str] | None = No
             return idx_map[row["idx"]]
         raise SourceError("row names no ROM (sha256, rom_sha256, rom or sha256_prefix)")
 
+    resolve.known = frozenset(known)
     return resolve
 
 
@@ -248,24 +308,28 @@ def from_rows(rows: list[dict], kind: str, resolve: RomResolver) -> list[Result]
 
 
 def read_jsonl(path: Path) -> list[dict]:
+    return parse_jsonl(path.name, path.read_text(encoding="utf-8"))
+
+
+def parse_jsonl(name: str, text: str) -> list[dict]:
     rows = []
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         try:
             rows.append(json.loads(line))
         except json.JSONDecodeError as err:
-            raise SourceError(f"{path.name}:{n}: not JSON ({err.msg})") from None
+            raise SourceError(f"{name}:{n}: not JSON ({err.msg})") from None
     if not rows:
-        raise SourceError(f"{path.name}: no rows")
+        raise SourceError(f"{name}: no rows")
     return rows
 
 
-def reel_results(full_dir: Path) -> tuple[list[Result], set[str]]:
+def reel_results(snap: Snapshot) -> tuple[list[Result], set[str]]:
     """Play-variant records of a corpus-reel full run; returns results and the fn64 commits they name."""
     out, commits = [], set()
-    for path in sorted((full_dir / "roms").glob("*/play/record.json")):
-        rec = json.loads(path.read_text(encoding="utf-8"))
+    for name in snap.glob("roms/*/play/record.json"):
+        rec = snap.json(name)
         commits.add(rec.get("fn64_commit"))
         cap = rec.get("capture") or {}
         secs = cap.get("emulation_secs_used")
@@ -278,8 +342,9 @@ def reel_results(full_dir: Path) -> tuple[list[Result], set[str]]:
             fields_per_sec=round(cap["vi_fields"] / secs, 3) if secs and cap.get("vi_fields") else None,
         )
         if crash:
-            res.signature = sig.panic_signature(crash.get("location") or "", crash.get("message") or "", crate_relative=True)
-            res.panic_site = sig.panic_site(crash.get("location") or "", crate_relative=True) or None
+            # The reel's own key, byte for byte, so it matches the pass's signatures.json.
+            res.signature = sig.panic_signature(crash.get("location") or "", crash.get("message") or "")
+            res.panic_site = sig.panic_site(crash.get("location") or "") or None
         elif res.timed_out:
             res.signature = sig.timeout_signature(cap.get("cap_kind") or "unknown")
         res.signature_class = sig.signature_class(res.signature)
@@ -287,19 +352,21 @@ def reel_results(full_dir: Path) -> tuple[list[Result], set[str]]:
                              | {"capture": {k: v for k, v in cap.items() if not isinstance(v, (dict, list))}}, sort_keys=True)
         out.append(res)
     if not out:
-        raise SourceError(f"{full_dir}: no roms/*/play/record.json")
+        raise SourceError(f"{snap.root}: no roms/*/play/record.json")
     return out, commits - {None}
 
 
-def stage_d_results(verdicts_path: Path) -> list[Result]:
-    verdicts = json.loads(verdicts_path.read_text(encoding="utf-8"))
+def stage_d_results(snap: Snapshot) -> list[Result]:
+    verdicts = snap.json("verdicts.json")
+    if not isinstance(verdicts, dict):
+        raise SourceError("verdicts.json: expected an object of rom sha256 -> verdict")
     out = []
     for rom, v in sorted(verdicts.items()):
         tier = "D2" if v.get("d2") else "D1" if v.get("d1") else "D0" if v.get("d0") else "none"
         res = Result(rom_sha256=rom, d_tier=tier, d_blocker=v.get("blocker"), timed_out=bool(v.get("timed_out")), vi_fields=v.get("fields"))
-        driven = verdicts_path.parent / "runs" / rom[:12] / "driven" / "run.json"
-        if driven.is_file():
-            run = json.loads(driven.read_text(encoding="utf-8"))
+        driven = f"runs/{rom[:12]}/driven/run.json"
+        if snap.has(driven):
+            run = snap.json(driven)
             res.cpu_s = run.get("emulation_secs")
             if res.cpu_s and run.get("vi_fields"):
                 res.fields_per_sec = round(run["vi_fields"] / res.cpu_s, 3)
@@ -315,17 +382,22 @@ def stage_d_results(verdicts_path: Path) -> list[Result]:
     return out
 
 
-def load_source(path: Path, kind: str, resolve: RomResolver) -> tuple[list[Result], set[str]]:
-    """Results plus any fn64 commits the source itself records."""
+def load_source(snap: Snapshot, kind: str, resolve: RomResolver) -> tuple[list[Result], set[str]]:
+    """Results plus any fn64 commits the source itself records. Every ROM
+    named, whatever the source shape, must pass `resolve.known`."""
     if kind == "reel":
-        if not path.is_dir():
+        if snap.single:
             raise SourceError("--kind reel takes a corpus-reel full-<commit> directory")
-        return reel_results(path)
-    if kind == "stage-d":
-        verdicts = path / "verdicts.json" if path.is_dir() else path
-        if verdicts.name != "verdicts.json" or not verdicts.is_file():
-            raise SourceError("--kind stage-d takes a stage-d output directory or its verdicts.json")
-        return stage_d_results(verdicts), set()
-    if not path.is_file():
-        raise SourceError(f"{path} is not a file")
-    return from_rows(read_jsonl(path), kind, resolve), set()
+        results, commits = reel_results(snap)
+    elif kind == "stage-d":
+        if snap.single or not snap.has("verdicts.json"):
+            raise SourceError("--kind stage-d takes a stage-d output directory (with verdicts.json)")
+        results, commits = stage_d_results(snap), set()
+    else:
+        if not snap.single:
+            raise SourceError(f"--kind {kind} takes a results file")
+        results, commits = from_rows(parse_jsonl(snap.root.name, next(iter(snap.files.values())).decode("utf-8")), kind, resolve), set()
+    unknown = sorted({r.rom_sha256 for r in results} - resolve.known)
+    if unknown:
+        raise SourceError(f"{len(unknown)} ROMs are not in the ROM index, e.g. {unknown[0][:12]}")
+    return results, commits

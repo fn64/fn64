@@ -173,7 +173,8 @@ class ConcurrentRecordTests(unittest.TestCase):
                 b = store.connect(ldir)
                 b.set_trace_callback(lambda sql: b_waiting.set() if sql.lstrip().upper().startswith(("BEGIN IMMEDIATE", "INSERT INTO RUNS")) else None)
                 try:
-                    outcome.append(store.insert_run(b, run, results))
+                    with store.write_txn(b):
+                        outcome.append(store.insert_run(b, run, results))
                 except store.DuplicateRun as e:
                     outcome.append(e)
 
@@ -294,7 +295,8 @@ class RecordTests(unittest.TestCase):
     def test_truncated_sweep_message_shares_the_reel_issue_when_unique(self):
         conn = store.connect(self.ldir)
         long_msg = "execute_raw_dpc_task_batch: backend error: texture rectangle evaluates only TEXEL0 inputs in this path"
-        store.set_signature_meta(conn, sig.panic_signature("crates/fn64-abi/src/t.rs:9:1", long_msg), 297, None, "reel")
+        with store.write_txn(conn):
+            store.set_signature_meta(conn, sig.panic_signature("crates/fn64-abi/src/t.rs:9:1", long_msg), 297, None, "reel")
         rows = [{"sha256": ROMS[0], "rc": -6, "panic_loc": "fn64-abi/src/t.rs:9:3", "panic_msg": long_msg[:60]}]
         rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("t.jsonl", rows)))
         self.assertEqual(rc, 0, out)
@@ -324,8 +326,15 @@ class RecordTests(unittest.TestCase):
         live = self.sweep("new.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "blank": False}])
         dead = self.sweep("old.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 0, "blank": True}])
         self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", "2026-12-01T13:00:00+00:00", str(live))[0], 0)
-        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", "2026-12-01T12:00:00+00:00", str(dead))
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", "2026-12-01T12:00:00.900+00:00", str(dead))
+        self.assertEqual(rc, 0, out)
         self.assertIn("0 regression", out)
+        late = self.sweep("late.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 0, "blank": True, "n": 2}])
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", "2026-12-01T13:00:00.100+00:00", str(late))
+        self.assertEqual(rc, 0, out)
+        live2 = self.sweep("new2.jsonl", [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "blank": False, "n": 3}])
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", "2026-12-01T13:00:00.900+00:00", str(live2))
+        self.assertEqual(rc, 0, out)
         state = views.load_state(store.connect(self.ldir))
         self.assertIs(views.latest_matrix(state, [ROMS[0]])[ROMS[0]]["stages"]["B"][0], True)
 
@@ -350,15 +359,17 @@ class RecordTests(unittest.TestCase):
     def test_inferred_issue_links_never_chain_and_drop_when_ambiguous(self):
         conn = store.connect(self.ldir)
         site = "crates/fn64-abi/src/t.rs:9"
-        store.set_signature_meta(conn, f"{site} | bad state alpha", 1, None, "reel")
+        with store.write_txn(conn):
+            store.set_signature_meta(conn, f"{site} | bad state alpha", 1, None, "reel")
         rows = [{"sha256": ROMS[0], "rc": -6, "panic_loc": f"{site}:1", "panic_msg": "bad state"},
                 {"sha256": ROMS[1], "rc": -6, "panic_loc": f"{site}:1", "panic_msg": "bad state beta"}]
         self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("i.jsonl", rows)))[0], 0)
         meta = lambda s: conn.execute("SELECT issue FROM signature_meta WHERE signature=?", (s,)).fetchone()
         self.assertEqual(meta(f"{site} | bad state")[0], 1)
         self.assertIn(meta(f"{site} | bad state beta"), (None, (None,)))
-        store.set_signature_meta(conn, f"{site} | bad state gamma", 2, None, "reel")
-        ledger.link_issue_prefixes(conn)
+        with store.write_txn(conn):
+            store.set_signature_meta(conn, f"{site} | bad state gamma", 2, None, "reel")
+            ledger.link_issue_prefixes(conn)
         self.assertIsNone(meta(f"{site} | bad state")[0])
 
     def test_insert_or_replace_cannot_rewrite_history(self):
@@ -383,23 +394,24 @@ class RecordTests(unittest.TestCase):
         (self.root / "full-y/signatures.json").write_text('{"x | y": {"issue": 3}}')
         self.assertEqual(self.cli("record", "--kind", "reel", str(self.root / "full-y"))[0], 0)
 
-    def test_source_rewritten_while_read_is_refused(self):
+    def test_rows_and_digest_come_from_one_read_of_the_source(self):
+        original = json.dumps({"sha256": ROMS[0], "rc": 0}) + "\n"
         src = self.sweep("w.jsonl", [{"sha256": ROMS[0], "rc": 0}])
         real = normalize.load_source
 
-        def racing(path, kind, resolver):
-            out = real(path, kind, resolver)
-            src.write_text(json.dumps({"sha256": ROMS[1], "rc": 0}) + "\n")
-            return out
+        def racing(snap, kind, resolver):
+            src.write_text(json.dumps({"sha256": ROMS[1], "rc": 101}) + "\n")
+            return real(snap, kind, resolver)
 
         normalize.load_source = racing
         try:
             rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(src))
         finally:
             normalize.load_source = real
-        self.assertEqual(rc, 2)
-        self.assertIn("changed while it was read", out)
-        self.assertFalse(self.run_ids())
+        self.assertEqual(rc, 0, out)
+        conn = store.connect(self.ldir)
+        self.assertEqual(conn.execute("SELECT source_digest FROM runs").fetchone()[0], hashlib.sha256(original.encode()).hexdigest())
+        self.assertEqual([tuple(r) for r in conn.execute("SELECT rom_sha256, rc FROM results")], [(ROMS[0], 0)])
 
     def test_regression_log_mode_is_repaired(self):
         self.ldir.mkdir(mode=0o700)
@@ -417,17 +429,118 @@ class RecordTests(unittest.TestCase):
         run = store.Run(fn64_sha=self.sha_b, sha_confidence="recorded", kind="sweep-60f", scope="main", label="w",
                         source_file="w", source_digest="e" * 64, recorded_at="t")
 
+        attempts = []
+
+        def write():
+            with store.write_txn(writer):
+                store.insert_run(writer, run, [store.Result(rom_sha256=ROMS[1], rc=0)])
+
         def interleave(sql):
             if sql.lstrip().startswith("SELECT * FROM results"):
                 reader.set_trace_callback(None)
                 try:
-                    store.insert_run(writer, run, [store.Result(rom_sha256=ROMS[1], rc=0)])
-                except sqlite3.OperationalError:
-                    pass
+                    write()
+                    attempts.append("committed")
+                except sqlite3.OperationalError as err:
+                    attempts.append(str(err))
 
         reader.set_trace_callback(interleave)
         state = views.load_state(reader)
-        self.assertTrue(all(rid in state.order for rid in state.results))
+        self.assertEqual(attempts, ["database is locked"])
+        self.assertEqual(sorted(state.results), sorted(state.order))
+        write()
+        self.assertEqual(len(views.load_state(reader).runs), 2)
+
+    # --- re-check regressions ---------------------------------------------------------------
+
+    def test_bad_start_time_is_refused_before_anything_is_written(self):
+        src = self.sweep("a.jsonl", [{"sha256": ROMS[0], "rc": 0}])
+        for bad in ("mistyped", "2026-12-01T12:00:00"):
+            rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--started-at", bad, str(src))
+            self.assertEqual(rc, 2, out)
+        self.assertFalse(self.run_ids())
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(src))[0], 0)
+
+    def test_a_failure_after_insert_leaves_nothing_and_retry_works(self):
+        src = self.sweep("a.jsonl", [{"sha256": ROMS[0], "rc": 0}])
+        real = ledger.link_issue_prefixes
+
+        def boom(conn):
+            raise sqlite3.OperationalError("database is locked")
+
+        ledger.link_issue_prefixes = boom
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(src))
+        finally:
+            ledger.link_issue_prefixes = real
+        self.assertFalse(self.run_ids())
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(src))[0], 0)
+
+    def test_inferred_links_never_overwrite_a_manual_issue_or_count_one_issue_twice(self):
+        conn = store.connect(self.ldir)
+        site = "crates/fn64-abi/src/t.rs:9"
+        with store.write_txn(conn):
+            store.set_signature_meta(conn, f"{site} | bad state alpha", 1, None, "reel")
+            store.set_signature_meta(conn, f"{site} | bad state", 77, None, "manual")
+            store.set_signature_meta(conn, f"{site} | other one", 5, None, "reel")
+            store.set_signature_meta(conn, f"{site} | other two", 5, None, "reel")
+        rows = [{"sha256": ROMS[0], "rc": -6, "panic_loc": f"{site}:1", "panic_msg": "bad state"},
+                {"sha256": ROMS[1], "rc": -6, "panic_loc": f"{site}:1", "panic_msg": "other"}]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("i.jsonl", rows)))[0], 0)
+        meta = lambda s: conn.execute("SELECT issue FROM signature_meta WHERE signature=?", (s,)).fetchone()
+        self.assertEqual(meta(f"{site} | bad state")[0], 77)
+        self.assertIn(meta(f"{site} | other"), (None, (None,)))
+
+    def test_rowid_collisions_cannot_replace_rows_from_a_plain_connection(self):
+        src = self.sweep("a.jsonl", [{"sha256": ROMS[0], "rc": 0}])
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(src))[0], 0)
+        conn = sqlite3.connect(self.ldir / "ledger.sqlite")
+        conn.execute("INSERT INTO rom_alias VALUES (?,?,?,?)", (ROMS[0], ROMS[0], "t", "t"))
+        conn.commit()
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("INSERT OR REPLACE INTO results(rowid, run_id, rom_sha256, rc) VALUES (1, 99, ?, 9)", (ROMS[1],))
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("INSERT OR REPLACE INTO rom_alias(rowid, raw_sha256, rom_key, source, recorded_at) VALUES (1, ?, ?, 't', 't')", (ROMS[1], ROMS[1]))
+        self.assertEqual(conn.execute("SELECT rom_sha256, rc FROM results").fetchall(), [(ROMS[0], 0)])
+        self.assertEqual(conn.execute("SELECT raw_sha256 FROM rom_alias").fetchall(), [(ROMS[0],)])
+
+    def test_reel_and_stage_d_rows_must_name_index_roms(self):
+        rec = self.root / "full-z/roms/abc/play"
+        rec.mkdir(parents=True)
+        (rec / "record.json").write_text(json.dumps({"rom_sha256": "f" * 64, "fn64_commit": self.sha_a, "capture": {}}))
+        rc, out = self.cli("record", "--kind", "reel", str(self.root / "full-z"))
+        self.assertEqual(rc, 2)
+        self.assertIn("not in the ROM index", out)
+        d = self.root / "sd"
+        d.mkdir()
+        (d / "verdicts.json").write_text(json.dumps({"f" * 64: {"d0": True}}))
+        rc, out = self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, str(d))
+        self.assertEqual(rc, 2)
+        self.assertFalse(self.run_ids())
+
+    def test_reel_rows_keep_the_reels_issue_key(self):
+        rec = self.root / "full-r/roms/abc/play"
+        rec.mkdir(parents=True)
+        crash = {"location": "fn64-abi/src/task_dispatch/a.rs:969:33", "message": "panic 1"}
+        (rec / "record.json").write_text(json.dumps({"rom_sha256": ROMS[0], "fn64_commit": self.sha_a, "capture": {"crash": crash}}))
+        key = full.crash_signature({"crash": crash})
+        (self.root / "full-r/signatures.json").write_text(json.dumps({key: {"issue": 42, "roms": ["abc"]}}))
+        self.assertEqual(self.cli("record", "--kind", "reel", str(self.root / "full-r"))[0], 0)
+        rc, out = self.cli("sig", "42")
+        self.assertIn("issue #42", out)
+        conn = store.connect(self.ldir)
+        self.assertEqual(conn.execute("SELECT signature FROM results").fetchone()[0], key)
+
+    def test_out_of_range_reel_issue_is_refused_before_anything_is_written(self):
+        rec = self.root / "full-o/roms/abc/play"
+        rec.mkdir(parents=True)
+        (rec / "record.json").write_text(json.dumps({"rom_sha256": ROMS[0], "fn64_commit": self.sha_a, "capture": {}}))
+        (self.root / "full-o/signatures.json").write_text(json.dumps({"x | y": {"issue": 2 ** 63}}))
+        rc, out = self.cli("record", "--kind", "reel", str(self.root / "full-o"))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("out of range", out)
+        self.assertFalse(self.run_ids())
 
     # --- byte-order twins ------------------------------------------------------------------
 
@@ -440,7 +553,7 @@ class RecordTests(unittest.TestCase):
         n64 = bytearray(len(z)); n64[0::4], n64[1::4], n64[2::4], n64[3::4] = z[3::4], z[2::4], z[1::4], z[0::4]
         lone = self.rom_image(2)
         v64 = bytearray(len(lone)); v64[0::2], v64[1::2] = lone[1::2], lone[0::2]
-        files = {"Twin A.z64": z, "Twin A.n64": bytes(n64), "Lone B.v64": bytes(v64)}
+        files = {"Twin A.z64": z, "Twin A alt.n64": bytes(n64), "Lone B.v64": bytes(v64)}
         entries = []
         for name, data in files.items():
             (self.root / name).write_bytes(data)
@@ -465,18 +578,68 @@ class RecordTests(unittest.TestCase):
         self.assertIn("3 rows are 2 distinct ROMs", out)
         rc, out = self.cli("funnel")
         self.assertRegex(out, r"distinct ROMs \(of 2\), then \[index rows \(of 3\)\]")
-        self.assertRegex(out, r"\s+0\s+2\s+0\s+2\s+0\s+0\s+\[\s*0\s+3\s+0\s+3\]")
+        self.assertRegex(out, r"\s+0\s+2\s+0\s+2\s+0\s+0\s+\[\s*0\s+3\s+0\s+3\s+0\s+0\]")
         later = [{"sha256": lone_key, "rc": 0, "vi_irqs": 0, "blank": True}, {"sha256": entries[1]["sha256"], "rc": 0, "vi_irqs": 0, "blank": True}]
         rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("u.jsonl", later)))
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.count("REGRESSION"), 2, out)
         rc, out = self.cli("rom", "Lone")
         self.assertIn("index files", out)
+        rc, out = self.cli("rom", "alt")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("index files", out)
         conflict = self.root / "conflict.json"
         conflict.write_text(json.dumps({entries[2]["sha256"]: twin_key}))
         rc, out = self.cli("alias", str(conflict))
         self.assertEqual(rc, 2)
         self.assertIn("already alias a different ROM key", out)
+
+
+    def test_lone_swapped_rom_under_either_key_is_one_index_row(self):
+        entries, twin_key, lone_key = self.write_roms()
+        self.assertEqual(self.cli("alias", "--compute")[0], 0)
+        lone_raw = entries[2]["sha256"]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a,
+                                  str(self.sweep("r.jsonl", [{"sha256": lone_raw, "rc": 0, "vi_irqs": 5, "blank": False}])))[0], 0)
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b,
+                                  str(self.sweep("n.jsonl", [{"sha256": lone_key, "rc": 0, "vi_irqs": 5, "blank": False}])))[0], 0)
+        state = views.load_state(store.connect(self.ldir))
+        self.assertEqual(views.funnel(state.raw, 3)[-1]["B"], 1)
+        rc, out = self.cli("diff", self.sha_a[:8], self.sha_b[:8])
+        self.assertIn("(1 ROMs in both; 1 index rows)", out)
+
+    def test_twin_disagreement_includes_stage_d_tier(self):
+        entries, twin_key, _ = self.write_roms()
+        self.assertEqual(self.cli("alias", "--compute")[0], 0)
+        d = self.root / "sd"
+        d.mkdir()
+        (d / "verdicts.json").write_text(json.dumps({entries[0]["sha256"]: {"d0": True, "d1": True, "d2": True},
+                                                     entries[1]["sha256"]: {"d0": True, "d1": True, "d2": False}}))
+        self.assertEqual(self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, str(d))[0], 0)
+        state = views.load_state(store.connect(self.ldir))
+        self.assertEqual([x["metrics"] for x in state.twin_disagreements], [["D tier"]])
+
+    def test_alias_refuses_stale_files_strays_and_chains(self):
+        entries, twin_key, lone_key = self.write_roms()
+        Path(entries[2]["path"]).write_bytes(self.rom_image(9))
+        rc, out = self.cli("alias", "--compute")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no longer match", out)
+        stray = self.root / "stray.json"
+        stray.write_text(json.dumps({"e" * 64: twin_key}))
+        rc, out = self.cli("alias", str(stray))
+        self.assertIn("not in the ROM index", out)
+        chain = self.root / "chain.json"
+        chain.write_text(json.dumps({entries[1]["sha256"]: twin_key, twin_key: entries[2]["sha256"]}))
+        rc, out = self.cli("alias", str(chain))
+        self.assertIn("would chain", out)
+        self.assertFalse(store.connect(self.ldir).execute("SELECT 1 FROM rom_alias").fetchall())
+
+    def test_empty_funnel_uses_the_distinct_denominator(self):
+        self.write_roms()
+        self.assertEqual(self.cli("alias", "--compute")[0], 0)
+        rc, out = self.cli("funnel")
+        self.assertIn("distinct ROMs (of 2)", out)
 
 
 class ManifestAndPrivacyTests(unittest.TestCase):

@@ -59,7 +59,7 @@
     {"path": "fn64-corpus-audit/wave2/lane-2c/pr19-imrd7-1800.jsonl", "kind": "census-1800f", "sha": null, "confidence": "unknown", "scope": "candidate", "label": "#722 PR 19 IM_RD 7", "note": "in review; tree not recorded"},
     {"path": "fn64-corpus-audit/wave2/lane-2c/pr20-gfx139-60.jsonl", "kind": "sweep-60f", "sha": null, "confidence": "unknown", "scope": "candidate", "label": "#722 PR 20 gfx 139", "note": "in review; tree not recorded"},
     {"path": "fn64-corpus-audit/wave2/lane-2c/pr19-gfx139-60.jsonl", "kind": "sweep-60f", "sha": null, "confidence": "unknown", "scope": "candidate", "label": "#722 PR 19 gfx 139", "note": "in review; tree not recorded"},
-    {"path": "fn64-corpus-reel/full-b11613ef4c", "kind": "reel", "sha": "b11613ef4c", "confidence": "recorded", "scope": "main", "label": "corpus reel full", "knobs": "1800 fields, standard input, 120 s CPU cap", "signatures": "fn64-corpus-reel/full-b11613ef4c/signatures.json"},
+    {"path": "fn64-corpus-reel/full-b11613ef4c", "kind": "reel", "sha": "b11613ef4c", "confidence": "recorded", "scope": "main", "label": "corpus reel full", "knobs": "1800 fields, standard input, 120 s CPU cap"},
     {"path": "fn64-stage-d/sample", "kind": "stage-d", "sha": "b11613ef", "confidence": "worktree-base", "scope": "main", "label": "Stage D sample 20", "knobs": "policy explore-v1, criteria fn64.stage-d.criteria.v1, 180 s driven", "note": "Stage D lane: runtime is main b11613ef plus the then-uncommitted tools/stage-d, which landed as 734ad2c2"}
   ],
   "skipped": [

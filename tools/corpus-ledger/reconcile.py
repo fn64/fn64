@@ -63,7 +63,8 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     union_runs = [_run(state, "cc5d3579", "sweep-60f"), _run(state, "e3c34760", "sweep-60f"), _run(state, "e768faed", "census-600f"),
                   _run(state, "89aee26c", "census-1800f", "341"), a1]
     union = {rom for r in union_runs if r for rom, row in state.results[r["run_id"]].items() if (row["gfx_tasks"] or 0) > 0}
-    check("Stage C union gfx_tasks>0 over the 5 named sweeps", s["stage_c_rendered_gfx"], len(union), src + " stage_c_definition")
+    check("Stage C union gfx_tasks>0 over the 5 named sweeps", s["stage_c_rendered_gfx"],
+          len(union) if all(union_runs) else None, src + " stage_c_definition")
 
     lw = s["long_window_1800f"]
     c18 = _run(state, "89aee26c", "census-1800f", "341")
@@ -98,8 +99,10 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
 
     reel_dir = pm_state / "fn64-corpus-reel/full-b11613ef4c"
     reel = _run(state, "b11613ef", "reel")
-    check("reel source and run present", True, bool(reel_dir.is_dir() and reel) or None, "fn64-corpus-reel/full-b11613ef4c")
-    if reel_dir.is_dir() and reel:
+    check("reel source, run and summaries present", True,
+          bool(reel_dir.is_dir() and reel and all((reel_dir / f).is_file() for f in ("summary.json", "progress.json", "signatures.json"))) or None,
+          "fn64-corpus-reel/full-b11613ef4c")
+    if reel_dir.is_dir() and reel and all((reel_dir / f).is_file() for f in ("summary.json", "progress.json", "signatures.json")):
         rs = json.loads((reel_dir / "summary.json").read_text(encoding="utf-8"))
         rp = json.loads((reel_dir / "progress.json").read_text(encoding="utf-8"))
         rsrc = "reel full-b11613ef4c"
@@ -123,7 +126,8 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     sd_dir = pm_state / "fn64-stage-d/sample"
     sd = next((r for r in state.runs if r["kind"] == "stage-d"), None)
     check("Stage D source and run present", True, bool(sd_dir.is_dir() and sd) or None, "fn64-stage-d/sample")
-    if sd_dir.is_dir() and sd:
+    check("Stage D summary present", True, (sd_dir / "summary.json").is_file() or None, "fn64-stage-d/sample/summary.json")
+    if sd_dir.is_dir() and sd and (sd_dir / "summary.json").is_file():
         ss = json.loads((sd_dir / "summary.json").read_text(encoding="utf-8"))
         dsrc = "stage-d sample summary.json"
         check("Stage D ROMs measured", ss["roms"], sd["rom_count"], dsrc)

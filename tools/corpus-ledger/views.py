@@ -91,12 +91,12 @@ def run_order(run) -> tuple:
     return (run["commit_time"] or started, started, run["run_id"])
 
 
-def _epoch(iso: str | None) -> int | None:
+def _epoch(iso: str | None) -> float | None:
     if not iso:
         return None
     from datetime import datetime
 
-    return int(datetime.fromisoformat(iso).timestamp())
+    return datetime.fromisoformat(iso).timestamp()
 
 
 def load_state(conn: sqlite3.Connection) -> State:
@@ -113,24 +113,39 @@ def load_state(conn: sqlite3.Connection) -> State:
     finally:
         conn.commit()
     order = {r["run_id"]: run_order(r) for r in runs}
-    raw_state = State(runs, order, raw, meta)
-    results: dict[int, dict[str, sqlite3.Row]] = {}
+    # Index rows: a ROM key written for a ROM with exactly one index row (a
+    # swapped file without a twin) counts as that row, not as a second one.
+    preimages: dict[str, list[str]] = {}
+    for raw_key, key in aliases.items():
+        preimages.setdefault(key, []).append(raw_key)
+    row_of = {key: raws[0] for key, raws in preimages.items() if len(raws) == 1 and key not in aliases}
+    raw_rows, _ = _collapse(runs, raw, lambda rom: row_of.get(rom, rom))
+    raw_state = State(runs, order, raw_rows, meta)
+    results, disagreements = _collapse(runs, raw, lambda rom: aliases.get(rom, rom))
+    return State(runs, order, results, meta, aliases, raw_state, disagreements)
+
+
+def _collapse(runs, raw, key_of) -> tuple[dict[int, dict[str, sqlite3.Row]], list[dict]]:
+    """Group each run's rows by key_of; keep the row written under the key
+    itself, else the lowest written key. Report groups whose rows disagree."""
+    out: dict[int, dict[str, sqlite3.Row]] = {}
     disagreements = []
     for run in runs:
         groups: dict[str, list[sqlite3.Row]] = {}
         for rom, row in raw[run["run_id"]].items():
-            groups.setdefault(aliases.get(rom, rom), []).append(row)
+            groups.setdefault(key_of(rom), []).append(row)
         chosen = {}
         for key, rows in groups.items():
             rows.sort(key=lambda r: (r["rom_sha256"] != key, r["rom_sha256"]))
             chosen[key] = rows[0]
             if len(rows) > 1:
                 differ = [m for m in METRICS if len({metric(r, m, run["kind"]) for r in rows}) > 1]
+                differ += ["D tier"] if len({r["d_tier"] for r in rows}) > 1 else []
                 if differ or len({r["signature"] for r in rows}) > 1:
                     disagreements.append({"run_id": run["run_id"], "rom": key, "metrics": differ,
                                           "signatures": sorted({r["signature"] or "" for r in rows})})
-        results[run["run_id"]] = chosen
-    return State(runs, order, results, meta, aliases, raw_state, disagreements)
+        out[run["run_id"]] = chosen
+    return out, disagreements
 
 
 def key_titles(state: State, index: list[dict]) -> dict[str, str]:

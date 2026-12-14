@@ -30,9 +30,20 @@ diff but never in the latest-main matrix or the funnel. Kinds:
 
 `record` prints any ROM that dropped a stage against the latest earlier run of
 the same kind that included it, appends those to `regressions.jsonl`, and
-regenerates `ledger.html`. Recording the same file again is refused, and so
-is a file that changes while `record` reads it. Every row must name a ROM in
-the index (or the normalized key one aliases to; see "ROM keys").
+regenerates `ledger.html`. Recording the same file again is refused.
+
+- `record` reads the source once; the run's digest and its rows come from the
+  same bytes, even if a lane rewrites the file meanwhile. The digest covers the
+  per-ROM measurement files (a JSONL; a reel's play records; Stage D's
+  verdicts.json); sidecars (a reel's signatures.json, Stage D's run.json) are
+  read from the same snapshot but do not change a run's identity.
+- One transaction holds the run, its results, the reel's issue numbers and
+  the inferred issue links. If any step fails, nothing is written and the same
+  source can be recorded again.
+- Every row, whatever the source shape, must name a ROM in the index (or the
+  normalized key an index row aliases to; see "ROM keys").
+- `--started-at` takes an ISO-8601 time with a zone; anything else is refused
+  before a write.
 
 ## Recording from another host
 
@@ -79,13 +90,18 @@ under their on-disk hash.
 
 - `ledger.py alias --compute` hashes each index ROM's file the way rom.rs
   does and records raw key -> ROM key in `rom_alias` (append-only). It only
-  hashes index rows it has not seen; `--recheck` rehashes all of them.
+  hashes index rows it has not seen; `--recheck` rehashes all of them. A file
+  whose on-disk and normalized hashes both differ from its index entry is
+  refused, so a replaced file never gets a permanent wrong alias.
 - `ledger.py alias <map.json>` imports a map another lane wrote (a JSON object
-  of raw sha256 -> normalized sha256, optionally under `"map"`). A raw key the
-  ledger already aliases to a different ROM key refuses the whole map.
+  of raw sha256 -> normalized sha256, optionally under `"map"`). The whole map
+  is refused if a raw key is not in the index, already aliases a different ROM
+  key, or would chain (its ROM key is an index row aliasing elsewhere).
 - Results keep the key the lane wrote. Views map it to the ROM key; twins in
   one run collapse to the row written under the normalized key, else the lowest
-  raw key. `ledger reconcile` checks that twins never disagree within a run.
+  raw key. A swapped file without a twin counts as its one index row whichever
+  key a lane wrote. `ledger reconcile` checks that twins never disagree within
+  a run (any metric, the Stage D tier, or the signature).
 - Until the index is fixed, the funnel shows both counts: distinct ROMs, then
   [index rows]. `diff` adds `[rows: ...]` when the row counts differ.
   `reconcile` compares lanes' claims (counted over rows) against rows.
@@ -100,8 +116,10 @@ directory 0700, files 0600:
 - `ledger.sqlite`: `runs` (fn64 sha, sha confidence, kind, scope, label, knobs,
   host, start time, source file), `results` (run x ROM) and `rom_alias`. All
   three are append-only; SQLite triggers reject updates, deletes and
-  `INSERT OR REPLACE`. `signature_meta` holds issue numbers and owner
-  overrides.
+  `INSERT OR REPLACE` (including by explicit rowid), and the tool's own
+  connections turn on `recursive_triggers`. The triggers stop accidental
+  rewrites, not `DROP TABLE` or deleting the file. `signature_meta` holds
+  issue numbers and owner overrides.
 - `ledger.html`: the dashboard. Open it as a file; it needs no server. Titles
   come from the private ROM index's file names.
 - `regressions.jsonl`: one line per dropped stage, for CoS to route.
@@ -145,10 +163,11 @@ preferring main-scope runs; name runs as `#<id>` to choose exactly.
 `tools/corpus-ledger/signature.py` is the one normalizer; the corpus reel
 imports it, so a panic signature here is the reel's GitHub-issue key. The
 reel's keys are byte-identical to its pre-ledger output (`test_ledger.py`
-checks them against a frozen copy). One difference is ledger-only: sweep
-probes print locations relative to `crates/` (`fn64-abi/src/x.rs:1:2`), which
-the ledger reads as `crates/fn64-abi/...` and the reel, as before, cuts to the
-file name.
+checks them against a frozen copy), and the ledger stores reel rows under
+those exact keys so they match the pass's signatures.json. One difference
+applies to other kinds only: sweep probes print locations relative to
+`crates/` (`fn64-abi/src/x.rs:1:2`), which the ledger reads as
+`crates/fn64-abi/...` where the reel, as before, cuts to the file name.
 
 | form | meaning |
 |---|---|
@@ -160,14 +179,22 @@ file name.
 | `timeout:<cap>` | a wall or CPU cap ended the run (the reel names its `cap_kind`) |
 | `stage-d:<blocker>` | Stage D blocker with no crash record |
 
+Two rules read exit status from older outputs. A row with no `rc` whose
+`outcome` is `live_vi*` or `no_panic*` (the early sweep scripts' clean-exit
+outcomes) counts as `rc == 0`. `stall:spin@<pc>` comes only from `diag` spin
+telemetry, which samples runs that were stopped while stuck; it is not a
+clean-exit stall.
+
 Stall classes follow the Lane 2C census: `no-vi/no-pi`, `no-vi/pi`, `no-pi`,
 `pi-no-rsp-task`, `audio-no-gfx`, `gfx-uniform` (plus `no-vi` and
 `vi-no-rsp-task` when the probe printed no PI counter). `waits:` names the
 libultra event sources feeding the queues that game threads block on.
 Sweep probes cut panic messages short. Such a signature inherits a reel issue
 number only when exactly one filed signature at the same site begins with it.
-Inherited links are recomputed from filed ones on every record, so they never
-seed further links, and they drop when a second filed signature matches.
+Inherited links are recomputed from filed ones on every record and every
+`ledger issue`, so they never seed further links, drop when a second filed
+signature matches (even one carrying the same issue), and never overwrite a
+filed or manual issue.
 
 Owner lanes come from `tools/corpus-ledger/owners.json` (first matching rule).
 `ledger owner` overrides one signature.
@@ -185,13 +212,15 @@ also lists the files it skips and why.
 
 ## Reconciliation at first ingest (2026-12-14)
 
-`ledger reconcile` compares 61 numbers, counted over index rows as the lanes
-counted them. 52 match: all 350 rows have a ROM key, they are 341 distinct
+`ledger reconcile` compares 62 numbers, counted over index rows as the lanes
+counted them. 53 match: all 350 rows have a ROM key, they are 341 distinct
 ROMs, byte-order twins never disagree within a run, and the reel and Stage D
-sources are present. A missing source or a missing claim is a gap, never a
-match. The 9 gaps:
+sources and summaries are present. A missing source, run or claim is a gap,
+never a match. The 9 gaps:
 
-- **Stage A is 5 short at 1372a2de (256 vs 261).** No per-ROM output survives
+- **Stage A is short: 256 against latest-summary.json's 264.** The file said
+  261 at first ingest and was hand-edited to 264 since; the ledger has no run
+  behind that difference. At 1372a2de it is 256 vs 261. No per-ROM output survives
   for the #721c gate (+6 cold passes, PR #233), so the ledger is 6 short from
   ddd690af on. At bedf2577 the stored gate ran at a 200M capture budget (16
   passes); the landing claim was 14 at 20M, and the #765c gate (+8) left no

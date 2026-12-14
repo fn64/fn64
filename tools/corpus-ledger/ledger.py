@@ -65,8 +65,9 @@ def load_index(path: Path) -> list[dict]:
 
 
 def known_roms(conn, index: list[dict]) -> set[str]:
-    """What a row may name: an index key, or the normalized key one aliases to."""
-    return {e["sha256"] for e in index} | {r[0] for r in conn.execute("SELECT rom_key FROM rom_alias")}
+    """What a row may name: an index key, or the normalized key an index key aliases to."""
+    keys = {e["sha256"] for e in index}
+    return keys | {r[1] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias") if r[0] in keys}
 
 
 def warn_unaliased(conn, index: list[dict]) -> None:
@@ -102,19 +103,20 @@ def owner_for(signature: str, rules) -> str | None:
     return next((lane for pat, lane in rules if pat.search(signature)), None)
 
 
-def read_reel_issues(path: Path) -> dict[str, int]:
+def read_reel_issues(snap: normalize.Snapshot) -> dict[str, int]:
+    """Issue numbers from a reel pass's signatures.json, validated before
+    anything is written."""
+    if not snap.has("signatures.json"):
+        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return {sig: int(entry["issue"]) for sig, entry in data.items() if entry.get("issue")}
-    except (ValueError, TypeError, AttributeError, KeyError) as err:
-        raise LedgerError(f"{path}: unreadable reel signatures ({err}); fix it before recording") from err
-
-
-def import_reel_signatures(conn, path: Path, issues: dict[str, int] | None = None) -> int:
-    issues = read_reel_issues(path) if issues is None else issues
-    for sig, issue in issues.items():
-        store.set_signature_meta(conn, sig, issue, None, f"reel:{path.parent.name}")
-    return len(issues)
+        data = snap.json("signatures.json")
+        issues = {sig: int(entry["issue"]) for sig, entry in data.items() if entry.get("issue")}
+    except (normalize.SourceError, ValueError, TypeError, AttributeError, KeyError) as err:
+        raise LedgerError(f"{snap.root}/signatures.json: unreadable ({err}); fix it before recording") from err
+    bad = sorted(i for i in issues.values() if not 0 < i < store.MAX_ISSUE)
+    if bad:
+        raise LedgerError(f"{snap.root}/signatures.json: issue number {bad[0]} is out of range")
+    return issues
 
 
 PREFIX_SOURCE = "prefix-of-filed"
@@ -124,24 +126,24 @@ def link_issue_prefixes(conn) -> None:
     """A probe that truncates panic messages yields a prefix of the reel's
     signature. Share the issue number only when exactly one filed signature
     at the same site extends the truncated message. Inferred links are
-    recomputed from filed ones each time, so they never seed further links
-    and drop out when a second filed signature makes the match ambiguous."""
-    with conn:
-        conn.execute("UPDATE signature_meta SET issue=NULL WHERE source=?", (PREFIX_SOURCE,))
-    filed = [(r["signature"], r["issue"]) for r in conn.execute("SELECT signature, issue FROM signature_meta WHERE issue IS NOT NULL")]
+    recomputed from filed ones each time (inside the caller's write_txn), so
+    they never seed further links, drop out when a second filed signature
+    matches, and never overwrite a filed or manual issue."""
+    conn.execute("UPDATE signature_meta SET issue=NULL WHERE source=?", (PREFIX_SOURCE,))
+    filed = [(r["signature"], r["issue"]) for r in conn.execute("SELECT signature, issue FROM signature_meta WHERE issue IS NOT NULL").fetchall()]
     by_site: dict[str, list[tuple[str, str, int]]] = {}
     for sig, issue in filed:
         if " | " in sig:
             site, msg = sig.split(" | ", 1)
             by_site.setdefault(site, []).append((sig, msg, issue))
     known = {s for s, _ in filed}
-    for (sig,) in conn.execute("SELECT DISTINCT signature FROM results WHERE signature_class='panic'"):
+    for (sig,) in conn.execute("SELECT DISTINCT signature FROM results WHERE signature_class='panic'").fetchall():
         if sig in known or " | " not in sig:
             continue
         site, msg = sig.split(" | ", 1)
-        hits = {issue for _, fmsg, issue in by_site.get(site, []) if msg and fmsg.startswith(msg)}
+        hits = [issue for _, fmsg, issue in by_site.get(site, []) if msg and fmsg.startswith(msg)]
         if len(hits) == 1:
-            store.set_signature_meta(conn, sig, hits.pop(), None, PREFIX_SOURCE)
+            store.set_signature_meta(conn, sig, hits[0], None, PREFIX_SOURCE)
 
 
 def state_with_owners(conn) -> views.State:
@@ -157,32 +159,29 @@ def state_with_owners(conn) -> views.State:
 
 # --- record ----------------------------------------------------------------------
 
-def source_digest(path: Path) -> str:
-    if path.is_file() and path.name == "verdicts.json":
-        path = path.parent
-    h = hashlib.sha256()
-    if path.is_dir():
-        for p in sorted(path.glob("roms/*/play/record.json")) + sorted(path.glob("verdicts.json")):
-            h.update(p.relative_to(path).as_posix().encode())
-            h.update(p.read_bytes())
-    else:
-        h.update(path.read_bytes())
-    return h.hexdigest()
-
-
 def started_at_of(path: Path) -> str:
     target = path / "verdicts.json" if (path / "verdicts.json").is_file() else path
     return datetime.fromtimestamp(target.stat().st_mtime, timezone.utc).replace(microsecond=0).isoformat()
 
 
+def parse_started(text: str) -> str:
+    """An ISO-8601 time with a zone, normalized to UTC; refused before anything is written."""
+    try:
+        t = datetime.fromisoformat(text)
+    except ValueError:
+        raise LedgerError(f"--started-at {text!r} is not an ISO-8601 time") from None
+    if t.tzinfo is None:
+        raise LedgerError(f"--started-at {text!r} needs a zone (e.g. +00:00)")
+    return t.astimezone(timezone.utc).isoformat()
+
+
 def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: str, scope: str, label: str,
                knobs: str | None, owner_lane: str | None, host: str | None, started_at: str | None,
                sha_note: str | None, resolver, display_source: str) -> int:
-    digest = source_digest(source)
-    results, recorded_commits = normalize.load_source(source, kind, resolver)
-    reel_issues = read_reel_issues(source / "signatures.json") if kind == "reel" and (source / "signatures.json").is_file() else None
-    if source_digest(source) != digest:
-        raise LedgerError(f"{source} changed while it was read; record it again once nothing writes to it")
+    snap = normalize.Snapshot.read(source)
+    results, recorded_commits = normalize.load_source(snap, kind, resolver)
+    reel_issues = read_reel_issues(snap) if kind == "reel" else {}
+    started = parse_started(started_at) if started_at else started_at_of(source)
     full, commit_time = (None, None)
     if sha:
         full, commit_time = resolve_sha(sha)
@@ -199,13 +198,16 @@ def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: st
         raise LedgerError(f"{source} names no fn64 commit; pass --sha")
     run = store.Run(
         fn64_sha=full, sha_confidence=confidence if full else "unknown", kind=kind, scope=scope, label=label,
-        source_file=display_source, source_digest=digest, recorded_at=now_iso(), sha_note=sha_note,
-        knobs=knobs, host=host, started_at=started_at or started_at_of(source), owner_lane=owner_lane, commit_time=commit_time,
+        source_file=display_source, source_digest=snap.digest(), recorded_at=now_iso(), sha_note=sha_note,
+        knobs=knobs, host=host, started_at=started, owner_lane=owner_lane, commit_time=commit_time,
     )
-    run_id = store.insert_run(conn, run, results)
-    if reel_issues is not None:
-        import_reel_signatures(conn, source / "signatures.json", reel_issues)
-    link_issue_prefixes(conn)
+    # One transaction: a run never lands without its issue links, so a failure
+    # leaves nothing behind and the same source can be recorded again.
+    with store.write_txn(conn):
+        run_id = store.insert_run(conn, run, results)
+        for sig, issue in reel_issues.items():
+            store.set_signature_meta(conn, sig, issue, None, f"reel:{source.name}")
+        link_issue_prefixes(conn)
     return run_id
 
 
@@ -290,11 +292,8 @@ def cmd_ingest_legacy(args) -> None:
             dup += 1
             print(f"skip {s['path']}: {err}")
             continue
-        if s.get("signatures"):
-            import_reel_signatures(conn, root / s["signatures"])
         added += 1
         print(f"run #{run_id:3d} {s['kind']:12s} @{(s.get('sha') or '?'):10s} {s['confidence']:10s} {s['path']}")
-    link_issue_prefixes(conn)
     warn_unaliased(conn, index)
     print(f"{added} runs added, {dup} already present, {len(manifest['skipped'])} sources skipped by the manifest")
     print(f"dashboard: {render(conn, ldir, index)}")
@@ -372,7 +371,7 @@ def cmd_rom(args) -> None:
     titles = views.key_titles(state, index)
     q = args.query.lower()
     hits = sorted({state.key_of(e["sha256"]) for e in index
-                   if e["sha256"].startswith(q) or state.key_of(e["sha256"]).startswith(q) or q in titles[state.key_of(e["sha256"])].lower()})
+                   if e["sha256"].startswith(q) or state.key_of(e["sha256"]).startswith(q) or q in Path(e.get("path") or "").stem.lower()})
     if len(hits) != 1:
         raise LedgerError(f"{len(hits)} ROMs match {args.query!r}" + (": " + " ".join(h[:12] for h in hits[:20]) if hits else ""))
     rom = hits[0]
@@ -392,14 +391,15 @@ def cmd_rom(args) -> None:
 def cmd_funnel(args) -> None:
     conn = store.connect(ledger_dir(args))
     index = load_index(Path(args.index))
-    funnel = views.funnel_both(views.load_state(conn), index)
-    total = funnel[0]["total"] if funnel else len(index)
+    state = views.load_state(conn)
+    funnel = views.funnel_both(state, index)
+    total = len(views.index_keys(state, index))
     print(f"distinct ROMs (of {total}), then [index rows (of {len(index)})] while the index lists byte-order twins")
-    print(f"{'fn64 sha':10s} {'A':>4s} {'B':>4s} {'C':>4s} {'NU':>4s} {'D1+':>4s} {'D2':>3s}   {'[A':>4s} {'B':>4s} {'C':>4s} {'NU]':>4s}  last run")
+    print(f"{'fn64 sha':10s} {'A':>4s} {'B':>4s} {'C':>4s} {'NU':>4s} {'D1+':>4s} {'D2':>3s}   [rows: A    B    C   NU D1+ D2]  last run")
     for f in funnel:
         r = f["rows"]
         print(f"{(f['sha'] or '?')[:8]:10s} {f['A']:4d} {f['B']:4d} {f['C']:4d} {f['NU']:4d} {f['D1']:4d} {f['D2']:3d}   "
-              f"[{r['A']:3d} {r['B']:4d} {r['C']:4d} {r['NU']:3d}]  #{f['run_id']} {f['kind']} {f['label']}")
+              f"[      {r['A']:3d} {r['B']:4d} {r['C']:4d} {r['NU']:4d} {r['D1']:3d} {r['D2']:2d}]  #{f['run_id']} {f['kind']} {f['label']}")
     warn_unaliased(conn, index)
 
 
@@ -408,10 +408,15 @@ def cmd_annotate(args) -> None:
     known = conn.execute("SELECT 1 FROM results WHERE signature=? LIMIT 1", (args.signature,)).fetchone()
     if not known:
         raise LedgerError("no result carries that exact signature (copy it from `ledger sig`)")
-    if args.cmd == "issue":
-        store.set_signature_meta(conn, args.signature, int(args.value.lstrip("#")), None, "manual")
-    else:
-        store.set_signature_meta(conn, args.signature, None, args.value, "manual")
+    try:
+        with store.write_txn(conn):
+            if args.cmd == "issue":
+                store.set_signature_meta(conn, args.signature, int(args.value.lstrip("#")), None, "manual")
+            else:
+                store.set_signature_meta(conn, args.signature, None, args.value, "manual")
+            link_issue_prefixes(conn)
+    except ValueError as err:
+        raise LedgerError(str(err)) from err
     print("ok")
 
 
@@ -426,17 +431,21 @@ def cmd_alias(args) -> None:
     if args.compute:
         have = {r[0] for r in conn.execute("SELECT raw_sha256 FROM rom_alias")}
         todo = [e for e in index if e["sha256"] not in have] if not args.recheck else list(index)
-        mapping, orders, unreadable = {}, {}, 0
+        mapping, orders, unreadable, stale = {}, {}, 0, 0
         for e in todo:
             try:
-                key, order = romkey.normalized_sha256(Path(e["path"]))
+                key, order, raw = romkey.normalized_sha256(Path(e["path"]))
             except (OSError, romkey.RomKeyError):
                 unreadable += 1
                 continue
+            if e["sha256"] not in (raw, key):
+                stale += 1
+                continue
             mapping[e["sha256"]] = key
             orders[order] = orders.get(order, 0) + 1
-        if unreadable:
-            raise LedgerError(f"{unreadable} index ROMs could not be read or normalized; nothing recorded")
+        if unreadable or stale:
+            raise LedgerError(f"{unreadable} index ROMs could not be read or normalized and {stale} no longer match "
+                              f"their index sha256 (on disk or normalized); nothing recorded")
         source = "computed:rom.rs byte order"
         print(f"hashed {len(todo)} index ROMs ({', '.join(f'{n} {o}' for o, n in sorted(orders.items()))})")
     else:
@@ -446,7 +455,7 @@ def cmd_alias(args) -> None:
             raise LedgerError(f"{args.map}: expected a JSON object of raw sha256 -> normalized sha256 (optionally under \"map\")")
         source = f"map:{Path(args.map).name}"
     try:
-        added, agreed = store.add_aliases(conn, mapping, source, now_iso())
+        added, agreed = store.add_aliases(conn, mapping, {e["sha256"] for e in index}, source, now_iso())
     except store.AliasConflict as err:
         raise LedgerError(str(err)) from err
     aliases = {r[0]: r[1] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias")}

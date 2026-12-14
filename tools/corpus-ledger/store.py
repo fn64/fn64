@@ -5,6 +5,8 @@ import json
 import os
 import re
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -102,6 +104,13 @@ CREATE TRIGGER IF NOT EXISTS runs_no_replace BEFORE INSERT ON runs
 CREATE TRIGGER IF NOT EXISTS results_no_replace BEFORE INSERT ON results
   WHEN EXISTS (SELECT 1 FROM results WHERE run_id = NEW.run_id AND rom_sha256 = NEW.rom_sha256)
   BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
+-- An explicit rowid can collide with an existing row under a different key.
+CREATE TRIGGER IF NOT EXISTS results_no_rowid_replace BEFORE INSERT ON results
+  WHEN EXISTS (SELECT 1 FROM results WHERE rowid = NEW.rowid)
+  BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS rom_alias_no_rowid_replace BEFORE INSERT ON rom_alias
+  WHEN EXISTS (SELECT 1 FROM rom_alias WHERE rowid = NEW.rowid)
+  BEGIN SELECT RAISE(ABORT, 'rom aliases are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS runs_append_only_u BEFORE UPDATE ON runs
   BEGIN SELECT RAISE(ABORT, 'runs are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS runs_append_only_d BEFORE DELETE ON runs
@@ -203,38 +212,50 @@ def connect(ledger_dir: Path) -> sqlite3.Connection:
     os.chmod(db, 0o600)
     conn = sqlite3.connect(db, timeout=120)
     conn.row_factory = sqlite3.Row
+    # REPLACE's implicit deletes fire the append-only DELETE triggers only with this on.
+    conn.execute("PRAGMA recursive_triggers = ON")
     conn.executescript(SCHEMA)
     return conn
 
 
+@contextmanager
+def write_txn(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """One write transaction, holding SQLite's write lock from the start, so
+    every read inside it sees what the writes will commit against."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 def insert_run(conn: sqlite3.Connection, run: Run, results: list[Result]) -> int:
+    """Insert one run and its results. Call inside write_txn: the duplicate
+    check and the insert must share the write lock, or two lanes recording one
+    source both pass the check and the second trips runs_source."""
+    if not conn.in_transaction:
+        raise RuntimeError("insert_run needs write_txn")
     seen: set[str] = set()
     for r in results:
         if r.rom_sha256 in seen:
             raise ValueError(f"ROM {r.rom_sha256[:12]} appears twice in one run")
         seen.add(r.rom_sha256)
+    dup = conn.execute(
+        "SELECT run_id FROM runs WHERE source_digest=? AND kind=? AND IFNULL(fn64_sha,'')=IFNULL(?, '')",
+        (run.source_digest, run.kind, run.fn64_sha),
+    ).fetchone()
+    if dup:
+        raise DuplicateRun(dup["run_id"])
     cols = [f.name for f in fields(Run)] + ["rom_count"]
     vals = [getattr(run, c) for c in cols[:-1]] + [len(results)]
-    # Two lanes recording one source at once: without the write lock taken before the
-    # duplicate check, B checks while A's insert is uncommitted and then trips runs_source.
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        dup = conn.execute(
-            "SELECT run_id FROM runs WHERE source_digest=? AND kind=? AND IFNULL(fn64_sha,'')=IFNULL(?, '')",
-            (run.source_digest, run.kind, run.fn64_sha),
-        ).fetchone()
-        if dup:
-            raise DuplicateRun(dup["run_id"])
-        cur = conn.execute(f"INSERT INTO runs ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
-        run_id = cur.lastrowid
-        conn.executemany(
-            f"INSERT INTO results (run_id,{','.join(RESULT_COLUMNS)}) VALUES (?,{','.join('?' * len(RESULT_COLUMNS))})",
-            [(run_id, *[_db(getattr(r, c)) for c in RESULT_COLUMNS]) for r in results],
-        )
-    except BaseException:
-        conn.rollback()
-        raise
-    conn.commit()
+    cur = conn.execute(f"INSERT INTO runs ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
+    run_id = cur.lastrowid
+    conn.executemany(
+        f"INSERT INTO results (run_id,{','.join(RESULT_COLUMNS)}) VALUES (?,{','.join('?' * len(RESULT_COLUMNS))})",
+        [(run_id, *[_db(getattr(r, c)) for c in RESULT_COLUMNS]) for r in results],
+    )
     return run_id
 
 
@@ -244,41 +265,51 @@ def _db(value):
     return value
 
 
+MAX_ISSUE = 10**7
+
+
 def set_signature_meta(conn: sqlite3.Connection, signature: str, issue: int | None, owner_lane: str | None, source: str) -> None:
-    with conn:
-        conn.execute(
-            "INSERT INTO signature_meta(signature,issue,owner_lane,source) VALUES(?,?,?,?) "
-            "ON CONFLICT(signature) DO UPDATE SET issue=COALESCE(excluded.issue, issue), "
-            "owner_lane=COALESCE(excluded.owner_lane, owner_lane), "
-            "source=CASE WHEN excluded.issue IS NOT NULL THEN excluded.source ELSE source END",
-            (signature, issue, owner_lane, source),
-        )
+    """Upsert one signature's issue/owner. Call inside write_txn."""
+    if not conn.in_transaction:
+        raise RuntimeError("set_signature_meta needs write_txn")
+    if issue is not None and not 0 < issue < MAX_ISSUE:
+        raise ValueError(f"issue number {issue} is out of range")
+    conn.execute(
+        "INSERT INTO signature_meta(signature,issue,owner_lane,source) VALUES(?,?,?,?) "
+        "ON CONFLICT(signature) DO UPDATE SET issue=COALESCE(excluded.issue, issue), "
+        "owner_lane=COALESCE(excluded.owner_lane, owner_lane), "
+        "source=CASE WHEN excluded.issue IS NOT NULL THEN excluded.source ELSE source END",
+        (signature, issue, owner_lane, source),
+    )
 
 
 class AliasConflict(Exception):
     pass
 
 
-def add_aliases(conn: sqlite3.Connection, mapping: dict[str, str], source: str, recorded_at: str) -> tuple[int, int]:
-    """Record raw-key -> normalized-sha256 aliases. Returns (added, already
-    recorded). A raw key already aliased to a different ROM key refuses the
-    whole batch."""
+def add_aliases(conn: sqlite3.Connection, mapping: dict[str, str], index_keys: set[str], source: str, recorded_at: str) -> tuple[int, int]:
+    """Record raw index key -> ROM key aliases. Returns (added, already
+    recorded). Refuses the whole batch if a raw key is not an index key, already
+    aliases a different ROM key, or the result would chain (a ROM key that is
+    itself an index key aliasing elsewhere)."""
     bad = [k for pair in mapping.items() for k in pair if not HEX64.match(k)]
     if bad:
-        raise ValueError(f"{len(bad)} alias keys are not lowercase 64-hex sha256")
-    conn.execute("BEGIN IMMEDIATE")
-    try:
+        raise AliasConflict(f"{len(bad)} alias keys are not lowercase 64-hex sha256")
+    stray = sorted(set(mapping) - index_keys)
+    if stray:
+        raise AliasConflict(f"{len(stray)} raw keys are not in the ROM index, e.g. {stray[0][:12]}")
+    with write_txn(conn):
         have = {r[0]: r[1] for r in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias")}
         clash = sorted((raw, have[raw], key) for raw, key in mapping.items() if raw in have and have[raw] != key)
         if clash:
             raise AliasConflict(f"{len(clash)} raw keys already alias a different ROM key, e.g. "
                                 f"{clash[0][0][:12]}: recorded {clash[0][1][:12]}, now {clash[0][2][:12]}")
+        merged = {**have, **mapping}
+        chains = sorted(raw for raw, key in merged.items() if key in merged and merged[key] != key)
+        if chains:
+            raise AliasConflict(f"{len(chains)} aliases would chain (their ROM key aliases elsewhere), e.g. {chains[0][:12]}")
         new = [(raw, key, source, recorded_at) for raw, key in sorted(mapping.items()) if raw not in have]
         conn.executemany("INSERT INTO rom_alias(raw_sha256, rom_key, source, recorded_at) VALUES (?,?,?,?)", new)
-    except BaseException:
-        conn.rollback()
-        raise
-    conn.commit()
     return len(new), len(mapping) - len(new)
 
 

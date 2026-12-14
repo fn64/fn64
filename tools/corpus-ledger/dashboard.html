@@ -148,7 +148,7 @@ function drawFunnel(){const t=$('f-t');const head=el('tr',{},...['fn64 sha','las
 // runs
 function drawRuns(){const q=$('r-q').value.toLowerCase();const rows=D.runs.filter(r=>!q||runLabel(r).toLowerCase().includes(q)||(r.knobs||'').toLowerCase().includes(q));
  sortable($('r-t'),[['run',r=>r.run_id,1],['fn64 sha',r=>r.fn64_sha||''],['confidence',r=>r.sha_confidence],['kind',r=>r.kind],['scope',r=>r.scope],['label',r=>r.label],
-  ['ROMs',r=>r.rom_count,1],['knobs',r=>r.knobs||''],['source',r=>r.source_file]],rows,r=>el('tr',{},el('td',{class:'num',text:r.run_id}),
+  ['rows',r=>r.rom_count,1],['knobs',r=>r.knobs||''],['source',r=>r.source_file]],rows,r=>el('tr',{},el('td',{class:'num',text:r.run_id}),
   el('td',{},el('code',{text:short(r.fn64_sha),title:r.sha_note||''})),el('td',{},el('span',{class:'pill',text:r.sha_confidence,title:r.sha_note||''})),
   el('td',{text:r.kind}),el('td',{text:r.scope}),el('td',{text:r.label}),el('td',{class:'num',text:r.rom_count}),el('td',{class:'dim',text:r.knobs||''}),
   el('td',{class:'mono dim',text:r.source_file})))}
