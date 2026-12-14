@@ -17,6 +17,29 @@
             "fn64-render-wgpu",
             "--features",
             "host-gpu-tests,conformance-runner,rt64-port-characterization"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "ubuntu-latest"
+              ],
+              "issue": 286,
+              "filter": "test(create_requests_a_real_metal_adapter_and_stores_the_triangle_pipeline)"
+            },
+            {
+              "os": [
+                "ubuntu-latest"
+              ],
+              "issue": 287,
+              "filter": "test(task_compute_preserves_published_presentation_geometry)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 285,
+              "tests_file": ".github/ci/tracked/285-windows-dx12-fxc-compute-triangle-hot-color.txt"
+            }
           ]
         }
       ],
@@ -55,6 +78,14 @@
             "fn64-render-rt64",
             "--features",
             "synthetic-native-archive-evidence"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            }
           ]
         },
         {
@@ -100,6 +131,16 @@
             "-p",
             "fn64-cpu-runtime",
             "--no-default-features"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "ubuntu-latest",
+                "windows-latest",
+                "local"
+              ],
+              "issue": 281
+            }
           ]
         },
         {
@@ -111,6 +152,16 @@
             "--no-default-features",
             "--features",
             "aot-runtime"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "ubuntu-latest",
+                "windows-latest",
+                "local"
+              ],
+              "issue": 281
+            }
           ]
         },
         {
@@ -122,6 +173,16 @@
             "--no-default-features",
             "--features",
             "production-aot"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "ubuntu-latest",
+                "windows-latest",
+                "local"
+              ],
+              "issue": 281
+            }
           ]
         },
         {
@@ -133,6 +194,16 @@
             "--no-default-features",
             "--features",
             "dynamic-mapped-runtime"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "ubuntu-latest",
+                "windows-latest",
+                "local"
+              ],
+              "issue": 281
+            }
           ]
         },
         {
@@ -164,6 +235,16 @@
             "--no-default-features",
             "--features",
             "production-aot,cop1-fast-receipt,diagnostic-targeted-checkpoint"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "ubuntu-latest",
+                "windows-latest",
+                "local"
+              ],
+              "issue": 281
+            }
           ]
         },
         {
@@ -172,6 +253,15 @@
             "run",
             "-p",
             "fn64-cpu-runtime-codegen"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 295,
+              "filter": "test(runtime_trap_is_host_bound_for_direct_and_indirect_dispatch)"
+            }
           ]
         }
       ],
@@ -188,6 +278,20 @@
             "fn64-runtime",
             "-p",
             "fn64-abi"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 283
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            }
           ]
         },
         {
@@ -198,6 +302,27 @@
             "fn64-abi",
             "--features",
             "recomp-rs"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 283
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            },
+            {
+              "os": [
+                "ubuntu-latest"
+              ],
+              "issue": 282,
+              "filter": "test(page_aligned_rdram_) | test(recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest)"
+            }
           ]
         },
         {
@@ -208,6 +333,27 @@
             "fn64-abi",
             "--features",
             "dynamic-mapped-runtime"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 283
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            },
+            {
+              "os": [
+                "ubuntu-latest"
+              ],
+              "issue": 282,
+              "filter": "test(page_aligned_rdram_) | test(recomp_rs_session_teardown_disarms_barrier_resets_host_call_depth_and_matches_reboot_digest)"
+            }
           ]
         }
       ],
@@ -224,6 +370,42 @@
             "fn64-boot-harness",
             "-p",
             "fn64-release-harness"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 291,
+              "filter": "test(release_run_env::tests::) | test(canonical_receipt_digest_has_a_fixed_cross_language_golden)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 292,
+              "filter": "test(private_input_admission::tests::corpus::) | test(launches_and_reverifies_ten_fresh_child_processes) | test(exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 293,
+              "filter": "test(invalid_paths_and_nonregular_leaf_fail_closed) | test(materializer_rejects_nonregular_inputs_and_duplicate_archive_labels) | test(unknown_fields_nonregular_and_descriptor_drift_are_rejected)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 294,
+              "filter": "test(committed_vi_boundary_) | test(live_gate_rejects_expired_boundary_without_writing_a_report) | test(live_gate_rejects_legacy_unidentified_native_boundary)"
+            }
           ]
         },
         {
@@ -235,6 +417,42 @@
             "-p",
             "fn64-release-harness",
             "--no-default-features"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 291,
+              "filter": "test(release_run_env::tests::) | test(canonical_receipt_digest_has_a_fixed_cross_language_golden)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 292,
+              "filter": "test(private_input_admission::tests::corpus::) | test(launches_and_reverifies_ten_fresh_child_processes) | test(exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 293,
+              "filter": "test(invalid_paths_and_nonregular_leaf_fail_closed) | test(materializer_rejects_nonregular_inputs_and_duplicate_archive_labels) | test(unknown_fields_nonregular_and_descriptor_drift_are_rejected)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 294,
+              "filter": "test(committed_vi_boundary_) | test(live_gate_rejects_expired_boundary_without_writing_a_report) | test(live_gate_rejects_legacy_unidentified_native_boundary)"
+            }
           ]
         },
         {
@@ -247,6 +465,58 @@
             "fn64-release-harness",
             "--features",
             "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 291,
+              "filter": "test(release_run_env::tests::) | test(canonical_receipt_digest_has_a_fixed_cross_language_golden)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 292,
+              "filter": "test(private_input_admission::tests::corpus::) | test(launches_and_reverifies_ten_fresh_child_processes) | test(exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 293,
+              "filter": "test(invalid_paths_and_nonregular_leaf_fail_closed) | test(materializer_rejects_nonregular_inputs_and_duplicate_archive_labels) | test(unknown_fields_nonregular_and_descriptor_drift_are_rejected)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 294,
+              "filter": "test(committed_vi_boundary_) | test(live_gate_rejects_expired_boundary_without_writing_a_report) | test(live_gate_rejects_legacy_unidentified_native_boundary)"
+            },
+            {
+              "os": [
+                "ubuntu-latest",
+                "local"
+              ],
+              "issue": 289,
+              "filter": "test(independent_emitter_source_measurement_matches_the_linked_receipt)"
+            },
+            {
+              "os": [
+                "ubuntu-latest",
+                "local"
+              ],
+              "issue": 290,
+              "filter": "test(word_admission_matches_full_image_miss_evidence)"
+            }
           ]
         },
         {
@@ -260,6 +530,58 @@
             "--no-default-features",
             "--features",
             "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 291,
+              "filter": "test(release_run_env::tests::) | test(canonical_receipt_digest_has_a_fixed_cross_language_golden)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 292,
+              "filter": "test(private_input_admission::tests::corpus::) | test(launches_and_reverifies_ten_fresh_child_processes) | test(exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 293,
+              "filter": "test(invalid_paths_and_nonregular_leaf_fail_closed) | test(materializer_rejects_nonregular_inputs_and_duplicate_archive_labels) | test(unknown_fields_nonregular_and_descriptor_drift_are_rejected)"
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 294,
+              "filter": "test(committed_vi_boundary_) | test(live_gate_rejects_expired_boundary_without_writing_a_report) | test(live_gate_rejects_legacy_unidentified_native_boundary)"
+            },
+            {
+              "os": [
+                "ubuntu-latest",
+                "local"
+              ],
+              "issue": 289,
+              "filter": "test(independent_emitter_source_measurement_matches_the_linked_receipt)"
+            },
+            {
+              "os": [
+                "ubuntu-latest",
+                "local"
+              ],
+              "issue": 290,
+              "filter": "test(word_admission_matches_full_image_miss_evidence)"
+            }
           ]
         },
         {
@@ -292,6 +614,21 @@
             "fn64-diff",
             "-p",
             "fn64-timing-trace"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 291,
+              "filter": "test(parser_requires_exact_private_input_shapes_without_echoing_paths) | test(cli_accepts_exact_bounded_shape) | test(requested_identity_and_geometry_binding_rejects_every_mismatch)"
+            }
           ]
         },
         {
@@ -303,6 +640,22 @@
             "-p",
             "fn64-discover",
             "--all-features"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            },
+            {
+              "os": [
+                "ubuntu-latest",
+                "local"
+              ],
+              "issue": 288,
+              "filter": "test(transform_invocation::tests::exact_stored_deflate_payload_copy_binds_receipt_and_transcript) | test(transform_invocation::tests::ordered_sequence_binds_shared_pointer_evolution_and_aggregate_output)"
+            }
           ]
         }
       ],
@@ -370,13 +723,65 @@
       "local": "full"
     },
     {
-      "name": "build-matrix",
+      "name": "build",
+      "local": "full",
       "commands": [
         {
           "args": [
             "build",
             "--workspace",
             "--all-targets"
+          ],
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 283
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 282
+            },
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 284
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "feature-build",
+      "shards": 3,
+      "local": "full",
+      "commands": [
+        {
+          "args": [
+            "hack",
+            "check",
+            "--keep-going",
+            "--each-feature",
+            "--all-targets",
+            "-p",
+            "fn64-cpu-runtime",
+            "--exclude-features",
+            "rt64,f3dzex2-characterization-evidence,synthetic-f3dex2-evidence,region-rate-evidence,synthetic-s2dex-evidence,hfr-evidence,extended-gbi-evidence,parity-runner,rt64-deferred-history-runner"
+          ],
+          "only_shard": 1,
+          "tracked": [
+            {
+              "os": [
+                "ubuntu-latest",
+                "windows-latest",
+                "local"
+              ],
+              "issue": 281
+            }
           ]
         },
         {
@@ -384,15 +789,41 @@
             "hack",
             "check",
             "--keep-going",
-            "--workspace",
             "--each-feature",
             "--all-targets",
+            "-p",
+            "fn64-abi",
             "--exclude-features",
             "rt64,f3dzex2-characterization-evidence,synthetic-f3dex2-evidence,region-rate-evidence,synthetic-s2dex-evidence,hfr-evidence,extended-gbi-evidence,parity-runner,rt64-deferred-history-runner"
+          ],
+          "only_shard": 1,
+          "tracked": [
+            {
+              "os": [
+                "windows-latest"
+              ],
+              "issue": 283
+            }
           ]
+        },
+        {
+          "args": [
+            "hack",
+            "check",
+            "--keep-going",
+            "--each-feature",
+            "--all-targets",
+            "--workspace",
+            "--exclude",
+            "fn64-cpu-runtime",
+            "--exclude",
+            "fn64-abi",
+            "--exclude-features",
+            "rt64,f3dzex2-characterization-evidence,synthetic-f3dex2-evidence,region-rate-evidence,synthetic-s2dex-evidence,hfr-evidence,extended-gbi-evidence,parity-runner,rt64-deferred-history-runner"
+          ],
+          "sharded": true
         }
-      ],
-      "local": "full"
+      ]
     }
   ],
   "excluded": [
