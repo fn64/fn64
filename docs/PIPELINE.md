@@ -5,8 +5,13 @@ post-push signal (it is the only Linux and Windows coverage); nothing blocks on 
 
 ## Landing
 
-1. `scripts/local-gate.sh` is the local mirror of `.github/workflows/ci.yml`
-   for every check that runs on macOS. Keep it in step with `ci.yml`.
+1. `scripts/local-gate.sh` runs every command in `.github/workflows/ci.yml` that
+   applies to macOS. It does not keep its own list: `scripts/pipeline-ci-steps.py`
+   extracts the `run:` steps from `ci.yml` (docs-job Python lints and `cargo deny`
+   first, then clippy, workspace nextest, desktop tests; `--fast` skips the
+   workspace nextest). A check added to `ci.yml` runs locally with no edit to the
+   gate. A `run:` or `uses:` step the extractor does not recognise fails the gate
+   with the line to teach, so the two cannot drift silently.
 2. `scripts/land.sh --holder <lane>` runs the full gate (outside the lock),
    rebases under `ship-lock`, re-runs `--fast` only if `main` moved, then
    fast-forwards `main`.
