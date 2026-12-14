@@ -75,7 +75,8 @@ pub use flash::{discover_flash_host_bindings, discover_programmed_io_host_bindin
 pub use io::{
     discover_drive_rom_init_host_binding, discover_os_create_thread_host_binding,
     discover_overlay_loader_host_bindings, discover_pi_start_dma_host_binding,
-    discover_rsp_task_host_bindings, discover_si_device_busy_host_binding,
+    discover_recv_mesg_host_binding, discover_rsp_task_host_bindings,
+    discover_si_device_busy_host_binding, discover_start_thread_host_binding,
     discover_stop_thread_host_binding, discover_timer_host_bindings,
     discover_wm_block_runtime_host_bindings, DriveRomInitBinding,
 };
