@@ -852,6 +852,34 @@ impl PendingFillPublication {
         }
         super::color::visit_target_write_payloads(self.color.full(), writes, &mut visit);
     }
+
+    /// Replays this pending publication's RGBA16 hidden-coverage updates onto
+    /// `hidden` in exact execution order so a later aliased target in the same
+    /// task batch observes the same partial coverage counts as durable
+    /// publication would leave behind.
+    pub(super) fn apply_hidden_coverage(&self, hidden: &mut crate::targets::RdramHiddenCoverage) {
+        if let PendingColorPublication::Sparse(checkpoint) = &self.color {
+            checkpoint.hidden_publication().apply_ref(hidden);
+            return;
+        }
+        for prior in &self.prior_targets {
+            if let Ok(publication) = crate::targets::HiddenCoveragePublication::try_new(
+                prior.key(),
+                prior.device_bytes().device_bytes(),
+                prior.coverage(),
+            ) {
+                publication.apply_ref(hidden);
+            }
+        }
+        let full = self.color.full();
+        if let Ok(publication) = crate::targets::HiddenCoveragePublication::try_new(
+            full.key(),
+            full.device_bytes().device_bytes(),
+            full.coverage(),
+        ) {
+            publication.apply_ref(hidden);
+        }
+    }
 }
 
 /// Where an ordered CPU member's starting image comes from.

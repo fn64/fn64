@@ -663,7 +663,7 @@ fn exhausted_generation_rejects_a_successor_candidate() {
             },
             coverage: ColorCoverageState::unknown(key.extent()),
         }],
-        retired: Vec::new(),
+        retired_watermark: 0,
         hidden_coverage: Arc::new(RdramHiddenCoverage::new(layout())),
         depth_buffers: Arc::new(RdramDepthBuffers::default()),
     };
@@ -778,4 +778,59 @@ fn adjacent_targets_do_not_alias() {
     let adjacent = key_at(first.range().end(), 4, 2, ColorTargetFormat::Rgba16);
     let candidate = registry.begin_candidate(adjacent).unwrap();
     assert_eq!(candidate.generation(), TargetGeneration::FIRST);
+}
+
+#[test]
+fn retired_generation_cannot_be_reused_by_stale_predecessorless_candidate() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let a = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
+    let b = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba32);
+
+    // Prepare two generation-1 candidates for absent A.
+    let first_a = initialized(&registry, a);
+    let stale_a = initialized(&registry, a);
+    assert_eq!(first_a.generation(), TargetGeneration::FIRST);
+    assert_eq!(stale_a.generation(), TargetGeneration::FIRST);
+
+    // Commit first A, then supersede A with B.
+    registry.commit_initialized(first_a).unwrap();
+    let first_b = initialized(&registry, b);
+    registry.commit_initialized(first_b).unwrap();
+
+    // Even though A is absent again, the pre-eviction generation-1 candidate
+    // must be rejected as stale instead of reusing a retired generation.
+    assert!(matches!(
+        registry.commit_initialized(stale_a),
+        Err(TargetError::StaleCandidateGeneration {
+            key,
+            expected_predecessor: None,
+            actual_resident: None,
+        }) if key == a
+    ));
+
+    // A freshly minted candidate for A advances above the retired watermark.
+    let fresh_a = registry.begin_candidate(a).unwrap();
+    assert!(fresh_a.generation().get() > TargetGeneration::FIRST.get());
+    assert_eq!(fresh_a.predecessor(), None);
+}
+
+#[test]
+fn task_batch_capacity_accounts_for_earlier_supersession_of_multiple_residents() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let a = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
+    let b = key_at(a.range().end(), 4, 2, ColorTargetFormat::Rgba16);
+    // C spans both A and B (8x2 RGBA16 = 32 bytes covering both 16-byte targets).
+    let c = key_at(FIXTURE_START, 8, 2, ColorTargetFormat::Rgba16);
+    let d = key_at(c.range().end(), 4, 2, ColorTargetFormat::Rgba16);
+
+    registry.commit_initialized(initialized(&registry, a)).unwrap();
+    registry.commit_initialized(initialized(&registry, b)).unwrap();
+    assert_eq!(registry.residents().len(), 2);
+
+    let mut batch = ColorTargetExecutionBatch::new();
+    let (cand_c, _) = batch.begin_candidate(&registry, c).unwrap();
+    assert_eq!(cand_c.predecessor(), None);
+    // Final resident set is {C, D} (size 2 == capacity), so D must be admitted.
+    let (cand_d, _) = batch.begin_candidate(&registry, d).unwrap();
+    assert_eq!(cand_d.predecessor(), None);
 }

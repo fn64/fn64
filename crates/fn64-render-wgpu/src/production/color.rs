@@ -471,6 +471,17 @@ pub(super) fn stage_color_commands(
             }
         }
     }
+    if collector.defer_compute_replacement {
+        if !runs.is_empty() {
+            // Deferred compute replacement commits a single target per member
+            // and drops `prior_targets`; multi-target packets (including
+            // intra-packet aliased A -> B) must run on the ordered CPU path.
+            return Err(WgpuRawDpcExecutionError::TaskBatchComputeNotAdmitted {
+                ordinal: collector.ordinal,
+                reason: TaskComputeAdmissionRefusal::SupersededTargetInSegment,
+            });
+        }
+    }
     let mut prior_targets: Vec<InitializedCandidateColorTarget> = Vec::new();
     let mut prior_target_write_counts: Vec<usize> = Vec::new();
     let mut prior_guest_writes = Vec::new();
@@ -754,11 +765,12 @@ pub(super) fn stage_color_commands(
                 };
                 match seed {
                     Some((bytes, mut coverage)) => {
-                        coverage.reconcile_unknown_from_hidden(
-                            registry.hidden_coverage_ref(),
-                            key,
-                            &bytes,
+                        let hidden = resolve_transaction_hidden_coverage(
+                            registry,
+                            collector.earlier_task_writes,
+                            prior_runs,
                         );
+                        coverage.reconcile_unknown_from_hidden(&hidden, key, &bytes);
                         Ok::<_, WgpuRawDpcExecutionError>((Some(bytes), Some(coverage)))
                     }
                     None => Ok((
@@ -1752,6 +1764,31 @@ pub(super) fn resolve_transaction_seed_bytes(
     Ok(Some(bytes))
 }
 
+fn resolve_transaction_hidden_coverage<'a>(
+    registry: &'a ColorTargetRegistry,
+    earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
+    prior_runs: PriorTargetRuns<'_>,
+) -> std::borrow::Cow<'a, crate::targets::RdramHiddenCoverage> {
+    let has_earlier = earlier_task_writes.is_some_and(|writes| !writes.is_empty());
+    if !has_earlier && prior_runs.targets.is_empty() {
+        return std::borrow::Cow::Borrowed(registry.hidden_coverage_ref());
+    }
+    let mut hidden = registry.hidden_coverage_ref().clone();
+    for earlier in earlier_task_writes.into_iter().flatten() {
+        earlier.apply_hidden_coverage(&mut hidden);
+    }
+    for prior in prior_runs.targets {
+        if let Ok(publication) = crate::targets::HiddenCoveragePublication::try_new(
+            prior.key(),
+            prior.device_bytes().device_bytes(),
+            prior.coverage(),
+        ) {
+            publication.apply_ref(&mut hidden);
+        }
+    }
+    std::borrow::Cow::Owned(hidden)
+}
+
 fn overlay_rdram_bytes(
     key: ColorTargetKey,
     bytes: &mut [u8],
@@ -2001,7 +2038,16 @@ fn stage_prior_target_run(
     };
     let (mut accumulated, mut ordered_coverage) = match seed {
         Some((bytes, mut coverage)) => {
-            coverage.reconcile_unknown_from_hidden(registry.hidden_coverage_ref(), key, &bytes);
+            let hidden = resolve_transaction_hidden_coverage(
+                registry,
+                collector.earlier_task_writes,
+                PriorTargetRuns {
+                    targets: prior_targets,
+                    write_counts: prior_target_write_counts,
+                    writes: prior_guest_writes,
+                },
+            );
+            coverage.reconcile_unknown_from_hidden(&hidden, key, &bytes);
             (Some(bytes), Some(coverage))
         }
         None => (None, Some(ColorCoverageState::unknown(key.extent()))),

@@ -381,3 +381,185 @@ fn a_superseded_key_reseeds_from_guest_rdram_in_a_later_task_batch() {
     differential.assert_rdram_matches_reference("after the returning batch");
     differential.assert_residents_match_reference();
 }
+
+/// B2 regression: partial RGBA16 hidden-coverage counts (2, 4, 5, 7) written
+/// by an earlier member in a task batch must survive when a later shifted
+/// RGBA16 target overlaps those rows without redrawing them.
+#[test]
+fn hidden_coverage_counts_2_4_5_7_survive_shifted_rgba16_alias_in_batch() {
+    let (combine_low, combine_high) =
+        crate::wire_words::passthrough_combine(crate::wire_words::D_SLOT_PRIMITIVE);
+    // Four 1-row-tall triangles on rows 2, 3, 4, 5 of BASE (rows 0..4 of SHIFTED)
+    // whose left edges sit at fractional x offsets producing exact N64 coverage
+    // counts 2, 4, 5, and 7 at column 4 (stored 3-bit values 1, 3, 4, 6 ->
+    // visible bit0 = 0/0/1/1 and hidden bits = 01/11/00/10).
+    let mut partial_tri_words = Vec::new();
+    partial_tri_words.extend(fill_words(2, BASE, 0x0001_0001, (0, 0, W - 1, H - 1)));
+    partial_tri_words.extend(set_other_mode(0, 0));
+    partial_tri_words.extend(set_combine(combine_low, combine_high));
+    partial_tri_words.extend(set_prim_color(0, 0, 0x00ff_00ff));
+    partial_tri_words.extend(set_color_image(2, BASE));
+    // Left-edge x offsets + gentle slopes produce exact subpixel coverage
+    // counts 2, 4, 5, and 7 at column 4 on rows 2..6 (stored 3-bit values
+    // 1, 3, 4, 6 -> visible bit0 = 0/0/1/1, hidden bits = 01/11/00/10).
+    let offsets = [
+        (2i16, crate::wire_words::px(4) + (crate::wire_words::px(3) / 4), 0i32),
+        (3i16, crate::wire_words::px(4) + (crate::wire_words::px(1) / 2), 0i32),
+        (
+            4i16,
+            crate::wire_words::px(4) + (3 * crate::wire_words::px(1) / 16),
+            crate::wire_words::px(1) / 2,
+        ),
+        (
+            5i16,
+            crate::wire_words::px(4) + (crate::wire_words::px(1) / 16),
+            crate::wire_words::px(1) / 4,
+        ),
+    ];
+    for (row, xh, dxhdy) in offsets {
+        partial_tri_words.extend(
+            crate::wire_words::EdgeWords {
+                lft: true,
+                yl: crate::wire_words::line(row + 1),
+                ym: crate::wire_words::line(row + 1),
+                yh: crate::wire_words::line(row),
+                xl: crate::wire_words::px(10),
+                xh,
+                dxhdy,
+                xm: crate::wire_words::px(10),
+                ..crate::wire_words::EdgeWords::zeroed()
+            }
+            .words(0, RAW_TRIANGLE_BASE_EDGE),
+        );
+    }
+
+    // Control: run member 0 alone to capture the exact partial coverage counts.
+    let mut control = Differential::new();
+    control.packet(partial_tri_words.clone());
+    let control_hidden = control
+        .backend
+        .color_targets
+        .as_ref()
+        .expect("control registry")
+        .hidden_coverage();
+    let mut expected_counts = Vec::new();
+    for (row, _, _) in offsets {
+        let addr = BASE + ((row as u32) * W + 4) * 2;
+        let mut vis_bytes = [0u8; 2];
+        RdramView::from_storage(&control.rdram)
+            .copy_logical_bytes(RdramAddr::from_offset(addr), &mut vis_bytes);
+        let vis = u16::from_be_bytes(vis_bytes);
+        let count = control_hidden.rgba16_coverage(addr, vis).count();
+        expected_counts.push((addr, vis, count));
+    }
+    let observed_set: Vec<u8> = expected_counts.iter().map(|&(_, _, c)| c).collect();
+    assert_eq!(
+        observed_set,
+        vec![2, 4, 5, 7],
+        "fixture must exercise exact partial coverage counts 2, 4, 5, and 7"
+    );
+
+    // Run member 0 followed by a shifted RGBA16 fill touching only row H-1
+    // (outside rows 0..4 of SHIFTED) in the SAME task batch.
+    let mut differential = Differential::new();
+    differential.task_batch(vec![
+        partial_tri_words,
+        fill_words(2, SHIFTED, 0xf801_f801, (0, H - 1, W - 1, H - 1)),
+    ]);
+    let hidden = differential
+        .backend
+        .color_targets
+        .as_ref()
+        .expect("registry")
+        .hidden_coverage();
+    for (addr, vis, expected) in expected_counts {
+        let mut actual_bytes = [0u8; 2];
+        RdramView::from_storage(&differential.rdram)
+            .copy_logical_bytes(RdramAddr::from_offset(addr), &mut actual_bytes);
+        assert_eq!(
+            u16::from_be_bytes(actual_bytes),
+            vis,
+            "visible pixel at {addr:#x} must match control after shifted RGBA16 supersession"
+        );
+        assert_eq!(
+            hidden.rgba16_coverage(addr, vis).count(),
+            expected,
+            "hidden coverage at {addr:#x} must survive shifted RGBA16 supersession"
+        );
+    }
+}
+
+/// B3 regression: clearing a Z-buffer through RGBA16 key A, then publishing a
+/// shifted key B whose host-configured footprint overlaps A while its actual
+/// writes lie strictly outside A, must preserve A's Z-buffer clear for later
+/// depth-tested draws.
+#[test]
+fn depth_buffer_clear_survives_aliased_color_write_outside_z_footprint() {
+    const COLOR_BUF: u32 = BASE + 0x0400;
+    let mut differential = Differential::new();
+
+    // 1. Clear Z-buffer at BASE to far depth (0xfffc) via RGBA16 FillRect.
+    //    Also clear COLOR_BUF to black (0x0001).
+    differential.packet(fill_words(2, BASE, 0xfffc_fffc, (0, 0, W - 1, H - 1)));
+    differential.packet(fill_words(2, COLOR_BUF, 0x0001_0001, (0, 0, W - 1, H - 1)));
+
+    // 2. Publish SHIFTED (BASE + 2*W*2, overlapping BASE rows 2..H) writing
+    //    ONLY rows H-2..=H-1 of SHIFTED, which lie strictly PAST BASE's end.
+    differential.packet(fill_words(
+        2,
+        SHIFTED,
+        0x07c1_07c1,
+        (0, H - 2, W - 1, H - 1),
+    ));
+
+    // 3. Draw a depth-tested triangle (Z_CMP | Z_UPD | DepthSource::Primitive,
+    //    prim_depth = 0x4000 < 0xfffc) into COLOR_BUF with SetZImage(BASE).
+    //    If BASE's depth surface was erroneously discarded on SHIFTED's
+    //    footprint overlap, depth would re-seed to 0 and reject the triangle!
+    let mut depth_tri = Vec::new();
+    // Z_SOURCE_SEL (1<<2) | Z_CMP (1<<4) | Z_UPD (1<<5) | G_RM_ZB_OPA_SURF
+    depth_tri.extend(set_other_mode(0, 0x0f0a_0034));
+    depth_tri.extend(set_combine(0x00ff_ffff, 0xfffd_f6db));
+    depth_tri.extend(set_prim_color(0, 0, 0xff20_20ff));
+    depth_tri.extend([word(0x2e, 0), 0x4000_0000]); // SetPrimDepth(z=0x4000, dz=0)
+    depth_tri.extend([word(0x3e, 0), BASE]); // SetZImage(BASE)
+    depth_tri.extend(set_color_image(2, COLOR_BUF));
+    depth_tri.extend(flat_triangle_in_target_words());
+    differential.packet(depth_tri);
+
+    // Verify COLOR_BUF matches ReferenceBackend byte-for-byte AND was modified
+    // (proving the 0xfffc Z-buffer clear survived supersession).
+    let mut ref_color = vec![0u8; (W * H * 2) as usize];
+    let mut wgpu_color = vec![0u8; (W * H * 2) as usize];
+    RdramView::from_storage(&differential.reference_rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(COLOR_BUF), &mut ref_color);
+    RdramView::from_storage(&differential.rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(COLOR_BUF), &mut wgpu_color);
+    assert_eq!(
+        wgpu_color, ref_color,
+        "depth-tested draw after non-overlapping aliased write must match ReferenceBackend"
+    );
+    let black: Vec<u8> = (0..(W * H)).flat_map(|_| 0x0001u16.to_be_bytes()).collect();
+    assert_ne!(
+        wgpu_color, black,
+        "depth-tested triangle must pass against preserved 0xfffc Z-buffer clear"
+    );
+}
+
+/// B4 regression: a single packet containing overlapping A -> B targets must
+/// not be admitted by deferred compute replacement (which would drop A's
+/// staged writes and select stale durable B); it must fall back to the ordered
+/// CPU path and match ReferenceBackend byte-for-byte.
+#[test]
+fn deferred_compute_refuses_multi_target_aliased_packet_and_preserves_prior_writes() {
+    let mut differential = Differential::new();
+    // Seed durable SHIFTED first so stale durable B exists in the registry.
+    differential.packet(fill_words(2, SHIFTED, 0x003f_003f, (0, 0, W - 1, H - 1)));
+    // Single packet switching BASE -> SHIFTED (overlapping A -> B).
+    let mut multi_target = fill_words(2, BASE, 0xf801_f801, (0, 0, W - 1, H - 1));
+    multi_target.extend(fill_words(2, SHIFTED, 0x07c1_07c1, (2, 1, 6, 3)));
+    // Execute inside a task batch so deferred compute admission is evaluated.
+    differential.task_batch(vec![multi_target]);
+    differential.assert_rdram_matches_reference("after multi-target aliased task-batch packet");
+    differential.assert_residents_match_reference();
+}
