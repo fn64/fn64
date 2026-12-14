@@ -1975,6 +1975,255 @@ fn execute_standalone_reversed_and_equal_bounds_texrect_retires_cleanly() {
     }
 }
 
+#[test]
+fn execute_two_cycle_raw_triangle_texel1_matches_reference_and_rejects_lod_or_unbound() {
+    use crate::rdp_harness::Tri;
+    use fn64_render::RenderConfig;
+    use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
+
+    const W: u32 = 16;
+    const H: u32 = 8;
+    const FB_ADDR: u32 = FILL_TARGET_ADDRESS;
+    const FB_BYTES: usize = (W * H * 2) as usize;
+    const TEX0_ADDR: u32 = 0x0000_3000;
+    const TEX1_ADDR: u32 = 0x0000_3100;
+    const COMMAND_START: u32 = 0x0000_3800;
+
+    // Tile 0 (red-ish gradient) at TMEM word 0; Tile 1 (blue/green gradient) at TMEM word 4.
+    let mut tex0_logical = Vec::with_capacity(32);
+    let mut tex1_logical = Vec::with_capacity(32);
+    for row in 0..4u16 {
+        for col in 0..4u16 {
+            let p0 = (((col * 5 + 10) & 0x1f) << 11) | (((row * 3 + 2) & 0x1f) << 6) | (2 << 1) | 1;
+            let p1 = ((2 & 0x1f) << 11) | (((col * 5 + 8) & 0x1f) << 6) | (((row * 5 + 12) & 0x1f) << 1) | 1;
+            tex0_logical.extend_from_slice(&p0.to_be_bytes());
+            tex1_logical.extend_from_slice(&p1.to_be_bytes());
+        }
+    }
+    let seed_fb: Vec<u8> = (0..(W * H))
+        .flat_map(|i| (((i as u16).wrapping_mul(0x1357) | 1)).to_be_bytes())
+        .collect();
+
+    // 2-cycle combiner:
+    //   Cycle 1: (TEXEL1 - TEXEL0) * ENV_ALPHA + TEXEL0, alpha = ONE
+    //   Cycle 2: (0 - 0) * 0 + COMBINED, alpha = COMBINED
+    // Color slots: a0=2(TEXEL1), c0=12(ENV_ALPHA), Aa0=7(0), Ac0=7(0), a1=15(0), c1=31(0),
+    //              b0=1(TEXEL0), b1=15(0), Aa1=7(0), Ac1=7(0), d0=1(TEXEL0), Ab0=7(0), Ad0=6(ONE),
+    //              d1=0(COMBINED), Ab1=7(0), Ad1=0(COMBINED).
+    let combine_hi: u32 = (2 << 20) | (12 << 15) | (7 << 12) | (7 << 9) | (15 << 5) | 31;
+    let combine_lo: u32 = (1 << 28)
+        | (15 << 24)
+        | (7 << 21)
+        | (7 << 18)
+        | (1 << 15)
+        | (7 << 12)
+        | (6 << 9)
+        | (0 << 6)
+        | (7 << 3)
+        | 0;
+
+    let build_words = |bind_tile1: bool, enable_lod: bool| -> Vec<u32> {
+        let mut words = Vec::new();
+        let lod_bit = if enable_lod { 1 << 16 } else { 0 };
+        // TwoCycle (1 << 20) + G_TC_FILT (6 << 9) + G_CD_DISABLE | G_AD_DISABLE (0xf0), G_RM_OPA_SURF.
+        words.extend([word(0x2f, (1 << 20) | lod_bit | 0x0000_0cf0), 0x0f0a_0000]);
+        words.extend(set_color_image_rgba16());
+        words.extend([word(0x2d, 0), ((W << 2) << 12) | (H << 2)]);
+        // SetEnvColor: alpha = 0x80 (~50% blend between TEXEL0 and TEXEL1)
+        words.extend([word(SET_ENV_COLOR, 0), 0x0000_0080]);
+        words.extend(set_combine(combine_hi, combine_lo));
+        // Load tile 0 at TMEM word 0
+        words.extend(set_texture_image(0, 2, 4, TEX0_ADDR));
+        words.extend(set_tile(0, 0, 0));
+        words.extend([word(LOAD_BLOCK, 0), (15 << 12) | 2048]);
+        // Load tile 1 at TMEM word 4
+        words.extend(set_texture_image(0, 2, 4, TEX1_ADDR));
+        words.extend(set_tile(1, 0, 4));
+        words.extend([word(LOAD_BLOCK, 0), (1 << 24) | (15 << 12) | 2048]);
+        // Sample descriptor for tile 0 (tmem=0, line=1, mask_s=2, mask_t=2)
+        words.extend([word(0x35, (2 << 19) | (1 << 9)), (2 << 14) | (2 << 4)]);
+        words.extend(set_tile_size_words(0, 3 << 2, 3 << 2));
+        if bind_tile1 {
+            // Sample descriptor for tile 1 (tmem=4, line=1, mask_s=2, mask_t=2)
+            words.extend([
+                word(0x35, (2 << 19) | (1 << 9) | 4),
+                (1 << 24) | (2 << 14) | (2 << 4),
+            ]);
+            words.extend(set_tile_size_words(1, 3 << 2, 3 << 2));
+        }
+        words.extend(
+            Tri::flat()
+                .left_major()
+                .edges(2.0, 10.0)
+                .rows(1..6)
+                .texture_planes(
+                    [0, 0, 1 << 20, 0],
+                    [1 << 16, 0, 0, 0],
+                    [0, 1 << 16, 0, 0],
+                    [0, 1 << 16, 0, 0],
+                )
+                .words(),
+        );
+        words
+    };
+
+    // 1. Differential parity against ReferenceBackend with both tiles bound.
+    let mut ref_storage = vec![0u8; 0x0004_0000];
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(FB_ADDR), &seed_fb);
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(TEX0_ADDR), &tex0_logical);
+    RdramViewMut::from_storage(&mut ref_storage)
+        .write_logical_bytes(RdramAddr::from_offset(TEX1_ADDR), &tex1_logical);
+    let mut wgpu_storage = ref_storage.clone();
+
+    let words = build_words(true, false);
+    for (i, &w) in words.iter().enumerate() {
+        let off = COMMAND_START as usize + i * 4;
+        ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+    ref_backend
+        .create(&RenderConfig {
+            width: W,
+            height: H,
+            tv_type: TvType::default(),
+        })
+        .unwrap();
+    ref_backend
+        .process_rdp_commands(
+            &mut ref_storage,
+            COMMAND_START,
+            COMMAND_START + (words.len() * 4) as u32,
+            FB_ADDR,
+            true,
+        )
+        .unwrap();
+    let mut ref_logical = vec![0u8; FB_BYTES];
+    RdramView::from_storage(&ref_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut ref_logical);
+
+    let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut wgpu_backend);
+    let planned = wgpu_backend
+        .plan_raw_dpc(session.plan_request(capture(words)))
+        .expect("2-cycle TEXEL1 RawTriangle must plan cleanly");
+    let read_capture = DeferredGuestReadCapture::new(
+        planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                let mut bytes = vec![0u8; read.range().len() as usize];
+                RdramView::from_storage(&wgpu_storage).copy_logical_bytes(
+                    RdramAddr::from_offset(read.range().start().get()),
+                    &mut bytes,
+                );
+                CapturedGuestRead::try_new(*read, bytes).unwrap()
+            })
+            .collect(),
+    );
+    let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+    let submission = bound.submission();
+    let prepared = wgpu_backend
+        .execute_raw_dpc(bound)
+        .expect("2-cycle TEXEL1 RawTriangle must execute cleanly");
+    let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+    assert!(!staged.is_empty());
+    let staged_ranges: Vec<_> = staged
+        .iter()
+        .map(|w| match w.access().region() {
+            fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+            other => panic!("expected RDRAM write, got {other:?}"),
+        })
+        .collect();
+    let committed = session
+        .commit_guest_render_target_writes(prepared, staged)
+        .unwrap();
+    let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+    for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+        RdramViewMut::from_storage(&mut wgpu_storage)
+            .write_logical_bytes(RdramAddr::from_offset(range.start().get()), bytes);
+    }
+    let mut fabric = admitted_fabric();
+    let token = fabric.pending_dpc_submission().unwrap().token;
+    let ready = fabric.prepare_dpc_commit(token).unwrap();
+    wgpu_backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+
+    let mut wgpu_logical = vec![0u8; FB_BYTES];
+    RdramView::from_storage(&wgpu_storage)
+        .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
+    assert_ne!(wgpu_logical, seed_fb, "TEXEL1 RawTriangle must modify pixels");
+    assert_eq!(
+        wgpu_logical, ref_logical,
+        "2-cycle TEXEL1 RawTriangle must match ReferenceBackend byte-for-byte"
+    );
+
+    // 2. Loud trap when texture_lod() is enabled alongside TEXEL1.
+    let (mut lod_backend, mut lod_session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut lod_backend);
+    let lod_planned = lod_backend
+        .plan_raw_dpc(lod_session.plan_request(capture(build_words(true, true))))
+        .unwrap();
+    let lod_reads = DeferredGuestReadCapture::new(
+        lod_planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                let mut bytes = vec![0u8; read.range().len() as usize];
+                RdramView::from_storage(&ref_storage).copy_logical_bytes(
+                    RdramAddr::from_offset(read.range().start().get()),
+                    &mut bytes,
+                );
+                CapturedGuestRead::try_new(*read, bytes).unwrap()
+            })
+            .collect(),
+    );
+    let lod_bound = lod_session.finalize_and_submit(lod_planned, lod_reads).unwrap();
+    let lod_err = lod_backend
+        .execute_raw_dpc(lod_bound)
+        .expect_err("TEXEL1 with texture_lod enabled must fail loudly")
+        .to_string();
+    assert!(
+        lod_err.contains(&crate::targets::TexrectExecutionError::UnsupportedLodTexel1.to_string()),
+        "expected UnsupportedLodTexel1, got: {lod_err}"
+    );
+
+    // 3. Loud trap when tile1 has no staged SetTileSize.
+    let (mut unbound_backend, mut unbound_session) = WgpuBackend::try_new().unwrap();
+    configure_fill_target_height(&mut unbound_backend);
+    let unbound_planned = unbound_backend
+        .plan_raw_dpc(unbound_session.plan_request(capture(build_words(false, false))))
+        .unwrap();
+    let unbound_reads = DeferredGuestReadCapture::new(
+        unbound_planned
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                let mut bytes = vec![0u8; read.range().len() as usize];
+                RdramView::from_storage(&ref_storage).copy_logical_bytes(
+                    RdramAddr::from_offset(read.range().start().get()),
+                    &mut bytes,
+                );
+                CapturedGuestRead::try_new(*read, bytes).unwrap()
+            })
+            .collect(),
+    );
+    let unbound_bound = unbound_session
+        .finalize_and_submit(unbound_planned, unbound_reads)
+        .unwrap();
+    let unbound_err = unbound_backend
+        .execute_raw_dpc(unbound_bound)
+        .expect_err("TEXEL1 with unbound tile1 must fail loudly")
+        .to_string();
+    assert!(
+        unbound_err.contains(&crate::targets::TexrectExecutionError::UnboundTile.to_string()),
+        "expected UnboundTile, got: {unbound_err}"
+    );
+}
+
 /// **RETARGET.** This was
 /// `execute_raw_dpc_rejects_a_mixed_fill_and_triangle_packet`, which
 /// asserted `MixedFillAndTrianglePacket` for a packet carrying an

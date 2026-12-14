@@ -147,13 +147,14 @@ pub struct TexrectShading {
 ///   same `SetPrimColor` word that supplies `Primitive`.
 ///
 /// `docs/rt64/RT64-LANE-DIVERGENCES.md` D4/D30: `Texel1` and `Texel1Alpha`
-/// (plus `AlphaInput::Texel1`) are admitted on `TextureRectangle` (`texel1_available = true`),
+/// (plus `AlphaInput::Texel1`) are admitted on `TextureRectangle` and textured
+/// `RawTriangle` (`texel1_available = true`, gated on `!other_mode.texture_lod()`),
 /// where the executor binds and samples `tile1 = (tile_index + 1) & 7` when
 /// referenced (failing loudly with `UnboundTile` / `TexrectUnboundTile` if
 /// `tile1` has no staged `SetTile`/`SetTileSize`, matching
 /// `fn64-render-reference/src/backend/validate.rs:479-483,509-513`). Single-tile
-/// primitives (`RawTriangle`, combined `FillRectangle`) pass `texel1_available = false`
-/// and continue to refuse `Texel1`/`Texel1Alpha`.
+/// and untextured primitives (combined `FillRectangle`, untextured `RawTriangle`)
+/// pass `texel1_available = false` and continue to refuse `Texel1`/`Texel1Alpha`.
 /// `LodFraction`, `Noise`, `K4`, `K5`, `KeyCenter` and `KeyScale` still read
 /// fields [`TexrectShading::base_inputs`] leaves at zero (the conversion and
 /// keying registers are latched in durable RDP state without fragment wiring,
