@@ -55,6 +55,21 @@ pub const POST_HDR_OVERLAY_WGSL: &str = include_str!("shaders/post_hdr_overlay.w
 /// bilinear/replicate resampling, and gamma/gamma-dither) in exact integer math.
 pub const VI_SCANOUT_WGSL: &str = include_str!("shaders/vi_scanout.wgsl");
 
+/// GPU-resident RDP tile rasterizer (`FillRectangle` + `TextureRectangle`)
+/// operating on device-resident `u32`-packed color+coverage storage buffers.
+pub const RDP_TILE_RASTER_WGSL: &str = include_str!("shaders/rdp_tile_raster.wgsl");
+
+/// Assembled GPU-resident RDP tile rasterizer module sharing `COLOR_COMBINER_WGSL`
+/// and `compute_tmem_sample_wgsl()` with the exact compute-triangle pipeline.
+pub fn rdp_tile_raster_wgsl() -> String {
+    format!(
+        "{}\n{}\n{}",
+        crate::combiner::COLOR_COMBINER_WGSL,
+        compute_tmem_sample_wgsl(),
+        RDP_TILE_RASTER_WGSL,
+    )
+}
+
 /// Exact compute-raster module assembly. Compute-owned resources live in
 /// bind group 1. The compute-only TMEM variant retains the proven sampler
 /// arithmetic while widening group 0 into immutable per-dispatch state

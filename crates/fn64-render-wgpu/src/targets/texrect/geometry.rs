@@ -172,6 +172,38 @@ impl TexrectDraw {
             (self.s_at(column), self.t_at(row))
         }
     }
+
+    /// Integer stepping parameters `(s_start, t_start, s_delta, t_delta, s_div, t_div, flipped_axes)`
+    /// for GPU compute `TextureRectangle` rasterization matching `coordinates_at` bit-for-bit.
+    pub(crate) fn gpu_step_params(self) -> (i32, i32, i32, i32, i32, i32, bool) {
+        match self.wire_gradients {
+            Some((dsdx, dtdy, copy_mode)) => (
+                self.s_start,
+                self.t_start,
+                i32::from(dsdx),
+                i32::from(dtdy),
+                if copy_mode { 128 } else { 32 },
+                32,
+                self.flipped_axes,
+            ),
+            None => {
+                let (s_span, t_span) = if self.flipped_axes {
+                    (self.height(), self.width())
+                } else {
+                    (self.width(), self.height())
+                };
+                (
+                    self.s_start,
+                    self.t_start,
+                    self.s_end - self.s_start,
+                    self.t_end - self.t_start,
+                    s_span as i32,
+                    t_span as i32,
+                    self.flipped_axes,
+                )
+            }
+        }
+    }
 }
 
 fn step_wire_gradient(start: i32, gradient: i16, index: u32, divisor: i64) -> i16 {
@@ -325,6 +357,22 @@ pub struct ClippedTexrectExtent {
 }
 
 impl ClippedTexrectExtent {
+    pub(in crate::targets) const fn first_column(self) -> u32 {
+        self.first_column
+    }
+
+    pub(in crate::targets) const fn column_limit(self) -> u32 {
+        self.column_limit
+    }
+
+    pub(in crate::targets) const fn first_row(self) -> u32 {
+        self.first_row
+    }
+
+    pub(in crate::targets) const fn row_limit(self) -> u32 {
+        self.row_limit
+    }
+
     /// Column offsets, relative to the rectangle's own left edge.
     #[cfg(test)]
     pub const fn columns(self) -> core::ops::Range<u32> {
@@ -430,7 +478,7 @@ pub(crate) fn clip_texrect_pixel_bounds(
 /// Delegates to [`clip_texrect_pixel_bounds`] and returns
 /// [`crate::targets::PrimitiveClip::Empty`] when no column or row survives
 /// (valid 0-pixel draw on hardware and in `fn64-render-reference`).
-pub(super) fn clip_texrect_extent(
+pub(in crate::targets) fn clip_texrect_extent(
     draw: TexrectDraw,
     scissor: Option<RdpScissorRect>,
     extent_width: u32,

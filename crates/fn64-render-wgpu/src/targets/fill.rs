@@ -203,7 +203,7 @@ pub fn resolve_fill_pixel_rectangle(
 
 /// Clips one resolved fill rectangle against the scissor and target extent, returning
 /// [`super::PrimitiveClip::Empty`] when no pixel survives the intersection.
-fn clip_fill_rectangle(
+pub(in crate::targets) fn clip_fill_rectangle(
     rectangle: FillPixelRectangle,
     scissor: RdpScissorRect,
     key: ColorTargetKey,

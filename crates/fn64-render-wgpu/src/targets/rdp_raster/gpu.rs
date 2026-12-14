@@ -1,0 +1,1098 @@
+//! GPU-resident `wgpu` Compute RDP Tile Rasterizer & Lazy RDRAM Readback.
+//!
+//! Implements [`RdpRasterBackend`] over device-resident `u32`-packed
+//! color+coverage storage buffers (`color_cov_buf`):
+//! - `Rgba16` (`pixels` words): bits `[0..16)` = native 16-bit RGBA5551 pixel,
+//!   bits `[16..20)` = exact 3-bit coverage count (`1..=8`).
+//! - `Rgba32` (`2 * pixels` words): `[0..pixels)` = big-endian 32-bit
+//!   `R<<24 | G<<16 | B<<8 | A`, `[pixels..2*pixels)` = exact coverage (`1..=8`).
+//!
+//! `submit_batch` encodes all `FillRectangle` and `TextureRectangle` ops in
+//! one `CommandEncoder` and one `ComputePass` using dynamic uniform offsets
+//! (zero per-frame bind-group allocations, zero shared-uniform hazards) and
+//! submits with **0** `device.poll(Wait)` stalls. Each surface owns its own
+//! sticky `status_buf` so TMEM sampling failures can never be overwritten by a
+//! subsequent clean batch or bleed across surfaces. Host RDRAM bytes are only
+//! read back lazily when [`RdpRasterBackend::readback_surface`] is called with
+//! a valid [`ReadbackFence`], and are cached per `(SurfaceId, SurfaceGeneration)`.
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use crate::blend::PreparedBlendPlan;
+use crate::coverage::Coverage;
+use crate::shader_manifest::rdp_tile_raster_wgsl;
+use crate::state::{AlphaCompare, AlphaDither, CycleType};
+use crate::targets::texrect::clip_texrect_extent;
+use crate::targets::{ColorCoverageState, ColorTargetFormat, ColorTargetKey};
+use crate::tmem::{
+    TileBindingParams, TILE_BINDING_PARAMS_BYTES, TMEM_BYTE_WORDS, TMEM_VALIDITY_WORDS,
+};
+use crate::{ImageFormat, PixelSize, TextureFilter, TextureLutMode};
+
+use super::{
+    validate_seed_bytes_and_coverage, BackendInstanceId, ColorDepthSurfaceHandle,
+    CoverageDestination, CoverageToggle, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp,
+    RdpRasterBackend, RdpRasterError, RdpTexRectOp, ReadbackFence, SurfaceGeneration, SurfaceId,
+    SurfaceReadback, SurfaceResidency, SurfaceSeed, TmemSnapshotId,
+};
+
+const READBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const FILL_OP_BYTES: usize = 32; // 8 x u32
+const TEXRECT_OP_BYTES: usize = 128; // 32 x u32/f32 (aligned to 16)
+const STATUS_ALL_OK: u32 = u32::MAX;
+
+pub(super) const TEXRECT_FLAG_FLIPPED: u32 = 1 << 0;
+pub(super) const TEXRECT_FLAG_BILERP: u32 = 1 << 1;
+pub(super) const TEXRECT_FLAG_CYCLE_SHIFT: u32 = 2;
+pub(super) const TEXRECT_FLAG_ALPHA_COMPARE_THRESHOLD: u32 = 1 << 4;
+pub(super) const TEXRECT_FLAG_ALPHA_CVG_SEL: u32 = 1 << 5;
+pub(super) const TEXRECT_FLAG_CVG_X_ALPHA: u32 = 1 << 6;
+pub(super) const TEXRECT_FLAG_CVG_DST_SHIFT: u32 = 7;
+pub(super) const TEXRECT_FLAG_IMAGE_READ_EN: u32 = 1 << 9;
+pub(super) const TEXRECT_FLAG_FORCE_BLEND: u32 = 1 << 10;
+pub(super) const TEXRECT_FLAG_AA_EN: u32 = 1 << 11;
+pub(super) const TEXRECT_FLAG_COLOR_ON_CVG: u32 = 1 << 12;
+
+struct GpuResidentSurface {
+    key: ColorTargetKey,
+    generation: SurfaceGeneration,
+    color_cov_buf: wgpu::Buffer,
+    status_buf: wgpu::Buffer,
+    status_staging: Option<wgpu::Buffer>,
+    staging_buf: Option<wgpu::Buffer>,
+    cached_raster_bg: Option<(u64, wgpu::BindGroup)>,
+    cached_readback: Option<SurfaceReadback>,
+}
+
+struct BatchBuffers {
+    fill_cap: usize,
+    texrect_cap: usize,
+    tmem_cap: usize,
+    dispatch_cap: usize,
+    fill_buf: wgpu::Buffer,
+    texrect_buf: wgpu::Buffer,
+    tmem_bytes_buf: wgpu::Buffer,
+    tmem_validity_buf: wgpu::Buffer,
+    tile_buf: wgpu::Buffer,
+    tmem_bg: wgpu::BindGroup,
+    dispatch_buf: wgpu::Buffer,
+    dispatch_bg: wgpu::BindGroup,
+    dispatch_stride: u32,
+}
+
+/// GPU-resident `wgpu` Compute RDP Tile Rasterizer implementing
+/// [`RdpRasterBackend`] with lazy fence-guarded readback.
+pub(crate) struct GpuRdpRasterBackend {
+    backend_id: BackendInstanceId,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    tmem_bgl: wgpu::BindGroupLayout,
+    raster_bgl: wgpu::BindGroupLayout,
+    dispatch_bgl: wgpu::BindGroupLayout,
+    fill_pipeline: wgpu::ComputePipeline,
+    texrect_pipeline: wgpu::ComputePipeline,
+    batch_buffers: Option<BatchBuffers>,
+    batch_buffers_gen: u64,
+    next_surface_id: u64,
+    surfaces: HashMap<SurfaceId, GpuResidentSurface>,
+    sync_wait_total: u64,
+}
+
+impl GpuRdpRasterBackend {
+    pub(crate) fn new(device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fn64-rdp-tile-raster-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(rdp_tile_raster_wgsl().into()),
+        });
+
+        let storage_entry = |binding, read_only| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+
+        let tmem_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fn64-rdp-tmem-bgl"),
+            entries: &[
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+            ],
+        });
+
+        let raster_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fn64-rdp-raster-bgl"),
+            entries: &[
+                storage_entry(0, false),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, false),
+            ],
+        });
+
+        let dispatch_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fn64-rdp-dispatch-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+                count: None,
+            }],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fn64-rdp-tile-raster-layout"),
+            bind_group_layouts: &[Some(&tmem_bgl), Some(&raster_bgl), Some(&dispatch_bgl)],
+            immediate_size: 0,
+        });
+
+        let fill_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fn64-rdp-fill-rect-u32"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("rdp_fill_rect_u32"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let texrect_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fn64-rdp-texrect-u32"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("rdp_texrect_u32"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        Self {
+            backend_id: BackendInstanceId::mint(),
+            device,
+            queue,
+            tmem_bgl,
+            raster_bgl,
+            dispatch_bgl,
+            fill_pipeline,
+            texrect_pipeline,
+            batch_buffers: None,
+            batch_buffers_gen: 0,
+            next_surface_id: 0,
+            surfaces: HashMap::new(),
+            sync_wait_total: 0,
+        }
+    }
+
+    /// Returns the cumulative number of synchronous `device.poll(Wait)` calls
+    /// performed by this backend (incremented only on lazy host readbacks).
+    pub(crate) const fn sync_wait_total(&self) -> u64 {
+        self.sync_wait_total
+    }
+
+    /// Exposes the device-resident `u32`-packed color+coverage storage buffer
+    /// for zero-readback consumption by downstream GPU passes (e.g. VI scanout).
+    pub(crate) fn gpu_color_cov_buffer(
+        &self,
+        surface: &ColorDepthSurfaceHandle,
+    ) -> Result<&wgpu::Buffer, RdpRasterError> {
+        if surface.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: surface.backend_id(),
+            });
+        }
+        let resident = self
+            .surfaces
+            .get(&surface.id())
+            .ok_or(RdpRasterError::UnknownSurface(surface.id()))?;
+        Ok(&resident.color_cov_buf)
+    }
+
+    fn ensure_batch_buffers(
+        &mut self,
+        fill_need: usize,
+        texrect_need: usize,
+        tmem_need: usize,
+        dispatch_need: usize,
+    ) {
+        let fill_need = fill_need.max(1);
+        let texrect_need = texrect_need.max(1);
+        let tmem_need = tmem_need.max(1);
+        let dispatch_need = dispatch_need.max(1);
+        if let Some(bb) = &self.batch_buffers {
+            if bb.fill_cap >= fill_need
+                && bb.texrect_cap >= texrect_need
+                && bb.tmem_cap >= tmem_need
+                && bb.dispatch_cap >= dispatch_need
+            {
+                return;
+            }
+        }
+        let fill_cap = fill_need.next_power_of_two().max(16);
+        let texrect_cap = texrect_need.next_power_of_two().max(16);
+        let tmem_cap = tmem_need.next_power_of_two().max(8);
+        let dispatch_cap = dispatch_need.next_power_of_two().max(32);
+
+        let align = self.device.limits().min_uniform_buffer_offset_alignment.max(16);
+        let dispatch_stride = 16u32.div_ceil(align) * align;
+
+        let fill_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-fill-ops"),
+            size: (fill_cap * FILL_OP_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let texrect_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-texrect-ops"),
+            size: (texrect_cap * TEXRECT_OP_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tmem_bytes_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-tmem-bytes"),
+            size: (tmem_cap * TMEM_BYTE_WORDS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tmem_validity_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-tmem-validity"),
+            size: (tmem_cap * TMEM_VALIDITY_WORDS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tile_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-tmem-tiles"),
+            size: (tmem_cap as u64) * TILE_BINDING_PARAMS_BYTES,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tmem_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fn64-rdp-tmem-bg"),
+            layout: &self.tmem_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: tmem_bytes_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: tmem_validity_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: tile_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let dispatch_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-dispatch-indices"),
+            size: u64::from(dispatch_stride) * (dispatch_cap as u64),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dispatch_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fn64-rdp-dispatch-bg"),
+            layout: &self.dispatch_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &dispatch_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(16),
+                }),
+            }],
+        });
+
+        self.batch_buffers_gen = self.batch_buffers_gen.wrapping_add(1);
+        self.batch_buffers = Some(BatchBuffers {
+            fill_cap,
+            texrect_cap,
+            tmem_cap,
+            dispatch_cap,
+            fill_buf,
+            texrect_buf,
+            tmem_bytes_buf,
+            tmem_validity_buf,
+            tile_buf,
+            tmem_bg,
+            dispatch_buf,
+            dispatch_bg,
+            dispatch_stride,
+        });
+    }
+
+    fn validate_gpu_texrect(key: ColorTargetKey, op: &RdpTexRectOp) -> Result<(), RdpRasterError> {
+        if op.tile1().is_some() {
+            return Err(RdpRasterError::GpuUnsupported(
+                "dual-tile Texel1 TextureRectangle is not yet admitted on GPU compute".into(),
+            ));
+        }
+        if op.filter() == TextureFilter::Average {
+            return Err(RdpRasterError::GpuUnsupported(
+                "TextureFilter::Average is not yet admitted on GPU compute".into(),
+            ));
+        }
+        // Upfront tile format/TLUT admission matching `tmem_sample.wgsl` so unsupported
+        // tile formats fail loudly at submit rather than waiting for lazy readback.
+        let desc = op.tile().descriptor();
+        match op.lut_mode() {
+            TextureLutMode::Disabled => {
+                if desc.format() != ImageFormat::Rgba || desc.size() != PixelSize::Bits16 {
+                    return Err(RdpRasterError::GpuUnsupported(format!(
+                        "direct tile format {:?}/{:?} is not yet admitted on GPU compute",
+                        desc.format(),
+                        desc.size()
+                    )));
+                }
+            }
+            TextureLutMode::Rgba16 | TextureLutMode::Ia16 => {
+                if desc.size() == PixelSize::Bits32 {
+                    return Err(RdpRasterError::GpuUnsupported(
+                        "32-bit TLUT tile is not admitted on GPU compute".into(),
+                    ));
+                }
+            }
+        }
+        // Blender admission matching `stages.rs::execute_exact_coverage_outcome_general`:
+        // - `image_read_enabled == true`: `blend_enabled = force_blend || (aa_en && !wraps)`
+        // - `image_read_enabled == false`: `blend_enabled = non_exact_blend_enabled = force_blend || aa_en`
+        let blend_state = op.blend_registers().mode_state(op.other_mode());
+        let is_passthrough = |plan: PreparedBlendPlan| {
+            matches!(
+                plan,
+                PreparedBlendPlan::CopySrc | PreparedBlendPlan::PassSrcOpaque
+            )
+        };
+        let force_blend = op.other_mode().force_blend();
+        let aa_en = op.other_mode().antialias_enabled();
+        let image_read_en = op.other_mode().image_read_enabled();
+        let may_blend_true = force_blend || aa_en;
+        let may_blend_false = !force_blend && (image_read_en || !aa_en);
+        if (may_blend_true && !is_passthrough(PreparedBlendPlan::compile(blend_state, true)))
+            || (may_blend_false && !is_passthrough(PreparedBlendPlan::compile(blend_state, false)))
+        {
+            return Err(RdpRasterError::GpuUnsupported(
+                "non-passthrough blender mode on TextureRectangle is not yet admitted on GPU compute"
+                    .into(),
+            ));
+        }
+        if op.other_mode().alpha_compare() == AlphaCompare::Dither {
+            return Err(RdpRasterError::GpuUnsupported(
+                "AlphaCompare::Dither is not yet admitted on GPU compute".into(),
+            ));
+        }
+        if op.combiner().cycle_type() != CycleType::Copy
+            && op.other_mode().alpha_dither() != AlphaDither::Disabled
+            && op.other_mode().alpha_dither() != AlphaDither::Noise
+        {
+            return Err(RdpRasterError::GpuUnsupported(
+                "ordered AlphaDither on TextureRectangle is not yet admitted on GPU compute".into(),
+            ));
+        }
+        // Guard against i32 overflow in WGSL `s_delta * s_idx` / `t_delta * t_idx`.
+        if let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
+            op.draw(),
+            op.scissor(),
+            key.extent().width(),
+            key.extent().height(),
+        ) {
+            let (_, _, s_delta, t_delta, _, _, flipped) = op.draw().gpu_step_params();
+            let max_col = clipped.column_limit().saturating_sub(1);
+            let max_row = clipped.row_limit().saturating_sub(1);
+            let max_s_idx = if flipped { max_row } else { max_col } as i64;
+            let max_t_idx = if flipped { max_col } else { max_row } as i64;
+            if i32::try_from(i64::from(s_delta) * max_s_idx).is_err()
+                || i32::try_from(i64::from(t_delta) * max_t_idx).is_err()
+            {
+                return Err(RdpRasterError::GpuUnsupported(
+                    "TextureRectangle coordinate step overflows WGSL i32 product".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_fill_op(key: ColorTargetKey, op: RdpFillRectOp) -> [u8; FILL_OP_BYTES] {
+        let rect = op.rect();
+        let format_code = match key.format() {
+            ColorTargetFormat::Rgba16 => 0u32,
+            ColorTargetFormat::Rgba32 => 1u32,
+        };
+        let words = [
+            key.extent().width(),
+            format_code,
+            rect.x0(),
+            rect.y0(),
+            rect.width(),
+            rect.height(),
+            op.fill_color().value(),
+            key.extent().pixels(),
+        ];
+        let mut out = [0u8; FILL_OP_BYTES];
+        for (i, w) in words.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn encode_texrect_op(
+        key: ColorTargetKey,
+        op: &RdpTexRectOp,
+        tmem_state_idx: u32,
+    ) -> Option<(u32, u32, [u8; TEXRECT_OP_BYTES])> {
+        let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
+            op.draw(),
+            op.scissor(),
+            key.extent().width(),
+            key.extent().height(),
+        ) else {
+            return None;
+        };
+        let clipped_width = clipped.column_limit() - clipped.first_column();
+        let clipped_height = clipped.row_limit() - clipped.first_row();
+        let dst_x0 = op.draw().left() + clipped.first_column();
+        let dst_y0 = op.draw().top() + clipped.first_row();
+        let (s_start, t_start, s_delta, t_delta, s_div, t_div, flipped) =
+            op.draw().gpu_step_params();
+        let format_code = match key.format() {
+            ColorTargetFormat::Rgba16 => 0u32,
+            ColorTargetFormat::Rgba32 => 1u32,
+        };
+        let cycle_code = match op.combiner().cycle_type() {
+            CycleType::Copy => 0u32,
+            CycleType::OneCycle => 1u32,
+            CycleType::TwoCycle => 2u32,
+            CycleType::Fill => unreachable!("validated CombinerProgram excludes Fill"),
+        };
+        let mut flags = 0u32;
+        if flipped {
+            flags |= TEXRECT_FLAG_FLIPPED;
+        }
+        if op.filter() == TextureFilter::Bilinear {
+            flags |= TEXRECT_FLAG_BILERP;
+        }
+        flags |= (cycle_code & 3) << TEXRECT_FLAG_CYCLE_SHIFT;
+        if op.other_mode().alpha_compare() == AlphaCompare::Threshold {
+            flags |= TEXRECT_FLAG_ALPHA_COMPARE_THRESHOLD;
+        }
+        if op.coverage_mode().alpha_cvg_sel() == CoverageToggle::Enabled {
+            flags |= TEXRECT_FLAG_ALPHA_CVG_SEL;
+        }
+        if op.coverage_mode().cvg_x_alpha() == CoverageToggle::Enabled {
+            flags |= TEXRECT_FLAG_CVG_X_ALPHA;
+        }
+        let cvg_dst_code = match op.coverage_mode().destination() {
+            CoverageDestination::Clamp => 0u32,
+            CoverageDestination::Wrap => 1u32,
+            CoverageDestination::Full => 2u32,
+            CoverageDestination::Save => 3u32,
+        };
+        flags |= (cvg_dst_code & 3) << TEXRECT_FLAG_CVG_DST_SHIFT;
+        if op.other_mode().image_read_enabled() {
+            flags |= TEXRECT_FLAG_IMAGE_READ_EN;
+        }
+        if op.other_mode().force_blend() {
+            flags |= TEXRECT_FLAG_FORCE_BLEND;
+        }
+        if op.other_mode().antialias_enabled() {
+            flags |= TEXRECT_FLAG_AA_EN;
+        }
+        if op.other_mode().clear_on_coverage() {
+            flags |= TEXRECT_FLAG_COLOR_ON_CVG;
+        }
+
+        let blend_alpha_threshold = u32::from(op.blend_registers().blend_color.rgba8()[3]);
+        let combine = op.combiner().params();
+        let shading = op.combiner().shading();
+        let prim_u8 = shading.prim_color_rgba8();
+        let prim = [
+            f32::from(prim_u8[0]) / 255.0,
+            f32::from(prim_u8[1]) / 255.0,
+            f32::from(prim_u8[2]) / 255.0,
+            f32::from(prim_u8[3]) / 255.0,
+        ];
+        let prim_lod_frac = shading.prim_lod_frac_normalized();
+        let env_u8 = shading.env_color_rgba8();
+        let env = [
+            f32::from(env_u8[0]) / 255.0,
+            f32::from(env_u8[1]) / 255.0,
+            f32::from(env_u8[2]) / 255.0,
+            f32::from(env_u8[3]) / 255.0,
+        ];
+
+        let words: [u32; TEXRECT_OP_BYTES / 4] = [
+            key.extent().width(),
+            format_code,
+            dst_x0,
+            dst_y0,
+            clipped_width,
+            clipped_height,
+            clipped.first_column(),
+            clipped.first_row(),
+            s_start as u32,
+            t_start as u32,
+            s_delta as u32,
+            t_delta as u32,
+            s_div as u32,
+            t_div as u32,
+            flags,
+            tmem_state_idx,
+            blend_alpha_threshold,
+            combine.low(),
+            combine.high(),
+            prim_lod_frac.to_bits(),
+            prim[0].to_bits(),
+            prim[1].to_bits(),
+            prim[2].to_bits(),
+            prim[3].to_bits(),
+            env[0].to_bits(),
+            env[1].to_bits(),
+            env[2].to_bits(),
+            env[3].to_bits(),
+            key.extent().pixels(),
+            0u32,
+            0u32,
+            0u32,
+        ];
+        let mut out = [0u8; TEXRECT_OP_BYTES];
+        for (slot, word) in words.iter().enumerate() {
+            out[slot * 4..slot * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        Some((clipped_width, clipped_height, out))
+    }
+
+    fn pack_seed_to_u32(
+        key: ColorTargetKey,
+        seed: SurfaceSeed<'_>,
+    ) -> Result<Vec<u32>, RdpRasterError> {
+        let pixels = key.extent().pixels() as usize;
+        match seed {
+            SurfaceSeed::ZeroedFullCoverage => match key.format() {
+                ColorTargetFormat::Rgba16 => {
+                    // Low bit = 1 + coverage = 8 matches `Coverage::FULL`.
+                    Ok(vec![0x0001u32 | ((u32::from(Coverage::FULL.count())) << 16); pixels])
+                }
+                ColorTargetFormat::Rgba32 => {
+                    // Alpha top 3 bits = 0xe0 + coverage = 8 matches `Coverage::FULL`.
+                    let mut words = vec![0x0000_00e0u32; pixels * 2];
+                    words[pixels..].fill(u32::from(Coverage::FULL.count()));
+                    Ok(words)
+                }
+            },
+            SurfaceSeed::ExistingBytes { bytes, coverage } => {
+                validate_seed_bytes_and_coverage(key, bytes, coverage)?;
+                match key.format() {
+                    ColorTargetFormat::Rgba16 => {
+                        let mut words = Vec::with_capacity(pixels);
+                        for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+                            let hw = u16::from_be_bytes([chunk[0], chunk[1]]);
+                            let cov = u32::from(coverage.cells()[i]);
+                            words.push(u32::from(hw) | (cov << 16));
+                        }
+                        Ok(words)
+                    }
+                    ColorTargetFormat::Rgba32 => {
+                        let mut words = Vec::with_capacity(pixels * 2);
+                        for chunk in bytes.chunks_exact(4) {
+                            words.push(u32::from_be_bytes([
+                                chunk[0], chunk[1], chunk[2], chunk[3],
+                            ]));
+                        }
+                        for &c in coverage.cells() {
+                            words.push(u32::from(c));
+                        }
+                        Ok(words)
+                    }
+                }
+            }
+        }
+    }
+
+    fn unpack_u32_to_host(
+        key: ColorTargetKey,
+        raw_bytes: &[u8],
+    ) -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
+        let pixels = key.extent().pixels() as usize;
+        let mut cov = ColorCoverageState::unknown(key.extent());
+        match key.format() {
+            ColorTargetFormat::Rgba16 => {
+                let mut bytes = Vec::with_capacity(pixels * 2);
+                for (i, chunk) in raw_bytes.chunks_exact(4).take(pixels).enumerate() {
+                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let hw = (word & 0xffff) as u16;
+                    let cov_raw = (word >> 16) & 0xf;
+                    if cov_raw == 0 || cov_raw > 8 {
+                        return Err(RdpRasterError::GpuReadback(format!(
+                            "corrupt GPU RGBA16 coverage {cov_raw} at pixel {i}"
+                        )));
+                    }
+                    bytes.extend_from_slice(&hw.to_be_bytes());
+                    cov.set_exact(i, Coverage::new(cov_raw as u8));
+                }
+                Ok((bytes, cov))
+            }
+            ColorTargetFormat::Rgba32 => {
+                let mut bytes = Vec::with_capacity(pixels * 4);
+                for chunk in raw_bytes.chunks_exact(4).take(pixels) {
+                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    bytes.extend_from_slice(&word.to_be_bytes());
+                }
+                for (i, chunk) in raw_bytes
+                    .chunks_exact(4)
+                    .skip(pixels)
+                    .take(pixels)
+                    .enumerate()
+                {
+                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if word == 0 || word > 8 {
+                        return Err(RdpRasterError::GpuReadback(format!(
+                            "corrupt GPU RGBA32 coverage {word} at pixel {i}"
+                        )));
+                    }
+                    cov.set_exact(i, Coverage::new(word as u8));
+                }
+                Ok((bytes, cov))
+            }
+        }
+    }
+}
+
+impl RdpRasterBackend for GpuRdpRasterBackend {
+    fn create_surface(
+        &mut self,
+        key: ColorTargetKey,
+        seed: SurfaceSeed<'_>,
+    ) -> Result<ColorDepthSurfaceHandle, RdpRasterError> {
+        let words = Self::pack_seed_to_u32(key, seed)?;
+        let byte_size = (words.len() * 4) as u64;
+        let color_cov_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-surface-color-cov"),
+            size: byte_size.max(4),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let status_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fn64-rdp-surface-status"),
+            size: 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let seed_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.queue.write_buffer(&color_cov_buf, 0, &seed_bytes);
+        self.queue
+            .write_buffer(&status_buf, 0, &STATUS_ALL_OK.to_le_bytes());
+
+        let id = SurfaceId::new(self.next_surface_id);
+        self.next_surface_id += 1;
+        let handle =
+            ColorDepthSurfaceHandle::new(self.backend_id, id, key, SurfaceResidency::GpuResident);
+        self.surfaces.insert(
+            id,
+            GpuResidentSurface {
+                key,
+                generation: handle.generation(),
+                color_cov_buf,
+                status_buf,
+                status_staging: None,
+                staging_buf: None,
+                cached_raster_bg: None,
+                cached_readback: None,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn submit_batch(
+        &mut self,
+        surface: &mut ColorDepthSurfaceHandle,
+        batch: &RdpDrawBatch,
+    ) -> Result<ReadbackFence, RdpRasterError> {
+        if surface.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: surface.backend_id(),
+            });
+        }
+        let resident_key = {
+            let resident = self
+                .surfaces
+                .get(&surface.id())
+                .ok_or(RdpRasterError::UnknownSurface(surface.id()))?;
+            if batch.target_key() != resident.key {
+                return Err(RdpRasterError::TargetKeyMismatch {
+                    surface: resident.key,
+                    batch: batch.target_key(),
+                });
+            }
+            if surface.generation() != resident.generation {
+                return Err(RdpRasterError::InvalidReadbackFence {
+                    surface: surface.id(),
+                    surface_gen: resident.generation,
+                    fence_surface: surface.id(),
+                    fence_gen: surface.generation(),
+                });
+            }
+            resident.key
+        };
+
+        // Validate all commands up front before touching GPU state.
+        let mut fill_ops_bytes = Vec::new();
+        let mut texrect_ops_bytes = Vec::new();
+        let mut tmem_bytes_all = Vec::new();
+        let mut tmem_validity_all = Vec::new();
+        let mut tile_params_all = Vec::new();
+        let mut tmem_dedup: Vec<(TmemSnapshotId, [u8; TILE_BINDING_PARAMS_BYTES as usize])> =
+            Vec::new();
+
+        enum EncodedDispatch {
+            Fill { op_idx: u32, wg_x: u32, wg_y: u32 },
+            TexRect { op_idx: u32, wg_x: u32, wg_y: u32 },
+        }
+        let mut dispatches = Vec::with_capacity(batch.commands().len());
+        let mut fill_count = 0u32;
+        let mut texrect_count = 0u32;
+
+        for cmd in batch.commands() {
+            match cmd {
+                RdpDrawCommand::FillRect(op) => {
+                    let r = op.rect();
+                    fill_ops_bytes.extend_from_slice(&Self::encode_fill_op(resident_key, *op));
+                    dispatches.push(EncodedDispatch::Fill {
+                        op_idx: fill_count,
+                        wg_x: r.width().div_ceil(8),
+                        wg_y: r.height().div_ceil(8),
+                    });
+                    fill_count += 1;
+                }
+                RdpDrawCommand::TexRect(op) => {
+                    Self::validate_gpu_texrect(resident_key, op)?;
+                    let tile_bytes = TileBindingParams::bound(
+                        op.tile().descriptor(),
+                        op.tile().size(),
+                    )
+                    .with_lut_mode(op.lut_mode())
+                    .to_bytes();
+                    let tmem_key = (op.tmem().id(), tile_bytes);
+                    let tmem_idx = if let Some(pos) = tmem_dedup.iter().position(|k| *k == tmem_key)
+                    {
+                        pos as u32
+                    } else {
+                        let idx = tmem_dedup.len() as u32;
+                        let proj = op.tmem().projection();
+                        tmem_bytes_all.extend_from_slice(&proj.bytes);
+                        for word in proj.validity_words {
+                            tmem_validity_all.extend_from_slice(&word.to_le_bytes());
+                        }
+                        tile_params_all.extend_from_slice(&tile_bytes);
+                        tmem_dedup.push(tmem_key);
+                        idx
+                    };
+                    if let Some((w, h, encoded)) =
+                        Self::encode_texrect_op(resident_key, op, tmem_idx)
+                    {
+                        texrect_ops_bytes.extend_from_slice(&encoded);
+                        dispatches.push(EncodedDispatch::TexRect {
+                            op_idx: texrect_count,
+                            wg_x: w.div_ceil(8),
+                            wg_y: h.div_ceil(8),
+                        });
+                        texrect_count += 1;
+                    }
+                }
+            }
+        }
+
+        self.ensure_batch_buffers(
+            fill_count as usize,
+            texrect_count as usize,
+            tmem_dedup.len(),
+            dispatches.len(),
+        );
+        let bb_gen = self.batch_buffers_gen;
+        let bb = self.batch_buffers.as_ref().expect("batch buffers ensured");
+
+        if !fill_ops_bytes.is_empty() {
+            self.queue.write_buffer(&bb.fill_buf, 0, &fill_ops_bytes);
+        }
+        if !texrect_ops_bytes.is_empty() {
+            self.queue
+                .write_buffer(&bb.texrect_buf, 0, &texrect_ops_bytes);
+            self.queue
+                .write_buffer(&bb.tmem_bytes_buf, 0, &tmem_bytes_all);
+            self.queue
+                .write_buffer(&bb.tmem_validity_buf, 0, &tmem_validity_all);
+            self.queue.write_buffer(&bb.tile_buf, 0, &tile_params_all);
+        }
+
+        // Write dynamic uniform dispatch indices (one aligned slot per command).
+        let stride = bb.dispatch_stride as usize;
+        let mut dispatch_data = vec![0u8; stride * dispatches.len().max(1)];
+        for (i, d) in dispatches.iter().enumerate() {
+            let op_idx = match *d {
+                EncodedDispatch::Fill { op_idx, .. } | EncodedDispatch::TexRect { op_idx, .. } => {
+                    op_idx
+                }
+            };
+            dispatch_data[i * stride..i * stride + 4].copy_from_slice(&op_idx.to_le_bytes());
+        }
+        self.queue.write_buffer(&bb.dispatch_buf, 0, &dispatch_data);
+
+        // NOTE: `resident.status_buf` is intentionally NOT reset here — it is sticky
+        // per-surface so a TMEM error in an earlier batch is never masked by a later clean batch.
+        let resident = self
+            .surfaces
+            .get_mut(&surface.id())
+            .expect("surface checked above");
+        let need_new_bg = resident
+            .cached_raster_bg
+            .as_ref()
+            .is_none_or(|(g, _)| *g != bb_gen);
+        if need_new_bg {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fn64-rdp-raster-bg"),
+                layout: &self.raster_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: resident.color_cov_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: bb.fill_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: bb.texrect_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: resident.status_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            resident.cached_raster_bg = Some((bb_gen, bg));
+        }
+        let raster_bg = &resident
+            .cached_raster_bg
+            .as_ref()
+            .expect("raster bind group cached")
+            .1;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fn64-rdp-tile-batch-encoder"),
+            });
+        if !dispatches.is_empty() {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("fn64-rdp-tile-batch"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &bb.tmem_bg, &[]);
+            pass.set_bind_group(1, raster_bg, &[]);
+            for (i, d) in dispatches.iter().enumerate() {
+                let dyn_offset = (i as u32) * bb.dispatch_stride;
+                match *d {
+                    EncodedDispatch::Fill { wg_x, wg_y, .. } => {
+                        pass.set_pipeline(&self.fill_pipeline);
+                        pass.set_bind_group(2, &bb.dispatch_bg, &[dyn_offset]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                    EncodedDispatch::TexRect { wg_x, wg_y, .. } => {
+                        pass.set_pipeline(&self.texrect_pipeline);
+                        pass.set_bind_group(2, &bb.dispatch_bg, &[dyn_offset]);
+                        pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    }
+                }
+            }
+        }
+        // Submit without polling: 0 device.poll(Wait) stalls on submit_batch!
+        self.queue.submit([encoder.finish()]);
+
+        let gen = surface.advance_generation();
+        resident.generation = gen;
+        resident.cached_readback = None;
+        Ok(ReadbackFence::new(self.backend_id, surface.id(), gen))
+    }
+
+    fn readback_surface(
+        &mut self,
+        surface: &ColorDepthSurfaceHandle,
+        fence: ReadbackFence,
+    ) -> Result<SurfaceReadback, RdpRasterError> {
+        if surface.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: surface.backend_id(),
+            });
+        }
+        if fence.backend_id() != self.backend_id {
+            return Err(RdpRasterError::BackendMismatch {
+                expected: self.backend_id,
+                handle: fence.backend_id(),
+            });
+        }
+        let resident = self
+            .surfaces
+            .get_mut(&surface.id())
+            .ok_or(RdpRasterError::UnknownSurface(surface.id()))?;
+        if fence.surface_id() != surface.id()
+            || fence.generation() != resident.generation
+            || surface.generation() != resident.generation
+        {
+            return Err(RdpRasterError::InvalidReadbackFence {
+                surface: surface.id(),
+                surface_gen: resident.generation,
+                fence_surface: fence.surface_id(),
+                fence_gen: fence.generation(),
+            });
+        }
+        if let Some(cached) = &resident.cached_readback {
+            return Ok(cached.clone());
+        }
+
+        let words_per_pixel: u64 = match resident.key.format() {
+            ColorTargetFormat::Rgba16 => 1,
+            ColorTargetFormat::Rgba32 => 2,
+        };
+        let copy_bytes = (resident.key.extent().pixels() as u64) * 4 * words_per_pixel;
+        let staging = resident
+            .staging_buf
+            .get_or_insert_with(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fn64-rdp-surface-staging"),
+                    size: copy_bytes.max(4),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+        let status_staging = resident
+            .status_staging
+            .get_or_insert_with(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("fn64-rdp-surface-status-staging"),
+                    size: 4,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            })
+            .clone();
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("fn64-rdp-lazy-readback"),
+            });
+        encoder.copy_buffer_to_buffer(&resident.color_cov_buf, 0, &staging, 0, copy_bytes);
+        encoder.copy_buffer_to_buffer(&resident.status_buf, 0, &status_staging, 0, 4);
+        self.queue.submit([encoder.finish()]);
+
+        let (tx_color, rx_color) = mpsc::channel();
+        let (tx_status, rx_status) = mpsc::channel();
+        staging
+            .slice(0..copy_bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx_color.send(res);
+            });
+        status_staging
+            .slice(0..4)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx_status.send(res);
+            });
+        self.sync_wait_total += 1;
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(READBACK_TIMEOUT),
+        });
+
+        let color_res = rx_color.recv_timeout(READBACK_TIMEOUT);
+        let status_res = rx_status.recv_timeout(READBACK_TIMEOUT);
+        let result = (|| -> Result<(Vec<u8>, ColorCoverageState), RdpRasterError> {
+            match color_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(RdpRasterError::GpuReadback(format!(
+                        "color staging map failed: {e:?}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(RdpRasterError::GpuReadback(
+                        "color staging map callback timed out".into(),
+                    ));
+                }
+            }
+            match status_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    return Err(RdpRasterError::GpuReadback(format!(
+                        "status staging map failed: {e:?}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(RdpRasterError::GpuReadback(
+                        "status staging map callback timed out".into(),
+                    ));
+                }
+            }
+            let status_view = status_staging
+                .slice(0..4)
+                .get_mapped_range()
+                .map_err(|e| RdpRasterError::GpuReadback(format!("status map range: {e:?}")))?;
+            let status_word = u32::from_le_bytes([
+                status_view[0],
+                status_view[1],
+                status_view[2],
+                status_view[3],
+            ]);
+            drop(status_view);
+            if status_word != STATUS_ALL_OK {
+                return Err(RdpRasterError::GpuReadback(format!(
+                    "GPU TMEM sampler reported error status code {status_word}"
+                )));
+            }
+            let color_view = staging
+                .slice(0..copy_bytes)
+                .get_mapped_range()
+                .map_err(|e| RdpRasterError::GpuReadback(format!("color map range: {e:?}")))?;
+            let unpacked = Self::unpack_u32_to_host(resident.key, &color_view)?;
+            drop(color_view);
+            Ok(unpacked)
+        })();
+
+        // Always unmap both staging buffers; on error drop them so no pending/mapped
+        // buffer can poison subsequent draws.
+        staging.unmap();
+        status_staging.unmap();
+        let (bytes, coverage) = match result {
+            Ok(pair) => pair,
+            Err(err) => {
+                resident.staging_buf = None;
+                resident.status_staging = None;
+                return Err(err);
+            }
+        };
+
+        let readback = SurfaceReadback {
+            key: resident.key,
+            generation: resident.generation,
+            bytes,
+            coverage,
+        };
+        resident.cached_readback = Some(readback.clone());
+        Ok(readback)
+    }
+}
