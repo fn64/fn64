@@ -239,6 +239,10 @@ impl Peripherals {
         self.retrace = Some(RetraceSchedule::new(interval));
     }
 
+    pub fn retrace_armed(&self) -> bool {
+        self.retrace.is_some()
+    }
+
     /// Advance the retrace ticker to `now`, if armed. Returns `None` if
     /// never armed (matching `Executor::advance_time`'s prior "no `if let
     /// Some(sched)`, nothing happens" behavior exactly), else the tick

@@ -1478,3 +1478,87 @@ fn a_crashed_executor_refuses_new_guest_threads() {
     );
     assert_eq!(exec.prepare_process_exit().threads, 1);
 }
+
+#[test]
+fn compare_match_instant_is_the_first_instant_that_latches_ip7() {
+    for (count, compare, odd_phase) in [
+        (0u32, 5u32, false),
+        (0, 5, true),
+        (0xFFFF_FFFE, 1, true),
+        (7, 7, false),
+    ] {
+        let setup = || {
+            let mut exec = Executor::new();
+            if odd_phase {
+                exec.advance_time(1);
+            }
+            exec.set_cp0_count(count);
+            exec.write_cp0_compare(compare);
+            if odd_phase {
+                exec.advance_time(2);
+            }
+            exec
+        };
+        let at = setup().cp0_compare_match_instant().get();
+        let mut before = setup();
+        before.advance_time(at - 1);
+        assert!(
+            !before.cp0_timer_pending(),
+            "count {count:#x} compare {compare:#x} odd {odd_phase}: latched before {at}"
+        );
+        let mut reached = setup();
+        reached.advance_time(at);
+        assert!(
+            reached.cp0_timer_pending(),
+            "count {count:#x} compare {compare:#x} odd {odd_phase}: not latched at {at}"
+        );
+    }
+}
+
+fn spinning_executor(priority: Priority) -> Executor {
+    let mut exec = Executor::new();
+    exec.set_cp0_count(0);
+    exec.write_cp0_compare(1_000);
+    exec.create_thread(1, priority, |_, _| {});
+    exec.start_thread(1);
+    exec
+}
+
+#[test]
+fn idle_spin_horizon_is_the_earliest_executor_event() {
+    let mut exec = spinning_executor(10);
+    assert_eq!(exec.idle_spin_horizon(1).map(crate::EmulatedInstant::get), Some(2_000));
+    exec.set_timer(700, 0, RdramAddr::from_offset(0x100), 1, 1);
+    assert_eq!(exec.idle_spin_horizon(1).map(crate::EmulatedInstant::get), Some(700));
+}
+
+#[test]
+fn idle_spin_horizon_refuses_when_the_next_checkpoint_could_switch_threads() {
+    let mut exec = spinning_executor(10);
+    exec.create_thread(2, 5, |_, _| {});
+    exec.start_thread(2);
+    assert!(
+        exec.idle_spin_horizon(1).is_some(),
+        "a lower-priority runnable never runs while the spinner is runnable"
+    );
+    exec.create_thread(3, 10, |_, _| {});
+    exec.start_thread(3);
+    assert_eq!(
+        exec.idle_spin_horizon(1),
+        None,
+        "an equal-priority runnable takes the next round-robin turn"
+    );
+}
+
+#[test]
+fn idle_spin_horizon_leaves_idle_drain_priorities_to_the_host_drain() {
+    let exec = spinning_executor(crate::thread::OS_PRIORITY_IDLE);
+    assert_eq!(exec.idle_spin_horizon(1), None);
+}
+
+#[test]
+fn idle_spin_horizon_refuses_under_the_compatibility_retrace_ticker() {
+    let mut exec = spinning_executor(10);
+    exec.arm_retrace(1_000);
+    assert_eq!(exec.idle_spin_horizon(1), None);
+}

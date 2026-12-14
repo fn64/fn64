@@ -132,6 +132,7 @@ const DYNAMIC_MAPPED_EXECUTION_LIBRARY_SOURCES_V1: &[(&str, &[u8])] = &[
         "src/generation/tests.rs",
         include_bytes!("generation/tests.rs"),
     ),
+    ("src/idle_spin.rs", include_bytes!("idle_spin.rs")),
     ("src/interp.rs", include_bytes!("interp.rs")),
     ("src/lib.rs", include_bytes!("lib.rs")),
     ("src/rom_image.rs", include_bytes!("rom_image.rs")),
@@ -337,6 +338,7 @@ pub mod fetch;
 pub mod fpu;
 pub mod generated_support;
 pub mod generation;
+pub mod idle_spin;
 #[cfg(feature = "dev-interpreter")]
 pub mod interp;
 #[cfg(all(not(feature = "dev-interpreter"), feature = "dynamic-mapped-runtime"))]

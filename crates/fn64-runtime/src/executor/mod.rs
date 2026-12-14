@@ -1839,9 +1839,7 @@ impl Executor {
         let increments = total_cycles / 2;
         self.cp0_count_phase = (total_cycles & 1) as u8;
         if increments != 0 {
-            let distance = u64::from(self.cp0_compare.wrapping_sub(self.cp0_count));
-            let increments_to_match = if distance == 0 { 1u64 << 32 } else { distance };
-            if increments >= increments_to_match {
+            if increments >= self.cp0_increments_to_compare_match() {
                 self.cp0_timer_pending = true;
             }
             self.cp0_count = self.cp0_count.wrapping_add(increments as u32);
@@ -1849,6 +1847,60 @@ impl Executor {
         self.peripherals
             .advance_transfer_paks_to(Cycles::new(now.get()));
         self.sim_time = now;
+    }
+
+    /// Count increments until Count equals Compare; a full wrap when they
+    /// are already equal, since the match is an edge.
+    fn cp0_increments_to_compare_match(&self) -> u64 {
+        match self.cp0_compare.wrapping_sub(self.cp0_count) {
+            0 => 1u64 << 32,
+            distance => u64::from(distance),
+        }
+    }
+
+    /// The earliest instant at which [`Self::advance_clock_to`] would latch
+    /// the Compare interrupt from the current Count state.
+    pub fn cp0_compare_match_instant(&self) -> crate::EmulatedInstant {
+        let cycles = 2 * self.cp0_increments_to_compare_match() - u64::from(self.cp0_count_phase);
+        self.sim_time
+            .checked_add(Cycles::new(cycles))
+            .expect("CP0 Compare match instant overflows virtual time")
+    }
+
+    /// The last instant up to which `thread`, spinning an idle loop that
+    /// touches no state, may be charged in one checkpoint and still be
+    /// indistinguishable from one checkpoint per iteration, as far as the
+    /// executor's own state goes: no OS timer, HostKernel completion, or
+    /// Compare match before it. The device fabric's deadlines are the ABI's
+    /// to add. `None` when the next checkpoint could hand the CPU to another
+    /// thread (an equal-priority rotation or a higher-priority runnable), when
+    /// the compatibility retrace ticker -- which has no deadline query -- is
+    /// armed, or when `thread` runs at an idle-drain priority: the host drain
+    /// already skips that spin straight to the next device event, and a
+    /// batch would end on an iteration boundary instead of on that event.
+    pub fn idle_spin_horizon(&self, thread: ThreadId) -> Option<crate::EmulatedInstant> {
+        if self.peripherals.retrace_armed() {
+            return None;
+        }
+        let priority = self.thread_pri(thread);
+        if crate::is_idle_drain_priority(priority, self.has_started_guest_thread()) {
+            return None;
+        }
+        if self
+            .run_queue
+            .iter()
+            .any(|other| *other != thread && self.threads[other].priority >= priority)
+        {
+            return None;
+        }
+        [
+            self.timers.next_deadline(),
+            self.host_kernel_work_deadline(),
+            Some(self.cp0_compare_match_instant()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Commit OS timers and compatibility-only executor retraces at the

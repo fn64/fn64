@@ -293,6 +293,7 @@ pub fn static_micro_op_executor_source_receipt_v3() -> StaticMicroOpExecutorSour
             include_bytes!("runtime/tests.rs"),
         ),
         (b"src/fpu.rs", include_bytes!("fpu.rs")),
+        (b"src/idle_spin.rs", include_bytes!("idle_spin.rs")),
         (
             b"src/static_micro_op.rs",
             include_bytes!("static_micro_op.rs"),

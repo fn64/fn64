@@ -54,6 +54,31 @@ pub struct VirtualTimeAdvance {
 /// OS-timer deadline in chronological order. Each boundary reaches a
 /// same-cycle fixpoint in the fixed device-before-timer order while guest
 /// coroutines remain suspended.
+/// The earliest pending event the central time commit walks: device fabric,
+/// HostKernel completion, or OS timer.
+fn next_central_deadline() -> Option<u64> {
+    let device = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
+    let (timer, host_kernel) = with_executor(|exec| {
+        (
+            exec.next_timer_deadline(),
+            exec.host_kernel_work_deadline()
+                .map(fn64_runtime::EmulatedInstant::get),
+        )
+    });
+    [device, host_kernel, timer].into_iter().flatten().min()
+}
+
+/// The last instant the running `thread` may spin an inert idle loop to in
+/// one checkpoint: the first central deadline or Compare match, or `None`
+/// when the next checkpoint could switch threads. See
+/// [`fn64_runtime::Executor::idle_spin_horizon`].
+#[cfg(feature = "recomp-rs")]
+pub(crate) fn idle_spin_horizon(thread: fn64_runtime::ThreadId) -> Option<u64> {
+    let executor = with_executor(|exec| exec.idle_spin_horizon(thread))?.get();
+    let device = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
+    Some(device.map_or(executor, |device| device.min(executor)))
+}
+
 fn commit_time_target(target: u64) -> u32 {
     commit_time_target_with_settle(target, settle_renderer_before_boundary)
 }
@@ -66,17 +91,8 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
     );
     let mut vi_retrace_ticks = 0u32;
     loop {
-        let device = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
-        let timer = with_executor(|exec| exec.next_timer_deadline());
-        let host_kernel = with_executor(|exec| {
-            exec.host_kernel_work_deadline()
-                .map(fn64_runtime::EmulatedInstant::get)
-        });
-        let boundary = [device, host_kernel, timer]
-            .into_iter()
-            .flatten()
+        let boundary = next_central_deadline()
             .filter(|deadline| *deadline <= target)
-            .min()
             .unwrap_or(target);
         assert!(
             boundary >= sim_time(),
@@ -121,18 +137,8 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             }
         }
         settle_renderer(boundary);
-        let refreshed_device =
-            with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
-        let refreshed_timer = with_executor(|exec| exec.next_timer_deadline());
-        let refreshed_host_kernel = with_executor(|exec| {
-            exec.host_kernel_work_deadline()
-                .map(fn64_runtime::EmulatedInstant::get)
-        });
-        let refreshed_boundary = [refreshed_device, refreshed_host_kernel, refreshed_timer]
-            .into_iter()
-            .flatten()
+        let refreshed_boundary = next_central_deadline()
             .filter(|deadline| *deadline <= target)
-            .min()
             .unwrap_or(target);
         // Exact interleaving: settlement may schedule a device deadline
         // earlier than the selected boundary (a test-injected or future
@@ -163,17 +169,7 @@ fn commit_time_target_with_settle(target: u64, mut settle_renderer: impl FnMut(u
             crate::si::release_reached_controller_time_target(target);
             return vi_retrace_ticks;
         }
-        let next_device = with_host(|host| host.device_fabric.next_deadline().map(|at| at.get()));
-        let next_timer = with_executor(|exec| exec.next_timer_deadline());
-        let next_host_kernel = with_executor(|exec| {
-            exec.host_kernel_work_deadline()
-                .map(fn64_runtime::EmulatedInstant::get)
-        });
-        let next = [next_device, next_host_kernel, next_timer]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(target);
+        let next = next_central_deadline().unwrap_or(target);
         assert!(
             next > boundary,
             "same-cycle event fixpoint retained deadline {next} at {boundary}"

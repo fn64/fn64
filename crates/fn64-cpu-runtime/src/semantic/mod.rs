@@ -1218,8 +1218,7 @@ impl Interp<'_> {
         // `j self` / `b self` is the cooperative idle boundary: run the delay
         // slot, then yield at this PC. Mirrors the AOT self-pause arm (which
         // yields rather than looping the host CPU).
-        let self_pause = target == Some(pc)
-            && (matches!(instr, J { .. }) || matches!(instr, Beq { rs: 0, rt: 0, .. }));
+        let self_pause = crate::idle_spin::is_self_pause(&instr, pc);
         if self_pause {
             run_delay(ctx, mem, port)?;
             return Ok(Step::Exit {

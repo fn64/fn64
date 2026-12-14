@@ -1123,6 +1123,17 @@ impl<'a> Rdram<'a> {
         self.load_w_slow(vaddr)
     }
 
+    /// The instruction word at a physical RDRAM address, read with no MMIO
+    /// hook and no trap; `None` when unaligned or outside backed RDRAM.
+    pub fn physical_rdram_word(&self, physical: u32) -> Option<u32> {
+        if physical & 3 != 0 || physical as usize >= RDRAM_LEN {
+            return None;
+        }
+        let p = physical as usize;
+        let bytes = self.mem.get(p..p + 4)?;
+        Some(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
     #[cold]
     #[inline(never)]
     fn load_h_slow(&self, vaddr: u64) -> i16 {

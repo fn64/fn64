@@ -86,12 +86,9 @@ pub(super) enum RunnersDispatchError {
     IndivisibleUnitExceedsBudget(String),
 }
 
-fn sample_authorized_pending_interrupt(ctx: &mut RsContext, resume_pc: GuestPc) -> Option<GuestPc> {
-    // Exact interleaving: checkpoint suspension -> executor advances Count
-    // and latches Compare/IP7 plus due RCP events -> coroutine resume -> this
-    // sample -> exception entry before the resumed guest block. HostKernel
-    // owns RCP-to-message delivery, so only GuestKernel may expose MI/IP2 to
-    // guest exception code. Timer/IP7 remains architectural CPU state.
+/// Bring the context's COP0 timing and interrupt lines up to the executor's
+/// state; returns whether GuestKernel owns RCP delivery.
+fn latch_authorized_interrupt_lines(ctx: &mut RsContext) -> bool {
     let (count, count_phase, compare, timer_pending, kernel_authority) =
         with_executor(|executor| {
             (
@@ -109,21 +106,46 @@ fn sample_authorized_pending_interrupt(ctx: &mut RsContext, resume_pc: GuestPc) 
         fn64_runtime::KernelAuthorityEvidenceSnapshot::GuestKernel
     );
     CpuInterruptLine::RCP.set_level(ctx, guest_owns_rcp && crate::pi::cpu_interrupt_pending());
+    guest_owns_rcp
+}
+
+/// The HostKernel occurrence the next sample would accept, if any.
+fn host_interrupt_acceptable(ctx: &RsContext) -> Option<fn64_runtime::InterruptOccurrence> {
+    CpuInterruptLine::RCP
+        .enabled_by_status(ctx)
+        .then(crate::pi::host_interrupt_occurrence_ready)
+        .flatten()
+}
+
+fn sample_authorized_pending_interrupt(ctx: &mut RsContext, resume_pc: GuestPc) -> Option<GuestPc> {
+    // Exact interleaving: checkpoint suspension -> executor advances Count
+    // and latches Compare/IP7 plus due RCP events -> coroutine resume -> this
+    // sample -> exception entry before the resumed guest block. HostKernel
+    // owns RCP-to-message delivery, so only GuestKernel may expose MI/IP2 to
+    // guest exception code. Timer/IP7 remains architectural CPU state.
+    let guest_owns_rcp = latch_authorized_interrupt_lines(ctx);
     let guest_vector = enter_pending_interrupt(ctx, resume_pc);
     if guest_vector.is_some() || guest_owns_rcp {
         return guest_vector;
     }
-
-    if CpuInterruptLine::RCP.enabled_by_status(ctx) {
-        if let Some(occurrence) = crate::pi::host_interrupt_occurrence_ready() {
-            crate::suspend_active_coroutine(fn64_runtime::Yield::HostInterruptAccepted {
-                occurrence,
-                profile: fn64_runtime::HostKernelAdapterProfile::N64RecompLibultraV1,
-                service_class: fn64_runtime::HostKernelServiceClass::DirectPifSi,
-            });
-        }
+    if let Some(occurrence) = host_interrupt_acceptable(ctx) {
+        crate::suspend_active_coroutine(fn64_runtime::Yield::HostInterruptAccepted {
+            occurrence,
+            profile: fn64_runtime::HostKernelAdapterProfile::N64RecompLibultraV1,
+            service_class: fn64_runtime::HostKernelServiceClass::DirectPifSi,
+        });
     }
     None
+}
+
+/// Whether [`sample_authorized_pending_interrupt`] would act at the next loop
+/// turn with no further time passing. Probed on a copy, so the context the
+/// checkpoint publishes is exactly the one a per-iteration run publishes.
+fn authorized_interrupt_pending(ctx: &RsContext, resume_pc: GuestPc) -> bool {
+    let mut probe = ctx.clone();
+    let guest_owns_rcp = latch_authorized_interrupt_lines(&mut probe);
+    enter_pending_interrupt(&mut probe, resume_pc).is_some()
+        || (!guest_owns_rcp && host_interrupt_acceptable(&probe).is_some())
 }
 
 pub(super) fn run_block_program(
@@ -141,7 +163,7 @@ pub(super) fn run_block_program(
             });
         }
         let mut resolver = LiveTransferResolver { live: live.clone() };
-        let dispatched = {
+        let mut dispatched = {
             let program = live.program.borrow();
             program
                 .dispatch_exposing_exceptions(entry, live.budget, ctx, mem, &mut resolver)
@@ -232,6 +254,7 @@ pub(super) fn run_block_program(
                 }
             });
         }
+        retire_inert_idle_spin(&mut dispatched, live.budget, ctx, mem);
         if dispatched.instructions > 0 {
             crate::suspend_active_coroutine(fn64_runtime::Yield::InstructionCheckpoint {
                 instructions: dispatched.instructions,
@@ -929,6 +952,63 @@ pub(super) fn dispatch_unified_catalog_slice(
     }
 }
 
+/// Retire further iterations of an inert idle spin in the checkpoint that
+/// just exited it.
+///
+/// Exact interleaving preserved: run one checkpoint per iteration and every
+/// checkpoint commits time, finds nothing due, and resumes this same thread
+/// (no rival is runnable at its priority or above, and it is not an
+/// idle-drain priority the host skips itself) until the first checkpoint
+/// whose end reaches the horizon -- the earliest device, OS-timer, HostKernel
+/// or Compare event. Nothing the thread can observe changes before then.
+/// Ending this one checkpoint at that same first crossing, or earlier at the
+/// slice budget, commits the identical event sequence at identical instants.
+/// The batch must be decided after this slice's COP0 Count/Compare writes
+/// reach the executor, or the Compare match it stops at is stale.
+fn retire_inert_idle_spin(
+    dispatched: &mut fn64_cpu_runtime::DispatchRun,
+    budget: InstructionBudget,
+    ctx: &mut RsContext,
+    mem: &Rdram<'_>,
+) {
+    use fn64_cpu_runtime::idle_spin::{InertIdleSpin, IDLE_SPIN_ITERATION_INSTRUCTIONS};
+    let Some(spin) = InertIdleSpin::classify(dispatched.exit, ctx, mem) else {
+        return;
+    };
+    // Exact interleaving closed here: the slice that entered the spin also
+    // unmasked an interrupt that is already latched (an MTC0 Status, an ERET,
+    // a software Cause bit, a Compare already passed). One iteration later the
+    // per-iteration run takes it at the top of the next turn; a batch would
+    // take it a whole horizon late.
+    if authorized_interrupt_pending(ctx, spin.at().pc) {
+        dispatch_census::record_idle_spin(dispatch_census::IdleSpin::InterruptPending);
+        return;
+    }
+    let thread = crate::current_thread_id("inert idle spin");
+    let Some(horizon) = crate::host::idle_spin_horizon(thread) else {
+        dispatch_census::record_idle_spin(dispatch_census::IdleSpin::Declined);
+        return;
+    };
+    let reached = crate::host::sim_time() + u64::from(dispatched.instructions);
+    let wanted = horizon
+        .saturating_sub(reached)
+        .div_ceil(u64::from(IDLE_SPIN_ITERATION_INSTRUCTIONS));
+    let room = budget
+        .get()
+        .checked_sub(dispatched.instructions)
+        .expect("a dispatch slice never retires more than its budget")
+        / IDLE_SPIN_ITERATION_INSTRUCTIONS;
+    let iterations = u32::try_from(wanted).map_or(room, |wanted| wanted.min(room));
+    if iterations == 0 {
+        dispatch_census::record_idle_spin(dispatch_census::IdleSpin::AtHorizon);
+        return;
+    }
+    let extra = iterations * IDLE_SPIN_ITERATION_INSTRUCTIONS;
+    dispatched.instructions += extra;
+    ctx.advance_cop0_random(extra);
+    dispatch_census::record_idle_spin(dispatch_census::IdleSpin::Batched { iterations });
+}
+
 /// Diagnostic-only census of catalog dispatch granularity. Gated on
 /// `FN64_DISPATCH_CENSUS`; it observes nothing the runtime consumes and takes
 /// no part in any certified evidence value.
@@ -949,6 +1029,39 @@ pub(super) mod dispatch_census {
         pub slices: u64,
         pub total_instructions: u64,
         pub total_blocks: u64,
+        /// Inert idle-spin exits by outcome, and iterations batched.
+        pub idle_spin: BTreeMap<&'static str, u64>,
+        pub idle_spin_batched_iterations: u64,
+    }
+
+    pub(super) enum IdleSpin {
+        /// Another thread could be scheduled at the next checkpoint, or the
+        /// host's idle drain owns this priority.
+        Declined,
+        /// The next turn takes an interrupt that is already latched.
+        InterruptPending,
+        /// The exit already reached the next event or the slice budget.
+        AtHorizon,
+        Batched { iterations: u32 },
+    }
+
+    pub(super) fn record_idle_spin(outcome: IdleSpin) {
+        if !enabled() {
+            return;
+        }
+        CENSUS.with(|census| {
+            let mut census = census.borrow_mut();
+            let name = match outcome {
+                IdleSpin::Declined => "declined",
+                IdleSpin::InterruptPending => "interrupt_pending",
+                IdleSpin::AtHorizon => "at_horizon",
+                IdleSpin::Batched { iterations } => {
+                    census.idle_spin_batched_iterations += u64::from(iterations);
+                    "batched"
+                }
+            };
+            *census.idle_spin.entry(name).or_default() += 1;
+        });
     }
 
     thread_local! {
@@ -1049,6 +1162,10 @@ pub(super) mod dispatch_census {
             );
             eprintln!("[dispatch-census] slice_exit={:?}", census.exits);
             eprintln!(
+                "[dispatch-census] inert_idle_spin={:?} batched_iterations={}",
+                census.idle_spin, census.idle_spin_batched_iterations
+            );
+            eprintln!(
                 "[dispatch-census] slice_instruction_histogram {}",
                 head(&census.slice_instructions, 24)
             );
@@ -1105,17 +1222,14 @@ fn run_catalog_block_program_dynamic(
         phase.lap(&crate::task_dispatch::RESUME_COP0_NS, None);
 
         clean_handoff::clear_proven_clean_for_next_reconcile();
-        let dispatched =
-            dispatch_unified_catalog_slice(live, target, live.next_dispatch_budget(), ctx, mem)
+        let budget = live.next_dispatch_budget();
+        let mut dispatched = dispatch_unified_catalog_slice(live, target, budget, ctx, mem)
                 .unwrap_or_else(|error| recompiled_gap_panic(error.to_string()));
+        // `dispatch_unified_catalog_slice` records its own census slice.
         phase.lap(
             &crate::task_dispatch::RESUME_DISPATCH_NS,
             Some(&crate::task_dispatch::RESUME_DISPATCH_CALLS),
         );
-        if dispatch_census::enabled() {
-            dispatch_census::record_slice(&dispatched);
-            phase = crate::task_dispatch::ResumePhaseClock::start();
-        }
         live.invalidate_pending_physical_writes(mem);
         phase.lap(&crate::task_dispatch::RESUME_INVALIDATE_NS, None);
 
@@ -1130,6 +1244,7 @@ fn run_catalog_block_program_dynamic(
                 }
             });
         }
+        retire_inert_idle_spin(&mut dispatched, budget, ctx, mem);
         if dispatched.instructions > 0 {
             live.charge_canonical_instructions(dispatched.instructions);
             live.publish_checkpoint(dispatched.instructions, dispatched.exit, None, ctx);
@@ -1324,8 +1439,9 @@ pub(super) fn run_catalog_block_program(
         phase.lap(&crate::task_dispatch::RESUME_COP0_NS, None);
 
         clean_handoff::clear_proven_clean_for_next_reconcile();
-        let dispatched = live
-            .dispatch_exposing_exceptions_at_budget(entry, live.next_dispatch_budget(), ctx, mem)
+        let budget = live.next_dispatch_budget();
+        let mut dispatched = live
+            .dispatch_exposing_exceptions_at_budget(entry, budget, ctx, mem)
             .unwrap_or_else(|error| {
                 recompiled_gap_panic(format!(
                     "canonical catalog dispatch failed at {entry}: {error}"
@@ -1395,6 +1511,7 @@ pub(super) fn run_catalog_block_program(
                 }
             });
         }
+        retire_inert_idle_spin(&mut dispatched, budget, ctx, mem);
         if dispatched.instructions > 0 {
             live.charge_canonical_instructions(dispatched.instructions);
             live.publish_checkpoint(

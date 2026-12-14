@@ -2898,6 +2898,24 @@ publication and all RDRAM, audio-production, queue, timer, and scheduler
 authority remain on the emulation thread. This preserves hardware ordering
 without making a renderer or audio callback another source of emulated time.
 
+An inert idle spin -- `j self` or `b self` with a `nop` delay slot -- leaves
+every lane with `BlockExit::Yield` after one iteration. The runner charges
+further iterations to that same checkpoint when the next checkpoint could not
+change threads: nothing at the spinner's priority or above is runnable, the
+spinner is not at an idle-drain priority, and the compatibility retrace ticker
+is off, and no unmasked interrupt is already latched. Both spin words are
+re-read through the current TLB with the side-effect-free diagnostic lookup and
+must land in backed RDRAM, so a TLB-mapped spin batches and an unmapped or MMIO
+one never does. The batch stops at the slice budget or at the first iteration that
+reaches the earliest device, OS-timer, HostKernel or Compare-match deadline.
+That is where a run of one checkpoint per iteration would first see the event,
+so event times, Count and Random do not move; only the coroutine round trips
+go away. Idle-drain priorities stay with the host drain, which advances to the
+exact event instead (`Executor::idle_spin_horizon`,
+`fn64_cpu_runtime::idle_spin`). Provenance: N64Recomp MIT
+`recompilation.cpp:489-496` for the idle boundary; the stopping rule is this
+scheduler's own contract.
+
 - **`pause_self` / yield sites.** Each libultra call that can block or
   voluntarily yield (`pause_self` itself — 3 call sites in NWXE, 2 in NW4E
   per `ABI-SURFACE.md`'s dispatch-helper table; `osRecvMesg_recomp` when the
