@@ -77,9 +77,15 @@ clock (non-Unix) the cap falls back to wall time and the driver uses `--fixed-pa
 re-runs just those ROMs on the current checkout. The bin is built into its own
 target dir, so a driver that is still running keeps its binary. Signatures keep
 their issue numbers (nothing is refiled). An issue is closed, with a comment
-naming the checkout sha, only when every ROM that hit it was re-run and none
-reproduces it; a ROM that now crashes elsewhere is deduplicated or filed under
-its new signature. That is "no longer reproduces at that sha", not a bisect.
+naming the checkout sha, only when every ROM that hit it was re-run, none
+reproduces it, and each ran past the field where it used to fail; the close is
+read back from GitHub and reported (`closed.json`, and a `[close] FAILED` line)
+if it did not take. A ROM that now fails elsewhere is deduplicated or filed under
+its own reason. That is "no longer reproduces at that sha", not a bisect.
+Signatures are the panic file plus the normalized message, with no line number,
+and each has a stable `R-xxxxxxxx` reason ID. Public issue text is built from an
+allowlist (`PUBLIC_FIELDS` in `full.py`): sha prefix, reason ID, signature, site,
+field, frame count, stage. Cart IDs, paths and raw messages never go in.
 `--only-results timed_out --min-frames 1400 --cap-secs 180` re-runs the near-finishers
 with a longer CPU cap. Without `--close-fixed` the closing step is a dry run
 (`closed.json` lists what would close).

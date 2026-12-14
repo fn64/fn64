@@ -14,6 +14,7 @@ issues (de-duplicated by panic site and normalized message).
 import argparse
 import collections
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -81,10 +82,12 @@ def all_roms(sweep_rows: list[dict], index_entries: list[dict]) -> list[dict]:
 # --- crash signatures -------------------------------------------------------
 
 def crash_signature(capture: dict) -> str | None:
+    """Dedupe key: panic file plus normalized message. No line number, so a
+    refactor that shifts lines does not refile the same bug."""
     crash = capture.get("crash")
     if not crash:
         return None
-    where = re.sub(r"(:\d+):\d+$", r"\1", reel.normalize_location(crash.get("location") or ""))
+    where = re.sub(r":\d+(:\d+)?$", "", reel.normalize_location(crash.get("location") or ""))
     message = (crash.get("message") or "").splitlines()[0] if crash.get("message") else ""
     message = re.sub(r"\b[0-9a-f]{32,}\b", "H", message)
     message = re.sub(r"0x[0-9a-fA-F]+", "0xN", message)
@@ -92,14 +95,35 @@ def crash_signature(capture: dict) -> str | None:
     return f"{where} | {message[:160]}"
 
 
-def selected_rerun(prev_dir: Path, results: set[str], min_frames: int, roms_by_id: dict[str, dict]) -> list[dict]:
-    """ROMs from an earlier run whose play result is in `results` (timeouts must have reached `min_frames`)."""
+def legacy_to_signature(key: str) -> str:
+    """Converts a `file:line | message` key from an earlier run to the line-free form."""
+    return re.sub(r"^(.*?):\d+ \| ", r"\1 | ", key)
+
+
+def reason_id(signature: str) -> str:
+    return "R-" + hashlib.sha256(signature.encode("utf-8")).hexdigest()[:8]
+
+
+def crash_site(capture: dict) -> str:
+    return reel.normalize_location((capture.get("crash") or {}).get("location") or "unknown")
+
+
+def crash_progress(record: dict) -> int:
+    """Field reached by a capture: the crash field if it crashed, else the fields run."""
+    crash = record["capture"].get("crash")
+    if crash and crash.get("field") is not None:
+        return int(crash["field"])
+    return int(record.get("vi_fields") or 0)
+
+
+def selected_rerun(prev_dir: Path, results: set[str], min_frames: int, roms_by_id: dict[str, dict], max_frames: int | None = None) -> list[dict]:
+    """ROMs from an earlier run whose play result is in `results`; timeouts must have reached `min_frames` and (if given) fewer than `max_frames`."""
     picked = []
     for rec_path in sorted((prev_dir / "roms").glob("*/play/record.json")):
         rec = json.loads(rec_path.read_text(encoding="utf-8"))
         if result_class(rec) not in results:
             continue
-        if result_class(rec) == "timed_out" and rec["frames_captured"] < min_frames:
+        if result_class(rec) == "timed_out" and not (min_frames <= rec["frames_captured"] and (max_frames is None or rec["frames_captured"] < max_frames)):
             continue
         rom = roms_by_id.get(rec["rom_id"])
         if rom is not None:
@@ -107,26 +131,57 @@ def selected_rerun(prev_dir: Path, results: set[str], min_frames: int, roms_by_i
     return picked
 
 
-def close_fixed(sigs: "Signatures", out: Path, commit: str, prev_commit: str, rerun_ids: set[str], records: dict[str, dict], dry_run: bool) -> list[dict]:
-    """Closes (with a comment naming the verifying main sha) every inherited signature
-    whose ROMs were all re-run and none reproduce it."""
-    closed = []
+def gh_close_issue(issue: int, body: str) -> tuple[bool, str]:
+    """Comments, closes, then reads the state back; True only if GitHub reports CLOSED."""
+    base = ["gh", "issue"]
+    for step in (["comment", str(issue), "-R", REPO_SLUG, "--body", body], ["close", str(issue), "-R", REPO_SLUG]):
+        res = subprocess.run(base + step, capture_output=True, text=True)
+        if res.returncode != 0:
+            return False, f"gh issue {step[0]} failed: {res.stderr.strip()[:200]}"
+    view = subprocess.run(base + ["view", str(issue), "-R", REPO_SLUG, "--json", "state", "-q", ".state"], capture_output=True, text=True)
+    state = view.stdout.strip()
+    return state == "CLOSED", f"state after close: {state or view.stderr.strip()[:200]}"
+
+
+def close_fixed(sigs: "Signatures", commit: str, prev_commit: str, rerun_ids: set[str], records: dict[str, dict], dry_run: bool) -> list[dict]:
+    """Closes an issue only when every ROM that hit its signature was re-run and got past
+    the field where it used to fail, without reproducing the signature, and GitHub
+    confirms the close. Everything else is reported with the reason it stayed open."""
+    report = []
     for sig, entry in sigs.data.items():
         prev_roms = entry.get("prev_roms") or []
-        if not entry.get("issue") or not prev_roms or entry["roms"] or not set(prev_roms) <= rerun_ids:
+        if not entry.get("issue") or not prev_roms:
             continue
-        now = collections.Counter(result_class(records[i]) for i in prev_roms if i in records)
+        item = {"issue": entry["issue"], "reason_id": reason_id(sig), "closed": False}
+        fail_at = entry.get("fail_fields") or {}
+        if entry["roms"]:
+            item["kept_open"] = f"{len(entry['roms'])} ROM(s) still reproduce it"
+        elif not set(prev_roms) <= rerun_ids:
+            item["kept_open"] = "not every ROM that hit it was re-run"
+        else:
+            stuck = [r for r in prev_roms if r not in records or fail_at.get(r) is None or crash_progress(records[r]) <= fail_at[r]]
+            if stuck:
+                item["kept_open"] = f"{len(stuck)} ROM(s) did not get past the old failure field"
+        if "kept_open" in item:
+            report.append(item)
+            continue
+        now = collections.Counter(result_class(records[i]) for i in prev_roms)
         body = (
-            f"No ROM that hit this signature reproduces it on main `{commit[:10]}` (first seen on `{prev_commit[:10]}`). "
-            f"Re-ran all {len(prev_roms)} ROM(s) that hit it: {dict(now)}. A ROM that crashes elsewhere is tracked under its new signature. "
+            f"No ROM that hit this reason (`{reason_id(sig)}`) reproduces it on main `{commit[:10]}` (first seen on `{prev_commit[:10]}`). "
+            f"Re-ran all {len(prev_roms)} ROM(s) that hit it; each ran past its old failure field: {dict(now)}. A ROM that fails elsewhere is tracked under its own reason. "
             f"This is verified at that sha, not bisected to a single fixing commit; `git log {prev_commit[:10]}..{commit[:10]} -- crates` lists the candidates. "
-            "Closing; the corpus reel will reopen or refile if it returns."
+            "Closing; the corpus reel will refile if it returns."
         )
-        if not dry_run:
-            subprocess.run(["gh", "issue", "comment", str(entry["issue"]), "-R", REPO_SLUG, "--body", body], capture_output=True, text=True)
-            subprocess.run(["gh", "issue", "close", str(entry["issue"]), "-R", REPO_SLUG], capture_output=True, text=True)
-        closed.append({"issue": entry["issue"], "signature": sig, "rerun": dict(now)})
-    return closed
+        item["rerun"] = dict(now)
+        if dry_run:
+            item["kept_open"] = "dry run"
+        else:
+            ok, detail = gh_close_issue(entry["issue"], body)
+            item["closed"], item["detail"] = ok, detail
+            if not ok:
+                print(f"[close] FAILED to close #{entry['issue']}: {detail}", file=sys.stderr, flush=True)
+        report.append(item)
+    return report
 
 
 def result_class(record: dict) -> str:
@@ -138,30 +193,41 @@ def result_class(record: dict) -> str:
     return "survived" if record["frames_captured"] >= FIELDS else "short"
 
 
+PUBLIC_FIELDS = ("rom", "reason_id", "signature", "site", "field", "frames_written", "stage")
+
+
+def public_fields(record: dict, signature: str) -> dict:
+    """The only values that may reach public GitHub text. Cart IDs, paths, titles and
+    raw panic messages are not on this list; add a field here deliberately or not at all."""
+    crash = record["capture"].get("crash") or {}
+    return {
+        "rom": record["rom_id"],
+        "reason_id": reason_id(signature),
+        "signature": signature,
+        "site": crash_site(record["capture"]),
+        "field": crash.get("field"),
+        "frames_written": record["frames_captured"],
+        "stage": record["stage_label"],
+    }
+
+
 def issue_body(record: dict, signature: str) -> str:
-    cap = record["capture"]
-    crash = cap.get("crash") or {}
-    where = reel.normalize_location(crash.get("location") or "unknown")
-    return f"""Found by the corpus reel full run (PR #269). New crash signature, first seen on this ROM; later ROMs with the same signature are only listed in the run's `signatures.json`.
+    p = public_fields(record, signature)
+    return f"""Found by the corpus reel full run. New reason, first seen on this ROM; later ROMs with the same reason are only listed in the run's `signatures.json`.
 
 | | |
 |---|---|
-| ROM | `{record['cart_id']}` `{record['rom_id']}` (USA) |
-| Field | {crash.get('field')} ({record['frames_captured']} frames written) |
-| Panic site | `{where}` |
-| Stage reached | {record['stage_label']} |
+| ROM | `{p['rom']}` (short sha256, USA) |
+| Reason ID | `{p['reason_id']}` |
+| Field | {p['field']} ({p['frames_written']} frames written) |
+| Panic site | `{p['site']}` |
+| Stage reached | {p['stage']} |
 
-Message:
-
-```
-{(crash.get('message') or '')[:1500]}
-```
-
-Signature (normalized): `{signature}`
+Signature (normalized, no line number): `{p['signature']}`
 
 ## Reproduce
 
-Needs the ROM locally (none is checked in). The tool is `tools/corpus-reel/` from PR #269.
+Needs the ROM locally (none is checked in). The tool is `tools/corpus-reel/` on main.
 
 ```sh
 python3 tools/corpus-reel/reel.py build
@@ -176,11 +242,7 @@ The capture writes `capture.json` (crash block with location, message and field)
 
 
 def file_issue(record: dict, signature: str) -> int | None:
-    cap = record["capture"]
-    crash = cap.get("crash") or {}
-    where = re.sub(r":\d+(:\d+)?$", "", reel.normalize_location(crash.get("location") or "unknown"))
-    title = f"{where}: {(crash.get('message') or 'capture process died')[:90]}"
-    title = " ".join(title.split())
+    title = " ".join(f"{signature.replace(' | ', ': ')}"[:110].split())
     try:
         out = subprocess.run(
             ["gh", "issue", "create", "-R", REPO_SLUG, "--title", title, "--body", issue_body(record, signature),
@@ -199,17 +261,32 @@ class Signatures:
         self.file_issues = file_issues
         self.data: dict[str, dict] = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
-    def inherit(self, prev_path: Path) -> None:
-        """Keep issue numbers from an earlier run; its ROM lists move to prev_roms."""
+    def inherit(self, prev_path: Path, prev_records: dict[str, dict] | None = None) -> None:
+        """Keeps issue numbers from an earlier run (re-keyed without line numbers; keys that
+        collapse together share the lowest issue). Its ROM lists move to prev_roms and the
+        field each ROM failed at is carried so a later close can check it was passed."""
         prev = json.loads(prev_path.read_text(encoding="utf-8"))
-        for sig, entry in prev.items():
+        for old_key, entry in prev.items():
             if entry.get("issue") in TOOLING_ISSUES:
                 continue
-            roms = entry.get("roms") or []
-            self.data[sig] = {
-                "issue": entry["issue"], "first_rom": entry.get("first_rom"), "count": 0, "roms": [],
-                "prev_roms": sorted(set(roms) | set(entry.get("prev_roms", []))),
-            }
+            sig = legacy_to_signature(old_key)
+            roms = sorted(set(entry.get("roms") or []) | set(entry.get("prev_roms", [])))
+            fails = dict(entry.get("fail_fields") or {})
+            for rom in roms:
+                rec = (prev_records or {}).get(rom)
+                if fails.get(rom) is None and rec and (rec["capture"].get("crash") or {}).get("field") is not None:
+                    fails[rom] = rec["capture"]["crash"]["field"]
+            cur = self.data.get(sig)
+            if cur is None:
+                self.data[sig] = {"issue": entry["issue"], "first_rom": entry.get("first_rom"), "count": 0, "roms": [], "prev_roms": roms, "fail_fields": fails}
+                continue
+            cur["prev_roms"] = sorted(set(cur["prev_roms"]) | set(roms))
+            cur["fail_fields"].update({k: v for k, v in fails.items() if k not in cur["fail_fields"]})
+            if entry.get("issue") and (cur["issue"] is None or entry["issue"] < cur["issue"]):
+                cur.setdefault("also_issues", []).append(cur["issue"])
+                cur["issue"] = entry["issue"]
+            elif entry.get("issue") != cur["issue"]:
+                cur.setdefault("also_issues", []).append(entry.get("issue"))
         self.save()
 
     def seed_from_poc(self, poc_root: Path) -> None:
@@ -234,6 +311,8 @@ class Signatures:
         if record["rom_id"] not in entry["roms"]:
             entry["roms"].append(record["rom_id"])
             entry["count"] = len(entry["roms"])
+        entry["reason_id"] = reason_id(sig)
+        entry.setdefault("fail_fields", {})[record["rom_id"]] = (record["capture"].get("crash") or {}).get("field")
         self.save()
 
     def retry_unfiled(self, records: dict[str, dict]) -> None:
@@ -424,6 +503,7 @@ def main() -> None:
     ap.add_argument("--only-from", help="re-run only ROMs selected from an earlier full-<commit> directory (see --only-results)")
     ap.add_argument("--only-results", default="crashed", help="comma list of crashed,timed_out,survived,short")
     ap.add_argument("--min-frames", type=int, default=0, help="with timed_out: only ROMs that reached this many fields before")
+    ap.add_argument("--max-frames", type=int, default=None, help="with timed_out: only ROMs that reached fewer than this many fields before")
     ap.add_argument("--inherit-signatures", help="signatures.json of the earlier run; keeps issue numbers so nothing is refiled")
     ap.add_argument("--close-fixed", action="store_true", help="after a re-run, close issues whose signature no longer reproduces")
     ap.add_argument("--tag", default="", help="suffix for the output directory (e.g. rerun-180)")
@@ -443,7 +523,7 @@ def main() -> None:
     if args.only_from:
         prev_dir = Path(args.only_from)
         prev_commit = json.loads(next((prev_dir / "roms").glob("*/play/record.json")).read_text(encoding="utf-8"))["fn64_commit"]
-        roms = selected_rerun(prev_dir, set(args.only_results.split(",")), args.min_frames, {r["rom_id"]: r for r in roms})
+        roms = selected_rerun(prev_dir, set(args.only_results.split(",")), args.min_frames, {r["rom_id"]: r for r in roms}, args.max_frames)
         kept = {r["sha256"] for r in roms}
         deferred = []
     if args.bin_target_dir:
@@ -466,7 +546,7 @@ def main() -> None:
     tput = Throughput(out / "parallelism.jsonl")
     sigs = Signatures(out / "signatures.json", not args.no_issues)
     if args.inherit_signatures:
-        sigs.inherit(Path(args.inherit_signatures))
+        sigs.inherit(Path(args.inherit_signatures), load_play_records(Path(args.only_from)) if args.only_from else None)
     else:
         sigs.seed_from_poc(Path(args.poc_dir))
 
@@ -474,11 +554,11 @@ def main() -> None:
         run_batch([(r, "play") for r in roms], out, args, git, total, "rerun", sigs, tput)
         records = load_play_records(out)
         sigs.retry_unfiled(records)
-        closed = close_fixed(sigs, out, git["commit"], prev_commit, {r["rom_id"] for r in roms}, records, not args.close_fixed)
+        closed = close_fixed(sigs, git["commit"], prev_commit, {r["rom_id"] for r in roms}, records, not args.close_fixed)
         reel.write_private(out / "closed.json", json.dumps(closed, indent=2))
         progress = refresh_views(out, total, "done", sigs, tput)
         reel.write_private(out / "done.json", json.dumps(progress, indent=2))
-        print(f"[done] rerun {json.dumps(progress['results'])}; closed {[c['issue'] for c in closed]}", flush=True)
+        print(f"[done] rerun {json.dumps(progress['results'])}; closed {[c['issue'] for c in closed if c['closed']]}; kept open {[(c['issue'], c['kept_open']) for c in closed if not c['closed']]}", flush=True)
         return
 
     c_roms = [r for r in roms if r["selected_as"] == "C"]

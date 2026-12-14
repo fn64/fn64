@@ -12,11 +12,12 @@ class SignatureTests(unittest.TestCase):
         a = full.crash_signature(cap("/Users/a/wt/crates/x/y.rs:10:5", "bad pixel (159, 121) at 0x1c9940"))
         b = full.crash_signature(cap("/other/crates/x/y.rs:10:9", "bad pixel (7, 8) at 0xff"))
         self.assertEqual(a, b)
-        self.assertTrue(a.startswith("crates/x/y.rs:10 | "))
+        self.assertTrue(a.startswith("crates/x/y.rs | "))
 
     def test_different_site_or_message_is_distinct(self):
         base = full.crash_signature(cap("crates/x/y.rs:10:5", "boom"))
-        self.assertNotEqual(base, full.crash_signature(cap("crates/x/y.rs:11:5", "boom")))
+        self.assertEqual(base, full.crash_signature(cap("crates/x/y.rs:99:5", "boom")))
+        self.assertNotEqual(base, full.crash_signature(cap("crates/z/y.rs:10:5", "boom")))
         self.assertNotEqual(base, full.crash_signature(cap("crates/x/y.rs:10:5", "other")))
         self.assertIsNone(full.crash_signature({}))
 
@@ -108,18 +109,98 @@ class RerunTests(unittest.TestCase):
         self.assertEqual(pick({"crashed"}, 0), ["crash1"])
         self.assertEqual(pick({"timed_out"}, 1400), ["slow1"])
         self.assertEqual(pick({"timed_out"}, 0), ["slow1", "slow2"])
+        below = sorted(r["rom_id"] for r in full.selected_rerun(self.root, {"timed_out"}, 0, self.by_id, 1400))
+        self.assertEqual(below, ["slow2"])
 
-    def test_close_fixed_requires_all_roms_rerun_and_clean(self):
+    def make_sigs(self):
         sigs = full.Signatures(self.root / "sigs.json", False)
         sigs.data = {
-            "fixed": {"issue": 11, "first_rom": "a", "count": 0, "roms": [], "prev_roms": ["a", "b"]},
-            "still": {"issue": 12, "first_rom": "c", "count": 1, "roms": ["c"], "prev_roms": ["c"]},
-            "partial": {"issue": 13, "first_rom": "d", "count": 0, "roms": [], "prev_roms": ["d", "never"]},
-            "unfiled": {"issue": None, "first_rom": "e", "count": 0, "roms": [], "prev_roms": ["e"]},
+            "fixed": {"issue": 11, "roms": [], "prev_roms": ["a", "b"], "fail_fields": {"a": 100, "b": 50}},
+            "still": {"issue": 12, "roms": ["c"], "prev_roms": ["c"], "fail_fields": {"c": 5}},
+            "partial": {"issue": 13, "roms": [], "prev_roms": ["d", "never"], "fail_fields": {"d": 5, "never": 5}},
+            "stuck": {"issue": 14, "roms": [], "prev_roms": ["e"], "fail_fields": {"e": 900}},
+            "unfiled": {"issue": None, "roms": [], "prev_roms": ["f"], "fail_fields": {"f": 5}},
         }
-        records = {i: {"frames_captured": full.FIELDS, "capture": {}} for i in "abcde"}
-        closed = full.close_fixed(sigs, self.root, "b" * 40, "a" * 40, set("abcde"), records, True)
-        self.assertEqual([c["issue"] for c in closed], [11])
+        return sigs
+
+    def records(self):
+        ok = {"frames_captured": full.FIELDS, "vi_fields": full.FIELDS, "capture": {}}
+        return {"a": ok, "b": ok, "c": ok, "d": ok, "f": ok, "e": {"frames_captured": 800, "vi_fields": 800, "capture": {"timed_out": True}}}
+
+    def test_close_fixed_requires_all_roms_rerun_past_failure_field(self):
+        calls = []
+        orig = full.gh_close_issue
+        full.gh_close_issue = lambda issue, body: (calls.append(issue) or True, "CLOSED")
+        try:
+            report = full.close_fixed(self.make_sigs(), "b" * 40, "a" * 40, set("abcdef"), self.records(), False)
+        finally:
+            full.gh_close_issue = orig
+        self.assertEqual(calls, [11])
+        by = {r["issue"]: r for r in report}
+        self.assertTrue(by[11]["closed"])
+        self.assertIn("still reproduce", by[12]["kept_open"])
+        self.assertIn("not every ROM", by[13]["kept_open"])
+        self.assertIn("past the old failure field", by[14]["kept_open"])
+        self.assertNotIn(None, by)
+
+    def test_dry_run_closes_nothing_and_unverified_close_is_reported(self):
+        orig = full.gh_close_issue
+        full.gh_close_issue = lambda issue, body: self.fail("dry run must not call gh")
+        try:
+            report = full.close_fixed(self.make_sigs(), "b" * 40, "a" * 40, set("abcdef"), self.records(), True)
+        finally:
+            full.gh_close_issue = orig
+        self.assertFalse(any(r["closed"] for r in report))
+        full.gh_close_issue = lambda issue, body: (False, "state after close: OPEN")
+        try:
+            report = full.close_fixed(self.make_sigs(), "b" * 40, "a" * 40, set("abcdef"), self.records(), False)
+        finally:
+            full.gh_close_issue = orig
+        fixed = next(r for r in report if r["issue"] == 11)
+        self.assertFalse(fixed["closed"])
+        self.assertIn("OPEN", fixed["detail"])
+
+    def test_inherit_rekeys_without_line_numbers_and_carries_fail_fields(self):
+        import json
+        prev = self.root / "prev-sigs.json"
+        prev.write_text(json.dumps({
+            "crates/x.rs:10 | boom": {"issue": 21, "first_rom": "a", "roms": ["a"], "count": 1},
+            "crates/x.rs:99 | boom": {"issue": 22, "first_rom": "b", "roms": ["b"], "count": 1},
+            "crates/t.rs:1 | tool": {"issue": 309, "first_rom": "c", "roms": ["c"], "count": 1},
+        }))
+        recs = {r: {"capture": {"crash": {"field": f}}} for r, f in (("a", 10), ("b", 20))}
+        sigs = full.Signatures(self.root / "new-sigs.json", False)
+        sigs.inherit(prev, recs)
+        self.assertEqual(list(sigs.data), ["crates/x.rs | boom"])
+        e = sigs.data["crates/x.rs | boom"]
+        self.assertEqual((e["issue"], e["also_issues"]), (21, [22]))
+        self.assertEqual(e["fail_fields"], {"a": 10, "b": 20})
+
+
+class IssueBodyTests(unittest.TestCase):
+    SENTINELS = ("CARTSENTINEL", "/Users/secret/path", "TITLESENTINEL", "rawmsg-SENTINEL")
+
+    def record(self):
+        crash = {"phase": "run", "location": "/Users/secret/path/crates/x.rs:1:1", "message": "boom 12", "field": 7}
+        return {
+            "cart_id": "CARTSENTINEL", "rom_id": "0123456789ab", "frames_captured": 5, "stage_label": "B",
+            "title": "TITLESENTINEL", "rom_path": "/Users/secret/path/rom.z64", "crash_reason": "rawmsg-SENTINEL",
+            "capture": {"crash": crash, "cart_id": "CARTSENTINEL", "stderr_tail": "TITLESENTINEL"},
+        }
+
+    def test_body_and_title_use_only_allowlisted_fields(self):
+        rec = self.record()
+        sig = full.crash_signature(rec["capture"])
+        body = full.issue_body(rec, sig)
+        for s in self.SENTINELS:
+            self.assertNotIn(s, body)
+        self.assertIn("0123456789ab", body)
+        self.assertEqual(set(full.public_fields(rec, sig)), set(full.PUBLIC_FIELDS))
+
+    def test_reason_id_is_stable_across_line_shifts(self):
+        a = full.crash_signature(cap("crates/x.rs:10:5", "boom 1"))
+        b = full.crash_signature(cap("crates/x.rs:400:9", "boom 2"))
+        self.assertEqual(full.reason_id(a), full.reason_id(b))
 
 
 if __name__ == "__main__":
