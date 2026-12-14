@@ -363,10 +363,12 @@ pub struct WgpuBackend {
     /// Honest nonclaim: this is a *host-configured* height, not a
     /// wire-decoded one. The RDP never states a color image's height, so a
     /// stream setting an offscreen color image of a different height would
-    /// derive a `ColorTargetKey` whose range is wrong. That mismatch
-    /// surfaces loudly (`RectangleOutOfBounds` from
-    /// `CandidateColorTarget::plan_rows`, or `AliasedResidentTarget`), never
-    /// as a silently mis-sized publish.
+    /// derive a `ColorTargetKey` whose range is wrong. A command outside
+    /// that range surfaces loudly (`RectangleOutOfBounds` from
+    /// `CandidateColorTarget::plan_rows`). An over-tall range that overlaps
+    /// another target supersedes it at publication; guest writes stay exact
+    /// because both targets reseed from guest RDRAM, but the superseded
+    /// target loses its residency.
     pub(super) configured_target_extent: Option<TriangleTargetExtent>,
     /// `None` until the first admitted `FillRectangle` reaches
     /// `execute_raw_dpc_inner`. Built there, from that capture's own
@@ -820,6 +822,49 @@ impl PendingColorPublication {
     }
 }
 
+impl PendingFillPublication {
+    /// Visits each staged guest write with the exact bytes it will copy into
+    /// RDRAM, in journal order -- the same slicing
+    /// `committed_guest_render_target_bytes` hands the guest commit.
+    pub(super) fn for_each_guest_write_payload(
+        &self,
+        mut visit: impl FnMut(fn64_render_ir::PhysicalRange, &[u8]),
+    ) {
+        if let PendingColorPublication::Sparse(checkpoint) = &self.color {
+            assert!(
+                self.prior_targets.is_empty(),
+                "a sparse color publication never carries prior target runs"
+            );
+            for (write, payload) in self.guest_writes.iter().zip(checkpoint.payloads()) {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    unreachable!("a sparse checkpoint seals only RDRAM writes")
+                };
+                visit(range, payload);
+            }
+            return;
+        }
+        let mut writes = self.guest_writes.as_slice();
+        for (prior, &count) in self.prior_targets.iter().zip(&self.prior_target_write_counts) {
+            let (own, rest) = writes.split_at(count);
+            super::color::visit_target_write_payloads(prior, own, &mut visit);
+            writes = rest;
+        }
+        super::color::visit_target_write_payloads(self.color.full(), writes, &mut visit);
+    }
+}
+
+/// Where an ordered CPU member's starting image comes from.
+#[derive(Debug)]
+pub(super) enum OrderedMemberInput {
+    /// The previous member's full image for the same key, moved.
+    TailAccumulator((Vec<u8>, ColorCoverageState)),
+    /// The registry resident the candidate chains from.
+    DurableResident,
+    /// No predecessor: guest seed plus the task's earlier writes.
+    GuestSeed,
+}
+
 /// One move-only full target threaded across compatible adjacent CPU task
 /// members. Each completed member yields a separate sparse publication
 /// capability; this value retains only the image the next raster consumes.
@@ -862,8 +907,7 @@ impl OrderedCpuColorBatch {
         &mut self,
         registry: &mut ColorTargetRegistry,
         key: ColorTargetKey,
-        seed_bytes: Option<Vec<u8>>,
-    ) -> Result<(CandidateColorTarget, Option<(Vec<u8>, ColorCoverageState)>), TargetError> {
+    ) -> Result<(CandidateColorTarget, OrderedMemberInput), TargetError> {
         assert!(
             self.active.is_none(),
             "an ordered CPU color candidate must complete before its successor begins"
@@ -873,7 +917,7 @@ impl OrderedCpuColorBatch {
         }
         let (candidate, input) = self.generations.begin_candidate(registry, key)?;
         let reservation = OrderedCpuCandidateReservation::new(&candidate);
-        let accumulator = match input {
+        let input = match input {
             TaskColorInput::PriorTaskCheckpoint => {
                 let tail = self
                     .tail
@@ -881,15 +925,17 @@ impl OrderedCpuColorBatch {
                     .expect("a prior task checkpoint owns the CPU accumulator");
                 assert_eq!(tail.key(), key);
                 assert_eq!(Some(tail.generation()), candidate.predecessor());
-                Some(tail.into_task_accumulator())
+                OrderedMemberInput::TailAccumulator(tail.into_task_accumulator())
             }
-            TaskColorInput::DurableRegistry if candidate.predecessor().is_none() => {
-                seed_bytes.map(|bytes| (bytes, ColorCoverageState::unknown(key.extent())))
+            TaskColorInput::DurableRegistry if candidate.predecessor().is_some() => {
+                OrderedMemberInput::DurableResident
             }
-            TaskColorInput::DurableRegistry => None,
+            TaskColorInput::DurableRegistry | TaskColorInput::SupersededInTask { .. } => {
+                OrderedMemberInput::GuestSeed
+            }
         };
         self.active = Some(reservation);
-        Ok((candidate, accumulator))
+        Ok((candidate, input))
     }
 
     pub(super) fn finish_member(
@@ -2696,6 +2742,7 @@ impl RawDpcBackend for WgpuBackend {
                 None,
                 None,
                 rdp_raster_session,
+                None,
             )
             .map_err(RenderError::from)?;
 
@@ -3018,6 +3065,7 @@ impl RawDpcBackend for WgpuBackend {
                             project_geometry || dump_native_textures,
                             &mut color_batch,
                             &mut guest_read_pool,
+                            &pending_publications,
                         )
                         .map_err(RenderError::from)?;
                         let staged = match disposition {
@@ -3175,6 +3223,7 @@ impl RawDpcBackend for WgpuBackend {
                         ordered_cpu_batch,
                         task_cpu_phase_census.as_mut(),
                         rdp_raster_session,
+                        Some(&pending_publications),
                     )
                     .map_err(RenderError::from)?;
                     if dump_native_textures {
@@ -3571,8 +3620,12 @@ impl RawDpcBackend for WgpuBackend {
             if let Some(session) = self.rdp_raster_session.as_mut() {
                 for prior_key in prior_keys {
                     session.invalidate(prior_key);
+                    session.invalidate_color_overlapping_except(prior_key);
                     session.invalidate_z_overlapping_range_except(prior_key.range(), None);
                 }
+                // The registry just superseded every overlapping resident of
+                // another key; their GPU copies are equally stale.
+                session.invalidate_color_overlapping_except(target_key);
                 let committed_z_key = match execution_backend {
                     ColorExecutionBackend::GpuRdpRaster(token) => {
                         if let Some(gen) = committed_full_gen {

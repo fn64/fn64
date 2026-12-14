@@ -900,7 +900,8 @@ pub struct RdpState {
     /// Host-side planning context: `ColorTargetKey`s already resident in the
     /// backend's `ColorTargetRegistry` (or written by an earlier member of the
     /// same `plan_raw_dpc_task_batch`), so brand-new target guest-RDRAM seed
-    /// reads are emitted only once for genuinely non-resident targets.
+    /// reads are emitted only once for genuinely non-resident targets. Never
+    /// holds two overlapping keys, matching the registry it mirrors.
     known_resident_targets: Vec<crate::targets::ColorTargetKey>,
 }
 
@@ -924,8 +925,14 @@ impl RdpState {
         self.known_resident_targets = targets;
     }
 
+    /// Replays one planned member's touch order: each written key supersedes
+    /// every overlapping known key, exactly as publication will.
     pub(crate) fn record_resident_targets(&mut self, targets: &[crate::targets::ColorTargetKey]) {
         for &target in targets {
+            self.known_resident_targets.retain(|known| {
+                *known == target
+                    || !crate::targets::physical_ranges_overlap(known.range(), target.range())
+            });
             if !self.known_resident_targets.contains(&target) {
                 self.known_resident_targets.push(target);
             }

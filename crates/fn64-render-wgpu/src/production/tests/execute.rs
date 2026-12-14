@@ -2802,6 +2802,7 @@ fn a_failed_triangle_draw_leaves_no_redeemable_fill_token() {
         None,
         None,
         None,
+        None,
     )
     .expect("the fill half must stage a real token");
     assert!(
@@ -4173,6 +4174,7 @@ fn a_draw_before_its_packets_first_set_tile_carries_the_previous_packets_tile() 
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
 
@@ -4388,6 +4390,7 @@ fn a_draw_before_its_packets_first_set_other_mode_carries_the_previous_packets_m
         true,
         false,
         false,
+        None,
         None,
         None,
         None,

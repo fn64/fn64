@@ -223,7 +223,7 @@ fn hostile_rectangle_overflow_and_bounds_are_loud() {
 }
 
 #[test]
-fn incompatible_overlap_is_rejected_without_mutating_residents() {
+fn overlapping_candidate_begins_fresh_and_supersedes_only_at_commit() {
     let mut registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let first = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
     registry
@@ -231,14 +231,37 @@ fn incompatible_overlap_is_rejected_without_mutating_residents() {
         .unwrap();
 
     let alias = key_at(FIXTURE_START + 8, 2, 2, ColorTargetFormat::Rgba16);
-    let error = registry.begin_candidate(alias).unwrap_err();
-    assert!(matches!(error, TargetError::AliasedResidentTarget { .. }));
-    assert_eq!(registry.residents().len(), 1);
+    let candidate = registry.begin_candidate(alias).unwrap();
+    assert_eq!(candidate.predecessor(), None);
+    assert_eq!(candidate.generation(), TargetGeneration::FIRST);
+    assert_eq!(
+        registry.residents().len(),
+        1,
+        "beginning a candidate never mutates residents"
+    );
     assert_eq!(registry.residents()[0].key(), first);
+
+    registry
+        .commit_initialized(initialized(&registry, alias))
+        .unwrap();
+    assert_eq!(registry.residents().len(), 1);
+    assert_eq!(registry.residents()[0].key(), alias);
+
+    let returning = registry.begin_candidate(first).unwrap();
+    assert_eq!(
+        returning.predecessor(),
+        None,
+        "a superseded key never chains from its stale bytes"
+    );
+    assert_eq!(
+        returning.generation().get(),
+        2,
+        "a returning key continues its generation sequence"
+    );
 }
 
 #[test]
-fn same_bytes_with_a_different_format_are_an_alias_not_a_reinterpretation() {
+fn same_bytes_with_a_different_format_supersede_rather_than_reinterpret() {
     let mut registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let rgba16 = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
     registry
@@ -246,10 +269,77 @@ fn same_bytes_with_a_different_format_are_an_alias_not_a_reinterpretation() {
         .unwrap();
     let rgba32 = key_at(FIXTURE_START, 2, 2, ColorTargetFormat::Rgba32);
     assert_eq!(rgba16.range(), rgba32.range());
+    let candidate = registry.begin_candidate(rgba32).unwrap();
+    assert_eq!(candidate.predecessor(), None);
+    let resident = registry
+        .commit_initialized(initialized(&registry, rgba32))
+        .unwrap();
+    assert_eq!(resident.key(), rgba32);
+    assert_eq!(
+        resident.device_bytes().device_bytes(),
+        [0xff, 0, 0, 0xff].repeat(4)
+    );
+    assert_eq!(registry.residents().len(), 1);
+}
+
+#[test]
+fn supersession_counts_toward_capacity_only_once() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+    let first = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
+    registry
+        .commit_initialized(initialized(&registry, first))
+        .unwrap();
+    let overlapping = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba32);
+    registry
+        .commit_initialized(initialized(&registry, overlapping))
+        .unwrap();
+    let disjoint = key_at(0x8000, 4, 2, ColorTargetFormat::Rgba16);
     assert!(matches!(
-        registry.begin_candidate(rgba32),
-        Err(TargetError::AliasedResidentTarget { .. })
+        registry.begin_candidate(disjoint),
+        Err(TargetError::RegistryFull { capacity: 1, .. })
     ));
+}
+
+#[test]
+fn execution_batch_treats_a_key_superseded_in_task_as_seedless() {
+    let mut registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let a = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
+    let b = key_at(FIXTURE_START + 8, 4, 2, ColorTargetFormat::Rgba16);
+    registry.commit_initialized(initialized(&registry, a)).unwrap();
+
+    let mut batch = ColorTargetExecutionBatch::new();
+    let (a1, a1_input) = batch.begin_candidate(&registry, a).unwrap();
+    assert_eq!(a1_input, TaskColorInput::DurableRegistry);
+    assert_eq!(a1.predecessor(), Some(TargetGeneration::FIRST));
+    let (b1, b1_input) = batch.begin_candidate(&registry, b).unwrap();
+    assert_eq!(
+        b1_input,
+        TaskColorInput::SupersededInTask { by: a },
+        "b's overlap was written earlier in the task, so its guest seed alone is stale"
+    );
+    assert_eq!(b1.predecessor(), None);
+    assert_eq!(b1.generation(), TargetGeneration::FIRST);
+    let (a2, a2_input) = batch.begin_candidate(&registry, a).unwrap();
+    assert_eq!(a2_input, TaskColorInput::SupersededInTask { by: b });
+    assert_eq!(a2.predecessor(), None);
+    assert_eq!(a2.generation().get(), 3);
+
+    for (candidate, colour) in [
+        (a1, Rgba8::new(255, 0, 0, 255)),
+        (b1, Rgba8::new(0, 255, 0, 255)),
+        (a2, Rgba8::new(0, 0, 255, 255)),
+    ] {
+        let key = candidate.key();
+        let plan = candidate.plan_rows(full_rectangle(key)).unwrap();
+        let pixels = vec![colour; key.extent().pixels() as usize];
+        let completion = completed(&candidate, plan, &pixels);
+        registry
+            .commit_initialized(candidate.admit_completed_initialization(completion).unwrap())
+            .unwrap();
+    }
+    assert_eq!(registry.residents().len(), 1);
+    assert_eq!(registry.residents()[0].key(), a);
+    assert_eq!(registry.residents()[0].generation().get(), 3);
 }
 
 #[test]
@@ -573,6 +663,7 @@ fn exhausted_generation_rejects_a_successor_candidate() {
             },
             coverage: ColorCoverageState::unknown(key.extent()),
         }],
+        retired: Vec::new(),
         hidden_coverage: Arc::new(RdramHiddenCoverage::new(layout())),
         depth_buffers: Arc::new(RdramDepthBuffers::default()),
     };
@@ -586,18 +677,16 @@ fn exhausted_generation_rejects_a_successor_candidate() {
 }
 
 #[test]
-fn independently_planned_new_aliases_cannot_both_commit() {
+fn independently_planned_overlapping_targets_commit_in_order() {
     let mut registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
     let first = key_at(FIXTURE_START, 4, 2, ColorTargetFormat::Rgba16);
     let overlapping = key_at(FIXTURE_START + 8, 2, 2, ColorTargetFormat::Rgba16);
     let first_initialized = initialized(&registry, first);
     let overlapping_initialized = initialized(&registry, overlapping);
     registry.commit_initialized(first_initialized).unwrap();
-    assert!(matches!(
-        registry.commit_initialized(overlapping_initialized),
-        Err(TargetError::AliasedResidentTarget { .. })
-    ));
+    registry.commit_initialized(overlapping_initialized).unwrap();
     assert_eq!(registry.residents().len(), 1);
+    assert_eq!(registry.residents()[0].key(), overlapping);
 }
 
 #[test]
