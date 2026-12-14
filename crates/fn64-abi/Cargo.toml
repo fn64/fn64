@@ -59,6 +59,17 @@ sha2 = { version = "0.10", features = ["asm"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The write barrier's Windows backend: VirtualAlloc/VirtualProtect and a
+# vectored exception handler (src/write_barrier/sys.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+] }
+
 [dev-dependencies]
 # Only for a test proving the gfx-task seam actually reaches a real backend
 # end-to-end (not just the trait in isolation) -- never a non-test
@@ -78,3 +89,11 @@ fn64-render-wgpu = { path = "../fn64-render-wgpu" }
 # hooks vs Presentation-only fog/audio packs (`default-features = false` avoids
 # pulling winit/wgpu into dev-deps).
 fn64-ui = { path = "../fn64-ui", default-features = false }
+
+# Thread census for tests/session_teardown.rs on Windows.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }

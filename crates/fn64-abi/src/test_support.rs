@@ -176,9 +176,27 @@ pub(crate) fn run_to_idle_with_yielder_plumbing() {
 // SIGABRT. A trap reached from the host thread has no guest coroutine to park,
 // so the export's panic boundary writes its crash report and aborts; the
 // report naming `export` proves the trap, not some earlier fault, fired.
-pub(crate) fn assert_subprocess_aborts(test_name: &str, export: &str) {
+/// How `std::process::abort` shows in a child's exit status: SIGABRT on Unix,
+/// the `__fastfail` NTSTATUS `STATUS_STACK_BUFFER_OVERRUN` on Windows.
+#[cfg(unix)]
+const ABORT_STATUS: i32 = 6;
+#[cfg(unix)]
+const ABORT_NAME: &str = "SIGABRT";
+#[cfg(unix)]
+fn abort_status(status: &std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+#[cfg(windows)]
+const ABORT_STATUS: i32 = 0xC000_0409_u32 as i32;
+#[cfg(windows)]
+const ABORT_NAME: &str = "fast-fail 0xC0000409";
+#[cfg(windows)]
+fn abort_status(status: &std::process::ExitStatus) -> Option<i32> {
+    status.code()
+}
 
+pub(crate) fn assert_subprocess_aborts(test_name: &str, export: &str) {
     let exe = std::env::current_exe().expect("current_exe");
     let out = std::process::Command::new(exe)
         .arg("--exact")
@@ -196,11 +214,10 @@ pub(crate) fn assert_subprocess_aborts(test_name: &str, export: &str) {
          un-`#[ignore]`d entry?), so its exit status proves nothing about the trap.\n\
          stdout:\n{stdout}"
     );
-    const SIGABRT: i32 = 6;
     assert_eq!(
-        out.status.signal(),
-        Some(SIGABRT),
-        "{test_name} must abort via its loud trap (SIGABRT from the export's panic boundary). \
+        abort_status(&out.status),
+        Some(ABORT_STATUS),
+        "{test_name} must abort via its loud trap ({ABORT_NAME} from the export's panic boundary). \
          Got status {:?}. A SIGSEGV/SIGBUS here means the child hit \
          undefined behavior BEFORE reaching the trap -- the test would still be green while \
          proving nothing.\nstderr:\n{}",
