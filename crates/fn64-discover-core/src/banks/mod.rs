@@ -28,6 +28,7 @@ use crate::facts::{
 };
 use crate::loaders::{Physical, RomOffset};
 use crate::rom::NormalizedRom;
+use fn64_runtime::{Ipl3Build, IPL3_ROM_END, IPL3_ROM_START};
 use serde::{Deserialize, Serialize};
 
 /// IPL3's fixed boot-copy size on real N64 hardware: the first 0x100000
@@ -45,7 +46,8 @@ pub const BOOT_BANK: &str = "boot";
 /// cartridge carries decides where its CIC-paired IPL3 relocates the 1 MiB
 /// boot copy. CIC-6102 and 6105 builds load at the header entry point;
 /// the CIC-6103 build loads at `entry point - 0x100000` (public N64 boot
-/// documentation, n64brew "CIC-NUS-610x" / "IPL3"). The digest below was
+/// documentation, n64brew "CIC-NUS-610x" / "IPL3"). The digests, held once
+/// in [`fn64_runtime::Ipl3Build::sha256`], have this provenance. The 6103 one was
 /// measured directly from a permitted Kirby 64 (US) cartridge dump and later
 /// clustered with the permitted Banjo/Kirby 6103-family inputs. The 6102
 /// cluster (SM64, GoldenEye, four AKI titles) and 6105 cluster (OoT, MM,
@@ -77,20 +79,7 @@ pub const BOOT_BANK: &str = "boot";
 /// the permitted 7102 cartridge (88.4%). Running the same procedure on SM64,
 /// whose zero delta is already proven above, returns 0 at 86.8%, so the
 /// method reproduces a known-good answer before being trusted on new data.
-const IPL3_SHA256_CIC_6102_7101: &str =
-    "61e88238552c356c23d19409fe5570ee6910419586bc6fc740f638f761adc46e";
-const IPL3_SHA256_CIC_6103_7103: &str =
-    "bf3620d30817007091ebe9bddd1b88c23b8a0052170b3309cde5b6b4238e45e7";
-const IPL3_SHA256_CIC_6105_7105: &str =
-    "04b7bc6717a9f0eb724cf927e74ad3876c381cbb280d841736fc5e55580b756b";
-const IPL3_SHA256_CIC_6106_7106: &str =
-    "36adc40148af56f0d78cd505eb6a90117d1fd6f11c6309e52ed36bc4c6ba340e";
-const IPL3_SHA256_CIC_7102: &str =
-    "16e062ba8f190c7a712a6bdb34620207299d9be676174cd81d764403df661ad0";
-
-const IPL3_ROM_START: usize = 0x40;
-const IPL3_ROM_END: usize = 0x1000;
-
+///
 /// Exact standard IPL3 identity whose boot-copy relocation is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecognizedIpl3 {
@@ -102,6 +91,17 @@ pub enum RecognizedIpl3 {
 }
 
 impl RecognizedIpl3 {
+    fn from_build(build: Ipl3Build) -> Option<Self> {
+        match build {
+            Ipl3Build::Cic6102Or7101 => Some(Self::Cic6102Or7101),
+            Ipl3Build::Cic6103Or7103 => Some(Self::Cic6103Or7103),
+            Ipl3Build::Cic6105Or7105 => Some(Self::Cic6105Or7105),
+            Ipl3Build::Cic6106Or7106 => Some(Self::Cic6106Or7106),
+            Ipl3Build::Cic7102 => Some(Self::Cic7102),
+            Ipl3Build::Unrecognized => None,
+        }
+    }
+
     fn load_delta(self) -> u32 {
         match self {
             Self::Cic6102Or7101 | Self::Cic6105Or7105 | Self::Cic7102 => 0,
@@ -165,15 +165,14 @@ pub enum BootBankDiscovery {
     },
 }
 
-fn classify_ipl3_sha256(digest: &str) -> Option<RecognizedIpl3> {
-    match digest {
-        IPL3_SHA256_CIC_6102_7101 => Some(RecognizedIpl3::Cic6102Or7101),
-        IPL3_SHA256_CIC_6103_7103 => Some(RecognizedIpl3::Cic6103Or7103),
-        IPL3_SHA256_CIC_6105_7105 => Some(RecognizedIpl3::Cic6105Or7105),
-        IPL3_SHA256_CIC_6106_7106 => Some(RecognizedIpl3::Cic6106Or7106),
-        IPL3_SHA256_CIC_7102 => Some(RecognizedIpl3::Cic7102),
-        _ => None,
-    }
+#[cfg(test)]
+pub(crate) fn ipl3_digest_hex(build: Ipl3Build) -> String {
+    build
+        .sha256()
+        .expect("measured build")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn identify_ipl3(rom_bytes: &[u8]) -> Result<(RecognizedIpl3, String), BootBankOpenReason> {
@@ -187,7 +186,7 @@ fn identify_ipl3(rom_bytes: &[u8]) -> Result<(RecognizedIpl3, String), BootBankO
     let mut hasher = sha2::Sha256::new();
     hasher.update(&rom_bytes[IPL3_ROM_START..IPL3_ROM_END]);
     let digest = format!("{:x}", hasher.finalize());
-    classify_ipl3_sha256(&digest)
+    RecognizedIpl3::from_build(Ipl3Build::identify(rom_bytes))
         .map(|identity| (identity, digest.clone()))
         .ok_or(BootBankOpenReason::UnrecognizedIpl3 { sha256: digest })
 }

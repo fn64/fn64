@@ -30,6 +30,7 @@ use fn64_cpu_runtime::{
     GuestWriteEvent, InstructionBudget, MmioOutcome, MmioPort, Rdram, RecompContext, TlbEntryRaw,
     TranslatedInstructionAddress, RDRAM_LEN,
 };
+use fn64_runtime::{Ipl3Build, IplBootGlobals, TvType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -40,6 +41,8 @@ mod rsp_task_model;
 pub const BOOT_CAPTURE_RECEIPT_SCHEMA_V1: &str = "fn64.boot-capture-receipt.v1";
 pub const DEFAULT_BOOT_CAPTURE_INSTRUCTION_BUDGET: u32 = 250_000;
 pub const MAX_BOOT_CAPTURE_RDRAM_BYTES: u32 = RDRAM_LEN as u32;
+// The seeded osMemSize is the runtime's RDRAM size; capture must model the same device.
+const _: () = assert!(RDRAM_LEN == fn64_runtime::rdram::DEFAULT_RDRAM_SIZE);
 
 const BOOT_CAPTURE_SENTINEL_RETURN_PC: u32 = 0xffff_fffc;
 const BOOT_CAPTURE_INITIAL_SP: u64 = 0xffff_ffff_807f_f000;
@@ -491,9 +494,26 @@ pub fn run_deterministic_boot_capture(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
 ) -> Result<BootCaptureReceiptV1, BootCaptureError> {
+    warn_if_ipl3_stores_unmeasured(rom);
+    two_run_boot_capture(rom, config)
+}
+
+fn two_run_boot_capture(
+    rom: &NormalizedRom,
+    config: BootCaptureConfigV1,
+) -> Result<BootCaptureReceiptV1, BootCaptureError> {
     let run1 = execute_boot_capture_run(rom, config)?;
     let run2 = execute_boot_capture_run(rom, config)?;
     verify_two_run_boot_capture(&run1, &run2)
+}
+
+/// Once per capture entry point, not per run: the seeded words are a property
+/// of the ROM, so every run and rung of one capture shares the same gap.
+fn warn_if_ipl3_stores_unmeasured(rom: &NormalizedRom) {
+    let ipl_globals = IplBootGlobals::cold(TvType::Ntsc, Ipl3Build::identify(&rom.bytes));
+    if let Some(warning) = ipl_globals.unmeasured_store_warning() {
+        eprintln!("{warning}");
+    }
 }
 
 /// Run [`run_deterministic_boot_capture`] for each rung in order and return
@@ -502,9 +522,10 @@ pub fn run_boot_capture_ladder(
     rom: &NormalizedRom,
     rungs: &[BootCaptureConfigV1],
 ) -> Result<BootCaptureReceiptV1, BootCaptureError> {
+    warn_if_ipl3_stores_unmeasured(rom);
     let mut attempts = Vec::with_capacity(rungs.len());
     for &config in rungs {
-        match run_deterministic_boot_capture(rom, config) {
+        match two_run_boot_capture(rom, config) {
             Ok(receipt) => return Ok(receipt),
             Err(error) => attempts.push(format!(
                 "{:?}@{}: {error}",
@@ -1652,6 +1673,14 @@ fn resolve_initial_boot_geometry(rom: &NormalizedRom) -> Result<(u32, u32, u32),
     Ok((boot_va_start, boot_phys_start, boot_copy_len))
 }
 
+/// Install the words the boot harness installs, from the runtime's own table,
+/// so a capture sees the same osCicId and CIC-6105 RDRAM-size word.
+fn seed_ipl_boot_globals(mem: &mut Rdram<'_>, ipl3: Ipl3Build) {
+    for (address, value) in IplBootGlobals::cold(TvType::Ntsc, ipl3).words() {
+        mem.store_w(0xffff_ffff_8000_0000 | u64::from(address.offset()), value);
+    }
+}
+
 fn execute_boot_capture_run_isolated(
     rom: &NormalizedRom,
     config: BootCaptureConfigV1,
@@ -1664,13 +1693,10 @@ fn execute_boot_capture_run_isolated(
     let mut rdram_backing = vec![0u8; RDRAM_LEN];
     let mut mem = Rdram::new(&mut rdram_backing);
 
-    // Seed standard cold-boot OS low-memory globals and the initial IPL3 boot
-    // copy BEFORE installing write observers so only guest-produced mutations
-    // are tracked.
-    mem.store_w(0xffff_ffff_8000_0300, 1); // osTvType = NTSC
-    mem.store_w(0xffff_ffff_8000_0308, 0xb000_0000); // osRomBase
-    mem.store_w(0xffff_ffff_8000_030c, 0); // osResetType = cold boot
-    mem.store_w(0xffff_ffff_8000_0318, MAX_BOOT_CAPTURE_RDRAM_BYTES); // osMemSize = 8 MiB
+    // Seed the IPL-owned low-memory globals and the initial IPL3 boot copy
+    // BEFORE installing write observers so only guest-produced mutations are
+    // tracked.
+    seed_ipl_boot_globals(&mut mem, Ipl3Build::identify(&rom.bytes));
 
     let rom_boot_start = BOOT_COPY_ROM_START as usize;
     let rom_boot_end = rom_boot_start + boot_copy_len as usize;
@@ -2852,6 +2878,32 @@ mod tests {
         compose_materialized_banks_validated_v2_with_limits, MaterializedBankInput,
         MultiBankCompositionLimits,
     };
+
+    #[test]
+    fn capture_seeds_exactly_the_boot_harness_ipl_globals_for_every_build() {
+        for ipl3 in fn64_runtime::Ipl3Build::RECOGNIZED
+            .into_iter()
+            .chain([fn64_runtime::Ipl3Build::Unrecognized])
+        {
+            // A non-zero fill makes every zero-valued word an observable store.
+            let mut capture_backing = vec![0xa5u8; RDRAM_LEN];
+            let mut mem = Rdram::new(&mut capture_backing);
+            seed_ipl_boot_globals(&mut mem, ipl3);
+            drop(mem);
+            let mut harness_backing = vec![0xa5u8; RDRAM_LEN];
+            IplBootGlobals::cold(TvType::Ntsc, ipl3).install(&mut harness_backing);
+            assert_eq!(
+                capture_backing[..0x400],
+                harness_backing[..0x400],
+                "low-memory IPL globals differ for {ipl3:?}"
+            );
+        }
+        let mut backing = vec![0u8; RDRAM_LEN];
+        let mut mem = Rdram::new(&mut backing);
+        seed_ipl_boot_globals(&mut mem, fn64_runtime::Ipl3Build::Cic6105Or7105);
+        assert_eq!(mem.load_w(0xffff_ffff_8000_0310) as u32, 6105);
+        assert_eq!(mem.load_w(0xffff_ffff_8000_03f0) as u32, RDRAM_LEN as u32);
+    }
 
     const XOR_KEY: u8 = 0x5a;
 

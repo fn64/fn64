@@ -18,7 +18,7 @@
             &rom,
             &mut db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            ipl3_digest_hex(Ipl3Build::Cic6102Or7101),
         );
         assert!(matches!(
             outcome,
@@ -54,7 +54,7 @@
             &rom,
             &mut db,
             RecognizedIpl3::Cic6105Or7105,
-            IPL3_SHA256_CIC_6105_7105.to_string(),
+            ipl3_digest_hex(Ipl3Build::Cic6105Or7105),
         );
         assert!(matches!(
             outcome,
@@ -606,33 +606,27 @@
     }
 
     #[test]
-    fn only_exact_standard_ipl3_hashes_have_relocation_behavior() {
+    fn only_exact_standard_ipl3_builds_have_relocation_behavior() {
+        let recognized: Vec<_> = Ipl3Build::RECOGNIZED
+            .into_iter()
+            .map(|build| RecognizedIpl3::from_build(build).expect("measured build"))
+            .collect();
         assert_eq!(
-            classify_ipl3_sha256(IPL3_SHA256_CIC_6102_7101),
-            Some(RecognizedIpl3::Cic6102Or7101)
+            recognized,
+            [
+                RecognizedIpl3::Cic6102Or7101,
+                RecognizedIpl3::Cic6103Or7103,
+                RecognizedIpl3::Cic6105Or7105,
+                RecognizedIpl3::Cic6106Or7106,
+                RecognizedIpl3::Cic7102,
+            ]
         );
-        assert_eq!(
-            classify_ipl3_sha256(IPL3_SHA256_CIC_6103_7103),
-            Some(RecognizedIpl3::Cic6103Or7103)
-        );
-        assert_eq!(
-            classify_ipl3_sha256(IPL3_SHA256_CIC_6105_7105),
-            Some(RecognizedIpl3::Cic6105Or7105)
-        );
-        assert_eq!(
-            classify_ipl3_sha256(IPL3_SHA256_CIC_6106_7106),
-            Some(RecognizedIpl3::Cic6106Or7106)
-        );
-        assert_eq!(
-            classify_ipl3_sha256(IPL3_SHA256_CIC_7102),
-            Some(RecognizedIpl3::Cic7102)
-        );
+        assert_eq!(RecognizedIpl3::from_build(Ipl3Build::Unrecognized), None);
         assert_eq!(RecognizedIpl3::Cic6102Or7101.load_delta(), 0);
         assert_eq!(RecognizedIpl3::Cic6103Or7103.load_delta(), 0x10_0000);
         assert_eq!(RecognizedIpl3::Cic6105Or7105.load_delta(), 0);
         assert_eq!(RecognizedIpl3::Cic6106Or7106.load_delta(), 0x20_0000);
         assert_eq!(RecognizedIpl3::Cic7102.load_delta(), 0);
-        assert_eq!(classify_ipl3_sha256(&"00".repeat(32)), None);
     }
 
     #[test]
@@ -682,7 +676,7 @@
             &rom,
             &mut db,
             RecognizedIpl3::Cic6103Or7103,
-            IPL3_SHA256_CIC_6103_7103.to_string(),
+            ipl3_digest_hex(Ipl3Build::Cic6103Or7103),
         );
 
         assert!(matches!(
@@ -706,7 +700,7 @@
             &rom,
             &mut db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            ipl3_digest_hex(Ipl3Build::Cic6102Or7101),
         );
 
         assert!(matches!(

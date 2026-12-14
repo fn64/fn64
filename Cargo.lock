@@ -1013,6 +1013,7 @@ dependencies = [
  "fn64-cpu-runtime",
  "fn64-cpu-runtime-codegen",
  "fn64-release-harness",
+ "fn64-runtime",
  "fn64-timing-trace",
  "libc",
  "md-5",

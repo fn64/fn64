@@ -890,7 +890,7 @@ mod request_dma_recovery_tests {
             &rom,
             &mut db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            crate::banks::ipl3_digest_hex(fn64_runtime::Ipl3Build::Cic6102Or7101),
         );
         let input = StaticRequestDmaInput {
             name: "physical_end".to_string(),
@@ -925,7 +925,7 @@ mod request_dma_recovery_tests {
             rom,
             &mut db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            crate::banks::ipl3_digest_hex(fn64_runtime::Ipl3Build::Cic6102Or7101),
         );
         let fact = db.insert(Fact::LoadImageTableRecord {
             table: "t".to_string(),
@@ -970,7 +970,7 @@ mod request_dma_recovery_tests {
             &rom,
             &mut db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            crate::banks::ipl3_digest_hex(fn64_runtime::Ipl3Build::Cic6102Or7101),
         );
         add_file_record(&mut db, "files", 0, FIRST_VROM, FILE_SIZE, 0x102000);
         add_file_record(&mut db, "files", 1, SECOND_VROM, FILE_SIZE, 0x103000);
@@ -1014,7 +1014,7 @@ mod request_dma_recovery_tests {
             &rom,
             &mut db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            crate::banks::ipl3_digest_hex(fn64_runtime::Ipl3Build::Cic6102Or7101),
         );
         add_file_record(&mut db, "files", 0, VROM, FILE_SIZE, 0x102000);
         let inputs = vec![fixed_point_input(); MAX_STATIC_REQUEST_DMA_INPUTS + 1];
@@ -1042,7 +1042,7 @@ mod request_dma_recovery_tests {
             &contained_rom,
             &mut contained_db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            crate::banks::ipl3_digest_hex(fn64_runtime::Ipl3Build::Cic6102Or7101),
         );
         add_file_record(&mut contained_db, "files", 0, VROM, FILE_SIZE, 0x102000);
         let contained = scan_static_request_dma_fixed_point_bounded(
@@ -1066,7 +1066,7 @@ mod request_dma_recovery_tests {
             &ambiguous_rom,
             &mut ambiguous_db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            crate::banks::ipl3_digest_hex(fn64_runtime::Ipl3Build::Cic6102Or7101),
         );
         add_file_record(&mut ambiguous_db, "files_a", 0, VROM, FILE_SIZE, 0x102000);
         add_file_record(&mut ambiguous_db, "files_b", 0, VROM, FILE_SIZE, 0x103000);
@@ -1096,7 +1096,7 @@ mod request_dma_recovery_tests {
             &rom,
             &mut db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            crate::banks::ipl3_digest_hex(fn64_runtime::Ipl3Build::Cic6102Or7101),
         );
         add_file_record(&mut db, "files", 0, VROM, FILE_SIZE, 0x102000);
 
@@ -1179,7 +1179,7 @@ mod request_dma_recovery_tests {
             &rom,
             &mut db,
             RecognizedIpl3::Cic6102Or7101,
-            IPL3_SHA256_CIC_6102_7101.to_string(),
+            crate::banks::ipl3_digest_hex(fn64_runtime::Ipl3Build::Cic6102Or7101),
         );
         let record = db.insert(Fact::LoadImageTableRecord {
             table: "oversized".to_string(),

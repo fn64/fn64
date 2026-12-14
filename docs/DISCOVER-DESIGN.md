@@ -147,7 +147,9 @@ Mechanically:
    frontier; it never inherits a zero relocation delta. The local-corpus
    SHA-256 clusters are cross-checked against the public IPL3 MD5 identities in
    [Dragorn421/n64checksum](https://github.com/Dragorn421/n64checksum), whose
-   CC0-1.0 `LICENSE` was verified for this intake.
+   CC0-1.0 `LICENSE` was verified for this intake. The code holds these digests
+   in one place, `fn64_runtime::Ipl3Build::sha256`; discovery, boot capture,
+   the boot harness and corpus-reel all classify through `Ipl3Build::identify`.
 
    - CIC-6102/7101: SHA-256
      `61e88238552c356c23d19409fe5570ee6910419586bc6fc740f638f761adc46e`
@@ -173,8 +175,9 @@ Mechanically:
    76.5%, 77.0% in-bank against ~0% elsewhere) and `0` for the permitted 7102
    cartridge (88.4%). The same measurement returns `0` at 86.8% for a ROM whose
    zero delta is already proven, so the method reproduces a known-good answer
-   before being relied on. `crates/fn64-discover-core/src/banks/mod.rs` asserts every
-   digest and delta above.
+   before being relied on. `crates/fn64-runtime/src/boot_globals.rs` holds and
+   tests the digests; `crates/fn64-discover-core/src/banks/tests.rs` asserts every
+   delta above.
 6. Reject malformed or unexpected inputs before analysis.
 
 All downstream artifacts and cache keys must bind to the normalized ROM

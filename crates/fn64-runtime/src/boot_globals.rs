@@ -30,8 +30,9 @@ pub const CIC_6105_MEM_SIZE_ADDR: RdramAddr = RdramAddr::from_offset(0x3f0);
 pub const CART_ROM_KSEG1_BASE: u32 = 0xb000_0000;
 const IPL_BOOT_GLOBAL_STORAGE_END: usize = 0x3f4;
 
-const IPL3_ROM_START: usize = 0x40;
-const IPL3_ROM_END: usize = 0x1000;
+/// ROM byte range holding the IPL3 image that [`Ipl3Build::identify`] digests.
+pub const IPL3_ROM_START: usize = 0x40;
+pub const IPL3_ROM_END: usize = 0x1000;
 // Digests of ROM [0x40, 0x1000); provenance in fn64-discover-core `banks`.
 const IPL3_SHA256_CIC_6102_7101: [u8; 32] =
     hex32("61e88238552c356c23d19409fe5570ee6910419586bc6fc740f638f761adc46e");
@@ -87,19 +88,37 @@ pub enum Ipl3Build {
 }
 
 impl Ipl3Build {
+    /// Every build with a measured digest.
+    pub const RECOGNIZED: [Self; 5] = [
+        Self::Cic6102Or7101,
+        Self::Cic6103Or7103,
+        Self::Cic6105Or7105,
+        Self::Cic6106Or7106,
+        Self::Cic7102,
+    ];
+
     pub fn identify(rom: &[u8]) -> Self {
         use sha2::Digest as _;
         let Some(ipl3) = rom.get(IPL3_ROM_START..IPL3_ROM_END) else {
             return Self::Unrecognized;
         };
         let digest: [u8; 32] = sha2::Sha256::digest(ipl3).into();
-        match digest {
-            IPL3_SHA256_CIC_6102_7101 => Self::Cic6102Or7101,
-            IPL3_SHA256_CIC_6103_7103 => Self::Cic6103Or7103,
-            IPL3_SHA256_CIC_6105_7105 => Self::Cic6105Or7105,
-            IPL3_SHA256_CIC_6106_7106 => Self::Cic6106Or7106,
-            IPL3_SHA256_CIC_7102 => Self::Cic7102,
-            _ => Self::Unrecognized,
+        Self::RECOGNIZED
+            .into_iter()
+            .find(|build| build.sha256() == Some(digest))
+            .unwrap_or(Self::Unrecognized)
+    }
+
+    /// SHA-256 of ROM `[0x40, 0x1000)` that identifies this build; the
+    /// workspace's only IPL3 digest table.
+    pub const fn sha256(self) -> Option<[u8; 32]> {
+        match self {
+            Self::Cic6102Or7101 => Some(IPL3_SHA256_CIC_6102_7101),
+            Self::Cic6103Or7103 => Some(IPL3_SHA256_CIC_6103_7103),
+            Self::Cic6105Or7105 => Some(IPL3_SHA256_CIC_6105_7105),
+            Self::Cic6106Or7106 => Some(IPL3_SHA256_CIC_6106_7106),
+            Self::Cic7102 => Some(IPL3_SHA256_CIC_7102),
+            Self::Unrecognized => None,
         }
     }
 
@@ -168,19 +187,27 @@ impl IplBootGlobals {
         words
     }
 
+    /// The diagnostic every installer of these words must print when the
+    /// IPL3 build's CIC-specific stores are unmeasured.
+    pub fn unmeasured_store_warning(self) -> Option<String> {
+        (self.ipl3.os_cic_id() == CicIdStore::Unmeasured).then(|| {
+            format!(
+                "fn64: IPL3 build {:?} has no measured boot-global stores; osCicId (0x310) and \
+                 the CIC-6105 RDRAM-size word (0x3f0) are left unwritten. A title that reads \
+                 them may diverge from hardware (fn64/fn64#278).",
+                self.ipl3
+            )
+        })
+    }
+
     pub fn install(self, storage: &mut [u8]) {
         assert!(
             storage.len() >= IPL_BOOT_GLOBAL_STORAGE_END,
             "IplBootGlobals::install requires RDRAM storage through 0x{IPL_BOOT_GLOBAL_STORAGE_END:x}, got 0x{:x} bytes",
             storage.len()
         );
-        if self.ipl3.os_cic_id() == CicIdStore::Unmeasured {
-            eprintln!(
-                "fn64: IPL3 build {:?} has no measured boot-global stores; osCicId (0x310) and \
-                 the CIC-6105 RDRAM-size word (0x3f0) are left unwritten. A title that reads \
-                 them may diverge from hardware (fn64/fn64#278).",
-                self.ipl3
-            );
+        if let Some(warning) = self.unmeasured_store_warning() {
+            eprintln!("{warning}");
         }
         let mut view = RdramViewMut::from_storage(storage);
         for (address, value) in self.words() {
@@ -266,6 +293,22 @@ mod tests {
         assert_eq!(Ipl3Build::identify(&[]), Ipl3Build::Unrecognized);
         assert_eq!(Ipl3Build::identify(&[0; 0xfff]), Ipl3Build::Unrecognized);
         assert_eq!(Ipl3Build::identify(&[0; 0x1000]), Ipl3Build::Unrecognized);
+    }
+
+    #[test]
+    fn recognized_builds_have_distinct_digests_and_unrecognized_has_none() {
+        assert_eq!(Ipl3Build::Unrecognized.sha256(), None);
+        let digests: Vec<[u8; 32]> = Ipl3Build::RECOGNIZED
+            .iter()
+            .map(|build| build.sha256().expect("recognized build has a digest"))
+            .collect();
+        for (i, digest) in digests.iter().enumerate() {
+            assert!(!digests[i + 1..].contains(digest), "duplicate IPL3 digest");
+        }
+        assert_eq!(
+            ALL_BUILDS.iter().filter(|build| build.sha256().is_some()).count(),
+            Ipl3Build::RECOGNIZED.len()
+        );
     }
 
     #[test]

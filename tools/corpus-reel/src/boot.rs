@@ -82,18 +82,14 @@ fn map_symbol(symbol: HostBindingSymbol) -> Option<Shim> {
 
 fn derive_cic_boot_context(rom: &[u8], entry_pc: u32) -> BootContext {
     let rom_sha256: [u8; 32] = Sha256::digest(rom).into();
-    let ipl3_sha256: [u8; 32] = Sha256::digest(&rom[0x40..0x1000]).into();
-    let ipl3_hex = ipl3_sha256
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let cic_seed: u64 = match ipl3_hex.as_str() {
-        "61e88238552c356c23d19409fe5570ee6910419586bc6fc740f638f761adc46e" => 0x3f,
-        "bf3620d30817007091ebe9bddd1b88c23b8a0052170b3309cde5b6b4238e45e7" => 0x78,
-        "04b7bc6717a9f0eb724cf927e74ad3876c381cbb280d841736fc5e55580b756b" => 0x91,
-        "36adc40148af56f0d78cd505eb6a90117d1fd6f11c6309e52ed36bc4c6ba340e" => 0x85,
-        "16e062ba8f190c7a712a6bdb34620207299d9be676174cd81d764403df661ad0" => 0x3f,
-        _ => 0x3f,
+    let ipl3_sha256: [u8; 32] = Sha256::digest(&rom[fn64_runtime::IPL3_ROM_START..fn64_runtime::IPL3_ROM_END]).into();
+    let cic_seed: u64 = match fn64_runtime::Ipl3Build::identify(rom) {
+        fn64_runtime::Ipl3Build::Cic6103Or7103 => 0x78,
+        fn64_runtime::Ipl3Build::Cic6105Or7105 => 0x91,
+        fn64_runtime::Ipl3Build::Cic6106Or7106 => 0x85,
+        fn64_runtime::Ipl3Build::Cic6102Or7101
+        | fn64_runtime::Ipl3Build::Cic7102
+        | fn64_runtime::Ipl3Build::Unrecognized => 0x3f,
     };
     let destination_code = rom[0x3e];
     let mut gprs = [0u64; 32];
