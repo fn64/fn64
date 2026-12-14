@@ -324,8 +324,27 @@ pub(super) fn load_block_into_tmem(
         for offset in 0..count {
             let word = offset / texels_per_word;
             let t_advance = (word * dxt) >> 11;
-            let destination_word =
-                usize::from(tile.tmem) + word + t_advance * usize::from(tile.line);
+            // A 32-bit source word fills ONE four-byte slot of each 2 KiB
+            // half, two slots per TMEM word: paraLLEl-RDP `tmem_update.comp`
+            // `update_tmem_32` (slot k of a half holds texel k) and RT64
+            // `loadToTMEMCommon<RGBA32>`'s `tmemAdvance = 0x4`. Placing it
+            // at a whole TMEM word, as every narrower size does, wrote only
+            // the first four bytes of each low/high word.
+            //
+            // Lane divergence (#329): keyed on the IMAGE size, with no
+            // tile-size check. paraLLEl-RDP and RT64 key split banks on the
+            // load TILE's size, as fn64-render-wgpu's `transfer_layout` does.
+            let (destination_word, column) = if tex.timg_siz == G_IM_SIZ_32B {
+                let slot =
+                    (usize::from(tile.tmem) * 2 + word + t_advance * usize::from(tile.line) * 2)
+                        & 0x01ff;
+                (slot / 2, (slot % 2) * 2 + offset % texels_per_word)
+            } else {
+                (
+                    usize::from(tile.tmem) + word + t_advance * usize::from(tile.line),
+                    offset % texels_per_word,
+                )
+            };
             let destination = Tile {
                 tmem: (destination_word & 0x01ff) as u16,
                 line: 0,
@@ -335,7 +354,7 @@ pub(super) fn load_block_into_tmem(
             let value = source_texel(rdram, base, start + offset, tex.timg_siz);
             std::rc::Rc::make_mut(&mut tex.tmem).write_texel(
                 destination,
-                offset % texels_per_word,
+                column,
                 0,
                 (source_t + t_advance) & 1 != 0,
                 tex.timg_siz,

@@ -3318,7 +3318,7 @@ mod tests {
         let words = vec![
             word(SET_TEXTURE_IMAGE, 3 << 19),
             0x200,
-            word(SET_TILE, 2 << 19 | 1 << 9),
+            word(SET_TILE, 3 << 19 | 1 << 9),
             7 << 24,
             word(LOAD_SYNC, 0),
             0,

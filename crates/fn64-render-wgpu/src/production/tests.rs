@@ -12,6 +12,7 @@ mod color;
 mod execute;
 mod plan;
 mod raw_triangle_lod;
+mod rgba32_block;
 mod triangle_draw_state;
 
 fn completed_cpu_accumulator(

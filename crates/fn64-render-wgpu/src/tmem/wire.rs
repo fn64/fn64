@@ -874,16 +874,7 @@ fn transfer_shape(
             "YUV destination execution is deferred pending a public pairing contract",
         ));
     }
-    let layout = if image.size() == PixelSize::Bits32 {
-        if descriptor.tmem().get() >= 256 {
-            return Err(TmemWireError::new(
-                "split-bank TMEM load base is outside low TMEM",
-            ));
-        }
-        TmemTransferLayout::SplitBanks64
-    } else {
-        TmemTransferLayout::Linear64
-    };
+    let layout = transfer_layout(image, descriptor, kind)?;
     let (logical_source_bytes, transfer_words, undefined_padding_bytes, words_per_row, row_count) =
         match kind {
             TmemLoadKind::Block {
@@ -984,6 +975,24 @@ fn transfer_shape(
             "TMEM transfer bytes differ from the exact source plan",
         ));
     }
+    // paraLLEl-RDP `rdp_renderer.cpp` `load_tile_iteration` refuses a
+    // LoadBlock whose image is wider than its tile once any word advances T
+    // ("LoadBlock: VRAM bpp size is larger than tile bpp. This is
+    // unsupported."): the T state then changes between the two mirrored
+    // writes of one TMEM word. With no T advance it loads as a one-row tile,
+    // which `MirroredLinear64` models. Temporary lane gap, mirrored from that
+    // refusal; `fn64-render-reference` does not reject it (see
+    // `transfer_layout`).
+    if let (TmemTransferLayout::MirroredLinear64, TmemLoadKind::Block { dxt, .. }) = (layout, kind)
+    {
+        let last_word = transfer_words.saturating_sub(1);
+        if (u64::from(last_word) * u64::from(dxt.get())) >> 11 != 0 {
+            return Err(TmemWireError::new(
+                "LoadBlock of a 32-bit image through a 16-bit load tile whose DXT advances T \
+                 is unsupported (paraLLEl-RDP refuses it too)",
+            ));
+        }
+    }
     let transfer_words = u16::try_from(transfer_words)
         .map_err(|_| TmemWireError::new("TMEM transfer word count exceeds u16"))?;
     let words_per_row = u16::try_from(words_per_row)
@@ -998,6 +1007,71 @@ fn transfer_shape(
         words_per_row,
         row_count,
     })
+}
+
+/// Selects the transfer layout from the image AND the load tile.
+///
+/// **The TILE's size selects the engine.** paraLLEl-RDP `tmem_update.comp`
+/// `main` (pinned 388d70f, line 566) runs `update_tmem_32` only for
+/// `info.tmem_size == 3 || yuv`, and RT64 `loadTileOperation` /
+/// `loadBlockOperation` key `RGBA32` on `loadTile.siz` (pinned f0728a25).
+/// A 32-bit image through a 16-bit tile is therefore not a split-bank load
+/// but `update_tmem_16`'s mirrored linear one.
+///
+/// **Lane divergence (#329):** `fn64-render-reference` (`gbi/tmem.rs`
+/// `load_tile_into_tmem`/`load_block_into_tmem`) keys its layout on the
+/// IMAGE size (`timg_siz`) and checks no tile size, so it loads a 32-bit
+/// image through a 16-bit tile as split banks and accepts every shape this
+/// function refuses. Each refusal below is a temporary lane gap, not a
+/// hardware error.
+fn transfer_layout(
+    image: TextureImage,
+    descriptor: TileDescriptor,
+    kind: TmemLoadKind,
+) -> Result<TmemTransferLayout, TmemWireError> {
+    if matches!(kind, TmemLoadKind::Tlut { .. }) {
+        return Ok(TmemTransferLayout::Linear64);
+    }
+    // A YUV tile also runs `update_tmem_32`; from a non-YUV image its split
+    // is unmodeled here. Temporary lane gap.
+    if descriptor.format() == ImageFormat::Yuv {
+        return Err(TmemWireError::new(
+            "YUV load tile from a non-YUV texture image is unsupported: \
+             its split-bank interleave is not modeled (temporary lane gap)",
+        ));
+    }
+    match (image.size(), descriptor.size()) {
+        (PixelSize::Bits32, PixelSize::Bits32) => {
+            // paraLLEl `load_tile_iteration` refuses a non-RGBA 32-bit tile;
+            // RT64 loads it linearly. Temporary lane gap.
+            if descriptor.format() != ImageFormat::Rgba {
+                return Err(TmemWireError::new(
+                    "non-RGBA 32-bit load tile is unsupported (temporary lane gap)",
+                ));
+            }
+            if descriptor.tmem().get() >= 256 {
+                return Err(TmemWireError::new(
+                    "split-bank TMEM load base is outside low TMEM",
+                ));
+            }
+            Ok(TmemTransferLayout::SplitBanks64)
+        }
+        (PixelSize::Bits32, PixelSize::Bits16) => Ok(TmemTransferLayout::MirroredLinear64),
+        // paraLLEl `load_tile_iteration` refuses these by name ("Loading
+        // tile with Texture 32-bit and Tile 8-bit/4-bit"). Temporary lane gap.
+        (PixelSize::Bits32, PixelSize::Bits4 | PixelSize::Bits8) => Err(TmemWireError::new(
+            "32-bit texture image through a 4- or 8-bit load tile is unsupported \
+             (temporary lane gap)",
+        )),
+        // A narrower image feeding the split-bank engine takes paraLLEl's
+        // `vram_size == 2`/`== 1` interleaves (`update_tmem_32`, lines
+        // 231-268), unmodeled here. Temporary lane gap.
+        (_, PixelSize::Bits32) => Err(TmemWireError::new(
+            "32-bit load tile from a narrower texture image is unsupported: \
+             its split-bank interleave is not modeled (temporary lane gap)",
+        )),
+        _ => Ok(TmemTransferLayout::Linear64),
+    }
 }
 
 fn destination_ranges(

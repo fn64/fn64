@@ -2453,55 +2453,72 @@ fn canonical_union_cannot_alias_distinct_transfer_order_or_detached_decode() {
     );
 }
 
-#[test]
-fn rgba32_uses_texture_image_size_and_split_banks_despite_tile_size() {
+/// A 32-bit image through `SetTile` size `tile_size` at `tmem`, block-loaded
+/// from row `source_t` over `high_s + 1` texels with `dxt`.
+fn rgba32_block_words(
+    image_width: u32,
+    tile_size: u32,
+    tmem: u32,
+    source_t: u32,
+    high_s: u32,
+    dxt: u32,
+) -> Vec<u32> {
     let mut words = Vec::new();
-    words.extend(set_texture_image(0, 0, 3, 2, 0x200));
-    words.extend(set_tile(0, 7, 0, 255));
+    words.extend(set_texture_image(0, 0, 3, image_width, 0x200));
+    words.extend([word(0, SET_TILE, tile_size << 19 | tmem), 7 << 24]);
     words.extend(load_sync(0));
-    words.extend([word(0, LOAD_BLOCK, 0), 7 << 24 | 1 << 12]);
+    words.extend([word(0, LOAD_BLOCK, source_t), 7 << 24 | high_s << 12 | dxt]);
+    words
+}
+
+fn refused_reason(words: Vec<u32>, source: (u32, u32)) -> &'static str {
+    match decode_raw_dpc(
+        submit(packet_with_unplanned_tmem_accesses_in_layout(
+            LAYOUT_BYTES,
+            7,
+            words,
+            &[source],
+            &[],
+        )),
+        &RdpState::default(),
+    ) {
+        Err(RawDpcDecodeError::InvalidCommand { reason, .. }) => reason,
+        Err(other) => panic!("expected a named refusal, got {other:?}"),
+        Ok(_) => panic!("expected a named refusal, the load decoded"),
+    }
+}
+
+/// The load TILE's size, not the image's, selects the split-bank engine:
+/// paraLLEl-RDP `tmem_update.comp` `main` runs `update_tmem_32` for
+/// `info.tmem_size == 3`, and RT64 `loadTileOperation` keys `RGBA32` on
+/// `loadTile.siz`. The same two-word RGBA32 block at TMEM word 255 splits
+/// banks through a 32-bit tile and mirrors linearly through a 16-bit one.
+#[test]
+fn rgba32_split_banks_follow_the_load_tile_size() {
     let decoded = decode_raw_dpc(
-        submit(packet_with_tmem_sources(7, words, &[(0x200, 0x208)])),
+        submit(packet_with_tmem_sources(
+            7,
+            rgba32_block_words(4, 3, 255, 1, 3, 0),
+            &[(0x210, 0x220)],
+        )),
         &RdpState::default(),
     )
     .unwrap();
-    let RawDpcCommandKind::LoadBlock(load) = decoded.commands()[3].kind() else {
+    let RawDpcCommandKind::LoadBlock(split_load) = decoded.commands()[3].kind() else {
         panic!("expected LoadBlock");
     };
-    assert_eq!(load.source_image().size(), PixelSize::Bits32);
-    assert_eq!(load.tile_descriptor().size(), PixelSize::Bits16);
-    let transfer = decoded.resource_plan().bind_tmem_transfer(load).unwrap();
+    assert_eq!(split_load.source_image().size(), PixelSize::Bits32);
+    assert_eq!(split_load.tile_descriptor().size(), PixelSize::Bits32);
     assert_eq!(
-        load.transfer_plan().unwrap().layout(),
+        split_load.transfer_plan().unwrap().layout(),
         crate::TmemTransferLayout::SplitBanks64
     );
-    assert_eq!(
-        transfer.words()[0].physical(),
-        crate::TmemTransferPhysicalWord::SplitBanks {
-            low: fn64_render_ir::TmemRange::try_new(2040, 2044).unwrap(),
-            high: fn64_render_ir::TmemRange::try_new(4088, 4092).unwrap(),
-        }
-    );
-
-    let mut odd_wrapped = Vec::new();
-    odd_wrapped.extend(set_texture_image(0, 0, 3, 4, 0x200));
-    odd_wrapped.extend(set_tile(0, 7, 0, 255));
-    odd_wrapped.extend(load_sync(0));
-    odd_wrapped.extend([word(0, LOAD_BLOCK, 1), 7 << 24 | 3 << 12]);
-    let odd_wrapped = decode_raw_dpc(
-        submit(packet_with_tmem_sources(7, odd_wrapped, &[(0x210, 0x220)])),
-        &RdpState::default(),
-    )
-    .unwrap();
-    let RawDpcCommandKind::LoadBlock(odd_load) = odd_wrapped.commands()[3].kind() else {
-        panic!("expected LoadBlock");
-    };
-    let odd_transfer = odd_wrapped
+    let split_transfer = decoded
         .resource_plan()
-        .bind_tmem_transfer(odd_load)
+        .bind_tmem_transfer(split_load)
         .unwrap();
     assert_eq!(
-        odd_transfer
+        split_transfer
             .words()
             .iter()
             .map(|word| (word.destination_word(), word.physical()))
@@ -2509,10 +2526,15 @@ fn rgba32_uses_texture_image_size_and_split_banks_despite_tile_size() {
         // **Both words are tile-relative row 0, so neither exchanges.**
         // This LoadBlock carries `DXT = 0`, and a word lands on row
         // `(word * dxt) >> 11`, so no word here advances a row -- the
-        // block's own TL does not enter the exchange at all. The ranges
-        // used to be the exchanged ones (`2044`/`4`), which was the
-        // writer's removed `source_t` term; see
+        // block's own TL does not enter the exchange at all; see
         // `tmem/read.rs::odd_row_exchange`.
+        //
+        // **Both words share TMEM word 255.** A 32-bit source word fills one
+        // four-byte slot of each half (`SplitBankSlot` in `tmem/types.rs`;
+        // paraLLEl-RDP `update_tmem_32`, RT64 `tmemAdvance = 0x4`), so word 1
+        // is slot 511 = bytes 2044..2048. This used to pin word 1 at word 0
+        // (`0..4`): an eight-byte advance per four-byte fragment, which left
+        // the second half of every low/high TMEM word unwritten.
         vec![
             (
                 255,
@@ -2522,50 +2544,159 @@ fn rgba32_uses_texture_image_size_and_split_banks_despite_tile_size() {
                 },
             ),
             (
-                0,
+                255,
                 crate::TmemTransferPhysicalWord::SplitBanks {
-                    low: fn64_render_ir::TmemRange::try_new(0, 4).unwrap(),
-                    high: fn64_render_ir::TmemRange::try_new(2048, 2052).unwrap(),
+                    low: fn64_render_ir::TmemRange::try_new(2044, 2048).unwrap(),
+                    high: fn64_render_ir::TmemRange::try_new(4092, 4096).unwrap(),
                 },
             ),
         ]
     );
     assert_eq!(
-        odd_transfer
+        split_transfer
             .destination_accesses()
             .iter()
             .map(|access| access.region())
             .collect::<Vec<_>>(),
-        // The union of the two unexchanged split-bank words above, in
-        // ascending order. Shifted down four bytes with them.
+        // The union of the two unexchanged split-bank slots above: one
+        // complete TMEM word in each half.
         vec![
-            ResourceRegion::Tmem(fn64_render_ir::TmemRange::try_new(0, 4).unwrap()),
-            ResourceRegion::Tmem(fn64_render_ir::TmemRange::try_new(2040, 2044).unwrap()),
-            ResourceRegion::Tmem(fn64_render_ir::TmemRange::try_new(2048, 2052).unwrap()),
-            ResourceRegion::Tmem(fn64_render_ir::TmemRange::try_new(4088, 4092).unwrap()),
+            ResourceRegion::Tmem(fn64_render_ir::TmemRange::try_new(2040, 2048).unwrap()),
+            ResourceRegion::Tmem(fn64_render_ir::TmemRange::try_new(4088, 4096).unwrap()),
         ]
     );
-    assert_transfer_geometry_matches_destination_union(&odd_wrapped, odd_load);
+    assert_transfer_geometry_matches_destination_union(&decoded, split_load);
 
-    let mut rejected = Vec::new();
-    rejected.extend(set_texture_image(0, 0, 3, 2, 0x200));
-    rejected.extend(set_tile(0, 7, 0, 256));
-    rejected.extend(load_sync(0));
-    rejected.extend([word(0, LOAD_BLOCK, 0), 7 << 24 | 1 << 12]);
-    assert!(matches!(
-        decode_raw_dpc(
-            submit(packet_with_unplanned_tmem_accesses_in_layout(
-                LAYOUT_BYTES,
-                7,
-                rejected,
-                &[(0x200, 0x208)],
-                &[],
-            )),
-            &RdpState::default(),
+    let decoded = decode_raw_dpc(
+        submit(packet_with_tmem_sources(
+            7,
+            rgba32_block_words(4, 2, 255, 1, 3, 0),
+            &[(0x210, 0x220)],
+        )),
+        &RdpState::default(),
+    )
+    .unwrap();
+    let RawDpcCommandKind::LoadBlock(mirrored_load) = decoded.commands()[3].kind() else {
+        panic!("expected LoadBlock");
+    };
+    assert_eq!(mirrored_load.tile_descriptor().size(), PixelSize::Bits16);
+    assert_eq!(
+        mirrored_load.transfer_plan().unwrap().layout(),
+        crate::TmemTransferLayout::MirroredLinear64
+    );
+    let mirrored_transfer = decoded
+        .resource_plan()
+        .bind_tmem_transfer(mirrored_load)
+        .unwrap();
+    // paraLLEl `update_tmem_16`: the 16-bit engine steps one TMEM word per
+    // two source words, so both whole words land on TMEM word 255 and the
+    // odd one, written last, is what TMEM keeps.
+    let whole_word_255 = crate::TmemTransferPhysicalWord::Linear(
+        fn64_render_ir::TmemRange::try_new(2040, 2048).unwrap(),
+    );
+    assert_eq!(
+        mirrored_transfer
+            .words()
+            .iter()
+            .map(|word| (word.destination_word(), word.physical()))
+            .collect::<Vec<_>>(),
+        vec![(255, whole_word_255), (255, whole_word_255)]
+    );
+    assert_eq!(
+        mirrored_transfer
+            .destination_accesses()
+            .iter()
+            .map(|access| access.region())
+            .collect::<Vec<_>>(),
+        vec![ResourceRegion::Tmem(
+            fn64_render_ir::TmemRange::try_new(2040, 2048).unwrap()
+        )]
+    );
+    assert_transfer_geometry_matches_destination_union(&decoded, mirrored_load);
+
+    assert!(
+        refused_reason(rgba32_block_words(2, 3, 256, 0, 1, 0), (0x200, 0x208))
+            .contains("outside low TMEM")
+    );
+}
+
+/// paraLLEl-RDP `rdp_renderer.cpp` `load_tile_iteration` refuses a LoadBlock
+/// from a 32-bit image into a 16-bit tile once its last word's T is nonzero
+/// ("VRAM bpp size is larger than tile bpp"); this lane mirrors that by name.
+/// Two words at DXT `0x400` stay on T 0; at `0x800` the second reaches T 1.
+#[test]
+fn rgba32_block_through_a_sixteen_bit_tile_refuses_once_dxt_advances_t() {
+    let accepted = decode_raw_dpc(
+        submit(packet_with_tmem_sources(
+            7,
+            rgba32_block_words(4, 2, 0, 0, 3, 0x400),
+            &[(0x200, 0x210)],
+        )),
+        &RdpState::default(),
+    )
+    .unwrap();
+    let RawDpcCommandKind::LoadBlock(load) = accepted.commands()[3].kind() else {
+        panic!("expected LoadBlock");
+    };
+    assert_eq!(
+        load.transfer_plan().unwrap().layout(),
+        crate::TmemTransferLayout::MirroredLinear64
+    );
+    assert!(
+        refused_reason(rgba32_block_words(4, 2, 0, 0, 3, 0x800), (0x200, 0x210))
+            .contains("DXT advances T")
+    );
+}
+
+/// Image/tile pairs this lane does not model refuse at decode, by name,
+/// instead of loading a layout the reader will not find. Each is a temporary
+/// lane gap (`tmem/wire.rs::transfer_layout`); `fn64-render-reference`
+/// accepts all of them.
+#[test]
+fn unmodeled_split_bank_image_and_tile_pairs_refuse_by_name() {
+    // (image format, image size, tile format, tile size, expected reason)
+    let cases = [
+        (0, 2, 0, 3, "32-bit load tile from a narrower texture image"),
+        (0, 1, 0, 3, "32-bit load tile from a narrower texture image"),
+        (0, 2, 1, 2, "YUV load tile from a non-YUV texture image"),
+        (
+            0,
+            3,
+            0,
+            1,
+            "32-bit texture image through a 4- or 8-bit load tile",
         ),
-        Err(RawDpcDecodeError::InvalidCommand { reason, .. })
-            if reason.contains("outside low TMEM")
-    ));
+        (0, 3, 3, 3, "non-RGBA 32-bit load tile"),
+    ];
+    for (image_format, image_size, tile_format, tile_size, expected) in cases {
+        let mut words = Vec::new();
+        words.extend(set_texture_image(0, image_format, image_size, 16, 0x200));
+        words.extend([
+            word(0, SET_TILE, tile_format << 21 | tile_size << 19),
+            7 << 24,
+        ]);
+        words.extend(load_sync(0));
+        words.extend([word(0, LOAD_BLOCK, 0), 7 << 24 | 7 << 12]);
+        let source_bytes = 8 << image_size >> 1;
+        assert!(
+            matches!(
+                decode_raw_dpc(
+                    submit(packet_with_unplanned_tmem_accesses_in_layout(
+                        LAYOUT_BYTES,
+                        7,
+                        words,
+                        &[(0x200, 0x200 + source_bytes)],
+                        &[],
+                    )),
+                    &RdpState::default(),
+                ),
+                Err(RawDpcDecodeError::InvalidCommand { reason, .. })
+                    if reason.contains(expected)
+            ),
+            "image {image_format}/{image_size} into tile {tile_format}/{tile_size} must refuse \
+             with {expected:?}"
+        );
+    }
 }
 
 /// Tile rows bind independently and every transfer word is fully defined, as

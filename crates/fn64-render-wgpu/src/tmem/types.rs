@@ -469,6 +469,13 @@ impl TmemLoadDestinationPlan {
 pub enum TmemTransferLayout {
     Linear64,
     SplitBanks64,
+    /// A 32-bit image through a 16-bit load tile: the 16-bit engine advances
+    /// one TMEM word per two 64-bit source words, so source words `2k` and
+    /// `2k + 1` both land, whole and linear, on row word `k`, and the later
+    /// one wins. paraLLEl-RDP `tmem_update.comp` `update_tmem_16`
+    /// (`vram_size - tmem_size == 1`, lines 405-412: "we will get mirrored
+    /// writes here", `iteration_offset += 8` when the odd word exists).
+    MirroredLinear64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -523,6 +530,83 @@ const fn project_tlut_full_domain_word(base_word: u16, entry_index: u64) -> u16 
     ((base_word as u64 + entry_index) & 0x01ff) as u16
 }
 
+/// One four-byte fragment slot of a split-bank (32-bit) load: a nine-bit
+/// index into each 2 KiB TMEM half.
+///
+/// A 64-bit source word carries two 32-bit texels and lands in ONE slot of
+/// each half -- both texels' red/green bytes in the low half, their
+/// blue/alpha bytes at the same offset in the high half -- so consecutive
+/// source words fill consecutive slots, two slots per 64-bit TMEM word. The
+/// RGBA32 reader (`tmem/read.rs::rgba32_low_address`) addresses texels at
+/// two bytes per texel per half, which is this packing.
+///
+/// Hardware model, two independent MIT sources that agree:
+/// - paraLLEl-RDP `shaders/tmem_update.comp` `update_tmem_32` (pinned
+///   388d70f, lines 108-317) runs per 16-bit slot of a half
+///   (`tmem16_index & 0x3ff`). LoadBlock takes `word_offset = pixel_offset >>
+///   1` (two texels per source word), and with `vram_size == 3` reads
+///   `rdram_addr = line + 4 * upload_x`, so slot `k` of each half holds texel
+///   `k`: the high 16 bits (R,G) go to the low half and the low 16 bits (B,A)
+///   to the high half. The odd-row exchange is `upload_x ^= (t & 1) << 1` in
+///   16-bit slots, i.e. this type's slot index `^ 1`. LoadTile strides rows
+///   by `tmem_stride_words = line * 4` 16-bit slots, i.e. `line * 2` slots
+///   here, with the same `(upload_y & 1) << 1` exchange.
+/// - RT64 `src/hle/rt64_rdp.cpp` `loadToTMEMCommon<RGBA32 = true>` (pinned
+///   oracle f0728a25, lines 400-425) advances the TMEM address by
+///   `tmemAdvance = 0x4` per source word under `RDP_TMEM_MASK16`, against
+///   `0x8` for every other load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SplitBankSlot(u16);
+
+impl SplitBankSlot {
+    const SLOTS_PER_HALF: u64 = 512;
+    const SLOT_BYTES: u32 = 4;
+    const HIGH_HALF_BASE: u32 = 2048;
+
+    /// `column_word` counts source words from the load's first word (all of
+    /// them for LoadBlock, the words within the row for LoadTile); `row` is
+    /// the tile-relative row that selects both the line stride and the
+    /// odd-row exchange.
+    fn project(
+        base: TmemWordAddress,
+        line_words: u16,
+        row: u64,
+        column_word: u64,
+    ) -> Result<Self, &'static str> {
+        let slot = u64::from(base.get())
+            .checked_mul(2)
+            .and_then(|base| base.checked_add(column_word))
+            .and_then(|slot| slot.checked_add(row.checked_mul(u64::from(line_words) * 2)?))
+            .ok_or("split-bank TMEM slot overflows")?;
+        let exchanged = slot ^ (row & 1);
+        Ok(Self((exchanged % Self::SLOTS_PER_HALF) as u16))
+    }
+
+    /// The low-half 64-bit TMEM word that holds this slot.
+    const fn containing_word(self) -> u16 {
+        self.0 >> 1
+    }
+
+    fn physical(self) -> Result<TmemTransferPhysicalWord, &'static str> {
+        let low = u32::from(self.0) * Self::SLOT_BYTES;
+        let high = low + Self::HIGH_HALF_BASE;
+        Ok(TmemTransferPhysicalWord::SplitBanks {
+            low: TmemRange::try_new(low, low + Self::SLOT_BYTES)
+                .map_err(|_| "low split-bank TMEM fragment is outside TMEM")?,
+            high: TmemRange::try_new(high, high + Self::SLOT_BYTES)
+                .map_err(|_| "high split-bank TMEM fragment is outside TMEM")?,
+        })
+    }
+}
+
+/// Where one Block/Tile source word lands before layout projection: its
+/// tile-relative row (the DXT accumulator for LoadBlock) and its source-word
+/// column counted from the projection's column origin.
+struct TransferCursor {
+    row: u64,
+    column_word: u64,
+}
+
 pub(crate) fn project_tmem_transfer_word(
     descriptor: TileDescriptor,
     kind: TmemLoadKind,
@@ -535,30 +619,16 @@ pub(crate) fn project_tmem_transfer_word(
         return Err("TMEM transfer word index is outside the declared plan");
     }
     let word = u64::from(word);
-    let line = u64::from(descriptor.line_words());
-    let (destination_word, row_advance, odd_row_exchange) = match kind {
+    let cursor = match kind {
         TmemLoadKind::Block { dxt, .. } => {
-            let advance = word
-                .checked_mul(u64::from(dxt.get()))
-                .ok_or("TMEM LoadBlock DXT product overflows")?
-                >> 11;
-            let destination = u64::from(descriptor.tmem().get())
-                .checked_add(word)
-                .and_then(|value| value.checked_add(advance.checked_mul(line)?))
-                .ok_or("TMEM LoadBlock destination word overflows")?;
-            let mask = match layout {
-                TmemTransferLayout::Linear64 => 0x01ff,
-                TmemTransferLayout::SplitBanks64 => 0x00ff,
-            };
             // **The exchange bit is the TILE-RELATIVE row, with no T-origin
             // term.** See `odd_row_exchange`'s doc in `tmem/read.rs` for the
-            // full derivation; the short form is that
-            // `rdp_load_block` seeds the edgewalker's span T with `tl << 3`
-            // (`src/core/n64video/rdp/tex.c:929`) and `tc_pipeline_load`
-            // immediately subtracts that same `tl << 3` back off via
-            // `TRELATIVE` (`tcoord.c:998-999`), so `dswap = sst & 1`
-            // (`tex.c:583`) is taken on a row that starts at zero for every
-            // load whatever `tl` is.
+            // full derivation; the short form is that LoadBlock's DXT
+            // accumulator starts at zero for every load whatever `tl` is, so
+            // the row parity is `(word * dxt) >> 11` alone (paraLLEl-RDP
+            // `update_tmem_16`/`update_tmem_32`: `(word_offset * dxt) >> 16`
+            // on a `dxt << 5` accumulator; RT64 `loadToTMEMCommon`'s
+            // `dxtCounter` starts at `0x0`).
             //
             // This previously read `(source_t.raw() + advance) & 1`. The
             // `source_t` term is not on hardware, and it did not cancel
@@ -570,29 +640,21 @@ pub(crate) fn project_tmem_transfer_word(
             // from the wrong 4-byte half of its 64-bit word -- wrong colour at
             // correct coordinates, which is the "noise, not imagery" signature
             // in `docs/rt64/RT64-WM2000-TEXTURE-STATE.md`.
-            ((destination & mask) as u16, advance, advance & 1 != 0)
+            let row = word
+                .checked_mul(u64::from(dxt.get()))
+                .ok_or("TMEM LoadBlock DXT product overflows")?
+                >> 11;
+            TransferCursor {
+                row,
+                column_word: word,
+            }
         }
         TmemLoadKind::Tile { .. } => {
             if words_per_row == 0 {
                 return Err("TMEM LoadTile row word count is zero");
             }
-            let row = word / u64::from(words_per_row);
-            let within = word % u64::from(words_per_row);
-            let destination = u64::from(descriptor.tmem().get())
-                .checked_add(
-                    row.checked_mul(line)
-                        .ok_or("TMEM LoadTile row offset overflows")?,
-                )
-                .and_then(|value| value.checked_add(within))
-                .ok_or("TMEM LoadTile destination word overflows")?;
-            let mask = match layout {
-                TmemTransferLayout::Linear64 => 0x01ff,
-                TmemTransferLayout::SplitBanks64 => 0x00ff,
-            };
-            // Same rule as the Block arm above, and the same citation:
-            // `tile_tlut_common_cs_decoder` (`tex.c:939-970`) seeds the span
-            // from `tl` and `tc_pipeline_load`'s `TRELATIVE` takes it back
-            // off, so the exchange bit is the tile-relative row alone.
+            // Same rule as the Block arm above: the exchange bit is the
+            // tile-relative row alone.
             //
             // This arm's previous `(low_t.integer() + row) & 1` was harmless
             // in isolation -- the reader carried the identical term, so the
@@ -600,7 +662,10 @@ pub(crate) fn project_tmem_transfer_word(
             // placed every odd-origin tile's bytes at non-hardware addresses,
             // and it is the term whose LoadBlock counterpart did NOT cancel.
             // Removing it from both sides makes the layout hardware's own.
-            ((destination & mask) as u16, row, row & 1 != 0)
+            TransferCursor {
+                row: word / u64::from(words_per_row),
+                column_word: word % u64::from(words_per_row),
+            }
         }
         TmemLoadKind::Tlut { .. } => {
             // SGI RDP Command Summary Table 10 / libultra `gbi.h`
@@ -621,26 +686,56 @@ pub(crate) fn project_tmem_transfer_word(
             // function's doc comment for why (RT64/`write_tlut` reference
             // parity, not a proven silicon fact).
             let destination_word = project_tlut_full_domain_word(descriptor.tmem().get(), word);
-            (destination_word, word, false)
+            let row_advance =
+                u16::try_from(word).map_err(|_| "TMEM transfer row advance exceeds u16")?;
+            return Ok(TmemTransferGeometry {
+                destination_word,
+                row_advance,
+                odd_row_exchange: false,
+                physical: TmemTransferPhysicalWord::Linear(
+                    TmemRange::try_new(
+                        u32::from(destination_word) * 8,
+                        u32::from(destination_word) * 8 + 8,
+                    )
+                    .map_err(|_| "linear TMEM transfer word is outside TMEM")?,
+                ),
+            });
         }
     };
     let row_advance =
-        u16::try_from(row_advance).map_err(|_| "TMEM transfer row advance exceeds u16")?;
-    let destination = u32::from(destination_word);
-    let physical = match layout {
-        TmemTransferLayout::Linear64 => TmemTransferPhysicalWord::Linear(
-            TmemRange::try_new(destination * 8, destination * 8 + 8)
-                .map_err(|_| "linear TMEM transfer word is outside TMEM")?,
-        ),
+        u16::try_from(cursor.row).map_err(|_| "TMEM transfer row advance exceeds u16")?;
+    let odd_row_exchange = cursor.row & 1 != 0;
+    let (destination_word, physical) = match layout {
+        TmemTransferLayout::Linear64 | TmemTransferLayout::MirroredLinear64 => {
+            let column_word = if layout == TmemTransferLayout::MirroredLinear64 {
+                cursor.column_word >> 1
+            } else {
+                cursor.column_word
+            };
+            let destination = u64::from(descriptor.tmem().get())
+                .checked_add(column_word)
+                .and_then(|value| {
+                    value.checked_add(cursor.row.checked_mul(u64::from(descriptor.line_words()))?)
+                })
+                .ok_or("TMEM transfer destination word overflows")?;
+            let destination = (destination & 0x01ff) as u16;
+            let start = u32::from(destination) * 8;
+            (
+                destination,
+                TmemTransferPhysicalWord::Linear(
+                    TmemRange::try_new(start, start + 8)
+                        .map_err(|_| "linear TMEM transfer word is outside TMEM")?,
+                ),
+            )
+        }
         TmemTransferLayout::SplitBanks64 => {
-            let exchange = if odd_row_exchange { 4 } else { 0 };
-            let low = destination * 8 + exchange;
-            TmemTransferPhysicalWord::SplitBanks {
-                low: TmemRange::try_new(low, low + 4)
-                    .map_err(|_| "low split-bank TMEM fragment is outside TMEM")?,
-                high: TmemRange::try_new(low + 2048, low + 2052)
-                    .map_err(|_| "high split-bank TMEM fragment is outside TMEM")?,
-            }
+            let slot = SplitBankSlot::project(
+                descriptor.tmem(),
+                descriptor.line_words(),
+                cursor.row,
+                cursor.column_word,
+            )?;
+            (slot.containing_word(), slot.physical()?)
         }
     };
     Ok(TmemTransferGeometry {

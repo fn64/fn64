@@ -438,7 +438,11 @@ fn neutral_load_kind(kind: TmemLoadKind) -> NeutralTmemLoadKind {
 
 fn neutral_transfer_layout(layout: TmemTransferLayout) -> NeutralTmemTransferLayout {
     match layout {
-        TmemTransferLayout::Linear64 => NeutralTmemTransferLayout::Linear,
+        // The neutral words carry explicit linear physical ranges, so the
+        // mirrored column halving survives the mapping unchanged.
+        TmemTransferLayout::Linear64 | TmemTransferLayout::MirroredLinear64 => {
+            NeutralTmemTransferLayout::Linear
+        }
         TmemTransferLayout::SplitBanks64 => NeutralTmemTransferLayout::OddRowBankSwap,
     }
 }
@@ -1861,17 +1865,17 @@ mod tests {
         }
     }
 
-    /// A `SplitBanks64`-layout LoadBlock (RGBA32 source image) produces more
+    /// A `SplitBanks64`-layout LoadBlock (RGBA32 image, 32-bit tile) produces more
     /// than one TMEM destination journal access -- the exact shape
     /// `push_tmem_load`'s `extra_destination_accesses` /
     /// `push_command_decode_access` loop exists to push in journal order.
-    /// Reuses the same RGBA32/16-bit-tile-descriptor split-bank fixture as
-    /// `raw_dpc::mod::tests::rgba32_uses_texture_image_size_and_split_banks_despite_tile_size`.
+    /// Reuses the RGBA32 split-bank fixture of
+    /// `raw_dpc::mod::tests::rgba32_split_banks_follow_the_load_tile_size`.
     #[test]
     fn load_block_split_bank_pushes_every_destination_access_in_journal_order() {
         let mut words = Vec::new();
         words.extend(set_texture_image(0, 3, 2, 0x200));
-        words.extend(set_tile(7, 0, 255));
+        words.extend([word(SET_TILE, 3 << 19 | 255), 7 << 24]);
         words.extend(load_sync());
         words.extend([word(LOAD_BLOCK, 0), 7 << 24 | 1 << 12]);
         let (decoded, capture, journal) = decode_admitted_capture(words, (0x200, 0x208));

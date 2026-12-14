@@ -1522,6 +1522,64 @@ fn load_block_counts_source_sized_texels_with_mismatched_load_tile() {
 }
 
 
+/// Past the first source word, an RGBA32 block must keep packing four
+/// bytes per half per source word (paraLLEl-RDP `update_tmem_32`, RT64
+/// `tmemAdvance = 0x4`) so the two-bytes-per-texel reader finds every
+/// texel. DXT `0x200` makes rows 1 and 3 take the odd-row exchange.
+#[test]
+fn rgba32_load_block_packs_every_source_word_into_contiguous_half_slots() {
+    const WIDTH: usize = 8;
+    const HEIGHT: usize = 4;
+    let base = 0x100usize;
+    let texel = |index: usize| -> [u8; 4] {
+        [index as u8, 0x40 | index as u8, 0x80 | index as u8, 0xc0 | index as u8]
+    };
+    let mut rdram = vec![0u8; base + WIDTH * HEIGHT * 4];
+    for index in 0..WIDTH * HEIGHT {
+        for (byte, value) in texel(index).into_iter().enumerate() {
+            wr_u8(&mut rdram, base + index * 4 + byte, value);
+        }
+    }
+    let mut tex = TexState {
+        timg_addr: base as u32,
+        timg_fmt: G_IM_FMT_RGBA,
+        timg_siz: G_IM_SIZ_32B,
+        timg_width: WIDTH as u16,
+        ..Default::default()
+    };
+    tex.tiles[7] = Tile {
+        fmt: G_IM_FMT_RGBA,
+        siz: G_IM_SIZ_32B,
+        ..Default::default()
+    };
+    load_block_into_tmem(
+        &rdram,
+        &mut tex,
+        &[0; 16],
+        7,
+        u32::from(G_LOADBLOCK) << 24,
+        (7 << 24) | (((WIDTH * HEIGHT - 1) as u32) << 12) | 0x200,
+    );
+    tex.tiles[0] = Tile {
+        fmt: G_IM_FMT_RGBA,
+        siz: G_IM_SIZ_32B,
+        line: (WIDTH * 2 / 8) as u16,
+        lrs: ((WIDTH - 1) * 4) as u16,
+        lrt: ((HEIGHT - 1) * 4) as u16,
+        ..Default::default()
+    };
+    let texture = bind_texture_set(&tex, 0, 0, 0).expect("RGBA32 block must bind");
+    for t in 0..HEIGHT {
+        for s in 0..WIDTH {
+            assert_eq!(
+                texture.sample(s as f32, t as f32),
+                texel(t * WIDTH + s),
+                "texel ({s}, {t})"
+            );
+        }
+    }
+}
+
 #[test]
 fn decode_rgba16_covers_low_channels_and_alpha_edges() {
     // 0x0001 = opaque black; 0xffff = opaque white; 0x0842 has the

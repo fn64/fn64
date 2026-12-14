@@ -8,7 +8,18 @@
 //! [`docs/RENDER-WGPU-PORT-PLAN.md`](../../../../docs/RENDER-WGPU-PORT-PLAN.md)
 //! M4.1 scope. M4.2.0's transfer-word/effect-union split follows public
 //! Programming Manual section 13.9; undefined word padding is never promoted
-//! to defined texture content. YUV retains a source-only deferred contract
+//! to defined texture content. The load TILE's size selects the engine
+//! (`wire.rs` `transfer_layout`). A 32-bit image through a 32-bit tile
+//! transfers in split banks: each 64-bit source word (two texels) fills one
+//! four-byte slot of each 2 KiB half, R/G low and B/A high, so consecutive
+//! words pack two slots per TMEM word, rows stride `line * 8` bytes per
+//! half, and odd rows exchange slot pairs (`types.rs` `SplitBankSlot`, after
+//! paraLLEl-RDP `update_tmem_32` and RT64 `tmemAdvance = 0x4`). Through a
+//! 16-bit tile it loads linearly, two source words per TMEM word with the
+//! later kept (`MirroredLinear64`, after paraLLEl `update_tmem_16`). Other
+//! unmodeled image/tile pairs refuse by name as temporary lane gaps;
+//! `fn64-render-reference` keys on the image size instead and accepts them.
+//! YUV retains a source-only deferred contract
 //! until its destination rules are frozen. TLUT's destination transfer-plan
 //! geometry (M4.3.1) and physical-lane mask (M4.3.1b) are frozen. Each
 //! transfer word's defined destination-byte mask is a distinct, checked fact
@@ -46,6 +57,8 @@ mod read;
 #[cfg(test)]
 mod read_address_properties;
 mod sample;
+#[cfg(test)]
+mod split_bank_geometry_tests;
 mod state;
 mod texel;
 mod types;
