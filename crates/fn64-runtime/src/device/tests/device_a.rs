@@ -1749,6 +1749,22 @@ use super::*;
         assert_eq!(fabric.read_mmio(PI_CART_ADDR_REG).unwrap(), 0x10f1_9250);
     }
 
+    #[test]
+    fn pi_dram_addr_masks_to_24_bit_physical_rdram_offset() {
+        for written in [0x8002_d500u32, 0xa002_d500, 0xff02_d500] {
+            let mut fabric = fabric();
+            fabric.write_mmio(PI_DRAM_ADDR_REG, written).unwrap();
+            assert_eq!(fabric.read_mmio(PI_DRAM_ADDR_REG).unwrap(), 0x0002_d500);
+
+            fabric.write_mmio(PI_CART_ADDR_REG, 0x1000_1000).unwrap();
+            fabric.write_mmio(PI_WR_LEN_REG, 0x1f).unwrap();
+            assert_eq!(
+                fabric.pending_pi_request().unwrap().dram_addr,
+                RdramAddr::from_offset(0x0002_d500)
+            );
+        }
+    }
+
 
     #[test]
     fn typed_pi_offsets_must_fit_their_physical_windows() {
