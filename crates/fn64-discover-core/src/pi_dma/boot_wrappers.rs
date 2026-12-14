@@ -678,8 +678,13 @@ struct WrapState {
     maybe_stack_slots: BTreeSet<i32>,
     /// Constant global addresses that received a `WrapVal::Stack(_)` store.
     maybe_stack_globals: BTreeSet<u32>,
-    /// True once a `WrapVal::Stack(_)` is stored via an unknown base address.
+    /// True once a `WrapVal::Stack(_)` is stored via an unknown base address
+    /// that may alias either stack or global memory.
     stack_ptr_in_unknown_mem: bool,
+    /// True once a `WrapVal::Stack(_)` may have been stored into unknown
+    /// global/non-stack memory (e.g., `osPiStartDma` enqueueing `&ioMesg` into
+    /// the global PI queue without writing unrelated wrapper stack locals).
+    stack_ptr_in_unknown_global: bool,
 }
 
 impl WrapState {
@@ -706,11 +711,13 @@ impl WrapState {
             maybe_stack_slots: BTreeSet::new(),
             maybe_stack_globals: BTreeSet::new(),
             stack_ptr_in_unknown_mem: false,
+            stack_ptr_in_unknown_global: false,
         }
     }
 
     fn has_any_stack_ptr_slot(&self) -> bool {
         self.stack_ptr_in_unknown_mem
+            || self.stack_ptr_in_unknown_global
             || !self.maybe_stack_slots.is_empty()
             || !self.maybe_stack_globals.is_empty()
             || self.stack.values().any(|v| matches!(v, WrapVal::Stack(_)))
@@ -723,6 +730,7 @@ impl WrapState {
     /// frame (`slot < 0`).
     fn has_non_local_stack_ptr_slot(&self) -> bool {
         self.stack_ptr_in_unknown_mem
+            || self.stack_ptr_in_unknown_global
             || !self.maybe_stack_globals.is_empty()
             || self.maybe_stack_slots.iter().any(|&slot| slot >= 0)
             || self
@@ -911,6 +919,8 @@ impl WrapState {
                 .collect(),
             stack_ptr_in_unknown_mem: self.stack_ptr_in_unknown_mem
                 || other.stack_ptr_in_unknown_mem,
+            stack_ptr_in_unknown_global: self.stack_ptr_in_unknown_global
+                || other.stack_ptr_in_unknown_global,
         }
     }
 
@@ -989,6 +999,8 @@ impl WrapState {
                 .collect(),
             stack_ptr_in_unknown_mem: self.stack_ptr_in_unknown_mem
                 || back.stack_ptr_in_unknown_mem,
+            stack_ptr_in_unknown_global: self.stack_ptr_in_unknown_global
+                || back.stack_ptr_in_unknown_global,
         }
     }
 
@@ -1032,19 +1044,50 @@ impl WrapState {
         }
     }
 
-    fn clobber_call(&mut self, callee_arg_area_bytes: i32) {
+    fn clobber_call(
+        &mut self,
+        callee_arg_area_bytes: i32,
+        is_dma_call: bool,
+        summary: Option<&CalleeSummary>,
+    ) {
+        let dma_mb_reg = self.regs[4];
         // Clobber every register not proven preserved across verified callees
         // (`$s0..$s7` = 16..=23, `$sp` = 29, `$fp` = 30), including `$k0`, `$k1`, `$gp`, `$ra`.
         for reg in [
             1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 31,
         ] {
-            if matches!(self.regs[reg], WrapVal::Stack(_)) {
+            if is_dma_call && reg == 2 {
+                // `osPiStartDma` returns integer status `0` / `-1` in `$v0`, never a stack pointer.
+                self.maybe_stack_regs &= !(1u32 << reg);
+            } else if self.stack_addr_escaped || matches!(self.regs[reg], WrapVal::Stack(_)) {
                 self.maybe_stack_regs |= 1u32 << reg;
             }
             self.detach_reg_aliases(reg);
             self.regs[reg] = WrapVal::Unknown;
         }
         if self.stack_addr_escaped {
+            if is_dma_call {
+                match dma_mb_reg {
+                    WrapVal::Stack(io_off) if io_off.rem_euclid(4) == 0 => {
+                        for step in 0..6i32 {
+                            if let Some(slot) = io_off.checked_add(step * 4) {
+                                self.maybe_stack_slots.insert(slot);
+                            }
+                        }
+                        self.stack_ptr_in_unknown_global = true;
+                    }
+                    WrapVal::Const(_) => {
+                        self.stack_ptr_in_unknown_global = true;
+                    }
+                    _ => {
+                        self.stack_ptr_in_unknown_mem = true;
+                    }
+                }
+            } else if summary.is_none_or(|s| {
+                s.stored_arg_mask != 0 || s.may_clobber_caller_frame || s.may_write_unproven_ptr
+            }) {
+                self.stack_ptr_in_unknown_mem = true;
+            }
             self.clear_stack();
             return;
         }
@@ -2075,6 +2118,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                     .is_none_or(|slot| state.range_may_overlap_stack_ptr_slot(slot, 4)),
                 WrapVal::Const(c) => {
                     state.stack_ptr_in_unknown_mem
+                        || state.stack_ptr_in_unknown_global
                         || state
                             .maybe_stack_globals
                             .contains(&c.wrapping_add(imm as u32))
@@ -2227,6 +2271,7 @@ fn exec_wrap_word(state: &mut WrapState, word: u32) {
                 WrapVal::Const(c) => {
                     let eff = c.wrapping_add(imm as u32);
                     state.stack_ptr_in_unknown_mem
+                        || state.stack_ptr_in_unknown_global
                         || state.maybe_stack_globals.iter().any(|&g| {
                             let diff = eff.wrapping_sub(g) as i32;
                             (-7..=7).contains(&diff)
@@ -2520,6 +2565,7 @@ fn run_wrapper_pass(
     window: &[u32],
     entry_va: u32,
     os_pi_start_dma: u32,
+    callee_summaries: &BTreeMap<u32, CalleeSummary>,
     allow_backedges: bool,
 ) -> Option<PassResult> {
     // Store per-predecessor-edge incoming states and recompute each block's
@@ -2657,10 +2703,10 @@ fn run_wrapper_pass(
                 }
                 if *target_va == os_pi_start_dma {
                     dma_call_state = Some(state.clone());
-                    state.clobber_call(0x1c);
+                    state.clobber_call(0x1c, true, None);
                     state.reset_stepped_after_dma_call();
                 } else {
-                    state.clobber_call(0x10);
+                    state.clobber_call(0x10, false, callee_summaries.get(target_va));
                 }
                 propagate_edge(
                     cfg,
@@ -2908,12 +2954,81 @@ fn word_read_gprs(word: u32) -> u32 {
         }
         // Partial loads read both base `rs` and merged destination `rt`.
         0x1a | 0x1b | 0x22 | 0x26 => b(rs) | b(rt),
-        // Full loads and coprocessor loads/stores read base `rs`.
-        0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x30 | 0x31 | 0x32 | 0x34 | 0x35 | 0x36
-        | 0x37 | 0x39 | 0x3a | 0x3d | 0x3e => b(rs),
+        // Full loads, cache/pref ops (`rt` is op/hint, not a GPR), and coprocessor loads/stores read base `rs`.
+        0x20 | 0x21 | 0x23 | 0x24 | 0x25 | 0x27 | 0x2f | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35
+        | 0x36 | 0x37 | 0x39 | 0x3a | 0x3d | 0x3e => b(rs),
         // Integer stores read both base `rs` and value `rt`.
         0x28..=0x2e | 0x38 | 0x3c | 0x3f => b(rs) | b(rt),
         _ => b(rs) | b(rt),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnprovenWrite {
+    None,
+    /// Every unproven non-Const store so far was an aligned 4-byte `sw` at
+    /// `imm >= 0` onto a single exact incoming `CallerPtr(arg_mask, _)` within
+    /// byte range `[min_off, max_off + 4)` (e.g., `mq->validCount`/`mq->first`
+    /// at offsets 8..16 in `osRecvMesg`, disjoint from `mq->fullqueue` at 4).
+    SingleCallerBase {
+        arg_mask: u8,
+        min_off: i32,
+        max_off: i32,
+    },
+    Poisoned,
+}
+
+impl UnprovenWrite {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (UnprovenWrite::None, x) | (x, UnprovenWrite::None) => x,
+            (
+                UnprovenWrite::SingleCallerBase {
+                    arg_mask: m1,
+                    min_off: lo1,
+                    max_off: hi1,
+                },
+                UnprovenWrite::SingleCallerBase {
+                    arg_mask: m2,
+                    min_off: lo2,
+                    max_off: hi2,
+                },
+            ) if m1 == m2 && m1.count_ones() == 1 => UnprovenWrite::SingleCallerBase {
+                arg_mask: m1,
+                min_off: lo1.min(lo2),
+                max_off: hi1.max(hi2),
+            },
+            _ => UnprovenWrite::Poisoned,
+        }
+    }
+
+    fn is_load_disjoint(self, base: CalleeVal, imm: i32) -> bool {
+        match self {
+            UnprovenWrite::None => true,
+            UnprovenWrite::SingleCallerBase {
+                arg_mask,
+                min_off,
+                max_off,
+            } => match base {
+                CalleeVal::CallerPtr(m, off)
+                    if m == arg_mask && m.count_ones() == 1 && imm >= 0 =>
+                {
+                    let Some(load_off) = i32::try_from(off).ok().and_then(|o| o.checked_add(imm))
+                    else {
+                        return false;
+                    };
+                    let Some(load_end) = load_off.checked_add(4) else {
+                        return false;
+                    };
+                    let Some(write_end) = max_off.checked_add(4) else {
+                        return false;
+                    };
+                    load_end <= min_off || load_off >= write_end
+                }
+                _ => false,
+            },
+            UnprovenWrite::Poisoned => false,
+        }
     }
 }
 
@@ -2939,6 +3054,10 @@ struct CalleeSummary {
     /// True if the callee (or any nested callee) may store a synthesized /
     /// non-thread-context value into memory.
     may_write_crafted_mem: bool,
+    /// True if the callee (or any nested callee) may store an unproven
+    /// non-`Const` value to memory (blocking `GlobalPtr`/`loaded_ptr_regs`
+    /// laundering).
+    may_write_unproven_ptr: bool,
     /// True if the callee (or any nested callee) writes a non-safe value to COP0.
     may_taint_cop0: bool,
     /// True if the callee (or any nested callee) writes a non-safe value to
@@ -3005,6 +3124,11 @@ struct CalleeState {
     /// `!sp_escaped && !caller_ptr_mutated` (cannot alias `[callee_sp, 0)` even
     /// after storing constants like `&__osRunQueue` to memory).
     loaded_ptr_regs: u32,
+    /// Must-bitmask of GPRs holding an unmodified word loaded from memory while
+    /// `unproven_ptr_write == UnprovenWrite::None` (so storing it back to memory,
+    /// e.g. `osRecvMesg`'s `*msg = mq->msg[mq->first]` after `Const` thread-state
+    /// writes, cannot launder a computed pointer).
+    unproven_clean_load_regs: u32,
     /// Must-provenance of incoming arguments per GPR: `Some(mask)` iff EVERY
     /// path reaching this point holds an unmodified incoming `$a{k}` with bit
     /// `k` in `mask`; `None` if any path may hold a non-argument value.
@@ -3018,6 +3142,8 @@ struct CalleeState {
     stored_arg_base_mask: [u8; 4],
     /// True once any store writes a non-safe/crafted value to memory.
     may_write_crafted_mem: bool,
+    /// Tracks stores of unproven non-`Const` values to non-private memory.
+    unproven_ptr_write: UnprovenWrite,
     /// True once a non-safe GPR is moved into COP0.
     cop0_tainted: bool,
     /// True once a non-safe GPR is moved into COP1/2 or FP compute executes.
@@ -3064,11 +3190,13 @@ impl CalleeState {
             safe_mem_regs,
             clean_loaded_regs: 1u32 << 0,
             loaded_ptr_regs: 0,
+            unproven_clean_load_regs: 1u32 << 0,
             initial_arg_mask,
             stored_arg_mask: 0,
             stored_arg_wide_mask: 0,
             stored_arg_base_mask: [0u8; 4],
             may_write_crafted_mem: false,
+            unproven_ptr_write: UnprovenWrite::None,
             cop0_tainted: false,
             cop_data_tainted: false,
         }
@@ -3087,6 +3215,7 @@ impl CalleeState {
         self.safe_mem_regs &= !bit;
         self.clean_loaded_regs &= !bit;
         self.loaded_ptr_regs &= !bit;
+        self.unproven_clean_load_regs &= !bit;
         self.maybe_ptr_regs &= !bit;
         self.initial_arg_mask[reg] = None;
     }
@@ -3096,10 +3225,43 @@ impl CalleeState {
         val_reg: usize,
         is_cop_store: bool,
         small_field_base_arg: Option<u8>,
+        store_target: Option<(CalleeVal, i32, bool)>,
     ) {
+        let record_unproven_ptr = |this: &mut Self| {
+            let effect = match store_target {
+                // Private frame spill (`slot < 0x10`, covering `[callee_sp, 0)`
+                // plus o32 incoming arg save area `[0, 0x10)` which cannot be
+                // aliased by any escaped wrapper pointer >= `callee_sp + 0x10`).
+                Some((CalleeVal::Sp(sp), imm, true))
+                    if sp.checked_add(imm).is_some_and(|slot| slot < 0x10) =>
+                {
+                    UnprovenWrite::None
+                }
+                Some((CalleeVal::CallerPtr(m, off), imm, true))
+                    if m.count_ones() == 1 && imm >= 0 =>
+                {
+                    if let Some(eff) = i32::try_from(off)
+                        .ok()
+                        .and_then(|o| o.checked_add(imm))
+                        .filter(|e| e.rem_euclid(4) == 0)
+                    {
+                        UnprovenWrite::SingleCallerBase {
+                            arg_mask: m,
+                            min_off: eff,
+                            max_off: eff,
+                        }
+                    } else {
+                        UnprovenWrite::Poisoned
+                    }
+                }
+                _ => UnprovenWrite::Poisoned,
+            };
+            this.unproven_ptr_write = this.unproven_ptr_write.join(effect);
+        };
         if is_cop_store {
             if self.cop_data_tainted {
                 self.may_write_crafted_mem = true;
+                record_unproven_ptr(self);
             }
             return;
         }
@@ -3123,6 +3285,11 @@ impl CalleeState {
             }
         } else {
             self.may_write_crafted_mem = true;
+            if !matches!(self.regs[val_reg], CalleeVal::Const(_))
+                && (self.unproven_clean_load_regs & bit) == 0
+            {
+                record_unproven_ptr(self);
+            }
         }
     }
 
@@ -3220,11 +3387,15 @@ impl CalleeState {
             safe_mem_regs: (self.safe_mem_regs & other.safe_mem_regs) | 1u32,
             clean_loaded_regs: (self.clean_loaded_regs & other.clean_loaded_regs) | 1u32,
             loaded_ptr_regs: self.loaded_ptr_regs & other.loaded_ptr_regs,
+            unproven_clean_load_regs: (self.unproven_clean_load_regs
+                & other.unproven_clean_load_regs)
+                | 1u32,
             initial_arg_mask,
             stored_arg_mask: self.stored_arg_mask | other.stored_arg_mask,
             stored_arg_wide_mask: self.stored_arg_wide_mask | other.stored_arg_wide_mask,
             stored_arg_base_mask,
             may_write_crafted_mem: self.may_write_crafted_mem || other.may_write_crafted_mem,
+            unproven_ptr_write: self.unproven_ptr_write.join(other.unproven_ptr_write),
             cop0_tainted: self.cop0_tainted || other.cop0_tainted,
             cop_data_tainted: self.cop_data_tainted || other.cop_data_tainted,
         }
@@ -3264,11 +3435,11 @@ impl CalleeState {
                     return false;
                 }
                 self.invalidate_own_frame_range(start, width);
-                self.note_mem_store_value(val_reg, is_cop_store, None);
+                self.note_mem_store_value(val_reg, is_cop_store, None, Some((base, imm, end <= 0x10)));
                 true
             }
             CalleeVal::Const(_) => {
-                self.note_mem_store_value(val_reg, is_cop_store, None);
+                self.note_mem_store_value(val_reg, is_cop_store, None, None);
                 true
             }
             CalleeVal::CallerPtr(arg_mask, off) | CalleeVal::GlobalPtr(arg_mask, off)
@@ -3283,7 +3454,12 @@ impl CalleeState {
                 } else {
                     self.own_frame.clear();
                 }
-                self.note_mem_store_value(val_reg, is_cop_store, None);
+                self.note_mem_store_value(
+                    val_reg,
+                    is_cop_store,
+                    None,
+                    Some((base, imm, width == 4 && align_mask == !0)),
+                );
                 true
             }
             _ => {
@@ -3292,7 +3468,7 @@ impl CalleeState {
                 }
                 self.may_clobber_caller_frame = true;
                 self.own_frame.clear();
-                self.note_mem_store_value(val_reg, is_cop_store, None);
+                self.note_mem_store_value(val_reg, is_cop_store, None, None);
                 true
             }
         }
@@ -3327,6 +3503,9 @@ impl CalleeState {
             if summary.may_write_crafted_mem {
                 self.may_write_crafted_mem = true;
             }
+            if summary.may_write_unproven_ptr {
+                self.unproven_ptr_write = UnprovenWrite::Poisoned;
+            }
             if summary.may_taint_cop0 {
                 self.cop0_tainted = true;
             }
@@ -3351,12 +3530,23 @@ impl CalleeState {
                 }
             }
             if let Some(ret_arg_mask) = summary.returned_v0_ptr_arg_mask {
-                if self.allow_caller_ptr && !self.caller_ptr_mutated {
+                if self.allow_caller_ptr
+                    && !self.caller_ptr_mutated
+                    && !summary.may_write_unproven_ptr
+                {
                     let mut mapped_mask = 0u8;
                     let mut all_valid = true;
+                    if ret_arg_mask == 0 && self.unproven_ptr_write != UnprovenWrite::None {
+                        all_valid = false;
+                    }
                     for k in 0..4usize {
                         if (ret_arg_mask & (1u8 << k)) != 0 {
-                            match self.regs[4 + k] {
+                            let arg_val = self.regs[4 + k];
+                            if !self.unproven_ptr_write.is_load_disjoint(arg_val, 0) {
+                                all_valid = false;
+                                break;
+                            }
+                            match arg_val {
                                 CalleeVal::CallerPtr(m, _) | CalleeVal::GlobalPtr(m, _) => {
                                     mapped_mask |= m;
                                 }
@@ -3392,7 +3582,7 @@ impl CalleeState {
                     }
                 }
                 if (summary.stored_arg_mask & (1u8 << k)) != 0 {
-                    self.note_mem_store_value(4 + k, false, None);
+                    self.note_mem_store_value(4 + k, false, None, None);
                 }
             }
             self.written_caller_saved |= summary.must_written_caller_saved;
@@ -3413,11 +3603,13 @@ impl CalleeState {
             self.safe_mem_regs &= !bit;
             self.clean_loaded_regs &= !bit;
             self.loaded_ptr_regs &= !bit;
+            self.unproven_clean_load_regs &= !bit;
             self.initial_arg_mask[reg] = None;
         }
         if let Some(m) = returned_v0_ptr {
             self.regs[2] = CalleeVal::GlobalPtr(m, 0);
             self.maybe_ptr_regs &= !(1u32 << 2);
+            self.unproven_clean_load_regs |= 1u32 << 2;
         }
         if let Some(summary) = nested {
             if !self.may_write_crafted_mem && summary.returns_clean_loaded_v0 {
@@ -3464,8 +3656,29 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
     let imm = (word & 0xffff) as i16 as i32;
     let uimm = word & 0xffff;
 
+    let read_gprs = word_read_gprs(word);
     state.reads_uninit_caller_saved |=
-        word_read_gprs(word) & CALLER_SAVED_NON_ARG_MASK & !state.written_caller_saved;
+        read_gprs & CALLER_SAVED_NON_ARG_MASK & !state.written_caller_saved;
+
+    // A MIPS o32 callee may only read incoming callee-saved `$s0..$s7`/`$fp`
+    // (`CalleeVal::Initial(16..=23 | 30)`) to save them to its own stack frame.
+    // Reading an incoming callee-saved register in arithmetic or non-frame
+    // stores could manipulate an escaped wrapper stack pointer held in `$s*`.
+    let mut check_saved = read_gprs;
+    while check_saved != 0 {
+        let r = check_saved.trailing_zeros() as usize;
+        check_saved &= check_saved - 1;
+        if matches!(state.regs[r], CalleeVal::Initial(reg) if matches!(reg, 16..=23 | 30)) {
+            let is_own_frame_save = matches!(op, 0x2b | 0x3f)
+                && matches!(state.regs[rs], CalleeVal::Sp(_))
+                && rt == r
+                && rs != r;
+            if !is_own_frame_save {
+                state.caller_ptr_mutated = true;
+                state.mutated_caller_arg_mask |= 0x0f;
+            }
+        }
+    }
 
     let is_mem_op = matches!(op, 0x20..=0x3f);
     let is_branch_or_jump = matches!(op, 0x01..=0x07 | 0x14..=0x17);
@@ -3623,6 +3836,11 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
         } else {
             state.loaded_ptr_regs &= !dbit;
         }
+        if (state.unproven_clean_load_regs & sbit) != 0 {
+            state.unproven_clean_load_regs |= dbit;
+        } else {
+            state.unproven_clean_load_regs &= !dbit;
+        }
         if (state.maybe_ptr_regs & sbit) != 0 {
             state.maybe_ptr_regs |= dbit;
         } else {
@@ -3716,17 +3934,27 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
             // incoming arg save area); loads from constant globals or unproven-
             // clean pointers yield `GlobalPtr(0)` when `allow_caller_ptr` is active.
             let frame_limit = if state.allow_caller_ptr { 0x10 } else { 0 };
+            let disjoint_from_unproven = state
+                .unproven_ptr_write
+                .is_load_disjoint(state.regs[rs], imm);
             let value = match state.regs[rs] {
                 CalleeVal::Sp(sp) => sp
                     .checked_add(imm)
                     .filter(|&slot| slot < frame_limit && slot.rem_euclid(4) == 0)
                     .and_then(|slot| state.own_frame.get(&slot).copied())
                     .unwrap_or(CalleeVal::Unknown),
-                CalleeVal::Const(_) if state.allow_caller_ptr && !state.caller_ptr_mutated => {
+                CalleeVal::Const(_)
+                    if state.allow_caller_ptr
+                        && !state.caller_ptr_mutated
+                        && disjoint_from_unproven =>
+                {
                     CalleeVal::GlobalPtr(0, 0)
                 }
                 CalleeVal::CallerPtr(arg_mask, _) | CalleeVal::GlobalPtr(arg_mask, _)
-                    if state.allow_caller_ptr && !state.caller_ptr_mutated && imm == 0 =>
+                    if state.allow_caller_ptr
+                        && !state.caller_ptr_mutated
+                        && disjoint_from_unproven
+                        && imm == 0 =>
                 {
                     CalleeVal::GlobalPtr(arg_mask, 0)
                 }
@@ -3743,8 +3971,12 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                 state.safe_mem_regs |= 1u32 << rt;
                 state.clean_loaded_regs |= 1u32 << rt;
             }
+            if rt != 0 && state.unproven_ptr_write == UnprovenWrite::None {
+                state.unproven_clean_load_regs |= 1u32 << rt;
+            }
             if rt != 0
                 && loaded_from_non_stack
+                && disjoint_from_unproven
                 && state.allow_caller_ptr
                 && !state.sp_escaped
                 && !state.caller_ptr_mutated
@@ -3757,7 +3989,8 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
             if matches!(state.regs[rt], CalleeVal::Sp(_)) {
                 state.sp_escaped = true;
             }
-            match state.regs[rs] {
+            let base = state.regs[rs];
+            match base {
                 CalleeVal::Sp(sp) => {
                     let Some(slot) = sp.checked_add(imm) else {
                         return false;
@@ -3778,10 +4011,10 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                     } else {
                         state.invalidate_own_frame_range(slot, 4);
                     }
-                    state.note_mem_store_value(rt, false, None);
+                    state.note_mem_store_value(rt, false, None, Some((base, imm, true)));
                 }
                 CalleeVal::Const(_) => {
-                    state.note_mem_store_value(rt, false, None);
+                    state.note_mem_store_value(rt, false, None, Some((base, imm, true)));
                 }
                 CalleeVal::CallerPtr(arg_mask, off) | CalleeVal::GlobalPtr(arg_mask, off)
                     if imm >= 0 && off.saturating_add(imm as u32) <= 0x7fff =>
@@ -3800,7 +4033,12 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                     } else {
                         None
                     };
-                    state.note_mem_store_value(rt, false, small_field_base);
+                    state.note_mem_store_value(
+                        rt,
+                        false,
+                        small_field_base,
+                        Some((base, imm, true)),
+                    );
                 }
                 _ => {
                     if state.sp_escaped {
@@ -3808,7 +4046,7 @@ fn exec_callee_word(state: &mut CalleeState, word: u32) -> bool {
                     }
                     state.may_clobber_caller_frame = true;
                     state.own_frame.clear();
-                    state.note_mem_store_value(rt, false, None);
+                    state.note_mem_store_value(rt, false, None, None);
                 }
             }
         }
@@ -5256,10 +5494,12 @@ fn verify_scheduler_yield_primitive(
                         return None;
                     }
                     // Reject passing any `$sp`-derived register (other than `$sp`
-                    // itself) or post-store reloaded argument into a nested callee.
+                    // itself) or any post-store reloaded argument or callee-saved
+                    // register (`$s0..$s7`, `$fp`) into a nested callee.
                     const ARG_MASK: u32 = (1u32 << 4) | (1u32 << 5) | (1u32 << 6) | (1u32 << 7);
+                    const CALLEE_SAVED_MASK: u32 = (0xffu32 << 16) | (1u32 << 30);
                     if (sp_state.sp_direct & !(1u32 << 29)) != 0
-                        || (sp_state.sp_reloaded & ARG_MASK) != 0
+                        || (sp_state.sp_reloaded & (ARG_MASK | CALLEE_SAVED_MASK)) != 0
                     {
                         return None;
                     }
@@ -5667,6 +5907,7 @@ fn verify_returning_callee(
                         reads_uninit_caller_saved: 0,
                         must_written_caller_saved: 0,
                         may_write_crafted_mem: false,
+                        may_write_unproven_ptr: false,
                         may_taint_cop0: false,
                         may_taint_cop1: false,
                         stored_arg_mask: 0,
@@ -5901,6 +6142,7 @@ fn verify_returning_callee(
         let mut reads_uninit_caller_saved = 0u32;
         let mut must_written_caller_saved = CALLER_SAVED_NON_ARG_MASK;
         let mut may_write_crafted_mem = false;
+        let mut may_write_unproven_ptr = false;
         let mut may_taint_cop0 = false;
         let mut may_taint_cop1 = false;
         let mut stored_arg_mask = 0u8;
@@ -5915,6 +6157,7 @@ fn verify_returning_callee(
             reads_uninit_caller_saved |= st.reads_uninit_caller_saved;
             must_written_caller_saved &= st.written_caller_saved;
             may_write_crafted_mem |= st.may_write_crafted_mem;
+            may_write_unproven_ptr |= st.unproven_ptr_write != UnprovenWrite::None;
             may_taint_cop0 |= st.cop0_tainted;
             may_taint_cop1 |= st.cop_data_tainted;
             stored_arg_mask |= st.stored_arg_mask;
@@ -5940,6 +6183,7 @@ fn verify_returning_callee(
             reads_uninit_caller_saved |= st.reads_uninit_caller_saved;
             must_written_caller_saved &= st.written_caller_saved;
             may_write_crafted_mem |= st.may_write_crafted_mem;
+            may_write_unproven_ptr |= st.unproven_ptr_write != UnprovenWrite::None;
             may_taint_cop0 |= st.cop0_tainted;
             may_taint_cop1 |= st.cop_data_tainted;
             stored_arg_mask |= st.stored_arg_mask;
@@ -5948,7 +6192,7 @@ fn verify_returning_callee(
                 stored_arg_base_mask[k] |= st.stored_arg_base_mask[k];
             }
         }
-        if mutated_caller_arg_mask != 0 {
+        if mutated_caller_arg_mask != 0 || may_write_unproven_ptr {
             returned_v0_ptr_arg_mask = None;
         }
         let stored_arg_small_field_only = stored_arg_mask & !stored_arg_wide_mask;
@@ -5959,6 +6203,7 @@ fn verify_returning_callee(
             reads_uninit_caller_saved,
             must_written_caller_saved,
             may_write_crafted_mem,
+            may_write_unproven_ptr,
             may_taint_cop0,
             may_taint_cop1,
             stored_arg_mask,
@@ -5996,10 +6241,11 @@ fn verify_wrapper_candidate(
     // tail `j`, branch, or `jal`).
     forbidden_ranges.push((os_pi_start_dma, os_pi_start_dma.saturating_add(4)));
     let mut active_stack = BTreeSet::new();
+    let mut callee_summaries = BTreeMap::new();
     for block in &cfg.blocks {
         if let WrapTerm::Call { target_va, .. } = block.term {
-            if target_va != os_pi_start_dma
-                && verify_returning_callee(
+            if target_va != os_pi_start_dma && !callee_summaries.contains_key(&target_va) {
+                let summary = verify_returning_callee(
                     words,
                     image_va_start,
                     target_va,
@@ -6010,15 +6256,20 @@ fn verify_wrapper_candidate(
                     &forbidden_ranges,
                     0,
                     &mut active_stack,
-                )
-                .is_none()
-            {
-                return None;
+                )?;
+                callee_summaries.insert(target_va, summary);
             }
         }
     }
     // Pass 1: acyclic entry iteration — guarantees zero pre-call base offsets.
-    let entry_pass = run_wrapper_pass(&cfg, window, entry_va, os_pi_start_dma, false)?;
+    let entry_pass = run_wrapper_pass(
+        &cfg,
+        window,
+        entry_va,
+        os_pi_start_dma,
+        &callee_summaries,
+        false,
+    )?;
     let e_state = &entry_pass.dma_call_state;
     if e_state.regs[6] != WrapVal::Const(0) {
         return None;
@@ -6044,7 +6295,14 @@ fn verify_wrapper_candidate(
     }
 
     // Pass 2: full CFG fixpoint (including all branches and backedges).
-    let full_pass = run_wrapper_pass(&cfg, window, entry_va, os_pi_start_dma, true)?;
+    let full_pass = run_wrapper_pass(
+        &cfg,
+        window,
+        entry_va,
+        os_pi_start_dma,
+        &callee_summaries,
+        true,
+    )?;
     let f_state = &full_pass.dma_call_state;
     if f_state.regs[6] != WrapVal::Const(0) {
         return None;
@@ -7939,5 +8197,160 @@ mod tests {
                 "load opcode {load_op:#x} reloading exact Stack slot then subtracting must reject"
             );
         }
+
+        // 29a. Escaped `$sp + 0x18` passed to returning helper `F`, returned in `$v0`,
+        //      decremented by `-0x40`, and passed to `osRecvMesg` -> reject.
+        let mut escaped_ret_sub = build_valid();
+        escaped_ret_sub[w + 8] = i_type(0x09, 29, 4, 0x18); // $a0 = $sp + 0x18
+        escaped_ret_sub[w + 9] = jal(nested_va); // F returns $a0 in $v0
+        escaped_ret_sub[w + 10] = NOP;
+        escaped_ret_sub[w + 11] = i_type(0x09, 2, 4, -0x40); // addiu $a0, $v0, -0x40
+        escaped_ret_sub[w + 12] = jal(recv_va);
+        escaped_ret_sub[w + 13] = NOP;
+        escaped_ret_sub[w + 14] = i_type(0x23, 29, 31, 0x2c);
+        escaped_ret_sub[w + 15] = JR_RA;
+        escaped_ret_sub[w + 16] = i_type(0x09, 29, 29, 0x30);
+        escaped_ret_sub[n] = JR_RA;
+        escaped_ret_sub[n + 1] = r_type(4, 0, 2, 0x25); // or $v0, $a0, $zero
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &escaped_ret_sub,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "escaped stack pointer returned via $v0 then decremented before osRecvMesg must reject"
+        );
+
+        // 29b. Escaped `$sp + 0x18` stored into stack slot, passed to helper `F`,
+        //      returned in `$v0`, loaded via `lw $a0, 0($v0)`, decremented, and passed -> reject.
+        let mut escaped_ret_load_sub = build_valid();
+        escaped_ret_load_sub[w + 8] = i_type(0x09, 29, 4, 0x18); // $a0 = $sp + 0x18
+        escaped_ret_load_sub[w + 9] = i_type(0x2b, 29, 4, 0x18); // sw $a0, 0x18($sp)
+        escaped_ret_load_sub[w + 10] = jal(nested_va); // F returns $a0 in $v0
+        escaped_ret_load_sub[w + 11] = NOP;
+        escaped_ret_load_sub[w + 12] = i_type(0x23, 2, 4, 0); // lw $a0, 0($v0)
+        escaped_ret_load_sub[w + 13] = i_type(0x09, 4, 4, -0x40); // addiu $a0, $a0, -0x40
+        escaped_ret_load_sub[w + 14] = jal(recv_va);
+        escaped_ret_load_sub[w + 15] = NOP;
+        escaped_ret_load_sub[w + 16] = i_type(0x23, 29, 31, 0x2c);
+        escaped_ret_load_sub[w + 17] = JR_RA;
+        escaped_ret_load_sub[w + 18] = i_type(0x09, 29, 29, 0x30);
+        escaped_ret_load_sub[n] = JR_RA;
+        escaped_ret_load_sub[n + 1] = r_type(4, 0, 2, 0x25); // or $v0, $a0, $zero
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &escaped_ret_load_sub,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "escaped stack pointer reloaded via $v0 then decremented before osRecvMesg must reject"
+        );
+
+        // 29c. Escaped `$sp + 0x18` passed to helper `F` that stores `$a0` into a
+        //      global slot, then wrapper reloads from that global and decrements -> reject.
+        let mut escaped_callee_global_store = build_valid();
+        escaped_callee_global_store[w + 8] = i_type(0x09, 29, 4, 0x18); // $a0 = $sp + 0x18
+        escaped_callee_global_store[w + 9] = jal(nested_va);
+        escaped_callee_global_store[w + 10] = NOP;
+        escaped_callee_global_store[w + 11] = i_type(0x0f, 0, 8, 0x800f_u16 as i16);
+        escaped_callee_global_store[w + 12] = i_type(0x23, 8, 4, 0x100); // lw $a0, 0x100($t0)
+        escaped_callee_global_store[w + 13] = i_type(0x09, 4, 4, -0x40); // addiu $a0, $a0, -0x40
+        escaped_callee_global_store[w + 14] = jal(recv_va);
+        escaped_callee_global_store[w + 15] = NOP;
+        escaped_callee_global_store[w + 16] = i_type(0x23, 29, 31, 0x2c);
+        escaped_callee_global_store[w + 17] = JR_RA;
+        escaped_callee_global_store[w + 18] = i_type(0x09, 29, 29, 0x30);
+        escaped_callee_global_store[n] = i_type(0x0f, 0, 8, 0x800f_u16 as i16);
+        escaped_callee_global_store[n + 1] = i_type(0x2b, 8, 4, 0x100); // sw $a0, 0x100($t0)
+        escaped_callee_global_store[n + 2] = JR_RA;
+        escaped_callee_global_store[n + 3] = NOP;
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &escaped_callee_global_store,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "callee storing escaped stack pointer to global then wrapper reloading and decrementing must reject"
+        );
+
+        // 30. Yield reloads `$sp` into callee-saved `$s0`, calls helper `H` that copies
+        //     `$s0` into `$v0`, and stores through `0x1c($v0)` before clean `eret` -> reject.
+        let mut yield_callee_saved_sp_copy = build_valid();
+        yield_callee_saved_sp_copy[y] = i_type(0x3f, 5, 29, 240); // sd $sp, 240($a1)
+        yield_callee_saved_sp_copy[y + 1] = i_type(0x23, 5, 16, 240); // lw $s0, 240($a1)
+        yield_callee_saved_sp_copy[y + 2] = jal(nested_va); // H copies $s0 -> $v0
+        yield_callee_saved_sp_copy[y + 3] = NOP;
+        yield_callee_saved_sp_copy[y + 4] = i_type(0x2b, 2, 0, 0x1c); // sw $zero, 0x1c($v0)
+        yield_callee_saved_sp_copy[y + 5] = i_type(0x23, 26, 27, 284);
+        yield_callee_saved_sp_copy[y + 6] = MTC0_K1_EPC;
+        yield_callee_saved_sp_copy[y + 7] = ERET;
+        yield_callee_saved_sp_copy[n] = JR_RA;
+        yield_callee_saved_sp_copy[n + 1] = r_type(16, 0, 2, 0x25); // or $v0, $s0, $zero
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &yield_callee_saved_sp_copy,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "yield reloading $sp into callee-saved $s0 across nested helper call must reject"
+        );
+
+        // 31a. Wrapper puts `$sp + 0x18` into `$s1`; `recv` decrements `$s1`, stores to
+        //      `0($a1)`, reloads via `lw $t0, 0($a1)`, and writes `0x1c($t0)` -> reject.
+        let mut callee_s1_launder = build_valid();
+        callee_s1_launder[w + 8] = i_type(0x09, 29, 17, 0x18); // $s1 = $sp + 0x18
+        callee_s1_launder[w + 9] = i_type(0x09, 29, 4, 0x18); // $a0 = $sp + 0x18
+        callee_s1_launder[w + 10] = jal(recv_va);
+        callee_s1_launder[w + 11] = NOP;
+        callee_s1_launder[w + 12] = i_type(0x23, 29, 31, 0x2c);
+        callee_s1_launder[w + 13] = JR_RA;
+        callee_s1_launder[w + 14] = i_type(0x09, 29, 29, 0x30);
+        callee_s1_launder[r + 2] = i_type(0x09, 17, 8, -0x40); // addiu $t0, $s1, -0x40
+        callee_s1_launder[r + 3] = i_type(0x2b, 5, 8, 0); // sw $t0, 0($a1)
+        callee_s1_launder[r + 4] = i_type(0x23, 5, 8, 0); // lw $t0, 0($a1)
+        callee_s1_launder[r + 5] = i_type(0x2b, 8, 0, 0x1c); // sw $zero, 0x1c($t0)
+        callee_s1_launder[r + 6] = i_type(0x23, 29, 31, 0x1c);
+        callee_s1_launder[r + 7] = JR_RA;
+        callee_s1_launder[r + 8] = i_type(0x09, 29, 29, 0x20);
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &callee_s1_launder,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "callee reading live $s1 stack pointer and laundering through memory must reject"
+        );
+
+        // 31b. `recv` loads an unknown pointer from `4($a1)`, decrements it, stores to
+        //      `0($a1)`, reloads via `lw $t0, 0($a1)`, and writes `0x1c($t0)` -> reject.
+        let mut callee_mem_launder = build_valid();
+        callee_mem_launder[r + 2] = i_type(0x23, 5, 8, 4); // lw $t0, 4($a1)
+        callee_mem_launder[r + 3] = i_type(0x09, 8, 8, -0x40); // addiu $t0, $t0, -0x40
+        callee_mem_launder[r + 4] = i_type(0x2b, 5, 8, 0); // sw $t0, 0($a1)
+        callee_mem_launder[r + 5] = i_type(0x23, 5, 8, 0); // lw $t0, 0($a1)
+        callee_mem_launder[r + 6] = i_type(0x2b, 8, 0, 0x1c); // sw $zero, 0x1c($t0)
+        callee_mem_launder[r + 7] = i_type(0x23, 29, 31, 0x1c);
+        callee_mem_launder[r + 8] = JR_RA;
+        callee_mem_launder[r + 9] = i_type(0x09, 29, 29, 0x20);
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &callee_mem_launder,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "callee laundering decremented loaded pointer through memory store/reload must reject"
+        );
     }
 }
