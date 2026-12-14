@@ -194,6 +194,25 @@ impl GpuRdpRasterSession {
         true
     }
 
+    /// Evicts every cached GPU-resident color surface of a key other than
+    /// `keep` whose RDRAM footprint overlaps `keep`'s, mirroring
+    /// `ColorTargetRegistry` supersession at publication.
+    pub(crate) fn invalidate_color_overlapping_except(&mut self, keep: ColorTargetKey) -> usize {
+        let doomed: Vec<ColorTargetKey> = self
+            .color_targets
+            .keys()
+            .copied()
+            .filter(|key| {
+                *key != keep && crate::targets::physical_ranges_overlap(key.range(), keep.range())
+            })
+            .collect();
+        let count = doomed.len();
+        for key in doomed {
+            let _ = self.invalidate(key);
+        }
+        count
+    }
+
     /// Evicts every cached GPU-resident depth buffer whose RDRAM footprint
     /// overlaps `range` (except `keep`, when a GPU packet just committed that
     /// exact key) and releases their underlying GPU buffers.

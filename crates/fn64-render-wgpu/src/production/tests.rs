@@ -6,6 +6,7 @@
 //! they share stays here so each child can reach it through `use
 //! super::*`.
 
+mod aliasing;
 mod census;
 mod color;
 mod execute;
@@ -1759,6 +1760,7 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
     view.plan
@@ -2352,6 +2354,7 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
     view.plan.triangle_commands
@@ -2615,6 +2618,7 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
     view.plan
@@ -2683,6 +2687,7 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
     view.plan

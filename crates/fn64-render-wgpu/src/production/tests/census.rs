@@ -67,12 +67,13 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
     let mut registry = crate::targets::ColorTargetRegistry::try_new(layout, 2).unwrap();
     let mut batch = super::OrderedCpuColorBatch::new();
 
-    let (first, first_seed) = batch
-        .begin_member(&mut registry, key, Some(vec![0; key.range().len() as usize]))
-        .unwrap();
-    let (mut first_seed, mut first_coverage) =
-        first_seed.expect("first generation has an explicit zero base");
-    first_seed.fill(0x11);
+    let (first, first_input) = batch.begin_member(&mut registry, key).unwrap();
+    assert!(
+        matches!(first_input, super::OrderedMemberInput::GuestSeed),
+        "a first generation seeds from guest memory"
+    );
+    let first_seed = vec![0x11; key.range().len() as usize];
+    let mut first_coverage = crate::targets::ColorCoverageState::unknown(key.extent());
     for pixel in 0..key.extent().pixels() as usize {
         first_coverage.set_exact(pixel, crate::Coverage::FULL);
     }
@@ -84,9 +85,12 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
         Some(crate::targets::OrderedCpuColorContinuity::start(reservation, &first).unwrap());
     batch.tail = Some(first);
 
-    let (second, second_seed) = batch.begin_member(&mut registry, key, None).unwrap();
-    let (mut second_seed, second_coverage) =
-        second_seed.expect("successor consumes the prior CPU accumulator");
+    let (second, second_input) = batch.begin_member(&mut registry, key).unwrap();
+    let super::OrderedMemberInput::TailAccumulator((mut second_seed, second_coverage)) =
+        second_input
+    else {
+        panic!("successor consumes the prior CPU accumulator, got {second_input:?}");
+    };
     assert_eq!(second_seed.as_ptr(), first_pointer);
     assert_eq!(second_coverage, expected_coverage);
     assert_eq!(second.generation().get(), 2);
@@ -117,10 +121,10 @@ fn ordered_cpu_batch_moves_accumulators_and_flushes_both_compute_boundaries() {
 
     // Compute -> CPU: beginning a new CPU segment observes the flushed
     // private resident and reserves its exact successor.
-    let (third, third_seed) = batch.begin_member(&mut registry, key, None).unwrap();
+    let (third, third_input) = batch.begin_member(&mut registry, key).unwrap();
     assert_eq!(third.generation().get(), 3);
-    assert_eq!(
-        third_seed, None,
+    assert!(
+        matches!(third_input, super::OrderedMemberInput::DurableResident),
         "a durable resident is seeded by the ordinary path"
     );
 }

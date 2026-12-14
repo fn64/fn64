@@ -314,9 +314,42 @@ pub struct RawDpcResourcePlan {
     /// that carries its colour-image seed, or `None` when the target needs
     /// none. See [`FillSeedRead`].
     fill_seeds: Box<[FillSeedRead]>,
-    /// Every distinct `ColorTargetKey` written by a non-empty destination span
-    /// in this decode, in first-touch order.
+    /// Every `ColorTargetKey` written by a non-empty destination span in this
+    /// decode, in touch order. Replaying it with overlap supersession (see
+    /// [`PacketTargetLedger`]) yields the packet's surviving residents.
     written_targets: Box<[crate::targets::ColorTargetKey]>,
+}
+
+/// The color targets one packet's commands write, in stream order.
+///
+/// Mirrors `ColorTargetRegistry` residency: a write to one key supersedes
+/// every overlapping key written earlier in the packet or known resident
+/// before it, so the superseded key's next write declares a fresh guest seed
+/// instead of trusting bytes that are stale over the overlap.
+#[derive(Debug, Default)]
+pub(crate) struct PacketTargetLedger {
+    touched: Vec<crate::targets::ColorTargetKey>,
+}
+
+impl PacketTargetLedger {
+    fn holds_current_bytes(&self, state: &RdpState, key: crate::targets::ColorTargetKey) -> bool {
+        match self.touched.iter().rev().find(|touched| {
+            crate::targets::physical_ranges_overlap(touched.range(), key.range())
+        }) {
+            Some(latest) => *latest == key,
+            None => state.is_known_resident_target(&key),
+        }
+    }
+
+    fn record(&mut self, key: crate::targets::ColorTargetKey) {
+        if self.touched.last() != Some(&key) {
+            self.touched.push(key);
+        }
+    }
+
+    fn into_touch_order(self) -> Box<[crate::targets::ColorTargetKey]> {
+        self.touched.into_boxed_slice()
+    }
 }
 
 /// The exact ordered `ResourceAccess` run one admitted `FillRectangle`
@@ -1042,7 +1075,7 @@ fn decode_derivation(
     let mut commands = Vec::new();
     let mut fill_spans: Vec<FillAccessSpan> = Vec::new();
     let mut fill_seeds: Vec<FillSeedRead> = Vec::new();
-    let mut seeded_targets: Vec<crate::targets::ColorTargetKey> = Vec::new();
+    let mut seeded_targets = PacketTargetLedger::default();
     for (stream_index, stream) in packet.streams().iter().enumerate() {
         let flattened = FlattenedStream::new(workload, stream_index, stream);
         decode_stream(
@@ -1085,7 +1118,7 @@ fn decode_derivation(
         tmem_transfers,
         fill_spans: fill_spans.into_boxed_slice(),
         fill_seeds: fill_seeds.into_boxed_slice(),
-        written_targets: seeded_targets.into_boxed_slice(),
+        written_targets: seeded_targets.into_touch_order(),
     };
     Ok(RawDpcDecodeDerivation {
         #[cfg(test)]
@@ -1189,7 +1222,7 @@ fn decode_stream(
     commands: &mut Vec<DecodedRawDpcCommand>,
     fill_spans: &mut Vec<FillAccessSpan>,
     fill_seeds: &mut Vec<FillSeedRead>,
-    seeded_targets: &mut Vec<crate::targets::ColorTargetKey>,
+    seeded_targets: &mut PacketTargetLedger,
 ) -> Result<(), RawDpcDecodeError> {
     let mut offset = 0usize;
     while offset < stream.bytes.len() {
@@ -1615,7 +1648,7 @@ fn plan_fill(
     planned: &mut Vec<ResourceAccess>,
     fill_spans: &mut Vec<FillAccessSpan>,
     fill_seeds: &mut Vec<FillSeedRead>,
-    seeded_targets: &mut Vec<crate::targets::ColorTargetKey>,
+    seeded_targets: &mut PacketTargetLedger,
 ) -> Result<(), RawDpcDecodeError> {
     // The cycle type selects how a rectangle's *content* is produced, not
     // whether the command is legal. Three independent authorities agree:
@@ -1830,10 +1863,8 @@ fn plan_fill(
     {
         let key = derive_color_target_key(location, image, target_height, layout)?;
         let already_resident =
-            state.is_known_resident_target(&key) || seeded_targets.contains(&key);
-        if !seeded_targets.contains(&key) {
-            seeded_targets.push(key);
-        }
+            seeded_targets.holds_current_bytes(state, key);
+        seeded_targets.record(key);
         if guaranteed_full_overwrite || already_resident {
             None
         } else {
@@ -2077,7 +2108,7 @@ fn plan_texture_rectangle(
     planned: &mut Vec<ResourceAccess>,
     fill_spans: &mut Vec<FillAccessSpan>,
     fill_seeds: &mut Vec<FillSeedRead>,
-    seeded_targets: &mut Vec<crate::targets::ColorTargetKey>,
+    seeded_targets: &mut PacketTargetLedger,
 ) -> Result<(), RawDpcDecodeError> {
     let Some(other_mode) = state.other_mode() else {
         return Ok(());
@@ -2179,7 +2210,7 @@ fn plan_texture_rectangle(
     let seed = if let Some(target_height) = state.color_target_height().filter(|&h| h > 0) {
         let key = derive_color_target_key(location, image, target_height, layout)?;
         let already_resident =
-            state.is_known_resident_target(&key) || seeded_targets.contains(&key);
+            seeded_targets.holds_current_bytes(state, key);
         let planned_rows = if rectangle.x0 == 0 && rectangle.x1 + 1 == image.width() {
             1
         } else {
@@ -2195,9 +2226,7 @@ fn plan_texture_rectangle(
                 reason: "destination rectangle exceeds the bounded resource-plan access count",
             });
         }
-        if !seeded_targets.contains(&key) {
-            seeded_targets.push(key);
-        }
+        seeded_targets.record(key);
         if already_resident {
             None
         } else {
@@ -2409,7 +2438,7 @@ fn plan_raw_triangle(
     planned: &mut Vec<ResourceAccess>,
     fill_spans: &mut Vec<FillAccessSpan>,
     fill_seeds: &mut Vec<FillSeedRead>,
-    seeded_targets: &mut Vec<crate::targets::ColorTargetKey>,
+    seeded_targets: &mut PacketTargetLedger,
 ) -> Result<(), RawDpcDecodeError> {
     if !raw_triangle_is_executable(triangle) {
         raw_triangle_drop_stats::bump(0);
@@ -2500,7 +2529,7 @@ fn plan_raw_triangle(
         ranges.push(range);
     }
     let key = derive_color_target_key(location, image, height, layout)?;
-    let already_resident = state.is_known_resident_target(&key) || seeded_targets.contains(&key);
+    let already_resident = seeded_targets.holds_current_bytes(state, key);
     let needs_seed = !already_resident;
     if planned
         .len()
@@ -2512,9 +2541,7 @@ fn plan_raw_triangle(
             reason: "raw triangle exceeds the bounded resource-plan access count",
         });
     }
-    if !seeded_targets.contains(&key) {
-        seeded_targets.push(key);
-    }
+    seeded_targets.record(key);
     let seed = if needs_seed {
         Some(push_color_target_seed_access(
             location,

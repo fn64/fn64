@@ -245,6 +245,7 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
 
@@ -909,6 +910,7 @@ fn the_gpu_projection_list_gives_each_sprite_its_own_tmem_image() {
         None,
         None,
         None,
+        None,
     )
     .expect("the sprite strip must execute");
 
@@ -987,6 +989,7 @@ fn a_cpu_only_draw_omits_diagnostic_tmem_projections() {
         false,
         false,
         false,
+        None,
         None,
         None,
         None,
@@ -1228,6 +1231,7 @@ fn a_triangle_before_the_first_load_projects_durable_tmem_not_the_post_image() {
         true,
         false,
         false,
+        None,
         None,
         None,
         None,
@@ -3157,6 +3161,7 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        earlier_task_writes: None,
     };
     backend
         .coordinator

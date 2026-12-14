@@ -122,7 +122,7 @@ pub(crate) use state::WgpuCreateError;
 use state::{
     flush_compute_probe, push_finished_compute_probe, retain_compute_probe_draw,
     ComputeProgramAttribution, ComputeRasterDispatch, ComputeRasterProbe,
-    ComputeRasterProbeBuilder, ComputeRasterProbePush, OrderedCpuColorBatch,
+    ComputeRasterProbeBuilder, ComputeRasterProbePush, OrderedCpuColorBatch, OrderedMemberInput,
     PendingColorPublication, PendingFillPublication, PlannedNoRawTriangleReason,
     PlannedTaskCpuReason, PlannedTaskExecution, RawDpcCarryIn, RdpDrawState,
     COLOR_TARGET_REGISTRY_CAPACITY,

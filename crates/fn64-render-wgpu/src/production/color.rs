@@ -81,6 +81,9 @@ pub enum TaskComputeAdmissionRefusal {
     CommandOrder,
     EmptyDispatch,
     NoDispatches,
+    /// An earlier member of the same compute segment wrote an overlapping
+    /// target, whose bytes exist only after the segment completes.
+    SupersededTargetInSegment,
 }
 
 impl From<ComputeRasterAdmissionRefusal> for TaskComputeAdmissionRefusal {
@@ -468,6 +471,17 @@ pub(super) fn stage_color_commands(
             }
         }
     }
+    if collector.defer_compute_replacement {
+        if !runs.is_empty() {
+            // Deferred compute replacement commits a single target per member
+            // and drops `prior_targets`; multi-target packets (including
+            // intra-packet aliased A -> B) must run on the ordered CPU path.
+            return Err(WgpuRawDpcExecutionError::TaskBatchComputeNotAdmitted {
+                ordinal: collector.ordinal,
+                reason: TaskComputeAdmissionRefusal::SupersededTargetInSegment,
+            });
+        }
+    }
     let mut prior_targets: Vec<InitializedCandidateColorTarget> = Vec::new();
     let mut prior_target_write_counts: Vec<usize> = Vec::new();
     let mut prior_guest_writes = Vec::new();
@@ -511,6 +525,14 @@ pub(super) fn stage_color_commands(
             .as_deref()
             .expect("deferred compute execution requires a task color planner");
         let (preview, task_input) = batch.preview_candidate(registry, key)?;
+        if let TaskColorInput::SupersededInTask { .. } = task_input {
+            // The superseding member's bytes exist only once this compute
+            // segment completes; the ordered CPU retry sees them.
+            return Err(WgpuRawDpcExecutionError::TaskBatchComputeNotAdmitted {
+                ordinal: collector.ordinal,
+                reason: TaskComputeAdmissionRefusal::SupersededTargetInSegment,
+            });
+        }
         let plan = match plan_compute_raster_replacement(collector, &preview, &schedule, &tmem)? {
             ComputeRasterReplacementAdmission::Admitted(plan) => plan,
             ComputeRasterReplacementAdmission::Refused(reason) => {
@@ -541,17 +563,22 @@ pub(super) fn stage_color_commands(
 
         let initial_bytes = match task_input {
             TaskColorInput::DurableRegistry => {
-                if let Some(resident) = registry
-                    .residents()
-                    .iter()
-                    .find(|resident| resident.key() == key)
-                {
+                if let Some(resident) = registry.residents().iter().find(|resident| {
+                    resident.key() == key && Some(resident.generation()) == candidate.predecessor()
+                }) {
                     Some(resident.device_bytes().device_bytes().to_vec())
                 } else if candidate.predecessor().is_none() {
                     Some(
-                        resolve_captured_target_seed_bytes(
+                        resolve_transaction_seed_bytes(
                             &collector.plan,
                             &collector.reads,
+                            collector.earlier_task_writes,
+                            PriorTargetRuns {
+                                targets: &prior_targets,
+                                write_counts: &prior_target_write_counts,
+                                writes: &prior_guest_writes,
+                            },
+                            key,
                             &schedule,
                         )?
                         .ok_or(crate::targets::TexrectExecutionError::MissingSeedBytes { key })?,
@@ -563,6 +590,9 @@ pub(super) fn stage_color_commands(
                 }
             }
             TaskColorInput::PriorTaskCheckpoint => None,
+            TaskColorInput::SupersededInTask { .. } => {
+                unreachable!("a superseded compute candidate was refused before reservation")
+            }
         };
         collector.deferred_compute = Some(DeferredComputeColor {
             candidate,
@@ -602,22 +632,20 @@ pub(super) fn stage_color_commands(
                         .color_targets
                         .as_mut()
                         .expect("color_target_key populates the registry");
-                    let needs_guest_seed = batch.tail.as_ref().is_none_or(|tail| tail.key() != key)
-                        && !registry
-                            .residents()
-                            .iter()
-                            .any(|resident| resident.key() == key);
-                    let guest_seed = if needs_guest_seed {
-                        resolve_captured_target_seed_bytes(
+                    let (candidate, input) = batch.begin_member(registry, key)?;
+                    ordered_seed = match input {
+                        OrderedMemberInput::TailAccumulator(accumulator) => Some(accumulator),
+                        OrderedMemberInput::GuestSeed => resolve_transaction_seed_bytes(
                             &collector.plan,
                             &collector.reads,
+                            collector.earlier_task_writes,
+                            PriorTargetRuns::NONE,
+                            key,
                             &schedule,
                         )?
-                    } else {
-                        None
+                        .map(|bytes| (bytes, ColorCoverageState::unknown(key.extent()))),
+                        OrderedMemberInput::DurableResident => None,
                     };
-                    let (candidate, seed) = batch.begin_member(registry, key, guest_seed)?;
-                    ordered_seed = seed;
                     (candidate, None)
                 }
                 Some(batch) => {
@@ -691,66 +719,58 @@ pub(super) fn stage_color_commands(
         None
     };
 
-    // The accumulator. Seeded from the resident's real prior bytes when
-    // this target already exists, and left `None` for a brand-new target --
+    // The accumulator. Seeded from the exact generation this candidate
+    // chains from (a prior run of this packet or the resident), or, for a
+    // candidate with no predecessor, from guest memory plus this
+    // transaction's earlier writes. Left `None` when neither exists --
     // exactly the distinction `execute_fill_rectangle` already draws, and
     // deliberately NOT flattened to a zero buffer here, which would
     // fabricate content for a resident whose bytes failed to thread.
+    let prior_runs = PriorTargetRuns {
+        targets: &prior_targets,
+        write_counts: &prior_target_write_counts,
+        writes: &prior_guest_writes,
+    };
     let (mut accumulated, mut ordered_coverage) = task_cpu_phase_census::timed(
         collector.task_cpu_phase_census.as_deref_mut(),
         cpu_phase_attributed,
         task_cpu_phase_census::Phase::CandidateSeedCopy,
         || {
+            let registry = collector
+                .color_targets
+                .as_ref()
+                .expect("color_target_key populates the registry");
+            let chained = || {
+                chained_target_seed(
+                    registry,
+                    prior_runs.targets,
+                    &candidate,
+                    task_input == Some(TaskColorInput::PriorTaskCheckpoint),
+                )
+            };
             if replacement.is_none() {
-                let registry = collector
-                    .color_targets
-                    .as_ref()
-                    .expect("color_target_key populates the registry");
-                let seed = ordered_seed.or_else(|| {
-                    if let Some(prior) = prior_targets
-                        .iter()
-                        .rev()
-                        .find(|prior| prior.key() == key)
-                    {
-                        return Some((
-                            prior.device_bytes().device_bytes().to_vec(),
-                            prior.coverage().clone(),
-                        ));
-                    }
-                    if task_input == Some(TaskColorInput::PriorTaskCheckpoint) {
-                        None
-                    } else {
-                        registry
-                            .residents()
-                            .iter()
-                            .find(|resident| resident.key() == key)
-                            .map(|resident| {
-                                (
-                                    resident.device_bytes().device_bytes().to_vec(),
-                                    resident.coverage().clone(),
-                                )
-                            })
-                    }
-                });
+                let seed = ordered_seed.or_else(chained);
                 let seed = match seed {
                     Some(found) => Some(found),
-                    None if candidate.predecessor().is_none() => {
-                        resolve_captured_target_seed_bytes(
-                            &collector.plan,
-                            &collector.reads,
-                            &schedule,
-                        )?
-                        .map(|bytes| (bytes, ColorCoverageState::unknown(candidate.key().extent())))
-                    }
+                    None if candidate.predecessor().is_none() => resolve_transaction_seed_bytes(
+                        &collector.plan,
+                        &collector.reads,
+                        collector.earlier_task_writes,
+                        prior_runs,
+                        key,
+                        &schedule,
+                    )?
+                    .map(|bytes| (bytes, ColorCoverageState::unknown(candidate.key().extent()))),
                     None => None,
                 };
                 match seed {
                     Some((bytes, mut coverage)) => {
-                        coverage.reconcile_unknown_from_hidden(
-                            registry.hidden_coverage_ref(),
-                            key,
-                            &bytes,
+                        let hidden = resolve_transaction_hidden_coverage(
+                            registry,
+                            collector.earlier_task_writes,
+                            prior_runs,
                         );
+                        coverage.reconcile_unknown_from_hidden(&hidden, key, &bytes);
                         Ok::<_, WgpuRawDpcExecutionError>((Some(bytes), Some(coverage)))
                     }
                     None => Ok((
@@ -759,36 +779,17 @@ pub(super) fn stage_color_commands(
                     )),
                 }
             } else {
-                let bytes = ordered_seed.map(|(bytes, _)| bytes).or_else(|| {
-                    if let Some(prior) = prior_targets
-                        .iter()
-                        .rev()
-                        .find(|prior| prior.key() == key)
-                    {
-                        return Some(prior.device_bytes().device_bytes().to_vec());
-                    }
-                    if task_input == Some(TaskColorInput::PriorTaskCheckpoint) {
-                        None
-                    } else {
-                        collector
-                            .color_targets
-                            .as_ref()
-                            .expect("color_target_key populates the registry")
-                            .residents()
-                            .iter()
-                            .find(|resident| resident.key() == key)
-                            .map(|resident| resident.device_bytes().device_bytes().to_vec())
-                    }
-                });
+                let bytes = ordered_seed.or_else(chained).map(|(bytes, _)| bytes);
                 let bytes = match bytes {
                     Some(found) => Some(found),
-                    None if candidate.predecessor().is_none() => {
-                        resolve_captured_target_seed_bytes(
-                            &collector.plan,
-                            &collector.reads,
-                            &schedule,
-                        )?
-                    }
+                    None if candidate.predecessor().is_none() => resolve_transaction_seed_bytes(
+                        &collector.plan,
+                        &collector.reads,
+                        collector.earlier_task_writes,
+                        prior_runs,
+                        key,
+                        &schedule,
+                    )?,
                     None => None,
                 };
                 Ok((bytes, None))
@@ -1627,7 +1628,7 @@ fn command_seed_access_index(plan: &PlanCollector, kind: ColorCommandKind) -> Op
     }
 }
 
-pub(super) fn resolve_captured_target_seed_bytes(
+fn resolve_captured_target_seed_bytes(
     plan: &PlanCollector,
     reads: &CapturedGuestReadAuthority,
     schedule: &[(u32, ColorCommandKind)],
@@ -1649,6 +1650,159 @@ pub(super) fn resolve_captured_target_seed_bytes(
         .bytes(access_index, expected)
         .ok_or(WgpuRawDpcExecutionError::MissingFillSeedBytes { access_index })?;
     Ok(Some(logical_bytes_from_captured_rdram(captured)))
+}
+
+/// Earlier target runs of the packet being executed, with their guest writes
+/// in journal order (`write_counts[i]` leading writes belong to `targets[i]`).
+#[derive(Clone, Copy)]
+pub(super) struct PriorTargetRuns<'a> {
+    pub(super) targets: &'a [InitializedCandidateColorTarget],
+    pub(super) write_counts: &'a [usize],
+    pub(super) writes: &'a [CompletedWrite],
+}
+
+impl PriorTargetRuns<'_> {
+    pub(super) const NONE: Self = Self {
+        targets: &[],
+        write_counts: &[],
+        writes: &[],
+    };
+
+    fn for_each_guest_write_payload(
+        self,
+        mut visit: impl FnMut(fn64_render_ir::PhysicalRange, &[u8]),
+    ) {
+        let mut writes = self.writes;
+        for (target, &count) in self.targets.iter().zip(self.write_counts) {
+            let (own, rest) = writes.split_at(count);
+            visit_target_write_payloads(target, own, &mut visit);
+            writes = rest;
+        }
+    }
+}
+
+/// Visits each of `target`'s staged guest writes with the bytes it copies
+/// into RDRAM, sliced from the target's full image at the write's range.
+pub(super) fn visit_target_write_payloads(
+    target: &InitializedCandidateColorTarget,
+    writes: &[CompletedWrite],
+    visit: &mut impl FnMut(fn64_render_ir::PhysicalRange, &[u8]),
+) {
+    let base = target.key().address().get();
+    let bytes = target.device_bytes().device_bytes();
+    for write in writes {
+        let ResourceRegion::Rdram { range, .. } = write.access().region() else {
+            unreachable!("fill_completed_writes accepts only RDRAM color writes")
+        };
+        let start = (range.start().get() - base) as usize;
+        visit(range, &bytes[start..start + range.len() as usize]);
+    }
+}
+
+/// Bytes of the exact generation `candidate` chains from: the latest prior
+/// run of this packet or the durable resident, and only when its generation
+/// is the candidate's predecessor. A candidate whose key was superseded has
+/// no predecessor, so stale bytes of an older generation are never reused.
+fn chained_target_seed(
+    registry: &ColorTargetRegistry,
+    prior_targets: &[InitializedCandidateColorTarget],
+    candidate: &CandidateColorTarget,
+    prior_task_checkpoint: bool,
+) -> Option<(Vec<u8>, ColorCoverageState)> {
+    let predecessor = candidate.predecessor()?;
+    let key = candidate.key();
+    if let Some(prior) = prior_targets.iter().rev().find(|prior| prior.key() == key) {
+        return (prior.generation() == predecessor).then(|| {
+            (
+                prior.device_bytes().device_bytes().to_vec(),
+                prior.coverage().clone(),
+            )
+        });
+    }
+    if prior_task_checkpoint {
+        return None;
+    }
+    registry
+        .residents()
+        .iter()
+        .find(|resident| resident.key() == key && resident.generation() == predecessor)
+        .map(|resident| {
+            (
+                resident.device_bytes().device_bytes().to_vec(),
+                resident.coverage().clone(),
+            )
+        })
+}
+
+/// Seed for a candidate with no predecessor: its captured guest bytes,
+/// overlaid in order with every guest write an earlier task member or an
+/// earlier target run of this packet produced over the same bytes.
+///
+/// Captured guest reads are taken before any member of the transaction
+/// executes, while the transaction's own writes reach RDRAM only at
+/// publication. Overlaying them reproduces the RDRAM the target would hold if
+/// each submission had committed before the next one read it, which is how
+/// `fn64-render-reference` processes the same stream.
+pub(super) fn resolve_transaction_seed_bytes(
+    plan: &PlanCollector,
+    reads: &CapturedGuestReadAuthority,
+    earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
+    prior_runs: PriorTargetRuns<'_>,
+    key: ColorTargetKey,
+    schedule: &[(u32, ColorCommandKind)],
+) -> Result<Option<Vec<u8>>, WgpuRawDpcExecutionError> {
+    let Some(mut bytes) = resolve_captured_target_seed_bytes(plan, reads, schedule)? else {
+        return Ok(None);
+    };
+    let mut overlay = |range: fn64_render_ir::PhysicalRange, payload: &[u8]| {
+        overlay_rdram_bytes(key, &mut bytes, range, payload);
+    };
+    for earlier in earlier_task_writes.into_iter().flatten() {
+        earlier.for_each_guest_write_payload(&mut overlay);
+    }
+    prior_runs.for_each_guest_write_payload(&mut overlay);
+    Ok(Some(bytes))
+}
+
+fn resolve_transaction_hidden_coverage<'a>(
+    registry: &'a ColorTargetRegistry,
+    earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
+    prior_runs: PriorTargetRuns<'_>,
+) -> std::borrow::Cow<'a, crate::targets::RdramHiddenCoverage> {
+    let has_earlier = earlier_task_writes.is_some_and(|writes| !writes.is_empty());
+    if !has_earlier && prior_runs.targets.is_empty() {
+        return std::borrow::Cow::Borrowed(registry.hidden_coverage_ref());
+    }
+    let mut hidden = registry.hidden_coverage_ref().clone();
+    for earlier in earlier_task_writes.into_iter().flatten() {
+        earlier.apply_hidden_coverage(&mut hidden);
+    }
+    for prior in prior_runs.targets {
+        if let Ok(publication) = crate::targets::HiddenCoveragePublication::try_new(
+            prior.key(),
+            prior.device_bytes().device_bytes(),
+            prior.coverage(),
+        ) {
+            publication.apply_ref(&mut hidden);
+        }
+    }
+    std::borrow::Cow::Owned(hidden)
+}
+
+fn overlay_rdram_bytes(
+    key: ColorTargetKey,
+    bytes: &mut [u8],
+    range: fn64_render_ir::PhysicalRange,
+    payload: &[u8],
+) {
+    let base = key.address().get();
+    let start = range.start().get().max(base);
+    let end = range.end().min(key.range().end());
+    if start >= end {
+        return;
+    }
+    let source = (start - range.start().get()) as usize..(end - range.start().get()) as usize;
+    bytes[(start - base) as usize..(end - base) as usize].copy_from_slice(&payload[source]);
 }
 
 struct PacketDepthEntry {
@@ -1865,39 +2019,35 @@ fn stage_prior_target_run(
         .color_targets
         .as_ref()
         .expect("color_target_key_for_image populates the registry");
-    let seed = prior_targets
-        .iter()
-        .rev()
-        .find(|prior| prior.key() == key)
-        .map(|prior| {
-            (
-                prior.device_bytes().device_bytes().to_vec(),
-                prior.coverage().clone(),
-            )
-        })
-        .or_else(|| {
-            registry
-                .residents()
-                .iter()
-                .find(|resident| resident.key() == key)
-                .map(|resident| {
-                    (
-                        resident.device_bytes().device_bytes().to_vec(),
-                        resident.coverage().clone(),
-                    )
-                })
-        });
-    let seed = match seed {
+    let seed = match chained_target_seed(registry, prior_targets, &candidate, false) {
         Some(found) => Some(found),
-        None if candidate.predecessor().is_none() => {
-            resolve_captured_target_seed_bytes(&collector.plan, &collector.reads, schedule)?
-                .map(|bytes| (bytes, ColorCoverageState::unknown(key.extent())))
-        }
+        None if candidate.predecessor().is_none() => resolve_transaction_seed_bytes(
+            &collector.plan,
+            &collector.reads,
+            collector.earlier_task_writes,
+            PriorTargetRuns {
+                targets: prior_targets,
+                write_counts: prior_target_write_counts,
+                writes: prior_guest_writes,
+            },
+            key,
+            schedule,
+        )?
+        .map(|bytes| (bytes, ColorCoverageState::unknown(key.extent()))),
         None => None,
     };
     let (mut accumulated, mut ordered_coverage) = match seed {
         Some((bytes, mut coverage)) => {
-            coverage.reconcile_unknown_from_hidden(registry.hidden_coverage_ref(), key, &bytes);
+            let hidden = resolve_transaction_hidden_coverage(
+                registry,
+                collector.earlier_task_writes,
+                PriorTargetRuns {
+                    targets: prior_targets,
+                    write_counts: prior_target_write_counts,
+                    writes: prior_guest_writes,
+                },
+            );
+            coverage.reconcile_unknown_from_hidden(&hidden, key, &bytes);
             (Some(bytes), Some(coverage))
         }
         None => (None, Some(ColorCoverageState::unknown(key.extent()))),

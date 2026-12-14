@@ -764,7 +764,8 @@ pub struct InitializedCandidateColorTarget {
 /// The raster owner prepares this capability before transferring the guest
 /// commit ticket. That makes target publication after a successful guest
 /// commit structurally infallible: no competing candidate can change the
-/// predecessor, alias set, or capacity while this capability exists.
+/// predecessor, the overlapping residents it supersedes, or capacity while
+/// this capability exists.
 pub(crate) struct ResidentPublication<'registry> {
     registry: &'registry mut ColorTargetRegistry,
     initialized: InitializedCandidateColorTarget,
@@ -774,15 +775,6 @@ pub(crate) struct ResidentPublication<'registry> {
 impl<'registry> ResidentPublication<'registry> {
     pub(crate) fn publish(self) -> &'registry ResidentColorTarget {
         let key = self.initialized.candidate.key;
-        self.hidden
-            .apply(Arc::make_mut(&mut self.registry.hidden_coverage));
-        if !self.registry.depth_buffers.surfaces.is_empty() {
-            Arc::make_mut(&mut self.registry.depth_buffers).sync_on_color_write_rect(
-                key,
-                self.initialized.device_bytes.device_bytes(),
-                self.initialized.rectangle,
-            );
-        }
         let next = ResidentColorTarget {
             key,
             generation: self.initialized.candidate.generation,
@@ -790,18 +782,15 @@ impl<'registry> ResidentPublication<'registry> {
             device_bytes: self.initialized.device_bytes,
             coverage: self.initialized.coverage,
         };
-        if let Some(index) = self
-            .registry
-            .residents
-            .iter()
-            .position(|resident| resident.key == key)
-        {
-            self.registry.residents[index] = next;
-            return &self.registry.residents[index];
+        let rect = self.initialized.rectangle;
+        self.hidden
+            .apply(Arc::make_mut(&mut self.registry.hidden_coverage));
+        let index = self.registry.install_resident_index(next);
+        if !self.registry.depth_buffers.surfaces.is_empty() {
+            let bytes = self.registry.residents[index].device_bytes.device_bytes();
+            Arc::make_mut(&mut self.registry.depth_buffers)
+                .sync_on_color_write_rect(key, bytes, rect);
         }
-
-        let index = self.registry.residents.len();
-        self.registry.residents.push(next);
         &self.registry.residents[index]
     }
 }
@@ -911,6 +900,12 @@ impl InitializedCandidateColorTarget {
             patches: patches.into_boxed_slice(),
             coverage: coverage.into_boxed_slice(),
             hidden,
+            first_generation_base: self.candidate.predecessor.is_none().then(|| {
+                (
+                    Box::<[u8]>::from(self.device_bytes.device_bytes()),
+                    self.coverage.clone(),
+                )
+            }),
         })
     }
 
@@ -947,6 +942,10 @@ pub(crate) struct SparseInitializedColorCheckpoint {
     patches: Box<[SparseColorPatch]>,
     coverage: Box<[u8]>,
     hidden: HiddenCoveragePublication,
+    /// The complete executed image of a generation with no resident
+    /// predecessor. Without it the registry would have to invent every byte
+    /// outside the patches.
+    first_generation_base: Option<(Box<[u8]>, ColorCoverageState)>,
 }
 
 impl SparseInitializedColorCheckpoint {
@@ -1083,6 +1082,7 @@ impl SparseInitializedColorCheckpoint {
             patches,
             coverage: coverage.into_boxed_slice(),
             hidden,
+            first_generation_base: None,
         };
         Ok((checkpoint, writes))
     }
@@ -1093,6 +1093,10 @@ impl SparseInitializedColorCheckpoint {
 
     pub(crate) fn shared_payloads(&self) -> impl ExactSizeIterator<Item = Arc<[u8]>> + '_ {
         self.patches.iter().map(|patch| Arc::clone(&patch.bytes))
+    }
+
+    pub(crate) fn hidden_publication(&self) -> &HiddenCoveragePublication {
+        &self.hidden
     }
 
     #[cfg(test)]
@@ -1205,6 +1209,30 @@ impl RdramDepthBuffers {
         z_addr < r_end && r_start < z_end
     }
 
+    fn surface_overlaps_rect(
+        z_addr: u32,
+        z_extent: ColorTargetExtent,
+        key: ColorTargetKey,
+        rect: TargetRectangle,
+    ) -> bool {
+        if rect.width() == 0 || rect.height() == 0 {
+            return false;
+        }
+        let z_end = z_addr.saturating_add(z_extent.pixels().saturating_mul(2));
+        let base = key.address.get();
+        let bpp = u32::from(key.format.bytes_per_pixel());
+        let row_stride = key.extent.width().saturating_mul(bpp);
+        let col_start = rect.x().saturating_mul(bpp);
+        let col_len = rect.width().saturating_mul(bpp);
+        (rect.y()..(rect.y() + rect.height())).any(|row| {
+            let row_start = base
+                .saturating_add(row.saturating_mul(row_stride))
+                .saturating_add(col_start);
+            let row_end = row_start.saturating_add(col_len);
+            z_addr < row_end && row_start < z_end
+        })
+    }
+
     fn sync_on_color_write_rect(
         &mut self,
         key: ColorTargetKey,
@@ -1215,7 +1243,7 @@ impl RdramDepthBuffers {
             .surfaces
             .iter()
             .filter_map(|(&addr, surface)| {
-                Self::surface_overlaps(addr, surface.extent, key.range).then_some(addr)
+                Self::surface_overlaps_rect(addr, surface.extent, key, rect).then_some(addr)
             })
             .collect();
         for addr in overlapping {
@@ -1259,7 +1287,17 @@ impl RdramDepthBuffers {
             .surfaces
             .iter()
             .filter_map(|(&addr, surface)| {
-                Self::surface_overlaps(addr, surface.extent, key.range).then_some(addr)
+                patches
+                    .iter()
+                    .any(|patch| {
+                        let fn64_render_ir::ResourceRegion::Rdram { range, .. } =
+                            patch.write.access().region()
+                        else {
+                            return false;
+                        };
+                        Self::surface_overlaps(addr, surface.extent, range)
+                    })
+                    .then_some(addr)
             })
             .collect();
         let base = key.address.get();
@@ -1292,11 +1330,26 @@ pub(crate) struct StagedDepthSurface {
     pub(crate) cells: Arc<Vec<DepthCell>>,
 }
 
+/// Durable color-target residency.
+///
+/// Residents never overlap in RDRAM. Installing a generation for one key
+/// supersedes every resident of a different key whose byte range overlaps it:
+/// the superseded resident's bytes are stale over the overlap, and the guest
+/// copy of every byte it published is already in RDRAM, so the next
+/// generation of that key seeds from guest memory instead.
+///
+/// `retired_watermark` is the highest generation any evicted resident held.
+/// A candidate without a predecessor is minted above it and is accepted only
+/// while it stays above it: a predecessor-less candidate planned before an
+/// eviction may predate the evicted generation's writes, so its key being
+/// absent again does not make it current. One integer bounds this for every
+/// key, and a returning key still continues past every generation it had.
 #[derive(Clone, Debug)]
 pub struct ColorTargetRegistry {
     layout: PhysicalMemoryLayout,
     capacity: NonZeroUsize,
     residents: Vec<ResidentColorTarget>,
+    retired_watermark: u64,
     hidden_coverage: Arc<RdramHiddenCoverage>,
     depth_buffers: Arc<RdramDepthBuffers>,
 }
@@ -1318,13 +1371,17 @@ pub(crate) struct ColorTargetExecutionBatch {
 struct ReservedColorTargetGeneration {
     key: ColorTargetKey,
     generation: TargetGeneration,
-    predecessor: Option<TargetGeneration>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskColorInput {
     DurableRegistry,
     PriorTaskCheckpoint,
+    /// An earlier reservation in this transaction wrote `by`, which overlaps
+    /// the candidate. Neither the durable resident (if any) nor a task
+    /// checkpoint holds current bytes; the candidate seeds from guest memory
+    /// plus the transaction's earlier writes.
+    SupersededInTask { by: ColorTargetKey },
 }
 
 /// Non-empty proof that a task's completed color checkpoints form one exact
@@ -1343,24 +1400,19 @@ pub(crate) struct CompletedTaskColorSegment<'a> {
 pub(crate) struct OwnedTaskColorSegment {
     first_predecessor: Option<TargetGeneration>,
     final_checkpoint: InitializedCandidateColorTarget,
-}
-
-enum PreparedOwnedTaskShadowSlot {
-    Replace {
-        index: usize,
-        expected_generation: TargetGeneration,
-    },
-    Append {
-        expected_len: usize,
-    },
+    written_rects: Vec<TargetRectangle>,
 }
 
 /// Infallible install authority for one already-validated task shadow.
-/// Construction closes stale-generation, alias, capacity, and payload
-/// ownership failures before an enclosing transaction redeems any external
-/// coordinator or guest-publication authority.
+/// Construction closes stale-generation, capacity, and payload ownership
+/// failures before an enclosing transaction redeems any external
+/// coordinator or guest-publication authority. Installation supersedes
+/// overlapping residents of other keys.
 pub(crate) struct PreparedOwnedTaskShadowInstall {
-    slot: PreparedOwnedTaskShadowSlot,
+    expected_resident: Option<TargetGeneration>,
+    expected_len: usize,
+    expected_watermark: u64,
+    written_rects: Vec<TargetRectangle>,
     next: ResidentColorTarget,
 }
 
@@ -1406,6 +1458,7 @@ pub(crate) struct OrderedCpuColorContinuity {
     first_predecessor: Option<TargetGeneration>,
     tail_generation: TargetGeneration,
     tail_predecessor: Option<TargetGeneration>,
+    written_rects: Vec<TargetRectangle>,
 }
 
 impl OrderedCpuColorContinuity {
@@ -1419,6 +1472,7 @@ impl OrderedCpuColorContinuity {
             first_predecessor: initialized.candidate.predecessor,
             tail_generation: initialized.candidate.generation,
             tail_predecessor: initialized.candidate.predecessor,
+            written_rects: vec![initialized.rectangle],
         })
     }
 
@@ -1441,6 +1495,7 @@ impl OrderedCpuColorContinuity {
         }
         self.tail_generation = initialized.candidate.generation;
         self.tail_predecessor = initialized.candidate.predecessor;
+        self.written_rects.push(initialized.rectangle);
         Ok(self)
     }
 
@@ -1464,6 +1519,7 @@ impl OrderedCpuColorContinuity {
         Ok(OwnedTaskColorSegment {
             first_predecessor: self.first_predecessor,
             final_checkpoint,
+            written_rects: self.written_rects,
         })
     }
 }
@@ -1511,7 +1567,6 @@ impl ColorTargetExecutionBatch {
         self.reserved.push(ReservedColorTargetGeneration {
             key: candidate.key,
             generation: candidate.generation,
-            predecessor: candidate.predecessor,
         });
         Ok((candidate, input))
     }
@@ -1527,45 +1582,67 @@ impl ColorTargetExecutionBatch {
         registry: &ColorTargetRegistry,
         key: ColorTargetKey,
     ) -> Result<(CandidateColorTarget, TaskColorInput), TargetError> {
-        if let Some(previous) = self
+        registry.ensure_layout(key)?;
+        // Publication redeems reservations in order, so a predecessor-less
+        // candidate is checked against the watermark its earlier
+        // reservations leave behind, not the registry's current one.
+        let fresh = || -> Result<CandidateColorTarget, TargetError> {
+            Ok(CandidateColorTarget {
+                key,
+                generation: fresh_generation_above(
+                    registry.retired_watermark_after(self.reserved.iter().copied()),
+                    key,
+                )?,
+                predecessor: None,
+            })
+        };
+        let latest_overlapping = self
             .reserved
             .iter()
             .rev()
-            .find(|candidate| candidate.key == key)
-        {
-            let candidate = CandidateColorTarget {
-                key,
-                generation: previous.generation.successor(key)?,
-                predecessor: Some(previous.generation),
-            };
-            return Ok((candidate, TaskColorInput::PriorTaskCheckpoint));
-        }
-
-        if let Some(previous) = self.reserved.iter().find(|candidate| {
-            candidate.key != key && ranges_overlap(candidate.key.range, key.range)
-        }) {
-            return Err(TargetError::AliasedResidentTarget {
+            .find(|candidate| ranges_overlap(candidate.key.range, key.range));
+        let (candidate, input) = match latest_overlapping {
+            Some(previous) if previous.key == key => (
+                CandidateColorTarget {
+                    key,
+                    generation: previous.generation.successor(key)?,
+                    predecessor: Some(previous.generation),
+                },
+                TaskColorInput::PriorTaskCheckpoint,
+            ),
+            // `previous` installs before this candidate and supersedes any
+            // resident of `key`, so the candidate has no predecessor.
+            Some(previous) => (
+                fresh()?,
+                TaskColorInput::SupersededInTask { by: previous.key },
+            ),
+            // No reservation overlaps `key`, so none can evict its resident.
+            // Capacity is checked below against the projected resident set,
+            // never the pre-reservation registry.
+            None => (
+                match registry.resident_generation(key) {
+                    Some(resident) => CandidateColorTarget {
+                        key,
+                        generation: resident.successor(key)?,
+                        predecessor: Some(resident),
+                    },
+                    None => fresh()?,
+                },
+                TaskColorInput::DurableRegistry,
+            ),
+        };
+        let installed = self
+            .reserved
+            .iter()
+            .map(|reserved| reserved.key)
+            .chain(core::iter::once(key));
+        if registry.resident_count_after(installed) > registry.capacity.get() {
+            return Err(TargetError::RegistryFull {
+                capacity: registry.capacity.get(),
                 candidate: key,
-                resident: previous.key,
             });
         }
-
-        let candidate = registry.begin_candidate(key)?;
-        if candidate.predecessor.is_none() {
-            let mut new_keys = Vec::new();
-            for reserved in &self.reserved {
-                if reserved.predecessor.is_none() && !new_keys.contains(&reserved.key) {
-                    new_keys.push(reserved.key);
-                }
-            }
-            if registry.residents.len() + new_keys.len() == registry.capacity.get() {
-                return Err(TargetError::RegistryFull {
-                    capacity: registry.capacity.get(),
-                    candidate: key,
-                });
-            }
-        }
-        Ok((candidate, TaskColorInput::DurableRegistry))
+        Ok((candidate, input))
     }
 }
 
@@ -1584,9 +1661,167 @@ impl ColorTargetRegistry {
             layout,
             capacity,
             residents: Vec::with_capacity(capacity.get()),
+            retired_watermark: 0,
             hidden_coverage: Arc::new(RdramHiddenCoverage::new(layout)),
             depth_buffers: Arc::new(RdramDepthBuffers::default()),
         })
+    }
+
+    fn resident_generation(&self, key: ColorTargetKey) -> Option<TargetGeneration> {
+        self.residents
+            .iter()
+            .find(|resident| resident.key == key)
+            .map(|resident| resident.generation)
+    }
+
+    fn ensure_layout(&self, key: ColorTargetKey) -> Result<(), TargetError> {
+        if key.address.layout() != self.layout {
+            return Err(TargetError::MemoryLayoutMismatch {
+                registry_bytes: self.layout.bytes(),
+                target_bytes: key.address.layout().bytes(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The retired watermark after installing `reserved` in order, each
+    /// superseding every overlapping resident of a different key. Already
+    /// installed reservations replay idempotently or over-estimate, and an
+    /// over-estimate only skips generation numbers.
+    fn retired_watermark_after(
+        &self,
+        reserved: impl IntoIterator<Item = ReservedColorTargetGeneration>,
+    ) -> u64 {
+        let mut after: Vec<ReservedColorTargetGeneration> = self
+            .residents
+            .iter()
+            .map(|resident| ReservedColorTargetGeneration {
+                key: resident.key,
+                generation: resident.generation,
+            })
+            .collect();
+        let mut watermark = self.retired_watermark;
+        for install in reserved {
+            after.retain(|resident| {
+                if resident.key == install.key || !ranges_overlap(resident.key.range, install.key.range)
+                {
+                    return true;
+                }
+                watermark = watermark.max(resident.generation.get());
+                false
+            });
+            match after.iter_mut().find(|resident| resident.key == install.key) {
+                Some(resident) => resident.generation = install.generation,
+                None => after.push(install),
+            }
+        }
+        watermark
+    }
+
+    /// Rejects a candidate that no longer chains from the live registry: its
+    /// predecessor is not the resident generation, or it has no predecessor
+    /// and an eviction since it was planned has reached its generation.
+    fn validate_install(
+        &self,
+        key: ColorTargetKey,
+        generation: TargetGeneration,
+        predecessor: Option<TargetGeneration>,
+    ) -> Result<(), TargetError> {
+        let actual = self.resident_generation(key);
+        let retired_since_planned =
+            predecessor.is_none() && generation.get() <= self.retired_watermark;
+        if actual != predecessor || retired_since_planned {
+            return Err(TargetError::StaleCandidateGeneration {
+                key,
+                expected_predecessor: predecessor,
+                actual_resident: actual,
+            });
+        }
+        if actual.is_none() {
+            self.ensure_capacity_for(key)?;
+        }
+        Ok(())
+    }
+
+    /// Resident count after installing `keys` in order, each superseding
+    /// every overlapping resident of a different key.
+    fn resident_count_after(&self, keys: impl IntoIterator<Item = ColorTargetKey>) -> usize {
+        let mut keys_after: Vec<ColorTargetKey> =
+            self.residents.iter().map(|resident| resident.key).collect();
+        for key in keys {
+            keys_after.retain(|resident| *resident == key || !ranges_overlap(resident.range, key.range));
+            if !keys_after.contains(&key) {
+                keys_after.push(key);
+            }
+        }
+        keys_after.len()
+    }
+
+    fn ensure_capacity_for(&self, key: ColorTargetKey) -> Result<(), TargetError> {
+        if self.resident_count_after(core::iter::once(key)) > self.capacity.get() {
+            return Err(TargetError::RegistryFull {
+                capacity: self.capacity.get(),
+                candidate: key,
+            });
+        }
+        Ok(())
+    }
+
+    /// Removes every resident of a different key overlapping `key`, raising
+    /// the retired watermark past each, and returns `key`'s slot if it is
+    /// resident. Each evicted RGBA16 resident leaves its bytes as the depth
+    /// source for its footprint when no depth surface already covers it.
+    fn supersede_overlapping(&mut self, key: ColorTargetKey) -> Option<usize> {
+        let mut index = 0;
+        while index < self.residents.len() {
+            let resident = &self.residents[index];
+            if resident.key == key || !ranges_overlap(resident.key.range, key.range) {
+                index += 1;
+                continue;
+            }
+            let evicted = self.residents.remove(index);
+            self.retired_watermark = self.retired_watermark.max(evicted.generation.get());
+            self.retain_depth_source(&evicted);
+        }
+        self.residents
+            .iter()
+            .position(|resident| resident.key == key)
+    }
+
+    fn retain_depth_source(&mut self, evicted: &ResidentColorTarget) {
+        if evicted.key.format != ColorTargetFormat::Rgba16
+            || self.depth_buffers.surfaces.iter().any(|(&addr, surface)| {
+                RdramDepthBuffers::surface_overlaps(addr, surface.extent, evicted.key.range)
+            })
+        {
+            return;
+        }
+        Arc::make_mut(&mut self.depth_buffers).surfaces.insert(
+            evicted.key.address.get(),
+            DepthSurface {
+                extent: evicted.key.extent,
+                cells: Arc::new(unpack_fill_depth_bytes(evicted.device_bytes.device_bytes())),
+            },
+        );
+    }
+
+    /// Installs `next`, superseding overlapping residents of other keys.
+    /// Callers have already validated predecessor and capacity.
+    fn install_resident_index(&mut self, next: ResidentColorTarget) -> usize {
+        match self.supersede_overlapping(next.key) {
+            Some(index) => {
+                self.residents[index] = next;
+                index
+            }
+            None => {
+                assert!(
+                    self.residents.len() < self.capacity.get(),
+                    "color-target install preflight must have proven capacity"
+                );
+                self.residents.push(next);
+                self.residents.len() - 1
+            }
+        }
     }
 
     pub(crate) fn depth_surface(
@@ -1651,8 +1886,15 @@ impl ColorTargetRegistry {
         range: PhysicalRange,
         hidden_publication: &HiddenCoveragePublication,
     ) {
-        self.residents
-            .retain(|resident| !physical_ranges_overlap(resident.key.range(), range));
+        let mut index = 0;
+        while index < self.residents.len() {
+            if !physical_ranges_overlap(self.residents[index].key.range(), range) {
+                index += 1;
+                continue;
+            }
+            let evicted = self.residents.remove(index);
+            self.retired_watermark = self.retired_watermark.max(evicted.generation.get());
+        }
         let range_start = range.start().get();
         let range_end = range_start.saturating_add(range.len());
         let buffers = Arc::make_mut(&mut self.depth_buffers);
@@ -1691,41 +1933,21 @@ impl ColorTargetRegistry {
         &self,
         key: ColorTargetKey,
     ) -> Result<CandidateColorTarget, TargetError> {
-        if key.address.layout() != self.layout {
-            return Err(TargetError::MemoryLayoutMismatch {
-                registry_bytes: self.layout.bytes(),
-                target_bytes: key.address.layout().bytes(),
-            });
-        }
+        self.ensure_layout(key)?;
 
-        if let Some(resident) = self.residents.iter().find(|resident| resident.key == key) {
+        if let Some(resident) = self.resident_generation(key) {
             return Ok(CandidateColorTarget {
                 key,
-                generation: resident.generation.successor(key)?,
-                predecessor: Some(resident.generation),
+                generation: resident.successor(key)?,
+                predecessor: Some(resident),
             });
         }
 
-        if let Some(resident) = self
-            .residents
-            .iter()
-            .find(|resident| ranges_overlap(resident.key.range, key.range))
-        {
-            return Err(TargetError::AliasedResidentTarget {
-                candidate: key,
-                resident: resident.key,
-            });
-        }
-        if self.residents.len() == self.capacity.get() {
-            return Err(TargetError::RegistryFull {
-                capacity: self.capacity.get(),
-                candidate: key,
-            });
-        }
-
+        self.ensure_capacity_for(key)?;
+        let generation = fresh_generation_above(self.retired_watermark, key)?;
         Ok(CandidateColorTarget {
             key,
-            generation: TargetGeneration::FIRST,
+            generation,
             predecessor: None,
         })
     }
@@ -1747,27 +1969,13 @@ impl ColorTargetRegistry {
         segment: CompletedTaskColorSegment<'_>,
     ) -> Result<&ResidentColorTarget, TargetError> {
         let key = segment.key;
-        let predecessor = segment.first_predecessor;
-        let actual = self
-            .residents
-            .iter()
-            .find(|resident| resident.key == key)
-            .map(|resident| resident.generation);
-        if actual != predecessor {
-            return Err(TargetError::StaleCandidateGeneration {
-                key,
-                expected_predecessor: predecessor,
-                actual_resident: actual,
-            });
-        }
         let initialized = segment.final_checkpoint;
-        if !self.depth_buffers.surfaces.is_empty() {
-            Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(
-                key,
-                initialized.device_bytes.device_bytes(),
-                initialized.rectangle,
-            );
-        }
+        self.validate_install(
+            key,
+            initialized.candidate.generation,
+            segment.first_predecessor,
+        )?;
+        let rect = initialized.rectangle;
         let next = ResidentColorTarget {
             key,
             generation: initialized.candidate.generation,
@@ -1775,32 +1983,11 @@ impl ColorTargetRegistry {
             device_bytes: initialized.device_bytes.clone(),
             coverage: initialized.coverage.clone(),
         };
-        if let Some(index) = self
-            .residents
-            .iter()
-            .position(|resident| resident.key == key)
-        {
-            self.residents[index] = next;
-            return Ok(&self.residents[index]);
+        let index = self.install_resident_index(next);
+        if !self.depth_buffers.surfaces.is_empty() {
+            let bytes = self.residents[index].device_bytes.device_bytes();
+            Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(key, bytes, rect);
         }
-        if let Some(resident) = self
-            .residents
-            .iter()
-            .find(|resident| ranges_overlap(resident.key.range, key.range))
-        {
-            return Err(TargetError::AliasedResidentTarget {
-                candidate: key,
-                resident: resident.key,
-            });
-        }
-        if self.residents.len() == self.capacity.get() {
-            return Err(TargetError::RegistryFull {
-                capacity: self.capacity.get(),
-                candidate: key,
-            });
-        }
-        self.residents.push(next);
-        let index = self.residents.len() - 1;
         Ok(&self.residents[index])
     }
 
@@ -1821,18 +2008,12 @@ impl ColorTargetRegistry {
     ) -> Result<PreparedOwnedTaskShadowInstall, TargetError> {
         let initialized = segment.final_checkpoint;
         let key = initialized.candidate.key;
-        let actual = self
-            .residents
-            .iter()
-            .find(|resident| resident.key == key)
-            .map(|resident| resident.generation);
-        if actual != segment.first_predecessor {
-            return Err(TargetError::StaleCandidateGeneration {
-                key,
-                expected_predecessor: segment.first_predecessor,
-                actual_resident: actual,
-            });
-        }
+        self.validate_install(
+            key,
+            initialized.candidate.generation,
+            segment.first_predecessor,
+        )?;
+        let actual = self.resident_generation(key);
         let next = ResidentColorTarget {
             key,
             generation: initialized.candidate.generation,
@@ -1840,39 +2021,11 @@ impl ColorTargetRegistry {
             device_bytes: initialized.device_bytes,
             coverage: initialized.coverage,
         };
-        if let Some(index) = self
-            .residents
-            .iter()
-            .position(|resident| resident.key == key)
-        {
-            return Ok(PreparedOwnedTaskShadowInstall {
-                slot: PreparedOwnedTaskShadowSlot::Replace {
-                    index,
-                    expected_generation: self.residents[index].generation,
-                },
-                next,
-            });
-        }
-        if let Some(resident) = self
-            .residents
-            .iter()
-            .find(|resident| ranges_overlap(resident.key.range, key.range))
-        {
-            return Err(TargetError::AliasedResidentTarget {
-                candidate: key,
-                resident: resident.key,
-            });
-        }
-        if self.residents.len() == self.capacity.get() {
-            return Err(TargetError::RegistryFull {
-                capacity: self.capacity.get(),
-                candidate: key,
-            });
-        }
         Ok(PreparedOwnedTaskShadowInstall {
-            slot: PreparedOwnedTaskShadowSlot::Append {
-                expected_len: self.residents.len(),
-            },
+            expected_resident: actual,
+            expected_len: self.residents.len(),
+            expected_watermark: self.retired_watermark,
+            written_rects: segment.written_rects,
             next,
         })
     }
@@ -1881,102 +2034,55 @@ impl ColorTargetRegistry {
         &mut self,
         prepared: PreparedOwnedTaskShadowInstall,
     ) -> &ResidentColorTarget {
+        let key = prepared.next.key;
+        assert!(
+            self.residents.len() == prepared.expected_len
+                && self.retired_watermark == prepared.expected_watermark
+                && self.resident_generation(key) == prepared.expected_resident,
+            "prepared task-shadow install requires the preflighted live registry"
+        );
+        let index = self.install_resident_index(prepared.next);
         if !self.depth_buffers.surfaces.is_empty() {
-            Arc::make_mut(&mut self.depth_buffers).sync_on_color_write_rect(
-                prepared.next.key,
-                prepared.next.device_bytes.device_bytes(),
-                TargetRectangle::try_new(
-                    0,
-                    0,
-                    prepared.next.key.extent.width(),
-                    prepared.next.key.extent.height(),
-                )
-                .expect("resident extent forms a valid full rectangle"),
-            );
-        }
-        match prepared.slot {
-            PreparedOwnedTaskShadowSlot::Replace {
-                index,
-                expected_generation,
-            } => {
-                assert_eq!(
-                    self.residents
-                        .get(index)
-                        .map(|resident| resident.generation),
-                    Some(expected_generation),
-                    "prepared task-shadow replacement requires the preflighted live registry"
-                );
-                self.residents[index] = prepared.next;
-                &self.residents[index]
-            }
-            PreparedOwnedTaskShadowSlot::Append { expected_len } => {
-                assert_eq!(
-                    self.residents.len(),
-                    expected_len,
-                    "prepared task-shadow append requires the preflighted live registry"
-                );
-                assert!(
-                    self.residents.len() < self.capacity.get()
-                        && self.residents.iter().all(|resident| {
-                            !ranges_overlap(resident.key.range, prepared.next.key.range)
-                        }),
-                    "prepared task-shadow append preflight remains infallible"
-                );
-                self.residents.push(prepared.next);
-                &self.residents[expected_len]
+            let bytes = self.residents[index].device_bytes.device_bytes();
+            let depth_buffers = Arc::make_mut(&mut self.depth_buffers);
+            for rect in prepared.written_rects {
+                depth_buffers.sync_on_color_write_rect(key, bytes, rect);
             }
         }
+        &self.residents[index]
     }
 
     /// Applies one sparse packet checkpoint after that packet's guest commit.
-    /// A first-generation partial checkpoint starts from explicit zeroes,
-    /// matching the existing full-image executor's named uncovered-byte
-    /// semantics; a successor patches the exact prior resident bytes.
+    /// A first-generation checkpoint starts from the complete image its member
+    /// executed against (guest seed plus earlier transaction writes); a
+    /// successor patches the exact prior resident bytes.
     pub(crate) fn commit_sparse_checkpoint(
         &mut self,
-        checkpoint: SparseInitializedColorCheckpoint,
+        mut checkpoint: SparseInitializedColorCheckpoint,
     ) -> Result<&ResidentColorTarget, TargetError> {
         let key = checkpoint.key;
+        self.validate_install(key, checkpoint.generation, checkpoint.predecessor)?;
         let index = self
             .residents
             .iter()
             .position(|resident| resident.key == key);
-        let actual = index.map(|index| self.residents[index].generation);
-        if actual != checkpoint.predecessor {
-            return Err(TargetError::StaleCandidateGeneration {
-                key,
-                expected_predecessor: checkpoint.predecessor,
-                actual_resident: actual,
-            });
-        }
-        if index.is_none() {
-            if let Some(resident) = self
-                .residents
-                .iter()
-                .find(|resident| ranges_overlap(resident.key.range, key.range))
-            {
-                return Err(TargetError::AliasedResidentTarget {
-                    candidate: key,
-                    resident: resident.key,
-                });
-            }
-            if self.residents.len() == self.capacity.get() {
-                return Err(TargetError::RegistryFull {
-                    capacity: self.capacity.get(),
-                    candidate: key,
-                });
-            }
-        }
 
-        let mut bytes = match index {
-            Some(index) => {
-                core::mem::take(&mut self.residents[index].device_bytes.bytes).into_vec()
-            }
-            None => vec![0; key.range().len() as usize],
-        };
-        let mut coverage = match index {
-            Some(index) => self.residents[index].coverage.take_plane(),
-            None => ColorCoverageState::unknown(key.extent()),
+        let (mut bytes, mut coverage) = match index {
+            Some(index) => (
+                core::mem::take(&mut self.residents[index].device_bytes.bytes).into_vec(),
+                self.residents[index].coverage.take_plane(),
+            ),
+            // Only the test-only row-bin sealer builds a first generation
+            // without its executed image.
+            None => checkpoint.first_generation_base.take().map_or_else(
+                || {
+                    (
+                        vec![0; key.range().len() as usize],
+                        ColorCoverageState::unknown(key.extent()),
+                    )
+                },
+                |(bytes, coverage)| (bytes.into_vec(), coverage),
+            ),
         };
         let base = key.address().get();
         let bpp = key.format().bytes_per_pixel() as usize;
@@ -1993,10 +2099,6 @@ impl ColorTargetRegistry {
         checkpoint
             .hidden
             .apply_ref(Arc::make_mut(&mut self.hidden_coverage));
-        if !self.depth_buffers.surfaces.is_empty() {
-            Arc::make_mut(&mut self.depth_buffers)
-                .sync_on_sparse_color_write(key, &checkpoint.patches);
-        }
         let next = ResidentColorTarget {
             key,
             generation: checkpoint.generation,
@@ -2009,19 +2111,12 @@ impl ColorTargetRegistry {
             },
             coverage,
         };
-        match index {
-            Some(index) => self.residents[index] = next,
-            None => {
-                self.residents.push(next);
-            }
+        let installed = self.install_resident_index(next);
+        if !self.depth_buffers.surfaces.is_empty() {
+            Arc::make_mut(&mut self.depth_buffers)
+                .sync_on_sparse_color_write(key, &checkpoint.patches);
         }
-        Ok(match index {
-            Some(index) => &self.residents[index],
-            None => self
-                .residents
-                .last()
-                .expect("just inserted sparse resident"),
-        })
+        Ok(&self.residents[installed])
     }
 
     pub(crate) fn prepare_publication(
@@ -2033,51 +2128,30 @@ impl ColorTargetRegistry {
             initialized.device_bytes().device_bytes(),
             &initialized.coverage,
         )?;
-        let key = initialized.candidate.key;
-        let predecessor = initialized.candidate.predecessor;
-        let actual = self
-            .residents
-            .iter()
-            .find(|resident| resident.key == key)
-            .map(|resident| resident.generation);
-        if actual != predecessor {
-            return Err(TargetError::StaleCandidateGeneration {
-                key,
-                expected_predecessor: predecessor,
-                actual_resident: actual,
-            });
-        }
-
-        if self.residents.iter().any(|resident| resident.key == key) {
-            return Ok(ResidentPublication {
-                registry: self,
-                initialized,
-                hidden,
-            });
-        }
-
-        if let Some(resident) = self
-            .residents
-            .iter()
-            .find(|resident| ranges_overlap(resident.key.range, key.range))
-        {
-            return Err(TargetError::AliasedResidentTarget {
-                candidate: key,
-                resident: resident.key,
-            });
-        }
-        if self.residents.len() == self.capacity.get() {
-            return Err(TargetError::RegistryFull {
-                capacity: self.capacity.get(),
-                candidate: key,
-            });
-        }
+        self.validate_install(
+            initialized.candidate.key,
+            initialized.candidate.generation,
+            initialized.candidate.predecessor,
+        )?;
         Ok(ResidentPublication {
             registry: self,
             initialized,
             hidden,
         })
     }
+}
+
+fn fresh_generation_above(
+    watermark: u64,
+    key: ColorTargetKey,
+) -> Result<TargetGeneration, TargetError> {
+    watermark
+        .checked_add(1)
+        .map(TargetGeneration)
+        .ok_or(TargetError::GenerationExhausted {
+            key,
+            current: TargetGeneration(watermark),
+        })
 }
 
 fn ranges_overlap(left: PhysicalRange, right: PhysicalRange) -> bool {
@@ -2144,11 +2218,6 @@ pub enum TargetError {
     RegistryFull {
         capacity: usize,
         candidate: ColorTargetKey,
-    },
-    #[error("color-target candidate {candidate:?} aliases incompatible resident {resident:?}")]
-    AliasedResidentTarget {
-        candidate: ColorTargetKey,
-        resident: ColorTargetKey,
     },
     #[error(
         "color-target generation exhausted for {key:?} at {}",

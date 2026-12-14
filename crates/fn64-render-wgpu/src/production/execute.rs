@@ -77,6 +77,11 @@ pub(super) struct ExecutionCollector<'coord> {
     /// adapterless hosts or when explicit A/B compute replacement/probing is active.
     pub(super) rdp_raster_session:
         Option<&'coord mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
+    /// Publications staged by earlier members of the same task batch, in
+    /// member order. Their guest writes reach RDRAM only after the batch, so
+    /// every captured color seed predates them and must be overlaid with
+    /// them (see `resolve_transaction_seed_bytes`).
+    pub(super) earlier_task_writes: Option<&'coord VecDeque<PendingFillPublication>>,
 }
 
 /// What `stage_and_report` found for one sealed plan, structurally
@@ -1220,6 +1225,7 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
     defer_compute_replacement: bool,
     task_guest_read_pool: Option<&mut TaskGuestReadCapturePool>,
     rdp_raster_session: Option<&mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
+    earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
 ) -> Result<StagedRawDpcMember, StagedRawDpcFailure> {
     let observe_task_envelope = task_cpu_phase_census.is_some();
     let mut plan_visitor = PlanCollector::seeded(carry_in);
@@ -1247,6 +1253,7 @@ pub(super) fn stage_raw_dpc_member<C: PhysicalExecutionCoordinator>(
         defer_compute_replacement,
         deferred_compute: None,
         rdp_raster_session,
+        earlier_task_writes,
     };
     let (_, execution_view_gross_ns) = raw_dpc_execute_census::timed_observed(
         raw_dpc_execute_census::Phase::View,
@@ -1288,6 +1295,7 @@ pub(super) fn admit_task_compute_member<C: PhysicalExecutionCoordinator>(
     project_gpu_tmem: bool,
     color_execution_batch: &mut ColorTargetExecutionBatch,
     task_guest_read_pool: &mut TaskGuestReadCapturePool,
+    earlier_task_writes: &VecDeque<PendingFillPublication>,
 ) -> Result<TaskComputeDisposition, WgpuRawDpcExecutionError> {
     match stage_raw_dpc_member(
         coordinator,
@@ -1306,6 +1314,7 @@ pub(super) fn admit_task_compute_member<C: PhysicalExecutionCoordinator>(
         true,
         Some(task_guest_read_pool),
         None,
+        Some(earlier_task_writes),
     ) {
         Ok(staged)
             if matches!(
@@ -1486,6 +1495,7 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
     ordered_cpu_color_batch: Option<&mut OrderedCpuColorBatch>,
     mut task_cpu_phase_census: Option<&mut task_cpu_phase_census::Task>,
     rdp_raster_session: Option<&mut crate::targets::rdp_raster::session::GpuRdpRasterSession>,
+    earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
 ) -> Result<
     (
         BackendPreparedRawDpc,
@@ -1514,6 +1524,7 @@ pub(super) fn execute_raw_dpc_inner<C: PhysicalExecutionCoordinator>(
         false,
         task_guest_read_pool,
         rdp_raster_session,
+        earlier_task_writes,
     )
     .map_err(|failure| failure.error)?;
     let exact_physical_coverage = staged.compute_replacement_receipt.is_none();

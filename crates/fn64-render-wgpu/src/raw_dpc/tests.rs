@@ -596,7 +596,7 @@ fn truncation_table_reports_exact_context_for_every_width_class() {
             &mut commands,
             &mut Vec::new(),
             &mut Vec::new(),
-            &mut Vec::new(),
+            &mut PacketTargetLedger::default(),
         )
         .unwrap_err();
         assert!(matches!(
@@ -638,7 +638,7 @@ fn unknown_width_is_loud_with_complete_location() {
         &mut Vec::new(),
         &mut Vec::new(),
         &mut Vec::new(),
-        &mut Vec::new(),
+        &mut PacketTargetLedger::default(),
     )
     .unwrap_err();
     let RawDpcDecodeError::UnknownCommandWidth { location } = error else {
@@ -3898,7 +3898,7 @@ fn failed_fragment_register_packet_leaves_durable_state_unchanged() {
         &mut commands,
         &mut Vec::new(),
         &mut Vec::new(),
-        &mut Vec::new(),
+        &mut PacketTargetLedger::default(),
     )
     .unwrap_err();
     assert!(matches!(error, RawDpcDecodeError::TruncatedCommand { .. }));
