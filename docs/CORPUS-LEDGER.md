@@ -104,7 +104,8 @@ Owner lanes come from `tools/corpus-ledger/owners.json` (first matching rule).
 the ledger existed (`ledger.py ingest-legacy` reads it) and, for each, how its
 fn64 sha is known: `recorded` (the run wrote it), `filename`, `report`
 (REPORT.md or latest-summary.json names it), `landed-pr` (a PR tree measured
-just before it landed as that sha), `mtime-main` (main HEAD when the file was
+just before it landed as that sha), `worktree-base` (built from that main sha
+plus uncommitted tool changes), `mtime-main` (main HEAD when the file was
 written), or `unknown`, which is left blank and never guessed. The manifest
 also lists the files it skips and why.
 
@@ -123,8 +124,8 @@ also lists the files it skips and why.
   ledger uses `blank`, which matches the 60f summaries. Five ROMs rendered a
   non-uniform field and ended blank.
 - **Reel signature #309 lists one ROM that the ledger files as
-  `timeout:wall_backstop`.** That ROM's `record.json` was rewritten after
-  `signatures.json` was written.
+  `timeout:wall_backstop`.** d0a67a40 rewrote that ROM's `record.json` as a
+  backstop timeout; the pass's `signatures.json` still lists it under #309.
 
 Lane 1's "vi +7/-2, gfx +4/-0, non-uniform +3/-1, rc0 +2/-2" reproduces
 exactly as `ledger diff e3c34760 a1116f79`. Between the cc5d3579 sweep and
@@ -134,7 +135,7 @@ rc0 +17/-3.
 ## Nonclaims
 
 - The ledger reads what lanes wrote; it re-runs nothing.
-- `landed-pr` and `mtime-main` shas are attributions, not measurements of
+- `landed-pr`, `worktree-base` and `mtime-main` shas are attributions, not measurements of
   that exact tree.
 - The default owner rules are a first cut from latest-summary.json's cluster
   owners. CoS owns them.

@@ -167,8 +167,8 @@ def runtime_result(rom: str, row: dict, kind: str) -> Result:
         res.signature = sig.signal_signature(rc)
     elif kind == "diag" and _top_spin_pc(row) and not res.vi_irqs:
         res.signature = sig.spin_signature(_top_spin_pc(row))
-    elif res.non_uniform is False and vi is not None:
-        res.signature = sig.stall_class(vi, gfx or 0, audio or 0, d.get("pi_dma"), d.get("rcp_started"))
+    elif res.non_uniform is False and res.vi_irqs is not None:
+        res.signature = sig.stall_class(res.vi_irqs, gfx or 0, audio or 0, d.get("pi_dma"), d.get("rcp_started"))
         waits = blocked_on(row)
         if waits:
             res.signature += f" waits:{'/'.join(waits)}"
@@ -293,6 +293,12 @@ def stage_d_results(verdicts_path: Path) -> list[Result]:
     for rom, v in sorted(verdicts.items()):
         tier = "D2" if v.get("d2") else "D1" if v.get("d1") else "D0" if v.get("d0") else "none"
         res = Result(rom_sha256=rom, d_tier=tier, d_blocker=v.get("blocker"), timed_out=bool(v.get("timed_out")), vi_fields=v.get("fields"))
+        driven = verdicts_path.parent / "runs" / rom[:12] / "driven" / "run.json"
+        if driven.is_file():
+            run = json.loads(driven.read_text(encoding="utf-8"))
+            res.cpu_s = run.get("emulation_secs")
+            if res.cpu_s and run.get("vi_fields"):
+                res.fields_per_sec = round(run["vi_fields"] / res.cpu_s, 3)
         crash = v.get("crash")
         if crash:
             res.signature = sig.panic_signature(crash.get("site") or crash.get("location") or "", crash.get("message") or "")

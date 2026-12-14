@@ -7,6 +7,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from normalize import RUNTIME_KINDS
 from store import write_private
 
 D_RANK = {"none": 0, "D0": 1, "D1": 2, "D2": 3}
@@ -23,12 +24,12 @@ METRIC_LABEL = {
 }
 
 
-def metric(row, name: str) -> bool | None:
-    """True/False/None (not measured). A crashed row that printed no counters
-    counts as not having shown B/C/NU/audio in that run, the convention every
-    sweep report uses."""
+def metric(row, name: str, kind: str) -> bool | None:
+    """True/False/None (not measured). In a runtime run, a crashed row that
+    printed no counters counts as not having shown B/C/NU/audio in that run,
+    the convention every sweep report uses."""
     value = _metric(row, name)
-    if value is None and name in ("B", "C", "NU", "audio") and row["rc"] not in (0, None):
+    if value is None and kind in RUNTIME_KINDS and name in ("B", "C", "NU", "audio") and row["rc"] not in (0, None):
         return False
     return value
 
@@ -119,7 +120,7 @@ def latest_matrix(state: State, roms: list[str]) -> dict[str, dict]:
                     if row["d_tier"] is not None:
                         cell["stages"]["D"] = (row["d_tier"], run["run_id"])
                     continue
-                value = metric(row, stage)
+                value = metric(row, stage, kind)
                 if value is not None:
                     cell["stages"][stage] = (value, run["run_id"])
             if kind == "sweep-60f":
@@ -138,37 +139,43 @@ def latest_matrix(state: State, roms: list[str]) -> dict[str, dict]:
 
 def diff_runs(state: State, a: int, b: int) -> dict[str, dict[str, list[str]]]:
     ra, rb = state.results[a], state.results[b]
+    ka, kb = state.run(a)["kind"], state.run(b)["kind"]
     common = sorted(set(ra) & set(rb))
     out = {}
     for m in METRICS:
-        up, down = [], []
+        up, down, measured = [], [], []
         for rom in common:
-            va, vb = metric(ra[rom], m), metric(rb[rom], m)
+            va, vb = metric(ra[rom], m, ka), metric(rb[rom], m, kb)
             if va is None or vb is None:
                 continue
+            measured.append((va, vb))
             if vb and not va:
                 up.append(rom)
             elif va and not vb:
                 down.append(rom)
-        measured = [r for r in common if metric(ra[r], m) is not None and metric(rb[r], m) is not None]
-        raw_measured = any(_metric(ra[r], m) is not None and _metric(rb[r], m) is not None for r in common)
-        if measured and raw_measured:
-            out[m] = {"up": up, "down": down, "a": sum(bool(metric(ra[r], m)) for r in measured),
-                      "b": sum(bool(metric(rb[r], m)) for r in measured), "n": len(measured)}
+        # A metric neither run ever printed (only crash-implied False) is not a measurement.
+        printed = any(_metric(ra[r], m) is not None or _metric(rb[r], m) is not None for r in common)
+        if measured and printed:
+            out[m] = {"up": up, "down": down, "a": sum(bool(x) for x, _ in measured),
+                      "b": sum(bool(y) for _, y in measured), "n": len(measured)}
     return out
 
 
 def regressions_vs_previous(state: State, run_id: int) -> list[dict]:
-    """ROMs in `run_id` that dropped a metric against their latest earlier result of the same kind."""
+    """ROMs in `run_id` that dropped a metric against their latest earlier
+    main-scope result of the same kind, in main-history order. Candidate runs
+    are compared with main but never become the baseline."""
     run = state.run(run_id)
-    earlier = [r for r in state.runs if r["kind"] == run["kind"] and r["run_id"] < run_id]
+    kind = run["kind"]
+    earlier = sorted((r for r in state.runs if r["kind"] == kind and r["scope"] == "main" and r["run_id"] != run_id
+                      and state.order[r["run_id"]] < state.order[run_id]), key=lambda r: state.order[r["run_id"]])
     out = []
     for rom, row in sorted(state.results[run_id].items()):
         prev_run = next((p for p in reversed(earlier) if rom in state.results[p["run_id"]]), None)
         if prev_run is None:
             continue
         prev = state.results[prev_run["run_id"]][rom]
-        dropped = [m for m in METRICS if metric(prev, m) is True and metric(row, m) is False]
+        dropped = [m for m in METRICS if metric(prev, m, kind) is True and metric(row, m, kind) is False]
         if prev["d_tier"] and row["d_tier"] and D_RANK[row["d_tier"]] < D_RANK[prev["d_tier"]] and "D1" not in dropped:
             dropped.append(f"D {prev['d_tier']}->{row['d_tier']}")
         if dropped:
@@ -190,7 +197,7 @@ def funnel(state: State, total: int) -> list[dict]:
         for rom, row in state.results[run["run_id"]].items():
             cell = acc.setdefault(rom, {})
             for m in ("A", "B", "C", "NU"):
-                v = metric(row, m) if STAGE_KINDS[m] == run["kind"] else None
+                v = metric(row, m, run["kind"]) if STAGE_KINDS[m] == run["kind"] else None
                 if v is not None:
                     cell[m] = v
             if row["d_tier"] is not None and run["kind"] == STAGE_KINDS["D"]:
@@ -271,8 +278,7 @@ def render_html(state: State, index: list[dict], titles: dict[str, str], out_pat
         runs_js.append({k: run[k] for k in ("run_id", "fn64_sha", "sha_confidence", "sha_note", "kind", "scope", "label",
                                              "knobs", "owner_lane", "rom_count", "started_at", "source_file")})
         results_js[run["run_id"]] = [
-            [rom_ix[rom], b(metric(row, "rc0")), b(metric(row, "A")), b(metric(row, "B")), b(metric(row, "C")),
-             b(metric(row, "NU")), b(metric(row, "audio")), row["d_tier"], s_ix(row["signature"]), row["vi_fields"],
+            [rom_ix[rom], *(b(metric(row, m, run["kind"])) for m in ("rc0", "A", "B", "C", "NU", "audio")), row["d_tier"], s_ix(row["signature"]), row["vi_fields"],
              row["fields_per_sec"], row["stage_a_reason"]]
             for rom, row in sorted(state.results[run["run_id"]].items())
         ]

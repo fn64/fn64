@@ -23,7 +23,7 @@ KINDS = (
 )
 SCOPES = ("main", "candidate")
 # How the fn64 sha of a run is known, strongest first.
-SHA_CONFIDENCE = ("recorded", "filename", "report", "landed-pr", "mtime-main", "unknown")
+SHA_CONFIDENCE = ("recorded", "filename", "report", "landed-pr", "worktree-base", "mtime-main", "unknown")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (

@@ -83,8 +83,14 @@ class NormalizeTests(unittest.TestCase):
         self.assertIsNone(res.vi_irqs)
         self.assertEqual(res.signature, "crates/fn64-abi/src/a.rs:1 | x")
         row = {c: getattr(res, c) for c in store.RESULT_COLUMNS}
-        self.assertIs(views.metric(row, "B"), False)
-        self.assertIs(views.metric(row, "rc0"), False)
+        self.assertIs(views.metric(row, "B", "sweep-60f"), False)
+        self.assertIs(views.metric(row, "rc0", "sweep-60f"), False)
+        gate = {c: getattr(normalize.gate_result(ROMS[0], {"rc": 1, "err_class": "X"}), c) for c in store.RESULT_COLUMNS}
+        self.assertIsNone(views.metric(gate, "B", "aot-gate"))
+
+    def test_vi_counter_from_diag_still_classifies_the_stall(self):
+        res = normalize.runtime_result(ROMS[0], {"sha256": ROMS[0], "rc": 0, "blank": True, "diag": ["vi_irqs=0 pi_dma=0"]}, "sweep-180f")
+        self.assertEqual(res.signature, "stall:no-vi/no-pi")
 
     def test_timeout_wins_over_kill_signal(self):
         res = normalize.runtime_result(ROMS[0], self.row(rc=-15, timeout=True), "sweep-180f")
@@ -160,6 +166,40 @@ class RecordTests(unittest.TestCase):
             conn.execute("UPDATE results SET rc=0")
         with self.assertRaises(sqlite3.DatabaseError):
             conn.execute("DELETE FROM runs")
+
+    def test_candidate_runs_never_become_the_regression_baseline(self):
+        dead = [{"sha256": r, "rc": 0, "vi_irqs": 0, "blank": True} for r in ROMS]
+        live = [{"sha256": r, "rc": 0, "vi_irqs": 60, "blank": False} for r in ROMS]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("m1.jsonl", dead)))[0], 0)
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, "--scope", "candidate", str(self.sweep("c.jsonl", live)))
+        self.assertIn("0 regression", out)
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("m2.jsonl", dead)))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("0 regression", out)
+
+    def test_stage_d_dir_and_its_verdicts_are_one_source(self):
+        d = self.root / "sd"
+        d.mkdir()
+        (d / "verdicts.json").write_text(json.dumps({ROMS[0]: {"d0": True, "d1": False, "d2": False, "blocker": "input_ignored"}}))
+        self.assertEqual(self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, str(d))[0], 0)
+        rc, out = self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, str(d / "verdicts.json"))
+        self.assertEqual(rc, 2)
+        self.assertIn("already recorded", out)
+
+    def test_reel_without_a_recorded_commit_needs_sha(self):
+        rec = self.root / "full-x/roms/abc/play"
+        rec.mkdir(parents=True)
+        (rec / "record.json").write_text(json.dumps({"rom_sha256": ROMS[0], "capture": {"vi_fields": 10, "vi_interrupts": 10}}))
+        rc, out = self.cli("record", "--kind", "reel", str(self.root / "full-x"))
+        self.assertEqual(rc, 2)
+        self.assertIn("names no fn64 commit", out)
+        self.assertFalse(store.runs(store.connect(self.ldir)))
+
+    def test_sig_lists_roms_blocked_by_a_refusal(self):
+        rows = [{"sha256": ROMS[0], "rc": 1, "err_class": "OutsideAllMappings"}]
+        self.assertEqual(self.cli("record", "--kind", "aot-gate", "--sha", self.sha_a, str(self.sweep("g.jsonl", rows)))[0], 0)
+        rc, out = self.cli("sig", "refuse:Outside")
+        self.assertIn("now: " + ROMS[0][:12], out)
 
     def test_record_refuses_unknown_sha_unknown_kind_and_unknown_roms(self):
         src = self.sweep("a.jsonl", [{"sha256": ROMS[0], "rc": 0}])

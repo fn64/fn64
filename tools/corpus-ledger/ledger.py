@@ -117,8 +117,8 @@ def link_issue_prefixes(conn) -> None:
         if sig in known or " | " not in sig:
             continue
         site, msg = sig.split(" | ", 1)
-        hits = {issue for _, fmsg, issue in by_site.get(site, []) if fmsg.startswith(msg) or msg.startswith(fmsg)}
-        if len(hits) == 1 and msg:
+        hits = {issue for _, fmsg, issue in by_site.get(site, []) if fmsg and msg and (fmsg.startswith(msg) or msg.startswith(fmsg))}
+        if len(hits) == 1:
             store.set_signature_meta(conn, sig, hits.pop(), None, "prefix-of-filed")
 
 
@@ -136,6 +136,8 @@ def state_with_owners(conn) -> views.State:
 # --- record ----------------------------------------------------------------------
 
 def source_digest(path: Path) -> str:
+    if path.is_file() and path.name == "verdicts.json":
+        path = path.parent
     h = hashlib.sha256()
     if path.is_dir():
         for p in sorted(path.glob("roms/*/play/record.json")) + sorted(path.glob("verdicts.json")):
@@ -167,6 +169,8 @@ def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: st
         if not full:
             full, commit_time = resolve_sha(rec)
             confidence = "recorded"
+    if full is None and confidence != "unknown":
+        raise LedgerError(f"{source} names no fn64 commit; pass --sha")
     run = store.Run(
         fn64_sha=full, sha_confidence=confidence if full else "unknown", kind=kind, scope=scope, label=label,
         source_file=display_source, source_digest=source_digest(source), recorded_at=now_iso(), sha_note=sha_note,
@@ -207,6 +211,8 @@ def cmd_record(args) -> None:
         raise LedgerError("--sha is required (the fn64 commit the run measured)")
     if args.sha_unverified:
         raise LedgerError("--sha-unverified is not supported yet: fetch the commit so the ledger can order it")
+    if args.kind == "stage-d" and src.is_file():
+        src = src.parent
     run_id = record_run(
         conn, source=src, kind=args.kind, sha=args.sha, confidence="recorded", scope=args.scope,
         label=args.label or src.name, knobs=args.knobs, owner_lane=args.lane, host=args.host or socket.gethostname(),
@@ -308,7 +314,7 @@ def cmd_sig(args) -> None:
     else:
         rows = [e for e in table if q.lower() in e["signature"].lower()]
     for e in [{**e, "owner": state.sig_meta.get(e["signature"], {}).get("owner_lane")} for e in rows]:
-        roms = sorted(rom for rom, c in matrix.items() if c["signature"] == e["signature"])
+        roms = sorted(rom for rom, c in matrix.items() if e["signature"] in (c["signature"], c["refusal"]))
         print(f"{e['signature']}\n  issue {('#' + str(e['issue'])) if e['issue'] else '-'}  owner {e['owner'] or '-'}  "
               f"ROMs at latest main {e['now']}  ever {e['ever']}  first @{(e['first'] or '?')[:8]} (run #{e['first_run']})  "
               f"last @{(e['last'] or '?')[:8]} (run #{e['last_run']})")
@@ -333,7 +339,7 @@ def cmd_rom(args) -> None:
         row = state.results[run["run_id"]].get(rom)
         if row is None:
             continue
-        marks = " ".join(f"{m}={'-' if (v := views.metric(row, m)) is None else ('Y' if v else 'n')}" for m in ("rc0", "A", "B", "C", "NU"))
+        marks = " ".join(f"{m}={'-' if (v := views.metric(row, m, run['kind'])) is None else ('Y' if v else 'n')}" for m in ("rc0", "A", "B", "C", "NU"))
         d = f" D={row['d_tier']}" if row["d_tier"] else ""
         cand = " [candidate]" if run["scope"] == "candidate" else ""
         print(f"  #{run['run_id']:<3d} @{(run['fn64_sha'] or '?')[:8]} {run['kind']:12s} {marks}{d}  {row['signature'] or ''}  ({run['label']}{cand})")

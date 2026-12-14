@@ -1,6 +1,6 @@
 {
   "schema": "fn64.corpus-ledger.legacy-sources.v1",
-  "note": "Lane outputs written before the ledger existed. Paths are relative to ~/.local/state/pm. Each names how its fn64 sha is known: filename (in the file name), report (REPORT.md or latest-summary.json names it), landed-pr (a PR candidate measured just before it landed as this sha), mtime-main (main HEAD when the file was written), unknown (left blank, never guessed). Rows that name ROMs only by idx use idx_map.",
+  "note": "Lane outputs written before the ledger existed. Paths are relative to ~/.local/state/pm. Each names how its fn64 sha is known: filename (in the file name), report (REPORT.md or latest-summary.json names it), landed-pr (a PR candidate measured just before it landed as this sha), mtime-main (main HEAD when the file was written), worktree-base (built from this main sha plus uncommitted tool changes), unknown (left blank, never guessed). Rows that name ROMs only by idx use idx_map.",
   "idx_map": "fn64-corpus-audit/wave2/boot-capture-98-oam-765c.jsonl",
   "sources": [
     {"path": "fn64-corpus-audit/697/wave2-222-discover.jsonl", "kind": "discover", "sha": "b6415aa6", "confidence": "report", "scope": "main", "label": "#697 baseline discover", "note": "REPORT.md: #697 baseline b6415aa6"},
@@ -60,7 +60,7 @@
     {"path": "fn64-corpus-audit/wave2/lane-2c/pr20-gfx139-60.jsonl", "kind": "sweep-60f", "sha": null, "confidence": "unknown", "scope": "candidate", "label": "#722 PR 20 gfx 139", "note": "in review; tree not recorded"},
     {"path": "fn64-corpus-audit/wave2/lane-2c/pr19-gfx139-60.jsonl", "kind": "sweep-60f", "sha": null, "confidence": "unknown", "scope": "candidate", "label": "#722 PR 19 gfx 139", "note": "in review; tree not recorded"},
     {"path": "fn64-corpus-reel/full-b11613ef4c", "kind": "reel", "sha": "b11613ef4c", "confidence": "recorded", "scope": "main", "label": "corpus reel full", "knobs": "1800 fields, standard input, 120 s CPU cap", "signatures": "fn64-corpus-reel/full-b11613ef4c/signatures.json"},
-    {"path": "fn64-stage-d/sample", "kind": "stage-d", "sha": null, "confidence": "unknown", "scope": "main", "label": "Stage D sample 20", "knobs": "explore.toml, 180 s driven", "note": "verdicts.json records no fn64 commit; the Stage D tool landed later as 734ad2c2"}
+    {"path": "fn64-stage-d/sample", "kind": "stage-d", "sha": "b11613ef", "confidence": "worktree-base", "scope": "main", "label": "Stage D sample 20", "knobs": "policy explore-v1, criteria fn64.stage-d.criteria.v1, 180 s driven", "note": "Stage D lane: runtime is main b11613ef plus the then-uncommitted tools/stage-d, which landed as 734ad2c2"}
   ],
   "skipped": [
     {"path": "fn64-corpus-audit/wave2/discover-artifacts.jsonl", "reason": "cargo build artifact log, not ROM results"},
