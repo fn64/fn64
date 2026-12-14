@@ -59,7 +59,9 @@ pub(crate) use oracle::{pack_device_pixels, unpack_device_pixels};
 pub use oracle::{DeviceColorBytes, Rgba8};
 pub(crate) use raw_triangle::execute_raw_triangle_with_coverage;
 pub use raw_triangle::{execute_raw_triangle, DepthCell, RawTriangleDepth, RawTriangleTexture};
-pub(crate) use texrect::{clip_texrect_pixel_bounds, execute_texture_rectangle_owned};
+pub(crate) use texrect::{
+    clip_texrect_pixel_bounds_for_cycle, execute_texture_rectangle_owned,
+};
 pub use texrect::{RdpScissorRect, TexrectDraw};
 pub(crate) use triangle_pipeline::{
     admitted_triangle_fixture, ComputeHotColorBatch, ComputeHotColorDispatch, GeometrySpanSeed,

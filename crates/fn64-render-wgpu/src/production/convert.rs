@@ -466,6 +466,56 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
 /// pixel extent from the `RectViewportPixels` `texture_rectangle_vertices`
 /// produced, and the declared write run from the span the decoder recorded
 /// when it pushed those accesses.
+/// Constructs the [`crate::targets::TexrectDraw`] for a scheduled texrect
+/// command using the exact same [`crate::raw_dpc::planned_texrect_viewport_and_origin_offset`]
+/// geometry the planner used, falling back to `try_from_viewport_and_texcoords`
+/// when no 4-word raw wire payload is attached.
+pub(super) fn build_scheduled_texrect_draw(
+    viewport: fn64_render::RectViewportPixels,
+    upper_left: [f32; 2],
+    lower_right: [f32; 2],
+    other_mode: crate::OtherMode,
+    flipped_axes: bool,
+    raw_rect: Option<crate::raw_dpc::RawTextureRectangle>,
+) -> Result<crate::targets::TexrectDraw, crate::targets::TexrectExecutionError> {
+    if let Some(rect) = raw_rect {
+        if let Some((planned_viewport, origin_offset_x, origin_offset_y)) =
+            crate::raw_dpc::planned_texrect_viewport_and_origin_offset(
+                rect,
+                other_mode.cycle_type(),
+            )
+        {
+            return crate::targets::TexrectDraw::try_from_planned_wire(
+                planned_viewport,
+                rect.uls(),
+                rect.ult(),
+                rect.dsdx(),
+                rect.dtdy(),
+                other_mode.cycle_type() == CycleType::Copy,
+                flipped_axes,
+                origin_offset_x,
+                origin_offset_y,
+            );
+        }
+    }
+    let mut draw = crate::targets::TexrectDraw::try_from_viewport_and_texcoords(
+        viewport,
+        upper_left,
+        lower_right,
+    )?;
+    if let Some(rect) = raw_rect {
+        draw = draw.with_wire_gradients(
+            rect.dsdx(),
+            rect.dtdy(),
+            other_mode.cycle_type() == CycleType::Copy,
+        );
+    }
+    if flipped_axes {
+        draw = draw.with_flipped_axes();
+    }
+    Ok(draw)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized>(
     collector: &ExecutionCollector<'_>,
@@ -477,7 +527,7 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
     coverage: &mut Option<ColorCoverageState>,
     already_initialized: Option<TargetRectangle>,
 ) -> Result<crate::PrimitiveClip<(CompletedColorTargetWrite, Vec<ResourceAccess>)>, WgpuRawDpcExecutionError> {
-    let (span, triangle_index, tile_index, _, flipped_axes, _, wire_gradients) =
+    let (span, triangle_index, tile_index, _, flipped_axes, _, raw_rect) =
         collector.plan.texrect_commands[index];
     // A texrect that declared no write must not execute: it would write
     // bytes the journal never declared, which `merged_fill_and_tmem_writes`
@@ -535,17 +585,14 @@ pub(super) fn execute_scheduled_texrect<S: crate::TmemByteSource + Sync + ?Sized
         .as_ref()
         .map_err(|missing| WgpuRawDpcExecutionError::MissingTriangleDrawState(*missing))?;
     let lower_right = second.vertices[0].texcoord;
-    let mut draw = crate::targets::TexrectDraw::try_from_viewport_and_texcoords(
+    let draw = build_scheduled_texrect_draw(
         viewport,
         upper_left,
         lower_right,
+        other_mode,
+        flipped_axes,
+        raw_rect,
     )?;
-    if let Some((dsdx, dtdy)) = wire_gradients {
-        draw = draw.with_wire_gradients(dsdx, dtdy, other_mode.cycle_type() == CycleType::Copy);
-    }
-    if flipped_axes {
-        draw = draw.with_flipped_axes();
-    }
 
     // Locate the declared run by the decoder's own recorded span.
     let start = span.first_access_index as usize;

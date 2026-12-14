@@ -16,7 +16,7 @@ use crate::targets::fragment::{
     TexrectExecutionError,
 };
 use crate::targets::raw_triangle::DepthCell;
-use crate::targets::texrect::clip_texrect_extent;
+use crate::targets::texrect::clip_texrect_extent_for_cycle;
 use crate::targets::{ColorCoverageState, ColorTargetFormat, ColorTargetKey};
 use crate::tmem::{
     PhysicalTmemState, PhysicalTmemStateIdentity, PointSampleCoordinates, PointSampleRequest,
@@ -157,11 +157,12 @@ impl CpuRdpRasterBackend {
         let bpp = format.bytes_per_pixel() as usize;
         let evaluation = admitted_cycle_evaluation(op.other_mode().cycle_type())?;
 
-        let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
+        let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent_for_cycle(
             op.draw(),
             op.scissor(),
             extent.width(),
             extent.height(),
+            op.other_mode().cycle_type(),
         ) else {
             return Ok(());
         };

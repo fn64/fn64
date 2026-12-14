@@ -2305,7 +2305,7 @@ fn lower_schedule_for_gpu_rdp_raster(
                     command_index,
                     flipped_axes,
                     _,
-                    wire_gradients,
+                    raw_rect,
                 ) = collector.plan.texrect_commands[index];
                 let Some(span) = span else {
                     return GpuScheduleLowering::Ineligible(
@@ -2361,25 +2361,18 @@ fn lower_schedule_for_gpu_rdp_raster(
                     );
                 };
                 let lower_right = second.vertices[0].texcoord;
-                let Ok(mut draw) = crate::targets::TexrectDraw::try_from_viewport_and_texcoords(
+                let Ok(draw) = super::convert::build_scheduled_texrect_draw(
                     viewport,
                     upper_left,
                     lower_right,
+                    other_mode,
+                    flipped_axes,
+                    raw_rect,
                 ) else {
                     return GpuScheduleLowering::Ineligible(
                         GpuScheduleIneligibleReason::UnsupportedTexrectMode,
                     );
                 };
-                if let Some((dsdx, dtdy)) = wire_gradients {
-                    draw = draw.with_wire_gradients(
-                        dsdx,
-                        dtdy,
-                        other_mode.cycle_type() == CycleType::Copy,
-                    );
-                }
-                if flipped_axes {
-                    draw = draw.with_flipped_axes();
-                }
                 let start = span.first_access_index as usize;
                 let Some(end) = start.checked_add(span.access_count as usize) else {
                     return GpuScheduleLowering::Ineligible(
@@ -2404,11 +2397,12 @@ fn lower_schedule_for_gpu_rdp_raster(
                 let scissor =
                     super::convert::texrect_scissor_or_full_target(draw_state.scissor, extent);
                 if matches!(
-                    crate::targets::texrect::clip_texrect_extent(
+                    crate::targets::texrect::clip_texrect_extent_for_cycle(
                         draw,
                         Some(scissor),
                         extent.width(),
                         extent.height(),
+                        other_mode.cycle_type(),
                     ),
                     crate::PrimitiveClip::Empty
                 ) {

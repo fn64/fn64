@@ -1,4 +1,5 @@
 use super::*;
+use crate::CycleType;
 
 /// The already-decoded S10.5 texture-coordinate endpoints and pixel extent
 /// one admitted `TextureRectangle` rasterizes over.
@@ -19,6 +20,11 @@ pub struct TexrectDraw {
     pub(super) t_end: i32,
     pub(super) wire_gradients: Option<(i16, i16, bool)>,
     pub(super) flipped_axes: bool,
+    /// Whole-pixel offset from `(ulx.floor(), uly.floor())` to `(left, top)`
+    /// (`0` or `1` in `OneCycle`/`TwoCycle` when fractional `ulx`/`uly` rounds
+    /// up past the pixel center; always `0` in `Copy` and whole-pixel draws).
+    pub(super) origin_offset_x: u32,
+    pub(super) origin_offset_y: u32,
 }
 
 impl TexrectDraw {
@@ -75,7 +81,56 @@ impl TexrectDraw {
             t_end: recover(lower_right[1], TexrectAxis::T)?,
             wire_gradients: None,
             flipped_axes: false,
+            origin_offset_x: 0,
+            origin_offset_y: 0,
         })
+    }
+
+    /// Constructs a `TexrectDraw` directly from a planned wire viewport,
+    /// S10.5 `(uls, ult)`, S5.10 `(dsdx, dtdy)`, and `(origin_offset_x,
+    /// origin_offset_y)` from `(ulx.floor(), uly.floor())`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_from_planned_wire(
+        viewport: RectViewportPixels,
+        uls: i16,
+        ult: i16,
+        dsdx: i16,
+        dtdy: i16,
+        copy_mode: bool,
+        flipped_axes: bool,
+        origin_offset_x: u32,
+        origin_offset_y: u32,
+    ) -> Result<Self, TexrectExecutionError> {
+        if viewport.left < 0 || viewport.top < 0 {
+            return Err(TexrectExecutionError::NegativeViewportOrigin { viewport });
+        }
+        if viewport.right <= viewport.left || viewport.bottom <= viewport.top {
+            return Err(TexrectExecutionError::EmptyViewport { viewport });
+        }
+        let s_start = i32::from(uls);
+        let t_start = i32::from(ult);
+        Ok(Self {
+            left: viewport.left as u32,
+            top: viewport.top as u32,
+            right: viewport.right as u32,
+            bottom: viewport.bottom as u32,
+            s_start,
+            t_start,
+            s_end: s_start,
+            t_end: t_start,
+            wire_gradients: Some((dsdx, dtdy, copy_mode)),
+            flipped_axes,
+            origin_offset_x,
+            origin_offset_y,
+        })
+    }
+
+    pub(crate) const fn origin_offset_x(self) -> u32 {
+        self.origin_offset_x
+    }
+
+    pub(crate) const fn origin_offset_y(self) -> u32 {
+        self.origin_offset_y
     }
 
     /// Attaches the original wire S5.10 `(dsdx, dtdy)` gradients so per-pixel
@@ -137,19 +192,21 @@ impl TexrectDraw {
     /// `TextureCoordinateS10_5::from_texels_bounded` `.floor()`, followed by
     /// modular reduction modulo `2^16` into signed 16-bit S10.5 (`as i16`).
     pub fn s_at(self, column: u32) -> i16 {
+        let step_col = column + self.origin_offset_x;
         match self.wire_gradients {
             Some((dsdx, _, copy_mode)) => {
-                step_wire_gradient(self.s_start, dsdx, column, if copy_mode { 128 } else { 32 })
+                step_wire_gradient(self.s_start, dsdx, step_col, if copy_mode { 128 } else { 32 })
             }
-            None => step_axis(self.s_start, self.s_end, column, self.width()),
+            None => step_axis(self.s_start, self.s_end, step_col, self.width()),
         }
     }
 
     /// The S10.5 T coordinate sampled at pixel row `row` of this rectangle.
     pub fn t_at(self, row: u32) -> i16 {
+        let step_row = row + self.origin_offset_y;
         match self.wire_gradients {
-            Some((_, dtdy, _)) => step_wire_gradient(self.t_start, dtdy, row, 32),
-            None => step_axis(self.t_start, self.t_end, row, self.height()),
+            Some((_, dtdy, _)) => step_wire_gradient(self.t_start, dtdy, step_row, 32),
+            None => step_axis(self.t_start, self.t_end, step_row, self.height()),
         }
     }
 
@@ -158,14 +215,16 @@ impl TexrectDraw {
     #[inline]
     pub fn coordinates_at(self, column: u32, row: u32) -> (i16, i16) {
         if self.flipped_axes {
+            let step_col = column + self.origin_offset_x;
+            let step_row = row + self.origin_offset_y;
             match self.wire_gradients {
                 Some((dsdx, dtdy, copy_mode)) => (
-                    step_wire_gradient(self.s_start, dsdx, row, if copy_mode { 128 } else { 32 }),
-                    step_wire_gradient(self.t_start, dtdy, column, 32),
+                    step_wire_gradient(self.s_start, dsdx, step_row, if copy_mode { 128 } else { 32 }),
+                    step_wire_gradient(self.t_start, dtdy, step_col, 32),
                 ),
                 None => (
-                    step_axis(self.s_start, self.s_end, row, self.height()),
-                    step_axis(self.t_start, self.t_end, column, self.width()),
+                    step_axis(self.s_start, self.s_end, step_row, self.height()),
+                    step_axis(self.t_start, self.t_end, step_col, self.width()),
                 ),
             }
         } else {
@@ -331,6 +390,38 @@ impl RdpScissorRect {
     pub const fn row_limit(self) -> u32 {
         Self::quarter_to_pixel_ceil(self.lower_right_y)
     }
+
+    /// Cycle-aware half-open pixel bounds `(left, top, right, bottom)` matching
+    /// `fn64-render-reference/src/raster/draw.rs`:
+    /// - `Copy` (`draw.rs:368-375`): floor (`raw >> 2`) on all four edges.
+    /// - `OneCycle` / `TwoCycle` (`draw.rs:450-458`): pixel-center
+    ///   `(edge - 0.5).ceil()` = `(raw + 1) >> 2` on all four edges.
+    /// - `Fill`: existing `ceil(raw / 4)` (`div_ceil(4)`).
+    pub(crate) const fn pixel_bounds_for_cycle(
+        self,
+        cycle_type: CycleType,
+    ) -> (u32, u32, u32, u32) {
+        match cycle_type {
+            CycleType::Copy => (
+                (self.upper_left_x as u32) >> 2,
+                (self.upper_left_y as u32) >> 2,
+                (self.lower_right_x as u32) >> 2,
+                (self.lower_right_y as u32) >> 2,
+            ),
+            CycleType::OneCycle | CycleType::TwoCycle => (
+                (self.upper_left_x as u32 + 1) >> 2,
+                (self.upper_left_y as u32 + 1) >> 2,
+                (self.lower_right_x as u32 + 1) >> 2,
+                (self.lower_right_y as u32 + 1) >> 2,
+            ),
+            CycleType::Fill => (
+                self.first_column(),
+                self.first_row(),
+                self.column_limit(),
+                self.row_limit(),
+            ),
+        }
+    }
 }
 
 /// The result of clipping one texrect's rasterized extent against the
@@ -424,20 +515,16 @@ impl ClippedPixelBounds {
 /// (journal write-footprint planning) and [`clip_texrect_extent`] (CPU texrect
 /// execution) so planner and executor agree on surviving screen bounds by
 /// construction.
-pub(crate) fn clip_texrect_pixel_bounds(
+pub(crate) fn clip_texrect_pixel_bounds_for_cycle(
     columns: core::ops::Range<u32>,
     rows: core::ops::Range<u32>,
     scissor: Option<RdpScissorRect>,
     extent_width: u32,
     extent_height: u32,
+    cycle_type: CycleType,
 ) -> crate::targets::PrimitiveClip<ClippedPixelBounds> {
     let (scissor_left, scissor_top, scissor_right, scissor_bottom) = match scissor {
-        Some(scissor) => (
-            scissor.first_column(),
-            scissor.first_row(),
-            scissor.column_limit(),
-            scissor.row_limit(),
-        ),
+        Some(scissor) => scissor.pixel_bounds_for_cycle(cycle_type),
         None => (0, 0, extent_width, extent_height),
     };
     let first_x = columns.start.max(scissor_left);
@@ -453,6 +540,24 @@ pub(crate) fn clip_texrect_pixel_bounds(
         right: limit_x,
         bottom: limit_y,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn clip_texrect_pixel_bounds(
+    columns: core::ops::Range<u32>,
+    rows: core::ops::Range<u32>,
+    scissor: Option<RdpScissorRect>,
+    extent_width: u32,
+    extent_height: u32,
+) -> crate::targets::PrimitiveClip<ClippedPixelBounds> {
+    clip_texrect_pixel_bounds_for_cycle(
+        columns,
+        rows,
+        scissor,
+        extent_width,
+        extent_height,
+        CycleType::Fill,
+    )
 }
 
 /// Clips `draw`'s rasterized extent against `scissor` and then against the
@@ -478,18 +583,20 @@ pub(crate) fn clip_texrect_pixel_bounds(
 /// Delegates to [`clip_texrect_pixel_bounds`] and returns
 /// [`crate::targets::PrimitiveClip::Empty`] when no column or row survives
 /// (valid 0-pixel draw on hardware and in `fn64-render-reference`).
-pub(crate) fn clip_texrect_extent(
+pub(crate) fn clip_texrect_extent_for_cycle(
     draw: TexrectDraw,
     scissor: Option<RdpScissorRect>,
     extent_width: u32,
     extent_height: u32,
+    cycle_type: CycleType,
 ) -> crate::targets::PrimitiveClip<ClippedTexrectExtent> {
-    let crate::targets::PrimitiveClip::Visible(bounds) = clip_texrect_pixel_bounds(
+    let crate::targets::PrimitiveClip::Visible(bounds) = clip_texrect_pixel_bounds_for_cycle(
         draw.left()..draw.right(),
         draw.top()..draw.bottom(),
         scissor,
         extent_width,
         extent_height,
+        cycle_type,
     ) else {
         return crate::targets::PrimitiveClip::Empty;
     };
@@ -499,6 +606,16 @@ pub(crate) fn clip_texrect_extent(
         first_row: bounds.top() - draw.top(),
         row_limit: bounds.bottom() - draw.top(),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn clip_texrect_extent(
+    draw: TexrectDraw,
+    scissor: Option<RdpScissorRect>,
+    extent_width: u32,
+    extent_height: u32,
+) -> crate::targets::PrimitiveClip<ClippedTexrectExtent> {
+    clip_texrect_extent_for_cycle(draw, scissor, extent_width, extent_height, CycleType::Fill)
 }
 
 /// Which texture axis a texrect diagnostic names.

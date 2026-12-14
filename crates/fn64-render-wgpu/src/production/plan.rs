@@ -187,7 +187,7 @@ pub(super) struct PlanCollector {
         u32,
         bool,
         Option<ColorImage>,
-        Option<(i16, i16)>,
+        Option<crate::raw_dpc::RawTextureRectangle>,
     )>,
     /// One entry per admitted **flat raw triangle** that declared a
     /// destination write: its declared access span, its index into
@@ -463,9 +463,14 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                             .get(1)
                             .map(|word| ((word >> 24) & 0x7) as u8)
                             .unwrap_or(0);
-                        let wire_gradients = raw_words
-                            .get(3)
-                            .map(|word| ((word >> 16) as i16, (word & 0xffff) as i16));
+                        let raw_rect = (raw_words.len() == 4).then(|| {
+                            let opcode = ((raw_words[0] >> 24) & 0x3f) as u8;
+                            let mut bytes = [0u8; 16];
+                            for (i, word) in raw_words.iter().enumerate() {
+                                bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+                            }
+                            crate::raw_dpc::RawTextureRectangle::decode(opcode, &bytes).ok()
+                        }).flatten();
                         self.texrect_commands.push((
                             *texrect_accesses,
                             triangle_index,
@@ -475,7 +480,7 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                                 .first()
                                 .is_some_and(|word| ((word >> 24) & 0x3f) == 0x25),
                             self.draw.color_image,
-                            wire_gradients,
+                            raw_rect,
                         ));
                     }
                 }
