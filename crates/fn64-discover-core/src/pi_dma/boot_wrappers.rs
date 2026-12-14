@@ -6133,7 +6133,10 @@ fn verify_returning_callee(
                     if !exec_callee_word(&mut state, words[block.end - 1]) {
                         return None;
                     }
-                    if state.regs[31] != CalleeVal::Const(return_va) || state.sp_escaped {
+                    if state.regs[31] != CalleeVal::Const(return_va)
+                        || state.sp_escaped
+                        || !matches!(state.regs[29], CalleeVal::Sp(s) if s <= 0)
+                    {
                         return None;
                     }
                     if let Some(&(direct_stored, small_field_stored)) =
@@ -8511,6 +8514,62 @@ mod tests {
             )
             .is_empty(),
             "helper storing $gp stack pointer to global then wrapper reloading and decrementing must reject"
+        );
+
+        // 32d. Callee raises `$sp` above entry (`addiu $sp, $sp, +0x10`) before
+        //      calling a nested leaf that writes `sw $zero, 0($sp)` into the
+        //      wrapper's preserved local `[cur_sp+0x10, cur_sp+0x14)` -> reject.
+        let mut raised_sp_nested_call = build_valid();
+        raised_sp_nested_call[w + 8] = jal(nested_va);
+        raised_sp_nested_call[w + 9] = NOP;
+        raised_sp_nested_call[w + 10] = i_type(0x23, 29, 31, 0x2c);
+        raised_sp_nested_call[w + 11] = JR_RA;
+        raised_sp_nested_call[w + 12] = i_type(0x09, 29, 29, 0x30);
+        raised_sp_nested_call[n] = i_type(0x09, 29, 29, -0x10);
+        raised_sp_nested_call[n + 1] = i_type(0x2b, 29, 31, 0x0c);
+        raised_sp_nested_call[n + 2] = i_type(0x09, 29, 29, 0x20); // $sp = entry + 0x10!
+        raised_sp_nested_call[n + 3] = jal(nested2_va);
+        raised_sp_nested_call[n + 4] = NOP;
+        raised_sp_nested_call[n + 5] = i_type(0x09, 29, 29, -0x20);
+        raised_sp_nested_call[n + 6] = i_type(0x23, 29, 31, 0x0c);
+        raised_sp_nested_call[n + 7] = JR_RA;
+        raised_sp_nested_call[n + 8] = i_type(0x09, 29, 29, 0x10);
+        raised_sp_nested_call[n2] = JR_RA;
+        raised_sp_nested_call[n2 + 1] = i_type(0x2b, 29, 0, 0); // sw $zero, 0($sp)
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &raised_sp_nested_call,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "callee raising $sp above entry before nested call must reject"
+        );
+
+        // 32e. Escaped `osPiStartDma` call may spill `$a0 = &ioMesg` into its
+        //      o32 home area `[cur_sp, cur_sp + 0x1c)`; reloading `0($sp)` and
+        //      subtracting `-0x44` before `osRecvMesg` must reject.
+        let mut dma_home_area_reload = build_valid();
+        dma_home_area_reload[w + 5] = i_type(0x09, 29, 4, 0x18); // $a0 = &ioMesg ($sp + 0x18)
+        dma_home_area_reload[w + 6] = jal(pi_va);
+        dma_home_area_reload[w + 7] = r_type(0, 0, 6, 0x21); // $a2 = 0 (OS_READ) in delay slot
+        dma_home_area_reload[w + 8] = i_type(0x23, 29, 4, 0); // lw $a0, 0($sp) (DMA home area!)
+        dma_home_area_reload[w + 9] = i_type(0x09, 4, 4, -0x44); // addiu $a0, $a0, -0x44
+        dma_home_area_reload[w + 10] = jal(recv_va);
+        dma_home_area_reload[w + 11] = NOP;
+        dma_home_area_reload[w + 12] = i_type(0x23, 29, 31, 0x2c);
+        dma_home_area_reload[w + 13] = JR_RA;
+        dma_home_area_reload[w + 14] = i_type(0x09, 29, 29, 0x30);
+        assert!(
+            infer_pi_start_dma_wrappers_with_context(
+                &dma_home_area_reload,
+                base,
+                VirtualAddress::new(pi_va),
+                ctx
+            )
+            .is_empty(),
+            "reloading osPiStartDma home-area slot 0($sp) and subtracting before osRecvMesg must reject"
         );
     }
 }
