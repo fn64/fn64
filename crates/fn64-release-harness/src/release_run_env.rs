@@ -203,6 +203,7 @@ pub enum ReleaseRunEnvironmentError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_paths::absolute;
 
     fn raw(
         cycle: Option<&str>,
@@ -222,7 +223,7 @@ mod tests {
         let generic = parse_release_run_environment(
             raw(
                 Some("42"),
-                Some("/private/tmp/report-01.json"),
+                Some(&absolute("/private/tmp/report-01.json")),
                 Some(&event),
             ),
             RawReleaseEnvironment::default(),
@@ -235,14 +236,14 @@ mod tests {
         assert_eq!(generic.rom_class, ReleaseRomClass::RetailCartridge);
         assert_eq!(
             generic.journal_path(),
-            PathBuf::from("/private/tmp/report-01.unsupported.jsonl")
+            PathBuf::from(absolute("/private/tmp/report-01.unsupported.jsonl"))
         );
 
         let legacy = parse_release_run_environment(
             RawReleaseEnvironment::default(),
             raw(
                 Some("42"),
-                Some("/private/tmp/report-01.json"),
+                Some(&absolute("/private/tmp/report-01.json")),
                 Some(&event),
             ),
             Some(OsString::from("retail_cartridge")),
@@ -267,8 +268,8 @@ mod tests {
         ));
         assert!(matches!(
             parse_release_run_environment(
-                raw(Some("42"), Some("/tmp/report.json"), Some(&event)),
-                raw(Some("42"), Some("/tmp/report.json"), Some(&event)),
+                raw(Some("42"), Some(&absolute("/tmp/report.json")), Some(&event)),
+                raw(Some("42"), Some(&absolute("/tmp/report.json")), Some(&event)),
                 Some(OsString::from("public_homebrew")),
                 true,
             ),
@@ -285,7 +286,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_release_run_environment(
-                raw(Some("42"), Some("/tmp/report.json"), Some(&"AB".repeat(32))),
+                raw(Some("42"), Some(&absolute("/tmp/report.json")), Some(&"AB".repeat(32))),
                 RawReleaseEnvironment::default(),
                 Some(OsString::from("public_homebrew")),
                 false,
@@ -299,13 +300,13 @@ mod tests {
         let event = "ab".repeat(32);
         for (generic, legacy, allow_legacy) in [
             (
-                raw(Some("42"), Some("/tmp/report.json"), Some(&event)),
+                raw(Some("42"), Some(&absolute("/tmp/report.json")), Some(&event)),
                 RawReleaseEnvironment::default(),
                 false,
             ),
             (
                 RawReleaseEnvironment::default(),
-                raw(Some("42"), Some("/tmp/report.json"), Some(&event)),
+                raw(Some("42"), Some(&absolute("/tmp/report.json")), Some(&event)),
                 true,
             ),
         ] {
@@ -331,7 +332,7 @@ mod tests {
         let event = "ab".repeat(32);
         assert!(matches!(
             parse_release_run_environment(
-                raw(Some("42"), Some("/tmp/report.json"), Some(&event)),
+                raw(Some("42"), Some(&absolute("/tmp/report.json")), Some(&event)),
                 RawReleaseEnvironment::default(),
                 Some(OsString::from("retail")),
                 false,

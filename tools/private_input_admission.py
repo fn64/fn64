@@ -2746,6 +2746,14 @@ def selftest(root: Path) -> dict:
         == "3ce6e14e0a67c1837ca506e85815d20b6b9fe45f70b8a425ef2eeaf0ab6cd650",
         "selftest: program-build receipt canonical wire drifted",
     )
+    windows_program_receipt = json.loads(json.dumps(canonical_program_receipt))
+    windows_program_receipt["child_executable"]["path"] = r"C:\private\fn64\child"
+    windows_program_receipt["lane"]["pack"]["path"] = r"C:\private\fn64\program.pack"
+    require(
+        program_build_receipt_sha256(windows_program_receipt)
+        == "cc23c106dbb4f3d90e06d0b24d0bb4a995b5384cadf28a20587090bd430672d7",
+        "selftest: Windows-form program-build receipt canonical wire drifted",
+    )
     canonical_fixture = {
         "schema": PRIVATE_RUN_CONTRACT_SCHEMA,
         "admission_manifest": {

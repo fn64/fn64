@@ -818,6 +818,7 @@ pub fn run(_args: Vec<std::ffi::OsString>) -> Result<(), crate::CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_paths::absolute;
 
     #[derive(Default)]
     struct FakeSession {
@@ -954,19 +955,19 @@ mod tests {
         let parsed = parse_args(
             [
                 "--rom",
-                "/private/rom.z64",
+                &absolute("/private/rom.z64"),
                 "--boot-context",
-                "/private/boot.json",
+                &absolute("/private/boot.json"),
                 "--image-group",
                 "FN64_EXECUTABLE_IMAGE_MAIN",
-                "/private/a.bin",
-                "/private/b.bin",
-                "/private/c.bin",
+                &absolute("/private/a.bin"),
+                &absolute("/private/b.bin"),
+                &absolute("/private/c.bin"),
                 "--output",
-                "/private/new-audit",
+                &absolute("/private/new-audit"),
             ]
             .into_iter()
-            .map(str::to_owned),
+            .map(|argument| argument.to_owned()),
         )
         .unwrap();
         assert_eq!(parsed.image_groups.len(), 1);
@@ -978,17 +979,17 @@ mod tests {
                 "--rom",
                 "relative-rom",
                 "--boot-context",
-                "/private/boot.json",
+                &absolute("/private/boot.json"),
                 "--image-group",
                 "FN64_EXECUTABLE_IMAGE_MAIN",
-                "/private/a.bin",
-                "/private/b.bin",
-                "/private/c.bin",
+                &absolute("/private/a.bin"),
+                &absolute("/private/b.bin"),
+                &absolute("/private/c.bin"),
                 "--output",
-                "/private/new-audit",
+                &absolute("/private/new-audit"),
             ]
             .into_iter()
-            .map(str::to_owned),
+            .map(|argument| argument.to_owned()),
         )
         .unwrap_err();
         assert!(!error.contains("relative-rom"));

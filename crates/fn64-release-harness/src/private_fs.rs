@@ -90,7 +90,7 @@ pub(crate) fn validate_absolute_no_parent(path: &Path, field: &str) -> Result<()
 /// is what `canonicalize` returns on Windows, so `\\?\C:\x\a/../b` parses as one
 /// `Normal` component. Windows therefore also checks every `/`- and
 /// backslash-separated segment inside each component.
-fn has_parent_segment(path: &Path) -> bool {
+pub(crate) fn has_parent_segment(path: &Path) -> bool {
     path.components().any(|component| match component {
         Component::ParentDir => true,
         #[cfg(windows)]

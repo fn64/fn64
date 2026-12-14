@@ -56,3 +56,17 @@ pub mod stage_snapshot_bank;
 pub mod validate_candidate_receipts;
 pub mod validate_executable_image_group;
 pub mod validate_training_workspace;
+
+#[cfg(test)]
+pub(crate) mod test_paths {
+    /// `posix` (an absolute `/`-rooted path) in this host's absolute form:
+    /// unchanged on Unix, drive `C:` with backslashes on Windows. The path need not exist.
+    pub(crate) fn absolute(posix: &str) -> String {
+        assert!(posix.starts_with('/'), "fixture {posix:?} must be /-rooted");
+        if cfg!(windows) {
+            format!("C:{}", posix.replace('/', "\\"))
+        } else {
+            posix.to_owned()
+        }
+    }
+}

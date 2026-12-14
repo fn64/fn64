@@ -1111,7 +1111,12 @@ pub(super) fn emitter_source_sha256(workspace: &Path) -> Result<String, Generate
     // This order is part of GeneratedRunnerEmitterSourceReceiptV2's wire.
     // The generic source-tree helper sorts labels and therefore cannot measure
     // this receipt independently without changing its digest.
-    for label in ["Cargo.toml", "src/lib.rs", "src/emit.rs"] {
+    for label in [
+        "Cargo.toml",
+        "src/lib.rs",
+        "src/emit/mod.rs",
+        "src/emit/ops.rs",
+    ] {
         push_bytes(&mut digest, label.as_bytes());
         let source = crate::private_fs::read_regular_stable(
             &root.join(label),
