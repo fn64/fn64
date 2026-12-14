@@ -200,8 +200,10 @@ fn sram_evidence_uses_pi_commit_cycle_not_outer_advance_target() {
             device: fn64_runtime::PiDeviceAddress::SramOffset(0),
             len: 4,
         },
-        None,
-        0,
+        crate::PendingPiCompletionOwner::Managed {
+            ret_queue: None,
+            ret_mesg: 0,
+        },
         "SRAM evidence timing test",
     )
     .unwrap();
@@ -2948,5 +2950,253 @@ fn guest_kernel_raw_ai_si_sp_and_dp_raise_mi_without_host_event_delivery() {
     );
     assert!(cpu_interrupt_pending());
 
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+}
+
+const OS_EVENT_PI: u32 = 8;
+
+/// Fresh HostKernel executor with OS_EVENT_PI registered on `event_queue`,
+/// a 0x1000-byte ROM whose first word is `0x1122_3344`, and process RDRAM.
+fn host_kernel_with_pi_event(event_queue: RdramAddr, rdram: &mut [u8]) {
+    with_executor(|exec| {
+        *exec = fn64_runtime::Executor::new();
+        // Two slots, so a duplicate post would be visible instead of dropped.
+        exec.create_mesg_queue(event_queue, 2);
+        exec.set_event_mesg(OS_EVENT_PI, event_queue, 0xBEEF);
+    });
+    with_host(|host| *host = HostState::default());
+    let mut rom = vec![0u8; 0x1000];
+    rom[..4].copy_from_slice(&0x1122_3344u32.to_be_bytes());
+    load_rom(rom);
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+}
+
+/// libultra's PI manager starts each transfer with raw PI register writes and
+/// then waits on OS_EVENT_PI. Under HostKernel the host owns that event, so a
+/// raw completion must post it exactly as raw SI/AI/SP/DP completions do;
+/// before this, the manager blocked forever with MI_INTR_PI latched.
+#[test]
+fn raw_pi_completion_posts_os_event_pi_under_host_kernel() {
+    let event_queue = RdramAddr::from_offset(0x300);
+    let mut rdram = vec![0u8; 0x2000];
+    host_kernel_with_pi_event(event_queue, &mut rdram);
+
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x0000_0400)); // PI_DRAM_ADDR
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x1000_0000)); // PI_CART_ADDR: ROM 0
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 7)); // PI_WR_LEN: 8 bytes ToRdram
+    assert_eq!(
+        with_executor(|exec| exec.queue_valid_count(event_queue)),
+        Some(0)
+    );
+
+    let deadline = crate::next_device_deadline().expect("raw PI DMA deadline");
+    crate::advance_virtual_time(deadline);
+
+    assert_eq!(
+        u32::from_ne_bytes(rdram[0x400..0x404].try_into().unwrap()),
+        0x1122_3344,
+        "raw PI DMA bytes land at the completion deadline"
+    );
+    assert_eq!(
+        with_executor(|exec| exec.recv_mesg(999, event_queue, false)),
+        fn64_runtime::RecvMesgOutcome::Delivered(0xBEEF),
+        "raw PI completion must post the registered OS_EVENT_PI message"
+    );
+}
+
+/// A managed osEPiStartDma completion stands in for the whole PI manager: it
+/// posts to the request's retQueue and never to OS_EVENT_PI, whose stale
+/// message would otherwise complete the guest manager's next raw transfer
+/// early.
+#[test]
+fn managed_pi_completion_posts_only_to_its_return_queue() {
+    let event_queue = RdramAddr::from_offset(0x300);
+    let ret_queue = RdramAddr::from_offset(0x340);
+    let mut rdram = vec![0u8; 0x2000];
+    host_kernel_with_pi_event(event_queue, &mut rdram);
+    with_executor(|exec| exec.create_mesg_queue(ret_queue, 1));
+
+    start_timed_pi_dma(
+        rdram.as_mut_ptr(),
+        rdram.len(),
+        PiDmaRequest {
+            direction: DmaDirection::ToRdram,
+            dram_addr: RdramAddr::from_offset(0x400),
+            device: fn64_runtime::PiDeviceAddress::RomOffset(0),
+            len: 8,
+        },
+        crate::PendingPiCompletionOwner::Managed {
+            ret_queue: Some(ret_queue),
+            ret_mesg: 0x77,
+        },
+        "managed PI completion route test",
+    )
+    .unwrap();
+    let deadline = crate::next_device_deadline().expect("managed PI DMA deadline");
+    crate::advance_virtual_time(deadline);
+
+    assert_eq!(
+        with_executor(|exec| exec.recv_mesg(999, ret_queue, false)),
+        fn64_runtime::RecvMesgOutcome::Delivered(0x77)
+    );
+    assert_eq!(
+        with_executor(|exec| exec.queue_valid_count(event_queue)),
+        Some(0)
+    );
+}
+
+/// The `osEPiRawStartDma` shim is a raw start too: its completion posts
+/// OS_EVENT_PI, never a managed return message.
+#[test]
+fn raw_epi_shim_completion_posts_os_event_pi_under_host_kernel() {
+    let event_queue = RdramAddr::from_offset(0x300);
+    let mut rdram = vec![0u8; 0x2000];
+    host_kernel_with_pi_event(event_queue, &mut rdram);
+
+    assert!(start_raw_pi_dma(
+        rdram.as_mut_ptr(),
+        DmaDirection::ToRdram,
+        RdramAddr::from_offset(0x400),
+        fn64_runtime::PiDeviceAddress::RomOffset(0),
+        8,
+        "raw EPI shim completion route test",
+    ));
+    let deadline = crate::next_device_deadline().expect("raw EPI DMA deadline");
+    crate::advance_virtual_time(deadline);
+
+    assert_eq!(
+        with_executor(|exec| exec.recv_mesg(999, event_queue, false)),
+        fn64_runtime::RecvMesgOutcome::Delivered(0xBEEF)
+    );
+    assert_eq!(
+        with_executor(|exec| exec.queue_valid_count(event_queue)),
+        Some(0),
+        "exactly one OS_EVENT_PI per raw completion"
+    );
+}
+
+/// A managed request with a null retQueue is fire-and-forget: its completion
+/// posts nothing, and in particular not OS_EVENT_PI.
+#[test]
+fn managed_pi_completion_without_return_queue_posts_nothing() {
+    let event_queue = RdramAddr::from_offset(0x300);
+    let mut rdram = vec![0u8; 0x2000];
+    host_kernel_with_pi_event(event_queue, &mut rdram);
+
+    start_timed_pi_dma(
+        rdram.as_mut_ptr(),
+        rdram.len(),
+        PiDmaRequest {
+            direction: DmaDirection::ToRdram,
+            dram_addr: RdramAddr::from_offset(0x400),
+            device: fn64_runtime::PiDeviceAddress::RomOffset(0),
+            len: 8,
+        },
+        crate::PendingPiCompletionOwner::Managed {
+            ret_queue: None,
+            ret_mesg: 0,
+        },
+        "managed null-retQueue completion test",
+    )
+    .unwrap();
+    let deadline = crate::next_device_deadline().expect("managed PI DMA deadline");
+    crate::advance_virtual_time(deadline);
+
+    assert_eq!(
+        with_executor(|exec| exec.queue_valid_count(event_queue)),
+        Some(0)
+    );
+}
+
+/// When a raw transfer completes with a managed transfer queued behind it, the
+/// managed transfer is admitted before OS_EVENT_PI wakes the guest PI manager.
+/// The manager's next raw start polls PI_STATUS first (libultra waits while
+/// DMA/IO busy), so PI_STATUS must report busy until the managed transfer
+/// retires rather than letting a PI_WR_LEN write hit a busy PI.
+#[test]
+fn raw_completion_with_queued_managed_transfer_keeps_pi_status_busy() {
+    let event_queue = RdramAddr::from_offset(0x300);
+    let ret_queue = RdramAddr::from_offset(0x340);
+    let mut rdram = vec![0u8; 0x2000];
+    host_kernel_with_pi_event(event_queue, &mut rdram);
+    with_executor(|exec| exec.create_mesg_queue(ret_queue, 1));
+
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x0000_0400)); // PI_DRAM_ADDR
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x1000_0000)); // PI_CART_ADDR
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 7)); // PI_WR_LEN
+    start_timed_pi_dma(
+        rdram.as_mut_ptr(),
+        rdram.len(),
+        PiDmaRequest {
+            direction: DmaDirection::ToRdram,
+            dram_addr: RdramAddr::from_offset(0x800),
+            device: fn64_runtime::PiDeviceAddress::RomOffset(0),
+            len: 0x200,
+        },
+        crate::PendingPiCompletionOwner::Managed {
+            ret_queue: Some(ret_queue),
+            ret_mesg: 0x77,
+        },
+        "queued managed transfer behind raw",
+    )
+    .unwrap();
+
+    let raw_deadline = crate::next_device_deadline().expect("raw PI DMA deadline");
+    crate::advance_virtual_time(raw_deadline);
+    assert_eq!(
+        with_executor(|exec| exec.recv_mesg(999, event_queue, false)),
+        fn64_runtime::RecvMesgOutcome::Delivered(0xBEEF)
+    );
+    assert_eq!(
+        with_executor(|exec| exec.queue_valid_count(event_queue)),
+        Some(0),
+        "exactly one OS_EVENT_PI per raw completion"
+    );
+    const PI_STATUS_DMA_BUSY: u32 = 1;
+    assert_ne!(
+        read_raw_mmio_word(0xffff_ffff_a460_0010).expect("PI_STATUS") & PI_STATUS_DMA_BUSY,
+        0,
+        "the admitted managed transfer must keep PI_STATUS busy"
+    );
+
+    let managed_deadline = crate::next_device_deadline().expect("managed PI DMA deadline");
+    crate::advance_virtual_time(managed_deadline);
+    assert_eq!(
+        read_raw_mmio_word(0xffff_ffff_a460_0010).expect("PI_STATUS") & PI_STATUS_DMA_BUSY,
+        0
+    );
+    assert_eq!(
+        with_executor(|exec| exec.recv_mesg(999, ret_queue, false)),
+        fn64_runtime::RecvMesgOutcome::Delivered(0x77)
+    );
+    assert_eq!(
+        with_executor(|exec| exec.queue_valid_count(event_queue)),
+        Some(0)
+    );
+}
+
+/// GuestKernel owns RCP interrupt delivery: a raw PI completion raises
+/// MI_INTR_PI and must not reach the HostKernel-only delivery assert.
+#[test]
+fn guest_kernel_raw_pi_completion_raises_mi_without_host_event_delivery() {
+    with_executor(|exec| *exec = fn64_runtime::Executor::new());
+    crate::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+    with_host(|host| *host = HostState::default());
+    load_rom(vec![0u8; 0x1000]);
+    let mut rdram = vec![0u8; 0x2000];
+    unsafe { crate::register_process_rdram(rdram.as_mut_ptr(), rdram.len()) };
+    set_mi_interrupt_mask(fn64_runtime::InterruptSource::Pi.bit());
+
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0000, 0x0000_0400)); // PI_DRAM_ADDR
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_0004, 0x1000_0000)); // PI_CART_ADDR
+    assert!(write_raw_mmio_word(0xffff_ffff_a460_000c, 7)); // PI_WR_LEN
+    advance_virtual_time(sim_time() + 100_000);
+
+    assert_ne!(
+        device_snapshot().mi_pending & fn64_runtime::InterruptSource::Pi.bit(),
+        0,
+        "raw PI DMA completion under GuestKernel must assert MI_INTR_PI"
+    );
+    assert!(cpu_interrupt_pending());
     with_executor(|exec| *exec = fn64_runtime::Executor::new());
 }

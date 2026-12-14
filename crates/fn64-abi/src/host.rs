@@ -1350,8 +1350,10 @@ mod tests {
                 request: pi_request,
                 rdram: rdram.as_mut_ptr(),
                 rdram_len: rdram.len(),
-                ret_queue: Some(RdramAddr::from_offset(0x80)),
-                ret_mesg: 7,
+                owner: crate::PendingPiCompletionOwner::Managed {
+                    ret_queue: Some(RdramAddr::from_offset(0x80)),
+                    ret_mesg: 7,
+                },
                 bytes_committed: false,
             });
             host.pending_si_completion = Some(PendingSiCompletion {
@@ -2093,18 +2095,38 @@ mod simulation_digest {
                     .pending_pi_completions
                     .iter()
                     .map(|pending| {
+                        // `owner` is bound by the conditional field below.
                         let PendingPiCompletion {
                             request: _,
                             rdram: _,
                             rdram_len: _,
-                            ret_queue: _,
-                            ret_mesg: _,
+                            owner: _,
                             bytes_committed,
                         } = pending;
                         *bytes_committed
                     })
                     .collect::<Vec<_>>(),
             );
+            // A raw owner posts OS_EVENT_PI, which the release wire cannot tell
+            // apart from a managed null retQueue. A raw MMIO start is already
+            // distinguished above (its bytes commit at the deadline), so only a
+            // pending osEPiRawStartDma transfer needs the extra field. Emitting
+            // it only then keeps every other state's digest byte-identical to
+            // the pre-owner encoding, so earlier recorder checkpoints still
+            // verify.
+            let raw_precommitted: Vec<u64> = host
+                .pending_pi_completions
+                .iter()
+                .enumerate()
+                .filter(|(_, pending)| {
+                    pending.bytes_committed
+                        && matches!(pending.owner, crate::PendingPiCompletionOwner::RawOsEvent)
+                })
+                .map(|(index, _)| u64::try_from(index).expect("pending PI index fits u64"))
+                .collect();
+            if !raw_precommitted.is_empty() {
+                state.field(&raw_precommitted);
+            }
             Ok(())
         })?;
         state.field(&executor);

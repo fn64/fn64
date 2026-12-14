@@ -1877,8 +1877,10 @@ fn start_timed_pi_dma_drains_attributed_executable_writes_immediately() {
             device: fn64_runtime::PiDeviceAddress::RomOffset(0),
             len: 0x20,
         },
-        None,
-        0,
+        crate::PendingPiCompletionOwner::Managed {
+            ret_queue: None,
+            ret_mesg: 0,
+        },
         "timed PI DMA immediate executable write drain test",
     );
     fn64_cpu_runtime::set_write_observer(previous);

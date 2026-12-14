@@ -660,13 +660,28 @@ impl PiTimingModel for LivePiTiming {
 
 type LiveDeviceFabric = DeviceFabric<InMemoryRom, LivePiTiming>;
 
+/// Who is told that a PI transfer completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingPiCompletionOwner {
+    /// A managed `osPiStartDma`/`osEPiStartDma` shim stands in for the PI
+    /// manager, so completion goes straight to the request's `hdr.retQueue`
+    /// (none when the guest passed a null queue).
+    Managed {
+        ret_queue: Option<RdramAddr>,
+        ret_mesg: u32,
+    },
+    /// A raw start (guest PI_WR_LEN write or `osEPiRawStartDma`) has no
+    /// managed owner: the libultra exception handler turns the PI interrupt
+    /// into `OS_EVENT_PI`, which the guest's own PI manager waits on.
+    RawOsEvent,
+}
+
 #[derive(Clone, Copy)]
 struct PendingPiCompletion {
     request: PiDmaRequest,
     rdram: *mut u8,
     rdram_len: usize,
-    ret_queue: Option<RdramAddr>,
-    ret_mesg: u32,
+    owner: PendingPiCompletionOwner,
     /// The transfer's bytes were already moved at issue time (managed shims
     /// commit eagerly: hardware drains a whole burst of these transfers in
     /// microseconds, so any guest read after issue sees the bytes). Only the
@@ -1396,8 +1411,14 @@ fn runtime_peripherals_from_host(
                     request: pending.request,
                     rdram_len: u64::try_from(pending.rdram_len)
                         .expect("process RDRAM length exceeds release-evidence wire"),
-                    ret_queue: pending.ret_queue,
-                    ret_mesg: pending.ret_mesg,
+                    ret_queue: match pending.owner {
+                        PendingPiCompletionOwner::Managed { ret_queue, .. } => ret_queue,
+                        PendingPiCompletionOwner::RawOsEvent => None,
+                    },
+                    ret_mesg: match pending.owner {
+                        PendingPiCompletionOwner::Managed { ret_mesg, .. } => ret_mesg,
+                        PendingPiCompletionOwner::RawOsEvent => 0,
+                    },
                 }
             })
             .collect(),

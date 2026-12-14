@@ -654,8 +654,7 @@ pub(crate) fn start_timed_pi_dma(
     rdram: *mut u8,
     rdram_len: usize,
     request: PiDmaRequest,
-    ret_queue: Option<RdramAddr>,
-    ret_mesg: u32,
+    owner: PendingPiCompletionOwner,
     shim: &str,
 ) -> Result<(), DeviceFault> {
     // Cached: this sits on the per-chunk PI DMA hot path -- an uncached
@@ -666,7 +665,7 @@ pub(crate) fn start_timed_pi_dma(
         let thread = crate::current_thread_id("FN64_TRACE_PI_DMA");
         eprintln!(
             "[fn64-abi/pi] thread={thread} {shim} {:?} device={:?} dram={:#010x} len={:#x} \
-             ret_queue={ret_queue:?}",
+             owner={owner:?}",
             request.direction,
             request.device,
             request.dram_addr.offset(),
@@ -714,8 +713,7 @@ pub(crate) fn start_timed_pi_dma(
             request,
             rdram,
             rdram_len,
-            ret_queue,
-            ret_mesg,
+            owner,
             bytes_committed: true,
         };
         // Interleaving closed here: thread A starts a managed PI transfer and
@@ -817,8 +815,7 @@ pub(crate) fn start_raw_pi_dma(
             device,
             len,
         },
-        None,
-        0,
+        PendingPiCompletionOwner::RawOsEvent,
         shim,
     )
     .is_ok()
@@ -1466,8 +1463,7 @@ pub(crate) fn write_live_device_mmio(vaddr: u64, value: u32) -> bool {
                 request,
                 rdram,
                 rdram_len,
-                ret_queue: None,
-                ret_mesg: 0,
+                owner: PendingPiCompletionOwner::RawOsEvent,
                 bytes_committed: false,
             });
         } else if is_si_dma_start {

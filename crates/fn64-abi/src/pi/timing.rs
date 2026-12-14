@@ -872,11 +872,27 @@ fn advance_device_time_step_inner(now: u64, stop_before_unjoined_dpc: bool) -> u
                             completion.len,
                         ));
                     }
-                    if let Some(queue_addr) = pending.ret_queue {
-                        events.push(ReadyNotification::External(ExternalEvent::DirectPost {
-                            queue_addr,
-                            msg: pending.ret_mesg,
-                        }));
+                    match pending.owner {
+                        PendingPiCompletionOwner::Managed {
+                            ret_queue: Some(queue_addr),
+                            ret_mesg,
+                        } => {
+                            events.push(ReadyNotification::External(ExternalEvent::DirectPost {
+                                queue_addr,
+                                msg: ret_mesg,
+                            }));
+                        }
+                        PendingPiCompletionOwner::Managed {
+                            ret_queue: None, ..
+                        } => {}
+                        PendingPiCompletionOwner::RawOsEvent => {
+                            if host_owns_interrupts {
+                                const OS_EVENT_PI: u32 = 8;
+                                events.push(ReadyNotification::External(ExternalEvent::OsEvent(
+                                    OS_EVENT_PI,
+                                )));
+                            }
+                        }
                     }
                     if let Some(next) = host.pending_pi_completions.front().copied() {
                         host.device_fabric
@@ -1310,8 +1326,10 @@ pub(crate) unsafe fn epi_start_dma_impl(rdram: *mut u8, ctx: *mut RecompContext,
             device,
             len,
         },
-        ret_queue,
-        ret_mesg,
+        PendingPiCompletionOwner::Managed {
+            ret_queue,
+            ret_mesg,
+        },
         "osEPiStartDma_recomp",
     );
     // libultra's managed start only queues the request for the PI manager
