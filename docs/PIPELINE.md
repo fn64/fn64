@@ -1,0 +1,38 @@
+# Landing pipeline
+
+fn64 lands on `main` without PRs. GitHub CI runs on each push to `main` as a
+post-push signal (it is the only Linux and Windows coverage); nothing blocks on it.
+
+## Landing
+
+1. `scripts/local-gate.sh` is the local mirror of `.github/workflows/ci.yml`
+   for every check that runs on macOS. Keep it in step with `ci.yml`.
+2. `scripts/land.sh --holder <lane>` runs the full gate (outside the lock),
+   rebases under `ship-lock`, re-runs `--fast` only if `main` moved, then
+   fast-forwards `main`.
+
+## Build slots (the Studio CPU cap)
+
+`CARGO_BUILD_JOBS` is per invocation, so independent cargo/nextest runs add up:
+a load of 110 on 18 cores was seen with 7+ concurrent builds. The Studio-wide
+cap is the FactoryOS `build` slot pool (`~/.config/pm/locks/slots/build`,
+capacity 3, shared by every project; policy in `pm/src/lib/capacity-policy.json`).
+
+- `scripts/cargo-slot.sh <cargo args>` waits for a slot, then runs cargo. Use it
+  for every cargo/nextest call outside the gate scripts.
+- `scripts/pipeline-slot.sh -- <command...>` is the same for any heavy command
+  (corpus shards, probe builds).
+- `local-gate.sh` takes one slot for the whole gate; `land.sh` gets its slot
+  through the gate.
+- Holding a slot sets `CARGO_BUILD_JOBS=8` (3 slots x 8 jobs is about the core
+  count, since rustc adds its own threads). Set it explicitly to override.
+- Re-entrant: `FN64_BUILD_SLOT_HELD` marks a tree that already owns a slot.
+  `FN64_BUILD_SLOT=off` opts out on hosts without the Studio pm tooling.
+- Lock order: `ship-lock` before a slot, never wait for `ship-lock` while holding
+  a slot. `land.sh` takes its `--fast` slot inside `ship-lock`, which follows that order.
+- Inspect: `node ~/.config/pm/bin/build-slot.mjs status --pool build`.
+
+The self-hosted macOS runner (`studio-fn64`) is covered by a `cargo` shim ahead
+of the real one on the runner's job PATH, so the desktop job takes a slot per
+cargo call without editing `ci.yml`. Install or repair it with
+`scripts/pipeline-install-runner-slot.sh --restart` (restart only when idle).

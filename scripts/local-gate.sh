@@ -12,8 +12,13 @@ cd "$(git rev-parse --show-toplevel)"
 fast=0
 [[ "${1:-}" == "--fast" ]] && fast=1
 
+# One Studio build slot for the whole gate (see scripts/pipeline-slot.sh).
+if [[ -z "${FN64_BUILD_SLOT_HELD:-}" && "${FN64_BUILD_SLOT:-}" != "off" ]]; then
+  exec "$PWD/scripts/pipeline-slot.sh" -- "$PWD/scripts/local-gate.sh" "$@"
+fi
+
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}"
 
 step() { printf '\n== %s\n' "$*"; }
