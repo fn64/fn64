@@ -124,9 +124,16 @@ When a checksum-valid Pak ID is available, a valid copy must agree with the
 image's bank count for the shell to mount it.
 
 The same settings table accepts `flash-handle-vram` as an optional, aligned
-32-bit KSEG0 or KSEG1 guest BSS address for FlashRAM titles. Title boot can
-proceed without the key. A guest call to `osFlashInit` requires the registered
-address and validates it against RDRAM and the full cartridge handle span.
+32-bit KSEG0 or KSEG1 guest BSS address for FlashRAM titles. In cold-lane
+shell builds, `FN64_SAVE_TYPE` defaults to `FlashRam` automatically when
+FlashRAM host bindings are discovered (explicit `FN64_SAVE_TYPE` still takes
+precedence), and `extract_flash_handle_vram` supplies a fallback
+`OSPiHandle` base address from `osFlashInit` when `flash-handle-vram` is not
+explicitly set in `fn64.toml` and `save_chip == FlashRam`. Explicit
+`flash-handle-vram` always takes precedence over the discovered address. Title
+boot can proceed without a handle key; a guest call to `osFlashInit` requires
+the registered address and validates it against RDRAM and the full 116-byte
+cartridge handle span.
 
 Release evidence separately records typed committed save operations at the
 authoritative storage boundary: raw and high-level EEPROM reads plus matured

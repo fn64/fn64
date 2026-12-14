@@ -304,10 +304,12 @@ fn is_flash_init(words: &[u32]) -> bool {
 /// `type=8` (`+4`), `latency=5` (`+5`), `pageSize=0x0f` (`+6`),
 /// `relDuration=2` (`+7`), `pulse=0x0c` (`+8`), `domain=1` (`+9`), and
 /// `baseAddress=0xa800_0000` (`+12`). Tracks constant address expressions
-/// through the routine body (including the `jr $ra` delay slot, clobbering
-/// caller-saved registers across calls) and returns `Some(vram)` only when at
+/// linearly through the routine body (ignoring branch targets, including the
+/// `jr $ra` delay slot, and clobbering caller-saved registers across
+/// `jal`/`jalr`/`bltzal`/`bgezal` calls). Returns `Some(vram)` only when at
 /// least four distinct handle-field stores agree on one aligned KSEG0 address
-/// (`0x8000_0000..0xa000_0000`) and any statically known `$v0` return value
+/// whose full 116-byte `OSPiHandle` span fits inside 8 MiB RDRAM
+/// (`0x8000_0000..=0x807f_ff8c`) and any statically known `$v0` return value
 /// matches that exact address. Fails closed (`None`) on any ambiguity.
 pub fn extract_flash_handle_vram(
     words: &[u32],
@@ -444,8 +446,15 @@ pub fn extract_flash_handle_vram(
                     record_field(6, 12, addr);
                 }
             }
+            // REGIMM: bltzal/bgezal/bltzall/bgezall (rt 0x10..=0x13) clobber
+            // caller-saved registers + $ra after their delay slot.
+            0x01 => {
+                if (0x10..=0x13).contains(&r_rt) {
+                    pending_call_clobber = true;
+                }
+            }
             // Branches, jumps, stores, cache, COP1/2 stores don't write a GPR rt.
-            0x01 | 0x02 | 0x04..=0x07 | 0x14..=0x17 | 0x29 | 0x2a | 0x2c..=0x2f | 0x31 | 0x35
+            0x02 | 0x04..=0x07 | 0x14..=0x17 | 0x29 | 0x2a | 0x2c..=0x2f | 0x31 | 0x35
             | 0x39 | 0x3d | 0x3f => {}
             // Loads & remaining I-type ALU ops overwrite rt.
             _ => {
@@ -468,7 +477,16 @@ pub fn extract_flash_handle_vram(
     }
     let handle_vram = unique_base?;
     let _ = field_bases;
+    const FLASH_HANDLE_SPAN: u32 = 116;
+    const RDRAM_MAX_LEN: u32 = 0x0080_0000;
     if !(0x8000_0000..0xa000_0000).contains(&handle_vram) || !handle_vram.is_multiple_of(4) {
+        return None;
+    }
+    let physical = handle_vram & 0x1fff_ffff;
+    if physical
+        .checked_add(FLASH_HANDLE_SPAN)
+        .is_none_or(|end| end > RDRAM_MAX_LEN)
+    {
         return None;
     }
     if let Some(returned_v0) = regs[2] {

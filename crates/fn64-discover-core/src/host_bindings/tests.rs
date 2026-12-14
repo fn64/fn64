@@ -2756,9 +2756,68 @@ mod per_symbol_probe_agrees_with_the_chain {
             assert_eq!(extract_flash_handle_vram(&bad_field, BASE, BASE), None);
 
             // Unaligned handle fails closed.
-            let mut unaligned = gcc_body;
+            let mut unaligned = gcc_body.clone();
             unaligned[2] = 0x2508_3402;
             assert_eq!(extract_flash_handle_vram(&unaligned, BASE, BASE), None);
+
+            // Handle outside 8 MiB RDRAM (or straddling its 116-byte tail) fails closed.
+            let mut beyond_rdram = gcc_body.clone();
+            beyond_rdram[1] = lui(8, 0x8080);
+            beyond_rdram[2] = 0x2508_0000;
+            assert_eq!(extract_flash_handle_vram(&beyond_rdram, BASE, BASE), None);
+            let mut straddles_rdram_end = gcc_body.clone();
+            straddles_rdram_end[1] = lui(8, 0x8080);
+            straddles_rdram_end[2] = 0x2508_ff90; // 0x807f_ff90 + 116 > 0x8080_0000
+            assert_eq!(
+                extract_flash_handle_vram(&straddles_rdram_end, BASE, BASE),
+                None
+            );
+            let mut exact_rdram_end = gcc_body.clone();
+            exact_rdram_end[1] = lui(8, 0x8080);
+            exact_rdram_end[2] = 0x2508_ff8c; // 0x807f_ff8c + 116 == 0x8080_0000
+            assert_eq!(
+                extract_flash_handle_vram(&exact_rdram_end, BASE, BASE),
+                Some(0x807f_ff8c)
+            );
+
+            // Fewer than 4 agreeing fields fails closed.
+            let mut too_few = gcc_body.clone();
+            too_few[11] = 0; // drop +7 store
+            too_few[13] = 0; // drop +12 store
+            assert_eq!(extract_flash_handle_vram(&too_few, BASE, BASE), None);
+
+            // Unknown $v0 (clobbered by load/call) still succeeds when >=4 fields agree.
+            let mut unknown_v0 = gcc_body.clone();
+            *unknown_v0.last_mut().unwrap() = 0x8fa2_0000; // lw $v0, 0($sp)
+            assert_eq!(
+                extract_flash_handle_vram(&unknown_v0, BASE, BASE),
+                Some(0x8012_3400)
+            );
+
+            // Intervening `jal` clobbers caller-saved $t0 after its delay slot.
+            let mut jal_clobbers = vec![
+                0x27bd_ffe0,
+                lui(8, 0x8012),
+                0x2508_3400, // $t0 = 0x8012_3400
+                0x0c00_1000, // jal 0x8000_4000
+                0x0000_0000, // nop (delay slot)
+                lui(9, 0xa800),
+                li(10, 8),
+                0xa10a_0004,
+                li(10, 5),
+                0xa10a_0005,
+                li(10, 0x0f),
+                0xa10a_0006,
+                li(10, 2),
+                0xa10a_0007,
+                0xad09_000c,
+                0x03e0_0008,
+                0x0100_1025,
+            ];
+            assert_eq!(extract_flash_handle_vram(&jal_clobbers, BASE, BASE), None);
+            // REGIMM `bgezal` (opcode 0x01, rt 0x11) also clobbers caller-saved $t0.
+            jal_clobbers[3] = 0x0411_0002; // bgezal $zero, +2
+            assert_eq!(extract_flash_handle_vram(&jal_clobbers, BASE, BASE), None);
         }
 
         /// Older libultra `osFlashWriteArray` issues only 0xA5 (no 0xB4) and

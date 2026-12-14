@@ -2282,4 +2282,46 @@ fn os_epi_io_handles_absent_dom1_addr3_is_viewer_open_bus_and_discard() {
         dma_trap.is_err(),
         "osEPiStartDma must still reject absent PI_DOM1_ADDR3"
     );
+
+    // Misaligned dev_addr in PI_DOM1_ADDR3 must trap loudly.
+    let misaligned_trap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = u64::from(handle_vram);
+        ctx.r5 = 0x050a;
+        ctx.r6 = 0x8000_0800;
+        unsafe { epi_read_io_impl(rdram.as_mut_ptr(), &mut ctx, true) };
+    }));
+    assert!(
+        misaligned_trap.is_err(),
+        "misaligned PI_DOM1_ADDR3 osEPiReadIo must trap loudly"
+    );
+
+    // Non-CART device type in PI_DOM1_ADDR3 must trap loudly.
+    let bad_type_handle = 0x8000_0500u32;
+    unsafe {
+        write_epi_handle(
+            rdram.as_mut_ptr(),
+            bad_type_handle,
+            DEVICE_TYPE_SRAM,
+            fn64_runtime::PiDomain::Domain1,
+            PiDomainTiming {
+                latency: 0x40,
+                page_size: 0x07,
+                release: 0x02,
+                pulse_width: 0x12,
+            },
+            0xbff0_0000,
+        );
+    }
+    let non_cart_trap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = u64::from(bad_type_handle);
+        ctx.r5 = 0x0508;
+        ctx.r6 = 0x8000_0800;
+        unsafe { epi_read_io_impl(rdram.as_mut_ptr(), &mut ctx, true) };
+    }));
+    assert!(
+        non_cart_trap.is_err(),
+        "non-CART handle in PI_DOM1_ADDR3 must trap loudly"
+    );
 }

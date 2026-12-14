@@ -300,7 +300,7 @@ pub(crate) fn epi_physical_base(shim: &str, base_address: u32) -> u32 {
 /// Resolved target for synchronous programmed-IO EPI operations (`osEPiReadIo`
 /// / `osEPiWriteIo`). Shares the exact handle validation and bus-timing
 /// publication of [`resolve_epi_device_address`], while also admitting absent
-/// `PI_DOM1_ADDR3` (IS-Viewer / devkit `0x1fd0_0000..=0x1fff_ffff`) so retail
+/// `PI_DOM1_ADDR3` (IS-Viewer / devkit `0x1fd0_0000..=0x7fff_ffff`) so retail
 /// probes match direct CPU open-bus reads and discarded writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EpiIoTarget {
