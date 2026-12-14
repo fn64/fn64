@@ -864,3 +864,108 @@ fn a_rectangle_entirely_outside_the_scissor_refuses_rather_than_drawing_nothing(
     assert_eq!(outcome, crate::targets::PrimitiveClip::Empty);
     assert!(registry.residents().is_empty(), "nothing may be published");
 }
+
+/// fn64/fn64#354's refusal applies only to a fill that covers a pixel: two
+/// cycles, `IM_RD` clear, cycle 0 blending against memory. A scissored-away
+/// twin is a valid empty draw. With cycle 0 `A = Shade`, which a fill cannot
+/// supply, #354 still takes precedence over `UnsupportedBlendShadeAlpha`, as
+/// in every other lane.
+#[test]
+fn two_cycle_memory_handoff_refuses_only_a_visible_combined_fill() {
+    // G_CC_PRIMITIVE in both cycles.
+    let combine = crate::CombineParams::from_wire(0x00FF_FFFF, 0xFFFD_F6FB);
+    let run = |cycle0_a: u32, scissor: RdpScissorRect| {
+        let other_mode = OtherMode::from_wire(
+            (1 << 20) | (3 << 4) | (3 << 6),
+            (cycle0_a << 26) | (1 << 22) | (1 << 20),
+        );
+        let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+        let key = key_at(FIXTURE_START, 4, 4, ColorTargetFormat::Rgba16);
+        let candidate = registry.begin_candidate(key).unwrap();
+        let mut resident = Some([0x12u8, 0x34].repeat(16));
+        execute_combined_fill_rectangle_owned(
+            &candidate,
+            other_mode,
+            combine,
+            crate::Color4::from_wire(0),
+            crate::PrimColor::default(),
+            crate::Color4::from_wire(0),
+            crate::Color4::from_wire(0),
+            rect(8, 0, 12, 12),
+            scissor,
+            &mut resident,
+            &mut None,
+        )
+        .map(|clip| matches!(clip, crate::targets::PrimitiveClip::Empty))
+    };
+    // `A` wire 0 is the combined alpha, 2 is shade alpha.
+    for cycle0_a in [0, 2] {
+        assert_eq!(
+            run(
+                cycle0_a,
+                RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 4, 16)
+            ),
+            Ok(true),
+            "scissored away, A wire {cycle0_a}"
+        );
+        assert_eq!(
+            run(
+                cycle0_a,
+                RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 16, 16)
+            ),
+            Err(FillExecutionError::CombinedPipeline(
+                TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff(
+                    crate::blend::TwoCycleMemoryHandoff {
+                        cycles: {
+                            let low =
+                                OtherMode::from_wire(0, (cycle0_a << 26) | (1 << 22) | (1 << 20));
+                            [
+                                crate::blend::ResolvedBlendCycle::from_wire(low.blender_cycle_1()),
+                                crate::blend::ResolvedBlendCycle::from_wire(low.blender_cycle_2()),
+                            ]
+                        },
+                        force_blend: false,
+                        antialias: false,
+                    }
+                )
+            )),
+            "visible, A wire {cycle0_a}"
+        );
+    }
+}
+
+/// A two-cycle combined fill with `IM_RD` clear that reads memory only in
+/// cycle 1 is admitted (fn64/fn64#354 covers cycle 0 only). The identity
+/// cycle 0 leaves the primitive color, and cycle 1 blends it half over the
+/// destination with `FORCE_BL`, the value `fn64-render-reference` stores in
+/// `two_cycle_memory_read_only_in_cycle_1_blends_like_one_cycle`.
+#[test]
+fn two_cycle_memory_read_only_in_cycle_1_blends_like_the_reference() {
+    // G_CC_PRIMITIVE in both cycles.
+    let combine = crate::CombineParams::from_wire(0x00FF_FFFF, 0xFFFD_F6FB);
+    // Low word: cycle 1 M = memory (bit 20), FORCE_BL, CVG_DST_WRAP.
+    let other_mode =
+        OtherMode::from_wire((1 << 20) | (3 << 4) | (3 << 6), (1 << 20) | 0x4000 | 0x0100);
+    let registry = ColorTargetRegistry::try_new(layout(), 1).unwrap();
+    let key = key_at(FIXTURE_START, 4, 4, ColorTargetFormat::Rgba16);
+    let candidate = registry.begin_candidate(key).unwrap();
+    // RGB5 (2, 2, 2) = (16, 16, 16), coverage bit set.
+    let mut resident = Some([0x10u8, 0x85].repeat(16));
+    let draw = execute_combined_fill_rectangle_owned(
+        &candidate,
+        other_mode,
+        combine,
+        crate::Color4::from_wire(0),
+        crate::PrimColor::from_wire(0, 0xF808_F080),
+        crate::Color4::from_wire(0),
+        crate::Color4::from_wire(0),
+        rect(0, 0, 4, 4),
+        RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 16, 16),
+        &mut resident,
+        &mut None,
+    )
+    .expect("a cycle-1-only memory read is admitted")
+    .expect_visible("the fill covers pixel (0, 0)");
+    let bytes = draw.device_bytes().device_bytes();
+    assert_eq!(u16::from_be_bytes([bytes[0], bytes[1]]), 0x8061);
+}

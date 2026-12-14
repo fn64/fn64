@@ -9,8 +9,8 @@
 //! handoff (including RT64's selector passthrough forwarding), the
 //! no-`FORCE_BL` last-cycle bypass, selector-classified passthrough, the
 //! wrapped general numerator, the `Framebuffer`-selecting dual-source
-//! composite path, and the exact
-//! `IM_RD`-disabled loud rejection.
+//! composite path, and the `IM_RD`-independent memory color (see
+//! [`BlendFramebufferSample`]).
 //!
 //! `fn64-render-wgpu` has no crate dependency on `fn64-render-reference` (see
 //! `depth_strict_less.rs`), so this is a self-contained literal re-expression
@@ -37,8 +37,8 @@
 //!
 //! In scope: P/M/A/B selector resolution for both cycles, sequential
 //! cycle handoff, the no-`FORCE_BL` last-cycle bypass, the zero-factor
-//! divisor collapse, `Framebuffer`/`FramebufferAlpha` legality gating on
-//! `IM_RD`, and the dual-source output contract. Explicitly out of scope,
+//! divisor collapse, lazy `Framebuffer`/`FramebufferAlpha` memory reads,
+//! and the dual-source output contract. Explicitly out of scope,
 //! per the port card: combiner evaluation (upstream input), coverage
 //! accumulation and the `blend_enabled` derivation itself (caller-supplied
 //! here, matching the reference's `blend_fragment` signature), alpha
@@ -176,8 +176,7 @@ impl ResolvedBlendCycle {
     /// combinations [`blend_fragment`]'s own dispatch (`cycle.p ==
     /// Framebuffer`/`cycle.m == Framebuffer`/`blend_b`'s
     /// `FramebufferAlpha` arm) routes through the dual-source composite or
-    /// the [`BlendImageReadError`] rejection, rather than the general A/B
-    /// divide. Callers can use this predicate to identify cycles that name
+    /// a memory-coverage read, rather than the general A/B divide. Callers can use this predicate to identify cycles that name
     /// a framebuffer input.
     pub const fn requires_framebuffer_sample(self) -> bool {
         matches!(self.p, BlendColorInput::Framebuffer)
@@ -197,10 +196,20 @@ impl ResolvedBlendCycle {
 /// The blender's per-fragment framebuffer sample, needed only when a
 /// selector in an active cycle names [`BlendColorInput::Framebuffer`] or
 /// [`BlendBInput::FramebufferAlpha`]. This module does not read an actual
-/// render target -- callers supply this sample (or `None` when `IM_RD` is
-/// disabled or no sample was taken), matching the reference's
-/// `ReadFramebufferMemory` seam and this slice's explicit nonclaim of
-/// framebuffer resource binding/readback.
+/// render target -- callers supply a closure that produces this sample, and
+/// [`MemoryRead`] invokes it only when a term whose value reaches the output
+/// consumes memory.
+///
+/// The color is the destination pixel whatever `IM_RD` says. Programming
+/// Manual Chapter 15, "Mode Bit Descriptions," names `IM_RD` the
+/// color/coverage read-modify-write enable without saying what the memory
+/// inputs hold when it is clear; paraLLEl-RDP (MIT)
+/// `shaders/memory_interfacing.h` loads the destination unconditionally
+/// (`init_tile` -> `load_vram_color`) and `decode_memory_color` keeps its RGB
+/// either way, and RT64's framebuffer selector is a dual-source composite
+/// against the render target with no `IM_RD` gate (`shared/rt64_blender.h`
+/// `runCycle`). Callers apply [`crate::coverage::memory_coverage`]
+/// for `coverage_count`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlendFramebufferSample {
     /// Framebuffer color, `[R, G, B, A]` bytes.
@@ -210,34 +219,55 @@ pub struct BlendFramebufferSample {
     pub coverage_count: u8,
 }
 
-/// Why the blender could not proceed: the fragment reached a
-/// framebuffer-color or framebuffer-alpha blend term while image-read memory
-/// was unavailable. Literal port of the reference's
-/// `read_framebuffer_memory` panic (`blend.rs:294-304`), re-expressed as a
-/// typed, loud rejection rather than a `panic!` so this module never
-/// silently substitutes a fallback color -- callers decide how to surface
-/// the error (this module's own panicking entry points panic with the same
-/// message the reference uses, matching `require_supported_alpha_compare`'s
-/// precedent of a named, primitive-scoped panic).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlendImageReadError {
-    /// Which selector triggered the read: `"framebuffer color"` or
-    /// `"framebuffer coverage alpha"`, matching the reference's exact
-    /// selector strings (`blend.rs:254,284`).
-    pub selector: &'static str,
+/// The destination sample for one fragment, read at most once and only by a
+/// term that consumes it. A read error (the caller's refusal) propagates
+/// out of the blender unchanged.
+pub(crate) struct MemoryRead<F> {
+    read: Option<F>,
+    sample: Option<BlendFramebufferSample>,
 }
 
-impl core::fmt::Display for BlendImageReadError {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            formatter,
-            "blender selects {} while IM_RD is disabled",
-            self.selector
-        )
+impl<F> MemoryRead<F> {
+    #[inline(always)]
+    pub(crate) const fn new(read: F) -> Self {
+        Self {
+            read: Some(read),
+            sample: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn get<E>(&mut self) -> Result<BlendFramebufferSample, E>
+    where
+        F: FnOnce() -> Result<BlendFramebufferSample, E>,
+    {
+        if let Some(sample) = self.sample {
+            return Ok(sample);
+        }
+        let read = self
+            .read
+            .take()
+            .expect("MemoryRead caches the sample its first read returns");
+        let sample = read()?;
+        self.sample = Some(sample);
+        Ok(sample)
     }
 }
 
-impl std::error::Error for BlendImageReadError {}
+/// A test fixture's memory: always available, never refused.
+#[cfg(test)]
+pub(crate) fn supplied(
+    sample: BlendFramebufferSample,
+) -> impl FnOnce() -> Result<BlendFramebufferSample, core::convert::Infallible> {
+    move || Ok(sample)
+}
+
+/// A test fixture asserting no blender term consumes memory.
+#[cfg(test)]
+pub(crate) fn unread() -> impl FnOnce() -> Result<BlendFramebufferSample, core::convert::Infallible>
+{
+    || panic!("the blender read memory that this fixture asserts no term consumes")
+}
 
 /// Resolve a [`BlendColorInput`] to its `[R, G, B]` `f32` value. Literal
 /// port of `blend_color` (`blend.rs:242-268`). `Combined` reads the
@@ -246,31 +276,32 @@ impl std::error::Error for BlendImageReadError {}
 /// first cycle's result once a second cycle runs).
 ///
 /// # Errors
-/// [`BlendImageReadError`] if `input` is [`BlendColorInput::Framebuffer`]
-/// and `memory` is `None`.
+/// The memory read's own error, if `input` is
+/// [`BlendColorInput::Framebuffer`].
 #[cfg(test)]
-pub const fn blend_color(
+pub(crate) fn blend_color<F, E>(
     input: BlendColorInput,
     src_rgb: [f32; 3],
-    memory: Option<BlendFramebufferSample>,
+    memory: &mut MemoryRead<F>,
     blend_color_register: [u8; 4],
     fog_color: [u8; 4],
     is_first_cycle: bool,
     running_rgb: [f32; 3],
-) -> Result<[f32; 3], BlendImageReadError> {
+) -> Result<[f32; 3], E>
+where
+    F: FnOnce() -> Result<BlendFramebufferSample, E>,
+{
     match input {
         BlendColorInput::Combined if is_first_cycle => Ok(src_rgb),
         BlendColorInput::Combined => Ok(running_rgb),
-        BlendColorInput::Framebuffer => match memory {
-            Some(sample) => Ok([
+        BlendColorInput::Framebuffer => {
+            let sample = memory.get()?;
+            Ok([
                 sample.rgba[0] as f32,
                 sample.rgba[1] as f32,
                 sample.rgba[2] as f32,
-            ]),
-            None => Err(BlendImageReadError {
-                selector: "framebuffer color",
-            }),
-        },
+            ])
+        }
         BlendColorInput::Blend => Ok([
             blend_color_register[0] as f32,
             blend_color_register[1] as f32,
@@ -298,24 +329,25 @@ pub fn blend_a(input: BlendAlphaInput, combined: u8, shade: u8, fog: u8) -> f32 
 }
 
 /// Resolve a [`BlendBInput`] to its normalized `[0,1]` `f32` value. Literal
-/// port of `blend_b` (`blend.rs:280-292`).
+/// port of `blend_b` (`blend.rs:280-292`). `FramebufferAlpha` reads the
+/// sample's coverage count over eight, so an `IM_RD`-disabled sample
+/// (count 8, see [`crate::coverage::memory_coverage`]) reads 1.0.
 ///
 /// # Errors
-/// [`BlendImageReadError`] if `input` is [`BlendBInput::FramebufferAlpha`]
-/// and `memory` is `None`.
-pub fn blend_b(
+/// The memory read's own error, if `input` is
+/// [`BlendBInput::FramebufferAlpha`].
+#[inline(always)]
+pub(crate) fn blend_b<F, E>(
     input: BlendBInput,
     a: f32,
-    memory: Option<BlendFramebufferSample>,
-) -> Result<f32, BlendImageReadError> {
+    memory: &mut MemoryRead<F>,
+) -> Result<f32, E>
+where
+    F: FnOnce() -> Result<BlendFramebufferSample, E>,
+{
     match input {
         BlendBInput::OneMinusA => Ok(1.0 - a),
-        BlendBInput::FramebufferAlpha => match memory {
-            Some(sample) => Ok(sample.coverage_count as f32 / 8.0),
-            None => Err(BlendImageReadError {
-                selector: "framebuffer coverage alpha",
-            }),
-        },
+        BlendBInput::FramebufferAlpha => Ok(memory.get()?.coverage_count as f32 / 8.0),
         BlendBInput::One => Ok(1.0),
         BlendBInput::Zero => Ok(0.0),
     }
@@ -352,6 +384,65 @@ impl BlendModeState {
             0 => ResolvedBlendCycle::from_wire(self.other_mode.blender_cycle_1()),
             _ => ResolvedBlendCycle::from_wire(self.other_mode.blender_cycle_2()),
         }
+    }
+
+    /// Temporary lane gap (fn64/fn64#354): a two-cycle program with `IM_RD`
+    /// clear whose cycle 0 names memory color (`P` or `M`) or memory alpha
+    /// (`B`), returned with the state every lane names in its refusal.
+    /// Cycle 1's output with `IM_RD` clear follows the one-cycle rules
+    /// (paraLLEl-RDP `memory_interfacing.h:513-544` decodes one memory color
+    /// and one `blend_en` per pixel and runs cycle 1 as the final cycle), so
+    /// a memory read only in cycle 1 is admitted. A memory read in cycle 0
+    /// changes the value cycle 1's `Combined` inputs receive, and the lanes
+    /// do not yet agree on that handoff.
+    pub(crate) const fn unresolved_two_cycle_memory_handoff(self) -> Option<TwoCycleMemoryHandoff> {
+        if self.cycle_count() == 2
+            && !self.other_mode.image_read_enabled()
+            && self.cycle(0).requires_framebuffer_sample()
+        {
+            Some(TwoCycleMemoryHandoff {
+                cycles: [self.cycle(0), self.cycle(1)],
+                force_blend: self.other_mode.force_blend(),
+                antialias: self.other_mode.antialias_enabled(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// The blender state a fn64/fn64#354 refusal names: both cycles' selectors
+/// plus `FORCE_BL` and `AA_EN`. Cycle 0 always reads memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TwoCycleMemoryHandoff {
+    pub cycles: [ResolvedBlendCycle; 2],
+    pub force_blend: bool,
+    pub antialias: bool,
+}
+
+impl core::fmt::Display for TwoCycleMemoryHandoff {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [cycle0, cycle1] = self.cycles;
+        write!(
+            formatter,
+            "reads memory in cycle 0{}; cycle 0 P={:?} A={:?} M={:?} B={:?}; cycle 1 P={:?} \
+             A={:?} M={:?} B={:?}; FORCE_BL={} AA_EN={}",
+            if cycle1.requires_framebuffer_sample() {
+                " and cycle 1"
+            } else {
+                ""
+            },
+            cycle0.p,
+            cycle0.a,
+            cycle0.m,
+            cycle0.b,
+            cycle1.p,
+            cycle1.a,
+            cycle1.m,
+            cycle1.b,
+            u8::from(self.force_blend),
+            u8::from(self.antialias),
+        )
     }
 }
 
@@ -402,7 +493,6 @@ pub(crate) enum CompiledCycleStep {
     },
     Passthrough {
         selected: BlendColorInput,
-        framebuffer_color: bool,
     },
     DualSource {
         fg: BlendColorInput,
@@ -416,24 +506,6 @@ pub(crate) enum CompiledCycleStep {
         b: BlendBInput,
         numerator_overflow: bool,
     },
-}
-
-impl CompiledCycleStep {
-    const fn reads_memory(self, is_last: bool) -> bool {
-        match self {
-            Self::Bypass { p } => matches!(p, BlendColorInput::Framebuffer),
-            Self::Passthrough {
-                selected,
-                framebuffer_color,
-            } => framebuffer_color || matches!(selected, BlendColorInput::Framebuffer),
-            Self::DualSource { fg, .. } => is_last || matches!(fg, BlendColorInput::Framebuffer),
-            Self::General { p, m, b, .. } => {
-                matches!(p, BlendColorInput::Framebuffer)
-                    || matches!(m, BlendColorInput::Framebuffer)
-                    || matches!(b, BlendBInput::FramebufferAlpha)
-            }
-        }
-    }
 }
 
 /// Per-primitive pre-compiled blender plan for one fixed `blend_enabled` state.
@@ -468,7 +540,6 @@ pub(crate) enum PreparedBlendPlan {
         blend_rgb: [f32; 3],
         fog_rgb: [f32; 3],
         fog_alpha: u8,
-        may_read_memory: bool,
     },
 }
 
@@ -537,9 +608,6 @@ impl PreparedBlendPlan {
         }
 
         if passthrough {
-            if framebuffer_color {
-                return Self::KeepFramebuffer;
-            }
             let selected = if matches!(cycle.a, BlendAlphaInput::Zero) {
                 m_input
             } else {
@@ -554,9 +622,7 @@ impl PreparedBlendPlan {
             ) {
                 SingleColorSource::Src => Self::PassSrcOpaque,
                 SingleColorSource::Constant(rgb, _) => Self::PassConstantOpaque(rgb),
-                SingleColorSource::Framebuffer => {
-                    panic!("framebuffer_color already routed to KeepFramebuffer")
-                }
+                SingleColorSource::Framebuffer => Self::KeepFramebuffer,
             };
         }
 
@@ -633,10 +699,7 @@ impl PreparedBlendPlan {
             } else {
                 cycle.p
             };
-            return CompiledCycleStep::Passthrough {
-                selected,
-                framebuffer_color,
-            };
+            return CompiledCycleStep::Passthrough { selected };
         }
         if framebuffer_color {
             let (fg, invert_alpha) = if matches!(cycle.p, BlendColorInput::Framebuffer) {
@@ -719,117 +782,84 @@ impl PreparedBlendPlan {
 
         let step0 = Self::compile_non_passthrough_step(cycle0, false, true);
         let step1 = Self::compile_non_passthrough_step(cycle1, true, blend_enabled);
-        let may_read_memory = step0.reads_memory(false) || step1.reads_memory(true);
         Self::TwoCycle {
             step0,
             step1,
             blend_rgb: blend_rgb_f32,
             fog_rgb: fog_rgb_f32,
             fog_alpha,
-            may_read_memory,
-        }
-    }
-
-    /// Returns `false` only when [`Self::execute`] is guaranteed to produce the
-    /// exact same result with `memory = None` as with any `Some(sample)`,
-    /// allowing the caller to skip `read_pixel`.
-    #[inline(always)]
-    pub(crate) const fn needs_memory_for_alpha(&self, combined_alpha: u8, shade_alpha: u8) -> bool {
-        match *self {
-            Self::CopySrc | Self::PassSrcOpaque | Self::PassConstantOpaque(_) => false,
-            Self::KeepFramebuffer => true,
-            Self::DualSourceSingle {
-                fg,
-                alpha,
-                invert_alpha,
-                fog_alpha,
-            } => {
-                if matches!(fg, SingleColorSource::Framebuffer) {
-                    return true;
-                }
-                let raw_a = match alpha {
-                    BlendAlphaInput::Combined => combined_alpha,
-                    BlendAlphaInput::Shade => shade_alpha,
-                    BlendAlphaInput::Fog => fog_alpha,
-                    BlendAlphaInput::Zero => 0,
-                };
-                if invert_alpha {
-                    raw_a != 0
-                } else {
-                    raw_a != 255
-                }
-            }
-            Self::GeneralSingle { b, .. } => matches!(b, BlendBInput::FramebufferAlpha),
-            Self::TwoCycle {
-                may_read_memory, ..
-            } => may_read_memory,
         }
     }
 
     #[inline(always)]
-    fn resolve_single_rgb(
+    fn resolve_single_rgb<F, E>(
         source: SingleColorSource,
         src: [u8; 4],
-        memory: Option<BlendFramebufferSample>,
-    ) -> Result<[f32; 3], BlendImageReadError> {
+        memory: &mut MemoryRead<F>,
+    ) -> Result<[f32; 3], E>
+    where
+        F: FnOnce() -> Result<BlendFramebufferSample, E>,
+    {
         match source {
             SingleColorSource::Src => Ok([src[0] as f32, src[1] as f32, src[2] as f32]),
             SingleColorSource::Constant(_, rgb_f32) => Ok(rgb_f32),
-            SingleColorSource::Framebuffer => match memory {
-                Some(sample) => Ok([
+            SingleColorSource::Framebuffer => {
+                let sample = memory.get()?;
+                Ok([
                     sample.rgba[0] as f32,
                     sample.rgba[1] as f32,
                     sample.rgba[2] as f32,
-                ]),
-                None => Err(BlendImageReadError {
-                    selector: "framebuffer color",
-                }),
-            },
+                ])
+            }
         }
     }
 
     #[inline(always)]
-    fn resolve_step_color(
+    fn resolve_step_color<F, E>(
         input: BlendColorInput,
         src_rgb: [f32; 3],
         running_rgb: [f32; 3],
         is_first_cycle: bool,
-        memory: Option<BlendFramebufferSample>,
+        memory: &mut MemoryRead<F>,
         blend_rgb: [f32; 3],
         fog_rgb: [f32; 3],
-    ) -> Result<[f32; 3], BlendImageReadError> {
+    ) -> Result<[f32; 3], E>
+    where
+        F: FnOnce() -> Result<BlendFramebufferSample, E>,
+    {
         match input {
             BlendColorInput::Combined if is_first_cycle => Ok(src_rgb),
             BlendColorInput::Combined => Ok(running_rgb),
-            BlendColorInput::Framebuffer => match memory {
-                Some(sample) => Ok([
+            BlendColorInput::Framebuffer => {
+                let sample = memory.get()?;
+                Ok([
                     sample.rgba[0] as f32,
                     sample.rgba[1] as f32,
                     sample.rgba[2] as f32,
-                ]),
-                None => Err(BlendImageReadError {
-                    selector: "framebuffer color",
-                }),
-            },
+                ])
+            }
             BlendColorInput::Blend => Ok(blend_rgb),
             BlendColorInput::Fog => Ok(fog_rgb),
         }
     }
 
     #[inline(always)]
-    fn run_compiled_step(
+    fn run_compiled_step<F, E>(
         step: CompiledCycleStep,
         is_first_cycle: bool,
         src_rgb: [f32; 3],
         src_alpha: u8,
         shade_alpha: u8,
-        memory: Option<BlendFramebufferSample>,
+        memory: &mut MemoryRead<F>,
         blend_rgb: [f32; 3],
         fog_rgb: [f32; 3],
         fog_alpha: u8,
         blender_rgb: &mut [f32; 3],
         final_alpha: &mut f32,
-    ) -> Result<(), BlendImageReadError> {
+    ) -> Result<(), E>
+    where
+        F: FnOnce() -> Result<BlendFramebufferSample, E>,
+    {
         match step {
             CompiledCycleStep::Bypass { p } => {
                 *blender_rgb = Self::resolve_step_color(
@@ -847,11 +877,8 @@ impl PreparedBlendPlan {
                     1.0
                 };
             }
-            CompiledCycleStep::Passthrough {
-                selected,
-                framebuffer_color,
-            } => {
-                if framebuffer_color {
+            CompiledCycleStep::Passthrough { selected } => {
+                if selected == BlendColorInput::Framebuffer {
                     *final_alpha = 0.0;
                 } else {
                     *blender_rgb = Self::resolve_step_color(
@@ -929,13 +956,20 @@ impl PreparedBlendPlan {
         Ok(())
     }
 
+    /// Blends one fragment. `read_memory` produces the destination sample
+    /// and runs at most once, only when a term whose value reaches the
+    /// output consumes memory; its error is returned unchanged.
     #[inline(always)]
-    pub(crate) fn execute(
+    pub(crate) fn execute<F, E>(
         &self,
         src: [u8; 4],
-        memory: Option<BlendFramebufferSample>,
+        read_memory: F,
         shade_alpha: u8,
-    ) -> Result<BlendedFragment, BlendImageReadError> {
+    ) -> Result<BlendedFragment, E>
+    where
+        F: FnOnce() -> Result<BlendFramebufferSample, E>,
+    {
+        let mut memory = MemoryRead::new(read_memory);
         match *self {
             Self::CopySrc => Ok(BlendedFragment { rgba: src }),
             Self::PassSrcOpaque => Ok(BlendedFragment {
@@ -944,12 +978,9 @@ impl PreparedBlendPlan {
             Self::PassConstantOpaque(rgb) => Ok(BlendedFragment {
                 rgba: [rgb[0], rgb[1], rgb[2], 255],
             }),
-            Self::KeepFramebuffer => match memory {
-                Some(sample) => Ok(BlendedFragment { rgba: sample.rgba }),
-                None => Err(BlendImageReadError {
-                    selector: "framebuffer color",
-                }),
-            },
+            Self::KeepFramebuffer => Ok(BlendedFragment {
+                rgba: memory.get()?.rgba,
+            }),
             Self::DualSourceSingle {
                 fg,
                 alpha,
@@ -959,32 +990,23 @@ impl PreparedBlendPlan {
                 let a = blend_a_fast(alpha, src[3], shade_alpha, fog_alpha);
                 let final_alpha = if invert_alpha { 1.0 - a } else { a };
                 if final_alpha == 1.0 {
-                    return match fg {
-                        SingleColorSource::Src => Ok(BlendedFragment {
-                            rgba: [src[0], src[1], src[2], 255],
-                        }),
-                        SingleColorSource::Constant(rgb, _) => Ok(BlendedFragment {
-                            rgba: [rgb[0], rgb[1], rgb[2], 255],
-                        }),
-                        SingleColorSource::Framebuffer => match memory {
-                            Some(sample) => Ok(BlendedFragment {
-                                rgba: [sample.rgba[0], sample.rgba[1], sample.rgba[2], 255],
-                            }),
-                            None => Err(BlendImageReadError {
-                                selector: "framebuffer color",
-                            }),
-                        },
+                    let rgb = match fg {
+                        SingleColorSource::Src => [src[0], src[1], src[2]],
+                        SingleColorSource::Constant(rgb, _) => rgb,
+                        SingleColorSource::Framebuffer => {
+                            let rgba = memory.get()?.rgba;
+                            [rgba[0], rgba[1], rgba[2]]
+                        }
                     };
-                }
-                let Some(sample) = memory else {
-                    return Err(BlendImageReadError {
-                        selector: "framebuffer color",
+                    return Ok(BlendedFragment {
+                        rgba: [rgb[0], rgb[1], rgb[2], 255],
                     });
-                };
+                }
+                let sample = memory.get()?;
                 if final_alpha == 0.0 {
                     return Ok(BlendedFragment { rgba: sample.rgba });
                 }
-                let fg_rgb = Self::resolve_single_rgb(fg, src, Some(sample))?;
+                let fg_rgb = Self::resolve_single_rgb(fg, src, &mut memory)?;
                 let inv = 1.0 - final_alpha;
                 let dst = sample.rgba;
                 Ok(BlendedFragment {
@@ -1005,9 +1027,9 @@ impl PreparedBlendPlan {
                 fog_alpha,
             } => {
                 let a_val = blend_a_fast(a, src[3], shade_alpha, fog_alpha);
-                let b_val = blend_b(b, a_val, memory)?;
-                let p_rgb = Self::resolve_single_rgb(p, src, memory)?;
-                let m_rgb = Self::resolve_single_rgb(m, src, memory)?;
+                let b_val = blend_b(b, a_val, &mut memory)?;
+                let p_rgb = Self::resolve_single_rgb(p, src, &mut memory)?;
+                let m_rgb = Self::resolve_single_rgb(m, src, &mut memory)?;
                 const COLOR_SCALE: f32 = 255.0;
                 const OVERFLOW: f32 = 1.0 + 8.0 / COLOR_SCALE;
                 let divisor = (a_val + b_val).max(1.0 / 255.0);
@@ -1032,7 +1054,6 @@ impl PreparedBlendPlan {
                 blend_rgb,
                 fog_rgb,
                 fog_alpha,
-                ..
             } => {
                 let src_rgb = [src[0] as f32, src[1] as f32, src[2] as f32];
                 let mut blender_rgb = src_rgb;
@@ -1043,7 +1064,7 @@ impl PreparedBlendPlan {
                     src_rgb,
                     src[3],
                     shade_alpha,
-                    memory,
+                    &mut memory,
                     blend_rgb,
                     fog_rgb,
                     fog_alpha,
@@ -1056,7 +1077,7 @@ impl PreparedBlendPlan {
                     src_rgb,
                     src[3],
                     shade_alpha,
-                    memory,
+                    &mut memory,
                     blend_rgb,
                     fog_rgb,
                     fog_alpha,
@@ -1073,11 +1094,7 @@ impl PreparedBlendPlan {
                         ],
                     });
                 }
-                let Some(sample) = memory else {
-                    return Err(BlendImageReadError {
-                        selector: "framebuffer color",
-                    });
-                };
+                let sample = memory.get()?;
                 if final_alpha == 0.0 {
                     return Ok(BlendedFragment { rgba: sample.rgba });
                 }
@@ -1144,7 +1161,8 @@ impl PreparedBlender {
 /// - RT64 classifies passthrough from selectors, before resolving values:
 ///   `A == Zero`, `B == Zero`, or `P == M && B == OneMinusA`. An earlier
 ///   passthrough cycle forwards its selected P/M selector into the next
-///   cycle's `Combined` slot (`rt64_blender.h:385-413`).
+///   cycle's `Combined` slot (`rt64_blender.h:385-413`). A passthrough's
+///   output is the selected operand only.
 /// - A non-passthrough cycle selecting framebuffer color uses the dual-source
 ///   path. Otherwise RT64 classifies numerator overflow only when
 ///   `B != OneMinusA`, wraps the normalized RGB numerator modulo
@@ -1152,23 +1170,27 @@ impl PreparedBlender {
 ///   sets `finalAlpha` separately, so alpha is not wrapped
 ///   (`rt64_blender.h:180-220,385-438`, pinned RT64 `f0728a2520d5`).
 /// - The final composite blends the last cycle's `blender_rgb`/`final_alpha`
-///   against the memory sample (or nothing, when `final_alpha == 1.0`) --
-///   asserting (as a loud [`BlendImageReadError`]) that an `IM_RD`-disabled
-///   fragment never needed a framebuffer-dependent composite.
+///   against the memory sample (or nothing, when `final_alpha == 1.0`).
+///
+/// `read_memory` runs at most once, only when a term whose value reaches the
+/// output consumes memory -- the same contract as
+/// [`PreparedBlendPlan::execute`].
 ///
 /// # Errors
-/// [`BlendImageReadError`] if any active cycle's selectors require a
-/// framebuffer sample that `memory` does not supply, including the final
-/// composite step.
+/// The memory read's own error.
 #[cfg(test)]
 #[inline]
-pub fn blend_fragment(
+pub(crate) fn blend_fragment<F, E>(
     src: [u8; 4],
-    memory: Option<BlendFramebufferSample>,
+    read_memory: F,
     shade_alpha: u8,
     state: BlendModeState,
     blend_enabled: bool,
-) -> Result<BlendedFragment, BlendImageReadError> {
+) -> Result<BlendedFragment, E>
+where
+    F: FnOnce() -> Result<BlendFramebufferSample, E>,
+{
+    let mut memory = MemoryRead::new(read_memory);
     let cycle_count = state.cycle_count();
     if cycle_count == 0 {
         return Ok(BlendedFragment { rgba: src });
@@ -1187,20 +1209,20 @@ pub fn blend_fragment(
         let replace_combined_with_blender = !is_first && !passthrough_enabled;
 
         if is_last && !blend_enabled {
-            blender_rgb = blend_color(
-                cycle.p,
-                src_rgb,
-                memory,
-                state.blend_color_register,
-                state.fog_color,
-                !replace_combined_with_blender,
-                blender_rgb,
-            )?;
-            final_alpha = if cycle.p == BlendColorInput::Framebuffer {
-                0.0
+            if cycle.p == BlendColorInput::Framebuffer {
+                final_alpha = 0.0;
             } else {
-                1.0
-            };
+                blender_rgb = blend_color(
+                    cycle.p,
+                    src_rgb,
+                    &mut memory,
+                    state.blend_color_register,
+                    state.fog_color,
+                    !replace_combined_with_blender,
+                    blender_rgb,
+                )?;
+                final_alpha = 1.0;
+            }
             continue;
         }
 
@@ -1231,13 +1253,13 @@ pub fn blend_fragment(
             if !is_last {
                 passthrough_input = selected;
                 passthrough_enabled = true;
-            } else if framebuffer_color {
+            } else if selected == BlendColorInput::Framebuffer {
                 final_alpha = 0.0;
             } else {
                 blender_rgb = blend_color(
                     selected,
                     src_rgb,
-                    memory,
+                    &mut memory,
                     state.blend_color_register,
                     state.fog_color,
                     !replace_combined_with_blender,
@@ -1251,7 +1273,7 @@ pub fn blend_fragment(
                 blender_rgb = blend_color(
                     m_input,
                     src_rgb,
-                    memory,
+                    &mut memory,
                     state.blend_color_register,
                     state.fog_color,
                     !replace_combined_with_blender,
@@ -1262,7 +1284,7 @@ pub fn blend_fragment(
                 blender_rgb = blend_color(
                     p_input,
                     src_rgb,
-                    memory,
+                    &mut memory,
                     state.blend_color_register,
                     state.fog_color,
                     !replace_combined_with_blender,
@@ -1272,11 +1294,11 @@ pub fn blend_fragment(
             }
         } else {
             let a = blend_a(cycle.a, src[3], shade_alpha, state.fog_color[3]);
-            let b = blend_b(cycle.b, a, memory)?;
+            let b = blend_b(cycle.b, a, &mut memory)?;
             let p = blend_color(
                 p_input,
                 src_rgb,
-                memory,
+                &mut memory,
                 state.blend_color_register,
                 state.fog_color,
                 !replace_combined_with_blender,
@@ -1285,7 +1307,7 @@ pub fn blend_fragment(
             let m = blend_color(
                 m_input,
                 src_rgb,
-                memory,
+                &mut memory,
                 state.blend_color_register,
                 state.fog_color,
                 !replace_combined_with_blender,
@@ -1308,20 +1330,19 @@ pub fn blend_fragment(
         }
     }
 
-    let dst = memory.map(|sample| sample.rgba);
-    if dst.is_none() && final_alpha != 1.0 {
-        return Err(BlendImageReadError {
-            selector: "framebuffer color",
-        });
-    }
+    let dst = if final_alpha == 1.0 {
+        [0; 4]
+    } else {
+        memory.get()?.rgba
+    };
     let mut out_rgb = [0u8; 3];
     for channel in 0..3 {
-        let memory_channel = dst.map_or(0.0, |rgba| rgba[channel] as f32);
+        let memory_channel = dst[channel] as f32;
         out_rgb[channel] = round_clamp_u8(
             blender_rgb[channel] * final_alpha + memory_channel * (1.0 - final_alpha),
         );
     }
-    let memory_alpha = dst.map_or(0.0, |rgba| rgba[3] as f32);
+    let memory_alpha = dst[3] as f32;
     let alpha = round_clamp_u8(255.0 * final_alpha + memory_alpha * (1.0 - final_alpha));
     Ok(BlendedFragment {
         rgba: [out_rgb[0], out_rgb[1], out_rgb[2], alpha],
@@ -1364,21 +1385,9 @@ pub struct DualSourceBlendOutput {
 /// `color_b` are independent 2-bit fields) -- exactly matching
 /// [`blend_fragment`]'s own `if cycle.p == Framebuffer { .. } else if
 /// cycle.m == Framebuffer { .. }` precedence. In that combination `M`'s own
-/// resolved color legitimately *is* the framebuffer sample, so this
-/// function requires `memory` whenever `M` also selects `Framebuffer` in
-/// the `P == Framebuffer` branch (and symmetrically for `P` in the `M ==
-/// Framebuffer` branch), rather than treating the combination as
-/// unreachable.
-///
-/// # Panics
-/// If the non-primary selector (`M` in the `P == Framebuffer` branch, `P`
-/// in the `M == Framebuffer` branch) also selects `Framebuffer` and
-/// `memory` is `None` -- matching [`blend_fragment`]'s own
-/// [`BlendImageReadError`] trigger for the identical wire state, but
-/// surfaced as a panic here since this function's `Option`-only signature
-/// has no error channel (this seam does not yet have a caller; a future
-/// caller wiring this to a real draw path should thread `memory` through
-/// and reject the same way [`blend_fragment`] does).
+/// resolved color legitimately *is* the framebuffer sample, which `memory`
+/// supplies (the destination is always loaded; see
+/// [`BlendFramebufferSample`]).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn dual_source_blend_output(
@@ -1390,42 +1399,26 @@ pub fn dual_source_blend_output(
     fog_color: [u8; 4],
     combined_alpha: u8,
     shade_alpha: u8,
-    memory: Option<BlendFramebufferSample>,
+    memory: BlendFramebufferSample,
 ) -> Option<DualSourceBlendOutput> {
     let a = blend_a(cycle.a, combined_alpha, shade_alpha, fog_color[3]);
-    if cycle.p == BlendColorInput::Framebuffer {
-        let m = blend_color(
-            cycle.m,
-            src_rgb,
-            memory,
-            blend_color_register,
-            fog_color,
-            is_first_cycle,
-            running_rgb,
-        )
-        .expect("cycle.m selects Framebuffer while no memory sample was supplied");
-        Some(DualSourceBlendOutput {
-            source: m,
-            source1: 1.0 - a,
-        })
+    let (foreground, source1) = if cycle.p == BlendColorInput::Framebuffer {
+        (cycle.m, 1.0 - a)
     } else if cycle.m == BlendColorInput::Framebuffer {
-        let p = blend_color(
-            cycle.p,
-            src_rgb,
-            memory,
-            blend_color_register,
-            fog_color,
-            is_first_cycle,
-            running_rgb,
-        )
-        .expect("cycle.p selects Framebuffer while no memory sample was supplied");
-        Some(DualSourceBlendOutput {
-            source: p,
-            source1: a,
-        })
+        (cycle.p, a)
     } else {
-        None
-    }
+        return None;
+    };
+    let Ok(source) = blend_color(
+        foreground,
+        src_rgb,
+        &mut MemoryRead::new(supplied(memory)),
+        blend_color_register,
+        fog_color,
+        is_first_cycle,
+        running_rgb,
+    );
+    Some(DualSourceBlendOutput { source, source1 })
 }
 
 /// RT64's manual-blend fallback arithmetic, proved executable by M2.2's
@@ -1483,7 +1476,7 @@ mod overflow_wrap_tests {
             blend_color_register: [0; 4],
             fog_color: [0; 4],
         };
-        let result = blend_fragment([255; 4], None, 0, state, true).unwrap();
+        let result = blend_fragment([255; 4], unread(), 0, state, true).unwrap();
         assert_eq!(result.rgba, [124, 124, 124, 255]);
     }
 }
@@ -1500,28 +1493,48 @@ mod prepared_blender_differential_tests {
         (p << 28) | (a << 24) | (m << 20) | (b << 16)
     }
 
+    /// The plan must match the oracle's result AND its memory consumption:
+    /// the read closure is the caller's only memory access, and its error
+    /// propagates, so a plan that read memory the oracle did not (or skipped
+    /// one it needed) would fail a different pixel set.
     fn assert_plan_matches_oracle(
         state: BlendModeState,
         blend_enabled: bool,
         src: [u8; 4],
-        memory: Option<BlendFramebufferSample>,
+        memory: BlendFramebufferSample,
         shade_alpha: u8,
     ) {
         let prepared = PreparedBlender::new(state);
         let plan = prepared.plan(blend_enabled);
-        let oracle = blend_fragment(src, memory, shade_alpha, state, blend_enabled);
-        let actual = plan.execute(src, memory, shade_alpha);
+        fn counted(
+            reads: &core::cell::Cell<u32>,
+            memory: BlendFramebufferSample,
+        ) -> impl FnOnce() -> Result<BlendFramebufferSample, core::convert::Infallible> + '_
+        {
+            move || {
+                reads.set(reads.get() + 1);
+                Ok(memory)
+            }
+        }
+        let (oracle_reads, plan_reads) = (core::cell::Cell::new(0), core::cell::Cell::new(0));
+        let oracle = blend_fragment(
+            src,
+            counted(&oracle_reads, memory),
+            shade_alpha,
+            state,
+            blend_enabled,
+        );
+        let actual = plan.execute(src, counted(&plan_reads, memory), shade_alpha);
         assert_eq!(
             actual, oracle,
             "PreparedBlender mismatch: state={state:?} blend_enabled={blend_enabled} src={src:?} memory={memory:?} shade_alpha={shade_alpha} plan={plan:?}"
         );
-        if !plan.needs_memory_for_alpha(src[3], shade_alpha) {
-            let without_mem = plan.execute(src, None, shade_alpha);
-            assert_eq!(
-                without_mem, oracle,
-                "needs_memory_for_alpha=false diverged when memory omitted: state={state:?} blend_enabled={blend_enabled} src={src:?} memory={memory:?} shade_alpha={shade_alpha} plan={plan:?}"
-            );
-        }
+        assert_eq!(
+            plan_reads.get(),
+            oracle_reads.get(),
+            "memory consumption mismatch: state={state:?} blend_enabled={blend_enabled} src={src:?} shade_alpha={shade_alpha} plan={plan:?}"
+        );
+        assert!(oracle_reads.get() <= 1, "memory is read at most once");
     }
 
     #[test]
@@ -1537,9 +1550,7 @@ mod prepared_blender_differential_tests {
                 fog_color: [220, 40, 80, 111],
             };
             for blend_enabled in [false, true] {
-                for mem in [None, Some(sample)] {
-                    assert_plan_matches_oracle(state, blend_enabled, [12, 180, 250, 77], mem, 91);
-                }
+                assert_plan_matches_oracle(state, blend_enabled, [12, 180, 250, 77], sample, 91);
             }
         }
 
@@ -1557,12 +1568,18 @@ mod prepared_blender_differential_tests {
                             for blend_enabled in [false, true] {
                                 for src_alpha in [0u8, 1, 128, 254, 255] {
                                     let src = [37, 149, 241, src_alpha];
-                                    assert_plan_matches_oracle(state, blend_enabled, src, None, 0);
                                     assert_plan_matches_oracle(
                                         state,
                                         blend_enabled,
                                         src,
-                                        Some(sample),
+                                        sample,
+                                        0,
+                                    );
+                                    assert_plan_matches_oracle(
+                                        state,
+                                        blend_enabled,
+                                        src,
+                                        sample,
                                         173,
                                     );
                                 }
@@ -1580,7 +1597,7 @@ mod prepared_blender_differential_tests {
             rgba: [63, 151, 199, 128],
             coverage_count: 6,
         };
-        let interesting_cycles: [(u32, u32, u32, u32); 16] = [
+        let interesting_cycles: [(u32, u32, u32, u32); 17] = [
             // Passthroughs: A=Zero, B=Zero, P==M with B=OneMinusA
             (0, 3, 0, 0),
             (1, 3, 0, 0),
@@ -1600,6 +1617,7 @@ mod prepared_blender_differential_tests {
             (0, 2, 3, 1),
             (2, 0, 3, 2),
             (0, 0, 0, 1),
+            (0, 0, 0, 2),
         ];
         for &(p0, a0, m0, b0) in &interesting_cycles {
             for &(p1, a1, m1, b1) in &interesting_cycles {
@@ -1612,8 +1630,8 @@ mod prepared_blender_differential_tests {
                 for blend_enabled in [false, true] {
                     for src_alpha in [0u8, 128, 255] {
                         let src = [71, 163, 251, src_alpha];
-                        assert_plan_matches_oracle(state, blend_enabled, src, None, 0);
-                        assert_plan_matches_oracle(state, blend_enabled, src, Some(sample), 211);
+                        assert_plan_matches_oracle(state, blend_enabled, src, sample, 0);
+                        assert_plan_matches_oracle(state, blend_enabled, src, sample, 211);
                     }
                 }
             }

@@ -464,6 +464,163 @@ fn rdp_raster_seam_rejects_illegal_states_and_stale_fences() {
     .is_none());
 }
 
+#[test]
+fn cpu_raw_triangle_inter_wrap_with_image_read_refuses_before_a_failing_alpha_compare() {
+    // With `IM_RD` set the interpenetration refusal precedes the discard
+    // checks; with `IM_RD` clear a fragment whose alpha fails
+    // `G_AC_THRESHOLD` is discarded first.
+    let key = test_key(16, 16, ColorTargetFormat::Rgba16);
+    let tri_words: [u32; 8] = [
+        (1u32 << 23) | (10 * 4),
+        ((6 * 4) << 16) | (2 * 4),
+        (2 << 16) as u32,
+        0,
+        (2 << 16) as u32,
+        0,
+        (8 << 16) as u32,
+        0,
+    ];
+    let tri = crate::raw_dpc::RawTriangle::decode_u32_words(0x08, &tri_words).unwrap();
+    // Combined = primitive color; primitive alpha 0x80.
+    let (ca, cb, cc, cd) = (8u32, 8u32, 16u32, 3u32);
+    let (aa, ab, ac, ad) = (7u32, 7u32, 7u32, 3u32);
+    let combine = crate::combiner::CombineParams::from_wire(
+        (ca << 5) | cc,
+        (cb << 24) | (cd << 6) | (aa << 21) | (ab << 3) | (ac << 18) | ad,
+    );
+    let run = |image_read: u32| {
+        // ZMODE_INTER + G_ZS_PRIM + Z_CMP + Z_UPD + G_AC_THRESHOLD (1).
+        let mode = OtherMode::from_wire(0, (1 << 10) | (1 << 2) | 0x0010 | 0x0020 | 1 | image_read);
+        let op = super::RdpRawTriangleOp::try_new(
+            key,
+            mode,
+            tri.clone(),
+            crate::targets::fragment::TexrectShading::new(
+                combine,
+                crate::state::Color4::from_wire(0),
+                crate::state::PrimColor::from_wire(0, 0xffff_ff80),
+            ),
+            // Blend color alpha 0xff: primitive alpha 0x80 fails the compare.
+            crate::targets::fragment::TexrectBlendRegisters::new(
+                crate::state::Color4::from_wire(0xff),
+                crate::state::Color4::from_wire(0),
+            ),
+            None,
+            Some(crate::state::PrimDepth::from_wire((0x1fff << 16) | 0x10)),
+            full_scissor(16, 16),
+        )
+        .unwrap()
+        .expect("the triangle covers pixels");
+        let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::RawTriangle(op)]).unwrap();
+        let mut cpu = CpuRdpRasterBackend::new();
+        let mut surf = cpu
+            .create_surface(key, SurfaceSeed::ZeroedFullCoverage)
+            .unwrap();
+        let mut z = cpu
+            .create_z_buffer(test_z_key(0x40000, 16, 16), DepthSeed::MaxDepth)
+            .unwrap();
+        cpu.submit_batch(&mut surf, RdpBatchDepthAttachment::Bound(&mut z), &batch)
+            .map(|fences| cpu.readback_surface(&surf, fences.color_fence()).unwrap())
+    };
+    let discarded = run(0).expect("with IM_RD clear the failing compare discards first");
+    assert!(discarded.coverage.cells().iter().all(|&cell| cell == 8));
+    assert!(discarded.bytes.chunks(2).all(|px| px == [0x00, 0x01]));
+    let err = run(1 << 6).expect_err("with IM_RD set the wrap refuses before the compare");
+    assert!(
+        matches!(
+            err,
+            RdpRasterError::TexrectValidation(
+                crate::targets::fragment::TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment { .. }
+            )
+        ),
+        "expected UnsupportedInterpenetratingCoverageAdjustment, got: {err:?}"
+    );
+}
+
+#[test]
+fn cpu_raw_triangle_two_cycle_memory_read_only_in_cycle_1_blends_like_the_reference() {
+    // With `IM_RD` clear, a memory read only in cycle 1 is admitted and
+    // stores the value `fn64-render-reference` stores
+    // (`two_cycle_memory_read_only_in_cycle_1_blends_like_one_cycle`); the
+    // same program reading memory in cycle 0 refuses by name with its state.
+    let key = test_key(16, 16, ColorTargetFormat::Rgba16);
+    let tri_words: [u32; 8] = [
+        (1u32 << 23) | (10 * 4),
+        ((6 * 4) << 16) | (2 * 4),
+        (2 << 16) as u32,
+        0,
+        (2 << 16) as u32,
+        0,
+        (8 << 16) as u32,
+        0,
+    ];
+    let tri = crate::raw_dpc::RawTriangle::decode_u32_words(0x08, &tri_words).unwrap();
+    // RGB5 (2, 2, 2) = (16, 16, 16), coverage bit set, full stored coverage.
+    let seed = [0x10u8, 0x85].repeat(16 * 16);
+    let mut coverage = crate::targets::ColorCoverageState::unknown(key.extent());
+    for pixel in 0..16 * 16 {
+        coverage.set_exact(pixel, crate::coverage::Coverage::FULL);
+    }
+    let run = |memory_bit: u32| {
+        // Two-cycle, both dithers off; FORCE_BL, CVG_DST_WRAP.
+        let mode = OtherMode::from_wire((1 << 20) | 0xf0, memory_bit | 0x4000 | 0x0100);
+        let op = super::RdpRawTriangleOp::try_new(
+            key,
+            mode,
+            tri.clone(),
+            crate::targets::fragment::TexrectShading::new(
+                // G_CC_PRIMITIVE in both cycles.
+                crate::combiner::CombineParams::from_wire(0x00FF_FFFF, 0xFFFD_F6FB),
+                crate::state::Color4::from_wire(0),
+                crate::state::PrimColor::from_wire(0, 0xF808_F080),
+            ),
+            crate::targets::fragment::TexrectBlendRegisters::default(),
+            None,
+            None,
+            full_scissor(16, 16),
+        )
+        .unwrap()
+        .expect("the triangle covers pixels");
+        let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::RawTriangle(op)]).unwrap();
+        let mut cpu = CpuRdpRasterBackend::new();
+        let mut surf = cpu
+            .create_surface(
+                key,
+                SurfaceSeed::Existing {
+                    bytes: &seed,
+                    coverage: &coverage,
+                },
+            )
+            .unwrap();
+        cpu.submit_batch(&mut surf, RdpBatchDepthAttachment::None, &batch)
+            .map(|fences| cpu.readback_surface(&surf, fences.color_fence()).unwrap())
+    };
+    // Cycle 1 M = memory (bit 20).
+    let blended = run(1 << 20).expect("a cycle-1-only memory read is admitted");
+    let at = |x: usize, y: usize| {
+        let i = (y * 16 + x) * 2;
+        u16::from_be_bytes([blended.bytes[i], blended.bytes[i + 1]])
+    };
+    assert_eq!(at(4, 3), 0x8061);
+    assert_eq!(at(12, 12), 0x1085);
+    // Cycle 0 M = memory (bit 22).
+    let err = run(1 << 22).expect_err("a cycle-0 memory read refuses by name");
+    let message = err.to_string();
+    assert!(
+        matches!(
+            err,
+            RdpRasterError::TexrectValidation(
+                crate::targets::fragment::TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff(_)
+            )
+        ),
+        "expected UnsupportedTwoCycleMemoryBlendHandoff, got: {err:?}"
+    );
+    assert!(
+        message.contains("reads memory in cycle 0;") && message.contains("FORCE_BL=1 AA_EN=0"),
+        "the refusal names its state: {message}"
+    );
+}
+
 #[cfg(feature = "host-gpu-tests")]
 fn request_host_gpu_device() -> (wgpu::Device, wgpu::Queue) {
     let renderer = match pollster::block_on(
@@ -902,9 +1059,11 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
         Err(RdpRasterError::GpuUnsupported(_))
     ));
 
-    // 2. Non-passthrough blender with image_read OFF + aa_en ON (`non_exact_blend_enabled = true`) refused upfront!
+    // 2. Non-passthrough blender with image_read ON + aa_en ON (`non_exact_blend_enabled = true`) refused upfront!
+    // With image_read OFF every covered pixel wraps, so blending follows FORCE_BL alone
+    // and this mode would be an exact pass-through.
     // Cycle 0 blender: P=COMBINED(0), A=COMBINED(0), M=FOG(2), B=1-A(0) -> dual-source blend when enabled.
-    let aa_blend_low = (1u32 << 3) | (2u32 << 8) | (2u32 << 22);
+    let aa_blend_low = (1u32 << 3) | (1u32 << 6) | (2u32 << 8) | (2u32 << 22);
     let aa_blend_op = RdpTexRectOp::try_new(
         OtherMode::from_wire(3u32 << 4, aa_blend_low),
         small_draw,

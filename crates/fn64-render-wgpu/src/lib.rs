@@ -118,9 +118,10 @@
 //! [`blend::BlendAlphaInput`]/[`blend::BlendBInput`] selector resolution over
 //! the already-landed `state::BlenderCycle` wire decode, sequential cycle
 //! handoff, the no-`FORCE_BL` last-cycle bypass, the zero-factor divisor
-//! collapse, and a loud [`blend::BlendImageReadError`] rather than a silent
-//! fallback when a fragment reaches a framebuffer-dependent selector without
-//! a supplied memory sample. [`blend::DualSourceBlendOutput`]/
+//! collapse, and a lazy destination read: the memory sample is requested only
+//! when a framebuffer-dependent term reaches the output, and with `IM_RD`
+//! clear it is still the destination color with full memory coverage
+//! (paraLLEl-RDP `decode_memory_color`). [`blend::DualSourceBlendOutput`]/
 //! [`blend::manual_blend_composite`] reuse the exact native-dual-source and
 //! manual-fallback contract the accepted M2.2 Metal-execution evidence
 //! proved executable (`probes/m2-wgpu-metal-headless`), rather than

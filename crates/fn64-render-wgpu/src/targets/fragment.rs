@@ -18,7 +18,7 @@ use crate::alpha_compare::{alpha_compare_value, apply_alpha_dither};
 use crate::alpha_compare::AlphaCompareNoise;
 #[cfg(test)]
 use crate::blend::{blend_fragment, BlendedFragment};
-use crate::blend::{BlendFramebufferSample, BlendImageReadError, BlendModeState, PreparedBlender};
+use crate::blend::{BlendFramebufferSample, BlendModeState, PreparedBlender};
 use crate::combiner::{
     combiner_inputs_from_fragment_registers, run_one_cycle, run_two_cycle, AlphaInput,
     AlphaInputSlot, ColorInput, ColorInputSlot, CombineParams, CombinerInputs,
@@ -26,7 +26,7 @@ use crate::combiner::{
 };
 #[cfg(test)]
 use crate::coverage::apply_coverage_alpha;
-use crate::coverage::{coverage_result, Coverage, CoverageModeBits};
+use crate::coverage::{coverage_result, memory_coverage, Coverage, CoverageModeBits};
 use crate::state::{AlphaCompare, AlphaDither, Color4, PrimColor, PrimLod, RgbDither};
 use crate::targets::{ColorTargetFormat, ColorTargetKey, TargetError, TargetRectangle};
 use crate::tmem::{
@@ -59,8 +59,9 @@ pub(in crate::targets) use stages::{
     require_blendable_mode_with_coverage,
 };
 pub(in crate::targets) use stages::{
-    blend_state_reads_shade_alpha, require_blendable_mode_for, BlendCoverageAvailability,
-    BlendShadeAlphaSource, PreparedFragmentTerminal, TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
+    blend_state_reads_shade_alpha, require_blendable_mode_for,
+    require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
+    PreparedFragmentTerminal, TexrectFragmentStages, NOISE_DITHER_THRESHOLD,
 };
 
 /// The blender stage this executor runs, checked against hand-derived

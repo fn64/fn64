@@ -178,7 +178,7 @@ fn assert_coverage_backed_draw(primitive: CoveragePrimitive, mode_low: u32) {
             pixel_coverage,
             Coverage::new(count),
             CoverageModeBits {
-                image_read_enabled: true,
+                image_read: crate::state::ImageRead::Enabled,
                 antialias_enabled: mode.antialias_enabled(),
                 force_blend: mode.force_blend(),
                 coverage_destination: mode.coverage_destination(),
@@ -186,7 +186,7 @@ fn assert_coverage_backed_draw(primitive: CoveragePrimitive, mode_low: u32) {
         );
         let rgba = blend_fragment(
             PRIM,
-            Some(BlendFramebufferSample {
+            crate::blend::supplied(BlendFramebufferSample {
                 rgba: [33, 66, 99, if count > 4 { 255 } else { 0 }],
                 coverage_count: count,
             }),

@@ -145,7 +145,7 @@ fn copy_cycle_bypasses_blender_entirely() {
     let state = copy_mode_state();
     assert_eq!(state.cycle_count(), 0);
     let src = [10, 20, 30, 40];
-    let result = blend_fragment(src, None, 0, state, false).unwrap();
+    let result = blend_fragment(src, unread(), 0, state, false).unwrap();
     assert_eq!(result.rgba, src);
 }
 
@@ -154,7 +154,7 @@ fn fill_cycle_bypasses_blender_entirely() {
     let state = fill_mode_state();
     assert_eq!(state.cycle_count(), 0);
     let src = [1, 2, 3, 4];
-    let result = blend_fragment(src, None, 0, state, true).unwrap();
+    let result = blend_fragment(src, unread(), 0, state, true).unwrap();
     assert_eq!(result.rgba, src);
 }
 
@@ -176,22 +176,24 @@ fn expected_one_cycle(
     shade_alpha: u8,
     fog: [u8; 4],
     blend_color_register: [u8; 4],
-    memory: Option<BlendFramebufferSample>,
+    memory: BlendFramebufferSample,
     force_blend: bool,
-) -> Result<[u8; 4], &'static str> {
+) -> [u8; 4] {
     let src_rgb = [src[0] as f32, src[1] as f32, src[2] as f32];
-    let color_of = |input: BlendColorInput| -> Result<[f32; 3], &'static str> {
+    let color_of = |input: BlendColorInput| -> [f32; 3] {
         match input {
-            BlendColorInput::Combined => Ok(src_rgb),
-            BlendColorInput::Framebuffer => memory
-                .map(|s| [s.rgba[0] as f32, s.rgba[1] as f32, s.rgba[2] as f32])
-                .ok_or("framebuffer color"),
-            BlendColorInput::Blend => Ok([
+            BlendColorInput::Combined => src_rgb,
+            BlendColorInput::Framebuffer => [
+                memory.rgba[0] as f32,
+                memory.rgba[1] as f32,
+                memory.rgba[2] as f32,
+            ],
+            BlendColorInput::Blend => [
                 blend_color_register[0] as f32,
                 blend_color_register[1] as f32,
                 blend_color_register[2] as f32,
-            ]),
-            BlendColorInput::Fog => Ok([fog[0] as f32, fog[1] as f32, fog[2] as f32]),
+            ],
+            BlendColorInput::Fog => [fog[0] as f32, fog[1] as f32, fog[2] as f32],
         }
     };
     let a_value = match a_sel {
@@ -209,7 +211,7 @@ fn expected_one_cycle(
     // this test drives blend_fragment with the same value as its own
     // `blend_enabled` argument).
     if !force_blend {
-        let p_val = color_of(p)?;
+        let p_val = color_of(p);
         let alpha = if p == BlendColorInput::Framebuffer {
             0.0
         } else {
@@ -221,29 +223,25 @@ fn expected_one_cycle(
     let passthrough = a_sel == BlendAlphaInput::Zero
         || b_sel == BlendBInput::Zero
         || (p == m && b_sel == BlendBInput::OneMinusA);
-    let framebuffer_color = p == BlendColorInput::Framebuffer
-        || m == BlendColorInput::Framebuffer;
     if passthrough {
-        if framebuffer_color {
+        let selected = if a_sel == BlendAlphaInput::Zero { m } else { p };
+        if selected == BlendColorInput::Framebuffer {
             return composite(src_rgb, 0.0, memory);
         }
-        let selected = if a_sel == BlendAlphaInput::Zero { m } else { p };
-        return composite(color_of(selected)?, 1.0, memory);
+        return composite(color_of(selected), 1.0, memory);
     }
 
     if p == BlendColorInput::Framebuffer {
-        return composite(color_of(m)?, 1.0 - a, memory);
+        return composite(color_of(m), 1.0 - a, memory);
     }
     if m == BlendColorInput::Framebuffer {
-        return composite(color_of(p)?, a, memory);
+        return composite(color_of(p), a, memory);
     }
-    let p_val = color_of(p)?;
-    let m_val = color_of(m)?;
+    let p_val = color_of(p);
+    let m_val = color_of(m);
     let b = match b_sel {
         BlendBInput::OneMinusA => 1.0 - a,
-        BlendBInput::FramebufferAlpha => memory
-            .map(|s| s.coverage_count as f32 / 8.0)
-            .ok_or("framebuffer coverage alpha")?,
+        BlendBInput::FramebufferAlpha => memory.coverage_count as f32 / 8.0,
         BlendBInput::One => 1.0,
         BlendBInput::Zero => 0.0,
     };
@@ -265,27 +263,20 @@ fn expected_one_cycle(
     composite(blended, 1.0, memory)
 }
 
-fn composite(
-    blender_rgb: [f32; 3],
-    final_alpha: f32,
-    memory: Option<BlendFramebufferSample>,
-) -> Result<[u8; 4], &'static str> {
-    let dst = memory.map(|s| s.rgba);
-    if dst.is_none() && final_alpha != 1.0 {
-        return Err("framebuffer color");
-    }
+fn composite(blender_rgb: [f32; 3], final_alpha: f32, memory: BlendFramebufferSample) -> [u8; 4] {
+    let dst = memory.rgba;
     let mut out = [0u8; 4];
     for c in 0..3 {
-        let mem_c = dst.map_or(0.0, |rgba| rgba[c] as f32);
+        let mem_c = dst[c] as f32;
         out[c] = (blender_rgb[c] * final_alpha + mem_c * (1.0 - final_alpha))
             .round()
             .clamp(0.0, 255.0) as u8;
     }
-    let mem_a = dst.map_or(0.0, |rgba| rgba[3] as f32);
+    let mem_a = dst[3] as f32;
     out[3] = (255.0 * final_alpha + mem_a * (1.0 - final_alpha))
         .round()
         .clamp(0.0, 255.0) as u8;
-    Ok(out)
+    out
 }
 
 const ALL_COLOR: [BlendColorInput; 4] = [
@@ -348,7 +339,14 @@ fn exhaustive_one_cycle_256_selector_combinations_with_image_read_and_force_blen
                     for force_blend in [false, true] {
                         for image_read in [false, true] {
                             cases += 1;
-                            let mem_arg = if image_read { Some(memory) } else { None };
+                            // paraLLEl `decode_memory_color`: the destination
+                            // RGB either way, coverage forced to 8 with IM_RD
+                            // clear.
+                            let mem_arg = if image_read {
+                                memory
+                            } else {
+                                fb_sample(memory.rgba, 8)
+                            };
                             let state = one_cycle_mode_state(
                                 selector_wire(p),
                                 alpha_wire(a_sel),
@@ -371,23 +369,19 @@ fn exhaustive_one_cycle_256_selector_combinations_with_image_read_and_force_blen
                                 mem_arg,
                                 force_blend,
                             );
-                            let actual =
-                                blend_fragment(src, mem_arg, shade_alpha, state, force_blend);
-                            match expected {
-                                Ok(expected_rgba) => {
-                                    assert_eq!(
-                                        actual.unwrap().rgba,
-                                        expected_rgba,
-                                        "p={p:?} m={m:?} a={a_sel:?} b={b_sel:?} force_blend={force_blend} image_read={image_read}"
-                                    );
-                                }
-                                Err(_) => {
-                                    assert!(
-                                        actual.is_err(),
-                                        "p={p:?} m={m:?} a={a_sel:?} b={b_sel:?} force_blend={force_blend} image_read={image_read} expected an image-read error"
-                                    );
-                                }
-                            }
+                            let actual = blend_fragment(
+                                src,
+                                supplied(mem_arg),
+                                shade_alpha,
+                                state,
+                                force_blend,
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                actual.rgba,
+                                expected,
+                                "p={p:?} m={m:?} a={a_sel:?} b={b_sel:?} force_blend={force_blend} image_read={image_read}"
+                            );
                         }
                     }
                 }
@@ -419,7 +413,7 @@ fn zero_alpha_collapses_to_m_without_dividing() {
         [0, 0, 0, 0],
     );
     let src = [200, 200, 200, 200];
-    let result = blend_fragment(src, None, 0, state, true).unwrap();
+    let result = blend_fragment(src, unread(), 0, state, true).unwrap();
     // M = Blend register = [9,9,9]; final_alpha=1.0 with no memory -> output
     // rgb = M, alpha = 255.
     assert_eq!(result.rgba, [9, 9, 9, 255]);
@@ -439,7 +433,7 @@ fn zero_b_with_nonzero_a_collapses_to_p_without_dividing() {
     );
     let src = [1, 2, 3, 4];
     let shade_alpha = 128; // nonzero so a != 0
-    let result = blend_fragment(src, None, shade_alpha, state, true).unwrap();
+    let result = blend_fragment(src, unread(), shade_alpha, state, true).unwrap();
     assert_eq!(result.rgba, [11, 22, 33, 255]);
 }
 
@@ -456,7 +450,7 @@ fn mid_range_a_and_b_use_the_general_divide() {
         [0, 0, 0, 0],
     );
     let src = [200, 100, 50, 128]; // a = 128/255
-    let result = blend_fragment(src, None, 0, state, true).unwrap();
+    let result = blend_fragment(src, unread(), 0, state, true).unwrap();
     let a: f32 = 128.0 / 255.0;
     let b = 1.0 - a;
     let divisor = a + b; // == 1.0 always for OneMinusA
@@ -479,7 +473,7 @@ fn a_and_b_at_max_wrap_numerator_before_general_divide() {
         [0, 0, 0, 0],
     );
     let src = [255, 255, 255, 255];
-    let result = blend_fragment(src, None, 0, state, true).unwrap();
+    let result = blend_fragment(src, unread(), 0, state, true).unwrap();
     // RT64 `rt64_blender.h:385-388,429-436`: this is non-passthrough and
     // B != OneMinusA, so normalized RGB wraps modulo 1+8/255 before the
     // general divide. In byte-domain arithmetic the modulus is 263:
@@ -513,7 +507,7 @@ fn two_cycle_first_cycle_combined_reads_pre_blend_source() {
         [0, 0, 0, 0],
     );
     let src = [255, 255, 255, 255];
-    let result = blend_fragment(src, None, 0, state, true).unwrap();
+    let result = blend_fragment(src, unread(), 0, state, true).unwrap();
     // Cycle 1: a=1.0 b=1.0 divisor=2 -> (255+10)/2 = 132.5 rounds to 133 (banker's? .round() half away from zero) per channel.
     let cycle1 = ((255.0f32 + 10.0) / 2.0).round() as u8;
     // Cycle 2: A=Zero -> a=0.0 -> collapses to M = Blend register = 10.
@@ -554,7 +548,7 @@ fn two_cycle_second_cycle_combined_reads_first_cycles_result_not_raw_source() {
     );
     let src = [200, 200, 200, 200];
     let shade_alpha = 90; // nonzero, so cycle 2's a != 0
-    let result = blend_fragment(src, None, shade_alpha, state, true).unwrap();
+    let result = blend_fragment(src, unread(), shade_alpha, state, true).unwrap();
     // Cycle 1: a=0 -> collapses to M = Blend register = cycle1_blend_register.
     // Cycle 2: P=Combined reads cycle 1's blender_rgb = cycle1_blend_register;
     // a!=0, b==0 -> collapses to P.
@@ -597,7 +591,7 @@ fn documented_fog_then_pass_pattern() {
     let src = [0, 0, 255, 255]; // pure blue combined source
     let shade_alpha = 128;
     let blend_enabled = false; // matches !force_blend, no AA override
-    let result = blend_fragment(src, None, shade_alpha, state, blend_enabled).unwrap();
+    let result = blend_fragment(src, unread(), shade_alpha, state, blend_enabled).unwrap();
     // Cycle 1: P=Combined=blue, M=Fog=red, A=Shade=128/255, B=OneMinusA.
     let a = shade_alpha as f32 / 255.0;
     let b = 1.0 - a;
@@ -625,7 +619,7 @@ fn one_cycle_no_force_bl_bypasses_to_p_selecting_combined() {
         [1, 1, 1, 1],
     );
     let src = [42, 43, 44, 45];
-    let result = blend_fragment(src, None, 0, state, false).unwrap();
+    let result = blend_fragment(src, unread(), 0, state, false).unwrap();
     // Bypass selects P directly = Combined = src; P != Framebuffer so
     // final_alpha=1.0 -> passthrough with alpha forced to 255.
     assert_eq!(result.rgba, [42, 43, 44, 255]);
@@ -645,7 +639,7 @@ fn one_cycle_no_force_bl_p_selects_framebuffer_zeroes_final_alpha() {
     );
     let src = [42, 43, 44, 45];
     let memory = fb_sample([9, 8, 7, 200], 8);
-    let result = blend_fragment(src, Some(memory), 0, state, false).unwrap();
+    let result = blend_fragment(src, supplied(memory), 0, state, false).unwrap();
     // Bypass selects P=Framebuffer -> final_alpha=0.0 -> output is entirely
     // the memory sample (blender_rgb*0 + memory*1).
     assert_eq!(result.rgba, [9, 8, 7, 200]);
@@ -672,68 +666,91 @@ fn coverage_derived_blend_enabled_overrides_force_bl_false_for_last_cycle() {
     );
     assert!(!state.other_mode.force_blend());
     let src = [200, 100, 50, 128];
-    let result_bypassed = blend_fragment(src, None, 0, state, false).unwrap();
-    let result_forced_on = blend_fragment(src, None, 0, state, true).unwrap();
+    let result_bypassed = blend_fragment(src, unread(), 0, state, false).unwrap();
+    let result_forced_on = blend_fragment(src, unread(), 0, state, true).unwrap();
     assert_ne!(result_bypassed.rgba, result_forced_on.rgba);
     // Bypassed: P=Combined -> passthrough src rgb with alpha=255.
     assert_eq!(result_bypassed.rgba, [200, 100, 50, 255]);
 }
 
-// --- IM_RD legality gating --------------------------------------------------
+// --- IM_RD-independent memory color ----------------------------------------
 
+/// `P*A + M*(1-A)` with M = framebuffer and A = 0x80 over a stored
+/// `[16, 16, 16]`. paraLLEl-RDP keeps the destination RGB with `IM_RD`
+/// clear (`decode_memory_color`), and its integer blender predicts
+/// `(c*16 + 16*16) >> 5` per channel (`a0 = 0x80 >> 3`, `a1 + 1 =
+/// (0x7f >> 3) + 1`), i.e. `[132, 12, 128]`; this float blender lands on
+/// the same bytes for these inputs.
 #[test]
-fn framebuffer_color_selector_without_image_read_is_a_loud_error() {
+fn framebuffer_color_without_image_read_mixes_with_the_destination() {
     let state = one_cycle_mode_state(
-        selector_wire(BlendColorInput::Framebuffer),
-        alpha_wire(BlendAlphaInput::Combined),
         selector_wire(BlendColorInput::Combined),
+        alpha_wire(BlendAlphaInput::Combined),
+        selector_wire(BlendColorInput::Framebuffer),
         b_wire(BlendBInput::OneMinusA),
         true,
         false,
         [0, 0, 0, 0],
         [0, 0, 0, 0],
     );
-    let src = [1, 2, 3, 4];
-    let err = blend_fragment(src, None, 0, state, true).unwrap_err();
-    assert_eq!(err.selector, "framebuffer color");
+    let memory = fb_sample(
+        [16, 16, 16, 255],
+        crate::coverage::memory_coverage(
+            crate::state::ImageRead::Disabled,
+            crate::Coverage::new(3),
+        )
+        .count(),
+    );
+    let result = blend_fragment([248, 8, 240, 0x80], supplied(memory), 0, state, true).unwrap();
+    assert_eq!(result.rgba, [132, 12, 128, 255]);
 }
 
+/// paraLLEl forces memory coverage to `0xe0` with `IM_RD` clear, so
+/// `G_BL_A_MEM` reads full coverage whatever the stored count is: the same
+/// result as `B = One`.
 #[test]
-fn framebuffer_alpha_b_selector_without_image_read_is_a_loud_error() {
-    let state = one_cycle_mode_state(
-        selector_wire(BlendColorInput::Combined),
-        alpha_wire(BlendAlphaInput::Combined),
-        selector_wire(BlendColorInput::Blend),
-        b_wire(BlendBInput::FramebufferAlpha),
-        true,
-        false,
-        [0, 0, 0, 0],
-        [0, 0, 0, 0],
+fn framebuffer_alpha_without_image_read_reads_full_coverage() {
+    let stored = crate::Coverage::new(3);
+    let disabled = fb_sample(
+        [50, 60, 70, 80],
+        crate::coverage::memory_coverage(crate::state::ImageRead::Disabled, stored).count(),
     );
-    let src = [128, 128, 128, 128];
-    let err = blend_fragment(src, None, 0, state, true).unwrap_err();
-    assert_eq!(err.selector, "framebuffer coverage alpha");
-}
+    let enabled = fb_sample(
+        [50, 60, 70, 80],
+        crate::coverage::memory_coverage(crate::state::ImageRead::Enabled, stored).count(),
+    );
+    let b = |sample| {
+        blend_b(
+            BlendBInput::FramebufferAlpha,
+            0.25,
+            &mut MemoryRead::new(supplied(sample)),
+        )
+    };
+    assert_eq!(b(disabled).unwrap(), 1.0);
+    assert_eq!(b(enabled).unwrap(), 3.0 / 8.0);
 
-#[test]
-fn framebuffer_selector_with_image_read_and_no_memory_sample_is_a_loud_error() {
-    // image_read_enabled() being set in the mode word does not itself
-    // supply a sample -- callers must pass Some(memory); None with IM_RD set
-    // still errors identically to IM_RD unset, matching the reference's
-    // unconditional `memory.unwrap_or_else(...)` regardless of the mode bit.
-    let state = one_cycle_mode_state(
-        selector_wire(BlendColorInput::Framebuffer),
-        alpha_wire(BlendAlphaInput::Combined),
-        selector_wire(BlendColorInput::Combined),
-        b_wire(BlendBInput::OneMinusA),
+    let mode = |b_sel| {
+        one_cycle_mode_state(
+            selector_wire(BlendColorInput::Combined),
+            alpha_wire(BlendAlphaInput::Combined),
+            selector_wire(BlendColorInput::Blend),
+            b_wire(b_sel),
+            true,
+            false,
+            [200, 100, 20, 255],
+            [0, 0, 0, 0],
+        )
+    };
+    let src = [10, 90, 250, 0x80];
+    let memory_alpha = blend_fragment(
+        src,
+        supplied(disabled),
+        0,
+        mode(BlendBInput::FramebufferAlpha),
         true,
-        true,
-        [0, 0, 0, 0],
-        [0, 0, 0, 0],
     );
-    let src = [1, 2, 3, 4];
-    let err = blend_fragment(src, None, 0, state, true).unwrap_err();
-    assert_eq!(err.selector, "framebuffer color");
+    let one = blend_fragment(src, unread(), 0, mode(BlendBInput::One), true);
+    assert_eq!(memory_alpha, one);
 }
 
 #[test]
@@ -750,44 +767,41 @@ fn framebuffer_selector_with_a_supplied_memory_sample_succeeds() {
     );
     let src = [1, 2, 3, 200];
     let memory = fb_sample([50, 60, 70, 80], 5);
-    let result = blend_fragment(src, Some(memory), 0, state, true);
+    let result = blend_fragment(src, supplied(memory), 0, state, true);
     assert!(result.is_ok());
 }
 
+/// `A = Zero` makes the cycle a passthrough of `M`. `P` naming the
+/// framebuffer does not matter: `P*0 + M*1` is `M` (paraLLEl-RDP `blender`),
+/// so the output is the combined color, not memory.
 #[test]
-fn p_selects_framebuffer_still_requires_memory_to_resolve_ps_own_discarded_value() {
-    // blend_fragment evaluates blend_color(cycle.p, ...) and
-    // blend_color(cycle.m, ...) unconditionally before branching on which
-    // selector is Framebuffer, mirroring the reference's own
-    // `blend.rs:191-192` evaluation order. So when P==Framebuffer, P's own
-    // resolved color is discarded (blender_rgb becomes M, not P) but its
-    // evaluation still requires a memory sample -- confirmed here with
-    // A==Zero, which would make the *final_alpha* itself exactly 1.0 (no
-    // memory needed for the composite step), isolating that the error comes
-    // from evaluating P, not from the final composite's own dst check.
+fn p_selects_framebuffer_with_zero_alpha_passes_the_selected_m_through() {
     let state = one_cycle_mode_state(
         selector_wire(BlendColorInput::Framebuffer),
         alpha_wire(BlendAlphaInput::Zero),
         selector_wire(BlendColorInput::Combined),
         b_wire(BlendBInput::OneMinusA),
-        true, // force_blend: take the general (non-bypass) branch
+        true,
         false,
         [0, 0, 0, 0],
         [0, 0, 0, 0],
     );
+    let memory = fb_sample([31, 41, 59, 26], 8);
     let src = [64, 128, 200, 90];
-    let err = blend_fragment(src, None, 0, state, true).unwrap_err();
-    assert_eq!(err.selector, "framebuffer color");
+    let expected = [64, 128, 200, 255];
+    let oracle = blend_fragment(src, supplied(memory), 0, state, true).unwrap();
+    assert_eq!(oracle.rgba, expected);
+    let plan = PreparedBlender::new(state)
+        .plan(true)
+        .execute(src, supplied(memory), 0)
+        .unwrap();
+    assert_eq!(plan.rgba, expected);
 }
 
+/// `M = Framebuffer` routes final alpha to `A`, so the final composite reads
+/// memory even though `P` and `B` never name it.
 #[test]
-fn m_selects_framebuffer_without_image_read_errors_even_though_p_and_b_do_not() {
-    // cycle.m == Framebuffer routes final_alpha = a (generally != 1.0), so
-    // the final composite needs `dst` even though `color_of(p)` and `b_sel`
-    // never touch Framebuffer directly -- this is the case the exhaustive
-    // 256-combination sweep's oracle initially missed (its `composite`
-    // helper silently treated a missing `dst` as [0,0,0,0] instead of
-    // erroring), so this test pins it explicitly.
+fn m_selects_framebuffer_composites_against_memory_even_though_p_and_b_do_not() {
     let state = one_cycle_mode_state(
         selector_wire(BlendColorInput::Blend),
         alpha_wire(BlendAlphaInput::Shade),
@@ -798,17 +812,19 @@ fn m_selects_framebuffer_without_image_read_errors_even_though_p_and_b_do_not() 
         [1, 2, 3, 4],
         [0, 0, 0, 0],
     );
-    let src = [9, 9, 9, 9];
-    let shade_alpha = 200; // nonzero -> a != 0 -> final_alpha=a != 1.0
-    let err = blend_fragment(src, None, shade_alpha, state, true).unwrap_err();
-    assert_eq!(err.selector, "framebuffer color");
+    let memory = fb_sample([100, 150, 200, 250], 8);
+    let shade_alpha = 200;
+    let result = blend_fragment([9, 9, 9, 9], supplied(memory), shade_alpha, state, true).unwrap();
+    let a = shade_alpha as f32 / 255.0;
+    let mix = |p: f32, m: u8| (p * a + m as f32 * (1.0 - a)).round() as u8;
+    assert_eq!(
+        result.rgba,
+        [mix(1.0, 100), mix(2.0, 150), mix(3.0, 200), mix(255.0, 250)]
+    );
 }
 
 #[test]
-fn final_composite_asserts_no_framebuffer_dependence_without_memory() {
-    // A one-cycle mode whose selectors never touch Framebuffer at all must
-    // succeed with memory=None regardless of IM_RD, since final_alpha stays
-    // 1.0 throughout and the final composite never needs `dst`.
+fn final_composite_never_reads_memory_without_a_framebuffer_term() {
     let state = one_cycle_mode_state(
         selector_wire(BlendColorInput::Combined),
         alpha_wire(BlendAlphaInput::Combined),
@@ -820,7 +836,37 @@ fn final_composite_asserts_no_framebuffer_dependence_without_memory() {
         [0, 0, 0, 0],
     );
     let src = [1, 2, 3, 4];
-    assert!(blend_fragment(src, None, 0, state, true).is_ok());
+    assert!(blend_fragment(src, unread(), 0, state, true).is_ok());
+}
+
+#[test]
+fn a_refusing_memory_read_propagates_only_when_memory_is_consumed() {
+    let state = one_cycle_mode_state(
+        selector_wire(BlendColorInput::Combined),
+        alpha_wire(BlendAlphaInput::Combined),
+        selector_wire(BlendColorInput::Framebuffer),
+        b_wire(BlendBInput::OneMinusA),
+        true,
+        false,
+        [0, 0, 0, 0],
+        [0, 0, 0, 0],
+    );
+    let refuse = || Err::<BlendFramebufferSample, _>("refused");
+    let plan = PreparedBlender::new(state);
+    assert_eq!(
+        blend_fragment([1, 2, 3, 0x80], refuse, 0, state, true),
+        Err("refused")
+    );
+    assert_eq!(
+        plan.plan(true).execute([1, 2, 3, 0x80], refuse, 0),
+        Err("refused")
+    );
+    assert_eq!(
+        plan.plan(true).execute([1, 2, 3, 255], refuse, 0),
+        Ok(BlendedFragment {
+            rgba: [1, 2, 3, 255]
+        })
+    );
 }
 
 // --- Dual-source / manual-blend contract reuse -----------------------------
@@ -845,7 +891,7 @@ fn dual_source_output_p_framebuffer_matches_blend_fragments_final_alpha() {
         [0, 0, 0, 0],
         0,
         shade_alpha,
-        None,
+        fb_sample([0, 0, 0, 0], 8),
     )
     .expect("P==Framebuffer must produce a dual-source output");
     let a = shade_alpha as f32 / 255.0;
@@ -866,7 +912,7 @@ fn dual_source_output_p_framebuffer_matches_blend_fragments_final_alpha() {
     );
     let src = [10, 20, 30, 40];
     let memory = fb_sample([1, 2, 3, 4], 0);
-    let result = blend_fragment(src, Some(memory), shade_alpha, state, true).unwrap();
+    let result = blend_fragment(src, supplied(memory), shade_alpha, state, true).unwrap();
     // blend_fragment's composite: blender_rgb=M=[40,50,60], final_alpha=1-a.
     let expected_alpha = ((1.0 - a) * 255.0 + (memory.rgba[3] as f32) * a)
         .round()
@@ -894,7 +940,7 @@ fn dual_source_output_m_framebuffer_matches_blend_fragments_final_alpha() {
         [0, 0, 0, 0],
         0,
         shade_alpha,
-        None,
+        fb_sample([0, 0, 0, 0], 8),
     )
     .expect("M==Framebuffer must produce a dual-source output");
     let a = shade_alpha as f32 / 255.0;
@@ -919,7 +965,7 @@ fn dual_source_output_is_none_when_neither_p_nor_m_selects_framebuffer() {
         [0, 0, 0, 0],
         0,
         0,
-        None,
+        fb_sample([0, 0, 0, 0], 8),
     );
     assert!(output.is_none());
 }
@@ -949,9 +995,9 @@ fn dual_source_output_both_p_and_m_framebuffer_prefers_p_and_reads_ms_memory_sam
         [0, 0, 0, 0],
         0,
         shade_alpha,
-        Some(memory),
+        memory,
     )
-    .expect("P==M==Framebuffer with a supplied memory sample must succeed");
+    .expect("P==M==Framebuffer must produce a dual-source output");
     let a = shade_alpha as f32 / 255.0;
     // P==Framebuffer branch taken: source = M's resolved color = memory.rgba.
     assert_eq!(output.source, [70.0, 80.0, 90.0]);
@@ -972,33 +1018,11 @@ fn dual_source_output_both_p_and_m_framebuffer_prefers_p_and_reads_ms_memory_sam
         [0, 0, 0, 0],
     );
     let src = [1, 2, 3, 4];
-    let result = blend_fragment(src, Some(memory), shade_alpha, state, true).unwrap();
+    let result = blend_fragment(src, supplied(memory), shade_alpha, state, true).unwrap();
     let expected_alpha = ((1.0 - a) * 255.0 + (memory.rgba[3] as f32) * a)
         .round()
         .clamp(0.0, 255.0) as u8;
     assert_eq!(result.rgba[3], expected_alpha);
-}
-
-#[test]
-#[should_panic(expected = "cycle.m selects Framebuffer while no memory sample was supplied")]
-fn dual_source_output_both_p_and_m_framebuffer_without_memory_panics_naming_m() {
-    let cycle = ResolvedBlendCycle {
-        p: BlendColorInput::Framebuffer,
-        a: BlendAlphaInput::Shade,
-        m: BlendColorInput::Framebuffer,
-        b: BlendBInput::One,
-    };
-    dual_source_blend_output(
-        cycle,
-        [1.0, 2.0, 3.0],
-        [1.0, 2.0, 3.0],
-        true,
-        [0, 0, 0, 0],
-        [0, 0, 0, 0],
-        0,
-        60,
-        None,
-    );
 }
 
 #[test]
@@ -1056,24 +1080,24 @@ fn blend_a_selects_the_correct_source_for_each_variant() {
 
 #[test]
 fn blend_b_one_minus_a_and_constants() {
-    assert_eq!(blend_b(BlendBInput::OneMinusA, 0.25, None).unwrap(), 0.75);
-    assert_eq!(blend_b(BlendBInput::One, 0.25, None).unwrap(), 1.0);
-    assert_eq!(blend_b(BlendBInput::Zero, 0.25, None).unwrap(), 0.0);
+    let b = |input| blend_b(input, 0.25, &mut MemoryRead::new(unread())).unwrap();
+    assert_eq!(b(BlendBInput::OneMinusA), 0.75);
+    assert_eq!(b(BlendBInput::One), 1.0);
+    assert_eq!(b(BlendBInput::Zero), 0.0);
 }
 
 #[test]
 fn blend_b_framebuffer_alpha_reads_coverage_over_eight() {
     let memory = fb_sample([0, 0, 0, 0], 6);
     assert_eq!(
-        blend_b(BlendBInput::FramebufferAlpha, 0.0, Some(memory)).unwrap(),
+        blend_b(
+            BlendBInput::FramebufferAlpha,
+            0.0,
+            &mut MemoryRead::new(supplied(memory))
+        )
+        .unwrap(),
         6.0 / 8.0
     );
-}
-
-#[test]
-fn blend_b_framebuffer_alpha_without_memory_errors() {
-    let err = blend_b(BlendBInput::FramebufferAlpha, 0.0, None).unwrap_err();
-    assert_eq!(err.selector, "framebuffer coverage alpha");
 }
 
 // --- WGSL structural checks --------------------------------------------
@@ -1159,7 +1183,7 @@ fn wgsl_general_divide_agrees_with_rust_oracle_across_a_representative_grid() {
 // characterization cases (`one_cycle_mode_state`/`two_cycle_mode_state`)
 // rather than inventing a parallel selector-grid enumeration. Every
 // fixture's expected output comes from calling `blend_fragment` itself
-// (memory: None) -- never a second hand-rolled formula, matching this
+// (memory never read) -- never a second hand-rolled formula, matching this
 // module's existing `wgsl_general_divide_agrees_with_rust_oracle_across_a_
 // representative_grid`'s own textual precedent but for a real GPU dispatch.
 struct BlendFragmentFnCase {
@@ -1185,7 +1209,7 @@ fn wire_tuple(cycle: ResolvedBlendCycle) -> (u32, u32, u32, u32) {
 }
 
 /// Builds one fixture from a `BlendModeState`/`src`/`shade_alpha`/
-/// `blend_enabled` combination by calling `blend_fragment` (memory: None)
+/// `blend_enabled` combination by calling `blend_fragment` (memory never read)
 /// itself for the expected value -- the sole oracle, per this card's own
 /// instruction not to re-derive the formula a second time. Panics (test
 /// setup failure, not a fixture assertion) if the case selects a
@@ -1199,10 +1223,7 @@ fn case(
     shade_alpha: u8,
     blend_enabled: bool,
 ) -> BlendFragmentFnCase {
-    let expected =
-        blend_fragment(src, None, shade_alpha, state, blend_enabled).unwrap_or_else(|error| {
-            panic!("fixture {name}: oracle unexpectedly required memory: {error}")
-        });
+    let expected = blend_fragment(src, unread(), shade_alpha, state, blend_enabled).unwrap();
     let cycle0 = if state.cycle_count() >= 1 {
         wire_tuple(state.cycle(0))
     } else {
@@ -1813,5 +1834,67 @@ fn blend_fragment_cycle_fn_shim(@builtin(global_invocation_id) global_id: vec3<u
                 );
             }
         }
+    }
+}
+
+/// Passthrough is classified from the selectors before any memory lowering,
+/// in both orientations: a zero `B` leaves `P` and a zero `A` leaves `M`, so
+/// a zero-weight memory operand is never mixed in and a selected one keeps
+/// the destination. `fn64-render-reference`'s
+/// `zero_weight_selectors_pass_through_before_memory_lowering` pins the
+/// same bytes for the same inputs.
+#[test]
+fn zero_weight_selectors_pass_through_before_memory_lowering() {
+    let src = [248, 8, 240, 0x80];
+    let memory = fb_sample([16, 16, 16, 0x40], 8);
+    let opaque_src = [248, 8, 240, 255];
+    let cases = [
+        (
+            BlendColorInput::Combined,
+            BlendAlphaInput::Combined,
+            BlendColorInput::Framebuffer,
+            BlendBInput::Zero,
+            opaque_src,
+        ),
+        (
+            BlendColorInput::Framebuffer,
+            BlendAlphaInput::Combined,
+            BlendColorInput::Combined,
+            BlendBInput::Zero,
+            memory.rgba,
+        ),
+        (
+            BlendColorInput::Combined,
+            BlendAlphaInput::Zero,
+            BlendColorInput::Framebuffer,
+            BlendBInput::OneMinusA,
+            memory.rgba,
+        ),
+        (
+            BlendColorInput::Framebuffer,
+            BlendAlphaInput::Zero,
+            BlendColorInput::Combined,
+            BlendBInput::OneMinusA,
+            opaque_src,
+        ),
+    ];
+    for (p, a, m, b, expected) in cases {
+        let state = one_cycle_mode_state(
+            selector_wire(p),
+            alpha_wire(a),
+            selector_wire(m),
+            b_wire(b),
+            true,
+            false,
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        );
+        let oracle = blend_fragment(src, supplied(memory), 0, state, true).unwrap();
+        assert_eq!(oracle.rgba, expected, "{p:?} {a:?} {m:?} {b:?}");
+        let plan = PreparedBlender::new(state)
+            .plan(true)
+            .execute(src, supplied(memory), 0)
+            .unwrap();
+        assert_eq!(plan.rgba, expected, "{p:?} {a:?} {m:?} {b:?}");
     }
 }

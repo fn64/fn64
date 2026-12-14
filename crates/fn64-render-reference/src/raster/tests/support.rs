@@ -316,10 +316,10 @@ pub(super) fn two_cycle_blender_feeds_cycle_one_result_into_cycle_two() {
     assert_eq!(
         blend_fragment(
             [255, 0, 0, 128],
-            Some(ReadFramebufferMemory {
+            ReadFramebufferMemory {
                 rgba: [0, 0, 0, 255],
                 coverage: Coverage::FULL,
-            }),
+            },
             128,
             state,
             true,
@@ -356,10 +356,10 @@ pub(super) fn fog_cycle_then_pass_uses_shade_alpha_and_prior_cycle_color() {
     assert_eq!(
         blend_fragment(
             [0, 0, 255, 255],
-            Some(ReadFramebufferMemory {
+            ReadFramebufferMemory {
                 rgba: [0, 255, 0, 255],
                 coverage: Coverage::FULL,
-            }),
+            },
             64,
             fog_then_pass,
             false,

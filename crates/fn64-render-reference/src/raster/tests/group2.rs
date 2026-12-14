@@ -219,7 +219,8 @@ fn programmed_z_modes_distinguish_front_correlated_and_behind_fragments() {
                 update: false,
                 mode,
             },
-            OtherMode::default(),
+            // IM_RD set with 1 + 1 samples: no coverage overflow.
+            OtherMode::from_raw(0, 0x0040, 0),
         );
         assert_eq!(framebuffer.depth[0], 128.0, "compare-only changed Z");
         wrote
@@ -256,7 +257,10 @@ fn depth_mode_and_wrap_routing_exhaustively_preserves_supported_relations() {
         DepthMode::Translucent,
         DepthMode::Decal,
     ] {
-        for coverage_wraps in [false, true] {
+        for (coverage_wraps, image_read) in [false, true]
+            .into_iter()
+            .flat_map(|wraps| [(wraps, ImageRead::Enabled), (wraps, ImageRead::Disabled)])
+        {
             for relation_bits in 0u8..16 {
                 let relations = crate::depth::DepthRelations {
                     memory_is_max: relation_bits & 1 != 0,
@@ -264,11 +268,19 @@ fn depth_mode_and_wrap_routing_exhaustively_preserves_supported_relations() {
                     nearer: relation_bits & 4 != 0,
                     in_front: relation_bits & 8 != 0,
                 };
-                let actual = depth_coverage_decision(mode, relations, coverage_wraps);
-                let expected = if mode == DepthMode::Interpenetrating && coverage_wraps {
+                let actual = depth_coverage_decision(mode, relations, coverage_wraps, image_read);
+                // With IM_RD set every wrapping interpenetrating fragment is
+                // refused; only IM_RD clear narrows it to front && farther.
+                let expected = if mode == DepthMode::Interpenetrating
+                    && coverage_wraps
+                    && (image_read == ImageRead::Enabled
+                        || (relations.in_front && relations.farther))
+                {
                     DepthCoverageDecision::UnsupportedInterpenetratingCoverageAdjustment
                 } else {
-                    let passes = if mode == DepthMode::Opaque && coverage_wraps {
+                    let passes = if matches!(mode, DepthMode::Opaque | DepthMode::Interpenetrating)
+                        && coverage_wraps
+                    {
                         relations.in_front
                     } else {
                         crate::depth::mode_passes(mode, relations)
@@ -281,7 +293,7 @@ fn depth_mode_and_wrap_routing_exhaustively_preserves_supported_relations() {
                 };
                 assert_eq!(
                     actual, expected,
-                    "depth routing differs for {mode:?}, wraps={coverage_wraps}, \
+                    "depth routing differs for {mode:?}, wraps={coverage_wraps}, {image_read:?}, \
                      relations={relations:?}"
                 );
             }
@@ -302,9 +314,9 @@ fn interpenetrating_coverage_wrap_traps_before_silently_using_opaque_routing() {
             0,
             0,
             DepthFragment {
-                z: 119.0,
+                z: 125.0,
                 delta_z: 4,
-                encoded_depth: Some(crate::depth::pack(119, 4)),
+                encoded_depth: Some(crate::depth::pack(125, 4)),
                 coverage: Coverage::new(1),
                 rgba: [255, 0, 0, 255],
                 shade_alpha: 255,
@@ -943,8 +955,14 @@ fn coverage_destinations_follow_public_clamp_wrap_full_and_save_rules() {
     );
 }
 
+/// paraLLEl-RDP reads memory coverage as full when `IM_RD` is clear
+/// (`decode_memory_color`) and otherwise runs the same `depth_test` overflow
+/// and `blend_coverage` rules, so every `IM_RD`-clear result equals the
+/// `IM_RD`-set result over a full stored count: every covered fragment
+/// wraps, blend enable is `FORCE_BL` alone, Clamp stores full when blending
+/// and `pixel` otherwise, Wrap stores `pixel`, and Save stores full.
 #[test]
-fn image_read_disabled_coverage_sweep_never_merges_prior_coverage() {
+fn image_read_disabled_coverage_reads_full_memory_coverage() {
     for destination in 0u32..4 {
         for antialias in [false, true] {
             for force_blend in [false, true] {
@@ -952,26 +970,26 @@ fn image_read_disabled_coverage_sweep_never_merges_prior_coverage() {
                     | if antialias { 0x0008 } else { 0 }
                     | if force_blend { 0x4000 } else { 0 };
                 let mode = OtherMode::from_raw(0, low, 0);
+                let read_mode = OtherMode::from_raw(0, low | 0x0040, 0);
                 assert!(!mode.image_read_enabled());
                 for pixel_count in 1..=Coverage::FULL.count() {
+                    let pixel = Coverage::new(pixel_count);
+                    let full = coverage_result(pixel, Coverage::FULL, read_mode);
                     for memory_count in 1..=Coverage::FULL.count() {
-                        let pixel = Coverage::new(pixel_count);
-                        let memory = Coverage::new(memory_count);
-                        let result = coverage_result(pixel, memory, mode);
-                        assert!(!result.wraps);
-                        assert_eq!(result.blend_enabled, force_blend || antialias);
-                        let expected = match mode.coverage_destination() {
-                            CoverageDestination::Clamp | CoverageDestination::Wrap => pixel,
-                            CoverageDestination::Full => Coverage::FULL,
-                            // SAVE suppresses the coverage write. Retaining
-                            // the host-side sample is not an RDP memory read.
-                            CoverageDestination::Save => memory,
-                        };
-                        assert_eq!(
-                            result.destination, expected,
-                            "IM_RD-off destination differs for destination={destination} aa={antialias} force={force_blend} pixel={pixel_count} memory={memory_count}"
-                        );
+                        let result = coverage_result(pixel, Coverage::new(memory_count), mode);
+                        assert_eq!(result, full, "stored memory {memory_count} is not read");
                     }
+                    assert!(full.wraps);
+                    assert_eq!(full.blend_enabled, force_blend);
+                    let expected = match mode.coverage_destination() {
+                        CoverageDestination::Clamp if force_blend => Coverage::FULL,
+                        CoverageDestination::Clamp | CoverageDestination::Wrap => pixel,
+                        CoverageDestination::Full | CoverageDestination::Save => Coverage::FULL,
+                    };
+                    assert_eq!(
+                        full.destination, expected,
+                        "destination={destination} aa={antialias} force={force_blend} pixel={pixel_count}"
+                    );
                 }
             }
         }
@@ -1067,30 +1085,719 @@ fn raw_and_high_level_partial_coverage_obey_image_read_gate() {
     }
 }
 
-#[test]
-fn image_read_disabled_memory_blender_traps_by_public_bit_name() {
-    fn64_runtime::arm_unsupported_events(None).unwrap();
-    let panic = std::panic::catch_unwind(|| {
-        blend_fragment([255, 0, 0, 128], None, 128, standard_alpha_blender(1), true)
-    })
-    .expect_err("a framebuffer color selector without IM_RD must trap");
-    let panic = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied())
-        .expect("unsupported raster panic payload must be text");
-    assert!(panic.contains("blender selects framebuffer color while IM_RD is disabled"));
+/// `FORCE_BL`, dithers disabled, `CVG_DST_WRAP`, one-cycle `P*A + M*(1-A)`
+/// with M = framebuffer color; `IM_RD` is the variable under test.
+fn force_blend_framebuffer_mode(image_read: bool) -> OtherMode {
+    let low = (1 << 22) | 0x4000 | 0x0100 | if image_read { 0x0040 } else { 0 };
+    OtherMode::from_raw(0xf0, low, 0)
+}
 
-    let events = fn64_runtime::copy_unsupported_events();
-    assert_eq!(events.len(), 1);
+fn blend_over_destination(other_mode: OtherMode, rgba: [u8; 4], coverage: Coverage) -> [u8; 4] {
+    let mut framebuffer = Framebuffer::new(1, 1);
+    framebuffer.clear(16, 16, 16, 255);
+    framebuffer.coverage[0] = Coverage::new(3);
+    assert!(framebuffer.set_blended(
+        0,
+        0,
+        ColorFragment {
+            rgba,
+            coverage,
+            shade_alpha: 0,
+            noise: NoiseSample::ZERO,
+        },
+        standard_alpha_blender(1),
+        other_mode,
+    ));
+    framebuffer.pixels[..4].try_into().unwrap()
+}
+
+/// paraLLEl-RDP `decode_memory_color` keeps the destination RGB with
+/// `IM_RD` clear, so `M = framebuffer` mixes against the stored pixel.
+/// paraLLEl's integer blender predicts `(c*16 + 16*16) >> 5` per channel for
+/// alpha 0x80 (`a0 = 0x80 >> 3`, `a1 + 1 = (0x7f >> 3) + 1`), which is
+/// `[132, 12, 128]` for these inputs, and this rasterizer's float blender
+/// lands on the same bytes.
+#[test]
+fn image_read_disabled_blender_mixes_with_the_destination_pixel() {
+    let disabled = blend_over_destination(
+        force_blend_framebuffer_mode(false),
+        [248, 8, 240, 0x80],
+        Coverage::FULL,
+    );
+    assert_eq!(disabled, [132, 12, 128, 255]);
+    let enabled = blend_over_destination(
+        force_blend_framebuffer_mode(true),
+        [248, 8, 240, 0x80],
+        Coverage::FULL,
+    );
+    assert_eq!(disabled, enabled, "memory color does not depend on IM_RD");
+}
+
+/// `G_BL_A_MEM` reads coverage 8 with `IM_RD` clear (paraLLEl forces memory
+/// coverage to `0xe0`), whatever the stored count is.
+#[test]
+fn image_read_disabled_memory_alpha_reads_full_coverage() {
+    let stored = Coverage::new(3);
+    let disabled = ReadFramebufferMemory::for_image_read(ImageRead::Disabled, [9, 9, 9, 9], stored);
+    assert_eq!(blend_b(BlendBInput::FramebufferAlpha, 0.25, disabled), 1.0);
+    let enabled = ReadFramebufferMemory::for_image_read(ImageRead::Enabled, [9, 9, 9, 9], stored);
     assert_eq!(
-        events[0].operation,
-        "render.reference.raster.image-read-disabled"
+        blend_b(BlendBInput::FramebufferAlpha, 0.25, enabled),
+        3.0 / 8.0
+    );
+}
+
+/// `AA_EN` without `FORCE_BL` and `IM_RD` clear: paraLLEl-RDP's
+/// `blend_en = force_blend || (!overflow && aa_enable)` (`depth_test.h`) is
+/// false because the forced memory coverage overflows, so the final cycle
+/// returns its 1A input with no blend arithmetic (`blender.h` `blender`).
+/// That is the combined color for `P = G_BL_CLR_IN` and the destination for
+/// `P = G_BL_CLR_MEM`, at every coverage. A first cycle still blends.
+#[test]
+fn image_read_disabled_antialias_without_force_blend_bypasses_to_the_first_input() {
+    const AA_WRAP: u32 = 0x0008 | 0x0100;
+    let combined = [248, 8, 240, 0x80];
+    let draw = |low: u32, blender: BlenderState, count: u8| {
+        let mut framebuffer = Framebuffer::new(1, 1);
+        framebuffer.clear(16, 16, 16, 255);
+        framebuffer.coverage[0] = Coverage::new(3);
+        assert!(framebuffer.set_blended(
+            0,
+            0,
+            ColorFragment {
+                rgba: combined,
+                coverage: Coverage::new(count),
+                shade_alpha: 0,
+                noise: NoiseSample::ZERO,
+            },
+            blender,
+            OtherMode::from_raw(0xf0, low, 0),
+        ));
+        (
+            <[u8; 4]>::try_from(&framebuffer.pixels[..4]).unwrap(),
+            framebuffer.coverage[0],
+        )
+    };
+    let source_over = standard_alpha_blender(1);
+    let mut memory_first = source_over;
+    memory_first.cycles[0].p = BlendColorInput::Framebuffer;
+    memory_first.cycles[0].m = BlendColorInput::Combined;
+    for count in 1..=Coverage::FULL.count() {
+        assert_eq!(
+            draw((1 << 22) | AA_WRAP, source_over, count),
+            ([248, 8, 240, 255], Coverage::new(count)),
+            "P = combined, pixel coverage {count}"
+        );
+        assert_eq!(
+            draw((1 << 22) | AA_WRAP, memory_first, count).0,
+            [16, 16, 16, 255],
+            "P = memory, pixel coverage {count}"
+        );
+    }
+    // With IM_RD set and memory 3, a 3-sample fragment does not wrap, so AA
+    // enables the blend.
+    assert_eq!(
+        draw((1 << 22) | AA_WRAP | 0x0040, source_over, 3).0,
+        [132, 12, 128, 255]
+    );
+
+    // Two cycles: cycle 0 blends, and the bypassed final cycle passes that
+    // result through as its 1A input.
+    let draw_two_cycle = |cycle0: BlendCycle, fog: [u8; 4], memory: [u8; 4], rgba: [u8; 4]| {
+        let mut two_cycle = standard_alpha_blender(2);
+        two_cycle.fog_color = fog;
+        two_cycle.cycles[0] = cycle0;
+        two_cycle.cycles[1] = BlendCycle {
+            p: BlendColorInput::Combined,
+            a: BlendAlphaInput::Zero,
+            m: BlendColorInput::Combined,
+            b: BlendBInput::One,
+        };
+        let mut framebuffer = Framebuffer::new(1, 1);
+        framebuffer.clear(memory[0], memory[1], memory[2], memory[3]);
+        assert!(framebuffer.set_blended(
+            0,
+            0,
+            ColorFragment {
+                rgba,
+                coverage: Coverage::new(5),
+                shade_alpha: 0,
+                noise: NoiseSample::ZERO,
+            },
+            two_cycle,
+            OtherMode::from_raw(0xf0 | (1 << 20), (1 << 22) | AA_WRAP, 0),
+        ));
+        <[u8; 4]>::try_from(&framebuffer.pixels[..4]).unwrap()
+    };
+    let mut fog_over = source_over.cycles[0];
+    fog_over.m = BlendColorInput::Fog;
+    assert_eq!(
+        draw_two_cycle(fog_over, [16, 16, 16, 0], [16, 16, 16, 255], combined),
+        [132, 12, 128, 255]
+    );
+    // Cycle 0 selects fog with A = 0; source, fog and memory differ.
+    let fog_select = BlendCycle {
+        p: BlendColorInput::Combined,
+        a: BlendAlphaInput::Zero,
+        m: BlendColorInput::Fog,
+        b: BlendBInput::OneMinusA,
+    };
+    assert_eq!(
+        draw_two_cycle(fog_select, [40, 200, 60, 0], [16, 16, 16, 255], combined),
+        [40, 200, 60, 255]
+    );
+}
+
+/// Temporary lane gap (fn64/fn64#354): a two-cycle program with `IM_RD`
+/// clear refuses by name, with its state, whenever cycle 0 names memory
+/// color (`P` or `M`) or memory alpha (`B`), whatever `FORCE_BL`, `AA_EN` or
+/// pass-through classification say; fn64-render-wgpu refuses the same
+/// predicate. A memory read only in cycle 1, `IM_RD` set, one-cycle programs
+/// and memory-free two-cycle programs stay admitted.
+#[test]
+fn two_cycle_memory_blend_without_image_read_refuses_by_name() {
+    const AA_EN: u32 = 0x0008;
+    const FORCE_BL: u32 = 0x4000;
+    let refuses = |cycle_type: u32, low: u32, blender: BlenderState| {
+        fn64_runtime::arm_unsupported_events(None).unwrap();
+        let refused = std::panic::catch_unwind(|| {
+            require_resolved_two_cycle_memory_handoff(
+                OtherMode::from_raw(0xf0 | (cycle_type << 20), low, 0),
+                blender,
+                "test primitive",
+            )
+        })
+        .is_err();
+        if refused {
+            let events = fn64_runtime::copy_unsupported_events();
+            assert_eq!(
+                events.last().map(|event| event.operation.as_str()),
+                Some("render.reference.raster.two-cycle-memory-blend-handoff")
+            );
+        }
+        refused
+    };
+    let message = |low: u32, blender: BlenderState| {
+        fn64_runtime::arm_unsupported_events(None).unwrap();
+        let _ = std::panic::catch_unwind(|| {
+            require_resolved_two_cycle_memory_handoff(
+                OtherMode::from_raw(0xf0 | (1 << 20), low, 0),
+                blender,
+                "test primitive",
+            )
+        });
+        fn64_runtime::copy_unsupported_events()
+            .last()
+            .map(|event| event.context.clone())
+            .unwrap_or_default()
+    };
+    let fog_over = BlendCycle {
+        p: BlendColorInput::Combined,
+        a: BlendAlphaInput::Combined,
+        m: BlendColorInput::Fog,
+        b: BlendBInput::OneMinusA,
+    };
+    let two = |cycle0: BlendCycle, cycle1: BlendCycle| BlenderState {
+        cycle_count: 2,
+        cycles: [cycle0, cycle1],
+        ..Default::default()
+    };
+    let source_over = standard_alpha_blender(2).cycles[0];
+    let pass_memory = BlendCycle {
+        a: BlendAlphaInput::Zero,
+        m: BlendColorInput::Framebuffer,
+        ..fog_over
+    };
+    let memory_alpha = BlendCycle {
+        b: BlendBInput::FramebufferAlpha,
+        ..fog_over
+    };
+    let memory_p = BlendCycle {
+        p: BlendColorInput::Framebuffer,
+        ..fog_over
+    };
+    for (blender, low, case) in [
+        (two(source_over, fog_over), AA_EN, "cycle 0 M = memory"),
+        (two(source_over, fog_over), FORCE_BL, "FORCE_BL"),
+        (two(memory_p, fog_over), 0, "cycle 0 P = memory"),
+        (two(pass_memory, fog_over), AA_EN, "pass-through of memory"),
+        (
+            two(memory_alpha, fog_over),
+            FORCE_BL,
+            "cycle 0 B = memory alpha",
+        ),
+        (
+            two(source_over, source_over),
+            AA_EN,
+            "both cycles M = memory",
+        ),
+    ] {
+        assert!(refuses(1, low, blender), "{case}");
+    }
+    let context = message(FORCE_BL, two(memory_p, source_over));
+    for needle in [
+        "fn64/fn64#354",
+        "reads memory in cycle 0 and cycle 1;",
+        "cycle 0 P=Framebuffer",
+        "cycle 1 P=Combined",
+        "FORCE_BL=1 AA_EN=0",
+    ] {
+        assert!(
+            context.contains(needle),
+            "{needle:?} missing from {context}"
+        );
+    }
+    // Cycle 1 alone reads memory as a one-cycle program does.
+    for (blender, low, case) in [
+        (two(fog_over, source_over), AA_EN, "cycle 1 M = memory"),
+        (
+            two(fog_over, memory_alpha),
+            FORCE_BL,
+            "cycle 1 B = memory alpha",
+        ),
+    ] {
+        assert!(!refuses(1, low, blender), "{case}");
+    }
+    assert!(!refuses(1, 0x0040, standard_alpha_blender(2)), "IM_RD set");
+    assert!(!refuses(0, AA_EN, standard_alpha_blender(1)), "one cycle");
+    assert!(
+        !refuses(1, FORCE_BL, two(fog_over, fog_over)),
+        "no memory in either cycle"
+    );
+}
+
+/// The fn64/fn64#354 refusal applies only once a primitive covers a pixel: a
+/// fully scissored fill is a valid empty draw (AGENTS.md).
+#[test]
+fn two_cycle_memory_handoff_refuses_only_a_visible_fill() {
+    let draw = |scissor: ScissorRect| {
+        fn64_runtime::arm_unsupported_events(None).unwrap();
+        let rectangle = FillRectangle {
+            ulx: 0.0,
+            uly: 0.0,
+            lrx: 2.0,
+            lry: 2.0,
+            fill_color: 0,
+            cycle_type: CycleType::TwoCycle,
+            scissor: Some(scissor),
+            other_mode: OtherMode::from_raw(0xf0 | (1 << 20), 0, 0),
+            combiner: CombinerState::default(),
+            blender: standard_alpha_blender(2),
+        };
+        let target = ColorImage {
+            format: ColorImage::RGBA_FORMAT,
+            size: ColorImage::BITS_16,
+            width: 4,
+            address: 0,
+        };
+        let mut framebuffer = Framebuffer::new(4, 4);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            framebuffer.draw_fill_rectangle(&rectangle, target)
+        }))
+        .is_err()
+    };
+    let scissor = |ulx: f32| ScissorRect {
+        ulx,
+        uly: 0.0,
+        lrx: 4.0,
+        lry: 4.0,
+        field: false,
+        keep_odd: false,
+    };
+    // Only row 0 survives the bounds, and an odd-field scissor drops it.
+    let odd_field_row_0 = ScissorRect {
+        lry: 1.0,
+        field: true,
+        keep_odd: true,
+        ..scissor(0.0)
+    };
+    assert!(!draw(scissor(3.0)), "scissored away");
+    assert!(!draw(odd_field_row_0), "field-scissored away");
+    assert!(draw(scissor(0.0)), "visible");
+    assert_eq!(
+        fn64_runtime::copy_unsupported_events()
+            .last()
+            .map(|event| event.operation.as_str()),
+        Some("render.reference.raster.two-cycle-memory-blend-handoff")
+    );
+}
+
+/// The texture-rectangle twin of the fill test above: a rectangle whose only
+/// row an odd-field scissor drops is a valid empty draw, and the same
+/// rectangle on an even row refuses by name (fn64/fn64#354).
+#[test]
+fn two_cycle_memory_handoff_refuses_only_a_visible_texture_rectangle() {
+    let draw = |keep_odd: bool| {
+        fn64_runtime::arm_unsupported_events(None).unwrap();
+        let mut rectangle = texture_rectangle(
+            solid_texture([255, 0, 0, 255]),
+            OtherMode::from_raw(0xf0 | (1 << 20), 0, 0),
+            repeated_state(
+                texel_passthrough_cycle(ColorSource::Texel0, AlphaSource::Texel0),
+                [0; 4],
+                [0; 4],
+            ),
+        );
+        rectangle.blender = standard_alpha_blender(2);
+        rectangle.scissor = Some(ScissorRect {
+            ulx: 0.0,
+            uly: 0.0,
+            lrx: 1.0,
+            lry: 1.0,
+            field: true,
+            keep_odd,
+        });
+        let mut framebuffer = Framebuffer::new(1, 1);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            framebuffer.draw_texture_rectangle(&rectangle)
+        }))
+        .is_err()
+    };
+    assert!(!draw(true), "field-scissored away");
+    assert!(draw(false), "visible");
+    assert_eq!(
+        fn64_runtime::copy_unsupported_events()
+            .last()
+            .map(|event| event.operation.as_str()),
+        Some("render.reference.raster.two-cycle-memory-blend-handoff")
+    );
+}
+
+/// A two-cycle program with `IM_RD` clear that reads memory only in cycle 1
+/// is admitted: cycle 0 is a memory-free blend, and cycle 1 blends against
+/// the destination with full memory coverage, as a one-cycle program does
+/// (paraLLEl-RDP `memory_interfacing.h:513-544`). The identity cycle 0
+/// (`P = M = Combined`) leaves the primitive color, and `FORCE_BL` blends it
+/// half over `(16, 16, 16)`: RGB5 `(16, 1, 16)`, the value
+/// fn64-render-wgpu's `CYCLE1_MEMORY_BLEND_RGBA16` (`0x8061`) packs.
+#[test]
+fn two_cycle_memory_read_only_in_cycle_1_blends_like_one_cycle() {
+    const FORCE_BL: u32 = 0x4000;
+    let primitive = [248, 8, 240, 0x80];
+    let mut blender = standard_alpha_blender(2);
+    blender.cycles[0].m = BlendColorInput::Combined;
+    // Low word: cycle 1 M = memory (bit 20), FORCE_BL, CVG_DST_WRAP.
+    let other_mode = OtherMode::from_raw(0xf0 | (1 << 20), (1 << 20) | FORCE_BL | 0x0100, 0);
+    let rgb5 = |framebuffer: &Framebuffer| {
+        framebuffer.pixels[..3]
+            .iter()
+            .map(|c| c >> 3)
+            .collect::<Vec<_>>()
+    };
+    let scissor = Some(ScissorRect {
+        ulx: 0.0,
+        uly: 0.0,
+        lrx: 2.0,
+        lry: 2.0,
+        field: false,
+        keep_odd: false,
+    });
+
+    fn64_runtime::arm_unsupported_events(None).unwrap();
+    let mut framebuffer = Framebuffer::new(2, 2);
+    framebuffer.clear(16, 16, 16, 255);
+    framebuffer.draw_fill_rectangle(
+        &FillRectangle {
+            ulx: 0.0,
+            uly: 0.0,
+            lrx: 1.0,
+            lry: 1.0,
+            fill_color: 0,
+            cycle_type: CycleType::TwoCycle,
+            scissor,
+            other_mode,
+            combiner: repeated_state(
+                texel_passthrough_cycle(ColorSource::Primitive, AlphaSource::Primitive),
+                primitive,
+                [0; 4],
+            ),
+            blender,
+        },
+        ColorImage {
+            format: ColorImage::RGBA_FORMAT,
+            size: ColorImage::BITS_16,
+            width: 2,
+            address: 0,
+        },
+    );
+    assert_eq!(rgb5(&framebuffer), vec![16, 1, 16], "combined fill");
+
+    // G_CC_PRIMITIVE, as for the fill: the texel is sampled but unused.
+    let mut rectangle = texture_rectangle(
+        solid_texture([255, 0, 0, 255]),
+        other_mode,
+        repeated_state(
+            texel_passthrough_cycle(ColorSource::Primitive, AlphaSource::Primitive),
+            primitive,
+            [0; 4],
+        ),
+    );
+    rectangle.blender = blender;
+    rectangle.scissor = scissor;
+    let mut framebuffer = Framebuffer::new(2, 2);
+    framebuffer.clear(16, 16, 16, 255);
+    framebuffer.draw_texture_rectangle(&rectangle);
+    assert_eq!(rgb5(&framebuffer), vec![16, 1, 16], "texture rectangle");
+    assert!(fn64_runtime::copy_unsupported_events().is_empty());
+}
+
+/// Passthrough is a selector classification made before any memory
+/// lowering, as fn64-render-wgpu's blender does. A zero `B` leaves `P` and a
+/// zero `A` leaves `M`, in either orientation, so a memory operand with zero
+/// weight is never mixed in, and a selected memory operand keeps the
+/// destination.
+#[test]
+fn zero_weight_selectors_pass_through_before_memory_lowering() {
+    let src = [248, 8, 240, 0x80];
+    let memory_rgba = [16, 16, 16, 0x40];
+    let blend = |p, a, m, b| {
+        let mut state = standard_alpha_blender(1);
+        state.cycles[0] = BlendCycle { p, a, m, b };
+        blend_fragment(
+            src,
+            ReadFramebufferMemory::for_image_read(ImageRead::Disabled, memory_rgba, Coverage::FULL),
+            0,
+            state,
+            true,
+        )
+    };
+    use BlendColorInput::{Combined, Framebuffer};
+    let opaque_src = [248, 8, 240, 255];
+    assert_eq!(
+        blend(
+            Combined,
+            BlendAlphaInput::Combined,
+            Framebuffer,
+            BlendBInput::Zero
+        ),
+        opaque_src,
+        "B = 0, M = memory"
     );
     assert_eq!(
-        events[0].disposition,
-        fn64_runtime::UnsupportedDisposition::LoudTrap
+        blend(
+            Framebuffer,
+            BlendAlphaInput::Combined,
+            Combined,
+            BlendBInput::Zero
+        ),
+        memory_rgba,
+        "B = 0, P = memory"
     );
+    assert_eq!(
+        blend(
+            Combined,
+            BlendAlphaInput::Zero,
+            Framebuffer,
+            BlendBInput::OneMinusA
+        ),
+        memory_rgba,
+        "A = 0, M = memory"
+    );
+    assert_eq!(
+        blend(
+            Framebuffer,
+            BlendAlphaInput::Zero,
+            Combined,
+            BlendBInput::OneMinusA
+        ),
+        opaque_src,
+        "A = 0, P = memory"
+    );
+}
+
+/// The Z-compare arms with `IM_RD` clear, where every covered fragment
+/// overflows (`depth_test.h`). Opaque passes only strictly in front
+/// (`max_z || (overflow ? front : nearer)`). Interpenetrating follows the
+/// same rule unless `front && farther`, which needs the unpublished coverage
+/// adjustment and stays refused by name.
+#[test]
+fn image_read_disabled_depth_modes_follow_the_overflow_rule() {
+    use crate::gbi::DepthMode;
+    let decide = |mode: DepthMode, z: u32| {
+        let memory = crate::depth::pack(128, 8);
+        let relations = crate::depth::relations(
+            z,
+            4,
+            crate::depth::unpack(memory).0,
+            crate::depth::unpack(memory).1,
+        );
+        let wraps = coverage_result(
+            Coverage::new(2),
+            Coverage::new(1),
+            OtherMode::from_raw(0, 0, 0),
+        )
+        .wraps;
+        depth_coverage_decision(mode, relations, wraps, ImageRead::Disabled)
+    };
+    let clearly_front = 119;
+    let correlated_front = 125;
+    let correlated_far_side = 136;
+    let clearly_behind = 137;
+    assert_eq!(
+        decide(DepthMode::Opaque, clearly_front),
+        DepthCoverageDecision::Pass
+    );
+    assert_eq!(
+        decide(DepthMode::Opaque, correlated_front),
+        DepthCoverageDecision::Pass
+    );
+    assert_eq!(
+        decide(DepthMode::Opaque, correlated_far_side),
+        DepthCoverageDecision::Reject,
+        "nearer but not in front: overflow requires strictly in front"
+    );
+    assert_eq!(
+        decide(DepthMode::Opaque, clearly_behind),
+        DepthCoverageDecision::Reject
+    );
+    assert_eq!(
+        decide(DepthMode::Interpenetrating, clearly_front),
+        DepthCoverageDecision::Pass,
+        "front but not farther takes the opaque rule"
+    );
+    assert_eq!(
+        decide(DepthMode::Interpenetrating, correlated_front),
+        DepthCoverageDecision::UnsupportedInterpenetratingCoverageAdjustment
+    );
+    assert_eq!(
+        decide(DepthMode::Interpenetrating, correlated_far_side),
+        DepthCoverageDecision::Reject
+    );
+    for mode in [DepthMode::Translucent, DepthMode::Decal] {
+        let wrapped = decide(mode, correlated_far_side);
+        let relations = crate::depth::relations(
+            correlated_far_side,
+            4,
+            crate::depth::unpack(crate::depth::pack(128, 8)).0,
+            crate::depth::unpack(crate::depth::pack(128, 8)).1,
+        );
+        assert_eq!(
+            wrapped == DepthCoverageDecision::Pass,
+            crate::depth::mode_passes(mode, relations),
+            "{mode:?} does not read overflow"
+        );
+    }
+}
+
+/// The interpenetration refusal fires before any write, so a refused
+/// fragment leaves the pixel, its coverage, and its depth as they were.
+#[test]
+fn interpenetration_refusal_mutates_nothing() {
+    fn64_runtime::arm_unsupported_events(None).unwrap();
+    let mut framebuffer = Framebuffer::new(1, 1);
+    framebuffer.clear(16, 16, 16, 255);
+    framebuffer.coverage[0] = Coverage::new(3);
+    let memory = crate::depth::pack(128, 8);
+    framebuffer.depth[0] = crate::depth::unpack(memory).0 as f32;
+    framebuffer.encoded_depth[0] = Some(memory);
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        framebuffer.set_depth_controlled_blended(
+            0,
+            0,
+            DepthFragment {
+                z: 125.0,
+                delta_z: 4,
+                encoded_depth: Some(crate::depth::pack(125, 4)),
+                coverage: Coverage::new(5),
+                rgba: [248, 8, 240, 0x80],
+                shade_alpha: 0,
+                noise: NoiseSample::ZERO,
+            },
+            standard_alpha_blender(1),
+            DepthControl {
+                compare: true,
+                update: true,
+                mode: crate::gbi::DepthMode::Interpenetrating,
+            },
+            OtherMode::from_raw(0xf0, (1 << 22) | 0x4000 | 0x0100, 0),
+        )
+    }));
+    assert!(
+        refused.is_err(),
+        "front && farther under overflow must trap"
+    );
+    assert_eq!(&framebuffer.pixels[..4], &[16, 16, 16, 255]);
+    assert_eq!(framebuffer.coverage[0], Coverage::new(3));
+    assert_eq!(framebuffer.encoded_depth[0], Some(memory));
+    let operations: Vec<_> = fn64_runtime::copy_unsupported_events()
+        .into_iter()
+        .map(|event| event.operation)
+        .collect();
+    assert_eq!(
+        operations,
+        ["render.reference.raster.interpenetration-coverage-adjustment"]
+    );
+}
+
+/// `CLR_ON_CVG` keeps the memory color only while paraLLEl-RDP's
+/// `coverage_wrap` is clear (`shaders/blender.h` `blender`). With `IM_RD`
+/// clear `decode_memory_color` forces memory coverage to 7, so
+/// `overflow = pixel + 7 >= 8` (`shaders/depth_test.h`) carries for a full
+/// fragment (scenario A) and for every partial one (scenario B): each blends
+/// with the destination and writes. Wrap stores `(pixel + 7) & 7`, which is
+/// the pixel's own count. With `IM_RD` set the gate still holds the color.
+#[test]
+fn image_read_disabled_color_on_coverage_blends_full_and_partial_fragments() {
+    const CLR_ON_CVG_LOW: u32 = (1 << 22) | 0x4000 | 0x0100 | 0x0080;
+    let fragment = |count: u8| ColorFragment {
+        rgba: [248, 8, 240, 0x80],
+        coverage: Coverage::new(count),
+        shade_alpha: 0,
+        noise: NoiseSample::ZERO,
+    };
+    let draw = |low: u32, count: u8| {
+        let mut framebuffer = Framebuffer::new(1, 1);
+        framebuffer.clear(16, 16, 16, 255);
+        framebuffer.coverage[0] = Coverage::new(3);
+        let wrote = framebuffer.set_blended(
+            0,
+            0,
+            fragment(count),
+            standard_alpha_blender(1),
+            OtherMode::from_raw(0xf0, low, 0),
+        );
+        (
+            wrote,
+            <[u8; 4]>::try_from(&framebuffer.pixels[..4]).unwrap(),
+            framebuffer.coverage[0],
+        )
+    };
+    for count in 1..=Coverage::FULL.count() {
+        assert_eq!(
+            draw(CLR_ON_CVG_LOW, count),
+            (true, [132, 12, 128, 255], Coverage::new(count)),
+            "IM_RD clear, pixel coverage {count}"
+        );
+    }
+    assert_eq!(
+        draw(CLR_ON_CVG_LOW | 0x0040, 3),
+        (false, [16, 16, 16, 255], Coverage::new(6)),
+        "IM_RD set: 3 + 3 does not wrap, so the memory color stays"
+    );
+
+    for count in [3, Coverage::FULL.count()] {
+        let mut framebuffer = Framebuffer::new(1, 1);
+        framebuffer.clear(16, 16, 16, 255);
+        framebuffer.coverage[0] = Coverage::new(3);
+        assert!(framebuffer.set_depth_controlled_blended(
+            0,
+            0,
+            DepthFragment {
+                z: 0.0,
+                delta_z: 1,
+                encoded_depth: None,
+                coverage: Coverage::new(count),
+                rgba: [248, 8, 240, 0x80],
+                shade_alpha: 0,
+                noise: NoiseSample::ZERO,
+            },
+            standard_alpha_blender(1),
+            DepthControl::DISABLED,
+            OtherMode::from_raw(0xf0, CLR_ON_CVG_LOW, 0),
+        ));
+        assert_eq!(&framebuffer.pixels[..4], &[132, 12, 128, 255]);
+        assert_eq!(framebuffer.coverage[0], Coverage::new(count));
+    }
 }
 
 #[test]

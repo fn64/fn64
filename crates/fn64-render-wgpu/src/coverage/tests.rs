@@ -126,7 +126,11 @@ fn mode(
     coverage_destination: CoverageDestination,
 ) -> CoverageModeBits {
     CoverageModeBits {
-        image_read_enabled,
+        image_read: if image_read_enabled {
+            ImageRead::Enabled
+        } else {
+            ImageRead::Disabled
+        },
         force_blend,
         antialias_enabled,
         coverage_destination,
@@ -153,12 +157,10 @@ fn blend_enabled_truth_table_is_fully_exhaustive() {
                         CoverageDestination::Clamp,
                     );
                     let result = coverage_result(pixel, memory, m);
-                    let sum = if image_read_enabled {
-                        pixel_count as u16 + memory_count as u16
-                    } else {
-                        pixel_count as u16
-                    };
-                    let expected_wraps = image_read_enabled && sum > 8;
+                    // IM_RD clear reads memory coverage as 8.
+                    let effective_memory = if image_read_enabled { memory_count } else { 8 };
+                    let sum = pixel_count as u16 + effective_memory as u16;
+                    let expected_wraps = sum > 8;
                     let expected_blend_enabled =
                         force_blend || (antialias_enabled && !expected_wraps);
                     assert_eq!(result.wraps, expected_wraps);
@@ -173,8 +175,8 @@ fn blend_enabled_truth_table_is_fully_exhaustive() {
 fn cvg_dst_clamp_matches_min_sum_eight_when_gated() {
     for &image_read_enabled in &[false, true] {
         for &blend_gate in &[false, true] {
-            // force_blend alone controls blend_enabled independent of wraps
-            // when antialias_enabled=false and image_read disables wraps.
+            // force_blend alone controls blend_enabled when
+            // antialias_enabled=false.
             let m = mode(
                 image_read_enabled,
                 blend_gate,
@@ -186,15 +188,13 @@ fn cvg_dst_clamp_matches_min_sum_eight_when_gated() {
                     let pixel = Coverage::new(pixel_count);
                     let memory = Coverage::new(memory_count);
                     let result = coverage_result(pixel, memory, m);
-                    let sum = if image_read_enabled {
-                        pixel_count as u16 + memory_count as u16
-                    } else {
-                        pixel_count as u16
-                    };
+                    // IM_RD clear reads memory coverage as 8.
+                    let effective_memory = if image_read_enabled { memory_count } else { 8 };
+                    let sum = pixel_count as u16 + effective_memory as u16;
                     // antialias_enabled is fixed to false above, so
                     // blend_enabled collapses to force_blend alone.
                     let blend_enabled = blend_gate;
-                    let expected = if image_read_enabled && blend_enabled {
+                    let expected = if blend_enabled {
                         sum.min(8) as u8
                     } else {
                         pixel_count
@@ -215,16 +215,10 @@ fn cvg_dst_wrap_matches_sum_minus_eight_when_wrapping() {
                 let pixel = Coverage::new(pixel_count);
                 let memory = Coverage::new(memory_count);
                 let result = coverage_result(pixel, memory, m);
-                let expected = if image_read_enabled {
-                    let sum = pixel_count as u16 + memory_count as u16;
-                    if sum > 8 {
-                        (sum - 8) as u8
-                    } else {
-                        sum as u8
-                    }
-                } else {
-                    pixel_count
-                };
+                // IM_RD clear reads memory coverage as 8.
+                let effective_memory = if image_read_enabled { memory_count } else { 8 };
+                let sum = pixel_count as u16 + effective_memory as u16;
+                let expected = if sum > 8 { (sum - 8) as u8 } else { sum as u8 };
                 assert_eq!(result.destination.count(), expected);
             }
         }
@@ -325,41 +319,37 @@ fn coverage_result_exhaustive_matrix_all_modes_all_counts_all_gates() {
                             let result = coverage_result(pixel, memory, m);
                             // Independent re-derivation (not calling
                             // coverage_result) to serve as a genuine
-                            // differential, not a tautology.
-                            let sum = if image_read_enabled {
-                                pixel_count as u16 + memory_count as u16
-                            } else {
-                                pixel_count as u16
-                            };
-                            let wraps = image_read_enabled && sum > 8;
+                            // differential, not a tautology. IM_RD clear
+                            // reads memory coverage as 8 (paraLLEl-RDP
+                            // `decode_memory_color`).
+                            let effective_memory =
+                                if image_read_enabled { memory_count } else { 8 };
+                            let sum = pixel_count as u16 + effective_memory as u16;
+                            let wraps = sum > 8;
                             let blend_enabled = force_blend || (antialias_enabled && !wraps);
                             let expected_destination = match destination {
                                 CoverageDestination::Clamp => {
-                                    if image_read_enabled && blend_enabled {
+                                    if blend_enabled {
                                         sum.min(8) as u8
                                     } else {
                                         pixel_count
                                     }
                                 }
                                 CoverageDestination::Wrap => {
-                                    if image_read_enabled {
-                                        if wraps {
-                                            (sum - 8) as u8
-                                        } else {
-                                            sum as u8
-                                        }
+                                    if wraps {
+                                        (sum - 8) as u8
                                     } else {
-                                        pixel_count
+                                        sum as u8
                                     }
                                 }
                                 CoverageDestination::Full => 8,
-                                CoverageDestination::Save => memory_count,
+                                CoverageDestination::Save => effective_memory,
                             };
                             assert_eq!(result.wraps, wraps);
                             assert_eq!(result.blend_enabled, blend_enabled);
                             assert_eq!(result.destination.count(), expected_destination);
                             assert_eq!(result.pixel, pixel);
-                            assert_eq!(result.memory, memory);
+                            assert_eq!(result.memory.count(), effective_memory);
                         }
                     }
                 }
@@ -604,7 +594,7 @@ fn wgsl_source_uses_exact_clamp_min_call_once() {
 fn wgsl_source_uses_exact_wrap_subtraction_once() {
     assert_eq!(
         COVERAGE_WGSL
-            .matches("destination = sum - COVERAGE_FULL;")
+            .matches("destination = select(sum, sum - COVERAGE_FULL, wraps);")
             .count(),
         1
     );
@@ -691,8 +681,8 @@ fn wgsl_rejects_hostile_wrap_boundary_mutation_still_parses_and_validates() {
     // documents that the WGSL/Rust equivalence is carried by this file's
     // source-text identity plus the differential test below, not naga alone.
     let flipped = COVERAGE_WGSL.replace(
-        "let wraps = image_read && (sum > COVERAGE_FULL);",
-        "let wraps = image_read && (sum >= COVERAGE_FULL);",
+        "let wraps = sum > COVERAGE_FULL;",
+        "let wraps = sum >= COVERAGE_FULL;",
     );
     assert_ne!(flipped, COVERAGE_WGSL);
     let module = naga::front::wgsl::parse_str(&flipped).unwrap();
@@ -720,34 +710,31 @@ fn wgsl_arithmetic_matches_rust_oracle_across_full_matrix() {
         antialias_enabled: bool,
         destination_code: u32,
     ) -> (u8, bool, bool) {
-        let sum: u32 = if image_read_enabled {
-            pixel_count as u32 + memory_count as u32
+        let memory: u32 = if image_read_enabled {
+            memory_count as u32
         } else {
-            pixel_count as u32
+            8
         };
-        let wraps = image_read_enabled && sum > 8;
+        let sum = pixel_count as u32 + memory;
+        let wraps = sum > 8;
         let blend_enabled = force_blend || (antialias_enabled && !wraps);
         let destination = match destination_code {
             0 => {
-                if image_read_enabled && blend_enabled {
+                if blend_enabled {
                     sum.min(8)
                 } else {
                     pixel_count as u32
                 }
             }
             1 => {
-                if image_read_enabled {
-                    if wraps {
-                        sum - 8
-                    } else {
-                        sum
-                    }
+                if wraps {
+                    sum - 8
                 } else {
-                    pixel_count as u32
+                    sum
                 }
             }
             2 => 8,
-            _ => memory_count as u32,
+            _ => memory,
         };
         (destination as u8, wraps, blend_enabled)
     }
@@ -936,7 +923,9 @@ fn fragment_fn_wgsl_malformed_source_fails_to_parse() {
 #[test]
 fn fragment_fn_wgsl_source_contains_the_exact_literal_expressions_the_oracle_depends_on() {
     assert!(COVERAGE_FRAGMENT_FN_WGSL.contains("destination = COVERAGE_FULL;"));
-    assert!(COVERAGE_FRAGMENT_FN_WGSL.contains("destination = memory_count;"));
+    assert!(COVERAGE_FRAGMENT_FN_WGSL.contains("destination = memory;"));
+    assert!(COVERAGE_FRAGMENT_FN_WGSL
+        .contains("let memory = select(COVERAGE_FULL, memory_count, image_read);"));
     assert!(COVERAGE_FRAGMENT_FN_WGSL.contains("(count * 255u + 4u) / 8u"));
     assert!(COVERAGE_FRAGMENT_FN_WGSL.contains("(count * alpha + 127u) / 255u"));
 }
@@ -1063,7 +1052,8 @@ fn full_partition_fixtures() -> Vec<CoverageFragmentFixture> {
 /// `pixel.count()` ∈ {0,4,8}, `memory.count()` ∈ {0,3,8} (literal
 /// hand-supplied values, not claimed to come from a real framebuffer read),
 /// and all `image_read_enabled`/`force_blend`/`antialias_enabled`
-/// combinations -- `destination = memory` unconditionally.
+/// combinations -- `destination = memory`, which reads as 8 with
+/// `image_read_enabled` clear.
 fn save_partition_fixtures() -> Vec<CoverageFragmentFixture> {
     let mut fixtures = Vec::new();
     for &pixel_count in &[0u8, 4, 8] {
@@ -1084,8 +1074,8 @@ fn save_partition_fixtures() -> Vec<CoverageFragmentFixture> {
                         );
                         assert_eq!(
                             oracle.destination.count(),
-                            memory_count,
-                            "oracle sanity: Save must always pass memory through unchanged"
+                            if image_read_enabled { memory_count } else { 8 },
+                            "oracle sanity: Save must pass the read memory coverage through"
                         );
                         fixtures.push(CoverageFragmentFixture {
                             name: "save",
@@ -1626,6 +1616,62 @@ fn coverage_fragment_fn_shim(@builtin(global_invocation_id) global_id: vec3<u32>
                 "fixture {}: WGSL adjusted_alpha diverged from Rust oracle",
                 fixture.name
             );
+        }
+    }
+}
+
+/// Mirrors the reference's `image_read_disabled_coverage_reads_full_memory_coverage`:
+/// with `IM_RD` clear, memory coverage reads as 8 whatever is stored
+/// (paraLLEl-RDP `memory_interfacing.h` `decode_memory_color`), so every
+/// covered pixel wraps, `blend_enabled` is `FORCE_BL`, Clamp stores full
+/// when blending and the pixel otherwise, Wrap stores the pixel, and Save
+/// stores full (`coverage.h` `blend_coverage` with memory coverage 7).
+#[test]
+fn image_read_disabled_coverage_reads_full_memory_coverage() {
+    for destination in [
+        CoverageDestination::Clamp,
+        CoverageDestination::Wrap,
+        CoverageDestination::Full,
+        CoverageDestination::Save,
+    ] {
+        for force_blend in [false, true] {
+            for antialias_enabled in [false, true] {
+                let mode = |image_read| CoverageModeBits {
+                    image_read,
+                    force_blend,
+                    antialias_enabled,
+                    coverage_destination: destination,
+                };
+                for pixel in 1..=8u8 {
+                    for stored in 0..=8u8 {
+                        let pixel = Coverage::new(pixel);
+                        let result = coverage_result(
+                            pixel,
+                            Coverage::new(stored),
+                            mode(crate::state::ImageRead::Disabled),
+                        );
+                        assert_eq!(
+                            result,
+                            coverage_result(
+                                pixel,
+                                Coverage::FULL,
+                                mode(crate::state::ImageRead::Enabled)
+                            ),
+                            "{destination:?} fb={force_blend} aa={antialias_enabled} \
+                             pixel={pixel:?} stored={stored}"
+                        );
+                        assert!(result.wraps);
+                        assert_eq!(result.blend_enabled, force_blend);
+                        assert_eq!(result.memory, Coverage::FULL);
+                        let expected = match destination {
+                            CoverageDestination::Clamp if force_blend => Coverage::FULL,
+                            CoverageDestination::Clamp | CoverageDestination::Wrap => pixel,
+                            CoverageDestination::Full | CoverageDestination::Save => Coverage::FULL,
+                        };
+                        assert_eq!(result.destination, expected);
+                    }
+                }
+            }
         }
     }
 }

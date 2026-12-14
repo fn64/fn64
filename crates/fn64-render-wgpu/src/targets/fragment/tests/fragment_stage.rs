@@ -163,7 +163,7 @@ fn the_noise_dither_threshold_is_an_endpoint_not_an_invention() {
 #[test]
 fn wraps_is_determined_for_a_full_coverage_fragment() {
     let bits = CoverageModeBits {
-        image_read_enabled: true,
+        image_read: crate::state::ImageRead::Enabled,
         force_blend: true,
         antialias_enabled: true,
         coverage_destination: CoverageDestination::Wrap,
@@ -247,7 +247,7 @@ fn rgba16_bit_zero_follows_each_coverage_destination_mode() {
             Coverage::new(4),
             Coverage::FULL,
             CoverageModeBits {
-                image_read_enabled: true,
+                image_read: crate::state::ImageRead::Enabled,
                 force_blend: true,
                 antialias_enabled: false,
                 coverage_destination: destination,
@@ -276,7 +276,7 @@ fn rgba16_bit_zero_follows_each_coverage_destination_mode() {
         coverage,
         Coverage::new(1),
         CoverageModeBits {
-            image_read_enabled: false,
+            image_read: crate::state::ImageRead::Disabled,
             force_blend: false,
             antialias_enabled: false,
             coverage_destination: CoverageDestination::Full,

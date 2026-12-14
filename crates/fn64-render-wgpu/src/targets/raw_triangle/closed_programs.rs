@@ -27,8 +27,9 @@
 //! pattern all take the stage they take on the generic path.
 //!
 //! [`ShadePassthroughProgram`] covers `Combined * 0 + Combined * 1` in every
-//! cycle with image read off: the blender returns the combined color, and
-//! `CVG_DST_CLAMP` without image read stores the primitive coverage.
+//! cycle with image read off and `FORCE_BL`: the blender returns the
+//! combined color, and `CVG_DST_CLAMP` stores full coverage because memory
+//! coverage reads as 8 without image read.
 //!
 //! `tests/span_programs.rs` renders every admitted key through these
 //! programs and through the generic oracle and requires identical bytes and
@@ -404,8 +405,9 @@ impl ShadePassthroughProgram {
         Self::pack(dest, combined, Coverage::FULL);
     }
 
-    /// Writes the combined color and stores the primitive coverage, which
-    /// `CVG_DST_CLAMP` selects when image read is off.
+    /// Writes the combined color and stores full coverage: with image read
+    /// off, memory coverage reads as 8 (`crate::coverage::memory_coverage`),
+    /// so `FORCE_BL` with `CVG_DST_CLAMP` saturates.
     #[inline(always)]
     pub(super) fn write_with_coverage(
         self,
@@ -417,7 +419,7 @@ impl ShadePassthroughProgram {
         if primitive.count() == 0 {
             return memory;
         }
-        Self::pack(dest, combined, primitive);
-        primitive
+        Self::pack(dest, combined, Coverage::FULL);
+        Coverage::FULL
     }
 }

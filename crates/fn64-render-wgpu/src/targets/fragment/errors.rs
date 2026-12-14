@@ -273,23 +273,19 @@ pub enum TexrectExecutionError {
     /// its combiner refuses a `Shade`-reading program. Named rather than
     /// combined against a zero this executor invented.
     UnsupportedBlendShadeAlpha,
-    /// A blender cycle selects `B = FramebufferAlpha` without an exact
-    /// destination coverage sidecar.
+    /// A blender cycle selects `B = FramebufferAlpha` with `IM_RD` set and
+    /// without an exact destination coverage sidecar.
     UnsupportedBlendFramebufferAlpha,
     /// `FORCE_BL` is clear, `AA_EN` and `IM_RD` are set, and computing
     /// `blend_enabled` requires the unavailable destination coverage count.
     BlendEnabledNotDerivable,
-    /// The blender selected a framebuffer term while `IM_RD` is disabled,
-    /// so no destination sample legally exists. Propagated by name from
-    /// [`crate::blend::blend_fragment`] rather than substituted with a
-    /// zero destination, which would draw a plausible-looking wrong pixel
-    /// -- exactly the failure this executor's other refusals exist to
-    /// prevent.
-    Blend {
-        column: u32,
-        row: u32,
-        source: BlendImageReadError,
-    },
+    /// Temporary lane gap, fn64/fn64#354
+    /// (`BlendModeState::unresolved_two_cycle_memory_handoff`): a visible
+    /// two-cycle draw with `IM_RD` clear whose cycle 0 names memory color
+    /// (`P`/`M`) or memory alpha (`B`), with the state that names it.
+    /// `fn64-render-reference` refuses the same state as
+    /// `render.reference.raster.two-cycle-memory-blend-handoff`.
+    UnsupportedTwoCycleMemoryBlendHandoff(crate::blend::TwoCycleMemoryHandoff),
     /// **The raw-triangle rasterizer's own row list disagrees with the row
     /// count the decoder declared into the journal.**
     ///
@@ -345,10 +341,12 @@ pub enum TexrectExecutionError {
         opcode_textured: bool,
         binding_present: bool,
     },
-    /// `ZMODE_INTER` (`DepthMode::Interpenetrating`) encountered an `IM_RD`
-    /// coverage wrap, which requires the unpublished hardware interpenetration
-    /// coverage adjustment (`docs/RDP-SILICON-VECTORS.md`). Refused loudly by
-    /// name rather than silently substituting `relations.in_front`, matching
+    /// `ZMODE_INTER` (`DepthMode::Interpenetrating`) met a coverage-wrapping
+    /// fragment, which requires the unpublished hardware interpenetration
+    /// coverage adjustment (`docs/RDP-SILICON-VECTORS.md`). With `IM_RD`
+    /// clear only an `in_front && farther` fragment is refused, and other
+    /// wrapping fragments pass only strictly `in_front`; with `IM_RD` set
+    /// every wrapping fragment is refused. Refused loudly by name, matching
     /// `fn64-render-reference`'s `render.reference.raster.interpenetration-coverage-adjustment`
     /// refusal.
     UnsupportedInterpenetratingCoverageAdjustment {
@@ -529,13 +527,11 @@ impl core::fmt::Display for TexrectExecutionError {
                 "FORCE_BL is clear and AA_EN and IM_RD are set, so blend_enabled requires exact \
                  destination coverage to determine wrapping",
             ),
-            Self::Blend {
-                column,
-                row,
-                source,
-            } => write!(
+            Self::UnsupportedTwoCycleMemoryBlendHandoff(state) => write!(
                 formatter,
-                "texture rectangle blender refused at pixel ({column}, {row}): {source}"
+                "temporary lane gap (fn64/fn64#354): a two-cycle blender with IM_RD clear \
+                 {state}; the cycle-0 to cycle-1 handoff is not yet modeled the same way in \
+                 every lane; fn64-render-reference refuses it too",
             ),
             Self::UnsupportedInterpenetratingCoverageAdjustment {
                 column,

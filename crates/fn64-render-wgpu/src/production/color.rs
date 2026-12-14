@@ -2368,7 +2368,7 @@ enum GpuScheduleIneligibleReason {
     TriangleLodStage,
     MissingDrawOrTileState,
     MultipleZImagesInPacket,
-    InterpenetratingImageReadGap,
+    InterpenetratingCoverageWrap,
     EmptyVisibleSchedule,
     MissingColorSeed,
     InvalidZBufferKey,
@@ -2714,11 +2714,9 @@ fn lower_schedule_for_gpu_rdp_raster(
                     } else {
                         bound_z_addr = Some(z_addr);
                     }
-                    if other_mode.depth_mode() == crate::state::DepthMode::Interpenetrating
-                        && other_mode.image_read_enabled()
-                    {
+                    if other_mode.compares_interpenetrating_depth() {
                         return GpuScheduleLowering::Ineligible(
-                            GpuScheduleIneligibleReason::InterpenetratingImageReadGap,
+                            GpuScheduleIneligibleReason::InterpenetratingCoverageWrap,
                         );
                     }
                 }

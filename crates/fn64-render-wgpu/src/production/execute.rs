@@ -479,8 +479,25 @@ pub enum WgpuRawDpcExecutionError {
     },
     /// The GPU triangle pipeline cannot supply the destination coverage count
     /// for an active [`crate::blend::BlendBInput::FramebufferAlpha`] selector.
+    /// With `IM_RD` clear in a one-cycle program this is a temporary lane
+    /// gap: memory coverage reads as full (paraLLEl-RDP
+    /// `memory_interfacing.h:366`), which the CPU lanes and
+    /// `fn64-render-reference` evaluate, but the triangle shader's
+    /// `blend_b_fragment_fn` has no `IM_RD` input yet.
     BlendRequiresFramebuffer {
         triangle_index: usize,
+    },
+    /// Temporary lane gap, fn64/fn64#354: the triangle's two-cycle blend has
+    /// `IM_RD` clear and reads memory color or memory alpha in cycle 0
+    /// (`BlendModeState::unresolved_two_cycle_memory_handoff`), named by
+    /// `handoff`.
+    /// `fn64-render-reference` and the CPU lanes refuse the same state, but
+    /// only once a draw covers a sample. Like this pipeline's other blend
+    /// admissions it refuses before any visibility test, so an empty or
+    /// sample-free raw triangle is refused here too (temporary lane gap).
+    TwoCycleMemoryBlendHandoff {
+        triangle_index: usize,
+        handoff: crate::blend::TwoCycleMemoryHandoff,
     },
     /// A depth-compared or depth-updated raw triangle reached execution with no
     /// `SetZImage` (`0x3e`) bound in this packet or durable state, matching
@@ -807,6 +824,15 @@ impl core::fmt::Display for WgpuRawDpcExecutionError {
                 formatter,
                 "triangle #{triangle_index} (plan order) selects FramebufferAlpha, which \
                  requires a destination coverage count unavailable to the GPU triangle pipeline"
+            ),
+            Self::TwoCycleMemoryBlendHandoff {
+                triangle_index,
+                handoff,
+            } => write!(
+                formatter,
+                "temporary lane gap (fn64/fn64#354): triangle #{triangle_index} (plan order) \
+                 has a two-cycle blender with IM_RD clear that {handoff}; \
+                 fn64-render-reference refuses it too"
             ),
             Self::NoStagedColorImage => formatter.write_str(
                 "a color-target command reached execution with no SetColorImage current at its \

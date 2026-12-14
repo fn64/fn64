@@ -2503,6 +2503,12 @@ impl WgpuBackend {
                 1 => [Some(cycle0), None],
                 _ => [Some(cycle0), Some(cycle1)],
             };
+            if let Some(handoff) = blend_mode.unresolved_two_cycle_memory_handoff() {
+                return Err(WgpuRawDpcExecutionError::TwoCycleMemoryBlendHandoff {
+                    triangle_index,
+                    handoff,
+                });
+            }
             if active_cycles
                 .into_iter()
                 .flatten()

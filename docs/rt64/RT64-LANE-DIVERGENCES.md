@@ -942,6 +942,15 @@ unreachable today or blocked behind another row.
   Four mutants killed. WM2000's own mode (`0x005041c8`) sets all three
   bits, so its behavior is unchanged.
 
+  **Correction (superseded premise).** `wraps` is not pinned `false` with
+  `IM_RD` clear. paraLLEl-RDP reads memory coverage as 7 then
+  (`memory_interfacing.h` `decode_memory_color`), so every covered pixel
+  overflows (`depth_test.h`) and `blend_enabled` is `FORCE_BL`; the final
+  blender cycle returns its 1A input unblended (`blender.h` `blender`). Both
+  lanes now evaluate `coverage_result` with that memory coverage, and the
+  sidecar-free path uses `FORCE_BL || (AA_EN && IM_RD)`. The `IM_RD`-set arm
+  above is unchanged.
+
 #### D6 — RGBA4 / RGBA8 aliasing to I4 / I8 · **REACHES WM2000: unmeasured; cite-then-decline**
 
 - **wgpu** `crates/fn64-render-wgpu/src/tmem/texel.rs:510`

@@ -441,3 +441,43 @@ fn parallel_band_pool_texrect_matches_inline_byte_for_byte() {
         "parallel BandPool texrect bytes must match inline row-by-row oracle byte-for-byte"
     );
 }
+
+/// A two-cycle texrect with `IM_RD` clear that reads memory only in cycle 1
+/// is admitted (fn64/fn64#354 covers cycle 0 only), and stores the value
+/// `fn64-render-reference` stores in
+/// `two_cycle_memory_read_only_in_cycle_1_blends_like_one_cycle`: the
+/// identity cycle 0 leaves the primitive color, and cycle 1 blends it half
+/// over the destination `(16, 16, 16)` with `FORCE_BL`.
+#[test]
+fn two_cycle_memory_read_only_in_cycle_1_blends_like_the_reference() {
+    let key = key();
+    let registry = ColorTargetRegistry::try_new(layout(), 2).unwrap();
+    let candidate = registry.begin_candidate(key).unwrap();
+    // RGB5 (2, 2, 2) = (16, 16, 16), coverage bit set.
+    let resident = [0x10u8, 0x85].repeat(key.extent().pixels() as usize);
+    // High: two-cycle, both dithers off. Low: cycle 1 M = memory (bit 20),
+    // FORCE_BL, CVG_DST_WRAP.
+    let other_mode = OtherMode::from_wire((1 << 20) | 0xf0, (1 << 20) | 0x4000 | 0x0100);
+    let crate::targets::PrimitiveClip::Visible(completed) = execute_texture_rectangle(
+        &candidate,
+        other_mode,
+        full_rect_draw(),
+        tile(),
+        &FlatTmem::new(),
+        TextureLutMode::Disabled,
+        TexrectShading::new(
+            // G_CC_PRIMITIVE in both cycles.
+            CombineParams::from_wire(0x00FF_FFFF, 0xFFFD_F6FB),
+            Color4::from_wire(0),
+            PrimColor::from_wire(0, 0xF808_F080),
+        ),
+        TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)),
+        RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, 64, 64),
+        resident,
+        None,
+    )
+    .expect("a cycle-1-only memory read is admitted") else {
+        panic!("the rectangle covers the target");
+    };
+    assert_eq!(&completed.device_bytes.device_bytes()[..2], &[0x80, 0x61]);
+}

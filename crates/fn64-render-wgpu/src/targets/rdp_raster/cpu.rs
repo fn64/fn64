@@ -12,8 +12,8 @@ use crate::coverage::Coverage;
 use crate::raw_dpc::triangle_span;
 use crate::targets::fill::{decode_fill_cycle_pixel, FillPixelRectangle};
 use crate::targets::fragment::{
-    admitted_cycle_evaluation, CombinerPrimitive, LodFractionSource, PreparedFragmentTerminal,
-    TexrectCombinerEvaluation, TexrectExecutionError,
+    admitted_cycle_evaluation, require_resolved_two_cycle_memory_handoff, CombinerPrimitive,
+    LodFractionSource, PreparedFragmentTerminal, TexrectCombinerEvaluation, TexrectExecutionError,
 };
 use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::clip_texrect_extent_for_cycle;
@@ -166,6 +166,9 @@ impl CpuRdpRasterBackend {
         ) else {
             return Ok(());
         };
+        require_resolved_two_cycle_memory_handoff(
+            op.blend_registers().mode_state(op.other_mode()),
+        )?;
 
         let sampler0 = match op.tile() {
             Some(tile0) => {
@@ -400,6 +403,7 @@ impl CpuRdpRasterBackend {
         };
 
         let im_rd = op.other_mode().image_read_enabled();
+        let mut handoff_checked = false;
 
         for y in bounds.y0()..(bounds.y0() + bounds.height()) {
             let attr_span = triangle_span::AttributeSpanRow::new(tri, y as i32);
@@ -409,6 +413,10 @@ impl CpuRdpRasterBackend {
                 let Some(mask) = cov_sampler.coverage_mask(x as i32) else {
                     continue;
                 };
+                if !handoff_checked {
+                    require_resolved_two_cycle_memory_handoff(blend_state)?;
+                    handoff_checked = true;
+                }
                 let prim_cov = mask.coverage();
                 let first_bit = mask.0.trailing_zeros();
 
@@ -488,13 +496,29 @@ impl CpuRdpRasterBackend {
                     let im_rd_wraps = if im_rd {
                         prim_cov.count() + mem_cov.count() > Coverage::FULL.count()
                     } else {
-                        false
+                        // Memory coverage reads as 8 (`crate::coverage::memory_coverage`).
+                        true
                     };
-                    match crate::depth_mode::depth_mode_decision(
+                    let decision = crate::depth_mode::depth_mode_decision(
                         depth_mode.surface_mode(),
                         rel,
                         im_rd_wraps,
-                    ) {
+                        op.other_mode().image_read(),
+                    );
+                    // With IM_RD clear the refusal stands only for a fragment
+                    // that survives coverage-alpha and the alpha compare
+                    // (paraLLEl-RDP `shading.h:338-350`); every such fragment
+                    // still wraps. With IM_RD set it refuses before both.
+                    if !im_rd
+                        && decision
+                            == crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment
+                    {
+                        let rgba = prepared_combiner.combine_rgba8_pair(texel, [0; 4], shade_rgba);
+                        if terminal.surviving_coverage(rgba, prim_cov)?.is_none() {
+                            continue;
+                        }
+                    }
+                    match decision {
                         crate::depth_mode::DepthModeDecision::Pass => {}
                         crate::depth_mode::DepthModeDecision::Reject => continue,
                         crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment => {

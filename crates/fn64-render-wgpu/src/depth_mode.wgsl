@@ -37,6 +37,7 @@ struct DepthModeInput {
     memory_encoded_delta_z: u32,
     mode: u32,
     coverage_wraps: u32,
+    image_read_enabled: u32,
 }
 
 struct DepthModeOutput {
@@ -95,12 +96,14 @@ fn mode_passes(mode: u32, relations: DepthRelations) -> bool {
     return relations.farther == 1u && relations.nearer == 1u && relations.memory_is_max == 0u;
 }
 
-fn depth_mode_decision(mode: u32, relations: DepthRelations, coverage_wraps: u32) -> u32 {
-    if (mode == MODE_INTERPENETRATING && coverage_wraps == 1u) {
+fn depth_mode_decision(mode: u32, relations: DepthRelations, coverage_wraps: u32, image_read_enabled: u32) -> u32 {
+    if (mode == MODE_INTERPENETRATING && coverage_wraps == 1u
+        && (image_read_enabled == 1u
+            || (relations.in_front == 1u && relations.farther == 1u))) {
         return DECISION_UNSUPPORTED_INTERPENETRATING;
     }
     var passes: bool;
-    if (mode == MODE_OPAQUE && coverage_wraps == 1u) {
+    if ((mode == MODE_OPAQUE || mode == MODE_INTERPENETRATING) && coverage_wraps == 1u) {
         passes = relations.in_front == 1u;
     } else {
         passes = mode_passes(mode, relations);
@@ -116,7 +119,7 @@ fn evaluate(input: DepthModeInput) -> DepthModeOutput {
         input.memory_encoded_delta_z,
     );
     var out: DepthModeOutput;
-    out.decision = depth_mode_decision(input.mode, relations, input.coverage_wraps);
+    out.decision = depth_mode_decision(input.mode, relations, input.coverage_wraps, input.image_read_enabled);
     out.reserved = 0u;
     return out;
 }

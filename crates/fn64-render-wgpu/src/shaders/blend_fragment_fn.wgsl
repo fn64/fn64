@@ -330,6 +330,20 @@ fn blend_one_memory_cycle_fn(
         m_selector, src_rgb, dst_rgb, blend_color_rgb, fog_color_rgb, is_first_cycle, running_rgb,
     );
 
+    // Passthrough is classified from the selectors before any memory
+    // lowering (rt64_blender.h:385-387,400-413, f0728a2520d5): a zero `A`
+    // leaves `M` and a zero `B` leaves `P`, and a selected memory color
+    // keeps the destination. Same rule as `crate::blend`'s compiled plan.
+    if (a_selector == BLEND_ALPHA_ZERO || b_selector == BLEND_B_ZERO
+        || (p_selector == m_selector && b_selector == BLEND_B_ONE_MINUS_A)) {
+        let selects_m = a_selector == BLEND_ALPHA_ZERO;
+        let selected = select(p_selector, m_selector, selects_m);
+        return vec4<f32>(
+            select(p, m, selects_m),
+            select(1.0, 0.0, selected == BLEND_COLOR_FRAMEBUFFER),
+        );
+    }
+
     if (p_selector == BLEND_COLOR_FRAMEBUFFER) {
         return vec4<f32>(m, 1.0 - a);
     }

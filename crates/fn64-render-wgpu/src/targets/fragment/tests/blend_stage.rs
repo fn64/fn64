@@ -545,27 +545,20 @@ fn every_unevaluatable_blender_mode_is_refused_by_name() {
 
 /// **D5, the second narrowing.** `BlendEnabledNotDerivable` claimed that
 /// `FORCE_BL` clear with `AA_EN` set always rests on a coverage count.
-/// It does not. The reference's own definition
-/// (`fn64-render-reference/src/raster/coverage.rs:68-69`) is
+/// With `IM_RD` clear it does not: paraLLEl-RDP (`memory_interfacing.h`
+/// `decode_memory_color`) reads memory coverage as 7 (count 8), so every
+/// covered pixel overflows (`depth_test.h`) and
 ///
 /// ```text
-/// wraps         = image_read_enabled && sum > 8
-/// blend_enabled = force_blend || (antialias_enabled && !wraps)
+/// blend_en = force_blend || (aa_enable && !overflow) = force_blend
 /// ```
 ///
-/// and `wraps` is a **conjunction whose first term is `image_read`**. A
-/// clear `IM_RD` therefore pins `wraps` to `false` without the sum being
-/// evaluated at all, and `blend_enabled` collapses to
-/// `antialias_enabled()`, which this branch already knows is `true`. No
-/// coverage count on either side is read, so the stated reason for the
-/// refusal — "needs the destination coverage count this executor does
-/// not maintain" — is simply not true of this case.
-///
-/// Hand-derived, not captured: the expectation below is read off the
-/// two-line formula above, and the blended pixel off the resolved
-/// selectors, never off a recorded run.
+/// with no stored count consulted. The final cycle then returns its 1A
+/// input with no blend arithmetic (`blender.h` `blender`). This replaces
+/// an earlier reading that pinned `wraps` false here and so blended under
+/// `AA_EN`; paraLLEl's overflow rule bypasses instead.
 #[test]
-fn a_clear_image_read_settles_blend_enabled_without_any_coverage_count() {
+fn a_clear_image_read_bypasses_antialias_without_force_blend() {
     // FORCE_BL clear (bit 14), AA_EN set (bit 3), IM_RD clear (bit 6).
     let no_force_no_read = OtherMode::from_wire(
         WM2000_OTHER_MODE_HIGH,
@@ -576,19 +569,11 @@ fn a_clear_image_read_settles_blend_enabled_without_any_coverage_count() {
     assert!(!no_force_no_read.image_read_enabled());
     let state = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0))
         .mode_state(no_force_no_read);
+    assert_eq!(require_blendable_mode(state), Ok(()));
 
-    // Before this narrowing this returned `BlendEnabledNotDerivable`.
-    assert_eq!(
-        require_blendable_mode(state),
-        Ok(()),
-        "IM_RD clear pins `wraps` false, so `blend_enabled` is exactly \
-         `antialias_enabled()` with no coverage count consulted"
-    );
-
-    // **The KEPT arm, pinned in the same test.** Setting IM_RD back —
-    // and changing nothing else — must still refuse, because then and
-    // only then does `wraps` depend on `pixel + memory > 8`. Without
-    // this assertion, deleting the whole condition would pass.
+    // **The KEPT arm, pinned in the same test.** Setting IM_RD back --
+    // and changing nothing else -- must still refuse, because then and
+    // only then does `wraps` depend on `pixel + memory > 8`.
     let read_enabled = OtherMode::from_wire(
         WM2000_OTHER_MODE_HIGH,
         (WM2000_OTHER_MODE_LOW & !0x4000) | 0x0040,
@@ -602,13 +587,10 @@ fn a_clear_image_read_settles_blend_enabled_without_any_coverage_count() {
         "with IM_RD set, `wraps` rests on a sum this executor cannot form"
     );
 
-    // **`IM_RD` clear also removes the destination itself.** WM2000's
-    // own cycle 1 selects `M = Framebuffer`, and with no image read
-    // there is legally no destination sample, so `blend_fragment`
-    // refuses by name rather than substituting one. That is the RDP's
-    // rule, not a gap: the widening admits the *mode*, and this
-    // orthogonal refusal still fires on the *program*.
+    // The captured mode's cycle 1 is `P = Combined, M = Framebuffer`: the bypass
+    // returns the combined color, not a mix with the destination.
     let cycle = crate::blend::ResolvedBlendCycle::from_wire(no_force_no_read.blender_cycle_1());
+    assert_eq!(cycle.p, BlendColorInput::Combined);
     assert_eq!(cycle.m, BlendColorInput::Framebuffer);
     const FRAGMENT: [u8; 4] = [200, 100, 50, 64];
     const DESTINATION: [u8; 4] = [16, 200, 240, 255];
@@ -616,25 +598,15 @@ fn a_clear_image_read_settles_blend_enabled_without_any_coverage_count() {
         rgba: DESTINATION,
         coverage_count: 8,
     };
-    assert!(
-        matches!(
-            blend_texrect_fragment(FRAGMENT, sample, state, 0, 0),
-            Err(TexrectExecutionError::Blend { .. })
-        ),
-        "a framebuffer term with IM_RD clear is refused by the blender, \
-         not answered with an invented destination"
+    assert_eq!(
+        blend_texrect_fragment(FRAGMENT, sample, state, 3, 4),
+        Ok([200, 100, 50, 255])
     );
 
-    // **Positive control: the widened mode actually runs the mux.**
-    // Admitting it would be worthless if every admitted fragment then
-    // bypassed the blender. Swap `M` (cycle 1's color_b, bits 22:23) to
-    // `Blend` (encoding 2) so the second term is a register rather than
-    // the absent framebuffer, and supply that register.
+    // The same bypass with `M = Blend` (encoding 2): no register mix.
     let mixing_low = ((WM2000_OTHER_MODE_LOW & !0x4000) & !0x0040 & !(0x3 << 22)) | (0x2 << 22);
-    let mixing = OtherMode::from_wire(WM2000_OTHER_MODE_HIGH, mixing_low);
-    assert!(!mixing.force_blend());
-    assert!(mixing.antialias_enabled());
-    assert!(!mixing.image_read_enabled());
+    let captured_high = WM2000_OTHER_MODE_HIGH;
+    let mixing = OtherMode::from_wire(captured_high, mixing_low);
     let resolved = crate::blend::ResolvedBlendCycle::from_wire(mixing.blender_cycle_1());
     assert_eq!(resolved.p, BlendColorInput::Combined);
     assert_eq!(resolved.m, BlendColorInput::Blend);
@@ -644,18 +616,20 @@ fn a_clear_image_read_settles_blend_enabled_without_any_coverage_count() {
     let mixing_state =
         TexrectBlendRegisters::new(blend_color, Color4::from_wire(0)).mode_state(mixing);
     assert_eq!(require_blendable_mode(mixing_state), Ok(()));
-
-    let blended = blend_texrect_fragment(FRAGMENT, sample, mixing_state, 0, 0)
-        .expect("the widened mode evaluates");
-    assert_ne!(
-        blended[0..3],
-        FRAGMENT[0..3],
-        "an admitted-but-inert mode would prove nothing; with \
-         `blend_enabled` true the last cycle must NOT take the \
-         `is_last && !blend_enabled` P-passthrough"
+    assert_eq!(
+        blend_texrect_fragment(FRAGMENT, sample, mixing_state, 0, 0),
+        Ok([200, 100, 50, 255])
     );
-    // And it mixed the blend register in, not an invented constant:
-    // every channel lands between the two operands.
+
+    // **Positive control.** FORCE_BL on the same program runs the mux, so
+    // the bypass above is distinguishable from a blend.
+    let forced = OtherMode::from_wire(captured_high, mixing_low | 0x4000);
+    assert!(forced.force_blend() && !forced.image_read_enabled());
+    let forced_state =
+        TexrectBlendRegisters::new(blend_color, Color4::from_wire(0)).mode_state(forced);
+    let blended =
+        blend_texrect_fragment(FRAGMENT, sample, forced_state, 0, 0).expect("FORCE_BL evaluates");
+    assert_ne!(blended[0..3], FRAGMENT[0..3]);
     for channel in 0..3 {
         let low = FRAGMENT[channel].min(BLEND_REGISTER[channel]);
         let high = FRAGMENT[channel].max(BLEND_REGISTER[channel]);
@@ -665,19 +639,6 @@ fn a_clear_image_read_settles_blend_enabled_without_any_coverage_count() {
             blended[channel]
         );
     }
-
-    // **The kept arm's other half, pinned.** Reverting `blend_enabled`
-    // to the old `force_blend()` alone would make this same program
-    // bypass the mux and return the fragment unchanged. Deriving the
-    // expected P-passthrough from the selector proves the two answers
-    // are actually distinguishable, so the assertion above is not
-    // vacuous.
-    assert_eq!(
-        crate::blend::ResolvedBlendCycle::from_wire(mixing.blender_cycle_1()).p,
-        BlendColorInput::Combined,
-        "the bypass this fix avoids would have returned P = Combined, \
-         i.e. the fragment unchanged"
-    );
 }
 
 /// A blender cycle reading a never-written `SetBlendColor`/
@@ -725,35 +686,44 @@ fn a_never_written_blender_register_reads_as_zero_instead_of_refusing() {
     assert_eq!(wm2000.fog_color, [0, 0, 0, 0]);
 }
 
-/// `IM_RD` disabled with a `Framebuffer` selector is propagated as a
-/// named error, never substituted with a zero destination.
+/// With FORCE_BL set and `IM_RD` clear, a `Framebuffer` selector blends
+/// against the destination exactly as with `IM_RD` set: paraLLEl-RDP
+/// (`memory_interfacing.h`, `decode_memory_color`) loads the destination
+/// color unconditionally, and FORCE_BL leaves no coverage decision that
+/// the forced full memory coverage could change for this mode.
 #[test]
-fn a_framebuffer_selector_without_image_read_is_refused_by_name() {
+fn a_framebuffer_selector_without_image_read_blends_with_the_destination() {
     let no_read = OtherMode::from_wire(WM2000_OTHER_MODE_HIGH, WM2000_OTHER_MODE_LOW & !0x0040);
+    let read = wm2000_other_mode();
     assert!(!no_read.image_read_enabled());
-    let state =
-        TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0)).mode_state(no_read);
-    let error = blend_texrect_fragment(
+    assert!(read.image_read_enabled());
+    assert!(no_read.force_blend());
+    let registers = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0));
+    let destination = BlendFramebufferSample {
+        rgba: [0, 0, 0, 255],
+        coverage_count: 8,
+    };
+    let without = blend_texrect_fragment(
         [255, 255, 255, 223],
-        BlendFramebufferSample {
-            rgba: [0, 0, 0, 255],
-            coverage_count: 8,
-        },
-        state,
+        destination,
+        registers.mode_state(no_read),
         7,
         9,
     )
-    .expect_err("a Framebuffer selector with IM_RD clear has no legal destination");
-    let TexrectExecutionError::Blend {
-        column,
-        row,
-        source,
-    } = error
-    else {
-        panic!("expected the blender's own refusal, got {error:?}");
-    };
-    assert_eq!((column, row), (7, 9), "the refusal names the pixel");
-    assert_eq!(source.selector, "framebuffer color");
+    .expect("FORCE_BL with IM_RD clear reads the destination color");
+    let with = blend_texrect_fragment(
+        [255, 255, 255, 223],
+        destination,
+        registers.mode_state(read),
+        7,
+        9,
+    )
+    .expect("the same blend with IM_RD set");
+    assert_eq!(without, with);
+    assert!(
+        without[0] < 255 && without[0] > 0,
+        "the destination contributes: {without:?}"
+    );
 }
 
 #[test]
@@ -811,7 +781,7 @@ fn blend_shade_alpha_source_gates_and_prepared_terminal_evaluates_fog_shade_a() 
             .unwrap();
         assert_eq!(plain_buf, exact_buf);
 
-        let expected = blend_fragment(combined, None, shade_alpha, state, false)
+        let expected = blend_fragment(combined, crate::blend::unread(), shade_alpha, state, false)
             .unwrap()
             .rgba;
         let mut oracle_buf = [0u8; 2];

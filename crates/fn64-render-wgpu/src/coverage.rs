@@ -35,7 +35,7 @@
 //! groups, or global/mutable state. Every function here is `const` where
 //! possible or otherwise a pure value-in/value-out transform.
 
-use crate::state::CoverageDestination;
+use crate::state::{CoverageDestination, ImageRead};
 
 /// RDP coverage: the population count (0..=8) of the public eight-sample
 /// checkerboard mask covered by one fragment. Mirrors
@@ -99,11 +99,11 @@ impl Coverage {
 }
 
 /// The four independently-decoded `OtherMode` bits `coverage_result` reads,
-/// passed as plain booleans by the caller (see module doc: this module does
+/// passed as plain values by the caller (see module doc: this module does
 /// not decode `state::OtherMode` itself).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CoverageModeBits {
-    pub image_read_enabled: bool,
+    pub image_read: ImageRead,
     pub force_blend: bool,
     pub antialias_enabled: bool,
     pub coverage_destination: CoverageDestination,
@@ -116,52 +116,54 @@ pub struct CoverageModeBits {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CoverageResult {
     pub pixel: Coverage,
+    /// The memory coverage the RDP saw: [`memory_coverage`] of the stored
+    /// count.
     pub memory: Coverage,
     pub destination: Coverage,
+    /// paraLLEl-RDP's `overflow`/`coverage_wrap` (`shaders/depth_test.h`):
+    /// `pixel + memory > 8` in counts. It gates `CLR_ON_CVG`
+    /// (`shaders/blender.h` `blender`), AA blend enable, and the opaque and
+    /// interpenetrating Z modes.
     pub wraps: bool,
     pub blend_enabled: bool,
 }
 
-/// `cvg_dst` accumulation: literal port of
-/// `fn64-render-reference::raster::coverage::coverage_result`
-/// (`raster/coverage.rs:61-99`).
+/// `cvg_dst` accumulation per paraLLEl-RDP. The only thing `IM_RD` changes
+/// is the memory coverage ([`memory_coverage`]): the stored count when set,
+/// full when clear (`shaders/memory_interfacing.h` `decode_memory_color`).
+/// With `memory` that effective count:
 ///
-/// - `sum = pixel.count() + memory.count()` if `image_read_enabled`, else
-///   just `pixel.count()`.
-/// - `wraps = image_read_enabled && sum > 8`.
+/// - `sum = pixel.count() + memory.count()`; `wraps = sum > 8`
+///   (`shaders/depth_test.h`: `coverage_count + memory_coverage >= 8` with
+///   memory as a three-bit `count - 1`).
 /// - `blend_enabled = force_blend || (antialias_enabled && !wraps)`.
-/// - `destination` per the four `CoverageDestination` modes: **Clamp** ->
-///   `min(sum,8)` if `image_read_enabled && blend_enabled` else `pixel`;
-///   **Wrap** -> `sum-8` if `wraps` else `sum` (only if `image_read_enabled`,
-///   else `pixel`); **Full** -> always `Coverage::FULL`; **Save** -> always
-///   `memory` (pass-through, no accumulation).
+/// - `destination` per `shaders/coverage.h` `blend_coverage`: **Clamp** ->
+///   `min(sum, 8)` if `blend_enabled` else `pixel`; **Wrap** -> `sum - 8` if
+///   `wraps` else `sum`; **Full** -> `Coverage::FULL`; **Save** -> `memory`.
+///
+/// So with `IM_RD` clear every covered fragment wraps, blend enable is
+/// `force_blend`, Clamp stores full when blending and `pixel` otherwise,
+/// Wrap stores `pixel`, and Save stores full.
 #[inline]
 pub const fn coverage_result(
     pixel: Coverage,
-    memory: Coverage,
+    stored_memory: Coverage,
     mode: CoverageModeBits,
 ) -> CoverageResult {
-    let sum = if mode.image_read_enabled {
-        pixel.0 + memory.0
-    } else {
-        pixel.0
-    };
-    let wraps = mode.image_read_enabled && sum > Coverage::FULL.0;
+    let memory = memory_coverage(mode.image_read, stored_memory);
+    let sum = pixel.0 + memory.0;
+    let wraps = sum > Coverage::FULL.0;
     let blend_enabled = mode.force_blend || (mode.antialias_enabled && !wraps);
     let destination = match mode.coverage_destination {
         CoverageDestination::Clamp => {
-            if mode.image_read_enabled && blend_enabled {
+            if blend_enabled {
                 Coverage::new(if sum > 8 { 8 } else { sum })
             } else {
                 pixel
             }
         }
         CoverageDestination::Wrap => {
-            if mode.image_read_enabled {
-                Coverage::new(if wraps { sum - Coverage::FULL.0 } else { sum })
-            } else {
-                pixel
-            }
+            Coverage::new(if wraps { sum - Coverage::FULL.0 } else { sum })
         }
         CoverageDestination::Full => Coverage::FULL,
         CoverageDestination::Save => memory,
@@ -172,6 +174,22 @@ pub const fn coverage_result(
         destination,
         wraps,
         blend_enabled,
+    }
+}
+
+/// The memory coverage the RDP reads for one pixel: the stored destination
+/// count with `IM_RD` set, and the full count otherwise (paraLLEl-RDP
+/// `shaders/memory_interfacing.h` `decode_memory_color` forces it to
+/// `0xe0`; `shaders/coverage.h` `blend_coverage` notes "image_read_en to
+/// read memory coverage, otherwise, it's 7"). It feeds the blender's
+/// `G_BL_A_MEM`, the coverage wrap, and `cvg_dst`. RT64 does not emulate
+/// coverage and returns full coverage for `G_BL_A_MEM` whatever `IM_RD`
+/// says (`shared/rt64_blender.h` `fromInputB`).
+#[inline(always)]
+pub const fn memory_coverage(image_read: ImageRead, stored: Coverage) -> Coverage {
+    match image_read {
+        ImageRead::Enabled => stored,
+        ImageRead::Disabled => Coverage::FULL,
     }
 }
 

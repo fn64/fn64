@@ -27,8 +27,8 @@ use crate::raw_dpc::{
     TriangleFlags,
 };
 use crate::state::{
-    Color4, ColorImage, CycleType, DepthMode as StateDepthMode, FillColor, OtherMode, PrimColor,
-    PrimDepth, RdpState, RdpStateDelta, SetConvertState, SetKeyGbState, SetKeyRState, ZImage,
+    Color4, ColorImage, CycleType, FillColor, OtherMode, PrimColor, PrimDepth, RdpState,
+    RdpStateDelta, SetConvertState, SetKeyGbState, SetKeyRState, ZImage,
 };
 use crate::targets::DepthCell;
 use crate::targets::rdp_raster::cpu::CpuRdpRasterBackend;
@@ -274,9 +274,7 @@ fn build_hle_rdp_batches(
                     let Some(z_img) = working_state.z_image() else {
                         return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                     };
-                    if current_other_mode.depth_mode() == StateDepthMode::Interpenetrating
-                        && current_other_mode.image_read_enabled()
-                    {
+                    if current_other_mode.compares_interpenetrating_depth() {
                         return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
                     }
                     let Ok(zk) = ZBufferKey::try_new(z_img.address(), key.extent()) else {

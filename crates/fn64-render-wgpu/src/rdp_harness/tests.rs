@@ -344,6 +344,8 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
     const REACHED_BY_THIS_HARNESS: &[&str] = &[
         "UnsupportedCycleType",  // copy cycle; fill never reaches the executor
         "UnsupportedColorInput", // Shade read by an unshaded triangle
+        // two-cycle memory blend with IM_RD clear (fn64/fn64#354)
+        "UnsupportedTwoCycleMemoryBlendHandoff",
     ];
 
     /// Variants this seam structurally cannot reach, each with the reason.
@@ -368,7 +370,13 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
         ("UnsupportedBlendShadeAlpha", "requires a blend program reading shade alpha"),
         ("UnsupportedBlendFramebufferAlpha", "requires a blend program reading framebuffer alpha"),
         ("BlendEnabledNotDerivable", "requires an other-mode whose blend enable is ambiguous"),
-        ("Blend", "requires an admitted blend program that then fails evaluation"),
+        ("ReservedTextureDetail", "texture-only"),
+        ("UnboundLodTile", "texture-only: requires a LOD tile"),
+        ("ScissoredAway", "the harness stages no scissor; the raw-triangle seam clips only to the target"),
+        ("UnsupportedLodTexel1", "texture-only: requires LOD with a second texel"),
+        ("UnsupportedTextureConvertForTexel1", "texture-only: requires a second texel"),
+        ("TriangleTextureBindingDisagreesWithOpcode", "no fixture here stages a texture without texture planes, or the reverse"),
+        ("UnsupportedInterpenetratingCoverageAdjustment", "depth-only: the harness stages no Z image"),
         ("TriangleRowCountDisagreesWithJournal", "a decoder/executor disagreement; unreachable while both call the SAME covered_rows with the same inputs"),
         ("TriangleRowRangeDisagreesWithJournal", "same: identical call, identical arguments"),
         ("TriangleAttributeSampleMissing", "requires a shaded triangle whose shade block is absent, which the wire opcode makes contradictory"),
@@ -378,7 +386,7 @@ fn every_texrect_execution_error_variant_is_classified_as_reachable_or_not() {
     // The enum's own variant count, written down from its declaration in
     // `targets/texrect.rs`. Adding a variant without classifying it above
     // fails here rather than silently going untested.
-    const DECLARED_VARIANTS: usize = 24;
+    const DECLARED_VARIANTS: usize = 31;
 
     assert_eq!(
         REACHED_BY_THIS_HARNESS.len() + UNREACHABLE_FROM_THE_RAW_TRIANGLE_SEAM.len(),
@@ -2479,7 +2487,7 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         assert_eq!(px(2, 7, 3), 0xf801, "pkt3 Z-clear must let far red pass");
     }
 
-    // Case 4: DepthMode dispatch (ZMODE_DEC, ZMODE_XLU, ZMODE_INTER non-wrapping).
+    // Case 4: DepthMode dispatch (ZMODE_DEC, ZMODE_XLU, ZMODE_INTER with IM_RD clear).
     {
         let mut p = Vec::new();
         p.extend(set_scissor_words(W, H));
@@ -2506,7 +2514,9 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         p.extend(set_other_modes_1cycle_z(true, false, 3, false));
         p.extend(set_prim_color_words(BLUE_RGBA8));
         p.extend(tri_z_box(6, 14, 1, 7, 0x3000 << 16, 0, 0, 0));
-        // ZMODE_INTER (mode 1, IM_RD=0) tied at z=0x3000 on [2..5, 1..4]: nearer passes tie.
+        // ZMODE_INTER (mode 1, IM_RD=0) tied at z=0x3000 on [2..5, 1..4]: memory
+        // coverage reads as 8, so the fragment wraps and the strict front test
+        // (paraLLEl-RDP depth_test.h `overflow ? front : nearer`) rejects the tie.
         p.extend(set_other_modes_1cycle_z(true, false, 1, false));
         p.extend(set_prim_color_words(RED_RGBA8));
         p.extend(tri_z_box(2, 5, 1, 4, 0x3000 << 16, 0, 0, 0));
@@ -2518,7 +2528,11 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         assert_eq!(px(3, 5), 0x07c1, "ZMODE_XLU tie must reject (keep green)");
         assert_eq!(px(7, 3), 0x003f, "ZMODE_DEC coplanar over surface must pass (blue)");
         assert_eq!(px(11, 3), BG_RGBA16, "ZMODE_DEC over cleared max-Z must reject (bg)");
-        assert_eq!(px(3, 2), 0xf801, "ZMODE_INTER non-wrapping tie must pass (red)");
+        assert_eq!(
+            px(3, 2),
+            0x07c1,
+            "ZMODE_INTER wrapping tie must reject (keep green)"
+        );
     }
 
     // Case 5: Partial-rectangle Z-clear invalidates only the cleared sub-rect and preserves the rest.
@@ -2790,7 +2804,9 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         );
     }
 
-    // Case 9: ZMODE_INTER with IM_RD coverage wrap must refuse loudly on BOTH lanes.
+    // Case 9: a wrapping ZMODE_INTER fragment in front and depth-correlated
+    // (`farther`) must refuse loudly on BOTH lanes. With IM_RD clear memory
+    // coverage reads as 8, so every covered pixel wraps.
     {
         let mut p = Vec::new();
         p.extend(set_scissor_words(W, H));
@@ -2805,10 +2821,16 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         ));
         p.extend(fill_full_words(W, H));
         p.extend(set_combine_primitive());
-        // ZMODE_INTER (mode 1) + IM_RD=1 over full-coverage cleared background wraps coverage.
-        p.extend(set_other_modes_1cycle_z(true, true, 1, true));
-        p.extend(set_prim_color_words(RED_RGBA8));
+        // Base opaque surface at z=0x3000.
+        p.extend(set_other_modes_1cycle_z(true, true, 0, false));
+        p.extend(set_prim_color_words(GREEN_RGBA8));
         p.extend(tri_z_box(2, 14, 1, 7, 0x3000 << 16, 0, 0, 0));
+        // ZMODE_INTER (mode 1), IM_RD=0, rising through the surface: the last
+        // pixel in front of it is within one step, and the step is within
+        // DeltaZ, so that pixel is in front and `farther`.
+        p.extend(set_other_modes_1cycle_z(true, true, 1, false));
+        p.extend(set_prim_color_words(RED_RGBA8));
+        p.extend(tri_z_box(2, 14, 1, 7, 0x2c00 << 16, 0x0400 << 16, 0, 0));
 
         let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
         let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
@@ -2830,7 +2852,7 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         }));
         assert!(
             ref_panic.is_err(),
-            "ReferenceBackend must trap on ZMODE_INTER + IM_RD coverage wrap"
+            "ReferenceBackend must trap on a wrapping front-and-farther ZMODE_INTER fragment"
         );
 
         let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
@@ -2841,9 +2863,9 @@ fn cross_backend_differential_depth_buffered_triangles_and_z_persistence() {
         let bound = session
             .finalize_and_submit(planned, DeferredGuestReadCapture::new(Vec::new()))
             .unwrap();
-        let err = wgpu_backend
-            .execute_raw_dpc(bound)
-            .expect_err("WgpuBackend must refuse ZMODE_INTER + IM_RD coverage wrap");
+        let err = wgpu_backend.execute_raw_dpc(bound).expect_err(
+            "WgpuBackend must refuse a wrapping front-and-farther ZMODE_INTER fragment",
+        );
         let msg = err.to_string();
         assert!(
             msg.contains("interpenetration coverage adjustment"),
@@ -4753,10 +4775,15 @@ fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() 
         let mut prev_blue = 0u8;
         for x in 4..28u32 {
             let expected_shade_alpha = ((x - 4) * 10) as u8;
-            let expected_rgba =
-                crate::blend::blend_fragment(prim_rgba, None, expected_shade_alpha, blend_state, false)
-                    .unwrap()
-                    .rgba;
+            let expected_rgba = crate::blend::blend_fragment(
+                prim_rgba,
+                crate::blend::unread(),
+                expected_shade_alpha,
+                blend_state,
+                false,
+            )
+            .unwrap()
+            .rgba;
             let expected_px = (u16::from(expected_rgba[0] >> 3) << 11)
                 | (u16::from(expected_rgba[1] >> 3) << 6)
                 | (u16::from(expected_rgba[2] >> 3) << 1)
@@ -4878,5 +4905,271 @@ fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() 
     assert!(
         err.contains("A = Shade"),
         "expected UnsupportedBlendShadeAlpha on combined FillRectangle, got: {err}"
+    );
+}
+
+/// `FORCE_BL`, `CVG_DST_WRAP`, `IM_RD` clear, 1-cycle `P*A + M*(1-A)` with
+/// `P = Combined` and `M = Framebuffer`: other-mode low bits 22 (M = 1),
+/// 14 (FORCE_BL) and 8 (CVG_DST_WRAP), with bit 6 (`IM_RD`) clear.
+const IMAGE_READ_DISABLED_BLEND_LOW: u32 = (1 << 22) | 0x4000 | 0x0100;
+
+/// A half-transparent primitive colour over the clear colour.
+///
+/// paraLLEl-RDP's integer blender (`blender.h`) with `FORCE_BL`:
+/// `a0 = 0x80 >> 3 = 16`, `a1 = !a0 & 0x1f = 15`, and
+/// `(c * 16 + 16 * (15 + 1)) >> 5` over the destination `(16, 16, 16)`
+/// (RGB5 `(2, 2, 2)`, `memory_interfacing.h` `decode_memory_color`, which
+/// loads it whether or not `IM_RD` is set) gives `(132, 12, 128)`, i.e.
+/// RGB5 `(16, 1, 16)`. Full pixel coverage stores the coverage bit set, so
+/// the pixel is `0x8061`. Hand-derived, not captured.
+const IMAGE_READ_DISABLED_PRIM_WIRE: u32 = 0xF808_F080;
+const IMAGE_READ_DISABLED_BLENDED_RGBA16: u16 = 0x8061;
+
+fn image_read_disabled_blend_frame() -> Rdp {
+    let mut setup = Rdp::new(8, 4)
+        .other_mode_low(IMAGE_READ_DISABLED_BLEND_LOW)
+        // `(0 - 0) * 0 + Primitive` for colour and alpha in BOTH cycles, so
+        // the program does not depend on which cycle a 1-cycle lane reads.
+        .combine((0x00FF_FFFF, 0xFFFD_F6DB))
+        .prim_color(IMAGE_READ_DISABLED_PRIM_WIRE)
+        .triangle(Tri::flat().left_major().edges(2.0, 6.0).rows(0..3));
+    // Both dithers disabled (bits 4:5 and 6:7 = 3) so the expectation is
+    // the blender output truncated to RGB5.
+    setup.other_mode_high = 0xf0;
+    setup
+}
+
+/// **A framebuffer blend term with `IM_RD` clear reads the destination.**
+///
+/// Before this change both renderer lanes refused the stream with "blender
+/// selects framebuffer color while IM_RD is disabled". paraLLEl-RDP loads
+/// the destination colour unconditionally and forces only memory coverage to
+/// full, so the half-transparent triangle mixes with the cleared pixels.
+#[test]
+fn raw_dpc_force_blend_without_image_read_mixes_with_the_destination() {
+    let frame = image_read_disabled_blend_frame().run();
+    for y in 0..3 {
+        for x in 2..6 {
+            frame.assert_pixel(x, y, IMAGE_READ_DISABLED_BLENDED_RGBA16);
+        }
+    }
+    frame.assert_outside_untouched(2..6, 0..3);
+}
+
+/// **A two-cycle memory blend with `IM_RD` clear is refused by name**
+/// (fn64/fn64#354) through `execute_raw_dpc`.
+///
+/// Cycle 0 reads memory color (`M`, bit 22) and cycle 1 is the zero-bit
+/// pass-through. A sample-free twin is not asserted here: under `cfg(test)`
+/// this path runs the GPU triangle admission, which refuses before any
+/// visibility test (see `WgpuRawDpcExecutionError::TwoCycleMemoryBlendHandoff`).
+#[test]
+fn raw_dpc_two_cycle_memory_blend_without_image_read_refuses_by_name() {
+    let visible = image_read_disabled_blend_frame()
+        .cycle(CycleType::Two)
+        .try_run()
+        .expect_err("a covering two-cycle memory blend with IM_RD clear is refused");
+    for needle in [
+        "fn64/fn64#354",
+        "reads memory in cycle 0;",
+        "cycle 0 P=Combined A=Combined M=Framebuffer B=OneMinusA",
+        "cycle 1 P=Combined A=Combined M=Combined B=OneMinusA",
+        "FORCE_BL=1 AA_EN=0",
+    ] {
+        assert!(
+            visible.message().contains(needle),
+            "{needle:?} missing from the named refusal: {}",
+            visible.message()
+        );
+    }
+}
+
+/// A two-cycle memory blend with `IM_RD` clear that reads memory only in
+/// cycle 1 (`M`, bit 20) is admitted, and its output matches
+/// `fn64-render-reference` at every pixel: the identity cycle 0 leaves the
+/// primitive color, and cycle 1 blends it with `FORCE_BL` exactly as the
+/// one-cycle stream does.
+#[test]
+fn cross_backend_differential_two_cycle_memory_read_only_in_cycle_1() {
+    let setup = image_read_disabled_blend_frame()
+        .cycle(CycleType::Two)
+        .other_mode_low((1 << 20) | 0x4000 | 0x0100);
+    let (reference, frame, mismatches) = image_read_disabled_differential(setup);
+    assert_eq!(
+        mismatches,
+        Vec::new(),
+        "(x, y, reference, wgpu) per differing pixel"
+    );
+    assert_eq!(reference[2], IMAGE_READ_DISABLED_BLENDED_RGBA16);
+    frame.assert_pixel(2, 0, IMAGE_READ_DISABLED_BLENDED_RGBA16);
+}
+
+/// Runs `setup` through `fn64-render-reference` and `WgpuBackend` and
+/// returns the reference target, the wgpu frame, and every differing pixel
+/// as `(x, y, reference, wgpu)`.
+fn image_read_disabled_differential(setup: Rdp) -> (Vec<u16>, Frame, Vec<(u32, u32, u16, u16)>) {
+    use fn64_render::RenderConfig;
+
+    let (width, height) = (setup.width, setup.height);
+    let target_bytes = (width * height * 2) as usize;
+    // The reference's scissor starts empty; the wgpu harness clips only to
+    // the target. A whole-target scissor makes the two packets agree.
+    let mut words = vec![word(0x2d, 0), ((width * 4) << 12) | (height * 4)];
+    words.extend(setup.clear_words());
+    words.extend(setup.draw_words());
+
+    let mut ref_rdram = vec![0xA5u8; LAYOUT_BYTES as usize];
+    for (i, &w) in words.iter().enumerate() {
+        let off = COMMAND_START as usize + i * 4;
+        ref_rdram[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+    }
+    let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+    ref_backend
+        .create(&RenderConfig {
+            width,
+            height,
+            tv_type: fn64_runtime::TvType::default(),
+        })
+        .unwrap();
+    let end = COMMAND_START + (words.len() * 4) as u32;
+    ref_backend
+        .process_rdp_commands(&mut ref_rdram, COMMAND_START, end, TARGET_ADDRESS, true)
+        .unwrap_or_else(|e| panic!("reference failed: {e}"));
+    let reference: Vec<u16> = (0..target_bytes)
+        .step_by(2)
+        .map(|i| {
+            let at = |offset: usize| ref_rdram[(TARGET_ADDRESS as usize + offset) ^ 3];
+            u16::from_be_bytes([at(i), at(i + 1)])
+        })
+        .collect();
+
+    let frame = setup.run();
+    let mismatches = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .filter_map(|(x, y)| {
+            let expected = reference[(y * width + x) as usize];
+            let actual = frame.pixel(x, y);
+            (expected != actual).then_some((x, y, expected, actual))
+        })
+        .collect();
+    (reference, frame, mismatches)
+}
+
+/// `AA_EN` without `FORCE_BL`, `IM_RD` clear, `CVG_DST_CLAMP`, and the same
+/// `P = Combined`, `M = Framebuffer` cycle: other-mode low bits 22 (M = 1)
+/// and 3 (`AA_EN`).
+const IMAGE_READ_DISABLED_ANTIALIAS_LOW: u32 = (1 << 22) | 0x0008;
+
+/// The primitive colour `(248, 8, 240)` truncated to RGB5 `(31, 1, 30)` with
+/// the coverage bit clear.
+///
+/// With `IM_RD` clear paraLLEl-RDP reads memory coverage as 7
+/// (`memory_interfacing.h` `decode_memory_color`), so every covered pixel
+/// overflows (`depth_test.h`) and `blend_en = force_blend` is false; the
+/// final cycle returns its 1A input, the combined colour, with no blend
+/// arithmetic (`blender.h` `blender`). Clamp without blending stores the
+/// pixel coverage: full in the interior (bit set), four of eight samples on
+/// a half-pixel edge (stored 3, bit clear). Hand-derived, not captured.
+const IMAGE_READ_DISABLED_PRIM_RGBA16: u16 = 0xF87C;
+
+/// The partial-edge triangle over the clear colour under
+/// [`IMAGE_READ_DISABLED_ANTIALIAS_LOW`].
+fn image_read_disabled_antialias_frame() -> Rdp {
+    let mut setup =
+        image_read_disabled_blend_frame().other_mode_low(IMAGE_READ_DISABLED_ANTIALIAS_LOW);
+    setup.triangles = vec![Tri::flat().left_major().edges(1.5, 5.5).rows(0..3)];
+    setup
+}
+
+/// **`AA_EN` without `FORCE_BL` and `IM_RD` clear bypasses the blend.**
+///
+/// Both lanes used to refuse this stream by name ("the blend reads memory
+/// while IM_RD is disabled and AA_EN without FORCE_BL"). Every covered pixel,
+/// full or partial, stores the unblended primitive colour.
+#[test]
+fn raw_dpc_antialias_without_force_blend_or_image_read_bypasses_the_blend() {
+    let frame = image_read_disabled_antialias_frame().run();
+    for y in 0..3 {
+        for x in 2..5 {
+            frame.assert_pixel(x, y, IMAGE_READ_DISABLED_PRIM_RGBA16 | 1);
+        }
+        for x in [1, 5] {
+            frame.assert_pixel(x, y, IMAGE_READ_DISABLED_PRIM_RGBA16);
+        }
+    }
+    frame.assert_outside_untouched(1..6, 0..3);
+}
+
+/// The same stream through `fn64-render-reference` and `WgpuBackend`.
+#[test]
+fn cross_backend_differential_antialias_without_force_blend_or_image_read() {
+    let (reference, _, mismatches) =
+        image_read_disabled_differential(image_read_disabled_antialias_frame());
+    assert_eq!(
+        mismatches,
+        Vec::new(),
+        "(x, y, reference, wgpu) per differing pixel"
+    );
+    assert_eq!(reference[1], IMAGE_READ_DISABLED_PRIM_RGBA16);
+    assert_eq!(reference[2], IMAGE_READ_DISABLED_PRIM_RGBA16 | 1);
+}
+
+/// The same stream through `fn64-render-reference` and `WgpuBackend`,
+/// compared over the whole target.
+#[test]
+fn cross_backend_differential_force_blend_without_image_read() {
+    let (reference, _, mismatches) =
+        image_read_disabled_differential(image_read_disabled_blend_frame());
+    assert_eq!(
+        mismatches,
+        Vec::new(),
+        "(x, y, reference, wgpu) per differing pixel"
+    );
+    assert_eq!(
+        reference[2], IMAGE_READ_DISABLED_BLENDED_RGBA16,
+        "the reference blends the covered pixel too"
+    );
+}
+
+/// `CLR_ON_CVG` (other-mode low bit 7) added to the same stream. paraLLEl-RDP
+/// forces memory coverage to 7 with `IM_RD` clear, so `pixel + 7 >= 8`
+/// carries (`shaders/depth_test.h`, `shaders/blender.h` `blender`) and the
+/// fragment blends exactly as without `CLR_ON_CVG`.
+///
+/// Scenario A is the integer-edge triangle, full coverage everywhere: the
+/// reference used to keep the clear colour while wgpu blended. Scenario B
+/// moves both edges half a pixel so its edge columns carry partial
+/// coverage, which both lanes used to drop.
+#[test]
+fn cross_backend_differential_color_on_coverage_without_image_read() {
+    const CLR_ON_CVG: u32 = 0x0080;
+    let scenario_a = image_read_disabled_blend_frame()
+        .other_mode_low(IMAGE_READ_DISABLED_BLEND_LOW | CLR_ON_CVG);
+    let (reference, frame, mismatches) = image_read_disabled_differential(scenario_a);
+    assert_eq!(mismatches, Vec::new(), "A: (x, y, reference, wgpu)");
+    assert_eq!(reference[2], IMAGE_READ_DISABLED_BLENDED_RGBA16);
+    for y in 0..3 {
+        for x in 2..6 {
+            frame.assert_pixel(x, y, IMAGE_READ_DISABLED_BLENDED_RGBA16);
+        }
+    }
+
+    let mut scenario_b = image_read_disabled_blend_frame()
+        .other_mode_low(IMAGE_READ_DISABLED_BLEND_LOW | CLR_ON_CVG);
+    scenario_b.triangles = vec![Tri::flat().left_major().edges(1.5, 5.5).rows(0..3)];
+    let (reference, frame, mismatches) = image_read_disabled_differential(scenario_b);
+    assert_eq!(mismatches, Vec::new(), "B: (x, y, reference, wgpu)");
+    // RGBA16 keeps stored coverage bit 2, so a partial edge pixel stores the
+    // blended colour with that bit clear.
+    let blended_rgb = IMAGE_READ_DISABLED_BLENDED_RGBA16 & !1;
+    for (x, pixel) in reference.iter().take(8).enumerate() {
+        if *pixel != CLEAR_COLOR_RGBA16 {
+            assert_eq!(pixel & !1, blended_rgb, "row 0 column {x}");
+        }
+    }
+    assert_eq!(
+        frame.pixel(1, 0) & !1,
+        blended_rgb,
+        "the partial left-edge column blends"
     );
 }

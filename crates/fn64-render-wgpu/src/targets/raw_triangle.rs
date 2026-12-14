@@ -88,10 +88,11 @@ use std::sync::OnceLock;
 
 use super::fragment::{
     admitted_cycle_evaluation, blend_state_reads_shade_alpha, combine_one_texel,
-    combine_one_texel_prepared_two_cycle, require_blendable_mode_for, BlendCoverageAvailability,
-    BlendShadeAlphaSource, CombinerPrimitive, CombinerTileUsage, LodFractionSource,
-    PreparedFragmentTerminal, TexrectBlendRegisters, TexrectCombinerEvaluation,
-    TexrectExecutionError, TexrectFragmentStages, TexrectShading, TexrectTileBinding,
+    combine_one_texel_prepared_two_cycle, require_blendable_mode_for,
+    require_resolved_two_cycle_memory_handoff, BlendCoverageAvailability, BlendShadeAlphaSource,
+    CombinerPrimitive, CombinerTileUsage, LodFractionSource, PreparedFragmentTerminal,
+    TexrectBlendRegisters, TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages,
+    TexrectShading, TexrectTileBinding,
 };
 #[cfg(test)]
 use super::fragment::{
@@ -664,6 +665,16 @@ fn execute_raw_triangle_selected_with_tiles<'a, S: TmemByteSource + ?Sized>(
             width: 0,
             height: 0,
         }));
+    }
+    // Declared rows can hold no covered sample; such a draw is a valid
+    // empty draw and is not refused.
+    if blend_state.unresolved_two_cycle_memory_handoff().is_some()
+        && rows.iter().any(|row| {
+            let samples = triangle_span::AttributeSampleRow::new(triangle, row.y as i32);
+            (row.x0..row.x1).any(|x| samples.coverage_mask(x as i32).is_some())
+        })
+    {
+        require_resolved_two_cycle_memory_handoff(blend_state)?;
     }
     // The declared rows and the drawn rows must be the SAME rows. The
     // decoder bounded its walk by installed RDRAM and a fixed row cap, not
@@ -1730,8 +1741,9 @@ fn combine_full_coverage_parts(
 
 /// Exact terminal stages for the same closed program on RGBA16.
 /// `CVG_X_ALPHA` reduces full coverage from the quantized combined alpha;
-/// zero coverage discards, while `CVG_DST_CLAMP` with image-read disabled
-/// stores that fragment coverage directly. `ALPHA_CVG_SEL` and alpha dither
+/// zero coverage discards, while `CVG_DST_CLAMP` with `FORCE_BL` and
+/// image-read disabled stores full coverage (memory coverage reads as 8,
+/// `crate::coverage::memory_coverage`). `ALPHA_CVG_SEL` and alpha dither
 /// feed only alpha, which this program's blender does not select. Its RGB
 /// output is Combined, so neither destination color nor blender arithmetic
 /// is observable.
@@ -1750,16 +1762,15 @@ fn write_alpha_weighted_rgba16_with_coverage(
     primitive_coverage: crate::Coverage,
     memory_coverage: crate::Coverage,
 ) -> crate::Coverage {
-    let coverage = primitive_coverage.times_alpha(combined[3]);
-    if coverage.count() == 0 {
+    if primitive_coverage.times_alpha(combined[3]).count() == 0 {
         return memory_coverage;
     }
     let packed = (u16::from(combined[0] >> 3) << 11)
         | (u16::from(combined[1] >> 3) << 6)
         | (u16::from(combined[2] >> 3) << 1)
-        | u16::from((coverage.stored() >> 2) & 1);
+        | 1;
     dest.copy_from_slice(&packed.to_be_bytes());
-    coverage
+    crate::Coverage::FULL
 }
 
 #[cfg(test)]
@@ -2213,9 +2224,38 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             _ => coverage_mask == crate::CoverageMask::FULL,
                         }
                     } else {
-                        false
+                        // Memory coverage reads as 8 (`crate::coverage::memory_coverage`).
+                        true
                     };
-                    match crate::depth_mode::depth_mode_decision(d.mode, relations, im_rd_wraps) {
+                    let decision = crate::depth_mode::depth_mode_decision(
+                        d.mode,
+                        relations,
+                        im_rd_wraps,
+                        blend_state.other_mode.image_read(),
+                    );
+                    // With IM_RD clear the refusal stands only for a fragment
+                    // that survives coverage-alpha and the alpha compare,
+                    // which hardware applies before the depth test
+                    // (paraLLEl-RDP `shading.h:338-350`); every such fragment
+                    // still wraps. With IM_RD set it refuses before both.
+                    if !im_rd
+                        && decision
+                            == crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment
+                    {
+                        let mut eval_inputs = inputs;
+                        if samples_texel1 {
+                            eval_inputs.tex_val1 = texel1.map(|channel| f32::from(channel) / 255.0);
+                        }
+                        let combined =
+                            combine_one_texel(shading.combine(), eval_inputs, texel, evaluation);
+                        if prepared_terminal
+                            .surviving_coverage(combined, coverage_mask.coverage())?
+                            .is_none()
+                        {
+                            continue;
+                        }
+                    }
+                    match decision {
                         crate::depth_mode::DepthModeDecision::Pass => true,
                         crate::depth_mode::DepthModeDecision::Reject => false,
                         crate::depth_mode::DepthModeDecision::UnsupportedInterpenetratingCoverageAdjustment => {

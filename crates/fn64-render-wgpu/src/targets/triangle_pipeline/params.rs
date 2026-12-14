@@ -166,9 +166,12 @@ pub(super) fn fragment_alpha_compare_params_bytes(
 /// modes' accumulation math (`coverage_result`, `coverage.rs:149-166`) reads
 /// `memory` whenever `image_read_enabled` is true, and this pipeline cannot
 /// supply that value honestly either. With `image_read_enabled` clear,
-/// `Clamp`/`Wrap` degenerate to `pixel` (== `Coverage::FULL`, this slice's
-/// only supplied `pixel` value) and pass through this function -- the exact
-/// boundary `coverage_fragment_fn.wgsl`'s own header already documents.
+/// memory coverage reads as full (`crate::coverage::memory_coverage`), so
+/// `Clamp`/`Wrap` store `Coverage::FULL` (this slice's only supplied
+/// `pixel` value) and `blend_enabled` is `force_blend`, and they pass
+/// through this function. `Save` with `image_read_enabled` clear would also
+/// store full; this slice still refuses it, a lane gap the CPU terminals
+/// and `fn64-render-reference` do not share.
 /// Loud panic, not a fallback: mirrors the `AlphaCompareMode::Reserved`/
 /// `Dither` precedent's "reject before rasterization" shape exactly, applied
 /// here at the pipeline's own submission boundary since no upstream

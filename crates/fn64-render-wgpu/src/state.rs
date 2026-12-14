@@ -165,6 +165,20 @@ pub enum AlphaCompare {
     Dither,
 }
 
+/// `IM_RD` (other-mode low bit 6). Programming Manual Chapter 15, "Mode Bit
+/// Descriptions," names it the color/coverage read-modify-write enable but
+/// does not say what the blender's memory inputs hold when it is clear.
+/// paraLLEl-RDP (MIT) `shaders/memory_interfacing.h` fills that gap: the
+/// destination pixel is loaded unconditionally (`init_tile` ->
+/// `load_vram_color`), and `decode_memory_color(image_read_en)` keeps its RGB
+/// either way, forcing only memory coverage to `0xe0` (three-bit 7, count 8)
+/// when the read is disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRead {
+    Enabled,
+    Disabled,
+}
+
 /// Coverage destination, other-mode low bits 8:9 (`CVG_DST_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverageDestination {
@@ -378,6 +392,16 @@ impl OtherMode {
         self.low & 0x0040 != 0
     }
 
+    /// Other-mode low bit 6 (`IM_RD`), parsed for the blender's memory
+    /// inputs. See [`ImageRead`].
+    pub const fn image_read(self) -> ImageRead {
+        if self.image_read_enabled() {
+            ImageRead::Enabled
+        } else {
+            ImageRead::Disabled
+        }
+    }
+
     /// Other-mode low bit 7 (`CLR_ON_CVG`).
     pub const fn clear_on_coverage(self) -> bool {
         self.low & 0x0080 != 0
@@ -391,6 +415,15 @@ impl OtherMode {
             2 => CoverageDestination::Full,
             _ => CoverageDestination::Save,
         }
+    }
+
+    /// `Z_CMP` with `ZMODE_INTER`: the only depth test that can rescale a
+    /// fragment's coverage. `Z_UPD` alone writes depth without running the
+    /// test, so it never takes the interpenetrating arm, and `IM_RD` does not
+    /// matter because with it clear memory coverage reads as full and every
+    /// covered fragment can wrap.
+    pub const fn compares_interpenetrating_depth(self) -> bool {
+        self.depth_compare_enabled() && matches!(self.depth_mode(), DepthMode::Interpenetrating)
     }
 
     /// Other-mode low bits 10:11 (`ZMODE_*`).
@@ -1349,6 +1382,34 @@ impl StagedRdpState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The HLE batch builder and the GPU rdp-raster schedule lowering both
+    /// decline a triangle on this predicate. `Z_UPD` alone never runs the
+    /// interpenetrating test, and `IM_RD` does not change the answer.
+    #[test]
+    fn interpenetrating_fallback_follows_z_cmp_under_both_image_read_values() {
+        const Z_CMP: u32 = 0x0010;
+        const Z_UPD: u32 = 0x0020;
+        const IM_RD: u32 = 0x0040;
+        const ZMODE_INTER: u32 = 1 << 10;
+        for image_read in [0, IM_RD] {
+            let check = |low: u32| {
+                OtherMode::from_wire(0, low | image_read).compares_interpenetrating_depth()
+            };
+            assert!(check(ZMODE_INTER | Z_CMP), "Z_CMP, IM_RD={image_read:#x}");
+            assert!(
+                check(ZMODE_INTER | Z_CMP | Z_UPD),
+                "Z_CMP|Z_UPD, IM_RD={image_read:#x}"
+            );
+            assert!(
+                !check(ZMODE_INTER | Z_UPD),
+                "Z_UPD only, IM_RD={image_read:#x}"
+            );
+            assert!(!check(ZMODE_INTER), "no depth, IM_RD={image_read:#x}");
+            assert!(!check(Z_CMP | Z_UPD), "opaque, IM_RD={image_read:#x}");
+            assert!(!check((3 << 10) | Z_CMP), "decal, IM_RD={image_read:#x}");
+        }
+    }
 
     /// The four RDP constant-color registers power up with defined contents,
     /// so a program that never issues `SetBlendColor`/`SetEnvColor`/

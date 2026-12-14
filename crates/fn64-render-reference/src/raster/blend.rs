@@ -10,6 +10,59 @@ pub(super) fn require_supported_alpha_compare(other_mode: OtherMode, primitive: 
     }
 }
 
+/// Temporary lane gap (fn64/fn64#354): a two-cycle program with `IM_RD`
+/// clear whose cycle 0 names memory color (`P` or `M`) or memory alpha
+/// (`B`). Cycle 1's output with `IM_RD` clear follows the one-cycle rules
+/// (paraLLEl-RDP `memory_interfacing.h:513-544` decodes one memory color
+/// and one `blend_en` per pixel and runs cycle 1 as the final cycle), but
+/// a memory read in cycle 0 changes the value cycle 1's `Combined` inputs
+/// receive, and the renderers do not yet agree on that handoff. This lane
+/// and every fn64-render-wgpu lane refuse it by the same predicate, naming
+/// both cycles' selectors, `FORCE_BL` and `AA_EN`. Callers check it only
+/// once a draw covers a pixel; a fully clipped draw is a valid empty draw.
+pub(super) fn require_resolved_two_cycle_memory_handoff(
+    other_mode: OtherMode,
+    blender: BlenderState,
+    primitive: &str,
+) {
+    let reads_memory = |cycle: BlendCycle| {
+        cycle.p == BlendColorInput::Framebuffer
+            || cycle.m == BlendColorInput::Framebuffer
+            || cycle.b == BlendBInput::FramebufferAlpha
+    };
+    if blender.cycle_count != 2
+        || other_mode.image_read_enabled()
+        || !reads_memory(blender.cycles[0])
+    {
+        return;
+    }
+    let [cycle0, cycle1] = blender.cycles;
+    crate::render_unsupported_panic(
+        "render.reference.raster.two-cycle-memory-blend-handoff",
+        format!(
+            "{primitive}: temporary lane gap (fn64/fn64#354): a two-cycle blender with IM_RD \
+             clear reads memory in cycle 0{}; cycle 0 P={:?} A={:?} M={:?} B={:?}; cycle 1 \
+             P={:?} A={:?} M={:?} B={:?}; FORCE_BL={} AA_EN={}; the cycle-0 to cycle-1 \
+             handoff is not yet modeled the same way in every lane",
+            if reads_memory(cycle1) {
+                " and cycle 1"
+            } else {
+                ""
+            },
+            cycle0.p,
+            cycle0.a,
+            cycle0.m,
+            cycle0.b,
+            cycle1.p,
+            cycle1.a,
+            cycle1.m,
+            cycle1.b,
+            u8::from(other_mode.force_blend()),
+            u8::from(other_mode.antialias_enabled()),
+        ),
+    );
+}
+
 pub(super) fn require_safe_fill_cycle_bypass(other_mode: OtherMode, primitive: &str) {
     if let Err(hazards) = other_mode.validate_fill_cycle_bypass() {
         crate::render_unsupported_panic(
@@ -153,12 +206,13 @@ pub(super) fn copy_alpha_compare_value(
 /// Evaluate the RDP blender selectors for one covered fragment. The public
 /// GBI defines each cycle as `P*A + M*B` (`GBL_c1`/`GBL_c2`, gbi.h:612-627).
 /// In a second cycle, `G_BL_CLR_IN` names the first cycle's blender result;
-/// the framebuffer selector always names the pre-fragment destination.
-/// RT64 models the same selector ordering and sequential cycle handoff in
+/// the framebuffer selector always names the pre-fragment destination,
+/// whatever `IM_RD` says (see [`ReadFramebufferMemory`]). RT64 models the
+/// same selector ordering and sequential cycle handoff in
 /// `shared/rt64_blender.h:68-81,366-504`.
 pub(super) fn blend_fragment(
     src: [u8; 4],
-    memory: Option<ReadFramebufferMemory>,
+    memory: ReadFramebufferMemory,
     shade_alpha: u8,
     state: BlenderState,
     blend_enabled: bool,
@@ -189,9 +243,30 @@ pub(super) fn blend_fragment(
             continue;
         }
 
+        // Passthrough is classified from the selectors before any memory
+        // lowering (`rt64_blender.h:385-387,400-413`): a zero `A` or `B`
+        // weight leaves the other operand, so `A = 0` with `M = memory` is
+        // memory and `B = 0` with `M = memory` is `P` alone, never a
+        // dual-source mix. A selected memory color keeps the destination.
+        if cycle.a == BlendAlphaInput::Zero
+            || cycle.b == BlendBInput::Zero
+            || (cycle.p == cycle.m && cycle.b == BlendBInput::OneMinusA)
+        {
+            let selected = if cycle.a == BlendAlphaInput::Zero {
+                cycle.m
+            } else {
+                cycle.p
+            };
+            blender_rgb = blend_color(selected, src_rgb, memory, state, blender_rgb, cycle_index);
+            final_alpha = if selected == BlendColorInput::Framebuffer {
+                0.0
+            } else {
+                1.0
+            };
+            continue;
+        }
+
         let a = blend_a(cycle.a, src[3], shade_alpha, state.fog_color[3]);
-        let p = blend_color(cycle.p, src_rgb, memory, state, blender_rgb, cycle_index);
-        let m = blend_color(cycle.m, src_rgb, memory, state, blender_rgb, cycle_index);
 
         // RT64 emits framebuffer terms through dual-source alpha blending
         // (`rt64_blender.h:414-424`; `rt64_raster_shader.cpp:332-339`). This
@@ -199,12 +274,14 @@ pub(super) fn blend_fragment(
         // non-framebuffer input becomes the source color and A becomes its
         // source-alpha factor.
         if cycle.p == BlendColorInput::Framebuffer {
-            blender_rgb = m;
+            blender_rgb = blend_color(cycle.m, src_rgb, memory, state, blender_rgb, cycle_index);
             final_alpha = 1.0 - a;
         } else if cycle.m == BlendColorInput::Framebuffer {
-            blender_rgb = p;
+            blender_rgb = blend_color(cycle.p, src_rgb, memory, state, blender_rgb, cycle_index);
             final_alpha = a;
         } else {
+            let p = blend_color(cycle.p, src_rgb, memory, state, blender_rgb, cycle_index);
+            let m = blend_color(cycle.m, src_rgb, memory, state, blender_rgb, cycle_index);
             let b = blend_b(cycle.b, a, memory);
             if a == 0.0 {
                 blender_rgb = m;
@@ -221,20 +298,20 @@ pub(super) fn blend_fragment(
         }
     }
 
-    let dst = memory.map(|sample| sample.rgba);
-    assert!(
-        dst.is_some() || final_alpha == 1.0,
-        "IM_RD-disabled blender produced a framebuffer-dependent composite"
-    );
+    let dst = if final_alpha == 1.0 {
+        [0; 4]
+    } else {
+        memory.rgba
+    };
     let mut out_rgb = [0u8; 3];
     for channel in 0..3 {
-        let memory_channel = dst.map_or(0.0, |rgba| rgba[channel] as f32);
+        let memory_channel = dst[channel] as f32;
         out_rgb[channel] = (blender_rgb[channel] * final_alpha
             + memory_channel * (1.0 - final_alpha))
             .round()
             .clamp(0.0, 255.0) as u8;
     }
-    let memory_alpha = dst.map_or(0.0, |rgba| rgba[3] as f32);
+    let memory_alpha = dst[3] as f32;
     let alpha = (255.0 * final_alpha + memory_alpha * (1.0 - final_alpha))
         .round()
         .clamp(0.0, 255.0) as u8;
@@ -244,7 +321,7 @@ pub(super) fn blend_fragment(
 pub(super) fn blend_color(
     input: BlendColorInput,
     src_rgb: [f32; 3],
-    memory: Option<ReadFramebufferMemory>,
+    memory: ReadFramebufferMemory,
     state: BlenderState,
     blender_rgb: [f32; 3],
     cycle_index: usize,
@@ -253,7 +330,7 @@ pub(super) fn blend_color(
         BlendColorInput::Combined if cycle_index == 0 => src_rgb,
         BlendColorInput::Combined => blender_rgb,
         BlendColorInput::Framebuffer => {
-            let rgba = read_framebuffer_memory(memory, "framebuffer color").rgba;
+            let rgba = memory.rgba;
             [rgba[0] as f32, rgba[1] as f32, rgba[2] as f32]
         }
         BlendColorInput::Blend => [
@@ -279,30 +356,13 @@ pub(super) fn blend_a(input: BlendAlphaInput, combined: u8, shade: u8, fog: u8) 
     value as f32 / 255.0
 }
 
-pub(super) fn blend_b(input: BlendBInput, a: f32, memory: Option<ReadFramebufferMemory>) -> f32 {
+pub(super) fn blend_b(input: BlendBInput, a: f32, memory: ReadFramebufferMemory) -> f32 {
     match input {
         BlendBInput::OneMinusA => 1.0 - a,
-        BlendBInput::FramebufferAlpha => {
-            read_framebuffer_memory(memory, "framebuffer coverage alpha")
-                .coverage
-                .count() as f32
-                / 8.0
-        }
+        BlendBInput::FramebufferAlpha => memory.coverage.count() as f32 / 8.0,
         BlendBInput::One => 1.0,
         BlendBInput::Zero => 0.0,
     }
-}
-
-pub(super) fn read_framebuffer_memory(
-    memory: Option<ReadFramebufferMemory>,
-    selector: &str,
-) -> ReadFramebufferMemory {
-    memory.unwrap_or_else(|| {
-        crate::render_unsupported_panic(
-            "render.reference.raster.image-read-disabled",
-            format!("blender selects {selector} while IM_RD is disabled"),
-        )
-    })
 }
 
 pub(super) fn edge(a: Vertex, b: Vertex, c: Vertex) -> f32 {

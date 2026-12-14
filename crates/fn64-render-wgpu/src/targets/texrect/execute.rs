@@ -220,6 +220,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         // untouched so the caller retains ownership without cloning.
         return Ok(crate::targets::PrimitiveClip::Empty);
     };
+    require_resolved_two_cycle_memory_handoff(blend_state)?;
     let mut bytes = resident_bytes.take().ok_or_else(|| {
         if candidate.predecessor().is_some() {
             TexrectExecutionError::MissingResidentBytes { key }

@@ -174,12 +174,7 @@ impl TexrectFragmentStages {
             RgbDither::MagicSquare | RgbDither::Bayer => {}
         }
 
-        let coverage_mode = CoverageModeBits {
-            image_read_enabled: other_mode.image_read_enabled(),
-            force_blend: other_mode.force_blend(),
-            antialias_enabled: other_mode.antialias_enabled(),
-            coverage_destination: other_mode.coverage_destination(),
-        };
+        let coverage_mode = coverage_mode_bits(other_mode);
         Ok(Self {
             alpha_compare,
             threshold_alpha: blend_color.rgba8()[3],
@@ -224,7 +219,10 @@ impl TexrectFragmentStages {
         pixel_coverage: Coverage,
         memory_coverage: Coverage,
     ) -> Result<crate::coverage::CoverageResult, TexrectExecutionError> {
-        if self.coverage_mode.image_read_enabled {
+        if matches!(
+            self.coverage_mode.image_read,
+            crate::state::ImageRead::Enabled
+        ) {
             if matches!(
                 self.coverage_mode.coverage_destination,
                 crate::state::CoverageDestination::Save
@@ -244,6 +242,15 @@ impl TexrectFragmentStages {
             memory_coverage,
             self.coverage_mode,
         ))
+    }
+}
+
+const fn coverage_mode_bits(other_mode: crate::OtherMode) -> CoverageModeBits {
+    CoverageModeBits {
+        image_read: other_mode.image_read(),
+        force_blend: other_mode.force_blend(),
+        antialias_enabled: other_mode.antialias_enabled(),
+        coverage_destination: other_mode.coverage_destination(),
     }
 }
 
@@ -317,6 +324,19 @@ pub(in crate::targets) fn require_blendable_mode_with_coverage(
     )
 }
 
+/// Refuses [`BlendModeState::unresolved_two_cycle_memory_handoff`]
+/// (fn64/fn64#354). Callers check it only once the primitive is known to
+/// reach a pixel: a fully clipped draw is a valid empty draw, so a mode it
+/// never evaluates is not refused.
+pub(in crate::targets) fn require_resolved_two_cycle_memory_handoff(
+    state: BlendModeState,
+) -> Result<(), TexrectExecutionError> {
+    if let Some(handoff) = state.unresolved_two_cycle_memory_handoff() {
+        return Err(TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff(handoff));
+    }
+    Ok(())
+}
+
 /// Admits framebuffer alpha, coverage-dependent blending, and `A = Shade`
 /// according to the typed capabilities the caller actually supplies.
 pub(in crate::targets) fn require_blendable_mode_for(
@@ -326,6 +346,12 @@ pub(in crate::targets) fn require_blendable_mode_for(
 ) -> Result<(), TexrectExecutionError> {
     let cycle_count = state.cycle_count();
     if cycle_count == 0 {
+        return Ok(());
+    }
+    // fn64/fn64#354 takes precedence in every lane: callers refuse it by name
+    // once the draw reaches a pixel, so an empty draw stays valid and a
+    // visible one gets that name rather than another admission refusal.
+    if state.unresolved_two_cycle_memory_handoff().is_some() {
         return Ok(());
     }
     let has_exact_coverage = matches!(coverage, BlendCoverageAvailability::ExactSidecar);
@@ -344,7 +370,13 @@ pub(in crate::targets) fn require_blendable_mode_for(
         {
             return Err(TexrectExecutionError::UnsupportedBlendShadeAlpha);
         }
-        if !has_exact_coverage && cycle.requires_framebuffer_alpha() {
+        // With `IM_RD` clear the blender's memory coverage is forced full
+        // ([`memory_coverage`]), so `B = FramebufferAlpha` needs no stored
+        // count.
+        if !has_exact_coverage
+            && state.other_mode.image_read_enabled()
+            && cycle.requires_framebuffer_alpha()
+        {
             return Err(TexrectExecutionError::UnsupportedBlendFramebufferAlpha);
         }
     }
@@ -362,7 +394,10 @@ pub(in crate::targets) fn require_blendable_mode_for(
 /// identically. RGBA16's single stored bit is **coverage**, not retained
 /// pixel alpha (`fn64-render-reference/src/backend/framebuffer_io.rs:120-122`
 /// states the same for the oracle's own packing), so it expands to a full or
-/// empty coverage count rather than to an alpha byte.
+/// empty coverage count rather than to an alpha byte. RGBA32's fourth byte
+/// is [`write_pixel`]'s `(coverage - 1) << 5 | alpha >> 3`; it decodes as the
+/// reference's `read_color_image` does (`framebuffer_io.rs:99-104`): the low
+/// five bits expand to alpha and the top three are a stored coverage count.
 ///
 /// The exact fragment terminal supplies the destination coverage count
 /// from the sidecar before evaluating the blender.
@@ -386,17 +421,41 @@ pub(super) fn read_pixel(format: ColorTargetFormat, source: &[u8]) -> BlendFrame
                 coverage_count: if coverage_bit != 0 { 8 } else { 0 },
             }
         }
-        ColorTargetFormat::Rgba32 => BlendFramebufferSample {
-            rgba: [source[0], source[1], source[2], source[3]],
-            coverage_count: source[3] >> 5,
-        },
+        ColorTargetFormat::Rgba32 => {
+            let alpha5 = source[3] & 0x1f;
+            BlendFramebufferSample {
+                rgba: [
+                    source[0],
+                    source[1],
+                    source[2],
+                    (alpha5 << 3) | (alpha5 >> 2),
+                ],
+                coverage_count: Coverage::from_stored(source[3] >> 5).count(),
+            }
+        }
     }
+}
+
+/// The destination as the blender's memory inputs see it: its color always,
+/// and the coverage [`memory_coverage`] selects. `stored` is the
+/// exact sidecar count when one exists; otherwise the count
+/// [`read_pixel`] decoded stands.
+#[inline(always)]
+fn blender_sample(
+    mut sample: BlendFramebufferSample,
+    stored: Option<Coverage>,
+    image_read: crate::state::ImageRead,
+) -> BlendFramebufferSample {
+    let stored = stored.unwrap_or(Coverage::new(sample.coverage_count));
+    sample.coverage_count = memory_coverage(image_read, stored).count();
+    sample
 }
 
 /// Runs the blender for draws without a destination coverage sidecar.
 ///
-/// The admission gate guarantees that `force_blend || aa_en` agrees with
-/// `force_blend || (aa_en && !wraps)` for these draws. The exact fragment
+/// With `IM_RD` clear every covered pixel wraps, so `blend_enabled` is
+/// `FORCE_BL`. With `IM_RD` set the admission gate guarantees that
+/// `force_blend || aa_en` agrees with `force_blend || (aa_en && !wraps)`. The exact fragment
 /// terminal supplies the wrap-dependent decision for draws with a sidecar.
 #[cfg(test)]
 #[inline]
@@ -404,18 +463,20 @@ pub(super) fn blend_texrect_fragment(
     combined: [u8; 4],
     destination: BlendFramebufferSample,
     state: BlendModeState,
-    column: u32,
-    row: u32,
+    _column: u32,
+    _row: u32,
 ) -> Result<[u8; 4], TexrectExecutionError> {
-    let memory = state.other_mode.image_read_enabled().then_some(destination);
     // The admission gate refuses A = Shade for both fragment terminals.
-    let blend_enabled = state.other_mode.force_blend() || state.other_mode.antialias_enabled();
-    let BlendedFragment { rgba } = blend_fragment(combined, memory, 0, state, blend_enabled)
-        .map_err(|source| TexrectExecutionError::Blend {
-            column,
-            row,
-            source,
-        })?;
+    let blend_enabled = state.other_mode.force_blend()
+        || (state.other_mode.antialias_enabled() && state.other_mode.image_read_enabled());
+    let read_memory = || {
+        Ok::<_, TexrectExecutionError>(blender_sample(
+            destination,
+            None,
+            state.other_mode.image_read(),
+        ))
+    };
+    let BlendedFragment { rgba } = blend_fragment(combined, read_memory, 0, state, blend_enabled)?;
     Ok(rgba)
 }
 
@@ -431,10 +492,6 @@ pub(super) fn blend_texrect_fragment(
 /// A named function rather than an inline block inside the pixel loop, for
 /// the reason [`combine_one_texel`]'s own doc records: an inline stage is
 /// unreachable from a unit test, so a mutation that drops it survives.
-///
-/// # Errors
-/// [`TexrectExecutionError::Blend`], propagated from
-/// [`blend_texrect_fragment`].
 #[cfg(test)]
 #[inline]
 pub(in crate::targets) fn blend_and_write_pixel(
@@ -492,33 +549,11 @@ pub(in crate::targets) fn blend_and_write_pixel(
     if !alpha_compare_texrect_fragment(stages, combined[3])? {
         return Ok(());
     }
-    // `CLR_ON_CVG` (color-on-coverage) gates the color write on the coverage
-    // *carry-out*, not on `coverage.wraps`. The two differ only when
-    // `IM_RD` is clear. With `IM_RD` set, no memory coverage is read and
-    // angrylion's `prewrap = (curpixel_memcvg + curpixel_cvg) & 8`
-    // (`angrylion-rdp-plus src/core/n64video/rdp/zbuffer.c` `z_compare`)
-    // carries out exactly when `coverage.wraps`
-    // (`image_read_enabled && pixel + memory > 8`) does for the full-pixel
-    // fragments this executor produces -- so that path is preserved
-    // verbatim, including the `gen-coverage-*-combined`/`force-blend`
-    // shared-ported-bug rows that must stay as-is.
-    //
-    // With `IM_RD` clear, angrylion's no-read `fbread` returns
-    // `memcvg = 0`, so `prewrap = curpixel_cvg & 8`: a FULL-coverage
-    // fragment (`pixel = 8`) carries out and IS written under `CLR_ON_CVG`.
-    // The reference's `wraps` short-circuits to `false` here (its
-    // `image_read_enabled &&` guard), which wrongly DROPPED the write --
-    // the `gen-coverage-color-on-cvg-one-cycle` defect (12/12 pixels left
-    // STALE, vs angrylion + RT64 both writing). `color_on_cvg` never gates
-    // the color write itself in `blender_1cycle`; it only selects the
-    // color source (`!color_on_cvg || prewrap`), and the write is gated by
-    // the coverage bit alone, which a full-coverage fragment always sets.
-    let coverage_carry = if state.other_mode.image_read_enabled() {
-        coverage.wraps
-    } else {
-        pixel_coverage.count() & 8 != 0
-    };
-    if state.other_mode.clear_on_coverage() && !coverage_carry {
+    // `CLR_ON_CVG` keeps the memory color unless the coverage wraps
+    // (paraLLEl-RDP `shaders/blender.h` `blender`); see
+    // [`crate::coverage::CoverageResult::wraps`], which with `IM_RD` clear
+    // wraps for every covered pixel.
+    if state.other_mode.clear_on_coverage() && !coverage.wraps {
         return Ok(());
     }
 
@@ -539,8 +574,7 @@ pub(in crate::targets) fn blend_and_write_pixel(
         NOISE_DITHER_THRESHOLD,
     );
 
-    let destination = read_pixel(format, dest);
-    let blended = blend_texrect_fragment(combined, destination, state, column, row)?;
+    let blended = blend_texrect_fragment(combined, read_pixel(format, dest), state, column, row)?;
     // RGB dither, admitted only as `Disabled`. The reference's
     // `apply_rgb_dither` returns its input unchanged in that mode
     // (`raster/blend.rs:59`), and the `>> 3` truncation that follows is
@@ -668,12 +702,7 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
             wrote_color: false,
         });
     }
-    let coverage_carry = if state.other_mode.image_read_enabled() {
-        coverage.wraps
-    } else {
-        pixel_coverage.count() & 8 != 0
-    };
-    if state.other_mode.clear_on_coverage() && !coverage_carry {
+    if state.other_mode.clear_on_coverage() && !coverage.wraps {
         write_coverage_only(format, dest, coverage.destination);
         return Ok(FragmentWriteOutcome {
             destination: coverage.destination,
@@ -690,19 +719,17 @@ pub(in crate::targets) fn blend_and_write_pixel_with_coverage_outcome(
         row as i32,
         NOISE_DITHER_THRESHOLD,
     );
-    let mut destination = read_pixel(format, dest);
     let blended = if exact_memory_coverage {
-        destination.coverage_count = memory_coverage.count();
-        let memory = state.other_mode.image_read_enabled().then_some(destination);
-        blend_fragment(combined, memory, 0, state, coverage.blend_enabled)
-            .map_err(|source| TexrectExecutionError::Blend {
-                column,
-                row,
-                source,
-            })?
-            .rgba
+        let read_memory = || {
+            Ok::<_, TexrectExecutionError>(blender_sample(
+                read_pixel(format, dest),
+                Some(memory_coverage),
+                stages.coverage_mode.image_read,
+            ))
+        };
+        blend_fragment(combined, read_memory, 0, state, coverage.blend_enabled)?.rgba
     } else {
-        blend_texrect_fragment(combined, destination, state, column, row)?
+        blend_texrect_fragment(combined, read_pixel(format, dest), state, column, row)?
     };
     let _ = stages.rgb_dither;
     write_pixel(format, dest, blended, coverage.destination);
@@ -782,8 +809,10 @@ pub(super) fn write_pixel(
                 | u16::from((coverage.stored() >> 2) & 1);
             dest.copy_from_slice(&packed.to_be_bytes());
         }
+        // The alpha byte stores coverage in its top three bits beside five
+        // bits of alpha (fn64-render-reference `framebuffer_io.rs:301`).
         ColorTargetFormat::Rgba32 => {
-            dest.copy_from_slice(&[red, green, blue, alpha]);
+            dest.copy_from_slice(&[red, green, blue, (coverage.stored() << 5) | (alpha >> 3)]);
         }
     }
 }
@@ -873,11 +902,11 @@ enum FastRgba16ExactPath {
         threshold: Option<u8>,
     },
     OpaqueNoRead {
+        force_blend: bool,
         coverage_dest: crate::state::CoverageDestination,
         cvg_x_alpha: bool,
         alpha_cvg_sel: bool,
         threshold: Option<u8>,
-        clear_on_coverage: bool,
     },
     AlphaBlend {
         force_blend: bool,
@@ -913,7 +942,6 @@ pub(in crate::targets) struct PreparedFragmentTerminal {
     is_copy: bool,
     coverage_times_alpha: bool,
     alpha_coverage_select: bool,
-    image_read_enabled: bool,
     clear_on_coverage: bool,
     coverage_mode: CoverageModeBits,
     non_exact_blend_enabled: bool,
@@ -932,8 +960,11 @@ impl PreparedFragmentTerminal {
         let is_copy = matches!(state.other_mode.cycle_type(), CycleType::Copy);
         let image_read_enabled = state.other_mode.image_read_enabled();
         let clear_on_coverage = state.other_mode.clear_on_coverage();
-        let non_exact_blend_enabled =
-            state.other_mode.force_blend() || state.other_mode.antialias_enabled();
+        // With `IM_RD` clear every covered pixel wraps, so `blend_enabled` is
+        // `FORCE_BL`. With it set, the sidecar-free path is admitted only
+        // where `FORCE_BL || AA_EN` is exact (`require_blendable_mode`).
+        let non_exact_blend_enabled = state.other_mode.force_blend()
+            || (state.other_mode.antialias_enabled() && image_read_enabled);
         let alpha_compare = PreparedAlphaCompare::new(stages);
         let alpha_dither = PreparedAlphaDither::new(stages.alpha_dither, stages.rgb_dither);
         let blender = PreparedBlender::new(state);
@@ -955,11 +986,11 @@ impl PreparedFragmentTerminal {
                     ) =>
             {
                 FastRgba16ExactPath::OpaqueNoRead {
+                    force_blend: stages.coverage_mode.force_blend,
                     coverage_dest: stages.coverage_mode.coverage_destination,
                     cvg_x_alpha: stages.coverage_times_alpha,
                     alpha_cvg_sel: stages.alpha_coverage_select,
                     threshold,
-                    clear_on_coverage,
                 }
             }
             (ColorTargetFormat::Rgba16, Some(threshold))
@@ -999,7 +1030,6 @@ impl PreparedFragmentTerminal {
             is_copy,
             coverage_times_alpha: stages.coverage_times_alpha,
             alpha_coverage_select: stages.alpha_coverage_select,
-            image_read_enabled,
             clear_on_coverage,
             coverage_mode: stages.coverage_mode,
             non_exact_blend_enabled,
@@ -1008,6 +1038,34 @@ impl PreparedFragmentTerminal {
             stages,
             blender,
         }
+    }
+
+    /// The fragment's coverage after `CVG_X_ALPHA`, or `None` when that
+    /// coverage is zero or the alpha compare rejects the fragment. Hardware
+    /// discards both before the depth test (paraLLEl-RDP `shading.h:338-350`).
+    ///
+    /// # Errors
+    /// [`TexrectExecutionError::NoiseThresholdUnavailable`] for a dithered
+    /// alpha compare.
+    pub(in crate::targets) fn surviving_coverage(
+        &self,
+        combined: [u8; 4],
+        primitive_coverage: Coverage,
+    ) -> Result<Option<Coverage>, TexrectExecutionError> {
+        let pixel_coverage = if self.coverage_times_alpha {
+            primitive_coverage.times_alpha(combined[3])
+        } else {
+            primitive_coverage
+        };
+        if pixel_coverage.count() == 0 {
+            return Ok(None);
+        }
+        let alpha = if self.alpha_coverage_select {
+            pixel_coverage.alpha()
+        } else {
+            combined[3]
+        };
+        Ok(self.alpha_compare.passes(alpha)?.then_some(pixel_coverage))
     }
 
     /// Executes one fragment with exact primitive and destination coverage.
@@ -1064,11 +1122,11 @@ impl PreparedFragmentTerminal {
                 })
             }
             FastRgba16ExactPath::OpaqueNoRead {
+                force_blend,
                 coverage_dest,
                 cvg_x_alpha,
                 alpha_cvg_sel,
                 threshold,
-                clear_on_coverage,
             } => {
                 let pixel_coverage = if cvg_x_alpha {
                     primitive_coverage.times_alpha(combined[3])
@@ -1107,20 +1165,18 @@ impl PreparedFragmentTerminal {
                         });
                     }
                 }
+                // `IM_RD` is clear on this path, so memory coverage reads as
+                // 8 ([`memory_coverage`]): every covered pixel wraps,
+                // `blend_enabled` is `FORCE_BL`, and `CLR_ON_CVG` never keeps
+                // the memory color. [`coverage_result`] with that memory.
                 let destination = match coverage_dest {
+                    crate::state::CoverageDestination::Clamp if force_blend => Coverage::FULL,
                     crate::state::CoverageDestination::Clamp
                     | crate::state::CoverageDestination::Wrap => pixel_coverage,
-                    crate::state::CoverageDestination::Full => Coverage::FULL,
-                    crate::state::CoverageDestination::Save => memory_coverage,
+                    crate::state::CoverageDestination::Full
+                    | crate::state::CoverageDestination::Save => Coverage::FULL,
                 };
                 let cov_bit = (destination.stored() >> 2) & 1;
-                if clear_on_coverage && (p & 8) == 0 {
-                    dest[1] = (dest[1] & !1) | cov_bit;
-                    return Ok(FragmentWriteOutcome {
-                        destination,
-                        wrote_color: false,
-                    });
-                }
                 write_rgba16_packed(dest, combined[0], combined[1], combined[2], cov_bit);
                 Ok(FragmentWriteOutcome {
                     destination,
@@ -1310,39 +1366,13 @@ impl PreparedFragmentTerminal {
             });
         }
 
-        let p = pixel_coverage.count();
-        let (destination_cov, blend_enabled, coverage_carry) = if self.image_read_enabled {
-            let sum = p + memory_coverage.count();
-            let wraps = sum > Coverage::FULL.count();
-            let blend_enabled =
-                self.coverage_mode.force_blend || (self.coverage_mode.antialias_enabled && !wraps);
-            let destination = match self.coverage_mode.coverage_destination {
-                crate::state::CoverageDestination::Clamp => {
-                    if blend_enabled {
-                        Coverage::new(if sum > 8 { 8 } else { sum })
-                    } else {
-                        pixel_coverage
-                    }
-                }
-                crate::state::CoverageDestination::Wrap => {
-                    Coverage::new(if wraps { sum - 8 } else { sum })
-                }
-                crate::state::CoverageDestination::Full => Coverage::FULL,
-                crate::state::CoverageDestination::Save => memory_coverage,
-            };
-            (destination, blend_enabled, wraps)
-        } else {
-            let blend_enabled = self.non_exact_blend_enabled;
-            let destination = match self.coverage_mode.coverage_destination {
-                crate::state::CoverageDestination::Clamp
-                | crate::state::CoverageDestination::Wrap => pixel_coverage,
-                crate::state::CoverageDestination::Full => Coverage::FULL,
-                crate::state::CoverageDestination::Save => memory_coverage,
-            };
-            (destination, blend_enabled, (p & 8) != 0)
-        };
-
-        if self.clear_on_coverage && !coverage_carry {
+        let crate::coverage::CoverageResult {
+            destination: destination_cov,
+            blend_enabled,
+            wraps,
+            ..
+        } = coverage_result(pixel_coverage, memory_coverage, self.coverage_mode);
+        if self.clear_on_coverage && !wraps {
             write_coverage_only(self.format, dest, destination_cov);
             return Ok(FragmentWriteOutcome {
                 destination: destination_cov,
@@ -1351,23 +1381,17 @@ impl PreparedFragmentTerminal {
         }
 
         combined[3] = self.alpha_dither.apply(combined[3], column, row);
-        let plan = self.blender.plan(blend_enabled);
-        let memory = if self.image_read_enabled
-            && plan.needs_memory_for_alpha(combined[3], shade_alpha)
-        {
-            let mut sample = read_pixel(self.format, dest);
-            sample.coverage_count = memory_coverage.count();
-            Some(sample)
-        } else {
-            None
+        let read_memory = || {
+            Ok::<_, TexrectExecutionError>(blender_sample(
+                read_pixel(self.format, dest),
+                Some(memory_coverage),
+                self.coverage_mode.image_read,
+            ))
         };
-        let blended = plan
-            .execute(combined, memory, shade_alpha)
-            .map_err(|source| TexrectExecutionError::Blend {
-                column,
-                row,
-                source,
-            })?
+        let blended = self
+            .blender
+            .plan(blend_enabled)
+            .execute(combined, read_memory, shade_alpha)?
             .rgba;
         write_pixel(self.format, dest, blended, destination_cov);
         Ok(FragmentWriteOutcome {
@@ -1425,30 +1449,21 @@ impl PreparedFragmentTerminal {
         if !self.alpha_compare.passes(combined[3])? {
             return Ok(());
         }
-        let coverage_carry = if self.image_read_enabled {
-            coverage.wraps
-        } else {
-            (pixel_coverage.count() & 8) != 0
-        };
-        if self.clear_on_coverage && !coverage_carry {
+        if self.clear_on_coverage && !coverage.wraps {
             return Ok(());
         }
         combined[3] = self.alpha_dither.apply(combined[3], column, row);
-        let plan = self.blender.plan(self.non_exact_blend_enabled);
-        let memory = if self.image_read_enabled
-            && plan.needs_memory_for_alpha(combined[3], shade_alpha)
-        {
-            Some(read_pixel(self.format, dest))
-        } else {
-            None
+        let read_memory = || {
+            Ok::<_, TexrectExecutionError>(blender_sample(
+                read_pixel(self.format, dest),
+                None,
+                self.coverage_mode.image_read,
+            ))
         };
-        let blended = plan
-            .execute(combined, memory, shade_alpha)
-            .map_err(|source| TexrectExecutionError::Blend {
-                column,
-                row,
-                source,
-            })?
+        let blended = self
+            .blender
+            .plan(self.non_exact_blend_enabled)
+            .execute(combined, read_memory, shade_alpha)?
             .rgba;
         write_pixel(self.format, dest, blended, coverage.destination);
         Ok(())
@@ -1558,5 +1573,437 @@ mod prepared_terminal_differential_tests {
                 }
             }
         }
+    }
+
+    /// `CLR_ON_CVG` keeps the memory color only while paraLLEl-RDP's
+    /// `coverage_wrap` is clear (`shaders/blender.h` `blender`). With
+    /// `IM_RD` clear `decode_memory_color` forces memory coverage to 7, so
+    /// `pixel + 7 >= 8` carries for a full fragment (scenario A) and every
+    /// partial one (scenario B): each blends and writes, on the general exact
+    /// path, the RGBA16 `OpaqueNoRead` fast path, and the sidecar-free path.
+    /// Mirrors the reference's
+    /// `image_read_disabled_color_on_coverage_blends_full_and_partial_fragments`.
+    #[test]
+    fn image_read_disabled_color_on_coverage_writes_full_and_partial_fragments() {
+        const COMBINED: [u8; 4] = [248, 8, 240, 0x80];
+        // RGBA32 keeps stored coverage in alpha bits 5..7: count 3 stores 2.
+        const DESTINATION: [u8; 4] = [16, 16, 16, (2 << 5) | 0x10];
+        let blend_regs = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0));
+        let high = (3 << 4) | (3 << 6);
+        // FORCE_BL, CVG_DST_WRAP, CLR_ON_CVG, `P*A + M*(1-A)` with M = memory.
+        let blend_low = pack_cycle1(0, 0, 1, 0) | 0x4000 | 0x0100 | 0x0080;
+        // No blend enable, `Combined*0 + Combined*1`: the passthrough plan.
+        let opaque_low = pack_cycle1(0, 3, 0, 0) | 0x0100 | 0x0080;
+        let terminal_for = |format, low| {
+            let other_mode = OtherMode::from_wire(high, low);
+            let state = blend_regs.mode_state(other_mode);
+            let stages = TexrectFragmentStages::try_new(other_mode, blend_regs.blend_color())
+                .expect("admitted mode");
+            (
+                state,
+                stages,
+                PreparedFragmentTerminal::new(format, state, stages),
+            )
+        };
+        for format in [ColorTargetFormat::Rgba16, ColorTargetFormat::Rgba32] {
+            let bpp = format.bytes_per_pixel() as usize;
+            let seeded = || {
+                let mut dest = [0u8; 4];
+                write_pixel(format, &mut dest[..bpp], DESTINATION, Coverage::new(3));
+                dest
+            };
+            for (low, rgb) in [(blend_low, [132, 12, 128]), (opaque_low, [248, 8, 240])] {
+                let (state, stages, terminal) = terminal_for(format, low);
+                for count in 1..=Coverage::FULL.count() {
+                    let mut actual = seeded();
+                    let outcome = terminal
+                        .execute_exact_coverage_outcome(
+                            &mut actual[..bpp],
+                            COMBINED,
+                            0,
+                            0,
+                            Coverage::new(count),
+                            Coverage::new(3),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        outcome,
+                        FragmentWriteOutcome {
+                            destination: Coverage::new(count),
+                            wrote_color: true,
+                        },
+                        "{format:?} low={low:#010x} pixel coverage {count}"
+                    );
+                    let mut oracle = seeded();
+                    let oracle_outcome = blend_and_write_pixel_with_coverage_outcome(
+                        format,
+                        &mut oracle[..bpp],
+                        COMBINED,
+                        state,
+                        stages,
+                        0,
+                        0,
+                        Coverage::new(count),
+                        Coverage::new(3),
+                        true,
+                    );
+                    assert_eq!(oracle_outcome, Ok(outcome));
+                    assert_eq!(oracle, actual);
+                    let written = read_pixel(format, &actual[..bpp]).rgba;
+                    assert_eq!(
+                        written[..3].iter().map(|c| c >> 3).collect::<Vec<_>>(),
+                        rgb.iter().map(|c| c >> 3).collect::<Vec<_>>()
+                    );
+                }
+            }
+
+            // Scenario B without a sidecar: CVG_X_ALPHA scales full coverage
+            // by alpha 0x80 to a partial count of 4.
+            let (state, stages, terminal) = terminal_for(format, blend_low | 0x1000);
+            let mut actual = seeded();
+            terminal
+                .execute_without_coverage(&mut actual[..bpp], COMBINED, 0, 0)
+                .unwrap();
+            let mut oracle = seeded();
+            blend_and_write_pixel(format, &mut oracle[..bpp], COMBINED, state, stages, 0, 0)
+                .unwrap();
+            assert_eq!(oracle, actual);
+            assert_ne!(actual, seeded(), "{format:?}: the partial fragment writes");
+        }
+
+        // `IM_RD` set: 3 + 3 does not wrap, so the memory color stays.
+        let (_, _, terminal) = terminal_for(ColorTargetFormat::Rgba32, blend_low | 0x0040);
+        let mut dest = [0u8; 4];
+        write_pixel(
+            ColorTargetFormat::Rgba32,
+            &mut dest,
+            DESTINATION,
+            Coverage::new(3),
+        );
+        let outcome = terminal
+            .execute_exact_coverage_outcome(
+                &mut dest,
+                COMBINED,
+                0,
+                0,
+                Coverage::new(3),
+                Coverage::new(3),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            FragmentWriteOutcome {
+                destination: Coverage::new(6),
+                wrote_color: false,
+            }
+        );
+    }
+
+    /// With `IM_RD` clear memory coverage reads as 8, so every covered
+    /// fragment wraps (paraLLEl-RDP `depth_test.h` `overflow`) and the
+    /// terminal follows `coverage_result` with that memory on every path:
+    /// `AA_EN` without `FORCE_BL` returns the 1A input unblended, Clamp
+    /// stores full under `FORCE_BL` and the pixel count otherwise, Wrap
+    /// stores the pixel count, and Save stores full. RGBA16 takes the
+    /// `OpaqueNoRead` fast path, RGBA32 the general exact path, and both are
+    /// also run without a sidecar.
+    #[test]
+    fn image_read_disabled_terminal_follows_full_memory_coverage_on_every_path() {
+        const COMBINED: [u8; 4] = [248, 8, 240, 0x80];
+        const DESTINATION: [u8; 4] = [16, 16, 16, (2 << 5) | 0x10];
+        let blend_regs = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0));
+        let high = (3 << 4) | (3 << 6);
+        let blend = pack_cycle1(0, 0, 1, 0);
+        let passthrough = pack_cycle1(0, 3, 0, 0);
+        const AA_EN: u32 = 0x0008;
+        const FORCE_BL: u32 = 0x4000;
+        const WRAP: u32 = 0x0100;
+        const SAVE: u32 = 0x0300;
+        // (low, expected destination for pixel `count`, expected RGB)
+        let cases: [(u32, fn(u8) -> u8, [u8; 3]); 5] = [
+            (blend | AA_EN, |count| count, [248, 8, 240]),
+            (blend | AA_EN | WRAP, |count| count, [248, 8, 240]),
+            (passthrough | FORCE_BL, |_| 8, [248, 8, 240]),
+            (
+                passthrough | AA_EN | FORCE_BL | WRAP,
+                |count| count,
+                [248, 8, 240],
+            ),
+            (passthrough | SAVE, |_| 8, [248, 8, 240]),
+        ];
+        for format in [ColorTargetFormat::Rgba16, ColorTargetFormat::Rgba32] {
+            let bpp = format.bytes_per_pixel() as usize;
+            let seeded = || {
+                let mut dest = [0u8; 4];
+                write_pixel(format, &mut dest[..bpp], DESTINATION, Coverage::new(3));
+                dest
+            };
+            for (low, destination, rgb) in cases {
+                let other_mode = OtherMode::from_wire(high, low);
+                let state = blend_regs.mode_state(other_mode);
+                let stages = TexrectFragmentStages::try_new(other_mode, blend_regs.blend_color())
+                    .expect("admitted mode");
+                assert_eq!(require_blendable_mode(state), Ok(()));
+                let terminal = PreparedFragmentTerminal::new(format, state, stages);
+                assert_eq!(
+                    matches!(
+                        terminal.fast_rgba16,
+                        FastRgba16ExactPath::OpaqueNoRead { .. }
+                    ),
+                    format == ColorTargetFormat::Rgba16,
+                    "{format:?} low={low:#010x} path"
+                );
+                for count in 1..=Coverage::FULL.count() {
+                    let mut actual = seeded();
+                    let outcome = terminal
+                        .execute_exact_coverage_outcome(
+                            &mut actual[..bpp],
+                            COMBINED,
+                            0,
+                            0,
+                            Coverage::new(count),
+                            Coverage::new(3),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        outcome,
+                        FragmentWriteOutcome {
+                            destination: Coverage::new(destination(count)),
+                            wrote_color: true,
+                        },
+                        "{format:?} low={low:#010x} pixel coverage {count}"
+                    );
+                    if format == ColorTargetFormat::Rgba32 {
+                        assert_eq!(
+                            Coverage::from_stored(actual[3] >> 5),
+                            outcome.destination,
+                            "RGBA32 alpha carries the coverage, low={low:#010x} count {count}"
+                        );
+                    }
+                    let mut oracle = seeded();
+                    assert_eq!(
+                        blend_and_write_pixel_with_coverage_outcome(
+                            format,
+                            &mut oracle[..bpp],
+                            COMBINED,
+                            state,
+                            stages,
+                            0,
+                            0,
+                            Coverage::new(count),
+                            Coverage::new(3),
+                            true,
+                        ),
+                        Ok(outcome)
+                    );
+                    assert_eq!(oracle, actual);
+                    let written = read_pixel(format, &actual[..bpp]).rgba;
+                    assert_eq!(
+                        written[..3].iter().map(|c| c >> 3).collect::<Vec<_>>(),
+                        rgb.iter().map(|c| c >> 3).collect::<Vec<_>>(),
+                        "{format:?} low={low:#010x} pixel coverage {count}"
+                    );
+                }
+                let mut actual = seeded();
+                terminal
+                    .execute_without_coverage(&mut actual[..bpp], COMBINED, 0, 0)
+                    .unwrap();
+                let mut oracle = seeded();
+                blend_and_write_pixel(format, &mut oracle[..bpp], COMBINED, state, stages, 0, 0)
+                    .unwrap();
+                assert_eq!(oracle, actual, "{format:?} low={low:#010x} without sidecar");
+                let written = read_pixel(format, &actual[..bpp]).rgba;
+                assert_eq!(
+                    written[..3].iter().map(|c| c >> 3).collect::<Vec<_>>(),
+                    vec![31, 1, 30]
+                );
+            }
+        }
+    }
+
+    /// Temporary lane gap (fn64/fn64#354): a two-cycle program with `IM_RD`
+    /// clear refuses by name, with its state, whenever cycle 0 names memory
+    /// color (`P` or `M`) or memory alpha (`B`), as `fn64-render-reference`
+    /// does, whatever `FORCE_BL`, `AA_EN` or pass-through classification say.
+    /// A memory read only in cycle 1, `IM_RD` set, one-cycle programs and
+    /// memory-free two-cycle programs stay admitted.
+    #[test]
+    fn two_cycle_memory_blend_without_image_read_refuses_by_name() {
+        const AA_EN: u32 = 0x0008;
+        const IM_RD: u32 = 0x0040;
+        const FORCE_BL: u32 = 0x4000;
+        let blend_regs = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0));
+        let source_over = pack_cycle1(0, 0, 1, 0);
+        let combined_over = pack_cycle2(0, 0, 1, 0);
+        let combined_only = pack_cycle2(0, 0, 0, 0);
+        let check = |cycle_type: u32, cycle0: u32, cycle1: u32, low: u32| {
+            let state = blend_regs.mode_state(OtherMode::from_wire(
+                cycle_type << 20,
+                cycle0 | cycle1 | low,
+            ));
+            assert_eq!(require_blendable_mode(state), Ok(()));
+            let refused = Err(
+                TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff(
+                    crate::blend::TwoCycleMemoryHandoff {
+                        cycles: [state.cycle(0), state.cycle(1)],
+                        force_blend: low & FORCE_BL != 0,
+                        antialias: low & AA_EN != 0,
+                    },
+                ),
+            );
+            (require_resolved_two_cycle_memory_handoff(state), refused)
+        };
+        for (cycle0, cycle1, low, case) in [
+            (source_over, combined_only, AA_EN, "cycle 0 M = memory"),
+            (source_over, combined_only, FORCE_BL, "FORCE_BL"),
+            (
+                pack_cycle1(1, 0, 3, 0),
+                combined_only,
+                0,
+                "cycle 0 P = memory",
+            ),
+            (
+                pack_cycle1(0, 3, 1, 0),
+                combined_only,
+                AA_EN,
+                "pass-through of memory",
+            ),
+            (
+                pack_cycle1(1, 3, 0, 0),
+                combined_only,
+                AA_EN,
+                "P = memory, passes combined",
+            ),
+            (
+                pack_cycle1(0, 0, 3, 1),
+                combined_only,
+                FORCE_BL,
+                "cycle 0 B = memory alpha",
+            ),
+            (source_over, combined_over, AA_EN, "both cycles M = memory"),
+        ] {
+            let (result, refused) = check(1, cycle0, cycle1, low);
+            assert_eq!(result, refused, "{case}");
+        }
+        let message = check(1, pack_cycle1(1, 0, 3, 0), combined_over, FORCE_BL)
+            .0
+            .unwrap_err()
+            .to_string();
+        for needle in [
+            "fn64/fn64#354",
+            "reads memory in cycle 0 and cycle 1;",
+            "cycle 0 P=Framebuffer",
+            "cycle 1 P=Combined",
+            "FORCE_BL=1 AA_EN=0",
+        ] {
+            assert!(
+                message.contains(needle),
+                "{needle:?} missing from {message}"
+            );
+        }
+        // Cycle 1 alone reads memory as a one-cycle program does.
+        for (cycle0, cycle1, low, case) in [
+            (
+                pack_cycle1(0, 0, 3, 0),
+                combined_over,
+                AA_EN,
+                "cycle 1 M = memory",
+            ),
+            (
+                pack_cycle1(0, 0, 3, 0),
+                pack_cycle2(0, 0, 3, 1),
+                FORCE_BL,
+                "cycle 1 B = memory alpha",
+            ),
+            (source_over, combined_over, IM_RD, "IM_RD set"),
+            (
+                pack_cycle1(0, 0, 3, 0),
+                pack_cycle2(3, 0, 0, 2),
+                FORCE_BL,
+                "no memory in either cycle",
+            ),
+        ] {
+            assert_eq!(check(1, cycle0, cycle1, low).0, Ok(()), "{case}");
+        }
+        assert_eq!(check(0, source_over, 0, AA_EN).0, Ok(()), "one cycle");
+    }
+
+    /// RGBA32's fourth byte round-trips through a memory read. A fully
+    /// covered pixel with alpha 0 packs as `0xe0`. A later `P = Framebuffer`
+    /// bypass reads that byte back as alpha 0 and coverage 8, so it keeps
+    /// `0xe0`. Reading the whole byte as alpha (224) would repack `0xfc`.
+    #[test]
+    fn rgba32_memory_bypass_keeps_the_stored_alpha_and_coverage() {
+        let blend_regs = TexrectBlendRegisters::new(Color4::from_wire(0), Color4::from_wire(0));
+        let other_mode = OtherMode::from_wire((3 << 4) | (3 << 6), pack_cycle1(1, 0, 0, 0));
+        let state = blend_regs.mode_state(other_mode);
+        assert_eq!(require_blendable_mode(state), Ok(()));
+        let stages = TexrectFragmentStages::try_new(other_mode, blend_regs.blend_color())
+            .expect("admitted mode");
+        let terminal = PreparedFragmentTerminal::new(ColorTargetFormat::Rgba32, state, stages);
+        let mut dest = [0u8; 4];
+        write_pixel(
+            ColorTargetFormat::Rgba32,
+            &mut dest,
+            [10, 20, 30, 0],
+            Coverage::FULL,
+        );
+        assert_eq!(dest, [10, 20, 30, 0xe0]);
+        let sample = read_pixel(ColorTargetFormat::Rgba32, &dest);
+        assert_eq!((sample.rgba, sample.coverage_count), ([10, 20, 30, 0], 8));
+        for draw in 0..2 {
+            terminal
+                .execute_without_coverage(&mut dest, [200, 100, 50, 255], 0, 0)
+                .unwrap();
+            assert_eq!(dest, [10, 20, 30, 0xe0], "bypass draw {draw}");
+        }
+    }
+
+    /// With `IM_RD` clear, `B = FramebufferAlpha` reads the forced full
+    /// memory coverage, so no stored count and no sidecar is needed. With
+    /// `IM_RD` set it still needs the sidecar.
+    #[test]
+    fn framebuffer_alpha_without_image_read_needs_no_coverage_sidecar() {
+        let blend_regs = TexrectBlendRegisters::new(
+            Color4::from_wire(0),
+            Color4::from_wire(u32::from_be_bytes([40, 200, 60, 0])),
+        );
+        let high = (3 << 4) | (3 << 6);
+        // FORCE_BL, CVG_DST_WRAP, `P*A + M*MemoryAlpha` with P = combined and
+        // M = fog, so B reaches the output.
+        let low = pack_cycle1(0, 0, 3, 1) | 0x4000 | 0x0100;
+        let without_read = blend_regs.mode_state(OtherMode::from_wire(high, low));
+        let with_read = blend_regs.mode_state(OtherMode::from_wire(high, low | 0x0040));
+        assert!(without_read.cycle(0).requires_framebuffer_alpha());
+        assert_eq!(require_blendable_mode(without_read), Ok(()));
+        assert_eq!(
+            require_blendable_mode(with_read),
+            Err(TexrectExecutionError::UnsupportedBlendFramebufferAlpha)
+        );
+
+        let other_mode = OtherMode::from_wire(high, low);
+        let stages = TexrectFragmentStages::try_new(other_mode, blend_regs.blend_color())
+            .expect("admitted mode");
+        let terminal =
+            PreparedFragmentTerminal::new(ColorTargetFormat::Rgba32, without_read, stages);
+        let combined = [248, 8, 240, 0x80];
+        let mut dest = [0u8; 4];
+        // A stored count of 1 must not reach the blender: the read is full.
+        write_pixel(
+            ColorTargetFormat::Rgba32,
+            &mut dest,
+            [16, 16, 16, 0x10],
+            Coverage::new(1),
+        );
+        terminal
+            .execute_without_coverage(&mut dest, combined, 0, 0)
+            .unwrap();
+        // A = 128/255 and B = 8/8: `(P*A + M) / (A + 1)` per channel, e.g.
+        // red `(248 * 0.502 + 40) / 1.502 = 109.5`. The stored count 1 would
+        // give B = 1/8 and `[207, 46, 204]`.
+        assert_eq!(
+            read_pixel(ColorTargetFormat::Rgba32, &dest).rgba[..3],
+            [110, 136, 120]
+        );
     }
 }

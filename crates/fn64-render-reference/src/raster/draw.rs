@@ -237,6 +237,14 @@ impl Framebuffer {
         if min_x > max_x || min_y > max_y {
             return;
         }
+        // A field scissor can disable every remaining row: a valid empty draw.
+        if (min_y..=max_y).any(|y| scissor.line_enabled(y)) {
+            require_resolved_two_cycle_memory_handoff(
+                rect.other_mode,
+                rect.blender,
+                "combined G_FILLRECT",
+            );
+        }
 
         let depth = DepthControl::from_other_mode(rect.other_mode);
 
@@ -459,6 +467,14 @@ impl Framebuffer {
         if min_x > max_x || min_y > max_y {
             return;
         }
+        // A field scissor can disable every remaining row: a valid empty draw.
+        if (min_y..=max_y).any(|y| scissor.line_enabled(y)) {
+            require_resolved_two_cycle_memory_handoff(
+                rect.other_mode,
+                rect.blender,
+                "combined G_TEXRECT",
+            );
+        }
 
         let origin_x = rect.ulx.floor();
         let origin_y = rect.uly.floor();
@@ -589,16 +605,14 @@ impl Framebuffer {
             return false;
         }
         let pix = (y as u32 * self.width + x as u32) as usize;
-        let memory = other_mode.image_read_enabled().then(|| {
-            let idx = pix * 4;
-            ReadFramebufferMemory {
-                rgba: self.pixels[idx..idx + 4].try_into().unwrap(),
-                coverage: self.coverage[pix],
-            }
-        });
+        let memory = ReadFramebufferMemory::for_image_read(
+            other_mode.image_read(),
+            self.pixels[pix * 4..pix * 4 + 4].try_into().unwrap(),
+            self.coverage[pix],
+        );
         let result = coverage_result(fragment.coverage, self.coverage[pix], other_mode);
-        self.coverage[pix] = result.destination;
         if other_mode.clear_on_coverage() && !result.wraps {
+            self.coverage[pix] = result.destination;
             return false;
         }
         let idx = pix * 4;
@@ -619,6 +633,7 @@ impl Framebuffer {
             result.blend_enabled,
         );
         let out = apply_rgb_dither(out, other_mode.rgb_dither(), x, y, fragment.noise);
+        self.coverage[pix] = result.destination;
         self.pixels[idx..idx + 4].copy_from_slice(&out);
         true
     }
@@ -665,13 +680,11 @@ impl Framebuffer {
             return false;
         }
         let pix = (y as u32 * self.width + x as u32) as usize;
-        let memory = other_mode.image_read_enabled().then(|| {
-            let idx = pix * 4;
-            ReadFramebufferMemory {
-                rgba: self.pixels[idx..idx + 4].try_into().unwrap(),
-                coverage: self.coverage[pix],
-            }
-        });
+        let memory = ReadFramebufferMemory::for_image_read(
+            other_mode.image_read(),
+            self.pixels[pix * 4..pix * 4 + 4].try_into().unwrap(),
+            self.coverage[pix],
+        );
         let coverage = coverage_result(fragment.coverage, self.coverage[pix], other_mode);
         let passes_depth = if !depth.compare {
             true
@@ -686,7 +699,12 @@ impl Framebuffer {
                 memory_z,
                 memory_encoded_delta_z,
             );
-            match depth_coverage_decision(depth.mode, relations, coverage.wraps) {
+            match depth_coverage_decision(
+                depth.mode,
+                relations,
+                coverage.wraps,
+                other_mode.image_read(),
+            ) {
                 DepthCoverageDecision::Pass => true,
                 DepthCoverageDecision::Reject => false,
                 DepthCoverageDecision::UnsupportedInterpenetratingCoverageAdjustment => {
@@ -704,8 +722,8 @@ impl Framebuffer {
             }
         };
         if passes_depth {
-            self.coverage[pix] = coverage.destination;
             if other_mode.clear_on_coverage() && !coverage.wraps {
+                self.coverage[pix] = coverage.destination;
                 return false;
             }
             let idx = pix * 4;
@@ -729,6 +747,7 @@ impl Framebuffer {
             // The fragment pipeline is combiner -> alpha compare -> depth
             // test -> blend -> write. Keep both writes after compositing so
             // a rejected fragment cannot mutate either target.
+            self.coverage[pix] = coverage.destination;
             if depth.update {
                 self.depth[pix] = fragment
                     .encoded_depth
@@ -804,6 +823,7 @@ impl Framebuffer {
 
     fn draw_raw_rdp_triangle_impl(&mut self, triangle: &RawRdpTriangle, depth: DepthControl) {
         require_supported_alpha_compare(triangle.other_mode, "raw RDP triangle");
+        let mut handoff_checked = false;
         let edge = triangle.edge;
         let yh_eighth = i32::from(edge.yh) * 2;
         let yl_eighth = i32::from(edge.yl) * 2;
@@ -870,6 +890,14 @@ impl Framebuffer {
                 let coverage = coverage_mask.coverage();
                 if coverage.count() == 0 {
                     continue;
+                }
+                if !handoff_checked {
+                    require_resolved_two_cycle_memory_handoff(
+                        triangle.other_mode,
+                        triangle.blender,
+                        "raw RDP triangle",
+                    );
+                    handoff_checked = true;
                 }
                 let attribute_sample = coverage_mask.attribute_sample();
                 let (sample_x_eighth, sample_y_eighth) = attribute_sample.offsets_eighth();
@@ -1107,6 +1135,7 @@ impl Framebuffer {
 
     fn draw_triangle_impl(&mut self, tri: &Triangle, cull: CullMode, depth: DepthControl) {
         require_supported_alpha_compare(tri.other_mode, "F3DEX2 triangle");
+        let mut handoff_checked = false;
         let [a, b, c] = tri.v;
         if tri.texture.is_some() {
             assert!(
@@ -1179,6 +1208,14 @@ impl Framebuffer {
                 let coverage = coverage_mask.coverage();
                 if coverage.count() == 0 {
                     continue;
+                }
+                if !handoff_checked {
+                    require_resolved_two_cycle_memory_handoff(
+                        tri.other_mode,
+                        tri.blender,
+                        "F3DEX2 triangle",
+                    );
+                    handoff_checked = true;
                 }
                 let attribute_sample = coverage_mask.attribute_sample();
                 let (sample_x_eighth, sample_y_eighth) = attribute_sample.offsets_eighth();
@@ -1292,6 +1329,7 @@ impl Framebuffer {
 
     fn draw_line_impl(&mut self, line: &Line, depth: DepthControl) {
         require_supported_alpha_compare(line.other_mode, "F3DEX2/L3DEX line");
+        let mut handoff_checked = false;
         let [a, b] = line.v;
         if line.texture.is_some() {
             assert!(
@@ -1359,6 +1397,14 @@ impl Framebuffer {
                 let coverage = coverage_mask.coverage();
                 if coverage.count() == 0 {
                     continue;
+                }
+                if !handoff_checked {
+                    require_resolved_two_cycle_memory_handoff(
+                        line.other_mode,
+                        line.blender,
+                        "F3DEX2/L3DEX line",
+                    );
+                    handoff_checked = true;
                 }
                 let attribute_sample = coverage_mask.attribute_sample();
                 let (sample_x_eighth, sample_y_eighth) = attribute_sample.offsets_eighth();

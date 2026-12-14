@@ -1146,7 +1146,7 @@ fn wm2000_latched_texrect_coverage_mode_is_admitted_and_is_not_memory_dependent(
 fn wm2000_mode_blend_enabled_is_memory_invariant_while_destination_is_not() {
     let mode = crate::CoverageModeBits {
         coverage_destination: crate::state::CoverageDestination::Wrap,
-        image_read_enabled: true,
+        image_read: crate::state::ImageRead::Enabled,
         force_blend: true,
         antialias_enabled: true,
     };
@@ -4655,7 +4655,7 @@ mod host_gpu_tests {
     /// resolved blend cycle is a genuine non-`Framebuffer` general divide
     /// (both `a`/`b` factors nonzero, so neither the `a==0`/`b==0` collapse
     /// nor the last-cycle `blend_enabled==0` bypass short-circuits it),
-    /// compared against `crate::blend::blend_fragment(..., memory: None,
+    /// compared against `crate::blend::blend_fragment(..., failing read,
     /// ...)` -- the same Rust oracle `blend.rs`'s own CPU characterization
     /// tests use, not a second hand-rolled formula. `uniform_general_divide_
     /// blend_fixture` gives every covered pixel the identical combiner
@@ -4745,8 +4745,13 @@ mod host_gpu_tests {
             (combiner_color[3] * 255.0).round() as u8,
         ];
         let shade_alpha_255 = (shade_color[3] * 255.0).round() as u8;
-        let expected =
-            crate::blend::blend_fragment(src_rgba8, None, shade_alpha_255, mode_state, true);
+        let expected = crate::blend::blend_fragment(
+            src_rgba8,
+            || Err::<crate::blend::BlendFramebufferSample, _>("no memory sample"),
+            shade_alpha_255,
+            mode_state,
+            true,
+        );
         // The admitted subset never selects Framebuffer/FramebufferAlpha, so
         // the oracle must not error for lack of a memory sample.
         let expected = expected.expect(
@@ -4865,7 +4870,7 @@ mod host_gpu_tests {
             };
             let expected = crate::blend::blend_fragment(
                 src_rgba8,
-                Some(memory),
+                || Ok::<_, core::convert::Infallible>(memory),
                 shade_alpha_255,
                 mode_state,
                 true,
@@ -4926,7 +4931,7 @@ mod host_gpu_tests {
             };
             let expected = crate::blend::blend_fragment(
                 src_rgba8,
-                Some(memory),
+                || Ok::<_, core::convert::Infallible>(memory),
                 shade_alpha_255,
                 mode_state,
                 false,
@@ -4999,7 +5004,7 @@ mod host_gpu_tests {
             };
             let expected = crate::blend::blend_fragment(
                 src_rgba8,
-                Some(memory),
+                || Ok::<_, core::convert::Infallible>(memory),
                 shade_alpha_255,
                 mode_state,
                 true,

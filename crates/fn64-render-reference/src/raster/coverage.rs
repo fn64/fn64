@@ -6,20 +6,58 @@ pub(super) struct CoverageResult {
     pub(super) pixel: Coverage,
     pub(super) memory: Coverage,
     pub(super) destination: Coverage,
+    /// paraLLEl-RDP's `overflow`/`coverage_wrap` (`shaders/depth_test.h`):
+    /// `pixel + memory > 8` in counts, with `memory` from
+    /// [`memory_coverage`]. It gates `CLR_ON_CVG` (`shaders/blender.h`
+    /// `blender`), AA blend enable, and the opaque and interpenetrating Z
+    /// modes.
     pub(super) wraps: bool,
     pub(super) blend_enabled: bool,
 }
 
-/// Framebuffer color/coverage made available to the blender by `IM_RD`.
+/// The destination color/coverage the blender's memory inputs read.
 ///
 /// Programming Manual Chapter 15, "Mode Bit Descriptions," defines `IM_RD`
-/// as enabling the color/coverage read-modify-write access. Keeping the old
-/// sample optional prevents a disabled read from remaining accidentally
-/// observable through either a framebuffer color mux or `G_BL_A_MEM`.
+/// as enabling the color/coverage read-modify-write access; it does not say
+/// what the memory inputs hold when the bit is clear. paraLLEl-RDP (MIT)
+/// `shaders/memory_interfacing.h` loads the destination pixel
+/// unconditionally (`init_tile` -> `load_vram_color`) and
+/// `decode_memory_color(image_read_en)` keeps its RGB either way, forcing
+/// only memory coverage to `0xe0` (three-bit 7, count 8) when the read is
+/// disabled. RT64 agrees on the color: its framebuffer selector is a
+/// dual-source composite against the render target with no `IM_RD` gate
+/// (`shared/rt64_blender.h` `runCycle`), and its `B_FRAMEBUFFER_ALPHA`
+/// returns full coverage (`fromInputB`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReadFramebufferMemory {
     pub(super) rgba: [u8; 4],
     pub(super) coverage: Coverage,
+}
+
+impl ReadFramebufferMemory {
+    pub(super) fn for_image_read(
+        image_read: ImageRead,
+        rgba: [u8; 4],
+        stored_coverage: Coverage,
+    ) -> Self {
+        Self {
+            rgba,
+            coverage: memory_coverage(image_read, stored_coverage),
+        }
+    }
+}
+
+/// The memory coverage the RDP reads for one pixel: the stored count with
+/// `IM_RD` set, full otherwise. paraLLEl-RDP's `decode_memory_color` forces
+/// it to `0xe0` when the read is disabled, and `shaders/coverage.h`
+/// `blend_coverage` notes "image_read_en to read memory coverage,
+/// otherwise, it's 7". This is the only thing `IM_RD` changes; the blender's
+/// `G_BL_A_MEM`, the coverage wrap, and `cvg_dst` all read this value.
+pub(super) fn memory_coverage(image_read: ImageRead, stored: Coverage) -> Coverage {
+    match image_read {
+        ImageRead::Enabled => stored,
+        ImageRead::Disabled => Coverage::FULL,
+    }
 }
 
 /// Publicly specified routing between coverage wrap and the four Z modes.
@@ -40,17 +78,27 @@ pub(super) fn depth_coverage_decision(
     mode: crate::gbi::DepthMode,
     relations: crate::depth::DepthRelations,
     coverage_wraps: bool,
+    image_read: ImageRead,
 ) -> DepthCoverageDecision {
     use crate::gbi::DepthMode;
 
-    if mode == DepthMode::Interpenetrating && coverage_wraps {
+    // paraLLEl-RDP `shaders/depth_test.h`: interpenetrating takes the
+    // coverage adjustment only when `front && farther && overflow`, and
+    // otherwise follows the opaque rule. That narrowing is admitted only
+    // with `IM_RD` clear; with it set every wrapping interpenetrating
+    // fragment keeps the refusal it always had.
+    if mode == DepthMode::Interpenetrating
+        && coverage_wraps
+        && (image_read == ImageRead::Enabled || (relations.in_front && relations.farther))
+    {
         return DepthCoverageDecision::UnsupportedInterpenetratingCoverageAdjustment;
     }
-    let passes = if mode == DepthMode::Opaque && coverage_wraps {
-        relations.in_front
-    } else {
-        crate::depth::mode_passes(mode, relations)
-    };
+    let passes =
+        if matches!(mode, DepthMode::Opaque | DepthMode::Interpenetrating) && coverage_wraps {
+            relations.in_front
+        } else {
+            crate::depth::mode_passes(mode, relations)
+        };
     if passes {
         DepthCoverageDecision::Pass
     } else {
@@ -58,34 +106,34 @@ pub(super) fn depth_coverage_decision(
     }
 }
 
-pub(super) fn coverage_result(pixel: Coverage, memory: Coverage, other_mode: OtherMode) -> CoverageResult {
-    let image_read = other_mode.image_read_enabled();
-    let sum = if image_read {
-        pixel.count() + memory.count()
-    } else {
-        pixel.count()
-    };
-    let wraps = image_read && sum > Coverage::FULL.count();
+/// `cvg_dst` accumulation per paraLLEl-RDP (`shaders/depth_test.h`,
+/// `shaders/coverage.h` `blend_coverage`), with memory coverage from
+/// [`memory_coverage`]: `wraps = pixel + memory > 8`, `blend_enabled =
+/// force_blend || (antialias && !wraps)`, and Clamp/Wrap/Full/Save as
+/// `min(sum, 8)` when blending else `pixel` / `sum` wrapped past 8 / full /
+/// `memory`. With `IM_RD` clear every covered fragment wraps.
+pub(super) fn coverage_result(
+    pixel: Coverage,
+    stored_memory: Coverage,
+    other_mode: OtherMode,
+) -> CoverageResult {
+    let memory = memory_coverage(other_mode.image_read(), stored_memory);
+    let sum = pixel.count() + memory.count();
+    let wraps = sum > Coverage::FULL.count();
     let blend_enabled = other_mode.force_blend() || (other_mode.antialias_enabled() && !wraps);
     let destination = match other_mode.coverage_destination() {
         CoverageDestination::Clamp => {
-            if image_read && blend_enabled {
+            if blend_enabled {
                 Coverage::new(sum.min(Coverage::FULL.count()))
             } else {
                 pixel
             }
         }
-        CoverageDestination::Wrap => {
-            if image_read {
-                Coverage::new(if wraps {
-                    sum - Coverage::FULL.count()
-                } else {
-                    sum
-                })
-            } else {
-                pixel
-            }
-        }
+        CoverageDestination::Wrap => Coverage::new(if wraps {
+            sum - Coverage::FULL.count()
+        } else {
+            sum
+        }),
         CoverageDestination::Full => Coverage::FULL,
         CoverageDestination::Save => memory,
     };

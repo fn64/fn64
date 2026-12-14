@@ -82,7 +82,12 @@ resident visible bytes. Full and sparse publications validate coverage counts,
 visible coverage-bit agreement, physical ranges, and fragment cardinality
 before either state can change. Unknown coverage cells do not invent hidden
 bits, and RGBA32 writes refresh only markers that already correspond to a
-visible physical halfword.
+visible physical halfword. An RGBA32 pixel's alpha byte stores the coverage in
+its top three bits beside five bits of alpha, as `fn64-render-reference`'s
+writeback does (`backend/framebuffer_io.rs`), so every fragment write keeps
+the visible coverage and the sidecar in agreement. A blender memory read
+decodes the same byte the way the reference's `read_color_image` does: the
+low five bits expand to alpha and the top three give the stored coverage.
 
 Sparse checkpoints retain exact visible fragments and their corresponding
 coverage fragments, preserving unknown cells while later commands continue
@@ -141,13 +146,39 @@ propagates across multi-run `execute_raw_dpc_task_batch` segments as well as
   readback of Z-buffer RDRAM bytes after `Z_UPD` — and seeding non-zero Z
   buffers initialized solely by guest CPU/DMA rather than an RDP fill — are
   not wired.
-- `DepthMode::Interpenetrating` (`ZMODE_INTER`) with `IM_RD` coverage wrap
-  fails loudly with
+- `DepthMode::Interpenetrating` (`ZMODE_INTER`) with a coverage wrap fails
+  loudly. With `IM_RD` set any wrapping fragment refuses, before the discard
+  checks. With `IM_RD` clear (every covered pixel wraps) only a fragment that
+  is in front and depth-correlated (`farther`), and that survives
+  coverage-alpha and the alpha compare (hardware discards before the depth
+  test, paraLLEl-RDP `shading.h:338-350`), refuses, with
   `TexrectExecutionError::UnsupportedInterpenetratingCoverageAdjustment`
   rather than substituting an unverified formula, matching
   `fn64-render-reference`'s `render.reference.raster.interpenetration-coverage-adjustment`
   refusal pending physical hardware silicon capture
   (`docs/RDP-SILICON-VECTORS.md`).
+- A two-cycle program with `IM_RD` clear whose cycle 0 names memory color
+  (`P`/`M`) or memory alpha (`B`) fails loudly with
+  `TexrectExecutionError::UnsupportedTwoCycleMemoryBlendHandoff` (the GPU
+  triangle pipeline: `WgpuRawDpcExecutionError::TwoCycleMemoryBlendHandoff`),
+  naming both cycles' selectors, `FORCE_BL` and `AA_EN`. This is a temporary
+  lane gap (fn64/fn64#354): the lanes do not yet agree on how a memory-reading
+  cycle 0's output reaches cycle 1, and `fn64-render-reference` refuses the
+  same predicate as `render.reference.raster.two-cycle-memory-blend-handoff`.
+  A memory read only in cycle 1 is admitted: paraLLEl-RDP decodes one memory
+  color and one `blend_en` per pixel and runs cycle 1 as the final cycle
+  (`memory_interfacing.h:513-544`), so it follows the one-cycle rules. GPU
+  tile compute declines either case to the CPU lane. The CPU lanes check it
+  only once a draw covers a pixel, so a fully clipped draw stays a valid
+  empty draw; the GPU triangle pipeline still refuses at admission, before
+  visibility. The test-only prepared raw-triangle path
+  (`targets/raw_triangle/prepared.rs`, `#[cfg(test)]`) has no #354 check:
+  its blend admission defers to that check, so it admits the state. `IM_RD`
+  set and one-cycle programs are not refused by it.
+- A one-cycle GPU triangle with `IM_RD` clear and `B = FramebufferAlpha` stays
+  refused as `WgpuRawDpcExecutionError::BlendRequiresFramebuffer`, a
+  temporary lane gap: the CPU lanes and `fn64-render-reference` read full
+  memory coverage there, but the triangle shader has no `IM_RD` input.
 - `Z_CMP`/`Z_UPD` draws without a bound `SetZImage` (`0x3e`) fail loudly with
   `DepthDrawWithoutZImage`, and conflicting framebuffer extents targeting the
   same `SetZImage` address in one packet fail with `DepthTargetExtentMismatch`.
@@ -564,10 +595,16 @@ full RDP blender: `P`/`M`/`A`/`B` selector semantics for both cycles
 (`BlendColorInput`/`BlendAlphaInput`/`BlendBInput`, resolved from the
 already-landed `state::BlenderCycle` raw 2-bit wire fields rather than a
 duplicate decode), sequential cycle handoff (`Combined` reads the raw source
-on cycle 0 and the running composite on cycle 1), the no-`FORCE_BL`
-last-cycle bypass, the zero-factor (`a==0`/`b==0`) divisor collapse, and the
-`Framebuffer`/`FramebufferAlpha` selectors' hard dependency on a caller-supplied
-memory sample.
+on cycle 0 and the running composite on cycle 1; a cycle-0 framebuffer term
+is still deferred to the final composite, not fed into cycle 1 as hardware
+does, fn64/fn64#354), passthrough classified from the selectors before any
+memory lowering (a passthrough cycle 0 forwards its selection into cycle 1's
+first `Combined` slot, as RT64 does; the three lanes do not yet agree on this
+handoff, fn64/fn64#369),
+the zero-factor (`a==0`/`b==0`) divisor collapse, and the
+`Framebuffer`/`FramebufferAlpha` selectors' lazily read memory sample. Every
+cycle divides `(P*A + M*B) / (A + B)`; paraLLEl-RDP shifts `>> 5` instead in
+cycle 0 and under `FORCE_BL` (fn64/fn64#356).
 
 Like `depth_strict_less` and `alpha_compare`, `fn64-render-wgpu` has no crate
 dependency on `fn64-render-reference`, so this is a self-contained literal
@@ -576,21 +613,27 @@ re-expression citing the reference's line numbers. `blend_fragment` reuses
 `blender_cycle_2` accessors directly rather than re-decoding those bitfields
 or introducing a second `CycleType`/`BlenderCycle` type.
 
-**Loud rejection, not fallback.** `blend_fragment` returns
-`Result<BlendedFragment, BlendImageReadError>`. Any fragment that reaches a
-`Framebuffer`-color or `FramebufferAlpha` selector without a supplied
-`BlendFramebufferSample` errors with the exact selector name
-(`"framebuffer color"` / `"framebuffer coverage alpha"`), matching the
-reference's `read_framebuffer_memory` panic. This includes a load-bearing,
-non-obvious fact this port's exhaustive test suite caught and pins explicitly
-(`p_selects_framebuffer_still_requires_memory_to_resolve_ps_own_discarded_value`):
-`blend_color` is evaluated for **both** `P` and `M` before the
-`Framebuffer`-dispatch branch runs, exactly mirroring the reference's own
-unconditional `blend.rs:191-192` evaluation order — so a `Framebuffer`
-selector on either input requires a memory sample even when that particular
-input's resolved value is then discarded by the taken branch. This is not a
-simplification introduced by the port; it is a literal, faithful
-reproduction of the reference's evaluation order, verified against it.
+**Lazy destination read.** `blend_fragment` and `PreparedBlendPlan::execute`
+take a closure that produces the `BlendFramebufferSample` and call it at most
+once, only when a term whose value reaches the output reads memory: a
+`Framebuffer` selector on the input the dual-source branch keeps, `M` or `B =
+FramebufferAlpha` in the general branch, or the final composite when its
+alpha is below one. The closure's own error type is propagated unchanged.
+`IM_RD` does not gate the read: paraLLEl-RDP (`memory_interfacing.h`,
+`decode_memory_color`) loads the destination color unconditionally and forces
+only memory coverage to full when `IM_RD` is clear, and RT64
+(`shared/rt64_blender.h`, `runCycle`) composites against the render target
+with no `IM_RD` gate. Programming Manual Ch.15 names `IM_RD` as the
+read-modify-write enable for coverage. With `IM_RD` clear, memory coverage
+reads as 8 (`coverage::memory_coverage`), and every coverage decision then
+follows the `IM_RD`-set formulas unchanged: every covered pixel wraps
+(`CoverageResult::wraps`, paraLLEl's `overflow`), so `blend_enabled` is
+`FORCE_BL` and the final cycle otherwise returns its 1A input unblended,
+`CLR_ON_CVG` never keeps the memory color, Clamp stores full when blending
+and the pixel count otherwise, Wrap stores the pixel count, Save stores full,
+and `Z_CMP` with `ZMODE` opaque or interpenetrating passes only strictly in
+front. This holds on the CPU paths, in the fragment and triangle WGSL, and in
+`rdp_tile_raster.wgsl`, and the reference lane computes the same values.
 
 **Dual-source WGSL/Rust seam.** The port card poses an open design choice
 between reproducing RT64's actual fixed-function dual-source blend mechanism
@@ -774,14 +817,15 @@ frontier). `coverage_result` is the `cvg_dst` accumulation itself: given a
 `pixel`/`memory` coverage pair and four independently-decoded `OtherMode`
 bits (`image_read_enabled`, `force_blend`, `antialias_enabled`, and the
 `CoverageDestination` selector reused from `crate::state` rather than
-duplicated — see below), it derives `sum`, the `wraps` boundary
-(`image_read_enabled && sum > 8`), the three-input `blend_enabled` truth
-table (`force_blend || (antialias_enabled && !wraps)`), and the
-`destination` coverage under each of the four `CoverageDestination` modes:
-**Clamp** (`min(sum, 8)` when image-read and blend are both live, else the
-raw pixel count), **Wrap** (`sum - 8` once wrapped, else `sum`, only under
-image-read), **Full** (always `Coverage::FULL`), and **Save** (memory
-passed through unchanged, no accumulation at all). `apply_coverage_alpha`
+duplicated — see below), it reads memory coverage through
+`memory_coverage` (the stored count with image read, full without it) and
+derives `sum`, the `wraps` boundary (`sum > 8`), the three-input
+`blend_enabled` truth table (`force_blend || (antialias_enabled && !wraps)`),
+and the `destination` coverage under each of the four `CoverageDestination`
+modes: **Clamp** (`min(sum, 8)` when blend is live, else the raw pixel
+count), **Wrap** (`sum - 8` once wrapped, else `sum`), **Full** (always
+`Coverage::FULL`), and **Save** (the read memory coverage, no accumulation
+at all). `apply_coverage_alpha`
 is the separate coverage-to-alpha interaction: `coverage_times_alpha`
 multiplies coverage by the fragment's current alpha channel first;
 `alpha_coverage_select` then independently overwrites that alpha channel
@@ -1021,9 +1065,12 @@ compile rather than silently reusing an existing arm.
 
 **Coverage-wrap tightening.** `depth_mode_decision()` layers
 `depth_coverage_decision`'s wrap-aware override on top of `mode_passes()`:
-Opaque combined with `coverage_wraps=true` tightens the delta-tolerant
-`nearer` test to the strict `in_front` test; Interpenetrating combined with
-`coverage_wraps=true` is the reference's own known, unresolved gap — the
+Opaque and Interpenetrating combined with `coverage_wraps=true` tighten the
+delta-tolerant `nearer` test to the strict `in_front` test
+(paraLLEl-RDP `depth_test.h`, `overflow ? front : nearer`); Interpenetrating
+combined with `coverage_wraps=true` on an `in_front && farther` fragment, or
+on any fragment with `IM_RD` set, is
+the reference's own known, unresolved gap — the
 Programming Manual's "Blender Modes and Assumptions" section requires a
 coverage-adjustment path here but does not publish its arithmetic, so this
 port preserves it as a first-class typed

@@ -501,6 +501,21 @@ impl GpuRdpRasterBackend {
         cycle_type: CycleType,
     ) -> Result<(), RdpRasterError> {
         let blend_state = blend_registers.mode_state(other_mode);
+        // The CPU fallback applies the fn64/fn64#354 refusal once the draw
+        // reaches a pixel; compute has no visibility test to order it after.
+        // A cycle-1-only memory read with IM_RD clear, which the CPU lanes
+        // admit, also declines here: its tile WGSL path is not yet exercised.
+        if blend_state.cycle_count() == 2
+            && !blend_state.other_mode.image_read_enabled()
+            && (blend_state.cycle(0).requires_framebuffer_sample()
+                || blend_state.cycle(1).requires_framebuffer_sample())
+        {
+            return Err(RdpRasterError::GpuUnsupported(
+                "two-cycle memory blend with IM_RD clear (fn64/fn64#354) is not admitted on GPU \
+                 compute"
+                    .into(),
+            ));
+        }
         let is_passthrough = |plan: PreparedBlendPlan| {
             matches!(
                 plan,
@@ -510,8 +525,9 @@ impl GpuRdpRasterBackend {
         let force_blend = other_mode.force_blend();
         let aa_en = other_mode.antialias_enabled();
         let image_read_en = other_mode.image_read_enabled();
-        let may_blend_true = force_blend || aa_en;
-        let may_blend_false = !force_blend && (image_read_en || !aa_en);
+        // With IM_RD clear every covered pixel wraps, so blend_en is FORCE_BL.
+        let may_blend_true = force_blend || (aa_en && image_read_en);
+        let may_blend_false = !force_blend;
         if (may_blend_true && !is_passthrough(PreparedBlendPlan::compile(blend_state, true)))
             || (may_blend_false && !is_passthrough(PreparedBlendPlan::compile(blend_state, false)))
         {

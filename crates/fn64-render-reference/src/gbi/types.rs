@@ -149,6 +149,21 @@ pub enum CoverageDestination {
     Save,
 }
 
+/// Image-read enable from render-mode bit 6 (`IM_RD`, public `gbi.h`).
+///
+/// Programming Manual Chapter 15, "Mode Bit Descriptions," names `IM_RD` as
+/// the color/coverage read-modify-write enable but does not say what the
+/// blender's memory inputs hold when it is clear. paraLLEl-RDP (MIT)
+/// `shaders/memory_interfacing.h` `decode_memory_color(image_read_en)` fills
+/// that gap: the destination pixel is loaded unconditionally, so the memory
+/// color is always the framebuffer's, and only memory coverage is forced to
+/// its full three-bit value (`0xe0`, count 8) when the read is disabled.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ImageRead {
+    Enabled,
+    Disabled,
+}
+
 /// Z-mode from render-mode bits 10..11 (`ZMODE_*`, public
 /// `gbi.h:603-606`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -474,6 +489,14 @@ impl OtherMode {
 
     pub fn image_read_enabled(self) -> bool {
         self.low & 0x0040 != 0
+    }
+
+    pub fn image_read(self) -> ImageRead {
+        if self.image_read_enabled() {
+            ImageRead::Enabled
+        } else {
+            ImageRead::Disabled
+        }
     }
 
     /// Classify state that is unsafe while the RDP arithmetic pipeline is

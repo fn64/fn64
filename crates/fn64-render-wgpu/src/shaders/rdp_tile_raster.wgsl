@@ -304,6 +304,34 @@ fn pack_rgba32_word(r: u32, g: u32, b: u32, a: u32) -> u32 {
     return ((r & 0xffu) << 24u) | ((g & 0xffu) << 16u) | ((b & 0xffu) << 8u) | (a & 0xffu);
 }
 
+// The fragment's coverage after `CVG_X_ALPHA`, or 0 when that coverage is
+// zero or the alpha compare rejects it; hardware discards both before the
+// depth test (paraLLEl-RDP `shading.h:338-350`).
+fn surviving_fragment_coverage(
+    prim_cov: u32,
+    a: u32,
+    flags: u32,
+    blend_alpha_threshold: u32,
+) -> u32 {
+    var frag_cov = prim_cov;
+    if (flags & TEXRECT_FLAG_CVG_X_ALPHA) != 0u {
+        // Matches `Coverage::times_alpha`: `(count * alpha + 127) / 255`.
+        frag_cov = min((frag_cov * a + 127u) / 255u, 8u);
+        if frag_cov == 0u {
+            return 0u;
+        }
+    }
+    var compare_alpha = a;
+    if (flags & TEXRECT_FLAG_ALPHA_CVG_SEL) != 0u {
+        // Matches `Coverage::alpha`: `(count * 255 + 4) / 8`.
+        compare_alpha = (frag_cov * 255u + 4u) / 8u;
+    }
+    if (flags & TEXRECT_FLAG_ALPHA_COMPARE_THRESHOLD) != 0u && compare_alpha < blend_alpha_threshold {
+        return 0u;
+    }
+    return frag_cov;
+}
+
 // Shared post-combiner fragment terminal for OneCycle/TwoCycle pass-through ops.
 // Returns true iff color was written (used by Z_UPD).
 fn write_one_or_two_cycle_fragment(
@@ -318,23 +346,8 @@ fn write_one_or_two_cycle_fragment(
     flags: u32,
     blend_alpha_threshold: u32,
 ) -> bool {
-    var a = a_in;
-    let alpha_cvg_sel = (flags & TEXRECT_FLAG_ALPHA_CVG_SEL) != 0u;
-    let cvg_x_alpha = (flags & TEXRECT_FLAG_CVG_X_ALPHA) != 0u;
-    var frag_cov = prim_cov;
-    if cvg_x_alpha {
-        // Matches `Coverage::times_alpha`: `(count * alpha + 127) / 255`.
-        let scaled = (frag_cov * a + 127u) / 255u;
-        if scaled == 0u {
-            return false;
-        }
-        frag_cov = min(scaled, 8u);
-    }
-    if alpha_cvg_sel {
-        // Matches `Coverage::alpha`: `(count * 255 + 4) / 8`.
-        a = (frag_cov * 255u + 4u) / 8u;
-    }
-    if (flags & TEXRECT_FLAG_ALPHA_COMPARE_THRESHOLD) != 0u && a < blend_alpha_threshold {
+    let frag_cov = surviving_fragment_coverage(prim_cov, a_in, flags, blend_alpha_threshold);
+    if frag_cov == 0u {
         return false;
     }
 
@@ -350,31 +363,21 @@ fn write_one_or_two_cycle_fragment(
     let color_on_cvg = (flags & TEXRECT_FLAG_COLOR_ON_CVG) != 0u;
     let cvg_dst = (flags >> TEXRECT_FLAG_CVG_DST_SHIFT) & 3u;
 
+    // IM_RD clear reads memory coverage as 8 (paraLLEl-RDP
+    // decode_memory_color); every other rule is the same.
+    let mem_cov = select(8u, dst_cov, image_read_en);
+    let sum = frag_cov + mem_cov;
+    let coverage_carry = sum > 8u;
+    let blend_en = force_blend || (aa_en && !coverage_carry);
     var out_cov = 8u;
-    var coverage_carry = false;
-    if image_read_en {
-        let sum = frag_cov + dst_cov;
-        let wraps = sum > 8u;
-        let blend_en = force_blend || (aa_en && !wraps);
-        coverage_carry = wraps;
-        if cvg_dst == 0u {
-            out_cov = select(frag_cov, min(sum, 8u), blend_en);
-        } else if cvg_dst == 1u {
-            out_cov = select(sum, sum - 8u, wraps);
-        } else if cvg_dst == 2u {
-            out_cov = 8u;
-        } else {
-            out_cov = dst_cov;
-        }
+    if cvg_dst == 0u {
+        out_cov = select(frag_cov, min(sum, 8u), blend_en);
+    } else if cvg_dst == 1u {
+        out_cov = select(sum, sum - 8u, coverage_carry);
+    } else if cvg_dst == 2u {
+        out_cov = 8u;
     } else {
-        coverage_carry = (frag_cov & 8u) != 0u;
-        if cvg_dst == 0u || cvg_dst == 1u {
-            out_cov = frag_cov;
-        } else if cvg_dst == 2u {
-            out_cov = 8u;
-        } else {
-            out_cov = dst_cov;
-        }
+        out_cov = mem_cov;
     }
 
     if color_on_cvg && !coverage_carry {
@@ -389,11 +392,13 @@ fn write_one_or_two_cycle_fragment(
         return false;
     }
 
-    // Admitted OneCycle/TwoCycle GPU blender plans are PassSrcOpaque (writes alpha=255 on RGBA32).
+    // Admitted OneCycle/TwoCycle GPU blender plans are PassSrcOpaque (alpha
+    // 255). RGBA32 alpha keeps five bits beside the stored coverage
+    // (fn64-render-reference `framebuffer_io.rs:301`).
     if target_format == 0u {
         rdp_color_cov[idx] = pack_rgba16_from_u8(r, g, b, out_cov);
     } else {
-        rdp_color_cov[idx] = pack_rgba32_word(r, g, b, 255u);
+        rdp_color_cov[idx] = pack_rgba32_word(r, g, b, (((out_cov - 1u) & 7u) << 5u) | (255u >> 3u));
         rdp_color_cov[target_pixels + idx] = out_cov;
     }
     return true;
@@ -460,7 +465,8 @@ fn rdp_texrect_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y = op.y0 + gid.y;
     let idx = y * op.target_width + x;
 
-    // Copy cycle: alpha compare only, always writes Coverage::FULL and preserves raw alpha on RGBA32.
+    // Copy cycle: alpha compare only, always writes Coverage::FULL; RGBA32
+    // alpha keeps five bits beside that coverage.
     if cycle_mode == 0u {
         if (op.flags & TEXRECT_FLAG_ALPHA_COMPARE_THRESHOLD) != 0u && a < op.blend_alpha_threshold {
             return;
@@ -468,7 +474,7 @@ fn rdp_texrect_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
         if op.target_format == 0u {
             rdp_color_cov[idx] = pack_rgba16_from_u8(r, g, b, 8u);
         } else {
-            rdp_color_cov[idx] = pack_rgba32_word(r, g, b, a);
+            rdp_color_cov[idx] = pack_rgba32_word(r, g, b, 0xe0u | (a >> 3u));
             rdp_color_cov[op.target_pixels + idx] = 8u;
         }
         return;
@@ -821,6 +827,9 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    // Set when Z alone would refuse an interpenetrating fragment with IM_RD
+    // clear; the refusal waits for the discard checks after the combiner.
+    var inter_refusal_pending = false;
     if z_cmp {
         let depth_word = rdp_depth[idx];
         let mem_z = depth_word & 0x3ffffu;
@@ -833,7 +842,9 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
         let in_front = frag_z < mem_z;
 
         let im_rd = (op.flags & TRI_FLAG_IMAGE_READ_EN) != 0u;
-        var im_rd_wraps = false;
+        // IM_RD clear reads memory coverage as 8 (paraLLEl-RDP
+        // decode_memory_color), so every covered pixel overflows.
+        var im_rd_wraps = true;
         if im_rd {
             let existing = rdp_color_cov[idx];
             let dst_cov = select(
@@ -845,17 +856,19 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let z_mode = (op.flags >> TRI_FLAG_Z_MODE_SHIFT) & 3u;
-        if z_mode == 1u && im_rd_wraps {
+        // With IM_RD set every wrapping interpenetrating fragment refuses
+        // here, before the discard checks.
+        if z_mode == 1u && im_rd && im_rd_wraps {
             atomicMin(&rdp_status, RDP_STATUS_UNSUPPORTED_INTER_CVG_ADJUST);
             return;
         }
         var passes = false;
-        if z_mode == 0u {
-            // Opaque
+        if z_mode == 1u && im_rd_wraps && in_front && farther {
+            inter_refusal_pending = true;
+            passes = true;
+        } else if z_mode <= 1u {
+            // Opaque / Interpenetrating
             passes = select(nearer, in_front, im_rd_wraps);
-        } else if z_mode == 1u {
-            // Interpenetrating
-            passes = nearer;
         } else if z_mode == 2u {
             // Translucent
             passes = in_front;
@@ -894,6 +907,18 @@ fn rdp_raw_triangle_u32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = float_to_u8_rdp(color.g);
     let b = float_to_u8_rdp(color.b);
     let a = float_to_u8_rdp(color.a);
+
+    if inter_refusal_pending {
+        let adjusted = surviving_fragment_coverage(
+            covered.count, a, op.flags, op.blend_alpha_threshold,
+        );
+        if adjusted == 0u {
+            return;
+        }
+        // IM_RD clear: memory coverage is 8, so a surviving fragment wraps.
+        atomicMin(&rdp_status, RDP_STATUS_UNSUPPORTED_INTER_CVG_ADJUST);
+        return;
+    }
 
     let wrote_color = write_one_or_two_cycle_fragment(
         idx,
