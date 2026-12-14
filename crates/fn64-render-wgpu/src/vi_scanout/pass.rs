@@ -462,6 +462,17 @@ pub(crate) enum GpuFramebufferBacking<'a> {
         origin_offset: ViRdramOrigin,
         coverage: Option<&'a wgpu::Buffer>,
     },
+    /// Device-resident `u32`-packed color+coverage storage buffer produced
+    /// directly by `GpuRdpRasterSession::gpu_color_cov_buffer()`.
+    ///
+    /// Layout matches `GpuRdpRasterBackend`:
+    /// - `Rgba16`: `u32` per pixel (`pixel16 | (cov << 16)` with exact `cov` in `1..=8`).
+    /// - `Rgba32`: big-endian RGBA32 `u32` words in `[0..target_pixels]`.
+    RdpColorCovBuffer {
+        buffer: &'a wgpu::Buffer,
+        /// Validated linear pixel offset `(vi_origin - target_base) / bpp`.
+        pixel_offset: u32,
+    },
 }
 
 /// Validated GPU-resident framebuffer handle for zero-readback VI scanout.
@@ -535,6 +546,97 @@ impl<'a> GpuFramebufferHandle<'a> {
                 buffer,
                 origin_offset,
                 coverage,
+            },
+            source_dimensions,
+            format,
+        })
+    }
+
+    /// Construct a validated handle directly over a GPU-resident
+    /// `GpuRdpRasterSession::gpu_color_cov_buffer()` storage buffer.
+    ///
+    /// Enforces format parity, origin alignment/containment inside `target_key`,
+    /// and backing `wgpu::Buffer` byte capacity so out-of-bounds or mismatched
+    /// GPU VI scanout is unrepresentable.
+    pub(crate) fn from_rdp_color_cov_buffer(
+        buffer: &'a wgpu::Buffer,
+        target_key: crate::targets::ColorTargetKey,
+        vi_origin: ViRdramOrigin,
+        source_dimensions: ViDimensions,
+        format: ViPixelFormat,
+    ) -> Result<Self, RenderError> {
+        let target_format = match target_key.format() {
+            crate::targets::ColorTargetFormat::Rgba16 => ViPixelFormat::Rgba16,
+            crate::targets::ColorTargetFormat::Rgba32 => ViPixelFormat::Rgba32,
+        };
+        if target_format != format {
+            return Err(RenderError::Backend {
+                backend: "render-wgpu-vi-scanout",
+                reason: format!(
+                    "GPU RDP color target format {:?} does not match VI format {:?}",
+                    target_format, format
+                ),
+            });
+        }
+        let target_base = target_key.address().get();
+        let origin_bytes = vi_origin.byte_offset();
+        let rel_bytes = origin_bytes.checked_sub(target_base).ok_or_else(|| {
+            RenderError::Backend {
+                backend: "render-wgpu-vi-scanout",
+                reason: format!(
+                    "VI origin {origin_bytes:#x} precedes GPU color target base {target_base:#x}"
+                ),
+            }
+        })?;
+        let bpp = u32::from(format.bytes_per_pixel());
+        if !rel_bytes.is_multiple_of(bpp) {
+            return Err(RenderError::Backend {
+                backend: "render-wgpu-vi-scanout",
+                reason: format!(
+                    "VI origin offset {rel_bytes:#x} is not aligned to {bpp}-byte pixel stride"
+                ),
+            });
+        }
+        let pixel_offset = rel_bytes / bpp;
+        let target_pixels = u64::from(target_key.extent().pixels());
+        let end_pixel = u64::from(pixel_offset)
+            .checked_add(source_dimensions.pixel_count() as u64)
+            .ok_or_else(|| RenderError::Backend {
+                backend: "render-wgpu-vi-scanout",
+                reason: "GPU RDP VI pixel footprint overflow".to_string(),
+            })?;
+        if end_pixel > target_pixels {
+            return Err(RenderError::Backend {
+                backend: "render-wgpu-vi-scanout",
+                reason: format!(
+                    "VI source footprint [{pixel_offset}..{end_pixel}) exceeds GPU color target pixel count {target_pixels}"
+                ),
+            });
+        }
+        let words_per_pixel = match format {
+            ViPixelFormat::Rgba16 => 1u64,
+            ViPixelFormat::Rgba32 => 2u64,
+        };
+        let min_buf_bytes = target_pixels
+            .checked_mul(words_per_pixel)
+            .and_then(|w| w.checked_mul(4))
+            .ok_or_else(|| RenderError::Backend {
+                backend: "render-wgpu-vi-scanout",
+                reason: "GPU RDP color_cov buffer size overflow".to_string(),
+            })?;
+        if buffer.size() < min_buf_bytes {
+            return Err(RenderError::Backend {
+                backend: "render-wgpu-vi-scanout",
+                reason: format!(
+                    "GPU RDP color_cov buffer ({} bytes) is smaller than target footprint ({min_buf_bytes} bytes)",
+                    buffer.size()
+                ),
+            });
+        }
+        Ok(Self {
+            backing: GpuFramebufferBacking::RdpColorCovBuffer {
+                buffer,
+                pixel_offset,
             },
             source_dimensions,
             format,

@@ -797,6 +797,9 @@ mod game {
         /// allocated `rgba` is all-zero and would encode as a plausible but
         /// fabricated black PNG.
         rgba_holds_a_frame: bool,
+        /// Latest GPU-resident post-VI field staged without CPU readback;
+        /// cleared whenever `rgba` becomes the authoritative host buffer.
+        last_resident_post_vi: Option<fn64_render::PresentedPostViField>,
         /// Hands out the never-reused frame-dump suffix.
         screenshotter: crate::screenshot::Screenshotter,
         reported_first_frame: bool,
@@ -1407,7 +1410,21 @@ mod game {
             }
             let (render_backend, active_renderer): (RenderBackendRegistration, &'static str) =
                 if requested_renderer == crate::cli::RenderBackendKind::Wgpu {
-                    match fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs.render.wgpu) {
+                    let mut wgpu_knobs = knobs.render.wgpu;
+                    // Live play defaults to GPU-resident zero-readback DPC ->
+                    // GpuViScanout unless the operator explicitly pinned
+                    // `dpc_readback_mode` or armed diagnostic compute probes /
+                    // offline flight export that require per-packet host bytes.
+                    if knobs.render.dpc_readback_override.is_none()
+                        && !wgpu_knobs.compute_raster_probe
+                        && !wgpu_knobs.compute_raster_chain_probe
+                        && !wgpu_knobs.compute_raster_replace
+                        && offline_flight.is_none()
+                    {
+                        wgpu_knobs.dpc_readback_mode =
+                            fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident;
+                    }
+                    match fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&wgpu_knobs) {
                         Ok((mut backend, session)) => {
                             backend
                                 .enable_presented_post_vi_field_delivery()
@@ -1891,6 +1908,7 @@ mod game {
                 last_geometry_submission: None,
                 fb_height: FB_HEIGHT,
                 rgba_holds_a_frame: false,
+                last_resident_post_vi: None,
                 screenshotter: crate::screenshot::Screenshotter::new(),
                 reported_first_frame: false,
                 heartbeat_cadence: HeartbeatCadence::default(),
@@ -2422,7 +2440,14 @@ mod game {
             let source_delivery = fn64_abi::take_presented_source_field();
             let reuse_owned_rgba =
                 post_vi_delivery.is_none() && source_delivery.is_none() && self.rgba_holds_a_frame;
-            if post_vi_delivery.is_none() && source_delivery.is_none() && !reuse_owned_rgba {
+            let reuse_resident_post_vi = post_vi_delivery.is_none()
+                && source_delivery.is_none()
+                && self.last_resident_post_vi.is_some();
+            if post_vi_delivery.is_none()
+                && source_delivery.is_none()
+                && !reuse_owned_rgba
+                && !reuse_resident_post_vi
+            {
                 return None;
             }
             let policy_before = framebuffer::PresentPolicy::from_video(&self.video);
@@ -2476,8 +2501,11 @@ mod game {
                     .or_else(|| presented_source.as_ref().map(|field| field.origin()));
                 self.video.field_camera = crate::widescreen::field_aspect(origin, retrace);
             }
+            let swap_count = fn64_abi::vi_swap_count();
+            let heartbeat_due = self.reported_first_frame && self.heartbeat_cadence.due(swap_count);
             let blank;
             let dependency;
+            let mut resident_post_vi_fast: Option<fn64_render::PresentedPostViField> = None;
             if let Some(field) = presented_post_vi.as_ref() {
                 let presentation = field.presentation();
                 let src_width = field.width() as usize;
@@ -2492,19 +2520,46 @@ mod game {
                     );
                 let target_width =
                     crate::present_policy::presented_width(src_width, self.video.overscan as usize);
-                if target_width != self.fb_width || target_height != self.fb_height {
+                let needs_cpu_rgba = vi_blanked
+                    || field.resident_image().is_none()
+                    || self.video.overscan != 0
+                    || native_diagnostic
+                    || self.frame_dump_dir.is_some()
+                    || self.frame_trip.is_some()
+                    || self.av_sync_frame_dump_dir.is_some()
+                    || !self.reported_first_frame
+                    || heartbeat_due
+                    || (presentation_identity.is_some() && self.presentation_trace.is_enabled())
+                    || (presentation_identity.is_some()
+                        && self
+                            .video_sync_probe
+                            .as_ref()
+                            .is_some_and(|probe| probe.needs_hash()));
+                if !needs_cpu_rgba {
                     self.fb_width = target_width;
                     self.fb_height = target_height;
-                    self.rgba = vec![0u8; target_width * target_height * 4];
+                    self.rgba_holds_a_frame = false;
+                    self.last_resident_post_vi = Some(field.share_native_field());
+                    resident_post_vi_fast = Some(field.share_native_field());
+                    blank = false;
+                    dependency = None;
+                } else {
+                    if target_width != self.fb_width || target_height != self.fb_height {
+                        self.fb_width = target_width;
+                        self.fb_height = target_height;
+                        self.rgba = vec![0u8; target_width * target_height * 4];
+                    }
+                    framebuffer::copy_presented_post_vi_field(
+                        field,
+                        self.fb_width,
+                        self.fb_height,
+                        &mut self.rgba,
+                    );
+                    self.last_resident_post_vi = None;
+                    self.rgba_holds_a_frame = true;
+                    blank = vi_blanked || framebuffer::is_uniform(field.rgba8());
+                    dependency = None;
                 }
-                framebuffer::copy_presented_post_vi_field(
-                    field,
-                    self.fb_width,
-                    self.fb_height,
-                    &mut self.rgba,
-                );
-                blank = vi_blanked || framebuffer::is_uniform(field.rgba8());
-                dependency = None;
             } else if let Some(source) = presented_source.as_ref() {
                 let presentation = source.presentation();
                 let src_stride = source.stride_pixels() as usize;
@@ -2529,7 +2584,47 @@ mod game {
                     self.fb_height,
                     &mut self.rgba,
                 );
+                self.last_resident_post_vi = None;
+                self.rgba_holds_a_frame = true;
                 blank = vi_blanked || framebuffer::is_uniform(source.rgba8());
+                dependency = None;
+            } else if reuse_resident_post_vi {
+                let needs_cpu_rgba = native_diagnostic
+                    || self.frame_dump_dir.is_some()
+                    || self.frame_trip.is_some()
+                    || self.av_sync_frame_dump_dir.is_some()
+                    || !self.reported_first_frame
+                    || heartbeat_due;
+                if needs_cpu_rgba {
+                    let field = self
+                        .last_resident_post_vi
+                        .take()
+                        .expect("reuse_resident_post_vi requires last_resident_post_vi");
+                    let target_width = crate::present_policy::presented_width(
+                        field.width() as usize,
+                        self.video.overscan as usize,
+                    );
+                    let target_height = field.height() as usize;
+                    if target_width != self.fb_width || target_height != self.fb_height {
+                        self.fb_width = target_width;
+                        self.fb_height = target_height;
+                        self.rgba = vec![0u8; target_width * target_height * 4];
+                    }
+                    framebuffer::copy_presented_post_vi_field(
+                        &field,
+                        self.fb_width,
+                        self.fb_height,
+                        &mut self.rgba,
+                    );
+                    self.rgba_holds_a_frame = true;
+                    blank = framebuffer::is_uniform(field.rgba8());
+                } else {
+                    resident_post_vi_fast = self
+                        .last_resident_post_vi
+                        .as_ref()
+                        .map(fn64_render::PresentedPostViField::share_native_field);
+                    blank = false;
+                }
                 dependency = None;
             } else if reuse_owned_rgba {
                 blank = framebuffer::is_uniform(&self.rgba);
@@ -2612,16 +2707,22 @@ mod game {
                         &mut self.rgba,
                     );
                 }
+                self.last_resident_post_vi = None;
+                self.rgba_holds_a_frame = true;
             }
-            self.rgba_holds_a_frame = true;
-            let mut rgba_hash = framebuffer::PresentedRgbaHash::new(&self.rgba);
+            let mut rgba_hash = resident_post_vi_fast
+                .is_none()
+                .then(|| framebuffer::PresentedRgbaHash::new(&self.rgba));
             // `--frame-dump <dir>` writes every prepared frame as a PNG at the
             // same recording point as the tripwire, so the two always agree
             // about frame numbering.
             if let Some(dir) = self.frame_dump_dir.as_ref() {
-                let file = self
-                    .screenshotter
-                    .next_frame_dump_file_name(rgba_hash.exact());
+                let file = self.screenshotter.next_frame_dump_file_name(
+                    rgba_hash
+                        .as_mut()
+                        .expect("frame dump requires host RGBA")
+                        .exact(),
+                );
                 if let Err(e) = crate::screenshot::capture(
                     dir,
                     &file,
@@ -2635,7 +2736,12 @@ mod game {
             }
             if let Some(trip) = self.frame_trip.as_mut() {
                 if self.frame_trip_verdict.is_none() {
-                    match trip.observe(rgba_hash.exact()) {
+                    match trip.observe(
+                        rgba_hash
+                            .as_mut()
+                            .expect("frame tripwire requires host RGBA")
+                            .exact(),
+                    ) {
                         crate::frame_trip::Verdict::Pending => {}
                         settled => self.frame_trip_verdict = Some(settled),
                     }
@@ -2645,7 +2751,7 @@ mod game {
             use crate::geometry_playback::FrameChoice;
             let selection = if requested > 1
                 && !native_diagnostic
-                && (presented_post_vi.is_some() || reuse_owned_rgba)
+                && (presented_post_vi.is_some() || reuse_owned_rgba || reuse_resident_post_vi)
             {
                 let completed = self
                     .video
@@ -2689,7 +2795,22 @@ mod game {
                         }
                     }
                 }
-                FrameChoice::Current if !reuse_owned_rgba || self.staged_render_scale != 1 => {
+                FrameChoice::Current
+                    if resident_post_vi_fast.is_some()
+                        && (!reuse_resident_post_vi || self.staged_render_scale != 1) =>
+                {
+                    self.staged_render_scale = 1;
+                    self.staged_geometry_field = None;
+                    Stage::NativeField {
+                        field: resident_post_vi_fast.take().expect("checked is_some above"),
+                        width: self.fb_width as u32,
+                        height: self.fb_height as u32,
+                    }
+                }
+                FrameChoice::Current
+                    if resident_post_vi_fast.is_none()
+                        && (!reuse_owned_rgba || self.staged_render_scale != 1) =>
+                {
                     self.staged_render_scale = 1;
                     self.staged_geometry_field = None;
                     Stage::Native {
@@ -2703,8 +2824,6 @@ mod game {
             // The identity consumers of a successful submission, decided now:
             // the window reports success later, and only this thread holds
             // the bytes. Ordinary fields still skip the serial FNV pass.
-            let swap_count = fn64_abi::vi_swap_count();
-            let heartbeat_due = self.reported_first_frame && self.heartbeat_cadence.due(swap_count);
             let hash_required = (presentation_identity.is_some()
                 && self.presentation_trace.is_enabled())
                 || (presentation_identity.is_some()
@@ -2714,7 +2833,12 @@ mod game {
                         .is_some_and(|probe| probe.needs_hash()))
                 || (!self.reported_first_frame && !blank)
                 || heartbeat_due;
-            let exact_rgba_hash = hash_required.then(|| rgba_hash.exact());
+            let exact_rgba_hash = hash_required.then(|| {
+                rgba_hash
+                    .as_mut()
+                    .expect("hash-requiring frame must materialize host RGBA")
+                    .exact()
+            });
             drop(rgba_hash);
             self.frame_seq += 1;
             let seq = self.frame_seq;

@@ -488,6 +488,8 @@ pub(super) fn stage_color_commands(
     let mut depth_workspace = PacketDepthWorkspace::default();
     let mut packet_prior_batch = (!runs.is_empty()).then(ColorTargetExecutionBatch::new);
     for (run_image, run_schedule) in runs {
+        let run_key = color_target_key_for_image(collector, packet, run_image)?;
+        materialize_gpu_overlapping_into_registry(collector, run_key.range())?;
         let batch = packet_prior_batch
             .as_mut()
             .expect("non-empty prior runs constructed packet_prior_batch");
@@ -573,6 +575,7 @@ pub(super) fn stage_color_commands(
                             &collector.plan,
                             &collector.reads,
                             collector.earlier_task_writes,
+                            Some(registry),
                             PriorTargetRuns {
                                 targets: &prior_targets,
                                 write_counts: &prior_target_write_counts,
@@ -639,6 +642,7 @@ pub(super) fn stage_color_commands(
                             &collector.plan,
                             &collector.reads,
                             collector.earlier_task_writes,
+                            Some(registry),
                             PriorTargetRuns::NONE,
                             key,
                             &schedule,
@@ -731,6 +735,61 @@ pub(super) fn stage_color_commands(
         write_counts: &prior_target_write_counts,
         writes: &prior_guest_writes,
     };
+
+    // Fast path for live GPU-resident RDP rasterization when the target surface
+    // is already coherent on GPU (e.g. packet 2..N on the same framebuffer in
+    // `DeferredGpuResident` mode): avoid touching or materializing host bytes
+    // unless GPU execution declines and falls back to CPU.
+    let try_gpu_rdp_raster = collector.rdp_raster_session.is_some()
+        && replacement.is_none()
+        && !collector.collect_compute_probe
+        && collector.ordered_cpu_color_batch.is_none()
+        && !schedule.is_empty();
+    let prior_touched_color = prior_targets.iter().any(|p| p.key() == key);
+    let gpu_color_coherent = try_gpu_rdp_raster
+        && !prior_touched_color
+        && collector.rdp_raster_session.as_deref().is_some_and(|s| {
+            s.is_color_coherent_with(key, candidate.predecessor())
+                || collector.task_gpu_coherence.as_deref().is_some_and(|coh| {
+                    coh.is_color_coherent(
+                        key,
+                        candidate.predecessor(),
+                        s.current_color_surface_gen(key),
+                    )
+                })
+        });
+
+    if gpu_color_coherent {
+        if let Some(outcome) = try_execute_schedule_on_gpu_rdp_raster(
+            collector,
+            &candidate,
+            key,
+            &schedule,
+            &tmem,
+            GpuColorSeedSource::ReuseResident,
+            &prior_targets,
+            &prior_target_write_counts,
+            &prior_guest_writes,
+            &mut depth_workspace,
+        )? {
+            return finish_gpu_rdp_schedule_outcome(
+                collector.submission,
+                candidate,
+                key,
+                outcome,
+                prior_targets,
+                prior_target_write_counts,
+                prior_guest_writes,
+                depth_workspace,
+            );
+        }
+    }
+
+    // Any path below needs host-materialized seed bytes from `ColorTargetRegistry`
+    // (either for initial GPU upload, CPU fallback, or compute probe/replacement).
+    // Lazily materialize any overlapping dirty GPU surfaces into the registry first.
+    materialize_gpu_overlapping_into_registry(collector, key.range())?;
+
     let (mut accumulated, mut ordered_coverage) = task_cpu_phase_census::timed(
         collector.task_cpu_phase_census.as_deref_mut(),
         cpu_phase_attributed,
@@ -756,6 +815,7 @@ pub(super) fn stage_color_commands(
                         &collector.plan,
                         &collector.reads,
                         collector.earlier_task_writes,
+                        Some(registry),
                         prior_runs,
                         key,
                         &schedule,
@@ -786,6 +846,7 @@ pub(super) fn stage_color_commands(
                         &collector.plan,
                         &collector.reads,
                         collector.earlier_task_writes,
+                        Some(registry),
                         prior_runs,
                         key,
                         &schedule,
@@ -904,7 +965,7 @@ pub(super) fn stage_color_commands(
             prior_targets,
             prior_target_write_counts,
             staged_depths: depth_workspace.into_staged(),
-            initialized,
+            color: PendingColorPublication::Full(initialized),
             guest_writes,
             prepared_sparse_checkpoint: None,
             cpu_phase_attributed: false,
@@ -912,52 +973,48 @@ pub(super) fn stage_color_commands(
         }));
     }
 
-    // Default live GPU-resident RDP compute tile rasterizer routing:
-    // Whenever a GPU adapter is active (and neither diagnostic compute probe
-    // nor explicit A/B compute replacement is active), lower the packet's
-    // eligible FillRect/TexRect/RawTriangle schedule into one strongly-typed
-    // `RdpDrawBatch` + optional shared `ZBufferKey` and execute it on
-    // `GpuRdpRasterSession` with 0 per-draw stalls. Any unsupported silicon
-    // mode or error path falls back cleanly to the authoritative CPU loop
-    // below without mutating GPU state.
-    if collector.rdp_raster_session.is_some()
-        && !collector.collect_compute_probe
-        && collector.ordered_cpu_color_batch.is_none()
-        && !schedule.is_empty()
-    {
-        if let Some((completed, declared, commit_token)) = try_execute_schedule_on_gpu_rdp_raster(
+    // Default live GPU-resident RDP compute tile rasterizer routing (initial
+    // surface upload or re-seed path when `gpu_color_coherent` was false above).
+    if try_gpu_rdp_raster && !gpu_color_coherent {
+        if let Some(outcome) = try_execute_schedule_on_gpu_rdp_raster(
             collector,
             &candidate,
             key,
             &schedule,
             &tmem,
-            accumulated.as_deref(),
-            ordered_coverage.as_ref(),
+            GpuColorSeedSource::HostSeed {
+                accumulated: accumulated.as_deref(),
+                ordered_coverage: ordered_coverage.as_ref(),
+            },
             &prior_targets,
             &prior_target_write_counts,
             &prior_guest_writes,
             &mut depth_workspace,
         )? {
-            let initialized = candidate.admit_completed_initialization(completed)?;
-            let final_guest_writes =
-                fill_completed_writes(key, initialized.device_bytes(), &declared)?;
-            depth_workspace.sync_color_write(
+            return finish_gpu_rdp_schedule_outcome(
+                collector.submission,
+                candidate,
                 key,
-                initialized.device_bytes().device_bytes(),
-                &final_guest_writes,
-            );
-            let mut guest_writes = prior_guest_writes;
-            guest_writes.extend(final_guest_writes);
-            return Ok(Some(StagedFill {
+                outcome,
                 prior_targets,
                 prior_target_write_counts,
-                staged_depths: depth_workspace.into_staged(),
-                initialized,
-                guest_writes,
-                prepared_sparse_checkpoint: None,
-                cpu_phase_attributed: false,
-                execution_backend: ColorExecutionBackend::GpuRdpRaster(commit_token),
-            }));
+                prior_guest_writes,
+                depth_workspace,
+            );
+        }
+    }
+
+    // CPU fallback with depth testing: materialize any dirty GPU depth/color
+    // surface overlapping the active `SetZImage` range before CPU rasterization.
+    if wants_depth {
+        if let Some(z_addr) = collector.plan.draw.z_image_address {
+            if let Ok(z_phys) = key.address().layout().address(z_addr) {
+                if let Ok(z_key) =
+                    crate::targets::rdp_raster::ZBufferKey::try_new(z_phys, key.extent())
+                {
+                    materialize_gpu_overlapping_into_registry(collector, z_key.range())?;
+                }
+            }
         }
     }
 
@@ -1256,7 +1313,7 @@ pub(super) fn stage_color_commands(
                     prior_targets,
                     prior_target_write_counts,
                     staged_depths: depth_workspace.into_staged(),
-                    initialized: last_prior,
+                    color: PendingColorPublication::Full(last_prior),
                     guest_writes: prior_guest_writes,
                     prepared_sparse_checkpoint: None,
                     cpu_phase_attributed: false,
@@ -1329,7 +1386,7 @@ pub(super) fn stage_color_commands(
                 prior_targets,
                 prior_target_write_counts,
                 staged_depths: depth_workspace.into_staged(),
-                initialized,
+                color: PendingColorPublication::Full(initialized),
                 guest_writes,
                 prepared_sparse_checkpoint,
                 cpu_phase_attributed,
@@ -1747,6 +1804,7 @@ pub(super) fn resolve_transaction_seed_bytes(
     plan: &PlanCollector,
     reads: &CapturedGuestReadAuthority,
     earlier_task_writes: Option<&VecDeque<PendingFillPublication>>,
+    registry: Option<&ColorTargetRegistry>,
     prior_runs: PriorTargetRuns<'_>,
     key: ColorTargetKey,
     schedule: &[(u32, ColorCommandKind)],
@@ -1754,12 +1812,34 @@ pub(super) fn resolve_transaction_seed_bytes(
     let Some(mut bytes) = resolve_captured_target_seed_bytes(plan, reads, schedule)? else {
         return Ok(None);
     };
-    let mut overlay = |range: fn64_render_ir::PhysicalRange, payload: &[u8]| {
-        overlay_rdram_bytes(key, &mut bytes, range, payload);
-    };
-    for earlier in earlier_task_writes.into_iter().flatten() {
-        earlier.for_each_guest_write_payload(&mut overlay);
-    }
+        let mut overlay = |range: fn64_render_ir::PhysicalRange, payload: &[u8]| {
+            overlay_rdram_bytes(key, &mut bytes, range, payload);
+        };
+        for earlier in earlier_task_writes.into_iter().flatten() {
+            earlier.for_each_guest_write_payload(&mut overlay);
+            if let PendingColorPublication::DeferredGpuResident(deferred) = &earlier.color {
+                if let Some(resident) = registry.and_then(|reg| {
+                    reg.residents()
+                        .iter()
+                        .find(|r| r.key() == deferred.key())
+                        .and_then(|r| r.try_device_bytes().map(|b| (r.key(), b)))
+                }) {
+                    let (res_key, res_bytes) = resident;
+                    let base = res_key.address().get();
+                    let prior_count: usize = earlier.prior_target_write_counts.iter().sum();
+                    for write in earlier.guest_writes.iter().skip(prior_count) {
+                        let ResourceRegion::Rdram { range, .. } = write.access().region() else {
+                            continue;
+                        };
+                        let start = (range.start().get() - base) as usize;
+                        let end = start + range.len() as usize;
+                        if let Some(slice) = res_bytes.device_bytes().get(start..end) {
+                            overlay(range, slice);
+                        }
+                    }
+                }
+            }
+        }
     prior_runs.for_each_guest_write_payload(&mut overlay);
     Ok(Some(bytes))
 }
@@ -2025,6 +2105,7 @@ fn stage_prior_target_run(
             &collector.plan,
             &collector.reads,
             collector.earlier_task_writes,
+            Some(registry),
             PriorTargetRuns {
                 targets: prior_targets,
                 write_counts: prior_target_write_counts,
@@ -2778,6 +2859,192 @@ fn lower_schedule_for_gpu_rdp_raster(
     })
 }
 
+/// Lazily materializes any dirty GPU-resident color or depth surface in
+/// `collector.rdp_raster_session` overlapping `range` into `collector.color_targets`,
+/// so any CPU fallback, seed read, or prior-target run sees 100% bit-exact host bytes.
+fn materialize_gpu_overlapping_into_registry(
+    collector: &mut ExecutionCollector<'_>,
+    range: fn64_render_ir::PhysicalRange,
+) -> Result<(), WgpuRawDpcExecutionError> {
+    let Some(session) = collector.rdp_raster_session.as_deref_mut() else {
+        return Ok(());
+    };
+    let dirty_colors = session.dirty_color_keys_overlapping(range);
+    let dirty_depths = session.dirty_z_keys_overlapping(range);
+    if dirty_colors.is_empty() && dirty_depths.is_empty() {
+        return Ok(());
+    }
+    let Some(registry) = collector.color_targets.as_mut() else {
+        return Ok(());
+    };
+    for color_key in dirty_colors {
+        let surface_gen = session.current_color_surface_gen(color_key);
+        match session.materialize_lazy(color_key) {
+            Ok(Some(rb)) => {
+                if let Some(sg) = surface_gen {
+                    registry.materialize_deferred_resident(color_key, sg, rb.bytes, rb.coverage)?;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                session.invalidate(color_key);
+                return Err(WgpuRawDpcExecutionError::GpuRdpRaster(err.to_string()));
+            }
+        }
+    }
+    for z_key in dirty_depths {
+        match session.materialize_z_lazy(z_key) {
+            Ok(Some(z_rb)) => {
+                registry.publish_depth_surface(&crate::targets::StagedDepthSurface {
+                    address: z_key.address().get(),
+                    extent: z_key.extent(),
+                    cells: std::sync::Arc::new(z_rb.cells),
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                session.invalidate_z(z_key);
+                return Err(WgpuRawDpcExecutionError::GpuRdpRaster(err.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strongly-typed color seed source for `try_execute_schedule_on_gpu_rdp_raster`.
+enum GpuColorSeedSource<'a> {
+    /// Target surface is already GPU-resident and coherent; do not touch host bytes.
+    ReuseResident,
+    /// Target surface may require initial GPU seeding from host bytes/coverage.
+    HostSeed {
+        accumulated: Option<&'a [u8]>,
+        ordered_coverage: Option<&'a ColorCoverageState>,
+    },
+}
+
+/// Strongly-typed result of GPU-routed schedule execution separating
+/// host-materialized (`MaterializeHostDigest`) from zero-readback GPU-resident
+/// (`DeferredGpuResident`) completion.
+enum GpuScheduleOutcome {
+    Materialized {
+        completed: CompletedColorTargetWrite,
+        declared: Vec<ResourceAccess>,
+        commit_token: crate::targets::rdp_raster::session::GpuRdpCommitToken,
+    },
+    Deferred {
+        claimed: TargetRectangle,
+        declared: Vec<ResourceAccess>,
+        commit_token: crate::targets::rdp_raster::session::GpuRdpCommitToken,
+    },
+}
+
+fn deferred_gpu_completed_writes(
+    submission: fn64_render_ir::SubmissionIdentity,
+    key: ColorTargetKey,
+    surface_gen: crate::targets::rdp_raster::SurfaceGeneration,
+    declared: &[ResourceAccess],
+) -> Result<Vec<CompletedWrite>, WgpuRawDpcExecutionError> {
+    let mut out = Vec::with_capacity(declared.len());
+    let sub_bytes = submission.digest().as_bytes();
+    let key_addr = key.address().get().to_be_bytes();
+    let key_w = key.extent().width().to_be_bytes();
+    let key_h = key.extent().height().to_be_bytes();
+    let surf_gen = surface_gen.as_u64().to_be_bytes();
+    for &access in declared {
+        let ResourceRegion::Rdram { range, .. } = access.region() else {
+            return Err(WgpuRawDpcExecutionError::Effect(
+                ValidationError::EffectAccessMismatch {
+                    field: "deferred gpu color write",
+                    index: out.len(),
+                },
+            ));
+        };
+        let start = range.start().get().to_be_bytes();
+        let len = range.len().to_be_bytes();
+        let op = access.operation().get().to_be_bytes();
+        let token = fn64_render_ir::DeferredGpuWriteToken::derive(
+            b"fn64.render-wgpu.deferred-gpu-write.v1\0",
+            &[
+                &sub_bytes, &key_addr, &key_w, &key_h, &surf_gen, &op, &start, &len,
+            ],
+        );
+        let write = CompletedWrite::try_new(access, range.len(), token)
+            .map_err(WgpuRawDpcExecutionError::Effect)?;
+        out.push(write);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_gpu_rdp_schedule_outcome(
+    submission: fn64_render_ir::SubmissionIdentity,
+    candidate: CandidateColorTarget,
+    key: ColorTargetKey,
+    outcome: GpuScheduleOutcome,
+    prior_targets: Vec<InitializedCandidateColorTarget>,
+    prior_target_write_counts: Vec<usize>,
+    prior_guest_writes: Vec<CompletedWrite>,
+    mut depth_workspace: PacketDepthWorkspace,
+) -> Result<Option<StagedFill>, WgpuRawDpcExecutionError> {
+    match outcome {
+        GpuScheduleOutcome::Materialized {
+            completed,
+            declared,
+            commit_token,
+        } => {
+            let initialized = candidate.admit_completed_initialization(completed)?;
+            let final_guest_writes =
+                fill_completed_writes(key, initialized.device_bytes(), &declared)?;
+            depth_workspace.sync_color_write(
+                key,
+                initialized.device_bytes().device_bytes(),
+                &final_guest_writes,
+            );
+            let mut guest_writes = prior_guest_writes;
+            guest_writes.extend(final_guest_writes);
+            Ok(Some(StagedFill {
+                prior_targets,
+                prior_target_write_counts,
+                staged_depths: depth_workspace.into_staged(),
+                color: PendingColorPublication::Full(initialized),
+                guest_writes,
+                prepared_sparse_checkpoint: None,
+                cpu_phase_attributed: false,
+                execution_backend: ColorExecutionBackend::GpuRdpRaster(commit_token),
+            }))
+        }
+        GpuScheduleOutcome::Deferred {
+            claimed,
+            declared,
+            commit_token,
+        } => {
+            let final_guest_writes = deferred_gpu_completed_writes(
+                submission,
+                key,
+                commit_token.color_surface_gen,
+                &declared,
+            )?;
+            let mut guest_writes = prior_guest_writes;
+            guest_writes.extend(final_guest_writes);
+            let deferred = crate::targets::DeferredGpuTargetPublication {
+                candidate,
+                rectangle: claimed,
+                surface_generation: commit_token.color_surface_gen,
+            };
+            Ok(Some(StagedFill {
+                prior_targets,
+                prior_target_write_counts,
+                staged_depths: depth_workspace.into_staged(),
+                color: PendingColorPublication::DeferredGpuResident(deferred),
+                guest_writes,
+                prepared_sparse_checkpoint: None,
+                cpu_phase_attributed: false,
+                execution_backend: ColorExecutionBackend::GpuRdpRaster(commit_token),
+            }))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_execute_schedule_on_gpu_rdp_raster(
     collector: &mut ExecutionCollector<'_>,
@@ -2785,20 +3052,12 @@ fn try_execute_schedule_on_gpu_rdp_raster(
     key: ColorTargetKey,
     schedule: &[(u32, ColorCommandKind)],
     tmem: &TexrectTmemSource<'_>,
-    accumulated: Option<&[u8]>,
-    ordered_coverage: Option<&ColorCoverageState>,
+    seed_source: GpuColorSeedSource<'_>,
     prior_targets: &[InitializedCandidateColorTarget],
     prior_target_write_counts: &[usize],
     prior_guest_writes: &[CompletedWrite],
     depth_workspace: &mut PacketDepthWorkspace,
-) -> Result<
-    Option<(
-        CompletedColorTargetWrite,
-        Vec<ResourceAccess>,
-        crate::targets::rdp_raster::session::GpuRdpCommitToken,
-    )>,
-    WgpuRawDpcExecutionError,
-> {
+) -> Result<Option<GpuScheduleOutcome>, WgpuRawDpcExecutionError> {
     use crate::targets::rdp_raster::session::{DepthAttachmentSeed, GpuRdpCommitToken};
     use crate::targets::rdp_raster::{DepthSeed, RdpRasterError, SurfaceSeed};
 
@@ -2808,13 +3067,22 @@ fn try_execute_schedule_on_gpu_rdp_raster(
         GpuScheduleLowering::Lowered(lowered) => lowered,
     };
 
-    let color_seed = match (accumulated, ordered_coverage) {
-        (Some(bytes), Some(cov)) => SurfaceSeed::Existing {
-            bytes,
-            coverage: cov,
+    let reuse_resident = matches!(seed_source, GpuColorSeedSource::ReuseResident);
+    let color_seed = match seed_source {
+        GpuColorSeedSource::ReuseResident => None,
+        GpuColorSeedSource::HostSeed {
+            accumulated,
+            ordered_coverage,
+        } => match (accumulated, ordered_coverage) {
+            (Some(bytes), Some(cov)) => Some(SurfaceSeed::Existing {
+                bytes,
+                coverage: cov,
+            }),
+            (None, _) if lowered.first_fill_covers_full_target => {
+                Some(SurfaceSeed::ZeroedFullCoverage)
+            }
+            _ => return Ok(None),
         },
-        (None, _) if lowered.first_fill_covers_full_target => SurfaceSeed::ZeroedFullCoverage,
-        _ => return Ok(None),
     };
 
     let extent = key.extent();
@@ -2834,19 +3102,26 @@ fn try_execute_schedule_on_gpu_rdp_raster(
             .any(|e| e.address == zk.address().get())
     });
 
-    // Reuse GPU-resident Z ONLY when it holds a committed depth generation
-    // (atomic non-mutation: failed/dropped packets never leave reusable Z) and
-    // no prior target in this packet touched it.
+    // Reuse GPU-resident Z ONLY when it holds a committed depth generation (or
+    // a coherent intra-task-batch depth generation) and no prior target in this
+    // packet touched it.
     let depth_seed_cells: Option<Vec<crate::targets::DepthCell>> = if let Some(zk) = z_key {
         let can_reuse_gpu_z = !prior_touched_z
             && !z_already_in_workspace
-            && collector
-                .rdp_raster_session
-                .as_deref()
-                .is_some_and(|s| s.is_z_coherent_committed(zk));
+            && collector.rdp_raster_session.as_deref().is_some_and(|s| {
+                s.is_z_coherent_committed(zk)
+                    || collector
+                        .task_gpu_coherence
+                        .as_deref()
+                        .is_some_and(|coh| coh.is_z_coherent(zk, s.current_z_surface_gen(zk)))
+            });
         if can_reuse_gpu_z {
             None
         } else {
+            // Materialize any dirty GPU color/Z target overlapping `zk.range()`
+            // (e.g. a GPU FillRectangle Z-clear targeting `SetZImage`) before
+            // reading host depth cells from `ColorTargetRegistry`.
+            materialize_gpu_overlapping_into_registry(collector, zk.range())?;
             let registry = collector
                 .color_targets
                 .as_ref()
@@ -2865,12 +3140,23 @@ fn try_execute_schedule_on_gpu_rdp_raster(
         None
     };
 
+    let dpc_readback_mode = collector.dpc_readback_mode;
+    let color_is_coherent = collector.rdp_raster_session.as_deref().is_some_and(|s| {
+        s.is_color_coherent_with(key, candidate.predecessor())
+            || collector.task_gpu_coherence.as_deref().is_some_and(|coh| {
+                coh.is_color_coherent(
+                    key,
+                    candidate.predecessor(),
+                    s.current_color_surface_gen(key),
+                )
+            })
+    });
     let session = collector
         .rdp_raster_session
         .as_deref_mut()
         .expect("caller checked rdp_raster_session.is_some()");
 
-    if prior_touched_color || !session.is_color_coherent_with(key, candidate.predecessor()) {
+    if prior_touched_color || !color_is_coherent {
         session.invalidate(key);
     }
     let depth_attachment = match z_key {
@@ -2891,7 +3177,16 @@ fn try_execute_schedule_on_gpu_rdp_raster(
         }
     };
 
-    let fences = match session.submit_batch(color_seed, depth_attachment, &lowered.batch) {
+    let submit_result = if reuse_resident {
+        session.submit_batch_reusing_resident(depth_attachment, &lowered.batch)
+    } else {
+        session.submit_batch(
+            color_seed.expect("HostSeed path validated color_seed"),
+            depth_attachment,
+            &lowered.batch,
+        )
+    };
+    let fences = match submit_result {
         Ok(fences) => fences,
         Err(
             RdpRasterError::GpuUnsupported(_)
@@ -2908,6 +3203,28 @@ fn try_execute_schedule_on_gpu_rdp_raster(
             return Err(WgpuRawDpcExecutionError::GpuRdpRaster(err.to_string()));
         }
     };
+
+    // Zero-readback play-mode fast path: 0 `device.poll(Wait)` stalls!
+    if dpc_readback_mode == crate::DpcReadbackMode::DeferredGpuResident {
+        let color_surface_gen = fences.color_fence().generation();
+        let z_commit = z_key.and_then(|zk| fences.depth_fence().map(|f| (zk, f.generation())));
+        if let Some(coh) = collector.task_gpu_coherence.as_deref_mut() {
+            coh.record_color(key, candidate.generation(), color_surface_gen);
+            if let Some((zk, z_gen)) = z_commit {
+                coh.record_z(zk, z_gen);
+            }
+        }
+        let commit_token = GpuRdpCommitToken {
+            color_key: key,
+            color_surface_gen,
+            z_commit,
+        };
+        return Ok(Some(GpuScheduleOutcome::Deferred {
+            claimed: lowered.claimed,
+            declared: lowered.declared,
+            commit_token,
+        }));
+    }
 
     let color_rb = match session.materialize_lazy(key) {
         Ok(Some(rb)) => rb,
@@ -2971,6 +3288,17 @@ fn try_execute_schedule_on_gpu_rdp_raster(
         None
     };
 
+    if let Some(coh) = collector.task_gpu_coherence.as_deref_mut() {
+        coh.record_color(
+            key,
+            candidate.generation(),
+            fences.color_fence().generation(),
+        );
+        if let Some((zk, z_gen)) = z_commit {
+            coh.record_z(zk, z_gen);
+        }
+    }
+
     let device_bytes = crate::DeviceColorBytes::new_for_fill(
         key,
         candidate.generation(),
@@ -2990,5 +3318,9 @@ fn try_execute_schedule_on_gpu_rdp_raster(
         color_surface_gen: fences.color_fence().generation(),
         z_commit,
     };
-    Ok(Some((completed, lowered.declared, commit_token)))
+    Ok(Some(GpuScheduleOutcome::Materialized {
+        completed,
+        declared: lowered.declared,
+        commit_token,
+    }))
 }

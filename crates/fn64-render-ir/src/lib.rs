@@ -32,8 +32,9 @@ pub use command::{
     XbusCommandStream, MAX_COMMAND_CHUNKS, MAX_RAW_STREAM_BYTES,
 };
 pub use digest::{
-    ContentDigest, EffectIdentity, FastContentDigest, GuestReadPlanIdentity, GuestReadSetIdentity,
-    JournalIdentity, RawStreamIdentity, RecordIdentity, WorkloadIdentity, WriteContentDigest,
+    ContentDigest, DeferredGpuWriteToken, EffectIdentity, FastContentDigest,
+    GuestReadPlanIdentity, GuestReadSetIdentity, JournalIdentity, RawStreamIdentity,
+    RecordIdentity, WorkloadIdentity, WriteContentDigest,
 };
 pub use error::ValidationError;
 pub use guest_read::{

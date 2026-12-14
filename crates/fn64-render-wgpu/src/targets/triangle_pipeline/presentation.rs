@@ -629,6 +629,49 @@ impl TrianglePipelineRenderer {
         Ok(())
     }
 
+    /// Encode a zero-readback GPU VI scanout pass reading directly from a
+    /// `GpuRdpRasterSession::gpu_color_cov_buffer()` into `target_view` inside
+    /// `encoder`. Issues **0** `device.poll(Wait)` stalls and performs **0**
+    /// CPU round-trips.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn encode_vi_scanout_from_rdp_color_cov(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_cov_buffer: &wgpu::Buffer,
+        target_key: crate::targets::ColorTargetKey,
+        vi_origin: crate::vi_scanout::pass::ViRdramOrigin,
+        source_dimensions: ViDimensions,
+        source_format: ViPixelFormat,
+        target_view: &wgpu::TextureView,
+        output_dimensions: ViDimensions,
+        filters: ViFilterConfig,
+    ) -> Result<(), fn64_render::RenderError> {
+        let device = self.gpu.device.clone();
+        let queue = self.gpu.queue.clone();
+        let pass = self
+            .vi_scanout_pass
+            .get_or_insert_with(|| GpuViScanoutPass::new(device, queue));
+        let handle = GpuFramebufferHandle::from_rdp_color_cov_buffer(
+            color_cov_buffer,
+            target_key,
+            vi_origin,
+            source_dimensions,
+            source_format,
+        )?;
+        let request = ViScanoutRequest {
+            source: ViScanoutSource::Gpu(handle),
+            output_dimensions,
+            filters,
+        };
+        let target = PresentTarget::GpuTexture {
+            view: target_view,
+            dimensions: output_dimensions,
+        };
+        let _ = pass.encode_into_encoder(encoder, &request, &target)?;
+        Ok(())
+    }
+
     pub(crate) fn draw_presentation_resident_with_options(
         &mut self,
         fixtures: &[TriangleFixture],

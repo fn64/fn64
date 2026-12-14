@@ -2193,6 +2193,7 @@ pub fn last_render_error() -> Option<String> {
 /// legacy path unconditionally -- required for `Rt64Backend` and any other
 /// backend that never implements the plan/execute/publish trio.
 pub fn set_raw_dpc_session(session: fn64_render::RawDpcAbiSession) {
+    rsp_commit::clear_gpu_resident_ranges();
     RAW_DPC_SESSION.with(|cell| cell.replace(Some(session)));
 }
 
@@ -2200,6 +2201,7 @@ pub fn set_raw_dpc_session(session: fn64_render::RawDpcAbiSession) {
 /// `process_rdp_commands` routing for subsequent raw-DPC ingress. A no-op if
 /// none is registered.
 pub fn clear_raw_dpc_session() {
+    rsp_commit::clear_gpu_resident_ranges();
     RAW_DPC_SESSION.with(|cell| cell.replace(None));
 }
 

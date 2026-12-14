@@ -58,8 +58,8 @@ use std::{
 };
 
 pub use backend::{
-    ConcurrentViPresentation, ConcurrentViPresenter, FullBackend, RawDpcBackend, RenderBackend,
-    SettingsSink,
+    ConcurrentViPresentation, ConcurrentViPresenter, FullBackend, GpuRangeSyncOutcome,
+    RawDpcBackend, RenderBackend, SettingsSink,
 };
 pub use fn64_render_ir as ir;
 pub use geometry_task_inspection::{
@@ -750,23 +750,34 @@ pub enum PresentedSourceFieldAvailability {
 /// color-image stride and not a host window size. The owned pixel allocation
 /// and exact [`ViPresentation`] move together so a consumer cannot retain
 /// pixels while relabeling them with another retrace's register image.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct PresentedPostViField {
     presentation: ViPresentation,
     width: u32,
     height: u32,
-    rgba8: Arc<Vec<u8>>,
+    rgba8: Arc<std::sync::OnceLock<Vec<u8>>>,
+    resident: Option<Arc<dyn ResidentPresentationImage>>,
     geometry: Result<PresentationGeometry, PresentationGeometryUnavailable>,
 }
 
+impl PartialEq for PresentedPostViField {
+    fn eq(&self, other: &Self) -> bool {
+        self.presentation == other.presentation
+            && self.width == other.width
+            && self.height == other.height
+            && self.geometry == other.geometry
+            && self.rgba8() == other.rgba8()
+    }
+}
+
+impl Eq for PresentedPostViField {}
+
 impl PresentedPostViField {
-    /// Bind one tightly packed RGBA8888 field to its exact live VI image.
-    pub fn rgba8888(
+    fn validate_extent(
         presentation: ViPresentation,
         width: u32,
         height: u32,
-        rgba8: Vec<u8>,
-    ) -> Result<Self, RenderError> {
+    ) -> Result<usize, RenderError> {
         let registers = presentation
             .scanout
             .registers()
@@ -787,7 +798,7 @@ impl PresentedPostViField {
                 ),
             });
         }
-        let expected = usize::try_from(width)
+        usize::try_from(width)
             .ok()
             .and_then(|width| {
                 usize::try_from(height)
@@ -798,7 +809,17 @@ impl PresentedPostViField {
             .ok_or_else(|| RenderError::Backend {
                 backend: "presented-post-vi-field",
                 reason: "post-VI field byte length overflow".to_string(),
-            })?;
+            })
+    }
+
+    /// Bind one tightly packed RGBA8888 field to its exact live VI image.
+    pub fn rgba8888(
+        presentation: ViPresentation,
+        width: u32,
+        height: u32,
+        rgba8: Vec<u8>,
+    ) -> Result<Self, RenderError> {
+        let expected = Self::validate_extent(presentation, width, height)?;
         if rgba8.len() != expected {
             return Err(RenderError::Backend {
                 backend: "presented-post-vi-field",
@@ -812,9 +833,35 @@ impl PresentedPostViField {
             presentation,
             width,
             height,
-            rgba8: Arc::new(rgba8),
+            rgba8: Arc::new(std::sync::OnceLock::from(rgba8)),
+            resident: None,
             geometry: Err(PresentationGeometryUnavailable::NotRequested),
         })
+    }
+
+    /// Bind a GPU-resident post-VI field produced with zero CPU readback; host
+    /// RGBA8 bytes are materialized lazily only if a host consumer calls
+    /// [`Self::try_rgba8`] or [`Self::rgba8`].
+    pub fn resident(
+        presentation: ViPresentation,
+        width: u32,
+        height: u32,
+        image: Arc<dyn ResidentPresentationImage>,
+    ) -> Result<Self, RenderError> {
+        let _ = Self::validate_extent(presentation, width, height)?;
+        Ok(Self {
+            presentation,
+            width,
+            height,
+            rgba8: Arc::new(std::sync::OnceLock::new()),
+            resident: Some(image),
+            geometry: Err(PresentationGeometryUnavailable::NotRequested),
+        })
+    }
+
+    /// The device-resident post-VI image, when scanout ran directly on GPU.
+    pub fn resident_image(&self) -> Option<&Arc<dyn ResidentPresentationImage>> {
+        self.resident.as_ref()
     }
 
     /// Share the immutable native pixels and their exact retrace with a host worker.
@@ -824,6 +871,7 @@ impl PresentedPostViField {
             width: self.width,
             height: self.height,
             rgba8: Arc::clone(&self.rgba8),
+            resident: self.resident.clone(),
             geometry: Err(PresentationGeometryUnavailable::NotRequested),
         }
     }
@@ -880,18 +928,44 @@ impl PresentedPostViField {
         self.height
     }
 
+    /// Host RGBA8888 bytes, lazily reading back a GPU-resident post-VI field once on first access.
+    pub fn try_rgba8(&self) -> Result<&[u8], RenderError> {
+        if let Some(bytes) = self.rgba8.get() {
+            return Ok(bytes);
+        }
+        let image = self
+            .resident
+            .as_ref()
+            .expect("post-VI field without host bytes must carry a resident image");
+        let bytes = image.read_rgba8()?;
+        let expected = self.width as usize * self.height as usize * 4;
+        if bytes.len() != expected {
+            return Err(RenderError::Backend {
+                backend: "presented-post-vi-field",
+                reason: format!(
+                    "resident post-VI readback returned {} bytes for {}x{} RGBA",
+                    bytes.len(),
+                    self.width,
+                    self.height
+                ),
+            });
+        }
+        Ok(self.rgba8.get_or_init(|| bytes))
+    }
+
     pub fn rgba8(&self) -> &[u8] {
-        &self.rgba8
+        self.try_rgba8()
+            .unwrap_or_else(|error| panic!("resident post-VI readback failed: {error}"))
     }
 
     /// Consume the native pixels, transferring the allocation when the caller is its sole owner.
     pub fn into_parts(self) -> (ViPresentation, u32, u32, Vec<u8>) {
-        (
-            self.presentation,
-            self.width,
-            self.height,
-            Arc::unwrap_or_clone(self.rgba8),
-        )
+        let _ = self.rgba8();
+        let bytes = match Arc::try_unwrap(self.rgba8) {
+            Ok(cell) => cell.into_inner().expect("rgba8 populated above"),
+            Err(shared) => shared.get().expect("rgba8 populated above").clone(),
+        };
+        (self.presentation, self.width, self.height, bytes)
     }
 }
 

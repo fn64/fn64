@@ -1760,6 +1760,8 @@ fn admitted_texture_rectangle_triangles(words: Vec<u32>) -> usize {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
+        task_gpu_coherence: None,
         earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
@@ -2354,6 +2356,8 @@ fn plan_triangle_commands(words: Vec<u32>) -> Vec<u32> {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
+        task_gpu_coherence: None,
         earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
@@ -2618,6 +2622,8 @@ fn plan_of_no_reads(words: Vec<u32>) -> PlanCollector {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
+        task_gpu_coherence: None,
         earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
@@ -2687,6 +2693,8 @@ fn plan_of(words: Vec<u32>) -> PlanCollector {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
+        task_gpu_coherence: None,
         earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);

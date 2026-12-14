@@ -132,6 +132,35 @@ fn decode_packed_rdram(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(8, 8, 1)
+fn decode_rdp_color_cov(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= u.src_width || gid.y >= u.src_height {
+        return;
+    }
+    let idx = gid.y * u.src_width + gid.x;
+    let buf_idx = u.origin_offset_bytes + idx;
+    let word = src_rdram[buf_idx];
+    if (u.flags & FLAG_FORMAT_RGBA32) != 0u {
+        let r = (word >> 24u) & 0xffu;
+        let g = (word >> 16u) & 0xffu;
+        let b = (word >> 8u) & 0xffu;
+        let alpha_cov = word & 0xffu;
+        let alpha5 = alpha_cov & 0x1fu;
+        let a = expand_five_bit(alpha5);
+        let cov = ((alpha_cov >> 5u) & 7u) + 1u;
+        decode_plane[idx] = pack_rgba(r, g, b, a);
+        decode_cov[idx] = cov;
+    } else {
+        let pixel16 = word & 0xffffu;
+        let r = expand_five_bit((pixel16 >> 11u) & 0x1fu);
+        let g = expand_five_bit((pixel16 >> 6u) & 0x1fu);
+        let b = expand_five_bit((pixel16 >> 1u) & 0x1fu);
+        let cov = (word >> 16u) & 0xfu;
+        decode_plane[idx] = pack_rgba(r, g, b, 255u);
+        decode_cov[idx] = cov;
+    }
+}
+
+@compute @workgroup_size(8, 8, 1)
 fn decode_rgba8_texture(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= u.src_width || gid.y >= u.src_height {
         return;

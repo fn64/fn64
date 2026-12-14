@@ -655,13 +655,15 @@ fn exhausted_generation_rejects_a_successor_candidate() {
             key,
             generation: TargetGeneration(u64::MAX),
             initialized: proof,
-            device_bytes: DeviceColorBytes {
-                key,
-                generation: TargetGeneration(u64::MAX),
-                format: ColorTargetFormat::Rgba16,
-                bytes: vec![0; key.range().len() as usize].into_boxed_slice(),
+            storage: ResidentColorStorage::HostMaterialized {
+                device_bytes: DeviceColorBytes {
+                    key,
+                    generation: TargetGeneration(u64::MAX),
+                    format: ColorTargetFormat::Rgba16,
+                    bytes: vec![0; key.range().len() as usize].into_boxed_slice(),
+                },
+                coverage: ColorCoverageState::unknown(key.extent()),
             },
-            coverage: ColorCoverageState::unknown(key.extent()),
         }],
         retired_watermark: 0,
         hidden_coverage: Arc::new(RdramHiddenCoverage::new(layout())),

@@ -145,7 +145,7 @@ use execute::{
     compute_program_attribution_from_ids, compute_segment_program_attribution,
     execute_raw_dpc_inner, ColorExecutionBackend, ComputeEligibleTaskMember, DeferredComputeColor,
     ExactCheckpointImages, ExecutionCollector, StagedFill, StagedOutcome, StagedRawDpcMember,
-    TaskComputeCpuReason, TaskComputeDisposition, TaskMemberDispatch,
+    TaskBatchGpuCoherence, TaskComputeCpuReason, TaskComputeDisposition, TaskMemberDispatch,
 };
 #[cfg(test)]
 use execute::{

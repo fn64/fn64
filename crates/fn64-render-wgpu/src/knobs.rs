@@ -19,6 +19,21 @@
 //!
 //! [`WgpuBackend::try_new_with_knobs`]: crate::WgpuBackend::try_new_with_knobs
 
+/// Strongly-typed readback policy for live GPU-routed `execute_raw_dpc`
+/// packets on [`crate::WgpuBackend`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DpcReadbackMode {
+    /// Materialize host color/depth bytes and compute exact content digests per
+    /// DPC packet. Required for conformance, oracle, and determinism tests.
+    MaterializeHostDigest,
+    /// Keep GPU-executed color and depth surfaces resident on the GPU with
+    /// **0** `device.poll(Wait)` stalls per DPC packet. Host bytes are
+    /// materialized lazily via fence-guarded sync only when guest CPU reads
+    /// back an active framebuffer range, a CPU fallback needs host bytes, or an
+    /// explicit diagnostic snapshot is requested.
+    DeferredGpuResident,
+}
+
 /// Host-supplied launch-time configuration for [`crate::WgpuBackend`].
 ///
 /// Every field's `Default` is the value the corresponding environment
@@ -62,6 +77,11 @@ pub struct WgpuKnobs {
     /// `env_default_one` rather than `env_exact_one`. Setting the variable to
     /// `0` was, and remains, the way to turn it off.
     pub raw_dpc_task_cpu_color_batch: bool,
+    /// Controls whether live GPU-routed `execute_raw_dpc` packets materialize
+    /// host bytes per packet (`MaterializeHostDigest`, default for conformance,
+    /// oracle, and determinism verification) or stay GPU-resident with 0 sync
+    /// waits (`DeferredGpuResident`, play/perf mode).
+    pub dpc_readback_mode: DpcReadbackMode,
 }
 
 impl Default for WgpuKnobs {
@@ -74,6 +94,7 @@ impl Default for WgpuKnobs {
             compute_raster_replace: false,
             raw_dpc_task_compute: false,
             raw_dpc_task_cpu_color_batch: true,
+            dpc_readback_mode: DpcReadbackMode::MaterializeHostDigest,
         }
     }
 }
@@ -99,6 +120,7 @@ pub struct ProbePolicy {
     pub(crate) compute_raster_replace_enabled: bool,
     pub(crate) task_compute_raster_enabled: bool,
     pub(crate) task_cpu_color_batch_enabled: bool,
+    pub(crate) dpc_readback_mode: DpcReadbackMode,
 }
 
 impl ProbePolicy {
@@ -122,6 +144,7 @@ impl ProbePolicy {
             compute_raster_replace_enabled: knobs.compute_raster_replace,
             task_compute_raster_enabled: knobs.raw_dpc_task_compute,
             task_cpu_color_batch_enabled: knobs.raw_dpc_task_cpu_color_batch,
+            dpc_readback_mode: knobs.dpc_readback_mode,
         }
     }
 }

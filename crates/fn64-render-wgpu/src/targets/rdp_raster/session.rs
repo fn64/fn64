@@ -109,6 +109,89 @@ impl GpuRdpRasterSession {
         self.backend.sync_wait_total()
     }
 
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        self.backend.device()
+    }
+
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        self.backend.queue()
+    }
+
+    /// Current GPU surface generation for `key` (whether committed or in-flight).
+    pub(crate) fn current_color_surface_gen(&self, key: ColorTargetKey) -> Option<SurfaceGeneration> {
+        self.color_targets.get(&key).map(|entry| entry.handle.generation())
+    }
+
+    /// Current GPU surface generation for `z_key` (whether committed or in-flight).
+    pub(crate) fn current_z_surface_gen(&self, z_key: ZBufferKey) -> Option<SurfaceGeneration> {
+        self.z_buffers.get(&z_key).map(|entry| entry.handle.generation())
+    }
+
+    /// All GPU-resident color keys currently in [`GpuHostSyncState::DirtyOnGpu`]
+    /// whose RDRAM footprint overlaps `range`.
+    pub(crate) fn dirty_color_keys_overlapping(&self, range: PhysicalRange) -> Vec<ColorTargetKey> {
+        self.color_targets
+            .iter()
+            .filter_map(|(&key, entry)| {
+                (matches!(entry.sync_state, GpuHostSyncState::DirtyOnGpu(_))
+                    && crate::targets::physical_ranges_overlap(key.range(), range))
+                .then_some(key)
+            })
+            .collect()
+    }
+
+    /// All GPU-resident `SetZImage` depth keys currently in
+    /// [`GpuZHostSyncState::DirtyOnGpu`] whose RDRAM footprint overlaps `range`.
+    pub(crate) fn dirty_z_keys_overlapping(&self, range: PhysicalRange) -> Vec<ZBufferKey> {
+        self.z_buffers
+            .iter()
+            .filter_map(|(&z_key, entry)| {
+                (matches!(entry.sync_state, GpuZHostSyncState::DirtyOnGpu(_))
+                    && z_key.overlaps_range(range))
+                .then_some(z_key)
+            })
+            .collect()
+    }
+
+    /// All GPU-resident color keys currently in [`GpuHostSyncState::DirtyOnGpu`].
+    pub(crate) fn all_dirty_color_keys(&self) -> Vec<ColorTargetKey> {
+        self.color_targets
+            .iter()
+            .filter_map(|(&key, entry)| {
+                matches!(entry.sync_state, GpuHostSyncState::DirtyOnGpu(_)).then_some(key)
+            })
+            .collect()
+    }
+
+    /// All GPU-resident depth keys currently in [`GpuZHostSyncState::DirtyOnGpu`].
+    pub(crate) fn all_dirty_z_keys(&self) -> Vec<ZBufferKey> {
+        self.z_buffers
+            .iter()
+            .filter_map(|(&z_key, entry)| {
+                matches!(entry.sync_state, GpuZHostSyncState::DirtyOnGpu(_)).then_some(z_key)
+            })
+            .collect()
+    }
+
+    /// Clones the GPU-resident `color_cov_buf` handle and its committed
+    /// [`SurfaceGeneration`] for zero-readback consumption by `CommittedViState`.
+    pub(crate) fn committed_color_buffer_clone(
+        &self,
+        key: ColorTargetKey,
+    ) -> Result<Option<(wgpu::Buffer, SurfaceGeneration)>, RdpRasterError> {
+        let Some(entry) = self.color_targets.get(&key) else {
+            return Ok(None);
+        };
+        let Some((_, surface_gen)) = entry.committed else {
+            return Ok(None);
+        };
+        if surface_gen != entry.handle.generation() {
+            return Ok(None);
+        }
+        let buf = self.backend.gpu_color_cov_buffer(&entry.handle)?;
+        Ok(Some((buf.clone(), surface_gen)))
+    }
+
     /// Current host-sync state for `key`, or `None` if no GPU surface exists yet.
     pub(crate) fn host_sync_state(&self, key: ColorTargetKey) -> Option<GpuHostSyncState> {
         self.color_targets.get(&key).map(|entry| entry.sync_state)
@@ -359,6 +442,26 @@ impl GpuRdpRasterSession {
                 Err(err)
             }
         }
+    }
+
+    /// Submits one validated [`RdpDrawBatch`] reusing an already-resident GPU
+    /// color surface for `batch.target_key()` without touching host seed bytes.
+    ///
+    /// Fails loudly with [`RdpRasterError::GpuUnsupported`] if `batch.target_key()`
+    /// is not currently GPU-resident (never silently fabricates a zeroed seed).
+    pub(crate) fn submit_batch_reusing_resident(
+        &mut self,
+        depth_attachment: DepthAttachmentSeed<'_>,
+        batch: &RdpDrawBatch,
+    ) -> Result<BatchSubmitFences, RdpRasterError> {
+        let key = batch.target_key();
+        if !self.color_targets.contains_key(&key) {
+            return Err(RdpRasterError::GpuUnsupported(
+                "submit_batch_reusing_resident requires an already GPU-resident color surface"
+                    .to_string(),
+            ));
+        }
+        self.submit_batch(SurfaceSeed::ZeroedFullCoverage, depth_attachment, batch)
     }
 
     /// Lazily reads back host bytes and coverage for `key` if and only if the

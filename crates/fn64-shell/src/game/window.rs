@@ -342,13 +342,18 @@ impl WindowApp {
                 width,
                 height,
             } => {
-                presenter.resize_buffer(width, height);
-                framebuffer::copy_presented_post_vi_field(
-                    &field,
-                    width as usize,
-                    height as usize,
-                    presenter.frame_mut(),
-                );
+                let on_device = field
+                    .resident_image()
+                    .is_some_and(|resident| presenter.stage_geometry(resident, width, height));
+                if !on_device {
+                    presenter.resize_buffer(width, height);
+                    framebuffer::copy_presented_post_vi_field(
+                        &field,
+                        width as usize,
+                        height as usize,
+                        presenter.frame_mut(),
+                    );
+                }
             }
             Stage::Keep => {}
         }

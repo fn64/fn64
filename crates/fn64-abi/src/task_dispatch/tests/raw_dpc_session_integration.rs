@@ -6279,6 +6279,96 @@ fn a_trimmed_wm2000_packet_fails_the_census_identity_control() {
     );
 }
 
+#[test]
+fn deferred_gpu_resident_session_skips_rdram_copyback_and_lazy_syncs_on_read() {
+    crate::load_rom(Vec::new());
+    let mut rdram = vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE];
+    let width = 32u32;
+    let height = 24u32;
+    let cfb_addr = 0x0010_0000u32;
+
+    let knobs = fn64_render_wgpu::WgpuKnobs {
+        dpc_readback_mode: fn64_render_wgpu::DpcReadbackMode::DeferredGpuResident,
+        ..fn64_render_wgpu::WgpuKnobs::default()
+    };
+    let (mut backend, session) =
+        fn64_render_wgpu::WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+    let has_gpu = backend
+        .create(&fn64_render::RenderConfig {
+            width,
+            height,
+            tv_type: fn64_runtime::TvType::default(),
+        })
+        .is_ok();
+    if !has_gpu {
+        teardown();
+        return;
+    }
+    set_render_backend(Box::new(backend), rdram.len());
+    set_raw_dpc_session(session);
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+
+    let words = vec![
+        (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0x2du32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0xF801_F801,
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ];
+    dispatch_words(&mut rdram, &words);
+
+    // Zero eager copyback into guest RDRAM under DeferredGpuResident!
+    let mut before_sync = vec![0u8; (width * height * 2) as usize];
+    fn64_runtime::RdramView::from_storage(&rdram)
+        .copy_logical_bytes(fn64_runtime::RdramAddr::from_offset(cfb_addr), &mut before_sync);
+    assert!(
+        before_sync.iter().all(|&b| b == 0),
+        "DeferredGpuResident must not eagerly copy GPU color target bytes into RDRAM"
+    );
+
+    let layout = fn64_render::ir::PhysicalMemoryLayout::try_new(rdram.len() as u32).unwrap();
+    let unrelated = layout.range(0x0020_0000, 0x0020_0100).unwrap();
+    assert_eq!(
+        crate::task_dispatch::rsp_commit::sync_gpu_resident_rdram_range(unrelated),
+        fn64_render::GpuRangeSyncOutcome::AlreadyCoherent
+    );
+
+    // Lazy fence-guarded sync on overlapping framebuffer range materializes exact pixels!
+    let cfb_range = layout.range(cfb_addr, cfb_addr + width * height * 2).unwrap();
+    assert_eq!(
+        crate::task_dispatch::rsp_commit::sync_gpu_resident_rdram_range(cfb_range),
+        fn64_render::GpuRangeSyncOutcome::Synchronized {
+            color_targets_synced: 1,
+            z_buffers_synced: 0,
+        }
+    );
+    let mut after_sync = vec![0u8; (width * height * 2) as usize];
+    fn64_runtime::RdramView::from_storage(&rdram)
+        .copy_logical_bytes(fn64_runtime::RdramAddr::from_offset(cfb_addr), &mut after_sync);
+    let expected: Vec<u8> = (0..(width * height))
+        .flat_map(|_| 0xF801u16.to_be_bytes())
+        .collect();
+    assert_eq!(
+        after_sync, expected,
+        "lazy GPU->RDRAM sync must materialize exact logical RGBA5551 pixels"
+    );
+
+    // Repeated sync on the already-synchronized range is a 0-stall no-op.
+    assert_eq!(
+        crate::task_dispatch::rsp_commit::sync_gpu_resident_rdram_range(cfb_range),
+        fn64_render::GpuRangeSyncOutcome::AlreadyCoherent
+    );
+    teardown();
+}
+
 mod audio_priority_join;
 mod committed_observations;
 mod netplay_shared_deadline;

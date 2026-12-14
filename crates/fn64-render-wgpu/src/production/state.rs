@@ -811,6 +811,7 @@ pub(super) enum PublishedVisualTargetMarker {
 pub(super) enum PendingColorPublication {
     Full(InitializedCandidateColorTarget),
     Sparse(SparseInitializedColorCheckpoint),
+    DeferredGpuResident(crate::targets::DeferredGpuTargetPublication),
 }
 
 impl PendingColorPublication {
@@ -818,6 +819,9 @@ impl PendingColorPublication {
         match self {
             Self::Full(initialized) => initialized,
             Self::Sparse(_) => panic!("a sparse CPU checkpoint cannot enter a compute segment"),
+            Self::DeferredGpuResident(_) => {
+                panic!("a deferred GPU-resident color target has no materialized host buffer")
+            }
         }
     }
 }
@@ -850,7 +854,9 @@ impl PendingFillPublication {
             super::color::visit_target_write_payloads(prior, own, &mut visit);
             writes = rest;
         }
-        super::color::visit_target_write_payloads(self.color.full(), writes, &mut visit);
+        if let PendingColorPublication::Full(full) = &self.color {
+            super::color::visit_target_write_payloads(full, writes, &mut visit);
+        }
     }
 
     /// Replays this pending publication's RGBA16 hidden-coverage updates onto
@@ -871,13 +877,14 @@ impl PendingFillPublication {
                 publication.apply_ref(hidden);
             }
         }
-        let full = self.color.full();
-        if let Ok(publication) = crate::targets::HiddenCoveragePublication::try_new(
-            full.key(),
-            full.device_bytes().device_bytes(),
-            full.coverage(),
-        ) {
-            publication.apply_ref(hidden);
+        if let PendingColorPublication::Full(full) = &self.color {
+            if let Ok(publication) = crate::targets::HiddenCoveragePublication::try_new(
+                full.key(),
+                full.device_bytes().device_bytes(),
+                full.coverage(),
+            ) {
+                publication.apply_ref(hidden);
+            }
         }
     }
 }
@@ -1049,6 +1056,7 @@ impl WgpuBackend {
         let initial = PhysicalTmemState::try_new()
             .map_err(WgpuBackendConstructionError::PhysicalTmemState)?;
         let geometry = super::presentation_geometry::LiveGeometry::default();
+        let probes = ProbePolicy::from_knobs(knobs);
         Ok((
             Self {
                 coordinator: authority.into_coordinator(initial),
@@ -1065,7 +1073,7 @@ impl WgpuBackend {
                 triangle_draw_output: None,
                 #[cfg(feature = "host-gpu-tests")]
                 collected_geometry_span: None,
-                probes: ProbePolicy::from_knobs(knobs),
+                probes,
                 compute_raster_checkpoint_probe: None,
                 compute_raster_probe_receipt: None,
                 compute_raster_replace_receipt: None,
@@ -1079,11 +1087,85 @@ impl WgpuBackend {
                 presented_field: None,
                 presented_source_field: None,
                 presented_post_vi_field: None,
-                committed_vi: CommittedVi::new(geometry.committed()),
+                committed_vi: CommittedVi::new(geometry.committed(), probes.dpc_readback_mode),
                 geometry,
             },
             session,
         ))
+    }
+
+    /// Returns the active [`crate::DpcReadbackMode`] policy governing live
+    /// GPU-routed `execute_raw_dpc` packets.
+    pub const fn dpc_readback_mode(&self) -> crate::DpcReadbackMode {
+        self.probes.dpc_readback_mode
+    }
+
+    /// Updates the live [`crate::DpcReadbackMode`] policy.
+    ///
+    /// When transitioning from `DeferredGpuResident` back to
+    /// `MaterializeHostDigest`, all currently dirty GPU-resident color and
+    /// depth surfaces are lazily materialized into `ColorTargetRegistry` first
+    /// so no subsequent host-digest consumer observes an unmaterialized resident.
+    pub fn set_dpc_readback_mode(
+        &mut self,
+        mode: crate::DpcReadbackMode,
+    ) -> Result<(), RenderError> {
+        if mode == crate::DpcReadbackMode::MaterializeHostDigest {
+            self.materialize_all_dirty_gpu_surfaces_into_registry()?;
+        }
+        self.probes.dpc_readback_mode = mode;
+        self.committed_vi.lock().set_dpc_readback_mode(mode);
+        Ok(())
+    }
+
+    fn materialize_all_dirty_gpu_surfaces_into_registry(&mut self) -> Result<(), RenderError> {
+        let Some(session) = self.rdp_raster_session.as_mut() else {
+            return Ok(());
+        };
+        let dirty_colors = session.all_dirty_color_keys();
+        let dirty_depths = session.all_dirty_z_keys();
+        if dirty_colors.is_empty() && dirty_depths.is_empty() {
+            return Ok(());
+        }
+        let Some(registry) = self.color_targets.as_mut() else {
+            return Ok(());
+        };
+        for key in dirty_colors {
+            let sg = session.current_color_surface_gen(key);
+            let readback = session
+                .materialize_lazy(key)
+                .map_err(|err| RenderError::Backend {
+                    backend: "render-wgpu/gpu-rdp-sync",
+                    reason: err.to_string(),
+                })?;
+            if let (Some(rb), Some(surface_gen)) = (readback, sg) {
+                registry
+                    .materialize_deferred_resident(key, surface_gen, rb.bytes, rb.coverage)
+                    .map_err(|err| RenderError::Backend {
+                        backend: "render-wgpu/gpu-rdp-sync",
+                        reason: err.to_string(),
+                    })?;
+            }
+        }
+        for z_key in dirty_depths {
+            let readback = session
+                .materialize_z_lazy(z_key)
+                .map_err(|err| RenderError::Backend {
+                    backend: "render-wgpu/gpu-rdp-sync",
+                    reason: err.to_string(),
+                })?;
+            if let Some(z_rb) = readback {
+                registry.publish_depth_surface(&crate::targets::StagedDepthSurface {
+                    address: z_key.address().get(),
+                    extent: z_key.extent(),
+                    cells: std::sync::Arc::new(z_rb.cells),
+                });
+            }
+        }
+        self.committed_vi
+            .lock()
+            .set_hidden_coverage(registry.hidden_coverage());
+        Ok(())
     }
 
     /// Admits one exact 4 KiB IMEM SHA-256 digest for Graphics HLE execution
@@ -1369,6 +1451,7 @@ impl WgpuBackend {
                 // Reset any prior session tied to an older `wgpu::Device`; the
                 // new session is created lazily on first `submit_gpu_rdp_batch`.
                 self.rdp_raster_session = None;
+                self.committed_vi.lock().clear_gpu_color_targets();
                 self.hle_raster_session = None;
                 self.triangle_target_extent = Some(TriangleTargetExtent {
                     width: cfg.width,
@@ -1595,6 +1678,9 @@ impl WgpuBackend {
                             if let Some(session) = self.rdp_raster_session.as_mut() {
                                 session.invalidate_overlapping_range(range);
                             }
+                            self.committed_vi
+                                .lock()
+                                .invalidate_gpu_color_overlapping(range);
                         }
                         crate::hle::execute::StagedHleWrite::Depth(z) => {
                             let range = z.range;
@@ -1610,6 +1696,9 @@ impl WgpuBackend {
                             if let Some(session) = self.rdp_raster_session.as_mut() {
                                 session.invalidate_overlapping_range(range);
                             }
+                            self.committed_vi
+                                .lock()
+                                .invalidate_gpu_color_overlapping(range);
                         }
                     }
                 }
@@ -1744,6 +1833,65 @@ impl WgpuBackend {
         self.rdp_raster_session
             .as_ref()
             .map(|session| session.sync_wait_total())
+    }
+
+    /// Production seam: encodes a zero-readback GPU VI scanout pass reading
+    /// directly from `GpuRdpRasterSession::gpu_color_cov_buffer(key)` into
+    /// `target_view` inside `encoder` with **0** `device.poll(Wait)` stalls.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(all(test, feature = "host-gpu-tests")), allow(dead_code))]
+    pub(crate) fn encode_vi_scanout_from_gpu_rdp_surface(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        key: ColorTargetKey,
+        vi_origin: crate::vi_scanout::pass::ViRdramOrigin,
+        source_dimensions: crate::vi_scanout::pass::ViDimensions,
+        source_format: crate::vi_scanout::pass::ViPixelFormat,
+        target_view: &wgpu::TextureView,
+        output_dimensions: crate::vi_scanout::pass::ViDimensions,
+        filters: crate::vi_scanout::pass::ViFilterConfig,
+    ) -> Result<(), RenderError> {
+        let color_cov_buf = self
+            .rdp_raster_session
+            .as_ref()
+            .ok_or_else(|| RenderError::Backend {
+                backend: "render-wgpu/vi-scanout",
+                reason: "GPU RDP raster session is not initialized".to_string(),
+            })?
+            .gpu_color_cov_buffer(key)
+            .map_err(|err| RenderError::Backend {
+                backend: "render-wgpu/vi-scanout",
+                reason: err.to_string(),
+            })?
+            .ok_or_else(|| RenderError::Backend {
+                backend: "render-wgpu/vi-scanout",
+                reason: format!("GPU RDP color target {key:?} is not resident"),
+            })?
+            .clone();
+        let pipeline = self
+            .triangle_pipeline
+            .as_deref_mut()
+            .ok_or_else(|| RenderError::Backend {
+                backend: "render-wgpu/vi-scanout",
+                reason: "GPU triangle pipeline is not initialized".to_string(),
+            })?;
+        pipeline.encode_vi_scanout_from_rdp_color_cov(
+            encoder,
+            &color_cov_buf,
+            key,
+            vi_origin,
+            source_dimensions,
+            source_format,
+            target_view,
+            output_dimensions,
+            filters,
+        )
+    }
+
+    /// Test/diagnostic helper: cumulative GPU VI scanout sync waits on `CommittedViState`.
+    #[cfg(all(test, feature = "host-gpu-tests"))]
+    pub(crate) fn gpu_vi_sync_wait_total(&self) -> u64 {
+        self.committed_vi.lock().gpu_vi_sync_wait_total()
     }
 
     /// Test/diagnostic helper: whether `key` is committed on GPU at `gen`.
@@ -2810,6 +2958,8 @@ impl RawDpcBackend for WgpuBackend {
                 None,
                 None,
                 rdp_raster_session,
+                self.probes.dpc_readback_mode,
+                None,
                 None,
             )
             .map_err(RenderError::from)?;
@@ -3071,11 +3221,13 @@ impl RawDpcBackend for WgpuBackend {
             let use_gpu_rdp_raster = self.triangle_pipeline.is_some()
                 && !self.probes.compute_raster_replace_enabled
                 && !self.probes.compute_raster_probe_enabled
-                && !self.probes.task_cpu_color_batch_enabled;
+                && (self.probes.dpc_readback_mode == crate::DpcReadbackMode::DeferredGpuResident
+                    || !self.probes.task_cpu_color_batch_enabled);
             if use_gpu_rdp_raster {
                 self.ensure_rdp_raster_session()
                     .expect("triangle_pipeline.is_some() guarantees GPU RDP session creation");
             }
+            let mut task_gpu_coherence = TaskBatchGpuCoherence::default();
             let mut batch = self.coordinator.begin_execution_batch();
             let mut members = bounds
                 .into_iter()
@@ -3264,9 +3416,8 @@ impl RawDpcBackend for WgpuBackend {
                     };
                     let ordinal = bound.ordinal();
                     let cpu_started = task_compute_census::cpu_started(slow_task.is_some());
-                    let ordered_cpu_batch = self
-                        .probes
-                        .task_cpu_color_batch_enabled
+                    let ordered_cpu_batch = (self.probes.task_cpu_color_batch_enabled
+                        && !use_gpu_rdp_raster)
                         .then_some(&mut ordered_cpu_color_batch);
                     let geometry = geometry_for(bound.submission());
                     let project_geometry = geometry.is_some_and(|plan| plan.draws());
@@ -3291,6 +3442,8 @@ impl RawDpcBackend for WgpuBackend {
                         ordered_cpu_batch,
                         task_cpu_phase_census.as_mut(),
                         rdp_raster_session,
+                        self.probes.dpc_readback_mode,
+                        use_gpu_rdp_raster.then_some(&mut task_gpu_coherence),
                         Some(&pending_publications),
                     )
                     .map_err(RenderError::from)?;
@@ -3348,33 +3501,70 @@ impl RawDpcBackend for WgpuBackend {
                         )
                         .map_err(WgpuRawDpcExecutionError::Target)
                         .map_err(RenderError::from)?;
-                        if members.peek().is_some()
-                            && matches!(&pending.color, PendingColorPublication::Full(_))
-                        {
-                            let shadow_registry = private_color_targets
-                                .as_mut()
-                                .expect("a staged color completion built the private registry");
-                            for prior in &pending.prior_targets {
-                                let prior_bytes = prior.device_bytes().device_bytes().len();
-                                task_compute_census::timed_shadow_clone(prior_bytes, || {
-                                    shadow_registry.commit_task_shadow_segment(
-                                        CompletedTaskColorSegment::new(prior),
+                        if members.peek().is_some() {
+                            match &pending.color {
+                                PendingColorPublication::Full(full) => {
+                                    let shadow_registry = private_color_targets
+                                        .as_mut()
+                                        .expect("a staged color completion built the private registry");
+                                    for prior in &pending.prior_targets {
+                                        let prior_bytes = prior.device_bytes().device_bytes().len();
+                                        task_compute_census::timed_shadow_clone(prior_bytes, || {
+                                            shadow_registry.commit_task_shadow_segment(
+                                                CompletedTaskColorSegment::new(prior),
+                                            )
+                                        })
+                                        .map_err(WgpuRawDpcExecutionError::Target)
+                                        .map_err(RenderError::from)?;
+                                        task_gpu_coherence
+                                            .invalidate_overlapping(prior.key().range());
+                                    }
+                                    let shadow_byte_count =
+                                        full.device_bytes().device_bytes().len();
+                                    task_compute_census::timed_shadow_clone(
+                                        shadow_byte_count,
+                                        || {
+                                            shadow_registry.commit_task_shadow_segment(
+                                                CompletedTaskColorSegment::new(full),
+                                            )
+                                        },
                                     )
-                                })
-                                .map_err(WgpuRawDpcExecutionError::Target)
-                                .map_err(RenderError::from)?;
-                            }
-                            let shadow_byte_count =
-                                pending.color.full().device_bytes().device_bytes().len();
-                            task_compute_census::timed_shadow_clone(shadow_byte_count, || {
-                                shadow_registry.commit_task_shadow_segment(
-                                    CompletedTaskColorSegment::new(pending.color.full()),
-                                )
-                            })
-                            .map_err(WgpuRawDpcExecutionError::Target)
-                            .map_err(RenderError::from)?;
-                            for depth in &pending.staged_depths {
-                                shadow_registry.publish_depth_surface(depth);
+                                    .map_err(WgpuRawDpcExecutionError::Target)
+                                    .map_err(RenderError::from)?;
+                                    if !matches!(
+                                        pending.execution_backend,
+                                        ColorExecutionBackend::GpuRdpRaster(_)
+                                    ) {
+                                        task_gpu_coherence
+                                            .invalidate_overlapping(full.key().range());
+                                    }
+                                    for depth in &pending.staged_depths {
+                                        shadow_registry.publish_depth_surface(depth);
+                                    }
+                                }
+                                PendingColorPublication::DeferredGpuResident(deferred) => {
+                                    let shadow_registry = private_color_targets
+                                        .as_mut()
+                                        .expect("a staged color completion built the private registry");
+                                    for prior in &pending.prior_targets {
+                                        let prior_bytes = prior.device_bytes().device_bytes().len();
+                                        task_compute_census::timed_shadow_clone(prior_bytes, || {
+                                            shadow_registry.commit_task_shadow_segment(
+                                                CompletedTaskColorSegment::new(prior),
+                                            )
+                                        })
+                                        .map_err(WgpuRawDpcExecutionError::Target)
+                                        .map_err(RenderError::from)?;
+                                    }
+                                    shadow_registry
+                                        .commit_task_shadow_deferred(deferred)
+                                        .map_err(WgpuRawDpcExecutionError::Target)
+                                        .map_err(RenderError::from)?;
+                                    for depth in &pending.staged_depths {
+                                        shadow_registry.publish_depth_surface(depth);
+                                    }
+                                }
+                                PendingColorPublication::Sparse(_) => {}
                             }
                         }
                         pending_publications.push_back(pending);
@@ -3511,7 +3701,7 @@ impl RawDpcBackend for WgpuBackend {
                     );
                     return payloads;
                 }
-                PendingColorPublication::Full(_) => {}
+                PendingColorPublication::Full(_) | PendingColorPublication::DeferredGpuResident(_) => {}
             }
         }
         let slice_from_target = |target: &InitializedCandidateColorTarget,
@@ -3526,7 +3716,6 @@ impl RawDpcBackend for WgpuBackend {
                 .get(start..end)
                 .map(Arc::<[u8]>::from)
         };
-        let initialized = pending.color.full();
         let slice_write = |target: &InitializedCandidateColorTarget, write: &CompletedWrite| {
             let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
             else {
@@ -3552,8 +3741,10 @@ impl RawDpcBackend for WgpuBackend {
                 payloads.push(slice_write(prior, write));
             }
         }
-        for write in write_iter {
-            payloads.push(slice_write(initialized, write));
+        if let PendingColorPublication::Full(initialized) = &pending.color {
+            for write in write_iter {
+                payloads.push(slice_write(initialized, write));
+            }
         }
         payloads
     }
@@ -3582,6 +3773,33 @@ impl RawDpcBackend for WgpuBackend {
                 )
             }
         };
+        // If the published target stayed GPU-resident under `DeferredGpuResident`,
+        // lazily materialize it via fence-guarded readback before building the snapshot.
+        let deferred_sg = self
+            .color_targets
+            .as_ref()
+            .and_then(|registry| {
+                registry
+                    .residents()
+                    .iter()
+                    .find(|resident| resident.key() == key)
+                    .and_then(|resident| resident.deferred_surface_generation())
+            });
+        if let Some(expected_sg) = deferred_sg {
+            if let (Some(session), Some(registry)) = (
+                self.rdp_raster_session.as_mut(),
+                self.color_targets.as_mut(),
+            ) {
+                if let Ok(Some(rb)) = session.materialize_lazy(key) {
+                    let _ = registry.materialize_deferred_resident(
+                        key,
+                        expected_sg,
+                        rb.bytes,
+                        rb.coverage,
+                    );
+                }
+            }
+        }
         let resident = self
             .color_targets
             .as_ref()
@@ -3593,6 +3811,110 @@ impl RawDpcBackend for WgpuBackend {
             })
             .ok_or(fn64_render::RawDpcVisualTargetSnapshotRefusal::NoPublishedColorTarget)?;
         resident.visual_snapshot(submission)
+    }
+
+    fn sync_gpu_resident_rdram_range(
+        &mut self,
+        range: fn64_render_ir::PhysicalRange,
+        rdram: &mut [u8],
+    ) -> Result<fn64_render::GpuRangeSyncOutcome, RenderError> {
+        let Some(session) = self.rdp_raster_session.as_mut() else {
+            return Ok(fn64_render::GpuRangeSyncOutcome::AlreadyCoherent);
+        };
+        let dirty_colors = session.dirty_color_keys_overlapping(range);
+        let dirty_depths = session.dirty_z_keys_overlapping(range);
+        if dirty_colors.is_empty() && dirty_depths.is_empty() {
+            return Ok(fn64_render::GpuRangeSyncOutcome::AlreadyCoherent);
+        }
+        let mut color_targets_synced = 0u32;
+        let mut z_buffers_synced = 0u32;
+        for key in dirty_colors {
+            if (key.range().end() as usize) > rdram.len() {
+                return Err(RenderError::Backend {
+                    backend: "render-wgpu/gpu-rdp-sync",
+                    reason: format!(
+                        "GPU color target range [{:#x}, {:#x}) exceeds RDRAM length {:#x}",
+                        key.range().start().get(),
+                        key.range().end(),
+                        rdram.len()
+                    ),
+                });
+            }
+            let sg = session.current_color_surface_gen(key);
+            let readback = session
+                .materialize_lazy(key)
+                .map_err(|err| RenderError::Backend {
+                    backend: "render-wgpu/gpu-rdp-sync",
+                    reason: err.to_string(),
+                })?;
+            if let Some(rb) = readback {
+                fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
+                    fn64_runtime::RdramAddr::from_offset(key.address().get()),
+                    &rb.bytes,
+                );
+                if let (Some(registry), Some(surface_gen)) = (self.color_targets.as_mut(), sg) {
+                    registry
+                        .materialize_deferred_resident(key, surface_gen, rb.bytes, rb.coverage)
+                        .map_err(|err| RenderError::Backend {
+                            backend: "render-wgpu/gpu-rdp-sync",
+                            reason: err.to_string(),
+                        })?;
+                }
+                color_targets_synced = color_targets_synced.saturating_add(1);
+            }
+        }
+        for z_key in dirty_depths {
+            if (z_key.range().end() as usize) > rdram.len() {
+                return Err(RenderError::Backend {
+                    backend: "render-wgpu/gpu-rdp-sync",
+                    reason: format!(
+                        "GPU depth buffer range [{:#x}, {:#x}) exceeds RDRAM length {:#x}",
+                        z_key.range().start().get(),
+                        z_key.range().end(),
+                        rdram.len()
+                    ),
+                });
+            }
+            let readback = session
+                .materialize_z_lazy(z_key)
+                .map_err(|err| RenderError::Backend {
+                    backend: "render-wgpu/gpu-rdp-sync",
+                    reason: err.to_string(),
+                })?;
+            if let Some(z_rb) = readback {
+                let mut z_bytes = Vec::with_capacity(z_rb.cells.len() * 2);
+                for &(z, dz) in &z_rb.cells {
+                    let encoded_z = crate::depth_mode::encode_z(z);
+                    let visible = (encoded_z << 2) | (u16::from(dz >> 2) & 0x3);
+                    z_bytes.extend_from_slice(&visible.to_be_bytes());
+                }
+                fn64_runtime::RdramViewMut::from_storage(rdram).write_logical_bytes(
+                    fn64_runtime::RdramAddr::from_offset(z_key.address().get()),
+                    &z_bytes,
+                );
+                if let Some(registry) = self.color_targets.as_mut() {
+                    registry.publish_depth_surface(&crate::targets::StagedDepthSurface {
+                        address: z_key.address().get(),
+                        extent: z_key.extent(),
+                        cells: std::sync::Arc::new(z_rb.cells),
+                    });
+                }
+                z_buffers_synced = z_buffers_synced.saturating_add(1);
+            }
+        }
+        if let Some(registry) = self.color_targets.as_ref() {
+            self.committed_vi
+                .lock()
+                .set_hidden_coverage(registry.hidden_coverage());
+        }
+        if color_targets_synced == 0 && z_buffers_synced == 0 {
+            Ok(fn64_render::GpuRangeSyncOutcome::AlreadyCoherent)
+        } else {
+            Ok(fn64_render::GpuRangeSyncOutcome::Synchronized {
+                color_targets_synced,
+                z_buffers_synced,
+            })
+        }
     }
 
     fn publish_raw_dpc(
@@ -3640,7 +3962,12 @@ impl RawDpcBackend for WgpuBackend {
             let target_key = match &pending.color {
                 PendingColorPublication::Full(initialized) => initialized.key(),
                 PendingColorPublication::Sparse(checkpoint) => checkpoint.key(),
+                PendingColorPublication::DeferredGpuResident(deferred) => deferred.key(),
             };
+            let is_deferred_gpu = matches!(
+                pending.color,
+                PendingColorPublication::DeferredGpuResident(_)
+            );
             let exact_physical_coverage = pending.exact_physical_coverage;
             let execution_backend = pending.execution_backend;
             let prior_keys: Vec<ColorTargetKey> =
@@ -3660,6 +3987,16 @@ impl RawDpcBackend for WgpuBackend {
                         .prepare_publication(initialized)
                         .unwrap_or_else(|error| {
                             panic!("color-target publication rejected after guest commit: {error}")
+                        })
+                        .publish();
+                    Some(gen)
+                }
+                PendingColorPublication::DeferredGpuResident(deferred) => {
+                    let gen = deferred.generation();
+                    registry
+                        .prepare_deferred_gpu_publication(deferred)
+                        .unwrap_or_else(|error| {
+                            panic!("deferred GPU color-target publication rejected after guest commit: {error}")
                         })
                         .publish();
                     Some(gen)
@@ -3685,8 +4022,14 @@ impl RawDpcBackend for WgpuBackend {
             for depth in &pending.staged_depths {
                 registry.publish_depth_surface(depth);
             }
+            let mut committed_gpu_vi_surface: Option<(
+                wgpu::Buffer,
+                crate::targets::rdp_raster::SurfaceGeneration,
+                wgpu::Device,
+                wgpu::Queue,
+            )> = None;
             if let Some(session) = self.rdp_raster_session.as_mut() {
-                for prior_key in prior_keys {
+                for &prior_key in &prior_keys {
                     session.invalidate(prior_key);
                     session.invalidate_color_overlapping_except(prior_key);
                     session.invalidate_z_overlapping_range_except(prior_key.range(), None);
@@ -3703,6 +4046,18 @@ impl RawDpcBackend for WgpuBackend {
                                     gen,
                                     token.color_surface_gen,
                                 );
+                                if is_deferred_gpu {
+                                    if let Ok(Some((buf, sg))) =
+                                        session.committed_color_buffer_clone(target_key)
+                                    {
+                                        committed_gpu_vi_surface = Some((
+                                            buf,
+                                            sg,
+                                            session.device().clone(),
+                                            session.queue().clone(),
+                                        ));
+                                    }
+                                }
                             }
                         }
                         if let Some((z_key, z_surface_gen)) = token.z_commit {
@@ -3744,7 +4099,32 @@ impl RawDpcBackend for WgpuBackend {
                 }
             }
             let mut committed = self.committed_vi.lock();
+            for prior_key in prior_keys {
+                committed.invalidate_gpu_color_overlapping(prior_key.range());
+            }
+            if let Some((buf, sg, device, queue)) = committed_gpu_vi_surface {
+                committed.publish_gpu_color_target(target_key, buf, sg, &device, &queue);
+            } else {
+                committed.invalidate_gpu_color_overlapping(target_key.range());
+            }
             if self.geometry.requested().is_some() {
+                if let Some(expected_sg) = registry
+                    .residents()
+                    .iter()
+                    .find(|r| r.key() == target_key)
+                    .and_then(|r| r.deferred_surface_generation())
+                {
+                    if let Some(session) = self.rdp_raster_session.as_mut() {
+                        if let Ok(Some(rb)) = session.materialize_lazy(target_key) {
+                            let _ = registry.materialize_deferred_resident(
+                                target_key,
+                                expected_sg,
+                                rb.bytes,
+                                rb.coverage,
+                            );
+                        }
+                    }
+                }
                 let resident = registry
                     .residents()
                     .iter()

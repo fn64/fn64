@@ -288,7 +288,7 @@ pub use interpolation::{
     ModelTransform, PresentationInterpolationControl, Quat, SubframeScheduler, Transform3D,
     TransformInterpolationHook, TransformInterpolationPolicy, TransformInterpolator,
 };
-pub use knobs::WgpuKnobs;
+pub use knobs::{DpcReadbackMode, WgpuKnobs};
 pub use post_process::{
     presentation_viewport, presentation_viewport_for_config, select_surface_config,
     PostOutputEncoding, PostPassKind, PostProcessChain, PostProcessConfig, PostProcessPlan,

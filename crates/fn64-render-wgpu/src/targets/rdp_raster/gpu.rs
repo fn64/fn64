@@ -257,6 +257,14 @@ impl GpuRdpRasterBackend {
         self.sync_wait_total
     }
 
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
     /// Exposes the device-resident `u32`-packed color+coverage storage buffer
     /// for zero-readback consumption by downstream GPU passes (e.g. VI scanout).
     pub(crate) fn gpu_color_cov_buffer(

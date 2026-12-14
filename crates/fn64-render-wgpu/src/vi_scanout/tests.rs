@@ -3643,3 +3643,230 @@ fn vi_scanout_180_field_cpu_vs_gpu_zero_readback_benchmark() {
         gpu_pass.sync_wait_total(),
     );
 }
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn gpu_vi_scanout_from_rdp_color_cov_buffer_matches_cpu_golden_bit_exact_zero_waits() {
+    use super::gpu::GpuViScanoutPass;
+    use super::pass::{
+        CpuFramebufferSlice, CpuViScanoutPass, GpuFramebufferHandle, PresentTarget, ViDeblurMode,
+        ViDimensions, ViFilterConfig, ViPixelFormat, ViRdramOrigin, ViScanoutBackendKind,
+        ViScanoutPass, ViScanoutRequest, ViScanoutSource,
+    };
+    use crate::targets::rdp_raster::session::{DepthAttachmentSeed, GpuRdpRasterSession};
+    use crate::targets::rdp_raster::{RdpDrawBatch, RdpDrawCommand, RdpFillRectOp, SurfaceSeed};
+    use crate::targets::{
+        ColorCoverageState, ColorTargetExtent, ColorTargetFormat, ColorTargetKey,
+        RdramHiddenCoverage, RdpScissorRect,
+    };
+    use fn64_render_ir::PhysicalMemoryLayout;
+
+    let renderer = match pollster::block_on(
+        crate::targets::UninitializedTrianglePipeline::new(crate::HeadlessBackend::AnyNative)
+            .request(),
+    )
+    .expect("host GPU adapter available for host-gpu-tests")
+    {
+        crate::targets::TrianglePipelineDeviceOutcome::Ready(r) => r,
+        crate::targets::TrianglePipelineDeviceOutcome::NoAdapter(n) => {
+            panic!("host-gpu-tests requires an adapter: {n:?}")
+        }
+    };
+    let device = renderer.device().clone();
+    let queue = renderer.queue().clone();
+    let mut rdp_session = GpuRdpRasterSession::new(device.clone(), queue.clone());
+    let mut gpu_pass = GpuViScanoutPass::new(device.clone(), queue.clone());
+    let mut cpu_pass = CpuViScanoutPass;
+
+    let layout = PhysicalMemoryLayout::try_new(0x0080_0000).unwrap();
+    let width = 32u32;
+    let height = 24u32;
+    let extent = ColorTargetExtent::try_new(width, height).unwrap();
+    let origin_addr = 0x0001_0000u32;
+
+    for format in [ColorTargetFormat::Rgba16, ColorTargetFormat::Rgba32] {
+        let key =
+            ColorTargetKey::try_new(layout.address(origin_addr).unwrap(), extent, format).unwrap();
+        let pixels = extent.pixels() as usize;
+        let bpp = format.bytes_per_pixel() as usize;
+        let mut seed_bytes = vec![0u8; pixels * bpp];
+        let mut seed_cov = ColorCoverageState::unknown(extent);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let idx = y * width as usize + x;
+                let cov_val = (((x * 3 + y * 5) % 8) + 1) as u8;
+                seed_cov.set_exact(idx, crate::Coverage::new(cov_val));
+                if format == ColorTargetFormat::Rgba16 {
+                    let r5 = ((x * 31) / width as usize) as u16;
+                    let g5 = ((y * 31) / height as usize) as u16;
+                    let b5 = (x ^ y) as u16 & 31;
+                    let stored = cov_val - 1;
+                    let low_bit = u16::from((stored >> 2) & 1);
+                    let hw = (r5 << 11) | (g5 << 6) | (b5 << 1) | low_bit;
+                    seed_bytes[idx * 2..idx * 2 + 2].copy_from_slice(&hw.to_be_bytes());
+                } else {
+                    let r = ((x * 255) / width as usize) as u8;
+                    let g = ((y * 255) / height as usize) as u8;
+                    let b = ((x ^ y) as u8).wrapping_mul(7);
+                    let a_cov = ((cov_val - 1) << 5) | 0x1f;
+                    seed_bytes[idx * 4..idx * 4 + 4].copy_from_slice(&[r, g, b, a_cov]);
+                }
+            }
+        }
+        let fill_color = if format == ColorTargetFormat::Rgba16 {
+            0xF801_F801u32
+        } else {
+            0xE040_20FFu32
+        };
+        let fill_op = RdpFillRectOp::try_new(
+            key,
+            crate::state::OtherMode::from_wire(3u32 << 20, 0),
+            crate::state::FillColor::from_wire(fill_color),
+            crate::FillRectangle::from_wire_fields(6 * 4, 4 * 4, 19 * 4, 15 * 4),
+            RdpScissorRect::from_wire_quarter_pixels(
+                0,
+                0,
+                0,
+                (width * 4) as u16,
+                (height * 4) as u16,
+            ),
+        )
+        .unwrap()
+        .expect("visible fill rect");
+        let batch = RdpDrawBatch::try_new(key, vec![RdpDrawCommand::FillRect(fill_op)]).unwrap();
+        rdp_session.invalidate(key);
+        let _fences = rdp_session
+            .submit_batch(
+                SurfaceSeed::Existing {
+                    bytes: &seed_bytes,
+                    coverage: &seed_cov,
+                },
+                DepthAttachmentSeed::None,
+                &batch,
+            )
+            .unwrap();
+
+        let waits_before = rdp_session.sync_wait_total();
+        let vi_waits_before = gpu_pass.sync_wait_total();
+        let color_cov_buf = rdp_session
+            .gpu_color_cov_buffer(key)
+            .unwrap()
+            .expect("GPU surface is resident");
+
+        let vi_format = match format {
+            ColorTargetFormat::Rgba16 => ViPixelFormat::Rgba16,
+            ColorTargetFormat::Rgba32 => ViPixelFormat::Rgba32,
+        };
+        let wrong_format = match vi_format {
+            ViPixelFormat::Rgba16 => ViPixelFormat::Rgba32,
+            ViPixelFormat::Rgba32 => ViPixelFormat::Rgba16,
+        };
+        assert!(GpuFramebufferHandle::from_rdp_color_cov_buffer(
+            color_cov_buf,
+            key,
+            ViRdramOrigin::aligned(origin_addr, wrong_format).unwrap(),
+            ViDimensions::new(width, height).unwrap(),
+            wrong_format,
+        )
+        .is_err());
+        assert!(GpuFramebufferHandle::from_rdp_color_cov_buffer(
+            color_cov_buf,
+            key,
+            ViRdramOrigin::aligned(origin_addr - 4, vi_format).unwrap(),
+            ViDimensions::new(width, height).unwrap(),
+            vi_format,
+        )
+        .is_err());
+
+        let status = match format {
+            ColorTargetFormat::Rgba16 => 0x0001_001eu32, // RGBA16 + dither restore + AA + divot + gamma + gamma dither
+            ColorTargetFormat::Rgba32 => 0x0000_001fu32, // RGBA32 + AA + divot + gamma + gamma dither
+        };
+        let out_w = width * 2;
+        let out_h = height - 2;
+        let registers = live_registers(
+            status,
+            origin_addr,
+            width,
+            0,
+            out_w,
+            0,
+            out_h * 2,
+            0x0200,
+            0x0400,
+        );
+        let vi = ViPresentation {
+            noise_seed: 0x1234_5678_9abc_def0,
+            ..presentation(registers)
+        };
+        let out_dims = ViDimensions::new(out_w, out_h).unwrap();
+        let src_dims = ViDimensions::new(width, out_h + 1).unwrap();
+        let filters =
+            ViFilterConfig::from_presentation(vi, registers, vi_format, ViDeblurMode::Reference)
+                .unwrap();
+        let handle = GpuFramebufferHandle::from_rdp_color_cov_buffer(
+            color_cov_buf,
+            key,
+            ViRdramOrigin::aligned(origin_addr, vi_format).unwrap(),
+            src_dims,
+            vi_format,
+        )
+        .unwrap();
+
+        let (resident_img, receipt) = gpu_pass
+            .scan_out_to_resident_image(ViScanoutRequest {
+                source: ViScanoutSource::Gpu(handle),
+                output_dimensions: out_dims,
+                filters,
+            })
+            .unwrap();
+        assert_eq!(receipt.backend, ViScanoutBackendKind::GpuZeroReadback);
+        assert_eq!(receipt.sync_wait_count, 0);
+        assert_eq!(
+            rdp_session.sync_wait_total(),
+            waits_before,
+            "RDP -> GPU VI scanout must issue 0 RDP sync waits"
+        );
+        assert_eq!(
+            gpu_pass.sync_wait_total(),
+            vi_waits_before,
+            "RDP -> GPU VI scanout must issue 0 VI sync waits"
+        );
+
+        use fn64_render::ResidentPresentationImage as _;
+        let gpu_rgba8 = resident_img.read_rgba8().unwrap();
+
+        let rb = rdp_session.materialize_lazy(key).unwrap().unwrap();
+        let mut rdram = vec![0u8; 0x0080_0000];
+        fn64_runtime::RdramViewMut::from_storage(&mut rdram).write_logical_bytes(
+            fn64_runtime::RdramAddr::from_offset(origin_addr),
+            &rb.bytes,
+        );
+        let mut hidden = RdramHiddenCoverage::new(layout);
+        if format == ColorTargetFormat::Rgba16 {
+            hidden.publish(key, &rb.bytes, &rb.coverage).unwrap();
+        }
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        let (slice, validated_out) =
+            CpuFramebufferSlice::validate(vi, registers, &memory, Some(&hidden))
+                .unwrap()
+                .unwrap();
+        assert_eq!(validated_out, out_dims);
+        assert_eq!(slice.source_dimensions, src_dims);
+        let mut cpu_rgba8 = Vec::new();
+        cpu_pass
+            .execute(
+                ViScanoutRequest {
+                    source: ViScanoutSource::Cpu(slice),
+                    output_dimensions: out_dims,
+                    filters,
+                },
+                PresentTarget::CpuRgba8(&mut cpu_rgba8),
+            )
+            .unwrap();
+        assert_eq!(
+            gpu_rgba8, cpu_rgba8,
+            "GPU VI scanout directly from gpu_color_cov_buffer must match CPU golden oracle bit-for-bit ({format:?})"
+        );
+    }
+}

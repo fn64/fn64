@@ -82,6 +82,10 @@ impl SurfaceGeneration {
     pub(super) const fn next(self) -> Self {
         Self(self.0 + 1)
     }
+
+    pub(crate) const fn as_u64(self) -> u64 {
+        self.0
+    }
 }
 
 /// Where a resident surface's authoritative pixel+coverage+depth bytes live.
@@ -226,6 +230,18 @@ impl ZBufferKey {
 
     pub(crate) const fn byte_len(self) -> u32 {
         self.extent.pixels().saturating_mul(2)
+    }
+
+    pub(crate) fn range(self) -> fn64_render_ir::PhysicalRange {
+        let start = self.address.get();
+        let end = start
+            .checked_add(self.byte_len())
+            .expect("ZBufferKey validated end address fits u32");
+        self.address
+            .layout()
+            .range(start, end)
+            .or_else(|_| fn64_render_ir::PhysicalRange::try_new(start, end))
+            .expect("ZBufferKey validated range fits RDP address space")
     }
 
     pub(crate) const fn overlaps_range(self, range: fn64_render_ir::PhysicalRange) -> bool {

@@ -509,6 +509,12 @@ impl PresentCache {
         mode: PresentCacheMode,
     ) -> bool {
         self.stats.post_vi_checks += 1;
+        // GPU-resident post-VI fields stage straight on the GPU; reading them
+        // back to CPU just to diff against the last uploaded buffer would add
+        // a synchronous stall that costs far more than the GPU blit it skips.
+        if field.resident_image().is_some() {
+            return false;
+        }
         let stride = field.width() as usize;
         let width = crate::present_policy::presented_width(stride, policy.overscan() as usize);
         let height = field.height() as usize;

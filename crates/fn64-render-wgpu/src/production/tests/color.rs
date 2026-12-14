@@ -245,6 +245,8 @@ fn the_mixed_fixture_really_carries_a_texrect_and_a_raw_triangle() {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
+        task_gpu_coherence: None,
         earlier_task_writes: None,
     };
     coordinator.execution_view(&bound, &mut plan_visitor, &mut view);
@@ -910,6 +912,8 @@ fn the_gpu_projection_list_gives_each_sprite_its_own_tmem_image() {
         None,
         None,
         None,
+        crate::DpcReadbackMode::MaterializeHostDigest,
+        None,
         None,
     )
     .expect("the sprite strip must execute");
@@ -993,6 +997,8 @@ fn a_cpu_only_draw_omits_diagnostic_tmem_projections() {
         None,
         None,
         None,
+        None,
+        crate::DpcReadbackMode::MaterializeHostDigest,
         None,
         None,
     )
@@ -1235,6 +1241,8 @@ fn a_triangle_before_the_first_load_projects_durable_tmem_not_the_post_image() {
         None,
         None,
         None,
+        None,
+        crate::DpcReadbackMode::MaterializeHostDigest,
         None,
         None,
     )
@@ -3161,6 +3169,8 @@ fn a_raw_dpc_packet_does_not_apply_later_combiner_state_retroactively() {
         defer_compute_replacement: false,
         deferred_compute: None,
         rdp_raster_session: None,
+        dpc_readback_mode: crate::DpcReadbackMode::MaterializeHostDigest,
+        task_gpu_coherence: None,
         earlier_task_writes: None,
     };
     backend
@@ -4489,5 +4499,646 @@ fn live_execute_raw_dpc_routes_through_gpu_rdp_raster_session_bit_exact() {
     assert_eq!(
         gpu_bytes, cpu_bytes,
         "live GPU-routed execute_raw_dpc bytes diverged from authoritative CPU path"
+    );
+}
+
+#[cfg(feature = "host-gpu-tests")]
+fn make_test_vi_presentation(
+    status: u32,
+    origin: u32,
+    width: u32,
+    out_width: u32,
+    out_height: u32,
+    x_scale: u32,
+    y_scale: u32,
+    noise_seed: u64,
+) -> (fn64_render::ViScanoutRegisters, fn64_render::ViPresentation) {
+    let mut words = [0u32; fn64_render::ViScanoutRegisters::WORD_COUNT];
+    words[0] = status;
+    words[1] = origin;
+    words[2] = width;
+    words[9] = out_width;
+    words[10] = out_height * 2;
+    words[12] = x_scale;
+    words[13] = y_scale;
+    let registers = fn64_render::ViScanoutRegisters::from_words(words);
+    let vi = fn64_render::ViPresentation {
+        blanked: false,
+        fade: None,
+        repeat_line: false,
+        scanout: fn64_render::ViScanoutState::Registers(registers),
+        noise_seed,
+    };
+    (registers, vi)
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn deferred_gpu_resident_execute_raw_dpc_to_gpu_vi_scanout_zero_waits_and_bit_exact() {
+    use fn64_render::{
+        GpuRangeSyncOutcome, PresentRequest, PresentedPostViFieldAvailability, RawDpcBackend,
+        RenderBackend,
+    };
+
+    let cfb_addr = 0x0000_2000u32;
+    let z_addr = 0x0000_3000u32;
+    let width = 32u32;
+    let height = 24u32;
+
+    let make_tri_words = |y_top: u32, r: i32, g: i32, b: i32, z: u32| -> Vec<u32> {
+        let mut tri_words: Vec<u32> = vec![
+            (0x0du32 << 24) | (1u32 << 23) | ((y_top + 14) * 4),
+            (((y_top + 7) * 4) << 16) | (y_top * 4),
+            (24u32) << 16,
+            (-0x0000_8000i32) as u32,
+            (4u32) << 16,
+            0x0000_4000,
+            (24u32) << 16,
+            0,
+        ];
+        let pack_hi = |a: i32, b: i32| (((a >> 16) as u16 as u32) << 16) | ((b >> 16) as u16 as u32);
+        tri_words.extend([
+            pack_hi(r << 16, g << 16),
+            pack_hi(b << 16, 255 << 16),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        tri_words.extend([z, 0x0000_8000, 0x0000_4000, 0x0000_4000]);
+        tri_words
+    };
+
+    // Packet 1: clear color target + first Z-buffered shaded triangle
+    let mut pkt1: Vec<u32> = Vec::new();
+    pkt1.extend([(0x3fu32 << 24) | (2u32 << 19) | (width - 1), cfb_addr]);
+    pkt1.extend([0x3eu32 << 24, z_addr]);
+    pkt1.extend([0x2du32 << 24, ((width * 4) << 12) | (height * 4)]);
+    pkt1.extend([(0x2fu32 << 24) | (3u32 << 20), 0]);
+    pkt1.extend([0x37u32 << 24, 0x0001_0001]);
+    pkt1.extend([
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ]);
+    pkt1.extend([(0x2fu32 << 24) | (3u32 << 4), 0x0010 | 0x0020 | (2u32 << 8)]);
+    pkt1.extend([
+        (0x3cu32 << 24) | (15u32 << 5) | 31u32,
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32,
+    ]);
+    pkt1.extend_from_slice(&make_tri_words(3, 210, 70, 140, 0x1000_0000));
+
+    // Packet 2: reuses the resident color AND shared Z buffer for a second overlapping triangle
+    let pkt2 = make_tri_words(6, 50, 220, 90, 0x0800_0000);
+
+    let (_registers, vi) = make_test_vi_presentation(
+        0x0001_3202,
+        cfb_addr,
+        width,
+        width * 2,
+        height - 1,
+        0x0200,
+        0x0400,
+        1,
+    );
+
+    let run_mode = |mode: crate::DpcReadbackMode| -> (WgpuBackend, Vec<u8>, fn64_render::PresentedPostViField) {
+        let knobs = crate::WgpuKnobs {
+            dpc_readback_mode: mode,
+            ..crate::WgpuKnobs::default()
+        };
+        let (mut backend, mut session) = WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        backend
+            .create_inner(&fn64_render::RenderConfig::ntsc(width, height))
+            .expect("host GPU create_inner succeeds");
+        let mut rdram = vec![0u8; 0x0080_0000];
+
+        for words in [&pkt1, &pkt2] {
+            let planned = plan_with_no_reads(&mut backend, &session, words.clone());
+            let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+            let submission = bound.submission();
+            let prepared = backend.execute_raw_dpc(bound).unwrap();
+            let staged = backend.staged_guest_render_target_writes(submission);
+            if mode == crate::DpcReadbackMode::DeferredGpuResident {
+                assert!(
+                    staged.iter().all(|w| w.content().is_deferred_gpu_resident()),
+                    "DeferredGpuResident mode must emit DeferredGpuResident write tokens"
+                );
+                assert!(
+                    backend.committed_guest_render_target_bytes(submission).is_empty(),
+                    "DeferredGpuResident mode must not materialize host payload bytes"
+                );
+            } else {
+                assert!(
+                    staged.iter().all(|w| !w.content().is_deferred_gpu_resident()),
+                    "MaterializeHostDigest mode must emit materialized digests"
+                );
+            }
+            let committed = session
+                .commit_guest_render_target_writes(prepared, staged.clone())
+                .unwrap();
+            if mode == crate::DpcReadbackMode::MaterializeHostDigest {
+                let payloads = backend.committed_guest_render_target_bytes(submission);
+                let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+                for (w, p) in staged.iter().zip(payloads.iter()) {
+                    let fn64_render_ir::ResourceRegion::Rdram { range, .. } = w.access().region() else {
+                        unreachable!();
+                    };
+                    view.write_logical_bytes(
+                        fn64_runtime::RdramAddr::from_offset(range.start().get()),
+                        p,
+                    );
+                }
+            }
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+        }
+
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        backend
+            .present(PresentRequest::live(vi, memory))
+            .expect("present succeeds");
+        let PresentedPostViFieldAvailability::Ready(post_vi) =
+            backend.take_presented_post_vi_field()
+        else {
+            panic!("expected Ready PresentedPostViField");
+        };
+        (backend, rdram, post_vi)
+    };
+
+    let (mat_backend, mat_rdram, mat_post_vi) =
+        run_mode(crate::DpcReadbackMode::MaterializeHostDigest);
+    let (mut def_backend, mut def_rdram, def_post_vi) =
+        run_mode(crate::DpcReadbackMode::DeferredGpuResident);
+
+    assert_eq!(
+        def_backend.gpu_rdp_sync_wait_total(),
+        Some(0),
+        "DeferredGpuResident execute_raw_dpc + present must issue 0 RDP sync waits"
+    );
+    assert_eq!(
+        def_backend.gpu_vi_sync_wait_total(),
+        0,
+        "DeferredGpuResident GPU VI scanout must issue 0 VI sync waits"
+    );
+    assert!(
+        def_post_vi.resident_image().is_some(),
+        "DeferredGpuResident present must yield a GPU-resident PresentedPostViField"
+    );
+    assert!(
+        mat_backend.gpu_rdp_sync_wait_total().unwrap_or(0) >= 4,
+        "MaterializeHostDigest baseline must have materialized both packets' color+Z"
+    );
+
+    assert_eq!(
+        def_post_vi.rgba8(),
+        mat_post_vi.rgba8(),
+        "DeferredGpuResident GPU VI scanout diverged from MaterializeHostDigest CPU VI scanout"
+    );
+
+    let unrelated = fn64_render_ir::PhysicalRange::try_new(0x0010_0000, 0x0010_0100).unwrap();
+    assert_eq!(
+        def_backend
+            .sync_gpu_resident_rdram_range(unrelated, &mut def_rdram)
+            .unwrap(),
+        GpuRangeSyncOutcome::AlreadyCoherent
+    );
+    assert_eq!(
+        def_backend.gpu_rdp_sync_wait_total(),
+        Some(0),
+        "non-overlapping range sync must issue 0 GPU waits"
+    );
+
+    let cfb_range =
+        fn64_render_ir::PhysicalRange::try_new(cfb_addr, cfb_addr + width * height * 2).unwrap();
+    assert_eq!(
+        def_backend
+            .sync_gpu_resident_rdram_range(cfb_range, &mut def_rdram)
+            .unwrap(),
+        GpuRangeSyncOutcome::Synchronized {
+            color_targets_synced: 1,
+            z_buffers_synced: 0,
+        }
+    );
+    assert_eq!(
+        def_backend.gpu_rdp_sync_wait_total(),
+        Some(1),
+        "first overlapping CFB sync triggers exactly 1 lazy readback"
+    );
+    let mut def_cfb = vec![0u8; (width * height * 2) as usize];
+    let mut mat_cfb = vec![0u8; (width * height * 2) as usize];
+    fn64_runtime::RdramView::from_storage(&def_rdram)
+        .copy_logical_bytes(fn64_runtime::RdramAddr::from_offset(cfb_addr), &mut def_cfb);
+    fn64_runtime::RdramView::from_storage(&mat_rdram)
+        .copy_logical_bytes(fn64_runtime::RdramAddr::from_offset(cfb_addr), &mut mat_cfb);
+    assert_eq!(
+        def_cfb, mat_cfb,
+        "lazily synced CFB bytes in RDRAM must match MaterializeHostDigest bit-for-bit"
+    );
+
+    assert_eq!(
+        def_backend
+            .sync_gpu_resident_rdram_range(cfb_range, &mut def_rdram)
+            .unwrap(),
+        GpuRangeSyncOutcome::AlreadyCoherent
+    );
+    assert_eq!(def_backend.gpu_rdp_sync_wait_total(), Some(1));
+
+    let z_range =
+        fn64_render_ir::PhysicalRange::try_new(z_addr, z_addr + width * height * 2).unwrap();
+    assert_eq!(
+        def_backend
+            .sync_gpu_resident_rdram_range(z_range, &mut def_rdram)
+            .unwrap(),
+        GpuRangeSyncOutcome::Synchronized {
+            color_targets_synced: 0,
+            z_buffers_synced: 1,
+        }
+    );
+    assert_eq!(def_backend.gpu_rdp_sync_wait_total(), Some(2));
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+fn deferred_gpu_resident_task_batch_chains_multi_packet_with_zero_waits() {
+    use crate::vi_scanout::pass::{
+        ViDeblurMode, ViDimensions, ViFilterConfig, ViPixelFormat, ViRdramOrigin,
+    };
+    use fn64_render::{
+        PresentRequest, PresentedPostViFieldAvailability, RawDpcBackend, RenderBackend,
+    };
+
+    let cfb_addr = 0x0000_2000u32;
+    let width = 32u32;
+    let height = 24u32;
+
+    let pkt1 = vec![
+        (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0x2du32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0x0001_0001,
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ];
+    let pkt2 = vec![
+        0x37u32 << 24,
+        0xF801_F801,
+        (0x36u32 << 24) | ((15 * 4) << 12) | (15 * 4),
+        (4 * 4) << 12 | (4 * 4),
+    ];
+    let pkt3 = vec![
+        0x37u32 << 24,
+        0x07C1_07C1,
+        (0x36u32 << 24) | ((25 * 4) << 12) | (20 * 4),
+        (10 * 4) << 12 | (8 * 4),
+    ];
+
+    let out_h = height - 1;
+    let (registers, vi) = make_test_vi_presentation(
+        0x0001_3202,
+        cfb_addr,
+        width,
+        width * 2,
+        out_h,
+        0x0200,
+        0x0400,
+        2,
+    );
+
+    let run_batch = |mode: crate::DpcReadbackMode| -> (WgpuBackend, Vec<u8>) {
+        let knobs = crate::WgpuKnobs {
+            dpc_readback_mode: mode,
+            ..crate::WgpuKnobs::default()
+        };
+        let (mut backend, mut session) = WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        backend
+            .create_inner(&fn64_render::RenderConfig::ntsc(width, height))
+            .unwrap();
+        let mut rdram = vec![0u8; 0x0080_0000];
+        let requests: Vec<_> = [&pkt1, &pkt2, &pkt3]
+            .into_iter()
+            .map(|words| session.plan_request(capture(words.clone())))
+            .collect();
+        let planned = backend.plan_raw_dpc_task_batch(requests).unwrap();
+        let bounds: Vec<_> = planned
+            .into_iter()
+            .map(|p| finalize_and_submit_pair(&mut session, p).unwrap())
+            .collect();
+        let prepared = backend.execute_raw_dpc_task_batch(bounds).unwrap();
+        for member in prepared {
+            let submission = member.submission();
+            let staged = backend.staged_guest_render_target_writes(submission);
+            let committed = session
+                .commit_guest_render_target_writes(member, staged.clone())
+                .unwrap();
+            if mode == crate::DpcReadbackMode::MaterializeHostDigest {
+                let payloads = backend.committed_guest_render_target_bytes(submission);
+                let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+                for (w, p) in staged.iter().zip(payloads.iter()) {
+                    let fn64_render_ir::ResourceRegion::Rdram { range, .. } = w.access().region()
+                    else {
+                        unreachable!();
+                    };
+                    view.write_logical_bytes(
+                        fn64_runtime::RdramAddr::from_offset(range.start().get()),
+                        p,
+                    );
+                }
+            }
+            let mut fabric = admitted_fabric();
+            let token = fabric.pending_dpc_submission().unwrap().token;
+            let ready = fabric.prepare_dpc_commit(token).unwrap();
+            backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+        }
+        let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+        backend.present(PresentRequest::live(vi, memory)).unwrap();
+        let PresentedPostViFieldAvailability::Ready(post_vi) =
+            backend.take_presented_post_vi_field()
+        else {
+            panic!("expected Ready post-VI field");
+        };
+        let rgba = post_vi.rgba8().to_vec();
+        (backend, rgba)
+    };
+
+    let (_mat_backend, mat_rgba) = run_batch(crate::DpcReadbackMode::MaterializeHostDigest);
+    let (mut def_backend, def_rgba) = run_batch(crate::DpcReadbackMode::DeferredGpuResident);
+    assert_eq!(
+        def_backend.gpu_rdp_sync_wait_total(),
+        Some(0),
+        "3-packet DeferredGpuResident task batch must execute with 0 RDP sync waits"
+    );
+    assert_eq!(
+        def_backend.gpu_vi_sync_wait_total(),
+        0,
+        "GPU VI scanout must execute with 0 VI sync waits"
+    );
+    assert_eq!(def_rgba, mat_rgba);
+
+    let key = def_backend.color_targets().unwrap().residents()[0].key();
+    let device = def_backend
+        .triangle_pipeline
+        .as_ref()
+        .unwrap()
+        .device()
+        .clone();
+    let queue = def_backend
+        .triangle_pipeline
+        .as_ref()
+        .unwrap()
+        .queue()
+        .clone();
+    let out_dims = ViDimensions::new(width * 2, out_h).unwrap();
+    let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-direct-rdp-vi-out"),
+        size: wgpu::Extent3d {
+            width: out_dims.width(),
+            height: out_dims.height(),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let filters = ViFilterConfig::from_presentation(
+        vi,
+        registers,
+        ViPixelFormat::Rgba16,
+        ViDeblurMode::Reference,
+    )
+    .unwrap();
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test-direct-rdp-vi-encoder"),
+    });
+    def_backend
+        .encode_vi_scanout_from_gpu_rdp_surface(
+            &mut encoder,
+            key,
+            ViRdramOrigin::aligned(cfb_addr, ViPixelFormat::Rgba16).unwrap(),
+            ViDimensions::new(width, height).unwrap(),
+            ViPixelFormat::Rgba16,
+            &dst_view,
+            out_dims,
+            filters,
+        )
+        .unwrap();
+    queue.submit([encoder.finish()]);
+    assert_eq!(def_backend.gpu_rdp_sync_wait_total(), Some(0));
+}
+
+#[cfg(feature = "host-gpu-tests")]
+#[test]
+#[ignore = "Metal release benchmark: run with cargo test --release -p fn64-render-wgpu --features host-gpu-tests bench_deferred_gpu_resident_vs_materialize_dpc_vi_metal -- --ignored --nocapture"]
+fn bench_deferred_gpu_resident_vs_materialize_dpc_vi_metal() {
+    use fn64_render::{
+        PresentRequest, PresentedPostViFieldAvailability, RawDpcBackend, RenderBackend,
+    };
+
+    let cfb_addr = 0x0001_0000u32;
+    let z_addr = 0x0004_0000u32;
+    let width = 320u32;
+    let height = 240u32;
+
+    let make_tri = |idx: u32| -> Vec<u32> {
+        let y0 = 16 + (idx * 22) % 160;
+        let x0 = 20 + (idx * 31) % 200;
+        let mut w: Vec<u32> = vec![
+            (0x0du32 << 24) | (1u32 << 23) | ((y0 + 48) * 4),
+            (((y0 + 24) * 4) << 16) | (y0 * 4),
+            (x0 + 64) << 16,
+            (-0x0000_8000i32) as u32,
+            x0 << 16,
+            0x0000_4000,
+            (x0 + 64) << 16,
+            0,
+        ];
+        let pack_hi = |a: i32, b: i32| (((a >> 16) as u16 as u32) << 16) | ((b >> 16) as u16 as u32);
+        let r = ((idx * 53 + 40) % 255) as i32;
+        let g = ((idx * 97 + 60) % 255) as i32;
+        let b = ((idx * 131 + 80) % 255) as i32;
+        w.extend([
+            pack_hi(r << 16, g << 16),
+            pack_hi(b << 16, 255 << 16),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        w.extend([0x1800_0000 - idx * 0x0040_0000, 0x4000, 0x2000, 0x2000]);
+        w
+    };
+
+    let pkt_clear = vec![
+        (0x3fu32 << 24) | (2u32 << 19) | (width - 1),
+        cfb_addr,
+        0x3eu32 << 24,
+        z_addr,
+        0x2du32 << 24,
+        ((width * 4) << 12) | (height * 4),
+        (0x2fu32 << 24) | (3u32 << 20),
+        0,
+        0x37u32 << 24,
+        0x0001_0001,
+        (0x36u32 << 24) | (((width - 1) * 4) << 12) | ((height - 1) * 4),
+        0,
+    ];
+    let mut pkt_geom = vec![
+        (0x2fu32 << 24) | (3u32 << 4),
+        0x0010 | 0x0020 | (2u32 << 8),
+        (0x3cu32 << 24) | (15u32 << 5) | 31u32,
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32,
+    ];
+    for i in 0..8 {
+        pkt_geom.extend_from_slice(&make_tri(i));
+    }
+    let mut pkt_ui = vec![(0x2fu32 << 24) | (3u32 << 20), 0, 0x37u32 << 24, 0xF801_F801];
+    for i in 0..16u32 {
+        let x0 = 8 + (i % 8) * 36;
+        let y0 = 180 + (i / 8) * 24;
+        pkt_ui.extend([
+            (0x36u32 << 24) | (((x0 + 28) * 4) << 12) | ((y0 + 16) * 4),
+            ((x0 * 4) << 12) | (y0 * 4),
+        ]);
+    }
+
+    let (_registers, vi) = make_test_vi_presentation(
+        0x0001_3202,
+        cfb_addr,
+        width,
+        width * 2,
+        height - 1,
+        0x0200,
+        0x0400,
+        1,
+    );
+
+    let percentile = |samples: &mut Vec<f64>, p: f64| -> f64 {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((samples.len() as f64 - 1.0) * p).round() as usize;
+        samples[idx.min(samples.len() - 1)]
+    };
+
+    let measure = |mode: crate::DpcReadbackMode| -> (f64, f64, u64, u64, Vec<u8>) {
+        let knobs = crate::WgpuKnobs {
+            dpc_readback_mode: mode,
+            ..crate::WgpuKnobs::default()
+        };
+        let (mut backend, mut session) = WgpuBackend::try_new_with_knobs(&knobs).unwrap();
+        backend.enable_presented_post_vi_field_delivery().unwrap();
+        backend
+            .create_inner(&fn64_render::RenderConfig::ntsc(width, height))
+            .unwrap();
+        let mut rdram = vec![0u8; 0x0080_0000];
+        let mut samples = Vec::with_capacity(180);
+        let mut last_rgba = Vec::new();
+        for frame in 0..190usize {
+            let t0 = std::time::Instant::now();
+            for words in [&pkt_clear, &pkt_geom, &pkt_ui] {
+                let layout = fn64_render_ir::PhysicalMemoryLayout::try_new(0x0080_0000).unwrap();
+                let start = 0x0000_1000u32;
+                let end = start + u32::try_from(words.len() * 4).unwrap();
+                let sub = fn64_render::OwnedRawDpcSubmission::from_rdram_words(
+                    start,
+                    end,
+                    words.clone(),
+                )
+                .unwrap();
+                let cap = fn64_render::OwnedRawDpcCapture::new(
+                    sub,
+                    layout,
+                    7,
+                    fn64_render_ir::TemporalBoundary::new(1, fn64_render_ir::DpInterruptState::Clear),
+                );
+                let planned = backend.plan_raw_dpc(session.plan_request(cap)).unwrap();
+                let bound = finalize_and_submit_pair(&mut session, planned).unwrap();
+                let submission = bound.submission();
+                let prepared = backend.execute_raw_dpc(bound).unwrap();
+                let staged = backend.staged_guest_render_target_writes(submission);
+                let committed = session
+                    .commit_guest_render_target_writes(prepared, staged.clone())
+                    .unwrap();
+                if mode == crate::DpcReadbackMode::MaterializeHostDigest {
+                    let payloads = backend.committed_guest_render_target_bytes(submission);
+                    let mut view = fn64_runtime::RdramViewMut::from_storage(&mut rdram);
+                    for (w, p) in staged.iter().zip(payloads.iter()) {
+                        let fn64_render_ir::ResourceRegion::Rdram { range, .. } =
+                            w.access().region()
+                        else {
+                            unreachable!();
+                        };
+                        view.write_logical_bytes(
+                            fn64_runtime::RdramAddr::from_offset(range.start().get()),
+                            p,
+                        );
+                    }
+                }
+                let mut fabric = admitted_fabric();
+                let token = fabric.pending_dpc_submission().unwrap().token;
+                let ready = fabric.prepare_dpc_commit(token).unwrap();
+                backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+            }
+            let memory = fn64_runtime::PhysicalRdramRead::from_storage(&rdram);
+            backend.present(PresentRequest::live(vi, memory)).unwrap();
+            let PresentedPostViFieldAvailability::Ready(post_vi) =
+                backend.take_presented_post_vi_field()
+            else {
+                panic!("expected Ready post-VI field");
+            };
+            if frame >= 10 {
+                samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            if frame == 189 {
+                last_rgba = post_vi.rgba8().to_vec();
+            }
+        }
+        let rdp_waits = backend.gpu_rdp_sync_wait_total().unwrap_or(0);
+        let vi_waits = backend.gpu_vi_sync_wait_total();
+        let p50 = percentile(&mut samples, 0.50);
+        let p95 = percentile(&mut samples, 0.95);
+        (p50, p95, rdp_waits, vi_waits, last_rgba)
+    };
+
+    let (mat_p50, mat_p95, mat_rdp_waits, mat_vi_waits, mat_rgba) =
+        measure(crate::DpcReadbackMode::MaterializeHostDigest);
+    let (def_p50, def_p95, def_rdp_waits, def_vi_waits, def_rgba) =
+        measure(crate::DpcReadbackMode::DeferredGpuResident);
+    assert_eq!(def_rgba, mat_rgba, "benchmark final frame must be bit-exact");
+    assert_eq!(def_rdp_waits, 0);
+    assert_eq!(def_vi_waits, 0);
+    eprintln!(
+        "[bench-180-frames 320x239->640x239 3-pkt DPC+VI Metal] MaterializeHostDigest: p50={mat_p50:.3}ms p95={mat_p95:.3}ms (rdp_waits={mat_rdp_waits}, vi_waits={mat_vi_waits}) | DeferredGpuResident: p50={def_p50:.3}ms p95={def_p95:.3}ms (rdp_waits={def_rdp_waits}, vi_waits={def_vi_waits}) | speedup p50={:.2}x p95={:.2}x",
+        mat_p50 / def_p50,
+        mat_p95 / def_p95,
     );
 }
