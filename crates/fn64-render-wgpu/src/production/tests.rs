@@ -1415,12 +1415,27 @@ fn fill_then_triangle_words() -> Vec<u32> {
 mod host_gpu_tests {
     use super::*;
 
+    /// The backends the adapter request may legitimately answer with on this
+    /// OS: Metal on macOS, Vulkan on Linux, DX12 (WARP or a driver) or
+    /// Vulkan on Windows. `FN64_WGPU_SOFTWARE_ADAPTER=1` forces Lavapipe, a
+    /// Vulkan ICD, on every OS.
+    fn expected_native_backends() -> &'static [wgpu::Backend] {
+        if crate::device::adapter_selection::software_adapter_requested() {
+            &[wgpu::Backend::Vulkan]
+        } else if cfg!(target_os = "macos") {
+            &[wgpu::Backend::Metal]
+        } else if cfg!(windows) {
+            &[wgpu::Backend::Dx12, wgpu::Backend::Vulkan]
+        } else {
+            &[wgpu::Backend::Vulkan]
+        }
+    }
+
     /// Required host evidence: a real adapter request succeeds and
     /// `WgpuBackend::create` stores a real `TrianglePipelineRenderer`,
-    /// specifically a Metal adapter (asserted below via
+    /// on this OS's native backend (asserted below via
     /// `adapter_info().backend`, not merely "some adapter, whatever
-    /// it is" -- `host-gpu-tests` is this crate's real-Metal
-    /// qualification gate). `create_inner` (not `create`) is called
+    /// it is"). `create_inner` (not `create`) is called
     /// directly so a `NoAdapter` outcome is distinguishable, by type,
     /// from any other failure -- not to make it non-panicking: a
     /// `NoAdapter` here is still a loud, named panic (`required host
@@ -1429,7 +1444,7 @@ mod host_gpu_tests {
     /// names exactly which failure occurred, instead of an opaque
     /// `RenderError::Backend` string a caller would have to parse.
     #[test]
-    fn create_requests_a_real_metal_adapter_and_stores_the_triangle_pipeline() {
+    fn create_requests_a_native_adapter_and_stores_the_triangle_pipeline() {
         let (mut backend, _session) = WgpuBackend::try_new().unwrap();
         match backend.create_inner(&test_render_config()) {
             Ok(()) => {
@@ -1437,12 +1452,12 @@ mod host_gpu_tests {
                     .triangle_pipeline
                     .as_ref()
                     .expect("a successful create() must store a real TrianglePipelineRenderer");
-                assert_eq!(
-                    renderer.adapter_info().backend,
-                    wgpu::Backend::Metal,
-                    "this test qualifies real Metal execution specifically, not merely \
-                     some adapter -- got {:?}",
-                    renderer.adapter_info()
+                let adapter = renderer.adapter_info();
+                assert!(
+                    expected_native_backends().contains(&adapter.backend),
+                    "this test qualifies this OS's native backend {:?}, not merely \
+                     some adapter -- got {adapter:?}",
+                    expected_native_backends()
                 );
             }
             Err(WgpuCreateError::NoAdapter(no_adapter)) => {

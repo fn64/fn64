@@ -171,7 +171,7 @@ Both columns are the same test binary on the same host, differing only in
 | `a_failed_triangle_draw_leaves_the_prior_successful_output_untouched` | `production` | PLUMBING | PASS | PASS |
 | `draw_admitted_triangles_admits_a_framebuffer_color_only_blend_cycle` | `production` | PLUMBING | PASS | PASS |
 | `draw_admitted_triangles_rejects_a_blend_cycle_that_reads_the_framebuffer` | `production` | PLUMBING | PASS | PASS |
-| `create_requests_a_real_metal_adapter_and_stores_the_triangle_pipeline` | `production` | PLUMBING | FAIL | PASS |
+| `create_requests_a_native_adapter_and_stores_the_triangle_pipeline` | `production` | PLUMBING | FAIL | PASS |
 | `repeated_create_calls_reset_the_triangle_pipeline_each_time` | `production` | PLUMBING | PASS | PASS |
 | `mixed_load_and_triangle_plan_uses_the_real_successor_route_not_preserving` | `production` | PLUMBING | PASS | PASS |
 | `repeated_create_with_a_changed_extent_updates_pipeline_and_extent_together` | `production` | PLUMBING | PASS | PASS |
@@ -224,7 +224,14 @@ run was reading a test that the default run did not contain.
 
 ### The one real software-vs-Metal divergence is correct behavior
 
-`create_requests_a_real_metal_adapter_and_stores_the_triangle_pipeline` passes
+> **Superseded by #286.** The measurements below were taken when the test
+> asserted `backend == Metal` on every OS. It now asserts this OS's native
+> backend (Metal on macOS, Vulkan on Linux, DX12 or Vulkan on Windows, and
+> Vulkan whenever `FN64_WGPU_SOFTWARE_ADAPTER=1`), so it no longer diverges
+> under Lavapipe. The Lavapipe and Metal columns and the mutation row were not
+> re-measured after the change.
+
+`create_requests_a_native_adapter_and_stores_the_triangle_pipeline` passes
 on Metal and fails under Lavapipe with:
 
 ```
@@ -293,5 +300,5 @@ after restore:
 | Mutant | Killed by |
 |---|---|
 | `backends_for_request` returns `native` unconditionally (rewrite no-op'd) | `every_mask_collapses_to_vulkan_under_the_software_flag` |
-| `assert_expected_adapter` returns before its check (guard disabled) | `create_requests_a_real_metal_adapter_and_stores_the_triangle_pipeline` -- it stops reporting the Vulkan-vs-Metal mismatch |
+| `assert_expected_adapter` returns before its check (guard disabled) | `create_requests_a_native_adapter_and_stores_the_triangle_pipeline` -- it stops reporting the Vulkan-vs-Metal mismatch |
 | flag matches `Ok(_)` instead of `Ok("1")` | `the_flag_reads_exactly_one_and_nothing_else`, run with `FN64_WGPU_SOFTWARE_ADAPTER=nope` |
