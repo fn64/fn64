@@ -41,13 +41,13 @@ def normalize_location(location: str, *, crate_relative: bool = False) -> str:
 
 
 # Absolute paths inside a message (a panic header, an error naming a file).
-# A Rust source location (a space-free path ending in .rs and followed by
-# :<line>) is kept repo-relative, or as its file name outside the repo
+# A Rust source location (a space-free path ending in .rs, then :<line>[:<col>]
+# and a delimiter: whitespace, end, or `,` `)` `]`) is kept repo-relative, or as its file name outside the repo
 # (generated code), so the text after it still tells failures apart. Any other
 # absolute path may be a ROM file, whose name can hold spaces, quotes, colons,
 # brackets and even ".rs" or an OS error phrase: it is scrubbed through to an
 # OS error that ends the line, else to the end of the line.
-_SOURCE_PATH = re.compile(r"(?<![\w.~-])/(?:[\w.@+-]+/)*[\w.@+-]+\.rs(?=:\d)")
+_SOURCE_PATH = re.compile(r"(?<![\w.~-])/(?:[\w.@+-]+/)*[\w.@+-]+\.rs(?=:\d+(?::\d+)?(?::?(?:\s|$)|[,)\]]))")
 _ABS_START = re.compile(r"(?<![\w.~-])/(?=[^\s/])")
 _OS_ERROR_TAIL = re.compile(r"(?:(?::\s*|\s+-\s+)(?:no such file or directory|permission denied|is a directory|not a directory|"
                             r"file exists|operation not permitted|invalid argument)(?:\s*\(os error \d+\))?|\s*\(os error \d+\))\s*$",

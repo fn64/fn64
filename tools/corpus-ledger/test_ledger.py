@@ -940,6 +940,8 @@ class RecordTests(unittest.TestCase):
             "open /vault/cache.rs/PRIVATE.z64: Permission denied": "refuse:open <path>: Permission denied",
             "open /vault/a.rs PRIVATE.z64: Permission denied": "refuse:open <path>: Permission denied",
             "open /vault/data: Permission denied PRIVATE.z64: No such file or directory": "refuse:open <path>: No such file or directory",
+            "open /vault/a.rs:1x PRIVATE.z64: Permission denied": "refuse:open <path>: Permission denied",
+            "open /vault/a.rs:1:2x.z64: Permission denied": "refuse:open <path>: Permission denied",
         }.items():
             self.assertEqual(sig.refusal_signature(message), want, message)
 
