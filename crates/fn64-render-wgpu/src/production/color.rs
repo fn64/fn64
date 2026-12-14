@@ -2397,11 +2397,12 @@ fn lower_schedule_for_gpu_rdp_raster(
                 let scissor =
                     super::convert::texrect_scissor_or_full_target(draw_state.scissor, extent);
                 if matches!(
-                    crate::targets::texrect::clip_texrect_extent(
+                    crate::targets::texrect::clip_texrect_extent_for_cycle(
                         draw,
                         Some(scissor),
                         extent.width(),
                         extent.height(),
+                        other_mode.cycle_type(),
                     ),
                     crate::PrimitiveClip::Empty
                 ) {

@@ -1,4 +1,4 @@
-use super::geometry::clip_texrect_extent;
+use super::geometry::clip_texrect_extent_for_cycle;
 use super::rank_one::RankOneCi4Rgba16;
 use super::*;
 use crate::combiner::PreparedCombiner;
@@ -195,11 +195,12 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         None => None,
     };
     let extent = key.extent();
-    let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
+    let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent_for_cycle(
         draw,
         scissor,
         extent.width(),
         extent.height(),
+        other_mode.cycle_type(),
     ) else {
         // Valid 0-pixel hardware draw (scissored away): leave resident_bytes
         // untouched so the caller retains ownership without cloning.

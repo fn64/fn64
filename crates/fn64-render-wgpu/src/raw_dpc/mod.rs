@@ -2148,13 +2148,16 @@ fn plan_texture_rectangle(
     {
         return Ok(());
     }
-    let crate::targets::PrimitiveClip::Visible(bounds) = crate::targets::clip_texrect_pixel_bounds(
-        (viewport.left as u32)..(viewport.right as u32),
-        (viewport.top as u32)..(viewport.bottom as u32),
-        state.scissor(),
-        image.width(),
-        height,
-    ) else {
+    let crate::targets::PrimitiveClip::Visible(bounds) =
+        crate::targets::clip_texrect_pixel_bounds_for_cycle(
+            (viewport.left as u32)..(viewport.right as u32),
+            (viewport.top as u32)..(viewport.bottom as u32),
+            state.scissor(),
+            image.width(),
+            height,
+            cycle_type,
+        )
+    else {
         let first_access_index =
             u32::try_from(planned.len()).map_err(|_| RawDpcDecodeError::ResourcePlanOverflow {
                 workload: location.workload,

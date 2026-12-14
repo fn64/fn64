@@ -1,4 +1,5 @@
 use super::*;
+use crate::CycleType;
 
 /// The already-decoded S10.5 texture-coordinate endpoints and pixel extent
 /// one admitted `TextureRectangle` rasterizes over.
@@ -389,6 +390,38 @@ impl RdpScissorRect {
     pub const fn row_limit(self) -> u32 {
         Self::quarter_to_pixel_ceil(self.lower_right_y)
     }
+
+    /// Cycle-aware half-open pixel bounds `(left, top, right, bottom)` matching
+    /// `fn64-render-reference/src/raster/draw.rs`:
+    /// - `Copy` (`draw.rs:368-375`): floor (`raw >> 2`) on all four edges.
+    /// - `OneCycle` / `TwoCycle` (`draw.rs:450-458`): pixel-center
+    ///   `(edge - 0.5).ceil()` = `(raw + 1) >> 2` on all four edges.
+    /// - `Fill`: existing `ceil(raw / 4)` (`div_ceil(4)`).
+    pub(crate) const fn pixel_bounds_for_cycle(
+        self,
+        cycle_type: CycleType,
+    ) -> (u32, u32, u32, u32) {
+        match cycle_type {
+            CycleType::Copy => (
+                (self.upper_left_x as u32) >> 2,
+                (self.upper_left_y as u32) >> 2,
+                (self.lower_right_x as u32) >> 2,
+                (self.lower_right_y as u32) >> 2,
+            ),
+            CycleType::OneCycle | CycleType::TwoCycle => (
+                (self.upper_left_x as u32 + 1) >> 2,
+                (self.upper_left_y as u32 + 1) >> 2,
+                (self.lower_right_x as u32 + 1) >> 2,
+                (self.lower_right_y as u32 + 1) >> 2,
+            ),
+            CycleType::Fill => (
+                self.first_column(),
+                self.first_row(),
+                self.column_limit(),
+                self.row_limit(),
+            ),
+        }
+    }
 }
 
 /// The result of clipping one texrect's rasterized extent against the
@@ -482,20 +515,16 @@ impl ClippedPixelBounds {
 /// (journal write-footprint planning) and [`clip_texrect_extent`] (CPU texrect
 /// execution) so planner and executor agree on surviving screen bounds by
 /// construction.
-pub(crate) fn clip_texrect_pixel_bounds(
+pub(crate) fn clip_texrect_pixel_bounds_for_cycle(
     columns: core::ops::Range<u32>,
     rows: core::ops::Range<u32>,
     scissor: Option<RdpScissorRect>,
     extent_width: u32,
     extent_height: u32,
+    cycle_type: CycleType,
 ) -> crate::targets::PrimitiveClip<ClippedPixelBounds> {
     let (scissor_left, scissor_top, scissor_right, scissor_bottom) = match scissor {
-        Some(scissor) => (
-            scissor.first_column(),
-            scissor.first_row(),
-            scissor.column_limit(),
-            scissor.row_limit(),
-        ),
+        Some(scissor) => scissor.pixel_bounds_for_cycle(cycle_type),
         None => (0, 0, extent_width, extent_height),
     };
     let first_x = columns.start.max(scissor_left);
@@ -511,6 +540,24 @@ pub(crate) fn clip_texrect_pixel_bounds(
         right: limit_x,
         bottom: limit_y,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn clip_texrect_pixel_bounds(
+    columns: core::ops::Range<u32>,
+    rows: core::ops::Range<u32>,
+    scissor: Option<RdpScissorRect>,
+    extent_width: u32,
+    extent_height: u32,
+) -> crate::targets::PrimitiveClip<ClippedPixelBounds> {
+    clip_texrect_pixel_bounds_for_cycle(
+        columns,
+        rows,
+        scissor,
+        extent_width,
+        extent_height,
+        CycleType::Fill,
+    )
 }
 
 /// Clips `draw`'s rasterized extent against `scissor` and then against the
@@ -536,18 +583,20 @@ pub(crate) fn clip_texrect_pixel_bounds(
 /// Delegates to [`clip_texrect_pixel_bounds`] and returns
 /// [`crate::targets::PrimitiveClip::Empty`] when no column or row survives
 /// (valid 0-pixel draw on hardware and in `fn64-render-reference`).
-pub(crate) fn clip_texrect_extent(
+pub(crate) fn clip_texrect_extent_for_cycle(
     draw: TexrectDraw,
     scissor: Option<RdpScissorRect>,
     extent_width: u32,
     extent_height: u32,
+    cycle_type: CycleType,
 ) -> crate::targets::PrimitiveClip<ClippedTexrectExtent> {
-    let crate::targets::PrimitiveClip::Visible(bounds) = clip_texrect_pixel_bounds(
+    let crate::targets::PrimitiveClip::Visible(bounds) = clip_texrect_pixel_bounds_for_cycle(
         draw.left()..draw.right(),
         draw.top()..draw.bottom(),
         scissor,
         extent_width,
         extent_height,
+        cycle_type,
     ) else {
         return crate::targets::PrimitiveClip::Empty;
     };
@@ -557,6 +606,16 @@ pub(crate) fn clip_texrect_extent(
         first_row: bounds.top() - draw.top(),
         row_limit: bounds.bottom() - draw.top(),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn clip_texrect_extent(
+    draw: TexrectDraw,
+    scissor: Option<RdpScissorRect>,
+    extent_width: u32,
+    extent_height: u32,
+) -> crate::targets::PrimitiveClip<ClippedTexrectExtent> {
+    clip_texrect_extent_for_cycle(draw, scissor, extent_width, extent_height, CycleType::Fill)
 }
 
 /// Which texture axis a texrect diagnostic names.

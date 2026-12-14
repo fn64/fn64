@@ -1106,12 +1106,6 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     }
                     .into());
                 };
-                let Some(vertices) = texture_rectangle_vertices(rectangle, other_mode.cycle_type())
-                else {
-                    // Valid 0-pixel hardware draw (RT64 `FixedRect::isEmpty()`
-                    // early return / `fn64-render-reference/src/raster/draw.rs:460`).
-                    continue;
-                };
                 let texrect_accesses = match resource_plan
                     .bind_span_footprint(command_index)
                     .map_err(PushDecodedRawDpcError::FillAccessSpan)?
@@ -1119,6 +1113,35 @@ fn push_decoded_body<D: DecodedPlanningView>(
                     Some(crate::PrimitiveClip::Visible(accesses)) => Some(accesses),
                     Some(crate::PrimitiveClip::Empty) => Some(&[][..]),
                     None => None,
+                };
+                let Some(vertices) = texture_rectangle_vertices(rectangle, other_mode.cycle_type())
+                else {
+                    // Valid 0-pixel hardware draw (RT64 `FixedRect::isEmpty()`
+                    // early return / `fn64-render-reference/src/raster/draw.rs:460`).
+                    // Preserve empty-texrect identity through the adapter with a
+                    // zero-count span so `PlanCollector` sets `has_empty_texrect`
+                    // and load-free packets retire cleanly instead of failing with
+                    // `NoCompletedLoads`.
+                    writer.push_triangle(RdpTriangleCommand {
+                        location,
+                        raw_words: raw_words.into_boxed_slice(),
+                        vertices: [NeutralTriangleVertex {
+                            x: 0.0,
+                            y: 0.0,
+                            z: 0.0,
+                            w: 0.0,
+                            color: [0.0; 4],
+                            texcoord: [0.0; 2],
+                        }; 3],
+                        source: TriangleSource::TextureRectangle,
+                        viewport: None,
+                        texrect_accesses: Some(fn64_render::TriangleAccessSpan {
+                            first_access_index: writer.access_count(),
+                            access_count: 0,
+                            seed_access_index: None,
+                        }),
+                    });
+                    continue;
                 };
                 // `texture_rectangle_vertices` returns exactly six vertices
                 // forming two triangles, RT64's own two-triangle push order
@@ -4020,8 +4043,15 @@ mod tests {
         let plan = push_and_visit(&decoded, capture, journal);
         assert_eq!(
             plan.triangles.len(),
-            0,
-            "reversed/empty texrect must emit zero triangles rather than trapping"
+            1,
+            "reversed/empty texrect must preserve empty-texrect identity via one zero-access marker"
+        );
+        assert_eq!(plan.triangles[0].source, TriangleSource::TextureRectangle);
+        assert_eq!(plan.triangles[0].viewport, None);
+        assert_eq!(
+            plan.triangles[0].texrect_accesses.map(|span| span.access_count),
+            Some(0),
+            "reversed/empty texrect marker must carry access_count == 0"
         );
     }
 

@@ -30,7 +30,7 @@ use crate::raw_dpc::triangle_span;
 use crate::shader_manifest::rdp_tile_raster_wgsl;
 use crate::state::{AlphaCompare, AlphaDither, CycleType, DepthMode as StateDepthMode};
 use crate::targets::raw_triangle::DepthCell;
-use crate::targets::texrect::clip_texrect_extent;
+use crate::targets::texrect::clip_texrect_extent_for_cycle;
 use crate::targets::{ColorCoverageState, ColorTargetFormat, ColorTargetKey};
 use crate::tmem::{
     TileBindingParams, TILE_BINDING_PARAMS_BYTES, TMEM_BYTE_WORDS, TMEM_VALIDITY_WORDS,
@@ -480,11 +480,12 @@ impl GpuRdpRasterBackend {
             op.combiner().cycle_type(),
         )?;
         // Guard against i32 overflow in WGSL `s_delta * s_idx` / `t_delta * t_idx`.
-        if let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
+        if let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent_for_cycle(
             op.draw(),
             op.scissor(),
             key.extent().width(),
             key.extent().height(),
+            op.combiner().cycle_type(),
         ) {
             let (_, _, s_delta, t_delta, _, _, flipped) = op.draw().gpu_step_params();
             let max_col = clipped.column_limit().saturating_sub(1) + op.draw().origin_offset_x();
@@ -542,11 +543,12 @@ impl GpuRdpRasterBackend {
         op: &RdpTexRectOp,
         tmem_state_idx: u32,
     ) -> Option<(u32, u32, [u8; TEXRECT_OP_BYTES])> {
-        let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent(
+        let crate::targets::PrimitiveClip::Visible(clipped) = clip_texrect_extent_for_cycle(
             op.draw(),
             op.scissor(),
             key.extent().width(),
             key.extent().height(),
+            op.combiner().cycle_type(),
         ) else {
             return None;
         };
