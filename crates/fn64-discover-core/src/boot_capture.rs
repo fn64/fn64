@@ -21,8 +21,8 @@ use crate::NormalizedRom;
 use fn64_cpu_runtime::{
     notify_pi_dma_write, set_mmio_hooks, set_write_observer, AlignedDirectWordAddress,
     BankId as RuntimeBankId, BlockExit, CartridgeReadOutcome, CartridgeStoreOutcome,
-    CartridgeWordPort, DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc, GuestWriteEvent,
-    InstructionBudget, MmioOutcome, MmioPort, Rdram, RecompContext, TlbEntryRaw,
+    CartridgeWordPort, DynamicMappedErrorV1, DynamicMappedUnitCatalogV1, ExecutionKey, GuestPc,
+    GuestWriteEvent, InstructionBudget, MmioOutcome, MmioPort, Rdram, RecompContext, TlbEntryRaw,
     TranslatedInstructionAddress, RDRAM_LEN,
 };
 use serde::{Deserialize, Serialize};
@@ -180,6 +180,8 @@ pub enum BootCaptureError {
     },
     #[error("already-executed captured physical RDRAM word 0x{physical_address:08x} was overwritten during boot capture")]
     CapturedCodeOverwrittenDuringBoot { physical_address: u32 },
+    #[error("guest attempted to execute unwritten non-boot physical RDRAM word 0x{physical_address:08x} at PC 0x{pc:08x}")]
+    ExecutedUnwrittenRdram { pc: u32, physical_address: u32 },
     #[error("physical RDRAM word 0x{physical_address:08x} executed at competing virtual PCs 0x{first_va:08x} and 0x{second_va:08x}")]
     AliasedVirtualExecution {
         physical_address: u32,
@@ -389,6 +391,11 @@ pub fn run_deterministic_boot_capture(
 /// Admit every bank of a validated [`BootCaptureReceiptV1`] into `facts` via
 /// content-free [`EvaluatedImageReceiptV1`] (`DeterministicBootCaptureV1`)
 /// backing and authoritative entry claims.
+///
+/// Replays the full two-run deterministic capture and verifies exact canonical
+/// receipt equality (geometry, bytes, digests, seed roots, retirement count)
+/// BEFORE mutating `facts`, so tampered or non-reproducible receipts fail
+/// atomically with zero partial fact publication.
 pub fn admit_boot_capture_receipt(
     rom: &NormalizedRom,
     facts: &mut FactDb,
@@ -420,6 +427,19 @@ pub fn admit_boot_capture_receipt(
         }
     }
 
+    // Full two-run replay & canonical receipt equality check BEFORE any FactDb mutation.
+    let replayed = run_deterministic_boot_capture(
+        rom,
+        BootCaptureConfigV1 {
+            instruction_budget: receipt.instruction_budget,
+        },
+    )?;
+    if replayed != *receipt {
+        return Err(BootCaptureError::RederivationMismatch {
+            bank: receipt.banks[0].bank.clone(),
+        });
+    }
+
     let rom_end = u32::try_from(rom.len()).map_err(|_| BootCaptureError::RederivationFailed {
         bank: receipt.banks[0].bank.clone(),
         detail: "normalized ROM length exceeds u32".to_owned(),
@@ -431,7 +451,9 @@ pub fn admit_boot_capture_receipt(
         cursor: 0,
     };
 
-    let mut evaluated_receipts = Vec::with_capacity(receipt.banks.len());
+    // Stage all evaluated-image receipts before publishing any facts to `facts`.
+    let mut staged: Vec<(&BootCaptureBankV1, EvaluatedImageReceiptV1)> =
+        Vec::with_capacity(receipt.banks.len());
     for bank in &receipt.banks {
         let byte_len = bank.va_end - bank.va_start;
         let evaluator = MaterializationEvaluatorV1::DeterministicBootCaptureV1 {
@@ -457,8 +479,12 @@ pub fn admit_boot_capture_receipt(
                 bank: bank.bank.clone(),
             });
         }
+        staged.push((bank, evaluation.receipt().clone()));
+    }
 
-        let evaluated_receipt = evaluation.receipt().clone();
+    let mut evaluated_receipts = Vec::with_capacity(staged.len());
+    for (bank, evaluated_receipt) in staged {
+        let byte_len = bank.va_end - bank.va_start;
         let evaluated_fact = facts.insert(Fact::EvaluatedImage {
             bank: bank.bank.clone(),
             va_start: bank.va_start,
@@ -551,17 +577,14 @@ pub(crate) fn rederive_boot_capture_physical_span_v1(
     let snapshot = execute_boot_capture_run(rom, instruction_budget)?;
     for bank in snapshot.banks {
         let bank_len = bank.va_end - bank.va_start;
-        let bank_phys_end = bank.physical_start + bank_len;
-        if bank.physical_start <= physical_start && physical_end <= bank_phys_end {
-            let start = (physical_start - bank.physical_start) as usize;
-            let end = start + (byte_len as usize);
-            return Ok(bank.bytes[start..end].to_vec());
+        if bank.physical_start == physical_start && bank_len == byte_len {
+            return Ok(bank.bytes);
         }
     }
     Err(BootCaptureError::RederivationFailed {
         bank: format!("physical@0x{physical_start:08x}"),
         detail: format!(
-            "deterministic boot capture under budget {instruction_budget} did not materialize executable physical span [0x{physical_start:08x}, 0x{physical_end:08x})"
+            "deterministic boot capture under budget {instruction_budget} did not materialize exact executable physical bank [0x{physical_start:08x}, 0x{physical_end:08x})"
         ),
     })
 }
@@ -767,6 +790,7 @@ struct CaptureThreadState {
     boot_phys_end: u32,
     written_non_boot: WordBitmap,
     executed_non_boot: WordBitmap,
+    unit_written_words: Vec<u32>,
     overwrite_fault: Option<u32>,
     pi_dram_addr: u32,
     pi_cart_addr: u32,
@@ -813,6 +837,7 @@ impl CaptureThreadState {
             if self.executed_non_boot.get(word_idx) && self.overwrite_fault.is_none() {
                 self.overwrite_fault = Some(phys);
             }
+            self.unit_written_words.push(phys);
             self.written_non_boot.set(word_idx);
         }
     }
@@ -831,20 +856,38 @@ impl CaptureThreadState {
             // 64DD ASIC absent: standard open-bus value.
             return Some(0xffff_ffff);
         }
-        if !(0xa3f0_0000..0xa490_0000).contains(&low) {
-            return None;
-        }
         match low {
+            // RDRAM config registers (0xa3f0_0000..=0xa3f0_0024)
+            0xa3f0_0000..=0xa3f0_0024 => Some(0),
+            // SP status / DMA status / semaphore / PC (read-only idle/halted; SP DMA faults)
             0xa404_0010 => Some(0x0000_0001), // SP_STATUS_REG: SP_STATUS_HALT
+            0xa404_0014 | 0xa404_0018 | 0xa404_001c | 0xa408_0000 => Some(0),
+            // DPC status (read-only idle; DPC command DMA faults)
+            0xa410_000c => Some(0),
+            // MI registers
+            0xa430_0000 => Some(0),
+            0xa430_0004 => Some(0x0202_0102), // MI_VERSION_REG
             0xa430_0008 => Some(self.mi_intr),
             0xa430_000c => Some(self.mi_intr_mask),
+            // VI display/timing registers
+            0xa440_0000..=0xa440_000c | 0xa440_0014..=0xa440_0034 => Some(0),
             0xa440_0010 => Some(self.vi_current),
+            // AI registers (audio output DMA has no RDRAM write side effect)
+            0xa450_0000..=0xa450_0014 => Some(0),
+            // PI registers (cart-read DMA & BSD timing; PI_RD_LEN 0xa460_0008 faults)
             0xa460_0000 => Some(self.pi_dram_addr),
             0xa460_0004 => Some(self.pi_cart_addr),
+            0xa460_000c => Some(0),
             0xa460_0010 => Some(0), // PI_STATUS_REG: DMA/IO idle
+            0xa460_0014..=0xa460_0030 => Some(0),
+            // RI config registers
+            0xa470_0000..=0xa470_001c => Some(0),
+            // SI registers
             0xa480_0000 => Some(self.si_dram_addr),
             0xa480_0018 => Some(0), // SI_STATUS_REG: idle
-            _ => Some(0),
+            // All other registers (including SP DMA 0xa404_0000..0x0c, PI_RD_LEN,
+            // DPC_START/END) fail loudly rather than returning synthetic zeros.
+            _ => None,
         }
     }
 
@@ -855,14 +898,15 @@ impl CaptureThreadState {
             self.pif_ram[idx] = value;
             return true;
         }
-        if (0xa500_0500..0xa500_0550).contains(&low) {
-            return true;
-        }
-        if !(0xa3f0_0000..0xa490_0000).contains(&low) {
-            return false;
-        }
         match low {
+            // RDRAM & RI config registers (no RDRAM contents mutated)
+            0xa3f0_0000..=0xa3f0_0024 | 0xa470_0000..=0xa470_001c => true,
+            // SP_STATUS_REG: allow halt/interrupt/signal-bit management, but fault
+            // if guest attempts to clear HALT (bit 0) to start unmodeled RSP execution.
             0xa404_0010 => {
+                if (value & 0x01) != 0 {
+                    return false;
+                }
                 if (value & 0x08) != 0 {
                     self.mi_intr &= !MI_INTR_SP;
                 }
@@ -871,12 +915,17 @@ impl CaptureThreadState {
                 }
                 true
             }
+            0xa404_001c => true, // SP_SEMAPHORE_REG clear
+            // DPC_STATUS_REG clear/freeze bits (DPC_START/END 0xa410_0000..0x04 fault)
+            0xa410_000c => true,
+            // MI_MODE_REG
             0xa430_0000 => {
                 if (value & 0x0800) != 0 {
                     self.mi_intr &= !MI_INTR_DP;
                 }
                 true
             }
+            // MI_INTR_MASK_REG
             0xa430_000c => {
                 for bit in 0..6u32 {
                     let clear_bit = 1u32 << (bit * 2);
@@ -891,14 +940,19 @@ impl CaptureThreadState {
                 }
                 true
             }
+            // VI display/timing registers (0xa440_0010 also clears MI_INTR_VI)
+            0xa440_0000..=0xa440_000c | 0xa440_0014..=0xa440_0034 => true,
             0xa440_0010 => {
                 self.mi_intr &= !MI_INTR_VI;
                 true
             }
+            // AI registers (output-only audio DMA; AI_STATUS clears MI_INTR_AI)
+            0xa450_0000..=0xa450_0008 | 0xa450_0010..=0xa450_0014 => true,
             0xa450_000c => {
                 self.mi_intr &= !MI_INTR_AI;
                 true
             }
+            // PI cart->RDRAM DMA & BSD timing (PI_RD_LEN 0xa460_0008 faults loudly)
             0xa460_0000 => {
                 self.pi_dram_addr = value & 0x00ff_fffe;
                 true
@@ -923,6 +977,8 @@ impl CaptureThreadState {
                 }
                 true
             }
+            0xa460_0014..=0xa460_0030 => true,
+            // SI registers
             0xa480_0000 => {
                 self.si_dram_addr = value & 0x00ff_fff8;
                 true
@@ -945,7 +1001,8 @@ impl CaptureThreadState {
                 self.mi_intr &= !MI_INTR_SI;
                 true
             }
-            _ => true,
+            // Unsupported MMIO writes (SP DMA, PI_RD_LEN, DPC_START/END, etc.) fault loudly.
+            _ => false,
         }
     }
 }
@@ -1217,6 +1274,7 @@ fn execute_boot_capture_run_isolated(
         boot_phys_end,
         written_non_boot: WordBitmap::new(),
         executed_non_boot: WordBitmap::new(),
+        unit_written_words: Vec::new(),
         overwrite_fault: None,
         pi_dram_addr: 0,
         pi_cart_addr: 0,
@@ -1242,12 +1300,57 @@ fn execute_boot_capture_run_isolated(
 
     let mut pc = boot_va_start;
     let mut retired_instructions = 0u32;
+    let mut cop0_count_phase = 0u8;
     let mut prev_in_boot = true;
     let mut prev_delta: Option<i64> = None;
     let mut last_was_call = false;
 
     let mut executed_by_pa: BTreeMap<u32, ExecutedObservation> = BTreeMap::new();
     let mut observed_roots: BTreeSet<u32> = BTreeSet::new();
+
+    const CAUSE_IP2: u32 = 1 << 10;
+    const CAUSE_IP7: u32 = 1 << 15;
+    const STATUS_IE: u32 = 1 << 0;
+    const STATUS_EXL: u32 = 1 << 1;
+    const STATUS_ERL: u32 = 1 << 2;
+    const INSTRUCTIONS_PER_VI_FIELD: u32 = 33_600;
+
+    let advance_deterministic_clocks =
+        |ctx: &mut RecompContext,
+         retired: &mut u32,
+         phase: &mut u8,
+         step_instructions: u32,
+         count_written: bool| {
+            let prev_retired = *retired;
+            *retired = prev_retired.saturating_add(step_instructions);
+            if count_written {
+                *phase = 0;
+                ctx.synchronize_cop0_timing(ctx.cop0_count, 0, ctx.cop0_compare);
+            } else {
+                let prev_count = ctx.cop0_count;
+                let total = u32::from(*phase).saturating_add(step_instructions);
+                let count_delta = total / 2;
+                *phase = (total & 1) as u8;
+                let next_count = prev_count.wrapping_add(count_delta);
+                ctx.synchronize_cop0_timing(next_count, *phase, ctx.cop0_compare);
+                if count_delta > 0
+                    && ctx.cop0_compare.wrapping_sub(prev_count.wrapping_add(1)) < count_delta
+                {
+                    ctx.cop0_cause |= CAUSE_IP7;
+                }
+            }
+            let vi_line = ((*retired / 64) % 525) & !1;
+            let vi_field_crossed = (prev_retired / INSTRUCTIONS_PER_VI_FIELD)
+                != (*retired / INSTRUCTIONS_PER_VI_FIELD);
+            ACTIVE_BOOT_CAPTURE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.vi_current = vi_line;
+                    if vi_field_crossed {
+                        state.mi_intr |= MI_INTR_VI;
+                    }
+                }
+            });
+        };
 
     while retired_instructions < instruction_budget {
         // Reflect active masked RCP interrupts onto COP0 Cause.IP2; deliver a
@@ -1257,11 +1360,6 @@ fn execute_boot_capture_run_isolated(
                 .as_ref()
                 .is_some_and(|state| (state.mi_intr & state.mi_intr_mask) != 0)
         });
-        const CAUSE_IP2: u32 = 1 << 10;
-        const CAUSE_IP7: u32 = 1 << 15;
-        const STATUS_IE: u32 = 1 << 0;
-        const STATUS_EXL: u32 = 1 << 1;
-        const STATUS_ERL: u32 = 1 << 2;
         if rcp_irq_pending {
             ctx.cop0_cause |= CAUSE_IP2;
         } else {
@@ -1279,23 +1377,63 @@ fn execute_boot_capture_run_isolated(
             pc = 0x8000_0180;
         }
 
+        ACTIVE_BOOT_CAPTURE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.unit_written_words.clear();
+            }
+        });
+
         let remaining = instruction_budget - retired_instructions;
         let step_budget = InstructionBudget::new(remaining.min(2)).expect("nonzero step budget");
         let fast_run = {
             let mut port = fn64_cpu_runtime::MemoryPort::new(&mut mmio_port, &mut cartridge_port);
-            catalog
-                .activate_and_run_fast_with_memory_port(
-                    ExecutionKey::new(RuntimeBankId::new(0), GuestPc::new(pc)),
-                    step_budget,
-                    &mut ctx,
-                    &mut mem,
-                    &mut port,
-                    |_| false,
-                )
-                .map_err(|error| BootCaptureError::ExecutionFault {
-                    pc,
-                    detail: error.to_string(),
-                })?
+            match catalog.activate_and_run_fast_with_memory_port(
+                ExecutionKey::new(RuntimeBankId::new(0), GuestPc::new(pc)),
+                step_budget,
+                &mut ctx,
+                &mut mem,
+                &mut port,
+                |_| false,
+            ) {
+                Ok(run) => run,
+                Err(DynamicMappedErrorV1::Fetch {
+                    fault,
+                    attempted_instructions,
+                }) => {
+                    let mut probe_ctx = ctx.clone();
+                    if let Some(vector) = fault.enter_exception(&mut probe_ctx) {
+                        let vec_pc = vector.get();
+                        if (0x8000_0000..0x8000_0400).contains(&vec_pc)
+                            && mem.load_w(0xffff_ffff_0000_0000 | u64::from(vec_pc)) != 0
+                        {
+                            ctx = probe_ctx;
+                            let step = attempted_instructions.max(1).min(remaining);
+                            advance_deterministic_clocks(
+                                &mut ctx,
+                                &mut retired_instructions,
+                                &mut cop0_count_phase,
+                                step,
+                                false,
+                            );
+                            last_was_call = false;
+                            pc = vec_pc;
+                            continue;
+                        }
+                    }
+                    return Err(BootCaptureError::ExecutionFault {
+                        pc,
+                        detail: format!(
+                            "{fault} after {attempted_instructions} attempted instruction fetch(es)"
+                        ),
+                    });
+                }
+                Err(error) => {
+                    return Err(BootCaptureError::ExecutionFault {
+                        pc,
+                        detail: error.to_string(),
+                    });
+                }
+            }
         };
 
         if fast_run.run.instructions == 0 && matches!(fast_run.run.exit, BlockExit::Checkpoint(_)) {
@@ -1311,31 +1449,44 @@ fn execute_boot_capture_run_isolated(
                 && primary_pa >= boot_phys_start
                 && primary_pa < boot_phys_end);
 
-        if !in_boot {
-            let translation = TranslationSnapshot::capture(&ctx);
-            record_executed_word(
-                pc,
-                primary_pa,
-                &translation,
-                &mut executed_by_pa,
-            )?;
-            if fetched.len() == 2 {
-                let delay_pc = pc.wrapping_add(4);
-                let delay_pa = fetched[1].physical_address;
-                let delay_in_boot = delay_pa < LOW_MEM_EXCEPTION_PAGE_END
-                    || (delay_pc >= boot_va_start
-                        && delay_pc < boot_va_end
-                        && delay_pa >= boot_phys_start
-                        && delay_pa < boot_phys_end);
-                if !delay_in_boot {
-                    record_executed_word(
-                        delay_pc,
-                        delay_pa,
-                        &translation,
-                        &mut executed_by_pa,
-                    )?;
-                }
+        // Reconcile every executed non-boot instruction word against:
+        // 1. Writes committed during this very unit (catches first-entry self-overwrites).
+        // 2. Prior writes to non-boot RDRAM (rejects executing untouched zero RDRAM).
+        let translation = TranslationSnapshot::capture(&ctx);
+        for (slot_idx, fetched_word) in fetched.iter().enumerate() {
+            let word_pc = pc.wrapping_add((slot_idx as u32) * 4);
+            let word_pa = fetched_word.physical_address;
+            let word_in_boot = word_pa < LOW_MEM_EXCEPTION_PAGE_END
+                || (word_pc >= boot_va_start
+                    && word_pc < boot_va_end
+                    && word_pa >= boot_phys_start
+                    && word_pa < boot_phys_end);
+            if word_in_boot {
+                continue;
             }
+            let (self_overwritten, has_written_backing) = ACTIVE_BOOT_CAPTURE.with(|slot| {
+                let borrow = slot.borrow();
+                let state = borrow.as_ref().expect("active boot-capture state");
+                (
+                    state.unit_written_words.contains(&word_pa),
+                    state.written_non_boot.get((word_pa >> 2) as usize),
+                )
+            });
+            if self_overwritten {
+                return Err(BootCaptureError::CapturedCodeOverwrittenDuringBoot {
+                    physical_address: word_pa,
+                });
+            }
+            if !has_written_backing {
+                return Err(BootCaptureError::ExecutedUnwrittenRdram {
+                    pc: word_pc,
+                    physical_address: word_pa,
+                });
+            }
+            record_executed_word(word_pc, word_pa, &translation, &mut executed_by_pa)?;
+        }
+
+        if !in_boot {
             let current_delta = i64::from(pc) - i64::from(primary_pa);
             if prev_in_boot || last_was_call || prev_delta != Some(current_delta) {
                 observed_roots.insert(pc);
@@ -1406,37 +1557,17 @@ fn execute_boot_capture_run_isolated(
             });
         }
 
-        let prev_retired = retired_instructions;
-        retired_instructions = retired_instructions.saturating_add(fast_run.run.instructions);
-
-        // Advance deterministic COP0 Count and VI scanline/retrace pulse as a
-        // pure function of retired guest instruction count.
         let (count_written, compare_written) = ctx.take_cop0_timing_writes();
         if compare_written.is_some() {
             ctx.cop0_cause &= !CAUSE_IP7;
         }
-        let prev_count = ctx.cop0_count;
-        let next_count = prev_count.wrapping_add(fast_run.run.instructions);
-        ctx.cop0_count = next_count;
-        if count_written.is_none()
-            && ctx.cop0_compare != 0
-            && ctx.cop0_compare.wrapping_sub(prev_count) <= fast_run.run.instructions
-            && ctx.cop0_compare != prev_count
-        {
-            ctx.cop0_cause |= CAUSE_IP7;
-        }
-        const INSTRUCTIONS_PER_VI_FIELD: u32 = 33_600;
-        let vi_line = ((retired_instructions / 64) % 525) & !1;
-        let vi_field_crossed =
-            (prev_retired / INSTRUCTIONS_PER_VI_FIELD) != (retired_instructions / INSTRUCTIONS_PER_VI_FIELD);
-        ACTIVE_BOOT_CAPTURE.with(|slot| {
-            if let Some(state) = slot.borrow_mut().as_mut() {
-                state.vi_current = vi_line;
-                if vi_field_crossed {
-                    state.mi_intr |= MI_INTR_VI;
-                }
-            }
-        });
+        advance_deterministic_clocks(
+            &mut ctx,
+            &mut retired_instructions,
+            &mut cop0_count_phase,
+            fast_run.run.instructions,
+            count_written.is_some(),
+        );
 
         match fast_run.run.exit {
             BlockExit::ResolveCall { target_pc, .. }
@@ -1600,7 +1731,7 @@ fn extract_captured_banks(
         let phys = (word_idx as u32) * 4;
         let is_boot = phys < LOW_MEM_EXCEPTION_PAGE_END
             || (phys >= boot_phys_start && phys < boot_phys_end);
-        let active = !is_boot && (written_non_boot.get(word_idx) || executed_non_boot.get(word_idx));
+        let active = !is_boot && written_non_boot.get(word_idx);
         if !active {
             word_idx += 1;
             continue;
@@ -1611,7 +1742,7 @@ fn extract_captured_banks(
             let p = (word_idx as u32) * 4;
             let in_boot = p < LOW_MEM_EXCEPTION_PAGE_END
                 || (p >= boot_phys_start && p < boot_phys_end);
-            if in_boot || !(written_non_boot.get(word_idx) || executed_non_boot.get(word_idx)) {
+            if in_boot || !written_non_boot.get(word_idx) {
                 break;
             }
             if executed_non_boot.get(word_idx) {
@@ -1626,85 +1757,99 @@ fn extract_captured_banks(
         let cluster_phys_start = (cluster_start_word as u32) * 4;
         let cluster_phys_end = (word_idx as u32) * 4;
 
-        let mut min_exec_pa = u32::MAX;
-        let mut max_exec_pa = 0u32;
-        let mut first_obs: Option<(&u32, &ExecutedObservation)> = None;
-        let mut distinct_deltas = BTreeSet::new();
-        for (pa, obs) in executed_by_pa.range(cluster_phys_start..cluster_phys_end) {
-            min_exec_pa = min_exec_pa.min(*pa);
-            max_exec_pa = max_exec_pa.max(*pa);
-            let delta = i64::from(obs.virtual_pc) - i64::from(*pa);
-            distinct_deltas.insert(delta);
-            if first_obs.is_none() {
-                first_obs = Some((pa, obs));
+        // Partition the written physical cluster into maximal contiguously
+        // VA-mapped sub-spans so unmapped interior TLB pages are NEVER included.
+        let mut consumed_until = cluster_phys_start;
+        for (&anchor_pa, anchor_obs) in executed_by_pa.range(cluster_phys_start..cluster_phys_end) {
+            if anchor_pa < consumed_until {
+                continue;
             }
-        }
-        let Some((&anchor_pa, anchor_obs)) = first_obs else {
-            continue;
-        };
-        if distinct_deltas.len() > 1 {
-            return Err(BootCaptureError::OverlappingPhysicalSpans {
-                first: format!("physical@0x{cluster_phys_start:08x}"),
-                second: format!("physical@0x{anchor_pa:08x}"),
+            let delta = i64::from(anchor_obs.virtual_pc) - i64::from(anchor_pa);
+            let translation_ctx = anchor_obs.translation.to_recomp_context();
+
+            let va_maps_to_pa = |candidate_pa: u32| -> Option<u32> {
+                let candidate_va = u32::try_from(i64::from(candidate_pa) + delta).ok()?;
+                if candidate_va >= boot_va_start && candidate_va < boot_va_end {
+                    return None;
+                }
+                match translation_ctx.translate_instruction_address_diagnostic_v1(candidate_va) {
+                    Ok(translated)
+                        if translated == TranslatedInstructionAddress::new(candidate_pa) =>
+                    {
+                        Some(candidate_va)
+                    }
+                    _ => None,
+                }
+            };
+
+            if va_maps_to_pa(anchor_pa) != Some(anchor_obs.virtual_pc) {
+                return Err(BootCaptureError::OverlappingPhysicalSpans {
+                    first: format!("physical@0x{cluster_phys_start:08x}"),
+                    second: format!("physical@0x{anchor_pa:08x}"),
+                });
+            }
+
+            let mut span_phys_start = anchor_pa;
+            while span_phys_start > consumed_until {
+                let prev_pa = span_phys_start - 4;
+                if !written_non_boot.get((prev_pa >> 2) as usize) {
+                    break;
+                }
+                if let Some(prev_va) = va_maps_to_pa(prev_pa) {
+                    if executed_by_pa
+                        .get(&prev_pa)
+                        .is_some_and(|obs| obs.virtual_pc != prev_va)
+                    {
+                        break;
+                    }
+                    span_phys_start = prev_pa;
+                } else {
+                    break;
+                }
+            }
+
+            let mut span_phys_end = anchor_pa + 4;
+            while span_phys_end < cluster_phys_end {
+                if !written_non_boot.get((span_phys_end >> 2) as usize) {
+                    break;
+                }
+                if let Some(next_va) = va_maps_to_pa(span_phys_end) {
+                    if let Some(next_obs) = executed_by_pa.get(&span_phys_end) {
+                        if next_obs.virtual_pc != next_va {
+                            break;
+                        }
+                    }
+                    span_phys_end += 4;
+                } else {
+                    break;
+                }
+            }
+
+            consumed_until = span_phys_end;
+            let byte_len = span_phys_end - span_phys_start;
+            let va_start =
+                u32::try_from(i64::from(span_phys_start) + delta).expect("checked VA start");
+            let va_end = va_start + byte_len;
+            let bytes = mem.copy_physical_bytes(span_phys_start, byte_len);
+            let bytes_sha256 = sha256_hex(&bytes);
+            let mut seed_roots: Vec<u32> = observed_roots
+                .range(va_start..va_end)
+                .copied()
+                .collect();
+            if seed_roots.is_empty() {
+                seed_roots.push(anchor_obs.virtual_pc);
+            }
+
+            banks.push(BootCaptureBankV1 {
+                bank: format!("boot_capture_{va_start:08x}"),
+                va_start,
+                va_end,
+                physical_start: span_phys_start,
+                bytes_sha256,
+                bytes,
+                seed_roots,
             });
         }
-        let delta = i64::from(anchor_obs.virtual_pc) - i64::from(anchor_pa);
-        let translation_ctx = anchor_obs.translation.to_recomp_context();
-
-        let va_maps_to_pa = |candidate_pa: u32| -> Option<u32> {
-            let candidate_va = u32::try_from(i64::from(candidate_pa) + delta).ok()?;
-            if candidate_va >= boot_va_start && candidate_va < boot_va_end {
-                return None;
-            }
-            match translation_ctx.translate_instruction_address_diagnostic_v1(candidate_va) {
-                Ok(translated) if translated == TranslatedInstructionAddress::new(candidate_pa) => {
-                    Some(candidate_va)
-                }
-                _ => None,
-            }
-        };
-
-        let mut span_phys_start = min_exec_pa;
-        while span_phys_start > cluster_phys_start {
-            let prev_pa = span_phys_start - 4;
-            if va_maps_to_pa(prev_pa).is_some() {
-                span_phys_start = prev_pa;
-            } else {
-                break;
-            }
-        }
-
-        let mut span_phys_end = max_exec_pa + 4;
-        while span_phys_end < cluster_phys_end {
-            if va_maps_to_pa(span_phys_end).is_some() {
-                span_phys_end += 4;
-            } else {
-                break;
-            }
-        }
-
-        let byte_len = span_phys_end - span_phys_start;
-        let va_start = u32::try_from(i64::from(span_phys_start) + delta).expect("checked VA start");
-        let va_end = va_start + byte_len;
-        let bytes = mem.copy_physical_bytes(span_phys_start, byte_len);
-        let bytes_sha256 = sha256_hex(&bytes);
-        let mut seed_roots: Vec<u32> = observed_roots
-            .range(va_start..va_end)
-            .copied()
-            .collect();
-        if seed_roots.is_empty() {
-            seed_roots.push(anchor_obs.virtual_pc);
-        }
-
-        banks.push(BootCaptureBankV1 {
-            bank: format!("boot_capture_{va_start:08x}"),
-            va_start,
-            va_end,
-            physical_start: span_phys_start,
-            bytes_sha256,
-            bytes,
-            seed_roots,
-        });
     }
 
     banks.sort_by(|left, right| left.bank.cmp(&right.bank));
@@ -2267,5 +2412,348 @@ mod tests {
         assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
         assert_eq!(receipt.banks[0].va_start, 0x8020_0000);
         assert_eq!(receipt.banks[0].seed_roots, vec![0x8020_0000]);
+    }
+
+    #[test]
+    fn admit_rejects_tampered_va_roots_or_retirement_without_mutating_facts() {
+        let (rom, _payload) = synthetic_compressed_loader_rom();
+        let valid = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 2048,
+            },
+        )
+        .expect("capture synthetic compressed ROM");
+
+        // 1. Shift VA from 0x8020_0000 to 0x8030_0000 while keeping physical/bytes/SHA identical.
+        let mut shifted_va = valid.clone();
+        shifted_va.banks[0].bank = "boot_capture_80300000".to_owned();
+        shifted_va.banks[0].va_start = 0x8030_0000;
+        shifted_va.banks[0].va_end = 0x8030_0000 + shifted_va.banks[0].bytes.len() as u32;
+        shifted_va.banks[0].seed_roots = vec![0x8030_0000];
+        let mut facts = FactDb::new();
+        assert!(matches!(
+            admit_boot_capture_receipt(&rom, &mut facts, &shifted_va),
+            Err(BootCaptureError::RederivationMismatch { .. })
+        ));
+        assert!(facts.proven_bank_images().is_empty());
+
+        // 2. Fabricate an extra aligned interior root.
+        let mut extra_root = valid.clone();
+        extra_root.banks[0].seed_roots.push(0x8020_0004);
+        assert!(matches!(
+            admit_boot_capture_receipt(&rom, &mut facts, &extra_root),
+            Err(BootCaptureError::RederivationMismatch { .. })
+        ));
+        assert!(facts.proven_bank_images().is_empty());
+
+        // 3. Fabricate retired_instructions count.
+        let mut bad_retired = valid.clone();
+        bad_retired.retired_instructions = bad_retired.retired_instructions.saturating_sub(1);
+        assert!(matches!(
+            admit_boot_capture_receipt(&rom, &mut facts, &bad_retired),
+            Err(BootCaptureError::RederivationMismatch { .. })
+        ));
+        assert!(facts.proven_bank_images().is_empty());
+    }
+
+    #[test]
+    fn rejects_executing_unwritten_non_boot_rdram() {
+        let mut raw = vec![0u8; 0x2000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // Boot stub jumps straight into untouched zero-filled RDRAM 0x8020_0000.
+        put_u32(&mut raw, 0x1000, 0x0808_0000); // j 0x8020_0000
+        put_u32(&mut raw, 0x1004, 0x0000_0000); // nop
+        let rom = normalize(&raw).unwrap();
+        let err = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 256,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BootCaptureError::ExecutedUnwrittenRdram {
+                pc: 0x8020_0000,
+                physical_address: 0x0020_0000,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_first_entry_self_overwriting_instruction() {
+        let mut raw = vec![0u8; 0x2000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // Write a 3-word self-zeroing payload at 0x8020_0000:
+        //   0x8020_0000: sw $zero, 0($t0)   (overwrites itself on first execution!)
+        //   0x8020_0004: jr $ra
+        //   0x8020_0008: nop
+        let boot = [
+            0x3c08_8020u32, // lui $t0, 0x8020
+            0x3c09_ad00u32, // lui $t1, 0xad00
+            0x3529_0000u32, // ori $t1, $t1, 0x0000 (sw $zero, 0($t0))
+            0xad09_0000u32, // sw $t1, 0($t0)
+            0x3c09_03e0u32, // lui $t1, 0x03e0
+            0x3529_0008u32, // ori $t1, $t1, 0x0008 (jr $ra)
+            0xad09_0004u32, // sw $t1, 4($t0)
+            0xad00_0008u32, // sw $zero, 8($t0) (nop)
+            0x0c08_0000u32, // jal 0x8020_0000
+            0x0000_0000u32, // nop
+            0x03e0_0008u32, // jr $ra
+            0x0000_0000u32, // nop
+        ];
+        for (i, &w) in boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let err = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 256,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BootCaptureError::CapturedCodeOverwrittenDuringBoot {
+                physical_address: 0x0020_0000,
+            }
+        );
+    }
+
+    #[test]
+    fn tlb_projection_splits_around_unmapped_interior_page() {
+        // DMA 3 contiguous 4 KiB pages from ROM 0x11_0000 -> RDRAM 0x0020_0000..0x0020_3000.
+        // Map ONLY page 0 (0x0010_0000 -> 0x0020_0000, odd page invalid) and page 2
+        // (0x0010_2000 -> 0x0020_2000, odd page invalid) via `tlbwi`, leaving middle
+        // page 1 (0x0010_1000 / physical 0x0020_1000) unmapped.
+        let rom_off = 0x0011_0000usize;
+        let mut raw = vec![0u8; rom_off + 0x4000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // Page 0 (0x0010_0000): `j 0x0010_2000; nop`
+        put_u32(&mut raw, rom_off, 0x0804_0800); // j 0x0010_2000
+        put_u32(&mut raw, rom_off + 4, 0x0000_0000);
+        // Page 2 (0x0010_2000): `addiu $v0, $zero, 9; jr $ra; nop`
+        put_u32(&mut raw, rom_off + 0x2000, 0x2402_0009);
+        put_u32(&mut raw, rom_off + 0x2004, 0x03e0_0008);
+        put_u32(&mut raw, rom_off + 0x2008, 0x0000_0000);
+
+        let boot = [
+            // PI DMA 3 pages (0x3000 bytes) from cart 0x1011_0000 -> RDRAM 0x0020_0000
+            0x3c08_a460u32, // lui $t0, 0xa460
+            0x3c09_0020u32, // lui $t1, 0x0020
+            0xad09_0000u32, // sw $t1, 0($t0)
+            0x3c09_1011u32, // lui $t1, 0x1011
+            0xad09_0004u32, // sw $t1, 4($t0)
+            0x3409_2fffu32, // ori $t1, $zero, 0x2fff (0x3000 bytes)
+            0xad09_000cu32, // sw $t1, 0xc($t0)
+            // TLB entry 0: 4 KiB pages, VA 0x0010_0000 -> PA 0x0020_0000 (even valid, odd invalid)
+            0x4080_2800u32, // mtc0 $zero, PageMask ($5) = 0 (4 KiB)
+            0x4080_0000u32, // mtc0 $zero, Index ($0) = 0
+            0x3c08_0010u32, // lui $t0, 0x0010
+            0x4088_5000u32, // mtc0 $t0, EntryHi ($10)
+            // EntryLo0 = ((0x0020_0000 >> 12) << 6) | 0x17 = (0x200 << 6) | 0x17 = 0x8017
+            0x3408_8017u32, // ori $t0, $zero, 0x8017
+            0x4088_1000u32, // mtc0 $t0, EntryLo0 ($2)
+            0x4080_1800u32, // mtc0 $zero, EntryLo1 ($3) = invalid (V=0)
+            0x4200_0002u32, // tlbwi
+            // TLB entry 1: VA 0x0010_2000 -> PA 0x0020_2000 (even valid, odd invalid)
+            0x2408_0001u32, // addiu $t0, $zero, 1
+            0x4088_0000u32, // mtc0 $t0, Index ($0) = 1
+            0x3c08_0010u32,
+            0x3508_2000u32, // $t0 = 0x0010_2000
+            0x4088_5000u32, // mtc0 $t0, EntryHi ($10)
+            // EntryLo0 = ((0x0020_2000 >> 12) << 6) | 0x17 = (0x202 << 6) | 0x17 = 0x8097
+            0x3408_8097u32,
+            0x4088_1000u32, // mtc0 $t0, EntryLo0 ($2)
+            0x4080_1800u32, // mtc0 $zero, EntryLo1 ($3) = invalid (V=0)
+            0x4200_0002u32, // tlbwi
+            // Call 0x0010_0000 via `jalr` (KSEG0 `jal` keeps top nibble 0x8) -> jumps to 0x0010_2000 -> returns
+            0x3c19_0010u32, // lui $t9, 0x0010
+            0x0320_f809u32, // jalr $ra, $t9
+            0x0000_0000u32, // nop
+            0x03e0_0008u32, // jr $ra
+            0x0000_0000u32, // nop
+        ];
+        for (i, &w) in boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 2048,
+            },
+        )
+        .expect("capture split mapped TLB pages");
+        assert_eq!(receipt.banks.len(), 2, "must split around unmapped middle page");
+        assert_eq!(receipt.banks[0].bank, "boot_capture_00100000");
+        assert_eq!(receipt.banks[0].va_start, 0x0010_0000);
+        assert_eq!(receipt.banks[0].va_end, 0x0010_1000);
+        assert_eq!(receipt.banks[0].physical_start, 0x0020_0000);
+        assert_eq!(receipt.banks[1].bank, "boot_capture_00102000");
+        assert_eq!(receipt.banks[1].va_start, 0x0010_2000);
+        assert_eq!(receipt.banks[1].va_end, 0x0010_3000);
+        assert_eq!(receipt.banks[1].physical_start, 0x0020_2000);
+    }
+
+    #[test]
+    fn architectural_tlb_fetch_fault_routes_to_guest_refill_handler() {
+        const ERET: u32 = 0x4200_0018;
+        let rom_off = 0x0011_0000usize;
+        let mut raw = vec![0u8; rom_off + 0x2000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        put_u32(&mut raw, rom_off, 0x2402_0077); // addiu $v0, $zero, 0x77
+        put_u32(&mut raw, rom_off + 4, 0x03e0_0008); // jr $ra
+        put_u32(&mut raw, rom_off + 8, 0x0000_0000);
+
+        // TLB refill handler at 0x8000_0000: installs VA 0x0010_0000 -> PA 0x0020_0000 and `eret`.
+        let refill_handler = [
+            0x4080_2800u32, // mtc0 $zero, PageMask
+            0x341a_8017u32, // ori $k0, $zero, 0x8017 (PA 0x20_0000, V=1, D=1, G=1)
+            0x409a_1000u32, // mtc0 $k0, EntryLo0
+            0x4080_1800u32, // mtc0 $zero, EntryLo1
+            0x4200_0006u32, // tlbwr
+            ERET,
+        ];
+        let mut boot = Vec::<u32>::new();
+        // Copy refill handler to 0x8000_0000
+        boot.push(0x3c08_8000);
+        for (i, &hw) in refill_handler.iter().enumerate() {
+            boot.push(0x3c09_0000 | (hw >> 16));
+            boot.push(0x3529_0000 | (hw & 0xffff));
+            boot.push(0xad09_0000 | ((i as u32) * 4));
+        }
+        // PI DMA 1 page -> RDRAM 0x0020_0000
+        boot.extend_from_slice(&[
+            0x3c08_a460,
+            0x3c09_0020,
+            0xad09_0000,
+            0x3c09_1011,
+            0xad09_0004,
+            0x3409_0fff,
+            0xad09_000c,
+            // Jump into unmapped KUSEG 0x0010_0000 via `jalr` -> triggers TLB refill fetch fault -> 0x8000_0000!
+            0x3c19_0010, // lui $t9, 0x0010
+            0x0320_f809, // jalr $ra, $t9
+            0x0000_0000, // nop
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ]);
+        for (i, &w) in boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 2048,
+            },
+        )
+        .expect("TLB refill fetch fault must route to guest handler at 0x8000_0000");
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_00100000");
+        assert_eq!(receipt.banks[0].va_start, 0x0010_0000);
+        assert_eq!(receipt.banks[0].va_end, 0x0010_1000);
+        assert_eq!(receipt.banks[0].physical_start, 0x0020_0000);
+    }
+
+    #[test]
+    fn cop0_count_runs_half_rate_and_latches_ip7_on_compare_zero_wrap() {
+        const ERET: u32 = 0x4200_0018;
+        let mut raw = vec![0u8; 0x2000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        // Handler at 0x8000_0180: clear IP7 via `mtc0 $k0, Compare` (= 0x1234), set *(0x8030_0000) = 1, eret.
+        let handler = [
+            0x341a_1234u32, // ori $k0, $zero, 0x1234
+            0x409a_5800u32, // mtc0 $k0, Compare ($11)
+            0x3c1a_8030u32, // lui $k0, 0x8030
+            0x341b_0001u32, // ori $k1, $zero, 1
+            0xaf5b_0000u32, // sw $k1, 0($k0)
+            ERET,
+        ];
+        let mut boot = Vec::<u32>::new();
+        // Install handler at 0x8000_0180
+        boot.push(0x3c08_8000);
+        for (i, &hw) in handler.iter().enumerate() {
+            boot.push(0x3c09_0000 | (hw >> 16));
+            boot.push(0x3529_0000 | (hw & 0xffff));
+            boot.push(0xad09_0000 | (0x0180 + (i as u32) * 4));
+        }
+        // Write 2-word payload at 0x8020_0000: `jr $ra; nop`
+        boot.extend_from_slice(&[
+            0x3c08_8020,
+            0x3c09_03e0,
+            0x3529_0008,
+            0xad09_0000,
+            0xad00_0004,
+            // Compare = 0, Count = 0xFFFF_FFFE, Status = CU0|CU1|FR|IM7|IE (0x3400_8001)
+            0x4080_5800, // mtc0 $zero, Compare ($11) = 0
+            0x2408_fffe, // addiu $t0, $zero, -2 (0xFFFF_FFFE)
+            0x4088_4800, // mtc0 $t0, Count ($9)
+            0x3c08_3400,
+            0x3508_8001, // Status: IE | IM7
+            0x4088_6000, // mtc0 $t0, Status ($12)
+            // Poll flag *(0x8030_0000) != 0 (fires once half-rate Count wraps through 0!)
+            0x3c08_8030,
+            0x8d09_0000, // lw $t1, 0($t0)
+            0x1120_fffe, // beq $t1, $zero, -2
+            0x0000_0000, // nop
+            // Call 0x8020_0000 and return
+            0x0c08_0000, // jal 0x8020_0000
+            0x0000_0000, // nop
+            0x03e0_0008, // jr $ra
+            0x0000_0000, // nop
+        ]);
+        for (i, &w) in boot.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 512,
+            },
+        )
+        .expect("half-rate Count wrap through Compare == 0 must latch IP7");
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+    }
+
+    #[test]
+    fn unsupported_mmio_sp_dma_and_pi_rd_len_fault_loudly() {
+        for (hi, lo, val) in [
+            (0xa404u16, 0x0008u16, 0x000fu32), // SP_RD_LEN_REG
+            (0xa404u16, 0x0010u16, 0x0001u32), // SP_STATUS_REG clear HALT
+            (0xa460u16, 0x0008u16, 0x000fu32), // PI_RD_LEN_REG
+            (0xa410u16, 0x0000u16, 0x0000u32), // DPC_START_REG
+        ] {
+            let mut raw = vec![0u8; 0x2000];
+            raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+            raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+            put_u32(&mut raw, 0x1000, 0x3c08_0000 | u32::from(hi)); // lui $t0, hi
+            put_u32(&mut raw, 0x1004, 0x3409_0000 | (val & 0xffff)); // ori $t1, $zero, val
+            put_u32(&mut raw, 0x1008, 0xad09_0000 | u32::from(lo)); // sw $t1, lo($t0)
+            put_u32(&mut raw, 0x100c, 0x03e0_0008); // jr $ra
+            put_u32(&mut raw, 0x1010, 0x0000_0000);
+            let rom = normalize(&raw).unwrap();
+            let err = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1 {
+                    instruction_budget: 128,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, BootCaptureError::ExecutionFault { .. }),
+                "unsupported MMIO {hi:#x}:{lo:#x} must fault loudly, got {err:?}"
+            );
+        }
     }
 }

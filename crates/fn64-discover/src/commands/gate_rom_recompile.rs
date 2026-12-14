@@ -544,12 +544,9 @@ fn prepare_rom_recompile(
     // backing and authoritative `DeterministicBootCaptureEntry` roots, so they
     // compose directly through `compose_materialized_banks_validated_v2_with_limits`.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
-    if selected_strategy == DiscoveryStrategy::RecoveredOverlays
-        && has_overlay_banks
-        && boot_capture_receipt.is_some()
-    {
+    if selected_strategy == DiscoveryStrategy::RecoveredOverlays && boot_capture_receipt.is_some() {
         return Err(
-            "combining catalog-bound physical overlay tables with FN64_BOOT_CAPTURE_RECEIPT is not supported"
+            "combining DiscoveryStrategy::RecoveredOverlays with FN64_BOOT_CAPTURE_RECEIPT is not supported"
                 .to_owned(),
         );
     }

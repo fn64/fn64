@@ -29,8 +29,29 @@ pub fn run(args: Vec<OsString>) -> Result<(), crate::CommandError> {
     Ok(())
 }
 
+fn ensure_distinct_output_path(rom: &Path, output: &Path) -> Result<(), String> {
+    if rom == output {
+        return Err(format!(
+            "--output {} must not alias --rom {}",
+            output.display(),
+            rom.display()
+        ));
+    }
+    if let (Ok(rom_canon), Ok(out_canon)) = (std::fs::canonicalize(rom), std::fs::canonicalize(output)) {
+        if rom_canon == out_canon {
+            return Err(format!(
+                "--output {} resolves to --rom {}",
+                output.display(),
+                rom.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_impl(args: Vec<OsString>) -> Result<String, String> {
     let parsed = parse_args(args)?;
+    ensure_distinct_output_path(&parsed.rom, &parsed.output)?;
     let rom_bytes = read_rom_bounded(&parsed.rom)?;
     let rom = normalize(&rom_bytes).map_err(|error| format!("normalizing ROM: {error:?}"))?;
     let receipt = run_deterministic_boot_capture(
@@ -312,6 +333,17 @@ mod tests {
         assert!(summary.contains("deterministic_runs=2"));
         assert!(summary.contains("captured_banks=1"));
         assert!(summary.contains("bank=boot_capture_80200000"));
+
+        // Output aliasing input ROM must be rejected before touching the ROM file.
+        let alias_err = run_impl(vec![
+            OsString::from("--rom"),
+            rom_path.as_os_str().to_os_string(),
+            OsString::from("--output"),
+            rom_path.as_os_str().to_os_string(),
+        ])
+        .unwrap_err();
+        assert!(alias_err.contains("must not alias") || alias_err.contains("resolves to"));
+        assert_eq!(std::fs::read(&rom_path).unwrap(), raw_rom);
         assert!(
             !summary.contains(&dir.to_string_lossy().as_ref()),
             "CLI summary must stay path-free"
