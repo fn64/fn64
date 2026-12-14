@@ -163,5 +163,6 @@ rc0 +17/-3.
   that exact tree.
 - The default owner rules are a first cut from latest-summary.json's cluster
   owners. CoS owns them.
-- `tools/corpus-ledger/test_ledger.py` is not in CI (like the corpus-reel and
-  Stage D tool tests). Run it with `python3 tools/corpus-ledger/test_ledger.py`.
+- CI's doc-drift job, and so the local gate, runs `test_ledger.py` and the
+  corpus-reel tests. They use synthetic rows only. The Stage D tool tests are
+  still not in CI.
