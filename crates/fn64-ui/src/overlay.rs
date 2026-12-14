@@ -79,7 +79,7 @@ impl PreparedOverlayPaint {
 impl Drop for PreparedOverlayPaint {
     fn drop(&mut self) {
         debug_assert!(
-            self.textures_to_free.is_empty(),
+            self.textures_to_free.is_empty() || std::thread::panicking(),
             "PreparedOverlayPaint dropped with {} unfreed textures; call Overlay::finish_gpu_frame",
             self.textures_to_free.len()
         );

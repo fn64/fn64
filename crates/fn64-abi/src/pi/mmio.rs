@@ -1144,12 +1144,6 @@ pub(crate) fn hand_off_live_dpc_batch(
     })
 }
 
-pub(crate) fn cancel_live_dpc_retirement(
-    ticket: fn64_runtime::DpcRetirementTicket,
-) -> Result<(), DeviceFault> {
-    with_host(|host| host.device_fabric.cancel_dpc_retirement(ticket))
-}
-
 pub(crate) fn set_live_sp_pc(pc: u32) {
     with_host(|host| host.device_fabric.set_sp_pc(pc));
 }

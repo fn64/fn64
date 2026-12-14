@@ -445,6 +445,30 @@ impl ThreadedRenderBackend {
         result
     }
 
+    /// Join an in-flight batch before shutdown. While this thread is already
+    /// unwinding, a worker panic or a refused deferred-write replay must not
+    /// raise a second panic (that aborts the process and hides the panic in
+    /// flight), so the batch is drained without `accept_completion` and the
+    /// worker's own payload is left to `worker.join()` in `Drop`.
+    fn finish_in_flight_for_shutdown(&mut self) {
+        if !std::thread::panicking() {
+            let _ = self.poll_raw_dpc_task_batch(true);
+            return;
+        }
+        if !self.in_flight {
+            return;
+        }
+        #[cfg(test)]
+        run_before_blocking_render_join_hook();
+        self.in_flight = false;
+        self.completion_ready
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.deferred_non_rdp_writes.clear();
+        if let Ok((backend, _)) = self.completion_rx.recv() {
+            self.ready = Some(backend);
+        }
+    }
+
     fn resume_worker_panic(&mut self, operation: &'static str) -> ! {
         self.in_flight = false;
         let worker = self
@@ -524,9 +548,7 @@ fn run_before_blocking_render_join_hook() {
 
 impl Drop for ThreadedRenderBackend {
     fn drop(&mut self) {
-        if self.in_flight {
-            let _ = self.poll_raw_dpc_task_batch(true);
-        }
+        self.finish_in_flight_for_shutdown();
         let _ = self.command_tx.send(ThreadedRenderWorkerCommand::Shutdown);
         if let Some(worker) = self.worker.take() {
             if let Err(payload) = worker.join() {
@@ -627,7 +649,7 @@ impl RegisteredRenderBackend {
 
     fn finish_worker_for_shutdown(&mut self) {
         if let Self::Threaded(backend) = self {
-            let _ = backend.poll_raw_dpc_task_batch(true);
+            backend.finish_in_flight_for_shutdown();
         }
     }
 }
@@ -1188,8 +1210,13 @@ impl Drop for ScheduledRawDpcTaskBatch {
         // On process exit or test unwind, cancel the fabric retirement BEFORE
         // `pending`'s `LiveDpcTransaction` drops and calls `cancel_dpc_submission`
         // (which traps loudly if a retirement ticket is still outstanding).
+        // `try_with`/`try_borrow_mut`: this can run during TLS destruction or
+        // while an unwinding frame still holds the host borrow.
         if let Some(ticket) = self.retirement.take() {
-            let _ = crate::pi::cancel_live_dpc_retirement(ticket);
+            let _ = crate::HOST.try_with(|host| {
+                host.try_borrow_mut()
+                    .map(|mut host| host.device_fabric.cancel_dpc_retirement(ticket))
+            });
         }
     }
 }
@@ -1519,7 +1546,7 @@ impl Drop for HostExecutionPhaseGuard {
                 .as_ref()
                 .and_then(|backend| backend.set_host_execution_phase(prior));
             assert!(
-                restored.is_some(),
+                restored.is_some() || std::thread::panicking(),
                 "host execution probe disappeared while a phase guard was live"
             );
         });
@@ -2357,6 +2384,7 @@ pub(crate) fn reset_task_dispatch_for_session() {
     GRAPHICS_TASK_EXECUTION_POLICY
         .with(|cell| cell.set(GraphicsTaskExecutionPolicy::HleOptimized));
     RENDER_LAST_ERROR.with(|cell| cell.borrow_mut().take());
+    reset_unwind_refused_dpc_cancellations();
     RAW_DPC_STAGING_SCRATCH.with(|cell| *cell.borrow_mut() = Vec::new());
 
     AUDIO_LAST_ERROR.with(|cell| cell.borrow_mut().take());

@@ -293,12 +293,55 @@ impl LiveDpcTransaction {
     }
 }
 
+thread_local! {
+    /// Transactions whose rollback was refused while this thread was already
+    /// unwinding. Session teardown discards the fabric that still names them.
+    static UNWIND_REFUSED_DPC_CANCELLATIONS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn unwind_refused_dpc_cancellations() -> u64 {
+    UNWIND_REFUSED_DPC_CANCELLATIONS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn reset_unwind_refused_dpc_cancellations() {
+    UNWIND_REFUSED_DPC_CANCELLATIONS.with(|count| count.set(0));
+}
+
 impl Drop for LiveDpcTransaction {
     fn drop(&mut self) {
+        use std::io::Write as _;
+
         let Some(token) = self.token.take() else {
             return;
         };
-        with_host(|host| host.device_fabric.cancel_dpc_submission(token))
-            .unwrap_or_else(|error| panic!("cancelling rejected DPC transaction: {error}"));
+        if !std::thread::panicking() {
+            with_host(|host| host.device_fabric.cancel_dpc_submission(token))
+                .unwrap_or_else(|error| panic!("cancelling rejected DPC transaction: {error}"));
+            return;
+        }
+        // A second panic here would abort the process and replace the panic
+        // already in flight. A handed-off batch unwinding out of its
+        // retirement join still owns an outstanding retirement ticket, so the
+        // fabric refuses this rollback; the unwinding frame may also hold the
+        // host borrow, or TLS may already be gone.
+        let refusal = match crate::HOST.try_with(|host| {
+            host.try_borrow_mut()
+                .map(|mut host| host.device_fabric.cancel_dpc_submission(token))
+        }) {
+            Ok(Ok(Ok(()))) => return,
+            Ok(Ok(Err(error))) => error.to_string(),
+            Ok(Err(_)) => "host state is borrowed by the unwinding frame".to_owned(),
+            Err(_) => "host state thread-local is already destroyed".to_owned(),
+        };
+        let _ = UNWIND_REFUSED_DPC_CANCELLATIONS
+            .try_with(|count| count.set(count.get().saturating_add(1)));
+        // `eprintln!` panics on a closed stderr, which would abort here.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[fn64-abi] DPC transaction {token} not rolled back during unwind: {refusal}; \
+             session teardown discards the device fabric that still holds it"
+        );
     }
 }

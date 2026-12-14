@@ -115,10 +115,13 @@ impl<'a> NativeTaskMemoryRollback<'a> {
 impl Drop for NativeTaskMemoryRollback<'_> {
     fn drop(&mut self) {
         if self.armed {
-            *self.rsp_memory = self
-                .rsp_before
-                .take()
-                .expect("armed native task rollback retains its RSP preimage");
+            match self.rsp_before.take() {
+                Some(before) => *self.rsp_memory = before,
+                None => assert!(
+                    std::thread::panicking(),
+                    "armed native task rollback retains its RSP preimage"
+                ),
+            }
         }
     }
 }

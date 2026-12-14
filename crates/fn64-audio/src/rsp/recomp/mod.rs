@@ -55,12 +55,11 @@ impl ContentSafeDiagnosticsGuard {
 impl Drop for ContentSafeDiagnosticsGuard {
     fn drop(&mut self) {
         CONTENT_SAFE_DIAGNOSTIC_DEPTH.with(|depth| {
-            depth.set(
-                depth
-                    .get()
-                    .checked_sub(1)
-                    .expect("unbalanced diagnostic guard"),
-            );
+            let Some(next) = depth.get().checked_sub(1) else {
+                assert!(std::thread::panicking(), "unbalanced diagnostic guard");
+                return;
+            };
+            depth.set(next);
         });
     }
 }

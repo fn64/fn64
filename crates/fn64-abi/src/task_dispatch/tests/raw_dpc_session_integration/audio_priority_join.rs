@@ -62,6 +62,18 @@ struct GatedRawDpcBackend {
     /// Forward the real backend's concurrent VI presenter. Off by default so
     /// the older tests keep exercising the no-presenter path.
     forward_concurrent_vi: bool,
+    outcome: GatedBatchOutcome,
+}
+
+/// What the gated worker reports once released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatedBatchOutcome {
+    /// The production `WgpuBackend` executes the batch.
+    Real,
+    /// The worker reports a backend failure without executing the batch.
+    BackendError,
+    /// The worker thread itself panics inside the batch.
+    WorkerPanic,
 }
 
 /// TMEM prefix recorded by [`GatedRawDpcBackend::publish_raw_dpc`].
@@ -206,7 +218,14 @@ impl fn64_render::RawDpcBackend for GatedRawDpcBackend {
         // `Err` means the test dropped its sender; treat that as a release
         // rather than a panic so the worker always terminates.
         let _ = self.release.recv();
-        let result = self.inner.execute_raw_dpc_task_batch(bounds);
+        let result = match self.outcome {
+            GatedBatchOutcome::Real => self.inner.execute_raw_dpc_task_batch(bounds),
+            GatedBatchOutcome::BackendError => Err(fn64_render::RenderError::Backend {
+                backend: "gated-test",
+                reason: "injected raw-DPC batch failure".to_owned(),
+            }),
+            GatedBatchOutcome::WorkerPanic => panic!("injected fn64-rdp worker panic"),
+        };
         let _ = self.finished.send(());
         result
     }
@@ -346,7 +365,12 @@ pub(super) struct GateHandles {
 /// batch past its RSP task (the `Local` backend completes synchronously and
 /// schedules no retirement).
 pub(super) fn register_gated_threaded_backend(rdram_len: usize) -> GateHandles {
-    register_gated_threaded_backend_with(rdram_len, GatedDelivery::Source, false)
+    register_gated_threaded_backend_with(
+        rdram_len,
+        GatedDelivery::Source,
+        false,
+        GatedBatchOutcome::Real,
+    )
 }
 
 /// Which presented stage a gated registration selects.
@@ -360,6 +384,7 @@ fn register_gated_threaded_backend_with(
     rdram_len: usize,
     delivery: GatedDelivery,
     forward_concurrent_vi: bool,
+    outcome: GatedBatchOutcome,
 ) -> GateHandles {
     let (mut inner, session) =
         fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new is infallible here");
@@ -380,7 +405,7 @@ fn register_gated_threaded_backend_with(
             .enable_presented_post_vi_field_delivery()
             .expect("WgpuBackend provides post-VI delivery"),
     }
-    let (backend, gate) = gated_backend(inner, forward_concurrent_vi);
+    let (backend, gate) = gated_backend(inner, forward_concurrent_vi, outcome);
     set_threaded_render_backend(backend, rdram_len);
     set_raw_dpc_session(session);
     gate
@@ -388,7 +413,7 @@ fn register_gated_threaded_backend_with(
 
 pub(super) fn register_observed_local_backend(rdram_len: usize) -> GateHandles {
     let (inner, session) = fn64_render_wgpu::WgpuBackend::try_new().unwrap();
-    let (backend, gate) = gated_backend(inner, false);
+    let (backend, gate) = gated_backend(inner, false, GatedBatchOutcome::Real);
     // An unexpected synchronous batch must fail the trace check without blocking.
     gate.release.send(()).unwrap();
     set_render_backend(backend, rdram_len);
@@ -399,6 +424,7 @@ pub(super) fn register_observed_local_backend(rdram_len: usize) -> GateHandles {
 fn gated_backend(
     inner: fn64_render_wgpu::WgpuBackend,
     forward_concurrent_vi: bool,
+    outcome: GatedBatchOutcome,
 ) -> (Box<GatedRawDpcBackend>, GateHandles) {
     let (events_tx, events) = std::sync::mpsc::channel();
     let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
@@ -414,6 +440,7 @@ fn gated_backend(
             finished: finished_tx,
             published_tmem: std::sync::Arc::clone(&published_tmem),
             forward_concurrent_vi,
+            outcome,
         }),
         GateHandles {
             events,
@@ -826,7 +853,8 @@ fn present_idle(presentation: fn64_render::ViPresentation, delivery: GatedDelive
 fn vi_edge_presents_committed_front_buffer_while_worker_is_blocked(delivery: GatedDelivery) {
     crate::load_rom(Vec::new());
     let mut rdram = rdram_with_texture_source();
-    let gate = register_gated_threaded_backend_with(rdram.len(), delivery, true);
+    let gate =
+        register_gated_threaded_backend_with(rdram.len(), delivery, true, GatedBatchOutcome::Real);
     with_host(|host| {
         host.runtime_rdram = rdram.as_mut_ptr();
         host.runtime_rdram_len = rdram.len();
@@ -1142,6 +1170,104 @@ fn teardown_and_reset_session_joins_inflight_rdp_worker_without_publishing() {
         "teardown must not publish abandoned worker TMEM output"
     );
     assert!(!crate::host_evidence_snapshot().rom_installed);
+}
+
+/// A backend failure reported by the threaded worker reaches the emulation
+/// thread as a panic at the retirement-deadline join. The handed-off batch's
+/// `LiveDpcTransaction` drops during that unwind while its retirement ticket
+/// is still outstanding, so its rollback is refused; the drop must not panic
+/// a second time (a panic inside a destructor during unwinding aborts the
+/// process), and session teardown must still reclaim the abandoned state.
+#[test]
+fn a_backend_error_at_the_retirement_join_unwinds_without_aborting() {
+    let _ = crate::teardown_and_reset_session();
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend_with(
+        rdram.len(),
+        GatedDelivery::Source,
+        false,
+        GatedBatchOutcome::BackendError,
+    );
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    assert!(with_host(|host| host.device_fabric.outstanding_dpc_retirement()).is_some());
+    gate.release.send(()).unwrap();
+    wait_for_batch_body(&gate);
+
+    let joined = std::panic::catch_unwind(|| crate::advance_virtual_time(parked.deadline));
+    let payload = joined.expect_err("an injected backend failure must surface as a panic");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.contains("injected raw-DPC batch failure"),
+        "the surfaced panic is the backend failure, not a destructor fault: {message:?}"
+    );
+    assert_eq!(
+        crate::task_dispatch::unwind_refused_dpc_cancellations(),
+        1,
+        "the refused rollback during unwind is recorded, not silently dropped"
+    );
+    assert!(!crate::task_dispatch::async_lle_render_pending());
+    assert_eq!(gate.published_tmem.lock().unwrap().len(), 0);
+
+    drop(gate);
+    let _ = crate::teardown_and_reset_session();
+    assert_eq!(crate::task_dispatch::unwind_refused_dpc_cancellations(), 0);
+    assert!(!crate::host_evidence_snapshot().rom_installed);
+}
+
+/// The `fn64-rdp` worker panics while its batch is in flight, and the
+/// emulation thread is already unwinding from an unrelated panic when the
+/// registered backends are dropped (the shell's teardown guard path). The
+/// shutdown join must not re-raise the worker's panic inside that unwind:
+/// a second panic there aborts the process.
+#[test]
+fn dropping_backends_during_an_unwind_tolerates_a_panicked_in_flight_worker() {
+    struct DropBackendsOnUnwind;
+    impl Drop for DropBackendsOnUnwind {
+        fn drop(&mut self) {
+            crate::task_dispatch::drop_backends();
+        }
+    }
+
+    let _ = crate::teardown_and_reset_session();
+    crate::load_rom(Vec::new());
+    let mut rdram = rdram_with_texture_source();
+    let gate = register_gated_threaded_backend_with(
+        rdram.len(),
+        GatedDelivery::Source,
+        false,
+        GatedBatchOutcome::WorkerPanic,
+    );
+    with_host(|host| {
+        host.runtime_rdram = rdram.as_mut_ptr();
+        host.runtime_rdram_len = rdram.len();
+    });
+    let _parked = start_gated_batch(&mut rdram, &gate, SP_STEPS);
+    assert!(crate::task_dispatch::async_lle_render_pending());
+    gate.release.send(()).unwrap();
+
+    let unwound = std::panic::catch_unwind(|| {
+        let _guard = DropBackendsOnUnwind;
+        panic!("unrelated emulation-thread panic");
+    });
+    let payload = unwound.expect_err("the outer panic must propagate");
+    assert_eq!(
+        payload.downcast_ref::<&str>().copied(),
+        Some("unrelated emulation-thread panic"),
+        "the panic in flight survives; the worker's panic is not re-raised over it"
+    );
+
+    drop(gate);
+    let _ = crate::teardown_and_reset_session();
+    assert!(!crate::task_dispatch::async_lle_render_pending());
 }
 
 /// Block until the gated backend reports that its batch body has returned.
