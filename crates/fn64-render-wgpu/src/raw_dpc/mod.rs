@@ -2075,14 +2075,20 @@ fn plan_texture_rectangle(
         // The executor reports ZeroExtent when it derives the color target key.
         return Ok(());
     }
-    if [
-        rectangle.ulx(),
-        rectangle.uly(),
-        rectangle.lrx(),
-        rectangle.lry(),
-    ]
-    .iter()
-    .any(|coordinate| coordinate & 0x3 != 0)
+    // In Copy mode both RT64 (`ul &= !3; lr |= 3`) and `fn64-render-reference`
+    // (`draw.rs:364-375`, `floor(ul)..=floor(lr)`) ignore fractional 10.2 bits
+    // identically. In OneCycle/TwoCycle, RT64's `ceil(edge)` and the reference's
+    // `ceil(edge - 0.5)` disagree on fractional edges, so keep those gated
+    // until both lanes agree.
+    if cycle_type != CycleType::Copy
+        && [
+            rectangle.ulx(),
+            rectangle.uly(),
+            rectangle.lrx(),
+            rectangle.lry(),
+        ]
+        .iter()
+        .any(|coordinate| coordinate & 0x3 != 0)
     {
         return Ok(());
     }
