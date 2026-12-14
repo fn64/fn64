@@ -27,6 +27,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,34 +36,71 @@ pub use fn64_render_ir::{Mat4, Vec3, Vec4};
 
 use crate::targets::TriangleFixture;
 
-/// Presentation-only target frame rate for camera, model, and HUD transform
-/// interpolation between committed guest logic ticks.
+/// Presentation-only target frame rate for host display pacing and
+/// camera/model/HUD transform interpolation between committed guest logic ticks.
 ///
 /// Guest simulation tick rate, VI interrupts, AI audio timing, and RDRAM are
-/// completely unaffected by this setting.
+/// completely unaffected by this setting (`1.0×` game and audio speed in every
+/// mode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FrameRateTarget {
-    /// Present strictly at the guest's native tick cadence (no sub-frame
+    /// Present strictly at the guest's native VI cadence (no sub-frame
     /// transform interpolation; always emits `alpha = 1.0`).
     #[default]
     Native = 0,
-    /// Interpolate camera, model, and HUD transforms to 60 Hz presentation
-    /// cadence between guest ticks.
-    Hz60 = 1,
-    /// Interpolate camera, model, and HUD transforms to 120 Hz presentation
-    /// cadence between guest ticks.
-    Hz120 = 2,
+    /// Pace host display presentation at 30 Hz (`33.33 ms`), interpolating
+    /// sub-30 Hz titles (e.g. 20 Hz) up to 30 Hz while keeping guest VI cadence
+    /// untouched (`1.0×` speed).
+    Hz30 = 1,
+    /// Pace host display presentation at 60 Hz (`16.67 ms`) and interpolate
+    /// supported 3D transforms between guest ticks.
+    Hz60 = 2,
+    /// Pace host display presentation at 120 Hz (`8.33 ms`) and interpolate
+    /// supported 3D transforms between guest ticks.
+    Hz120 = 3,
 }
 
 impl FrameRateTarget {
-    pub const ALL: [Self; 3] = [Self::Native, Self::Hz60, Self::Hz120];
+    pub const ALL: [Self; 4] = [Self::Native, Self::Hz30, Self::Hz60, Self::Hz120];
 
-    const fn from_u8(raw: u8) -> Self {
+    fn from_u8(raw: u8) -> Self {
         match raw {
-            1 => Self::Hz60,
-            2 => Self::Hz120,
-            _ => Self::Native,
+            0 => Self::Native,
+            1 => Self::Hz30,
+            2 => Self::Hz60,
+            3 => Self::Hz120,
+            other => panic!("invalid FrameRateTarget atomic discriminant {other}"),
+        }
+    }
+
+    /// Cycle cleanly through `Native -> 30 Hz -> 60 Hz -> 120 Hz -> Native`.
+    pub const fn cycle_next(self) -> Self {
+        match self {
+            Self::Native => Self::Hz30,
+            Self::Hz30 => Self::Hz60,
+            Self::Hz60 => Self::Hz120,
+            Self::Hz120 => Self::Native,
+        }
+    }
+
+    /// Human-readable display label (`Native`, `30 Hz`, `60 Hz`, `120 Hz`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::Hz30 => "30 Hz",
+            Self::Hz60 => "60 Hz",
+            Self::Hz120 => "120 Hz",
+        }
+    }
+
+    /// Canonical serialized setting/config variant (`native`, `30hz`, `60hz`, `120hz`).
+    pub const fn setting_variant(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Hz30 => "30hz",
+            Self::Hz60 => "60hz",
+            Self::Hz120 => "120hz",
         }
     }
 
@@ -70,12 +108,14 @@ impl FrameRateTarget {
     pub const fn target_hz(self) -> Option<u32> {
         match self {
             Self::Native => None,
+            Self::Hz30 => Some(30),
             Self::Hz60 => Some(60),
             Self::Hz120 => Some(120),
         }
     }
 
-    /// True when sub-frame transform interpolation is enabled (`Hz60` or `Hz120`).
+    /// True when host display pacing / sub-frame transform interpolation is
+    /// active (`Hz30`, `Hz60`, or `Hz120`).
     pub const fn is_interpolated(self) -> bool {
         !matches!(self, Self::Native)
     }
@@ -88,6 +128,7 @@ impl FrameRateTarget {
     pub const fn nominal_frame_interval(self) -> Option<Duration> {
         match self {
             Self::Native => None,
+            Self::Hz30 => Some(Duration::from_nanos(33_333_333)),
             Self::Hz60 => Some(Duration::from_nanos(16_666_667)),
             Self::Hz120 => Some(Duration::from_nanos(8_333_333)),
         }
@@ -100,7 +141,7 @@ impl FrameRateTarget {
     /// - For integer ratios (e.g. 30 Hz -> 60 Hz, 30 Hz -> 120 Hz, 20 Hz -> 60 Hz,
     ///   20 Hz -> 120 Hz, 60 Hz -> 120 Hz), returns evenly spaced alphas ending
     ///   at exact `1.0`.
-    /// - For non-integer ratios (e.g. PAL 50 Hz -> 60 Hz), use
+    /// - For non-integer ratios (e.g. 20 Hz -> 30 Hz, PAL 50 Hz -> 60 Hz), use
     ///   [`SubframeScheduler`] across consecutive ticks for drift-free rational
     ///   phase carry.
     pub fn subframe_alphas(
@@ -109,6 +150,601 @@ impl FrameRateTarget {
     ) -> Result<Vec<InterpolationAlpha>, InterpolationError> {
         let mut scheduler = SubframeScheduler::try_new(self, guest_tick_hz)?;
         Ok(scheduler.next_guest_tick())
+    }
+}
+
+/// Strongly-typed N64 television VI field refresh standard (`Ntsc60` = 60 Hz,
+/// `Pal50` = 50 Hz) used for automatic guest cadence inference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViStandard {
+    Ntsc60,
+    Pal50,
+}
+
+impl ViStandard {
+    pub const fn nominal_hz(self) -> NonZeroU16 {
+        match self {
+            Self::Ntsc60 => NonZeroU16::new(60).unwrap(),
+            Self::Pal50 => NonZeroU16::new(50).unwrap(),
+        }
+    }
+
+    /// Full 1-second VI field window where every standard N64 divisor
+    /// (`60/30/20/15/12/10` NTSC, `50/25/10` PAL) yields an exact integer swap
+    /// count with zero window-edge flapping.
+    pub const fn cadence_window_fields(self) -> NonZeroU64 {
+        match self {
+            Self::Ntsc60 => NonZeroU64::new(60).unwrap(),
+            Self::Pal50 => NonZeroU64::new(50).unwrap(),
+        }
+    }
+
+    /// Half-second initial lock window (`30` NTSC / `25` PAL) so telemetry
+    /// populates promptly on boot before full 1-second windows take over.
+    pub const fn initial_lock_fields(self) -> NonZeroU64 {
+        match self {
+            Self::Ntsc60 => NonZeroU64::new(30).unwrap(),
+            Self::Pal50 => NonZeroU64::new(25).unwrap(),
+        }
+    }
+}
+
+/// Strongly-typed monotonic guest VI framebuffer swap counter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ViSwapCount(u64);
+
+impl ViSwapCount {
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Whether sub-frame 3D transform re-rendering for intermediate `alpha in (0, 1)`
+/// is actively consuming scheduled sub-frames.
+///
+/// Slice 1 sets this to [`Self::Inactive`] so telemetry honestly reports display
+/// pacing + native motion rather than overclaiming active 3D interpolation;
+/// Slice 2 flips this to [`Self::Active`] once the GBI 3D sub-frame re-renderer
+/// is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SubframeInterpolationState {
+    #[default]
+    Inactive,
+    Active,
+}
+
+/// Observed guest framebuffer-update / logic cadence in whole frames per second
+/// (e.g. 20, 25, 30, 50, or 60 Hz), derived automatically from runtime VI swap
+/// ratios with zero per-game hardcoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObservedLogicCadence(NonZeroU16);
+
+impl ObservedLogicCadence {
+    pub const fn try_new(hz: u16) -> Option<Self> {
+        match NonZeroU16::new(hz) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    pub const fn hz(self) -> u16 {
+        self.0.get()
+    }
+
+    /// Infer the guest's native logic cadence from observed VI swaps over a
+    /// non-zero window of `vi_fields` fields at `vi_standard`.
+    /// Snaps cleanly to integer VI divisors (`vi_hz / 1..=6`) when within 12%.
+    pub fn from_swap_ratio(
+        swaps: u64,
+        vi_fields: NonZeroU64,
+        vi_standard: ViStandard,
+    ) -> Option<Self> {
+        if swaps == 0 {
+            return None;
+        }
+        let vi_nominal_hz = vi_standard.nominal_hz().get();
+        let raw_hz = ((swaps as f64) * f64::from(vi_nominal_hz)) / (vi_fields.get() as f64);
+        if !raw_hz.is_finite() || raw_hz < 1.0 {
+            return None;
+        }
+        // Check standard N64 integer VI divisors (60/30/20/15/12/10 or 50/25/17/12/10).
+        let mut best_divisor_hz: Option<(u16, f64)> = None;
+        for div in 1u16..=6 {
+            let exact = f64::from(vi_nominal_hz) / f64::from(div);
+            let rel_err = (raw_hz - exact).abs() / exact;
+            if rel_err <= 0.12 {
+                let snapped = exact.round().clamp(1.0, f64::from(vi_nominal_hz)) as u16;
+                if best_divisor_hz.is_none_or(|(_, err)| rel_err < err) {
+                    best_divisor_hz = Some((snapped, rel_err));
+                }
+            }
+        }
+        let hz = best_divisor_hz
+            .map(|(snapped, _)| snapped)
+            .unwrap_or_else(|| raw_hz.round().clamp(1.0, f64::from(vi_nominal_hz)) as u16);
+        Self::try_new(hz)
+    }
+}
+
+/// Percentage (`0..=100`) of vertices whose positions changed under static
+/// model/view matrices across consecutive HLE frames (CPU-skinned mesh churn).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VertexChurnPercent(u8);
+
+impl VertexChurnPercent {
+    pub const ZERO: Self = Self(0);
+    /// Threshold at or above which CPU-skinned vertex churn triggers an
+    /// automatic [`FrameRateCompatibilityWarning::CpuSkinnedVertexChurn`].
+    pub const WARNING_THRESHOLD: Self = Self(50);
+
+    pub const fn try_new(percent: u8) -> Option<Self> {
+        if percent <= 100 {
+            Some(Self(percent))
+        } else {
+            None
+        }
+    }
+
+    pub const fn saturating(percent: u8) -> Self {
+        if percent > 100 {
+            Self(100)
+        } else {
+            Self(percent)
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Automatically observed active graphics pipeline classification for the
+/// current frame (zero per-game hardcoding).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SceneTransformPipeline {
+    /// No graphics task has been observed yet.
+    #[default]
+    NoneObserved,
+    /// HLE 3D GBI (`Fast3D`/`F3DEX`/`F3DEX2`) or active transform hook with
+    /// nonzero 3D matrices.
+    Hle3d {
+        active_3d_matrices: NonZeroU32,
+        cpu_skinned_churn: VertexChurnPercent,
+        framebuffer_feedback: bool,
+        correspondence_unstable: bool,
+    },
+    /// HLE 2D / `S2DEX` / `TexRect`-only frame with zero 3D matrices.
+    HlePure2d,
+    /// LLE or custom/unrecognized RSP microcode (raw DPC execution).
+    LleOrCustomMicrocode,
+}
+
+/// Reason host display pacing is active while scene motion stays at the guest's
+/// native logic cadence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NativeMotionLimitReason {
+    /// Target is `Native`; display cadence matches guest VI cadence.
+    NativeTargetSelected,
+    /// Active graphics tasks use LLE or custom/unrecognized RSP microcode.
+    LleOrCustomMicrocode,
+    /// Active HLE scene contains only 2D draws (`S2DEX` / `TexRect` / fills)
+    /// with no 3D matrices.
+    Pure2dNo3dMatrices,
+    /// No HLE 3D scene or settled guest cadence has been observed yet.
+    AwaitingHle3dObservation,
+    /// Selected display target matches the game's observed native cadence
+    /// (e.g. 60 Hz title at 60 Hz target).
+    TargetMatchesObservedCadence {
+        target: FrameRateTarget,
+        observed: ObservedLogicCadence,
+    },
+    /// HLE 3D matrices and cadence are detected, while sub-frame 3D transform
+    /// re-rendering is inactive (host display is paced; motion stays native).
+    Hle3dReadyInterpolationInactive {
+        observed: ObservedLogicCadence,
+        active_3d_matrices: NonZeroU32,
+    },
+}
+
+/// Automatic compatibility advisory surfaced when host display pacing or HLE
+/// transform interpolation detects a hazardous condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameRateCompatibilityWarning {
+    /// Target display rate is lower than the observed native guest update
+    /// cadence (e.g. capping a 60 FPS title to 30 Hz), risking loss of 60 Hz
+    /// sprite flicker or alternating shadow/transparency frames. Guest logic
+    /// and audio remain strictly 1.0x.
+    TargetBelowObservedCadence {
+        target: FrameRateTarget,
+        observed: ObservedLogicCadence,
+    },
+    /// Vertices deform on the CPU under static 3D matrices (CPU skinning), so
+    /// matrix-only transform interpolation cannot smooth vertex deformation.
+    CpuSkinnedVertexChurn {
+        churn: VertexChurnPercent,
+    },
+    /// Scene reads back its own color/depth buffer (framebuffer feedback);
+    /// intermediate sub-frames hold native state to prevent ghosting.
+    FramebufferFeedbackDetected,
+    /// Frequent camera cuts or unstable matrix correspondence prevented stable
+    /// sub-frame interpolation.
+    UnstableTransformCorrespondence,
+}
+
+/// Strongly-typed, automatic runtime frame-rate compatibility diagnostic
+/// derived purely from observed graphics/VI telemetry (zero per-game hardcoding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameRateCompatibility {
+    /// HLE 3D matrices (or active transform hook) are live with stable
+    /// correspondence and target cadence exceeds the observed guest cadence.
+    Supported {
+        observed_logic: ObservedLogicCadence,
+        active_3d_matrices: NonZeroU32,
+    },
+    /// Host display pacing is active, while scene motion stays at native guest
+    /// cadence.
+    LimitedToNativeMotion(NativeMotionLimitReason),
+    /// Host display pacing is active with an automatic compatibility warning.
+    Warning(FrameRateCompatibilityWarning),
+}
+
+impl Default for FrameRateCompatibility {
+    fn default() -> Self {
+        Self::LimitedToNativeMotion(NativeMotionLimitReason::NativeTargetSelected)
+    }
+}
+
+impl FrameRateCompatibility {
+    /// Pure, deterministic classifier over target rate, observed guest cadence,
+    /// observed graphics pipeline state, and whether sub-frame 3D transform
+    /// interpolation is actively rendering intermediate frames.
+    pub fn classify(
+        target: FrameRateTarget,
+        observed_logic: Option<ObservedLogicCadence>,
+        pipeline: SceneTransformPipeline,
+        interpolation_state: SubframeInterpolationState,
+    ) -> Self {
+        let Some(target_hz) = target.target_hz() else {
+            return Self::LimitedToNativeMotion(NativeMotionLimitReason::NativeTargetSelected);
+        };
+        if let Some(observed) = observed_logic {
+            if target_hz < u32::from(observed.hz()) {
+                return Self::Warning(FrameRateCompatibilityWarning::TargetBelowObservedCadence {
+                    target,
+                    observed,
+                });
+            }
+        }
+        match pipeline {
+            SceneTransformPipeline::LleOrCustomMicrocode => {
+                Self::LimitedToNativeMotion(NativeMotionLimitReason::LleOrCustomMicrocode)
+            }
+            SceneTransformPipeline::HlePure2d => {
+                Self::LimitedToNativeMotion(NativeMotionLimitReason::Pure2dNo3dMatrices)
+            }
+            SceneTransformPipeline::NoneObserved => {
+                Self::LimitedToNativeMotion(NativeMotionLimitReason::AwaitingHle3dObservation)
+            }
+            SceneTransformPipeline::Hle3d {
+                active_3d_matrices,
+                cpu_skinned_churn,
+                framebuffer_feedback,
+                correspondence_unstable,
+            } => {
+                if framebuffer_feedback {
+                    return Self::Warning(
+                        FrameRateCompatibilityWarning::FramebufferFeedbackDetected,
+                    );
+                }
+                if cpu_skinned_churn >= VertexChurnPercent::WARNING_THRESHOLD {
+                    return Self::Warning(FrameRateCompatibilityWarning::CpuSkinnedVertexChurn {
+                        churn: cpu_skinned_churn,
+                    });
+                }
+                if correspondence_unstable {
+                    return Self::Warning(
+                        FrameRateCompatibilityWarning::UnstableTransformCorrespondence,
+                    );
+                }
+                match observed_logic {
+                    Some(observed) if target_hz <= u32::from(observed.hz()) => {
+                        Self::LimitedToNativeMotion(
+                            NativeMotionLimitReason::TargetMatchesObservedCadence {
+                                target,
+                                observed,
+                            },
+                        )
+                    }
+                    Some(observed) => match interpolation_state {
+                        SubframeInterpolationState::Active => Self::Supported {
+                            observed_logic: observed,
+                            active_3d_matrices,
+                        },
+                        SubframeInterpolationState::Inactive => Self::LimitedToNativeMotion(
+                            NativeMotionLimitReason::Hle3dReadyInterpolationInactive {
+                                observed,
+                                active_3d_matrices,
+                            },
+                        ),
+                    },
+                    None => Self::LimitedToNativeMotion(
+                        NativeMotionLimitReason::AwaitingHle3dObservation,
+                    ),
+                }
+            }
+        }
+    }
+
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::Supported { .. } => "Supported",
+            Self::LimitedToNativeMotion(_) => "Native motion",
+            Self::Warning(_) => "Warning",
+        }
+    }
+
+    pub fn detail_text(self) -> String {
+        match self {
+            Self::Supported {
+                observed_logic,
+                active_3d_matrices,
+            } => format!(
+                "HLE 3D interpolation active ({} Hz native, {} 3D matrices). Game speed is 1.0x.",
+                observed_logic.hz(),
+                active_3d_matrices.get()
+            ),
+            Self::LimitedToNativeMotion(reason) => match reason {
+                NativeMotionLimitReason::NativeTargetSelected => {
+                    "Presenting at native guest VI cadence (1.0x speed).".to_owned()
+                }
+                NativeMotionLimitReason::LleOrCustomMicrocode => {
+                    "LLE/custom microcode active; host display paced, motion stays native (1.0x)."
+                        .to_owned()
+                }
+                NativeMotionLimitReason::Pure2dNo3dMatrices => {
+                    "Pure 2D scene (no 3D matrices); host display paced, motion stays native."
+                        .to_owned()
+                }
+                NativeMotionLimitReason::AwaitingHle3dObservation => {
+                    "Host display paced; awaiting HLE 3D transform cadence (1.0x speed).".to_owned()
+                }
+                NativeMotionLimitReason::TargetMatchesObservedCadence { target, observed } => {
+                    format!(
+                        "{} matches observed {} Hz native cadence (1.0x speed).",
+                        target.label(),
+                        observed.hz()
+                    )
+                }
+                NativeMotionLimitReason::Hle3dReadyInterpolationInactive {
+                    observed,
+                    active_3d_matrices,
+                } => format!(
+                    "Display paced (1.0x speed); HLE 3D detected ({} Hz native, {} 3D matrices), sub-frame interpolation inactive.",
+                    observed.hz(),
+                    active_3d_matrices.get()
+                ),
+            },
+            Self::Warning(warning) => match warning {
+                FrameRateCompatibilityWarning::TargetBelowObservedCadence { target, observed } => {
+                    format!(
+                        "{} is below observed {} Hz native cadence; 60 Hz flicker/effects may drop (game speed stays 1.0x).",
+                        target.label(),
+                        observed.hz()
+                    )
+                }
+                FrameRateCompatibilityWarning::CpuSkinnedVertexChurn { churn } => format!(
+                    "CPU-skinned vertex churn ({}%) under static matrices; mesh deformation stays native.",
+                    churn.get()
+                ),
+                FrameRateCompatibilityWarning::FramebufferFeedbackDetected => {
+                    "Framebuffer feedback detected; holding native frames to avoid ghosting."
+                        .to_owned()
+                }
+                FrameRateCompatibilityWarning::UnstableTransformCorrespondence => {
+                    "Frequent camera cuts or low matrix correspondence; falling back to native frames."
+                        .to_owned()
+                }
+            },
+        }
+    }
+}
+
+/// Sliding-window runtime tracker computing [`ObservedLogicCadence`] and
+/// [`FrameRateCompatibility`] automatically from VI swap intervals and active
+/// graphics tasks (zero per-game hardcoding).
+#[derive(Clone, Debug, Default)]
+pub struct FrameRateCompatibilityTracker {
+    window_vi_fields: u64,
+    window_swaps: u64,
+    last_swap_count: Option<ViSwapCount>,
+    observed_logic: Option<ObservedLogicCadence>,
+    /// Per-field accumulated pipeline observations, flushed on swap/update.
+    field_hle_3d_matrices: u32,
+    field_cpu_churn: VertexChurnPercent,
+    field_feedback: bool,
+    field_unstable: bool,
+    field_saw_hle_2d: bool,
+    field_saw_lle: bool,
+    swaps_without_graphics_task: u8,
+    latest_pipeline: SceneTransformPipeline,
+    interpolation_state: SubframeInterpolationState,
+}
+
+impl FrameRateCompatibilityTracker {
+    /// Consecutive swaps with zero graphics tasks before clearing stale
+    /// `latest_pipeline` back to `NoneObserved`.
+    const EMPTY_SWAP_CLEAR_THRESHOLD: u8 = 2;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_interpolation_state(&mut self, state: SubframeInterpolationState) {
+        self.interpolation_state = state;
+    }
+
+    pub const fn interpolation_state(&self) -> SubframeInterpolationState {
+        self.interpolation_state
+    }
+
+    /// Record exactly one completed N64 VI field with the current monotonic
+    /// [`ViSwapCount`] and [`ViStandard`].
+    ///
+    /// Computes cadence on exact full-second VI windows (`60` NTSC / `50` PAL;
+    /// plus an initial half-second lock at `30` / `25` while `observed_logic` is
+    /// still `None`), keeping the prior settled cadence between full windows so
+    /// sub-window rounding never flaps.
+    pub fn record_vi_field(&mut self, vi_swap_count: ViSwapCount, vi_standard: ViStandard) {
+        let swap_delta = match self.last_swap_count {
+            None => {
+                self.last_swap_count = Some(vi_swap_count);
+                0
+            }
+            Some(prev) if vi_swap_count < prev => {
+                // Swap counter regressed (warm reset); reset cadence & pipeline
+                // state cleanly so no stale pre-reset observation sticks.
+                self.last_swap_count = Some(vi_swap_count);
+                self.window_vi_fields = 0;
+                self.window_swaps = 0;
+                self.observed_logic = None;
+                self.latest_pipeline = SceneTransformPipeline::NoneObserved;
+                self.swaps_without_graphics_task = 0;
+                self.clear_field_pipeline_accumulators();
+                0
+            }
+            Some(prev) => {
+                self.last_swap_count = Some(vi_swap_count);
+                vi_swap_count.get() - prev.get()
+            }
+        };
+        self.window_vi_fields = self.window_vi_fields.saturating_add(1);
+        self.window_swaps = self.window_swaps.saturating_add(swap_delta);
+
+        if swap_delta > 0 {
+            self.flush_field_pipeline();
+        }
+        let full_window = vi_standard.cadence_window_fields();
+        let initial_lock = vi_standard.initial_lock_fields();
+        if self.observed_logic.is_none()
+            && self.window_vi_fields == initial_lock.get()
+            && self.window_swaps > 0
+        {
+            self.observed_logic =
+                ObservedLogicCadence::from_swap_ratio(self.window_swaps, initial_lock, vi_standard);
+        } else if self.window_vi_fields >= full_window.get() {
+            if self.window_swaps > 0 {
+                let fields =
+                    NonZeroU64::new(self.window_vi_fields).expect("full_window is nonzero");
+                self.observed_logic =
+                    ObservedLogicCadence::from_swap_ratio(self.window_swaps, fields, vi_standard);
+            }
+            self.window_vi_fields = 0;
+            self.window_swaps = 0;
+        }
+    }
+
+    /// Record a graphics-task pipeline observation (HLE 3D, HLE 2D, or LLE).
+    pub fn record_scene_pipeline(&mut self, pipeline: SceneTransformPipeline) {
+        match pipeline {
+            SceneTransformPipeline::NoneObserved => {}
+            SceneTransformPipeline::Hle3d {
+                active_3d_matrices,
+                cpu_skinned_churn,
+                framebuffer_feedback,
+                correspondence_unstable,
+            } => {
+                self.field_hle_3d_matrices =
+                    self.field_hle_3d_matrices.saturating_add(active_3d_matrices.get());
+                if cpu_skinned_churn > self.field_cpu_churn {
+                    self.field_cpu_churn = cpu_skinned_churn;
+                }
+                self.field_feedback |= framebuffer_feedback;
+                self.field_unstable |= correspondence_unstable;
+                // Surface immediately if no pipeline was settled yet.
+                if matches!(self.latest_pipeline, SceneTransformPipeline::NoneObserved) {
+                    self.latest_pipeline = pipeline;
+                }
+            }
+            SceneTransformPipeline::HlePure2d => {
+                self.field_saw_hle_2d = true;
+                if matches!(self.latest_pipeline, SceneTransformPipeline::NoneObserved) {
+                    self.latest_pipeline = SceneTransformPipeline::HlePure2d;
+                }
+            }
+            SceneTransformPipeline::LleOrCustomMicrocode => {
+                self.field_saw_lle = true;
+                if matches!(self.latest_pipeline, SceneTransformPipeline::NoneObserved) {
+                    self.latest_pipeline = SceneTransformPipeline::LleOrCustomMicrocode;
+                }
+            }
+        }
+    }
+
+    /// Directly seed an observed logic cadence (e.g. when a title hook reports
+    /// its authoritative `guest_tick_hz` before enough VI fields have elapsed).
+    pub fn set_observed_logic_if_unset(&mut self, cadence: ObservedLogicCadence) {
+        if self.observed_logic.is_none() {
+            self.observed_logic = Some(cadence);
+        }
+    }
+
+    fn clear_field_pipeline_accumulators(&mut self) {
+        self.field_hle_3d_matrices = 0;
+        self.field_cpu_churn = VertexChurnPercent::ZERO;
+        self.field_feedback = false;
+        self.field_unstable = false;
+        self.field_saw_hle_2d = false;
+        self.field_saw_lle = false;
+    }
+
+    fn flush_field_pipeline(&mut self) {
+        let settled = if self.field_saw_lle {
+            // Conservative: if LLE/custom microcode ran during the frame, report
+            // LLE so we never falsely claim full HLE 3D support.
+            Some(SceneTransformPipeline::LleOrCustomMicrocode)
+        } else if let Some(active_3d_matrices) = NonZeroU32::new(self.field_hle_3d_matrices) {
+            Some(SceneTransformPipeline::Hle3d {
+                active_3d_matrices,
+                cpu_skinned_churn: self.field_cpu_churn,
+                framebuffer_feedback: self.field_feedback,
+                correspondence_unstable: self.field_unstable,
+            })
+        } else if self.field_saw_hle_2d {
+            Some(SceneTransformPipeline::HlePure2d)
+        } else {
+            None
+        };
+        if let Some(pipeline) = settled {
+            self.latest_pipeline = pipeline;
+            self.swaps_without_graphics_task = 0;
+        } else {
+            self.swaps_without_graphics_task = self.swaps_without_graphics_task.saturating_add(1);
+            if self.swaps_without_graphics_task >= Self::EMPTY_SWAP_CLEAR_THRESHOLD {
+                self.latest_pipeline = SceneTransformPipeline::NoneObserved;
+            }
+        }
+        self.clear_field_pipeline_accumulators();
+    }
+
+    pub fn observed_logic_cadence(&self) -> Option<ObservedLogicCadence> {
+        self.observed_logic
+    }
+
+    pub fn latest_pipeline(&self) -> SceneTransformPipeline {
+        self.latest_pipeline
+    }
+
+    pub fn compatibility(&self, target: FrameRateTarget) -> FrameRateCompatibility {
+        FrameRateCompatibility::classify(
+            target,
+            self.observed_logic,
+            self.latest_pipeline,
+            self.interpolation_state,
+        )
     }
 }
 
@@ -1392,6 +2028,7 @@ struct InterpolationInner {
     subframes_scheduled: u64,
     history_resets: u64,
     last_tick_ordinal: Option<u64>,
+    compatibility: FrameRateCompatibilityTracker,
 }
 
 /// Thread-safe, Presentation-only handle attached to
@@ -1436,6 +2073,10 @@ impl PresentationInterpolationControl {
     /// `inner.interpolator.target()` out of sync because every writer mutates
     /// `inner.target`, `self.shared.target`, and `inner.interpolator` inside
     /// the same `self.shared.state` mutex critical section.
+    ///
+    /// Live runtime transitions cleanly reset interpolation history buffers and
+    /// sub-frame phase so switching between `Native`, `30 Hz`, `60 Hz`, and
+    /// `120 Hz` mid-gameplay never smears across stale previous-mode snapshots.
     pub fn set_frame_rate_target(&self, target: FrameRateTarget) {
         let mut inner = self
             .shared
@@ -1447,10 +2088,74 @@ impl PresentationInterpolationControl {
         }
         inner.target = target;
         self.shared.target.store(target as u8, Ordering::Release);
+        let had_buffered_history = inner.interpolator.is_some() || !inner.last_alphas.is_empty();
         if let Some(interp) = inner.interpolator.as_mut() {
             interp.set_target(target);
+            interp.reset_history();
         }
         inner.last_alphas.clear();
+        if had_buffered_history {
+            inner.history_resets += 1;
+        }
+    }
+
+    /// Record exactly one completed guest VI field so automatic
+    /// [`FrameRateCompatibility`] telemetry tracks the game's observed native
+    /// update cadence without per-game hardcoding.
+    pub fn record_vi_field(&self, vi_swap_count: ViSwapCount, vi_standard: ViStandard) {
+        let mut inner = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .compatibility
+            .record_vi_field(vi_swap_count, vi_standard);
+    }
+
+    /// Update whether sub-frame 3D transform re-rendering is actively consuming
+    /// scheduled sub-frames (`Inactive` in Slice 1, `Active` once Slice 2's
+    /// GBI 3D sub-frame re-renderer is active).
+    pub fn set_subframe_interpolation_state(&self, state: SubframeInterpolationState) {
+        let mut inner = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.compatibility.set_interpolation_state(state);
+    }
+
+    /// Record one graphics task's observed pipeline classification (HLE 3D,
+    /// HLE 2D, or LLE/custom microcode).
+    pub fn record_scene_pipeline(&self, pipeline: SceneTransformPipeline) {
+        let mut inner = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.compatibility.record_scene_pipeline(pipeline);
+    }
+
+    /// Snapshot the automatic [`FrameRateCompatibility`] classification for the
+    /// currently active [`FrameRateTarget`].
+    pub fn compatibility(&self) -> FrameRateCompatibility {
+        let inner = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.compatibility.compatibility(inner.target)
+    }
+
+    /// Return the automatically inferred native guest logic cadence, once
+    /// enough VI fields have been observed.
+    pub fn observed_logic_cadence(&self) -> Option<ObservedLogicCadence> {
+        let inner = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.compatibility.observed_logic_cadence()
     }
 
     /// Install or replace the active title's read-only
@@ -1549,11 +2254,29 @@ impl PresentationInterpolationControl {
         };
         match captured {
             Some(snapshot) => {
+                let hook_matrices = u32::from(snapshot.camera.is_some())
+                    .saturating_add(snapshot.models.len().min(u32::MAX as usize) as u32);
                 let alphas = interp.push_guest_tick(snapshot)?;
                 inner.guest_ticks_captured += 1;
                 inner.subframes_scheduled += alphas.len() as u64;
                 inner.last_tick_ordinal = Some(tick_ordinal);
                 inner.last_alphas = alphas.clone();
+                if let Some(cadence) = u16::try_from(hook.guest_tick_hz())
+                    .ok()
+                    .and_then(ObservedLogicCadence::try_new)
+                {
+                    inner.compatibility.set_observed_logic_if_unset(cadence);
+                }
+                if let Some(active_3d_matrices) = NonZeroU32::new(hook_matrices) {
+                    inner
+                        .compatibility
+                        .record_scene_pipeline(SceneTransformPipeline::Hle3d {
+                            active_3d_matrices,
+                            cpu_skinned_churn: VertexChurnPercent::ZERO,
+                            framebuffer_feedback: false,
+                            correspondence_unstable: false,
+                        });
+                }
                 Ok(alphas)
             }
             None => {

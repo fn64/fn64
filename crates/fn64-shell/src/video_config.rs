@@ -279,14 +279,18 @@ impl HdrMode {
     }
 }
 
-/// Presentation-only target frame rate for camera/model/HUD transform
-/// interpolation between guest ticks (`Native`, `60 Hz`, `120 Hz`).
+/// Presentation-only target frame rate for host display pacing and
+/// camera/model/HUD transform interpolation between guest ticks (`Native`,
+/// `30 Hz`, `60 Hz`, `120 Hz`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 pub enum FrameRateTarget {
     #[default]
     #[serde(rename = "native")]
     #[value(name = "native")]
     Native,
+    #[serde(rename = "30hz")]
+    #[value(name = "30hz")]
+    Hz30,
     #[serde(rename = "60hz")]
     #[value(name = "60hz")]
     Hz60,
@@ -296,9 +300,30 @@ pub enum FrameRateTarget {
 }
 
 impl FrameRateTarget {
+    pub const ALL: [Self; 4] = [Self::Native, Self::Hz30, Self::Hz60, Self::Hz120];
+
+    pub const fn cycle_next(self) -> Self {
+        match self {
+            Self::Native => Self::Hz30,
+            Self::Hz30 => Self::Hz60,
+            Self::Hz60 => Self::Hz120,
+            Self::Hz120 => Self::Native,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::Hz30 => "30 Hz",
+            Self::Hz60 => "60 Hz",
+            Self::Hz120 => "120 Hz",
+        }
+    }
+
     pub fn presentation(self) -> fn64_render_wgpu::FrameRateTarget {
         match self {
             Self::Native => fn64_render_wgpu::FrameRateTarget::Native,
+            Self::Hz30 => fn64_render_wgpu::FrameRateTarget::Hz30,
             Self::Hz60 => fn64_render_wgpu::FrameRateTarget::Hz60,
             Self::Hz120 => fn64_render_wgpu::FrameRateTarget::Hz120,
         }
@@ -348,6 +373,10 @@ pub struct VideoConfig {
     pub frame_rate: FrameRateTarget,
     #[serde(skip)]
     pub geometry_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
+    /// Thread-safe Presentation-only frame-rate & compatibility handle attached
+    /// whenever `WgpuBackend` is active (for both profiled and unprofiled titles).
+    #[serde(skip)]
+    pub interpolation_control: Option<fn64_render_wgpu::PresentationInterpolationControl>,
     #[serde(skip)]
     pub resolution_override: Option<RenderResolution>,
     /// Session override for `upscale_style`; never saved.
@@ -421,6 +450,7 @@ impl Default for VideoConfig {
             hdr: HdrMode::Off,
             frame_rate: FrameRateTarget::Native,
             geometry_control: None,
+            interpolation_control: None,
             resolution_override: None,
             upscale_style_override: None,
             sprite_filter_override: None,
@@ -558,7 +588,28 @@ impl VideoConfig {
     pub fn set_frame_rate(&mut self, target: FrameRateTarget) {
         self.frame_rate_override = None;
         self.frame_rate = target;
+        let pres = target.presentation();
+        if let Some(control) = &self.interpolation_control {
+            control.set_frame_rate_target(pres);
+        }
         self.apply_resolution();
+    }
+
+    /// Snapshot automatic runtime [`fn64_render_wgpu::FrameRateCompatibility`]
+    /// for the active target frame rate.
+    pub fn frame_rate_compatibility(&self) -> fn64_render_wgpu::FrameRateCompatibility {
+        if let Some(control) = &self.interpolation_control {
+            control.compatibility()
+        } else if let Some(control) = &self.geometry_control {
+            control.frame_rate_compatibility()
+        } else {
+            fn64_render_wgpu::FrameRateCompatibility::classify(
+                self.effective_frame_rate().presentation(),
+                None,
+                fn64_render_wgpu::SceneTransformPipeline::NoneObserved,
+                fn64_render_wgpu::SubframeInterpolationState::Inactive,
+            )
+        }
     }
 
     pub fn post_process_config(&self) -> fn64_render_wgpu::PostProcessConfig {
@@ -1068,6 +1119,7 @@ mod tests {
             hdr: HdrMode::Auto,
             frame_rate: FrameRateTarget::Hz120,
             geometry_control: None,
+            interpolation_control: None,
             resolution_override: None,
             upscale_style_override: None,
             sprite_filter_override: None,
@@ -1113,6 +1165,23 @@ mod tests {
         assert!(text.contains("frame_rate = \"120hz\""), "{text}");
         let legacy: VideoConfig = toml::from_str("[game_resolutions]\ntest-game = \"8x\"\n")
             .expect("legacy 8x config downgrades cleanly to 4x");
+        let hz30_cfg: VideoConfig =
+            toml::from_str("frame_rate = \"30hz\"\n").expect("30hz deserializes");
+        assert_eq!(hz30_cfg.frame_rate, FrameRateTarget::Hz30);
+        let hz30_text = toml::to_string_pretty(&hz30_cfg).expect("30hz serializes");
+        assert!(hz30_text.contains("frame_rate = \"30hz\""), "{hz30_text}");
+
+        // Live frame-rate updates propagate through `interpolation_control` even
+        // on unprofiled titles where `geometry_control` is `None`.
+        let interp = fn64_render_wgpu::PresentationInterpolationControl::new();
+        let mut live_cfg = VideoConfig {
+            interpolation_control: Some(interp.clone()),
+            ..VideoConfig::default()
+        };
+        live_cfg.set_frame_rate(FrameRateTarget::Hz30);
+        assert_eq!(interp.frame_rate_target(), fn64_render_wgpu::FrameRateTarget::Hz30);
+        live_cfg.set_frame_rate(FrameRateTarget::Hz120);
+        assert_eq!(interp.frame_rate_target(), fn64_render_wgpu::FrameRateTarget::Hz120);
         assert_eq!(
             legacy.game_resolutions.get("test-game"),
             Some(&RenderResolution::Quadruple)

@@ -58,6 +58,9 @@ pub(super) struct WindowApp {
     screenshot_dir: std::path::PathBuf,
     /// Taken from the mailbox, not yet presented.
     pending: Option<FramePayload>,
+    /// Presentation-only host display pacer (`Native` / `30` / `60` / `120` Hz)
+    /// decoupled from guest VI retrace and audio timing.
+    display_pacer: crate::timing::HostDisplayPacer,
     staged_seq: Option<u64>,
     staged_render_scale: u32,
     staged_heartbeat_due: bool,
@@ -75,6 +78,8 @@ pub(super) struct WindowApp {
 impl WindowApp {
     pub(super) fn new(session: EmuSession, ready: ReadyInfo, settings: bool) -> Self {
         let sent_video = video_key(&ready.video);
+        let display_pacer =
+            crate::timing::HostDisplayPacer::new(ready.video.effective_frame_rate().presentation());
         let mut overlay = Overlay::with_relay_url(ready.netplay_relay_url);
         if ready.netplay_active {
             overlay.lock_simulation_settings();
@@ -115,6 +120,7 @@ impl WindowApp {
             screenshotter: crate::screenshot::Screenshotter::new(),
             screenshot_dir: ready.screenshot_dir,
             pending: None,
+            display_pacer,
             staged_seq: None,
             staged_render_scale: 1,
             staged_heartbeat_due: false,
@@ -249,6 +255,16 @@ impl WindowApp {
         let key = video_key(&self.video);
         if key != self.sent_video {
             self.sent_video = key;
+            let effective_rate = self.video.effective_frame_rate();
+            if self.display_pacer.set_target(effective_rate.presentation()) {
+                let compat = self.video.frame_rate_compatibility();
+                println!(
+                    "[fn64-shell] frame rate -> {} ({}: {})",
+                    effective_rate.label(),
+                    compat.short_badge(),
+                    compat.detail_text()
+                );
+            }
             self.send(EmuCommand::Video(Box::new(self.video.clone())));
         }
     }
@@ -426,6 +442,10 @@ impl WindowApp {
                         texture.height(),
                     ),
                     camera: crate::overlay::camera_readout(self.video.field_camera, camera_setting),
+                    frame_rate: crate::overlay::frame_rate_readout(
+                        self.video.effective_frame_rate(),
+                        self.video.frame_rate_compatibility(),
+                    ),
                     identity: crate::stack::hud_identity(self.active_renderer),
                     live: self.hud_line.clone(),
                     alarm: self.active_renderer == "reference-fallback",
@@ -855,6 +875,27 @@ impl WindowApp {
                 return;
             }
         }
+        if code == KeyCode::F5
+            && !self.overlay.open
+            && crate::overlay::frame_rate_shortcut_unbound(&self.config)
+        {
+            if pressed {
+                let next = self.video.effective_frame_rate().cycle_next();
+                self.video.set_frame_rate(next);
+                self.video.save();
+                self.display_pacer.set_target(next.presentation());
+                let compat = self.video.frame_rate_compatibility();
+                println!(
+                    "[fn64-shell] frame rate -> {} (F5, {}: {})",
+                    next.label(),
+                    compat.short_badge(),
+                    compat.detail_text()
+                );
+                self.invalidate_present_cache();
+                self.request_redraw_if_visible();
+            }
+            return;
+        }
         if code == KeyCode::F1 && pressed {
             self.overlay.toggle();
             self.invalidate_present_cache();
@@ -971,7 +1012,34 @@ impl WindowApp {
                 return;
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + GAMEPAD_POLL));
+        let now = Instant::now();
+        let mut next_wake = now + GAMEPAD_POLL;
+        // Drive timer-based host display ticks only when a throttled fresh
+        // guest frame is waiting in `self.pending` and the settings overlay is
+        // closed (avoids burning 120 Hz redraws on static/paused frames or an
+        // open menu; Slice 2 will also wake when an active sub-frame alpha is
+        // pending between guest ticks).
+        if !self.surface_occluded && !self.needs_every_presentation && !self.overlay.open {
+            let has_pending_display_work = self.pending.is_some();
+            match self
+                .display_pacer
+                .poll_display_tick(now, has_pending_display_work)
+            {
+                crate::timing::HostPresentDecision::PresentNow => {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                    if let Some(deadline) = self.display_pacer.next_deadline() {
+                        next_wake = next_wake.min(deadline);
+                    }
+                }
+                crate::timing::HostPresentDecision::WaitUntil(deadline) => {
+                    next_wake = next_wake.min(deadline);
+                }
+                crate::timing::HostPresentDecision::Idle => {}
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
     }
 
     fn handle_session_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
@@ -990,8 +1058,23 @@ impl WindowApp {
                         self.invalidate_present_cache();
                         self.present(event_loop);
                     }
-                } else if let Some(window) = &self.window {
-                    window.request_redraw();
+                } else if self.needs_every_presentation {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                } else {
+                    match self.display_pacer.on_guest_frame_ready(Instant::now()) {
+                        crate::timing::HostPresentDecision::PresentNow => {
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
+                        }
+                        crate::timing::HostPresentDecision::WaitUntil(_)
+                        | crate::timing::HostPresentDecision::Idle => {
+                            // Hold latest guest frame in `self.pending` until
+                            // the host display pacer deadline fires.
+                        }
+                    }
                 }
             }
             SessionEvent::Exited => {

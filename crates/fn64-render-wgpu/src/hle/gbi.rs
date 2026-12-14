@@ -1014,6 +1014,8 @@ pub(crate) struct GbiGeometryState {
     fog: FogFactor,
     persp_norm: Option<PerspNormScale>,
     vertices: [Option<TransformedVertex>; MAX_VERTEX_SLOTS],
+    matrix_loads_3d: u32,
+    vertices_3d_loaded: u32,
 }
 
 impl GbiGeometryState {
@@ -1029,6 +1031,18 @@ impl GbiGeometryState {
             fog: FogFactor::default(),
             persp_norm: None,
             vertices: [None; MAX_VERTEX_SLOTS],
+            matrix_loads_3d: 0,
+            vertices_3d_loaded: 0,
+        }
+    }
+
+    /// Count of 3D `G_MTX` loads that participated in a display list with
+    /// transformed 3D vertices (`G_VTX`). Returns `0` for pure-2D lists.
+    pub(crate) const fn active_3d_matrix_count(&self) -> u32 {
+        if self.vertices_3d_loaded > 0 {
+            self.matrix_loads_3d
+        } else {
+            0
         }
     }
 
@@ -1219,6 +1233,7 @@ impl GbiGeometryState {
                         return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                     };
                     self.matrices.apply(target, load, push, mtx)?;
+                    self.matrix_loads_3d = self.matrix_loads_3d.saturating_add(1);
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_MOVEMEM (F3DEX2 0xdc): G_MV_VIEWPORT = 0x08, G_MV_LIGHT = 0x0a
@@ -1301,6 +1316,7 @@ impl GbiGeometryState {
                         return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                     };
                     self.matrices.apply(target, load, push, mtx)?;
+                    self.matrix_loads_3d = self.matrix_loads_3d.saturating_add(1);
                     Ok(GbiCommandEffect::Continue)
                 }
                 // G_MOVEMEM (0x03): G_MV_VIEWPORT = 0x80, G_MV_LOOKATY = 0x82,
@@ -1573,6 +1589,9 @@ impl GbiGeometryState {
         let view = RdramView::from_storage(rdram);
         let mvp = self.matrices.mvp();
         let modelview = self.matrices.modelview();
+        self.vertices_3d_loaded = self
+            .vertices_3d_loaded
+            .saturating_add(count.min(u32::MAX as usize) as u32);
         let lighting_enabled = self.geometry_mode.lighting();
         let fog_enabled = self.geometry_mode.fog();
 

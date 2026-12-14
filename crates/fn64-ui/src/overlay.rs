@@ -688,7 +688,11 @@ fn draw_hud(
                     .identity
                     .iter()
                     .map(|(label, value)| (*label, value))
-                    .chain([("3D", &readout.geometry), ("Camera", &readout.camera)])
+                    .chain([
+                        ("3D", &readout.geometry),
+                        ("Camera", &readout.camera),
+                        ("Rate", &readout.frame_rate),
+                    ])
                 {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(label).color(MUTED).strong());
@@ -1163,22 +1167,38 @@ fn draw_video_tab(
     }
     if video.interpolation_supported {
         ui.horizontal(|ui| {
-            use FrameRateTarget::{Hz120, Hz60, Native};
+            use FrameRateTarget::{Hz120, Hz30, Hz60, Native};
             ui.label("Frame rate");
             let mut target = video.frame_rate_target;
-            for (value, name) in [(Native, "Native"), (Hz60, "60 Hz"), (Hz120, "120 Hz")] {
+            for (value, name) in [
+                (Native, "Native"),
+                (Hz30, "30 Hz"),
+                (Hz60, "60 Hz"),
+                (Hz120, "120 Hz"),
+            ] {
                 if ui.selectable_value(&mut target, value, name).changed() {
                     commands.push(UiCommand::SetFrameRateTarget(value));
                 }
             }
         });
-        if video.frame_rate_target != FrameRateTarget::Native {
+        let badge_color = match video.frame_rate_compatibility {
+            crate::model::FrameRateCompatibility::Supported { .. } => B_GREEN,
+            crate::model::FrameRateCompatibility::LimitedToNativeMotion(_) => MUTED,
+            crate::model::FrameRateCompatibility::Warning(_) => C_YELLOW,
+        };
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Smooths motion in supported games. Game speed is unchanged.")
+                RichText::new(video.frame_rate_compatibility.short_badge())
+                    .color(badge_color)
+                    .small()
+                    .strong(),
+            );
+            ui.label(
+                RichText::new(video.frame_rate_compatibility.detail_text())
                     .color(MUTED)
                     .small(),
             );
-        }
+        });
     }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -2032,6 +2052,7 @@ mod tests {
             identity: [("Lane", "rs".into()), ("GPU", "wgpu".into())],
             camera: "4:3 active".into(),
             geometry: "Native (1×)".into(),
+            frame_rate: "Native".into(),
             profile: Some("test-game"),
             geometry_supported: true,
             scale_shortcut: true,
@@ -2623,10 +2644,27 @@ mod tests {
         // Frame rate selector stays hidden when interpolation is unsupported.
         assert!(label_center(&hdr_active_status.full_output, "60 Hz").is_none());
 
-        // When supported, Frame rate selector renders and emits typed commands.
+        // When supported, Frame rate selector renders Native / 30 / 60 / 120 Hz
+        // and surfaces automatic FrameRateCompatibility badges.
         video.interpolation_supported = true;
         let interp_ready = step(&mut overlay, &video, Vec::new());
-        let hz60_pos = label_center(&interp_ready.full_output, "60 Hz").expect("60 Hz");
+        let hz30_pos = label_center(&interp_ready.full_output, "30 Hz").expect("30 Hz");
+        let after = step(&mut overlay, &video, click(hz30_pos));
+        assert_eq!(
+            after.commands,
+            vec![UiCommand::SetFrameRateTarget(FrameRateTarget::Hz30)]
+        );
+        video.frame_rate_target = FrameRateTarget::Hz30;
+        video.frame_rate_compatibility = crate::model::FrameRateCompatibility::Warning(
+            crate::model::FrameRateCompatibilityWarning::TargetBelowObservedCadence {
+                target: FrameRateTarget::Hz30,
+                observed_hz: std::num::NonZeroU16::new(60).unwrap(),
+            },
+        );
+        let warn_frame = step(&mut overlay, &video, Vec::new());
+        assert!(label_center(&warn_frame.full_output, "Warning").is_some());
+
+        let hz60_pos = label_center(&warn_frame.full_output, "60 Hz").expect("60 Hz");
         let after = step(&mut overlay, &video, click(hz60_pos));
         assert_eq!(
             after.commands,

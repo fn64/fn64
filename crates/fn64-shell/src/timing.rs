@@ -164,6 +164,170 @@ impl EmulatedWallClock {
     }
 }
 
+/// Typed host display presentation decision produced by [`HostDisplayPacer`].
+///
+/// Decouples host swapchain presentation cadence (`Native`, `30 Hz`, `60 Hz`,
+/// `120 Hz`) from N64 `VI_RETRACE` / [`EmulatedWallClock`] cadence so guest
+/// logic, physics, and audio remain strictly `1.0×` across every target mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPresentDecision {
+    /// Submit a display presentation immediately.
+    PresentNow,
+    /// Defer the next display presentation until this host wall instant.
+    WaitUntil(std::time::Instant),
+    /// No timer-driven presentation is due; wait for the next guest VI frame.
+    Idle,
+}
+
+/// Drift-free host display presentation pacer (`Native`, `30 Hz`, `60 Hz`,
+/// `120 Hz`) living strictly on the window/presentation thread.
+///
+/// Never mutates guest timing, `VI_RETRACE`, or `fn64-audio`. Uses exact
+/// rational tick offsets from an anchor instant so long runs accumulate zero
+/// nanosecond rounding drift, and cleanly re-anchors on live mode transitions
+/// or long host pauses (> 2 intervals).
+#[derive(Debug, Clone)]
+pub struct HostDisplayPacer {
+    target: fn64_render_wgpu::FrameRateTarget,
+    anchor: Option<std::time::Instant>,
+    next_tick: u64,
+    presented_ticks: u64,
+    throttled_guest_frames: u64,
+}
+
+impl HostDisplayPacer {
+    pub const fn new(target: fn64_render_wgpu::FrameRateTarget) -> Self {
+        Self {
+            target,
+            anchor: None,
+            next_tick: 0,
+            presented_ticks: 0,
+            throttled_guest_frames: 0,
+        }
+    }
+
+    pub const fn target(&self) -> fn64_render_wgpu::FrameRateTarget {
+        self.target
+    }
+
+    /// Live-switch target display cadence, resetting pacing phase cleanly so
+    /// switching mid-gameplay (`Native <-> 30 <-> 60 <-> 120`) never bursts or
+    /// stalls. Returns `true` when the target changed.
+    pub fn set_target(&mut self, target: fn64_render_wgpu::FrameRateTarget) -> bool {
+        if self.target == target {
+            return false;
+        }
+        self.target = target;
+        self.reset();
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.anchor = None;
+        self.next_tick = 0;
+    }
+
+    pub const fn presented_ticks(&self) -> u64 {
+        self.presented_ticks
+    }
+
+    pub const fn throttled_guest_frames(&self) -> u64 {
+        self.throttled_guest_frames
+    }
+
+    fn deadline_for_tick(
+        anchor: std::time::Instant,
+        tick: u64,
+        target_hz: u32,
+    ) -> std::time::Instant {
+        let hz = u128::from(target_hz);
+        let nanos = (u128::from(tick) * 1_000_000_000 + hz / 2) / hz;
+        anchor
+            .checked_add(Duration::from_nanos(
+                u64::try_from(nanos).expect("host display pacer nanos overflow"),
+            ))
+            .expect("host display pacer deadline exceeds host Instant range")
+    }
+
+    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+        let target_hz = self.target.target_hz()?;
+        let anchor = self.anchor?;
+        Some(Self::deadline_for_tick(anchor, self.next_tick, target_hz))
+    }
+
+    fn advance_for_present(&mut self, now: std::time::Instant, target_hz: u32) {
+        self.presented_ticks = self.presented_ticks.saturating_add(1);
+        let interval = self
+            .target
+            .nominal_frame_interval()
+            .expect("non-Native target has a nominal interval");
+        match self.anchor {
+            None => {
+                self.anchor = Some(now);
+                self.next_tick = 1;
+            }
+            Some(anchor) => {
+                let due = Self::deadline_for_tick(anchor, self.next_tick, target_hz);
+                if now.saturating_duration_since(due) > interval.saturating_mul(2) {
+                    // Long host stall (window drag / OS sleep): re-anchor cleanly
+                    // instead of bursting stale catch-up frames.
+                    self.anchor = Some(now);
+                    self.next_tick = 1;
+                } else {
+                    self.next_tick = self.next_tick.saturating_add(1);
+                    while Self::deadline_for_tick(anchor, self.next_tick, target_hz) <= now {
+                        self.next_tick = self.next_tick.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decide whether a freshly arrived guest VI frame should present now or
+    /// wait for the next paced host display tick.
+    pub fn on_guest_frame_ready(&mut self, now: std::time::Instant) -> HostPresentDecision {
+        let Some(target_hz) = self.target.target_hz() else {
+            self.presented_ticks = self.presented_ticks.saturating_add(1);
+            return HostPresentDecision::PresentNow;
+        };
+        if let Some(deadline) = self.next_deadline() {
+            if now < deadline {
+                self.throttled_guest_frames = self.throttled_guest_frames.saturating_add(1);
+                return HostPresentDecision::WaitUntil(deadline);
+            }
+        }
+        self.advance_for_present(now, target_hz);
+        HostPresentDecision::PresentNow
+    }
+
+    /// Poll the host display schedule between guest VI frames (e.g. from
+    /// `about_to_wait`). Drives `30`/`60`/`120 Hz` presentation ticks cleanly
+    /// while remaining completely `Idle` in `Native` mode.
+    pub fn poll_display_tick(
+        &mut self,
+        now: std::time::Instant,
+        has_frame: bool,
+    ) -> HostPresentDecision {
+        if !has_frame {
+            return HostPresentDecision::Idle;
+        }
+        let Some(target_hz) = self.target.target_hz() else {
+            return HostPresentDecision::Idle;
+        };
+        match self.next_deadline() {
+            None => {
+                self.advance_for_present(now, target_hz);
+                HostPresentDecision::PresentNow
+            }
+            Some(deadline) if now >= deadline => {
+                self.advance_for_present(now, target_hz);
+                HostPresentDecision::PresentNow
+            }
+            Some(deadline) => HostPresentDecision::WaitUntil(deadline),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainDecision {
     Step,
@@ -572,6 +736,89 @@ mod tests {
             subfield_device_deadline(current, Some(next_vi), next_vi),
             None,
             "the following VI edge starts the next retrace pump"
+        );
+    }
+
+    #[test]
+    fn host_display_pacer_native_passes_through_without_timer_wakes() {
+        let mut pacer = HostDisplayPacer::new(fn64_render_wgpu::FrameRateTarget::Native);
+        let t0 = std::time::Instant::now();
+        assert_eq!(pacer.on_guest_frame_ready(t0), HostPresentDecision::PresentNow);
+        assert_eq!(pacer.poll_display_tick(t0 + Duration::from_millis(8), true), HostPresentDecision::Idle);
+        assert_eq!(pacer.next_deadline(), None);
+        assert_eq!(pacer.presented_ticks(), 1);
+        assert_eq!(pacer.throttled_guest_frames(), 0);
+    }
+
+    #[test]
+    fn host_display_pacer_caps_60hz_guest_to_exact_30hz_while_guest_clock_stays_1x() {
+        let wall0 = std::time::Instant::now();
+        let guest_clock = EmulatedWallClock::new(fn64_runtime::EmulatedInstant::new(0), wall0);
+        let mut pacer = HostDisplayPacer::new(fn64_render_wgpu::FrameRateTarget::Hz30);
+
+        // Simulate 60 NTSC VI fields (1.0 second of exact 1.0x guest time).
+        let field_cycles = fn64_runtime::TvType::Ntsc.nominal_field_cycles();
+        let mut presented = 0u64;
+        for field in 0..60u64 {
+            let guest_now = guest_clock.deadline(fn64_runtime::EmulatedInstant::new(
+                field * field_cycles,
+            ));
+            if pacer.on_guest_frame_ready(guest_now) == HostPresentDecision::PresentNow {
+                presented += 1;
+            }
+        }
+        // Guest elapsed time is still exactly 1.0x (~1.0s over 60 NTSC fields),
+        // while host presentation cleanly capped to 30 frames.
+        assert_eq!(presented, 30);
+        assert_eq!(pacer.throttled_guest_frames(), 30);
+    }
+
+    #[test]
+    fn host_display_pacer_120hz_is_drift_free_and_live_mode_switches_reset_phase() {
+        use fn64_render_wgpu::FrameRateTarget;
+        let t0 = std::time::Instant::now();
+        let mut pacer = HostDisplayPacer::new(FrameRateTarget::Hz120);
+        assert_eq!(pacer.on_guest_frame_ready(t0), HostPresentDecision::PresentNow);
+
+        // Advance through 120 host ticks: deadline #120 must land at exact 1.000000000s.
+        let mut deadline = pacer.next_deadline().expect("120 Hz has deadline");
+        for _ in 1..120 {
+            assert_eq!(
+                pacer.poll_display_tick(deadline, true),
+                HostPresentDecision::PresentNow
+            );
+            deadline = pacer.next_deadline().expect("next 120 Hz deadline");
+        }
+        assert_eq!(
+            deadline.duration_since(t0),
+            Duration::from_secs(1),
+            "120 host ticks at 120 Hz must land at exact 1.0s with zero cumulative drift"
+        );
+
+        // Live mid-gameplay transitions reset anchor cleanly without bursting.
+        assert!(pacer.set_target(FrameRateTarget::Hz60));
+        assert_eq!(pacer.next_deadline(), None);
+        assert!(!pacer.set_target(FrameRateTarget::Hz60));
+        assert_eq!(
+            pacer.poll_display_tick(deadline + Duration::from_millis(5), true),
+            HostPresentDecision::PresentNow
+        );
+        // Long pause (> 2 intervals) re-anchors cleanly rather than bursting.
+        let after_pause = deadline + Duration::from_secs(2);
+        assert_eq!(
+            pacer.poll_display_tick(after_pause, true),
+            HostPresentDecision::PresentNow
+        );
+        assert_eq!(
+            pacer.poll_display_tick(after_pause + Duration::from_millis(1), true),
+            HostPresentDecision::WaitUntil(pacer.next_deadline().unwrap())
+        );
+
+        // Switching back to Native disables timer ticks immediately.
+        assert!(pacer.set_target(FrameRateTarget::Native));
+        assert_eq!(
+            pacer.poll_display_tick(after_pause + Duration::from_millis(50), true),
+            HostPresentDecision::Idle
         );
     }
 }

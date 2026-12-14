@@ -33,8 +33,9 @@ pub mod winit_input;
 pub use model::{
     apply_deadzone_f, camera_readout, geometry_readout, AntiAliasing, AudioSnapshot, BindTarget,
     CameraAspect, Capture, CaptureResolution, ControllerVisualizerState, CrtMode, DebugSnapshot,
-    DisplayFilter, FrameRateTarget, GamepadNavEvent, HdrMode, HudReadout, InputSnapshot,
-    InputVisualizerPosition, InputVisualizerSnapshot, MsaaMode, N64Button, NetplayMode,
+    DisplayFilter, FrameRateCompatibility, FrameRateCompatibilityWarning, FrameRateTarget,
+    GamepadNavEvent, HdrMode, HudReadout, InputSnapshot, InputVisualizerPosition,
+    InputVisualizerSnapshot, MsaaMode, N64Button, NativeMotionLimitReason, NetplayMode,
     NetplaySnapshot, NetplayStatus, RenderResolution, SpriteFilter, StickDir, Tab, UiCommand,
     UiSnapshot, UpscaleStyle, VideoSnapshot,
 };
@@ -52,6 +53,7 @@ pub use scene_hooks::{
 pub use settings::{
     simulation_settings_digest, SettingDecl, SettingDefault, SettingKind, SettingScope,
     SettingStore, SettingValidationError, SettingValue, TitleSettingEntry,
+    FRAME_RATE_TARGET_SETTING,
 };
 
 #[cfg(feature = "wgpu-renderer")]

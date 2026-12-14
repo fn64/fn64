@@ -274,8 +274,9 @@ impl PresentationGeometryControl {
         stamp_vi_deblur(self.0.stamp.load(Ordering::Acquire))
     }
 
-    /// Presentation-only target frame rate (`Native`, `60 Hz`, `120 Hz`) for
-    /// camera/model/HUD transform interpolation between guest ticks.
+    /// Presentation-only target frame rate (`Native`, `30 Hz`, `60 Hz`, `120 Hz`)
+    /// for host display pacing and camera/model/HUD transform interpolation
+    /// between guest ticks.
     ///
     /// Owned exclusively by `PresentationInterpolationControl` (does not
     /// invalidate cached presentation rasters and never affects guest tick
@@ -286,6 +287,12 @@ impl PresentationGeometryControl {
 
     pub fn frame_rate_target(&self) -> crate::interpolation::FrameRateTarget {
         self.0.interpolation.frame_rate_target()
+    }
+
+    /// Snapshot the automatic [`crate::interpolation::FrameRateCompatibility`]
+    /// diagnostic for the active frame-rate target.
+    pub fn frame_rate_compatibility(&self) -> crate::interpolation::FrameRateCompatibility {
+        self.0.interpolation.compatibility()
     }
 
     /// Presentation-only camera/model/HUD transform interpolation control.
@@ -1340,6 +1347,9 @@ mod tests {
         // FrameRateTarget lives on PresentationInterpolationControl and must
         // not gratuitously invalidate cached presentation rasters.
         assert_eq!(control.frame_rate_target(), crate::FrameRateTarget::Native);
+        control.set_frame_rate_target(crate::FrameRateTarget::Hz30);
+        assert_eq!(control.frame_rate_target(), crate::FrameRateTarget::Hz30);
+        assert_eq!(state.requested().unwrap().0, s3);
         control.set_frame_rate_target(crate::FrameRateTarget::Hz60);
         assert_eq!(control.frame_rate_target(), crate::FrameRateTarget::Hz60);
         assert_eq!(state.requested().unwrap().0, s3);

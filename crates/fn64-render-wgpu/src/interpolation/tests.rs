@@ -71,6 +71,15 @@ fn frame_rate_target_defaults_and_integer_ratio_subframes() {
     assert_eq!(FrameRateTarget::Native.target_hz(), None);
     assert!(!FrameRateTarget::Native.is_interpolated());
     assert_eq!(FrameRateTarget::Native.nominal_frame_interval(), None);
+    assert_eq!(FrameRateTarget::Native.cycle_next(), FrameRateTarget::Hz30);
+
+    assert_eq!(FrameRateTarget::Hz30.target_hz(), Some(30));
+    assert!(FrameRateTarget::Hz30.is_interpolated());
+    assert_eq!(
+        FrameRateTarget::Hz30.nominal_frame_interval(),
+        Some(Duration::from_nanos(33_333_333))
+    );
+    assert_eq!(FrameRateTarget::Hz30.cycle_next(), FrameRateTarget::Hz60);
 
     assert_eq!(FrameRateTarget::Hz60.target_hz(), Some(60));
     assert!(FrameRateTarget::Hz60.is_interpolated());
@@ -78,6 +87,7 @@ fn frame_rate_target_defaults_and_integer_ratio_subframes() {
         FrameRateTarget::Hz60.nominal_frame_interval(),
         Some(Duration::from_nanos(16_666_667))
     );
+    assert_eq!(FrameRateTarget::Hz60.cycle_next(), FrameRateTarget::Hz120);
 
     assert_eq!(FrameRateTarget::Hz120.target_hz(), Some(120));
     assert!(FrameRateTarget::Hz120.is_interpolated());
@@ -85,6 +95,7 @@ fn frame_rate_target_defaults_and_integer_ratio_subframes() {
         FrameRateTarget::Hz120.nominal_frame_interval(),
         Some(Duration::from_nanos(8_333_333))
     );
+    assert_eq!(FrameRateTarget::Hz120.cycle_next(), FrameRateTarget::Native);
 
     assert_eq!(
         FrameRateTarget::Hz60.subframe_alphas(0),
@@ -1189,4 +1200,383 @@ fn required_host_gpu_interpolated_triangle_renders_smooth_midpoint_pixels() {
     approx_f32(cx_mid, 16.0, 0.5);
     approx_f32(cx_curr, 24.0, 0.5);
     assert!(cx_prev < cx_mid && cx_mid < cx_curr);
+}
+
+#[test]
+fn subframe_scheduler_handles_hz30_for_20hz_upsample_and_60hz_passthrough() {
+    // 20 Hz -> 30 Hz: 2 guest ticks yield exactly 3 sub-frames (1.5x ratio).
+    let mut sched = SubframeScheduler::try_new(FrameRateTarget::Hz30, 20).unwrap();
+    let mut total = 0usize;
+    for _ in 0..200 {
+        total += sched.next_guest_tick().len();
+    }
+    assert_eq!(total, 300, "200 ticks at 20 Hz -> 30 Hz must yield exact 300 sub-frames");
+
+    // 60 Hz -> 30 Hz: guest ticks never downsample; SubframeScheduler emits [1.0].
+    let alphas = FrameRateTarget::Hz30.subframe_alphas(60).unwrap();
+    assert_eq!(alphas, vec![InterpolationAlpha::ONE]);
+}
+
+#[test]
+fn frame_rate_compatibility_classifies_supported_limited_and_warning_states() {
+    use std::num::NonZeroU32;
+    let hz20 = ObservedLogicCadence::try_new(20).unwrap();
+    let hz30 = ObservedLogicCadence::try_new(30).unwrap();
+    let hz60 = ObservedLogicCadence::try_new(60).unwrap();
+    let m12 = NonZeroU32::new(12).unwrap();
+
+    // Native target always reports NativeTargetSelected.
+    assert_eq!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Native,
+            Some(hz30),
+            SceneTransformPipeline::Hle3d {
+                active_3d_matrices: m12,
+                cpu_skinned_churn: VertexChurnPercent::ZERO,
+                framebuffer_feedback: false,
+                correspondence_unstable: false,
+            },
+            SubframeInterpolationState::Active,
+        ),
+        FrameRateCompatibility::LimitedToNativeMotion(
+            NativeMotionLimitReason::NativeTargetSelected
+        )
+    );
+
+    // Slice 1 honesty guard: while sub-frame interpolation is Inactive, even
+    // HLE 3D at 30 Hz targeting 120 Hz must report LimitedToNativeMotion
+    // (Hle3dReadyInterpolationInactive), never Supported.
+    assert_eq!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Hz120,
+            Some(hz30),
+            SceneTransformPipeline::Hle3d {
+                active_3d_matrices: m12,
+                cpu_skinned_churn: VertexChurnPercent::ZERO,
+                framebuffer_feedback: false,
+                correspondence_unstable: false,
+            },
+            SubframeInterpolationState::Inactive,
+        ),
+        FrameRateCompatibility::LimitedToNativeMotion(
+            NativeMotionLimitReason::Hle3dReadyInterpolationInactive {
+                observed: hz30,
+                active_3d_matrices: m12,
+            }
+        )
+    );
+
+    // HLE 3D at 30 Hz targeting 120 Hz with Active sub-frame interpolation -> Supported.
+    let supported = FrameRateCompatibility::classify(
+        FrameRateTarget::Hz120,
+        Some(hz30),
+        SceneTransformPipeline::Hle3d {
+            active_3d_matrices: m12,
+            cpu_skinned_churn: VertexChurnPercent::ZERO,
+            framebuffer_feedback: false,
+            correspondence_unstable: false,
+        },
+        SubframeInterpolationState::Active,
+    );
+    assert_eq!(
+        supported,
+        FrameRateCompatibility::Supported {
+            observed_logic: hz30,
+            active_3d_matrices: m12,
+        }
+    );
+    assert_eq!(supported.short_badge(), "Supported");
+
+    // HLE 3D at 20 Hz targeting 30 Hz with Active interpolation -> Supported.
+    assert!(matches!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Hz30,
+            Some(hz20),
+            SceneTransformPipeline::Hle3d {
+                active_3d_matrices: m12,
+                cpu_skinned_churn: VertexChurnPercent::ZERO,
+                framebuffer_feedback: false,
+                correspondence_unstable: false,
+            },
+            SubframeInterpolationState::Active,
+        ),
+        FrameRateCompatibility::Supported { .. }
+    ));
+
+    // LLE/custom microcode & pure 2D -> LimitedToNativeMotion.
+    assert_eq!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Hz120,
+            Some(hz30),
+            SceneTransformPipeline::LleOrCustomMicrocode,
+            SubframeInterpolationState::Active,
+        ),
+        FrameRateCompatibility::LimitedToNativeMotion(
+            NativeMotionLimitReason::LleOrCustomMicrocode
+        )
+    );
+    assert_eq!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Hz120,
+            Some(hz30),
+            SceneTransformPipeline::HlePure2d,
+            SubframeInterpolationState::Active,
+        ),
+        FrameRateCompatibility::LimitedToNativeMotion(NativeMotionLimitReason::Pure2dNo3dMatrices)
+    );
+
+    // Target == observed cadence -> TargetMatchesObservedCadence.
+    assert_eq!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Hz60,
+            Some(hz60),
+            SceneTransformPipeline::Hle3d {
+                active_3d_matrices: m12,
+                cpu_skinned_churn: VertexChurnPercent::ZERO,
+                framebuffer_feedback: false,
+                correspondence_unstable: false,
+            },
+            SubframeInterpolationState::Active,
+        ),
+        FrameRateCompatibility::LimitedToNativeMotion(
+            NativeMotionLimitReason::TargetMatchesObservedCadence {
+                target: FrameRateTarget::Hz60,
+                observed: hz60,
+            }
+        )
+    );
+
+    // Capping a 60 FPS title to 30 Hz warns of 60 Hz flicker loss even on 2D/LLE.
+    assert_eq!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Hz30,
+            Some(hz60),
+            SceneTransformPipeline::HlePure2d,
+            SubframeInterpolationState::Inactive,
+        ),
+        FrameRateCompatibility::Warning(
+            FrameRateCompatibilityWarning::TargetBelowObservedCadence {
+                target: FrameRateTarget::Hz30,
+                observed: hz60,
+            }
+        )
+    );
+
+    // CPU-skinned vertex churn, framebuffer feedback, and unstable correspondence warnings.
+    assert_eq!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Hz120,
+            Some(hz30),
+            SceneTransformPipeline::Hle3d {
+                active_3d_matrices: m12,
+                cpu_skinned_churn: VertexChurnPercent::try_new(75).unwrap(),
+                framebuffer_feedback: false,
+                correspondence_unstable: false,
+            },
+            SubframeInterpolationState::Active,
+        ),
+        FrameRateCompatibility::Warning(FrameRateCompatibilityWarning::CpuSkinnedVertexChurn {
+            churn: VertexChurnPercent::try_new(75).unwrap(),
+        })
+    );
+    assert_eq!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Hz120,
+            Some(hz30),
+            SceneTransformPipeline::Hle3d {
+                active_3d_matrices: m12,
+                cpu_skinned_churn: VertexChurnPercent::ZERO,
+                framebuffer_feedback: true,
+                correspondence_unstable: false,
+            },
+            SubframeInterpolationState::Active,
+        ),
+        FrameRateCompatibility::Warning(FrameRateCompatibilityWarning::FramebufferFeedbackDetected)
+    );
+    assert_eq!(
+        FrameRateCompatibility::classify(
+            FrameRateTarget::Hz120,
+            Some(hz30),
+            SceneTransformPipeline::Hle3d {
+                active_3d_matrices: m12,
+                cpu_skinned_churn: VertexChurnPercent::ZERO,
+                framebuffer_feedback: false,
+                correspondence_unstable: true,
+            },
+            SubframeInterpolationState::Active,
+        ),
+        FrameRateCompatibility::Warning(
+            FrameRateCompatibilityWarning::UnstableTransformCorrespondence
+        )
+    );
+}
+
+#[test]
+fn compatibility_tracker_infers_cadence_without_flapping_and_resets_cleanly() {
+    use std::num::NonZeroU32;
+    let mut tracker = FrameRateCompatibilityTracker::new();
+    // Simulate a 30 Hz NTSC game (1 swap every 2 VI fields) over 60 fields.
+    let mut swaps = 0u64;
+    for field in 0..60u64 {
+        if field % 2 == 1 {
+            swaps += 1;
+            tracker.record_scene_pipeline(SceneTransformPipeline::Hle3d {
+                active_3d_matrices: NonZeroU32::new(8).unwrap(),
+                cpu_skinned_churn: VertexChurnPercent::ZERO,
+                framebuffer_feedback: false,
+                correspondence_unstable: false,
+            });
+        }
+        tracker.record_vi_field(ViSwapCount::new(swaps), ViStandard::Ntsc60);
+    }
+    assert_eq!(
+        tracker.observed_logic_cadence(),
+        ObservedLogicCadence::try_new(30)
+    );
+    // Default Inactive state never overclaims Supported in Slice 1.
+    assert_eq!(
+        tracker.compatibility(FrameRateTarget::Hz120),
+        FrameRateCompatibility::LimitedToNativeMotion(
+            NativeMotionLimitReason::Hle3dReadyInterpolationInactive {
+                observed: ObservedLogicCadence::try_new(30).unwrap(),
+                active_3d_matrices: NonZeroU32::new(8).unwrap(),
+            }
+        )
+    );
+    tracker.set_interpolation_state(SubframeInterpolationState::Active);
+    assert_eq!(
+        tracker.compatibility(FrameRateTarget::Hz120),
+        FrameRateCompatibility::Supported {
+            observed_logic: ObservedLogicCadence::try_new(30).unwrap(),
+            active_3d_matrices: NonZeroU32::new(8).unwrap(),
+        }
+    );
+
+    // Conservative flush on mixed HLE + LLE field reports LleOrCustomMicrocode.
+    tracker.record_scene_pipeline(SceneTransformPipeline::Hle3d {
+        active_3d_matrices: NonZeroU32::new(4).unwrap(),
+        cpu_skinned_churn: VertexChurnPercent::ZERO,
+        framebuffer_feedback: false,
+        correspondence_unstable: false,
+    });
+    tracker.record_scene_pipeline(SceneTransformPipeline::LleOrCustomMicrocode);
+    swaps += 1;
+    tracker.record_vi_field(ViSwapCount::new(swaps), ViStandard::Ntsc60);
+    assert_eq!(
+        tracker.compatibility(FrameRateTarget::Hz120),
+        FrameRateCompatibility::LimitedToNativeMotion(
+            NativeMotionLimitReason::LleOrCustomMicrocode
+        )
+    );
+
+    // Two consecutive swaps with zero graphics tasks clear stale pipeline state.
+    swaps += 1;
+    tracker.record_vi_field(ViSwapCount::new(swaps), ViStandard::Ntsc60);
+    swaps += 1;
+    tracker.record_vi_field(ViSwapCount::new(swaps), ViStandard::Ntsc60);
+    assert_eq!(tracker.latest_pipeline(), SceneTransformPipeline::NoneObserved);
+
+    // Warm reset (swap regression) clears both observed_logic and latest_pipeline.
+    tracker.record_scene_pipeline(SceneTransformPipeline::HlePure2d);
+    tracker.record_vi_field(ViSwapCount::new(0), ViStandard::Ntsc60);
+    assert_eq!(tracker.observed_logic_cadence(), None);
+    assert_eq!(tracker.latest_pipeline(), SceneTransformPipeline::NoneObserved);
+
+    // Strict 20 Hz NTSC title (1 swap every 3 fields) must NEVER flap across
+    // 180 fields (3 full 60-field windows, including field 13/30/60/73/120).
+    let mut hz20_tracker = FrameRateCompatibilityTracker::new();
+    let mut hz20_swaps = 0u64;
+    for field in 1..=180u64 {
+        if field % 3 == 0 {
+            hz20_swaps += 1;
+        }
+        hz20_tracker.record_vi_field(ViSwapCount::new(hz20_swaps), ViStandard::Ntsc60);
+        if let Some(obs) = hz20_tracker.observed_logic_cadence() {
+            assert_eq!(
+                obs.hz(),
+                20,
+                "20 Hz NTSC cadence flapped to {} Hz at field {field}",
+                obs.hz()
+            );
+        }
+    }
+    assert_eq!(
+        hz20_tracker.observed_logic_cadence(),
+        ObservedLogicCadence::try_new(20)
+    );
+
+    // PAL 25 Hz (1 swap every 2 PAL 50 Hz VI fields) snaps cleanly to 25 Hz.
+    let mut pal_tracker = FrameRateCompatibilityTracker::new();
+    let mut pal_swaps = 0u64;
+    for field in 0..50u64 {
+        if field % 2 == 1 {
+            pal_swaps += 1;
+        }
+        pal_tracker.record_vi_field(ViSwapCount::new(pal_swaps), ViStandard::Pal50);
+    }
+    assert_eq!(
+        pal_tracker.observed_logic_cadence(),
+        ObservedLogicCadence::try_new(25)
+    );
+}
+
+#[test]
+fn live_runtime_frame_rate_switch_resets_interpolation_history_cleanly() {
+    struct StaticHook;
+    impl TransformInterpolationHook for StaticHook {
+        fn guest_tick_hz(&self) -> u32 {
+            30
+        }
+        fn capture_transforms(&self, _rdram: &[u8], tick_ordinal: u64) -> Option<GuestTransformSnapshot> {
+            Some(GuestTransformSnapshot {
+                tick_ordinal,
+                camera: Some(CameraTransform {
+                    view: Transform3D {
+                        translation: Vec3::new(tick_ordinal as f32 * 10.0, 0.0, 0.0),
+                        rotation: Quat::IDENTITY,
+                        scale: Vec3::splat(1.0),
+                    }
+                    .to_mat4(),
+                    projection: mat4_identity(),
+                    cut: false,
+                }),
+                models: Vec::new(),
+                hud: Vec::new(),
+            })
+        }
+    }
+
+    // Without a hook/buffered history, target switches do not fabricate history_resets.
+    let no_hook = PresentationInterpolationControl::new();
+    no_hook.set_frame_rate_target(FrameRateTarget::Hz60);
+    no_hook.set_frame_rate_target(FrameRateTarget::Hz120);
+    assert_eq!(no_hook.stats().history_resets, 0);
+
+    let control = PresentationInterpolationControl::new();
+    control.set_hook(Some(Arc::new(StaticHook))).unwrap();
+    control.set_frame_rate_target(FrameRateTarget::Hz60);
+    let rdram = [0u8; 64];
+    control.capture_guest_tick(&rdram, 1).unwrap();
+    control.capture_guest_tick(&rdram, 2).unwrap();
+    assert!(control.evaluate(InterpolationAlpha::try_new(0.5).unwrap()).unwrap().is_some());
+    let resets_before = control.stats().history_resets;
+
+    // Live mid-gameplay transitions: 60 -> 120 -> 30 -> Native must each reset
+    // buffered previous snapshots so stale ticks never smear across mode switches.
+    for next in [
+        FrameRateTarget::Hz120,
+        FrameRateTarget::Hz30,
+        FrameRateTarget::Native,
+    ] {
+        control.set_frame_rate_target(next);
+        assert_eq!(control.frame_rate_target(), next);
+        assert_eq!(
+            control
+                .evaluate(InterpolationAlpha::try_new(0.5).unwrap())
+                .unwrap(),
+            None,
+            "transition to {next:?} must reset interpolation history buffer"
+        );
+    }
+    assert_eq!(control.stats().history_resets, resets_before + 3);
 }
