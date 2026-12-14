@@ -157,7 +157,7 @@ where
     let mut digest = Sha256::new();
     let mut contents = Vec::new();
     let mut observed_bytes = 0u64;
-    let mut buffer = [0u8; READ_BLOCK_BYTES];
+    let mut buffer = vec![0u8; READ_BLOCK_BYTES].into_boxed_slice();
     loop {
         let read = opened.file_mut().read(&mut buffer).map_err(|source| {
             format!(
@@ -1149,6 +1149,24 @@ mod tests {
         } else {
             &["/a/../b", "/../b"]
         }
+    }
+
+    /// The read buffer is 1 MiB; on the stack it overflowed Windows' 1 MiB main
+    /// thread and Linux's 2 MiB test threads (#302). A 256 KiB thread fails the
+    /// same way on every OS if it comes back.
+    #[test]
+    fn measuring_a_file_needs_little_stack() {
+        let directory = TestDirectory::new("small-stack");
+        let path = directory.0.join("input.bin");
+        fs::write(&path, b"abc").unwrap();
+        let measurement = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || measure_regular_stable(&path, "small stack input"))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(measurement.bytes, 3);
     }
 
     #[test]

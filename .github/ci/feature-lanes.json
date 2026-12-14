@@ -276,17 +276,6 @@
             "fn64-release-harness",
             "--features",
             "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "ubuntu-latest"
-              ],
-              "issue": 302,
-              "tests": [
-                "generated_runner_build::tests::part1::private_input_binding_retains_exact_boot_context_path_and_bytes"
-              ]
-            }
           ]
         },
         {
@@ -300,17 +289,6 @@
             "--no-default-features",
             "--features",
             "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "ubuntu-latest"
-              ],
-              "issue": 302,
-              "tests": [
-                "generated_runner_build::tests::part1::private_input_binding_retains_exact_boot_context_path_and_bytes"
-              ]
-            }
           ]
         },
         {

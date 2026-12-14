@@ -1583,7 +1583,7 @@ fn sha256_file(path: &Path, field: &str) -> Result<String, PlatformCertification
         PlatformCertificationError::Runner(format!("open {field} {}: {source}", path.display()))
     })?;
     let mut digest = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 1024 * 1024].into_boxed_slice();
     loop {
         let read = file.read(&mut buffer).map_err(|source| {
             PlatformCertificationError::Runner(format!("read {field} {}: {source}", path.display()))

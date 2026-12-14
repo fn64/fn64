@@ -288,7 +288,7 @@ pub(super) fn sha256_file(path: &Path, label: &str) -> Result<String, GeneratedR
     let mut file = File::open(path)
         .map_err(|source| error(format!("open {label} {}: {source}", path.display())))?;
     let mut digest = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
     loop {
         let count = file
             .read(&mut buffer)

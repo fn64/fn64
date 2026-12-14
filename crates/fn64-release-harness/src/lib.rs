@@ -6,6 +6,10 @@
 //! build/audit pipeline. The dependency arrow is one-way: this crate depends
 //! on `fn64-boot-harness`, never the reverse.
 
+// A 1 MiB read buffer on the stack overflowed the 1 MiB Windows main thread and
+// the 2 MiB test threads on Linux (#302).
+#![deny(clippy::large_stack_arrays)]
+
 mod certification_profile;
 #[cfg(feature = "recomp-rs")]
 mod generated_runner_build;
