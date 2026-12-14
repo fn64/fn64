@@ -153,21 +153,37 @@ pub fn restore_rgba16_rgba8_interior_bounded_v1(
             let c = curr_row[mid + ch] & 0xf8;
             let mut acc = c;
             let p0 = prev_row[lo + ch] & 0xf8;
-            acc = acc.wrapping_add(u8::from(p0 > c)).wrapping_sub(u8::from(p0 < c));
+            acc = acc
+                .wrapping_add(u8::from(p0 > c))
+                .wrapping_sub(u8::from(p0 < c));
             let p1 = prev_row[mid + ch] & 0xf8;
-            acc = acc.wrapping_add(u8::from(p1 > c)).wrapping_sub(u8::from(p1 < c));
+            acc = acc
+                .wrapping_add(u8::from(p1 > c))
+                .wrapping_sub(u8::from(p1 < c));
             let p2 = prev_row[hi + ch] & 0xf8;
-            acc = acc.wrapping_add(u8::from(p2 > c)).wrapping_sub(u8::from(p2 < c));
+            acc = acc
+                .wrapping_add(u8::from(p2 > c))
+                .wrapping_sub(u8::from(p2 < c));
             let c0 = curr_row[lo + ch] & 0xf8;
-            acc = acc.wrapping_add(u8::from(c0 > c)).wrapping_sub(u8::from(c0 < c));
+            acc = acc
+                .wrapping_add(u8::from(c0 > c))
+                .wrapping_sub(u8::from(c0 < c));
             let c2 = curr_row[hi + ch] & 0xf8;
-            acc = acc.wrapping_add(u8::from(c2 > c)).wrapping_sub(u8::from(c2 < c));
+            acc = acc
+                .wrapping_add(u8::from(c2 > c))
+                .wrapping_sub(u8::from(c2 < c));
             let n0 = next_row[lo + ch] & 0xf8;
-            acc = acc.wrapping_add(u8::from(n0 > c)).wrapping_sub(u8::from(n0 < c));
+            acc = acc
+                .wrapping_add(u8::from(n0 > c))
+                .wrapping_sub(u8::from(n0 < c));
             let n1 = next_row[mid + ch] & 0xf8;
-            acc = acc.wrapping_add(u8::from(n1 > c)).wrapping_sub(u8::from(n1 < c));
+            acc = acc
+                .wrapping_add(u8::from(n1 > c))
+                .wrapping_sub(u8::from(n1 < c));
             let n2 = next_row[hi + ch] & 0xf8;
-            acc = acc.wrapping_add(u8::from(n2 > c)).wrapping_sub(u8::from(n2 < c));
+            acc = acc
+                .wrapping_add(u8::from(n2 > c))
+                .wrapping_sub(u8::from(n2 < c));
             dst[mid + ch] = acc;
         }
     }
@@ -184,14 +200,26 @@ pub fn restore_rgba16_rgba8_interior_bounded_v1(
             let mid = x * 4;
             let hi = (x + 1) * 4;
             let pl: &[u8; 64] = prev_row[lo..lo + 64].try_into().expect("64-byte prev left");
-            let pm: &[u8; 64] = prev_row[mid..mid + 64].try_into().expect("64-byte prev mid");
-            let pr: &[u8; 64] = prev_row[hi..hi + 64].try_into().expect("64-byte prev right");
+            let pm: &[u8; 64] = prev_row[mid..mid + 64]
+                .try_into()
+                .expect("64-byte prev mid");
+            let pr: &[u8; 64] = prev_row[hi..hi + 64]
+                .try_into()
+                .expect("64-byte prev right");
             let cl: &[u8; 64] = curr_row[lo..lo + 64].try_into().expect("64-byte curr left");
-            let cm: &[u8; 64] = curr_row[mid..mid + 64].try_into().expect("64-byte curr mid");
-            let cr: &[u8; 64] = curr_row[hi..hi + 64].try_into().expect("64-byte curr right");
+            let cm: &[u8; 64] = curr_row[mid..mid + 64]
+                .try_into()
+                .expect("64-byte curr mid");
+            let cr: &[u8; 64] = curr_row[hi..hi + 64]
+                .try_into()
+                .expect("64-byte curr right");
             let nl: &[u8; 64] = next_row[lo..lo + 64].try_into().expect("64-byte next left");
-            let nm: &[u8; 64] = next_row[mid..mid + 64].try_into().expect("64-byte next mid");
-            let nr: &[u8; 64] = next_row[hi..hi + 64].try_into().expect("64-byte next right");
+            let nm: &[u8; 64] = next_row[mid..mid + 64]
+                .try_into()
+                .expect("64-byte next mid");
+            let nr: &[u8; 64] = next_row[hi..hi + 64]
+                .try_into()
+                .expect("64-byte next right");
             let dst: &mut [u8; 64] = (&mut row[mid..mid + 64])
                 .try_into()
                 .expect("64-byte dst slice");
@@ -200,21 +228,37 @@ pub fn restore_rgba16_rgba8_interior_bounded_v1(
                 let c = cm[i] & 0xf8;
                 let mut acc = c;
                 let p0 = pl[i] & 0xf8;
-                acc = acc.wrapping_add(u8::from(p0 > c)).wrapping_sub(u8::from(p0 < c));
+                acc = acc
+                    .wrapping_add(u8::from(p0 > c))
+                    .wrapping_sub(u8::from(p0 < c));
                 let p1 = pm[i] & 0xf8;
-                acc = acc.wrapping_add(u8::from(p1 > c)).wrapping_sub(u8::from(p1 < c));
+                acc = acc
+                    .wrapping_add(u8::from(p1 > c))
+                    .wrapping_sub(u8::from(p1 < c));
                 let p2 = pr[i] & 0xf8;
-                acc = acc.wrapping_add(u8::from(p2 > c)).wrapping_sub(u8::from(p2 < c));
+                acc = acc
+                    .wrapping_add(u8::from(p2 > c))
+                    .wrapping_sub(u8::from(p2 < c));
                 let c0 = cl[i] & 0xf8;
-                acc = acc.wrapping_add(u8::from(c0 > c)).wrapping_sub(u8::from(c0 < c));
+                acc = acc
+                    .wrapping_add(u8::from(c0 > c))
+                    .wrapping_sub(u8::from(c0 < c));
                 let c2 = cr[i] & 0xf8;
-                acc = acc.wrapping_add(u8::from(c2 > c)).wrapping_sub(u8::from(c2 < c));
+                acc = acc
+                    .wrapping_add(u8::from(c2 > c))
+                    .wrapping_sub(u8::from(c2 < c));
                 let n0 = nl[i] & 0xf8;
-                acc = acc.wrapping_add(u8::from(n0 > c)).wrapping_sub(u8::from(n0 < c));
+                acc = acc
+                    .wrapping_add(u8::from(n0 > c))
+                    .wrapping_sub(u8::from(n0 < c));
                 let n1 = nm[i] & 0xf8;
-                acc = acc.wrapping_add(u8::from(n1 > c)).wrapping_sub(u8::from(n1 < c));
+                acc = acc
+                    .wrapping_add(u8::from(n1 > c))
+                    .wrapping_sub(u8::from(n1 < c));
                 let n2 = nr[i] & 0xf8;
-                acc = acc.wrapping_add(u8::from(n2 > c)).wrapping_sub(u8::from(n2 < c));
+                acc = acc
+                    .wrapping_add(u8::from(n2 > c))
+                    .wrapping_sub(u8::from(n2 < c));
                 out[i] = acc;
             }
             for p in 0..16 {
@@ -389,7 +433,12 @@ mod tests {
             let mut cov = vec![0u8; width];
             for x in 0..width {
                 let b = (x as u8).wrapping_mul(37);
-                prev[x * 4..x * 4 + 4].copy_from_slice(&[b, b.wrapping_add(73), b.wrapping_mul(3), 211]);
+                prev[x * 4..x * 4 + 4].copy_from_slice(&[
+                    b,
+                    b.wrapping_add(73),
+                    b.wrapping_mul(3),
+                    211,
+                ]);
                 curr[x * 4..x * 4 + 4].copy_from_slice(&[
                     b.wrapping_add(19),
                     b.wrapping_mul(5),
@@ -407,7 +456,11 @@ mod tests {
                 cov[x] = if x < 17 {
                     8
                 } else if x < 33 {
-                    if x % 3 == 0 { 4 } else { 8 }
+                    if x % 3 == 0 {
+                        4
+                    } else {
+                        8
+                    }
                 } else if x < 49 {
                     1
                 } else if x % 2 == 0 {
@@ -427,7 +480,11 @@ mod tests {
             for x in 1..width - 1 {
                 if cov[x] == 8 {
                     let at = |src: &[u8], px: usize| {
-                        Rgba16Rgb5::from_expanded_rgba8([src[px * 4], src[px * 4 + 1], src[px * 4 + 2]])
+                        Rgba16Rgb5::from_expanded_rgba8([
+                            src[px * 4],
+                            src[px * 4 + 1],
+                            src[px * 4 + 2],
+                        ])
                     };
                     let neighbors = [
                         at(&prev, x - 1),

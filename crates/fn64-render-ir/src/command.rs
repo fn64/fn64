@@ -25,22 +25,48 @@ pub enum RawStreamKind {
     Xbus,
 }
 
+/// Physical address relationship between consecutive command chunks in a
+/// [`RawCommandStream`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RawStreamContinuity {
+    /// Every chunk begins immediately at the preceding chunk's end
+    /// (`chunk[i].start == chunk[i - 1].end`).
+    Contiguous,
+    /// Consecutive chunks may restart at a fresh `DP_START` on the same memory
+    /// interface (e.g. a FIFO or XBUS ring-buffer wrap mid-command).
+    RingWrapped,
+}
+
+/// One physical `[start, end)` range of raw RDP command bytes within a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RawStreamSourceRange {
+    start: u32,
+    end: u32,
+}
+
+impl RawStreamSourceRange {
+    pub(crate) const fn new(start: u32, end: u32) -> Self {
+        Self { start, end }
+    }
+
+    pub const fn start(self) -> u32 {
+        self.start
+    }
+
+    pub const fn end(self) -> u32 {
+        self.end
+    }
+
+    pub const fn byte_len(self) -> u32 {
+        self.end - self.start
+    }
+}
+
 impl RawStreamKind {
     pub(crate) const fn tag(self) -> u8 {
         match self {
             Self::Dram => 1,
             Self::Xbus => 2,
-        }
-    }
-
-    pub(crate) fn from_tag(tag: u8) -> Result<Self, ValidationError> {
-        match tag {
-            1 => Ok(Self::Dram),
-            2 => Ok(Self::Xbus),
-            _ => Err(ValidationError::RecordInvalidTag {
-                field: "raw stream kind",
-                tag,
-            }),
         }
     }
 }
@@ -342,12 +368,17 @@ macro_rules! stream_getters {
         pub const fn timeline_event_count(&self) -> usize {
             self.cmd_ends.len() + self.full_syncs.len() * 2
         }
+
+        pub const fn continuity(&self) -> RawStreamContinuity {
+            self.continuity
+        }
     };
 }
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct DramCommandStream {
     chunks: Box<[DramCommandChunk]>,
+    continuity: RawStreamContinuity,
     identity: RawStreamIdentity,
     full_syncs: Box<[FullSyncOccurrence]>,
     cmd_ends: Box<[CmdEndOccurrence]>,
@@ -356,6 +387,25 @@ pub struct DramCommandStream {
 
 impl DramCommandStream {
     pub fn try_new(chunks: Vec<DramCommandChunk>) -> Result<Self, ValidationError> {
+        Self::try_new_with_continuity(chunks, RawStreamContinuity::Contiguous)
+    }
+
+    /// Construct a DRAM command stream whose consecutive chunks may restart at
+    /// a fresh `DP_START` (e.g. an RDRAM FIFO ring-buffer wrap splitting a
+    /// multi-word RDP command across the ring boundary).
+    ///
+    /// Nonclaim: this constructor validates alignment, layout bounds, command
+    /// decoding, and temporal monotonicity across non-adjacent chunk restarts
+    /// without enforcing hardware ring bounds; distinguishing a real FIFO wrap
+    /// from an arbitrary `DP_START` jump belongs to the ABI coalescer/bridger.
+    pub fn try_new_ring_wrapped(chunks: Vec<DramCommandChunk>) -> Result<Self, ValidationError> {
+        Self::try_new_with_continuity(chunks, RawStreamContinuity::RingWrapped)
+    }
+
+    fn try_new_with_continuity(
+        chunks: Vec<DramCommandChunk>,
+        requested_continuity: RawStreamContinuity,
+    ) -> Result<Self, ValidationError> {
         validate_chunk_count(RawStreamKind::Dram, chunks.len())?;
         let metadata: Vec<_> = chunks
             .iter()
@@ -370,9 +420,10 @@ impl DramCommandStream {
             .iter()
             .flat_map(|chunk| chunk.words.iter().flat_map(|word| word.to_be_bytes()))
             .collect();
-        let derived = derive_stream(RawStreamKind::Dram, &metadata, &bytes)?;
+        let derived = derive_stream(RawStreamKind::Dram, requested_continuity, &metadata, &bytes)?;
         Ok(Self {
             chunks: chunks.into_boxed_slice(),
+            continuity: derived.continuity,
             identity: derived.identity,
             full_syncs: derived.full_syncs,
             cmd_ends: derived.cmd_ends,
@@ -382,6 +433,21 @@ impl DramCommandStream {
 
     pub fn chunks(&self) -> &[DramCommandChunk] {
         &self.chunks
+    }
+
+    pub fn chunk_source_ranges(&self) -> Vec<RawStreamSourceRange> {
+        self.chunks
+            .iter()
+            .map(|chunk| RawStreamSourceRange::new(chunk.range.start().get(), chunk.range.end()))
+            .collect()
+    }
+
+    pub fn contiguous_source_ranges(&self) -> Vec<RawStreamSourceRange> {
+        coalesce_source_ranges(
+            self.chunks.iter().map(|chunk| {
+                RawStreamSourceRange::new(chunk.range.start().get(), chunk.range.end())
+            }),
+        )
     }
 
     stream_getters!();
@@ -403,6 +469,7 @@ impl fmt::Debug for DramCommandStream {
 #[derive(Clone, PartialEq, Eq)]
 pub struct XbusCommandStream {
     chunks: Box<[XbusCommandChunk]>,
+    continuity: RawStreamContinuity,
     identity: RawStreamIdentity,
     full_syncs: Box<[FullSyncOccurrence]>,
     cmd_ends: Box<[CmdEndOccurrence]>,
@@ -411,6 +478,25 @@ pub struct XbusCommandStream {
 
 impl XbusCommandStream {
     pub fn try_new(chunks: Vec<XbusCommandChunk>) -> Result<Self, ValidationError> {
+        Self::try_new_with_continuity(chunks, RawStreamContinuity::Contiguous)
+    }
+
+    /// Construct an XBUS DMEM command stream whose consecutive chunks may
+    /// restart at a fresh `DP_START` (e.g. a DMEM ring-buffer wrap splitting a
+    /// multi-word RDP command across the ring boundary).
+    ///
+    /// Nonclaim: this constructor validates alignment, DMEM bounds, command
+    /// decoding, and temporal monotonicity across non-adjacent chunk restarts
+    /// without enforcing hardware ring bounds; distinguishing a real DMEM wrap
+    /// from an arbitrary `DP_START` jump belongs to the ABI coalescer/bridger.
+    pub fn try_new_ring_wrapped(chunks: Vec<XbusCommandChunk>) -> Result<Self, ValidationError> {
+        Self::try_new_with_continuity(chunks, RawStreamContinuity::RingWrapped)
+    }
+
+    fn try_new_with_continuity(
+        chunks: Vec<XbusCommandChunk>,
+        requested_continuity: RawStreamContinuity,
+    ) -> Result<Self, ValidationError> {
         validate_chunk_count(RawStreamKind::Xbus, chunks.len())?;
         let metadata: Vec<_> = chunks
             .iter()
@@ -425,9 +511,10 @@ impl XbusCommandStream {
             .iter()
             .flat_map(|chunk| chunk.bytes.iter().copied())
             .collect();
-        let derived = derive_stream(RawStreamKind::Xbus, &metadata, &bytes)?;
+        let derived = derive_stream(RawStreamKind::Xbus, requested_continuity, &metadata, &bytes)?;
         Ok(Self {
             chunks: chunks.into_boxed_slice(),
+            continuity: derived.continuity,
             identity: derived.identity,
             full_syncs: derived.full_syncs,
             cmd_ends: derived.cmd_ends,
@@ -437,6 +524,21 @@ impl XbusCommandStream {
 
     pub fn chunks(&self) -> &[XbusCommandChunk] {
         &self.chunks
+    }
+
+    pub fn chunk_source_ranges(&self) -> Vec<RawStreamSourceRange> {
+        self.chunks
+            .iter()
+            .map(|chunk| RawStreamSourceRange::new(chunk.range.start(), chunk.range.end()))
+            .collect()
+    }
+
+    pub fn contiguous_source_ranges(&self) -> Vec<RawStreamSourceRange> {
+        coalesce_source_ranges(
+            self.chunks
+                .iter()
+                .map(|chunk| RawStreamSourceRange::new(chunk.range.start(), chunk.range.end())),
+        )
     }
 
     stream_getters!();
@@ -494,6 +596,27 @@ impl RawCommandStream {
         match self {
             Self::Dram(stream) => stream.cmd_end_occurrences(),
             Self::Xbus(stream) => stream.cmd_end_occurrences(),
+        }
+    }
+
+    pub const fn continuity(&self) -> RawStreamContinuity {
+        match self {
+            Self::Dram(stream) => stream.continuity(),
+            Self::Xbus(stream) => stream.continuity(),
+        }
+    }
+
+    pub fn chunk_source_ranges(&self) -> Vec<RawStreamSourceRange> {
+        match self {
+            Self::Dram(stream) => stream.chunk_source_ranges(),
+            Self::Xbus(stream) => stream.chunk_source_ranges(),
+        }
+    }
+
+    pub fn contiguous_source_ranges(&self) -> Vec<RawStreamSourceRange> {
+        match self {
+            Self::Dram(stream) => stream.contiguous_source_ranges(),
+            Self::Xbus(stream) => stream.contiguous_source_ranges(),
         }
     }
 
@@ -567,10 +690,27 @@ impl RawCommandStream {
 }
 
 struct DerivedStream {
+    continuity: RawStreamContinuity,
     identity: RawStreamIdentity,
     full_syncs: Box<[FullSyncOccurrence]>,
     cmd_ends: Box<[CmdEndOccurrence]>,
     byte_len: u32,
+}
+
+fn coalesce_source_ranges(
+    ranges: impl IntoIterator<Item = RawStreamSourceRange>,
+) -> Vec<RawStreamSourceRange> {
+    let mut coalesced: Vec<RawStreamSourceRange> = Vec::new();
+    for range in ranges {
+        if let Some(last) = coalesced.last_mut() {
+            if last.end == range.start {
+                last.end = range.end;
+                continue;
+            }
+        }
+        coalesced.push(range);
+    }
+    coalesced
 }
 
 #[derive(Clone, Copy)]
@@ -596,6 +736,7 @@ fn validate_chunk_count(source: RawStreamKind, chunks: usize) -> Result<(), Vali
 
 fn derive_stream(
     source: RawStreamKind,
+    requested_continuity: RawStreamContinuity,
     chunks: &[ChunkMetadata<'_>],
     bytes: &[u8],
 ) -> Result<DerivedStream, ValidationError> {
@@ -606,6 +747,7 @@ fn derive_stream(
             maximum: MAX_RAW_STREAM_BYTES,
         });
     }
+    let mut has_wrap = false;
     for pair in chunks.windows(2) {
         let prior_last = pair[0]
             .full_sync_boundaries
@@ -620,12 +762,24 @@ fn derive_stream(
             });
         }
         if pair[0].end != pair[1].start {
-            return Err(ValidationError::DiscontiguousCommandChunks {
-                prior_end: pair[0].end,
-                next_start: pair[1].start,
-            });
+            match requested_continuity {
+                RawStreamContinuity::Contiguous => {
+                    return Err(ValidationError::DiscontiguousCommandChunks {
+                        prior_end: pair[0].end,
+                        next_start: pair[1].start,
+                    });
+                }
+                RawStreamContinuity::RingWrapped => {
+                    has_wrap = true;
+                }
+            }
         }
     }
+    let continuity = if has_wrap {
+        RawStreamContinuity::RingWrapped
+    } else {
+        RawStreamContinuity::Contiguous
+    };
 
     for chunk in chunks {
         let mut prior_sequence = chunk.boundary.sequence;
@@ -753,6 +907,7 @@ fn derive_stream(
         .collect::<Vec<_>>()
         .into_boxed_slice();
     Ok(DerivedStream {
+        continuity,
         identity,
         full_syncs: full_syncs.into_boxed_slice(),
         cmd_ends,

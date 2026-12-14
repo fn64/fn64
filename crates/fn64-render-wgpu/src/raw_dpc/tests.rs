@@ -2165,7 +2165,9 @@ fn unarmed_and_consecutive_load_block_then_load_tlut_advance_epochs_strictly() {
         )),
         &RdpState::default(),
     )
-    .expect("un-armed initial load + consecutive LoadBlock -> LoadTlut + explicit LoadSync must decode");
+    .expect(
+        "un-armed initial load + consecutive LoadBlock -> LoadTlut + explicit LoadSync must decode",
+    );
 
     let RawDpcCommandKind::LoadBlock(first_block) = decoded.commands()[2].kind() else {
         panic!("expected initial un-armed LoadBlock");
@@ -4538,13 +4540,21 @@ fn fill_rectangle_clips_x_to_scissor_and_image_width_and_preserves_full_320x240_
             preflight.guest_read_plan().reads().is_empty(),
             "full-cover 320x240 clipped fill must declare zero guest-RDRAM seed reads"
         );
-        let submitted = submit(preflight.finalize(DeferredGuestReadCapture::new(Vec::new())).unwrap());
+        let submitted = submit(
+            preflight
+                .finalize(DeferredGuestReadCapture::new(Vec::new()))
+                .unwrap(),
+        );
         let mut state = RdpState::default();
         state.set_color_target_height(240);
         let decoded = decode_raw_dpc(submitted, &state).unwrap();
         assert_eq!(decoded.resource_plan().bind_fill_seed(3), Ok(None));
         let writes = decoded.resource_plan().bind_fill_rectangle(3).unwrap();
-        assert_eq!(writes.1.len(), 1, "full-width 320x240 fill collapses to one contiguous write");
+        assert_eq!(
+            writes.1.len(),
+            1,
+            "full-width 320x240 fill collapses to one contiguous write"
+        );
     }
 
     // 2. Partial right-edge overhang (`x0 = 2, x1 = 12` on 8x4 RGBA16) clips X to `2..=7`
@@ -4570,7 +4580,15 @@ fn fill_rectangle_clips_x_to_scissor_and_image_width_and_preserves_full_320x240_
         ));
         let decoded = decode_raw_dpc(submitted, &state).unwrap();
         assert_eq!(decoded.resource_plan().bind_fill_seed(3), Ok(Some(1)));
-        assert_eq!(decoded.resource_plan().bind_fill_rectangle(3).unwrap().1.len(), 4);
+        assert_eq!(
+            decoded
+                .resource_plan()
+                .bind_fill_rectangle(3)
+                .unwrap()
+                .1
+                .len(),
+            4
+        );
     }
 
     // 3. Scissor-clipped overhang (`x0 = 0, x1 = 20` on 8x4 RGBA16 with scissor `[0, 5) x [0, 4)`)
@@ -4587,10 +4605,7 @@ fn fill_rectangle_clips_x_to_scissor_and_image_width_and_preserves_full_320x240_
             0x07c1_07c1,
         ];
         words.extend(set_scissor_words(0, 0, 0, 0, 20, 16));
-        words.extend([
-            word(0, FILL_RECTANGLE, ((20 << 2) << 12) | (3 << 2)),
-            0,
-        ]);
+        words.extend([word(0, FILL_RECTANGLE, ((20 << 2) << 12) | (3 << 2)), 0]);
         let submitted = submit(packet_with_seed(
             7,
             words,
@@ -4599,7 +4614,15 @@ fn fill_rectangle_clips_x_to_scissor_and_image_width_and_preserves_full_320x240_
         ));
         let decoded = decode_raw_dpc(submitted, &state).unwrap();
         assert_eq!(decoded.resource_plan().bind_fill_seed(4), Ok(Some(1)));
-        assert_eq!(decoded.resource_plan().bind_fill_rectangle(4).unwrap().1.len(), 4);
+        assert_eq!(
+            decoded
+                .resource_plan()
+                .bind_fill_rectangle(4)
+                .unwrap()
+                .1
+                .len(),
+            4
+        );
     }
 
     // 4. Completely off-right `FillRectangle` (`x0 = 8, x1 = 12` on 8x4 RGBA16) clips to 0 pixels

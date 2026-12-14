@@ -14,7 +14,9 @@ use fn64_render_ir::{
 
 use crate::RawDpcSubmissionIdentity;
 
-use super::{preflight_raw_dpc_capture_with_guest_read_command_moments, IrRawDpcPacketPreflight};
+use super::{
+    preflight_owned_raw_dpc_capture_with_guest_read_command_moments, IrRawDpcPacketPreflight,
+};
 
 mod capsule;
 mod commands;

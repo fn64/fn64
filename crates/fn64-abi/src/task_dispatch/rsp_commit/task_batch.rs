@@ -366,7 +366,7 @@ impl PendingRawDpcTaskBatch {
     }
 }
 
-pub(super) enum RawDpcTaskBatchDispatch {
+pub(crate) enum RawDpcTaskBatchDispatch {
     Complete(
         fn64_render::DpFullSyncStatus,
         Vec<RspRdpObservationKind>,
@@ -376,7 +376,7 @@ pub(super) enum RawDpcTaskBatchDispatch {
     Pending(PendingRawDpcTaskBatch),
 }
 
-pub(super) fn dispatch_raw_dpc_task_batch_via_session(
+pub(crate) fn dispatch_raw_dpc_task_batch_via_session(
     rdram: *mut u8,
     runs: Vec<CoalescedDpRun>,
     deferred_dpc_history: &fn64_audio::rsp::runtime::RspDeferredDpcHistory,
@@ -391,32 +391,23 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
     );
     let task_census_started = task_batch_phase_census::started();
     let setup_census_started = task_batch_phase_census::started();
-    let member_count = runs.len();
+    let closed_streams =
+        assemble_closed_dp_streams(runs).unwrap_or_else(|incomplete| panic!("{incomplete}"));
+    let member_count = closed_streams.len();
     let real = unsafe { renderer_rdram_slice(rdram) };
     let mut structural_workloads =
         crate::render_observation::enabled().then(|| Vec::with_capacity(member_count));
     let mut batch_structural = fn64_render::RawRdpStructuralWorkload::default();
-    let requests: Vec<_> = runs
+    let requests: Vec<_> = closed_streams
         .iter()
-        .enumerate()
-        .map(|(index, run)| {
-            let workload = require_complete_coalesced_run(&runs, index);
-            let sites = workload.sync_sites().full();
+        .map(|stream| {
+            let workload = stream.workload;
             batch_structural = batch_structural.merge(workload);
             if let Some(workloads) = structural_workloads.as_mut() {
                 workloads.push(workload);
             }
-            (
-                if run.xbus {
-                    fn64_runtime::DpcSubmissionSource::Dmem
-                } else {
-                    fn64_runtime::DpcSubmissionSource::Rdram
-                },
-                run.start,
-                run.end,
-                1u64.checked_add(u64::try_from(sites).expect("FullSync site count fits u64") * 2)
-                    .expect("task-batch temporal span overflow"),
-            )
+            let (start, end) = stream.final_segment_range();
+            (stream.dpc_source(), start, end, stream.temporal_span())
         })
         .collect();
     let mut reservation = with_host(|host| {
@@ -426,16 +417,18 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
     .unwrap_or_else(|error| panic!("reserving raw-DPC task batch: {error}"));
     let reserved = reservation.submissions().to_vec();
 
-    let mut captures = Vec::with_capacity(runs.len());
-    let mut observations = Vec::with_capacity(runs.len());
+    let mut captures = Vec::with_capacity(closed_streams.len());
+    let mut observations = Vec::with_capacity(closed_streams.len());
     // Task 6.2 Step 1: retained only while the join census is armed.
     let mut census_command_words = crate::task_dispatch::render_join_census::armed().then(Vec::new);
-    let mut read_epoch_boundaries = Vec::with_capacity(runs.len());
+    let mut read_epoch_boundaries = Vec::with_capacity(closed_streams.len());
     let mut timing_members = structural_workloads
         .as_ref()
         .map(|workloads| Vec::with_capacity(workloads.len()));
     let mut full_sync_count = 0usize;
-    for (member_index, (run, reserved)) in runs.into_iter().zip(&reserved).enumerate() {
+    for (member_index, (mut stream, reserved)) in
+        closed_streams.into_iter().zip(&reserved).enumerate()
+    {
         if let Some(members) = timing_members.as_mut() {
             let member_ordinal =
                 u32::try_from(member_index).expect("raw-DPC task member ordinal exceeds u32");
@@ -445,7 +438,7 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
                 structural_workload: structural_workloads
                     .as_ref()
                     .expect("timing members require retained structural workloads")[member_index],
-                dp_end_boundaries: run
+                dp_end_boundaries: stream
                     .read_epoch_boundaries
                     .iter()
                     .map(|boundary| crate::RenderBatchDpEndBoundaryObservation {
@@ -455,30 +448,17 @@ pub(super) fn dispatch_raw_dpc_task_batch_via_session(
                     .collect(),
             });
         }
-        read_epoch_boundaries.push(run.read_epoch_boundaries);
-        let submission = if run.xbus {
-            fn64_render::OwnedRawDpcSubmission::from_xbus_payload(
-                run.start,
-                run.end,
-                run.words
-                    .iter()
-                    .flat_map(|word| word.to_be_bytes())
-                    .collect(),
-            )
-        } else {
-            fn64_render::OwnedRawDpcSubmission::from_rdram_words(run.start, run.end, run.words)
-        }
-        .unwrap_or_else(|error| panic!("RSP DPC task-batch capture rejected: {error:?}"));
+        read_epoch_boundaries.push(core::mem::take(&mut stream.read_epoch_boundaries));
+        let (capture, member_observations, sites) =
+            build_task_batch_capture(real, stream, reserved.token);
         if let Some(words) = census_command_words.as_mut() {
-            words.extend(submission.command_words());
+            words.extend(capture.submission().command_words());
         }
-        let (capture, observation, sites) =
-            build_task_batch_capture(real, SessionRawDpcSource { submission }, reserved.token);
         full_sync_count = full_sync_count
             .checked_add(sites)
             .expect("task FullSync count overflow");
         captures.push(capture);
-        observations.push(observation);
+        observations.extend(member_observations);
     }
     assert!(
         full_sync_count <= 1,

@@ -444,7 +444,8 @@ impl AttributeSpanRow {
         }
         let x_fraction_correction = i64::from(self.x_fraction) * i64::from((plane.dx >> 8) & !1);
         let row_base = i64::from(plane.base) + i64::from(plane.de) * i64::from(self.y_delta);
-        let latched = ((row_base & !0x1ff) + derivative_correction - x_fraction_correction) & !0x3ff;
+        let latched =
+            ((row_base & !0x1ff) + derivative_correction - x_fraction_correction) & !0x3ff;
         let x_step = i64::from(plane.dx & !0x1f) * i64::from(x.wrapping_sub(self.base_x));
         latched + x_step
     }
@@ -465,8 +466,8 @@ impl AttributeSpanRow {
         assert!(first_coverage_bit < 8);
         let y_offset = i64::from(first_coverage_bit >> 1);
         let x_offset = i64::from(((first_coverage_bit & 1) << 1) + ((first_coverage_bit >> 1) & 1));
-        let sample_q16 = span_value
-            + ((x_offset * i64::from(plane.dx) + y_offset * i64::from(plane.dy)) >> 2);
+        let sample_q16 =
+            span_value + ((x_offset * i64::from(plane.dx) + y_offset * i64::from(plane.dy)) >> 2);
         if sample_q16 <= 0 {
             return 0;
         }

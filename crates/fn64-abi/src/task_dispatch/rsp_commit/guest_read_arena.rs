@@ -18,64 +18,109 @@ pub(super) struct SessionRawDpcSource {
     pub(super) submission: fn64_render::OwnedRawDpcSubmission,
 }
 
-pub(super) fn build_task_batch_capture(
+pub(super) fn build_owned_raw_dpc_capture_with_segment_syncs(
     real: &[u8],
-    source: SessionRawDpcSource,
+    submission: fn64_render::OwnedRawDpcSubmission,
+    segment_full_syncs: &[usize],
     token: u64,
-) -> (
-    fn64_render::OwnedRawDpcCapture,
-    RspRdpObservationKind,
-    usize,
-) {
+) -> (fn64_render::OwnedRawDpcCapture, usize) {
     let memory_layout = fn64_render::ir::PhysicalMemoryLayout::try_new(
         u32::try_from(real.len()).expect("registered RDRAM allocation fits a u32 byte length"),
     )
     .unwrap_or_else(|error| panic!("build_task_batch_capture: {error}"));
-    let xbus = source.submission.source() == fn64_render::RawDpcSource::XbusDmem;
-    let start = source.submission.start();
-    let end = source.submission.end();
-    let words = source.submission.command_words();
-    maybe_dump_session_raw_dpc(&source.submission, &words, real);
-    let cmd_end =
-        fn64_render::ir::TemporalBoundary::new(token, fn64_render::ir::DpInterruptState::Clear);
-    let full_sync_sites = fn64_render::count_raw_rdp_full_sync_sites(&words)
-        .unwrap_or_else(|error| panic!("build_task_batch_capture: {error}"))
-        .complete()
-        .unwrap_or_else(|| {
-            panic!("build_task_batch_capture received a command stream with an incomplete tail")
-        });
-    let capture = if full_sync_sites == 0 {
-        fn64_render::OwnedRawDpcCapture::new(source.submission, memory_layout, token, cmd_end)
-    } else {
+    let words = submission.command_words();
+    maybe_dump_session_raw_dpc(&submission, &words, real);
+    let total_full_sync_sites: usize = segment_full_syncs.iter().copied().sum();
+    if total_full_sync_sites > 0 {
         with_host(|host| {
             host.device_fabric
                 .preflight_dp_full_sync(fn64_runtime::Cycles::new(1))
         })
         .unwrap_or_else(|error| panic!("task-batch DP FullSync completion: {error}"));
-        let boundaries = (0..full_sync_sites)
-            .map(|ordinal| {
-                let ordinal = ordinal as u64;
-                fn64_render::ir::FullSyncBoundary::new(
-                    token + 1 + ordinal * 2,
-                    token + 2 + ordinal * 2,
+    }
+    let capture = if !submission.is_ring_wrapped() {
+        let cmd_end =
+            fn64_render::ir::TemporalBoundary::new(token, fn64_render::ir::DpInterruptState::Clear);
+        if total_full_sync_sites == 0 {
+            fn64_render::OwnedRawDpcCapture::new(submission, memory_layout, token, cmd_end)
+        } else {
+            let boundaries = (0..total_full_sync_sites)
+                .map(|ordinal| {
+                    let ordinal = ordinal as u64;
+                    fn64_render::ir::FullSyncBoundary::new(
+                        token + 1 + ordinal * 2,
+                        token + 2 + ordinal * 2,
+                        fn64_render::ir::DpInterruptState::Clear,
+                        fn64_render::ir::DpInterruptState::Clear,
+                    )
+                })
+                .collect();
+            fn64_render::OwnedRawDpcCapture::with_full_sync_boundaries(
+                submission,
+                memory_layout,
+                token,
+                cmd_end,
+                boundaries,
+            )
+        }
+    } else {
+        let mut cursor = token;
+        let mut chunk_timelines = Vec::with_capacity(segment_full_syncs.len());
+        let mut full_sync_boundaries = Vec::with_capacity(total_full_sync_sites);
+        for &sites in segment_full_syncs {
+            let cmd_end = fn64_render::ir::TemporalBoundary::new(
+                cursor,
+                fn64_render::ir::DpInterruptState::Clear,
+            );
+            cursor = cursor
+                .checked_add(1)
+                .expect("ring-wrapped DPC sequence overflow");
+            for _ in 0..sites {
+                let sync_seq = cursor;
+                let intr_seq = cursor
+                    .checked_add(1)
+                    .expect("ring-wrapped DPC FullSync sequence overflow");
+                cursor = cursor
+                    .checked_add(2)
+                    .expect("ring-wrapped DPC FullSync sequence overflow");
+                full_sync_boundaries.push(fn64_render::ir::FullSyncBoundary::new(
+                    sync_seq,
+                    intr_seq,
                     fn64_render::ir::DpInterruptState::Clear,
                     fn64_render::ir::DpInterruptState::Clear,
-                )
-            })
-            .collect();
-        fn64_render::OwnedRawDpcCapture::with_full_sync_boundaries(
-            source.submission,
+                ));
+            }
+            chunk_timelines.push(fn64_render::RawDpcChunkTimeline::new(cmd_end, sites));
+        }
+        fn64_render::OwnedRawDpcCapture::try_with_chunk_timelines(
+            submission,
             memory_layout,
             token,
-            cmd_end,
-            boundaries,
+            chunk_timelines,
+            full_sync_boundaries,
         )
+        .unwrap_or_else(|error| panic!("ring-wrapped OwnedRawDpcCapture rejected: {error:?}"))
     };
-    (
-        capture,
-        dpc_observation(xbus, start, end, &words),
-        full_sync_sites,
-    )
+    (capture, total_full_sync_sites)
+}
+
+pub(super) fn build_task_batch_capture(
+    real: &[u8],
+    stream: ClosedDpStream,
+    token: u64,
+) -> (
+    fn64_render::OwnedRawDpcCapture,
+    Vec<RspRdpObservationKind>,
+    usize,
+) {
+    let (submission, segment_full_syncs, observations) = stream.into_submission_and_metadata();
+    let (capture, full_sync_sites) = build_owned_raw_dpc_capture_with_segment_syncs(
+        real,
+        submission,
+        &segment_full_syncs,
+        token,
+    );
+    (capture, observations, full_sync_sites)
 }
 
 pub(super) fn capture_task_batch_guest_reads(

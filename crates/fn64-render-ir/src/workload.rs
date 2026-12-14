@@ -447,16 +447,21 @@ fn validate_one_to_one_command_reads(
     streams: &[RawCommandStream],
     journal: &ResourceJournal,
 ) -> Result<(), ValidationError> {
-    let expected_iter = || {
-        streams.iter().map(|stream| {
-            let (start, end) = stream.source_bounds();
-            CommandReadKey {
-                kind: stream.kind(),
-                start,
-                end,
-            }
+    let expected_keys: Vec<CommandReadKey> = streams
+        .iter()
+        .flat_map(|stream| {
+            let kind = stream.kind();
+            stream
+                .contiguous_source_ranges()
+                .into_iter()
+                .map(move |range| CommandReadKey {
+                    kind,
+                    start: range.start(),
+                    end: range.end(),
+                })
         })
-    };
+        .collect();
+    let expected_iter = || expected_keys.iter().copied();
     let actual_iter = || {
         journal.command_reads().map(|access| match access.region() {
             ResourceRegion::Rdram {

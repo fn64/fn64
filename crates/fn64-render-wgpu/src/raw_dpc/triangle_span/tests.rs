@@ -897,7 +897,10 @@ fn depth_span_interpolation_clamps_near_far_plane_without_i32_wrap() {
     let mut val = row.interpolate_depth(plane, 2);
     for col in 2..10 {
         let interp = row.interpolate_depth(plane, col);
-        assert_eq!(val, interp, "step_depth must match interpolate_depth at x={col}");
+        assert_eq!(
+            val, interp,
+            "step_depth must match interpolate_depth at x={col}"
+        );
         let wz = AttributeSpanRow::depth_working_z(plane, val, 0);
         let expected = if col == 2 { 0x3fff8 } else { 0x3ffff };
         assert_eq!(

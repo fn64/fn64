@@ -27,9 +27,9 @@ pub use address::{
 };
 pub use command::{
     CmdEndOccurrence, DpInterruptObservation, DpInterruptState, DramCommandChunk,
-    DramCommandStream, FullSyncBoundary, FullSyncOccurrence, RawCommandStream, RawStreamKind,
-    RawTimelineEvent, TemporalBoundary, XbusCommandChunk, XbusCommandStream, MAX_COMMAND_CHUNKS,
-    MAX_RAW_STREAM_BYTES,
+    DramCommandStream, FullSyncBoundary, FullSyncOccurrence, RawCommandStream, RawStreamContinuity,
+    RawStreamKind, RawStreamSourceRange, RawTimelineEvent, TemporalBoundary, XbusCommandChunk,
+    XbusCommandStream, MAX_COMMAND_CHUNKS, MAX_RAW_STREAM_BYTES,
 };
 pub use digest::{
     ContentDigest, EffectIdentity, FastContentDigest, GuestReadPlanIdentity, GuestReadSetIdentity,

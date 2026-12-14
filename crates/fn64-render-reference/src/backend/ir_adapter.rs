@@ -4,8 +4,7 @@ use fn64_render::{
         SubmittedTicket, WorkloadAdmission,
     },
     DpFullSyncStatus, IrGuestMemorySnapshot, IrRawDpcBackendCompletion, RawDpcBackend,
-    RenderBackend, RenderError,
-    StagedIrRdramWrite,
+    RenderBackend, RenderError, StagedIrRdramWrite,
 };
 
 use super::ReferenceBackend;
@@ -122,9 +121,14 @@ impl ReferenceIrRawDpcAdapter {
                     "the first reference IR adapter does not stage XBUS streams",
                 ));
             };
-            // `DramCommandStream::try_new` rejects
-            // `DiscontiguousCommandChunks`, so this combined range contains
-            // only owned chunk bytes and cannot execute a guest-memory gap.
+            if stream.continuity() != fn64_render::ir::RawStreamContinuity::Contiguous {
+                return Err(adapter_error(
+                    "the first reference IR adapter does not stage ring-wrapped command streams",
+                ));
+            }
+            // `Contiguous` continuity guarantees every chunk abuts the next,
+            // so this combined range contains only owned chunk bytes and cannot
+            // execute a guest-memory gap.
             debug_assert!(stream
                 .chunks()
                 .windows(2)
@@ -253,7 +257,9 @@ impl ReferenceIrRawDpcAdapter {
                 let mut cursor = 0usize;
                 for &(w_start, w_end) in &merged_written {
                     let gap_end = w_start.min(installed.len());
-                    if cursor < gap_end && installed[cursor..gap_end] != stream_image[cursor..gap_end] {
+                    if cursor < gap_end
+                        && installed[cursor..gap_end] != stream_image[cursor..gap_end]
+                    {
                         let rel = installed[cursor..gap_end]
                             .iter()
                             .zip(&stream_image[cursor..gap_end])
@@ -266,9 +272,7 @@ impl ReferenceIrRawDpcAdapter {
                     }
                     cursor = cursor.max(w_end.min(installed.len()));
                 }
-                if cursor < installed.len()
-                    && installed[cursor..] != stream_image[cursor..]
-                {
+                if cursor < installed.len() && installed[cursor..] != stream_image[cursor..] {
                     let rel = installed[cursor..]
                         .iter()
                         .zip(&stream_image[cursor..])

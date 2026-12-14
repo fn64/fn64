@@ -644,19 +644,8 @@ impl ExactRawDpcPlanWriter {
                 ))
             })
             .collect::<Result<Vec<_>, ValidationError>>()?;
-        let preflight = preflight_raw_dpc_capture_with_guest_read_command_moments(
-            self.capture.memory_layout(),
-            self.capture.transaction_sequence(),
-            submission.clone(),
-            self.capture.cmd_end(),
-            // The capture's own boundary list, never a fresh `Vec::new()`.
-            // Substituting an empty list here would make any capture whose
-            // payload contains a `SYNC_FULL` opcode fail derivation with
-            // `MissingFullSyncObservation` no matter what its producer
-            // supplied -- which is exactly why FullSync could not be
-            // planned before this field existed. Still empty, exactly, for
-            // every capture built through `OwnedRawDpcCapture::new`.
-            self.capture.full_sync_boundaries().to_vec(),
+        let preflight = preflight_owned_raw_dpc_capture_with_guest_read_command_moments(
+            &self.capture,
             journal,
             &guest_read_moments,
         )?;

@@ -463,14 +463,16 @@ impl ExactRawDpcPlanVisitor for PlanCollector {
                             .get(1)
                             .map(|word| ((word >> 24) & 0x7) as u8)
                             .unwrap_or(0);
-                        let raw_rect = (raw_words.len() == 4).then(|| {
-                            let opcode = ((raw_words[0] >> 24) & 0x3f) as u8;
-                            let mut bytes = [0u8; 16];
-                            for (i, word) in raw_words.iter().enumerate() {
-                                bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-                            }
-                            crate::raw_dpc::RawTextureRectangle::decode(opcode, &bytes).ok()
-                        }).flatten();
+                        let raw_rect = (raw_words.len() == 4)
+                            .then(|| {
+                                let opcode = ((raw_words[0] >> 24) & 0x3f) as u8;
+                                let mut bytes = [0u8; 16];
+                                for (i, word) in raw_words.iter().enumerate() {
+                                    bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+                                }
+                                crate::raw_dpc::RawTextureRectangle::decode(opcode, &bytes).ok()
+                            })
+                            .flatten();
                         self.texrect_commands.push((
                             *texrect_accesses,
                             triangle_index,
@@ -579,21 +581,13 @@ pub(super) fn plan_raw_dpc_inner(
     let capture = request.capture();
     let layout = capture.memory_layout();
     let submission = capture.submission().clone();
-    let submission_start = submission.start();
     let capture_words = submission.command_words();
 
     let ticket = raw_dpc_plan_census::timed(raw_dpc_plan_census::Phase::Prepare, || {
         let seed_journal = planning_seed_journal(&submission, layout)
             .map_err(|error| format!("raw-DPC plan seed journal failed: {error}"))?;
-        let decoded_ticket = finalize_with_zero_reads(
-            layout,
-            capture.transaction_sequence(),
-            submission,
-            capture.cmd_end(),
-            capture.full_sync_boundaries().to_vec(),
-            seed_journal,
-        )
-        .map_err(|error| format!("raw-DPC plan preflight failed: {error}"))?;
+        let decoded_ticket = finalize_capture_with_zero_reads(capture, seed_journal)
+            .map_err(|error| format!("raw-DPC plan preflight failed: {error}"))?;
         submit_locally(decoded_ticket)
             .map_err(|error| format!("raw-DPC plan submission failed: {error}"))
     })?;
@@ -631,14 +625,8 @@ pub(super) fn plan_raw_dpc_inner(
     let (planned, delta) =
         raw_dpc_plan_census::timed(raw_dpc_plan_census::Phase::AdmitAndSeal, || {
             let mut writer = coordinator.begin_plan(request);
-            let delta = push_planning_decoded_raw_dpc(
-                &mut writer,
-                decoded,
-                &capture_words,
-                layout,
-                submission_start,
-            )
-            .map_err(|error| format!("raw-DPC plan admission failed: {error}"))?;
+            let delta = push_planning_decoded_raw_dpc(&mut writer, decoded, &capture_words, layout)
+                .map_err(|error| format!("raw-DPC plan admission failed: {error}"))?;
             let planned = writer
                 .finish(journal)
                 .map_err(|error| format!("raw-DPC plan seal failed: {error}"))?;
@@ -882,23 +870,34 @@ pub(super) fn submit_locally(decoded: DecodedTicket) -> Result<SubmittedTicket, 
     queue.submit(decoded)
 }
 
-/// `fn64_render::decode_raw_dpc_capture` hard-codes
-/// `DeferredGuestReadCapture::empty()`, which only satisfies a plan whose
-/// guest-read plan is itself empty -- never true here, since every admitted
-/// TMEM load declares at least one `TmemLoadSource` read. `plan_raw_dpc`'s
-/// internal planning decode exists purely to learn the command
-/// structure/journal shape and drive T1's push loop -- it is not the
-/// production submission the ABI session's `finalize_and_submit` performs
-/// later with the real captured bytes -- so a correctly *sized*, zero-filled
-/// capture is exactly as valid here as any other byte content: `finish`'s
-/// own access-count/order check never inspects read content, only shape.
-///
-/// `full_sync_boundaries` is NOT zero-filled the way the read bytes are, and
-/// must be the originating capture's own list. Stream derivation requires one
-/// boundary per decoded `SYNC_FULL` opcode, so an empty list here would fail
-/// the planning decode with `MissingFullSyncObservation` for any
-/// capture containing a FullSync -- making the site unplannable no matter
-/// what its producer supplied. Shape, unlike content, is load-bearing here.
+/// Preflight one complete [`OwnedRawDpcCapture`] (single-segment or
+/// ring-wrapped) with zero-filled deferred guest reads for shape-only planning
+/// decode. Preserves every chunk timeline and `FullSyncBoundary` from `capture`
+/// verbatim so stream derivation matches the production submission shape.
+pub(super) fn finalize_capture_with_zero_reads(
+    capture: &fn64_render::OwnedRawDpcCapture,
+    journal: ResourceJournal,
+) -> Result<DecodedTicket, ValidationError> {
+    let preflight = fn64_render::preflight_owned_raw_dpc_capture(capture, journal)?;
+    let reads = fn64_render_ir::DeferredGuestReadCapture::new(
+        preflight
+            .guest_read_plan()
+            .reads()
+            .iter()
+            .map(|read| {
+                fn64_render_ir::CapturedGuestRead::try_new(
+                    *read,
+                    vec![0; read.range().len() as usize],
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    preflight.finalize(reads)
+}
+
+/// Test-only single-segment helper preserving the historical 6-argument
+/// zero-read finalization signature.
+#[cfg(test)]
 pub(super) fn finalize_with_zero_reads(
     layout: fn64_render_ir::PhysicalMemoryLayout,
     transaction_sequence: u64,
@@ -954,30 +953,30 @@ pub(super) fn planning_seed_journal(
     layout: fn64_render_ir::PhysicalMemoryLayout,
 ) -> Result<ResourceJournal, ValidationError> {
     use fn64_render_ir::{DmemRange, OperationId, RdramResource, ResourceRegion};
-    let start = submission.start();
-    let command_bytes = u32::try_from(submission.command_words().len() * 4)
-        .expect("bounded command stream fits u32 bytes");
-    let command_access = ResourceAccess::try_new(
-        OperationId::new(0),
-        AccessMode::Read,
-        AccessPurpose::CommandDecode,
-        match submission.source() {
+    let mut accesses = Vec::new();
+    for range in submission.contiguous_source_ranges() {
+        let region = match submission.source() {
             fn64_render::RawDpcSource::Rdram => ResourceRegion::Rdram {
                 resource: RdramResource::RawCommands,
-                range: layout.range(start, start + command_bytes)?,
+                range: layout.range(range.start(), range.end())?,
             },
             fn64_render::RawDpcSource::XbusDmem => {
-                ResourceRegion::RspDmem(DmemRange::try_new(start, start + command_bytes)?)
+                ResourceRegion::RspDmem(DmemRange::try_new(range.start(), range.end())?)
             }
-        },
-    )?;
-    let accesses = vec![command_access];
+        };
+        accesses.push(ResourceAccess::try_new(
+            OperationId::new(0),
+            AccessMode::Read,
+            AccessPurpose::CommandDecode,
+            region,
+        )?);
+    }
     let declared = accesses
         .iter()
         .map(|access| access.region().declared_bytes())
         .sum::<u32>();
     ResourceJournal::try_new(
-        ResourceJournalLimits::try_new(64, declared.max(1))?,
+        ResourceJournalLimits::try_new(accesses.len().max(64), declared.max(1))?,
         accesses,
     )
 }
