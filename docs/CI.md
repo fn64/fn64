@@ -14,7 +14,7 @@ and the only Linux and Windows coverage. Read it with `scripts/ci-main-status.sh
 | `ci.yml` `desktop build & test (macos-latest)` | self-hosted Studio | macOS-bound code only (see the macOS audit) |
 | `portable-tests.yml` | Linux and Windows | every portable crate x feature configuration, built and tested |
 | `portable-nightly.yml` | Linux and Windows | `#[ignore]`d slow and GPU tests, depth-2 feature powerset |
-| `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family |
+| `rt64-oracle.yml` | Linux | the RT64 C++ oracle and the `rt64` feature family. The nightly gate has never passed (#310) and runs as `known-failing (tracked)`: it stays red and is reported as TRACKED by `scripts/ci-main-status.sh`, not as main's health |
 
 ## Lanes are data
 

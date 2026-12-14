@@ -80,11 +80,16 @@ env:
 
 jobs:
   parity:
-    # The check's name says what it proved: a PR run only builds.
+    # The check's name says what it proved: a PR run only builds. The scheduled/dispatch
+    # run is named `known-failing (tracked)` because it has never passed (#310: the parity
+    # runner segfaults inside Lavapipe's JIT, docs/rt64/RT64-PARITY.md 7.1; env and Mesa
+    # workarounds were tried 2026-12-14 and did not help). The job still runs, still fails
+    # and stays red; scripts/ci-main-status.sh reports it as TRACKED, not as main's health.
+    # Rename it back when #310 is fixed.
     name: >-
       ${{ github.event_name == 'pull_request'
           && 'RT64 oracle + parity runner build'
-          || 'wgpu vs RT64 C++ oracle' }}
+          || 'known-failing (tracked) wgpu vs RT64 C++ oracle (#310)' }}
     runs-on: ubuntu-latest
     # The C++ configure+build dominates; a hung Vulkan device must not burn
     # the default 6h.

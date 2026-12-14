@@ -416,6 +416,15 @@ fault at the same point). The remaining candidates — a per-process device
 churn limit in Lavapipe, or a genuine Lavapipe defect — are not distinguished
 by any evidence collected so far.
 
+**2026-12-14 update (#310).** The scheduled gate has never passed: 0 of 97 runs since 2026-09-07. Four
+environment variants were tried on the hosted runner and all four still exited 139 about three minutes
+into the gate: `LP_NATIVE_VECTOR_WIDTH=128`, `GALLIVM_PERF=nopt`, both of those with `LP_NUM_THREADS=1`,
+and the stock configuration; a second run on the stock Ubuntu 26.04 Mesa 26.2.4 (LLVM 22.1.2, already the
+newest packaged Mesa, the kisak PPA offered nothing newer) failed the same way. No Mesa pin exists to
+try. The job now carries the name `known-failing (tracked) wgpu vs RT64 C++ oracle (#310)` so it stays
+red without counting as main's health. The remaining ideas are the ones above: a symbolised debug Mesa,
+or one process per case, or the Metal runner.
+
 **What this means for the gate.** The workflow stays build-only on pull
 requests and runs the gate on the schedule and on dispatch, unchanged, because
 the gate still cannot pass on Lavapipe and a check that cannot pass gates
