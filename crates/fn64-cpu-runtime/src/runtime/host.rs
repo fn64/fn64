@@ -889,8 +889,42 @@ impl<'a> Rdram<'a> {
         ))
     }
 
+    /// Resolve a KSEG0/KSEG1 address in SP memory's 256 KiB decode window
+    /// to its canonical uncached DMEM/IMEM address.
+    ///
+    /// SP DMEM/IMEM (public `rcp.h` `SP_DMEM_START`..`SP_IMEM_END`,
+    /// physical `0x0400_0000..0x0400_2000`) repeat every 8 KiB up to
+    /// `0x0404_0000`: ISC ares `n64/rsp/io.cpp` `RSP::readWord`/`writeWord`
+    /// route every `address <= 0x0403'ffff` to DMEM or IMEM by
+    /// `address & 0x1000`. A cached (KSEG0) access is architecturally legal:
+    /// the VR4300 fills or writes back a data-cache line over SysAD. fn64
+    /// models no data cache, so the cached alias reaches the same device
+    /// bytes, the policy RDRAM aliases already follow. Cached RCP *register*
+    /// access is not aliased: a line fill there has no modeled device meaning
+    /// and stays a loud unbacked fault.
+    #[inline]
+    fn sp_memory_alias(vaddr: u64) -> Option<SpMemoryAlias> {
+        let upper = vaddr >> 32;
+        let low = vaddr as u32;
+        let canonical_32 = upper == 0 || upper == u32::MAX as u64;
+        let physical = low & 0x1fff_ffff;
+        if !canonical_32 || !(0x0400_0000..0x0404_0000).contains(&physical) {
+            return None;
+        }
+        let caching = match low {
+            0x8000_0000..0xa000_0000 => SpMemoryCaching::Cached,
+            0xa000_0000..0xc000_0000 => SpMemoryCaching::Uncached,
+            _ => return None,
+        };
+        Some(SpMemoryAlias {
+            canonical: (vaddr & !0xffff_ffff) | u64::from(0xa400_0000 | (physical & 0x1fff)),
+            caching,
+        })
+    }
+
     #[inline]
     fn read_mmio_word(vaddr: u64) -> Option<u32> {
+        let vaddr = Self::sp_memory_alias(vaddr).map_or(vaddr, |alias| alias.canonical);
         if !Self::may_be_mmio(vaddr) {
             return None;
         }
@@ -934,6 +968,7 @@ impl<'a> Rdram<'a> {
         if Self::physical_rdram_offset(vaddr).is_some() {
             return false;
         }
+        let vaddr = Self::sp_memory_alias(vaddr).map_or(vaddr, |alias| alias.canonical);
         MMIO_WRITE.with(|slot| slot.get().is_some_and(|write| write(vaddr, value)))
     }
 
@@ -995,6 +1030,9 @@ impl<'a> Rdram<'a> {
         if canonical_32 && (0xa400_0000..0xa490_0000).contains(&low) {
             return true;
         }
+        if Self::sp_memory_alias(vaddr).is_some() {
+            return true;
+        }
         let physical = low & 0x1fff_ffff;
         canonical_32
             && (0x8000_0000..0xc000_0000).contains(&low)
@@ -1023,6 +1061,10 @@ impl<'a> Rdram<'a> {
         Some((word >> shift) & mask)
     }
 
+    /// Uncached subword writes drive zero on the unselected SysAD lanes. A
+    /// cached SP-memory store instead merges into its data-cache line, whose
+    /// writeback carries the untouched bytes, so that alias merges into the
+    /// current word.
     #[inline]
     fn write_mmio_lane(vaddr: u64, width: u32, value: u32) -> bool {
         let shift = match width {
@@ -1030,7 +1072,17 @@ impl<'a> Rdram<'a> {
             2 => 16 - ((vaddr as u32 & 2) * 8),
             _ => return false,
         };
-        Self::write_mmio_word(vaddr & !3, value << shift)
+        let word_address = vaddr & !3;
+        if Self::sp_memory_alias(vaddr)
+            .is_some_and(|alias| alias.caching == SpMemoryCaching::Cached)
+        {
+            let mask = (if width == 1 { 0xff } else { 0xffff }) << shift;
+            let Some(current) = Self::read_mmio_word(word_address) else {
+                return false;
+            };
+            return Self::write_mmio_word(word_address, (current & !mask) | (value << shift));
+        }
+        Self::write_mmio_word(word_address, value << shift)
     }
 
     /// Effective virtual address of a `off(base)` operand: full-width MIPS III
@@ -1978,4 +2030,19 @@ impl<'a> Rdram<'a> {
         self.try_store_dr(translated, val)
             .map_err(|_| DataAccessError::Unbacked { vaddr })
     }
+}
+
+/// Whether a CPU access to SP memory went through the data cache (KSEG0) or
+/// straight over SysAD (KSEG1); it decides how a subword store reaches the
+/// device word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpMemoryCaching {
+    Cached,
+    Uncached,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpMemoryAlias {
+    canonical: u64,
+    caching: SpMemoryCaching,
 }

@@ -2653,18 +2653,18 @@ fn os_epi_io_handles_absent_dom1_addr3_is_viewer_open_bus_and_discard() {
     unsafe { osEPiWriteIo_recomp(rdram.as_mut_ptr(), &mut write_ctx) };
     assert_eq!(write_ctx.r2, 0, "PI_DOM1_ADDR3 osEPiWriteIo must discard cleanly");
 
-    // DMA into absent PI_DOM1_ADDR3 must continue to trap loudly.
-    let dma_trap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    // EPI DMA resolves PI_DOM1_ADDR3 to the same open-bus device as raw PI DMA.
+    let dma_device = unsafe {
         resolve_epi_device_address(
             rdram.as_mut_ptr(),
             u64::from(handle_vram),
             0,
             "osEPiStartDma",
         )
-    }));
-    assert!(
-        dma_trap.is_err(),
-        "osEPiStartDma must still reject absent PI_DOM1_ADDR3"
+    };
+    assert_eq!(
+        dma_device,
+        fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(0x1ff0_0000 - 0x1fd0_0000)
     );
 
     // Misaligned dev_addr in PI_DOM1_ADDR3 must trap loudly.

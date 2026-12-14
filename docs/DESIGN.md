@@ -3700,16 +3700,28 @@ without making a renderer or audio callback another source of emulated time.
   RCP/PIF proxy remain unchanged), raw-MMIO interception handles RCP/SI registers
   through `0xA4900000` plus retail hardware-probe windows above the 8 MiB
   backed RDRAM ceiling (`Rdram::may_be_mmio` fast-rejects KSEG0/KSEG1 physical
-  `< 8 MiB` and routes higher canonical KSEG0/KSEG1 windows to the MMIO hooks):
+  `< 8 MiB` and routes higher canonical KSEG0/KSEG1 windows to the MMIO hooks;
+  SP DMEM/IMEM repeat every 8 KiB through physical `0x0404_0000` per ISC ares
+  `n64/rsp/io.cpp`, so KSEG0/KSEG1 mirrors resolve to the canonical
+  `0xA400_0000..0xA400_2000` word; a cached KSEG0 access reaches SP memory
+  with read-merge-write subword stores, since fn64 models no data cache, while
+  cached RCP registers stay unbacked):
   unpopulated RDRAM (`0x0080_0000..0x03F0_0000`, reads return `0`, writes
   discarded), Rambus RDRAM chip configuration registers (`0x03F0_0000..=0x03FF_FFFF`,
   4x 2 MiB post-IPL3 chips plus `0x03F8_0000` broadcast write window, per N64brew
   Memory Map / ISC ares), absent PI Domain 1 Address 3 (`0x1FD0_0000..=0x1FFF_FFFF`, e.g.
   IS-Viewer `0x1FF0_0000`, ISC ares AD16 repeated-halfword open-bus reads and
-  discarded writes on both direct CPU accesses and `osEPiReadIo`/`osEPiWriteIo`
-  while `osEPiStartDma` still traps loudly), completely beyond-ROM 4-byte-aligned programmed I/O reads
+  discarded writes on both direct CPU accesses and `osEPiReadIo`/`osEPiWriteIo`;
+  device-to-RDRAM PI DMA (raw `PI_WR_LEN` over the full PI window
+  `0x1FD0_0000..0x8000_0000`, or `osEPiStartDma` over its KSEG1-addressable
+  `0x1FD0_0000..=0x1FFF_FFFF` part) reads each aligned halfword as its own low
+  16 bus-address bits, and RDRAM-to-device DMA (`PI_RD_LEN`) is discarded, per
+  ISC ares `pi/bus.hpp` `busRead`/`busWrite`), completely beyond-ROM 4-byte-aligned programmed I/O reads
   in PI Domain 1 Address 2 (`0x1000_0000..=0x1FBF_FFFF`, AD16 open-bus while
-  partial EOF straddles and PI DMA `InMemoryRom::read_into` stay strict), direct
+  partial EOF straddles stay strict; a PI DMA starting wholly beyond ROM reads
+  each halfword as its own low 16 bus-address bits, per ISC ares `pi/bus.hpp`
+  `busRead<Half>`, while a DMA straddling the end of ROM stays strict in
+  `InMemoryRom::read_into`), direct
   PI Domain 2 Address 2 (`0x0800_0000..=0x0FFF_FFFF`) SRAM reads/writes (with
   save-operation recording), 128 KiB FlashRAM hardware CIR/status/ID/buffer/array
   MMIO and mode-aware PI DMA (`DEVICE_TYPE_FLASH = 8` admitted on `PI_DOM2_ADDR2`,

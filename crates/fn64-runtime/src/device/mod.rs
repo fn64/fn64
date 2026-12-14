@@ -103,6 +103,7 @@ const PI_DOM1_ADDR2_START: u32 = 0x1000_0000;
 const PI_DOM1_ADDR2_END: u32 = 0x1FC0_0000;
 const PI_DOM2_ADDR2_START: u32 = 0x0800_0000;
 const PI_DOM2_ADDR2_END: u32 = 0x1000_0000;
+const PI_DOM1_ADDR3_END: u32 = 0x8000_0000;
 const SP_DMEM_START: u32 = 0xA400_0000;
 const SP_IMEM_END: u32 = 0xA400_2000;
 const SP_MEM_ADDR_REG: MmioAddr = MmioAddr::new(0xA404_0000);
@@ -541,7 +542,9 @@ pub enum PiDomain {
 impl PiDmaRequest {
     pub const fn domain(self) -> PiDomain {
         match self.device {
-            PiDeviceAddress::RomOffset(_) => PiDomain::Domain1,
+            PiDeviceAddress::RomOffset(_) | PiDeviceAddress::Dom1Addr3Offset(_) => {
+                PiDomain::Domain1
+            }
             PiDeviceAddress::SramOffset(_) => PiDomain::Domain2,
         }
     }
@@ -560,6 +563,10 @@ fn decode_raw_pi_device_address(physical: u32) -> Result<PiDeviceAddress, Device
         Ok(PiDeviceAddress::RomOffset(physical - PI_DOM1_ADDR2_START))
     } else if (PI_DOM2_ADDR2_START..PI_DOM2_ADDR2_END).contains(&physical) {
         Ok(PiDeviceAddress::SramOffset(physical - PI_DOM2_ADDR2_START))
+    } else if (crate::rom::PI_DOM1_ADDR3_BASE..PI_DOM1_ADDR3_END).contains(&physical) {
+        Ok(PiDeviceAddress::Dom1Addr3Offset(
+            physical - crate::rom::PI_DOM1_ADDR3_BASE,
+        ))
     } else {
         Err(DeviceFault::InvalidPiCartAddress { physical })
     }
@@ -575,6 +582,11 @@ fn physical_pi_device_range(device: PiDeviceAddress, len: u32) -> Result<u32, De
         PiDeviceAddress::SramOffset(offset) => (
             PI_DOM2_ADDR2_START,
             PI_DOM2_ADDR2_END - PI_DOM2_ADDR2_START,
+            offset,
+        ),
+        PiDeviceAddress::Dom1Addr3Offset(offset) => (
+            crate::rom::PI_DOM1_ADDR3_BASE,
+            PI_DOM1_ADDR3_END - crate::rom::PI_DOM1_ADDR3_BASE,
             offset,
         ),
     };
@@ -657,8 +669,8 @@ impl PiTimingModel for RcpPiTiming {
         let page_shift = u32::from(timing.page_size) + 2;
         let page_size = 1u64 << page_shift;
         let page_mask = page_size - 1;
-        // Both supported PI windows are aligned to every representable page
-        // size, so the typed device-relative offset has the same page phase as
+        // Every supported PI window base is aligned to every representable
+        // page size, so the typed device-relative offset has the same page phase as
         // the physical bus address.
         let first = u64::from(request.device.offset());
         let last = first

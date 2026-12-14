@@ -1838,6 +1838,10 @@ pub(super) fn hash_pi_request(hasher: &mut sha2::Sha256, request: fn64_runtime::
             hasher.update([1]);
             hasher.update(offset.to_be_bytes());
         }
+        fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(offset) => {
+            hasher.update([2]);
+            hasher.update(offset.to_be_bytes());
+        }
     }
     hasher.update(request.len.to_be_bytes());
 }

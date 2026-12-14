@@ -2436,7 +2436,11 @@ mod simulation_digest {
         len
     });
     variants!(DmaDirection { 0 => ToRdram, 1 => FromRdram });
-    variants!(PiDeviceAddress { 0 => RomOffset(offset), 1 => SramOffset(offset) });
+    variants!(PiDeviceAddress {
+        0 => RomOffset(offset),
+        1 => SramOffset(offset),
+        2 => Dom1Addr3Offset(offset)
+    });
     structure!(PendingAiSnapshot {
         id,
         token,

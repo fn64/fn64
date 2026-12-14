@@ -1442,12 +1442,12 @@ pub unsafe extern "C" fn osEPiReadIo_recomp(rdram: *mut u8, ctx: *mut RecompCont
 pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, use_handle: bool) {
     let ctx = unsafe { &mut *ctx };
     let target = if use_handle {
-        unsafe { resolve_epi_io_target(rdram, ctx.r4, ctx.r5 as u32, "osEPiReadIo_recomp") }
+        unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiReadIo_recomp") }
     } else {
-        EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::RomOffset(ctx.r5 as u32))
+        fn64_runtime::PiDeviceAddress::RomOffset(ctx.r5 as u32)
     };
     let dram_addr = RdramAddr::from_gpr(ctx.r6).offset() as usize;
-    if let EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::SramOffset(offset)) = target {
+    if let fn64_runtime::PiDeviceAddress::SramOffset(offset) = target {
         if with_host(classify_pi_dom2_addr2_device) == PiDom2Addr2Device::FlashRam {
             let buf = crate::save::flash_mmio_read_word(offset).to_be_bytes();
             let swz = [buf[3], buf[2], buf[1], buf[0]];
@@ -1461,11 +1461,11 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
     let record_sram = with_pi_dma("osEPiReadIo_recomp", |dma| {
         let mut buf = [0u8; 4];
         let record_sram = match target {
-            EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::SramOffset(offset)) => {
+            fn64_runtime::PiDeviceAddress::SramOffset(offset) => {
                 dma.sram_read_into(offset, &mut buf);
                 dma.save_len() == Some(fn64_runtime::SaveType::SramBanked.byte_len())
             }
-            EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::RomOffset(offset)) => {
+            fn64_runtime::PiDeviceAddress::RomOffset(offset) => {
                 let max_word_offset = (*PI_DOM1_ADDR2.end() - *PI_DOM1_ADDR2.start()) - 3;
                 assert!(
                     offset & 3 == 0 && offset <= max_word_offset,
@@ -1479,7 +1479,8 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
                 }
                 false
             }
-            EpiIoTarget::AbsentDom1Addr3(physical) => {
+            fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(offset) => {
+                let physical = fn64_runtime::rom::PI_DOM1_ADDR3_BASE + offset;
                 assert!(
                     physical & 3 == 0 && physical <= *PI_DOM1_ADDR3.end() - 3,
                     "osEPiReadIo_recomp: PI_DOM1_ADDR3 physical address {physical:#010x} must be \
@@ -1499,7 +1500,7 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
         }
         record_sram
     });
-    if let (true, EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::SramOffset(offset))) =
+    if let (true, fn64_runtime::PiDeviceAddress::SramOffset(offset)) =
         (record_sram, target)
     {
         crate::record_save_operation(
@@ -1604,9 +1605,9 @@ pub unsafe extern "C" fn osPiGetStatus_recomp(_rdram: *mut u8, ctx: *mut RecompC
 pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompContext) {
     let ctx = unsafe { &mut *ctx };
     let target =
-        unsafe { resolve_epi_io_target(rdram, ctx.r4, ctx.r5 as u32, "osEPiWriteIo_recomp") };
+        unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiWriteIo_recomp") };
     match target {
-        EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::SramOffset(offset)) => {
+        fn64_runtime::PiDeviceAddress::SramOffset(offset) => {
             if with_host(classify_pi_dom2_addr2_device) == PiDom2Addr2Device::FlashRam {
                 crate::save::flash_mmio_write_word(offset, ctx.r6 as u32);
                 ctx.r2 = 0;
@@ -1626,7 +1627,8 @@ pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompCon
             }
             ctx.r2 = 0;
         }
-        EpiIoTarget::AbsentDom1Addr3(physical) => {
+        fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(offset) => {
+            let physical = fn64_runtime::rom::PI_DOM1_ADDR3_BASE + offset;
             assert!(
                 physical & 3 == 0 && physical <= *PI_DOM1_ADDR3.end() - 3,
                 "osEPiWriteIo_recomp: PI_DOM1_ADDR3 physical address {physical:#010x} must be \
@@ -1636,7 +1638,7 @@ pub unsafe extern "C" fn osEPiWriteIo_recomp(rdram: *mut u8, ctx: *mut RecompCon
             // Address 3 (IS-Viewer / devkit), matching direct CPU writes.
             ctx.r2 = 0;
         }
-        EpiIoTarget::Backed(fn64_runtime::PiDeviceAddress::RomOffset(_)) => {
+        fn64_runtime::PiDeviceAddress::RomOffset(_) => {
             ctx.r2 = u64::MAX;
         }
     }

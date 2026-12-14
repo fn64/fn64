@@ -28,6 +28,9 @@ thread_local! {
     static UNSUPPORTED_CONTEXTS: std::cell::RefCell<Vec<String>> = const {
         std::cell::RefCell::new(Vec::new())
     };
+    static MMIO_READ_ADDRESSES: std::cell::RefCell<Vec<u64>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
 }
 
 fn observe_write(event: GuestWriteEvent) {
@@ -51,6 +54,11 @@ fn read_mmio(_vaddr: u64) -> Option<u32> {
 
 fn read_pattern_mmio(_vaddr: u64) -> Option<u32> {
     MMIO_CALLS.with(|calls| calls.set(calls.get() + 1));
+    Some(0x81a2_c3e4)
+}
+
+fn read_recorded_pattern_mmio(vaddr: u64) -> Option<u32> {
+    MMIO_READ_ADDRESSES.with(|reads| reads.borrow_mut().push(vaddr));
     Some(0x81a2_c3e4)
 }
 
@@ -1195,6 +1203,119 @@ fn subword_rcp_and_pif_accesses_use_big_endian_sysad_lanes() {
         ]
     );
     assert_eq!(mem.as_mut_slice(), [0; 4]);
+    super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
+}
+
+/// A cached (KSEG0) SP DMEM/IMEM access reaches the device through its KSEG1
+/// alias; subword stores merge into the current word instead of zeroing the
+/// other lanes, and cached RCP registers are passed through un-aliased.
+#[test]
+fn cached_sp_memory_aliases_reach_the_device_and_merge_subword_stores() {
+    MMIO_WRITES.with(|writes| writes.borrow_mut().clear());
+    MMIO_READ_ADDRESSES.with(|reads| reads.borrow_mut().clear());
+    let previous_mmio =
+        super::set_mmio_hooks(Some(read_recorded_pattern_mmio), Some(consume_mmio));
+    let mut bytes = [0u8; 4];
+    let mut mem = Rdram::new(&mut bytes);
+    const DMEM_CACHED: u64 = 0xffff_ffff_8400_0000;
+    const DMEM_UNCACHED: u64 = 0xffff_ffff_a400_0000;
+    const IMEM_LAST_CACHED: u64 = 0xffff_ffff_8400_1ffc;
+    const SP_STATUS_CACHED: u64 = 0xffff_ffff_8404_0010;
+
+    assert_eq!(mem.try_store_w(DMEM_CACHED, 0x1122_3344), Ok(()));
+    assert_eq!(mem.try_load_w(IMEM_LAST_CACHED), Ok(0x81a2_c3e4_u32 as i32));
+    assert_eq!(mem.try_load_bu(DMEM_CACHED + 1), Ok(0xa2));
+    assert_eq!(mem.try_store_b(DMEM_CACHED + 1, 0x12), Ok(()));
+    assert_eq!(mem.try_store_h(DMEM_CACHED + 2, 0x5678), Ok(()));
+    mem.store_w(0x0000_0000_8400_0004, 7);
+
+    assert_eq!(
+        MMIO_WRITES.with(|writes| writes.borrow().clone()),
+        vec![
+            (DMEM_UNCACHED, 0x1122_3344),
+            (DMEM_UNCACHED, 0x8112_c3e4),
+            (DMEM_UNCACHED, 0x81a2_5678),
+            (0x0000_0000_a400_0004, 7),
+        ]
+    );
+    assert_eq!(
+        MMIO_READ_ADDRESSES.with(|reads| reads.borrow().clone()),
+        vec![
+            0xffff_ffff_a400_1ffc,
+            DMEM_UNCACHED,
+            DMEM_UNCACHED,
+            DMEM_UNCACHED,
+        ]
+    );
+
+    // A cached RCP register reaches the hook un-aliased; the installed
+    // device hook (fn64-abi `live_device_mmio_addr`) accepts only KSEG1
+    // register addresses, so it stays an unbacked fault there.
+    MMIO_WRITES.with(|writes| writes.borrow_mut().clear());
+    assert_eq!(mem.try_store_w(SP_STATUS_CACHED, 1), Ok(()));
+    assert_eq!(
+        MMIO_WRITES.with(|writes| writes.borrow().clone()),
+        vec![(SP_STATUS_CACHED, 1)]
+    );
+    assert_eq!(mem.as_mut_slice(), [0; 4]);
+    super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
+}
+
+/// SP DMEM/IMEM repeat every 8 KiB through physical `0x0404_0000` (ares
+/// `RSP::readWord`/`writeWord`); a memset that runs past `SP_IMEM_END`
+/// lands on the mirror. Uncached mirror stores keep SysAD lane zeroing.
+#[test]
+fn sp_memory_mirrors_reach_the_canonical_device_word_in_both_segments() {
+    MMIO_WRITES.with(|writes| writes.borrow_mut().clear());
+    MMIO_READ_ADDRESSES.with(|reads| reads.borrow_mut().clear());
+    let previous_mmio =
+        super::set_mmio_hooks(Some(read_recorded_pattern_mmio), Some(consume_mmio));
+    let mut bytes = [0u8; 4];
+    let mut mem = Rdram::new(&mut bytes);
+
+    assert_eq!(mem.try_store_w(0xffff_ffff_8400_2000, 0x0102_0304), Ok(()));
+    assert_eq!(mem.try_store_w(0xffff_ffff_a403_fffc, 0x0506_0708), Ok(()));
+    assert_eq!(mem.try_store_b(0xffff_ffff_a400_3001, 0x99), Ok(()));
+    assert_eq!(mem.try_load_w(0xffff_ffff_8402_1004), Ok(0x81a2_c3e4_u32 as i32));
+    // Cached subword stores at every remaining lane merge into the word the
+    // recording hook reads back (0x81a2_c3e4).
+    assert_eq!(mem.try_store_b(0xffff_ffff_8400_0010, 0x11), Ok(()));
+    assert_eq!(mem.try_store_b(0xffff_ffff_8400_0012, 0x22), Ok(()));
+    assert_eq!(mem.try_store_b(0xffff_ffff_8400_0013, 0x33), Ok(()));
+    assert_eq!(mem.try_store_h(0xffff_ffff_8400_0010, 0x4455), Ok(()));
+
+    assert_eq!(
+        MMIO_WRITES.with(|writes| writes.borrow().clone()),
+        vec![
+            (0xffff_ffff_a400_0000, 0x0102_0304),
+            (0xffff_ffff_a400_1ffc, 0x0506_0708),
+            (0xffff_ffff_a400_1000, 0x0099_0000),
+            (0xffff_ffff_a400_0010, 0x11a2_c3e4),
+            (0xffff_ffff_a400_0010, 0x81a2_22e4),
+            (0xffff_ffff_a400_0010, 0x81a2_c333),
+            (0xffff_ffff_a400_0010, 0x4455_c3e4),
+        ]
+    );
+    assert_eq!(
+        MMIO_READ_ADDRESSES.with(|reads| reads.borrow().clone()),
+        vec![
+            0xffff_ffff_a400_1004,
+            0xffff_ffff_a400_0010,
+            0xffff_ffff_a400_0010,
+            0xffff_ffff_a400_0010,
+            0xffff_ffff_a400_0010,
+        ]
+    );
+
+    // SP_MEM_ADDR at physical 0x0404_0000 is the first register past the
+    // mirror window and must reach the hook un-aliased in both segments.
+    MMIO_WRITES.with(|writes| writes.borrow_mut().clear());
+    assert_eq!(mem.try_store_w(0xffff_ffff_a404_0000, 0x10), Ok(()));
+    assert_eq!(mem.try_store_w(0xffff_ffff_8404_0000, 0x20), Ok(()));
+    assert_eq!(
+        MMIO_WRITES.with(|writes| writes.borrow().clone()),
+        vec![(0xffff_ffff_a404_0000, 0x10), (0xffff_ffff_8404_0000, 0x20)]
+    );
     super::set_mmio_hooks(previous_mmio.0, previous_mmio.1);
 }
 

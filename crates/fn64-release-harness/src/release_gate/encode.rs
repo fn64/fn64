@@ -255,6 +255,10 @@ pub(super) fn encode_pi_device_address(out: &mut Vec<u8>, device: PiDeviceAddres
             out.push(1);
             push_u32(out, offset);
         }
+        PiDeviceAddress::Dom1Addr3Offset(offset) => {
+            out.push(2);
+            push_u32(out, offset);
+        }
     }
 }
 

@@ -116,6 +116,8 @@ pub enum TimingDmaDirection {
 pub enum TimingPiDevice {
     Rom,
     Sram,
+    /// Domain-1 Address-3 open bus; the offset is relative to `0x1FD0_0000`.
+    Dom1Addr3,
 }
 
 /// The class of cycle-stamped device event. Serialized as a lowercase string,
@@ -574,6 +576,9 @@ fn pi_timing_payload(
     let (device, offset) = match request.device {
         fn64_runtime::PiDeviceAddress::RomOffset(offset) => (TimingPiDevice::Rom, offset),
         fn64_runtime::PiDeviceAddress::SramOffset(offset) => (TimingPiDevice::Sram, offset),
+        fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(offset) => {
+            (TimingPiDevice::Dom1Addr3, offset)
+        }
     };
     (
         event_kind,
