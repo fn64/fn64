@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 const MAX_RECENT_SAMPLES: usize = 16;
 const MAX_TRACKED_KEYS: usize = 4096;
 
+/// Aggregated dispatch-slice entry hotspot (not per-instruction or per-block).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpinPcHotspot {
     pub pc: u32,
@@ -19,6 +20,9 @@ pub struct SpinPcHotspot {
     pub dynamic: bool,
 }
 
+/// Aggregated raw-MMIO read hotspot. `last_value` is populated only for
+/// KSEG0/KSEG1 hardware control registers (`None` for unmapped reads and for
+/// data-bearing windows like ROM, SRAM/Flash, PIF, SP DMEM/IMEM, or TLB space).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MmioPollHotspot {
     pub vaddr: u32,
@@ -27,6 +31,8 @@ pub struct MmioPollHotspot {
     pub last_value: Option<u32>,
 }
 
+/// Recent raw-MMIO read sample (`value` follows the same redaction rule as
+/// [`MmioPollHotspot::last_value`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MmioPollSample {
     pub vaddr: u32,
@@ -34,6 +40,8 @@ pub struct MmioPollSample {
     pub value: Option<u32>,
 }
 
+/// Point-in-time diagnostic snapshot. `top_pcs` and `last_pcs` track
+/// dispatch-slice entry PCs (`last_pcs` omits the static/dynamic lane flag).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpinTelemetrySnapshot {
     pub total_pc_turns: u64,
@@ -159,11 +167,10 @@ pub(crate) fn reset_for_session() {
 /// Identify standard N64 RCP / PIF / PI physical MMIO registers from a 32-bit
 /// KSEG0/KSEG1 virtual address for human-readable diagnostic summaries.
 pub fn rcp_mmio_register_name(vaddr: u32) -> &'static str {
-    let phys = if (0x8000_0000..=0xBFFF_FFFF).contains(&vaddr) {
-        vaddr & 0x1FFF_FFFF
-    } else {
-        vaddr
-    };
+    if !(0x8000_0000..=0xBFFF_FFFF).contains(&vaddr) {
+        return "TLB_MMIO";
+    }
+    let phys = vaddr & 0x1FFF_FFFF;
     match phys {
         0x03F0_0000..=0x03FF_FFFF => "RDRAM_REG",
         0x0400_0000..=0x0400_0FFF => "SP_DMEM",
@@ -177,6 +184,7 @@ pub fn rcp_mmio_register_name(vaddr: u32) -> &'static str {
         0x0404_0018 => "SP_DMA_BUSY_REG",
         0x0404_001C => "SP_SEMAPHORE_REG",
         0x0408_0000 => "SP_PC_REG",
+        0x0408_0004 => "SP_IBIST_REG",
         0x0410_0000 => "DPC_START_REG",
         0x0410_0004 => "DPC_END_REG",
         0x0410_0008 => "DPC_CURRENT_REG",
@@ -185,6 +193,7 @@ pub fn rcp_mmio_register_name(vaddr: u32) -> &'static str {
         0x0410_0014 => "DPC_BUFBUSY_REG",
         0x0410_0018 => "DPC_PIPEBUSY_REG",
         0x0410_001C => "DPC_TMEM_REG",
+        0x0420_0000..=0x0420_000F => "DPS_REG",
         0x0430_0000 => "MI_MODE_REG",
         0x0430_0004 => "MI_VERSION_REG",
         0x0430_0008 => "MI_INTR_REG",
@@ -197,7 +206,8 @@ pub fn rcp_mmio_register_name(vaddr: u32) -> &'static str {
         0x0440_0014 => "VI_BURST_REG",
         0x0440_0018 => "VI_V_SYNC_REG",
         0x0440_001C => "VI_H_SYNC_REG",
-        0x0440_0020..=0x0440_0037 => "VI_TIMING_REG",
+        0x0440_0020..=0x0440_002F => "VI_TIMING_REG",
+        0x0440_0030..=0x0440_0037 => "VI_SCALE_REG",
         0x0450_0000 => "AI_DRAM_ADDR_REG",
         0x0450_0004 => "AI_LEN_REG",
         0x0450_0008 => "AI_CONTROL_REG",
@@ -223,6 +233,24 @@ pub fn rcp_mmio_register_name(vaddr: u32) -> &'static str {
         0x1FC0_07C0..=0x1FC0_07FF => "PIF_RAM",
         _ => "MMIO_OTHER",
     }
+}
+
+/// Only KSEG0/KSEG1 hardware control registers may retain their 32-bit read
+/// word; data-bearing windows (cartridge/DD ROM, PI domain-2 SRAM/Flash, PIF
+/// ROM/RAM, SP DMEM/IMEM, and TLB/other addresses) redact values to `None` so
+/// telemetry never captures game bytes.
+fn mmio_value_is_hardware_register(vaddr: u32) -> bool {
+    if !(0x8000_0000..=0xBFFF_FFFF).contains(&vaddr) {
+        return false;
+    }
+    let phys = vaddr & 0x1FFF_FFFF;
+    matches!(
+        phys,
+        0x03F0_0000..=0x03FF_FFFF
+            | 0x0404_0000..=0x0408_FFFF
+            | 0x0410_0000..=0x048F_FFFF
+            | 0x0500_0000..=0x05FF_FFFF
+    )
 }
 
 #[inline]
@@ -260,14 +288,19 @@ pub(crate) fn record_mmio_read(vaddr: u32, value: Option<u32>) {
     if !SPIN_TELEMETRY_ENABLED.with(Cell::get) {
         return;
     }
+    let sanitized_value = if mmio_value_is_hardware_register(vaddr) {
+        value
+    } else {
+        None
+    };
     SPIN_TELEMETRY_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
         st.total_mmio_reads = st.total_mmio_reads.saturating_add(1);
         if let Some(entry) = st.mmio_counts.get_mut(&vaddr) {
             entry.0 = entry.0.saturating_add(1);
-            entry.1 = value;
+            entry.1 = sanitized_value;
         } else if st.mmio_counts.len() < MAX_TRACKED_KEYS {
-            st.mmio_counts.insert(vaddr, (1, value));
+            st.mmio_counts.insert(vaddr, (1, sanitized_value));
         } else {
             st.dropped_mmio_keys = st.dropped_mmio_keys.saturating_add(1);
         }
@@ -277,7 +310,7 @@ pub(crate) fn record_mmio_read(vaddr: u32, value: Option<u32>) {
         st.last_mmio.push_back(MmioPollSample {
             vaddr,
             name: rcp_mmio_register_name(vaddr),
-            value,
+            value: sanitized_value,
         });
     });
 }
@@ -422,6 +455,66 @@ mod tests {
             .top_mmio
             .iter()
             .any(|h| h.name == "PI_STATUS_REG" && h.vaddr == 0xA460_0010 && h.last_value == pi));
+        reset_for_session();
+    }
+
+    #[test]
+    fn redacts_values_for_rom_pif_sram_sp_mem_and_tlb_windows() {
+        reset_for_session();
+        set_spin_telemetry_enabled(true);
+
+        let sentinel = 0xDEAD_BEEFu32;
+        let redacted_addrs = [
+            (0xB000_0000, "CART_ROM"),
+            (0xA600_0000, "DD_ROM"),
+            (0xA800_0000, "PI_DOM2_ADDR2"),
+            (0xBFC0_0000, "PIF_ROM"),
+            (0xBFC0_07FC, "PIF_RAM"),
+            (0xA400_0000, "SP_DMEM"),
+            (0xA400_1000, "SP_IMEM"),
+            (0x0404_0010, "TLB_MMIO"),
+        ];
+        for (addr, expected_name) in redacted_addrs {
+            assert_eq!(rcp_mmio_register_name(addr), expected_name);
+            record_mmio_read(addr, Some(sentinel));
+        }
+        record_mmio_read(0xA408_0004, Some(0x1234));
+        record_mmio_read(0xA420_0000, Some(0x5678));
+        record_mmio_read(0xA440_0030, Some(0x0200));
+
+        let snap = copy_spin_telemetry_snapshot();
+        assert_eq!(snap.total_mmio_reads, redacted_addrs.len() as u64 + 3);
+        for (addr, expected_name) in redacted_addrs {
+            let entry = snap
+                .top_mmio
+                .iter()
+                .find(|h| h.vaddr == addr)
+                .unwrap_or_else(|| panic!("missing redacted address {addr:#010x}"));
+            assert_eq!(entry.name, expected_name);
+            assert_eq!(entry.reads, 1);
+            assert_eq!(
+                entry.last_value, None,
+                "data window {expected_name} ({addr:#010x}) must redact read word"
+            );
+        }
+        assert!(snap
+            .top_mmio
+            .iter()
+            .any(|h| h.name == "SP_IBIST_REG" && h.last_value == Some(0x1234)));
+        assert!(snap
+            .top_mmio
+            .iter()
+            .any(|h| h.name == "DPS_REG" && h.last_value == Some(0x5678)));
+        assert!(snap
+            .top_mmio
+            .iter()
+            .any(|h| h.name == "VI_SCALE_REG" && h.last_value == Some(0x0200)));
+
+        let compact = snap.format_compact();
+        assert!(
+            !compact.contains("deadbeef"),
+            "redacted data word leaked into compact summary: {compact}"
+        );
         reset_for_session();
     }
 }
