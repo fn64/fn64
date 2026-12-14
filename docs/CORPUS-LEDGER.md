@@ -61,7 +61,10 @@ regenerates `ledger.html`. Recording the same file again is refused.
 - A row written under a normalized key that is not itself an index entry
   counts, by index row, as the lowest index row aliased to it when it was
   recorded. `record` stores that row with the result (`results.index_row`),
-  so aliases added later never move a stored result.
+  so aliases added later never move a stored result. A result recorded before
+  that column existed keeps the old rule (the lowest index row aliased to it
+  now), and `reconcile` reports every such result as a gap. The live ledger
+  had none when the column was added.
 
 ## Recording from another host
 
@@ -191,12 +194,20 @@ those exact keys so they match the pass's signatures.json. One difference
 applies to other kinds only: sweep probes print locations relative to
 `crates/` (`fn64-abi/src/x.rs:1:2`), which the ledger reads as
 `crates/fn64-abi/...` where the reel, as before, cuts to the file name. Ledger
-signatures also turn absolute paths inside a message into `crates/...` or
-`<path>`, so no signature carries a host path, a user name, a worktree or a ROM
-file name, and the same panic reads the same from every checkout. This changed
-four signature texts after first ingest: three sweep panics whose message is
-the panic header, and one gate refusal. Their stored rows keep the old text and
-later runs carry the new one.
+signatures also remove absolute paths from a message, so no signature carries a
+host path, a user name, a worktree or a ROM file name, and the same panic reads
+the same from every checkout:
+
+- A Rust source path (no spaces, ending in `.rs`) becomes `crates/...`, or its
+  file name when it lies outside the repo (generated code).
+- Any other absolute path becomes `<path>`, through to a known OS error
+  ("No such file or directory", "os error 2", ...) or else the end of the line.
+  ROM file names hold spaces, quotes, colons and brackets, so the scrub would
+  rather drop the rest of a line than leak part of a name.
+
+This changed four signature texts after first ingest: three sweep panics whose
+message is the panic header, and one gate refusal. Their stored rows keep the
+old text and later runs carry the new one.
 
 | form | meaning |
 |---|---|
@@ -243,11 +254,13 @@ also lists the files it skips and why.
 
 ## Reconciliation at first ingest (2026-12-14)
 
-`ledger reconcile` compares 62 numbers, counted over index rows as the lanes
-counted them. 53 match: all 350 rows have a ROM key, they are 341 distinct
-ROMs, byte-order twins never disagree within a run, and the reel and Stage D
-sources and summaries are present. A missing source, run or claim is a gap,
-never a match. The 9 gaps:
+`ledger reconcile` compares 64 numbers, counted over index rows as the lanes
+counted them. 55 match: all 350 rows have a ROM key, they are 341 distinct
+ROMs, every result has a fixed index row, byte-order twins never disagree
+within a run, and latest-summary.json, the reel and the Stage D sample (each
+with the main run recorded from that directory) are present. A missing source,
+run, measurement or claim is a gap, never a match; a claim about a run picks
+the main-scope run with the most index rows. The 9 gaps:
 
 - **Stage A is short: 256 against latest-summary.json's 264.** The file said
   261 at first ingest and was hand-edited to 264 since; the ledger has no run

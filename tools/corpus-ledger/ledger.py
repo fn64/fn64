@@ -316,11 +316,12 @@ def cmd_ingest_legacy(args) -> None:
             continue
         sources.append((started_at_of(path), s, path))
     added = dup = 0
-    for started, s, path in sorted(sources, key=lambda t: t[0]):
+    # The stat here only orders the sources; each run's start time is its validated snapshot stamp.
+    for _, s, path in sorted(sources, key=lambda t: t[0]):
         try:
             run_id = record_run(
                 conn, source=path, kind=s["kind"], sha=s.get("sha"), confidence=s["confidence"], scope=s["scope"],
-                label=s["label"], knobs=s.get("knobs"), owner_lane=s.get("lane"), host=None, started_at=started,
+                label=s["label"], knobs=s.get("knobs"), owner_lane=s.get("lane"), host=None, started_at=None,
                 sha_note=s.get("note"), resolver=resolver, display_source=s["path"],
                 index_rows=frozenset(e["sha256"] for e in index),
             )

@@ -10,8 +10,17 @@ import views
 
 
 def _run(state: views.State, sha: str, kind: str, label_has: str = "") -> object | None:
+    """The run a claim is about: main scope before candidate, then the most
+    index rows (the view the counts read), then the latest."""
     hits = [r for r in state.runs if (r["fn64_sha"] or "").startswith(sha) and r["kind"] == kind and label_has in r["label"]]
-    return max(hits, key=lambda r: r["rom_count"]) if hits else None
+    return max(hits, key=lambda r: (r["scope"] == "main", len(state.results[r["run_id"]]), state.order[r["run_id"]])) if hits else None
+
+
+def _from_source(state: views.State, kind: str, source: str):
+    """The main-scope run of `kind` recorded from the source path ending in `source`."""
+    hits = [r for r in state.runs if r["kind"] == kind and r["scope"] == "main"
+            and r["source_file"].rstrip("/").endswith(source)]
+    return max(hits, key=lambda r: state.order[r["run_id"]]) if hits else None
 
 
 def _count(state: views.State, run, pred) -> int | None:
@@ -20,8 +29,10 @@ def _count(state: views.State, run, pred) -> int | None:
     return sum(1 for row in state.results[run["run_id"]].values() if pred(row))
 
 
-def _matrix_count(matrix: dict, stage: str, want) -> int:
-    return sum(1 for c in matrix.values() if stage in c["stages"] and c["stages"][stage][0] == want)
+def _matrix_count(matrix: dict, stage: str, want) -> int | None:
+    """None (a gap) when no main-scope run measured the stage at all."""
+    measured = [c for c in matrix.values() if stage in c["stages"]]
+    return sum(1 for c in measured if c["stages"][stage][0] == want) if measured else None
 
 
 def _cum_a_at(state: views.State, sha: str) -> int | None:
@@ -59,6 +70,7 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     check("index rows with a normalized ROM key", rows, rows - unaliased, "rom_alias (ledger.py alias)")
     check("distinct ROMs by normalized sha256", 341, keys, "Lane 7 index audit (341 of 350)")
     check("byte-order twins agree within a run", 0, len(keyed.twin_disagreements), "rom_alias + results")
+    check("results under a non-index key with a recorded index row", 0, len(keyed.unattributed), "results.index_row")
 
     summary_path = pm_state / "fn64-corpus-audit/wave2/latest-summary.json"
     check("latest-summary.json present", True, summary_path.is_file() or None, "fn64-corpus-audit/wave2/latest-summary.json")
@@ -113,7 +125,7 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     check("cc5d3579 60f non-uniform ('96 gfx within 60f')", 96, _count(state, cc, lambda r: r["non_uniform"] == 1), src + " wins PR #261")
 
     reel_dir = pm_state / "fn64-corpus-reel/full-b11613ef4c"
-    reel = _run(state, "b11613ef", "reel")
+    reel = _from_source(state, "reel", "fn64-corpus-reel/full-b11613ef4c")
     check("reel source, run and summaries present", True,
           bool(reel_dir.is_dir() and reel and all((reel_dir / f).is_file() for f in ("summary.json", "progress.json", "signatures.json"))) or None,
           "fn64-corpus-reel/full-b11613ef4c")
@@ -140,10 +152,12 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
         check("reel run fn64 sha", "b11613ef4c", (reel["fn64_sha"] or "")[:10], rsrc + " record.json fn64_commit")
 
     sd_dir = pm_state / "fn64-stage-d/sample"
-    sd = next((r for r in state.runs if r["kind"] == "stage-d"), None)
-    check("Stage D source and run present", True, bool(sd_dir.is_dir() and sd) or None, "fn64-stage-d/sample")
+    # The run recorded from this very directory, never another Stage D run.
+    sd = _from_source(state, "stage-d", "fn64-stage-d/sample")
+    check("Stage D source (verdicts.json) and its main run present", True,
+          bool((sd_dir / "verdicts.json").is_file() and sd) or None, "fn64-stage-d/sample")
     check("Stage D summary present", True, (sd_dir / "summary.json").is_file() or None, "fn64-stage-d/sample/summary.json")
-    if sd_dir.is_dir() and sd and (sd_dir / "summary.json").is_file():
+    if (sd_dir / "verdicts.json").is_file() and sd and (sd_dir / "summary.json").is_file():
         ss = json.loads((sd_dir / "summary.json").read_text(encoding="utf-8"))
         dsrc = "stage-d sample summary.json"
         check("Stage D ROMs measured", at(ss, "roms"), _rows(state, sd), dsrc)

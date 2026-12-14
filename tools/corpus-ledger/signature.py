@@ -40,21 +40,33 @@ def normalize_location(location: str, *, crate_relative: bool = False) -> str:
     return loc.rsplit("/", 1)[-1] if "/" in loc else loc
 
 
-# An absolute path inside a message: a panic header ("panicked at /home/...")
-# or an error naming a file. ROM file names hold spaces, brackets and commas,
-# so a path runs to a ":<space or digit>", a quote or the end of the line,
-# erring toward scrubbing too much. "a/b" and "3/4" are not absolute.
-_ABS_PATH = re.compile(r"""(?<![\w.~-])/[^\s/:'"][^:'"\n]*?(?=:\s|:\d|:$|['"]|$)""")
+# Absolute paths inside a message (a panic header, an error naming a file).
+# A Rust source path (no spaces, ending in .rs) is kept repo-relative, or as
+# its file name outside the repo (generated code), so the text after it still
+# tells failures apart. Any other absolute path may be a ROM file, whose name
+# can hold spaces, quotes, colons and brackets: it is scrubbed through to a
+# known OS error phrase, else to the end of the line, so no part of it leaks.
+_SOURCE_PATH = re.compile(r"(?<![\w.~-])/(?:[\w.@+-]+/)*[\w.@+-]+\.rs(?![\w.])")
+_ABS_START = re.compile(r"(?<![\w.~-])/(?=[^\s/])")
+_OS_ERROR = re.compile(r"(?::\s*|\s+\(|\s+-\s+)(?:no such file or directory|permission denied|is a directory|not a directory|"
+                       r"file exists|operation not permitted|invalid argument|os error \d+)", re.I)
 
 
 def scrub_paths(text: str) -> str:
-    """Absolute paths in a message become repo-relative (crates/..., as in a
-    location) or `<path>`, so a signature carries no host path, user name or
-    worktree and reads the same from every checkout."""
-    def repo_relative(m: re.Match) -> str:
+    """Absolute paths in a message become a repo-relative source path, a
+    source file name, or `<path>`, so a signature carries no host path, user
+    name, worktree or ROM file name and reads the same from every checkout."""
+    def source(m: re.Match) -> str:
         rel = _LOCATION_ROOTS.match(m.group(0))
-        return next(g for g in rel.groups() if g) if rel else "<path>"
-    return _ABS_PATH.sub(repo_relative, text)
+        return next(g for g in rel.groups() if g) if rel else m.group(0).rsplit("/", 1)[-1]
+    text = _SOURCE_PATH.sub(source, text)
+    out, i = [], 0
+    while m := _ABS_START.search(text, i):
+        out.append(text[i:m.start()] + "<path>")
+        err = _OS_ERROR.search(text, m.start())
+        i = err.start() if err else len(text)
+    out.append(text[i:])
+    return "".join(out)
 
 
 def _normalize_message(message: str) -> str:

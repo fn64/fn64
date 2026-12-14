@@ -73,7 +73,7 @@ class State:
     aliases: dict[str, str] = field(default_factory=dict)
     raw: State | None = None
     twin_disagreements: list[dict] = field(default_factory=list)
-    unattributed: list[str] = field(default_factory=list)
+    unattributed: list[tuple[int, str]] = field(default_factory=list)
 
     def key_of(self, rom: str) -> str:
         return self.aliases.get(rom, rom)
@@ -104,9 +104,11 @@ def _epoch(iso: str | None) -> float | None:
 def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
     """`index_rows` are the ROM index's sha256 entries. The raw view counts
     each result under the index row `record` fixed for it (results.index_row),
-    else under the key it was written with; adding aliases later never moves
-    a stored result to another row. `unattributed` lists written keys that are
-    neither an index row nor attributed to one."""
+    so adding aliases later never moves it. A result written under a key that
+    is not an index row and recorded before index_row existed has no fixed
+    row: it counts as the lowest index row aliased to it now (the rule the
+    ledger used before), and `unattributed` lists it as (run_id, key) so
+    reconcile reports the gap."""
     # One read transaction: a concurrent `record` commits between these SELECTs otherwise,
     # and results would name a run this snapshot never loaded.
     conn.execute("BEGIN")
@@ -121,11 +123,21 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
         conn.commit()
     order = {r["run_id"]: run_order(r) for r in runs}
     rows = set(index_rows)
-    raw_rows, _ = _collapse(runs, raw, lambda row: row["index_row"] or row["rom_sha256"])
+    inferred: dict[str, str] = {}
+    for raw_key in sorted(rows):
+        if raw_key in aliases:
+            inferred.setdefault(aliases[raw_key], raw_key)
+    unattributed = sorted((row["run_id"], row["rom_sha256"]) for res in raw.values() for row in res.values()
+                          if not row["index_row"] and row["rom_sha256"] not in rows)
+
+    def row_of(row) -> str:
+        if row["index_row"]:
+            return row["index_row"]
+        key = row["rom_sha256"]
+        return key if key in rows else inferred.get(key, key)
+    raw_rows, _ = _collapse(runs, raw, row_of)
     raw_state = State(runs, order, raw_rows, meta)
     results, disagreements = _collapse(runs, raw, lambda row: aliases.get(row["rom_sha256"], row["rom_sha256"]))
-    unattributed = sorted({row["rom_sha256"] for res in raw.values() for row in res.values()
-                           if not row["index_row"] and row["rom_sha256"] not in rows})
     return State(runs, order, results, meta, aliases, raw_state, disagreements, unattributed)
 
 

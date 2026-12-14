@@ -797,7 +797,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(sig.panic_signature("fn64-abi/src/si/mod.rs:225:9", header, crate_relative=True),
                          "crates/fn64-abi/src/si/mod.rs:225 | thread 'main' (N) panicked at crates/fnN-abi/src/si/mod.rs:N:N:")
         self.assertEqual(sig.panic_signature("fn64-abi/src/a.rs:1:1", named, crate_relative=True),
-                         "crates/fn64-abi/src/a.rs:1 | failed to open <path>: no such file")
+                         "crates/fn64-abi/src/a.rs:1 | failed to open <path>")
         self.assertEqual(sig.refusal_signature("gate_rom_recompile: FAILED: cannot read /home/u/My Rom (E).bin"), "refuse:cannot read <path>")
         self.assertEqual(sig.panic_signature("fn64-abi/src/a.rs:1:1", "ratio 3/4 in bank a/b", crate_relative=True),
                          "crates/fn64-abi/src/a.rs:1 | ratio N/N in bank a/b")
@@ -807,6 +807,96 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("p.jsonl", rows)))[0], 0)
         stored = store.connect(self.ldir).execute("SELECT signature FROM results").fetchone()[0]
         self.assertNotIn("/Users", stored)
+
+    def test_path_scrub_leaves_no_file_name_text(self):
+        cases = {
+            "open '/Volumes/Ext/roms/It's A Title.z64' failed": "open '<path>",
+            "read /Volumes/roms/Title: Part 2.z64:E12 bad header": "read <path>",
+            "read /Volumes/roms/tools/Title.z64 failed": "read <path>",
+            "panicked at /w/crates/fn64-abi/src/a.rs:3:4: cannot open /Volumes/roms/T T.z64: permission denied":
+                "panicked at crates/fn64-abi/src/a.rs:3:4: cannot open <path>: permission denied",
+            "failed to open /Volumes/Ext/roms/Some Title (U) [!], v2.z64: No such file or directory (os error 2)":
+                "failed to open <path>: No such file or directory (os error 2)",
+            "panicked at /fn64-generated/shard.rs:12:3: | control transfer has no admit":
+                "panicked at shard.rs:12:3: | control transfer has no admit",
+            "ratio 3/4 in bank a/b": "ratio 3/4 in bank a/b",
+        }
+        for message, want in cases.items():
+            self.assertEqual(sig.scrub_paths(message), want, message)
+            self.assertNotIn("Title", sig.refusal_signature(message))
+        self.assertNotEqual(sig.refusal_signature("open /r/A.z64: permission denied"),
+                            sig.refusal_signature("open /r/A.z64: no such file or directory"))
+
+    def test_rows_recorded_before_index_row_keep_their_counts_and_show_as_a_gap(self):
+        old = self.old_store("05fa72f9")
+        z = self.rom_image(5)
+        v64 = bytearray(len(z)); v64[0::2], v64[1::2] = z[1::2], z[0::2]
+        (self.root / "Only.v64").write_bytes(bytes(v64))
+        b = hashlib.sha256(bytes(v64)).hexdigest()
+        key = hashlib.sha256(z).hexdigest()
+        self.index.write_text(json.dumps({"entries": [{"sha256": b, "path": str(self.root / "Only.v64")}]}))
+        conn = old.connect(self.ldir)
+        old.add_aliases(conn, {b: key}, {b}, "t", "t")
+        for i, rom in enumerate((b, key)):
+            run = old.Run(fn64_sha=self.sha_a, sha_confidence="recorded", kind="sweep-60f", scope="main", label=f"r{i}",
+                          source_file=f"f{i}", source_digest=f"d{i}", recorded_at="t", started_at=f"2026-01-0{i + 1}T00:00:00+00:00")
+            with old.write_txn(conn):
+                old.insert_run(conn, run, [old.Result(rom_sha256=rom, rc=0, vi_irqs=5, gfx_tasks=1, non_uniform=True)])
+        conn.close()
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        self.assertEqual([len(state.raw.results[r]) for r in (1, 2)], [1, 1])
+        self.assertEqual(set(state.raw.results[1]), set(state.raw.results[2]))
+        self.assertEqual(views.funnel(state.raw, 1)[-1]["B"], 1)
+        self.assertEqual(state.unattributed, [(2, key)])
+        rows = reconcile.run(state, json.loads(self.index.read_text())["entries"], self.root)
+        gap = next(r for r in rows if r["check"].startswith("results under a non-index key"))
+        self.assertEqual((gap["ledger"], gap["match"]), (1, False))
+
+    def test_reconcile_never_certifies_missing_evidence_or_a_stray_run(self):
+        pm = self.root / "pm"
+        (pm / "fn64-corpus-audit/wave2").mkdir(parents=True)
+        (pm / "fn64-corpus-audit/wave2/latest-summary.json").write_text(json.dumps({"stage_a_passed": 0, "stage_b_live_vi": 0}))
+        (pm / "fn64-stage-d/sample").mkdir(parents=True)
+        (pm / "fn64-stage-d/sample/summary.json").write_text(json.dumps({"roms": 1, "d0_survived": 0, "d1_input_responsive": 0, "d2_sustained_play": 0}))
+        other = self.root / "elsewhere"
+        other.mkdir()
+        (other / "verdicts.json").write_text(json.dumps({ROMS[0]: {"d0": False}}))
+        self.assertEqual(self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, "--scope", "candidate", str(other))[0], 0)
+        index = json.loads(self.index.read_text())["entries"]
+        rows = {r["check"]: r for r in reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), index, pm)}
+        for name in ("Stage A passed (latest main, cumulative)", "Stage B live VI (latest main)",
+                     "Stage D source (verdicts.json) and its main run present"):
+            self.assertFalse(rows[name]["match"], name)
+        self.assertNotIn("Stage D ROMs measured", rows)
+
+    def test_reconcile_picks_the_main_run_with_the_most_index_rows(self):
+        entries, twin_key, lone_key = self.write_roms()
+        self.assertEqual(self.cli("alias", "--compute")[0], 0)
+        twin_low = entries[0]["sha256"]
+        both = [{"sha256": k, "rc": 0} for k in (twin_low, twin_key)] if twin_low != twin_key else [{"sha256": twin_low, "rc": 0}]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("one.jsonl", both + [{"sha256": entries[1]["sha256"], "rc": 0}])))[0], 0)
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("two.jsonl", [{"sha256": e["sha256"], "rc": 0} for e in entries])))[0], 0)
+        big = [{"sha256": e["sha256"], "rc": 0} for e in entries]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, "--scope", "candidate",
+                                  str(self.sweep("cand.jsonl", big + [{"sha256": lone_key, "rc": 1}])))[0], 0)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        self.assertEqual(reconcile._run(state.raw, self.sha_a[:8], "sweep-60f")["label"], "two.jsonl")
+
+    def test_legacy_ingest_stores_the_validated_start_time(self):
+        src = self.sweep("legacy.jsonl", [{"sha256": ROMS[0], "rc": 0}])
+        os.utime(src, ns=(1_800_000_000_500_000_000,) * 2)
+        idx = self.root / "idx.jsonl"
+        idx.write_text(json.dumps({"idx": 0, "sha256": ROMS[0]}) + "\n")
+        manifest = self.root / "legacy.json"
+        manifest.write_text(json.dumps({"idx_map": "idx.jsonl", "skipped": [], "sources": [
+            {"path": "legacy.jsonl", "kind": "sweep-60f", "sha": self.sha_a, "confidence": "recorded", "scope": "main", "label": "l"}]}))
+        real = ledger.started_at_of
+        with mock.patch.object(ledger, "LEGACY", manifest), \
+                mock.patch.object(ledger, "started_at_of", lambda p: "2000-01-01T00:00:00+00:00" if p == src else real(p)):
+            rc, out = self.cli("ingest-legacy", "--root", str(self.root))
+        self.assertEqual(rc, 0, out)
+        started = store.runs(store.connect(self.ldir))[0]["started_at"]
+        self.assertEqual(started, ledger.iso_of_ns(1_800_000_000_500_000_000))
 
     def test_private_writes_are_0600_whatever_was_there_before(self):
         self.ldir.mkdir(mode=0o700)
