@@ -928,3 +928,103 @@ fn interpreted_eret_falls_back_to_epc_and_clears_exl_when_erl_is_clear() {
         "eret must clear the architectural LLbit"
     );
 }
+
+#[test]
+fn vr4300_prid_config_taglo_and_taghi_match_hardware_in_interpreter_and_codegen() {
+    // Words:
+    //   mfc0 $v0, $15 (PRId)          -> 0x4002_7800
+    //   mtc0 $a0, $15 (ignored)       -> 0x4084_7800
+    //   mfc0 $v1, $15 (still PRId)    -> 0x4003_7800
+    //   mfc0 $t0, $16 (default Config)-> 0x4008_8000
+    //   mtc0 $a1, $16 (masked write)  -> 0x4085_8000
+    //   mfc0 $t1, $16 (masked Config) -> 0x4009_8000
+    //   mtc0 $a2, $28 (TagLo write)   -> 0x4086_E000
+    //   mfc0 $t2, $28 (TagLo read)    -> 0x400A_E000
+    //   mtc0 $a2, $29 (TagHi ignored) -> 0x4086_E800
+    //   mfc0 $t3, $29 (TagHi == 0)    -> 0x400B_E800
+    //   jr $ra ; nop
+    let words = [
+        0x4002_7800u32,
+        0x4084_7800,
+        0x4003_7800,
+        0x4008_8000,
+        0x4085_8000,
+        0x4009_8000,
+        0x4086_E000,
+        0x400A_E000,
+        0x4086_E800,
+        0x400B_E800,
+        0x03E0_0008,
+        0x0000_0000,
+    ];
+    let emitted = emit_function(&FuncInput {
+        name: "cop0_prid_cfg_tag",
+        vram: 0x8000_1000,
+        words: &words,
+    });
+    for reg in [15u8, 16, 28, 29] {
+        assert!(
+            emitted.contains(&format!("ctx.read_cop0({reg})")),
+            "codegen must emit typed read_cop0({reg}):\n{emitted}"
+        );
+        assert!(
+            emitted.contains(&format!("ctx.write_cop0({reg},")),
+            "codegen must emit typed write_cop0({reg}):\n{emitted}"
+        );
+    }
+    assert!(
+        !emitted.contains("trap_unsupported"),
+        "modeled VR4300 COP0 regs 15/16/28/29 must not trap:\n{emitted}"
+    );
+
+    let bank = BankId::new(0xC090_1516);
+    let vram = 0x8000_1000u32;
+    let mut catalog = CodeCatalog::new();
+    catalog
+        .register(CodeBank::new(bank, GuestPc::new(vram), words.to_vec()).unwrap())
+        .unwrap();
+    let mut ctx = RecompContext::new();
+    ctx.set_r(4, 0xDEAD_BEEF);
+    ctx.set_r(5, 0xFFFF_FFFF);
+    ctx.set_r(6, 0x1234_5678);
+    ctx.set_r(31, 0x8000_2000);
+    let mut storage = vec![0u8; 0x100];
+    let mut mem = Rdram::new(&mut storage);
+    let run = run_bank(
+        &catalog,
+        bank,
+        ExecutionKey::new(bank, GuestPc::new(vram)),
+        InstructionBudget::new(32).unwrap(),
+        &mut ctx,
+        &mut mem,
+    )
+    .unwrap();
+    assert_eq!(
+        run.exit,
+        BlockExit::ResolveTransfer {
+            source_bank: bank,
+            target_pc: GuestPc::new(0x8000_2000),
+        }
+    );
+    assert_eq!(ctx.r_u32(2), 0x0000_0B22, "PRId reads VR4300 rev 2.2");
+    assert_eq!(ctx.r_u32(3), 0x0000_0B22, "PRId ignores MTC0 writes");
+    assert_eq!(ctx.r_u32(8), 0x7006_E463, "Config default has BE=1, K0=3");
+    assert_eq!(
+        ctx.r_u32(9),
+        0x7006_6460 | 0x0F00_800F,
+        "Config MTC0 preserves fixed read-only bits"
+    );
+    assert_eq!(ctx.r_u32(10), 0x1234_5678, "TagLo round-trips 32-bit value");
+    assert_eq!(ctx.r_u32(11), 0, "TagHi is hardwired zero on VR4300");
+
+    // Verify the single shared COP0 classification table matches every modeled slot.
+    use fn64_cpu_runtime::runtime::{Cop0ReadSupport, Cop0WriteSupport};
+    for reg in [15u8, 16, 20, 28, 29] {
+        assert_eq!(Cop0ReadSupport::classify(reg), Cop0ReadSupport::Direct);
+    }
+    for reg in [15u8, 16, 28, 29] {
+        assert_eq!(Cop0WriteSupport::classify(reg), Cop0WriteSupport::Direct);
+    }
+    assert_eq!(Cop0ReadSupport::classify(7), Cop0ReadSupport::Unsupported);
+    assert_eq!(Cop0WriteSupport::classify(7), Cop0WriteSupport::Unsupported);
+}

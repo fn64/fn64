@@ -444,6 +444,97 @@ impl SingleFpuCause {
     }
 }
 
+/// NEC VR4300 Processor Revision Identifier (COP0 register 15, User's Manual
+/// §5.3.12 / ISC ares): implementation `0x0B`, revision `0x22`. Read-only.
+pub const VR4300_PRID: u32 = 0x0000_0B22;
+
+/// Single authoritative classification for 32-bit `MFC0` register support,
+/// shared by the interpreter (`semantic/mod.rs`), codegen emitter
+/// (`emit/ops.rs`), and AOT trap classifier (`recompile_rom.rs`) so their
+/// register tables cannot drift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cop0ReadSupport {
+    /// Modeled register read directly via `RecompContext::read_cop0`.
+    Direct,
+    /// COP0 Count (register 9), requiring interior retired-instruction offset
+    /// when executing inside a faultable block.
+    Count,
+    /// COP0 Random (register 1), requiring an instruction clock.
+    Random,
+    /// Unimplemented / reserved COP0 register slot.
+    Unsupported,
+}
+
+impl Cop0ReadSupport {
+    #[inline]
+    pub const fn classify(cop0d: u8) -> Self {
+        match cop0d {
+            9 => Self::Count,
+            1 => Self::Random,
+            0 | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 20 | 28
+            | 29 | 30 => Self::Direct,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+/// Single authoritative classification for 32-bit `MTC0` register support,
+/// shared by the interpreter, codegen emitter, and AOT trap classifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cop0WriteSupport {
+    /// Modeled register written via `RecompContext::write_cop0`.
+    Direct,
+    /// Unimplemented / read-only-trapped COP0 register slot.
+    Unsupported,
+}
+
+impl Cop0WriteSupport {
+    #[inline]
+    pub const fn classify(cop0d: u8) -> Self {
+        match cop0d {
+            0 | 2 | 3 | 4 | 5 | 6 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 19 | 28 | 29
+            | 30 => Self::Direct,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+/// VR4300 COP0 Config register (register 16, User's Manual §5.3.13 / ISC ares).
+/// Fixed read-only bits (`0x7006_6460`: `EC=7`, `IB=0`, `DB=0`, `DC=1`, `IC=1`,
+/// `EW=0`, etc.) are always preserved across `MTC0`; only `EP` (27:24), `BE`
+/// (15), `CU` (3), and `K0` (2:0) are writable (`0x0F00_800F`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Vr4300ConfigReg(u32);
+
+impl Vr4300ConfigReg {
+    const FIXED_BITS: u32 = 0x7006_6460;
+    const WRITABLE_MASK: u32 = 0x0F00_800F;
+    /// Standard N64 VR4300 post-reset Config (`BE=1`, `K0=3` writeback).
+    pub(crate) const DEFAULT_RAW: u32 = Self::FIXED_BITS | 0x0000_8003;
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    #[inline]
+    pub(crate) const fn from_mtc0(value: u32) -> Self {
+        Self(Self::FIXED_BITS | (value & Self::WRITABLE_MASK))
+    }
+
+    #[inline]
+    pub(crate) const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for Vr4300ConfigReg {
+    fn default() -> Self {
+        Self(Self::DEFAULT_RAW)
+    }
+}
+
 /// Pointer-free projection of every future-affecting field owned by one
 /// [`RecompContext`].
 ///
@@ -482,6 +573,8 @@ pub struct RecompContextEvidenceSnapshotV1 {
     pub cop0_random_phase: u32,
     pub cop0_watch_lo: u32,
     pub cop0_watch_hi: u32,
+    pub cop0_config: u32,
+    pub cop0_tag_lo: u32,
     pub os_interrupt_mask: u32,
     pub thread_return_pc: Option<u32>,
 }
@@ -596,6 +689,14 @@ pub struct RecompContext {
     /// watchpoint simply never fires).
     pub cop0_watch_lo: u32,
     pub cop0_watch_hi: u32,
+    /// COP0 Config (register 16, NEC VR4300 User's Manual §5.3.13 / ISC ares).
+    /// Encapsulates the VR4300 fixed read-only bits (`0x7006_6460`) and writable
+    /// fields (`0x0F00_800F`, default `0x7006_E463` with BE=1 and K0=3).
+    cop0_config: Vr4300ConfigReg,
+    /// COP0 TagLo (register 28, NEC VR4300 User's Manual §5.3.15). Stored
+    /// round-trip state for boot/cache-init routines (`TagHi` register 29 is
+    /// hardwired to zero on VR4300).
+    pub cop0_tag_lo: u32,
     /// Libultra's combined CPU/RCP interrupt mask associated with this
     /// OSThread. CPU gating is mirrored into `cop0_status`; the packed value
     /// is retained so `osSetIntMask` returns this context's prior mask rather
@@ -671,6 +772,8 @@ impl RecompContext {
             cop0_random_phase: self.cop0_random_phase,
             cop0_watch_lo: self.cop0_watch_lo,
             cop0_watch_hi: self.cop0_watch_hi,
+            cop0_config: self.cop0_config.raw(),
+            cop0_tag_lo: self.cop0_tag_lo,
             os_interrupt_mask: self.os_interrupt_mask,
             thread_return_pc: self.thread_return_pc,
         }
@@ -709,9 +812,15 @@ impl RecompContext {
         self.cop0_cause = cp0[13] as u32;
         self.cop0_epc = cp0[14] as u32;
         self.cop0_cond = self.cop0_status & (1 << 18) != 0;
+        if cp0[16] != 0 {
+            self.cop0_config = Vr4300ConfigReg::from_mtc0(cp0[16] as u32);
+        } else {
+            self.cop0_config = Vr4300ConfigReg::default();
+        }
         self.cop0_watch_lo = cp0[18] as u32;
         self.cop0_watch_hi = cp0[19] as u32;
         self.cop0_xcontext = cp0[20];
+        self.cop0_tag_lo = cp0[28] as u32;
         self.cop0_error_epc = cp0[30] as u32;
         self.cop0_count_write = None;
         self.cop0_compare_write = None;
@@ -1511,9 +1620,13 @@ impl RecompContext {
             5 => self.cop0_page_mask,
             6 => self.cop0_wired,
             10 => self.cop0_entry_hi as u32,
+            15 => VR4300_PRID,
+            16 => self.cop0_config.raw(),
             18 => self.cop0_watch_lo,
             19 => self.cop0_watch_hi,
             20 => self.cop0_xcontext as u32,
+            28 => self.cop0_tag_lo,
+            29 => 0,
             30 => self.cop0_error_epc,
             _ => trap_unsupported(format!("unsupported MFC0 from COP0 register {reg}")),
         }
@@ -1608,8 +1721,12 @@ impl RecompContext {
                 self.cop0_random_phase = 0;
             }
             10 => self.cop0_entry_hi = u64::from(value),
+            15 => {} // VR4300 PRId is read-only.
+            16 => self.cop0_config = Vr4300ConfigReg::from_mtc0(value),
             18 => self.cop0_watch_lo = value,
             19 => self.cop0_watch_hi = value,
+            28 => self.cop0_tag_lo = value,
+            29 => {} // VR4300 TagHi is hardwired to zero.
             30 => self.cop0_error_epc = value,
             _ => trap_unsupported(format!("unsupported MTC0 to COP0 register {reg}")),
         }

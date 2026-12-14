@@ -133,8 +133,9 @@ pub use rdram::{
     RdramViewMut,
 };
 pub use rom::{
-    DmaCompletion, DmaMemory, DmaWriterChannel, InMemoryRom, PendingEepromWriteSnapshot,
-    PiDeviceAddress, PiDma, PiDmaError, ProcessDmaMemory, RomStorage,
+    DefaultSramDom2DmaHandler, DmaCompletion, DmaMemory, DmaWriterChannel, InMemoryRom,
+    PendingEepromWriteSnapshot, PiDeviceAddress, PiDma, PiDmaError, PiDom2DmaHandler,
+    PiDom2DmaHandling, ProcessDmaMemory, RomStorage,
 };
 pub use rsp::{
     OsTaskHeader, RspMemAddr, RspMemory, RspMemoryBank, RspMemoryError, TaskLog, M_AUDTASK,

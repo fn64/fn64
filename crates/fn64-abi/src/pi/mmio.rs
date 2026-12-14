@@ -171,6 +171,7 @@ fn load_rom_with_pi_timing(bytes: Vec<u8>, timing: crate::LivePiTiming) {
         host.rsp_rdp_observations.clear();
         host.rsp_rdp_observation_count = 0;
         host.absent_n64dd_accesses = 0;
+        host.rdram_regs = crate::pi::RdramChipRegisterFile::post_ipl3_8mib();
         host.rsp_rdp_observation_retention = crate::RspRdpObservationRetention::CompleteEvidence;
         host.rsp_boot_images.clear();
         host.loaded_rsp_task = None;
@@ -224,6 +225,8 @@ pub struct LeoDiskConfig {
 pub(crate) const DEVICE_TYPE_CART: u8 = 0;
 pub(crate) const DEVICE_TYPE_64DD: u8 = 2;
 pub(crate) const DEVICE_TYPE_SRAM: u8 = 3;
+/// Public `<PR/os_flash.h>` `DEVICE_TYPE_FLASH` (`osFlashInit` sets `type = 8`).
+pub(crate) const DEVICE_TYPE_FLASH: u8 = 8;
 pub(crate) const PI_DOMAIN1: u8 = 0;
 pub(crate) const PI_DOMAIN2: u8 = 1;
 pub(crate) const KSEG1_BASE: u32 = 0xa000_0000;
@@ -357,7 +360,7 @@ pub(crate) unsafe fn resolve_epi_io_target(
         },
         base_address: unsafe { storage.read_u32(base.checked_add(12).unwrap()) },
     };
-    if handle.device_type > DEVICE_TYPE_SRAM {
+    if handle.device_type > DEVICE_TYPE_SRAM && handle.device_type != DEVICE_TYPE_FLASH {
         trap_epi_handle(
             shim,
             format_args!("OSPiHandle has invalid device type {}", handle.device_type),
@@ -413,11 +416,11 @@ pub(crate) unsafe fn resolve_epi_io_target(
             physical - 0x1000_0000,
         ))
     } else if PI_DOM2_ADDR2.contains(&physical) {
-        if handle.device_type != DEVICE_TYPE_SRAM {
+        if !matches!(handle.device_type, DEVICE_TYPE_SRAM | DEVICE_TYPE_FLASH) {
             trap_epi_handle(
                 shim,
                 format_args!(
-                    "OSPiHandle type {} cannot use the SRAM address space",
+                    "OSPiHandle type {} cannot use the SRAM/FlashRAM address space",
                     handle.device_type
                 ),
             );
@@ -722,15 +725,21 @@ pub(crate) fn start_timed_pi_dma(
         let mut view = unsafe {
             fn64_runtime::ProcessDmaMemory::from_raw_parts(rdram, rdram_len, &mut committed)
         };
+        let mut dom2_handler = crate::save::FlashDom2DmaHandler::new(&mut host.flash);
         if head_of_queue {
-            host.device_fabric.commit_admitted_pi_dma_bytes(&mut view)?;
+            host.device_fabric
+                .commit_admitted_pi_dma_bytes_with_dom2_handler(&mut view, &mut dom2_handler)?;
         } else {
             // Queued transfer: the fabric has not admitted it yet, so move
             // the bytes through the PI device directly. The dequeue path
             // sees bytes_committed and marks the admitted transfer as
             // precommitted instead of copying again.
             host.device_fabric
-                .commit_queued_pi_dma_bytes(&mut view, request)?;
+                .commit_queued_pi_dma_bytes_with_dom2_handler(
+                    &mut view,
+                    request,
+                    &mut dom2_handler,
+                )?;
         }
         host.pending_pi_completions.push_back(pending);
         Ok(())

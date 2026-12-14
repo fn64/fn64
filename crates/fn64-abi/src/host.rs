@@ -2524,6 +2524,7 @@ mod simulation_digest {
         runtime_peripherals,
         controller_manager,
         flash,
+        rdram_regs,
         sections,
         rsp_boot_images,
         loaded_rsp_task,
@@ -2684,7 +2685,35 @@ mod simulation_digest {
         status,
         identity,
         initialized,
-        pending
+        pending,
+        mode,
+        erase_setup
+    });
+    variants!(FlashMode {
+        0 => ReadArray,
+        1 => Status,
+        2 => SiliconId,
+        3 => LoadBytePage
+    });
+    variants!(FlashEraseSetup {
+        0 => None,
+        1 => Chip,
+        2 => Sector(sector)
+    });
+    structure!(RdramChipRegisterFileEvidenceSnapshot { chips });
+    structure!(RdramChipEvidenceSnapshot {
+        device_type,
+        device_id_reg,
+        device_id,
+        delay,
+        mode,
+        refresh_interval,
+        refresh_row,
+        ras_interval,
+        min_interval,
+        address_select,
+        device_manufacturer,
+        row
     });
     structure!(FlashIdentity {
         flash_type,

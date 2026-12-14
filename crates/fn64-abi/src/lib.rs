@@ -959,6 +959,7 @@ pub struct AbiHostEvidenceSnapshot {
     pub runtime_peripherals: RuntimePeripheralEvidenceSnapshot,
     pub controller_manager: ControllerManagerEvidenceSnapshot,
     pub flash: save::FlashEvidenceSnapshot,
+    pub rdram_regs: pi::RdramChipRegisterFileEvidenceSnapshot,
     pub sections: fn64_runtime::SectionRegistryEvidenceSnapshot,
     pub rsp_boot_images: Vec<RspBootImageEvidenceSnapshot>,
     pub loaded_rsp_task: Option<LoadedRspTaskEvidenceSnapshot>,
@@ -1098,6 +1099,9 @@ struct HostState {
     /// Stateful FlashRAM command sequencing (write buffer and through-erase
     /// completion) lives beside the one save backing store it controls.
     flash: save::FlashState,
+    /// Rambus RDRAM chip configuration registers (`0x03F0_0000..=0x03FF_FFFF`),
+    /// initialized to the post-IPL3 8 MiB Expansion Pak chip map.
+    rdram_regs: pi::RdramChipRegisterFile,
     /// Host-selected development-hardware profile used by the clean-room
     /// `__checkHardware_*` shims. A retail/default host reports none rather
     /// than pretending an unavailable debug transport exists.
@@ -1231,6 +1235,7 @@ impl Default for HostState {
             leo_disk: None,
             absent_n64dd_accesses: 0,
             flash: save::FlashState::default(),
+            rdram_regs: pi::RdramChipRegisterFile::post_ipl3_8mib(),
             debug_hardware: debug::DebugHardware::default(),
             debug_packets: Vec::new(),
             save_operations: Vec::new(),
@@ -1476,6 +1481,7 @@ fn classify_host_evidence_fields(host: &HostState) {
         // Diagnostic probe counter; cannot change a later ABI result.
         absent_n64dd_accesses: _,
         flash: _,
+        rdram_regs: _,
         debug_hardware: _,
         // Append-only evidence/diagnostic outputs cannot affect a later ABI
         // result and are tested not to enter the snapshot.
@@ -1610,6 +1616,7 @@ pub fn host_evidence_snapshot() -> AbiHostEvidenceSnapshot {
             runtime_peripherals: runtime_peripherals_from_host(host, peripherals),
             controller_manager: host.controller_manager.evidence_snapshot(),
             flash: host.flash.evidence_snapshot(),
+            rdram_regs: host.rdram_regs.evidence_snapshot(),
             sections: host.sections.evidence_snapshot(),
             rsp_boot_images,
             loaded_rsp_task,

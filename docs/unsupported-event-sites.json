@@ -73,6 +73,13 @@
       "trigger": "CPU read of PI domain-2 address 1"
     },
     {
+      "operation": "abi.save.flash.unknown-cir-command",
+      "subsystem": "abi",
+      "disposition": "loud_trap",
+      "path": "crates/fn64-abi/src/save.rs",
+      "trigger": "FlashRAM CIR write at PI_DOM2_ADDR2+"
+    },
+    {
       "operation": "runtime.overlay.get-function",
       "subsystem": "runtime",
       "disposition": "loud_trap",

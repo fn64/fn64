@@ -69,6 +69,8 @@ fn publication_cpu_snapshot(seed: u64) -> fn64_cpu_runtime::RecompContextEvidenc
         cop0_random_phase: seed as u32 & 31,
         cop0_watch_lo: seed as u32 ^ 0x2829_2a2b,
         cop0_watch_hi: seed as u32 ^ 0x2c2d_2e2f,
+        cop0_config: 0x7006_6460 | ((seed as u32) & 0x0f00_800f),
+        cop0_tag_lo: seed as u32 ^ 0x3435_3637,
         os_interrupt_mask: seed as u32 ^ 0x3031_3233,
         thread_return_pc: Some(seed as u32 ^ 0xffff_fffc),
     }
