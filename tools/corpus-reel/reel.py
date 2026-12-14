@@ -37,6 +37,7 @@ INPUT_ATTRACT = TOOL_DIR / "input/attract.toml"
 DEFAULT_OUT = Path.home() / ".local/state/pm/fn64-corpus-reel/poc"
 STRIP_FIELDS = (60, 420, 600, 900, 1380, 1740)
 WALL_TIMEOUT_SECS = 600
+NICE_LEVEL = 15
 CAPTURE_ENV = {"FN64_MPROTECT_BARRIER": "1", "FN64_ABSENT_N64DD": "1"}
 
 STAGE_LABEL = {
@@ -183,7 +184,7 @@ def make_strip(video: Path, out: Path, frames: int) -> None:
 
 def low_priority_prefix() -> list[str]:
     nice = shutil.which("nice")
-    return [nice, "-n", "10"] if nice and os.name == "posix" else []
+    return [nice, "-n", str(NICE_LEVEL)] if nice and os.name == "posix" else []
 
 
 ARTIFACTS = ("capture.json", "video.mp4", "video.silent.mp4", "poster.png", "strip.jpg", "frame-hashes.json", "audio.s16le", "record.json")

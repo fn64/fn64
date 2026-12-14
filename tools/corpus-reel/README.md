@@ -52,13 +52,16 @@ fixed here.
 
 ## Full run
 
-`full.py` runs every ROM in the index: Stage C candidates first, then an
-attract-only baseline for each survivor, then Stage B, then crashers. Output is
+`full.py` runs the ROMs that reach live VI in the sweep: Stage C candidates
+first, then an attract-only baseline for each survivor, then Stage B. ROMs
+that do not reach live VI are listed in `deferred.json` for a later pass. Output is
 `<root>/full-<commit>/`; the run is resumable (a ROM with a `record.json` is
 skipped) and rewrites `index.html`, `summary.json`, and `progress.json` after
-every ROM. It starts a capture only while the 1-minute load average is under
-`--load-ceiling` (default 14), up to `--max-parallel` (6), one start per 5 s
-tick, and always keeps `--min-parallel` (1) running. Running captures are never
+every ROM. Captures run at `nice -n 15`. It starts one only while the 1-minute
+load average is under `--load-ceiling` (default 12), one start per 5 s tick, up
+to `--base-parallel` (3); after the load has stayed under `--widen-load` (8) for
+`--widen-secs` (600) the limit widens to `--max-parallel` (6) until the load
+reaches the ceiling again. It always keeps `--min-parallel` (1) running. Running captures are never
 killed for load. The per-ROM cap is `--cap-secs` (120) of the emulation
 thread's CPU time, so a ROM starved by host load is not scored as a timeout.
 Where there is no per-thread CPU clock (non-Unix) the cap falls back to wall

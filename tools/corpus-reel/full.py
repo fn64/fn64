@@ -2,8 +2,9 @@
 """Full-corpus reel run: every ROM in the index, ordered, resumable, incremental.
 
 Order: Stage C candidates, then an attract-only baseline for each ROM that
-survived, then Stage B candidates, then crashers (classes come from the sweep
-JSONL). Outputs land in <root>/full-<commit>/. Re-running with the same commit
+survived, then Stage B candidates (classes come from the sweep JSONL). ROMs that
+do not reach live VI in the sweep are left to the boot lanes and listed in
+deferred.json. Outputs land in <root>/full-<commit>/. Re-running with the same commit
 skips ROMs that already have a record. After every ROM the gallery, summary and
 progress.json are rewritten. New distinct crash signatures are filed as GitHub
 issues (de-duplicated by panic site and normalized message).
@@ -39,6 +40,12 @@ SEED_ISSUES = {
 REPO_SLUG = "fn64/fn64"
 
 
+def reaches_live_vi(row: dict) -> bool:
+    """Stage B and C candidates. The rest (panics, no VI interrupts) belong to the boot lanes."""
+    outcome = str(row["outcome"])
+    return outcome in C_OUTCOMES or (outcome in B_OUTCOMES and row.get("vi_irqs", 0) > 0)
+
+
 def classify_sweep(outcome: str) -> str:
     if outcome in C_OUTCOMES:
         return "C"
@@ -53,7 +60,7 @@ def all_roms(sweep_rows: list[dict], index_entries: list[dict]) -> list[dict]:
     roms = []
     for row in sweep_rows:
         entry = by_sha.get(row["sha256"])
-        if entry is None:
+        if entry is None or not reaches_live_vi(row):
             continue
         roms.append(
             {
@@ -249,6 +256,18 @@ def load_allows_start(ceiling: float) -> bool:
     return True if load is None else load < ceiling
 
 
+def widen_policy(load: float, now: float, quiet_since: float | None, limit: int, args) -> tuple[float | None, int]:
+    """Returns the new (quiet_since, parallelism limit) after one tick."""
+    if load >= args.load_ceiling:
+        return None, args.base_parallel
+    if load < args.widen_load:
+        quiet_since = now if quiet_since is None else quiet_since
+        if now - quiet_since >= args.widen_secs:
+            return quiet_since, args.max_parallel
+        return quiet_since, limit
+    return None, limit
+
+
 class Throughput:
     """Samples how many captures run at each scheduler tick."""
 
@@ -256,8 +275,8 @@ class Throughput:
         self.path = path
         self.started = time.time()
 
-    def sample(self, running: int, load: float | None) -> None:
-        line = json.dumps({"t": int(time.time()), "running": running, "load1": load})
+    def sample(self, running: int, load: float | None, limit: int | None = None) -> None:
+        line = json.dumps({"t": int(time.time()), "running": running, "load1": load, "limit": limit})
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a") as handle:
             handle.write(line + "\n")
@@ -284,17 +303,21 @@ class Throughput:
 
 
 def run_batch(jobs: list[tuple[dict, str]], out: Path, args, git: dict, total: int, phase: str, sigs: Signatures, tput: Throughput) -> None:
-    """Adaptive pool: at most `max_parallel` captures, and a new one starts
-    only on a tick where the 1-minute load average is under the ceiling, one
-    start per tick. Running captures are never killed for load."""
+    """Adaptive pool. A new capture starts only on a tick where the 1-minute
+    load average is under the ceiling, one start per tick, up to the current
+    parallelism limit: `base_parallel`, widened to `max_parallel` once the load
+    has stayed under `widen_load` for `widen_secs`, and dropped back when the
+    load reaches the ceiling. Running captures are never killed for load."""
     todo = collections.deque(
         (rom, variant) for rom, variant in jobs if not (out / "roms" / rom["rom_id"] / variant / "record.json").is_file()
     )
     print(f"[{phase}] {len(jobs)} jobs, {len(jobs) - len(todo)} already done", flush=True)
-    limit = args.max_parallel if reel.load1() is not None else args.fixed_parallel
+    adaptive = reel.load1() is not None
+    limit = args.base_parallel if adaptive else args.fixed_parallel
+    quiet_since: float | None = None
     running: dict[concurrent.futures.Future, tuple[dict, str]] = {}
     next_tick = 0.0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=limit) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(args.max_parallel, limit)) as pool:
         while todo or running:
             for fut in [f for f in running if f.done()]:
                 rom, variant = running.pop(fut)
@@ -312,7 +335,9 @@ def run_batch(jobs: list[tuple[dict, str]], out: Path, args, git: dict, total: i
             if now >= next_tick:
                 next_tick = now + TICK_SECS
                 load = reel.load1()
-                tput.sample(len(running), load)
+                if adaptive and load is not None:
+                    quiet_since, limit = widen_policy(load, now, quiet_since, limit, args)
+                tput.sample(len(running), load, limit)
                 may_start = len(running) < args.min_parallel or load_allows_start(args.load_ceiling)
                 if todo and len(running) < limit and may_start:
                     rom, variant = todo.popleft()
@@ -328,8 +353,12 @@ def main() -> None:
     ap.add_argument("--root", default=str(reel.DEFAULT_OUT.parent))
     ap.add_argument("--poc-dir", default=str(reel.DEFAULT_OUT))
     ap.add_argument("--cap-secs", type=int, default=120, help="per-ROM cap in emulation-thread CPU seconds (wall seconds where no thread CPU clock exists)")
-    ap.add_argument("--max-parallel", type=int, default=6)
-    ap.add_argument("--load-ceiling", type=float, default=14.0, help="start a capture only while the 1-minute load average is below this")
+    ap.add_argument("--base-parallel", type=int, default=3, help="parallelism while the host is busy")
+    ap.add_argument("--max-parallel", type=int, default=6, help="parallelism after the host has been quiet for --widen-secs")
+    ap.add_argument("--widen-load", type=float, default=8.0, help="load average that counts as quiet")
+    ap.add_argument("--widen-secs", type=int, default=600, help="how long the load must stay under --widen-load before widening")
+    ap.add_argument("--nice", type=int, default=15, help="nice level for captures")
+    ap.add_argument("--load-ceiling", type=float, default=12.0, help="start a capture only while the 1-minute load average is below this")
     ap.add_argument("--min-parallel", type=int, default=1, help="always keep at least this many captures running, even above the load ceiling (0 = strict ceiling)")
     ap.add_argument("--fixed-parallel", type=int, default=2, help="cap used where os.getloadavg is unavailable")
     ap.add_argument("--no-issues", action="store_true", help="do not file GitHub issues for new crash signatures")
@@ -342,6 +371,8 @@ def main() -> None:
     rows = [json.loads(line) for line in Path(args.sweep).read_text().splitlines() if line.strip()]
     index = json.loads(Path(args.index).read_text(encoding="utf-8"))["entries"]
     roms = all_roms(rows, index)
+    kept = {r["sha256"] for r in roms}
+    deferred = [r["sha256"][:12] for r in rows if r["sha256"] not in kept]
     if args.limit:
         keep = collections.Counter()
         limited = []
@@ -351,9 +382,11 @@ def main() -> None:
                 limited.append(r)
         roms = limited
     reel.write_private(out / "selection.json", json.dumps(roms, indent=2))
+    reel.write_private(out / "deferred.json", json.dumps({"reason": "no live VI in the sweep", "rom_ids": sorted(deferred)}, indent=2))
     total = len(roms)
-    print(f"{total} ROMs: {dict(collections.Counter(r['selected_as'] for r in roms))}; out={out.name}", flush=True)
+    print(f"{total} ROMs: {dict(collections.Counter(r['selected_as'] for r in roms))}; {len(deferred)} deferred; out={out.name}", flush=True)
 
+    reel.NICE_LEVEL = args.nice
     reel.WALL_TIMEOUT_SECS = args.cap_secs * WALL_BACKSTOP_FACTOR
     tput = Throughput(out / "parallelism.jsonl")
     sigs = Signatures(out / "signatures.json", not args.no_issues)
@@ -368,7 +401,6 @@ def main() -> None:
     print("[stage-C-done] " + json.dumps(progress["results"]), flush=True)
 
     run_batch([(r, "play") for r in roms if r["selected_as"] == "B"], out, args, git, total, "stage-B", sigs, tput)
-    run_batch([(r, "play") for r in roms if r["selected_as"] == "crash"], out, args, git, total, "crashers", sigs, tput)
 
     sigs.retry_unfiled(load_play_records(out))
     progress = refresh_views(out, total, "done", sigs, tput)

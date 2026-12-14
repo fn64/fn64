@@ -29,17 +29,48 @@ class SignatureTests(unittest.TestCase):
 
 
 class OrderTests(unittest.TestCase):
-    def test_classes_run_c_then_b_then_crashers(self):
-        index = [{"sha256": s, "cart_id": s[:4], "path": f"/r/{s}"} for s in ("c1", "b1", "x1", "c0", "b0")]
+    def test_classes_run_c_then_b(self):
+        index = [{"sha256": s, "cart_id": s[:4], "path": f"/r/{s}"} for s in ("c1", "b1", "c0", "b0")]
         rows = [
             {"sha256": "c1", "outcome": "live_vi_gfx"},
-            {"sha256": "b1", "outcome": "live_vi_uniform"},
-            {"sha256": "x1", "outcome": "panic:foo"},
+            {"sha256": "b1", "outcome": "live_vi_uniform", "vi_irqs": 60},
             {"sha256": "c0", "outcome": "live_vi_gfx_audio"},
-            {"sha256": "b0", "outcome": "live_vi_uniform"},
+            {"sha256": "b0", "outcome": "live_vi_uniform", "vi_irqs": 60},
         ]
         order = [(r["selected_as"], r["sha256"]) for r in full.all_roms(rows, index)]
-        self.assertEqual(order, [("C", "c0"), ("C", "c1"), ("B", "b0"), ("B", "b1"), ("crash", "x1")])
+        self.assertEqual(order, [("C", "c0"), ("C", "c1"), ("B", "b0"), ("B", "b1")])
+
+
+class PolicyTests(unittest.TestCase):
+    class A:
+        load_ceiling = 12.0
+        widen_load = 8.0
+        widen_secs = 600
+        base_parallel = 3
+        max_parallel = 6
+
+    def test_widens_after_sustained_quiet_and_drops_at_ceiling(self):
+        a = self.A
+        q, limit = full.widen_policy(5.0, 0.0, None, 3, a)
+        self.assertEqual((q, limit), (0.0, 3))
+        q, limit = full.widen_policy(6.0, 599.0, q, limit, a)
+        self.assertEqual(limit, 3)
+        q, limit = full.widen_policy(6.0, 601.0, q, limit, a)
+        self.assertEqual(limit, 6)
+        q, limit = full.widen_policy(10.0, 700.0, q, limit, a)
+        self.assertEqual((q, limit), (None, 6))
+        q, limit = full.widen_policy(13.0, 701.0, q, limit, a)
+        self.assertEqual((q, limit), (None, 3))
+
+    def test_roms_without_live_vi_are_deferred(self):
+        index = [{"sha256": s, "cart_id": s, "path": f"/r/{s}"} for s in ("a", "b", "c", "d")]
+        rows = [
+            {"sha256": "a", "outcome": "live_vi_gfx"},
+            {"sha256": "b", "outcome": "live_vi_uniform", "vi_irqs": 60},
+            {"sha256": "c", "outcome": "live_vi_uniform", "vi_irqs": 0},
+            {"sha256": "d", "outcome": "panic:x"},
+        ]
+        self.assertEqual([r["sha256"] for r in full.all_roms(rows, index)], ["a", "b"])
 
 
 class ResultTests(unittest.TestCase):
