@@ -1269,3 +1269,162 @@ fn teardown_and_reset_panics_when_thread_is_running() {
     assert!(result.is_err());
     exec.running = None;
 }
+
+#[test]
+fn recreating_queue_with_blocked_waiters_orphans_them_cleanly() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut exec = Executor::new();
+    let recv_q = RdramAddr::from_offset(0x400);
+    let send_q = RdramAddr::from_offset(0x500);
+    exec.create_mesg_queue(recv_q, 1);
+    exec.create_mesg_queue(send_q, 1);
+
+    let got = Rc::new(Cell::new(None));
+    let got_clone = got.clone();
+    exec.create_thread(1, 20, move |y, _| {
+        let res = y.suspend(Yield::BlockOnRecv {
+            mq_addr: recv_q,
+            may_block: true,
+        });
+        let Resume::Delivered(msg) = res else {
+            panic!("expected Delivered, got {res:?}");
+        };
+        got_clone.set(Some(msg));
+    });
+    exec.create_thread(2, 10, move |y, _| {
+        let _ = y.suspend(Yield::BlockOnSend {
+            mq_addr: send_q,
+            msg: 0x11,
+            may_block: true,
+            jam: false,
+        });
+        let _ = y.suspend(Yield::BlockOnSend {
+            mq_addr: send_q,
+            msg: 0x42,
+            may_block: true,
+            jam: false,
+        });
+    });
+    exec.start_thread(1);
+    exec.start_thread(2);
+
+    while exec.run_one_step() {}
+
+    // Re-create both queues while threads 1 and 2 are parked on them.
+    exec.create_mesg_queue(recv_q, 2);
+    exec.create_mesg_queue(send_q, 2);
+
+    let snap = exec.control_evidence_snapshot();
+    assert_eq!(
+        snap.orphaned_waits,
+        vec![
+            StoppedWaitEvidenceSnapshot {
+                thread: 1,
+                wait: StoppedWaitKindEvidenceSnapshot::Recv { queue_addr: recv_q },
+            },
+            StoppedWaitEvidenceSnapshot {
+                thread: 2,
+                wait: StoppedWaitKindEvidenceSnapshot::Send {
+                    queue_addr: send_q,
+                    msg: 0x42,
+                    placement: SendPlacement::Tail,
+                },
+            },
+        ]
+    );
+
+    // Sending to the recreated queue must NOT wake orphaned thread 1.
+    exec.inject_event(ExternalEvent::DirectPost {
+        queue_addr: recv_q,
+        msg: 0x99,
+    });
+    assert!(!exec.run_one_step());
+    assert_eq!(got.get(), None);
+
+    // Direct osStartThread on an orphaned waiter is a no-op (matching libultra
+    // osStartThread on an OS_STATE_WAITING thread): it must not panic or wake it.
+    exec.start_thread(1);
+    assert!(!exec.run_one_step());
+    assert_eq!(got.get(), None);
+    assert_eq!(exec.control_evidence_snapshot().orphaned_waits.len(), 2);
+
+    // osStopThread + osStartThread detaches thread 1 from orphaned_waits and
+    // re-evaluates its recv against the recreated queue, receiving 0x99.
+    exec.stop_thread(1);
+    assert_eq!(exec.control_evidence_snapshot().orphaned_waits.len(), 1);
+    exec.start_thread(1);
+    while exec.run_one_step() {}
+    assert_eq!(got.get(), Some(0x99));
+
+    // osDestroyThread clears thread 2 from orphaned_waits cleanly.
+    exec.destroy_thread(2);
+    assert!(exec.control_evidence_snapshot().orphaned_waits.is_empty());
+}
+
+#[test]
+fn orphaned_wait_invariants_reject_corrupt_entries() {
+    let q = RdramAddr::from_offset(0x400);
+
+    let mut bad_resume = Executor::new();
+    bad_resume.create_thread(1, 10, |_, _| {});
+    bad_resume
+        .threads
+        .get_mut(&1)
+        .unwrap()
+        .set_state(ThreadState::BlockedOnRecv);
+    bad_resume
+        .orphaned_waits
+        .insert(1, StoppedQueueWait::CompletedResume(Resume::WouldBlock));
+    assert_eq!(
+        bad_resume.validate_control_evidence_invariants(),
+        Err(ExecutorControlInvariantError::OrphanedWaitCompletedResume(1))
+    );
+
+    let mut wrong_state = Executor::new();
+    wrong_state.create_thread(1, 10, |_, _| {});
+    wrong_state
+        .orphaned_waits
+        .insert(1, StoppedQueueWait::Recv(q));
+    assert_eq!(
+        wrong_state.validate_control_evidence_invariants(),
+        Err(ExecutorControlInvariantError::ReceiverWaiterStateMismatch(
+            1,
+            ThreadState::Stopped,
+        ))
+    );
+
+    let mut never_started = Executor::new();
+    never_started.create_mesg_queue(q, 1);
+    never_started.create_thread(1, 10, |_, _| {});
+    never_started
+        .threads
+        .get_mut(&1)
+        .unwrap()
+        .set_state(ThreadState::BlockedOnRecv);
+    never_started
+        .orphaned_waits
+        .insert(1, StoppedQueueWait::Recv(q));
+    assert_eq!(
+        never_started.validate_control_evidence_invariants(),
+        Err(ExecutorControlInvariantError::OrphanedWaitNeverStarted(1))
+    );
+
+    let mut missing_queue = Executor::new();
+    missing_queue.create_mesg_queue(q, 1);
+    missing_queue.create_thread(1, 10, move |y, _| {
+        let _ = y.suspend(Yield::BlockOnRecv {
+            mq_addr: q,
+            may_block: true,
+        });
+    });
+    missing_queue.start_thread(1);
+    while missing_queue.run_one_step() {}
+    missing_queue.create_mesg_queue(q, 1);
+    missing_queue.queues.remove(&q.offset());
+    assert_eq!(
+        missing_queue.validate_control_evidence_invariants(),
+        Err(ExecutorControlInvariantError::OrphanedWaitUnknownQueue(1, q))
+    );
+}

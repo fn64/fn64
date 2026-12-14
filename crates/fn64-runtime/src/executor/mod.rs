@@ -262,6 +262,10 @@ pub struct ExecutorControlEvidenceSnapshot {
     pub pending_resumes: Vec<PendingResumeEvidenceSnapshot>,
     /// Canonical ascending `ThreadId` order.
     pub stopped_waits: Vec<StoppedWaitEvidenceSnapshot>,
+    /// Canonical ascending `ThreadId` order. Blocked threads unlinked when
+    /// `osCreateMesgQueue` re-initialized their queue remain waiting without
+    /// belonging to any active queue.
+    pub orphaned_waits: Vec<StoppedWaitEvidenceSnapshot>,
     /// Canonical ascending guest-address order.
     pub queues: Vec<ExecutorQueueEvidenceSnapshot>,
     pub timers: TimerWheelEvidenceSnapshot,
@@ -298,6 +302,9 @@ pub enum ExecutorControlInvariantError {
     ReceiverWaiterStateMismatch(ThreadId, ThreadState),
     SenderWaiterStateMismatch(ThreadId, ThreadState),
     BlockedThreadMissingWaiter(ThreadId),
+    OrphanedWaitCompletedResume(ThreadId),
+    OrphanedWaitNeverStarted(ThreadId),
+    OrphanedWaitUnknownQueue(ThreadId, RdramAddr),
     SuspendedWaitThreadNotStopped(ThreadId),
     PendingResumeUnknownThread(ThreadId),
     PendingResumeThreadNotRunnable(ThreadId, ThreadState),
@@ -388,6 +395,12 @@ pub struct Executor {
     run_queue: Vec<ThreadId>,
     queues: HashMap<u32, MesgQueue>,
     stopped_waits: HashMap<ThreadId, StoppedQueueWait>,
+    /// Blocked queue operations unlinked when `osCreateMesgQueue` replaced an
+    /// active queue at the same address. Matching libultra's `osCreateMesgQueue`
+    /// reset of `mtqueue`/`fullqueue`, these threads stay in `BlockedOnRecv` /
+    /// `BlockedOnSend` and are not woken by future operations on the recreated
+    /// queue, while retaining their wait for `osStopThread` / `osDestroyThread`.
+    orphaned_waits: HashMap<ThreadId, StoppedQueueWait>,
     timers: TimerWheel,
     /// `osSetEventMesg`'s registration table (`docs/DESIGN.md` section 2:
     /// "a small EventTable... populated by osSetEventMesg_recomp"). Keyed
@@ -682,6 +695,47 @@ impl Executor {
                 }
             }
         }
+        for (&id, &wait) in &self.orphaned_waits {
+            let Some(thread) = self.threads.get(&id) else {
+                return Err(ExecutorControlInvariantError::WaiterUnknownThread(id));
+            };
+            if !waiters.insert(id) {
+                return Err(ExecutorControlInvariantError::DuplicateWaiterThread(id));
+            }
+            let queue_addr = match wait {
+                StoppedQueueWait::Recv(queue_addr) => {
+                    if thread.state() != ThreadState::BlockedOnRecv {
+                        return Err(ExecutorControlInvariantError::ReceiverWaiterStateMismatch(
+                            id,
+                            thread.state(),
+                        ));
+                    }
+                    queue_addr
+                }
+                StoppedQueueWait::Send(queue_addr, _, _) => {
+                    if thread.state() != ThreadState::BlockedOnSend {
+                        return Err(ExecutorControlInvariantError::SenderWaiterStateMismatch(
+                            id,
+                            thread.state(),
+                        ));
+                    }
+                    queue_addr
+                }
+                StoppedQueueWait::CompletedResume(_) => {
+                    return Err(ExecutorControlInvariantError::OrphanedWaitCompletedResume(
+                        id,
+                    ));
+                }
+            };
+            if !thread.has_started() {
+                return Err(ExecutorControlInvariantError::OrphanedWaitNeverStarted(id));
+            }
+            if !self.queues.contains_key(&queue_addr.offset()) {
+                return Err(ExecutorControlInvariantError::OrphanedWaitUnknownQueue(
+                    id, queue_addr,
+                ));
+            }
+        }
         for (&id, thread) in &self.threads {
             if matches!(
                 thread.state(),
@@ -785,6 +839,16 @@ impl Executor {
             .collect();
         stopped_waits.sort_by_key(|entry| entry.thread);
 
+        let mut orphaned_waits: Vec<_> = self
+            .orphaned_waits
+            .iter()
+            .map(|(&thread, &wait)| StoppedWaitEvidenceSnapshot {
+                thread,
+                wait: wait.evidence_snapshot(),
+            })
+            .collect();
+        orphaned_waits.sort_by_key(|entry| entry.thread);
+
         let mut queues: Vec<_> = self
             .queues
             .iter()
@@ -815,6 +879,7 @@ impl Executor {
             run_queue: self.run_queue.clone(),
             pending_resumes,
             stopped_waits,
+            orphaned_waits,
             queues,
             timers: self.timers.evidence_snapshot(),
             event_table,
@@ -1246,6 +1311,12 @@ impl Executor {
             .threads
             .get_mut(&id)
             .unwrap_or_else(|| panic!("osStartThread: no such thread id {id}"));
+        if self.orphaned_waits.contains_key(&id) {
+            // Public libultra `osStartThread` only schedules `OS_STATE_STOPPED`
+            // threads; a waiting thread unlinked by `osCreateMesgQueue` remains
+            // parked until explicitly stopped or destroyed.
+            return;
+        }
         assert_eq!(
             thread.state(),
             ThreadState::Stopped,
@@ -1350,6 +1421,7 @@ impl Executor {
     pub fn destroy_thread(&mut self, id: ThreadId) {
         self.remove_thread_from_waiters(id);
         self.stopped_waits.remove(&id);
+        self.orphaned_waits.remove(&id);
         if let Some(thread) = self.threads.get_mut(&id) {
             thread.set_state(ThreadState::Dead);
             thread.retire_saved_rcp_interrupt_mask();
@@ -1392,6 +1464,7 @@ impl Executor {
         self.run_queue.clear();
         self.pending_resume.clear();
         self.stopped_waits.clear();
+        self.orphaned_waits.clear();
         self.last_resumed_thread = None;
         self.host_kernel_work = None;
         ProcessExitSummary {
@@ -1511,7 +1584,13 @@ impl Executor {
     fn detach_queue_wait(&mut self, id: ThreadId, state: ThreadState) -> StoppedQueueWait {
         // Stop after A parks and before another thread or a device uses the
         // queue. The queue must stop owning the wait before A can be restarted.
-        let mut suspended = None;
+        let mut suspended = self.orphaned_waits.remove(&id).map(|wait| {
+            match (wait, state) {
+                (StoppedQueueWait::Recv(_), ThreadState::BlockedOnRecv)
+                | (StoppedQueueWait::Send(_, _, _), ThreadState::BlockedOnSend) => wait,
+                _ => panic!("osStopThread: mismatched orphaned waiter for blocked thread {id}"),
+            }
+        });
         for (&address, queue) in &mut self.queues {
             let sender = (state == ThreadState::BlockedOnSend && queue.has_blocked_senders())
                 .then(|| {
@@ -1572,8 +1651,37 @@ impl Executor {
     /// un-reset queue struct at a reused address) always replaces the
     /// entry wholesale via this one path, never a partial field write.
     pub fn create_mesg_queue(&mut self, mq_addr: RdramAddr, capacity: usize) {
-        self.queues
-            .insert(mq_addr.offset(), MesgQueue::new(capacity.max(1)));
+        if let Some(previous) = self
+            .queues
+            .insert(mq_addr.offset(), MesgQueue::new(capacity.max(1)))
+        {
+            // Public libultra `osCreateMesgQueue` resets `mtqueue` and
+            // `fullqueue` to `&__osThreadTail`, unlinking any threads already
+            // parked on `mq`. They stay waiting without belonging to the new
+            // queue and will not be woken by future sends/recvs on `mq`.
+            let snapshot = previous.evidence_snapshot();
+            for blocked in snapshot.blocked_receivers {
+                assert!(
+                    self.orphaned_waits
+                        .insert(blocked.id, StoppedQueueWait::Recv(mq_addr))
+                        .is_none(),
+                    "osCreateMesgQueue: thread {} already has an orphaned wait",
+                    blocked.id
+                );
+            }
+            for blocked in snapshot.blocked_senders {
+                assert!(
+                    self.orphaned_waits
+                        .insert(
+                            blocked.id,
+                            StoppedQueueWait::Send(mq_addr, blocked.msg, blocked.placement),
+                        )
+                        .is_none(),
+                    "osCreateMesgQueue: thread {} already has an orphaned wait",
+                    blocked.id
+                );
+            }
+        }
         // Initialize the guest's rdram struct (validCount=0, first=0,
         // msgCount=capacity) so a guest reading MQ_IS_FULL/MQ_GET_COUNT
         // before ever sending sees a correct empty-with-capacity queue,

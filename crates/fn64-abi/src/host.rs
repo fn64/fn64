@@ -2271,6 +2271,9 @@ mod simulation_digest {
         run_queue,
         pending_resumes,
         stopped_waits,
+        // Extends the v1 control-state projection alongside `stopped_waits`
+        // (same-commit digest comparisons include orphaned queue waiters).
+        orphaned_waits,
         queues,
         timers,
         event_table,
