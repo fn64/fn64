@@ -18,17 +18,44 @@ pub(crate) struct OsThreadDispatchGprs([u64; 32]);
 
 impl OsThreadDispatchGprs {
     const CONTEXT_OFFSET: u32 = 0x20;
-    const SAVED_REGISTERS: [u8; 29] = [
+    const CONTEXT_SLOTS: [u8; 29] = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
         28, 29, 30, 31,
     ];
+    const CONTEXT_END: u32 = Self::CONTEXT_OFFSET + 8 * Self::CONTEXT_SLOTS.len() as u32;
+
+    /// `sp` and `ra` are left zero: `osCreateThread` is a host shim that never
+    /// writes `context.sp`/`context.ra` into guest memory, and each dispatch
+    /// lane installs its own stack and thread-exit return in their place.
+    const fn host_owned(register: u8) -> bool {
+        matches!(register, 29 | 31)
+    }
 
     /// # Safety
-    /// `rdram` must be the process RDRAM allocation and `thread` a guest
-    /// `OSThread*` inside it.
+    /// `rdram` must be the process RDRAM allocation, at least
+    /// `DEFAULT_RDRAM_SIZE` bytes long.
     pub(crate) unsafe fn read(rdram: *mut u8, thread: u64) -> Self {
+        let vram = thread as u32;
+        let physical = vram & 0x1fff_ffff;
+        let extended = thread == vram as i32 as i64 as u64 || thread == vram as u64;
+        if !extended
+            || !(0x8000_0000..0xc000_0000).contains(&vram)
+            || physical
+                .checked_add(Self::CONTEXT_END)
+                .is_none_or(|end| end > fn64_runtime::rdram::DEFAULT_RDRAM_SIZE as u32)
+        {
+            panic!(
+                "osCreateThread_recomp: OSThread pointer {thread:#018x} is not a direct-mapped \
+                 KSEG0/KSEG1 RDRAM address with room for its 0x{:x}-byte saved context; first \
+                 dispatch cannot restore the context libultra would",
+                Self::CONTEXT_END
+            );
+        }
         let mut gprs = [0u64; 32];
-        for (slot, &register) in Self::SAVED_REGISTERS.iter().enumerate() {
+        for (slot, &register) in Self::CONTEXT_SLOTS.iter().enumerate() {
+            if Self::host_owned(register) {
+                continue;
+            }
             let offset = Self::CONTEXT_OFFSET + 8 * slot as u32;
             let hi = unsafe { read_stack_word(rdram, thread, offset) } as u64;
             let lo = unsafe { read_stack_word(rdram, thread, offset + 4) } as u64;
@@ -532,7 +559,7 @@ mod tests {
         // NWXE's retail boot creates two live threads with OSId 3 once
         // resident .data is faithfully seeded (docs/BOOT-NOTES-WM2000.md,
         // 2026-07-19): OSId carries no uniqueness contract on hardware.
-        let mut rdram = vec![0u8; 16384];
+        let rdram = process_lifetime_rdram();
         fn create(rdram: &mut [u8], handle: u64) {
             let mut ctx = ctx_zeroed();
             ctx.r4 = handle;
@@ -543,8 +570,8 @@ mod tests {
             rdram[sp_slot..sp_slot + 4].copy_from_slice(&0x8000_1000u32.to_ne_bytes());
             unsafe { osCreateThread_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
         }
-        create(&mut rdram, 0x8006_0000);
-        create(&mut rdram, 0x8006_0200);
+        create(rdram, 0x8006_0000);
+        create(rdram, 0x8006_0200);
 
         let first = resolve_thread_arg(0x8006_0000, "collision test");
         let second = resolve_thread_arg(0x8006_0200, "collision test");
@@ -822,8 +849,11 @@ mod tests {
     ) {
         crate::guest_crash::guest_boundary("test_dispatch_register_probe_entry", || {
             let ctx = unsafe { &*ctx };
-            // Record what the entry observed in $gp, $s0, $a0 and $sp.
-            for (slot, value) in [ctx.r28, ctx.r16, ctx.r4, ctx.r29].into_iter().enumerate() {
+            // Record what the entry observed in $gp, $s0, $a0, $sp and $ra.
+            for (slot, value) in [ctx.r28, ctx.r16, ctx.r4, ctx.r29, ctx.r31]
+                .into_iter()
+                .enumerate()
+            {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         value.to_ne_bytes().as_ptr(),
@@ -839,6 +869,27 @@ mod tests {
     /// `osCreateThread` and `osStartThread`; libultra's dispatcher restores
     /// it. Before the first-dispatch context load the entry saw `$gp == 0`
     /// and faulted on its first `gp`-relative store.
+    #[test]
+    fn first_dispatch_traps_osthread_pointers_outside_direct_rdram() {
+        let rdram = process_lifetime_rdram();
+        let last_fitting = 0xFFFF_FFFF_8080_0000 - u64::from(OsThreadDispatchGprs::CONTEXT_END);
+        let _ = unsafe { OsThreadDispatchGprs::read(rdram.as_mut_ptr(), last_fitting) };
+        for thread in [
+            0,
+            0x0000_1000,
+            0xFFFF_FFFF_C000_0000,
+            0x0000_0001_8000_0000,
+            last_fitting + 8,
+        ] {
+            let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                OsThreadDispatchGprs::read(rdram.as_mut_ptr(), thread)
+            }))
+            .expect_err("a non-direct OSThread pointer must trap before any RDRAM read");
+            let message = trapped.downcast_ref::<String>().expect("formatted panic");
+            assert!(message.contains("is not a direct-mapped"), "{thread:#x}: {message}");
+        }
+    }
+
     #[test]
     fn first_dispatch_restores_the_osthread_context_written_after_create() {
         let func_ptr: RecompFunc = test_dispatch_register_probe_entry;
@@ -866,6 +917,8 @@ mod tests {
         };
         write_slot(rdram, 0xe8, 0xFFFF_FFFF_800B_8500);
         write_slot(rdram, 0x98, 0x1234_5678_9ABC_DEF0);
+        write_slot(rdram, 0xf0, 0xFFFF_FFFF_8000_DEAD);
+        write_slot(rdram, 0x100, 0xFFFF_FFFF_8000_BEEF);
 
         let mut start_ctx = ctx_zeroed();
         start_ctx.r4 = handle;
@@ -879,6 +932,7 @@ mod tests {
         assert_eq!(observed(1), 0x1234_5678_9ABC_DEF0, "$s0 from context");
         assert_eq!(observed(2), 0x55, "$a0 is osCreateThread's arg");
         assert_eq!(observed(3), 0xFFFF_FFFF_8000_17F0, "$sp is the stack top minus 16");
+        assert_eq!(observed(4), 0, "stale context.ra never reaches the C lane");
         set_section_unloaded(idx);
     }
 }

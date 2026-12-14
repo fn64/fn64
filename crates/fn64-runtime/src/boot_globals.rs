@@ -105,11 +105,12 @@ impl Ipl3Build {
 
     /// `osCicId` as this IPL3 build stores it; the 6102/7101 build never
     /// writes the word, so it keeps its cold zero fill.
-    pub const fn os_cic_id(self) -> Option<u32> {
+    pub const fn os_cic_id(self) -> CicIdStore {
         match self {
-            Self::Cic6103Or7103 => Some(6103),
-            Self::Cic6105Or7105 => Some(6105),
-            Self::Cic6102Or7101 | Self::Cic6106Or7106 | Self::Cic7102 | Self::Unrecognized => None,
+            Self::Cic6103Or7103 => CicIdStore::Writes(6103),
+            Self::Cic6105Or7105 => CicIdStore::Writes(6105),
+            Self::Cic6102Or7101 => CicIdStore::NotWritten,
+            Self::Cic6106Or7106 | Self::Cic7102 | Self::Unrecognized => CicIdStore::Unmeasured,
         }
     }
 
@@ -118,6 +119,16 @@ impl Ipl3Build {
     pub const fn stores_mem_size_at_0x3f0(self) -> bool {
         matches!(self, Self::Cic6105Or7105)
     }
+}
+
+/// What an IPL3 build stores at [`OS_CIC_ID_ADDR`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CicIdStore {
+    Writes(u32),
+    /// Measured: this build's IPL3 never stores `osCicId`.
+    NotWritten,
+    /// No measurement exists, so fn64 cannot know what hardware leaves there.
+    Unmeasured,
 }
 
 /// Complete typed value set for the IPL-owned globals read during early boot.
@@ -148,7 +159,7 @@ impl IplBootGlobals {
             (OS_RESET_TYPE_ADDR, self.reset_type as u32),
             (OS_MEM_SIZE_ADDR, mem_size),
         ];
-        if let Some(cic_id) = self.ipl3.os_cic_id() {
+        if let CicIdStore::Writes(cic_id) = self.ipl3.os_cic_id() {
             words.push((OS_CIC_ID_ADDR, cic_id));
         }
         if self.ipl3.stores_mem_size_at_0x3f0() {
@@ -163,6 +174,14 @@ impl IplBootGlobals {
             "IplBootGlobals::install requires RDRAM storage through 0x{IPL_BOOT_GLOBAL_STORAGE_END:x}, got 0x{:x} bytes",
             storage.len()
         );
+        if self.ipl3.os_cic_id() == CicIdStore::Unmeasured {
+            eprintln!(
+                "fn64: IPL3 build {:?} has no measured boot-global stores; osCicId (0x310) and \
+                 the CIC-6105 RDRAM-size word (0x3f0) are left unwritten. A title that reads \
+                 them may diverge from hardware (fn64/fn64#278).",
+                self.ipl3
+            );
+        }
         let mut view = RdramViewMut::from_storage(storage);
         for (address, value) in self.words() {
             view.write_u32(address, value);
@@ -204,8 +223,12 @@ mod tests {
                     assert_eq!(view.read_u32(OS_ROM_BASE_ADDR), CART_ROM_KSEG1_BASE);
                     assert_eq!(view.read_u32(OS_RESET_TYPE_ADDR), expected_reset);
                     assert_eq!(view.read_u32(OS_MEM_SIZE_ADDR), 0x0080_0000);
-                    let cic_written = ipl3.os_cic_id().is_some();
-                    if let Some(cic_id) = ipl3.os_cic_id() {
+                    let cic_id = match ipl3.os_cic_id() {
+                        CicIdStore::Writes(cic_id) => Some(cic_id),
+                        CicIdStore::NotWritten | CicIdStore::Unmeasured => None,
+                    };
+                    let cic_written = cic_id.is_some();
+                    if let Some(cic_id) = cic_id {
                         assert_eq!(view.read_u32(OS_CIC_ID_ADDR), cic_id);
                     }
                     let size_mirror = ipl3.stores_mem_size_at_0x3f0();
@@ -228,9 +251,12 @@ mod tests {
 
     #[test]
     fn cic_id_matches_the_measured_ipl3_stores() {
-        assert_eq!(Ipl3Build::Cic6102Or7101.os_cic_id(), None);
-        assert_eq!(Ipl3Build::Cic6103Or7103.os_cic_id(), Some(6103));
-        assert_eq!(Ipl3Build::Cic6105Or7105.os_cic_id(), Some(6105));
+        assert_eq!(Ipl3Build::Cic6102Or7101.os_cic_id(), CicIdStore::NotWritten);
+        assert_eq!(Ipl3Build::Cic6103Or7103.os_cic_id(), CicIdStore::Writes(6103));
+        assert_eq!(Ipl3Build::Cic6105Or7105.os_cic_id(), CicIdStore::Writes(6105));
+        for unmeasured in [Ipl3Build::Cic6106Or7106, Ipl3Build::Cic7102, Ipl3Build::Unrecognized] {
+            assert_eq!(unmeasured.os_cic_id(), CicIdStore::Unmeasured);
+        }
         assert!(Ipl3Build::Cic6105Or7105.stores_mem_size_at_0x3f0());
         assert!(!Ipl3Build::Cic6103Or7103.stores_mem_size_at_0x3f0());
     }

@@ -899,7 +899,8 @@ from the unencrypted IPL3 code of every build in the permitted corpus: the
 stores `osCicId = 6105` and also writes the RDRAM size to `0x8000_03F0` before
 copying it to `osMemSize`; the 6102/7101 build never writes `osCicId`. The
 6106/7106 second stage is encrypted in ROM and 7102 is absent from the corpus,
-so those builds receive only the common words. Every measured build also stores the
+so those builds (and any unrecognized IPL3) receive only the common words and
+installation reports the unmeasured build on stderr (`CicIdStore::Unmeasured`). Every measured build also stores the
 PIF hand-off `s7` as `osVersion` at `0x8000_0314`; fn64 does not seed that word
 yet, so it stays zero until a public source fixes the retail `s7` value. Titles read `osCicId` directly:
 one 6105 title starts its main thread only when `osCicId == 6105`.
@@ -2664,12 +2665,16 @@ exception-vector family. `osCreateThread` constructs a recompiled context inside
 host thread. Its child Status restores the generated saved SR through the
 post-ERET active form, preserving only admitted CU fields and clearing BEV
 independently of caller mode/vector state. Its GPRs follow libultra's first
-dispatch: the coroutine's first resume (after `osStartThread`) loads every
-saved GPR from the guest `OSThread.context` (public `os_thread.h` layout at
+dispatch: the coroutine's first resume (after `osStartThread`) loads the
+saved GPRs from the guest `OSThread.context` (public `os_thread.h` layout at
 `OSThread + 0x20`), so context words a title writes between create and start,
 such as a small-data `gp`, reach the thread; then `a0` is the entry argument
 and `sp` is the supplied stack top minus 16, sign-extended, which reserves the
-o32 argument home area exactly as libultra's `osCreateThread` stores it. The generated module also exports section `(ROM, static VRAM,
+o32 argument home area exactly as libultra's `osCreateThread` stores it. The
+host shim never writes `context.sp`/`context.ra` to guest memory, so those two
+slots are not read: each lane installs its own stack and thread-exit return.
+An `OSThread*` that is not direct-mapped KSEG0/KSEG1 RDRAM with room for the
+saved context traps at first dispatch. The generated module also exports section `(ROM, static VRAM,
 size)` geometry. The existing DMA load registry records relocated heap bases,
 and host-first lookup maps a relocated callback back to its static typed
 function entry. Thus rs and C lanes share scheduling, peripherals, and

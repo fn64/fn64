@@ -38,8 +38,8 @@ pub mod vi;
 pub mod voice;
 
 pub use boot_globals::{
-    Ipl3Build, IplBootGlobals, IplResetType, CART_ROM_KSEG1_BASE, CIC_6105_MEM_SIZE_ADDR,
-    OS_CIC_ID_ADDR, OS_MEM_SIZE_ADDR, OS_RESET_TYPE_ADDR, OS_ROM_BASE_ADDR, OS_ROM_TYPE_ADDR,
+    CicIdStore, Ipl3Build, IplBootGlobals, IplResetType, CART_ROM_KSEG1_BASE,
+    CIC_6105_MEM_SIZE_ADDR, OS_CIC_ID_ADDR, OS_MEM_SIZE_ADDR, OS_RESET_TYPE_ADDR, OS_ROM_BASE_ADDR, OS_ROM_TYPE_ADDR,
     OS_TV_TYPE_ADDR,
 };
 pub use clock::{EmulatedInstant, OsTime};

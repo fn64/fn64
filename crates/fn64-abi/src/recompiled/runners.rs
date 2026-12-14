@@ -1602,9 +1602,7 @@ pub(crate) unsafe fn run_registered_entry(
 ) -> bool {
     let new_osthread_context = |status| {
         let mut ctx = new_osthread_context(status);
-        for (register, value) in dispatch_gprs.gprs().into_iter().enumerate() {
-            ctx.set_r(register as u8, value);
-        }
+        ctx.set_gprs(dispatch_gprs.gprs());
         ctx
     };
     let (catalog, program, registered) = with_host(|host| {

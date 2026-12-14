@@ -17,7 +17,7 @@ thread_local! {
 /// thread's first dispatch reads its `OSThread` after the creating call
 /// returns.
 pub(crate) fn process_lifetime_rdram() -> &'static mut [u8] {
-    Box::leak(vec![0u8; 0x10_0000].into_boxed_slice())
+    Box::leak(vec![0u8; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE].into_boxed_slice())
 }
 
 pub(crate) fn ctx_zeroed() -> RecompContext {
