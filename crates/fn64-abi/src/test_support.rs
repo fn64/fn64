@@ -12,6 +12,14 @@ thread_local! {
         std::cell::RefCell::new(vec![0; fn64_runtime::rdram::DEFAULT_RDRAM_SIZE].into_boxed_slice());
 }
 
+/// A zeroed RDRAM image that lives for the rest of the test process, as the
+/// shims' contract requires of the allocation they are handed: a spawned
+/// thread's first dispatch reads its `OSThread` after the creating call
+/// returns.
+pub(crate) fn process_lifetime_rdram() -> &'static mut [u8] {
+    Box::leak(vec![0u8; 0x10_0000].into_boxed_slice())
+}
+
 pub(crate) fn ctx_zeroed() -> RecompContext {
     RecompContext::zeroed()
 }

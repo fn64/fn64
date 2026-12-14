@@ -1598,7 +1598,15 @@ pub(crate) unsafe fn run_registered_entry(
     arg: u64,
     sp: u64,
     initial_status: Option<u32>,
+    dispatch_gprs: crate::thread::OsThreadDispatchGprs,
 ) -> bool {
+    let new_osthread_context = |status| {
+        let mut ctx = new_osthread_context(status);
+        for (register, value) in dispatch_gprs.gprs().into_iter().enumerate() {
+            ctx.set_r(register as u8, value);
+        }
+        ctx
+    };
     let (catalog, program, registered) = with_host(|host| {
         (
             host.canonical_recompiled_program.clone(),

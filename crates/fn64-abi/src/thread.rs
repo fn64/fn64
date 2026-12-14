@@ -5,6 +5,43 @@ use super::*;
 // Real dispatch via SectionRegistry, this wave.
 // ---------------------------------------------------------------------
 
+/// The GPR file libultra's dispatcher restores from `OSThread.context` when
+/// it first runs a created thread. Public `os_thread.h` lays the context out
+/// at `OSThread + 0x20` as 64-bit `at`..`t9`, `gp`, `sp`, `s8`, `ra` slots
+/// (`k0`/`k1` are never saved); `osCreateThread` fills only `a0`, `sp`, `ra`,
+/// and `pc`, so every other register is whatever the struct holds when the
+/// thread is first dispatched. Titles rely on that: one stores its small-data
+/// base into `context.gp` between `osCreateThread` and `osStartThread`, and its
+/// thread faults on the first `gp`-relative store without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OsThreadDispatchGprs([u64; 32]);
+
+impl OsThreadDispatchGprs {
+    const CONTEXT_OFFSET: u32 = 0x20;
+    const SAVED_REGISTERS: [u8; 29] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        28, 29, 30, 31,
+    ];
+
+    /// # Safety
+    /// `rdram` must be the process RDRAM allocation and `thread` a guest
+    /// `OSThread*` inside it.
+    pub(crate) unsafe fn read(rdram: *mut u8, thread: u64) -> Self {
+        let mut gprs = [0u64; 32];
+        for (slot, &register) in Self::SAVED_REGISTERS.iter().enumerate() {
+            let offset = Self::CONTEXT_OFFSET + 8 * slot as u32;
+            let hi = unsafe { read_stack_word(rdram, thread, offset) } as u64;
+            let lo = unsafe { read_stack_word(rdram, thread, offset + 4) } as u64;
+            gprs[register as usize] = (hi << 32) | lo;
+        }
+        Self(gprs)
+    }
+
+    pub(crate) const fn gprs(self) -> [u64; 32] {
+        self.0
+    }
+}
+
 /// `osCreateThread(OSThread *t, OSId id, void (*entry)(void *), void *arg,
 /// void *sp, OSPri pri)` -- `a0`=t (`ctx->r4`, the `OSThread*` rdram
 /// address), `a1`=id (`ctx->r5`), `a2`=entry vram (`ctx->r6`), `a3`=arg
@@ -53,6 +90,12 @@ pub unsafe extern "C" fn osCreateThread_recomp(rdram: *mut u8, ctx: *mut RecompC
         let entry_vram = ctx.r6 as u32;
         let arg = ctx.r7;
         let sp = read_stack_word(rdram, ctx.r29, 0x10) as u64;
+        // libultra's osCreateThread stores `(s64)(s32)sp - 16` as the saved
+        // `$sp`, reserving the o32 argument home area above the entry frame
+        // (measured in the osCreateThread bodies of two corpus titles). The
+        // entry function homes `a0` at `0(caller sp)`; without the reservation
+        // that store lands on whatever the game placed just above its stack.
+        let initial_sp = (sp as u32 as i32 as i64 - 16) as u64;
         let priority = read_stack_word(rdram, ctx.r29, 0x14) as Priority;
         #[cfg(feature = "recomp-rs")]
         let initial_recompiled_status = crate::recompiled::take_pending_osthread_status();
@@ -92,6 +135,7 @@ pub unsafe extern "C" fn osCreateThread_recomp(rdram: *mut u8, ctx: *mut RecompC
         // while the process's one Rdram buffer is still alive (the executor and
         // this pointer share the same lifetime, the whole process).
         let rdram_addr = rdram as usize;
+        let thread_handle_gpr = ctx.r4;
         let initial_rcp_interrupt_mask = fn64_runtime::SavedRcpInterruptMask::from_bits(0x3f)
             .expect("all six RCP interrupt sources fit the saved-mask type");
 
@@ -104,14 +148,19 @@ pub unsafe extern "C" fn osCreateThread_recomp(rdram: *mut u8, ctx: *mut RecompC
                     let rdram_ptr = rdram_addr as *mut u8;
                     with_active_yielder(id, rdram_ptr, yielder, || {
                         let _ = first_input; // Resume::Start; nothing to hand back at thread entry
+                        // First dispatch happens here, after `osStartThread`, so
+                        // context writes made after `osCreateThread` are visible.
+                        let dispatch_gprs =
+                            unsafe { OsThreadDispatchGprs::read(rdram_ptr, thread_handle_gpr) };
                         #[cfg(feature = "recomp-rs")]
                         if unsafe {
                             recompiled::run_registered_entry(
                                 rdram_ptr,
                                 entry_vram,
                                 arg,
-                                sp,
+                                initial_sp,
                                 initial_recompiled_status,
+                                dispatch_gprs,
                             )
                         } {
                             return;
@@ -120,6 +169,7 @@ pub unsafe extern "C" fn osCreateThread_recomp(rdram: *mut u8, ctx: *mut RecompC
                         let entry: RecompFunc = unsafe { std::mem::transmute(func_ptr) };
                         let mut entry_ctx = RecompContext::zeroed();
                         entry_ctx.arm_fpr_alias();
+                        entry_ctx.set_gprs(dispatch_gprs.gprs());
                         entry_ctx.r4 = arg;
                         // r29 ($sp) MUST be the real stack pointer osCreateThread's
                         // caller supplied (this shim's own `sp` argument, per o32
@@ -136,7 +186,7 @@ pub unsafe extern "C" fn osCreateThread_recomp(rdram: *mut u8, ctx: *mut RecompC
                         // the ROM passed as `sp` IS the real backing store, already
                         // part of the shared rdram buffer), so using the real `sp`
                         // value directly is correct, not a placeholder.
-                        entry_ctx.r29 = sp;
+                        entry_ctx.r29 = initial_sp;
                         let entry_ctx_ptr = &mut entry_ctx as *mut RecompContext;
                         with_legacy_recomp_context(&mut entry_ctx, || unsafe {
                             entry(rdram_ptr, entry_ctx_ptr)
@@ -578,7 +628,7 @@ mod tests {
 
         // A real, nonzero stack region within rdram -- well clear of
         // rdram's start, matching a real OSThread's dedicated stack buffer.
-        let mut rdram = vec![0u8; 16384];
+        let rdram = process_lifetime_rdram();
         let sp_vram: u64 = 0x8000_1000; // rdram offset 0x1000
 
         let mut ctx = ctx_zeroed();
@@ -599,12 +649,14 @@ mod tests {
         }
         run_to_idle();
 
-        // The spawned thread wrote 0xCAFE at (sp_vram + 0x18) == rdram
-        // offset 0x1018. Reaching this point at all (no EXC_BAD_ACCESS) AND
-        // seeing the real marker value both prove r29 was the real,
-        // nonzero sp, not a zeroed placeholder.
-        let written = u32::from_ne_bytes(rdram[0x1018..0x101C].try_into().unwrap());
+        // The spawned thread wrote 0xCAFE at (sp_vram - 0x10 + 0x18) ==
+        // rdram offset 0x1008: libultra reserves the 16-byte o32 argument
+        // home area below the supplied stack top. Reaching this point at all
+        // (no EXC_BAD_ACCESS) AND seeing the marker both prove r29 was the
+        // real stack, not a zeroed placeholder.
+        let written = u32::from_ne_bytes(rdram[0x1008..0x100C].try_into().unwrap());
         assert_eq!(written, 0xCAFE);
+        assert_eq!(u32::from_ne_bytes(rdram[0x1018..0x101C].try_into().unwrap()), 0);
         set_section_unloaded(idx);
     }
 
@@ -628,7 +680,7 @@ mod tests {
         ctx.r6 = 0x8010_0000; // entry vram
         ctx.r7 = 21; // arg
         ctx.r29 = 0xFFFF_FFFF_8000_0000; // sp (a fake, zeroed rdram region)
-        let mut rdram = vec![0u8; 64];
+        let rdram = process_lifetime_rdram();
         // priority read from stack at sp+0x14: leave zeroed -> priority 0.
         unsafe { osCreateThread_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
         unsafe {
@@ -677,7 +729,7 @@ mod tests {
             create_ctx.r6 = 0x8020_0000; // entry vram
             create_ctx.r7 = 7; // arg
             create_ctx.r29 = 0xFFFF_FFFF_8000_0000;
-            let mut inner_rdram = vec![0u8; 64];
+            let inner_rdram = process_lifetime_rdram();
             unsafe { osCreateThread_recomp(inner_rdram.as_mut_ptr(), &mut create_ctx as *mut _) };
             let mut start_ctx = ctx_zeroed();
             start_ctx.r4 = inner_handle_vram; // SAME handle, not the OSId
@@ -727,7 +779,7 @@ mod tests {
             let handle_vram = 0x8007_0000u64 + u64::from(case_idx) * 0x200;
 
             spawn_test_thread(boot_id, boot_pri, move || {
-                let mut rdram = vec![0u8; 128];
+                let rdram = process_lifetime_rdram();
                 let mut create_ctx = ctx_zeroed();
                 create_ctx.r4 = handle_vram;
                 create_ctx.r5 = u64::from(child_id);
@@ -760,6 +812,73 @@ mod tests {
             );
         }
 
+        set_section_unloaded(idx);
+    }
+
+    #[no_mangle]
+    unsafe extern "C" fn test_dispatch_register_probe_entry(
+        rdram: *mut u8,
+        ctx: *mut RecompContext,
+    ) {
+        crate::guest_crash::guest_boundary("test_dispatch_register_probe_entry", || {
+            let ctx = unsafe { &*ctx };
+            // Record what the entry observed in $gp, $s0, $a0 and $sp.
+            for (slot, value) in [ctx.r28, ctx.r16, ctx.r4, ctx.r29].into_iter().enumerate() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        value.to_ne_bytes().as_ptr(),
+                        rdram.add(0x3000 + 8 * slot),
+                        8,
+                    );
+                }
+            }
+        })
+    }
+
+    /// A title stores its small-data base into `context.gp` between
+    /// `osCreateThread` and `osStartThread`; libultra's dispatcher restores
+    /// it. Before the first-dispatch context load the entry saw `$gp == 0`
+    /// and faulted on its first `gp`-relative store.
+    #[test]
+    fn first_dispatch_restores_the_osthread_context_written_after_create() {
+        let func_ptr: RecompFunc = test_dispatch_register_probe_entry;
+        let idx = unsafe { register_section(0, 0x8031_0000, 0x10, &[(0x0, 4, func_ptr)]) };
+        set_section_loaded(idx);
+
+        let rdram = process_lifetime_rdram();
+        let handle: u64 = 0xFFFF_FFFF_8006_4000;
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = handle;
+        ctx.r5 = 510;
+        ctx.r6 = 0x8031_0000;
+        ctx.r7 = 0x55;
+        ctx.r29 = 0xFFFF_FFFF_8000_2000;
+        let sp_slot = RdramAddr::from_gpr(ctx.r29.wrapping_add(0x10)).offset() as usize;
+        rdram[sp_slot..sp_slot + 4].copy_from_slice(&0x8000_1800u32.to_ne_bytes());
+        unsafe { osCreateThread_recomp(rdram.as_mut_ptr(), &mut ctx as *mut _) };
+
+        // context.gp (OSThread + 0xe8) and context.s0 (OSThread + 0x98), as
+        // two big-endian-ordered 32-bit halves of each 64-bit slot.
+        let write_slot = |rdram: &mut [u8], offset: usize, value: u64| {
+            let base = 0x6_4000 + offset;
+            rdram[base..base + 4].copy_from_slice(&((value >> 32) as u32).to_ne_bytes());
+            rdram[base + 4..base + 8].copy_from_slice(&(value as u32).to_ne_bytes());
+        };
+        write_slot(rdram, 0xe8, 0xFFFF_FFFF_800B_8500);
+        write_slot(rdram, 0x98, 0x1234_5678_9ABC_DEF0);
+
+        let mut start_ctx = ctx_zeroed();
+        start_ctx.r4 = handle;
+        unsafe { osStartThread_recomp(rdram.as_mut_ptr(), &mut start_ctx as *mut _) };
+        run_to_idle();
+
+        let observed = |slot: usize| {
+            u64::from_ne_bytes(rdram[0x3000 + 8 * slot..0x3008 + 8 * slot].try_into().unwrap())
+        };
+        assert_eq!(observed(0), 0xFFFF_FFFF_800B_8500, "$gp from context");
+        assert_eq!(observed(1), 0x1234_5678_9ABC_DEF0, "$s0 from context");
+        assert_eq!(observed(2), 0x55, "$a0 is osCreateThread's arg");
+        assert_eq!(observed(3), 0xFFFF_FFFF_8000_17F0, "$sp is the stack top minus 16");
         set_section_unloaded(idx);
     }
 }

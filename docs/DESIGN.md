@@ -2663,7 +2663,13 @@ exception-vector family. `osCreateThread` constructs a recompiled context inside
 `GameThread` coroutine; it does not create another executor, RDRAM image, or
 host thread. Its child Status restores the generated saved SR through the
 post-ERET active form, preserving only admitted CU fields and clearing BEV
-independently of caller mode/vector state. The generated module also exports section `(ROM, static VRAM,
+independently of caller mode/vector state. Its GPRs follow libultra's first
+dispatch: the coroutine's first resume (after `osStartThread`) loads every
+saved GPR from the guest `OSThread.context` (public `os_thread.h` layout at
+`OSThread + 0x20`), so context words a title writes between create and start,
+such as a small-data `gp`, reach the thread; then `a0` is the entry argument
+and `sp` is the supplied stack top minus 16, sign-extended, which reserves the
+o32 argument home area exactly as libultra's `osCreateThread` stores it. The generated module also exports section `(ROM, static VRAM,
 size)` geometry. The existing DMA load registry records relocated heap bases,
 and host-first lookup maps a relocated callback back to its static typed
 function entry. Thus rs and C lanes share scheduling, peripherals, and

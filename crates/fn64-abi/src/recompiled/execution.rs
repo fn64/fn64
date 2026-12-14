@@ -1919,7 +1919,9 @@ pub(super) fn park_host_scheduled_exception(
         let active = crate::ACTIVE_THREAD_ID.with(|active| active.get());
         let handles = with_host(|host| host.thread_handle_vrams.clone());
         eprintln!(
-            "[fn64-exception-profile] exception={exception:?} active={active:?} thread_handles={handles:?} host_scheduled={host_scheduled}"
+            "[fn64-exception-profile] exception={exception:?} fault={fault:?} ra={:#x} sp={:#x} active={active:?} thread_handles={handles:?} host_scheduled={host_scheduled}",
+            ctx.r_u64(31),
+            ctx.r_u64(29)
         );
     }
     if !host_scheduled {

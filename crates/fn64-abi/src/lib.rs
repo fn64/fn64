@@ -2510,6 +2510,11 @@ impl RecompContext {
     /// stable address. Every dispatch site MUST call `arm_fpr_alias()` on the
     /// context (at its final address, before running any recompiled function)
     /// -- see that method's doc comment.
+    /// Overwrite `r1`..`r31` from an architectural GPR file; `r0` stays zero.
+    pub(crate) fn set_gprs(&mut self, r: [u64; 32]) {
+        (self.r1, self.r2, self.r3, self.r4, self.r5, self.r6, self.r7, self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15, self.r16, self.r17, self.r18, self.r19, self.r20, self.r21, self.r22, self.r23, self.r24, self.r25, self.r26, self.r27, self.r28, self.r29, self.r30, self.r31) = (r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[18], r[19], r[20], r[21], r[22], r[23], r[24], r[25], r[26], r[27], r[28], r[29], r[30], r[31]);
+    }
+
     pub fn zeroed() -> Self {
         // Safety: RecompContext is a `#[repr(C)]` struct of plain integers
         // and one raw pointer, all of which are valid when all-zero (a
