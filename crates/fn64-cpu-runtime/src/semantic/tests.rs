@@ -1835,3 +1835,133 @@
             }
         }
     }
+
+    #[test]
+    fn signed_arithmetic_overflow_raises_integer_overflow_exception_without_writing_dest() {
+        const SENTINEL: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        const BEQ_ZERO_ZERO_PLUS_2: u32 = 0x1000_0002;
+        let cases: &[(&str, u32, u8, u64, u64)] = &[
+            // ADDI $t1, $t0, 1
+            (
+                "addi",
+                (0x08 << 26) | (8 << 21) | (9 << 16) | 1,
+                9,
+                i32::MAX as i64 as u64,
+                0,
+            ),
+            // ADD $t2, $t0, $t1
+            (
+                "add",
+                (8 << 21) | (9 << 16) | (10 << 11) | 0x20,
+                10,
+                i32::MAX as i64 as u64,
+                1,
+            ),
+            // SUB $t2, $t0, $t1
+            (
+                "sub",
+                (8 << 21) | (9 << 16) | (10 << 11) | 0x22,
+                10,
+                i32::MIN as i64 as u64,
+                1,
+            ),
+            // DADDI $t1, $t0, 1
+            (
+                "daddi",
+                (0x18 << 26) | (8 << 21) | (9 << 16) | 1,
+                9,
+                i64::MAX as u64,
+                0,
+            ),
+            // DADD $t2, $t0, $t1
+            (
+                "dadd",
+                (8 << 21) | (9 << 16) | (10 << 11) | 0x2C,
+                10,
+                i64::MAX as u64,
+                1,
+            ),
+            // DSUB $t2, $t0, $t1
+            (
+                "dsub",
+                (8 << 21) | (9 << 16) | (10 << 11) | 0x2E,
+                10,
+                i64::MIN as u64,
+                1,
+            ),
+        ];
+
+        for &(name, word, dst, rs_val, rt_val) in cases {
+            // Primary slot.
+            let catalog = catalog_of(&[word]);
+            let mut ctx = RecompContext::new();
+            ctx.set_r(8, rs_val);
+            if dst != 9 {
+                ctx.set_r(9, rt_val);
+            }
+            ctx.set_r(dst, SENTINEL);
+
+            let result = run(&catalog, VA, 4, &mut ctx).unwrap();
+            assert_eq!(result.instructions, 1, "{name} primary attempted count");
+            assert!(
+                matches!(
+                    result.exit,
+                    BlockExit::Fault(CpuFault {
+                        at,
+                        kind: CpuFaultKind::Exception {
+                            exception: CpuException::IntegerOverflow,
+                            epc,
+                            branch_delay: false,
+                            instruction_code: 0,
+                            bad_vaddr: None,
+                            coprocessor: None,
+                        },
+                    }) if at == ExecutionKey::new(BANK, GuestPc::new(VA))
+                        && epc == GuestPc::new(VA)
+                ),
+                "{name} primary exit: {:?}",
+                result.exit
+            );
+            assert_eq!(
+                ctx.r_u64(dst),
+                SENTINEL,
+                "{name} primary must leave destination register untouched"
+            );
+
+            // Branch delay slot.
+            let delay_catalog = catalog_of(&[BEQ_ZERO_ZERO_PLUS_2, word, 0, 0]);
+            let mut delay_ctx = RecompContext::new();
+            delay_ctx.set_r(8, rs_val);
+            if dst != 9 {
+                delay_ctx.set_r(9, rt_val);
+            }
+            delay_ctx.set_r(dst, SENTINEL);
+
+            let delay_result = run(&delay_catalog, VA, 4, &mut delay_ctx).unwrap();
+            assert_eq!(delay_result.instructions, 2, "{name} delay attempted count");
+            assert!(
+                matches!(
+                    delay_result.exit,
+                    BlockExit::Fault(CpuFault {
+                        at,
+                        kind: CpuFaultKind::Exception {
+                            exception: CpuException::IntegerOverflow,
+                            epc,
+                            branch_delay: true,
+                            instruction_code: 0,
+                            bad_vaddr: None,
+                            coprocessor: None,
+                        },
+                    }) if at == ExecutionKey::new(BANK, GuestPc::new(VA + 4))
+                        && epc == GuestPc::new(VA)
+                ),
+                "{name} delay exit: {:?}",
+                delay_result.exit
+            );
+            assert_eq!(
+                delay_ctx.r_u64(dst),
+                SENTINEL,
+                "{name} delay slot must leave destination register untouched"
+            );
+        }
+    }

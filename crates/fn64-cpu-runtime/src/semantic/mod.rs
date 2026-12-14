@@ -53,9 +53,11 @@
 //! disabled COP1 use becomes a typed Coprocessor Unusable fault. Their register
 //! accesses use the physical-FGR model: FR=0 singles address each physical low
 //! word, FR=0 doubles require an even register and join adjacent low words, and
-//! FR=1 exposes each full 64-bit FGR. Explicitly OUT are COP2,
-//! `SYSCALL`/`BREAK`, conditional traps, 64-bit instruction admission, typed
-//! integer-overflow exceptions, and the remaining privileged-CPU surface.
+//! FR=1 exposes each full 64-bit FGR. Signed arithmetic overflow
+//! (`ADDI`/`ADD`/`SUB`/`DADDI`/`DADD`/`DSUB`) raises a typed
+//! [`CpuException::IntegerOverflow`] without modifying the destination
+//! register. Explicitly OUT are COP2, `SYSCALL`/`BREAK`, conditional traps,
+//! 64-bit instruction admission, and the remaining privileged-CPU surface.
 //! Unsupported decoded instructions remain loud [`StepFault::Unsupported`]s.
 //! Canonical 32-bit instruction translation is supplied by the one-unit
 //! [`crate::fetch::run_mapped_bank`] wrapper, which fetches by physical identity
@@ -1196,6 +1198,23 @@ impl Interp<'_> {
             },
             attempted: if site.branch_delay { 2 } else { 1 },
         };
+        // Signed arithmetic overflow (ADDI/ADD/SUB/DADDI/DADD/DSUB) raises
+        // ExcCode 12 (VR4300 User's Manual Chapter 16), leaving the destination
+        // register untouched, matching the AOT bank lane.
+        let overflow_trap = || StepFault::Cpu {
+            fault: CpuFault {
+                at: self.key(site.pc),
+                kind: CpuFaultKind::Exception {
+                    exception: CpuException::IntegerOverflow,
+                    epc: GuestPc::new(site.epc),
+                    branch_delay: site.branch_delay,
+                    instruction_code: 0,
+                    bad_vaddr: None,
+                    coprocessor: None,
+                },
+            },
+            attempted: if site.branch_delay { 2 } else { 1 },
+        };
 
         if instr.requires_cop0() && !ctx.cop0_usable() {
             return Err(StepFault::Cpu {
@@ -1412,6 +1431,7 @@ impl Interp<'_> {
             &mem_fault,
             &unsupported,
             &fpu_trap,
+            &overflow_trap,
             retired_before,
         )?;
         ctx.advance_cop0_random(1);
@@ -1579,6 +1599,7 @@ fn exec_straight(
     mem_fault: &dyn Fn(DataAccessError) -> StepFault,
     unsupported: &dyn Fn() -> StepFault,
     fpu_trap: &dyn Fn() -> StepFault,
+    overflow_trap: &dyn Fn() -> StepFault,
     retired_before: u32,
 ) -> Result<(), StepFault> {
     use Instruction::*;
@@ -1594,7 +1615,7 @@ fn exec_straight(
             let v = ctx
                 .r_s32(rs)
                 .checked_add(imm as i32)
-                .expect("MIPS ADDI integer overflow");
+                .ok_or_else(overflow_trap)?;
             ctx.set_r32(rt, v);
         }
         Addiu { rt, rs, imm } => ctx.set_r32(rt, ctx.r_s32(rs).wrapping_add(imm as i32)),
@@ -1610,7 +1631,7 @@ fn exec_straight(
             let v = ctx
                 .r_s32(rs)
                 .checked_add(ctx.r_s32(rt))
-                .expect("MIPS ADD integer overflow");
+                .ok_or_else(overflow_trap)?;
             ctx.set_r32(rd, v);
         }
         Addu { rd, rs, rt } => ctx.set_r32(rd, ctx.r_s32(rs).wrapping_add(ctx.r_s32(rt))),
@@ -1618,7 +1639,7 @@ fn exec_straight(
             let v = ctx
                 .r_s32(rs)
                 .checked_sub(ctx.r_s32(rt))
-                .expect("MIPS SUB integer overflow");
+                .ok_or_else(overflow_trap)?;
             ctx.set_r32(rd, v);
         }
         Subu { rd, rs, rt } => ctx.set_r32(rd, ctx.r_s32(rs).wrapping_sub(ctx.r_s32(rt))),
@@ -1750,7 +1771,7 @@ fn exec_straight(
         Daddi { rt, rs, imm } => {
             let v = (ctx.r_u64(rs) as i64)
                 .checked_add(imm as i64)
-                .expect("MIPS DADDI integer overflow") as u64;
+                .ok_or_else(overflow_trap)? as u64;
             ctx.set_r(rt, v);
         }
         Daddiu { rt, rs, imm } => ctx.set_r(rt, ctx.r_u64(rs).wrapping_add(imm as i64 as u64)),
@@ -1760,7 +1781,7 @@ fn exec_straight(
             let v = ctx
                 .r_s64(rs)
                 .checked_add(ctx.r_s64(rt))
-                .expect("MIPS DADD integer overflow") as u64;
+                .ok_or_else(overflow_trap)? as u64;
             ctx.set_r(rd, v);
         }
         Daddu { rd, rs, rt } => ctx.set_r(rd, ctx.r_u64(rs).wrapping_add(ctx.r_u64(rt))),
@@ -1768,7 +1789,7 @@ fn exec_straight(
             let v = ctx
                 .r_s64(rs)
                 .checked_sub(ctx.r_s64(rt))
-                .expect("MIPS DSUB integer overflow") as u64;
+                .ok_or_else(overflow_trap)? as u64;
             ctx.set_r(rd, v);
         }
         Dsubu { rd, rs, rt } => ctx.set_r(rd, ctx.r_u64(rs).wrapping_sub(ctx.r_u64(rt))),
