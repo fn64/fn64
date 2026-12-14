@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS results (
   signature_class TEXT,
   panic_site TEXT,
   raw TEXT,
+  index_row TEXT,
   PRIMARY KEY (run_id, rom_sha256)
 );
 CREATE INDEX IF NOT EXISTS results_rom ON results(rom_sha256);
@@ -95,22 +97,9 @@ CREATE TRIGGER IF NOT EXISTS rom_alias_append_only_d BEFORE DELETE ON rom_alias
 CREATE TRIGGER IF NOT EXISTS rom_alias_no_replace BEFORE INSERT ON rom_alias
   WHEN EXISTS (SELECT 1 FROM rom_alias WHERE raw_sha256 = NEW.raw_sha256)
   BEGIN SELECT RAISE(ABORT, 'rom aliases are append-only'); END;
--- INSERT OR REPLACE deletes the old row without firing a DELETE trigger unless
--- recursive_triggers is on, so refuse any insert that would replace one.
-CREATE TRIGGER IF NOT EXISTS runs_no_replace BEFORE INSERT ON runs
-  WHEN EXISTS (SELECT 1 FROM runs WHERE run_id = NEW.run_id
-               OR (source_digest = NEW.source_digest AND kind = NEW.kind AND IFNULL(fn64_sha, '') = IFNULL(NEW.fn64_sha, '')))
-  BEGIN SELECT RAISE(ABORT, 'runs are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS results_no_replace BEFORE INSERT ON results
   WHEN EXISTS (SELECT 1 FROM results WHERE run_id = NEW.run_id AND rom_sha256 = NEW.rom_sha256)
   BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
--- An explicit rowid can collide with an existing row under a different key.
-CREATE TRIGGER IF NOT EXISTS results_no_rowid_replace BEFORE INSERT ON results
-  WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM results WHERE rowid = NEW.rowid)
-  BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
-CREATE TRIGGER IF NOT EXISTS rom_alias_no_rowid_replace BEFORE INSERT ON rom_alias
-  WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM rom_alias WHERE rowid = NEW.rowid)
-  BEGIN SELECT RAISE(ABORT, 'rom aliases are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS runs_append_only_u BEFORE UPDATE ON runs
   BEGIN SELECT RAISE(ABORT, 'runs are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS runs_append_only_d BEFORE DELETE ON runs
@@ -120,6 +109,34 @@ CREATE TRIGGER IF NOT EXISTS results_append_only_u BEFORE UPDATE ON results
 CREATE TRIGGER IF NOT EXISTS results_append_only_d BEFORE DELETE ON results
   BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
 """
+
+SCHEMA_VERSION = 2
+# Guards whose definitions changed after databases existed: CREATE TRIGGER IF
+# NOT EXISTS keeps an old definition, so connect() replaces these by version.
+# INSERT OR REPLACE deletes the old row without firing a DELETE trigger unless
+# recursive_triggers is on, so refuse any insert that would replace one: by key,
+# or by an explicit rowid. In a BEFORE trigger an automatic rowid reads as -1,
+# so the rowid guard looks only at positive rowids, and the AFTER triggers keep
+# every stored rowid positive, so a nonpositive rowid never names a row.
+GUARDS = {
+    "runs_no_replace": """CREATE TRIGGER runs_no_replace BEFORE INSERT ON runs
+  WHEN EXISTS (SELECT 1 FROM runs WHERE (NEW.run_id > 0 AND run_id = NEW.run_id)
+               OR (source_digest = NEW.source_digest AND kind = NEW.kind AND IFNULL(fn64_sha, '') = IFNULL(NEW.fn64_sha, '')))
+  BEGIN SELECT RAISE(ABORT, 'runs are append-only'); END""",
+    "results_no_rowid_replace": """CREATE TRIGGER results_no_rowid_replace BEFORE INSERT ON results
+  WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM results WHERE rowid = NEW.rowid)
+  BEGIN SELECT RAISE(ABORT, 'results are append-only'); END""",
+    "rom_alias_no_rowid_replace": """CREATE TRIGGER rom_alias_no_rowid_replace BEFORE INSERT ON rom_alias
+  WHEN NEW.rowid > 0 AND EXISTS (SELECT 1 FROM rom_alias WHERE rowid = NEW.rowid)
+  BEGIN SELECT RAISE(ABORT, 'rom aliases are append-only'); END""",
+    **{f"{t}_positive_rowid": f"""CREATE TRIGGER {t}_positive_rowid AFTER INSERT ON {t}
+  WHEN NEW.rowid <= 0 BEGIN SELECT RAISE(ABORT, '{t} rowids are assigned by the ledger'); END"""
+       for t in ("runs", "results", "rom_alias")},
+}
+
+
+class StoreError(Exception):
+    """A ledger database the tool refuses to open or upgrade."""
 
 
 @dataclass
@@ -144,6 +161,9 @@ class Result:
     signature_class: str | None = None
     panic_site: str | None = None
     raw: str | None = None
+    # The index row a result written under a ROM key that is not itself an
+    # index entry counts as, fixed when recorded; None: the written key.
+    index_row: str | None = None
 
 
 RESULT_COLUMNS = [f.name for f in fields(Result)]
@@ -190,11 +210,17 @@ def private_dir(path: Path) -> Path:
 
 
 def write_private(path: Path, text: str) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.replace(tmp, path)
+    # mkstemp creates a new 0600 file exclusively; a stale temp file left by
+    # an earlier run (whatever its mode) is never reused.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def append_private(path: Path, line: str) -> None:
@@ -215,7 +241,26 @@ def connect(ledger_dir: Path) -> sqlite3.Connection:
     # REPLACE's implicit deletes fire the append-only DELETE triggers only with this on.
     conn.execute("PRAGMA recursive_triggers = ON")
     conn.executescript(SCHEMA)
+    if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        _upgrade(conn)
     return conn
+
+
+def _upgrade(conn: sqlite3.Connection) -> None:
+    # Re-read under the write lock: two first connects after an upgrade both see the old version.
+    with write_txn(conn):
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            return
+        bad = [t for t in ("runs", "results", "rom_alias") if conn.execute(f"SELECT 1 FROM {t} WHERE rowid <= 0 LIMIT 1").fetchone()]
+        if bad:
+            raise StoreError(f"{', '.join(bad)} hold rows with rowid <= 0, which the ledger never writes; "
+                             "inspect them by hand before this tool opens the database")
+        if "index_row" not in {r[1] for r in conn.execute("PRAGMA table_info(results)")}:
+            conn.execute("ALTER TABLE results ADD COLUMN index_row TEXT")
+        for name, sql in GUARDS.items():
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            conn.execute(sql)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 @contextmanager

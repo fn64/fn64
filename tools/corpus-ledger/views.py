@@ -73,6 +73,7 @@ class State:
     aliases: dict[str, str] = field(default_factory=dict)
     raw: State | None = None
     twin_disagreements: list[dict] = field(default_factory=list)
+    unattributed: list[str] = field(default_factory=list)
 
     def key_of(self, rom: str) -> str:
         return self.aliases.get(rom, rom)
@@ -101,8 +102,11 @@ def _epoch(iso: str | None) -> float | None:
 
 
 def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
-    """`index_rows` are the ROM index's sha256 entries: the raw view counts
-    each measurement once, under the index row it measured."""
+    """`index_rows` are the ROM index's sha256 entries. The raw view counts
+    each result under the index row `record` fixed for it (results.index_row),
+    else under the key it was written with; adding aliases later never moves
+    a stored result to another row. `unattributed` lists written keys that are
+    neither an index row nor attributed to one."""
     # One read transaction: a concurrent `record` commits between these SELECTs otherwise,
     # and results would name a run this snapshot never loaded.
     conn.execute("BEGIN")
@@ -116,19 +120,13 @@ def load_state(conn: sqlite3.Connection, index_rows: Iterable[str]) -> State:
     finally:
         conn.commit()
     order = {r["run_id"]: run_order(r) for r in runs}
-    # A row written under a ROM key that is not itself an index entry (a
-    # normalized key of a swapped file) counts as the lowest index row that
-    # aliases to it, never as an extra row.
     rows = set(index_rows)
-    preimages: dict[str, list[str]] = {}
-    for raw_key in rows:
-        if raw_key in aliases:
-            preimages.setdefault(aliases[raw_key], []).append(raw_key)
-    row_of = {key: min(raws) for key, raws in preimages.items() if key not in rows}
-    raw_rows, _ = _collapse(runs, raw, lambda rom: row_of.get(rom, rom))
+    raw_rows, _ = _collapse(runs, raw, lambda row: row["index_row"] or row["rom_sha256"])
     raw_state = State(runs, order, raw_rows, meta)
-    results, disagreements = _collapse(runs, raw, lambda rom: aliases.get(rom, rom))
-    return State(runs, order, results, meta, aliases, raw_state, disagreements)
+    results, disagreements = _collapse(runs, raw, lambda row: aliases.get(row["rom_sha256"], row["rom_sha256"]))
+    unattributed = sorted({row["rom_sha256"] for res in raw.values() for row in res.values()
+                           if not row["index_row"] and row["rom_sha256"] not in rows})
+    return State(runs, order, results, meta, aliases, raw_state, disagreements, unattributed)
 
 
 def _collapse(runs, raw, key_of) -> tuple[dict[int, dict[str, sqlite3.Row]], list[dict]]:
@@ -138,8 +136,8 @@ def _collapse(runs, raw, key_of) -> tuple[dict[int, dict[str, sqlite3.Row]], lis
     disagreements = []
     for run in runs:
         groups: dict[str, list[sqlite3.Row]] = {}
-        for rom, row in raw[run["run_id"]].items():
-            groups.setdefault(key_of(rom), []).append(row)
+        for row in raw[run["run_id"]].values():
+            groups.setdefault(key_of(row), []).append(row)
         chosen = {}
         for key, rows in groups.items():
             rows.sort(key=lambda r: (r["rom_sha256"] != key, r["rom_sha256"]))

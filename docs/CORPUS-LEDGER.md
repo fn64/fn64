@@ -36,11 +36,17 @@ regenerates `ledger.html`. Recording the same file again is refused.
   same bytes, even if a lane rewrites the file meanwhile. The digest covers the
   per-ROM measurement files (a JSONL; a reel's play records; Stage D's
   verdicts.json); sidecars (a reel's signatures.json, Stage D's run.json) are
-  read from the same snapshot but do not change a run's identity. A file
-  replaced or rewritten while `record` reads it (a changed inode, mtime or
-  size, or a file appearing or vanishing) makes `record` refuse the source; record
-  it again once the lane has finished. A file named `verdicts.json` is always
-  read as its Stage D directory.
+  read from the same snapshot but do not change a run's identity.
+- `record` refuses a source that changes while it reads it; record it again
+  once the lane has finished. It stamps each file (device, inode, size, mtime,
+  ctime) and the source directory before reading. Each file is read through an
+  open descriptor whose stamp must still match, and at the end the file set and
+  every stamp must be unchanged. That catches a rewrite, a replacement, a
+  rewrite that restores the mtime, and a directory swapped and restored mid-read.
+  It cannot catch a file that a lane left half-written before `record` began.
+- For `--kind stage-d`, a `verdicts.json` path means its directory, so both
+  spellings name one run. For every other kind a file is a file, whatever its
+  name. `--kind reel` refuses a file.
 - One transaction holds the run, its results, the reel's issue numbers and
   the inferred issue links. If any step fails, nothing is written and the same
   source can be recorded again.
@@ -49,12 +55,13 @@ regenerates `ledger.html`. Recording the same file again is refused.
 - `--started-at` takes an ISO-8601 time with a zone; anything else, including
   an empty value, is refused before a write. Without it the run starts at the
   source's mtime, kept to the microsecond so runs written within one second keep
-  their order.
+  their order. The time comes from the stamp `record` checked, not a later stat.
 - A reel's `signatures.json` issue must be null or a positive integer;
   `true`, `1.9`, `0` or `"12"` make `record` refuse the source.
-- Counts by index row read the ROM index: a row written under a normalized
-  key that is not itself an index entry counts as the lowest index row aliased
-  to it, so a missing alias never changes historical row counts.
+- A row written under a normalized key that is not itself an index entry
+  counts, by index row, as the lowest index row aliased to it when it was
+  recorded. `record` stores that row with the result (`results.index_row`),
+  so aliases added later never move a stored result.
 
 ## Recording from another host
 
@@ -127,9 +134,14 @@ directory 0700, files 0600:
 - `ledger.sqlite`: `runs` (fn64 sha, sha confidence, kind, scope, label, knobs,
   host, start time, source file), `results` (run x ROM) and `rom_alias`. All
   three are append-only; SQLite triggers reject updates, deletes and
-  `INSERT OR REPLACE` (including by explicit rowid), and the tool's own
-  connections turn on `recursive_triggers`. The triggers stop accidental
-  rewrites, not `DROP TABLE` or deleting the file. `signature_meta` holds
+  `INSERT OR REPLACE` (by key or by explicit rowid), and refuse any rowid at
+  or below zero, so a negative rowid can never name a row to replace. The
+  tool's own connections turn on `recursive_triggers`; the guards hold without
+  it. The triggers stop accidental rewrites, not `DROP TABLE` or deleting the
+  file. The schema carries a version (`PRAGMA user_version`). Opening an older
+  ledger replaces its guards and adds `results.index_row`. If the old ledger
+  holds a rowid at or below zero, the tool refuses to open it until someone
+  inspects that row. `signature_meta` holds
   issue numbers and owner overrides.
 - `ledger.html`: the dashboard. Open it as a file; it needs no server. Titles
   come from the private ROM index's file names.
@@ -178,7 +190,13 @@ checks them against a frozen copy), and the ledger stores reel rows under
 those exact keys so they match the pass's signatures.json. One difference
 applies to other kinds only: sweep probes print locations relative to
 `crates/` (`fn64-abi/src/x.rs:1:2`), which the ledger reads as
-`crates/fn64-abi/...` where the reel, as before, cuts to the file name.
+`crates/fn64-abi/...` where the reel, as before, cuts to the file name. Ledger
+signatures also turn absolute paths inside a message into `crates/...` or
+`<path>`, so no signature carries a host path, a user name, a worktree or a ROM
+file name, and the same panic reads the same from every checkout. This changed
+four signature texts after first ingest: three sweep panics whose message is
+the panic header, and one gate refusal. Their stored rows keep the old text and
+later runs carry the new one.
 
 | form | meaning |
 |---|---|

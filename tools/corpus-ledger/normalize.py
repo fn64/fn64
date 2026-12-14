@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable, Iterable
 from fnmatch import fnmatchcase
@@ -21,9 +22,29 @@ OS_EVENTS = {0: "SW1", 1: "SW2", 2: "CART", 3: "COUNTER", 4: "SP", 5: "SI", 6: "
 RAW_DROP = ("census", "heartbeats", "summary", "closure", "report", "bank_info", "top_hot")
 
 
-def _stamp(path: Path) -> tuple[int, int, int]:
-    st = path.stat()
-    return st.st_ino, st.st_mtime_ns, st.st_size
+_CHANGED = "{path} changed while it was read; record it again once the lane has finished writing"
+
+
+def _stamp_of(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _stamp(path: Path) -> tuple[int, int, int, int, int]:
+    return _stamp_of(path.stat())
+
+
+def _read_stamped(path: Path, stamp: tuple, source: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if _stamp_of(os.fstat(fd)) != stamp:
+            raise SourceError(_CHANGED.format(path=source))
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            data = handle.read()
+        if _stamp_of(os.fstat(fd)) != stamp:
+            raise SourceError(_CHANGED.format(path=source))
+        return data
+    finally:
+        os.close(fd)
 
 
 class SourceError(Exception):
@@ -45,29 +66,40 @@ class Snapshot:
         self.root, self.files, self.single, self.mtime_ns = root, files, single, mtime_ns
 
     @classmethod
-    def read(cls, path: Path) -> "Snapshot":
-        """Refuses a source that changed while it was read: every file's
-        (inode, mtime_ns, size) and the file set itself must match before and
-        after, so the snapshot is one generation of the source. A lone
-        verdicts.json is read as its Stage D directory, so both spellings of
-        one run share a digest."""
-        if path.is_file() and path.name == "verdicts.json":
-            path = path.parent
+    def read(cls, path: Path, kind: str) -> "Snapshot":
+        """One generation of a source, or SourceError. Every file is stamped
+        (device, inode, size, mtime, ctime) first, read through a descriptor
+        whose fstat must match its stamp before and after the read, and the
+        file set, the stamps and the source directory's own stamp must all be
+        unchanged at the end. A write, a rename or a swapped directory during
+        the read changes one of them (a rewrite that restores the mtime still
+        moves the ctime). Not detected: a writer that finished before the first
+        stat and left a half-written file, so record after the lane finishes."""
         if path.is_file():
-            names = {path.name: path}
-            single = True
+            if kind == "reel":
+                raise SourceError("--kind reel takes a corpus-reel full-<commit> directory, not a file")
+            if kind == "stage-d":
+                if path.name != "verdicts.json":
+                    raise SourceError(f"a stage-d source is its output directory or that directory's verdicts.json, not {path.name}")
+                path = path.parent
+        if path.is_file():
+            names, single = {path.name: path}, True
         elif path.is_dir():
-            names = cls._members(path)
-            single = False
+            names, single = cls._members(path), False
         else:
             raise SourceError(f"{path} does not exist")
+        root = None if single else _stamp(path)
         before = {n: _stamp(f) for n, f in names.items()}
-        files = {n: f.read_bytes() for n, f in names.items()}
+        files = {n: _read_stamped(f, before[n], path) for n, f in names.items()}
         after_names = names if single else cls._members(path)
-        if after_names.keys() != names.keys() or any(_stamp(f) != before[n] for n, f in names.items()):
-            raise SourceError(f"{path} changed while it was read; record it again once the lane has finished writing")
-        anchor = path / "verdicts.json" if not single and "verdicts.json" in names else path
-        return cls(path, files, single, anchor.stat().st_mtime_ns)
+        if (after_names.keys() != names.keys() or any(_stamp(f) != before[n] for n, f in names.items())
+                or (root is not None and _stamp(path) != root)):
+            raise SourceError(_CHANGED.format(path=path))
+        if single:
+            anchor = before[path.name]
+        else:
+            anchor = before["verdicts.json"] if "verdicts.json" in names else root
+        return cls(path, files, single, anchor[3])
 
     @classmethod
     def _members(cls, path: Path) -> dict[str, Path]:

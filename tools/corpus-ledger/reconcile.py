@@ -29,6 +29,11 @@ def _cum_a_at(state: views.State, sha: str) -> int | None:
     return rows[-1]["A"] if rows else None
 
 
+def _rows(state: views.State, run) -> int | None:
+    """Index rows a run measured, from the same view the pass counts read."""
+    return None if run is None else len(state.results[run["run_id"]])
+
+
 def at(obj, *path):
     """A summary claim, or None (a gap) when any step of the path is missing."""
     for step in path:
@@ -56,7 +61,8 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     check("byte-order twins agree within a run", 0, len(keyed.twin_disagreements), "rom_alias + results")
 
     summary_path = pm_state / "fn64-corpus-audit/wave2/latest-summary.json"
-    s = json.loads(summary_path.read_text(encoding="utf-8"))
+    check("latest-summary.json present", True, summary_path.is_file() or None, "fn64-corpus-audit/wave2/latest-summary.json")
+    s = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
     matrix = views.latest_matrix(state, [])
     src = "latest-summary.json"
     check("Stage A passed (latest main, cumulative)", at(s, "stage_a_passed"), _matrix_count(matrix, "A", True), src)
@@ -78,7 +84,7 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     lw = at(s, "long_window_1800f")
     c18 = _run(state, "89aee26c", "census-1800f", "341")
     src18 = src + " long_window_1800f"
-    check("89aee26c 1800f rows", at(lw, "rows"), c18["rom_count"] if c18 else None, src18)
+    check("89aee26c 1800f rows", at(lw, "rows"), _rows(state, c18), src18)
     check("89aee26c 1800f rc==0 reaching 1800 fields", at(lw, "survives_1800_rc0"),
           _count(state, c18, lambda r: r["rc"] == 0 and (r["vi_fields"] or 0) >= 1800), src18)
     check("89aee26c 1800f panics before 1800", at(lw, "panic_before_1800"), _count(state, c18, lambda r: r["rc"] not in (0, None)), src18)
@@ -115,7 +121,7 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
         rs = json.loads((reel_dir / "summary.json").read_text(encoding="utf-8"))
         rp = json.loads((reel_dir / "progress.json").read_text(encoding="utf-8"))
         rsrc = "reel full-b11613ef4c"
-        check("reel play records", at(rs, "roms"), reel["rom_count"], rsrc + " summary.json")
+        check("reel play records", at(rs, "roms"), _rows(state, reel), rsrc + " summary.json")
         check("reel stage C (non-black)", at(rs, "by_stage", "C"), _count(state, reel, lambda r: r["non_uniform"] == 1), rsrc + " summary.json")
         check("reel crashed", at(rp, "results", "crashed"), _count(state, reel, lambda r: r["signature_class"] == "panic"), rsrc + " progress.json")
         check("reel timed out", at(rp, "results", "timed_out"), _count(state, reel, lambda r: r["signature_class"] == "timeout"), rsrc + " progress.json")
@@ -140,7 +146,7 @@ def run(keyed: views.State, index: list[dict], pm_state: Path) -> list[dict]:
     if sd_dir.is_dir() and sd and (sd_dir / "summary.json").is_file():
         ss = json.loads((sd_dir / "summary.json").read_text(encoding="utf-8"))
         dsrc = "stage-d sample summary.json"
-        check("Stage D ROMs measured", at(ss, "roms"), sd["rom_count"], dsrc)
+        check("Stage D ROMs measured", at(ss, "roms"), _rows(state, sd), dsrc)
         check("Stage D D0 (survived)", at(ss, "d0_survived"), _count(state, sd, lambda r: json.loads(r["raw"]).get("d0") is True), dsrc)
         check("Stage D D1+ (input-responsive)", at(ss, "d1_input_responsive"), _count(state, sd, lambda r: r["d_tier"] in ("D1", "D2")), dsrc)
         check("Stage D D2 (sustained play)", at(ss, "d2_sustained_play"), _count(state, sd, lambda r: r["d_tier"] == "D2"), dsrc)

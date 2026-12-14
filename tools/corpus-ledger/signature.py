@@ -40,6 +40,23 @@ def normalize_location(location: str, *, crate_relative: bool = False) -> str:
     return loc.rsplit("/", 1)[-1] if "/" in loc else loc
 
 
+# An absolute path inside a message: a panic header ("panicked at /home/...")
+# or an error naming a file. ROM file names hold spaces, brackets and commas,
+# so a path runs to a ":<space or digit>", a quote or the end of the line,
+# erring toward scrubbing too much. "a/b" and "3/4" are not absolute.
+_ABS_PATH = re.compile(r"""(?<![\w.~-])/[^\s/:'"][^:'"\n]*?(?=:\s|:\d|:$|['"]|$)""")
+
+
+def scrub_paths(text: str) -> str:
+    """Absolute paths in a message become repo-relative (crates/..., as in a
+    location) or `<path>`, so a signature carries no host path, user name or
+    worktree and reads the same from every checkout."""
+    def repo_relative(m: re.Match) -> str:
+        rel = _LOCATION_ROOTS.match(m.group(0))
+        return next(g for g in rel.groups() if g) if rel else "<path>"
+    return _ABS_PATH.sub(repo_relative, text)
+
+
 def _normalize_message(message: str) -> str:
     message = re.sub(r"\b[0-9a-f]{32,}\b", "H", message)
     message = re.sub(r"0x[0-9a-fA-F]+", "0xN", message)
@@ -53,13 +70,18 @@ def panic_site(location: str, *, crate_relative: bool = False) -> str:
 
 def panic_signature(location: str, message: str, *, crate_relative: bool = False) -> str:
     """The reel's crash signature: site without column, first message line with
-    hashes and numbers collapsed, cut at 160 characters."""
+    hashes and numbers collapsed, cut at 160 characters. Ledger rows
+    (`crate_relative`) also scrub absolute paths from the message; the reel's
+    issue keys stay byte for byte."""
     first = message.splitlines()[0] if message else ""
+    if crate_relative:
+        first = scrub_paths(first)
     return f"{panic_site(location, crate_relative=crate_relative)} | {_normalize_message(first)[:160]}"
 
 
 def _reason(text: str, limit: int = 120) -> str:
     first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    first = scrub_paths(first)
     first = re.sub(r"\b[0-9A-Fa-f]{12,}\b", "H", first)
     return _normalize_message(first)[:limit].strip()
 

@@ -164,6 +164,23 @@ def state_with_owners(conn, index: list[dict]) -> views.State:
 
 # --- record ----------------------------------------------------------------------
 
+def attribute_index_rows(conn, results: list, index_rows: frozenset[str]) -> None:
+    """Fix, for a result written under a ROM key that is not an index entry,
+    the index row it counts as: the lowest index row whose alias is that key,
+    among the aliases recorded now. Stored with the result, so aliases added
+    later never move it. Runs inside the caller's write_txn."""
+    preimages: dict[str, list[str]] = {}
+    for raw, key in conn.execute("SELECT raw_sha256, rom_key FROM rom_alias"):
+        if raw in index_rows:
+            preimages.setdefault(key, []).append(raw)
+    for r in results:
+        if r.rom_sha256 not in index_rows:
+            rows = preimages.get(r.rom_sha256)
+            if not rows:
+                raise LedgerError(f"ROM {r.rom_sha256[:12]} is neither an index row nor the key of one")
+            r.index_row = min(rows)
+
+
 def iso_of_ns(ns: int) -> str:
     """Microsecond UTC time: whole seconds would tie runs written in one second."""
     secs, rem = divmod(ns, 1_000_000_000)
@@ -192,8 +209,8 @@ def parse_started(text: str) -> str:
 
 def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: str, scope: str, label: str,
                knobs: str | None, owner_lane: str | None, host: str | None, started_at: str | None,
-               sha_note: str | None, resolver, display_source: str) -> int:
-    snap = normalize.Snapshot.read(source)
+               sha_note: str | None, resolver, display_source: str, index_rows: frozenset[str]) -> int:
+    snap = normalize.Snapshot.read(source, kind)
     results, recorded_commits = normalize.load_source(snap, kind, resolver)
     reel_issues = read_reel_issues(snap) if kind == "reel" else {}
     started = parse_started(started_at) if started_at is not None else iso_of_ns(snap.mtime_ns)
@@ -219,6 +236,7 @@ def record_run(conn, *, source: Path, kind: str, sha: str | None, confidence: st
     # One transaction: a run never lands without its issue links, so a failure
     # leaves nothing behind and the same source can be recorded again.
     with store.write_txn(conn):
+        attribute_index_rows(conn, results, index_rows)
         run_id = store.insert_run(conn, run, results)
         for sig, issue in reel_issues.items():
             store.set_signature_meta(conn, sig, issue, None, f"reel:{source.name}")
@@ -269,7 +287,7 @@ def cmd_record(args) -> None:
         conn, source=src, kind=args.kind, sha=args.sha, confidence="recorded", scope=args.scope,
         label=args.label or src.name, knobs=args.knobs, owner_lane=args.lane, host=args.host or socket.gethostname(),
         started_at=args.started_at, sha_note=None, resolver=normalize.make_resolver(known_roms(conn, index)),
-        display_source=str(src).replace(str(Path.home()), "~"),
+        display_source=str(src).replace(str(Path.home()), "~"), index_rows=frozenset(e["sha256"] for e in index),
     )
     state = state_of(conn, index)
     run = state.run(run_id)
@@ -304,6 +322,7 @@ def cmd_ingest_legacy(args) -> None:
                 conn, source=path, kind=s["kind"], sha=s.get("sha"), confidence=s["confidence"], scope=s["scope"],
                 label=s["label"], knobs=s.get("knobs"), owner_lane=s.get("lane"), host=None, started_at=started,
                 sha_note=s.get("note"), resolver=resolver, display_source=s["path"],
+                index_rows=frozenset(e["sha256"] for e in index),
             )
         except store.DuplicateRun as err:
             dup += 1
@@ -556,7 +575,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     try:
         args.func(args)
-    except (LedgerError, normalize.SourceError, store.DuplicateRun, ValueError) as err:
+    except (LedgerError, normalize.SourceError, store.DuplicateRun, store.StoreError, ValueError) as err:
         print(f"ledger: {err}", file=sys.stderr)
         return 2
     return 0

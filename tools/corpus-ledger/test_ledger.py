@@ -657,29 +657,84 @@ class RecordTests(unittest.TestCase):
         (self.root / f"{name}/signatures.json").write_text(json.dumps({key: {"issue": issue}}))
         return self.root / name, key
 
-    def test_directory_snapshot_refuses_a_file_replaced_mid_read(self):
-        d = self.root / "full-g"
-        for rom in ("aa", "bb"):
-            (d / f"roms/{rom}/play").mkdir(parents=True)
-            (d / f"roms/{rom}/play/record.json").write_text(json.dumps({"rom": rom, "gen": 1}))
-        real = Path.read_bytes
-        swapped = []
+    def reel_records(self, name, gens=(1, 1)):
+        d = self.root / name
+        for rom, gen in zip(("aa", "bb"), gens):
+            (d / f"roms/{rom}/play").mkdir(parents=True, exist_ok=True)
+            (d / f"roms/{rom}/play/record.json").write_text(json.dumps({"rom": rom, "gen": gen}))
+        return d
 
-        def read_then_swap(path):
-            data = real(path)
-            if not swapped:
-                target = d / "roms/bb/play/record.json"
-                tmp = target.with_suffix(".new")
-                tmp.write_text(json.dumps({"rom": "bb", "gen": 2}))
-                os.replace(tmp, target)
-                swapped.append(target)
+    def mutate_after_first_read(self, mutate, after_second=None):
+        real = normalize._read_stamped
+        calls = []
+
+        def read(path, stamp, source):
+            try:
+                data = real(path, stamp, source)
+            finally:
+                calls.append(path)
+                if len(calls) == 2 and after_second:
+                    after_second()
+            if len(calls) == 1:
+                mutate()
             return data
+        return mock.patch.object(normalize, "_read_stamped", read)
 
-        with mock.patch.object(Path, "read_bytes", read_then_swap):
+    def test_directory_snapshot_refuses_a_file_replaced_mid_read(self):
+        d = self.reel_records("full-g")
+        target = d / "roms/bb/play/record.json"
+
+        def replace():
+            tmp = target.with_suffix(".new")
+            tmp.write_text(json.dumps({"rom": "bb", "gen": 2}))
+            os.replace(tmp, target)
+        with self.mutate_after_first_read(replace):
             with self.assertRaisesRegex(normalize.SourceError, "changed while it was read"):
-                normalize.Snapshot.read(d)
-        self.assertTrue(swapped)
-        self.assertEqual(normalize.Snapshot.read(d).json("roms/bb/play/record.json")["gen"], 2)
+                normalize.Snapshot.read(d, "reel")
+        self.assertEqual(normalize.Snapshot.read(d, "reel").json("roms/bb/play/record.json")["gen"], 2)
+
+    def test_snapshot_refuses_a_same_size_rewrite_that_restores_the_mtime(self):
+        d = self.reel_records("full-h")
+        files = [d / "roms/aa/play/record.json", d / "roms/bb/play/record.json"]
+
+        def rewrite():
+            for f in files:
+                st = f.stat()
+                f.write_text(f.read_text().replace('"gen": 1', '"gen": 2'))
+                os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+        with self.mutate_after_first_read(rewrite):
+            with self.assertRaisesRegex(normalize.SourceError, "changed while it was read"):
+                normalize.Snapshot.read(d, "reel")
+
+    def test_snapshot_refuses_a_directory_swapped_during_the_read(self):
+        d = self.reel_records("full-s")
+        other = self.reel_records("full-other", gens=(2, 2))
+        parked = self.root / "full-s.parked"
+
+        def swap():
+            os.rename(d, parked)
+            os.rename(other, d)
+
+        def restore():
+            os.rename(d, other)
+            os.rename(parked, d)
+        try:
+            with self.mutate_after_first_read(swap, restore):
+                with self.assertRaisesRegex(normalize.SourceError, "changed while it was read"):
+                    normalize.Snapshot.read(d, "reel")
+        finally:
+            if parked.exists():
+                os.rename(d, other)
+                os.rename(parked, d)
+
+    def test_the_start_time_is_the_stamp_that_was_validated(self):
+        src = self.sweep("st.jsonl", [{"sha256": ROMS[0], "rc": 0}])
+        os.utime(src, ns=(1_800_000_000_123_456_789, 1_800_000_000_123_456_789))
+        snap = normalize.Snapshot.read(src, "sweep-60f")
+        self.assertEqual(snap.mtime_ns, 1_800_000_000_123_456_789)
+        d = self.reel_records("full-t")
+        root_mtime = d.stat().st_mtime_ns
+        self.assertEqual(normalize.Snapshot.read(d, "reel").mtime_ns, root_mtime)
 
     def test_row_counts_come_from_the_index_not_alias_coverage(self):
         entries, twin_key, _ = self.write_roms()
@@ -708,7 +763,62 @@ class RecordTests(unittest.TestCase):
         state = views.load_state(store.connect(self.ldir), self.index_rows())
         self.assertEqual(views.funnel(state.raw, 2)[-1]["B"], 2)
         self.assertEqual(sorted(state.raw.results[1]), sorted(e["sha256"] for e in entries))
+        self.assertEqual((state.run(1)["rom_count"], reconcile._rows(state.raw, state.run(1))), (3, 2))
         self.assertEqual(views.funnel(state, 1)[-1]["B"], 1)
+
+    def test_completing_the_aliases_never_moves_a_stored_result(self):
+        z = self.rom_image(4)
+        v64 = bytearray(len(z)); v64[0::2], v64[1::2] = z[1::2], z[0::2]
+        n64 = bytearray(len(z)); n64[0::4], n64[1::4], n64[2::4], n64[3::4] = z[3::4], z[2::4], z[1::4], z[0::4]
+        entries = []
+        for name, data in (("Pair2.v64", bytes(v64)), ("Pair2.n64", bytes(n64))):
+            (self.root / name).write_bytes(data)
+            entries.append({"sha256": hashlib.sha256(data).hexdigest(), "path": str(self.root / name)})
+        self.index.write_text(json.dumps({"entries": entries}))
+        key = hashlib.sha256(z).hexdigest()
+        low, high = sorted(e["sha256"] for e in entries)
+        part = self.root / "high-only.json"
+        part.write_text(json.dumps({high: key}))
+        self.assertEqual(self.cli("alias", str(part))[0], 0)
+        rows = [{"sha256": k, "rc": 0, "vi_irqs": 5, "blank": False} for k in (high, key)]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("hk.jsonl", rows)))[0], 0)
+
+        def counts():
+            state = views.load_state(store.connect(self.ldir), self.index_rows())
+            return (len(state.raw.results[1]), views.funnel(state.raw, 2)[-1]["B"], views.funnel(state, 1)[-1]["B"], state.unattributed)
+        before = counts()
+        self.assertEqual(before, (1, 1, 1, []))
+        self.assertEqual(self.cli("alias", "--compute")[0], 0)
+        self.assertEqual(counts(), before)
+
+    def test_ledger_signatures_carry_no_absolute_path_and_reel_keys_do_not_move(self):
+        header = "thread 'main' (7) panicked at /Users/someone/wt/crates/fn64-abi/src/si/mod.rs:225:9:"
+        named = "failed to open /Volumes/Ext/roms/Some Title (U) [!], v2.z64: no such file"
+        self.assertEqual(sig.panic_signature("fn64-abi/src/si/mod.rs:225:9", header, crate_relative=True),
+                         "crates/fn64-abi/src/si/mod.rs:225 | thread 'main' (N) panicked at crates/fnN-abi/src/si/mod.rs:N:N:")
+        self.assertEqual(sig.panic_signature("fn64-abi/src/a.rs:1:1", named, crate_relative=True),
+                         "crates/fn64-abi/src/a.rs:1 | failed to open <path>: no such file")
+        self.assertEqual(sig.refusal_signature("gate_rom_recompile: FAILED: cannot read /home/u/My Rom (E).bin"), "refuse:cannot read <path>")
+        self.assertEqual(sig.panic_signature("fn64-abi/src/a.rs:1:1", "ratio 3/4 in bank a/b", crate_relative=True),
+                         "crates/fn64-abi/src/a.rs:1 | ratio N/N in bank a/b")
+        crash = {"location": "/Users/someone/wt/crates/fn64-abi/src/si/mod.rs:225:9", "message": header}
+        self.assertEqual(full.crash_signature({"crash": crash}), _old_reel_crash_signature({"crash": crash}))
+        rows = [{"sha256": ROMS[0], "rc": -6, "panic_loc": "fn64-abi/src/si/mod.rs:225:9", "panic_msg": header}]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("p.jsonl", rows)))[0], 0)
+        stored = store.connect(self.ldir).execute("SELECT signature FROM results").fetchone()[0]
+        self.assertNotIn("/Users", stored)
+
+    def test_private_writes_are_0600_whatever_was_there_before(self):
+        self.ldir.mkdir(mode=0o700)
+        target = self.ldir / "scoreboard.json"
+        target.write_text("old")
+        os.chmod(target, 0o644)
+        stale = self.ldir / f".scoreboard.json.{os.getpid()}.tmp"
+        stale.write_text("stale")
+        os.chmod(stale, 0o644)
+        store.write_private(target, "new")
+        self.assertEqual((target.read_text(), stat.S_IMODE(target.stat().st_mode)), ("new", 0o600))
+        self.assertEqual(sorted(p.name for p in self.ldir.iterdir() if p.name.startswith(".scoreboard")), [stale.name])
 
     def test_alias_keys_with_a_trailing_newline_are_refused(self):
         entries, twin_key, _ = self.write_roms()
@@ -759,14 +869,25 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(got[full_sig], (88, "manual"))
         self.assertIn((88, ledger.PREFIX_SOURCE), got.values())
 
-    def test_a_results_file_named_verdicts_json_is_not_a_sweep(self):
+    def test_verdicts_json_is_a_stage_d_spelling_only_for_stage_d(self):
         d = self.root / "vj"
         d.mkdir()
-        (d / "verdicts.json").write_text(json.dumps({"sha256": ROMS[0], "rc": 0}) + "\n")
+        body = json.dumps({"sha256": ROMS[0], "rc": 0}) + "\n"
+        (d / "verdicts.json").write_text(body)
+        self.assertEqual(normalize.Snapshot.read(d / "verdicts.json", "sweep-60f").digest(), hashlib.sha256(body.encode()).hexdigest())
         rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(d / "verdicts.json"))
+        self.assertEqual(rc, 0, out)
+        sd = self.root / "sdv"
+        sd.mkdir()
+        (sd / "verdicts.json").write_text(json.dumps({ROMS[1]: {"d0": True}}))
+        self.assertEqual(normalize.Snapshot.read(sd / "verdicts.json", "stage-d").digest(), normalize.Snapshot.read(sd, "stage-d").digest())
+        rec = self.root / "full-f/roms/abc/play"
+        rec.mkdir(parents=True)
+        (rec / "record.json").write_text(json.dumps({"rom_sha256": ROMS[0], "fn64_commit": self.sha_a, "capture": {}}))
+        (self.root / "full-f/verdicts.json").write_text("{}")
+        rc, out = self.cli("record", "--kind", "reel", str(self.root / "full-f/verdicts.json"))
         self.assertEqual(rc, 2, out)
-        self.assertIn("takes a results file", out)
-        self.assertEqual(normalize.Snapshot.read(d / "verdicts.json").digest(), normalize.Snapshot.read(d).digest())
+        self.assertIn("not a file", out)
 
     def test_reel_issue_values_must_be_issue_numbers(self):
         for i, value in enumerate((True, 1.9, 0, "12", -3)):
@@ -784,16 +905,70 @@ class RecordTests(unittest.TestCase):
         rows = reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), index, pm)
         stage_a = next(r for r in rows if r["check"].startswith("Stage A passed"))
         self.assertEqual((stage_a["claimed"], stage_a["match"]), (None, False))
+        (pm / "fn64-corpus-audit/wave2/latest-summary.json").unlink()
+        rows = reconcile.run(views.load_state(store.connect(self.ldir), self.index_rows()), index, pm)
+        present = next(r for r in rows if r["check"] == "latest-summary.json present")
+        self.assertEqual((present["ledger"], present["match"]), (None, False))
 
-    def test_an_explicit_negative_rowid_does_not_block_later_inserts(self):
-        entries, twin_key, _ = self.write_roms()
+    def test_no_rowid_can_replace_a_row_even_without_recursive_triggers(self):
+        entries, twin_key, lone_key = self.write_roms()
+        self.assertEqual(self.cli("alias", "--compute")[0], 0)
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a,
+                                  str(self.sweep("r.jsonl", [{"sha256": e["sha256"], "rc": 0} for e in entries])))[0], 0)
+        plain = sqlite3.connect(self.ldir / "ledger.sqlite")
+        self.assertEqual(plain.execute("PRAGMA recursive_triggers").fetchone()[0], 0)
+        before = [plain.execute(f"SELECT rowid, * FROM {t} ORDER BY rowid").fetchall() for t in ("runs", "results", "rom_alias")]
+        for rowid in (-2, -1, 0, 1):
+            for verb in ("INSERT", "INSERT OR REPLACE"):
+                with self.assertRaises(sqlite3.DatabaseError, msg=(verb, rowid, "rom_alias")):
+                    plain.execute(f"{verb} INTO rom_alias(rowid, raw_sha256, rom_key, source, recorded_at) VALUES (?, ?, ?, 't', 't')",
+                                  (rowid, "e" * 64, lone_key))
+                with self.assertRaises(sqlite3.DatabaseError, msg=(verb, rowid, "results")):
+                    plain.execute(f"{verb} INTO results(rowid, run_id, rom_sha256) VALUES (?, 1, ?)", (rowid, "e" * 64))
+                with self.assertRaises(sqlite3.DatabaseError, msg=(verb, rowid, "runs")):
+                    plain.execute(f"{verb} INTO runs(run_id, sha_confidence, kind, scope, label, recorded_at, source_file, source_digest, rom_count) "
+                                  "VALUES (?, 'unknown', 'diag', 'main', 'x', 't', 'f', ?, 0)", (rowid, f"d{rowid}{verb}"))
+        plain.rollback()
+        after = [plain.execute(f"SELECT rowid, * FROM {t} ORDER BY rowid").fetchall() for t in ("runs", "results", "rom_alias")]
+        self.assertEqual(before, after)
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b,
+                                  str(self.sweep("s.jsonl", [{"sha256": entries[0]["sha256"], "rc": 0}])))[0], 0)
+
+    def old_store(self, rev):
+        src = subprocess.run(["git", "-C", str(TOOL), "show", f"{rev}:tools/corpus-ledger/store.py"],
+                             capture_output=True, text=True, check=True).stdout
+        mod = self.root / f"store_{rev}"
+        mod.mkdir()
+        (mod / f"store_{rev}.py").write_text(src)
+        sys.path.insert(0, str(mod))
+        try:
+            return __import__(f"store_{rev}")
+        finally:
+            sys.path.remove(str(mod))
+
+    def test_an_older_ledger_gets_the_current_guards_and_index_row_column(self):
+        old = self.old_store("03343f23").connect(self.ldir)
+        old.close()
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a,
+                                  str(self.sweep("u.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)
         conn = store.connect(self.ldir)
-        conn.execute("INSERT INTO rom_alias(rowid, raw_sha256, rom_key, source, recorded_at) VALUES (-1, ?, ?, 't', 't')",
-                     (entries[0]["sha256"], twin_key))
-        conn.commit()
-        rc, out = self.cli("alias", "--compute")
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(conn.execute("SELECT count(*) FROM rom_alias").fetchone()[0], 3)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], store.SCHEMA_VERSION)
+        self.assertIn("index_row", {r[1] for r in conn.execute("PRAGMA table_info(results)")})
+        sql = {r[0]: r[1] for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'")}
+        for name, definition in store.GUARDS.items():
+            self.assertEqual(sql[name], definition)
+        plain = sqlite3.connect(self.ldir / "ledger.sqlite")
+        with self.assertRaises(sqlite3.DatabaseError):
+            plain.execute("INSERT INTO rom_alias(rowid, raw_sha256, rom_key, source, recorded_at) VALUES (-1, ?, ?, 't', 't')", (ROMS[1], ROMS[2]))
+
+    def test_an_older_ledger_holding_a_nonpositive_rowid_is_refused_loudly(self):
+        old = self.old_store("03343f23").connect(self.ldir)
+        old.execute("INSERT INTO rom_alias(rowid, raw_sha256, rom_key, source, recorded_at) VALUES (-1, ?, ?, 't', 't')", (ROMS[0], ROMS[1]))
+        old.commit()
+        old.close()
+        rc, out = self.cli("funnel")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("rom_alias hold rows with rowid <= 0", out)
 
     def test_record_reports_rows_and_distinct_roms_and_search_sees_twin_titles(self):
         entries, _, _ = self.write_roms()
