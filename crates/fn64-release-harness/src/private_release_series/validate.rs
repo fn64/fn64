@@ -480,9 +480,7 @@ pub(super) fn sha256_file(path: &Path, field: &str) -> Result<(u64, String), Pri
 pub(super) fn validate_absolute_no_parent(path: &Path, field: &str) -> Result<(), PrivateReleaseSeriesError> {
     if !path.is_absolute()
         || path.as_os_str().is_empty()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
+        || crate::private_fs::has_parent_segment(path)
     {
         return Err(error(format!(
             "{field} {} must be absolute and contain no '..' component",
@@ -506,6 +504,11 @@ pub(super) fn reject_symlink_components(
     let mut current = PathBuf::new();
     for component in components.into_iter().take(limit) {
         current.push(component.as_os_str());
+        // A bare Windows prefix (`\\?\C:`) names the volume device, not its root
+        // directory, and cannot be inspected as a path.
+        if matches!(component, Component::Prefix(_)) {
+            continue;
+        }
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(error(format!(

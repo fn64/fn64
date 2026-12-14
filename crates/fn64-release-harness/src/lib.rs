@@ -24,6 +24,9 @@ mod render_evidence;
 mod report_series;
 mod unsupported_journal;
 
+#[cfg(test)]
+mod test_paths;
+
 pub use certification_profile::{
     CertificationProfileError, CertificationProfileIdentity, CertificationRequirement,
     CertificationRequirementClass, CertificationRequirementRef, FullParityV1,

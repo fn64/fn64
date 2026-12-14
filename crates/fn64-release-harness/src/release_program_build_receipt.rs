@@ -736,6 +736,7 @@ fn error(message: impl Into<String>) -> ReleaseProgramBuildReceiptError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_paths::absolute;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1345,13 +1346,13 @@ mod tests {
         let receipt = ReleaseProgramBuildReceipt {
             schema: RELEASE_PROGRAM_BUILD_RECEIPT_SCHEMA.to_owned(),
             child_executable: ReleaseProgramFileIdentity {
-                path: "/private/fn64/child".to_owned(),
+                path: absolute("/private/fn64/child"),
                 bytes: 999,
                 sha256: "11".repeat(32),
             },
             lane: ReleaseProgramBuildLane::TypedBlock {
                 pack: ReleaseProgramFileIdentity {
-                    path: "/private/fn64/program.pack".to_owned(),
+                    path: absolute("/private/fn64/program.pack"),
                     bytes: 789,
                     sha256: "22".repeat(32),
                 },
@@ -1363,9 +1364,13 @@ mod tests {
             },
             receipt_sha256: String::new(),
         };
-        assert_eq!(
-            receipt.recompute_receipt_sha256().unwrap(),
+        // The digest covers the path bytes, so each form has its own golden;
+        // tools/private_input_admission.py selftest pins both.
+        let golden = if cfg!(windows) {
+            "cc23c106dbb4f3d90e06d0b24d0bb4a995b5384cadf28a20587090bd430672d7"
+        } else {
             "3ce6e14e0a67c1837ca506e85815d20b6b9fe45f70b8a425ef2eeaf0ab6cd650"
-        );
+        };
+        assert_eq!(receipt.recompute_receipt_sha256().unwrap(), golden);
     }
 }

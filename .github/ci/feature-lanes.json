@@ -266,17 +266,6 @@
             "run",
             "-p",
             "fn64-cpu-runtime-codegen"
-          ],
-          "tracked": [
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 295,
-              "tests": [
-                "tests::runtime_trap_is_host_bound_for_direct_and_indirect_dispatch"
-              ]
-            }
           ]
         }
       ],
@@ -405,32 +394,6 @@
               "os": [
                 "windows-latest"
               ],
-              "issue": 291,
-              "tests": [
-                "release_run_env::tests::accepts_exact_generic_or_legacy_tuple_and_derives_journal",
-                "release_run_env::tests::rejects_partial_mixed_relative_and_noncanonical_tuples",
-                "release_run_env::tests::rejects_unknown_class_instead_of_relabelling_it",
-                "release_program_build_receipt::tests::canonical_receipt_digest_has_a_fixed_cross_language_golden"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 292,
-              "tests": [
-                "private_input_admission::tests::corpus::shared_content_free_corpus_matches_rust_policy",
-                "private_input_admission::tests::corpus::typed_characterization_loader_rejects_non_characterization_scope",
-                "private_input_admission::tests::corpus::typed_characterization_loader_rejects_readiness_and_artifact_drift",
-                "private_input_admission::tests::corpus::typed_characterization_loader_returns_only_stable_captured_raw_windows",
-                "private_release_series::tests::launches_and_reverifies_ten_fresh_child_processes",
-                "release_matrix::tests::part1::exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
               "issue": 294,
               "tests": [
                 "tests::committed_vi_boundary_expires_after_a_controller_operation",
@@ -460,32 +423,6 @@
                 "windows-latest"
               ],
               "issue": 282
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 291,
-              "tests": [
-                "release_run_env::tests::accepts_exact_generic_or_legacy_tuple_and_derives_journal",
-                "release_run_env::tests::rejects_partial_mixed_relative_and_noncanonical_tuples",
-                "release_run_env::tests::rejects_unknown_class_instead_of_relabelling_it",
-                "release_program_build_receipt::tests::canonical_receipt_digest_has_a_fixed_cross_language_golden"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 292,
-              "tests": [
-                "private_input_admission::tests::corpus::shared_content_free_corpus_matches_rust_policy",
-                "private_input_admission::tests::corpus::typed_characterization_loader_rejects_non_characterization_scope",
-                "private_input_admission::tests::corpus::typed_characterization_loader_rejects_readiness_and_artifact_drift",
-                "private_input_admission::tests::corpus::typed_characterization_loader_returns_only_stable_captured_raw_windows",
-                "private_release_series::tests::launches_and_reverifies_ten_fresh_child_processes",
-                "release_matrix::tests::part1::exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper"
-              ]
             },
             {
               "os": [
@@ -526,32 +463,6 @@
               "os": [
                 "windows-latest"
               ],
-              "issue": 291,
-              "tests": [
-                "release_run_env::tests::accepts_exact_generic_or_legacy_tuple_and_derives_journal",
-                "release_run_env::tests::rejects_partial_mixed_relative_and_noncanonical_tuples",
-                "release_run_env::tests::rejects_unknown_class_instead_of_relabelling_it",
-                "release_program_build_receipt::tests::canonical_receipt_digest_has_a_fixed_cross_language_golden"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 292,
-              "tests": [
-                "private_input_admission::tests::corpus::shared_content_free_corpus_matches_rust_policy",
-                "private_input_admission::tests::corpus::typed_characterization_loader_rejects_non_characterization_scope",
-                "private_input_admission::tests::corpus::typed_characterization_loader_rejects_readiness_and_artifact_drift",
-                "private_input_admission::tests::corpus::typed_characterization_loader_returns_only_stable_captured_raw_windows",
-                "private_release_series::tests::launches_and_reverifies_ten_fresh_child_processes",
-                "release_matrix::tests::part1::exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
               "issue": 294,
               "tests": [
                 "tests::committed_vi_boundary_expires_after_a_controller_operation",
@@ -561,16 +472,6 @@
                 "tests::committed_vi_boundary_owns_memory_and_audio_before_post_edge_host_mutation",
                 "tests::live_gate_rejects_expired_boundary_without_writing_a_report",
                 "tests::live_gate_rejects_legacy_unidentified_native_boundary"
-              ]
-            },
-            {
-              "os": [
-                "ubuntu-latest",
-                "local"
-              ],
-              "issue": 289,
-              "tests": [
-                "generated_runner_build::tests::part1::independent_emitter_source_measurement_matches_the_linked_receipt"
               ]
             },
             {
@@ -617,32 +518,6 @@
               "os": [
                 "windows-latest"
               ],
-              "issue": 291,
-              "tests": [
-                "release_run_env::tests::accepts_exact_generic_or_legacy_tuple_and_derives_journal",
-                "release_run_env::tests::rejects_partial_mixed_relative_and_noncanonical_tuples",
-                "release_run_env::tests::rejects_unknown_class_instead_of_relabelling_it",
-                "release_program_build_receipt::tests::canonical_receipt_digest_has_a_fixed_cross_language_golden"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 292,
-              "tests": [
-                "private_input_admission::tests::corpus::shared_content_free_corpus_matches_rust_policy",
-                "private_input_admission::tests::corpus::typed_characterization_loader_rejects_non_characterization_scope",
-                "private_input_admission::tests::corpus::typed_characterization_loader_rejects_readiness_and_artifact_drift",
-                "private_input_admission::tests::corpus::typed_characterization_loader_returns_only_stable_captured_raw_windows",
-                "private_release_series::tests::launches_and_reverifies_ten_fresh_child_processes",
-                "release_matrix::tests::part1::exported_private_series_matrix_path_admits_public_fixture_and_rejects_tamper"
-              ]
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
               "issue": 294,
               "tests": [
                 "tests::committed_vi_boundary_expires_after_a_controller_operation",
@@ -652,16 +527,6 @@
                 "tests::committed_vi_boundary_owns_memory_and_audio_before_post_edge_host_mutation",
                 "tests::live_gate_rejects_expired_boundary_without_writing_a_report",
                 "tests::live_gate_rejects_legacy_unidentified_native_boundary"
-              ]
-            },
-            {
-              "os": [
-                "ubuntu-latest",
-                "local"
-              ],
-              "issue": 289,
-              "tests": [
-                "generated_runner_build::tests::part1::independent_emitter_source_measurement_matches_the_linked_receipt"
               ]
             },
             {
@@ -722,17 +587,6 @@
                 "windows-latest"
               ],
               "issue": 282
-            },
-            {
-              "os": [
-                "windows-latest"
-              ],
-              "issue": 291,
-              "tests": [
-                "commands::run_wm_writer_audit::tests::parser_requires_exact_private_input_shapes_without_echoing_paths",
-                "commands::validate_executable_image_group::tests::cli_accepts_exact_bounded_shape",
-                "commands::validate_executable_image_group::tests::requested_identity_and_geometry_binding_rejects_every_mismatch"
-              ]
             }
           ]
         },

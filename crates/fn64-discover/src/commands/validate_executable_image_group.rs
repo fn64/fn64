@@ -225,11 +225,12 @@ fn valid_group_name(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::test_paths::absolute;
 
     fn valid_args() -> Vec<String> {
         [
             "--rom",
-            "/private/rom.z64",
+            &absolute("/private/rom.z64"),
             "--group-name",
             "FN64_EXECUTABLE_IMAGE_GENERAL_EXCEPTION",
             "--image-id",
@@ -243,14 +244,14 @@ mod tests {
             "--word-count",
             "4",
             "--capture",
-            "/private/capture-1.json",
+            &absolute("/private/capture-1.json"),
             "--capture",
-            "/private/capture-2.json",
+            &absolute("/private/capture-2.json"),
             "--capture",
-            "/private/capture-3.json",
+            &absolute("/private/capture-3.json"),
         ]
         .into_iter()
-        .map(str::to_owned)
+        .map(|argument| argument.to_owned())
         .collect()
     }
 
