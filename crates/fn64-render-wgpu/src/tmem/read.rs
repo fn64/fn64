@@ -383,7 +383,7 @@ impl PreparedTexelReader {
             tile,
             lut_mode,
             kind: prepared_kind,
-            scope: AddressScope::of(tile, kind),
+            scope: AddressScope::of(tile, lut_mode),
         })
     }
 
@@ -692,7 +692,7 @@ pub fn read_texel<S: TmemByteSource + ?Sized>(
 ) -> Result<DecodedPhysicalTexel, PhysicalTexelReadError> {
     let kind = preflight(tile, lut_mode)?;
     validate_address_scope(tile, kind)?;
-    let scope = AddressScope::of(tile, kind);
+    let scope = AddressScope::of(tile, lut_mode);
     let snapshot = state.snapshot();
     let bytes = ByteSourceAdapter(state);
     let texel = match kind {
@@ -786,18 +786,15 @@ impl AddressScope {
         }
     }
 
-    /// RT64's `or(isRgba32, usesTlut)`, in this reader's own terms. The
-    /// `ReadKind::Indexed` arm is reached only under an enabled TLUT
-    /// (`preflight` classifies a TLUT-disabled CI tile through
-    /// `resolve_indexed_texel`, which refuses it long before here), and
-    /// `PixelSize::Bits32` is the RGBA32 half of the same disjunction.
-    const fn of(tile: TileDescriptor, kind: ReadKind) -> Self {
-        if matches!(kind, ReadKind::Indexed { .. }) {
-            return Self::LowHalf;
-        }
-        match tile.size() {
-            PixelSize::Bits32 => Self::LowHalf,
-            _ => Self::FullTmem,
+    /// RT64's `or(isRgba32, usesTlut)`, keyed on the TLUT mode rather than
+    /// the read kind: a TLUT-disabled CI tile still reads as
+    /// `ReadKind::Indexed` (its index aliases to intensity), yet addresses
+    /// the full 4 KiB like any other non-TLUT read.
+    fn of(tile: TileDescriptor, lut_mode: TextureLutMode) -> Self {
+        if lut_mode != TextureLutMode::Disabled || tile.size() == PixelSize::Bits32 {
+            Self::LowHalf
+        } else {
+            Self::FullTmem
         }
     }
 }
@@ -1101,6 +1098,39 @@ mod tests {
         let decoded = read_texel(&source, ci16, addressed, TextureLutMode::Disabled)
             .expect("TLUT-disabled CI16 aliases to IAIA");
         assert_eq!(decoded.texel().rgba8888(), [0x42, 0x37, 0x42, 0x37]);
+    }
+
+    /// RT64 `or(isRgba32, usesTlut)`: a TLUT-disabled CI tile addresses the
+    /// full 4 KiB, so a tile in the high half reads its own bytes rather
+    /// than wrapping into the low half. The enabled-TLUT read of the same
+    /// tile keeps the low-half mask.
+    #[test]
+    fn disabled_tlut_ci_reads_the_high_half_of_tmem_without_wrapping() {
+        let addressed = AddressedTmemTexel::new(0, 0, TmemFirstRowParity::Even);
+        let mut source = SparseSource::new();
+        source.write(0x000, 0x11);
+        source.write(0x001, 0x22);
+        source.write(0x800, 0xa5);
+        source.write(0x801, 0x5a);
+
+        let high_ci16 = tile(ImageFormat::ColorIndex, PixelSize::Bits16, 0x100, 0);
+        let decoded = read_texel(&source, high_ci16, addressed, TextureLutMode::Disabled)
+            .expect("TLUT-disabled CI16 reads the high half directly");
+        assert_eq!(decoded.texel().rgba8888(), [0xa5, 0x5a, 0xa5, 0x5a]);
+
+        let high_ci8 = tile(ImageFormat::ColorIndex, PixelSize::Bits8, 0x100, 0);
+        let decoded = read_texel(&source, high_ci8, addressed, TextureLutMode::Disabled)
+            .expect("TLUT-disabled CI8 reads the high half directly");
+        assert_eq!(decoded.texel().rgba8888(), [0xa5, 0xa5, 0xa5, 0xa5]);
+
+        assert_eq!(
+            AddressScope::of(high_ci8, TextureLutMode::Rgba16),
+            AddressScope::LowHalf
+        );
+        assert_eq!(
+            AddressScope::of(high_ci8, TextureLutMode::Disabled),
+            AddressScope::FullTmem
+        );
     }
 
     fn tile(format: ImageFormat, size: PixelSize, tmem: u16, palette: u8) -> TileDescriptor {
