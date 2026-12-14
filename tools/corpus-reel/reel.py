@@ -25,6 +25,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "corpus-ledger"))
+import signature  # noqa: E402  (shared with tools/corpus-ledger)
+
 os.umask(0o077)
 
 TOOL_DIR = Path(__file__).resolve().parent
@@ -78,16 +81,7 @@ def classify_stage(capture: dict) -> str:
     return "A"
 
 
-_LOCATION_ROOTS = re.compile(r"^.*?(?:^|/)((?:crates|tools|vendor|examples)/.*)$|^.*?/\.cargo/registry/src/[^/]+/(.*)$|^.*?/rustc/[0-9a-f]+/(.*)$")
-
-
-def normalize_location(location: str) -> str:
-    """Repo-relative panic location; never leaves a host path in a record."""
-    loc = (location or "").replace("\\", "/")
-    m = _LOCATION_ROOTS.match(loc)
-    if m:
-        return next(g for g in m.groups() if g)
-    return loc.rsplit("/", 1)[-1] if "/" in loc else loc
+normalize_location = signature.normalize_location
 
 
 _PROGRESS = re.compile(r"\[corpus-reel\] field (\d+) emulation ([0-9.]+)s")

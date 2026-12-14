@@ -74,7 +74,7 @@ as a timeout. The driver also kills a capture at 10x the cap in wall time and
 records that as `timed_out` with `cap_kind: wall_backstop` (progress from the
 last stderr marker, no video, stage a lower bound). Where there is no process CPU
 clock (non-Unix) the cap falls back to wall time and the driver uses `--fixed-parallel`. A new distinct crash signature
-(normalized panic site plus message) is filed as a GitHub issue; use
+(normalized panic site plus message, from `tools/corpus-ledger/signature.py`) is filed as a GitHub issue; use
 `--no-issues` to disable.
 
 ### Re-running after a stage

@@ -1,0 +1,233 @@
+"""SQLite store for the corpus ledger. Runs and results are append-only."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+DEFAULT_DIR = Path.home() / ".local/state/pm/fn64-corpus-ledger"
+
+KINDS = (
+    "discover",
+    "aot-gate",
+    "boot-capture",
+    "sweep-60f",
+    "sweep-180f",
+    "census-600f",
+    "census-1800f",
+    "reel",
+    "stage-d",
+    "diag",
+)
+SCOPES = ("main", "candidate")
+# How the fn64 sha of a run is known, strongest first.
+SHA_CONFIDENCE = ("recorded", "filename", "report", "landed-pr", "mtime-main", "unknown")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+  run_id INTEGER PRIMARY KEY,
+  fn64_sha TEXT,
+  sha_confidence TEXT NOT NULL,
+  sha_note TEXT,
+  kind TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  label TEXT NOT NULL,
+  knobs TEXT,
+  host TEXT,
+  started_at TEXT,
+  recorded_at TEXT NOT NULL,
+  source_file TEXT NOT NULL,
+  source_digest TEXT NOT NULL,
+  owner_lane TEXT,
+  rom_count INTEGER NOT NULL,
+  commit_time INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS runs_source ON runs(source_digest, kind, IFNULL(fn64_sha, ''));
+CREATE TABLE IF NOT EXISTS results (
+  run_id INTEGER NOT NULL REFERENCES runs(run_id),
+  rom_sha256 TEXT NOT NULL,
+  stage_a TEXT,
+  stage_a_reason TEXT,
+  rc INTEGER,
+  timed_out INTEGER,
+  vi_irqs INTEGER,
+  vi_fields INTEGER,
+  pi_dma INTEGER,
+  gfx_tasks INTEGER,
+  audio_tasks INTEGER,
+  audio_nonzero INTEGER,
+  non_uniform INTEGER,
+  fields_per_sec REAL,
+  cpu_s REAL,
+  d_tier TEXT,
+  d_blocker TEXT,
+  signature TEXT,
+  signature_class TEXT,
+  panic_site TEXT,
+  raw TEXT,
+  PRIMARY KEY (run_id, rom_sha256)
+);
+CREATE INDEX IF NOT EXISTS results_rom ON results(rom_sha256);
+CREATE INDEX IF NOT EXISTS results_sig ON results(signature);
+CREATE TABLE IF NOT EXISTS signature_meta (
+  signature TEXT PRIMARY KEY,
+  issue INTEGER,
+  owner_lane TEXT,
+  source TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS runs_append_only_u BEFORE UPDATE ON runs
+  BEGIN SELECT RAISE(ABORT, 'runs are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS runs_append_only_d BEFORE DELETE ON runs
+  BEGIN SELECT RAISE(ABORT, 'runs are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS results_append_only_u BEFORE UPDATE ON results
+  BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS results_append_only_d BEFORE DELETE ON results
+  BEGIN SELECT RAISE(ABORT, 'results are append-only'); END;
+"""
+
+
+@dataclass
+class Result:
+    rom_sha256: str
+    stage_a: str | None = None
+    stage_a_reason: str | None = None
+    rc: int | None = None
+    timed_out: bool | None = None
+    vi_irqs: int | None = None
+    vi_fields: int | None = None
+    pi_dma: int | None = None
+    gfx_tasks: int | None = None
+    audio_tasks: int | None = None
+    audio_nonzero: bool | None = None
+    non_uniform: bool | None = None
+    fields_per_sec: float | None = None
+    cpu_s: float | None = None
+    d_tier: str | None = None
+    d_blocker: str | None = None
+    signature: str | None = None
+    signature_class: str | None = None
+    panic_site: str | None = None
+    raw: str | None = None
+
+
+RESULT_COLUMNS = [f.name for f in fields(Result)]
+
+
+@dataclass
+class Run:
+    fn64_sha: str | None
+    sha_confidence: str
+    kind: str
+    scope: str
+    label: str
+    source_file: str
+    source_digest: str
+    recorded_at: str
+    sha_note: str | None = None
+    knobs: str | None = None
+    host: str | None = None
+    started_at: str | None = None
+    owner_lane: str | None = None
+    commit_time: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in KINDS:
+            raise ValueError(f"unknown run kind {self.kind!r}; expected one of {', '.join(KINDS)}")
+        if self.scope not in SCOPES:
+            raise ValueError(f"unknown scope {self.scope!r}; expected one of {', '.join(SCOPES)}")
+        if self.sha_confidence not in SHA_CONFIDENCE:
+            raise ValueError(f"unknown sha confidence {self.sha_confidence!r}")
+        if (self.fn64_sha is None) != (self.sha_confidence == "unknown"):
+            raise ValueError("fn64_sha is missing exactly when sha_confidence is 'unknown'")
+
+
+class DuplicateRun(Exception):
+    def __init__(self, run_id: int):
+        super().__init__(f"this source was already recorded as run {run_id}")
+        self.run_id = run_id
+
+
+def private_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+    return path
+
+
+def write_private(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
+def append_private(path: Path, line: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+def connect(ledger_dir: Path) -> sqlite3.Connection:
+    private_dir(ledger_dir)
+    db = ledger_dir / "ledger.sqlite"
+    if not db.exists():
+        os.close(os.open(db, os.O_WRONLY | os.O_CREAT, 0o600))
+    os.chmod(db, 0o600)
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def insert_run(conn: sqlite3.Connection, run: Run, results: list[Result]) -> int:
+    dup = conn.execute(
+        "SELECT run_id FROM runs WHERE source_digest=? AND kind=? AND IFNULL(fn64_sha,'')=IFNULL(?, '')",
+        (run.source_digest, run.kind, run.fn64_sha),
+    ).fetchone()
+    if dup:
+        raise DuplicateRun(dup["run_id"])
+    seen: set[str] = set()
+    for r in results:
+        if r.rom_sha256 in seen:
+            raise ValueError(f"ROM {r.rom_sha256[:12]} appears twice in one run")
+        seen.add(r.rom_sha256)
+    cols = [f.name for f in fields(Run)] + ["rom_count"]
+    vals = [getattr(run, c) for c in cols[:-1]] + [len(results)]
+    with conn:
+        cur = conn.execute(f"INSERT INTO runs ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", vals)
+        run_id = cur.lastrowid
+        conn.executemany(
+            f"INSERT INTO results (run_id,{','.join(RESULT_COLUMNS)}) VALUES (?,{','.join('?' * len(RESULT_COLUMNS))})",
+            [(run_id, *[_db(getattr(r, c)) for c in RESULT_COLUMNS]) for r in results],
+        )
+    return run_id
+
+
+def _db(value):
+    if isinstance(value, bool):
+        return int(value)
+    return value
+
+
+def set_signature_meta(conn: sqlite3.Connection, signature: str, issue: int | None, owner_lane: str | None, source: str) -> None:
+    with conn:
+        conn.execute(
+            "INSERT INTO signature_meta(signature,issue,owner_lane,source) VALUES(?,?,?,?) "
+            "ON CONFLICT(signature) DO UPDATE SET issue=COALESCE(excluded.issue, issue), "
+            "owner_lane=COALESCE(excluded.owner_lane, owner_lane), source=excluded.source",
+            (signature, issue, owner_lane, source),
+        )
+
+
+def runs(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM runs ORDER BY run_id").fetchall()
+
+
+def results_for(conn: sqlite3.Connection, run_id: int) -> dict[str, sqlite3.Row]:
+    return {r["rom_sha256"]: r for r in conn.execute("SELECT * FROM results WHERE run_id=?", (run_id,))}
+
+
+def raw_json(row: sqlite3.Row) -> dict:
+    return json.loads(row["raw"]) if row["raw"] else {}

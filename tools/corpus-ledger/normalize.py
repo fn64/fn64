@@ -1,0 +1,321 @@
+"""Turn lane outputs (sweep/census/gate/boot-capture/discover JSONL, reel and
+Stage D directories) into ledger Results. Stage fields are filled only where
+the run kind measures them; everything a lane wrote is kept in `raw`."""
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Iterable
+from pathlib import Path
+
+import signature as sig
+from store import Result
+
+RUNTIME_KINDS = {"sweep-60f", "sweep-180f", "census-600f", "census-1800f", "reel", "diag"}
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+# libultra OS_EVENT_* numbering (public libultra headers), used to name what a blocked queue waits for.
+OS_EVENTS = {0: "SW1", 1: "SW2", 2: "CART", 3: "COUNTER", 4: "SP", 5: "SI", 6: "AI", 7: "VI", 8: "PI", 9: "DP",
+             10: "CPU_BREAK", 11: "SP_BREAK", 12: "FAULT", 13: "THREADSTATUS", 14: "PRENMI"}
+RAW_DROP = ("census", "heartbeats", "summary", "closure", "report", "bank_info", "top_hot")
+
+
+class SourceError(Exception):
+    """A lane output the ledger refuses to guess about."""
+
+
+RomResolver = Callable[[dict], str]
+
+
+def make_resolver(index_shas: Iterable[str], idx_map: dict[int, str] | None = None) -> RomResolver:
+    """Rows name ROMs by full sha256, a unique hex prefix of one, or (legacy
+    boot-capture lanes only) an index into the 98-ROM list."""
+    shas = sorted(set(index_shas))
+
+    def by_prefix(prefix: str) -> str:
+        prefix = prefix.lower()
+        if HEX64.match(prefix):
+            return prefix
+        hits = [s for s in shas if s.startswith(prefix)] if len(prefix) >= 8 else []
+        if len(hits) != 1:
+            raise SourceError(f"ROM prefix {prefix[:12]!r} matches {len(hits)} index entries")
+        return hits[0]
+
+    def resolve(row: dict) -> str:
+        for key in ("sha256", "rom_sha256", "normalized_rom_sha256", "rom", "sha256_prefix"):
+            value = row.get(key)
+            if isinstance(value, str) and value:
+                return by_prefix(value)
+        if idx_map is not None and isinstance(row.get("idx"), int):
+            if row["idx"] not in idx_map:
+                raise SourceError(f"idx {row['idx']} is not in the idx map")
+            return idx_map[row["idx"]]
+        raise SourceError("row names no ROM (sha256, rom_sha256, rom or sha256_prefix)")
+
+    return resolve
+
+
+def _int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None if value is None else int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def diag_counters(row: dict) -> dict[str, int]:
+    text = row.get("diag")
+    lines = text if isinstance(text, list) else [text] if isinstance(text, str) else []
+    out: dict[str, int] = {}
+    for line in lines:
+        for key, value in re.findall(r"(\w+)=(0x[0-9a-fA-F]+|\d+)", line or ""):
+            out.setdefault(key, int(value, 0))
+    return out
+
+
+def blocked_on(row: dict) -> list[str]:
+    """Event sources feeding the queues that game threads (id < 0xf0000000) block on."""
+    census = row.get("census")
+    if not isinstance(census, list):
+        return []
+    feeds: dict[int, list[str]] = {}
+    for line in census:
+        if line.startswith("census.events:"):
+            for ev, addr in re.findall(r"\((\d+), RdramAddr\((\d+)\)\)", line):
+                feeds.setdefault(int(addr), []).append(OS_EVENTS.get(int(ev), ev))
+    out = set()
+    for line in census:
+        if not line.startswith("census.blocked_queue:"):
+            continue
+        m = re.search(r"addr=RdramAddr\((\d+)\)", line)
+        ids = [int(x) for x in re.findall(r"id: (\d+)", line)]
+        if m and any(i < 0xF0000000 for i in ids):
+            out.add("+".join(sorted(feeds.get(int(m.group(1)), []))) or "unfed")
+    return sorted(out)
+
+
+def _non_uniform(row: dict) -> bool | None:
+    if row.get("non_uniform") is not None:
+        return bool(row["non_uniform"])
+    if row.get("non_unif") is not None:
+        return bool(row["non_unif"])
+    if row.get("blank") is not None:
+        return not row["blank"]
+    if row.get("first_nonuniform_field") is not None:
+        return row["first_nonuniform_field"] >= 0
+    outcome = str(row.get("outcome") or "")
+    if outcome.startswith("live_vi_gfx"):
+        return True
+    if outcome in ("live_vi_uniform", "no_panic_no_vi"):
+        return False
+    return None
+
+
+def _panic(row: dict) -> tuple[str, str] | None:
+    loc = row.get("panic_loc")
+    if loc:
+        return loc, row.get("panic_msg") or ""
+    outcome = str(row.get("outcome") or "")
+    if outcome.startswith("panic:") and len(outcome) > len("panic:"):
+        return outcome[len("panic:"):], row.get("panic_msg") or ""
+    line = row.get("panic_line") or row.get("panic") or ""
+    m = re.search(r"panicked at ([^\s:]+:\d+:\d+):?\s*(.*)", line) if isinstance(line, str) else None
+    if m:
+        return m.group(1), m.group(2)
+    return None
+
+
+def _top_spin_pc(row: dict) -> str | None:
+    spin = row.get("spin") or row.get("top_pcs") or ""
+    m = re.search(r"top_pcs=\[?(0x[0-9a-fA-F]+)", spin) or re.match(r"(0x[0-9a-fA-F]+):", spin)
+    return m.group(1) if m else None
+
+
+def runtime_result(rom: str, row: dict, kind: str) -> Result:
+    d = diag_counters(row)
+    vi = _int(row.get("vi_irqs", row.get("vi", row.get("new_vi"))))
+    gfx = _int(row.get("gfx_tasks", row.get("gfx", row.get("new_gfx"))))
+    audio = _int(row.get("audio_tasks", row.get("audio", row.get("new_aud"))))
+    fields = _int(row.get("vi_fields"))
+    secs = row.get("cpu", row.get("elapsed", row.get("elapsed_s", row.get("secs"))))
+    secs = float(secs) if isinstance(secs, (int, float)) else None
+    fps = row.get("fields_per_s", row.get("fields_per_wall_s"))
+    if fps is None and fields and secs:
+        fps = round(fields / secs, 3)
+    aud_nz = row.get("audio_nonzero", row.get("aud_nz"))
+    rc = _int(row.get("rc", row.get("k10_rc")))
+    timed_out = row.get("timeout", row.get("timed_out"))
+    outcome = str(row.get("outcome") or "")
+    if rc is None and outcome.startswith(("live_vi", "no_panic")):
+        rc = 0
+    res = Result(
+        rom_sha256=rom, rc=rc, timed_out=None if timed_out is None else bool(timed_out),
+        vi_irqs=vi if vi is not None else d.get("vi_irqs"),
+        vi_fields=fields, pi_dma=d.get("pi_dma"), gfx_tasks=gfx,
+        audio_tasks=audio, audio_nonzero=None if aud_nz is None else bool(aud_nz),
+        non_uniform=_non_uniform(row), fields_per_sec=fps, cpu_s=secs,
+    )
+    panic = _panic(row)
+    if panic:
+        res.signature = sig.panic_signature(*panic)
+        res.panic_site = sig.panic_site(panic[0])
+    elif outcome == "sigbus":
+        res.signature = "signal:SIGBUS"
+    elif res.timed_out:
+        res.signature = sig.timeout_signature("wall")
+    elif rc not in (0, None):
+        res.signature = sig.signal_signature(rc)
+    elif kind == "diag" and _top_spin_pc(row) and not res.vi_irqs:
+        res.signature = sig.spin_signature(_top_spin_pc(row))
+    elif res.non_uniform is False and vi is not None:
+        res.signature = sig.stall_class(vi, gfx or 0, audio or 0, d.get("pi_dma"), d.get("rcp_started"))
+        waits = blocked_on(row)
+        if waits:
+            res.signature += f" waits:{'/'.join(waits)}"
+    return res
+
+
+def gate_result(rom: str, row: dict) -> Result:
+    report = row.get("report") or row.get("gate_report") or {}
+    rc = _int(row.get("rc", row.get("gate_rc")))
+    unsup = row.get("unsupported_destinations", row.get("unsupported", row.get("unsup", report.get("unsupported_destinations"))))
+    timed_out = bool(row.get("timeout") or row.get("gate_timeout"))
+    res = Result(rom_sha256=rom, rc=rc, timed_out=timed_out, cpu_s=row.get("secs", row.get("gate_secs")))
+    if row.get("stage") == "capture":
+        res.stage_a, res.stage_a_reason = "refuse", "boot capture failed before the gate"
+        res.signature = "refuse:boot capture failed before the gate"
+    elif rc == 0 and unsup in (0, None) and not timed_out:
+        res.stage_a = "pass"
+    else:
+        reason = row.get("err_class") or row.get("gate_err_class")
+        if timed_out or rc == -15 and reason in (None, "Timeout"):
+            reason = "Timeout"
+        if not reason or reason == "pass":
+            tail = row.get("tail") or row.get("err_tail") or row.get("gate_err_tail") or ""
+            reason = tail if isinstance(tail, str) and tail else f"rc={rc} unsupported={unsup}"
+        res.stage_a = "refuse"
+        res.signature = sig.refusal_signature(reason)
+        res.stage_a_reason = res.signature[len("refuse:"):]
+    return res
+
+
+def boot_capture_result(rom: str, row: dict) -> Result:
+    rc = _int(row.get("ladder_rc", row.get("rc", row.get("bc_rc"))))
+    err = row.get("ladder_err") or row.get("err") or row.get("first_err") or row.get("bc_tail") or ""
+    res = Result(rom_sha256=rom, rc=rc, timed_out=bool(row.get("to") or row.get("bc_to")), cpu_s=row.get("secs", row.get("bc_secs")))
+    if rc not in (0, None):
+        res.signature = sig.boot_capture_signature(err.split(": ", 1)[-1] if "every boot-capture ladder attempt failed" in err else err)
+    return res
+
+
+def discover_result(rom: str, row: dict) -> Result:
+    rc = _int(row.get("rc", row.get("discover_rc")))
+    res = Result(rom_sha256=rom, rc=rc, timed_out=bool(row.get("timeout") or row.get("discover_timeout")), cpu_s=row.get("secs"))
+    if rc not in (0, None):
+        res.signature = sig.discover_signature(row.get("err_tail") or row.get("stderr_tail") or f"rc={rc}")
+    return res
+
+
+def _raw(row: dict) -> str:
+    return json.dumps({k: v for k, v in row.items() if k not in RAW_DROP}, sort_keys=True)
+
+
+def from_rows(rows: list[dict], kind: str, resolve: RomResolver) -> list[Result]:
+    out = []
+    for n, row in enumerate(rows, 1):
+        try:
+            rom = resolve(row)
+        except SourceError as err:
+            raise SourceError(f"row {n}: {err}") from None
+        if kind == "aot-gate":
+            res = gate_result(rom, row)
+        elif kind == "boot-capture":
+            res = boot_capture_result(rom, row)
+        elif kind == "discover":
+            res = discover_result(rom, row)
+        elif kind in RUNTIME_KINDS:
+            res = runtime_result(rom, row, kind)
+        else:
+            raise SourceError(f"kind {kind} does not take JSONL rows")
+        res.signature_class = sig.signature_class(res.signature)
+        res.raw = _raw(row)
+        out.append(res)
+    return out
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    rows = []
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError as err:
+            raise SourceError(f"{path.name}:{n}: not JSON ({err.msg})") from None
+    if not rows:
+        raise SourceError(f"{path.name}: no rows")
+    return rows
+
+
+def reel_results(full_dir: Path) -> tuple[list[Result], set[str]]:
+    """Play-variant records of a corpus-reel full run; returns results and the fn64 commits they name."""
+    out, commits = [], set()
+    for path in sorted((full_dir / "roms").glob("*/play/record.json")):
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        commits.add(rec.get("fn64_commit"))
+        cap = rec.get("capture") or {}
+        secs = cap.get("emulation_secs_used")
+        crash = cap.get("crash")
+        res = Result(
+            rom_sha256=rec["rom_sha256"], timed_out=bool(cap.get("timed_out")),
+            vi_irqs=cap.get("vi_interrupts", 0), vi_fields=cap.get("vi_fields", 0), gfx_tasks=cap.get("gfx_tasks", 0),
+            audio_tasks=cap.get("audio_tasks", 0), audio_nonzero=cap.get("audio_nonzero_samples", 0) > 0,
+            non_uniform=cap.get("non_black_frames", 0) > 0, cpu_s=secs,
+            fields_per_sec=round(cap["vi_fields"] / secs, 3) if secs and cap.get("vi_fields") else None,
+        )
+        if crash:
+            res.signature = sig.panic_signature(crash.get("location") or "", crash.get("message") or "")
+            res.panic_site = sig.panic_site(crash.get("location") or "") or None
+        elif res.timed_out:
+            res.signature = sig.timeout_signature(cap.get("cap_kind") or "unknown")
+        res.signature_class = sig.signature_class(res.signature)
+        res.raw = json.dumps({k: v for k, v in rec.items() if k not in ("capture", "media", "bytes", "load")}
+                             | {"capture": {k: v for k, v in cap.items() if not isinstance(v, (dict, list))}}, sort_keys=True)
+        out.append(res)
+    if not out:
+        raise SourceError(f"{full_dir}: no roms/*/play/record.json")
+    return out, commits - {None}
+
+
+def stage_d_results(verdicts_path: Path) -> list[Result]:
+    verdicts = json.loads(verdicts_path.read_text(encoding="utf-8"))
+    out = []
+    for rom, v in sorted(verdicts.items()):
+        tier = "D2" if v.get("d2") else "D1" if v.get("d1") else "D0" if v.get("d0") else "none"
+        res = Result(rom_sha256=rom, d_tier=tier, d_blocker=v.get("blocker"), timed_out=bool(v.get("timed_out")), vi_fields=v.get("fields"))
+        crash = v.get("crash")
+        if crash:
+            res.signature = sig.panic_signature(crash.get("site") or crash.get("location") or "", crash.get("message") or "")
+            res.panic_site = sig.panic_site(crash.get("site") or crash.get("location") or "") or None
+        elif v.get("blocker"):
+            res.signature = f"stage-d:{v['blocker']}"
+        res.signature_class = sig.signature_class(res.signature)
+        res.raw = json.dumps({k: val for k, val in v.items() if k not in ("snaps",)}, sort_keys=True)
+        out.append(res)
+    return out
+
+
+def load_source(path: Path, kind: str, resolve: RomResolver) -> tuple[list[Result], set[str]]:
+    """Results plus any fn64 commits the source itself records."""
+    if kind == "reel":
+        if not path.is_dir():
+            raise SourceError("--kind reel takes a corpus-reel full-<commit> directory")
+        return reel_results(path)
+    if kind == "stage-d":
+        verdicts = path / "verdicts.json" if path.is_dir() else path
+        if verdicts.name != "verdicts.json" or not verdicts.is_file():
+            raise SourceError("--kind stage-d takes a stage-d output directory or its verdicts.json")
+        return stage_d_results(verdicts), set()
+    if not path.is_file():
+        raise SourceError(f"{path} is not a file")
+    return from_rows(read_jsonl(path), kind, resolve), set()

@@ -1,0 +1,16 @@
+{
+  "schema": "fn64.corpus-ledger.owners.v1",
+  "note": "First matching rule names the owner lane of a failure signature. CoS edits this; `ledger owner <signature> <lane>` overrides one signature.",
+  "rules": [
+    {"match": "^(refuse|boot-capture|discover):", "lane": "Lane 3 (#721/#765 Stage A)"},
+    {"match": "dispatch_lle\\.rs.*instruction admission bound", "lane": "Lane 1 (RSP bound)"},
+    {"match": "render-wgpu|crates/fn64-render/|crates/fn64-render-wgpu/", "lane": "Lane 2C (renderer)"},
+    {"match": "^stall:(no-vi|no-pi|vi-no-rsp-task|pi-no-rsp-task)", "lane": "Lane 4 (early boot)"},
+    {"match": "^stall:(audio-no-gfx|gfx-uniform)", "lane": "Lane 2 (#722)"},
+    {"match": "^stall:spin@", "lane": "Lane 4 (early boot)"},
+    {"match": "^timeout:", "lane": "Lane 2 perf (#277)"},
+    {"match": "^stage-d:", "lane": "Stage D"},
+    {"match": "^(signal|exit):", "lane": "Lane 2 (#722)"},
+    {"match": "^crates/", "lane": "Lane 2 (#722)"}
+  ]
+}
