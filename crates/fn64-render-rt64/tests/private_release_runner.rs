@@ -414,7 +414,7 @@ fn ten_fresh_macos_arm64_native_processes_satisfy_the_xbus_dpc_matrix_requiremen
     let evidence = load_xbus_evidence(&output);
     let semantic_report = &evidence[0].0;
     let expected_fingerprint: SyntheticSemanticFingerprint = serde_json::from_str(include_str!(
-        "fixtures/synthetic_native_v28_aarch64_apple_darwin_fingerprint.json"
+        "fixtures/synthetic_native_v35_aarch64_apple_darwin_fingerprint.json"
     ))
     .unwrap();
     for (report, _) in &evidence {

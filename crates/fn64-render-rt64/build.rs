@@ -192,13 +192,18 @@ fn build_synthetic_native_archives(manifest_dir: &Path) {
     println!("cargo:rerun-if-changed={}", generated_source.display());
     println!("cargo:rerun-if-changed={}", bridge_source.display());
 
+    // The archive bytes are hashed into the checked-in golden fingerprint, so they must not
+    // depend on the ambient profile: with debug info on, the object files embed the absolute
+    // checkout path and the golden only matched the one path it was produced in (#306).
     cc::Build::new()
         .file(&generated_source)
         .warnings(true)
+        .debug(false)
         .compile("fn64_synthetic_generated_code");
     cc::Build::new()
         .file(&bridge_source)
         .warnings(true)
+        .debug(false)
         .compile("fn64_synthetic_section_bridge");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must set OUT_DIR"));

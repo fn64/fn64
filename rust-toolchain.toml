@@ -1,0 +1,8 @@
+# One compiler for every host and CI job. The synthetic-native golden fingerprint
+# pins archive bytes that depend on the exact rustc, so a floating `stable` makes it
+# drift without any code change (#306). Bump this and the `dtolnay/rust-toolchain@`
+# refs in .github/workflows together; scripts/lint-toolchain-pin.py enforces that.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

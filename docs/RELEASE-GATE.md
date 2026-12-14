@@ -809,16 +809,18 @@ zero unsupported events and the exact 40-byte XBUS observation in every report,
 then feeds each series to matrix v5. Its reports and fingerprint cannot satisfy
 schema v35 and require regeneration.
 
-That regeneration is still outstanding as of 2026-09-05, and the checked-in
-`synthetic_native_v28_aarch64_apple_darwin_fingerprint.json` was deliberately
-**not** refreshed when the release cycle moved to 1,567,042. Running the
-feature-gated test now reports three independent deltas, only one of which is
-the cycle: `schema` v28 → v34, all three archive hashes (`generated_archive`,
-`bridge_archive`, `native_program`) differ from the 2026-07-24 certification —
-that is the compiler/SDK drift this golden is designed to fail closed on — and
-`guest_cycle` 1562500 → 1567042. Re-blessing it would silently absorb the
-first two, so it needs its own reviewed certification with the archive
-provenance recorded, not a drive-by edit.
+The golden was re-certified on 2026-12-14 (#306). It had gone stale: schema v28 → v35, the
+release cycle 1,562,500 → 1,567,042, and the Memory, DeviceState and TimingTrace artifact digests
+(framebuffer and audio digests, `closure` and `rsp_rdp` unchanged), on top of the three archive
+hashes. The fixture is now `synthetic_native_v35_aarch64_apple_darwin_fingerprint.json`.
+Provenance: rustc 1.100.0 (0ef1bc386 2026-11-09), pinned by `rust-toolchain.toml`; Apple clang
+and macOS SDK 27.2 from Xcode on the Studio. The archive build in `build.rs` compiles with
+`.debug(false)`, because with debug info the object files embed the absolute checkout path and
+the same commit produced different archive hashes in two checkouts; with it off, two checkouts
+of one commit produce identical fingerprints, and the test passed in both without any profile
+environment. The behavior deltas (cycle, Memory, DeviceState, TimingTrace) were **not**
+attributed to individual commits: this re-certification records today's output as the baseline
+and fails closed on drift from here. Compiler or SDK drift still fails the golden by design.
 The synthetic-only incomplete assessment satisfies five project-owned rows, including
 `rsp_rdp_mechanism:xbus-dpc`; the report label does not supply that credit.
 Because this identified-native series is generic public evidence, it has no
