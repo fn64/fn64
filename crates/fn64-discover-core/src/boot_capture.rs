@@ -801,18 +801,52 @@ struct CaptureThreadState {
     mi_intr: u32,
     mi_intr_mask: u32,
     vi_current: u32,
+    sp_pc: u32,
+    sp_mem: Vec<u32>,
     pif_ram: [u32; 16],
+    hit_rsp_or_rdp_launch: bool,
 }
 
-fn is_boot_capture_mmio_addr(low: u32) -> bool {
-    (0xa3f0_0000..0xa490_0000).contains(&low)
-        || (0xa500_0500..0xa500_0550).contains(&low)
-        || (0xbfc0_07c0..0xbfc0_0800).contains(&low)
+fn pi_open_bus_word(low: u32) -> u32 {
+    let half = low & 0xffff;
+    (half << 16) | half
+}
+
+fn canonical_direct_kseg_low(vaddr: u64) -> Option<u32> {
+    let upper = vaddr >> 32;
+    let low = vaddr as u32;
+    if (upper == 0 || upper == u32::MAX as u64) && (0x8000_0000..0xc000_0000).contains(&low) {
+        Some(low)
+    } else {
+        None
+    }
+}
+
+fn is_boot_capture_mmio_addr(vaddr: u64) -> bool {
+    let Some(low) = canonical_direct_kseg_low(vaddr) else {
+        return false;
+    };
+    let phys = low & 0x1fff_ffff;
+    // Unpopulated RDRAM above 8 MiB (Expansion Pak probe window)
+    (0x0080_0000..0x03f0_0000).contains(&phys)
+        // RDRAM config, SP DMEM/IMEM (0x0400_0000..0x0400_2000), and RCP MMIO
+        || (0x03f0_0000..0x0490_0000).contains(&phys)
+        // Absent N64DD ASIC (PI_DOM2_ADDR1) and IPL ROM (PI_DOM1_ADDR1)
+        || (0x0500_0000..0x0800_0000).contains(&phys)
+        // PIF RAM
+        || (0x1fc0_07c0..0x1fc0_0800).contains(&phys)
+        // Absent PI_DOM1_ADDR3 (IS-Viewer / devkit)
+        || (0x1fd0_0000..=0x1fff_ffff).contains(&phys)
 }
 
 impl CaptureThreadState {
-    fn read_cartridge_word(&self, rom_offset: u32) -> Option<u32> {
+    fn read_cartridge_word(&self, rom_offset: u32, low: u32) -> Option<u32> {
         let start = usize::try_from(rom_offset).ok()?;
+        if start >= self.rom_bytes.len() {
+            // Completely beyond populated mask ROM: AD16 repeated-halfword open-bus
+            // (partial EOF straddles still fault loudly via `None`).
+            return Some(pi_open_bus_word(low));
+        }
         let end = start.checked_add(4)?;
         let bytes = self.rom_bytes.get(start..end)?;
         Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -846,68 +880,109 @@ impl CaptureThreadState {
     }
 
     fn mmio_read_word(&self, vaddr: u64) -> Option<u32> {
-        let low = vaddr as u32;
-        if (0x9000_0000..0x9fc0_0000).contains(&low) || (0xb000_0000..0xbfc0_0000).contains(&low) {
-            let rom_offset = (low & 0x1fff_ffff) - 0x1000_0000;
-            return self.read_cartridge_word(rom_offset);
+        let low = canonical_direct_kseg_low(vaddr)?;
+        if !low.is_multiple_of(4) {
+            return None;
         }
-        if (0xbfc0_07c0..0xbfc0_0800).contains(&low) {
-            let idx = ((low - 0xbfc0_07c0) >> 2) as usize;
+        let phys = low & 0x1fff_ffff;
+        if (0x0080_0000..0x03f0_0000).contains(&phys) {
+            return Some(0);
+        }
+        if (0x0400_0000..0x0400_2000).contains(&phys) {
+            let idx = ((phys - 0x0400_0000) >> 2) as usize;
+            return Some(self.sp_mem[idx]);
+        }
+        if (0x1000_0000..0x1fc0_0000).contains(&phys) {
+            let rom_offset = phys - 0x1000_0000;
+            return self.read_cartridge_word(rom_offset, low);
+        }
+        if (0x1fc0_07c0..0x1fc0_0800).contains(&phys) {
+            let idx = ((phys - 0x1fc0_07c0) >> 2) as usize;
             return Some(self.pif_ram[idx]);
         }
-        if (0xa500_0500..0xa500_0550).contains(&low) {
-            // 64DD ASIC absent: standard open-bus value.
-            return Some(0xffff_ffff);
+        if (0x1fd0_0000..=0x1fff_ffff).contains(&phys) {
+            // Absent PI_DOM1_ADDR3 (IS-Viewer / devkit): AD16 open-bus.
+            return Some(pi_open_bus_word(low));
         }
-        match low {
-            // RDRAM config registers (0xa3f0_0000..=0xa3f0_0024)
-            0xa3f0_0000..=0xa3f0_0024 => Some(0),
+        if (0x0500_0000..0x0600_0000).contains(&phys) {
+            // Absent N64DD ASIC (PI_DOM2_ADDR1): AD16 open-bus leaves bits 23:16 nonzero.
+            return Some(pi_open_bus_word(low));
+        }
+        if (0x0600_0000..0x0800_0000).contains(&phys) {
+            // Absent N64DD IPL ROM (PI_DOM1_ADDR1): zero version nibbles.
+            return Some(0);
+        }
+        match phys {
+            // RDRAM config registers (0x03f0_0000..=0x03f0_0024)
+            0x03f0_0000..=0x03f0_0024 => Some(0),
             // SP status / DMA status / semaphore / PC (read-only idle/halted; SP DMA faults)
-            0xa404_0010 => Some(0x0000_0001), // SP_STATUS_REG: SP_STATUS_HALT
-            0xa404_0014 | 0xa404_0018 | 0xa404_001c | 0xa408_0000 => Some(0),
+            0x0404_0010 => Some(0x0000_0001), // SP_STATUS_REG: SP_STATUS_HALT
+            0x0404_0014 | 0x0404_0018 | 0x0404_001c => Some(0),
+            0x0408_0000 => Some(self.sp_pc),
             // DPC status (read-only idle; DPC command DMA faults)
-            0xa410_000c => Some(0),
+            0x0410_000c => Some(0),
             // MI registers
-            0xa430_0000 => Some(0),
-            0xa430_0004 => Some(0x0202_0102), // MI_VERSION_REG
-            0xa430_0008 => Some(self.mi_intr),
-            0xa430_000c => Some(self.mi_intr_mask),
+            0x0430_0000 => Some(0),
+            0x0430_0004 => Some(0x0202_0102), // MI_VERSION_REG
+            0x0430_0008 => Some(self.mi_intr),
+            0x0430_000c => Some(self.mi_intr_mask),
             // VI display/timing registers
-            0xa440_0000..=0xa440_000c | 0xa440_0014..=0xa440_0034 => Some(0),
-            0xa440_0010 => Some(self.vi_current),
+            0x0440_0000..=0x0440_000c | 0x0440_0014..=0x0440_0034 => Some(0),
+            0x0440_0010 => Some(self.vi_current),
             // AI registers (audio output DMA has no RDRAM write side effect)
-            0xa450_0000..=0xa450_0014 => Some(0),
-            // PI registers (cart-read DMA & BSD timing; PI_RD_LEN 0xa460_0008 faults)
-            0xa460_0000 => Some(self.pi_dram_addr),
-            0xa460_0004 => Some(self.pi_cart_addr),
-            0xa460_000c => Some(0),
-            0xa460_0010 => Some(0), // PI_STATUS_REG: DMA/IO idle
-            0xa460_0014..=0xa460_0030 => Some(0),
+            0x0450_0000..=0x0450_0014 => Some(0),
+            // PI registers (cart-read DMA & BSD timing; PI_RD_LEN 0x0460_0008 faults)
+            0x0460_0000 => Some(self.pi_dram_addr),
+            0x0460_0004 => Some(self.pi_cart_addr),
+            0x0460_000c => Some(0),
+            0x0460_0010 => Some(0), // PI_STATUS_REG: DMA/IO idle
+            0x0460_0014..=0x0460_0030 => Some(0),
             // RI config registers
-            0xa470_0000..=0xa470_001c => Some(0),
+            0x0470_0000..=0x0470_001c => Some(0),
             // SI registers
-            0xa480_0000 => Some(self.si_dram_addr),
-            0xa480_0018 => Some(0), // SI_STATUS_REG: idle
-            // All other registers (including SP DMA 0xa404_0000..0x0c, PI_RD_LEN,
+            0x0480_0000 => Some(self.si_dram_addr),
+            0x0480_0018 => Some(0), // SI_STATUS_REG: idle
+            // All other registers (including SP DMA 0x0404_0000..0x0c, PI_RD_LEN,
             // DPC_START/END) fail loudly rather than returning synthetic zeros.
             _ => None,
         }
     }
 
     fn mmio_write_word(&mut self, vaddr: u64, value: u32) -> bool {
-        let low = vaddr as u32;
-        if (0xbfc0_07c0..0xbfc0_0800).contains(&low) {
-            let idx = ((low - 0xbfc0_07c0) >> 2) as usize;
+        let Some(low) = canonical_direct_kseg_low(vaddr) else {
+            return false;
+        };
+        if !low.is_multiple_of(4) {
+            return false;
+        }
+        let phys = low & 0x1fff_ffff;
+        if (0x0080_0000..0x03f0_0000).contains(&phys)
+            || (0x0500_0000..0x0800_0000).contains(&phys)
+            || (0x1000_0000..0x1fc0_0000).contains(&phys)
+            || (0x1fd0_0000..=0x1fff_ffff).contains(&phys)
+        {
+            // Retail hardware discards direct CPU writes to unpopulated RDRAM,
+            // absent N64DD windows, read-only cartridge ROM, and absent IS-Viewer.
+            return true;
+        }
+        if (0x0400_0000..0x0400_2000).contains(&phys) {
+            let idx = ((phys - 0x0400_0000) >> 2) as usize;
+            self.sp_mem[idx] = value;
+            return true;
+        }
+        if (0x1fc0_07c0..0x1fc0_0800).contains(&phys) {
+            let idx = ((phys - 0x1fc0_07c0) >> 2) as usize;
             self.pif_ram[idx] = value;
             return true;
         }
-        match low {
+        match phys {
             // RDRAM & RI config registers (no RDRAM contents mutated)
-            0xa3f0_0000..=0xa3f0_0024 | 0xa470_0000..=0xa470_001c => true,
-            // SP_STATUS_REG: allow halt/interrupt/signal-bit management, but fault
-            // if guest attempts to clear HALT (bit 0) to start unmodeled RSP execution.
-            0xa404_0010 => {
+            0x03f0_0000..=0x03f0_0024 | 0x0470_0000..=0x0470_001c => true,
+            // SP_STATUS_REG: allow halt/interrupt/signal-bit management, but stop
+            // (or fault if no non-boot bank has executed yet) when guest clears HALT.
+            0x0404_0010 => {
                 if (value & 0x01) != 0 {
+                    self.hit_rsp_or_rdp_launch = true;
                     return false;
                 }
                 if (value & 0x08) != 0 {
@@ -918,18 +993,29 @@ impl CaptureThreadState {
                 }
                 true
             }
-            0xa404_001c => true, // SP_SEMAPHORE_REG clear
-            // DPC_STATUS_REG clear/freeze bits (DPC_START/END 0xa410_0000..0x04 fault)
-            0xa410_000c => true,
+            // SP DMA (osSpTaskLoad) & DPC_START/END mark entry into the live RSP/RDP
+            // frame loop once non-boot code has already materialized and executed.
+            0x0404_0000..=0x0404_000c | 0x0410_0000..=0x0410_0004 => {
+                self.hit_rsp_or_rdp_launch = true;
+                false
+            }
+            0x0404_001c => true, // SP_SEMAPHORE_REG clear
+            0x0408_0000 => {
+                // SP_PC_REG: writable while RSP remains halted (no RDRAM side effect).
+                self.sp_pc = value & 0x0fff;
+                true
+            }
+            // DPC_STATUS_REG clear/freeze bits (DPC_START/END 0x0410_0000..0x04 fault)
+            0x0410_000c => true,
             // MI_MODE_REG
-            0xa430_0000 => {
+            0x0430_0000 => {
                 if (value & 0x0800) != 0 {
                     self.mi_intr &= !MI_INTR_DP;
                 }
                 true
             }
             // MI_INTR_MASK_REG
-            0xa430_000c => {
+            0x0430_000c => {
                 for bit in 0..6u32 {
                     let clear_bit = 1u32 << (bit * 2);
                     let set_bit = 1u32 << (bit * 2 + 1);
@@ -943,28 +1029,28 @@ impl CaptureThreadState {
                 }
                 true
             }
-            // VI display/timing registers (0xa440_0010 also clears MI_INTR_VI)
-            0xa440_0000..=0xa440_000c | 0xa440_0014..=0xa440_0034 => true,
-            0xa440_0010 => {
+            // VI display/timing registers (0x0440_0010 also clears MI_INTR_VI)
+            0x0440_0000..=0x0440_000c | 0x0440_0014..=0x0440_0034 => true,
+            0x0440_0010 => {
                 self.mi_intr &= !MI_INTR_VI;
                 true
             }
             // AI registers (output-only audio DMA; AI_STATUS clears MI_INTR_AI)
-            0xa450_0000..=0xa450_0008 | 0xa450_0010..=0xa450_0014 => true,
-            0xa450_000c => {
+            0x0450_0000..=0x0450_0008 | 0x0450_0010..=0x0450_0014 => true,
+            0x0450_000c => {
                 self.mi_intr &= !MI_INTR_AI;
                 true
             }
-            // PI cart->RDRAM DMA & BSD timing (PI_RD_LEN 0xa460_0008 faults loudly)
-            0xa460_0000 => {
+            // PI cart->RDRAM DMA & BSD timing (PI_RD_LEN 0x0460_0008 faults loudly)
+            0x0460_0000 => {
                 self.pi_dram_addr = value & 0x00ff_fffe;
                 true
             }
-            0xa460_0004 => {
+            0x0460_0004 => {
                 self.pi_cart_addr = value & 0xffff_fffe;
                 true
             }
-            0xa460_000c => {
+            0x0460_000c => {
                 let len = (value & 0x00ff_ffff) + 1;
                 let rom_offset = (self.pi_cart_addr & 0x1fff_ffff).wrapping_sub(0x1000_0000);
                 self.pending_pi_dma = Some(PendingPiDma {
@@ -974,33 +1060,33 @@ impl CaptureThreadState {
                 });
                 true
             }
-            0xa460_0010 => {
+            0x0460_0010 => {
                 if (value & 0x02) != 0 {
                     self.mi_intr &= !MI_INTR_PI;
                 }
                 true
             }
-            0xa460_0014..=0xa460_0030 => true,
+            0x0460_0014..=0x0460_0030 => true,
             // SI registers
-            0xa480_0000 => {
+            0x0480_0000 => {
                 self.si_dram_addr = value & 0x00ff_fff8;
                 true
             }
-            0xa480_0004 => {
+            0x0480_0004 => {
                 self.pending_si_dma = Some(PendingSiDma {
                     dram_phys: self.si_dram_addr,
                     to_rdram: true,
                 });
                 true
             }
-            0xa480_0010 => {
+            0x0480_0010 => {
                 self.pending_si_dma = Some(PendingSiDma {
                     dram_phys: self.si_dram_addr,
                     to_rdram: false,
                 });
                 true
             }
-            0xa480_0018 => {
+            0x0480_0018 => {
                 self.mi_intr &= !MI_INTR_SI;
                 true
             }
@@ -1070,8 +1156,7 @@ struct BootCaptureMmioPort;
 
 impl MmioPort for BootCaptureMmioPort {
     fn read_w(&mut self, vaddr: u64) -> MmioOutcome<u32> {
-        let low = vaddr as u32;
-        if !is_boot_capture_mmio_addr(low) {
+        if !is_boot_capture_mmio_addr(vaddr) {
             return MmioOutcome::NotMmio;
         }
         match boot_capture_mmio_read(vaddr) {
@@ -1081,8 +1166,11 @@ impl MmioPort for BootCaptureMmioPort {
     }
 
     fn write_w(&mut self, vaddr: u64, value: u32) -> MmioOutcome<()> {
-        let low = vaddr as u32;
-        if !is_boot_capture_mmio_addr(low) {
+        let is_cart_rom = canonical_direct_kseg_low(vaddr).is_some_and(|low| {
+            let phys = low & 0x1fff_ffff;
+            (0x1000_0000..0x1fc0_0000).contains(&phys)
+        });
+        if !is_boot_capture_mmio_addr(vaddr) && !is_cart_rom {
             return MmioOutcome::NotMmio;
         }
         if boot_capture_mmio_write(vaddr, value) {
@@ -1107,7 +1195,7 @@ impl CartridgeWordPort for BootCaptureCartridgePort {
             match slot
                 .borrow()
                 .as_ref()
-                .and_then(|state| state.read_cartridge_word(rom_offset))
+                .and_then(|state| state.read_cartridge_word(rom_offset, low))
             {
                 Some(word) => CartridgeReadOutcome::Handled(word),
                 None => CartridgeReadOutcome::Fault,
@@ -1288,7 +1376,10 @@ fn execute_boot_capture_run_isolated(
         mi_intr: 0,
         mi_intr_mask: 0,
         vi_current: 0,
+        sp_pc: 0,
+        sp_mem: vec![0u32; 2048],
         pif_ram: [0u32; 16],
+        hit_rsp_or_rdp_launch: false,
     });
 
     let mut ctx = RecompContext::new();
@@ -1398,6 +1489,7 @@ fn execute_boot_capture_run_isolated(
         ACTIVE_BOOT_CAPTURE.with(|slot| {
             if let Some(state) = slot.borrow_mut().as_mut() {
                 state.unit_written_words.clear();
+                state.hit_rsp_or_rdp_launch = false;
             }
         });
 
@@ -1615,6 +1707,17 @@ fn execute_boot_capture_run_isolated(
             }
             BlockExit::ThreadReturn => break,
             BlockExit::Fault(fault) | BlockExit::ExecutableWriteFault(fault) => {
+                let reached_rsp_launch = ACTIVE_BOOT_CAPTURE.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|state| state.hit_rsp_or_rdp_launch)
+                });
+                if reached_rsp_launch && !executed_by_pa.is_empty() {
+                    // Non-boot code has already unpacked, executed, and reached its
+                    // first RSP/RDP task submission; stop capture cleanly before
+                    // unmodeled RSP microcode or RDP commands run.
+                    break;
+                }
                 let mut probe_ctx = ctx.clone();
                 if let Some(vector) = fault.enter_exception(&mut probe_ctx) {
                     let vec_pc = vector.get();
@@ -2795,5 +2898,155 @@ mod tests {
                 "unsupported MMIO {hi:#x}:{lo:#x} must fault loudly, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn bare_metal_mmio_sp_pc_sp_mem_open_bus_and_unpop_rdram_capture_deterministically() {
+        let mut raw = vec![0u8; 0x3000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+
+        // Payload at ROM 0x2000 -> RDRAM 0x8020_0000: returns immediately.
+        put_u32(&mut raw, 0x2000, 0x2402_0077); // addiu $v0, $zero, 0x77
+        put_u32(&mut raw, 0x2004, 0x03e0_0008); // jr $ra
+        put_u32(&mut raw, 0x2008, 0x0000_0000); // nop
+
+        let boot_words: &[u32] = &[
+            // Write & read SP_PC_REG (0xa408_0000) -> masks to 12 bits (0x0abc).
+            0x3c08_a408, // lui   $t0, 0xa408
+            0x3409_1abc, // ori   $t1, $zero, 0x1abc
+            0xad09_0000, // sw    $t1, 0($t0)
+            0x8d0a_0000, // lw    $t2, 0($t0)
+            0x340b_0abc, // ori   $t3, $zero, 0x0abc
+            0x154b_0028, // bne   $t2, $t3, +40 (skip payload on mismatch)
+            0x0000_0000, // nop
+            // Write & read SP_DMEM (0xa400_0004).
+            0x3c08_a400, // lui   $t0, 0xa400
+            0x3409_55aa, // ori   $t1, $zero, 0x55aa
+            0xad09_0004, // sw    $t1, 4($t0)
+            0x8d0a_0004, // lw    $t2, 4($t0)
+            0x1549_0022, // bne   $t2, $t1, +34
+            0x0000_0000, // nop
+            // Discard writes to unpopulated RDRAM (0xa080_0000) and cart ROM (0xb000_0000).
+            0x3c08_a080, // lui   $t0, 0xa080
+            0xad09_0000, // sw    $t1, 0($t0)
+            0x8d0a_0000, // lw    $t2, 0($t0) -> 0
+            0x1540_001d, // bne   $t2, $zero, +29
+            0x0000_0000, // nop
+            0x3c08_b000, // lui   $t0, 0xb000
+            0xad09_0000, // sw    $t1, 0($t0) (cart ROM write discarded)
+            // Read beyond-ROM PI_DOM1_ADDR2 (0xb080_0004 -> AD16 0x0004_0004).
+            0x3c08_b080, // lui   $t0, 0xb080
+            0x8d0a_0004, // lw    $t2, 4($t0)
+            0x3c0b_0004, // lui   $t3, 0x0004
+            0x356b_0004, // ori   $t3, $t3, 0x0004
+            0x154b_0015, // bne   $t2, $t3, +21
+            0x0000_0000, // nop
+            // Read absent IS-Viewer PI_DOM1_ADDR3 (0xbff0_0508 -> AD16 0x0508_0508).
+            0x3c08_bff0, // lui   $t0, 0xbff0
+            0x8d0a_0508, // lw    $t2, 0x0508($t0)
+            0x3c0b_0508, // lui   $t3, 0x0508
+            0x356b_0508, // ori   $t3, $t3, 0x0508
+            0x154b_000f, // bne   $t2, $t3, +15
+            0x0000_0000, // nop
+            // Read absent N64DD IPL (0xa600_0000 -> 0) and ASIC (0xa500_0508 -> 0x0508_0508).
+            0x3c08_a600, // lui   $t0, 0xa600
+            0x8d0a_0000, // lw    $t2, 0($t0)
+            0x1540_000b, // bne   $t2, $zero, +11
+            0x0000_0000, // nop
+            0x3c08_a500, // lui   $t0, 0xa500
+            0x8d0a_0508, // lw    $t2, 0x0508($t0)
+            0x154b_0007, // bne   $t2, $t3, +7
+            0x0000_0000, // nop
+            // Copy 12-byte payload via PI DMA and execute it.
+            0x3c08_a460, // lui   $t0, 0xa460
+            0x3c09_0020, // lui   $t1, 0x0020
+            0xad09_0000, // sw    $t1, 0x00($t0) (PI_DRAM_ADDR = 0x0020_0000)
+            0x3c09_1000, // lui   $t1, 0x1000
+            0x3529_2000, // ori   $t1, $t1, 0x2000
+            0xad09_0004, // sw    $t1, 0x04($t0) (PI_CART_ADDR = 0x1000_2000)
+            0x2409_000b, // addiu $t1, $zero, 11 (12 bytes)
+            0xad09_000c, // sw    $t1, 0x0c($t0) (PI_WR_LEN)
+            0x3c08_8020, // lui   $t0, 0x8020
+            0x0100_0008, // jr    $t0
+            0x0000_0000, // nop
+            0x03e0_0008, // jr    $ra (mismatch path)
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 2048,
+            },
+        )
+        .expect("bare-metal MMIO probe windows must capture deterministically");
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+        assert_eq!(receipt.banks[0].seed_roots, vec![0x8020_0000]);
+    }
+
+    #[test]
+    fn post_unpack_rsp_task_launch_stops_capture_cleanly_and_admits() {
+        let mut raw = vec![0u8; 0x3000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+
+        // Unpacked non-boot payload at ROM 0x2000 -> RDRAM 0x8020_0000:
+        // runs a real instruction, then submits an RSP DMA (SP_MEM_ADDR 0xa404_0000),
+        // followed by an infinite loop that would otherwise consume the whole budget.
+        let payload_words: &[u32] = &[
+            0x2402_0001, // addiu $v0, $zero, 1
+            0x3c08_a404, // lui   $t0, 0xa404
+            0xad00_0000, // sw    $zero, 0($t0) (SP_MEM_ADDR -> boot-completion stop)
+            0x1000_ffff, // b     .
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in payload_words.iter().enumerate() {
+            put_u32(&mut raw, 0x2000 + i * 4, w);
+        }
+
+        let boot_words: &[u32] = &[
+            0x3c08_a460, // lui   $t0, 0xa460
+            0x3c09_0020, // lui   $t1, 0x0020
+            0xad09_0000, // sw    $t1, 0x00($t0)
+            0x3c09_1000, // lui   $t1, 0x1000
+            0x3529_2000, // ori   $t1, $t1, 0x2000
+            0xad09_0004, // sw    $t1, 0x04($t0)
+            0x2409_0013, // addiu $t1, $zero, 19 (20 bytes)
+            0xad09_000c, // sw    $t1, 0x0c($t0)
+            0x3c08_8020, // lui   $t0, 0x8020
+            0x0100_0008, // jr    $t0
+            0x0000_0000, // nop
+        ];
+        for (i, &w) in boot_words.iter().enumerate() {
+            put_u32(&mut raw, 0x1000 + i * 4, w);
+        }
+
+        let rom = normalize(&raw).unwrap();
+        let receipt = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 100_000,
+            },
+        )
+        .expect("post-unpack RSP task launch must stop boot capture cleanly");
+        assert!(
+            receipt.retired_instructions < 100,
+            "expected early clean stop at RSP task launch, retired {}",
+            receipt.retired_instructions
+        );
+        assert_eq!(receipt.banks.len(), 1);
+        assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+
+        let mut facts = FactDb::new();
+        seed_synthetic_boot_bank_facts(&mut facts);
+        let admitted = admit_boot_capture_receipt(&rom, &mut facts, &receipt)
+            .expect("cleanly stopped receipt must admit");
+        assert_eq!(admitted.len(), 1);
     }
 }
