@@ -676,4 +676,63 @@ mod tests {
         });
         set_section_unloaded(idx);
     }
+
+    #[test]
+    fn boot_thread_at_os_priority_boot_is_preempted_by_os_start_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SPAWNED_RAN_BEFORE_BOOT_RESUMED: AtomicBool = AtomicBool::new(false);
+        static SPAWNED_RAN: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn idle_init_entry(_rdram: *mut u8, _ctx: *mut RecompContext) {
+            SPAWNED_RAN.store(true, Ordering::SeqCst);
+        }
+
+        let func_ptr: RecompFunc = idle_init_entry;
+        let idx = unsafe { register_section(0, 0x8024_0000, 0x10, &[(0x0, 4, func_ptr)]) };
+        set_section_loaded(idx);
+
+        for (case_idx, child_pri) in [
+            (0u32, fn64_runtime::OS_PRIORITY_IDLE),
+            (1u32, 10),
+        ] {
+            SPAWNED_RAN.store(false, Ordering::SeqCst);
+            SPAWNED_RAN_BEFORE_BOOT_RESUMED.store(false, Ordering::SeqCst);
+            let boot_id = 600 + case_idx * 2;
+            let child_id = boot_id + 1;
+            let handle_vram = 0x8007_0000u64 + u64::from(case_idx) * 0x200;
+
+            spawn_test_thread(boot_id, fn64_runtime::OS_PRIORITY_BOOT, move || {
+                let mut rdram = vec![0u8; 128];
+                let mut create_ctx = ctx_zeroed();
+                create_ctx.r4 = handle_vram;
+                create_ctx.r5 = u64::from(child_id);
+                create_ctx.r6 = 0x8024_0000;
+                create_ctx.r7 = 0;
+                create_ctx.r29 = 0xFFFF_FFFF_8000_0000;
+                // 6th o32 argument `pri` lives at `$sp + 0x14`.
+                let pri_slot = RdramAddr::from_gpr(create_ctx.r29.wrapping_add(0x14)).offset() as usize;
+                rdram[pri_slot..pri_slot + 4].copy_from_slice(&child_pri.to_ne_bytes());
+                unsafe {
+                    osCreateThread_recomp(rdram.as_mut_ptr(), &mut create_ctx as *mut _);
+                }
+                let mut start_ctx = ctx_zeroed();
+                start_ctx.r4 = handle_vram;
+                unsafe {
+                    osStartThread_recomp(rdram.as_mut_ptr(), &mut start_ctx as *mut _);
+                }
+                // `osStartThread_recomp` yields at `PauseSelf`; because `child_pri`
+                // strictly outranks `OS_PRIORITY_BOOT` (-1), the child must execute
+                // BEFORE `boot()` ever resumes its post-`osStartThread` tail.
+                SPAWNED_RAN_BEFORE_BOOT_RESUMED.store(SPAWNED_RAN.load(Ordering::SeqCst), Ordering::SeqCst);
+            });
+
+            run_to_idle();
+            assert!(
+                SPAWNED_RAN_BEFORE_BOOT_RESUMED.load(Ordering::SeqCst),
+                "child priority {child_pri} must preempt OS_PRIORITY_BOOT before boot() resumes"
+            );
+        }
+
+        set_section_unloaded(idx);
+    }
 }

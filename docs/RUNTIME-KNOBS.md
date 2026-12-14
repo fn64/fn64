@@ -35,7 +35,7 @@ A `[netplay]` table containing only `relay-url` configures the lobby without sta
 | Crate | Name | First site | Reads | Read kind | Class | Note |
 |---|---|---|---|---|---|---|
 | fn64-abi | `FN64_ABI_RUN_ABORT_CHECK` | `crates/fn64-abi/src/dispatch.rs` | 6 | runtime | diagnostic | Test/harness-only abort-mode instrumentation for ABI run(); toggled by test_support and pi/tests, but the read site itself lives in non-test dispatch/thread code. |
-| fn64-abi | `FN64_ABSENT_N64DD` | `crates/fn64-abi/src/pi/timing.rs` | 2 | runtime | diagnostic | PI timing model A/B: forces the absent-64DD timing branch for measurement. |
+| fn64-abi | `FN64_ABSENT_N64DD` | `crates/fn64-abi/src/pi/timing.rs` | 3 | runtime | diagnostic | Cartridge-only absent-64DD open-bus model (enabled by default; set to 0 to force loud absent-domain traps). |
 | fn64-abi | `FN64_ACTIVATION_CENSUS` | `crates/fn64-abi/src/recompiled/snapshots.rs` | 2 | runtime | diagnostic | Census of AOT/generation activation events. |
 | fn64-abi | `FN64_AUDIO_TASK_DUMP_COUNT` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 2 | unknown | diagnostic | How many audio tasks the one-shot dump captures. |
 | fn64-abi | `FN64_AUDIO_TASK_DUMP_DIR` | `crates/fn64-abi/src/task_dispatch/lifecycle.rs` | 2 | runtime | diagnostic | Output directory for the audio-task dump. |

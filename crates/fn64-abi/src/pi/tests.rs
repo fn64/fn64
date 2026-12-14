@@ -2112,13 +2112,13 @@ fn absent_n64dd_asic_dom2_addr1_traps_loudly_when_disabled() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let prev = crate::diag_env::diag_env("FN64_ABSENT_N64DD");
-    std::env::remove_var("FN64_ABSENT_N64DD");
+    std::env::set_var("FN64_ABSENT_N64DD", "0");
     let result = std::panic::catch_unwind(|| read_raw_mmio_word(0xffff_ffff_a500_0508));
     match prev {
         Some(value) => std::env::set_var("FN64_ABSENT_N64DD", value),
         None => std::env::remove_var("FN64_ABSENT_N64DD"),
     }
-    let payload = result.expect_err("PI_DOM2_ADDR1 read must trap when FN64_ABSENT_N64DD is unset");
+    let payload = result.expect_err("PI_DOM2_ADDR1 read must trap when FN64_ABSENT_N64DD=0");
     let message = payload
         .downcast_ref::<String>()
         .map(String::as_str)
@@ -2131,19 +2131,24 @@ fn absent_n64dd_asic_dom2_addr1_traps_loudly_when_disabled() {
 }
 
 #[test]
-fn absent_n64dd_asic_dom2_addr1_returns_nonzero_open_bus_when_enabled() {
+fn absent_n64dd_asic_dom2_addr1_returns_nonzero_open_bus_by_default_and_when_enabled() {
     let _guard = ABSENT_N64DD_ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let prev = crate::diag_env::diag_env("FN64_ABSENT_N64DD");
-    std::env::set_var("FN64_ABSENT_N64DD", "1");
     let result = std::panic::catch_unwind(|| {
-        let status = read_raw_mmio_word(0xffff_ffff_a500_0508);
-        assert_eq!(status, Some(0x0508_0508));
-        assert_ne!(status.unwrap() & 0x00ff_0000, 0);
-        assert!(write_raw_mmio_word(0xffff_ffff_a500_0508, 0));
-        // Existing PI_DOM1_ADDR1 contract remains 0.
-        assert_eq!(read_raw_mmio_word(0xffff_ffff_a600_0000), Some(0));
+        for setting in [None, Some("1")] {
+            match setting {
+                Some(value) => std::env::set_var("FN64_ABSENT_N64DD", value),
+                None => std::env::remove_var("FN64_ABSENT_N64DD"),
+            }
+            let status = read_raw_mmio_word(0xffff_ffff_a500_0508);
+            assert_eq!(status, Some(0x0508_0508));
+            assert_ne!(status.unwrap() & 0x00ff_0000, 0);
+            assert!(write_raw_mmio_word(0xffff_ffff_a500_0508, 0));
+            // Existing PI_DOM1_ADDR1 contract remains 0.
+            assert_eq!(read_raw_mmio_word(0xffff_ffff_a600_0000), Some(0));
+        }
     });
     match prev {
         Some(value) => std::env::set_var("FN64_ABSENT_N64DD", value),

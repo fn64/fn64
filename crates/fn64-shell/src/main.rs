@@ -1686,7 +1686,7 @@ mod game {
                     rdram.len(),
                     crate::c_bridge::c_recomp_entrypoint(),
                     0,
-                    10,
+                    fn64_runtime::OS_PRIORITY_BOOT,
                 );
             }
 
@@ -4383,7 +4383,7 @@ mod game {
                 recompiled::lookup,
                 boot_context,
                 0,
-                10,
+                fn64_runtime::OS_PRIORITY_BOOT,
             );
         }
         #[cfg(fn64_cold_host_lookup)]

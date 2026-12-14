@@ -3683,7 +3683,8 @@ without making a renderer or audio callback another source of emulated time.
   PI Domain 2 Address 2 SRAM reads (with save-operation recording) or open-bus
   when unpopulated (trapping loudly if 128 KiB FlashRAM is installed), and
   absent 64DD ASIC/IPL windows (`PI_DOM2_ADDR1` AD16 open-bus and `PI_DOM1_ADDR1`
-  `0` when `FN64_ABSENT_N64DD=1`, trapping loudly on reads when unset). The C proxy and
+  `0` by default on cartridge-only boots, trapping loudly on reads when
+  `FN64_ABSENT_N64DD=0` is explicitly set). The C proxy and
   typed Rust lane share one classifier: physical RDRAM aliases use the common
   8 MiB prefix, while other canonical KSEG0/KSEG1 addresses use N64Recomp's
   sparse `low32(address) - 0x80000000` offset and succeed only when the host

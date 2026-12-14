@@ -55,6 +55,15 @@ pub type Priority = i32;
 /// threads run only when nothing else is runnable.
 pub const OS_PRIORITY_IDLE: Priority = 0;
 
+/// Bootstrap execution priority strictly below `OS_PRIORITY_IDLE` (`-1`).
+///
+/// Per public libultra Thread Manager semantics (`osInitialize` / `osStartThread`),
+/// `boot()` runs in a bootstrap sentinel context ranked below every created
+/// `OSThread` (including `OS_PRIORITY_IDLE = 0` and common priority-10 idle/init
+/// threads), so `osStartThread` on the first created thread preempts `boot()`
+/// immediately rather than letting a post-`osStartThread` spin loop starve it.
+pub const OS_PRIORITY_BOOT: Priority = -1;
+
 /// The six RCP interrupt-enable bits saved with one live HostKernel thread.
 ///
 /// This is deliberately not `Default`: the generic runtime cannot decide

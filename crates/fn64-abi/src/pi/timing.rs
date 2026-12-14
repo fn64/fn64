@@ -101,7 +101,8 @@ pub(crate) fn cartridge_rom_window_offset(vaddr: u64) -> Option<u32> {
 /// -- the same reason the U5 frontier leaves device timing open rather than
 /// guessing. Naming the device costs nothing and turns an anonymous fault into
 /// an actionable one.
-/// Model an ABSENT N64DD ASIC, opt-in via `FN64_ABSENT_N64DD=1`.
+/// Model an ABSENT N64DD ASIC by default for cartridge-only boots
+/// (opt into the loud trap via `FN64_ABSENT_N64DD=0`).
 ///
 /// Disassembling WM2000's probe settles what this read is for, which the
 /// mupen-vs-Ares disagreement about open-bus never could:
@@ -128,10 +129,9 @@ pub(crate) fn cartridge_rom_window_offset(vaddr: u64) -> Option<u32> {
 /// and Ares (freeze, 0) can disagree and both boot cartridge games.
 ///
 /// Zero is the honest encoding of "no ASIC answered": every version nibble
-/// reads back 0, i.e. no drive revision. It is not a measurement of open-bus
-/// on real silicon and does not claim to be -- `trap_absent_pi_domain1_device`
-/// still fires by default, and this only takes effect when a caller asserts
-/// the cartridge-only configuration it names.
+/// reads back 0, i.e. no drive revision. Cartridge-only boots default to this
+/// absent-N64DD configuration; set `FN64_ABSENT_N64DD=0` to force
+/// `trap_absent_pi_domain1_device` instead.
 fn read_absent_n64dd_asic(vaddr: u64) -> Option<u32> {
     let physical = canonical_direct_physical(vaddr)?;
     if crate::pi::mmio::PI_DOM1_ADDR1.contains(&physical) {
@@ -148,7 +148,10 @@ fn read_absent_n64dd_asic(vaddr: u64) -> Option<u32> {
 }
 
 fn absent_n64dd_enabled() -> bool {
-    crate::diag_env::diag_env("FN64_ABSENT_N64DD").is_some_and(|value| value == "1")
+    !matches!(
+        crate::diag_env::diag_env("FN64_ABSENT_N64DD").as_deref(),
+        Some("0")
+    )
 }
 
 fn trap_absent_pi_domain1_device(vaddr: u64) {
