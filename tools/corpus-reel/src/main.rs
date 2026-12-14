@@ -22,24 +22,27 @@ const DEVICE_ADVANCES_PER_PUMP: u32 = 4096;
 const POSTER_CUTOFF_SECS: u64 = 10;
 const SCHEMA: &str = "fn64.corpus-reel.capture.v1";
 
-/// CPU seconds consumed by the calling thread, or `None` where the platform
-/// has no per-thread CPU clock here (the cap then falls back to wall time).
+/// CPU seconds consumed by every thread of this process, or `None` where the
+/// platform has no process CPU clock here (the cap then falls back to wall time).
+/// Whole-process, not the emulation thread: the main thread parks while the
+/// `fn64-rdp` render worker runs, so a main-thread clock stops counting exactly
+/// when rendering dominates and the cap never fires.
 #[cfg(unix)]
-fn thread_cpu_secs() -> Option<f64> {
+fn process_cpu_secs() -> Option<f64> {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid out-pointer for the duration of the call.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
     (rc == 0).then_some(ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9)
 }
 
 #[cfg(not(unix))]
-fn thread_cpu_secs() -> Option<f64> {
+fn process_cpu_secs() -> Option<f64> {
     None
 }
 
-/// Budget clock for `--timeout-secs`. Emulation runs on one thread, so its CPU
-/// time measures emulated progress independent of host load: a capture that is
-/// merely descheduled does not burn budget and is not scored as a timeout.
+/// Budget clock for `--timeout-secs`. Process CPU time measures work done
+/// independent of host load: a capture that is merely descheduled does not burn
+/// budget and is not scored as a timeout.
 struct Budget {
     wall_start: Instant,
     cpu_start: Option<f64>,
@@ -47,18 +50,18 @@ struct Budget {
 
 impl Budget {
     fn new() -> Self {
-        Self { wall_start: Instant::now(), cpu_start: thread_cpu_secs() }
+        Self { wall_start: Instant::now(), cpu_start: process_cpu_secs() }
     }
 
     fn used_secs(&self) -> f64 {
-        match (self.cpu_start, thread_cpu_secs()) {
+        match (self.cpu_start, process_cpu_secs()) {
             (Some(start), Some(now)) => now - start,
             _ => self.wall_start.elapsed().as_secs_f64(),
         }
     }
 
     fn kind(&self) -> &'static str {
-        if self.cpu_start.is_some() { "thread_cpu" } else { "wall" }
+        if self.cpu_start.is_some() { "process_cpu" } else { "wall" }
     }
 }
 
@@ -458,7 +461,7 @@ fn main() {
         last_src_hash: 0,
         frame_hashes: Vec::new(),
         timed_out: false,
-        cap_kind: "thread_cpu",
+        cap_kind: "process_cpu",
         budget_used_secs: 0.0,
     });
     ARGS.set(args.clone()).ok().expect("args set once");

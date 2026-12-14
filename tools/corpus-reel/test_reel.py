@@ -130,5 +130,19 @@ class CompareTests(unittest.TestCase):
             self.assertEqual((c["first_divergent_field"], c["divergent_fields"], c["input_first_nonneutral_field"]), (2, 1, 2))
 
 
+class BackstopTests(unittest.TestCase):
+    def test_backstop_capture_is_a_timeout_with_last_progress(self):
+        err = "x\n[corpus-reel] field 300 emulation 10.5s\n[corpus-reel] field 600 emulation 31.0s\n"
+        cap = reel.backstop_capture(err, 1200, 1800)
+        self.assertTrue(cap["timed_out"])
+        self.assertEqual((cap["vi_fields"], cap["emulation_secs_used"]), (600, 31.0))
+        self.assertIn("backstop of 1200", reel.crash_summary(cap))
+        self.assertIsNone(cap.get("crash"))
+
+    def test_backstop_without_progress(self):
+        cap = reel.backstop_capture("", 1200, 1800)
+        self.assertEqual(cap["vi_fields"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

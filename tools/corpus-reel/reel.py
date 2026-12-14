@@ -90,6 +90,25 @@ def normalize_location(location: str) -> str:
     return loc.rsplit("/", 1)[-1] if "/" in loc else loc
 
 
+_PROGRESS = re.compile(r"\[corpus-reel\] field (\d+) emulation ([0-9.]+)s")
+
+
+def backstop_capture(stderr: str, wall_cap: float, fields: int) -> dict:
+    """Capture record for a process the driver killed at the wall backstop.
+
+    The capture wrote nothing, so progress comes from its last stderr marker
+    (every 300 fields); the stage is a lower bound because frames were lost."""
+    marks = _PROGRESS.findall(stderr or "")
+    field, used = (int(marks[-1][0]), float(marks[-1][1])) if marks else (0, 0.0)
+    return {
+        "schema": "fn64.corpus-reel.capture.v1",
+        "vi_fields": field, "vi_interrupts": field, "frames_captured": 0, "non_black_frames": 0,
+        "target_fields": fields, "timed_out": True, "cap_kind": "wall_backstop", "cap_secs": wall_cap,
+        "emulation_secs_used": used, "backstop_kill": True,
+        "stderr_tail": (stderr or "")[-400:],
+    }
+
+
 def crash_summary(capture: dict) -> str | None:
     crash = capture.get("crash")
     if crash:
@@ -98,7 +117,9 @@ def crash_summary(capture: dict) -> str | None:
         at = f" (field {field})" if field is not None else ""
         return f"{crash.get('phase', 'run')} panic at {where}{at}: {crash.get('message', '')}".strip()
     if capture.get("timed_out"):
-        kind = {"thread_cpu": "emulation-thread CPU", "wall": "wall-clock"}.get(capture.get("cap_kind"), "time")
+        if capture.get("cap_kind") == "wall_backstop":
+            return f"driver wall-clock backstop of {capture.get('cap_secs', '?')} s killed the capture after about field {capture.get('vi_fields', '?')} (last progress marker; no video kept)"
+        kind = {"process_cpu": "process CPU", "thread_cpu": "emulation-thread CPU", "wall": "wall-clock"}.get(capture.get("cap_kind"), "time")
         return f"{kind} cap of {capture.get('cap_secs', '?')} s reached at field {capture.get('vi_fields', '?')} of {capture.get('target_fields', '?')}"
     return None
 
@@ -196,7 +217,8 @@ def clear_artifacts(out_dir: Path) -> None:
         (out_dir / name).unlink(missing_ok=True)
 
 
-def run_capture(argv: list[str]) -> tuple[int, float, str]:
+def run_capture(argv: list[str]) -> tuple[int, float, str, bool]:
+    """Returns (returncode, wall secs, stderr, killed_by_backstop)."""
     env = dict(os.environ, **CAPTURE_ENV)
     started = time.monotonic()
     posix = os.name == "posix"
@@ -204,15 +226,17 @@ def run_capture(argv: list[str]) -> tuple[int, float, str]:
         [*low_priority_prefix(), *argv], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         text=True, start_new_session=posix,
     )
+    killed = False
     try:
         _, err = proc.communicate(timeout=WALL_TIMEOUT_SECS)
     except subprocess.TimeoutExpired:
+        killed = True
         if posix:
             os.killpg(proc.pid, signal.SIGKILL)
         else:
             proc.kill()
         _, err = proc.communicate()
-    return proc.returncode, time.monotonic() - started, err
+    return proc.returncode, time.monotonic() - started, err, killed
 
 
 RUNNING_LOCK = threading.Lock()
@@ -252,7 +276,7 @@ def _capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info:
         base += ["--timeout-secs", str(cap_secs)]
     argv = base + (["--save-type", save_type] if save_type else [])
     clear_artifacts(out_dir)
-    rc, wall, err = run_capture(argv)
+    rc, wall, err, killed = run_capture(argv)
     capture = load_capture(out_dir)
     msg = (capture or {}).get("crash", {}) or {}
     text = msg.get("message", "")
@@ -260,9 +284,11 @@ def _capture_one(rom: dict, variant: str, out_root: Path, fields: int, git_info:
     if retry and retry != save_type:
         save_retry = retry
         clear_artifacts(out_dir)
-        rc, wall, err = run_capture(base + ["--save-type", retry])
+        rc, wall, err, killed = run_capture(base + ["--save-type", retry])
         capture = load_capture(out_dir)
-    if capture is None:
+    if capture is None and killed:
+        capture = backstop_capture(err, WALL_TIMEOUT_SECS, fields)
+    elif capture is None:
         sig = -rc if rc < 0 else None
         capture = {
             "schema": "fn64.corpus-reel.capture.v1",

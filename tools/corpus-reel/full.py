@@ -38,6 +38,7 @@ SEED_ISSUES = {
     "4ab4c9529f97": 275,
 }
 REPO_SLUG = "fn64/fn64"
+TOOLING_ISSUES = {309}  # reel tooling artifacts (wall-backstop kill), closed as not emulator bugs
 
 
 def reaches_live_vi(row: dict) -> bool:
@@ -202,6 +203,8 @@ class Signatures:
         """Keep issue numbers from an earlier run; its ROM lists move to prev_roms."""
         prev = json.loads(prev_path.read_text(encoding="utf-8"))
         for sig, entry in prev.items():
+            if entry.get("issue") in TOOLING_ISSUES:
+                continue
             roms = entry.get("roms") or []
             self.data[sig] = {
                 "issue": entry["issue"], "first_rom": entry.get("first_rom"), "count": 0, "roms": [],
@@ -408,7 +411,7 @@ def main() -> None:
     ap.add_argument("--index", required=True)
     ap.add_argument("--root", default=str(reel.DEFAULT_OUT.parent))
     ap.add_argument("--poc-dir", default=str(reel.DEFAULT_OUT))
-    ap.add_argument("--cap-secs", type=int, default=120, help="per-ROM cap in emulation-thread CPU seconds (wall seconds where no thread CPU clock exists)")
+    ap.add_argument("--cap-secs", type=int, default=120, help="per-ROM cap in whole-process CPU seconds (wall seconds where no process CPU clock exists)")
     ap.add_argument("--base-parallel", type=int, default=3, help="parallelism while the host is busy")
     ap.add_argument("--max-parallel", type=int, default=6, help="parallelism after the host has been quiet for --widen-secs")
     ap.add_argument("--widen-load", type=float, default=8.0, help="load average that counts as quiet")

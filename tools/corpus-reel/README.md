@@ -62,10 +62,12 @@ load average is under `--load-ceiling` (default 12), one start per 5 s tick, up
 to `--base-parallel` (3); after the load has stayed under `--widen-load` (8) for
 `--widen-secs` (600) the limit widens to `--max-parallel` (6) until the load
 reaches the ceiling again. It always keeps `--min-parallel` (1) running. Running captures are never
-killed for load. The per-ROM cap is `--cap-secs` (120) of the emulation
-thread's CPU time, so a ROM starved by host load is not scored as a timeout.
-Where there is no per-thread CPU clock (non-Unix) the cap falls back to wall
-time and the driver uses `--fixed-parallel`. A new distinct crash signature
+killed for load. The per-ROM cap is `--cap-secs` (120) of whole-process
+CPU time (render worker included), so a ROM starved by host load is not scored
+as a timeout. The driver also kills a capture at 10x the cap in wall time and
+records that as `timed_out` with `cap_kind: wall_backstop` (progress from the
+last stderr marker, no video, stage a lower bound). Where there is no process CPU
+clock (non-Unix) the cap falls back to wall time and the driver uses `--fixed-parallel`. A new distinct crash signature
 (normalized panic site plus message) is filed as a GitHub issue; use
 `--no-issues` to disable.
 
