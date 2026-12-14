@@ -203,6 +203,9 @@ pub enum HleFallbackReason {
     UnconfiguredTargetExtent,
     /// Task-local staging exceeded the bounded HLE memory budget.
     StagingBudgetExceeded,
+    /// Lowered RDP batch could not be executed cleanly by the isolated HLE
+    /// rasterizer (fell back atomically before any guest-visible mutation).
+    RasterExecutionRejected,
 }
 
 /// Typed outcome of attempting exact-digest Graphics HLE on one `M_GFXTASK`.
@@ -338,24 +341,27 @@ pub(crate) fn lower_display_list_with_carry_in(
             continue;
         }
         if opcode == op_moveword {
-            let (index, offset) = if f3dex2 {
-                (((w0 >> 16) & 0xff) as u8, (w0 & 0xffff) as u16)
-            } else {
-                ((w0 & 0xff) as u8, ((w0 >> 8) & 0xffff) as u16)
-            };
-            // G_MW_SEGMENT = 0x06; validate full-width offset before narrowing
-            // so e.g. 0x0400 cannot truncate to segment 0.
-            if index == 0x06 && offset % 4 == 0 && offset < 64 {
-                let Some(seg) = SegmentIndex::try_new((offset / 4) as u8) else {
-                    return Err(HleFallbackReason::UnsupportedGbiOpcode { ucode, opcode });
-                };
-                let Ok(base) = PhysicalAddress::try_new(w1 & 0x00ff_ffff) else {
-                    return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
-                };
-                segments.set(seg, base);
-                continue;
+            match gbi::GbiMoveWordTarget::decode(ucode, w0, w1, opcode)? {
+                gbi::GbiMoveWordTarget::Segment { index, base } => {
+                    segments.set(index, base);
+                }
+                gbi::GbiMoveWordTarget::ClipRatio { edge, ratio } => {
+                    gbi_state.set_clip_ratio(edge, ratio);
+                }
+                gbi::GbiMoveWordTarget::NumLights(count) => {
+                    gbi_state.set_directional_light_count(count);
+                }
+                gbi::GbiMoveWordTarget::LightColor { slot, rgb } => {
+                    gbi_state.set_light_color(slot, rgb);
+                }
+                gbi::GbiMoveWordTarget::Fog(fog) => {
+                    gbi_state.set_fog_factor(fog);
+                }
+                gbi::GbiMoveWordTarget::PerspNorm(scale) => {
+                    gbi_state.set_persp_norm(scale);
+                }
             }
-            return Err(HleFallbackReason::UnsupportedGbiOpcode { ucode, opcode });
+            continue;
         }
         if opcode == op_setothermode_l || opcode == op_setothermode_h {
             let (shift, len) = if f3dex2 {
@@ -376,10 +382,14 @@ pub(crate) fn lower_display_list_with_carry_in(
             } else {
                 ((1u32 << len) - 1) << shift
             };
+            // Deliberately OR the full `w1` data word (matching hardware RSP,
+            // MIT RT64, and `fn64-render-reference`): public `gbi.h` render
+            // modes set `G_AC_DITHER` in bits 0..1 while `gDPSetRenderMode`
+            // clears only bits 3..31.
             if opcode == op_setothermode_l {
-                other_mode_l = (other_mode_l & !mask) | (w1 & mask);
+                other_mode_l = (other_mode_l & !mask) | w1;
             } else {
-                other_mode_h = (other_mode_h & !mask) | (w1 & mask);
+                other_mode_h = (other_mode_h & !mask) | w1;
             }
             // Emit raw RDP SetOtherMode (0x2f)
             rdp_words.push((0x2fu32 << 24) | (other_mode_h & 0x00ff_ffff));
@@ -459,7 +469,7 @@ pub(crate) fn lower_display_list_with_carry_in(
 
         // Dispatch Fast3D / F3DEX / F3DEX2 3D geometry commands.
         let texture_perspective = ((other_mode_h >> 19) & 0x1) != 0;
-        if gbi_state.handle_command(
+        match gbi_state.handle_command(
             opcode,
             w0,
             w1,
@@ -468,7 +478,15 @@ pub(crate) fn lower_display_list_with_carry_in(
             texture_perspective,
             &mut rdp_words,
         )? {
-            continue;
+            gbi::GbiCommandEffect::Continue => continue,
+            gbi::GbiCommandEffect::EndDisplayList => {
+                if let Some(return_pc) = call_stack.pop() {
+                    pc = return_pc;
+                    continue;
+                }
+                break;
+            }
+            gbi::GbiCommandEffect::Unhandled => {}
         }
 
         // Any other GBI command falls back cleanly and atomically to cached-IMEM LLE.

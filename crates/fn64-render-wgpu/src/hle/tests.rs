@@ -463,7 +463,7 @@ fn wgpu_backend_process_task_falls_back_atomically_with_zero_rdram_mutation() {
             fill_mode_setothermode_h(true),
             cmd_setfillcolor(0xf801_f801),
             cmd_fillrect(0, 0, 15, 7),
-            (0xec00_0000, 0x0000_0000), // G_SETCONVERT (0x2c) -> unsupported in HLE
+            (0xff48_000f, 0x0001_0000), // CI8 SetColorImage (0x3f) -> unsupported in HLE
             cmd_fullsync(),
             cmd_enddl(true),
         ],
@@ -506,7 +506,7 @@ fn wgpu_backend_process_task_falls_back_atomically_with_zero_rdram_mutation() {
         backend.last_hle_outcome(),
         Some(&GraphicsHleOutcome::FallbackToLle {
             digest: admitted_digest,
-            reason: HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x2c },
+            reason: HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x3f },
         })
     );
     assert_eq!(backend.last_dp_full_sync(), DpFullSyncStatus::NotReached);
@@ -1364,7 +1364,7 @@ fn wgpu_backend_hle_gbi_3d_geometry_shaded_and_zbuffer_bit_exact() {
             ((0xfe << 24), z_addr), // G_SETZIMG
             ((0xda << 24) | (0x06 ^ 0x01), mtx_addr), // G_MTX PROJ | LOAD | NOPUSH
             ((0xda << 24) | (0x02 ^ 0x01), mtx_addr), // G_MTX MV | LOAD | NOPUSH
-            ((0xdc << 24) | 0x08, vp_addr), // G_MOVEMEM G_MV_VIEWPORT
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr), // G_MOVEMEM G_MV_VIEWPORT
             // G_GEOMETRYMODE: clear all, set ZBUFFER (0x1) | SHADE (0x4) | SHADING_SMOOTH (0x20_0000)
             (0xd900_0000, 0x0020_0005),
             (combine_shade_w0, combine_shade_w1),
@@ -1656,7 +1656,7 @@ fn wgpu_backend_hle_atomic_fallback_after_tmem_and_geometry_leaves_zero_mutation
             ((0xf5u32 << 24) | (2u32 << 19), 7u32 << 24),
             (0xe600_0000, 0),
             (0xf300_0000, (7u32 << 24) | (15u32 << 12) | 0x0800),
-            (0xec00_0000, 0x0000_0000), // unsupported SetConvert -> must abort atomically
+            (0xff48_000f, 0x0001_0000), // unsupported CI8 SetColorImage -> must abort atomically
             cmd_fullsync(),
             cmd_enddl(true),
         ],
@@ -1763,7 +1763,7 @@ fn wgpu_backend_hle_z_buffer_coherent_across_hle_and_raw_dpc_both_directions() {
             (0xfe00_0000, z_addr),
             ((0xda << 24) | (0x06 ^ 0x01), mtx_addr),
             ((0xda << 24) | (0x02 ^ 0x01), mtx_addr),
-            ((0xdc << 24) | 0x08, vp_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
             (0xd900_0000, 0x0020_0005),
             (combine_shade_w0, combine_shade_w1),
             (om_z_w0, om_z_w1),
@@ -1812,7 +1812,7 @@ fn wgpu_backend_hle_z_buffer_coherent_across_hle_and_raw_dpc_both_directions() {
             (0xfe00_0000, z_addr),
             ((0xda << 24) | (0x06 ^ 0x01), mtx_addr),
             ((0xda << 24) | (0x02 ^ 0x01), mtx_addr),
-            ((0xdc << 24) | 0x08, vp_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
             (0xd900_0000, 0x0020_0005),
             (combine_shade_w0, combine_shade_w1),
             (om_z_w0, om_z_w1),
@@ -1902,15 +1902,15 @@ fn wgpu_backend_hle_gbi_declines_lighting_at_vtx_missing_viewport_rtt_and_bad_tl
         })
     );
 
-    // Case 2: G_LIGHTING set during G_VTX, then cleared before G_TRI1 -> must decline at G_VTX!
+    // Case 2: G_TEXTURE_GEN set during G_VTX, then cleared before G_TRI1 -> must decline at G_VTX!
     write_dl_words(
         &mut rdram,
         0x2200,
         &[
-            ((0xdc << 24) | 0x08, vp_addr),
-            (0xd900_0000, 0x0002_0004), // G_LIGHTING | G_SHADE
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            (0xd900_0000, 0x0004_0004), // G_TEXTURE_GEN | G_SHADE
             ((0x01 << 24) | (3 << 12) | 6, vtx_addr),
-            (0xd900_0000, 0x0000_0004), // clear G_LIGHTING before draw
+            (0xd900_0000, 0x0000_0004), // clear G_TEXTURE_GEN before draw
             ((0x05 << 24) | (0 << 16) | (2 << 8) | 4, 0),
             cmd_enddl(true),
         ],
@@ -1966,6 +1966,1237 @@ fn wgpu_backend_hle_gbi_declines_lighting_at_vtx_missing_viewport_rtt_and_bad_tl
         backend
             .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x2600), 0)
             .unwrap(),
+        FrameStatus::NeedsLle {
+            ucode_sha256: digest.as_bytes()
+        }
+    );
+}
+
+fn write_n64_mtx_f32(rdram: &mut [u8], addr: u32, m: [[f32; 4]; 4]) {
+    let mut bytes = [0u8; 64];
+    for r in 0..4 {
+        for c in 0..4 {
+            let elem = r * 4 + c;
+            let fixed = (m[r][c] * 65536.0).round() as i32;
+            let int_part = (fixed >> 16) as i16;
+            let frac_part = (fixed & 0xffff) as u16;
+            bytes[elem * 2..elem * 2 + 2].copy_from_slice(&int_part.to_be_bytes());
+            bytes[32 + elem * 2..32 + elem * 2 + 2].copy_from_slice(&frac_part.to_be_bytes());
+        }
+    }
+    RdramViewMut::from_storage(rdram).write_logical_bytes(RdramAddr::from_offset(addr), &bytes);
+}
+
+fn write_n64_light(rdram: &mut [u8], addr: u32, rgb: [u8; 3], dir: [i8; 3]) {
+    let mut bytes = [0u8; 16];
+    bytes[0] = rgb[0];
+    bytes[1] = rgb[1];
+    bytes[2] = rgb[2];
+    bytes[4] = rgb[0];
+    bytes[5] = rgb[1];
+    bytes[6] = rgb[2];
+    bytes[8] = dir[0] as u8;
+    bytes[9] = dir[1] as u8;
+    bytes[10] = dir[2] as u8;
+    RdramViewMut::from_storage(rdram).write_logical_bytes(RdramAddr::from_offset(addr), &bytes);
+}
+
+fn write_n64_vp_16x16(rdram: &mut [u8], vp_addr: u32) {
+    let vals: [i16; 8] = [32, 32, 511, 0, 32, 32, 511, 0];
+    let mut bytes = [0u8; 16];
+    for (i, v) in vals.iter().enumerate() {
+        bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    RdramViewMut::from_storage(rdram).write_logical_bytes(RdramAddr::from_offset(vp_addr), &bytes);
+}
+
+#[test]
+fn wgpu_backend_hle_gbi_directional_and_ambient_lighting_bit_exact_f3dex2_and_f3dex() {
+    let mut rdram = vec![0u8; 256 * 1024];
+    let imem_f3dex2 = [0x71u8; RSP_MEMORY_BANK_SIZE];
+    let imem_f3dex = [0x72u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_f3dex2 = make_rsp_memory(&imem_f3dex2);
+    let mut rsp_f3dex = make_rsp_memory(&imem_f3dex);
+
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 16,
+        height: 16,
+        tv_type: TvType::Ntsc,
+    });
+    backend.admit_hle_imem_text(&imem_f3dex2, KnownGraphicsUcode::F3dEx2);
+    backend.admit_hle_imem_text(&imem_f3dex, KnownGraphicsUcode::F3dEx);
+
+    let fb_f3dex2 = 0x10000u32;
+    let fb_f3dex = 0x11000u32;
+    let fb_oracle = 0x12000u32;
+    let proj_addr = 0x20000u32;
+    let mv_addr = 0x20040u32;
+    let vp_addr = 0x20080u32;
+    let light_dir0_addr = 0x20100u32;
+    let light_dir1_addr = 0x20110u32;
+    let light_amb_addr = 0x20120u32;
+    let lookat_x_addr = 0x20130u32;
+    let lookat_y_addr = 0x20140u32;
+    let vtx_lit_addr = 0x20200u32;
+    let vtx_oracle_addr = 0x20280u32;
+
+    write_n64_identity_mtx(&mut rdram, proj_addr);
+    // 90-degree rotation around Z: maps world +X light into model +Y, world +Y into model -X.
+    // Specifically row-major M = [[0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]].
+    // rotate_dir(M, d) = [d.y, -d.x, d.z].
+    let rot_z = [
+        [0.0, 1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    write_n64_mtx_f32(&mut rdram, mv_addr, rot_z);
+    write_n64_vp_16x16(&mut rdram, vp_addr);
+
+    // Dir light 0: red, initial color overridden via G_MW_LIGHTCOL to (200, 40, 0), world dir (0, 127, 0) -> model (+1, 0, 0)
+    write_n64_light(&mut rdram, light_dir0_addr, [10, 10, 10], [0, 127, 0]);
+    // Dir light 1: blue (0, 60, 220), world dir (0, 0, 127) -> model (0, 0, +1)
+    write_n64_light(&mut rdram, light_dir1_addr, [0, 60, 220], [0, 0, 127]);
+    // Ambient (slot 2): (30, 50, 20)
+    write_n64_light(&mut rdram, light_amb_addr, [30, 50, 20], [0, 0, 0]);
+    write_n64_light(&mut rdram, lookat_x_addr, [0, 0, 0], [127, 0, 0]);
+    write_n64_light(&mut rdram, lookat_y_addr, [0, 0, 0], [0, 127, 0]);
+
+    // Three vertices with distinct normals:
+    // v0 normal = (+127, 0, 0) -> hits light0 (dot=1.0) + ambient = (230, 90, 20)
+    // v1 normal = (0, 0, +127) -> hits light1 (dot=1.0) + ambient = (30, 110, 240)
+    // v2 normal = (-127, 0, 0) -> back-facing both directionals -> ambient only = (30, 50, 20)
+    write_n64_vtx(
+        &mut rdram,
+        vtx_lit_addr,
+        &[
+            (1, 0, 0, [127, 0, 0, 255]),
+            (-1, 1, 0, [0, 0, 127, 255]),
+            (-1, -1, 0, [(-127i8) as u8, 0, 0, 255]),
+        ],
+    );
+    // Exact analytical reference vertex colors (matching fn64-render-reference::gbi::matrix::light_vertex)
+    write_n64_vtx(
+        &mut rdram,
+        vtx_oracle_addr,
+        &[
+            (1, 0, 0, [230, 90, 20, 255]),
+            (-1, 1, 0, [30, 110, 240, 255]),
+            (-1, -1, 0, [30, 50, 20, 255]),
+        ],
+    );
+
+    let combine_shade_w0: u32 = (0xfcu32 << 24) | (15u32 << 5) | 31u32;
+    let combine_shade_w1: u32 =
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32;
+    let om_1cyc_w0: u32 = 0xef00_0000;
+    let om_1cyc_w1: u32 = 0x0000_0000;
+
+    // 1. F3DEX2 lit triangle (with G_MV_LIGHT LookAt + 2 directionals + ambient + G_MW_LIGHTCOL override)
+    write_dl_words(
+        &mut rdram,
+        0x2000,
+        &[
+            cmd_setcimg_rgba16(16, fb_f3dex2),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0xda << 24) | (0x06 ^ 0x01), proj_addr),
+            ((0xda << 24) | (0x02 ^ 0x01), mv_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            // G_MOVEMEM G_MV_LIGHT (0x0a), length_div8_minus_one=1 (1<<19):
+            ((0xdc << 24) | (1 << 19) | (0 << 8) | 0x0a, lookat_x_addr), // LookAtX
+            ((0xdc << 24) | (1 << 19) | (3 << 8) | 0x0a, lookat_y_addr), // LookAtY
+            ((0xdc << 24) | (1 << 19) | (6 << 8) | 0x0a, light_dir0_addr), // slot 0
+            ((0xdc << 24) | (1 << 19) | (9 << 8) | 0x0a, light_dir1_addr), // slot 1
+            ((0xdc << 24) | (1 << 19) | (12 << 8) | 0x0a, light_amb_addr), // slot 2 (ambient)
+            // G_MOVEWORD G_MW_NUMLIGHT (0x02): 2 * 24 = 48
+            ((0xdb << 24) | (0x02 << 16), 48),
+            // G_MOVEWORD G_MW_LIGHTCOL (0x0a): slot 0 primary color -> (200, 40, 0, 0)
+            ((0xdb << 24) | (0x0a << 16) | 0x0000, 0xc828_0000),
+            // G_LIGHTING (0x20000) | G_SHADE (0x4) | G_SHADING_SMOOTH_F3DEX2 (0x200000)
+            (0xd900_0000, 0x0022_0004),
+            (combine_shade_w0, combine_shade_w1),
+            (om_1cyc_w0, om_1cyc_w1),
+            ((0x01 << 24) | (3 << 12) | 6, vtx_lit_addr),
+            ((0x05 << 24) | (0 << 16) | (2 << 8) | 4, 0),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_f3dex2, &make_task(0x0000, 0x2000), 0)
+            .expect("F3DEX2 lit task ok"),
+        FrameStatus::Complete
+    );
+
+    // 2. F3DEX legacy lit triangle (identical geometry & lights via 0x03 / 0xbc)
+    write_dl_words(
+        &mut rdram,
+        0x3000,
+        &[
+            cmd_setcimg_rgba16(16, fb_f3dex),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(false),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0x01 << 24) | (0x03 << 16) | 64, proj_addr),
+            ((0x01 << 24) | (0x02 << 16) | 64, mv_addr),
+            ((0x03 << 24) | (0x80 << 16) | 16, vp_addr),
+            ((0x03 << 24) | (0x84 << 16) | 16, lookat_x_addr),
+            ((0x03 << 24) | (0x82 << 16) | 16, lookat_y_addr),
+            ((0x03 << 24) | (0x86 << 16) | 16, light_dir0_addr), // slot 0
+            ((0x03 << 24) | (0x88 << 16) | 16, light_dir1_addr), // slot 1
+            ((0x03 << 24) | (0x8a << 16) | 16, light_amb_addr),  // slot 2 (ambient)
+            // Legacy G_MW_NUMLIGHT: ((2 + 1) * 32) | 0x80000000 = 0x80000060
+            ((0xbc << 24) | 0x02, 0x8000_0060),
+            // Legacy G_MW_LIGHTCOL: slot 0 offset 0 -> (200, 40, 0, 0)
+            ((0xbc << 24) | 0x0a, 0xc828_0000),
+            (0xb600_0000, 0xffff_ffff),
+            // Legacy G_LIGHTING (0x20000) | G_SHADE (0x4) | G_SHADING_SMOOTH_LEGACY (0x200)
+            (0xb700_0000, 0x0002_0204),
+            (combine_shade_w0, combine_shade_w1),
+            (om_1cyc_w0, om_1cyc_w1),
+            // F3DEX G_VTX: count=3 (3<<10), len-1=47 -> 0x0c2f, v0=0
+            ((0x04 << 24) | (3 << 10) | 47, vtx_lit_addr),
+            (0xbf00_0000, (0 << 16) | (2 << 8) | 4),
+            cmd_fullsync(),
+            cmd_enddl(false),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_f3dex, &make_task(0x1000, 0x3000), 0)
+            .expect("F3DEX lit task ok"),
+        FrameStatus::Complete
+    );
+
+    // 3. Unlit oracle triangle carrying exact reference-computed RGBs
+    write_dl_words(
+        &mut rdram,
+        0x4000,
+        &[
+            cmd_setcimg_rgba16(16, fb_oracle),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0xda << 24) | (0x06 ^ 0x01), proj_addr),
+            ((0xda << 24) | (0x02 ^ 0x01), mv_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            (0xd900_0000, 0x0020_0004), // unlit smooth shaded
+            (combine_shade_w0, combine_shade_w1),
+            (om_1cyc_w0, om_1cyc_w1),
+            ((0x01 << 24) | (3 << 12) | 6, vtx_oracle_addr),
+            ((0x05 << 24) | (0 << 16) | (2 << 8) | 4, 0),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_f3dex2, &make_task(0x0000, 0x4000), 0)
+            .expect("oracle task ok"),
+        FrameStatus::Complete
+    );
+
+    let view = RdramView::from_storage(&rdram);
+    let mut px_f3dex2 = vec![0u8; 16 * 16 * 2];
+    let mut px_f3dex = vec![0u8; 16 * 16 * 2];
+    let mut px_oracle = vec![0u8; 16 * 16 * 2];
+    view.copy_logical_bytes(RdramAddr::from_offset(fb_f3dex2), &mut px_f3dex2);
+    view.copy_logical_bytes(RdramAddr::from_offset(fb_f3dex), &mut px_f3dex);
+    view.copy_logical_bytes(RdramAddr::from_offset(fb_oracle), &mut px_oracle);
+
+    assert_ne!(
+        px_oracle,
+        vec![0x00u8, 0x01u8].repeat(16 * 16),
+        "lit triangle must draw non-background pixels"
+    );
+    assert_eq!(
+        px_f3dex2, px_oracle,
+        "F3DEX2 directional+ambient lighting must match reference oracle bit-exact"
+    );
+    assert_eq!(
+        px_f3dex, px_oracle,
+        "F3DEX legacy directional+ambient lighting must match reference oracle bit-exact"
+    );
+}
+
+#[test]
+fn wgpu_backend_hle_gbi_fog_alpha_bit_exact() {
+    let mut rdram = vec![0u8; 256 * 1024];
+    let imem = [0x73u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = make_rsp_memory(&imem);
+
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 16,
+        height: 16,
+        tv_type: TvType::Ntsc,
+    });
+    backend.admit_hle_imem_text(&imem, KnownGraphicsUcode::F3dEx2);
+
+    let fb_fog = 0x10000u32;
+    let fb_oracle = 0x11000u32;
+    let mtx_addr = 0x20000u32;
+    let vp_addr = 0x20080u32;
+    let vtx_fog_addr = 0x20100u32;
+    let vtx_oracle_addr = 0x20180u32;
+
+    write_n64_identity_mtx(&mut rdram, mtx_addr);
+    write_n64_vp_16x16(&mut rdram, vp_addr);
+
+    // G_MW_FOG: fm = 100, fo = 128 -> fog_alpha(ndc_z) = clamp(ndc_z * 100 + 128, 0, 255)
+    // z = 0 -> 128; z = 1 -> 228; z = -1 -> 28. Source vertex alpha (77) must be ignored!
+    write_n64_vtx(
+        &mut rdram,
+        vtx_fog_addr,
+        &[
+            (0, 1, 0, [0, 0, 0, 77]),
+            (-1, -1, 1, [0, 0, 0, 77]),
+            (1, -1, -1, [0, 0, 0, 77]),
+        ],
+    );
+    write_n64_vtx(
+        &mut rdram,
+        vtx_oracle_addr,
+        &[
+            (0, 1, 0, [0, 0, 0, 128]),
+            (-1, -1, 1, [0, 0, 0, 228]),
+            (1, -1, -1, [0, 0, 0, 28]),
+        ],
+    );
+
+    // Combiner outputs SHADE_ALPHA into RGB so every pixel's RGB directly encodes shade alpha!
+    // color = (0 - 0) * 0 + SHADE_ALPHA (c_d = 4? No, c_d=4 is SHADE; c_c = 12 is SHADE_ALPHA!
+    // Use (PRIM - 0) * SHADE_ALPHA + 0 with PRIM = white (255,255,255,255):
+    // a0 = 3 (PRIMITIVE), b0 = 15 (0), c0 = 12 (SHADE_ALPHA), d0 = 7 (0)
+    // w0: a0 at bits 20..23 = 3, c0 at bits 15..19 = 12; w1: b0 at bits 28..31 = 15, d0 at bits 15..17 = 7
+    let combine_fog_w0: u32 = (0xfcu32 << 24) | (3u32 << 20) | (12u32 << 15) | (15u32 << 5) | 31u32;
+    let combine_fog_w1: u32 =
+        (15u32 << 28) | (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 15) | (7u32 << 12) | (7u32 << 6) | 7u32;
+    let fog_w1: u32 = ((100i16 as u16 as u32) << 16) | u32::from(128i16 as u16);
+
+    write_dl_words(
+        &mut rdram,
+        0x2000,
+        &[
+            cmd_setcimg_rgba16(16, fb_fog),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0xda << 24) | (0x06 ^ 0x01), mtx_addr),
+            ((0xda << 24) | (0x02 ^ 0x01), mtx_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            ((0xdb << 24) | (0x08 << 16), fog_w1), // G_MW_FOG
+            (0xd900_0000, 0x0021_0004),            // G_FOG | G_SHADE | G_SHADING_SMOOTH_F3DEX2
+            (0xfa00_0000, 0xffff_ffff),            // SetPrimColor = white
+            (combine_fog_w0, combine_fog_w1),
+            (0xef00_0000, 0x0000_0000),
+            ((0x01 << 24) | (3 << 12) | 6, vtx_fog_addr),
+            ((0x05 << 24) | (0 << 16) | (2 << 8) | 4, 0),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x2000), 0)
+            .expect("fog task ok"),
+        FrameStatus::Complete
+    );
+
+    write_dl_words(
+        &mut rdram,
+        0x3000,
+        &[
+            cmd_setcimg_rgba16(16, fb_oracle),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0xda << 24) | (0x06 ^ 0x01), mtx_addr),
+            ((0xda << 24) | (0x02 ^ 0x01), mtx_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            (0xd900_0000, 0x0020_0004), // G_FOG off -> uses explicit vertex alpha
+            (0xfa00_0000, 0xffff_ffff),
+            (combine_fog_w0, combine_fog_w1),
+            (0xef00_0000, 0x0000_0000),
+            ((0x01 << 24) | (3 << 12) | 6, vtx_oracle_addr),
+            ((0x05 << 24) | (0 << 16) | (2 << 8) | 4, 0),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x3000), 0)
+            .expect("oracle fog task ok"),
+        FrameStatus::Complete
+    );
+
+    let view = RdramView::from_storage(&rdram);
+    let mut px_fog = vec![0u8; 16 * 16 * 2];
+    let mut px_oracle = vec![0u8; 16 * 16 * 2];
+    view.copy_logical_bytes(RdramAddr::from_offset(fb_fog), &mut px_fog);
+    view.copy_logical_bytes(RdramAddr::from_offset(fb_oracle), &mut px_oracle);
+    assert_ne!(px_fog, vec![0x00u8, 0x01u8].repeat(16 * 16));
+    assert_eq!(
+        px_fog, px_oracle,
+        "G_FOG shade alpha must match reference oracle bit-exact"
+    );
+}
+
+#[test]
+fn wgpu_backend_hle_gbi_frustum_and_near_plane_clipping_bit_exact() {
+    let mut rdram = vec![0u8; 256 * 1024];
+    let imem = [0x74u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = make_rsp_memory(&imem);
+
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 16,
+        height: 16,
+        tv_type: TvType::Ntsc,
+    });
+    backend.admit_hle_imem_text(&imem, KnownGraphicsUcode::F3dEx2);
+
+    let fb_clipped = 0x10000u32;
+    let fb_near = 0x11000u32;
+    let fb_offscreen = 0x12000u32;
+    let proj_addr = 0x20000u32;
+    let mv_addr = 0x20040u32;
+    let vp_addr = 0x20080u32;
+    let vtx_side = 0x20100u32;
+    let vtx_near = 0x20180u32;
+    let vtx_offscreen = 0x20200u32;
+
+    write_n64_identity_mtx(&mut rdram, mv_addr);
+    write_n64_identity_mtx(&mut rdram, proj_addr);
+    write_n64_vp_16x16(&mut rdram, vp_addr);
+
+    // Side-straddling flat-shaded RED triangle (x = +3 is outside [+w] = +1!)
+    // Provoking vertex v0 is RED (255,0,0), v1/v2 are GREEN/BLUE; flat shading MUST keep RED after clipping!
+    write_n64_vtx(
+        &mut rdram,
+        vtx_side,
+        &[
+            (0, 1, 0, [255, 0, 0, 255]),
+            (0, -1, 0, [0, 255, 0, 255]),
+            (3, 0, 0, [0, 0, 255, 255]),
+        ],
+    );
+
+    // Near-plane straddling triangle under perspective projection:
+    // clip = [x, y, z, -z] with simple perspective matrix so z = +2 has w = -2 (behind camera!)
+    // and z = -2 has w = +2 (in front of camera!).
+    let persp = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, -1.0],
+        [0.0, 0.0, -1.0, 0.0],
+    ];
+    let persp_addr = 0x200c0u32;
+    write_n64_mtx_f32(&mut rdram, persp_addr, persp);
+    // v0: (0, 2, 1) -> clip=(0, 2, -2, -1) (BEHIND near plane, w < 0!)
+    // v1: (-2, -2, -3) -> clip=(-2, -2, 2, 3) (in frustum!)
+    // v2: (2, -2, -3) -> clip=(2, -2, 2, 3) (in frustum!)
+    write_n64_vtx(
+        &mut rdram,
+        vtx_near,
+        &[
+            (0, 2, 1, [0, 255, 0, 255]),
+            (-2, -2, -3, [0, 255, 0, 255]),
+            (2, -2, -3, [0, 255, 0, 255]),
+        ],
+    );
+
+    // Completely off-screen triangle (all x > w) -> trivially rejected with 0 drawn pixels!
+    write_n64_vtx(
+        &mut rdram,
+        vtx_offscreen,
+        &[
+            (5, 1, 0, [255, 0, 0, 255]),
+            (5, -1, 0, [255, 0, 0, 255]),
+            (8, 0, 0, [255, 0, 0, 255]),
+        ],
+    );
+
+    let combine_shade_w0: u32 = (0xfcu32 << 24) | (15u32 << 5) | 31u32;
+    let combine_shade_w1: u32 =
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32;
+
+    // Case 1: Side-plane clipped flat-shaded triangle
+    write_dl_words(
+        &mut rdram,
+        0x2000,
+        &[
+            cmd_setcimg_rgba16(16, fb_clipped),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0xda << 24) | (0x06 ^ 0x01), proj_addr),
+            ((0xda << 24) | (0x02 ^ 0x01), mv_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            (0xd900_0000, 0x0000_0004), // flat-shaded (G_SHADE without smooth)
+            (combine_shade_w0, combine_shade_w1),
+            // OneCycle with RGB dither = Disabled (3 << 6) and Alpha dither = Disabled (3 << 4).
+            (0xef00_00f0, 0x0000_0000),
+            ((0x01 << 24) | (3 << 12) | 6, vtx_side),
+            ((0x05 << 24) | (0 << 16) | (2 << 8) | 4, 0),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x2000), 0)
+            .expect("side-clipped task ok"),
+        FrameStatus::Complete
+    );
+
+    let view = RdramView::from_storage(&rdram);
+    let mut px_side = vec![0u8; 16 * 16 * 2];
+    view.copy_logical_bytes(RdramAddr::from_offset(fb_clipped), &mut px_side);
+    // Pixel (11, 8) is inside the right-clipped half of the triangle and MUST be flat RED (0xf801)
+    let p_in = u16::from_be_bytes([px_side[(8 * 16 + 11) * 2], px_side[(8 * 16 + 11) * 2 + 1]]);
+    let p_out = u16::from_be_bytes([px_side[(8 * 16 + 4) * 2], px_side[(8 * 16 + 4) * 2 + 1]]);
+    assert_eq!(p_in, 0xf801, "side-clipped flat triangle must preserve provoking RED");
+    assert_eq!(p_out, 0x0001, "left half outside triangle must remain clear");
+
+    // Case 2: Near-plane clipped triangle (vertex with w < 0)
+    write_dl_words(
+        &mut rdram,
+        0x3000,
+        &[
+            cmd_setcimg_rgba16(16, fb_near),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0xda << 24) | (0x06 ^ 0x01), persp_addr),
+            ((0xda << 24) | (0x02 ^ 0x01), mv_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            (0xd900_0000, 0x0020_0004),
+            (combine_shade_w0, combine_shade_w1),
+            // OneCycle with RGB dither = Disabled (3 << 6) and Alpha dither = Disabled (3 << 4).
+            (0xef00_00f0, 0x0000_0000),
+            ((0x01 << 24) | (3 << 12) | 6, vtx_near),
+            ((0x05 << 24) | (0 << 16) | (2 << 8) | 4, 0),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x3000), 0)
+            .expect("near-clipped task ok"),
+        FrameStatus::Complete
+    );
+    let mut px_near = vec![0u8; 16 * 16 * 2];
+    RdramView::from_storage(&rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(fb_near), &mut px_near);
+    let green_count = px_near
+        .chunks_exact(2)
+        .filter(|c| u16::from_be_bytes([c[0], c[1]]) == 0x07c1)
+        .count();
+    assert!(
+        green_count >= 16,
+        "near-plane clipped triangle must draw visible green pixels (got {green_count})"
+    );
+
+    // Case 3: Trivial-rejected off-screen triangle draws 0 pixels
+    write_dl_words(
+        &mut rdram,
+        0x4000,
+        &[
+            cmd_setcimg_rgba16(16, fb_offscreen),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0xda << 24) | (0x06 ^ 0x01), proj_addr),
+            ((0xda << 24) | (0x02 ^ 0x01), mv_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            (0xd900_0000, 0x0020_0004),
+            (combine_shade_w0, combine_shade_w1),
+            // OneCycle with RGB dither = Disabled (3 << 6) and Alpha dither = Disabled (3 << 4).
+            (0xef00_00f0, 0x0000_0000),
+            ((0x01 << 24) | (3 << 12) | 6, vtx_offscreen),
+            ((0x05 << 24) | (0 << 16) | (2 << 8) | 4, 0),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x4000), 0)
+            .expect("offscreen task ok"),
+        FrameStatus::Complete
+    );
+    let mut px_off = vec![0u8; 16 * 16 * 2];
+    RdramView::from_storage(&rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(fb_offscreen), &mut px_off);
+    assert_eq!(
+        px_off,
+        vec![0x00u8, 0x01u8].repeat(16 * 16),
+        "trivially-rejected offscreen triangle must leave framebuffer unchanged"
+    );
+}
+
+#[test]
+fn wgpu_backend_hle_gbi_quad_culldl_clip_ratio_perspnorm_and_setconvert() {
+    let mut rdram = vec![0u8; 256 * 1024];
+    let imem = [0x75u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = make_rsp_memory(&imem);
+
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 16,
+        height: 16,
+        tv_type: TvType::Ntsc,
+    });
+    let digest = backend.admit_hle_imem_text(&imem, KnownGraphicsUcode::F3dEx2);
+
+    let fb_addr = 0x10000u32;
+    let mtx_addr = 0x20000u32;
+    let vp_addr = 0x20080u32;
+    let vtx_quad = 0x20100u32;
+    let vtx_culled = 0x20200u32;
+
+    write_n64_identity_mtx(&mut rdram, mtx_addr);
+    write_n64_vp_16x16(&mut rdram, vp_addr);
+
+    // 4 vertices forming full-screen GREEN quad
+    write_n64_vtx(
+        &mut rdram,
+        vtx_quad,
+        &[
+            (-1, 1, 0, [0, 255, 0, 255]),
+            (-1, -1, 0, [0, 255, 0, 255]),
+            (1, -1, 0, [0, 255, 0, 255]),
+            (1, 1, 0, [0, 255, 0, 255]),
+        ],
+    );
+    // 2 vertices both outside +X -> G_CULLDL must terminate the child DL before it draws RED!
+    write_n64_vtx(
+        &mut rdram,
+        vtx_culled,
+        &[
+            (3, 1, 0, [255, 0, 0, 255]),
+            (4, -1, 0, [255, 0, 0, 255]),
+        ],
+    );
+
+    let combine_shade_w0: u32 = (0xfcu32 << 24) | (15u32 << 5) | 31u32;
+    let combine_shade_w1: u32 =
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32;
+
+    // Child DL at 0x2800: loads off-screen bounds, executes G_CULLDL(0..=1), then would fill RED if NOT culled!
+    write_dl_words(
+        &mut rdram,
+        0x2800,
+        &[
+            ((0x01 << 24) | (2 << 12) | 4, vtx_culled),
+            ((0x03 << 24) | 0, 2), // G_CULLDL v0=0..=v1=1 (v*2 encoding)
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0xf801_f801),
+            cmd_fillrect(0, 0, 15, 15),
+            cmd_enddl(true),
+        ],
+    );
+
+    // Main DL at 0x2000: G_MW_CLIP (all 4 edges) + G_MW_PERSPNORM + SetConvert/SetKeyR/SetKeyGB +
+    // calls culled child DL + draws full-screen GREEN G_QUAD (0x07)!
+    write_dl_words(
+        &mut rdram,
+        0x2000,
+        &[
+            cmd_setcimg_rgba16(16, fb_addr),
+            cmd_setscissor(0, 0, 16, 16),
+            // SetConvert (0xec -> 0x2c), SetKeyR (0xeb -> 0x2b), SetKeyGB (0xea -> 0x2a)
+            (0xec00_0001, 0x0002_0003),
+            (0xeb00_0000, 0x0010_2030),
+            (0xea00_0000, 0x0040_5060),
+            // G_MW_CLIP (0x04) all 4 edges with FRUSTRATIO_2
+            ((0xdb << 24) | (0x04 << 16) | 0x0004, 2),
+            ((0xdb << 24) | (0x04 << 16) | 0x000c, 2),
+            ((0xdb << 24) | (0x04 << 16) | 0x0014, u32::from((-2i16) as u16)),
+            ((0xdb << 24) | (0x04 << 16) | 0x001c, u32::from((-2i16) as u16)),
+            // G_MW_PERSPNORM (0x0e) = 0x0010
+            ((0xdb << 24) | (0x0e << 16), 0x0010),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0xda << 24) | (0x06 ^ 0x01), mtx_addr),
+            ((0xda << 24) | (0x02 ^ 0x01), mtx_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            // Call child DL that MUST be culled by G_CULLDL and return to caller
+            cmd_dl(true, true, 0x2800),
+            (0xd900_0000, 0x0020_0004),
+            (combine_shade_w0, combine_shade_w1),
+            // OneCycle with RGB dither = Disabled (3 << 6) and Alpha dither = Disabled (3 << 4).
+            (0xef00_00f0, 0x0000_0000),
+            ((0x01 << 24) | (4 << 12) | 8, vtx_quad),
+            // G_QUAD (0x07): (0,1,2) + (0,2,3) in v*2 encoding
+            ((0x07 << 24) | (0 << 16) | (2 << 8) | 4, (0 << 16) | (4 << 8) | 6),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x2000), 0)
+            .expect("quad+culldl task ok"),
+        FrameStatus::Complete
+    );
+    assert!(
+        backend.rdp_state().convert().is_some(),
+        "SetConvert must latch into durable RdpState"
+    );
+    let mut px = vec![0u8; 16 * 16 * 2];
+    RdramView::from_storage(&rdram).copy_logical_bytes(RdramAddr::from_offset(fb_addr), &mut px);
+    let center = u16::from_be_bytes([px[(8 * 16 + 8) * 2], px[(8 * 16 + 8) * 2 + 1]]);
+    assert_eq!(
+        center, 0x07c1,
+        "G_QUAD must render GREEN after G_CULLDL skipped the off-screen RED child DL"
+    );
+
+    // G_MW_PERSPNORM(0) must decline cleanly and atomically to LLE
+    write_dl_words(
+        &mut rdram,
+        0x3000,
+        &[
+            ((0xdb << 24) | (0x0e << 16), 0),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x3000), 0)
+            .expect("zero perspnorm declines cleanly"),
+        FrameStatus::NeedsLle {
+            ucode_sha256: digest.as_bytes()
+        }
+    );
+}
+
+#[test]
+fn wgpu_backend_hle_gpu_unsupported_texrect_falls_back_to_cpu_and_unused_tile1_stays_on_gpu() {
+    let mut rdram = vec![0u8; 256 * 1024];
+    let imem = [0x76u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = make_rsp_memory(&imem);
+
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 16,
+        height: 16,
+        tv_type: TvType::Ntsc,
+    });
+    backend.admit_hle_imem_text(&imem, KnownGraphicsUcode::F3dEx2);
+
+    let fb_i8 = 0x10000u32;
+    let fb_tile1 = 0x11000u32;
+    let tex_i8_addr = 0x20000u32;
+    let tex_rgba16_addr = 0x21000u32;
+
+    // 8x4 I8 texture (intensity = 0x80 = 128) -> unsupported by GpuRdpRasterBackend, supported by CpuRdpRasterBackend!
+    RdramViewMut::from_storage(&mut rdram)
+        .write_logical_bytes(RdramAddr::from_offset(tex_i8_addr), &[0x80u8; 32]);
+    // 8x4 RGBA16 green texture (0x07c1)
+    let mut rgba16_tex = Vec::with_capacity(64);
+    for _ in 0..32 {
+        rgba16_tex.extend_from_slice(&0x07c1u16.to_be_bytes());
+    }
+    RdramViewMut::from_storage(&mut rdram)
+        .write_logical_bytes(RdramAddr::from_offset(tex_rgba16_addr), &rgba16_tex);
+
+    // Combiner: TEXEL0 only (a=0, b=0, c=0, d=TEXEL0=1)
+    let combine_tex0_w0: u32 = (0xfcu32 << 24) | (15u32 << 5) | 31u32;
+    let combine_tex0_w1: u32 =
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (1u32 << 15) | (7u32 << 12) | (1u32 << 6) | 7u32;
+
+    // Case 1: I8 TextureRectangle (GPU-unsupported tile format) must succeed in HLE via CPU raster fallback!
+    write_dl_words(
+        &mut rdram,
+        0x2000,
+        &[
+            cmd_setcimg_rgba16(16, fb_i8),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            // SetTextureImage: fmt=4 (I), siz=1 (8b), width=8 (7)
+            ((0xfdu32 << 24) | (4 << 21) | (1 << 19) | 7, tex_i8_addr),
+            // SetTile tile 7: fmt=4 (I), siz=1 (8b), line=1, tmem=0
+            ((0xf5u32 << 24) | (4 << 21) | (1 << 19) | (1 << 9), 7u32 << 24),
+            (0xe600_0000, 0),
+            // LoadBlock tile 7: 32 bytes = 4 64-bit words -> lrs = 31 (I8 texels), dxt = 2048
+            (0xf300_0000, (7u32 << 24) | (31u32 << 12) | 0x0800),
+            // SetTile tile 0: fmt=4 (I), siz=1 (8b), line=1, tmem=0
+            ((0xf5u32 << 24) | (4 << 21) | (1 << 19) | (1 << 9), 0),
+            (0xf200_0000, (0u32 << 24) | ((7 * 4) << 12) | (3 * 4)),
+            (combine_tex0_w0, combine_tex0_w1),
+            (0xef00_0000, 0x0000_0000),
+            // TexRect (0..8, 0..4) tile 0
+            ((0xe4u32 << 24) | ((8 * 4) << 12) | (4 * 4), 0),
+            (0xe100_0000, 0),
+            (0xf100_0000, (0x0400 << 16) | 0x0400),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x2000), 0)
+            .expect("I8 texrect HLE via CPU raster fallback ok"),
+        FrameStatus::Complete
+    );
+    let mut px_i8 = vec![0u8; 16 * 16 * 2];
+    RdramView::from_storage(&rdram).copy_logical_bytes(RdramAddr::from_offset(fb_i8), &mut px_i8);
+    // I8 0x80 -> R=G=B=0x80 -> 5-bit 16 -> RGBA5551 = (16<<11)|(16<<6)|(16<<1)|1 = 0x8421
+    let p00 = u16::from_be_bytes([px_i8[0], px_i8[1]]);
+    assert_eq!(p00, 0x8421, "I8 texrect pixel (0,0) must match exact grey 0x8421");
+
+    // Case 2: Tile 1 is configured in TMEM, but combiner only samples TEXEL0 on tile 0.
+    // RdpTexRectOp must NOT retain unused tile1, keeping the op GPU-eligible!
+    write_dl_words(
+        &mut rdram,
+        0x3000,
+        &[
+            cmd_setcimg_rgba16(16, fb_tile1),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0xfdu32 << 24) | (2 << 19) | 7, tex_rgba16_addr),
+            ((0xf5u32 << 24) | (2 << 19) | (2 << 9), 7u32 << 24),
+            (0xe600_0000, 0),
+            (0xf300_0000, (7u32 << 24) | (31u32 << 12) | 0x0400),
+            // Configure BOTH tile 0 and tile 1 in TMEM
+            ((0xf5u32 << 24) | (2 << 19) | (2 << 9), 0),
+            (0xf200_0000, (0u32 << 24) | ((7 * 4) << 12) | (3 * 4)),
+            ((0xf5u32 << 24) | (2 << 19) | (2 << 9), 1u32 << 24),
+            (0xf200_0000, (1u32 << 24) | ((7 * 4) << 12) | (3 * 4)),
+            (combine_tex0_w0, combine_tex0_w1),
+            (0xef00_0000, 0x0000_0000),
+            ((0xe4u32 << 24) | ((8 * 4) << 12) | (4 * 4), 0),
+            (0xe100_0000, 0),
+            (0xf100_0000, (0x0400 << 16) | 0x0400),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x3000), 0)
+            .expect("RGBA16 texrect with unused tile 1 ok"),
+        FrameStatus::Complete
+    );
+    let mut px_t1 = vec![0u8; 16 * 16 * 2];
+    RdramView::from_storage(&rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(fb_tile1), &mut px_t1);
+    assert_eq!(
+        u16::from_be_bytes([px_t1[0], px_t1[1]]),
+        0x07c1,
+        "RGBA16 texrect with unused tile 1 must render exact green 0x07c1"
+    );
+}
+
+#[test]
+fn wgpu_backend_hle_atomic_fallback_on_invalid_moveword_and_movemem() {
+    let mut rdram = vec![0u8; 256 * 1024];
+    let imem = [0x77u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = make_rsp_memory(&imem);
+
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 16,
+        height: 16,
+        tv_type: TvType::Ntsc,
+    });
+    let digest = backend.admit_hle_imem_text(&imem, KnownGraphicsUcode::F3dEx2);
+
+    let bad_dls: &[(u32, (u32, u32))] = &[
+        // Invalid G_MW_CLIP ratio 7 (outside FRUSTRATIO_1..=6)
+        (0x2000, ((0xdb << 24) | (0x04 << 16) | 0x0004, 7)),
+        // Invalid G_MW_NUMLIGHT count 8 (8*24 = 192 > 7*24)
+        (0x2100, ((0xdb << 24) | (0x02 << 16), 8 * 24)),
+        // Invalid G_MW_LIGHTCOL offset 8 (not 0 or 4 mod 24)
+        (0x2200, ((0xdb << 24) | (0x0a << 16) | 8, 0xffff_ff00)),
+        // Invalid G_MOVEMEM G_MV_LIGHT slot 8 (ofs_div8 = 30 -> (30/3)-2 = 8 >= MAX_LIGHTS)
+        (0x2300, ((0xdc << 24) | (1 << 19) | (30 << 8) | 0x0a, 0x20000)),
+        // Invalid G_MOVEMEM G_MV_LIGHT length != 16 bytes
+        (0x2400, ((0xdc << 24) | (2 << 19) | (6 << 8) | 0x0a, 0x20000)),
+        // Invalid G_MOVEMEM G_MV_VIEWPORT length != 16 bytes (N2)
+        (0x2500, ((0xdc << 24) | 0x08, 0x20000)),
+    ];
+
+    for &(dl_addr, bad_cmd) in bad_dls {
+        write_dl_words(
+            &mut rdram,
+            dl_addr,
+            &[
+                cmd_setcimg_rgba16(16, 0x10000),
+                cmd_setscissor(0, 0, 16, 16),
+                fill_mode_setothermode_h(true),
+                cmd_setfillcolor(0xf801_f801),
+                cmd_fillrect(0, 0, 15, 15),
+                bad_cmd,
+                cmd_enddl(true),
+            ],
+        );
+        let before = rdram.clone();
+        let status = backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, dl_addr), 0)
+            .expect("invalid GBI declines cleanly");
+        assert_eq!(
+            status,
+            FrameStatus::NeedsLle {
+                ucode_sha256: digest.as_bytes()
+            },
+            "DL at {dl_addr:#x} must fall back to LLE"
+        );
+        assert_eq!(
+            rdram, before,
+            "DL at {dl_addr:#x} must not mutate RDRAM on fallback"
+        );
+    }
+
+    // Legacy G_MOVEMEM (0x03) with length != 16 must decline cleanly to LLE (N2)
+    let imem_legacy = [0x78u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_legacy = make_rsp_memory(&imem_legacy);
+    let legacy_digest = backend.admit_hle_imem_text(&imem_legacy, KnownGraphicsUcode::F3dEx);
+    write_dl_words(
+        &mut rdram,
+        0x2600,
+        &[
+            ((0x03 << 24) | (0x80 << 16) | 8, 0x20000), // wrong length 8 != 16
+            cmd_enddl(false),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_legacy, &make_task(0x1000, 0x2600), 0)
+            .expect("legacy malformed movemem declines cleanly"),
+        FrameStatus::NeedsLle {
+            ucode_sha256: legacy_digest.as_bytes()
+        }
+    );
+
+    // Draw with OtherMode::combine_key() (G_CK_KEY, bit 8 of other_mode_h) enabled
+    // must decline atomically to LLE even after SetKeyGB/SetKeyR/SetConvert latch (N3)
+    write_dl_words(
+        &mut rdram,
+        0x2700,
+        &[
+            cmd_setcimg_rgba16(16, 0x10000),
+            cmd_setscissor(0, 0, 16, 16),
+            (0xea00_0000, 0x0010_2030),
+            (0xeb00_0000, 0x0040_5060),
+            (0xec00_0001, 0x0002_0003),
+            // SetOtherMode with G_CK_KEY = 1 << 8 in other_mode_h
+            (0xef00_0100, 0x0000_0000),
+            ((0xe4u32 << 24) | ((8 * 4) << 12) | (4 * 4), 0),
+            (0xe100_0000, 0),
+            (0xf100_0000, (0x0400 << 16) | 0x0400),
+            cmd_enddl(true),
+        ],
+    );
+    let before_key = rdram.clone();
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x2700), 0)
+            .expect("combine_key draw declines cleanly"),
+        FrameStatus::NeedsLle {
+            ucode_sha256: digest.as_bytes()
+        }
+    );
+    assert_eq!(rdram, before_key, "declined combine_key draw must not mutate RDRAM");
+}
+
+#[test]
+fn wgpu_backend_hle_gbi_matches_reference_backend_on_lighting_fog_and_clip_ratio_in_box() {
+    let mut rdram_hle = vec![0u8; 256 * 1024];
+    let imem = [0x79u8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_hle = make_rsp_memory(&imem);
+    let mut rsp_ref = make_rsp_memory(&imem);
+
+    let (mut wgpu_backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = wgpu_backend.create(&RenderConfig {
+        width: 16,
+        height: 16,
+        tv_type: TvType::Ntsc,
+    });
+    wgpu_backend.admit_hle_imem_text(&imem, KnownGraphicsUcode::F3dEx2);
+
+    let mut ref_backend = fn64_render_reference::ReferenceBackend::new()
+        .with_f3dex2()
+        .with_f3dex2_ucode_text(&imem);
+    ref_backend
+        .create(&RenderConfig {
+            width: 16,
+            height: 16,
+            tv_type: TvType::Ntsc,
+        })
+        .expect("ReferenceBackend::create");
+    // ReferenceBackend hashes the task's ucode text from RDRAM at `task.ucode` (0x0000).
+    RdramViewMut::from_storage(&mut rdram_hle)
+        .write_logical_bytes(RdramAddr::from_offset(0x0000), &imem);
+
+    let fb_addr = 0x10000u32;
+    let proj_addr = 0x20000u32;
+    let mv_addr = 0x20040u32;
+    let vp_addr = 0x20080u32;
+    let light_dir_addr = 0x20100u32;
+    let light_amb_addr = 0x20110u32;
+    let vtx_addr = 0x20200u32;
+
+    write_n64_identity_mtx(&mut rdram_hle, proj_addr);
+    write_n64_identity_mtx(&mut rdram_hle, mv_addr);
+    write_n64_vp_16x16(&mut rdram_hle, vp_addr);
+    write_n64_light(&mut rdram_hle, light_dir_addr, [200, 100, 40], [0, 0, 127]);
+    write_n64_light(&mut rdram_hle, light_amb_addr, [26, 34, 50], [0, 0, 0]);
+
+    // Triangle extends to x = +1.5 (outside [-w, +w], INSIDE FRUSTRATIO_2 [-2w, +2w]):
+    // under FRUSTRATIO_2, HLE emits ONE unclipped triangle trimmed by scissor, matching ReferenceBackend!
+    // Uses G_LIGHTING (normal = (0,0,+127) -> lit RGB = (224, 132, 88)) + G_FOG (z = 0 -> alpha = 128).
+    // Half-size viewport (4..12) with scissor (0..16) ensures x=+1.5 lands on-screen at px=14!
+    let half_vp: [i16; 8] = [16, 16, 511, 0, 32, 32, 511, 0];
+    let mut vp_bytes = [0u8; 16];
+    for (i, v) in half_vp.iter().enumerate() {
+        vp_bytes[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
+    }
+    RdramViewMut::from_storage(&mut rdram_hle)
+        .write_logical_bytes(RdramAddr::from_offset(vp_addr), &vp_bytes);
+
+    // Scale X by 1.5 in projection so integer x=1 maps to clip_x = +1.5 (outside [-w, w], inside FRUSTRATIO_2)!
+    let scale_x_1_5 = [
+        [1.5, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    write_n64_mtx_f32(&mut rdram_hle, proj_addr, scale_x_1_5);
+
+    write_n64_vtx(
+        &mut rdram_hle,
+        vtx_addr,
+        &[
+            (0, 1, 0, [0, 0, 127, 0]),
+            (0, -1, 0, [0, 0, 127, 0]),
+            (1, 0, 0, [0, 0, 127, 0]),
+        ],
+    );
+
+    // Canonical G_CC_SHADE (both cycle 0 and cycle 1 = (0 - 0) * 0 + SHADE, alpha = (0 - 0) * 0 + SHADE).
+    let combine_shade_w0: u32 = (0xfcu32 << 24)
+        | (15u32 << 20)
+        | (31u32 << 15)
+        | (7u32 << 12)
+        | (7u32 << 9)
+        | (15u32 << 5)
+        | 31u32;
+    let combine_shade_w1: u32 = (15u32 << 28)
+        | (15u32 << 24)
+        | (7u32 << 21)
+        | (7u32 << 18)
+        | (4u32 << 15)
+        | (4u32 << 12)
+        | (7u32 << 9)
+        | (4u32 << 6)
+        | (7u32 << 3)
+        | 4u32;
+    let fog_w1: u32 = ((100i16 as u16 as u32) << 16) | u32::from(128i16 as u16);
+
+    write_dl_words(
+        &mut rdram_hle,
+        0x2000,
+        &[
+            cmd_setcimg_rgba16(16, fb_addr),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(true),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            // G_MW_CLIP: FRUSTRATIO_2 so clip_x = +1.5 is NOT clipped at +w (matches hardware & ReferenceBackend)
+            ((0xdb << 24) | (0x04 << 16) | 0x0004, 2),
+            ((0xdb << 24) | (0x04 << 16) | 0x000c, 2),
+            ((0xdb << 24) | (0x04 << 16) | 0x0014, u32::from((-2i16) as u16)),
+            ((0xdb << 24) | (0x04 << 16) | 0x001c, u32::from((-2i16) as u16)),
+            ((0xda << 24) | (7 << 19) | (0x06 ^ 0x01), proj_addr),
+            ((0xda << 24) | (7 << 19) | (0x02 ^ 0x01), mv_addr),
+            ((0xdc << 24) | (1 << 19) | 0x08, vp_addr),
+            // Standard gSPSetLights1 order: G_MW_NUMLIGHT before G_MV_LIGHT loads.
+            ((0xdb << 24) | (0x02 << 16), 24), // 1 directional light
+            ((0xdc << 24) | (1 << 19) | (6 << 8) | 0x0a, light_dir_addr),
+            ((0xdc << 24) | (1 << 19) | (9 << 8) | 0x0a, light_amb_addr),
+            ((0xdb << 24) | (0x08 << 16), fog_w1),
+            (0xd900_0000, 0x0023_0004), // G_LIGHTING | G_FOG | G_SHADE | G_SHADING_SMOOTH_F3DEX2
+            (combine_shade_w0, combine_shade_w1),
+            // OneCycle with RGB dither = Disabled (3 << 6) and Alpha dither = Disabled (3 << 4).
+            (0xef00_00f0, 0x0000_0000),
+            ((0x01 << 24) | (3 << 12) | 6, vtx_addr),
+            ((0x05 << 24) | (0 << 16) | (2 << 8) | 4, 0),
+            cmd_fullsync(),
+            cmd_enddl(true),
+        ],
+    );
+
+    let mut rdram_ref = rdram_hle.clone();
+    let task = make_task(0x0000, 0x2000);
+
+    // Verify FRUSTRATIO_2 emits exactly ONE unclipped RDP triangle (not split into a fan!)
+    let lowered = lower_display_list(KnownGraphicsUcode::F3dEx2, &rdram_hle, &task)
+        .expect("lower FRUSTRATIO_2 DL ok");
+    let tri_word_count = lowered
+        .rdp_words()
+        .iter()
+        .filter(|&&w| ((w >> 24) & 0x3f) == 0x0c)
+        .count();
+    assert_eq!(
+        tri_word_count, 1,
+        "FRUSTRATIO_2 must keep x=+1.5 triangle unclipped as 1 RDP triangle"
+    );
+
+    assert_eq!(
+        wgpu_backend
+            .process_task(&mut rdram_hle, &mut rsp_hle, &task, fb_addr)
+            .expect("WgpuBackend HLE ok"),
+        FrameStatus::Complete
+    );
+    assert_eq!(
+        ref_backend
+            .process_task(&mut rdram_ref, &mut rsp_ref, &task, fb_addr)
+            .expect("ReferenceBackend ok"),
+        FrameStatus::Complete
+    );
+
+    let mut px_hle = vec![0u8; 16 * 16 * 2];
+    let mut px_ref = vec![0u8; 16 * 16 * 2];
+    RdramView::from_storage(&rdram_hle)
+        .copy_logical_bytes(RdramAddr::from_offset(fb_addr), &mut px_hle);
+    RdramView::from_storage(&rdram_ref)
+        .copy_logical_bytes(RdramAddr::from_offset(fb_addr), &mut px_ref);
+
+    // Verify pixels past the half-viewport right edge (x = 12, y = 8 -> inside clip_x = +1.5!)
+    // were drawn by BOTH HLE and ReferenceBackend (proving FRUSTRATIO_2 was honored, not clipped at +w).
+    let edge_px_hle = u16::from_be_bytes([px_hle[(8 * 16 + 12) * 2], px_hle[(8 * 16 + 12) * 2 + 1]]);
+    let edge_px_ref = u16::from_be_bytes([px_ref[(8 * 16 + 12) * 2], px_ref[(8 * 16 + 12) * 2 + 1]]);
+    assert_ne!(
+        edge_px_hle, 0x0001,
+        "FRUSTRATIO_2 must draw visible pixel past viewport right edge when scissor allows it"
+    );
+    assert_eq!(
+        edge_px_hle, edge_px_ref,
+        "HLE lit+fog+FRUSTRATIO_2 pixel at (12,8) must match ReferenceBackend bit-exact"
+    );
+    // Check interior pixel (10, 8) matches ReferenceBackend bit-exact too
+    let mid_px_hle = u16::from_be_bytes([px_hle[(8 * 16 + 10) * 2], px_hle[(8 * 16 + 10) * 2 + 1]]);
+    let mid_px_ref = u16::from_be_bytes([px_ref[(8 * 16 + 10) * 2], px_ref[(8 * 16 + 10) * 2 + 1]]);
+    assert_eq!(
+        mid_px_hle, mid_px_ref,
+        "HLE lit+fog interior pixel at (10,8) must match ReferenceBackend bit-exact"
+    );
+}
+
+#[test]
+fn wgpu_backend_hle_legacy_tri1_flag_rotates_provoking_vertex_and_rejects_invalid_flag() {
+    let mut rdram = vec![0u8; 256 * 1024];
+    let imem = [0x7au8; RSP_MEMORY_BANK_SIZE];
+    let mut rsp_mem = make_rsp_memory(&imem);
+
+    let (mut backend, _session) = WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    let _ = backend.create(&RenderConfig {
+        width: 16,
+        height: 16,
+        tv_type: TvType::Ntsc,
+    });
+    let digest = backend.admit_hle_imem_text(&imem, KnownGraphicsUcode::F3dEx);
+
+    let fb_addr = 0x10000u32;
+    let mtx_addr = 0x20000u32;
+    let vp_addr = 0x20080u32;
+    let vtx_addr = 0x20100u32;
+
+    write_n64_identity_mtx(&mut rdram, mtx_addr);
+    write_n64_vp_16x16(&mut rdram, vp_addr);
+    // v0 = RED, v1 = GREEN, v2 = BLUE
+    write_n64_vtx(
+        &mut rdram,
+        vtx_addr,
+        &[
+            (0, 1, 0, [255, 0, 0, 255]),
+            (-1, -1, 0, [0, 255, 0, 255]),
+            (1, -1, 0, [0, 0, 255, 255]),
+        ],
+    );
+
+    let combine_shade_w0: u32 = (0xfcu32 << 24) | (15u32 << 5) | 31u32;
+    let combine_shade_w1: u32 =
+        (15u32 << 24) | (7u32 << 21) | (7u32 << 18) | (7u32 << 12) | (4u32 << 6) | 4u32;
+
+    // Flat-shaded legacy G_TRI1 with flag = 1 -> v1 (GREEN) must be provoking color!
+    write_dl_words(
+        &mut rdram,
+        0x2000,
+        &[
+            cmd_setcimg_rgba16(16, fb_addr),
+            cmd_setscissor(0, 0, 16, 16),
+            fill_mode_setothermode_h(false),
+            cmd_setfillcolor(0x0001_0001),
+            cmd_fillrect(0, 0, 15, 15),
+            ((0x01 << 24) | (0x03 << 16) | 64, mtx_addr),
+            ((0x01 << 24) | (0x02 << 16) | 64, mtx_addr),
+            ((0x03 << 24) | (0x80 << 16) | 16, vp_addr),
+            (0xb600_0000, 0xffff_ffff),
+            (0xb700_0000, 0x0000_0004), // G_SHADE only (flat shading)
+            (combine_shade_w0, combine_shade_w1),
+            // OneCycle with RGB dither = Disabled (3 << 6) and Alpha dither = Disabled (3 << 4).
+            (0xef00_00f0, 0x0000_0000),
+            ((0x04 << 24) | (3 << 10) | 47, vtx_addr),
+            // flag = 1 in w1[31:24]
+            (0xbf00_0000, (1 << 24) | (0 << 16) | (2 << 8) | 4),
+            cmd_fullsync(),
+            cmd_enddl(false),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x2000), 0)
+            .expect("legacy tri1 flag=1 ok"),
+        FrameStatus::Complete
+    );
+    let mut px = vec![0u8; 16 * 16 * 2];
+    RdramView::from_storage(&rdram).copy_logical_bytes(RdramAddr::from_offset(fb_addr), &mut px);
+    let center = u16::from_be_bytes([px[(8 * 16 + 8) * 2], px[(8 * 16 + 8) * 2 + 1]]);
+    assert_eq!(
+        center, 0x07c1,
+        "legacy G_TRI1 with flag=1 must rotate v1 (GREEN) into provoking slot"
+    );
+
+    // Invalid flag = 3 must decline atomically to LLE
+    write_dl_words(
+        &mut rdram,
+        0x3000,
+        &[
+            ((0x01 << 24) | (0x03 << 16) | 64, mtx_addr),
+            ((0x01 << 24) | (0x02 << 16) | 64, mtx_addr),
+            ((0x03 << 24) | (0x80 << 16) | 16, vp_addr),
+            ((0x04 << 24) | (3 << 10) | 47, vtx_addr),
+            (0xbf00_0000, (3 << 24) | (0 << 16) | (2 << 8) | 4),
+            cmd_enddl(false),
+        ],
+    );
+    assert_eq!(
+        backend
+            .process_task(&mut rdram, &mut rsp_mem, &make_task(0x0000, 0x3000), 0)
+            .expect("legacy tri1 flag=3 declines cleanly"),
         FrameStatus::NeedsLle {
             ucode_sha256: digest.as_bytes()
         }

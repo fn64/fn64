@@ -10,22 +10,548 @@
 //! Clean-room & atomicity invariants:
 //! - Pure, read-only pass over `rdram` emitting canonical big-endian raw RDP
 //!   triangle words (`0x08..=0x0f`).
-//! - Any unsupported feature (lighting, texgen, fog, frustum/near-plane
-//!   clipping, unknown `G_MOVEMEM` target, out-of-bounds vertex/matrix read)
-//!   returns `Err(HleFallbackReason::..)` so the task falls back atomically to
-//!   cached-IMEM LLE.
+//! - Any unsupported feature (texture generation, unknown `G_MOVEMEM` or
+//!   `G_MOVEWORD` target, zero `G_MW_PERSPNORM`, out-of-bounds vertex/matrix/
+//!   light read) returns `Err(HleFallbackReason::..)` so the task falls back
+//!   atomically to cached-IMEM LLE.
+
+use std::num::NonZeroU16;
 
 use fn64_render_ir::PhysicalAddress;
 use fn64_runtime::{RdramAddr, RdramView};
 
 use crate::tmem::TileIndex;
 
-use super::{HleFallbackReason, KnownGraphicsUcode, SegmentTable, SegmentedAddress};
+use super::{
+    HleFallbackReason, KnownGraphicsUcode, SegmentIndex, SegmentTable, SegmentedAddress,
+};
 
 /// Standard N64 RSP modelview matrix stack depth.
 const MAX_MODELVIEW_STACK_DEPTH: usize = 10;
 /// Maximum vertex cache slots (`F3DEX`/`F3DEX2` = 32; `Fast3D` = 16).
 const MAX_VERTEX_SLOTS: usize = 32;
+/// Maximum RSP light slots (`0..=6` directional + `7` ambient, matching `gbi.h`).
+const MAX_LIGHTS: usize = 8;
+/// Byte size of one N64 `Light_t` / `LookAt` entry in RDRAM.
+const LIGHT_STRIDE_BYTES: usize = 16;
+
+/// Control-flow effect of handling one GBI geometry command.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GbiCommandEffect {
+    /// Opcode is not a geometry command; caller may dispatch elsewhere or reject.
+    Unhandled,
+    /// Command handled; advance to the next command in the display list.
+    Continue,
+    /// Command terminated the active display list (e.g. `G_CULLDL` culled).
+    EndDisplayList,
+}
+
+/// Which frustum edge a `G_MOVEWORD(G_MW_CLIP)` command updates.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClipRatioEdge {
+    NegX,
+    NegY,
+    PosX,
+    PosY,
+}
+
+/// Validated public N64 `FRUSTRATIO_1..=6` clip ratio (`1..=6`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrustumClipRatio(u8);
+
+impl FrustumClipRatio {
+    pub(crate) const ONE: Self = Self(1);
+
+    pub(crate) fn try_from_wire(offset: u16, value: u32) -> Option<(ClipRatioEdge, Self)> {
+        if (value & 0xffff_0000) != 0 {
+            return None;
+        }
+        let low = value as u16;
+        match offset {
+            // G_MWO_CLIP_RNX (0x04) / G_MWO_CLIP_RNY (0x0c): positive 1..=6
+            0x04 | 0x0c => {
+                let ratio = u8::try_from(low).ok()?;
+                if !(1..=6).contains(&ratio) {
+                    return None;
+                }
+                let edge = if offset == 0x04 {
+                    ClipRatioEdge::NegX
+                } else {
+                    ClipRatioEdge::NegY
+                };
+                Some((edge, Self(ratio)))
+            }
+            // G_MWO_CLIP_RPX (0x14) / G_MWO_CLIP_RPY (0x1c): signed -6..=-1
+            0x14 | 0x1c => {
+                let signed = low as i16;
+                if !(-6..=-1).contains(&signed) {
+                    return None;
+                }
+                let edge = if offset == 0x14 {
+                    ClipRatioEdge::PosX
+                } else {
+                    ClipRatioEdge::PosY
+                };
+                Some((edge, Self((-signed) as u8)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Active `gSPClipRatio` frustum ratios (`G_MW_CLIP`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClipRatioState {
+    neg_x: FrustumClipRatio,
+    neg_y: FrustumClipRatio,
+    pos_x: FrustumClipRatio,
+    pos_y: FrustumClipRatio,
+}
+
+impl Default for ClipRatioState {
+    fn default() -> Self {
+        Self {
+            neg_x: FrustumClipRatio::ONE,
+            neg_y: FrustumClipRatio::ONE,
+            pos_x: FrustumClipRatio::ONE,
+            pos_y: FrustumClipRatio::ONE,
+        }
+    }
+}
+
+impl ClipRatioState {
+    pub(crate) fn set(&mut self, edge: ClipRatioEdge, ratio: FrustumClipRatio) {
+        match edge {
+            ClipRatioEdge::NegX => self.neg_x = ratio,
+            ClipRatioEdge::NegY => self.neg_y = ratio,
+            ClipRatioEdge::PosX => self.pos_x = ratio,
+            ClipRatioEdge::PosY => self.pos_y = ratio,
+        }
+    }
+
+    #[inline]
+    fn neg_x_f32(self) -> f32 {
+        f32::from(self.neg_x.0)
+    }
+
+    #[inline]
+    fn neg_y_f32(self) -> f32 {
+        f32::from(self.neg_y.0)
+    }
+
+    #[inline]
+    fn pos_x_f32(self) -> f32 {
+        f32::from(self.pos_x.0)
+    }
+
+    #[inline]
+    fn pos_y_f32(self) -> f32 {
+        f32::from(self.pos_y.0)
+    }
+
+    /// Six-bit clip-box outcode against the active `gSPClipRatio` frustum
+    /// volume (`[-neg_x*w, +pos_x*w] x [-neg_y*w, +pos_y*w] x [-w, +w]`),
+    /// per Nintendo public *N64 Programming Manual*, Chapter 11.4.3.
+    fn clip_box_outcode(self, clip: [f32; 4]) -> u8 {
+        let mut bits = 0u8;
+        for (idx, plane) in ClipPlane::ALL.iter().enumerate() {
+            if plane.signed_distance(clip, self) < 0.0 {
+                bits |= 1u8 << idx;
+            }
+        }
+        bits
+    }
+}
+
+/// Validated RSP light slot index (`0..8`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LightSlot(u8);
+
+impl LightSlot {
+    pub(crate) const fn try_new(raw: usize) -> Option<Self> {
+        if raw < MAX_LIGHTS {
+            Some(Self(raw as u8))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Validated directional light count (`0..=7`; slot `count` is the ambient light).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectionalLightCount(u8);
+
+impl DirectionalLightCount {
+    pub(crate) const fn try_new(count: usize) -> Option<Self> {
+        if count < MAX_LIGHTS {
+            Some(Self(count as u8))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn count(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Normalized linear RGB light color in `[0.0, 1.0]`.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct LightRgb([f32; 3]);
+
+impl LightRgb {
+    pub(crate) fn from_u8_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self([
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+        ])
+    }
+
+    pub(crate) fn from_rgba_word(rgba: u32) -> Self {
+        let [r, g, b, _] = rgba.to_be_bytes();
+        Self::from_u8_rgb(r, g, b)
+    }
+
+    pub(crate) const fn channels(self) -> [f32; 3] {
+        self.0
+    }
+}
+
+/// Signed `s8 / 127.0` light direction vector.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct LightDirection([f32; 3]);
+
+impl LightDirection {
+    pub(crate) fn from_signed_bytes(x: i8, y: i8, z: i8) -> Self {
+        Self([
+            f32::from(x) / 127.0,
+            f32::from(y) / 127.0,
+            f32::from(z) / 127.0,
+        ])
+    }
+
+    pub(crate) const fn xyz(self) -> [f32; 3] {
+        self.0
+    }
+}
+
+/// One decoded RSP `Light_t` slot (direction + RGB color).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct DirectionalLight {
+    dir: LightDirection,
+    color: LightRgb,
+}
+
+/// Destination axis for `gSPLookAtX` / `gSPLookAtY`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LookAtAxis {
+    X,
+    Y,
+}
+
+/// Retained `gSPLookAt` screen-space axes.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct LookAtState {
+    x: Option<LightDirection>,
+    y: Option<LightDirection>,
+}
+
+/// RSP directional + ambient lighting state (`G_MV_LIGHT`, `G_MW_NUMLIGHT`, `G_MW_LIGHTCOL`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub(crate) struct LightingState {
+    slots: [DirectionalLight; MAX_LIGHTS],
+    num_directional: DirectionalLightCount,
+    look_at: LookAtState,
+}
+
+impl LightingState {
+    pub(crate) fn set_num_directional(&mut self, count: DirectionalLightCount) {
+        self.num_directional = count;
+    }
+
+    pub(crate) fn set_slot(&mut self, slot: LightSlot, light: DirectionalLight) {
+        self.slots[slot.index()] = light;
+    }
+
+    pub(crate) fn set_slot_color(&mut self, slot: LightSlot, rgb: LightRgb) {
+        self.slots[slot.index()].color = rgb;
+    }
+
+    pub(crate) fn set_look_at(&mut self, axis: LookAtAxis, dir: LightDirection) {
+        match axis {
+            LookAtAxis::X => self.look_at.x = Some(dir),
+            LookAtAxis::Y => self.look_at.y = Some(dir),
+        }
+    }
+
+    /// Evaluates directional + ambient vertex lighting per Nintendo's public
+    /// *N64 Programming Manual*, Chapter 11.7.3 and `gbi.h` (`gSPSetLights*`):
+    /// `ambient + sum(max(N . L_model, 0) * light.col)` clamped to `[0, 1] * 255`.
+    ///
+    /// Hardware RSP DMEM stores the ambient color directly in slot `num_dir`
+    /// (`gbi.h`: "the highest numbered light is always the ambient") with no
+    /// separate ambient register; reading `self.slots[num_dir].color` matches
+    /// RSP DMEM directly (whereas `fn64-render-reference` caches a separate
+    /// `ambient` field on light-slot writes).
+    pub(crate) fn light_vertex(self, modelview: Mat4, raw_normal: [i8; 3]) -> [f32; 3] {
+        let n = normalize3([
+            f32::from(raw_normal[0]) / 127.0,
+            f32::from(raw_normal[1]) / 127.0,
+            f32::from(raw_normal[2]) / 127.0,
+        ]);
+        let num_dir = self.num_directional.count();
+        let mut c = self.slots[num_dir].color.channels();
+        for light in &self.slots[..num_dir] {
+            let ld = normalize3(modelview.rotate_dir(light.dir.xyz()));
+            let ndotl = (n[0] * ld[0] + n[1] * ld[1] + n[2] * ld[2]).max(0.0);
+            let col = light.color.channels();
+            c[0] += ndotl * col[0];
+            c[1] += ndotl * col[1];
+            c[2] += ndotl * col[2];
+        }
+        [
+            f32::from((c[0].clamp(0.0, 1.0) * 255.0) as u8),
+            f32::from((c[1].clamp(0.0, 1.0) * 255.0) as u8),
+            f32::from((c[2].clamp(0.0, 1.0) * 255.0) as u8),
+        ]
+    }
+}
+
+/// Signed `G_MW_FOG` multiplier (`fm`) and offset (`fo`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FogFactor {
+    multiplier: i16,
+    offset: i16,
+}
+
+impl FogFactor {
+    pub(crate) const fn from_wire(w1: u32) -> Self {
+        Self {
+            multiplier: (w1 >> 16) as u16 as i16,
+            offset: w1 as u16 as i16,
+        }
+    }
+
+    pub(crate) fn alpha_for_ndc_z(self, ndc_z: f32) -> f32 {
+        let raw = (ndc_z * f32::from(self.multiplier) + f32::from(self.offset)).clamp(0.0, 255.0);
+        f32::from(raw as u8)
+    }
+}
+
+/// Non-zero `G_MW_PERSPNORM` `.16` perspective normalization scale.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PerspNormScale(NonZeroU16);
+
+impl PerspNormScale {
+    pub(crate) const fn try_from_wire(w1: u32) -> Option<Self> {
+        if (w1 & 0xffff_0000) != 0 {
+            return None;
+        }
+        match NonZeroU16::new(w1 as u16) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+}
+
+/// Strongly-typed decoded `G_MOVEWORD` target across Fast3D, F3DEX, F3DEX2, and S2DEX.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) enum GbiMoveWordTarget {
+    Segment {
+        index: SegmentIndex,
+        base: PhysicalAddress,
+    },
+    ClipRatio {
+        edge: ClipRatioEdge,
+        ratio: FrustumClipRatio,
+    },
+    NumLights(DirectionalLightCount),
+    LightColor {
+        slot: LightSlot,
+        rgb: LightRgb,
+    },
+    Fog(FogFactor),
+    PerspNorm(PerspNormScale),
+}
+
+impl GbiMoveWordTarget {
+    pub(crate) fn decode(
+        ucode: KnownGraphicsUcode,
+        w0: u32,
+        w1: u32,
+        opcode: u8,
+    ) -> Result<Self, HleFallbackReason> {
+        let f3dex2 = ucode.uses_f3dex2_encoding();
+        let (index, offset) = if f3dex2 {
+            (((w0 >> 16) & 0xff) as u8, (w0 & 0xffff) as u16)
+        } else {
+            ((w0 & 0xff) as u8, ((w0 >> 8) & 0xffff) as u16)
+        };
+        let unsupported = || HleFallbackReason::UnsupportedGbiOpcode { ucode, opcode };
+        match index {
+            // G_MW_SEGMENT (0x06)
+            0x06 => {
+                if !offset.is_multiple_of(4) || offset >= 64 {
+                    return Err(unsupported());
+                }
+                let seg = SegmentIndex::try_new((offset / 4) as u8).ok_or_else(unsupported)?;
+                let base = PhysicalAddress::try_new(w1 & 0x00ff_ffff)
+                    .map_err(|_| HleFallbackReason::DisplayListOutOfBounds { pc: w1 })?;
+                Ok(Self::Segment { index: seg, base })
+            }
+            // G_MW_NUMLIGHT (0x02)
+            0x02 if !matches!(ucode, KnownGraphicsUcode::S2dEx | KnownGraphicsUcode::S2dEx2) => {
+                if offset != 0 {
+                    return Err(unsupported());
+                }
+                let count = if f3dex2 {
+                    if !w1.is_multiple_of(24) {
+                        return Err(unsupported());
+                    }
+                    DirectionalLightCount::try_new((w1 / 24) as usize).ok_or_else(unsupported)?
+                } else {
+                    if (w1 & 0x8000_0000) == 0 || !(w1 & 0x7fff_ffff).is_multiple_of(32) {
+                        return Err(unsupported());
+                    }
+                    let n = ((w1 & 0x7fff_ffff) / 32) as usize;
+                    if !(2..=8).contains(&n) {
+                        return Err(unsupported());
+                    }
+                    DirectionalLightCount::try_new(n - 1).ok_or_else(unsupported)?
+                };
+                Ok(Self::NumLights(count))
+            }
+            // G_MW_CLIP (0x04)
+            0x04 if !matches!(ucode, KnownGraphicsUcode::S2dEx | KnownGraphicsUcode::S2dEx2) => {
+                let (edge, ratio) =
+                    FrustumClipRatio::try_from_wire(offset, w1).ok_or_else(unsupported)?;
+                Ok(Self::ClipRatio { edge, ratio })
+            }
+            // G_MW_FOG (0x08)
+            0x08 if !matches!(ucode, KnownGraphicsUcode::S2dEx | KnownGraphicsUcode::S2dEx2) => {
+                if offset != 0 {
+                    return Err(unsupported());
+                }
+                Ok(Self::Fog(FogFactor::from_wire(w1)))
+            }
+            // G_MW_LIGHTCOL (0x0a)
+            0x0a if !matches!(ucode, KnownGraphicsUcode::S2dEx | KnownGraphicsUcode::S2dEx2) => {
+                let stride = if f3dex2 { 24usize } else { 32usize };
+                let off = usize::from(offset);
+                let word = off % stride;
+                if !matches!(word, 0 | 4) {
+                    return Err(unsupported());
+                }
+                let slot = LightSlot::try_new(off / stride).ok_or_else(unsupported)?;
+                Ok(Self::LightColor {
+                    slot,
+                    rgb: LightRgb::from_rgba_word(w1),
+                })
+            }
+            // G_MW_PERSPNORM (0x0e)
+            0x0e if !matches!(ucode, KnownGraphicsUcode::S2dEx | KnownGraphicsUcode::S2dEx2) => {
+                if offset != 0 {
+                    return Err(unsupported());
+                }
+                let scale = PerspNormScale::try_from_wire(w1).ok_or_else(unsupported)?;
+                Ok(Self::PerspNorm(scale))
+            }
+            _ => Err(unsupported()),
+        }
+    }
+}
+
+/// Six-bit homogeneous frustum clip code retained per vertex for `G_CULLDL`
+/// (always against `[-w, w]`, independent of `gSPClipRatio`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct HomogeneousClipCode(u8);
+
+impl HomogeneousClipCode {
+    const NEG_X: u8 = 0x01;
+    const POS_X: u8 = 0x02;
+    const NEG_Y: u8 = 0x04;
+    const POS_Y: u8 = 0x08;
+    const NEG_Z: u8 = 0x10;
+    const POS_Z: u8 = 0x20;
+
+    fn from_clip([x, y, z, w]: [f32; 4]) -> Self {
+        let mut bits = 0u8;
+        if x < -w {
+            bits |= Self::NEG_X;
+        }
+        if x > w {
+            bits |= Self::POS_X;
+        }
+        if y < -w {
+            bits |= Self::NEG_Y;
+        }
+        if y > w {
+            bits |= Self::POS_Y;
+        }
+        if z < -w {
+            bits |= Self::NEG_Z;
+        }
+        if z > w {
+            bits |= Self::POS_Z;
+        }
+        Self(bits)
+    }
+
+    const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// Homogeneous frustum clip planes for Sutherland-Hodgman polygon clipping,
+/// scaled on X/Y by the active `G_MW_CLIP` `ClipRatioState` (`FRUSTRATIO_1..=6`)
+/// per Nintendo's public *N64 Programming Manual*, Chapter 11.4.3.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ClipPlane {
+    NegX,
+    PosX,
+    NegY,
+    PosY,
+    NegZ,
+    PosZ,
+}
+
+impl ClipPlane {
+    const ALL: [Self; 6] = [
+        Self::NegX,
+        Self::PosX,
+        Self::NegY,
+        Self::PosY,
+        Self::NegZ,
+        Self::PosZ,
+    ];
+
+    #[inline]
+    fn signed_distance(self, [x, y, z, w]: [f32; 4], ratio: ClipRatioState) -> f32 {
+        match self {
+            Self::NegX => ratio.neg_x_f32() * w + x,
+            Self::PosX => ratio.pos_x_f32() * w - x,
+            Self::NegY => ratio.neg_y_f32() * w + y,
+            Self::PosY => ratio.pos_y_f32() * w - y,
+            Self::NegZ => w + z,
+            Self::PosZ => w - z,
+        }
+    }
+}
+
+#[inline]
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
 
 /// Validated GBI vertex cache slot index (`0..16` for Fast3D, `0..32` for F3DEX/F3DEX2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -50,13 +576,48 @@ impl GbiVertexSlot {
     }
 }
 
-/// Typed triple of vertex slots forming one GBI triangle (`G_TRI1` / `G_TRI2`).
+/// Validated inclusive vertex-slot range (`start < end_inclusive`) for `G_CULLDL`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CullDlRange {
+    start: GbiVertexSlot,
+    end_inclusive: GbiVertexSlot,
+}
+
+impl CullDlRange {
+    pub(crate) fn try_new(ucode: KnownGraphicsUcode, start: usize, end_inclusive: usize) -> Option<Self> {
+        if start >= end_inclusive {
+            return None;
+        }
+        let s = GbiVertexSlot::try_new(ucode, u8::try_from(start).ok()?)?;
+        let e = GbiVertexSlot::try_new(ucode, u8::try_from(end_inclusive).ok()?)?;
+        Some(Self {
+            start: s,
+            end_inclusive: e,
+        })
+    }
+}
+
+/// Typed triple of vertex slots forming one GBI triangle (`G_TRI1` / `G_TRI2` / `G_QUAD`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TriangleVertexTriple(
     pub(crate) GbiVertexSlot,
     pub(crate) GbiVertexSlot,
     pub(crate) GbiVertexSlot,
 );
+
+impl TriangleVertexTriple {
+    /// Applies the legacy Fast3D/F3DEX `G_TRI1` provoking-vertex flag (`0..=2`),
+    /// rotating the triple so the flagged vertex becomes `v0` (matching
+    /// `fn64-render-reference::gbi::wire::normalize_legacy_triangle_word`).
+    pub(crate) const fn rotate_by_legacy_flag(self, flag: u8) -> Option<Self> {
+        match flag {
+            0 => Some(self),
+            1 => Some(Self(self.1, self.2, self.0)),
+            2 => Some(Self(self.2, self.0, self.1)),
+            _ => None,
+        }
+    }
+}
 
 /// Target stack for `G_MTX`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -119,6 +680,17 @@ impl Mat4 {
             *dst = sum;
         }
         out
+    }
+
+    /// Rotates a world/eye-space direction into model space using the upper 3×3
+    /// transpose (`M * d_col`), matching `fn64-render-reference::gbi::matrix::rotate_dir`.
+    #[inline]
+    pub(crate) fn rotate_dir(self, d: [f32; 3]) -> [f32; 3] {
+        [
+            self.0[0][0] * d[0] + self.0[0][1] * d[1] + self.0[0][2] * d[2],
+            self.0[1][0] * d[0] + self.0[1][1] * d[1] + self.0[1][2] * d[2],
+            self.0[2][0] * d[0] + self.0[2][1] * d[1] + self.0[2][2] * d[2],
+        ]
     }
 
     /// Reads an N64 fixed-point 16.16 `Mtx` (64 bytes) via swizzled `RdramView`.
@@ -231,6 +803,13 @@ impl MatrixStack {
     pub(crate) const fn mvp(&self) -> Mat4 {
         self.mvp
     }
+
+    pub(crate) fn modelview(&self) -> Mat4 {
+        *self
+            .modelview
+            .last()
+            .expect("modelview stack always has at least one entry")
+    }
 }
 
 /// N64 RSP viewport transform (`Vp_t`, 16 bytes: X/Y in 14.2 quarter-pixels,
@@ -333,8 +912,16 @@ impl GeometryModeFlags {
         (self.0 & bit) != 0
     }
 
+    pub(crate) const fn lighting(self) -> bool {
+        (self.0 & Self::LIGHTING) != 0
+    }
+
+    pub(crate) const fn fog(self) -> bool {
+        (self.0 & Self::FOG) != 0
+    }
+
     pub(crate) const fn requires_lle_fallback(self) -> bool {
-        (self.0 & (Self::LIGHTING | Self::FOG | Self::TEXTURE_GEN | Self::TEXTURE_GEN_LINEAR)) != 0
+        (self.0 & (Self::TEXTURE_GEN | Self::TEXTURE_GEN_LINEAR)) != 0
     }
 }
 
@@ -364,13 +951,54 @@ impl Default for TextureScaleState {
 #[derive(Copy, Clone, Debug)]
 struct TransformedVertex {
     clip: [f32; 4],
+    clip_code: HomogeneousClipCode,
     screen_x: f32,
     screen_y: f32,
     screen_z: f32,
     inv_w: f32,
-    s_raw: i16,
-    t_raw: i16,
+    s_texel_q5: f32,
+    t_texel_q5: f32,
     rgba: [f32; 4],
+}
+
+/// Homogeneous clip-space vertex carried through Sutherland-Hodgman clipping.
+#[derive(Copy, Clone, Debug)]
+struct ClipVertex {
+    clip: [f32; 4],
+    s_texel_q5: f32,
+    t_texel_q5: f32,
+    rgba: [f32; 4],
+}
+
+impl ClipVertex {
+    fn from_transformed(v: TransformedVertex) -> Self {
+        Self {
+            clip: v.clip,
+            s_texel_q5: v.s_texel_q5,
+            t_texel_q5: v.t_texel_q5,
+            rgba: v.rgba,
+        }
+    }
+
+    fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let mix = |x: f32, y: f32| x + (y - x) * t;
+        Self {
+            clip: [
+                mix(a.clip[0], b.clip[0]),
+                mix(a.clip[1], b.clip[1]),
+                mix(a.clip[2], b.clip[2]),
+                mix(a.clip[3], b.clip[3]),
+            ],
+            s_texel_q5: mix(a.s_texel_q5, b.s_texel_q5),
+            t_texel_q5: mix(a.t_texel_q5, b.t_texel_q5),
+            rgba: [
+                mix(a.rgba[0], b.rgba[0]),
+                mix(a.rgba[1], b.rgba[1]),
+                mix(a.rgba[2], b.rgba[2]),
+                mix(a.rgba[3], b.rgba[3]),
+            ],
+        }
+    }
 }
 
 /// Pure GBI 3D geometry state for one admitted HLE task.
@@ -381,6 +1009,10 @@ pub(crate) struct GbiGeometryState {
     viewport: Option<ViewportTransform>,
     geometry_mode: GeometryModeFlags,
     texture: TextureScaleState,
+    clip_ratio: ClipRatioState,
+    lighting: LightingState,
+    fog: FogFactor,
+    persp_norm: Option<PerspNormScale>,
     vertices: [Option<TransformedVertex>; MAX_VERTEX_SLOTS],
 }
 
@@ -392,7 +1024,83 @@ impl GbiGeometryState {
             viewport: None,
             geometry_mode: GeometryModeFlags::default(),
             texture: TextureScaleState::default(),
+            clip_ratio: ClipRatioState::default(),
+            lighting: LightingState::default(),
+            fog: FogFactor::default(),
+            persp_norm: None,
             vertices: [None; MAX_VERTEX_SLOTS],
+        }
+    }
+
+    pub(crate) fn set_clip_ratio(&mut self, edge: ClipRatioEdge, ratio: FrustumClipRatio) {
+        self.clip_ratio.set(edge, ratio);
+    }
+
+    pub(crate) fn set_directional_light_count(&mut self, count: DirectionalLightCount) {
+        self.lighting.set_num_directional(count);
+    }
+
+    pub(crate) fn set_light_color(&mut self, slot: LightSlot, rgb: LightRgb) {
+        self.lighting.set_slot_color(slot, rgb);
+    }
+
+    pub(crate) fn set_fog_factor(&mut self, fog: FogFactor) {
+        self.fog = fog;
+    }
+
+    pub(crate) fn set_persp_norm(&mut self, scale: PerspNormScale) {
+        self.persp_norm = Some(scale);
+    }
+
+    fn read_light_record(
+        rdram: &[u8],
+        segments: &SegmentTable,
+        seg_addr: u32,
+    ) -> Result<DirectionalLight, HleFallbackReason> {
+        let Some(addr) = segments.resolve(SegmentedAddress::from_wire(seg_addr)) else {
+            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: seg_addr });
+        };
+        let start = addr.get() as usize;
+        if start
+            .checked_add(LIGHT_STRIDE_BYTES)
+            .is_none_or(|end| end > rdram.len())
+        {
+            return Err(HleFallbackReason::DisplayListOutOfBounds { pc: seg_addr });
+        }
+        let view = RdramView::from_storage(rdram);
+        let base = addr.get();
+        let color = LightRgb::from_u8_rgb(
+            view.read_u8(RdramAddr::from_offset(base)),
+            view.read_u8(RdramAddr::from_offset(base + 1)),
+            view.read_u8(RdramAddr::from_offset(base + 2)),
+        );
+        let dir = LightDirection::from_signed_bytes(
+            view.read_u8(RdramAddr::from_offset(base + 8)) as i8,
+            view.read_u8(RdramAddr::from_offset(base + 9)) as i8,
+            view.read_u8(RdramAddr::from_offset(base + 10)) as i8,
+        );
+        Ok(DirectionalLight { dir, color })
+    }
+
+    fn evaluate_cull_dl(
+        &self,
+        range: CullDlRange,
+        opcode: u8,
+    ) -> Result<GbiCommandEffect, HleFallbackReason> {
+        let mut common = u8::MAX;
+        for slot in &self.vertices[range.start.index()..=range.end_inclusive.index()] {
+            let Some(v) = slot else {
+                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                    ucode: self.ucode,
+                    opcode,
+                });
+            };
+            common &= v.clip_code.bits();
+        }
+        if common != 0 {
+            Ok(GbiCommandEffect::EndDisplayList)
+        } else {
+            Ok(GbiCommandEffect::Continue)
         }
     }
 
@@ -405,13 +1113,13 @@ impl GbiGeometryState {
         segments: &SegmentTable,
         texture_perspective: bool,
         rdp_words: &mut Vec<u32>,
-    ) -> Result<bool, HleFallbackReason> {
+    ) -> Result<GbiCommandEffect, HleFallbackReason> {
         let f3dex2 = self.ucode.uses_f3dex2_encoding();
         if matches!(
             self.ucode,
             KnownGraphicsUcode::S2dEx | KnownGraphicsUcode::S2dEx2
         ) {
-            return Ok(false);
+            return Ok(GbiCommandEffect::Unhandled);
         }
 
         if f3dex2 {
@@ -427,26 +1135,46 @@ impl GbiGeometryState {
                         });
                     };
                     self.load_vertices(v0, count, w1, rdram, segments, opcode)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
+                }
+                // G_CULLDL (F3DEX2 0x03)
+                0x03 => {
+                    let encoded_start = (w0 & 0xffff) as usize;
+                    let encoded_end = (w1 & 0xffff) as usize;
+                    if !encoded_start.is_multiple_of(2) || !encoded_end.is_multiple_of(2) {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    }
+                    let Some(range) =
+                        CullDlRange::try_new(self.ucode, encoded_start / 2, encoded_end / 2)
+                    else {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    };
+                    self.evaluate_cull_dl(range, opcode)
                 }
                 // G_TRI1 (F3DEX2 0x05)
                 0x05 => {
                     let tri = self.decode_tri_indices_div2(w0, opcode)?;
                     self.emit_triangle(tri, texture_perspective, rdp_words, opcode)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
-                // G_TRI2 (F3DEX2 0x06)
-                0x06 => {
+                // G_TRI2 (F3DEX2 0x06) and G_QUAD (F3DEX2 0x07, identical wire layout)
+                0x06 | 0x07 => {
                     let tri1 = self.decode_tri_indices_div2(w0, opcode)?;
                     let tri2 = self.decode_tri_indices_div2(w1, opcode)?;
                     self.emit_triangle(tri1, texture_perspective, rdp_words, opcode)?;
                     self.emit_triangle(tri2, texture_perspective, rdp_words, opcode)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
                 // G_TEXTURE (F3DEX2 0xd7)
                 0xd7 => {
                     self.apply_texture(w0, w1);
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
                 // G_POPMTX (F3DEX2 0xd8)
                 0xd8 => {
@@ -458,13 +1186,13 @@ impl GbiGeometryState {
                     }
                     self.matrices
                         .pop_modelview(w1 / 64, self.ucode, opcode)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
                 // G_GEOMETRYMODE (F3DEX2 0xd9)
                 0xd9 => {
                     self.geometry_mode
                         .update_f3dex2(w0 & 0x00ff_ffff, w1);
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
                 // G_MTX (F3DEX2 0xda)
                 0xda => {
@@ -491,13 +1219,14 @@ impl GbiGeometryState {
                         return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                     };
                     self.matrices.apply(target, load, push, mtx)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
-                // G_MOVEMEM (F3DEX2 0xdc): G_MV_VIEWPORT = 0x08, offset = 0
+                // G_MOVEMEM (F3DEX2 0xdc): G_MV_VIEWPORT = 0x08, G_MV_LIGHT = 0x0a
                 0xdc => {
                     let idx = (w0 & 0xff) as u8;
-                    let offset = ((w0 >> 8) & 0xff) * 8;
-                    if idx == 0x08 && offset == 0 {
+                    let ofs_div8 = ((w0 >> 8) & 0xff) as usize;
+                    let length_div8_minus_one = ((w0 >> 19) & 0x1f) as usize;
+                    if idx == 0x08 && ofs_div8 == 0 && length_div8_minus_one == 1 {
                         let Some(addr) = segments.resolve(SegmentedAddress::from_wire(w1)) else {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                         };
@@ -505,7 +1234,36 @@ impl GbiGeometryState {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                         };
                         self.viewport = Some(vp);
-                        Ok(true)
+                        Ok(GbiCommandEffect::Continue)
+                    } else if idx == 0x0a {
+                        if length_div8_minus_one != 1 {
+                            return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                                ucode: self.ucode,
+                                opcode,
+                            });
+                        }
+                        let light = Self::read_light_record(rdram, segments, w1)?;
+                        if ofs_div8 == 0 {
+                            self.lighting.set_look_at(LookAtAxis::X, light.dir);
+                        } else if ofs_div8 == 3 {
+                            self.lighting.set_look_at(LookAtAxis::Y, light.dir);
+                        } else if ofs_div8.is_multiple_of(3) {
+                            let Some(slot) =
+                                (ofs_div8 / 3).checked_sub(2).and_then(LightSlot::try_new)
+                            else {
+                                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                                    ucode: self.ucode,
+                                    opcode,
+                                });
+                            };
+                            self.lighting.set_slot(slot, light);
+                        } else {
+                            return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                                ucode: self.ucode,
+                                opcode,
+                            });
+                        }
+                        Ok(GbiCommandEffect::Continue)
                     } else {
                         Err(HleFallbackReason::UnsupportedGbiOpcode {
                             ucode: self.ucode,
@@ -513,7 +1271,7 @@ impl GbiGeometryState {
                         })
                     }
                 }
-                _ => Ok(false),
+                _ => Ok(GbiCommandEffect::Unhandled),
             }
         } else {
             // Fast3D / F3DEX legacy opcodes
@@ -543,11 +1301,20 @@ impl GbiGeometryState {
                         return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                     };
                     self.matrices.apply(target, load, push, mtx)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
-                // G_MOVEMEM (0x03): G_MV_VIEWPORT = 0x80
+                // G_MOVEMEM (0x03): G_MV_VIEWPORT = 0x80, G_MV_LOOKATY = 0x82,
+                // G_MV_LOOKATX = 0x84, G_MV_L0..=G_MV_L7 = 0x86..=0x94 (even);
+                // every admitted legacy target transfers one 16-byte record.
                 0x03 => {
                     let idx = ((w0 >> 16) & 0xff) as u8;
+                    let length = w0 & 0xffff;
+                    if length != 16 {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    }
                     if idx == 0x80 {
                         let Some(addr) = segments.resolve(SegmentedAddress::from_wire(w1)) else {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
@@ -556,7 +1323,21 @@ impl GbiGeometryState {
                             return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
                         };
                         self.viewport = Some(vp);
-                        Ok(true)
+                        Ok(GbiCommandEffect::Continue)
+                    } else if idx == 0x82 {
+                        let light = Self::read_light_record(rdram, segments, w1)?;
+                        self.lighting.set_look_at(LookAtAxis::Y, light.dir);
+                        Ok(GbiCommandEffect::Continue)
+                    } else if idx == 0x84 {
+                        let light = Self::read_light_record(rdram, segments, w1)?;
+                        self.lighting.set_look_at(LookAtAxis::X, light.dir);
+                        Ok(GbiCommandEffect::Continue)
+                    } else if (0x86..=0x94).contains(&idx) && idx.is_multiple_of(2) {
+                        let light = Self::read_light_record(rdram, segments, w1)?;
+                        let slot = LightSlot::try_new(usize::from((idx - 0x86) / 2))
+                            .expect("0x86..=0x94 even maps to slots 0..=7");
+                        self.lighting.set_slot(slot, light);
+                        Ok(GbiCommandEffect::Continue)
                     } else {
                         Err(HleFallbackReason::UnsupportedGbiOpcode {
                             ucode: self.ucode,
@@ -580,7 +1361,7 @@ impl GbiGeometryState {
                         _ => unreachable!(),
                     };
                     self.load_vertices(v0, count, w1, rdram, segments, opcode)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
                 // G_TRI2 (F3DEX 0xb1)
                 0xb1 if self.ucode == KnownGraphicsUcode::F3dEx => {
@@ -588,31 +1369,76 @@ impl GbiGeometryState {
                     let tri2 = self.decode_tri_indices_div2(w1, opcode)?;
                     self.emit_triangle(tri1, texture_perspective, rdp_words, opcode)?;
                     self.emit_triangle(tri2, texture_perspective, rdp_words, opcode)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
                 // G_CLEARGEOMETRYMODE (0xb6)
                 0xb6 => {
                     self.geometry_mode.clear(w1);
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
                 // G_SETGEOMETRYMODE (0xb7)
                 0xb7 => {
                     self.geometry_mode.set(w1);
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
                 // G_TEXTURE (0xbb)
                 0xbb => {
                     self.apply_texture(w0, w1);
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
                 // G_POPMTX (0xbd)
                 0xbd => {
                     self.matrices.pop_modelview(1, self.ucode, opcode)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
-                // G_TRI1 (0xbf)
+                // G_CULLDL (Fast3D / F3DEX 0xbe)
+                0xbe => {
+                    let (start, end) = match self.ucode {
+                        KnownGraphicsUcode::Fast3D => {
+                            let start_bytes = (w0 & 0x00ff_ffff) as usize;
+                            let end_excl_bytes = w1 as usize;
+                            if !start_bytes.is_multiple_of(40)
+                                || !end_excl_bytes.is_multiple_of(40)
+                                || end_excl_bytes == 0
+                            {
+                                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                                    ucode: self.ucode,
+                                    opcode,
+                                });
+                            }
+                            (start_bytes / 40, (end_excl_bytes / 40) - 1)
+                        }
+                        KnownGraphicsUcode::F3dEx => {
+                            if (w0 & 0x00ff_0000) != 0 || (w1 & 0xffff_0000) != 0 {
+                                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                                    ucode: self.ucode,
+                                    opcode,
+                                });
+                            }
+                            let s = (w0 & 0xffff) as usize;
+                            let e = (w1 & 0xffff) as usize;
+                            if !s.is_multiple_of(2) || !e.is_multiple_of(2) {
+                                return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                                    ucode: self.ucode,
+                                    opcode,
+                                });
+                            }
+                            (s / 2, e / 2)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let Some(range) = CullDlRange::try_new(self.ucode, start, end) else {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    };
+                    self.evaluate_cull_dl(range, opcode)
+                }
+                // G_TRI1 (0xbf): w1[31:24] carries the legacy flat-shading flag (0..=2).
                 0xbf => {
-                    let tri = match self.ucode {
+                    let flag = (w1 >> 24) as u8;
+                    let raw_tri = match self.ucode {
                         KnownGraphicsUcode::Fast3D => {
                             let a = ((w1 >> 16) & 0xff) as u8;
                             let b = ((w1 >> 8) & 0xff) as u8;
@@ -638,10 +1464,16 @@ impl GbiGeometryState {
                         KnownGraphicsUcode::F3dEx => self.decode_tri_indices_div2(w1, opcode)?,
                         _ => unreachable!(),
                     };
+                    let Some(tri) = raw_tri.rotate_by_legacy_flag(flag) else {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    };
                     self.emit_triangle(tri, texture_perspective, rdp_words, opcode)?;
-                    Ok(true)
+                    Ok(GbiCommandEffect::Continue)
                 }
-                _ => Ok(false),
+                _ => Ok(GbiCommandEffect::Unhandled),
             }
         }
     }
@@ -740,44 +1572,104 @@ impl GbiGeometryState {
 
         let view = RdramView::from_storage(rdram);
         let mvp = self.matrices.mvp();
+        let modelview = self.matrices.modelview();
+        let lighting_enabled = self.geometry_mode.lighting();
+        let fog_enabled = self.geometry_mode.fog();
 
         for i in 0..count {
             let off = base_addr.get() + (i as u32) * 16;
             let x = view.read_u16(RdramAddr::from_offset(off)) as i16 as f32;
             let y = view.read_u16(RdramAddr::from_offset(off + 2)) as i16 as f32;
             let z = view.read_u16(RdramAddr::from_offset(off + 4)) as i16 as f32;
-            let s_raw = view.read_u16(RdramAddr::from_offset(off + 8)) as i16;
-            let t_raw = view.read_u16(RdramAddr::from_offset(off + 10)) as i16;
-            let r = view.read_u8(RdramAddr::from_offset(off + 12)) as f32;
-            let g = view.read_u8(RdramAddr::from_offset(off + 13)) as f32;
-            let b = view.read_u8(RdramAddr::from_offset(off + 14)) as f32;
-            let a = view.read_u8(RdramAddr::from_offset(off + 15)) as f32;
+            let s_texel_q5 = f32::from(view.read_u16(RdramAddr::from_offset(off + 8)) as i16);
+            let t_texel_q5 = f32::from(view.read_u16(RdramAddr::from_offset(off + 10)) as i16);
+            let cn0 = view.read_u8(RdramAddr::from_offset(off + 12));
+            let cn1 = view.read_u8(RdramAddr::from_offset(off + 13));
+            let cn2 = view.read_u8(RdramAddr::from_offset(off + 14));
+            let cn3 = view.read_u8(RdramAddr::from_offset(off + 15));
+
+            let [r, g, b] = if lighting_enabled {
+                self.lighting
+                    .light_vertex(modelview, [cn0 as i8, cn1 as i8, cn2 as i8])
+            } else {
+                [f32::from(cn0), f32::from(cn1), f32::from(cn2)]
+            };
 
             let clip = mvp.transform_point(x, y, z);
-            let inv_w = if clip[3].abs() > 1e-12 {
-                1.0 / clip[3]
-            } else {
-                0.0
-            };
+            let clip_code = HomogeneousClipCode::from_clip(clip);
+            let safe_w = if clip[3].abs() > 1e-6 { clip[3] } else { 1e-6 };
+            let inv_w = 1.0 / safe_w;
             let ndc_x = clip[0] * inv_w;
             let ndc_y = clip[1] * inv_w;
             let ndc_z = clip[2] * inv_w;
             let screen_x = vp.tx + ndc_x * vp.sx;
             let screen_y = vp.ty - ndc_y * vp.sy;
             let screen_z = (vp.tz + ndc_z * vp.sz) * 32.0;
+            let a = if fog_enabled {
+                self.fog.alpha_for_ndc_z(ndc_z)
+            } else {
+                f32::from(cn3)
+            };
 
             self.vertices[v0 + i] = Some(TransformedVertex {
                 clip,
+                clip_code,
                 screen_x,
                 screen_y,
                 screen_z,
                 inv_w,
-                s_raw,
-                t_raw,
+                s_texel_q5,
+                t_texel_q5,
                 rgba: [r, g, b, a],
             });
         }
         Ok(())
+    }
+
+    fn project_clipped_vertex(
+        &self,
+        vp: ViewportTransform,
+        cv: ClipVertex,
+        opcode: u8,
+    ) -> Result<Option<TransformedVertex>, HleFallbackReason> {
+        let w = cv.clip[3];
+        if !w.is_finite() {
+            return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                ucode: self.ucode,
+                opcode,
+            });
+        }
+        // After 6-plane clipping (`w + z >= 0` and `w - z >= 0`), `w >= |z| >= 0`;
+        // `w <= 1e-6` means the clipped polygon collapsed to the camera origin
+        // (valid 0-pixel degenerate draw).
+        if w <= 1e-6 {
+            return Ok(None);
+        }
+        let inv_w = 1.0 / w;
+        let ndc_x = cv.clip[0] * inv_w;
+        let ndc_y = cv.clip[1] * inv_w;
+        let ndc_z = cv.clip[2] * inv_w;
+        if !ndc_x.is_finite() || !ndc_y.is_finite() || !ndc_z.is_finite() {
+            return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                ucode: self.ucode,
+                opcode,
+            });
+        }
+        let mut rgba = cv.rgba;
+        if self.geometry_mode.fog() {
+            rgba[3] = self.fog.alpha_for_ndc_z(ndc_z);
+        }
+        Ok(Some(TransformedVertex {
+            clip: cv.clip,
+            clip_code: HomogeneousClipCode::from_clip(cv.clip),
+            screen_x: vp.tx + ndc_x * vp.sx,
+            screen_y: vp.ty - ndc_y * vp.sy,
+            screen_z: (vp.tz + ndc_z * vp.sz) * 32.0,
+            inv_w,
+            s_texel_q5: cv.s_texel_q5,
+            t_texel_q5: cv.t_texel_q5,
+            rgba,
+        }))
     }
 
     fn emit_triangle(
@@ -803,18 +1695,12 @@ impl GbiGeometryState {
                 opcode,
             });
         };
+        let Some(vp) = self.viewport else {
+            return Err(HleFallbackReason::UnconfiguredViewport);
+        };
 
-        // Decline cleanly to LLE if any vertex requires frustum/near-plane
-        // clipping (w <= 0 or outside [-w, w]).
         for v in [v0, v1, v2] {
-            let w = v.clip[3];
-            if !w.is_finite()
-                || w <= 0.0
-                || v.clip[0].abs() > w
-                || v.clip[1].abs() > w
-                || v.clip[2] < -w
-                || v.clip[2] > w
-            {
+            if !v.clip.iter().all(|c| c.is_finite()) {
                 return Err(HleFallbackReason::UnsupportedGbiOpcode {
                     ucode: self.ucode,
                     opcode,
@@ -822,6 +1708,127 @@ impl GbiGeometryState {
             }
         }
 
+        // Hardware RSP triangle clip box uses `gSPClipRatio` (`FRUSTRATIO_1..=6`)
+        // on X/Y and `[-w, +w]` on Z (Nintendo public *N64 Programming Manual*,
+        // Ch. 11.4.3 "Clipping and Scissoring"). Note: `G_CULLDL` independently
+        // uses `v.clip_code` against `[-w, +w]`.
+        let box0 = self.clip_ratio.clip_box_outcode(v0.clip);
+        let box1 = self.clip_ratio.clip_box_outcode(v1.clip);
+        let box2 = self.clip_ratio.clip_box_outcode(v2.clip);
+
+        // Trivial reject: all three vertices lie outside the same clip-box plane.
+        if (box0 & box1 & box2) != 0 {
+            return Ok(());
+        }
+
+        let f3dex2 = self.ucode.uses_f3dex2_encoding();
+        let flat_rgba = if self.geometry_mode.shade() && !self.geometry_mode.smooth_shading(f3dex2)
+        {
+            Some(v0.rgba)
+        } else {
+            None
+        };
+
+        // Fast path: all three vertices lie strictly inside the `ClipRatio` box
+        // with positive `w`. Emit the whole unclipped triangle (trimmed only by
+        // the RDP scissor), matching both hardware RSP and `fn64-render-reference`.
+        if (box0 | box1 | box2) == 0 && v0.clip[3] > 1e-6 && v1.clip[3] > 1e-6 && v2.clip[3] > 1e-6
+        {
+            self.emit_in_frustum_triangle([v0, v1, v2], flat_rgba, texture_perspective, rdp_words);
+            return Ok(());
+        }
+
+        // Homogeneous 6-plane Sutherland-Hodgman clipping against the active
+        // `ClipRatio` volume + near/far Z planes (stack-allocated `[ClipVertex; 10]`,
+        // at most 3 + 6 = 9 vertices after 6 planes). Implements hardware RSP
+        // clipping per public *N64 Programming Manual* Ch. 11.4.3 (unlike
+        // `fn64-render-reference::gbi::geometry::TriangleAdmission::ClipNear`,
+        // which drops near-plane triangles whole).
+        const MAX_CLIP_VERTS: usize = 10;
+        let zero_cv = ClipVertex {
+            clip: [0.0; 4],
+            s_texel_q5: 0.0,
+            t_texel_q5: 0.0,
+            rgba: [0.0; 4],
+        };
+        let mut poly = [zero_cv; MAX_CLIP_VERTS];
+        poly[0] = ClipVertex::from_transformed(v0);
+        poly[1] = ClipVertex::from_transformed(v1);
+        poly[2] = ClipVertex::from_transformed(v2);
+        let mut count = 3usize;
+        let mut next = [zero_cv; MAX_CLIP_VERTS];
+
+        for plane in ClipPlane::ALL {
+            if count < 3 {
+                return Ok(());
+            }
+            let mut next_count = 0usize;
+            for i in 0..count {
+                let a = poly[i];
+                let b = poly[(i + 1) % count];
+                let da = plane.signed_distance(a.clip, self.clip_ratio);
+                let db = plane.signed_distance(b.clip, self.clip_ratio);
+                let a_in = da >= 0.0;
+                let b_in = db >= 0.0;
+                if a_in {
+                    if next_count >= MAX_CLIP_VERTS {
+                        return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                            ucode: self.ucode,
+                            opcode,
+                        });
+                    }
+                    next[next_count] = a;
+                    next_count += 1;
+                }
+                if a_in != b_in {
+                    let denom = da - db;
+                    if denom.abs() > 1e-12 {
+                        let t = (da / denom).clamp(0.0, 1.0);
+                        if next_count >= MAX_CLIP_VERTS {
+                            return Err(HleFallbackReason::UnsupportedGbiOpcode {
+                                ucode: self.ucode,
+                                opcode,
+                            });
+                        }
+                        next[next_count] = ClipVertex::lerp(a, b, t);
+                        next_count += 1;
+                    }
+                }
+            }
+            poly[..next_count].copy_from_slice(&next[..next_count]);
+            count = next_count;
+        }
+
+        if count < 3 {
+            return Ok(());
+        }
+
+        let mut projected = [v0; MAX_CLIP_VERTS];
+        for i in 0..count {
+            let Some(pv) = self.project_clipped_vertex(vp, poly[i], opcode)? else {
+                return Ok(());
+            };
+            projected[i] = pv;
+        }
+        for i in 1..(count - 1) {
+            self.emit_in_frustum_triangle(
+                [projected[0], projected[i], projected[i + 1]],
+                flat_rgba,
+                texture_perspective,
+                rdp_words,
+            );
+        }
+        Ok(())
+    }
+
+    fn emit_in_frustum_triangle(
+        &self,
+        mut verts: [TransformedVertex; 3],
+        flat_rgba: Option<[f32; 4]>,
+        texture_perspective: bool,
+        rdp_words: &mut Vec<u32>,
+    ) {
+        let [v0, v1, v2] = verts;
         // Screen-space signed area (y grows downward on N64 framebuffer).
         let area = (v1.screen_x - v0.screen_x) * (v2.screen_y - v0.screen_y)
             - (v2.screen_x - v0.screen_x) * (v1.screen_y - v0.screen_y);
@@ -829,29 +1836,27 @@ impl GbiGeometryState {
         let cull_front = self.geometry_mode.cull_front(f3dex2);
         let cull_back = self.geometry_mode.cull_back(f3dex2);
         if area == 0.0 {
-            return Ok(());
+            return;
         }
         if cull_front && cull_back {
-            return Ok(());
+            return;
         }
         // Standard N64 CCW front-face in Y-up NDC becomes negative area in Y-down screen space.
         let is_front = area < 0.0;
         if (is_front && cull_front) || (!is_front && cull_back) {
-            return Ok(());
+            return;
         }
 
         let shaded = self.geometry_mode.shade();
-        let smooth = self.geometry_mode.smooth_shading(f3dex2);
         let textured = self.texture.enabled;
         let depth = self.geometry_mode.zbuffer();
 
         // Quantize vertex screen Y to N64 11.2 quarter-pixel grid.
         let quant_y = |y: f32| -> i16 { (y * 4.0).floor().clamp(-2048.0, 2047.0) as i16 };
-        let mut verts = [v0, v1, v2];
-        if !smooth && shaded {
-            let flat_rgba = v0.rgba;
-            verts[1].rgba = flat_rgba;
-            verts[2].rgba = flat_rgba;
+        if let Some(flat) = flat_rgba {
+            verts[0].rgba = flat;
+            verts[1].rgba = flat;
+            verts[2].rgba = flat;
         }
         // Sort by unquantized Y ascending: vh (top), vm (mid), vl (bottom).
         verts.sort_by(|a, b| a.screen_y.total_cmp(&b.screen_y));
@@ -861,13 +1866,13 @@ impl GbiGeometryState {
         let ym = quant_y(vm.screen_y);
         let yl = quant_y(vl.screen_y);
         if yl <= yh {
-            return Ok(());
+            return;
         }
 
         // Unquantized edge slopes (matching hardware RSP setup).
         let dy_hl = vl.screen_y - vh.screen_y;
         if dy_hl <= 1e-6 {
-            return Ok(());
+            return;
         }
         let dy_hm = vm.screen_y - vh.screen_y;
         let dy_ml = vl.screen_y - vm.screen_y;
@@ -963,8 +1968,8 @@ impl GbiGeometryState {
             let scale_t = f32::from(self.texture.scale_t) / 65536.0;
             // GBI Vtx s,t are S10.5 texels; multiply by G_TEXTURE scale.
             let tex_st = |v: TransformedVertex| -> (f32, f32, f32) {
-                let s_texels = f32::from(v.s_raw) * scale_s / 32.0;
-                let t_texels = f32::from(v.t_raw) * scale_t / 32.0;
+                let s_texels = v.s_texel_q5 * scale_s / 32.0;
+                let t_texels = v.t_texel_q5 * scale_t / 32.0;
                 if texture_perspective {
                     // Normalize inv_w relative to max inv_w so W stays in [0, 32767].
                     let max_inv_w = vh.inv_w.max(vm.inv_w).max(vl.inv_w).max(1e-9);
@@ -996,8 +2001,6 @@ impl GbiGeometryState {
             rdp_words.push(dzde as u32);
             rdp_words.push(dzdy as u32);
         }
-
-        Ok(())
     }
 }
 
