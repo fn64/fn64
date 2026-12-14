@@ -62,8 +62,7 @@ pub fn execute_texture_rectangle<'a, S: crate::TmemByteSource + Sync + ?Sized>(
         candidate,
         other_mode,
         draw,
-        tile,
-        None,
+        TexrectTileBindings::single(tile),
         tmem,
         lut_mode,
         shading,
@@ -80,8 +79,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     candidate: &CandidateColorTarget,
     other_mode: OtherMode,
     draw: TexrectDraw,
-    tile: TexrectTileBinding,
-    tile1: Option<TexrectTileBinding>,
+    tiles: TexrectTileBindings,
     tmem: &S,
     lut_mode: TextureLutMode,
     shading: TexrectShading,
@@ -96,7 +94,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         other_mode,
         candidate.key().format(),
         lut_mode,
-        tile,
+        tiles.tile0,
         draw,
         u64::from(draw.width()) * u64::from(draw.height()),
     );
@@ -112,21 +110,23 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // half-drawn one. Skipped in Copy cycle, where the RDP consults no
     // combiner program at all and gating on one would refuse a rectangle
     // the hardware draws.
-    let (base_inputs, needs_tile1) = match evaluation.validated_cycles() {
+    let (base_inputs, tile_usage) = match evaluation.validated_cycles() {
         Some(cycles) => {
             let validated = shading.validate_combiner_program(cycles)?;
-            (
-                Some(validated.base_inputs()),
-                validated.references_tile1(cycles),
-            )
+            (Some(validated.base_inputs()), validated.tile_usage(cycles))
         }
-        None => (None, false),
+        None => (None, CombinerTileUsage::Tile0Only),
     };
-    let active_tile1 = if needs_tile1 {
+    let active_tile0 = if tile_usage.needs_tile0() {
+        Some(tiles.tile0.ok_or(TexrectExecutionError::UnboundTile)?)
+    } else {
+        None
+    };
+    let active_tile1 = if tile_usage.needs_tile1() {
         if other_mode.texture_lod() {
             return Err(TexrectExecutionError::UnsupportedLodTexel1);
         }
-        Some(tile1.ok_or(TexrectExecutionError::UnboundTile)?)
+        Some(tiles.tile1.ok_or(TexrectExecutionError::UnboundTile)?)
     } else {
         None
     };
@@ -136,7 +136,11 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
     // target rather than a half-drawn one. Copy cycle passes through with
     // `cycle_count() == 0`, which is the RDP's own blender bypass.
     let blend_state = blend_registers.mode_state(other_mode);
-    require_blendable_mode_with_coverage(blend_state, coverage.is_some())?;
+    require_blendable_mode_for(
+        blend_state,
+        BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
+        BlendShadeAlphaSource::Unavailable,
+    )?;
     // The other three post-combiner stages, admitted at the same point and
     // for the same reason: a mode this executor cannot evaluate exactly
     // refuses with an untouched target rather than a half-drawn one.
@@ -151,27 +155,33 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         }
     };
     // Rank one specializes single-tile sampling. Both samplers use the same fragment terminal.
-    let rank_one = (active_tile1.is_none() && texture_filter == TextureFilter::Point)
-        .then(|| {
+    let rank_one = active_tile0
+        .filter(|_| active_tile1.is_none() && texture_filter == TextureFilter::Point)
+        .and_then(|tile| {
             RankOneCi4Rgba16::admit(shading.combine(), other_mode, format, lut_mode, tile, draw)
-        })
-        .flatten();
-    let prepared_sampler = rank_one
-        .is_none()
-        .then(|| {
-            PreparedTextureSampler::try_new(
+        });
+    let prepared_sampler = match active_tile0 {
+        Some(tile) if rank_one.is_none() => {
+            let sampler = PreparedTextureSampler::try_new(
                 tile.descriptor(),
                 tile.size(),
                 lut_mode,
                 texture_filter,
             )
-        })
-        .transpose()
-        .map_err(|source| TexrectExecutionError::Sample {
-            column: 0,
-            row: 0,
-            source,
-        })?;
+            .map_err(|source| TexrectExecutionError::Sample {
+                column: 0,
+                row: 0,
+                source,
+            })?;
+            let parity = if tile.size().low_t().integer() & 1 == 1 {
+                TmemFirstRowParity::Odd
+            } else {
+                TmemFirstRowParity::Even
+            };
+            Some((sampler, parity))
+        }
+        _ => None,
+    };
     let prepared_sampler1 = match active_tile1 {
         Some(tile1) => {
             let sampler1 = PreparedTextureSampler::try_new(
@@ -252,35 +262,6 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
         }
         .into());
     }
-    // **First-row parity comes from the tile's own T origin, not a
-    // constant.** [`crate::TmemFirstRowParity`] is explicit caller input by
-    // design -- the reader never infers it -- so this executor owes the
-    // reader the same parity the *writer* used, or the two disagree about
-    // which TMEM rows carry the XOR4 bank exchange.
-    //
-    // The writer's rule is `tmem/types.rs`'s `project_tmem_transfer_word`,
-    // `TmemLoadKind::Tile` arm: `odd_row_exchange = (bounds.low_t().integer()
-    // + row) & 1`, applied to the physical lanes by
-    // `production/execute.rs`'s `map_physical_lanes`. The reader's rule
-    // is `tmem/read.rs`'s `odd_row_exchange`: `first_is_odd ^ (row & 1)`.
-    // The two agree exactly when `first_is_odd == low_t.integer() & 1`, and
-    // this line is that equality.
-    //
-    // A frozen `Even` was previously passed here. That is correct only for
-    // a tile whose T origin is even -- and it is invisible for `LoadBlock`,
-    // whose `transfer_shape` `Block` arm always reports `row_count = 1` so
-    // its own `odd_row_exchange` never fires on the write side. Measured on
-    // the real ROM, WM2000's sprite-strip tile has `low_t.integer() == 47`,
-    // an ODD origin, so the frozen constant inverted the exchange for every
-    // row and each rectangle row's last pixel read a byte the load never
-    // wrote (`tmem::read::tests`'s two `wm2000_texrect_*` tests pin exactly
-    // that, including the production abort's own byte `0x04c`).
-    let first_row_parity = if tile.size().low_t().integer() & 1 == 1 {
-        TmemFirstRowParity::Odd
-    } else {
-        TmemFirstRowParity::Even
-    };
-
     // The loop walks the CLIPPED offsets, but `t_at`/`s_at` are still
     // indexed by the offset from the rectangle's own unclipped origin --
     // that is the whole reason `clip_texrect_extent` returns offsets rather
@@ -308,7 +289,7 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             base,
             matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
             true,
-            !needs_tile1,
+            !tile_usage.needs_tile1(),
         )
     });
     let prepared_terminal = PreparedFragmentTerminal::new(format, blend_state, stages);
@@ -352,7 +333,6 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         clipped.column_limit,
                         draw,
                         bytes_per_pixel,
-                        first_row_parity,
                         rank_one,
                         prepared_sampler,
                         prepared_sampler1,
@@ -386,7 +366,6 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
                         clipped.column_limit,
                         draw,
                         bytes_per_pixel,
-                        first_row_parity,
                         rank_one,
                         prepared_sampler,
                         prepared_sampler1,
@@ -409,7 +388,6 @@ pub(crate) fn execute_texture_rectangle_owned<S: crate::TmemByteSource + Sync + 
             clipped.column_limit,
             draw,
             bytes_per_pixel,
-            first_row_parity,
             rank_one,
             prepared_sampler,
             prepared_sampler1,
@@ -467,54 +445,68 @@ fn raster_texrect_rows<S: crate::TmemByteSource + Sync + ?Sized>(
     column_limit: u32,
     draw: TexrectDraw,
     bytes_per_pixel: usize,
-    first_row_parity: TmemFirstRowParity,
     rank_one: Option<RankOneCi4Rgba16>,
-    prepared_sampler: Option<PreparedTextureSampler>,
+    prepared_sampler: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     tmem: &S,
     prepared_combiner: Option<PreparedCombiner>,
     prepared_terminal: PreparedFragmentTerminal,
 ) -> Result<(), TexrectExecutionError> {
-    let mut bound_sampler = prepared_sampler.map(|sampler| sampler.bind(tmem));
+    let mut bound_sampler =
+        prepared_sampler.map(|(sampler, parity)| (sampler.bind(tmem), parity));
     let mut bound_sampler1 =
         prepared_sampler1.map(|(sampler, parity)| (sampler.bind(tmem), parity));
+    let samples_any_tile =
+        rank_one.is_some() || bound_sampler.is_some() || bound_sampler1.is_some();
     for (band_row_idx, row) in (first_row..row_limit).enumerate() {
         let row_slice = &mut band_bytes[band_row_idx * row_bytes..(band_row_idx + 1) * row_bytes];
         let mut row_cov = band_coverage
             .as_deref_mut()
             .map(|cov| &mut cov[band_row_idx * row_pixels..(band_row_idx + 1) * row_pixels]);
         for column in first_column..column_limit {
-            let (s, t) = draw.coordinates_at(column, row);
-            let coordinates = PointSampleCoordinates::new(
-                TextureCoordinateS10_5::from_raw(s),
-                TextureCoordinateS10_5::from_raw(t),
-            );
-            let request = PointSampleRequest::new(coordinates, first_row_parity);
-            let sampled_rgba = match rank_one {
-                Some(specialized) => specialized.sample(tmem, s, t).map_err(Into::into),
-                None => bound_sampler
-                    .as_mut()
-                    .expect("the generic texrect path prepared one sampler")
-                    .sample(request),
-            }
-            .map_err(|source| TexrectExecutionError::Sample {
-                column,
-                row,
-                source,
-            })?;
-            let sampled_rgba1 = match bound_sampler1.as_mut() {
-                Some((sampler1, parity1)) => sampler1
-                    .sample(PointSampleRequest::new(coordinates, *parity1))
-                    .map_err(|source| TexrectExecutionError::Sample {
-                        column,
-                        row,
-                        source,
-                    })?,
-                None => [0; 4],
+            let (sampled_rgba, sampled_rgba1) = if samples_any_tile {
+                let (s, t) = draw.coordinates_at(column, row);
+                let coordinates = PointSampleCoordinates::new(
+                    TextureCoordinateS10_5::from_raw(s),
+                    TextureCoordinateS10_5::from_raw(t),
+                );
+                let sampled_rgba = match (rank_one, bound_sampler.as_mut()) {
+                    (Some(specialized), _) => specialized
+                        .sample(tmem, s, t)
+                        .map_err(Into::into)
+                        .map_err(|source| TexrectExecutionError::Sample {
+                            column,
+                            row,
+                            source,
+                        })?,
+                    (None, Some((sampler, parity))) => sampler
+                        .sample(PointSampleRequest::new(coordinates, *parity))
+                        .map_err(|source| TexrectExecutionError::Sample {
+                            column,
+                            row,
+                            source,
+                        })?,
+                    (None, None) => [0; 4],
+                };
+                let sampled_rgba1 = match bound_sampler1.as_mut() {
+                    Some((sampler1, parity1)) => sampler1
+                        .sample(PointSampleRequest::new(coordinates, *parity1))
+                        .map_err(|source| TexrectExecutionError::Sample {
+                            column,
+                            row,
+                            source,
+                        })?,
+                    None => [0; 4],
+                };
+                (sampled_rgba, sampled_rgba1)
+            } else {
+                ([0; 4], [0; 4])
             };
             let rgba = match prepared_combiner {
                 None => sampled_rgba,
-                Some(combiner) => combiner.combine_rgba8_pair(sampled_rgba, sampled_rgba1, [0.0; 4]),
+                Some(combiner) => {
+                    combiner.combine_rgba8_pair(sampled_rgba, sampled_rgba1, [0.0; 4])
+                }
             };
             let pixel_x = (draw.left() + column) as usize;
             let offset = pixel_x * bytes_per_pixel;
@@ -649,35 +641,64 @@ mod texrect_timing_census {
             other_mode: OtherMode,
             target_format: ColorTargetFormat,
             lut_mode: TextureLutMode,
-            tile: TexrectTileBinding,
+            tile: Option<TexrectTileBinding>,
             draw: TexrectDraw,
         ) -> Self {
-            let descriptor = tile.descriptor();
-            let size = tile.size();
-            Self {
-                combine_low: combine.low(),
-                combine_high: combine.high(),
-                other_mode_high: other_mode.high(),
-                other_mode_low: other_mode.low(),
-                target_format: target_format_code(target_format),
-                lut_mode: lut_mode_code(lut_mode),
-                tile_format: tile_format_code(descriptor.format()),
-                tile_size: tile_size_bits(descriptor.size()),
-                tile_line_words: descriptor.line_words(),
-                tile_tmem_word: descriptor.tmem().get(),
-                tile_palette: descriptor.palette(),
-                tile_s_mode: address_mode_bits(descriptor.s_mode()),
-                tile_mask_s: descriptor.mask_s(),
-                tile_shift_s: descriptor.shift_s(),
-                tile_t_mode: address_mode_bits(descriptor.t_mode()),
-                tile_mask_t: descriptor.mask_t(),
-                tile_shift_t: descriptor.shift_t(),
-                tile_low_s: size.low_s().raw(),
-                tile_low_t: size.low_t().raw(),
-                tile_high_s: size.high_s().raw(),
-                tile_high_t: size.high_t().raw(),
-                tile_low_t_parity: (size.low_t().integer() & 1) as u8,
-                flipped_axes: draw.flipped_axes,
+            match tile {
+                Some(tile) => {
+                    let descriptor = tile.descriptor();
+                    let size = tile.size();
+                    Self {
+                        combine_low: combine.low(),
+                        combine_high: combine.high(),
+                        other_mode_high: other_mode.high(),
+                        other_mode_low: other_mode.low(),
+                        target_format: target_format_code(target_format),
+                        lut_mode: lut_mode_code(lut_mode),
+                        tile_format: tile_format_code(descriptor.format()),
+                        tile_size: tile_size_bits(descriptor.size()),
+                        tile_line_words: descriptor.line_words(),
+                        tile_tmem_word: descriptor.tmem().get(),
+                        tile_palette: descriptor.palette(),
+                        tile_s_mode: address_mode_bits(descriptor.s_mode()),
+                        tile_mask_s: descriptor.mask_s(),
+                        tile_shift_s: descriptor.shift_s(),
+                        tile_t_mode: address_mode_bits(descriptor.t_mode()),
+                        tile_mask_t: descriptor.mask_t(),
+                        tile_shift_t: descriptor.shift_t(),
+                        tile_low_s: size.low_s().raw(),
+                        tile_low_t: size.low_t().raw(),
+                        tile_high_s: size.high_s().raw(),
+                        tile_high_t: size.high_t().raw(),
+                        tile_low_t_parity: (size.low_t().integer() & 1) as u8,
+                        flipped_axes: draw.flipped_axes,
+                    }
+                }
+                None => Self {
+                    combine_low: combine.low(),
+                    combine_high: combine.high(),
+                    other_mode_high: other_mode.high(),
+                    other_mode_low: other_mode.low(),
+                    target_format: target_format_code(target_format),
+                    lut_mode: lut_mode_code(lut_mode),
+                    tile_format: u8::MAX,
+                    tile_size: 0,
+                    tile_line_words: 0,
+                    tile_tmem_word: 0,
+                    tile_palette: 0,
+                    tile_s_mode: 0,
+                    tile_mask_s: 0,
+                    tile_shift_s: 0,
+                    tile_t_mode: 0,
+                    tile_mask_t: 0,
+                    tile_shift_t: 0,
+                    tile_low_s: 0,
+                    tile_low_t: 0,
+                    tile_high_s: 0,
+                    tile_high_t: 0,
+                    tile_low_t_parity: 0,
+                    flipped_axes: draw.flipped_axes,
+                },
             }
         }
     }
@@ -752,7 +773,7 @@ mod texrect_timing_census {
             other_mode: OtherMode,
             target_format: ColorTargetFormat,
             lut_mode: TextureLutMode,
-            tile: TexrectTileBinding,
+            tile: Option<TexrectTileBinding>,
             draw: TexrectDraw,
             requested_pixels: u64,
         ) -> Option<Self> {
@@ -920,7 +941,7 @@ mod texrect_timing_census {
                     self.other_mode,
                     self.target_format,
                     self.lut_mode,
-                    TexrectTileBinding::try_from_neutral(self.descriptor, self.size).unwrap(),
+                    Some(TexrectTileBinding::try_from_neutral(self.descriptor, self.size).unwrap()),
                     self.draw,
                 )
             }

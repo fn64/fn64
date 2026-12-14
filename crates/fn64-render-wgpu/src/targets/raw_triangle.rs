@@ -70,8 +70,9 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use super::fragment::{
-    admitted_cycle_evaluation, combine_one_texel, combine_one_texel_prepared_two_cycle,
-    require_blendable_mode_with_coverage, PreparedFragmentTerminal, TexrectBlendRegisters,
+    admitted_cycle_evaluation, blend_state_reads_shade_alpha, combine_one_texel,
+    combine_one_texel_prepared_two_cycle, require_blendable_mode_for, BlendCoverageAvailability,
+    BlendShadeAlphaSource, CombinerTileUsage, PreparedFragmentTerminal, TexrectBlendRegisters,
     TexrectCombinerEvaluation, TexrectExecutionError, TexrectFragmentStages, TexrectShading,
     TexrectTileBinding,
 };
@@ -465,7 +466,13 @@ fn execute_raw_triangle_selected_with_tile1<'a, S: TmemByteSource + ?Sized>(
             }
         })?;
     let base_inputs = validated.base_inputs();
-    let active_tile1 = if validated.references_tile1(cycles) {
+    let tile_usage = validated.tile_usage(cycles);
+    let active_texture = if tile_usage.needs_any() {
+        texture
+    } else {
+        None
+    };
+    let active_tile1 = if tile_usage.needs_tile1() {
         if other_mode.texture_lod() {
             return Err(TexrectExecutionError::UnsupportedLodTexel1);
         }
@@ -479,7 +486,16 @@ fn execute_raw_triangle_selected_with_tile1<'a, S: TmemByteSource + ?Sized>(
         None
     };
     let blend_state = blend_registers.mode_state(other_mode);
-    require_blendable_mode_with_coverage(blend_state, coverage.is_some())?;
+    let shade_alpha_source = if triangle.flags().shaded() {
+        BlendShadeAlphaSource::InterpolatedVertexShade
+    } else {
+        BlendShadeAlphaSource::Unavailable
+    };
+    require_blendable_mode_for(
+        blend_state,
+        BlendCoverageAvailability::from_sidecar_present(coverage.is_some()),
+        shade_alpha_source,
+    )?;
     let stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color())?;
 
     let key = candidate.key();
@@ -605,7 +621,7 @@ fn execute_raw_triangle_selected_with_tile1<'a, S: TmemByteSource + ?Sized>(
     // fixed-point layout. `None` exactly when the wire opcode has no
     // texture bit, which the equality above already proved matches
     // `texture`.
-    let texture_planes = texel_available
+    let texture_planes = (texel_available && tile_usage.needs_any())
         .then(|| triangle.texture().map(triangle_span::texture_planes))
         .flatten();
 
@@ -624,7 +640,7 @@ fn execute_raw_triangle_selected_with_tile1<'a, S: TmemByteSource + ?Sized>(
             ColorTargetFormat::Rgba16 => 16,
             ColorTargetFormat::Rgba32 => 32,
         },
-        textured: texel_available,
+        textured: active_texture.is_some(),
         perspective: other_mode.texture_perspective(),
         depth: depth.is_some(),
     });
@@ -638,7 +654,8 @@ fn execute_raw_triangle_selected_with_tile1<'a, S: TmemByteSource + ?Sized>(
         base_inputs,
         shade,
         texture_planes,
-        texture,
+        active_texture,
+        tile_usage,
         active_tile1,
         other_mode.texture_perspective(),
         blend_state,
@@ -928,6 +945,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
     shade: Option<[triangle_span::AttributePlane; 4]>,
     texture_planes: Option<[triangle_span::AttributePlane; 3]>,
     texture: Option<RawTriangleTexture<'_, S>>,
+    tile_usage: CombinerTileUsage,
     tile1: Option<TexrectTileBinding>,
     perspective: bool,
     blend_state: crate::BlendModeState,
@@ -942,7 +960,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
 
     let parallel_enabled = parallel_raster_enabled;
 
-    let fragment_program = if tile1.is_some() {
+    let fragment_program = if tile1.is_some() || blend_state_reads_shade_alpha(blend_state) {
         RawTriangleFragmentProgram::GenericTerminal(TriangleCombiner::Generic)
     } else {
         select_fragment_program(
@@ -955,22 +973,26 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
         )
     };
     let texture_filter = blend_state.other_mode.texture_filter();
-    let prepared_sampler = texture
-        .as_ref()
-        .map(|binding| {
-            PreparedTextureSampler::try_new(
-                binding.tile.descriptor(),
-                binding.tile.size(),
-                binding.lut_mode,
-                texture_filter,
-            )
-        })
-        .transpose()
-        .map_err(|source| TexrectExecutionError::Sample {
-            column: rows[0].x0,
-            row: rows[0].y,
-            source,
-        })?;
+    let prepared_sampler = if tile_usage.needs_tile0() {
+        texture
+            .as_ref()
+            .map(|binding| {
+                PreparedTextureSampler::try_new(
+                    binding.tile.descriptor(),
+                    binding.tile.size(),
+                    binding.lut_mode,
+                    texture_filter,
+                )
+            })
+            .transpose()
+            .map_err(|source| TexrectExecutionError::Sample {
+                column: rows[0].x0,
+                row: rows[0].y,
+                source,
+            })?
+    } else {
+        None
+    };
     let prepared_sampler1 = match (tile1, texture.as_ref()) {
         (Some(tile1), Some(binding)) => {
             let sampler1 = PreparedTextureSampler::try_new(
@@ -1189,19 +1211,20 @@ fn select_fragment_program(
     evaluation: TexrectCombinerEvaluation,
     selection: FragmentProgramSelection,
 ) -> RawTriangleFragmentProgram {
+    let textured = triangle.flags().textured();
     let full_coverage = FullCoverageRgba16Program::try_admit(
         format,
         shading.combine(),
         blend_state.other_mode,
         evaluation,
-        triangle.flags().textured(),
+        textured,
     );
     let env_texel_lerp_source_over = EnvTexelLerpSourceOverRgba16Program::try_admit(
         format,
         shading,
         blend_state,
         evaluation,
-        triangle.flags().textured(),
+        textured,
     );
     let coverage_fog = CoverageFogRgba16Program::try_admit(
         format,
@@ -1209,7 +1232,7 @@ fn select_fragment_program(
         blend_state.other_mode,
         evaluation,
         triangle.flags().shaded(),
-        triangle.flags().textured(),
+        textured,
     );
     let fog_noise = FogNoiseRgba16Program::try_admit(
         format,
@@ -1217,7 +1240,7 @@ fn select_fragment_program(
         blend_state.other_mode,
         evaluation,
         triangle.flags().shaded(),
-        triangle.flags().textured(),
+        textured,
     );
     let source_over = SourceOverProgram::try_admit(
         format,
@@ -1225,7 +1248,7 @@ fn select_fragment_program(
         blend_state,
         evaluation,
         triangle.flags().shaded(),
-        triangle.flags().textured(),
+        textured,
     );
     let shade_passthrough = ShadePassthroughProgram::try_admit(
         format,
@@ -1240,7 +1263,7 @@ fn select_fragment_program(
         && matches!(blend_state.other_mode.high(), 0x0008_acff | 0x0008_8cff)
         && blend_state.other_mode.low() == 0x0f0a_7008
         && triangle.flags().shaded()
-        && triangle.flags().textured();
+        && textured;
     let generic = || {
         RawTriangleFragmentProgram::GenericTerminal(match evaluation {
             TexrectCombinerEvaluation::TwoCycle if prepared_combiner_enabled() => {
@@ -1722,32 +1745,34 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
         && !crate::combiner::census::enabled()
         && use_span_programs
     {
-        if let (Some(sampler), Some(binding), Some(planes)) =
-            (prepared_sampler, texture.as_ref(), texture_planes)
-        {
-            let draw = span_programs::SpanDraw {
-                width,
-                triangle,
-                rows,
-                base_y,
-                shade,
-                texture_planes: planes,
+        let span_texture = match (prepared_sampler, texture.as_ref(), texture_planes) {
+            (Some(sampler), Some(binding), Some(planes)) => Some(span_programs::SpanTexture {
+                planes,
                 perspective,
                 sampler,
                 tmem: binding.tmem,
                 first_row_parity: first_row_parity(binding.tile),
-            };
-            if let Some(result) = span_programs::try_raster(
-                draw,
-                bytes,
-                exact_coverage.as_deref_mut(),
-                fragment_program,
-                base_inputs,
-                blend_state,
-                stages,
-            ) {
-                return result;
-            }
+            }),
+            _ => None,
+        };
+        let draw = span_programs::SpanDraw {
+            width,
+            triangle,
+            rows,
+            base_y,
+            shade,
+            texture: span_texture,
+        };
+        if let Some(result) = span_programs::try_raster(
+            draw,
+            bytes,
+            exact_coverage.as_deref_mut(),
+            fragment_program,
+            base_inputs,
+            blend_state,
+            stages,
+        ) {
+            return result;
         }
     }
     let mut bound_sampler = match (prepared_sampler, texture.as_ref()) {
@@ -1787,12 +1812,14 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             prepared_sampler1.is_none(),
         )
     });
-    // Skip per-pixel shade plane stepping and centroid conversion when the
-    // closed or pre-bound program never reads Shade (and pixel census is inactive).
-    let reads_shade = match prepared_combiner {
-        Some(combiner) => combiner.reads_shade(),
-        None => fragment_program.reads_shade(),
-    };
+    // Skip per-pixel shade plane stepping and centroid conversion when neither
+    // the combiner nor the blender (`A = Shade`) reads Shade (and pixel census
+    // is inactive).
+    let reads_shade = blend_state_reads_shade_alpha(blend_state)
+        || match prepared_combiner {
+            Some(combiner) => combiner.reads_shade(),
+            None => fragment_program.reads_shade(),
+        };
     let shade = if reads_shade || census_pixels {
         shade
     } else {
@@ -1889,11 +1916,16 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                 (None, _, _) => None,
             };
             previous_x = Some(x);
-            let inputs = match shade {
+            let (inputs, shade_alpha_u8) = match shade {
                 Some(planes) => {
                     let values =
                         shade_span_values.expect("a shaded triangle carries span-latched values");
                     let first_coverage_bit = coverage_mask.0.trailing_zeros();
+                    let shade_alpha_u8 = triangle_span::AttributeSpanRow::shade_component(
+                        planes[3],
+                        values[3],
+                        first_coverage_bit,
+                    );
                     let shade_color = [
                         crate::combiner::combiner_u8_norm_f32(
                             triangle_span::AttributeSpanRow::shade_component(
@@ -1916,24 +1948,21 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                                 first_coverage_bit,
                             ),
                         ),
-                        crate::combiner::combiner_u8_norm_f32(
-                            triangle_span::AttributeSpanRow::shade_component(
-                                planes[3],
-                                values[3],
-                                first_coverage_bit,
-                            ),
-                        ),
+                        crate::combiner::combiner_u8_norm_f32(shade_alpha_u8),
                     ];
-                    crate::CombinerInputs {
-                        shade_color,
-                        ..base_inputs
-                    }
+                    (
+                        crate::CombinerInputs {
+                            shade_color,
+                            ..base_inputs
+                        },
+                        shade_alpha_u8,
+                    )
                 }
                 // An unshaded triangle keeps `base_inputs`' zeroed shade.
                 // That is not a substitution: `validate_combiner_program`
                 // refuses every Shade-reading selector for an unshaded
                 // triangle, so nothing reads it.
-                None => base_inputs,
+                None => (base_inputs, 0),
             };
             // **The texel, sampled through the shared prepared sampler.** It
             // is bound to whichever TMEM image the caller selected and keeps
@@ -1970,19 +1999,20 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         TextureCoordinateS10_5::from_raw(s),
                         TextureCoordinateS10_5::from_raw(t),
                     );
-                    let request = PointSampleRequest::new(
-                        coordinates,
-                        first_row_parity.expect("a bound texture resolved its parity above"),
-                    );
-                    let texel0 = bound_sampler
-                        .as_mut()
-                        .expect("a texture binding prepared one sampler above")
-                        .sample(request)
-                        .map_err(|source| TexrectExecutionError::Sample {
-                            column: x,
-                            row: row.y,
-                            source,
-                        })?;
+                    let texel0 = match bound_sampler.as_mut() {
+                        Some(sampler) => sampler
+                            .sample(PointSampleRequest::new(
+                                coordinates,
+                                first_row_parity
+                                    .expect("a bound texture resolved its parity above"),
+                            ))
+                            .map_err(|source| TexrectExecutionError::Sample {
+                                column: x,
+                                row: row.y,
+                                source,
+                            })?,
+                        None => [0; 4],
+                    };
                     let texel1 = match bound_sampler1.as_mut() {
                         Some((sampler1, parity1)) => sampler1
                             .sample(PointSampleRequest::new(coordinates, *parity1))
@@ -2156,14 +2186,17 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     RawTriangleFragmentProgram::CoverageFogRgba16GenericTerminal(_)
                     | RawTriangleFragmentProgram::FogNoiseRgba16GenericTerminal(_) => {
                         let combined = combine_fog_lerp(inputs, texel);
-                        let outcome = prepared_terminal.execute_exact_coverage_outcome(
-                            &mut bytes[offset..offset + bytes_per_pixel],
-                            combined,
-                            x,
-                            row.y,
-                            primitive_coverage.expect("exact coverage destination resolved a mask"),
-                            crate::Coverage::new(coverage[pixel]),
-                        )?;
+                        let outcome = prepared_terminal
+                            .execute_exact_coverage_outcome_with_shade_alpha(
+                                &mut bytes[offset..offset + bytes_per_pixel],
+                                combined,
+                                x,
+                                row.y,
+                                primitive_coverage
+                                    .expect("exact coverage destination resolved a mask"),
+                                crate::Coverage::new(coverage[pixel]),
+                                shade_alpha_u8,
+                            )?;
                         (outcome.destination, outcome.wrote_color)
                     }
                     RawTriangleFragmentProgram::ShadeAlphaRgba16 => {
@@ -2241,14 +2274,17 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                                 combiner.combine(shading.combine(), eval_inputs, texel, evaluation)
                             }
                         };
-                        let outcome = prepared_terminal.execute_exact_coverage_outcome(
-                            &mut bytes[offset..offset + bytes_per_pixel],
-                            combined,
-                            x,
-                            row.y,
-                            primitive_coverage.expect("exact coverage destination resolved a mask"),
-                            crate::Coverage::new(coverage[pixel]),
-                        )?;
+                        let outcome = prepared_terminal
+                            .execute_exact_coverage_outcome_with_shade_alpha(
+                                &mut bytes[offset..offset + bytes_per_pixel],
+                                combined,
+                                x,
+                                row.y,
+                                primitive_coverage
+                                    .expect("exact coverage destination resolved a mask"),
+                                crate::Coverage::new(coverage[pixel]),
+                                shade_alpha_u8,
+                            )?;
                         (outcome.destination, outcome.wrote_color)
                     }
                 };
@@ -2281,20 +2317,22 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     RawTriangleFragmentProgram::CoverageFogRgba16GenericTerminal(_)
                     | RawTriangleFragmentProgram::FogNoiseRgba16GenericTerminal(_) => {
                         let combined = combine_fog_lerp(inputs, texel);
-                        prepared_terminal.execute_without_coverage(
+                        prepared_terminal.execute_without_coverage_with_shade_alpha(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
                             x,
                             row.y,
+                            shade_alpha_u8,
                         )?;
                     }
                     RawTriangleFragmentProgram::ShadeAlphaRgba16 => {
                         let combined = combine_texel_rgb_times_shade_alpha(inputs, texel);
-                        prepared_terminal.execute_without_coverage(
+                        prepared_terminal.execute_without_coverage_with_shade_alpha(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
                             x,
                             row.y,
+                            shade_alpha_u8,
                         )?;
                     }
                     RawTriangleFragmentProgram::SourceOverRgba16(program) => {
@@ -2339,11 +2377,12 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                                 combiner.combine(shading.combine(), eval_inputs, texel, evaluation)
                             }
                         };
-                        prepared_terminal.execute_without_coverage(
+                        prepared_terminal.execute_without_coverage_with_shade_alpha(
                             &mut bytes[offset..offset + bytes_per_pixel],
                             combined,
                             x,
                             row.y,
+                            shade_alpha_u8,
                         )?;
                     }
                 }

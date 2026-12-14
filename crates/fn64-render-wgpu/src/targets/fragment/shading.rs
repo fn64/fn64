@@ -71,6 +71,72 @@ impl TexrectTileBinding {
     }
 }
 
+/// Candidate `SetTile`/`SetTileSize` bindings snapshotted at a
+/// `TextureRectangle`'s stream position.
+///
+/// Either slot may be `None` when no `SetTile`/`SetTileSize` was staged; the
+/// executor validates against [`CombinerTileUsage`] so only slots actually
+/// referenced by the active cycle/combiner are required or sampled from TMEM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TexrectTileBindings {
+    pub tile0: Option<TexrectTileBinding>,
+    pub tile1: Option<TexrectTileBinding>,
+}
+
+impl TexrectTileBindings {
+    pub const fn new(
+        tile0: Option<TexrectTileBinding>,
+        tile1: Option<TexrectTileBinding>,
+    ) -> Self {
+        Self { tile0, tile1 }
+    }
+
+    #[cfg(test)]
+    pub const fn single(tile0: TexrectTileBinding) -> Self {
+        Self {
+            tile0: Some(tile0),
+            tile1: None,
+        }
+    }
+}
+
+/// Which tile slots an active primitive cycle + combiner program actually samples.
+///
+/// In `Copy` cycle a `TextureRectangle` always samples `tile0` (no combiner).
+/// In `OneCycle` and `TwoCycle` modes, tile descriptors and TMEM are only
+/// consulted for the tile slot(s) referenced by the evaluated combiner slice(s)
+/// (including the two-cycle second-slice `TEXEL0`/`TEXEL1` swap).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombinerTileUsage {
+    None,
+    Tile0Only,
+    Tile1Only,
+    BothTiles,
+}
+
+impl CombinerTileUsage {
+    pub const fn from_slots(tile0: bool, tile1: bool) -> Self {
+        match (tile0, tile1) {
+            (false, false) => Self::None,
+            (true, false) => Self::Tile0Only,
+            (false, true) => Self::Tile1Only,
+            (true, true) => Self::BothTiles,
+        }
+    }
+
+    pub const fn needs_tile0(self) -> bool {
+        matches!(self, Self::Tile0Only | Self::BothTiles)
+    }
+
+    pub const fn needs_tile1(self) -> bool {
+        matches!(self, Self::Tile1Only | Self::BothTiles)
+    }
+
+    pub const fn needs_any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 fn neutral_image_format(format: fn64_render::NeutralImageFormat) -> ImageFormat {
     match format {
         fn64_render::NeutralImageFormat::Rgba => ImageFormat::Rgba,
@@ -559,54 +625,78 @@ impl TexrectShading {
         })
     }
 
-    /// Whether `cycles` requires sampling the adjacent tile `(tile_index + 1) & 7`.
+    /// Which tile slots (`tile0 = tile_index`, `tile1 = (tile_index + 1) & 7`)
+    /// `cycles` actually reads when evaluated.
     ///
-    /// Returns `true` whenever any evaluated slice names `Texel1` / `Texel1Alpha`
-    /// (matching `fn64-render-reference`'s `uses_texel1` and its
-    /// `validate_rectangle_{color,alpha}_source` tile+1 requirement), and also
-    /// when a two-cycle program's second slice actively evaluates wire `Texel0` /
-    /// `Texel0Alpha` (which RT64's and the RDP's cycle-1 `TEXEL0`/`TEXEL1` swap
-    /// resolves from `tex_val1`, i.e. tile `(tile_index + 1) & 7`).
-    pub(crate) fn references_tile1(self, cycles: CombinerProgramCycles) -> bool {
+    /// - In `OneCycle` mode and cycle 0 of `TwoCycle` mode, wire `Texel0` /
+    ///   `Texel0Alpha` reads `tile0` and wire `Texel1` / `Texel1Alpha` reads
+    ///   `tile1`.
+    /// - In cycle 1 of `TwoCycle` mode, hardware and RT64 swap `Texel0` <->
+    ///   `Texel1`: wire `Texel0` / `Texel0Alpha` (when active) reads `tile1`,
+    ///   while wire `Texel1` / `Texel1Alpha` reads `tile0` (and also marks
+    ///   `tile1` required to match `fn64-render-reference`'s `uses_texel1` and
+    ///   `validate_rectangle_{color,alpha}_source` contract).
+    pub(crate) fn tile_usage(self, cycles: CombinerProgramCycles) -> CombinerTileUsage {
+        let mut needs_tile0 = false;
+        let mut needs_tile1 = false;
         for &slice in cycles.evaluated_slices() {
             let second_cycle = slice.reads_second_bitfield_slice();
             let ca = self.combine.decode_color(ColorInputSlot::A, second_cycle);
             let cb = self.combine.decode_color(ColorInputSlot::B, second_cycle);
             let cc = self.combine.decode_color(ColorInputSlot::C, second_cycle);
             let cd = self.combine.decode_color(ColorInputSlot::D, second_cycle);
-            if [ca, cb, cc, cd]
-                .into_iter()
-                .any(|input| matches!(input, ColorInput::Texel1 | ColorInput::Texel1Alpha))
-            {
-                return true;
-            }
             let aa = self.combine.decode_alpha(AlphaInputSlot::A, second_cycle);
             let ab = self.combine.decode_alpha(AlphaInputSlot::B, second_cycle);
             let ac = self.combine.decode_alpha(AlphaInputSlot::C, second_cycle);
             let ad = self.combine.decode_alpha(AlphaInputSlot::D, second_cycle);
-            if [aa, ab, ac, ad]
-                .into_iter()
-                .any(|input| matches!(input, AlphaInput::Texel1))
-            {
-                return true;
-            }
-            if matches!(slice, CombinerProgramSlice::SecondOfTwoCycles) {
-                let is_texel0_color =
-                    |input| matches!(input, ColorInput::Texel0 | ColorInput::Texel0Alpha);
-                let color_swapped_reads_tile1 = is_texel0_color(ca)
-                    || is_texel0_color(cb)
-                    || (ca != cb && is_texel0_color(cc))
-                    || is_texel0_color(cd);
-                let alpha_swapped_reads_tile1 = matches!(aa, AlphaInput::Texel0)
-                    || matches!(ab, AlphaInput::Texel0)
-                    || (aa != ab && matches!(ac, AlphaInput::Texel0))
-                    || matches!(ad, AlphaInput::Texel0);
-                if color_swapped_reads_tile1 || alpha_swapped_reads_tile1 {
-                    return true;
+
+            let is_tex0_color =
+                |input| matches!(input, ColorInput::Texel0 | ColorInput::Texel0Alpha);
+            let is_tex1_color =
+                |input| matches!(input, ColorInput::Texel1 | ColorInput::Texel1Alpha);
+            let is_tex0_alpha = |input| matches!(input, AlphaInput::Texel0);
+            let is_tex1_alpha = |input| matches!(input, AlphaInput::Texel1);
+
+            let mentions_tex1 = [ca, cb, cc, cd].into_iter().any(is_tex1_color)
+                || [aa, ab, ac, ad].into_iter().any(is_tex1_alpha);
+
+            match slice {
+                CombinerProgramSlice::OnlyCycleOfOneCycleMode
+                | CombinerProgramSlice::FirstOfTwoCycles => {
+                    if [ca, cb, cc, cd].into_iter().any(is_tex0_color)
+                        || [aa, ab, ac, ad].into_iter().any(is_tex0_alpha)
+                    {
+                        needs_tile0 = true;
+                    }
+                    if mentions_tex1 {
+                        needs_tile1 = true;
+                    }
+                }
+                CombinerProgramSlice::SecondOfTwoCycles => {
+                    if mentions_tex1 {
+                        needs_tile0 = true;
+                        needs_tile1 = true;
+                    }
+                    let color_swapped_reads_tile1 = is_tex0_color(ca)
+                        || is_tex0_color(cb)
+                        || (ca != cb && is_tex0_color(cc))
+                        || is_tex0_color(cd);
+                    let alpha_swapped_reads_tile1 = is_tex0_alpha(aa)
+                        || is_tex0_alpha(ab)
+                        || (aa != ab && is_tex0_alpha(ac))
+                        || is_tex0_alpha(ad);
+                    if color_swapped_reads_tile1 || alpha_swapped_reads_tile1 {
+                        needs_tile1 = true;
+                    }
                 }
             }
         }
-        false
+        CombinerTileUsage::from_slots(needs_tile0, needs_tile1)
+    }
+
+    /// Whether `cycles` requires sampling the adjacent tile `(tile_index + 1) & 7`.
+    pub(crate) fn references_tile1(self, cycles: CombinerProgramCycles) -> bool {
+        self.tile_usage(cycles).needs_tile1()
     }
 
     pub const fn combine(self) -> CombineParams {

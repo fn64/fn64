@@ -473,7 +473,12 @@ impl GpuRdpRasterBackend {
                 "dual-tile Texel1 TextureRectangle is not yet admitted on GPU compute".into(),
             ));
         }
-        Self::validate_tile_for_gpu(op.tile().descriptor(), op.lut_mode(), op.filter())?;
+        let Some(tile0) = op.tile() else {
+            return Err(RdpRasterError::GpuUnsupported(
+                "untextured TextureRectangle is not yet admitted on GPU compute".into(),
+            ));
+        };
+        Self::validate_tile_for_gpu(tile0.descriptor(), op.lut_mode(), op.filter())?;
         Self::validate_passthrough_blender_and_dither(
             op.other_mode(),
             op.blend_registers(),
@@ -1184,8 +1189,11 @@ impl RdpRasterBackend for GpuRdpRasterBackend {
                 }
                 RdpDrawCommand::TexRect(op) => {
                     Self::validate_gpu_texrect(resident_key, op)?;
+                    let tile0 = op
+                        .tile()
+                        .expect("validated GPU TextureRectangle carries tile0");
                     let tile_bytes =
-                        TileBindingParams::bound(op.tile().descriptor(), op.tile().size())
+                        TileBindingParams::bound(tile0.descriptor(), tile0.size())
                             .with_lut_mode(op.lut_mode())
                             .to_bytes();
                     let tmem_idx =

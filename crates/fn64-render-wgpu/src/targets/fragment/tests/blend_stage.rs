@@ -755,3 +755,80 @@ fn a_framebuffer_selector_without_image_read_is_refused_by_name() {
     assert_eq!((column, row), (7, 9), "the refusal names the pixel");
     assert_eq!(source.selector, "framebuffer color");
 }
+
+#[test]
+fn blend_shade_alpha_source_gates_and_prepared_terminal_evaluates_fog_shade_a() {
+    // 2-cycle G_RM_FOG_SHADE_A + G_RM_OPA_SURF2:
+    // cycle 0: P=Fog (3), A=Shade (2), M=In (0), B=1-A (0)
+    // cycle 1: P=In (0), A=Zero (3), M=In (0), B=One (2)
+    let cycle0 = (3u32 << 30) | (2u32 << 26) | (0u32 << 22) | (0u32 << 18);
+    let cycle1 = (0u32 << 28) | (3u32 << 24) | (0u32 << 20) | (2u32 << 16);
+    let other_mode = OtherMode::from_wire((1u32 << 20) | (3u32 << 6) | (3u32 << 4), cycle0 | cycle1);
+    let fog_color = Color4::from_wire(0x2060_C0FF);
+    let regs = TexrectBlendRegisters::new(Color4::from_wire(0), fog_color);
+    let state = regs.mode_state(other_mode);
+
+    assert!(blend_state_reads_shade_alpha(state));
+    assert_eq!(
+        require_blendable_mode_for(
+            state,
+            BlendCoverageAvailability::ExactSidecar,
+            BlendShadeAlphaSource::Unavailable,
+        ),
+        Err(TexrectExecutionError::UnsupportedBlendShadeAlpha)
+    );
+    assert_eq!(
+        require_blendable_mode_for(
+            state,
+            BlendCoverageAvailability::ExactSidecar,
+            BlendShadeAlphaSource::InterpolatedVertexShade,
+        ),
+        Ok(())
+    );
+
+    let stages = TexrectFragmentStages::try_new(other_mode, regs.blend_color()).unwrap();
+    let terminal = PreparedFragmentTerminal::new(ColorTargetFormat::Rgba16, state, stages);
+    let combined = [240u8, 40, 20, 255];
+    let mut outputs = Vec::new();
+    for shade_alpha in [0u8, 64, 128, 192, 255] {
+        let mut exact_buf = [0x00u8, 0x01];
+        let outcome = terminal
+            .execute_exact_coverage_outcome_with_shade_alpha(
+                &mut exact_buf,
+                combined,
+                2,
+                3,
+                Coverage::FULL,
+                Coverage::FULL,
+                shade_alpha,
+            )
+            .unwrap();
+        assert!(outcome.wrote_color);
+
+        let mut plain_buf = [0x00u8, 0x01];
+        terminal
+            .execute_without_coverage_with_shade_alpha(&mut plain_buf, combined, 2, 3, shade_alpha)
+            .unwrap();
+        assert_eq!(plain_buf, exact_buf);
+
+        let expected = blend_fragment(combined, None, shade_alpha, state, false)
+            .unwrap()
+            .rgba;
+        let mut oracle_buf = [0u8; 2];
+        write_pixel(
+            ColorTargetFormat::Rgba16,
+            &mut oracle_buf,
+            expected,
+            Coverage::FULL,
+        );
+        assert_eq!(
+            exact_buf, oracle_buf,
+            "PreparedFragmentTerminal diverged from blend_fragment at shade_alpha={shade_alpha}"
+        );
+        outputs.push(exact_buf);
+    }
+    assert_ne!(
+        outputs[0], outputs[4],
+        "fog shade_alpha=0 vs shade_alpha=255 must produce distinct pixels"
+    );
+}

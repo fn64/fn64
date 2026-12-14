@@ -29,8 +29,9 @@ use crate::state::{
 };
 use crate::targets::fill::{FillExecutionError, FillPixelRectangle};
 use crate::targets::fragment::{
-    admitted_cycle_evaluation, require_blendable_mode_with_coverage, TexrectBlendRegisters,
-    TexrectExecutionError, TexrectFragmentStages, TexrectShading, TexrectTileBinding,
+    admitted_cycle_evaluation, require_blendable_mode_for, BlendCoverageAvailability,
+    BlendShadeAlphaSource, CombinerTileUsage, TexrectBlendRegisters, TexrectExecutionError,
+    TexrectFragmentStages, TexrectShading, TexrectTileBinding, TexrectTileBindings,
 };
 use crate::targets::raw_triangle::DepthCell;
 use crate::targets::texrect::TexrectDraw;
@@ -708,7 +709,7 @@ impl RdpFillRectOp {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RdpTexRectOp {
     draw: TexrectDraw,
-    tile: TexrectTileBinding,
+    tile: Option<TexrectTileBinding>,
     tile1: Option<TexrectTileBinding>,
     tmem: TmemSnapshot,
     lut_mode: TextureLutMode,
@@ -725,8 +726,7 @@ impl RdpTexRectOp {
     pub(crate) fn try_new(
         other_mode: OtherMode,
         draw: TexrectDraw,
-        tile: TexrectTileBinding,
-        tile1: Option<TexrectTileBinding>,
+        tiles: TexrectTileBindings,
         tmem: TmemSnapshot,
         lut_mode: TextureLutMode,
         shading: TexrectShading,
@@ -742,24 +742,36 @@ impl RdpTexRectOp {
         let combiner = CombinerProgram::try_new(other_mode, shading)?;
         let evaluation = admitted_cycle_evaluation(other_mode.cycle_type())
             .map_err(RdpRasterError::TexrectValidation)?;
-        let needs_tile1 = evaluation
-            .validated_cycles()
-            .is_some_and(|cycles| shading.references_tile1(cycles));
-        if needs_tile1 {
+        let tile_usage = match evaluation.validated_cycles() {
+            Some(cycles) => shading.tile_usage(cycles),
+            None => CombinerTileUsage::Tile0Only,
+        };
+        let active_tile0 = if tile_usage.needs_tile0() {
+            Some(tiles.tile0.ok_or(RdpRasterError::TexrectValidation(
+                TexrectExecutionError::UnboundTile,
+            ))?)
+        } else {
+            None
+        };
+        let active_tile1 = if tile_usage.needs_tile1() {
             if other_mode.texture_lod() {
                 return Err(RdpRasterError::TexrectValidation(
                     TexrectExecutionError::UnsupportedLodTexel1,
                 ));
             }
-            if tile1.is_none() {
-                return Err(RdpRasterError::TexrectValidation(
-                    TexrectExecutionError::UnboundTile,
-                ));
-            }
-        }
+            Some(tiles.tile1.ok_or(RdpRasterError::TexrectValidation(
+                TexrectExecutionError::UnboundTile,
+            ))?)
+        } else {
+            None
+        };
         let blend_state = blend_registers.mode_state(other_mode);
-        require_blendable_mode_with_coverage(blend_state, true)
-            .map_err(RdpRasterError::TexrectValidation)?;
+        require_blendable_mode_for(
+            blend_state,
+            BlendCoverageAvailability::ExactSidecar,
+            BlendShadeAlphaSource::Unavailable,
+        )
+        .map_err(RdpRasterError::TexrectValidation)?;
         let _stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color)
             .map_err(RdpRasterError::TexrectValidation)?;
         let filter = match combiner.cycle_type() {
@@ -769,8 +781,8 @@ impl RdpTexRectOp {
         };
         Ok(Self {
             draw,
-            tile,
-            tile1,
+            tile: active_tile0,
+            tile1: active_tile1,
             tmem,
             lut_mode,
             filter,
@@ -786,7 +798,7 @@ impl RdpTexRectOp {
         self.draw
     }
 
-    pub(crate) const fn tile(&self) -> TexrectTileBinding {
+    pub(crate) const fn tile(&self) -> Option<TexrectTileBinding> {
         self.tile
     }
 
@@ -976,9 +988,29 @@ impl RdpRawTriangleOp {
             triangle.shade().is_some(),
             texel0_available,
         )?;
+        let cycles = admitted_cycle_evaluation(other_mode.cycle_type())
+            .map_err(RdpRasterError::TexrectValidation)?
+            .validated_cycles()
+            .ok_or(RdpRasterError::UnsupportedTriangleCycle(
+                other_mode.cycle_type(),
+            ))?;
+        let texture = if shading.tile_usage(cycles).needs_tile0() {
+            texture
+        } else {
+            None
+        };
         let blend_state = blend_registers.mode_state(other_mode);
-        require_blendable_mode_with_coverage(blend_state, true)
-            .map_err(RdpRasterError::TexrectValidation)?;
+        let shade_alpha_source = if triangle.shade().is_some() {
+            BlendShadeAlphaSource::InterpolatedVertexShade
+        } else {
+            BlendShadeAlphaSource::Unavailable
+        };
+        require_blendable_mode_for(
+            blend_state,
+            BlendCoverageAvailability::ExactSidecar,
+            shade_alpha_source,
+        )
+        .map_err(RdpRasterError::TexrectValidation)?;
         let _stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color)
             .map_err(RdpRasterError::TexrectValidation)?;
 

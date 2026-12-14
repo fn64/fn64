@@ -602,8 +602,7 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         let copy_texrect = RdpTexRectOp::try_new(
             OtherMode::from_wire(2 << 20, 1), // Copy + AlphaCompare::Threshold
             copy_draw,
-            tile0,
-            None,
+            crate::targets::TexrectTileBindings::single(tile0),
             tmem0.clone(),
             TextureLutMode::Disabled,
             TexrectShading::new(
@@ -635,8 +634,7 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         let one_texrect = RdpTexRectOp::try_new(
             one_cycle_bilerp_other_mode(),
             one_draw,
-            tile1,
-            None,
+            crate::targets::TexrectTileBindings::single(tile1),
             tmem1.clone(), // distinct TmemSnapshot -> exercises tmem_state_index > 0!
             TextureLutMode::Disabled,
             TexrectShading::new(
@@ -670,8 +668,7 @@ fn gpu_rdp_raster_backend_matches_cpu_oracle_bit_exact_fill_and_texrect() {
         let two_cycle_texrect = RdpTexRectOp::try_new(
             two_cycle_mode,
             flipped_draw,
-            tile_ci8,
-            None,
+            crate::targets::TexrectTileBindings::single(tile_ci8),
             tmem_ci8.clone(), // 3rd distinct TMEM snapshot (TLUT)
             TextureLutMode::Rgba16,
             TexrectShading::new(
@@ -817,8 +814,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
                     let op = RdpTexRectOp::try_new(
                         mode,
                         draw,
-                        tile,
-                        None,
+                        crate::targets::TexrectTileBindings::single(tile),
                         tmem.clone(),
                         TextureLutMode::Disabled,
                         TexrectShading::new(
@@ -885,8 +881,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     let avg_op = RdpTexRectOp::try_new(
         OtherMode::from_wire((3u32 << 12) | (3u32 << 4), 2 << 8),
         small_draw,
-        tile,
-        None,
+        crate::targets::TexrectTileBindings::single(tile),
         tmem.clone(),
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -913,8 +908,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     let aa_blend_op = RdpTexRectOp::try_new(
         OtherMode::from_wire(3u32 << 4, aa_blend_low),
         small_draw,
-        tile,
-        None,
+        crate::targets::TexrectTileBindings::single(tile),
         tmem.clone(),
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -967,8 +961,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     let ia16_op = RdpTexRectOp::try_new(
         one_cycle_point_other_mode(),
         small_draw,
-        ia16_tile,
-        None,
+        crate::targets::TexrectTileBindings::single(ia16_tile),
         tmem.clone(),
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -998,8 +991,7 @@ fn gpu_rdp_raster_backend_matches_cpu_coverage_modes_and_sticky_errors() {
     let bad_tmem_op = RdpTexRectOp::try_new(
         one_cycle_point_other_mode(),
         small_draw,
-        tile,
-        None,
+        crate::targets::TexrectTileBindings::single(tile),
         invalid_tmem,
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -1727,8 +1719,7 @@ fn gpu_rdp_raster_backend_matches_cpu_raw_triangle_affine_depth_modes_coverage_a
     let avg_op = RdpTexRectOp::try_new(
         OtherMode::from_wire((3u32 << 12) | (3u32 << 4), 2 << 8),
         small_draw,
-        tile,
-        None,
+        crate::targets::TexrectTileBindings::single(tile),
         tmem.clone(),
         TextureLutMode::Disabled,
         TexrectShading::new(
@@ -2046,8 +2037,7 @@ fn rdp_tile_raster_180_frame_cpu_vs_gpu_resident_benchmark() {
         let op = RdpTexRectOp::try_new(
             one_cycle_point_other_mode(),
             draw,
-            tile,
-            None,
+            crate::targets::TexrectTileBindings::single(tile),
             tmem.clone(),
             TextureLutMode::Disabled,
             TexrectShading::new(

@@ -247,24 +247,88 @@ impl TexrectFragmentStages {
     }
 }
 
+/// Whether the draw supplies an exact 3-bit destination coverage sidecar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::targets) enum BlendCoverageAvailability {
+    /// Only the RGBA16 visible coverage bit (or RGBA32 stored bits) is present.
+    VisibleBitOnly,
+    /// Full 3-bit destination coverage sidecar is maintained alongside the target.
+    ExactSidecar,
+}
+
+impl BlendCoverageAvailability {
+    pub(in crate::targets) const fn from_sidecar_present(has_sidecar: bool) -> Self {
+        if has_sidecar {
+            Self::ExactSidecar
+        } else {
+            Self::VisibleBitOnly
+        }
+    }
+}
+
+/// Whether the primitive carries a resolved shade-alpha value for blender
+/// cycles selecting `A = Shade`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::targets) enum BlendShadeAlphaSource {
+    /// Primitive carries no vertex shade plane (`TextureRectangle`,
+    /// `FillRectangle`, unshaded `RawTriangle`); `A = Shade` is refused.
+    Unavailable,
+    /// Shaded `RawTriangle` carrying per-fragment interpolated shade alpha
+    /// (`shade[3]`, e.g. `G_RM_FOG_SHADE_A`, Programming Manual §15.5.2).
+    InterpolatedVertexShade,
+}
+
+/// Returns `true` when any active blender cycle in `state` selects `A = Shade`.
+pub(in crate::targets) const fn blend_state_reads_shade_alpha(state: BlendModeState) -> bool {
+    let cycle_count = state.cycle_count();
+    let mut cycle_index = 0;
+    while cycle_index < cycle_count {
+        if matches!(
+            state.cycle(cycle_index).a,
+            crate::blend::BlendAlphaInput::Shade
+        ) {
+            return true;
+        }
+        cycle_index += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 pub(in crate::targets) fn require_blendable_mode(
     state: BlendModeState,
 ) -> Result<(), TexrectExecutionError> {
-    require_blendable_mode_with_coverage(state, false)
+    require_blendable_mode_for(
+        state,
+        BlendCoverageAvailability::VisibleBitOnly,
+        BlendShadeAlphaSource::Unavailable,
+    )
 }
 
-/// Admits framebuffer alpha and coverage-dependent blending when the draw
-/// carries the destination coverage sidecar. The CPU fragment terminal
-/// uses its count for both `blend_enabled` and `B = FramebufferAlpha`.
+#[cfg(test)]
 pub(in crate::targets) fn require_blendable_mode_with_coverage(
     state: BlendModeState,
     has_exact_coverage: bool,
+) -> Result<(), TexrectExecutionError> {
+    require_blendable_mode_for(
+        state,
+        BlendCoverageAvailability::from_sidecar_present(has_exact_coverage),
+        BlendShadeAlphaSource::Unavailable,
+    )
+}
+
+/// Admits framebuffer alpha, coverage-dependent blending, and `A = Shade`
+/// according to the typed capabilities the caller actually supplies.
+pub(in crate::targets) fn require_blendable_mode_for(
+    state: BlendModeState,
+    coverage: BlendCoverageAvailability,
+    shade_alpha: BlendShadeAlphaSource,
 ) -> Result<(), TexrectExecutionError> {
     let cycle_count = state.cycle_count();
     if cycle_count == 0 {
         return Ok(());
     }
+    let has_exact_coverage = matches!(coverage, BlendCoverageAvailability::ExactSidecar);
     // Only this combination makes blend_enabled depend on the coverage sum.
     if !has_exact_coverage
         && !state.other_mode.force_blend()
@@ -275,7 +339,9 @@ pub(in crate::targets) fn require_blendable_mode_with_coverage(
     }
     for cycle_index in 0..cycle_count {
         let cycle = state.cycle(cycle_index);
-        if matches!(cycle.a, crate::blend::BlendAlphaInput::Shade) {
+        if matches!(cycle.a, crate::blend::BlendAlphaInput::Shade)
+            && matches!(shade_alpha, BlendShadeAlphaSource::Unavailable)
+        {
             return Err(TexrectExecutionError::UnsupportedBlendShadeAlpha);
         }
         if !has_exact_coverage && cycle.requires_framebuffer_alpha() {
@@ -956,6 +1022,31 @@ impl PreparedFragmentTerminal {
         primitive_coverage: Coverage,
         memory_coverage: Coverage,
     ) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
+        self.execute_exact_coverage_outcome_with_shade_alpha(
+            dest,
+            combined,
+            column,
+            row,
+            primitive_coverage,
+            memory_coverage,
+            0,
+        )
+    }
+
+    /// Executes one fragment with exact primitive and destination coverage and
+    /// caller-supplied `shade_alpha` for blender cycles selecting `A = Shade`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::targets) fn execute_exact_coverage_outcome_with_shade_alpha(
+        &self,
+        dest: &mut [u8],
+        combined: [u8; 4],
+        column: u32,
+        row: u32,
+        primitive_coverage: Coverage,
+        memory_coverage: Coverage,
+        shade_alpha: u8,
+    ) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
         match self.fast_rgba16 {
             FastRgba16ExactPath::Copy { threshold } => {
                 if let Some(t) = threshold {
@@ -1147,12 +1238,14 @@ impl PreparedFragmentTerminal {
                 row,
                 primitive_coverage,
                 memory_coverage,
+                shade_alpha,
             ),
         }
     }
 
     #[inline(never)]
     #[cold]
+    #[allow(clippy::too_many_arguments)]
     fn execute_exact_coverage_outcome_general(
         &self,
         dest: &mut [u8],
@@ -1161,6 +1254,7 @@ impl PreparedFragmentTerminal {
         row: u32,
         primitive_coverage: Coverage,
         memory_coverage: Coverage,
+        shade_alpha: u8,
     ) -> Result<FragmentWriteOutcome, TexrectExecutionError> {
         if self.is_copy {
             if !self.alpha_compare.passes(combined[3])? {
@@ -1258,7 +1352,9 @@ impl PreparedFragmentTerminal {
 
         combined[3] = self.alpha_dither.apply(combined[3], column, row);
         let plan = self.blender.plan(blend_enabled);
-        let memory = if self.image_read_enabled && plan.needs_memory_for_alpha(combined[3], 0) {
+        let memory = if self.image_read_enabled
+            && plan.needs_memory_for_alpha(combined[3], shade_alpha)
+        {
             let mut sample = read_pixel(self.format, dest);
             sample.coverage_count = memory_coverage.count();
             Some(sample)
@@ -1266,7 +1362,7 @@ impl PreparedFragmentTerminal {
             None
         };
         let blended = plan
-            .execute(combined, memory, 0)
+            .execute(combined, memory, shade_alpha)
             .map_err(|source| TexrectExecutionError::Blend {
                 column,
                 row,
@@ -1286,9 +1382,23 @@ impl PreparedFragmentTerminal {
     pub(in crate::targets) fn execute_without_coverage(
         &self,
         dest: &mut [u8],
+        combined: [u8; 4],
+        column: u32,
+        row: u32,
+    ) -> Result<(), TexrectExecutionError> {
+        self.execute_without_coverage_with_shade_alpha(dest, combined, column, row, 0)
+    }
+
+    /// Executes one full-coverage fragment without a destination coverage
+    /// sidecar, supplying `shade_alpha` for blender cycles selecting `A = Shade`.
+    #[inline]
+    pub(in crate::targets) fn execute_without_coverage_with_shade_alpha(
+        &self,
+        dest: &mut [u8],
         mut combined: [u8; 4],
         column: u32,
         row: u32,
+        shade_alpha: u8,
     ) -> Result<(), TexrectExecutionError> {
         let pixel_coverage = if self.coverage_times_alpha {
             Coverage::FULL.times_alpha(combined[3])
@@ -1325,13 +1435,15 @@ impl PreparedFragmentTerminal {
         }
         combined[3] = self.alpha_dither.apply(combined[3], column, row);
         let plan = self.blender.plan(self.non_exact_blend_enabled);
-        let memory = if self.image_read_enabled && plan.needs_memory_for_alpha(combined[3], 0) {
+        let memory = if self.image_read_enabled
+            && plan.needs_memory_for_alpha(combined[3], shade_alpha)
+        {
             Some(read_pixel(self.format, dest))
         } else {
             None
         };
         let blended = plan
-            .execute(combined, memory, 0)
+            .execute(combined, memory, shade_alpha)
             .map_err(|source| TexrectExecutionError::Blend {
                 column,
                 row,

@@ -1649,3 +1649,57 @@ fn the_admitted_cycle_set_is_copy_one_cycle_and_two_cycle() {
         "the refusal must state which modes ARE admitted: {message}"
     );
 }
+
+#[test]
+fn combiner_tile_usage_classifies_none_tile0_tile1_and_both_across_cycles() {
+    use super::super::fragment::CombinerTileUsage;
+
+    let shading = |combine| {
+        TexrectShading::new(
+            combine,
+            Color4::from_wire(ENV_WIRE),
+            PrimColor::from_wire(PRIM_LOD_W0, PRIM_WIRE),
+        )
+    };
+
+    // G_CC_PRIMITIVE in 1-cycle (second slice): (0 - 0) * 0 + PRIMITIVE
+    let g_cc_primitive = pack_second_cycle([15, 15, 31, 3], [7, 7, 7, 3]);
+    assert_eq!(
+        shading(g_cc_primitive).tile_usage(CombinerProgramCycles::OnlySecondSlice),
+        CombinerTileUsage::None
+    );
+
+    // G_CC_SHADE in 1-cycle: (0 - 0) * 0 + SHADE
+    let g_cc_shade = pack_second_cycle([15, 15, 31, 4], [7, 7, 7, 4]);
+    assert_eq!(
+        shading(g_cc_shade).tile_usage(CombinerProgramCycles::OnlySecondSlice),
+        CombinerTileUsage::None
+    );
+
+    // G_CC_DECALRGBA in 1-cycle: (0 - 0) * 0 + TEXEL0
+    let g_cc_decal = pack_second_cycle([15, 15, 31, 1], [7, 7, 7, 1]);
+    assert_eq!(
+        shading(g_cc_decal).tile_usage(CombinerProgramCycles::OnlySecondSlice),
+        CombinerTileUsage::Tile0Only
+    );
+
+    // 2-cycle: cycle 0 = SHADE, cycle 1 = wire TEXEL0 (swapped -> tile1 only)
+    let tile1_only = merge_cycles(
+        pack_first_cycle([15, 15, 31, 4], [7, 7, 7, 4]),
+        pack_second_cycle([15, 15, 31, 1], [7, 7, 7, 1]),
+    );
+    assert_eq!(
+        shading(tile1_only).tile_usage(CombinerProgramCycles::BothSlices),
+        CombinerTileUsage::Tile1Only
+    );
+
+    // 2-cycle: cycle 0 = TEXEL0, cycle 1 = wire TEXEL0 (swapped -> tile1) -> BothTiles
+    let both_tiles = merge_cycles(
+        pack_first_cycle([15, 15, 31, 1], [7, 7, 7, 1]),
+        pack_second_cycle([15, 15, 31, 1], [7, 7, 7, 1]),
+    );
+    assert_eq!(
+        shading(both_tiles).tile_usage(CombinerProgramCycles::BothSlices),
+        CombinerTileUsage::BothTiles
+    );
+}

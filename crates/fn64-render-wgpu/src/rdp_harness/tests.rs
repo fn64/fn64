@@ -4041,3 +4041,544 @@ fn cross_backend_differential_texrect_s10_5_modular_wrap() {
         }
     }
 }
+
+/// Combiner-driven TMEM fetch gating on `TextureRectangle`:
+/// - `OneCycle` + `G_CC_PRIMITIVE` with NO `SetTile`/`SetTileSize` and empty
+///   (invalid) TMEM succeeds and paints exact `PrimColor` pixels.
+/// - Same with a stale `SetTile`/`SetTileSize` pointing at invalid TMEM `0x000`
+///   succeeds without reading TMEM.
+/// - Negative controls: `OneCycle` + `G_CC_DECALRGBA` (reads `TEXEL0`) with
+///   unbound tile traps loudly (`TexrectUnboundTile`), and with a stale tile
+///   pointing at invalid TMEM `0x000` traps loudly (`physical TMEM texel byte 0x000 is invalid`).
+#[test]
+fn untextured_combiner_texrect_skips_tile_and_tmem_while_textured_combiner_traps() {
+    const W: u32 = 16;
+    const H: u32 = 16;
+    const CBUF_ADDR: u32 = TARGET_ADDRESS;
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+
+    let set_color_image = [(0x3fu32 << 24) | (0 << 21) | (2 << 19) | (W - 1), CBUF_ADDR];
+    let set_scissor = [0x2du32 << 24, ((W * 4) << 12) | (H * 4)];
+    let set_fill_color = [0x37u32 << 24, 0x0001_0001];
+    let fill_rect = [
+        (0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4),
+        0,
+    ];
+    let set_prim_color = [0x3au32 << 24, 0xF800_00FF]; // bright red RGBA8 -> RGBA5551 0xF801
+    let other_one_cycle = [(0x2fu32 << 24) | (3 << 6) | (3 << 4), 0x0f0a_4000];
+    let other_copy = [(0x2fu32 << 24) | (2 << 20), 0];
+
+    let pack_combine = |rgb0: [u32; 4], alpha0: [u32; 4], rgb1: [u32; 4], alpha1: [u32; 4]| {
+        let w0 = (0x3cu32 << 24)
+            | ((rgb0[0] & 0x0f) << 20)
+            | ((rgb0[2] & 0x1f) << 15)
+            | ((alpha0[0] & 0x07) << 12)
+            | ((alpha0[2] & 0x07) << 9)
+            | ((rgb1[0] & 0x0f) << 5)
+            | (rgb1[2] & 0x1f);
+        let w1 = ((rgb0[1] & 0x0f) << 28)
+            | ((rgb1[1] & 0x0f) << 24)
+            | ((alpha1[0] & 0x07) << 21)
+            | ((alpha1[2] & 0x07) << 18)
+            | ((rgb0[3] & 0x07) << 15)
+            | ((alpha0[1] & 0x07) << 12)
+            | ((alpha0[3] & 0x07) << 9)
+            | ((rgb1[3] & 0x07) << 6)
+            | ((alpha1[1] & 0x07) << 3)
+            | (alpha1[3] & 0x07);
+        [w0, w1]
+    };
+    let g_cc_primitive = pack_combine([15, 15, 31, 3], [7, 7, 7, 3], [15, 15, 31, 3], [7, 7, 7, 3]);
+    let g_cc_decal = pack_combine([15, 15, 31, 1], [7, 7, 7, 1], [15, 15, 31, 1], [7, 7, 7, 1]);
+    let stale_set_tile = [(0x35u32 << 24) | (0 << 21) | (2 << 19) | (1 << 9), 0];
+    let stale_set_tile_size = [0x32u32 << 24, (3 * 4) << 12 | (3 * 4)];
+    let texrect = [
+        (0x24u32 << 24) | ((8 * 4) << 12) | (8 * 4),
+        ((2 * 4) << 12) | (2 * 4),
+        0,
+        ((1024u32) << 16) | 1024,
+    ];
+
+    let run_wgpu = |words: &[u32]| -> Result<Vec<u8>, String> {
+        let mut rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
+        configure_extent(&mut wb, W, H);
+        let plan = wb
+            .plan_raw_dpc(sess.plan_request(capture(words.to_vec())))
+            .map_err(|e| e.to_string())?;
+        let cap = DeferredGuestReadCapture::new(
+            plan.guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bundle = sess.finalize_and_submit(plan, cap).unwrap();
+        let submission = bundle.submission();
+        let prepared = wb.execute_raw_dpc(bundle).map_err(|e| e.to_string())?;
+        let staged = wb.staged_guest_render_target_writes(submission);
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    panic!("expected RDRAM staged write");
+                };
+                range
+            })
+            .collect();
+        let _committed = sess
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let copyback = wb.committed_guest_render_target_bytes(submission);
+        for (range, bytes) in staged_ranges.iter().zip(copyback.iter()) {
+            let s = range.start().get() as usize;
+            let l = range.len() as usize;
+            rdram[s..s + l].copy_from_slice(bytes);
+        }
+        Ok(rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES].to_vec())
+    };
+
+    // Case 1: OneCycle G_CC_PRIMITIVE with NO SetTile/SetTileSize and empty TMEM.
+    let mut no_tile_words = Vec::new();
+    no_tile_words.extend(set_scissor);
+    no_tile_words.extend([0x2f30_0000, 0]);
+    no_tile_words.extend(set_color_image);
+    no_tile_words.extend(set_fill_color);
+    no_tile_words.extend(fill_rect);
+    no_tile_words.extend(set_prim_color);
+    no_tile_words.extend(g_cc_primitive);
+    no_tile_words.extend(other_one_cycle);
+    no_tile_words.extend(texrect);
+    let fb_no_tile = run_wgpu(&no_tile_words).expect("G_CC_PRIMITIVE texrect without SetTile must succeed");
+
+    // Case 2: OneCycle G_CC_PRIMITIVE with stale SetTile pointing at invalid TMEM 0x000.
+    let mut stale_tile_words = Vec::new();
+    stale_tile_words.extend(set_scissor);
+    stale_tile_words.extend([0x2f30_0000, 0]);
+    stale_tile_words.extend(set_color_image);
+    stale_tile_words.extend(set_fill_color);
+    stale_tile_words.extend(fill_rect);
+    stale_tile_words.extend(stale_set_tile);
+    stale_tile_words.extend(stale_set_tile_size);
+    stale_tile_words.extend(set_prim_color);
+    stale_tile_words.extend(g_cc_primitive);
+    stale_tile_words.extend(other_one_cycle);
+    stale_tile_words.extend(texrect);
+    let fb_stale_tile =
+        run_wgpu(&stale_tile_words).expect("G_CC_PRIMITIVE texrect with stale tile must not read invalid TMEM");
+
+    assert_eq!(fb_no_tile, fb_stale_tile);
+    // Verify pixels inside [2..8) x [2..8) are bright red (0xF801), outside are black (0x0001).
+    for y in 0..H {
+        for x in 0..W {
+            let idx = ((y * W + x) * 2) as usize;
+            let px = u16::from_be_bytes([fb_no_tile[idx], fb_no_tile[idx + 1]]);
+            let expected = if (2..8).contains(&x) && (2..8).contains(&y) {
+                0xF801
+            } else {
+                0x0001
+            };
+            assert_eq!(px, expected, "pixel ({x},{y}) mismatch");
+        }
+    }
+
+    // Negative control A: OneCycle G_CC_DECALRGBA (reads TEXEL0) without SetTile traps loudly.
+    let mut decal_no_tile = Vec::new();
+    decal_no_tile.extend(set_scissor);
+    decal_no_tile.extend([0x2f30_0000, 0]);
+    decal_no_tile.extend(set_color_image);
+    decal_no_tile.extend(set_fill_color);
+    decal_no_tile.extend(fill_rect);
+    decal_no_tile.extend(g_cc_decal);
+    decal_no_tile.extend(other_one_cycle);
+    decal_no_tile.extend(texrect);
+    let err = run_wgpu(&decal_no_tile).expect_err("TEXEL0 texrect without SetTile must trap");
+    assert!(
+        err.contains("no SetTile/SetTileSize staged"),
+        "expected TexrectUnboundTile, got: {err}"
+    );
+
+    // Negative control B: OneCycle G_CC_DECALRGBA with stale tile pointing at invalid TMEM 0x000 traps loudly.
+    let mut decal_invalid_tmem = Vec::new();
+    decal_invalid_tmem.extend(set_scissor);
+    decal_invalid_tmem.extend([0x2f30_0000, 0]);
+    decal_invalid_tmem.extend(set_color_image);
+    decal_invalid_tmem.extend(set_fill_color);
+    decal_invalid_tmem.extend(fill_rect);
+    decal_invalid_tmem.extend(stale_set_tile);
+    decal_invalid_tmem.extend(stale_set_tile_size);
+    decal_invalid_tmem.extend(g_cc_decal);
+    decal_invalid_tmem.extend(other_one_cycle);
+    decal_invalid_tmem.extend(texrect);
+    let err = run_wgpu(&decal_invalid_tmem).expect_err("TEXEL0 texrect on invalid TMEM must trap");
+    assert!(
+        err.contains("physical TMEM texel byte 0x000 is invalid"),
+        "expected invalid TMEM trap, got: {err}"
+    );
+
+    // Negative control C: Copy cycle without SetTile still traps loudly (Copy always samples tile0).
+    let mut copy_no_tile = Vec::new();
+    copy_no_tile.extend(set_scissor);
+    copy_no_tile.extend([0x2f30_0000, 0]);
+    copy_no_tile.extend(set_color_image);
+    copy_no_tile.extend(set_fill_color);
+    copy_no_tile.extend(fill_rect);
+    copy_no_tile.extend(g_cc_primitive);
+    copy_no_tile.extend(other_copy);
+    copy_no_tile.extend([
+        (0x24u32 << 24) | ((7 * 4) << 12) | (7 * 4),
+        ((2 * 4) << 12) | (2 * 4),
+        0,
+        ((4 << 10) << 16) | 1024,
+    ]);
+    let err = run_wgpu(&copy_no_tile).expect_err("Copy-cycle texrect without SetTile must trap");
+    assert!(
+        err.contains("no SetTile/SetTileSize staged"),
+        "expected TexrectUnboundTile on Copy cycle, got: {err}"
+    );
+}
+
+/// Differential parity test vs `ReferenceBackend`:
+/// - Textured-opcode shaded `RawTriangle` (`0x0e`) with `G_CC_SHADE` and a stale
+///   `SetTile`/`SetTileSize` pointing at unloaded/invalid TMEM `0x000` skips TMEM
+///   sampling and matches `ReferenceBackend` byte-for-byte.
+/// - Shaded `RawTriangle` (`0x0c`) with 2-cycle blender `A = Shade`
+///   (`G_RM_FOG_SHADE_A` + `G_RM_OPA_SURF2`) matches `ReferenceBackend` byte-for-byte
+///   both when the combiner reads `Shade` AND when the combiner ignores `Shade`
+///   (`G_CC_PRIMITIVE`, verifying `reads_shade` still steps the shade plane for the
+///   blender).
+/// - Negative controls: textured-opcode `RawTriangle` reading `TEXEL0` on invalid
+///   TMEM traps loudly; unshaded `RawTriangle` and `TextureRectangle` selecting
+///   blender `A = Shade` trap loudly with `UnsupportedBlendShadeAlpha`.
+#[test]
+fn cross_backend_differential_stale_tile_triangle_and_blender_shade_alpha_fog() {
+    use fn64_render::RenderConfig;
+
+    const W: u32 = 32;
+    const H: u32 = 32;
+    const CBUF_ADDR: u32 = TARGET_ADDRESS;
+    const TARGET_BYTES: usize = (W * H * 2) as usize;
+
+    let set_color_image = [(0x3fu32 << 24) | (0 << 21) | (2 << 19) | (W - 1), CBUF_ADDR];
+    let set_scissor = [0x2du32 << 24, ((W * 4) << 12) | (H * 4)];
+    let set_fill_color = [0x37u32 << 24, 0x0001_0001];
+    let fill_rect = [
+        (0x36u32 << 24) | (((W - 1) * 4) << 12) | ((H - 1) * 4),
+        0,
+    ];
+    let stale_set_tile = [(0x35u32 << 24) | (0 << 21) | (2 << 19) | (1 << 9), 0];
+    let stale_set_tile_size = [0x32u32 << 24, (3 * 4) << 12 | (3 * 4)];
+    let set_prim_color = [0x3au32 << 24, 0xF040_20FF];
+    let set_fog_color = [0x38u32 << 24, 0x2080_F0FF];
+
+    let pack_combine = |rgb0: [u32; 4], alpha0: [u32; 4], rgb1: [u32; 4], alpha1: [u32; 4]| {
+        let w0 = (0x3cu32 << 24)
+            | ((rgb0[0] & 0x0f) << 20)
+            | ((rgb0[2] & 0x1f) << 15)
+            | ((alpha0[0] & 0x07) << 12)
+            | ((alpha0[2] & 0x07) << 9)
+            | ((rgb1[0] & 0x0f) << 5)
+            | (rgb1[2] & 0x1f);
+        let w1 = ((rgb0[1] & 0x0f) << 28)
+            | ((rgb1[1] & 0x0f) << 24)
+            | ((alpha1[0] & 0x07) << 21)
+            | ((alpha1[2] & 0x07) << 18)
+            | ((rgb0[3] & 0x07) << 15)
+            | ((alpha0[1] & 0x07) << 12)
+            | ((alpha0[3] & 0x07) << 9)
+            | ((rgb1[3] & 0x07) << 6)
+            | ((alpha1[1] & 0x07) << 3)
+            | (alpha1[3] & 0x07);
+        [w0, w1]
+    };
+
+    // Pack an RDP split-fixed-point 4-channel attribute block (int pair, frac pair)
+    // for [r, g, b, a] with horizontal dx slope and zero edge/y slope.
+    let shade_block = |rgba: [i32; 4], drgba_dx: [i32; 4]| -> [u32; 16] {
+        let pack_int = |v: [i32; 4]| -> [u32; 2] {
+            let w0 = (((v[0] >> 16) as u16 as u32) << 16) | ((v[1] >> 16) as u16 as u32);
+            let w1 = (((v[2] >> 16) as u16 as u32) << 16) | ((v[3] >> 16) as u16 as u32);
+            [w0, w1]
+        };
+        let pack_frac = |v: [i32; 4]| -> [u32; 2] {
+            let w0 = (((v[0] & 0xffff) as u32) << 16) | ((v[1] & 0xffff) as u32);
+            let w1 = (((v[2] & 0xffff) as u32) << 16) | ((v[3] & 0xffff) as u32);
+            [w0, w1]
+        };
+        let base_i = pack_int(rgba);
+        let dx_i = pack_int(drgba_dx);
+        let base_f = pack_frac(rgba);
+        let dx_f = pack_frac(drgba_dx);
+        [
+            base_i[0], base_i[1], dx_i[0], dx_i[1], base_f[0], base_f[1], dx_f[0], dx_f[1],
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+    };
+
+    // Build a left-major rectangle-covering triangle [4..28) x [4..28).
+    let edge_words = |opcode: u32| -> [u32; 8] {
+        let yh = 4u32 * 4;
+        let yl = 28u32 * 4;
+        [
+            (opcode << 24) | (1 << 23) | yl,
+            (yl << 16) | yh,
+            28u32 << 16,
+            0,
+            4u32 << 16,
+            0,
+            28u32 << 16,
+            0,
+        ]
+    };
+
+    let run_both = |label: &str, words: &[u32]| -> Vec<u8> {
+        let mut ref_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: fn64_runtime::TvType::default(),
+            })
+            .unwrap();
+        let start = COMMAND_START;
+        let end = start + (words.len() * 4) as u32;
+        for (idx, word) in words.iter().enumerate() {
+            let off = start as usize + idx * 4;
+            ref_rdram[off..off + 4].copy_from_slice(&word.to_ne_bytes());
+        }
+        ref_backend
+            .process_rdp_commands(&mut ref_rdram, start, end, CBUF_ADDR, true)
+            .unwrap_or_else(|e| panic!("{label}: ReferenceBackend failed: {e}"));
+        let ref_fb: Vec<u8> = (0..TARGET_BYTES)
+            .map(|i| ref_rdram[(CBUF_ADDR as usize + i) ^ 3])
+            .collect();
+
+        let mut wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
+        wb.disable_gpu_triangle_draw_for_test();
+        configure_extent(&mut wb, W, H);
+        let plan = wb
+            .plan_raw_dpc(sess.plan_request(capture(words.to_vec())))
+            .unwrap_or_else(|e| panic!("{label}: WgpuBackend plan failed: {e}"));
+        let cap = DeferredGuestReadCapture::new(
+            plan.guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bundle = sess.finalize_and_submit(plan, cap).unwrap();
+        let submission = bundle.submission();
+        let prepared = wb
+            .execute_raw_dpc(bundle)
+            .unwrap_or_else(|e| panic!("{label}: WgpuBackend execute failed: {e}"));
+        let staged = wb.staged_guest_render_target_writes(submission);
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|write| {
+                let fn64_render_ir::ResourceRegion::Rdram { range, .. } = write.access().region()
+                else {
+                    panic!("{label}: expected RDRAM staged write");
+                };
+                range
+            })
+            .collect();
+        let _committed = sess
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let copyback = wb.committed_guest_render_target_bytes(submission);
+        for (range, bytes) in staged_ranges.iter().zip(copyback.iter()) {
+            let s = range.start().get() as usize;
+            let l = range.len() as usize;
+            wgpu_rdram[s..s + l].copy_from_slice(bytes);
+        }
+        let wgpu_fb = wgpu_rdram[CBUF_ADDR as usize..CBUF_ADDR as usize + TARGET_BYTES].to_vec();
+        assert_eq!(
+            wgpu_fb, ref_fb,
+            "{label}: WgpuBackend diverged from ReferenceBackend"
+        );
+        wgpu_fb
+    };
+
+    let g_cc_shade = pack_combine([15, 15, 31, 4], [7, 7, 7, 4], [15, 15, 31, 4], [7, 7, 7, 4]);
+    let g_cc_primitive_2c =
+        pack_combine([15, 15, 31, 3], [7, 7, 7, 3], [15, 15, 31, 0], [7, 7, 7, 0]);
+    let g_cc_shade_2c =
+        pack_combine([15, 15, 31, 4], [7, 7, 7, 4], [15, 15, 31, 0], [7, 7, 7, 0]);
+    let g_cc_decal = pack_combine([15, 15, 31, 1], [7, 7, 7, 1], [15, 15, 31, 1], [7, 7, 7, 1]);
+
+    // Case 1: Textured-opcode shaded triangle (0x0e) with G_CC_SHADE + stale SetTile
+    // pointing at unloaded TMEM 0x000. Must NOT read invalid TMEM and must match reference.
+    {
+        let mut words = Vec::new();
+        words.extend(set_scissor);
+        words.extend([0x2f30_0000, 0]);
+        words.extend(set_color_image);
+        words.extend(set_fill_color);
+        words.extend(fill_rect);
+        words.extend(stale_set_tile);
+        words.extend(stale_set_tile_size);
+        words.extend(g_cc_shade);
+        words.extend([(0x2fu32 << 24) | (3 << 6) | (3 << 4), 0x0f0a_4000]);
+        words.extend(edge_words(0x0e));
+        words.extend(shade_block(
+            [200 << 16, 40 << 16, 20 << 16, 255 << 16],
+            [0, 0, 0, 0],
+        ));
+        words.extend([0u32; 16]); // texture coefficients (unused by G_CC_SHADE)
+        let fb = run_both("textured-opcode-g-cc-shade-stale-tmem", &words);
+        assert_ne!(
+            &fb[((8 * W + 6) * 2) as usize..((8 * W + 6) * 2 + 2) as usize],
+            &[0x00, 0x01],
+            "shaded triangle must paint non-background pixels"
+        );
+    }
+
+    // Case 2 & 3: 2-cycle G_RM_FOG_SHADE_A + G_RM_OPA_SURF2 on shaded RawTriangle (0x0c)
+    // across distinct shade_alpha levels (0, 96, 192, 255):
+    // - Case 2: combiner reads Shade (G_CC_SHADE -> PASS2)
+    // - Case 3: combiner ignores Shade (G_CC_PRIMITIVE -> PASS2), verifying the shade
+    //   plane is STILL interpolated for the blender's A = Shade!
+    let fog_cycle0 = (3u32 << 30) | (2u32 << 26) | (0u32 << 22) | (0u32 << 18);
+    let opa_cycle1 = (0u32 << 28) | (3u32 << 24) | (0u32 << 20) | (2u32 << 16);
+    let fog_other_mode = [
+        (0x2fu32 << 24) | (1 << 20) | (3 << 6) | (3 << 4),
+        fog_cycle0 | opa_cycle1,
+    ];
+    for (label, combine) in [
+        ("fog-shade-a-with-g-cc-shade", g_cc_shade_2c),
+        (
+            "fog-shade-a-with-g-cc-primitive-combiner-ignores-shade",
+            g_cc_primitive_2c,
+        ),
+    ] {
+        let mut samples = Vec::new();
+        for shade_alpha in [0i32, 96, 192, 255] {
+            let mut words = Vec::new();
+            words.extend(set_scissor);
+            words.extend([0x2f30_0000, 0]);
+            words.extend(set_color_image);
+            words.extend(set_fill_color);
+            words.extend(fill_rect);
+            words.extend(set_prim_color);
+            words.extend(set_fog_color);
+            words.extend(combine);
+            words.extend(fog_other_mode);
+            words.extend(edge_words(0x0c));
+            words.extend(shade_block(
+                [240 << 16, 48 << 16, 16 << 16, shade_alpha << 16],
+                [0, 0, 0, 0],
+            ));
+            let fb = run_both(&format!("{label}-alpha-{shade_alpha}"), &words);
+            let px = fb[((12 * W + 12) * 2) as usize..((12 * W + 12) * 2 + 2) as usize].to_vec();
+            samples.push(px);
+        }
+        assert_ne!(
+            samples[0], samples[3],
+            "{label}: shade_alpha=0 vs shade_alpha=255 must blend distinct fog colors"
+        );
+        assert_ne!(
+            samples[0], samples[1],
+            "{label}: intermediate shade_alpha=96 must differ from shade_alpha=0"
+        );
+        assert_ne!(
+            samples[1], samples[2],
+            "{label}: intermediate shade_alpha=192 must differ from shade_alpha=96"
+        );
+    }
+
+    // Negative controls:
+    // 1) Textured-opcode triangle reading TEXEL0 with stale tile on invalid TMEM traps loudly.
+    // 2) Unshaded triangle (0x08) with blender A = Shade traps loudly.
+    // 3) TextureRectangle with blender A = Shade traps loudly.
+    let run_wgpu_err = |words: Vec<u32>| -> String {
+        let wgpu_rdram = vec![0u8; LAYOUT_BYTES as usize];
+        let (mut wb, mut sess) = WgpuBackend::try_new().unwrap();
+        wb.disable_gpu_triangle_draw_for_test();
+        configure_extent(&mut wb, W, H);
+        let plan = wb.plan_raw_dpc(sess.plan_request(capture(words))).unwrap();
+        let cap = DeferredGuestReadCapture::new(
+            plan.guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let s = read.range().start().get() as usize;
+                    let l = read.range().len() as usize;
+                    CapturedGuestRead::try_new(*read, wgpu_rdram[s..s + l].to_vec()).unwrap()
+                })
+                .collect(),
+        );
+        let bundle = sess.finalize_and_submit(plan, cap).unwrap();
+        wb.execute_raw_dpc(bundle)
+            .expect_err("negative control must trap loudly")
+            .to_string()
+    };
+
+    let mut bad_tmem_tri = Vec::new();
+    bad_tmem_tri.extend(set_scissor);
+    bad_tmem_tri.extend([0x2f30_0000, 0]);
+    bad_tmem_tri.extend(set_color_image);
+    bad_tmem_tri.extend(set_fill_color);
+    bad_tmem_tri.extend(fill_rect);
+    bad_tmem_tri.extend(stale_set_tile);
+    bad_tmem_tri.extend(stale_set_tile_size);
+    bad_tmem_tri.extend(g_cc_decal);
+    bad_tmem_tri.extend([(0x2fu32 << 24) | (3 << 6) | (3 << 4), 0x0f0a_4000]);
+    bad_tmem_tri.extend(edge_words(0x0e));
+    bad_tmem_tri.extend(shade_block([255 << 16; 4], [0; 4]));
+    bad_tmem_tri.extend([0u32; 16]);
+    let err = run_wgpu_err(bad_tmem_tri);
+    assert!(
+        err.contains("physical TMEM texel byte 0x000 is invalid"),
+        "expected invalid TMEM trap on TEXEL0 triangle, got: {err}"
+    );
+
+    let mut unshaded_fog_tri = Vec::new();
+    unshaded_fog_tri.extend(set_scissor);
+    unshaded_fog_tri.extend([0x2f30_0000, 0]);
+    unshaded_fog_tri.extend(set_color_image);
+    unshaded_fog_tri.extend(set_fill_color);
+    unshaded_fog_tri.extend(fill_rect);
+    unshaded_fog_tri.extend(set_prim_color);
+    unshaded_fog_tri.extend(set_fog_color);
+    unshaded_fog_tri.extend(g_cc_primitive_2c);
+    unshaded_fog_tri.extend(fog_other_mode);
+    unshaded_fog_tri.extend(edge_words(0x08));
+    let err = run_wgpu_err(unshaded_fog_tri);
+    assert!(
+        err.contains("A = Shade"),
+        "expected UnsupportedBlendShadeAlpha on unshaded triangle, got: {err}"
+    );
+
+    let mut texrect_fog = Vec::new();
+    texrect_fog.extend(set_scissor);
+    texrect_fog.extend([0x2f30_0000, 0]);
+    texrect_fog.extend(set_color_image);
+    texrect_fog.extend(set_fill_color);
+    texrect_fog.extend(fill_rect);
+    texrect_fog.extend(set_prim_color);
+    texrect_fog.extend(set_fog_color);
+    texrect_fog.extend(g_cc_primitive_2c);
+    texrect_fog.extend(fog_other_mode);
+    texrect_fog.extend([
+        (0x24u32 << 24) | ((8 * 4) << 12) | (8 * 4),
+        ((2 * 4) << 12) | (2 * 4),
+        0,
+        (1024u32 << 16) | 1024,
+    ]);
+    let err = run_wgpu_err(texrect_fog);
+    assert!(
+        err.contains("A = Shade"),
+        "expected UnsupportedBlendShadeAlpha on TextureRectangle, got: {err}"
+    );
+}
