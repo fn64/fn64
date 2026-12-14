@@ -1,0 +1,55 @@
+# corpus-reel
+
+Private proof of concept: boot each ROM headlessly in emulated time and keep
+the evidence: a poster, an MP4 (H.264 + AAC) of the first 30 s, and a JSON
+record, then gather them into one static gallery.
+
+Nothing here names a title or holds a ROM, frame, or video. Outputs go outside
+git (default `~/.local/state/pm/fn64-corpus-reel/poc`, dirs 0700, files 0600)
+and are for local viewing only.
+
+## Pieces
+
+- `src/` is the Rust capture bin `fn64-corpus-reel`. It cold-boots one ROM
+  through the dynamic-mapped runtime (same wiring as the corpus K10 probe),
+  steps it unpaced in virtual time, and records one frame per VI field. Host
+  audio is replaced by a capturing backend, so no audio device is used.
+- `input/*.toml` are declarative controller scripts clocked in emulated VI
+  fields (`fn64.corpus-reel.input.v1`). `standard.toml` is title-agnostic:
+  idle 8 s, then START, A, START, A, then A and stick holds in four
+  directions. `attract.toml` is an empty script. Input goes through
+  `fn64_abi::set_controller_state`, the same seam the probe uses.
+- `reel.py` selects ROMs from a sweep JSONL and an index JSON, runs at most two
+  captures at a time under `nice -n 10`, writes `record.json` per run, and
+  builds `index.html`, `summary.json`, and `attract-vs-play.json`.
+
+## Run
+
+    python3 tools/corpus-reel/reel.py build
+    python3 tools/corpus-reel/reel.py select --sweep SWEEP.jsonl --index INDEX.json
+    python3 tools/corpus-reel/reel.py run          # all selected ROMs, plus one attract-only run
+    open ~/.local/state/pm/fn64-corpus-reel/poc/index.html
+
+`Cargo.lock` is a copy of the workspace lock so versions match; the crate is its
+own workspace to keep `dynamic-mapped-runtime` out of root feature unification.
+
+## Stages
+
+- A: no live VI interrupts (crash or hang before the first field).
+- B: live VI, but no non-black rendered field.
+- C: at least one non-black, non-uniform rendered field. "Audio" means the
+  guest delivered nonzero PCM.
+
+A card also shows a crash badge and the panic location and message when the
+run panicked, plus the last field written before it.
+
+## Nonclaims
+
+- Audio is the guest's AI buffers laid end to end in delivery order at 32 kHz,
+  padded or trimmed to the video length. It is not placed by AI DMA start
+  time, so A/V sync is approximate.
+- Fields are scaled to 640x480 with nearest-neighbour; the video does not show
+  the original VI geometry.
+- "Non-black" means at least 1% of pixels have a channel at or above 16/255.
+- Poster: the last non-black field at or before 10 s, else the last non-black
+  field after it, else the last field captured.

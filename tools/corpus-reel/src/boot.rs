@@ -1,0 +1,356 @@
+//! Dynamic-mapped cold boot of one ROM, mirroring the K10 probe's wiring.
+//! Host audio is replaced by a caller-supplied backend so capture is silent
+//! on the host and independent of the audio device.
+
+use fn64_abi::recompiled::{
+    AbiHostShimBindingV1 as Binding, AbiHostShimV1 as Shim, CatalogGenerationInstallV1,
+    CatalogResolverInstallV1,
+};
+use fn64_cpu_runtime::{
+    BackedPrecompiledGenerationCatalogV1, BankId, BlockExit, BlockProgram, BlockRun,
+    BootCicIdentity, BootContext, BootCop0Context, BootRegion, BootTvStandard,
+    CatalogBlockProgramV1, CodeBank, ExecutionKey, GeneratedBankRunner, GuestPc,
+    InstructionBudget, PrecompiledGenerationCatalog, ProgramArtifactIdentity, Rdram, RecompContext,
+    Sha256Digest, BOOT_CONTEXT_SCHEMA_V1,
+};
+use fn64_discover_core::banks::BOOT_BANK;
+use fn64_discover_core::facts::{Fact, FactDb};
+use fn64_discover_core::host_bindings::{
+    discover_flash_host_bindings, discover_guest_thread_globals,
+    discover_pi_start_dma_host_binding, discover_programmed_io_host_bindings,
+    discover_stop_thread_host_binding, extract_flash_handle_vram,
+    probe_wm_block_runtime_host_bindings, HostBindingProbeOutcome, HostBindingSymbol,
+};
+use fn64_render::RenderBackend as _;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub struct BootInfo {
+    pub cart_id: String,
+    pub rom_sha256_hex: String,
+    pub save_type: String,
+}
+
+fn withheld_entry_runner(
+    entry: ExecutionKey,
+    _budget: InstructionBudget,
+    _ctx: &mut RecompContext,
+    _rdram: &mut Rdram<'_>,
+) -> BlockRun {
+    BlockRun {
+        instructions: 0,
+        exit: BlockExit::ResolveTransfer {
+            source_bank: entry.bank,
+            target_pc: entry.pc,
+        },
+    }
+}
+
+fn map_symbol(symbol: HostBindingSymbol) -> Option<Shim> {
+    Some(match symbol {
+        HostBindingSymbol::OsCreateMesgQueue => Shim::OsCreateMesgQueue,
+        HostBindingSymbol::OsCreateThread => Shim::OsCreateThread,
+        HostBindingSymbol::OsEPiStartDma => Shim::OsEPiStartDma,
+        HostBindingSymbol::OsPiStartDma => Shim::OsPiStartDma,
+        HostBindingSymbol::OsGetThreadPri => Shim::OsGetThreadPri,
+        HostBindingSymbol::OsRecvMesg => Shim::OsRecvMesg,
+        HostBindingSymbol::OsSendMesg => Shim::OsSendMesg,
+        HostBindingSymbol::OsSetEventMesg => Shim::OsSetEventMesg,
+        HostBindingSymbol::OsSiDeviceBusy => Shim::OsSiDeviceBusy,
+        HostBindingSymbol::OsSetThreadPri => Shim::OsSetThreadPri,
+        HostBindingSymbol::OsSetTimer => Shim::OsSetTimer,
+        HostBindingSymbol::OsSpTaskLoad => Shim::OsSpTaskLoad,
+        HostBindingSymbol::OsSpTaskStartGo => Shim::OsSpTaskStartGo,
+        HostBindingSymbol::OsSpTaskYield => Shim::OsSpTaskYield,
+        HostBindingSymbol::OsSpTaskYielded => Shim::OsSpTaskYielded,
+        HostBindingSymbol::OsStartThread => Shim::OsStartThread,
+        HostBindingSymbol::OsStopThread => Shim::OsStopThread,
+        HostBindingSymbol::OsEPiWriteIo => Shim::OsEPiWriteIo,
+        HostBindingSymbol::OsEPiReadIo => Shim::OsEPiReadIo,
+        HostBindingSymbol::OsFlashInit => Shim::OsFlashInit,
+        HostBindingSymbol::OsFlashSectorErase => Shim::OsFlashSectorErase,
+        HostBindingSymbol::OsFlashReadArray => Shim::OsFlashReadArray,
+        HostBindingSymbol::OsFlashReadId => Shim::OsFlashReadId,
+        HostBindingSymbol::OsFlashReadStatus => Shim::OsFlashReadStatus,
+        HostBindingSymbol::OsFlashClearStatus => Shim::OsFlashClearStatus,
+        HostBindingSymbol::OsFlashAllErase => Shim::OsFlashAllErase,
+        HostBindingSymbol::OsFlashWriteBuffer => Shim::OsFlashWriteBuffer,
+        HostBindingSymbol::OsFlashWriteArray => Shim::OsFlashWriteArray,
+        HostBindingSymbol::OsDriveRomInit => return None,
+    })
+}
+
+fn derive_cic_boot_context(rom: &[u8], entry_pc: u32) -> BootContext {
+    let rom_sha256: [u8; 32] = Sha256::digest(rom).into();
+    let ipl3_sha256: [u8; 32] = Sha256::digest(&rom[0x40..0x1000]).into();
+    let ipl3_hex = ipl3_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let cic_seed: u64 = match ipl3_hex.as_str() {
+        "61e88238552c356c23d19409fe5570ee6910419586bc6fc740f638f761adc46e" => 0x3f,
+        "bf3620d30817007091ebe9bddd1b88c23b8a0052170b3309cde5b6b4238e45e7" => 0x78,
+        "04b7bc6717a9f0eb724cf927e74ad3876c381cbb280d841736fc5e55580b756b" => 0x91,
+        "36adc40148af56f0d78cd505eb6a90117d1fd6f11c6309e52ed36bc4c6ba340e" => 0x85,
+        "16e062ba8f190c7a712a6bdb34620207299d9be676174cd81d764403df661ad0" => 0x3f,
+        _ => 0x3f,
+    };
+    let destination_code = rom[0x3e];
+    let mut gprs = [0u64; 32];
+    gprs[20] = 1;
+    gprs[22] = cic_seed;
+    gprs[29] = 0xffff_ffff_a400_1ff0;
+    let mut cp0 = [0u64; 32];
+    cp0[1] = 31;
+    cp0[12] = 0x3400_0000;
+    cp0[15] = 0x0000_0b10;
+    cp0[16] = 0x7006_e463;
+    BootContext {
+        schema: BOOT_CONTEXT_SCHEMA_V1.to_string(),
+        producer: "cic-architectural-derived (non-black-box)".to_string(),
+        normalized_rom_sha256: Sha256Digest::from_bytes(rom_sha256),
+        cic: BootCicIdentity {
+            ipl3_sha256: Sha256Digest::from_bytes(ipl3_sha256),
+        },
+        region: BootRegion {
+            destination_code,
+            tv_standard: BootTvStandard::Ntsc,
+        },
+        entry_pc,
+        gprs,
+        hi: 0,
+        lo: 0,
+        cp0: BootCop0Context { registers: cp0 },
+    }
+}
+
+pub fn boot(
+    rom_path: &Path,
+    save_type: Option<fn64_runtime::SaveType>,
+    audio: Box<dyn fn64_audio::AudioBackend>,
+) -> BootInfo {
+    let raw_bytes = std::fs::read(rom_path).expect("read rom");
+    let rom = fn64_discover_core::rom::normalize(&raw_bytes).expect("normalize rom");
+    let cart_id = String::from_utf8_lossy(&rom.bytes[0x3b..0x3f]).into_owned();
+
+    let mut db = FactDb::new();
+    if let fn64_discover_core::banks::BootBankDiscovery::Open { reason } =
+        fn64_discover_core::banks::discover_boot_bank(&rom, &mut db)
+    {
+        panic!("boot bank open: {reason:?}");
+    }
+    let (boot_rom_start, boot_rom_end, boot_va_start) = db
+        .proven_rom_mappings()
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::RomMapping {
+                bank,
+                rom_start,
+                rom_end,
+                va_start,
+                ..
+            } if bank == BOOT_BANK => Some((*rom_start as usize, *rom_end as usize, *va_start)),
+            _ => None,
+        })
+        .expect("boot bank published");
+    let entry_pc = boot_va_start;
+
+
+    let boot_words: Vec<u32> = rom.bytes[boot_rom_start..boot_rom_end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_be_bytes(*w))
+        .collect();
+
+    let probed = probe_wm_block_runtime_host_bindings(&boot_words, boot_va_start);
+    let mut bindings: Vec<Binding> = Vec::new();
+    for (sym, outcome) in &probed {
+        if let HostBindingProbeOutcome::Resolved { vram } = outcome {
+            if let Some(shim) = map_symbol(*sym) {
+                bindings.push(Binding {
+                    target_pc: *vram,
+                    shim,
+                });
+            }
+        }
+    }
+    if let Ok(Some(stop)) = discover_stop_thread_host_binding(&boot_words, boot_va_start) {
+        bindings.push(Binding {
+            target_pc: stop.vram,
+            shim: Shim::OsStopThread,
+        });
+    }
+    if let Ok(Some(pi)) = discover_pi_start_dma_host_binding(&boot_words, boot_va_start) {
+        bindings.push(Binding {
+            target_pc: pi.vram,
+            shim: Shim::OsPiStartDma,
+        });
+    }
+    let pio = discover_programmed_io_host_bindings(&boot_words, boot_va_start);
+    for b in &pio {
+        if let Some(shim) = map_symbol(b.symbol) {
+            bindings.push(Binding {
+                target_pc: b.vram,
+                shim,
+            });
+        }
+    }
+    let flash = discover_flash_host_bindings(&boot_words, boot_va_start, &pio);
+    let mut flash_handle_vram: Option<u32> = None;
+    for b in &flash {
+        if let Some(shim) = map_symbol(b.symbol) {
+            bindings.push(Binding {
+                target_pc: b.vram,
+                shim,
+            });
+            if b.symbol == HostBindingSymbol::OsFlashInit {
+                flash_handle_vram = extract_flash_handle_vram(&boot_words, boot_va_start, b.vram);
+            }
+        }
+    }
+    let save_type = save_type.unwrap_or(if flash.is_empty() {
+        fn64_runtime::SaveType::SramBanked
+    } else {
+        fn64_runtime::SaveType::FlashRam
+    });
+
+    let running_thread_global = match discover_guest_thread_globals(&boot_words, boot_va_start) {
+        Ok(g) => {
+            eprintln!("[corpus-reel] running_thread_global=ok");
+            Some(g.running_thread_vram)
+        }
+        Err(e) => {
+            eprintln!("[corpus-reel] running_thread_global=err({e:?})");
+            None
+        }
+    };
+
+    let has_host_kernel = bindings.iter().any(|b| {
+        matches!(
+            b.shim,
+            Shim::OsCreateThread
+                | Shim::OsStartThread
+                | Shim::OsSetEventMesg
+                | Shim::OsRecvMesg
+                | Shim::OsSendMesg
+                | Shim::OsCreateMesgQueue
+        )
+    });
+    if !has_host_kernel {
+        let dropped = bindings.len();
+        bindings.clear();
+        fn64_abi::configure_kernel_authority(fn64_runtime::KernelAuthority::guest_kernel());
+        eprintln!("[corpus-reel] kernel_authority=GuestKernel (0 kernel bindings; dropped {dropped})");
+    } else {
+        eprintln!("[corpus-reel] kernel_authority=HostKernel ({} host bindings)", bindings.len());
+    }
+    fn64_abi::configure_tv_type(fn64_runtime::TvType::Ntsc);
+    fn64_abi::load_rom(rom.bytes.clone());
+    if let Some(vram) = running_thread_global {
+        fn64_abi::set_guest_running_thread_global(vram);
+    }
+    fn64_abi::set_rsp_rdp_observation_retention(
+        fn64_abi::RspRdpObservationRetention::InteractiveConstantSpace,
+    );
+    fn64_abi::set_trace_enabled(false);
+    fn64_abi::set_device_trace_enabled(false);
+    fn64_abi::set_audio_task_lle_accuracy();
+    fn64_abi::set_audio_backend(audio, fn64_cpu_runtime::RDRAM_LEN);
+    fn64_abi::set_save(Box::new(fn64_runtime::InMemorySaveStorage::for_device(
+        save_type,
+    )));
+    if let Some(handle) = flash_handle_vram {
+        fn64_abi::set_flash_handle_vram(handle);
+    }
+    fn64_boot_harness::attach_controllers_for_driven_ports([true, false, false, false]);
+
+    let (mut backend, session) =
+        fn64_render_wgpu::WgpuBackend::try_new().expect("WgpuBackend::try_new");
+    backend
+        .enable_presented_post_vi_field_delivery()
+        .expect("enable post-VI delivery");
+    backend
+        .create(&fn64_render::RenderConfig::ntsc(320, 240))
+        .expect("WgpuBackend::create");
+    fn64_abi::set_threaded_render_backend(Box::new(backend), fn64_cpu_runtime::RDRAM_LEN);
+    fn64_abi::set_raw_dpc_session(session);
+
+    let entry_word_idx = ((entry_pc - boot_va_start) / 4) as usize;
+    let entry_word = boot_words[entry_word_idx];
+    let entry_bank = BankId::new(0x0000_0000_0000_b007);
+    let mut program = BlockProgram::new();
+    program.set_execution_destination_history_enabled(false);
+    program
+        .register(
+            CodeBank::new(entry_bank, GuestPc::new(entry_pc), vec![entry_word]).unwrap(),
+            GeneratedBankRunner::new_with_artifact_identity(
+                entry_bank,
+                withheld_entry_runner,
+                ProgramArtifactIdentity::new([0x11; 32]),
+            ),
+        )
+        .expect("register entry bank");
+    let canonical_entry = ExecutionKey::new(entry_bank, GuestPc::new(entry_pc));
+    let catalog_program = CatalogBlockProgramV1::new(
+        program,
+        canonical_entry,
+        InstructionBudget::new(4096).unwrap(),
+    )
+    .expect("catalog program");
+    let host_catalog = fn64_abi::recompiled::issue_abi_host_function_catalog_v1(bindings)
+        .expect("issue host catalog");
+    let resolver = CatalogResolverInstallV1::new_with_abi_host_catalog(
+        catalog_program,
+        host_catalog,
+        ProgramArtifactIdentity::new([0x22; 32]),
+    );
+    let generations =
+        BackedPrecompiledGenerationCatalogV1::new(PrecompiledGenerationCatalog::new(), Vec::new())
+            .expect("empty precompiled generation catalog");
+    let install = CatalogGenerationInstallV1::new(resolver, generations).expect("catalog install");
+
+    let mut bootstrap = install
+        .begin_bootstrap_import_v1(&rom.bytes, fn64_cpu_runtime::RDRAM_LEN, fn64_runtime::TvType::Ntsc)
+        .expect("begin bootstrap");
+    if boot_va_start == 0x8000_0400
+        && boot_rom_start == 0x1000
+        && boot_rom_end - boot_rom_start == 0x10_0000
+    {
+        bootstrap
+            .publish_ipl3_cartridge_dma()
+            .expect("publish IPL3 1 MiB DMA");
+    } else {
+        bootstrap
+            .publish_resident_rom_image(
+                boot_rom_start as u32,
+                boot_va_start,
+                (boot_rom_end - boot_rom_start) as u32,
+            )
+            .expect("publish relocated boot-bank DMA");
+    }
+    let validated = bootstrap.commit().expect("commit bootstrap");
+    let boot_context = derive_cic_boot_context(&rom.bytes, entry_pc);
+
+    fn64_abi::recompiled::boot_thread0_validated_catalog_generation_program_with_exact_static_key_withheld_v1(
+        validated,
+        install,
+        canonical_entry,
+        boot_context,
+        0,
+        fn64_runtime::BOOTSTRAP_THREAD_PRIORITY,
+    )
+    .expect("boot thread 0");
+    fn64_abi::recompiled::set_block_host_boundary_history_enabled(false);
+    fn64_abi::recompiled::set_executable_mutation_journal_evidence_enabled(false);
+    fn64_abi::recompiled::set_spin_telemetry_enabled(false);
+
+    BootInfo {
+        cart_id,
+        rom_sha256_hex: Sha256::digest(&rom.bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        save_type: format!("{save_type:?}"),
+    }
+}
