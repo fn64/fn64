@@ -2109,3 +2109,54 @@ fn pif_skip_byte_0x80_advances_channel_without_consuming_rx_length() {
     });
     assert_eq!(&packet2[5..8], &[0x05, 0x00, 0x00]);
 }
+
+#[test]
+fn pif_control_0x02_executes_cic_nus_6105_challenge_response_without_joybus_walk() {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    load_rom(vec![0; 0x100]);
+    let mut packet = [0xFFu8; 64];
+    packet[0x2e] = 0x0F;
+    packet[0x2f] = 0x0F;
+    let challenge: [u8; 15] = [
+        0x00, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+    ];
+    packet[0x30..0x3f].copy_from_slice(&challenge);
+    packet[PIF_CONTROLLER_CONTROL] = PIF_CONTROL_CIC6105_CHALLENGE;
+
+    assert!(
+        standard_controller_read_ports(&packet, |_| {
+            fn64_runtime::PortState::StandardControllerNoPak
+        })
+        .is_empty(),
+        "PIF command 0x02 must not request live controller input"
+    );
+
+    let expected = cic_nus_6105_challenge_response(&challenge);
+    assert_eq!(
+        cic_nus_6105_challenge_response(&[0u8; 15])[0],
+        0xBF,
+        "first two nibbles of all-zero CIC-6105 challenge must be 0xB, 0xF"
+    );
+
+    crate::pi::with_pi_dma("pif cic6105 challenge test", |pi_dma| {
+        execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+    });
+    assert_eq!(&packet[..0x2e], &[0xFFu8; 0x2e]);
+    assert_eq!(&packet[0x2e..0x30], &[0x00, 0x00]);
+    assert_eq!(&packet[0x30..0x3f], &expected);
+    assert_eq!(packet[PIF_CONTROLLER_CONTROL], 0);
+}
+
+#[test]
+#[should_panic(expected = "overruns the 63-byte Joybus command block")]
+fn pif_control_0x01_with_cic6105_like_payload_still_traps_as_joybus_overrun() {
+    with_executor(|executor| *executor = fn64_runtime::Executor::new());
+    load_rom(vec![0; 0x100]);
+    let mut packet = [0xFFu8; 64];
+    packet[0x2e] = 0x0F;
+    packet[0x2f] = 0x0F;
+    packet[PIF_CONTROLLER_CONTROL] = 0x01;
+    crate::pi::with_pi_dma("pif joybus overrun negative control", |pi_dma| {
+        execute_controller_pif(Cycles::ZERO, &mut packet, pi_dma)
+    });
+}
