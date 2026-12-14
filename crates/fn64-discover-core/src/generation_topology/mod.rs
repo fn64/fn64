@@ -209,6 +209,61 @@ pub struct GenerationTopologyV1 {
     pub generations: Vec<CatalogGenerationGeometryV1>,
 }
 
+/// Why an executable span outside the topology cannot be treated as resident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentSpanConflictV1<'a> {
+    NotDirectMapped,
+    AliasesGeneration(&'a CatalogGenerationGeometryV1),
+    AliasesAdmittedOverlay(&'a OverlayLoadRecipeV1),
+}
+
+/// Every admitted overlay recipe can be loaded at runtime, including those
+/// the topology leaves out because discovery never proved their bank, so a
+/// resident span must also be disjoint from each recipe's
+/// `[load_start, bss_end)` arena.
+pub fn admitted_overlay_span_conflict_v1(
+    recipes: &[OverlayLoadRecipeV1],
+    va_start: u32,
+    va_end: u32,
+) -> Option<ResidentSpanConflictV1<'_>> {
+    let Some(span) = direct_mapped_physical_span(va_start, va_end) else {
+        return Some(ResidentSpanConflictV1::NotDirectMapped);
+    };
+    recipes
+        .iter()
+        .find(|recipe| {
+            direct_mapped_physical_span(recipe.load_start, recipe.bss_end)
+                .is_none_or(|arena| arena.start < span.end && span.start < arena.end)
+        })
+        .map(ResidentSpanConflictV1::AliasesAdmittedOverlay)
+}
+
+impl GenerationTopologyV1 {
+    /// A span the topology does not own (e.g. a boot-capture bank) composes as
+    /// resident only if no generation activation can write over it: its
+    /// physical bytes must be disjoint from every generation's invalidation
+    /// interval. Compared physically so KSEG0/KSEG1 aliases cannot slip past.
+    pub fn resident_span_conflict_v1(
+        &self,
+        va_start: u32,
+        va_end: u32,
+    ) -> Option<ResidentSpanConflictV1<'_>> {
+        let Some(span) = direct_mapped_physical_span(va_start, va_end) else {
+            return Some(ResidentSpanConflictV1::NotDirectMapped);
+        };
+        self.generations
+            .iter()
+            .find(|generation| {
+                direct_mapped_physical_span(
+                    generation.invalidation_start,
+                    generation.invalidation_end,
+                )
+                .is_none_or(|arena| arena.start < span.end && span.start < arena.end)
+            })
+            .map(ResidentSpanConflictV1::AliasesGeneration)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct CatalogActiveSegmentV1 {
     pub start: u32,

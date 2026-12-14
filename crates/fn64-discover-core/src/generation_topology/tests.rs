@@ -347,6 +347,74 @@
     }
 
     #[test]
+    fn resident_span_conflict_is_physical_and_fails_closed() {
+        let (rom, pack, recipes) = fixture();
+        let topology =
+            build_generation_topology_v1(&rom, &pack, "boot", RESIDENT_ID_DOMAIN, &recipes)
+                .unwrap();
+        let arena_end = BOOT + 0x2080;
+
+        assert_eq!(topology.resident_span_conflict_v1(0x8020_0000, 0x8020_0100), None);
+        assert_eq!(topology.resident_span_conflict_v1(arena_end, arena_end + 0x40), None);
+        assert_eq!(topology.resident_span_conflict_v1(BOOT, OVERLAY), None);
+
+        let Some(ResidentSpanConflictV1::AliasesGeneration(generation)) =
+            topology.resident_span_conflict_v1(arena_end - 4, arena_end + 0x40)
+        else {
+            panic!("a span reaching into the shared-slot arena must conflict");
+        };
+        assert!(generation.invalidation_end > arena_end - 4);
+
+        let kseg1 = |va: u32| va - 0x8000_0000 + 0xa000_0000;
+        assert!(matches!(
+            topology.resident_span_conflict_v1(kseg1(OVERLAY + 0x30), kseg1(OVERLAY + 0x34)),
+            Some(ResidentSpanConflictV1::AliasesGeneration(_))
+        ));
+        assert_eq!(
+            topology.resident_span_conflict_v1(0x0000_1000, 0x0000_2000),
+            Some(ResidentSpanConflictV1::NotDirectMapped)
+        );
+        assert_eq!(
+            topology.resident_span_conflict_v1(0x8020_0000, 0x8020_0000),
+            Some(ResidentSpanConflictV1::NotDirectMapped)
+        );
+        assert_eq!(
+            topology.resident_span_conflict_v1(0x9fff_fffc, 0xa000_0004),
+            Some(ResidentSpanConflictV1::NotDirectMapped)
+        );
+        assert_eq!(topology.resident_span_conflict_v1(0x9fff_f000, 0xa000_0000), None);
+    }
+
+    #[test]
+    fn admitted_overlay_outside_the_topology_still_conflicts() {
+        let (rom, pack, recipes) = fixture();
+        let topology =
+            build_generation_topology_v1(&rom, &pack, "boot", RESIDENT_ID_DOMAIN, &recipes)
+                .unwrap();
+        let mut uncomposed = recipes[0].clone();
+        uncomposed.load_start = 0x8030_0000;
+        uncomposed.bss_end = 0x8030_2000;
+        let mut admitted = recipes.clone();
+        admitted.push(uncomposed);
+
+        let (start, end) = (0x8030_1000, 0x8030_1100);
+        assert_eq!(topology.resident_span_conflict_v1(start, end), None);
+        assert!(matches!(
+            admitted_overlay_span_conflict_v1(&admitted, start, end),
+            Some(ResidentSpanConflictV1::AliasesAdmittedOverlay(recipe)) if recipe.load_start == 0x8030_0000
+        ));
+        assert!(matches!(
+            admitted_overlay_span_conflict_v1(&admitted, start | 0x2000_0000, end | 0x2000_0000),
+            Some(ResidentSpanConflictV1::AliasesAdmittedOverlay(_))
+        ));
+        assert_eq!(admitted_overlay_span_conflict_v1(&admitted, 0x8040_0000, 0x8040_0100), None);
+        assert_eq!(
+            admitted_overlay_span_conflict_v1(&admitted, 0x0040_0000, 0x0040_0100),
+            Some(ResidentSpanConflictV1::NotDirectMapped)
+        );
+    }
+
+    #[test]
     fn resident_identity_matches_selected_build_byte_rule() {
         let image_sha256 = [0x5au8; 32];
         let actual = resident_tail_generation_id_v1(

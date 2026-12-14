@@ -387,6 +387,8 @@ mod tests {
     const SECOND_OVERLAY: u32 = OVERLAY + 0x780;
     const SECOND_TARGET: u32 = OVERLAY + 0x900;
     const SOURCE: u32 = OVERLAY + 4;
+    const EXTRA_RESIDENT_ROM: u32 = 0x5000;
+    const EXTRA_RESIDENT: u32 = 0x8020_0000;
     const RESIDENT_DOMAIN: &[u8] = b"fn64:test-fixed-point-resident:v1:";
 
     #[derive(Clone, Copy)]
@@ -400,6 +402,7 @@ mod tests {
         nested_call: bool,
         first_target_preproven: bool,
         reverse_inputs: bool,
+        extra_resident_bank: bool,
     }
 
     impl Default for FixtureOptions {
@@ -414,6 +417,7 @@ mod tests {
                 nested_call: true,
                 first_target_preproven: false,
                 reverse_inputs: false,
+                extra_resident_bank: false,
             }
         }
     }
@@ -583,6 +587,13 @@ mod tests {
             put_word(&mut raw, rom_start as usize + second_offset, 0x03e0_0008);
             put_word(&mut raw, rom_start as usize + second_offset + 4, 0);
         }
+        if options.extra_resident_bank {
+            let base = EXTRA_RESIDENT_ROM as usize;
+            put_word(&mut raw, base, jal(FIRST_TARGET));
+            put_word(&mut raw, base + 4, 0);
+            put_word(&mut raw, base + 8, 0x03e0_0008);
+            put_word(&mut raw, base + 12, 0);
+        }
 
         let rom = crate::normalize(&raw).unwrap();
         let specs = [
@@ -683,6 +694,21 @@ mod tests {
             .iter()
             .map(|spec| (spec.1, spec.2, spec.3))
             .collect::<Vec<_>>();
+        if options.extra_resident_bank {
+            // A bank outside the dense pack and topology, composed beside them
+            // the way an admitted boot-capture bank is.
+            prove_bank(
+                &mut facts,
+                "extra_resident",
+                EXTRA_RESIDENT_ROM,
+                EXTRA_RESIDENT,
+                0x100,
+                &[EXTRA_RESIDENT],
+            );
+            names.push("extra_resident".to_owned());
+            ranges.push((EXTRA_RESIDENT_ROM, 0x100, EXTRA_RESIDENT));
+            roots.push(vec![EXTRA_RESIDENT]);
+        }
         if options.reverse_inputs {
             names.reverse();
             ranges.reverse();
@@ -764,6 +790,39 @@ mod tests {
             .cfg
             .proven_roots
             .contains(&SECOND_TARGET));
+    }
+
+    #[test]
+    fn bank_outside_topology_composes_but_never_selects_a_generation() {
+        let baseline = run(FixtureOptions::default(), Default::default()).unwrap();
+        let result = run(
+            FixtureOptions {
+                extra_resident_bank: true,
+                ..FixtureOptions::default()
+            },
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(result.authorized_capabilities(), baseline.authorized_capabilities());
+        assert!(result
+            .validated()
+            .snapshots()
+            .iter()
+            .flat_map(|snapshot| &snapshot.banks)
+            .any(|bank| bank.input.bank == "extra_resident"));
+        let from_extra = result
+            .findings()
+            .iter()
+            .filter(|finding| finding.request.source_bank == "extra_resident")
+            .collect::<Vec<_>>();
+        assert_eq!(from_extra.len(), 1);
+        assert_eq!(from_extra[0].request.target_pc, FIRST_TARGET);
+        assert!(matches!(
+            from_extra[0].disposition,
+            CatalogTransferDispositionV1::Rejected {
+                error: CatalogBoundExactTransferErrorV1::SourceNotExactlyOneGeneration { count: 0 }
+            }
+        ));
     }
 
     #[test]

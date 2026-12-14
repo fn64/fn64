@@ -41,7 +41,8 @@ use fn64_discover::block_pack::{
     MaterializedPackedBank, BLOCK_PACK_SCHEMA_V2, BLOCK_PACK_SCHEMA_V3,
 };
 use fn64_discover::boot_capture::{
-    admit_boot_capture_receipt, validate_boot_capture_receipt, BootCaptureReceiptV1,
+    admit_boot_capture_receipt, validate_boot_capture_receipt, BootCaptureBankV1,
+    BootCaptureReceiptV1,
 };
 use fn64_discover::catalog_transfer_fixed_point::{
     compose_catalog_bound_direct_transfer_fixed_point_v1, CatalogTransferFixedPointLimitsV1,
@@ -52,7 +53,9 @@ use fn64_discover::closure::{
 use fn64_discover::delta_vote::DeltaVoteConfig;
 use fn64_discover::dense_aot_pack::{build_dense_aot_pack_v1, DenseAotGenerationInput};
 use fn64_discover::facts::{FunctionEntryEvidence, ProofState};
-use fn64_discover::generation_topology::build_generation_topology_v1;
+use fn64_discover::generation_topology::{
+    admitted_overlay_span_conflict_v1, build_generation_topology_v1, ResidentSpanConflictV1,
+};
 use fn64_discover::overlay_load_mapping::{
     admitted_overlay_load_mappings_v1, arena_invalidation_ranges, per_slot_invalidation_ranges,
     proven_overlay_load_mappings_v1, OverlayLoadMappingV1,
@@ -550,21 +553,15 @@ fn prepare_rom_recompile(
     // composition to a fixed point over dense-AOT generations wired through a
     // generation topology and capability catalog. Captured boot banks admitted
     // via `admit_boot_capture_receipt` carry proven `EvaluatedImageReceiptV1`
-    // backing and authoritative `DeterministicBootCaptureEntry` roots, so they
-    // compose directly through `compose_materialized_banks_validated_v2_with_limits`.
+    // backing and authoritative `DeterministicBootCaptureEntry` roots; they are
+    // not ROM-sourced generations, so on the overlay path they compose as
+    // resident banks beside the topology, which first proves no generation can
+    // write over them.
     let has_overlay_banks = physical.iter().any(|bank| bank.bank != BOOT_BANK);
-    if selected_strategy == DiscoveryStrategy::RecoveredOverlays
-        && has_overlay_banks
-        && boot_capture_receipt.is_some()
-    {
-        return Err(
-            "combining DiscoveryStrategy::RecoveredOverlays with proven overlay banks and FN64_BOOT_CAPTURE_RECEIPT is not supported"
-                .to_owned(),
-        );
-    }
     let composed = if selected_strategy == DiscoveryStrategy::RecoveredOverlays && has_overlay_banks
     {
-        compose_catalog_bound_overlay_snapshots(rom, &facts, &physical, &inputs)?
+        let captured_banks = boot_capture_receipt.map_or(&[][..], |receipt| &receipt.banks[..]);
+        compose_catalog_bound_overlay_snapshots(rom, &facts, &physical, &inputs, captured_banks)?
     } else {
         compose_materialized_banks_validated_v2_with_limits(
             rom,
@@ -638,6 +635,7 @@ fn compose_catalog_bound_overlay_snapshots(
     facts: &FactDb,
     physical: &[PhysicalBank],
     inputs: &[MaterializedBankInput<'_>],
+    captured_banks: &[BootCaptureBankV1],
 ) -> Result<ValidatedComposedSnapshotsV2, String> {
     let search = SearchConfig::aki_family();
     let overlay_input = RecoveredOverlayInput {
@@ -660,7 +658,33 @@ fn compose_catalog_bound_overlay_snapshots(
         .iter()
         .map(|bank| (bank.rom_start, bank.rom_end))
         .collect();
-    let recipes = recover_gate_overlay_recipes(&rom.bytes, &recovery, &overlay_banks)?;
+    let GateOverlayRecipes { recipes, source } =
+        recover_gate_overlay_recipes(&rom.bytes, &recovery, &overlay_banks)?;
+    if !captured_banks.is_empty() {
+        let load_only_arenas;
+        let arenas = match source {
+            GateOverlayRecipeSource::AdmittedSectionRecipes => &recipes,
+            GateOverlayRecipeSource::LoadOnlyFallback => {
+                let AdmittedOverlayArenas::Bounded(bounded) =
+                    admitted_load_only_arenas(&rom.bytes, &recovery)
+                else {
+                    return Err(
+                        "boot-capture banks need every admitted overlay's load arena, but the admitted descriptor table does not bound them all"
+                            .to_owned(),
+                    );
+                };
+                load_only_arenas = bounded;
+                &load_only_arenas
+            }
+        };
+        for captured in captured_banks {
+            if let Some(conflict) =
+                admitted_overlay_span_conflict_v1(arenas, captured.va_start, captured.va_end)
+            {
+                return Err(resident_capture_conflict(captured, conflict));
+            }
+        }
+    }
 
     let resident = physical
         .iter()
@@ -700,7 +724,7 @@ fn compose_catalog_bound_overlay_snapshots(
     // A descriptor record can be admitted by the overlay search and still not
     // become a proven bank: `scan_recovered_overlay_regions` leaves a record
     // Open when delta_vote never resolved it, and an Open bank is not
-    // composed. Batman of the Future has exactly one such record among seven.
+    // composed. One corpus ROM has exactly one such record among seven.
     //
     // Those recipes describe overlays this composition does not contain, so
     // they are dropped rather than counted. Dropping is safe in the direction
@@ -755,6 +779,12 @@ fn compose_catalog_bound_overlay_snapshots(
         &matched_recipes,
     )
     .map_err(|error| format!("building generation topology: {error}"))?;
+    for captured in captured_banks {
+        if let Some(conflict) = topology.resident_span_conflict_v1(captured.va_start, captured.va_end)
+        {
+            return Err(resident_capture_conflict(captured, conflict));
+        }
+    }
     let generation_catalog = build_backed_dense_generation_catalog_v1(rom, &dense_pack, &topology)
         .map_err(|error| format!("building runtime generation catalog: {error}"))?;
     let catalog_fixed_point = compose_catalog_bound_direct_transfer_fixed_point_v1(
@@ -768,6 +798,101 @@ fn compose_catalog_bound_overlay_snapshots(
     )
     .map_err(|error| format!("composing catalog-bound overlay transfer closure: {error:?}"))?;
     Ok(catalog_fixed_point.into_validated())
+}
+
+fn resident_capture_conflict(
+    captured: &BootCaptureBankV1,
+    conflict: ResidentSpanConflictV1<'_>,
+) -> String {
+    let detail = match conflict {
+        ResidentSpanConflictV1::NotDirectMapped => "is not a direct-mapped span".to_owned(),
+        ResidentSpanConflictV1::AliasesGeneration(generation) => format!(
+            "aliases generation {:?} invalidation arena [{:#010x}, {:#010x})",
+            generation.name, generation.invalidation_start, generation.invalidation_end
+        ),
+        ResidentSpanConflictV1::AliasesAdmittedOverlay(recipe) => format!(
+            "aliases admitted overlay ROM [{:#x}, {:#x}) load arena [{:#010x}, {:#010x})",
+            recipe.rom_start, recipe.rom_end, recipe.load_start, recipe.bss_end
+        ),
+    };
+    format!(
+        "captured bank {:?} [{:#010x}, {:#010x}) {detail}; a resident boot capture cannot occupy a swappable overlay slot",
+        captured.bank, captured.va_start, captured.va_end
+    )
+}
+
+/// Load arenas of every overlay the descriptor table admits, including those
+/// discovery never composed. A load-only table is bounded with the same
+/// per-slot union or shared arena the composed overlays' recipes use.
+#[derive(Debug, PartialEq, Eq)]
+enum AdmittedOverlayArenas {
+    Bounded(Vec<OverlayLoadRecipeV1>),
+    Unbounded,
+}
+
+/// Whether `recipes` are every admitted section recipe or load-only recipes
+/// synthesized for the composed overlays alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateOverlayRecipeSource {
+    AdmittedSectionRecipes,
+    LoadOnlyFallback,
+}
+
+#[derive(Debug)]
+struct GateOverlayRecipes {
+    recipes: Vec<OverlayLoadRecipeV1>,
+    source: GateOverlayRecipeSource,
+}
+
+fn admitted_load_only_arenas(
+    normalized_rom_bytes: &[u8],
+    recovery: &OverlayRecovery,
+) -> AdmittedOverlayArenas {
+    // A record delta_vote linked somewhere other than its descriptor
+    // destination may load at either address; no single arena bounds it.
+    let contradicted = recovery
+        .admissions
+        .iter()
+        .filter(|admission| admission.admitted)
+        .any(|admission| {
+            admission.region_deltas.len() != admission.table.records.len()
+                || admission
+                    .table
+                    .records
+                    .iter()
+                    .zip(&admission.region_deltas)
+                    .any(|(record, delta)| {
+                        delta.is_some_and(|(delta, va_start)| {
+                            va_start != record.vram_dest
+                                || record.rom_start.wrapping_add(delta) != va_start
+                        })
+                    })
+        });
+    if contradicted {
+        return AdmittedOverlayArenas::Unbounded;
+    }
+    let synthesize = |mappings: Vec<OverlayLoadMappingV1>| {
+        synthesize_flat_text_recipes(&mappings)
+            .or_else(|| synthesize_flat_text_recipes_for_arenas(&mappings))
+    };
+    let every_admitted_record: Vec<(u32, u32, u32)> = recovery
+        .admissions
+        .iter()
+        .filter(|admission| admission.admitted)
+        .flat_map(|admission| &admission.table.records)
+        .map(|record| (record.rom_start, record.rom_end, record.vram_dest))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    admitted_overlay_load_mappings_v1(normalized_rom_bytes, recovery)
+        .ok()
+        .and_then(synthesize)
+        .or_else(|| {
+            proven_overlay_load_mappings_v1(normalized_rom_bytes, recovery, &every_admitted_record)
+                .ok()
+                .and_then(synthesize)
+        })
+        .map_or(AdmittedOverlayArenas::Unbounded, AdmittedOverlayArenas::Bounded)
 }
 
 /// Recover overlay load recipes from normalized big-endian ROM bytes for
@@ -786,7 +911,7 @@ fn recover_gate_overlay_recipes(
     normalized_rom_bytes: &[u8],
     recovery: &OverlayRecovery,
     overlay_banks: &[&PhysicalBank],
-) -> Result<Vec<OverlayLoadRecipeV1>, String> {
+) -> Result<GateOverlayRecipes, String> {
     let composed_intervals: BTreeSet<(u32, u32)> = overlay_banks
         .iter()
         .map(|bank| (bank.rom_start, bank.rom_end))
@@ -797,7 +922,10 @@ fn recover_gate_overlay_recipes(
         .collect();
 
     match admitted_overlay_load_recipes_v1(normalized_rom_bytes, recovery) {
-        Ok(recipes) => Ok(recipes),
+        Ok(recipes) => Ok(GateOverlayRecipes {
+            recipes,
+            source: GateOverlayRecipeSource::AdmittedSectionRecipes,
+        }),
         Err(error @ OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2.. }) => Err(format!(
             "recovering complete overlay load recipes: {error:?}"
         )),
@@ -816,7 +944,10 @@ fn recover_gate_overlay_recipes(
                         .flatten()
                 });
             if let Some(recipes) = strict_fallback {
-                Ok(recipes)
+                Ok(GateOverlayRecipes {
+                    recipes,
+                    source: GateOverlayRecipeSource::LoadOnlyFallback,
+                })
             } else {
                 let mappings = proven_overlay_load_mappings_v1(
                     normalized_rom_bytes,
@@ -829,12 +960,17 @@ fn recover_gate_overlay_recipes(
                          load-only fallback also failed: {mapping_error:?}"
                     )
                 })?;
-                synthesize_flat_text_recipes_for_arenas(&mappings).ok_or_else(|| {
-                    format!(
-                        "recovering complete overlay load recipes: {recipe_error:?}; \
-                         load-only fallback proved no valid invalidation arena"
-                    )
-                })
+                synthesize_flat_text_recipes_for_arenas(&mappings)
+                    .map(|recipes| GateOverlayRecipes {
+                        recipes,
+                        source: GateOverlayRecipeSource::LoadOnlyFallback,
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "recovering complete overlay load recipes: {recipe_error:?}; \
+                             load-only fallback proved no valid invalidation arena"
+                        )
+                    })
             }
         }
     }
@@ -2601,9 +2737,72 @@ mod tests {
             &[&bank_a, &bank_c],
         )
         .unwrap();
-        assert_eq!(from_z64, from_v64);
-        assert_eq!(from_v64[0].bss_end, 0x8010_1800);
-        assert_eq!(from_v64[1].bss_end, 0x8010_1800);
+        assert_eq!(from_z64.recipes, from_v64.recipes);
+        assert_eq!(from_v64.source, GateOverlayRecipeSource::LoadOnlyFallback);
+        assert_eq!(from_v64.recipes[0].bss_end, 0x8010_1800);
+        assert_eq!(from_v64.recipes[1].bss_end, 0x8010_1800);
+        let AdmittedOverlayArenas::Bounded(load_only_arenas) =
+            admitted_load_only_arenas(&normalized_v64.bytes, &load_only_recovery)
+        else {
+            panic!("a load-only table with a destination per record bounds every admitted arena");
+        };
+        assert_eq!(load_only_arenas.len(), 2);
+        assert!(load_only_arenas.iter().all(|arena| arena.bss_end == 0x8010_1800));
+
+        // An admitted record discovery never composed still loads at runtime,
+        // so its arena must bound boot-capture banks too.
+        let mut with_uncomposed = z64.clone();
+        put(&mut with_uncomposed, 0x1020, 0x4000);
+        put(&mut with_uncomposed, 0x1024, 0x4800);
+        put(&mut with_uncomposed, 0x1028, 0x8020_0000);
+        let mut uncomposed_table = load_only_recovery.candidate_tables[0].clone();
+        uncomposed_table.records.push(CandidateRecord {
+            rom_start: 0x4000,
+            rom_end: 0x4800,
+            vram_dest: 0x8020_0000,
+        });
+        let uncomposed_recovery = OverlayRecovery {
+            candidate_tables: vec![uncomposed_table.clone()],
+            admissions: vec![make_admission(uncomposed_table)],
+            ..load_only_recovery.clone()
+        };
+        let recovered =
+            recover_gate_overlay_recipes(&with_uncomposed, &uncomposed_recovery, &[&bank_a, &bank_c])
+                .unwrap();
+        assert_eq!(recovered.recipes.len(), 2);
+        let AdmittedOverlayArenas::Bounded(arenas) =
+            admitted_load_only_arenas(&with_uncomposed, &uncomposed_recovery)
+        else {
+            panic!("every admitted record proves a destination");
+        };
+        assert_eq!(arenas.len(), 3);
+        assert!(matches!(
+            admitted_overlay_span_conflict_v1(&arenas, 0x8020_0100, 0x8020_0200),
+            Some(ResidentSpanConflictV1::AliasesAdmittedOverlay(recipe)) if recipe.rom_start == 0x4000
+        ));
+        assert_eq!(admitted_overlay_span_conflict_v1(&arenas, 0x8030_0000, 0x8030_0100), None);
+
+        // A record delta_vote linked away from its descriptor destination may
+        // load at either address, so the admitted arenas are unbounded.
+        let mut contradicted_recovery = uncomposed_recovery.clone();
+        contradicted_recovery.admissions[0].region_deltas[2] =
+            Some((0x8030_0000u32.wrapping_sub(0x4000), 0x8030_0000));
+        assert_eq!(
+            admitted_load_only_arenas(&with_uncomposed, &contradicted_recovery),
+            AdmittedOverlayArenas::Unbounded
+        );
+        let mut short_deltas = uncomposed_recovery.clone();
+        short_deltas.admissions[0].region_deltas.pop();
+        assert_eq!(
+            admitted_load_only_arenas(&with_uncomposed, &short_deltas),
+            AdmittedOverlayArenas::Unbounded
+        );
+        let mut open_record = uncomposed_recovery.clone();
+        open_record.admissions[0].region_deltas[2] = None;
+        assert!(matches!(
+            admitted_load_only_arenas(&with_uncomposed, &open_record),
+            AdmittedOverlayArenas::Bounded(arenas) if arenas.len() == 3
+        ));
         assert!(
             recover_gate_overlay_recipes(&v64, &load_only_recovery, &[&bank_a, &bank_c]).is_err(),
             "unnormalized .v64 bytes must fail big-endian descriptor verification"
@@ -2994,8 +3193,10 @@ mod tests {
 
         // (e) `DiscoveryStrategy::RecoveredOverlays` with only `boot` proven
         //     (`has_overlay_banks == false`) admits a boot-capture receipt
-        //     via the single-pass composition path, while adding a proven
-        //     overlay bank (`has_overlay_banks == true`) still fails closed.
+        //     via the single-pass composition path. With a proven overlay
+        //     bank the receipt is no longer refused outright: it reaches the
+        //     catalog-bound overlay path, which this fixture cannot satisfy
+        //     (no descriptor table), so it must still fail closed there.
         let boot_only_overlay_strategy = prepare_rom_recompile(
             &rom,
             make_boot_facts(),
@@ -3030,9 +3231,9 @@ mod tests {
             Some(&loaded),
         )
         .err()
-        .expect("RecoveredOverlays with proven overlay banks must reject boot-capture receipt");
+        .expect("an overlay bank without a descriptor table must fail closed");
         assert!(
-            err.contains("proven overlay banks"),
+            err.contains("re-deriving overlay recovery") || err.contains("overlay load recipes"),
             "unexpected error for RecoveredOverlays with proven overlay banks: {err}"
         );
     }
