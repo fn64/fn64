@@ -1270,7 +1270,7 @@ pub(crate) unsafe fn epi_start_dma_impl(rdram: *mut u8, ctx: *mut RecompContext,
     let device = if use_handle {
         unsafe { resolve_epi_device_address(rdram, ctx.r4, dev_addr, "osEPiStartDma_recomp") }
     } else {
-        fn64_runtime::PiDeviceAddress::RomOffset(dev_addr)
+        unsafe { resolve_rom_base_device_address(rdram, dev_addr, "osPiStartDma_recomp") }
     };
     if crate::boot_probe_enabled() {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -1314,7 +1314,23 @@ pub(crate) unsafe fn epi_start_dma_impl(rdram: *mut u8, ctx: *mut RecompContext,
         ret_mesg,
         "osEPiStartDma_recomp",
     );
-    ctx.r2 = if result.is_ok() { 0 } else { u64::MAX };
+    // libultra's managed start only queues the request for the PI manager
+    // and returns 0; the one refusal fn64 models as -1 is a write to
+    // read-only cartridge ROM. Any other fault means the transfer can never
+    // complete, and returning -1 would leave the caller blocked on a queue
+    // nothing will ever post.
+    ctx.r2 = match result {
+        Ok(()) => 0,
+        Err(DeviceFault::PiTransfer(PiDmaError::ReadOnlyDevice { .. })) => u64::MAX,
+        Err(fault) => trap_epi_handle(
+            if use_handle { "osEPiStartDma_recomp" } else { "osPiStartDma_recomp" },
+            format_args!(
+                "managed PI transfer {direction:?} devAddr {dev_addr:#010x} -> {device:?}, \
+                 dramAddr {:#010x}, size {len:#x} cannot start: {fault:?}",
+                dram_addr.offset()
+            ),
+        ),
+    };
 }
 
 /// `osEPiRawStartDma(OSPiHandle *handle, s32 direction, u32 devAddr,
@@ -1460,7 +1476,7 @@ pub(crate) unsafe fn epi_read_io_impl(rdram: *mut u8, ctx: *mut RecompContext, u
     let target = if use_handle {
         unsafe { resolve_epi_device_address(rdram, ctx.r4, ctx.r5 as u32, "osEPiReadIo_recomp") }
     } else {
-        fn64_runtime::PiDeviceAddress::RomOffset(ctx.r5 as u32)
+        unsafe { resolve_rom_base_device_address(rdram, ctx.r5 as u32, "osPiReadIo_recomp") }
     };
     let dram_addr = RdramAddr::from_gpr(ctx.r6).offset() as usize;
     if let fn64_runtime::PiDeviceAddress::SramOffset(offset) = target {

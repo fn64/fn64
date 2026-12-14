@@ -185,6 +185,20 @@ pub(crate) fn run_to_idle_with_yielder_plumbing() {
 // so the export's panic boundary writes its crash report and aborts; the
 // report naming `export` proves the trap, not some earlier fault, fired.
 pub(crate) fn assert_subprocess_aborts(test_name: &str, export: &str) {
+    subprocess_abort_stderr(test_name, export);
+}
+
+/// [`assert_subprocess_aborts`], and the crash report also names `reason`, so
+/// a different panic inside the same export cannot satisfy the test.
+pub(crate) fn assert_subprocess_aborts_with(test_name: &str, export: &str, reason: &str) {
+    let stderr = subprocess_abort_stderr(test_name, export);
+    assert!(
+        stderr.contains(reason),
+        "{test_name} aborted in {export} for a reason other than `{reason}`.\nstderr:\n{stderr}"
+    );
+}
+
+fn subprocess_abort_stderr(test_name: &str, export: &str) -> String {
     use std::os::unix::process::ExitStatusExt;
 
     let exe = std::env::current_exe().expect("current_exe");
@@ -221,4 +235,5 @@ pub(crate) fn assert_subprocess_aborts(test_name: &str, export: &str) {
         stderr.contains(&report),
         "{test_name} aborted without the `{report}` crash report.\nstderr:\n{stderr}"
     );
+    stderr.into_owned()
 }

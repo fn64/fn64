@@ -1,6 +1,14 @@
 use super::*;
 use crate::test_support::*;
 
+/// RDRAM holding the IPL3 `osRomBase` (0x308) that handle-free PI calls OR
+/// into their device address.
+fn rdram_with_os_rom_base(len: usize) -> Vec<u8> {
+    let mut rdram = vec![0u8; len];
+    rdram[0x308..0x30c].copy_from_slice(&fn64_runtime::CART_ROM_KSEG1_BASE.to_ne_bytes());
+    rdram
+}
+
 fn install_cart_handle(rdram: &mut [u8], offset: u32) -> u64 {
     let handle_vram = 0x8000_0000 | offset;
     set_cart_rom_handle_vram(handle_vram);
@@ -1308,7 +1316,7 @@ fn os_pi_start_dma_marshals_stack_arguments_into_the_shared_epi_path() {
     let mut rom = vec![0u8; 0x100];
     rom[0x20..0x24].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
     load_rom(rom);
-    let mut rdram = vec![0u8; 0x400];
+    let mut rdram = rdram_with_os_rom_base(0x400);
     let stack = 0x40usize;
     rdram[stack + 0x10..stack + 0x14].copy_from_slice(&0x8000_0200u32.to_ne_bytes());
     rdram[stack + 0x14..stack + 0x18].copy_from_slice(&4u32.to_ne_bytes());
@@ -1343,11 +1351,93 @@ fn os_pi_start_dma_marshals_stack_arguments_into_the_shared_epi_path() {
 }
 
 #[test]
+fn os_pi_start_dma_accepts_a_kseg1_cartridge_address_as_libultra_does() {
+    // osRomBase | 0xB000_0020 and osRomBase | 0x20 name the same ROM byte.
+    let mut rom = vec![0u8; 0x100];
+    rom[0x20..0x24].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    load_rom(rom);
+    let mut rdram = rdram_with_os_rom_base(0x400);
+    let stack = 0x40usize;
+    rdram[stack + 0x10..stack + 0x14].copy_from_slice(&0x8000_0200u32.to_ne_bytes());
+    rdram[stack + 0x14..stack + 0x18].copy_from_slice(&4u32.to_ne_bytes());
+    let mut ctx = ctx_zeroed();
+    ctx.r4 = 0x8000_0100;
+    ctx.r7 = 0xB000_0020;
+    ctx.r29 = 0x8000_0040;
+    unsafe { osPiStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    complete_pi_dma();
+    assert_eq!(ctx.r2, 0);
+    assert_eq!(
+        u32::from_ne_bytes(rdram[0x200..0x204].try_into().unwrap()),
+        0x1234_5678
+    );
+
+    let mut read_ctx = ctx_zeroed();
+    read_ctx.r4 = 0xB000_0020;
+    read_ctx.r5 = 0x8000_0240;
+    unsafe { osPiReadIo_recomp(rdram.as_mut_ptr(), &mut read_ctx) };
+    assert_eq!(read_ctx.r2, 0);
+    assert_eq!(
+        u32::from_ne_bytes(rdram[0x240..0x244].try_into().unwrap()),
+        0x1234_5678
+    );
+}
+
+#[test]
+fn handle_free_pi_calls_trap_without_ipl_os_rom_base() {
+    assert_subprocess_aborts_with(
+        "pi::tests::__os_pi_start_dma_without_os_rom_base_abort_subprocess_entry",
+        "osPiStartDma_recomp",
+        "osRomBase is 0x00000000, not a KSEG1 cartridge address",
+    );
+}
+
+#[test]
+#[ignore]
+fn __os_pi_start_dma_without_os_rom_base_abort_subprocess_entry() {
+    if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
+        load_rom(vec![0u8; 0x100]);
+        let mut rdram = vec![0u8; 0x400];
+        rdram[0x50..0x54].copy_from_slice(&0x8000_0200u32.to_ne_bytes());
+        rdram[0x54..0x58].copy_from_slice(&4u32.to_ne_bytes());
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 0x8000_0100;
+        ctx.r7 = 0x20;
+        ctx.r29 = 0x8000_0040;
+        unsafe { osPiStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    }
+}
+
+#[test]
+fn managed_pi_start_that_cannot_complete_traps_instead_of_returning_minus_one() {
+    assert_subprocess_aborts_with(
+        "pi::tests::__os_pi_start_dma_zero_length_abort_subprocess_entry",
+        "osPiStartDma_recomp",
+        "cannot start: ZeroLengthPiDma",
+    );
+}
+
+#[test]
+#[ignore]
+fn __os_pi_start_dma_zero_length_abort_subprocess_entry() {
+    if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
+        load_rom(vec![0u8; 0x100]);
+        let mut rdram = rdram_with_os_rom_base(0x400);
+        rdram[0x50..0x54].copy_from_slice(&0x8000_0200u32.to_ne_bytes());
+        let mut ctx = ctx_zeroed();
+        ctx.r4 = 0x8000_0100;
+        ctx.r7 = 0x20;
+        ctx.r29 = 0x8000_0040;
+        unsafe { osPiStartDma_recomp(rdram.as_mut_ptr(), &mut ctx) };
+    }
+}
+
+#[test]
 fn os_pi_read_io_remaps_both_arguments_without_losing_the_data_pointer() {
     let mut rom = vec![0u8; 0x80];
     rom[0x20..0x24].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
     load_rom(rom);
-    let mut rdram = vec![0u8; 0x100];
+    let mut rdram = rdram_with_os_rom_base(0x400);
     let mut ctx = ctx_zeroed();
     ctx.r4 = 0x20;
     ctx.r5 = 0x8000_0040;
@@ -2016,7 +2106,7 @@ fn hardware_probe_windows_return_expected_values_and_unmapped_regions_still_reje
     assert!(write_raw_mmio_word(0xffff_ffff_b0ff_b000, 0x1122_3344));
 
     // osPiReadIo completely past end of ROM returns AD16 open-bus.
-    let mut rdram = vec![0u8; 0x1000];
+    let mut rdram = rdram_with_os_rom_base(0x1000);
     let mut ctx = ctx_zeroed();
     ctx.r4 = 0x00ff_b000;
     ctx.r5 = 0x8000_0200;
@@ -2441,14 +2531,16 @@ fn flashram_deferred_pi_dma_uses_pi_event_commit_time_not_advance_window_end() {
 fn os_pi_read_io_rejects_out_of_window_misaligned_and_partial_eof_offsets() {
     // 1. Aligned out-of-window offset (0x0FC0_0000, first byte past 252 MiB
     // PI_DOM1_ADDR2) aborts loudly.
-    assert_subprocess_aborts(
+    assert_subprocess_aborts_with(
         "pi::tests::__os_pi_read_io_oob_window_abort_subprocess_entry",
         "osPiReadIo_recomp",
+        "selects PI physical 0x1fc00000, which has no attached device",
     );
     // 2. Misaligned offset (0x00FF_B002) aborts loudly.
-    assert_subprocess_aborts(
+    assert_subprocess_aborts_with(
         "pi::tests::__os_pi_read_io_misaligned_abort_subprocess_entry",
         "osPiReadIo_recomp",
+        "must be 4-byte aligned",
     );
     // 3. Partial EOF straddle via programmed I/O (osPiReadIo_recomp) aborts loudly.
     assert_subprocess_aborts(
@@ -2469,7 +2561,7 @@ fn os_pi_read_io_rejects_out_of_window_misaligned_and_partial_eof_offsets() {
 fn __os_pi_read_io_oob_window_abort_subprocess_entry() {
     if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
         load_rom(vec![0u8; 0x1000]);
-        let mut rdram = vec![0u8; 0x1000];
+        let mut rdram = rdram_with_os_rom_base(0x1000);
         let mut ctx = ctx_zeroed();
         ctx.r4 = 0x0fc0_0000;
         ctx.r5 = 0x8000_0200;
@@ -2482,7 +2574,7 @@ fn __os_pi_read_io_oob_window_abort_subprocess_entry() {
 fn __os_pi_read_io_misaligned_abort_subprocess_entry() {
     if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
         load_rom(vec![0u8; 0x1000]);
-        let mut rdram = vec![0u8; 0x1000];
+        let mut rdram = rdram_with_os_rom_base(0x1000);
         let mut ctx = ctx_zeroed();
         ctx.r4 = 0x00ff_b002;
         ctx.r5 = 0x8000_0200;
@@ -2495,7 +2587,7 @@ fn __os_pi_read_io_misaligned_abort_subprocess_entry() {
 fn __os_pi_read_io_partial_eof_abort_subprocess_entry() {
     if crate::diag_env::diag_env_present("FN64_ABI_RUN_ABORT_CHECK") {
         load_rom(vec![0xaa; 6]);
-        let mut rdram = vec![0u8; 0x1000];
+        let mut rdram = rdram_with_os_rom_base(0x1000);
         let mut ctx = ctx_zeroed();
         ctx.r4 = 4;
         ctx.r5 = 0x8000_0200;

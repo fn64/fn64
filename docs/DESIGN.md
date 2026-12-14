@@ -2973,6 +2973,13 @@ scheduler's own contract.
   timing through that fabric's raw PI registers, and applies the documented
   KSEG1 `baseAddress | devAddr` rule for managed DMA, raw DMA, and programmed
   I/O before converting the result at the physical PI boundary.
+  Handle-free `osPiStartDma`/`osPiReadIo` have no handle: libultra programs
+  `PI_CART_ADDR` with `(osRomBase | devAddr) & 0x1fffffff` (measured in a
+  retail `osPiRawStartDma`), so the decoder reads the IPL-installed
+  `osRomBase` and a ROM offset or a full KSEG1 cartridge address reach the same
+  byte. A missing `osRomBase`, or a result outside an attached device, traps.
+  A managed start that fails for any reason other than the read-only ROM write
+  traps instead of returning -1, because no completion would ever be posted.
   The public runtime request carries a typed device-relative
   `PiDeviceAddress::{RomOffset,SramOffset}`; storage never infers a device from
   an offset threshold. Raw MMIO alone retains the physical `PI_CART_ADDR`

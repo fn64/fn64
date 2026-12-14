@@ -483,6 +483,7 @@ unsafe extern "C" fn synthetic_entry(rdram: *mut u8, ctx: *mut fn64_abi::RecompC
     unsafe { fn64_abi::osDpSetNextBuffer_recomp(rdram, ctx) };
     assert_eq!(ctx.r2, 0, "synthetic raw RDP submission was rejected");
 
+    write_raw_word(rdram, 0x308, fn64_runtime::CART_ROM_KSEG1_BASE);
     write_raw_word(rdram, STACK + 0x10, kseg(PI_TARGET));
     write_raw_word(rdram, STACK + 0x14, 16);
     write_raw_word(rdram, STACK + 0x18, kseg(QUEUE));

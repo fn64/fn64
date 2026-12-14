@@ -439,6 +439,49 @@ pub(crate) unsafe fn resolve_epi_device_address(
     }
 }
 
+/// Decode the cartridge address a handle-free libultra PI call reaches.
+/// `osPiStartDma`, `osPiReadIo` and their raw forms take no `OSPiHandle`; the
+/// PI manager programs `PI_CART_ADDR` with `(osRomBase | devAddr) & 0x1fffffff`
+/// (measured in a retail `osPiRawStartDma`: `lw osRomBase; or devAddr; and
+/// 0x1fffffff; sw PI_CART_ADDR`). Callers therefore pass either a ROM offset
+/// or a full KSEG1 cartridge address and reach the same byte.
+///
+/// # Safety
+/// `rdram` must point at guest storage that includes the IPL boot globals.
+pub(crate) unsafe fn resolve_rom_base_device_address(
+    rdram: *mut u8,
+    dev_addr: u32,
+    shim: &str,
+) -> fn64_runtime::PiDeviceAddress {
+    let storage = unsafe { fn64_runtime::RdramPtr::from_storage_ptr(rdram) };
+    let rom_base = unsafe { storage.read_u32(fn64_runtime::OS_ROM_BASE_ADDR) };
+    if !(KSEG1_BASE..KSEG1_END).contains(&rom_base) {
+        trap_epi_handle(
+            shim,
+            format_args!(
+                "osRomBase is {rom_base:#010x}, not a KSEG1 cartridge address; the IPL boot \
+                 globals were not installed before a handle-free PI call"
+            ),
+        );
+    }
+    let physical = (rom_base | dev_addr) & 0x1fff_ffff;
+    if PI_DOM1_ADDR2.contains(&physical) {
+        fn64_runtime::PiDeviceAddress::RomOffset(physical - *PI_DOM1_ADDR2.start())
+    } else if PI_DOM1_ADDR3.contains(&physical) {
+        fn64_runtime::PiDeviceAddress::Dom1Addr3Offset(
+            physical - fn64_runtime::rom::PI_DOM1_ADDR3_BASE,
+        )
+    } else {
+        trap_epi_handle(
+            shim,
+            format_args!(
+                "osRomBase {rom_base:#010x} | devAddr {dev_addr:#010x} selects PI physical \
+                 {physical:#010x}, which has no attached device"
+            ),
+        )
+    }
+}
+
 /// Write the public portion of an `OSPiHandle` from typed device state. The
 /// base address is the public uncached KSEG1 form used by Chapter 27's SRAM
 /// acquisition example, not a raw PI physical address.
