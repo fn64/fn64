@@ -239,7 +239,7 @@ pub fn parse_overlay_load_recipes_v1(
 }
 
 /// Recover recipes from one admitted layout. Multiple tables can describe
-/// the same records or a layout with independently proven, disjoint writes.
+/// the same records or independently proven, physically disjoint slots.
 pub fn admitted_overlay_load_recipes_v1(
     rom_bytes: &[u8],
     recovery: &OverlayRecovery,
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn admitted_layout_requires_equivalent_records_or_disjoint_complete_footprints() {
+    fn admitted_layout_reconciles_complete_slots_and_rejects_conflicts() {
         let mut rom = vec![0u8; 0x3000];
         let mut table = |offset: u32, entries: &[(u32, u32, u32)]| {
             let records = entries
@@ -436,6 +436,12 @@ mod tests {
         let alias = table(0x200, &[a]);
         let disjoint = table(0x300, &[b]);
         let superset = table(0x400, &[shared_slot, a]);
+        let separate_slot_member = table(0x700, &[(shared_slot.0, a.1, a.2 - 0x40), b]);
+        let inside_larger_bss = table(0x800, &[(0x20c0, a.2 - 0x40, a.2)]);
+        let uncached_alias = table(
+            0x900,
+            &[(shared_slot.0, a.1 + 0x2000_0000, a.2 + 0x2000_0000)],
+        );
         let different_bss = table(0x500, &[(a.0, a.1, a.2 + 4)]);
         let overlapping_bss = table(0x600, &[(b.0, b.1 - 4, b.2)]);
         let recovery = |tables: Vec<CandidateTable>| OverlayRecovery {
@@ -463,7 +469,30 @@ mod tests {
                 .collect(),
         };
 
+        let combined = recovery(vec![left.clone(), separate_slot_member.clone()]);
+        let recipes = admitted_overlay_load_recipes_v1(&rom, &combined).unwrap();
+        assert_eq!(recipes.len(), 3);
+        assert_eq!(recipes[0].bss_end, a.2);
+        assert_eq!(recipes[2].bss_end, a.2 - 0x40);
+        let mut aliased = recovery(vec![left.clone(), uncached_alias]);
+        aliased.config.vram_hi = 0xa080_0000;
+        assert_eq!(
+            admitted_overlay_load_recipes_v1(&rom, &aliased),
+            Err(OverlayRecipeError::NoUniqueAdmittedTable { admitted: 2 })
+        );
+        assert_eq!(
+            admitted_overlay_load_recipes_v1(
+                &rom,
+                &recovery(vec![
+                    left.clone(),
+                    separate_slot_member.clone(),
+                    inside_larger_bss
+                ])
+            ),
+            Err(OverlayRecipeError::NoUniqueAdmittedTable { admitted: 3 })
+        );
         for (right, expected_sources) in [
+            (separate_slot_member, vec![a.0, b.0, shared_slot.0]),
             (alias, vec![a.0]),
             (superset, vec![a.0, shared_slot.0]),
             (disjoint, vec![a.0, b.0]),

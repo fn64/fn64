@@ -1450,8 +1450,12 @@ fields and requires the corroborated delta to match each declared destination
 when several physical tables were admitted. Exact duplicates and strict
 subsets can describe one layout. The lowest descriptor offset is retained for
 equivalent records. Combining separate fragments requires disjoint ROM source
-intervals and complete, disjoint write intervals through BSS. Load-only
-records cannot establish the latter condition. Conflicting section extents or
+intervals and complete section recipes. As in `overlay_slots::SlotCatalog`,
+images with exactly the same virtual load start share a slot. Reconciliation
+checks the slot through its largest BSS end against every other slot in
+physical memory, including KSEG aliases. Each image retains its own recipe
+and generation. Slot reuse gives no authority to select an active image.
+Load-only records cannot establish those bounds. Conflicting section extents or
 mixed parse-shape mismatches (where one admitted table parses as complete
 section recipes and another does not) retain `NoUniqueAdmittedTable` and cannot
 be flattened through the gate's load-only fallback.

@@ -125,15 +125,22 @@ pub(crate) fn reconcile_admitted_layouts<T, E>(
         previous_end = end;
     }
     // A table that already contains the entire layout proves any shared slots.
-    // Combining independent fragments needs complete, disjoint write extents.
+    // Independent fragments must bound each slot's entire write through BSS.
     if by_source.len() != largest {
-        let mut writes = Vec::with_capacity(by_source.len());
+        let mut slot_ends = BTreeMap::<u32, u32>::new();
         for (_, layout, _) in by_source.values() {
             let OverlayExtent::Sections { bss_end, .. } = layout.extent else {
                 return Err(ambiguous());
             };
-            let physical =
-                direct_mapped_physical_span(layout.load_start, bss_end).ok_or_else(ambiguous)?;
+            slot_ends
+                .entry(layout.load_start)
+                .and_modify(|end| *end = (*end).max(bss_end))
+                .or_insert(bss_end);
+        }
+        // Only equal virtual starts share a slot. Distinct KSEG aliases still conflict.
+        let mut writes = Vec::with_capacity(slot_ends.len());
+        for (start, end) in slot_ends {
+            let physical = direct_mapped_physical_span(start, end).ok_or_else(ambiguous)?;
             writes.push((physical.start, physical.end));
         }
         writes.sort_unstable();
