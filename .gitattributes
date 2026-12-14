@@ -1,1 +1,9 @@
 evidence/rt64-port/artifacts/deferred-frame-history/source/** -diff
+
+# Checked-in text is LF on every platform. Windows runners and developers
+# default to core.autocrlf=true, which turns WGSL/source into CRLF and breaks
+# tests that hash source bytes (shader_manifest, include_str pins).
+* text=auto eol=lf
+# Vendored crates are verified by checksum: never rewrite their bytes.
+vendor/** -text
+*.rgba binary

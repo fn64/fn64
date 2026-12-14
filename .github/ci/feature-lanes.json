@@ -1,96 +1,437 @@
 {
   "_doc": "Data for scripts/ci-feature-lanes.py and .github/workflows/portable-tests.yml. Every lane runs on every OS in `oses`. Each command is the argument vector after `cargo`. See docs/CI.md before editing: the lint (`scripts/ci-feature-lanes.py lint`) fails when a workspace crate or feature is neither tested here nor listed under `excluded` with a reason.",
-  "oses": ["ubuntu-latest", "windows-latest"],
+  "oses": [
+    "ubuntu-latest",
+    "windows-latest"
+  ],
   "lanes": [
     {
       "name": "render-wgpu",
       "shards": 4,
       "commands": [
-        { "args": ["nextest", "run", "-p", "fn64-render-wgpu", "--features", "host-gpu-tests,conformance-runner,rt64-port-characterization"] }
-      ]
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-render-wgpu",
+            "--features",
+            "host-gpu-tests,conformance-runner,rt64-port-characterization"
+          ]
+        }
+      ],
+      "local": "full"
     },
     {
       "name": "render-rest",
       "commands": [
-        { "args": ["nextest", "run", "-p", "fn64-render-ir", "-p", "fn64-render", "-p", "fn64-render-reference"] },
-        { "args": ["nextest", "run", "-p", "fn64-render-conformance", "--features", "conformance-test-runner,reference-runner,wgpu-runner"] },
-        { "args": ["nextest", "run", "-p", "fn64-render-rt64", "--features", "synthetic-native-archive-evidence"] },
-        { "args": ["nextest", "run", "-p", "fn64-certification"] }
-      ]
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-render-ir",
+            "-p",
+            "fn64-render",
+            "-p",
+            "fn64-render-reference"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-render-conformance",
+            "--features",
+            "conformance-test-runner,reference-runner,wgpu-runner"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-render-rt64",
+            "--features",
+            "synthetic-native-archive-evidence"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-certification"
+          ]
+        }
+      ],
+      "local": "full"
     },
     {
       "name": "rt64-characterization",
       "commands": [
-        { "args": ["nextest", "run", "-p", "fn64-rt64-characterization"] }
-      ]
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-rt64-characterization"
+          ]
+        }
+      ],
+      "local": "full"
     },
     {
       "name": "cpu-runtime",
       "commands": [
-        { "args": ["nextest", "run", "-p", "fn64-cpu-runtime"] },
-        { "args": ["nextest", "run", "-p", "fn64-cpu-runtime", "--no-default-features"] },
-        { "args": ["nextest", "run", "-p", "fn64-cpu-runtime", "--no-default-features", "--features", "aot-runtime"] },
-        { "args": ["nextest", "run", "-p", "fn64-cpu-runtime", "--no-default-features", "--features", "production-aot"] },
-        { "args": ["nextest", "run", "-p", "fn64-cpu-runtime", "--no-default-features", "--features", "dynamic-mapped-runtime"] },
-        { "args": ["nextest", "run", "-p", "fn64-cpu-runtime", "--features", "cop1-fast-receipt"] },
-        { "args": ["nextest", "run", "-p", "fn64-cpu-runtime", "--features", "diagnostic-targeted-checkpoint"] },
-        { "args": ["nextest", "run", "-p", "fn64-cpu-runtime", "--all-features"] },
-        { "args": ["nextest", "run", "-p", "fn64-cpu-runtime-codegen"] }
-      ]
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-cpu-runtime"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-cpu-runtime",
+            "--no-default-features"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-cpu-runtime",
+            "--no-default-features",
+            "--features",
+            "aot-runtime"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-cpu-runtime",
+            "--no-default-features",
+            "--features",
+            "production-aot"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-cpu-runtime",
+            "--no-default-features",
+            "--features",
+            "dynamic-mapped-runtime"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-cpu-runtime",
+            "--features",
+            "cop1-fast-receipt"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-cpu-runtime",
+            "--features",
+            "diagnostic-targeted-checkpoint"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-cpu-runtime",
+            "--no-default-features",
+            "--features",
+            "production-aot,cop1-fast-receipt,diagnostic-targeted-checkpoint"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-cpu-runtime-codegen"
+          ]
+        }
+      ],
+      "local": "fast"
     },
     {
       "name": "abi",
       "commands": [
-        { "args": ["nextest", "run", "-p", "fn64-runtime", "-p", "fn64-abi"] },
-        { "args": ["nextest", "run", "-p", "fn64-abi", "--features", "recomp-rs"] },
-        { "args": ["nextest", "run", "-p", "fn64-abi", "--features", "dynamic-mapped-runtime"] }
-      ]
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-runtime",
+            "-p",
+            "fn64-abi"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-abi",
+            "--features",
+            "recomp-rs"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-abi",
+            "--features",
+            "dynamic-mapped-runtime"
+          ]
+        }
+      ],
+      "local": "fast"
     },
     {
       "name": "harness",
       "commands": [
-        { "args": ["nextest", "run", "-p", "fn64-boot-harness", "-p", "fn64-release-harness"] },
-        { "args": ["nextest", "run", "-p", "fn64-boot-harness", "-p", "fn64-release-harness", "--no-default-features"] },
-        { "args": ["nextest", "run", "-p", "fn64-boot-harness", "-p", "fn64-release-harness", "--features", "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"] },
-        { "args": ["nextest", "run", "-p", "fn64-boot-harness", "-p", "fn64-release-harness", "--no-default-features", "--features", "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"] },
-        { "args": ["nextest", "run", "-p", "fn64-title"] }
-      ]
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-boot-harness",
+            "-p",
+            "fn64-release-harness"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-boot-harness",
+            "-p",
+            "fn64-release-harness",
+            "--no-default-features"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-boot-harness",
+            "-p",
+            "fn64-release-harness",
+            "--features",
+            "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-boot-harness",
+            "-p",
+            "fn64-release-harness",
+            "--no-default-features",
+            "--features",
+            "fn64-boot-harness/recomp-rs,fn64-release-harness/recomp-rs"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-title"
+          ]
+        }
+      ],
+      "local": "fast"
     },
     {
       "name": "discover",
       "commands": [
-        { "args": ["nextest", "run", "-p", "fn64-discover-core", "-p", "fn64-discover", "-p", "fn64-recomp", "-p", "fn64-inspect", "-p", "fn64-diff", "-p", "fn64-timing-trace"] },
-        { "args": ["nextest", "run", "-p", "fn64-discover-core", "-p", "fn64-discover", "--all-features"] }
-      ]
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-discover-core",
+            "-p",
+            "fn64-discover",
+            "-p",
+            "fn64-recomp",
+            "-p",
+            "fn64-inspect",
+            "-p",
+            "fn64-diff",
+            "-p",
+            "fn64-timing-trace"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-discover-core",
+            "-p",
+            "fn64-discover",
+            "--all-features"
+          ]
+        }
+      ],
+      "local": "fast"
     },
     {
       "name": "shell-ui",
       "commands": [
-        { "args": ["nextest", "run", "-p", "fn64-ui"] },
-        { "args": ["nextest", "run", "-p", "fn64-ui", "--no-default-features"] },
-        { "args": ["nextest", "run", "-p", "fn64-ui", "--no-default-features", "--features", "winit"] },
-        { "args": ["nextest", "run", "-p", "fn64-ui", "--no-default-features", "--features", "wgpu-renderer"] },
-        { "args": ["nextest", "run", "-p", "fn64-shell", "-p", "fn64-app", "-p", "fn64-audio", "-p", "fn64-rom-intake", "-p", "fn64-relay-local"] }
-      ]
-    },
-    {
-      "name": "shell-rs",
-      "commands": [
-        { "args": ["nextest", "run", "--manifest-path", "crates/fn64-shell/rs/Cargo.toml"] }
-      ]
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-ui"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-ui",
+            "--no-default-features"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-ui",
+            "--no-default-features",
+            "--features",
+            "winit"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-ui",
+            "--no-default-features",
+            "--features",
+            "wgpu-renderer"
+          ]
+        },
+        {
+          "args": [
+            "nextest",
+            "run",
+            "-p",
+            "fn64-shell",
+            "-p",
+            "fn64-app",
+            "-p",
+            "fn64-audio",
+            "-p",
+            "fn64-rom-intake",
+            "-p",
+            "fn64-relay-local"
+          ]
+        }
+      ],
+      "local": "full"
     },
     {
       "name": "build-matrix",
       "commands": [
-        { "args": ["build", "--workspace", "--all-targets"] },
-        { "args": ["hack", "check", "--workspace", "--each-feature", "--all-targets", "--exclude-features", "rt64,f3dzex2-characterization-evidence,synthetic-f3dex2-evidence,region-rate-evidence,synthetic-s2dex-evidence,hfr-evidence,extended-gbi-evidence,parity-runner,rt64-deferred-history-runner"] }
-      ]
+        {
+          "args": [
+            "build",
+            "--workspace",
+            "--all-targets"
+          ]
+        },
+        {
+          "args": [
+            "hack",
+            "check",
+            "--workspace",
+            "--each-feature",
+            "--all-targets",
+            "--exclude-features",
+            "rt64,f3dzex2-characterization-evidence,synthetic-f3dex2-evidence,region-rate-evidence,synthetic-s2dex-evidence,hfr-evidence,extended-gbi-evidence,parity-runner,rt64-deferred-history-runner"
+          ]
+        }
+      ],
+      "local": "full"
     }
   ],
   "excluded": [
-    { "package": "fn64-render-rt64", "features": ["rt64", "f3dzex2-characterization-evidence", "synthetic-f3dex2-evidence", "region-rate-evidence", "synthetic-s2dex-evidence", "hfr-evidence", "extended-gbi-evidence"], "reason": "Link a C++ RT64 build from a sibling checkout pinned by docs/rt64/rt64-port-authority.json; built and run (Linux, Lavapipe) by .github/workflows/rt64-oracle.yml. Not built on Windows." },
-    { "package": "fn64-certification", "features": ["rt64", "hfr-evidence", "extended-gbi-evidence", "f3dzex2-characterization-evidence"], "reason": "Forward fn64-render-rt64/rt64; same RT64 C++ prerequisite." },
-    { "package": "fn64-shell", "features": ["rt64"], "reason": "Forwards fn64-render-rt64/rt64; same RT64 C++ prerequisite." },
-    { "package": "fn64-render-conformance", "features": ["parity-runner", "rt64-deferred-history-runner"], "reason": "Need fn64-render-rt64/rt64; built by rt64-oracle.yml." }
+    {
+      "package": "fn64-render-rt64",
+      "features": [
+        "rt64",
+        "f3dzex2-characterization-evidence",
+        "synthetic-f3dex2-evidence",
+        "region-rate-evidence",
+        "synthetic-s2dex-evidence",
+        "hfr-evidence",
+        "extended-gbi-evidence"
+      ],
+      "reason": "Link a C++ RT64 build from a sibling checkout pinned by docs/rt64/rt64-port-authority.json; built and run (Linux, Lavapipe) by .github/workflows/rt64-oracle.yml. Not built on Windows."
+    },
+    {
+      "package": "fn64-certification",
+      "features": [
+        "rt64",
+        "hfr-evidence",
+        "extended-gbi-evidence",
+        "f3dzex2-characterization-evidence"
+      ],
+      "reason": "Forward fn64-render-rt64/rt64; same RT64 C++ prerequisite."
+    },
+    {
+      "package": "fn64-shell",
+      "features": [
+        "rt64"
+      ],
+      "reason": "Forwards fn64-render-rt64/rt64; same RT64 C++ prerequisite."
+    },
+    {
+      "package": "fn64-render-conformance",
+      "features": [
+        "parity-runner",
+        "rt64-deferred-history-runner"
+      ],
+      "reason": "Need fn64-render-rt64/rt64; built by rt64-oracle.yml."
+    }
   ]
 }

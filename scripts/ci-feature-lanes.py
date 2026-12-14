@@ -6,6 +6,7 @@ only fans it out over runners.
 
     ci-feature-lanes.py matrix [--kind required|tracked]   JSON for a workflow matrix
     ci-feature-lanes.py run LANE --os OS [--shard I/N] [--tracked]
+    ci-feature-lanes.py local [--fast]                     run the lanes on this host (scripts/local-gate.sh)
     ci-feature-lanes.py lint                               coverage check
     ci-feature-lanes.py --self-test
 
@@ -13,7 +14,11 @@ A command may carry `tracked` entries: {"os": ..., "issue": N, "filter": "<nexte
 Tracked failures are known bugs with an issue each. They are never skipped and never
 retried: the required job runs everything else, and the tracked job runs exactly the
 tracked part and stays red until the bug is fixed. An entry with no `filter` tracks the
-whole command on that OS.
+whole command on that OS. `os` may also be "local" (the host running local-gate.sh);
+a tracked part is not run locally either, because it reproduces off-CI and would
+block every landing -- the known-failing job is where it stays red.
+
+Lane `local` is "fast" (feature-configuration lanes, cheap), "full", or "never".
 """
 from __future__ import annotations
 
@@ -24,6 +29,7 @@ import subprocess
 import sys
 import time
 import os
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,7 +43,10 @@ def load(path: Path = DATA) -> dict:
 
 
 def tracked_for(command: dict, os_name: str) -> list[dict]:
-    return [t for t in command.get("tracked", []) if t["os"] == os_name]
+    return [
+        t for t in command.get("tracked", [])
+        if os_name in (t["os"] if isinstance(t["os"], list) else [t["os"]])
+    ]
 
 
 def lane_shards(lane: dict) -> int:
@@ -127,6 +136,26 @@ def run_lane(data: dict, lane_name: str, os_name: str, shard: str, tracked: bool
     return 1 if any(code != 0 for _, code, _, _ in results) else 0
 
 
+def run_local(data: dict, fast: bool) -> int:
+    failed: list[str] = []
+    for lane in data["lanes"]:
+        scope = lane.get("local", "full")
+        if scope == "never" or (fast and scope != "fast"):
+            continue
+        for command in lane["commands"]:
+            if command["args"][0] == "hack" and shutil.which("cargo-hack") is None:
+                print(f"\n== SKIPPED (cargo-hack not installed; CI runs it): cargo {' '.join(command['args'])}", flush=True)
+                continue
+            for argv in plan_command(command, "local", False, "1/1"):
+                cmd = ["cargo", *argv]
+                print(f"\n== {' '.join(cmd)}", flush=True)
+                if subprocess.run(cmd, cwd=ROOT).returncode != 0:
+                    failed.append(f"{lane['name']}: {' '.join(cmd)}")
+    for f in failed:
+        print(f"ci-feature-lanes: FAILED {f}", file=sys.stderr)
+    return 1 if failed else 0
+
+
 def cargo_metadata() -> dict:
     out = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
@@ -187,8 +216,9 @@ def lint(data: dict, metadata: dict) -> list[str]:
             for t in command.get("tracked", []):
                 if not isinstance(t.get("issue"), int):
                     problems.append(f"{lane['name']}: tracked entry without an issue number: {t}")
-                if t["os"] not in data["oses"]:
-                    problems.append(f"{lane['name']}: tracked entry for unknown os {t['os']}")
+                for o in t["os"] if isinstance(t["os"], list) else [t["os"]]:
+                    if o not in data["oses"] + ["local"]:
+                        problems.append(f"{lane['name']}: tracked entry for unknown os {o}")
             if args[0] == "hack":
                 hack_each_feature = hack_each_feature or "--each-feature" in args
                 if "--exclude-features" in args:
@@ -317,6 +347,8 @@ def main() -> int:
     r.add_argument("--os", required=True)
     r.add_argument("--shard", default="1/1")
     r.add_argument("--tracked", action="store_true")
+    loc = sub.add_parser("local")
+    loc.add_argument("--fast", action="store_true")
     sub.add_parser("lint")
     ns = parser.parse_args()
     if ns.self_test:
@@ -327,6 +359,8 @@ def main() -> int:
         return 0
     if ns.cmd == "run":
         return run_lane(data, ns.lane, ns.os, ns.shard, ns.tracked)
+    if ns.cmd == "local":
+        return run_local(data, ns.fast)
     if ns.cmd == "lint":
         problems = lint(data, cargo_metadata())
         for p in problems:

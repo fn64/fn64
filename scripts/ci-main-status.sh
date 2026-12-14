@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# What did GitHub CI say about main? fn64 lands without waiting on CI
+# (scripts/land.sh), so this is how lanes and the CoS read the post-push signal.
+#
+#   scripts/ci-main-status.sh            latest completed run per workflow on main
+#   scripts/ci-main-status.sh --issues   also list open cross-platform issues
+#
+# Needs an authenticated `gh`. Exit status 1 when a latest required run failed;
+# the "known-failing (tracked)" jobs are expected red and are reported apart.
+set -euo pipefail
+repo="${FN64_REPO:-fn64/fn64}"
+
+show_issues=0
+[[ "${1:-}" == "--issues" ]] && show_issues=1
+
+status=0
+for wf in "CI" "Portable tests" "RT64 oracle parity"; do
+  run="$(gh run list --repo "$repo" --branch main --workflow "$wf" --limit 5 \
+    --json databaseId,status,conclusion,headSha,createdAt,url \
+    --jq '[.[] | select(.status=="completed")][0] // empty')"
+  if [[ -z "$run" ]]; then
+    echo "== $wf: no completed run on main"
+    continue
+  fi
+  id="$(jq -r .databaseId <<<"$run")"
+  echo "== $wf: $(jq -r '.conclusion' <<<"$run") @ $(jq -r '.headSha[0:8]' <<<"$run") ($(jq -r .createdAt <<<"$run"))"
+  echo "   $(jq -r .url <<<"$run")"
+  gh run view "$id" --repo "$repo" --json jobs --jq '
+    .jobs[] | select(.conclusion=="failure")
+    | "   " + (if (.name | startswith("known-failing")) then "TRACKED " else "FAILED  " end) + .name + "  " + .url' || true
+  if gh run view "$id" --repo "$repo" --json jobs \
+      --jq '.jobs[] | select(.conclusion=="failure" and (.name|startswith("known-failing")|not)) | .name' | grep -q .; then
+    status=1
+  fi
+done
+
+if [[ $show_issues -eq 1 ]]; then
+  echo "== open cross-platform issues"
+  gh issue list --repo "$repo" --label cross-platform --state open --limit 100 \
+    --json number,title,labels --jq '.[] | "   #\(.number) [\([.labels[].name | select(. == "linux" or . == "windows")] | join(","))] \(.title)"'
+fi
+exit $status
