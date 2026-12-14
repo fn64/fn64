@@ -1343,6 +1343,13 @@ fn recreating_queue_with_blocked_waiters_orphans_them_cleanly() {
     assert!(!exec.run_one_step());
     assert_eq!(got.get(), None);
 
+    // Direct osStartThread on an orphaned waiter is a no-op (matching libultra
+    // osStartThread on an OS_STATE_WAITING thread): it must not panic or wake it.
+    exec.start_thread(1);
+    assert!(!exec.run_one_step());
+    assert_eq!(got.get(), None);
+    assert_eq!(exec.control_evidence_snapshot().orphaned_waits.len(), 2);
+
     // osStopThread + osStartThread detaches thread 1 from orphaned_waits and
     // re-evaluates its recv against the recreated queue, receiving 0x99.
     exec.stop_thread(1);
@@ -1386,5 +1393,38 @@ fn orphaned_wait_invariants_reject_corrupt_entries() {
             1,
             ThreadState::Stopped,
         ))
+    );
+
+    let mut never_started = Executor::new();
+    never_started.create_mesg_queue(q, 1);
+    never_started.create_thread(1, 10, |_, _| {});
+    never_started
+        .threads
+        .get_mut(&1)
+        .unwrap()
+        .set_state(ThreadState::BlockedOnRecv);
+    never_started
+        .orphaned_waits
+        .insert(1, StoppedQueueWait::Recv(q));
+    assert_eq!(
+        never_started.validate_control_evidence_invariants(),
+        Err(ExecutorControlInvariantError::OrphanedWaitNeverStarted(1))
+    );
+
+    let mut missing_queue = Executor::new();
+    missing_queue.create_mesg_queue(q, 1);
+    missing_queue.create_thread(1, 10, move |y, _| {
+        let _ = y.suspend(Yield::BlockOnRecv {
+            mq_addr: q,
+            may_block: true,
+        });
+    });
+    missing_queue.start_thread(1);
+    while missing_queue.run_one_step() {}
+    missing_queue.create_mesg_queue(q, 1);
+    missing_queue.queues.remove(&q.offset());
+    assert_eq!(
+        missing_queue.validate_control_evidence_invariants(),
+        Err(ExecutorControlInvariantError::OrphanedWaitUnknownQueue(1, q))
     );
 }

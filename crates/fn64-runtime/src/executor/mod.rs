@@ -303,6 +303,8 @@ pub enum ExecutorControlInvariantError {
     SenderWaiterStateMismatch(ThreadId, ThreadState),
     BlockedThreadMissingWaiter(ThreadId),
     OrphanedWaitCompletedResume(ThreadId),
+    OrphanedWaitNeverStarted(ThreadId),
+    OrphanedWaitUnknownQueue(ThreadId, RdramAddr),
     SuspendedWaitThreadNotStopped(ThreadId),
     PendingResumeUnknownThread(ThreadId),
     PendingResumeThreadNotRunnable(ThreadId, ThreadState),
@@ -700,27 +702,38 @@ impl Executor {
             if !waiters.insert(id) {
                 return Err(ExecutorControlInvariantError::DuplicateWaiterThread(id));
             }
-            match wait {
-                StoppedQueueWait::Recv(_) if thread.state() != ThreadState::BlockedOnRecv => {
-                    return Err(ExecutorControlInvariantError::ReceiverWaiterStateMismatch(
-                        id,
-                        thread.state(),
-                    ));
+            let queue_addr = match wait {
+                StoppedQueueWait::Recv(queue_addr) => {
+                    if thread.state() != ThreadState::BlockedOnRecv {
+                        return Err(ExecutorControlInvariantError::ReceiverWaiterStateMismatch(
+                            id,
+                            thread.state(),
+                        ));
+                    }
+                    queue_addr
                 }
-                StoppedQueueWait::Send(_, _, _)
-                    if thread.state() != ThreadState::BlockedOnSend =>
-                {
-                    return Err(ExecutorControlInvariantError::SenderWaiterStateMismatch(
-                        id,
-                        thread.state(),
-                    ));
+                StoppedQueueWait::Send(queue_addr, _, _) => {
+                    if thread.state() != ThreadState::BlockedOnSend {
+                        return Err(ExecutorControlInvariantError::SenderWaiterStateMismatch(
+                            id,
+                            thread.state(),
+                        ));
+                    }
+                    queue_addr
                 }
                 StoppedQueueWait::CompletedResume(_) => {
                     return Err(ExecutorControlInvariantError::OrphanedWaitCompletedResume(
                         id,
                     ));
                 }
-                _ => {}
+            };
+            if !thread.has_started() {
+                return Err(ExecutorControlInvariantError::OrphanedWaitNeverStarted(id));
+            }
+            if !self.queues.contains_key(&queue_addr.offset()) {
+                return Err(ExecutorControlInvariantError::OrphanedWaitUnknownQueue(
+                    id, queue_addr,
+                ));
             }
         }
         for (&id, thread) in &self.threads {
@@ -1298,6 +1311,12 @@ impl Executor {
             .threads
             .get_mut(&id)
             .unwrap_or_else(|| panic!("osStartThread: no such thread id {id}"));
+        if self.orphaned_waits.contains_key(&id) {
+            // Public libultra `osStartThread` only schedules `OS_STATE_STOPPED`
+            // threads; a waiting thread unlinked by `osCreateMesgQueue` remains
+            // parked until explicitly stopped or destroyed.
+            return;
+        }
         assert_eq!(
             thread.state(),
             ThreadState::Stopped,
