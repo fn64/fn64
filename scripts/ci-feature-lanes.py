@@ -45,6 +45,13 @@ def load(path: Path = DATA) -> dict:
     return json.loads(path.read_text())
 
 
+def entry_filter(entry: dict) -> str | None:
+    if "tests_file" in entry:
+        names = [n for n in (ROOT / entry["tests_file"]).read_text().split() if n]
+        return " | ".join(f"test(={n})" for n in names)
+    return entry.get("filter")
+
+
 def tracked_for(command: dict, os_name: str) -> list[dict]:
     return [
         t for t in command.get("tracked", [])
@@ -56,21 +63,32 @@ def lane_shards(lane: dict) -> int:
     return int(lane.get("shards", 1))
 
 
+def effective_shards(lane: dict, os_name: str, tracked: bool) -> int:
+    """Tracked cells shard only when they re-run a big part of the lane (whole
+    commands or a tests_file); a handful of filtered tests must match in one
+    process so a stale filter is an error, not an empty partition."""
+    if not tracked:
+        return lane_shards(lane)
+    heavy = any(
+        "filter" not in t
+        for c in lane["commands"]
+        for t in tracked_for(c, os_name)
+    )
+    return lane_shards(lane) if heavy else 1
+
+
 def matrix(data: dict, kind: str) -> list[dict]:
+    """One cell per (os, lane, shard) that has something to run in this mode."""
     cells = []
     for os_name in data["oses"]:
         for lane in data["lanes"]:
-            if kind == "required":
-                for shard in range(1, lane_shards(lane) + 1):
-                    cells.append(
-                        {
-                            "os": os_name,
-                            "lane": lane["name"],
-                            "shard": f"{shard}/{lane_shards(lane)}",
-                        }
-                    )
-            elif any(tracked_for(c, os_name) for c in lane["commands"]):
-                cells.append({"os": os_name, "lane": lane["name"], "shard": "1/1"})
+            count = effective_shards(lane, os_name, kind == "tracked")
+            for shard in range(1, count + 1):
+                label = f"{shard}/{count}"
+                if any(
+                    plan_command(c, os_name, kind == "tracked", label) for c in lane["commands"]
+                ):
+                    cells.append({"os": os_name, "lane": lane["name"], "shard": label})
     return cells
 
 
@@ -79,8 +97,11 @@ def plan_command(command: dict, os_name: str, tracked: bool, shard: str) -> list
     entries = tracked_for(command, os_name)
     args = list(command["args"])
     runs: list[list[str]] = []
-    whole = [t for t in entries if "filter" not in t]
-    filters = [t["filter"] for t in entries if "filter" in t]
+    index, count = shard.split("/")
+    if "only_shard" in command and int(index) != command["only_shard"]:
+        return []
+    whole = [t for t in entries if "filter" not in t and "tests_file" not in t]
+    filters = [f for f in (entry_filter(t) for t in entries) if f]
     if tracked:
         if whole:
             runs.append(args)
@@ -92,8 +113,9 @@ def plan_command(command: dict, os_name: str, tracked: bool, shard: str) -> list
         if filters:
             args = args + ["-E", "not (" + " | ".join(f"({f})" for f in filters) + ")"]
         runs.append(args)
+    if args[0] == "hack" and command.get("sharded") and int(count) > 1:
+        runs = [r + ["--partition", f"{index}/{count}"] for r in runs]
     if tuple(args[:2]) == TEST_VERB:
-        index, count = shard.split("/")
         if int(count) > 1:
             runs = [r + ["--partition", f"hash:{index}/{count}"] for r in runs]
         runs = [r[:2] + ["--profile", "ci"] + r[2:] for r in runs]
@@ -138,8 +160,8 @@ def run_lane(data: dict, lane_name: str, os_name: str, shard: str, tracked: bool
         with open(out, "a", encoding="utf-8") as fh:
             fh.write(f"### {lane_name} {shard} ({os_name}, {mode})\n\n{table}\n\n")
     if not results:
-        print(f"lane {lane_name} has nothing to run for {os_name} in this mode", file=sys.stderr)
-        return 1
+        print(f"lane {lane_name} {shard} has nothing to run for {os_name} in this mode")
+        return 0
     return 1 if any(code != 0 for _, code, _, _ in results) else 0
 
 
@@ -223,6 +245,8 @@ def lint(data: dict, metadata: dict) -> list[str]:
             for t in command.get("tracked", []):
                 if not isinstance(t.get("issue"), int):
                     problems.append(f"{lane['name']}: tracked entry without an issue number: {t}")
+                if "tests_file" in t and not (ROOT / t["tests_file"]).is_file():
+                    problems.append(f"{lane['name']}: tracked tests_file {t['tests_file']} is missing")
                 for o in t["os"] if isinstance(t["os"], list) else [t["os"]]:
                     if o not in data["oses"] + ["local"]:
                         problems.append(f"{lane['name']}: tracked entry for unknown os {o}")
@@ -312,7 +336,10 @@ def self_test() -> int:
     req = [m for m in matrix(data, "required")]
     assert len(req) == 4 and req[0]["shard"] == "1/2", req
     trk = matrix(data, "tracked")
-    assert trk == [{"os": "b", "lane": "x", "shard": "1/1"}], trk
+    assert trk == [
+        {"os": "b", "lane": "x", "shard": "1/2"},
+        {"os": "b", "lane": "x", "shard": "2/2"},
+    ], trk
     cmds = data["lanes"][0]["commands"]
     assert plan_command(cmds[0], "b", False, "2/2") == [
         ["nextest", "run", "--profile", "ci", "-p", "p", "--partition", "hash:2/2"]

@@ -84,7 +84,7 @@ jobs:
         run: python3 scripts/ci-feature-lanes.py run ${{ matrix.lane }} --os ${{ matrix.os }} --shard ${{ matrix.shard }}
 
   known-failing:
-    name: known-failing (tracked) ${{ matrix.lane }} (${{ matrix.os }})
+    name: known-failing (tracked) ${{ matrix.lane }} ${{ matrix.shard }} (${{ matrix.os }})
     needs: plan
     if: needs.plan.outputs.tracked != '[]'
     runs-on: ${{ matrix.os }}
@@ -115,7 +115,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers zsh
       - name: Run tracked failures (red until fixed)
-        run: python3 scripts/ci-feature-lanes.py run ${{ matrix.lane }} --os ${{ matrix.os }} --tracked
+        run: python3 scripts/ci-feature-lanes.py run ${{ matrix.lane }} --os ${{ matrix.os }} --shard ${{ matrix.shard }} --tracked
 
   gate:
     name: portable tests (all)
