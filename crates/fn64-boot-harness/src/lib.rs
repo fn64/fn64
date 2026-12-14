@@ -173,11 +173,13 @@ pub const fn rdram_len() -> usize {
 
 /// Allocate the process's single RDRAM buffer, including the sparse raw
 /// MMIO/non-RDRAM window generated code can address directly, and seed the IPL-owned boot
-/// globals that libultra/game initialization reads before any shim runs.
-pub fn new_rdram(tv_type: TvType) -> Vec<u8> {
+/// globals that libultra/game initialization reads before any shim runs. The
+/// ROM's IPL3 build selects the CIC-specific words.
+pub fn new_rdram(tv_type: TvType, rom: &[u8]) -> Vec<u8> {
     fn64_abi::configure_tv_type(tv_type);
     let mut rdram = vec![0; rdram_len()];
-    fn64_runtime::IplBootGlobals::cold(tv_type).install(&mut rdram);
+    fn64_runtime::IplBootGlobals::cold(tv_type, fn64_runtime::Ipl3Build::identify(rom))
+        .install(&mut rdram);
     rdram
 }
 

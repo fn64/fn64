@@ -95,7 +95,7 @@ fn rdram_length_covers_physical_memory_and_raw_mmio_window() {
 #[test]
 fn television_standard_is_explicit_boot_state_not_zero_fill_accident() {
     for (tv_type, expected) in [(TvType::Pal, 0), (TvType::Ntsc, 1), (TvType::Mpal, 2)] {
-        let rdram = new_rdram(tv_type);
+        let rdram = new_rdram(tv_type, &[]);
         let view = fn64_runtime::RdramView::from_storage(&rdram);
         assert_eq!(view.read_u32(fn64_runtime::OS_TV_TYPE_ADDR), expected);
         assert_eq!(

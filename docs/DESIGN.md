@@ -889,10 +889,21 @@ link cleanly on Windows MSVC without a C toolchain while trapping loudly if the
 bridge entry points are reached without a linked C game. Which
 sections begin resident and all input/save/render/audio policy remain local
 to each harness because those choices differ by game and host.
-The allocation API requires a typed `TvType` (`Pal`/`Ntsc`/`Mpal`) and installs
-the IPL-owned `osTvType`, `osRomBase`, `osResetType`, and `osMemSize` globals
-before thread 0 runs; `osMemSize` reports the 8 MiB `DEFAULT_RDRAM_SIZE` fn64
-populates. New process allocations explicitly select the public cold-reset value;
+The allocation API requires a typed `TvType` (`Pal`/`Ntsc`/`Mpal`) and the ROM,
+and installs the IPL-owned `osTvType`, `osRomType`, `osRomBase`, `osResetType`,
+and `osMemSize` globals before thread 0 runs; `osMemSize` reports the 8 MiB
+`DEFAULT_RDRAM_SIZE` fn64 populates. The ROM's IPL3 build (`Ipl3Build`, keyed
+by the SHA-256 of ROM `[0x40, 0x1000)`) selects the CIC-specific words. Measured
+from the unencrypted IPL3 code of every build in the permitted corpus: the
+6103/7103 build stores `osCicId = 6103` at `0x8000_0310`; the 6105/7105 build
+stores `osCicId = 6105` and also writes the RDRAM size to `0x8000_03F0` before
+copying it to `osMemSize`; the 6102/7101 build never writes `osCicId`. The
+6106/7106 second stage is encrypted in ROM and 7102 is absent from the corpus,
+so those builds receive only the common words. Every measured build also stores the
+PIF hand-off `s7` as `osVersion` at `0x8000_0314`; fn64 does not seed that word
+yet, so it stays zero until a public source fixes the retail `s7` value. Titles read `osCicId` directly:
+one 6105 title starts its main thread only when `osCicId == 6105`.
+New process allocations explicitly select the public cold-reset value;
 `osRomBase` receives the cartridge's canonical KSEG1 base. A zero-filled buffer
 is not valid console boot state: generated initialization reads these globals
 before any ABI shim can repair them.

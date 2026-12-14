@@ -1195,7 +1195,7 @@ mod game {
                 );
                 netplay_boot_policy.extend(effective_flash_handle_policy.to_le_bytes());
             }
-            let mut rdram = fn64_boot_harness::new_rdram(tv_type);
+            let mut rdram = fn64_boot_harness::new_rdram(tv_type, &rom_bytes);
             fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
             fn64_abi::load_rom(rom_bytes.clone());
             if let Some(handle) = flash_handle {
@@ -4613,7 +4613,7 @@ mod cold_running_thread_tests {
             .name("fn64-emu".into())
             .spawn(move || {
                 for session in 0..2 {
-                    let mut rdram = fn64_boot_harness::new_rdram(tv_type);
+                    let mut rdram = fn64_boot_harness::new_rdram(tv_type, &rom_bytes);
                     fn64_boot_harness::seed_ipl3_image(&mut rdram, &rom_bytes);
                     fn64_abi::load_rom(rom_bytes.clone());
                     let section_indices: Vec<_> = crate::recompiled::RECOMPILED_SECTION_GEOMETRY

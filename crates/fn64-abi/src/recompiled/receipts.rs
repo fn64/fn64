@@ -830,7 +830,8 @@ impl<'a> BootstrapImportTransactionV1<'a> {
         // what the `vec![0; rdram_len]` this replaced relied on -- so the
         // bytes the transaction starts from are identical either way.
         let mut storage = crate::write_barrier::ProcessRdram::new(rdram_len);
-        fn64_runtime::IplBootGlobals::cold(tv_type).install(&mut storage);
+        fn64_runtime::IplBootGlobals::cold(tv_type, fn64_runtime::Ipl3Build::identify(rom))
+            .install(&mut storage);
         Ok(Self {
             install,
             rom,
