@@ -41,15 +41,17 @@ def normalize_location(location: str, *, crate_relative: bool = False) -> str:
 
 
 # Absolute paths inside a message (a panic header, an error naming a file).
-# A Rust source path (no spaces, ending in .rs) is kept repo-relative, or as
-# its file name outside the repo (generated code), so the text after it still
-# tells failures apart. Any other absolute path may be a ROM file, whose name
-# can hold spaces, quotes, colons and brackets: it is scrubbed through to a
-# known OS error phrase, else to the end of the line, so no part of it leaks.
-_SOURCE_PATH = re.compile(r"(?<![\w.~-])/(?:[\w.@+-]+/)*[\w.@+-]+\.rs(?![\w.])")
+# A Rust source location (a space-free path ending in .rs and followed by
+# :<line>) is kept repo-relative, or as its file name outside the repo
+# (generated code), so the text after it still tells failures apart. Any other
+# absolute path may be a ROM file, whose name can hold spaces, quotes, colons,
+# brackets and even ".rs" or an OS error phrase: it is scrubbed through to an
+# OS error that ends the line, else to the end of the line.
+_SOURCE_PATH = re.compile(r"(?<![\w.~-])/(?:[\w.@+-]+/)*[\w.@+-]+\.rs(?=:\d)")
 _ABS_START = re.compile(r"(?<![\w.~-])/(?=[^\s/])")
-_OS_ERROR = re.compile(r"(?::\s*|\s+\(|\s+-\s+)(?:no such file or directory|permission denied|is a directory|not a directory|"
-                       r"file exists|operation not permitted|invalid argument|os error \d+)", re.I)
+_OS_ERROR_TAIL = re.compile(r"(?:(?::\s*|\s+-\s+)(?:no such file or directory|permission denied|is a directory|not a directory|"
+                            r"file exists|operation not permitted|invalid argument)(?:\s*\(os error \d+\))?|\s*\(os error \d+\))\s*$",
+                            re.I)
 
 
 def scrub_paths(text: str) -> str:
@@ -60,13 +62,11 @@ def scrub_paths(text: str) -> str:
         rel = _LOCATION_ROOTS.match(m.group(0))
         return next(g for g in rel.groups() if g) if rel else m.group(0).rsplit("/", 1)[-1]
     text = _SOURCE_PATH.sub(source, text)
-    out, i = [], 0
-    while m := _ABS_START.search(text, i):
-        out.append(text[i:m.start()] + "<path>")
-        err = _OS_ERROR.search(text, m.start())
-        i = err.start() if err else len(text)
-    out.append(text[i:])
-    return "".join(out)
+    m = _ABS_START.search(text)
+    if m is None:
+        return text
+    tail = _OS_ERROR_TAIL.search(text, m.start())
+    return text[:m.start()] + "<path>" + (tail.group(0) if tail else "")
 
 
 def _normalize_message(message: str) -> str:

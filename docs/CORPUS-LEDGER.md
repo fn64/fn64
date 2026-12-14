@@ -42,14 +42,19 @@ into a panic:
   and boot capture go failed < ok.
 - A ROM regresses when its stage reached drops (`stage C -> B`), or when it
   stays at the same stage but crashes at fewer VI fields than the earlier run
-  reached (`fields 1800 -> 400 at stage B`).
+  reached (`fields 1800 -> 400 at stage B`). Stage D runs compare fields the
+  same way within a tier.
+- A drop needs evidence: the new row must measure the earlier top rung as
+  not shown. A row that did not measure it (no counters, or a Stage D
+  `no_record`) has no stage for that comparison, so it is not flagged.
 - A ROM that ran 1800 fields without a gfx task and now reaches gfx tasks
   before a known renderer refusal has moved up from B to C. It is progress,
   not a regression.
 - A run that exits cleanly, or hits a wall or CPU cap, before the horizon is
   not compared on fields. How far it got depends on the host's load.
 - Each entry also carries `first_gfx_field` before and after, where the probe
-  printed it.
+  printed it, and `"rule": "stage-reached"`. Lines written before this rule
+  carry a `dropped` list instead.
 
 `ledger diff` lists stage regressions the same way. Its per-metric up/down
 counts, and the dashboard's diff, are metric moves only. A ROM can lose one
@@ -221,10 +226,12 @@ signatures also remove absolute paths from a message, so no signature carries a
 host path, a user name, a worktree or a ROM file name, and the same panic reads
 the same from every checkout:
 
-- A Rust source path (no spaces, ending in `.rs`) becomes `crates/...`, or its
-  file name when it lies outside the repo (generated code).
-- Any other absolute path becomes `<path>`, through to a known OS error
-  ("No such file or directory", "os error 2", ...) or else the end of the line.
+- A Rust source location (no spaces, `.rs` followed by `:<line>`) becomes
+  `crates/...`, or its file name when it lies outside the repo (generated
+  code). A `.rs` inside a file or directory name is not a location.
+- Any other absolute path becomes `<path>` through to the end of the line,
+  keeping only an OS error that ends the line ("No such file or directory",
+  "(os error 2)", ...). Error text inside a file name is not kept.
   ROM file names hold spaces, quotes, colons and brackets, so the scrub would
   rather drop the rest of a line than leak part of a name.
 
@@ -281,9 +288,12 @@ also lists the files it skips and why.
 counted them. 55 match: all 350 rows have a ROM key, they are 341 distinct
 ROMs, every result has a fixed index row, byte-order twins never disagree
 within a run, and latest-summary.json, the reel and the Stage D sample (each
-with the main run recorded from that directory) are present. A missing source,
-run, measurement or claim is a gap, never a match; a claim about a run picks
-the main-scope run with the most index rows. The 9 gaps:
+with the main run recorded from that exact directory) are present. A missing
+source, run, measurement or claim is a gap, never a match; a count over runs
+that never measured the metric is a gap, not zero; a claim about a run picks
+the main-scope run with the most index rows. A source matches a run only by
+its exact recorded path (relative, absolute, resolved or `~` spelling), never
+by a shared suffix. The 9 gaps:
 
 - **Stage A is short: 256 against latest-summary.json's 264.** The file said
   261 at first ingest and was hand-edited to 264 since; the ledger has no run

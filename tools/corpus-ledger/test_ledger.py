@@ -935,6 +935,64 @@ class RecordTests(unittest.TestCase):
             rc, out = self.cli("record", "--kind", "stage-d", "--sha", (self.sha_a, self.sha_b)[i], str(d))
         self.assertIn("stage D1 -> D0", out)
 
+    def test_scrub_ignores_rs_and_error_text_inside_a_file_name(self):
+        for message, want in {
+            "open /vault/cache.rs/PRIVATE.z64: Permission denied": "refuse:open <path>: Permission denied",
+            "open /vault/a.rs PRIVATE.z64: Permission denied": "refuse:open <path>: Permission denied",
+            "open /vault/data: Permission denied PRIVATE.z64: No such file or directory": "refuse:open <path>: No such file or directory",
+        }.items():
+            self.assertEqual(sig.refusal_signature(message), want, message)
+
+    def test_reconcile_binds_sources_to_their_exact_directory_and_needs_measurements(self):
+        pm = self.root / "pm"
+        sample = pm / "fn64-stage-d/sample"
+        sample.mkdir(parents=True)
+        (sample / "verdicts.json").write_text(json.dumps({ROMS[0]: {"d0": True}}))
+        (sample / "summary.json").write_text(json.dumps({"roms": 1, "d0_survived": 1, "d1_input_responsive": 0, "d2_sustained_play": 0}))
+        backup = pm / "backup-fn64-stage-d/sample"
+        backup.mkdir(parents=True)
+        (backup / "verdicts.json").write_text(json.dumps({ROMS[1]: {"d0": True}}))
+        self.assertEqual(self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, str(backup))[0], 0)
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("rc.jsonl", [{"sha256": ROMS[0], "rc": 0}])))[0], 0)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        index = json.loads(self.index.read_text())["entries"]
+        rows = {r["check"]: r for r in reconcile.run(state, index, pm)}
+        self.assertFalse(rows["Stage D source (verdicts.json) and its main run present"]["match"])
+        self.assertNotIn("Stage D ROMs measured", rows)
+        self.assertEqual(self.cli("record", "--kind", "stage-d", "--sha", self.sha_a, str(sample))[0], 0)
+        state = views.load_state(store.connect(self.ldir), self.index_rows())
+        rows = {r["check"]: r for r in reconcile.run(state, index, pm)}
+        self.assertTrue(rows["Stage D source (verdicts.json) and its main run present"]["match"])
+        self.assertTrue(rows["Stage D ROMs measured"]["match"])
+        sweep = next(r for r in state.runs if r["kind"] == "sweep-60f")
+        self.assertEqual([reconcile._metric_count(state, sweep, m) for m in ("rc0", "B", "C", "NU")], [1, None, None, None])
+
+    def test_stage_d_crash_at_fewer_fields_in_one_tier_regresses(self):
+        for i, (sha, verdict) in enumerate(((self.sha_a, {"d0": True, "d1": True, "fields": 1800}),
+                                            (self.sha_b, {"d0": True, "d1": True, "fields": 400,
+                                                          "crash": {"site": "fn64-abi/src/t.rs:9:1", "message": "late"}}))):
+            d = self.root / f"sdc{i}"
+            d.mkdir()
+            (d / "verdicts.json").write_text(json.dumps({ROMS[0]: verdict}))
+            rc, out = self.cli("record", "--kind", "stage-d", "--sha", sha, str(d))
+            self.assertEqual(rc, 0, out)
+        self.assertIn("fields 1800 -> 400 at stage D1", out)
+
+    def test_an_unmeasured_rung_is_not_a_stage_drop(self):
+        before = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "vi_fields": 60, "gfx_tasks": 4, "blank": False},
+                  {"sha256": ROMS[1], "rc": 0, "vi_irqs": 60, "vi_fields": 60, "gfx_tasks": 4, "blank": True}]
+        after = [{"sha256": ROMS[0], "rc": 0, "vi_irqs": 60, "vi_fields": 60, "gfx_tasks": 4},
+                 {"sha256": ROMS[1], "rc": 0, "vi_irqs": 60, "vi_fields": 60}]
+        self.assertEqual(self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_a, str(self.sweep("u1.jsonl", before)))[0], 0)
+        rc, out = self.cli("record", "--kind", "sweep-60f", "--sha", self.sha_b, str(self.sweep("u2.jsonl", after)))
+        self.assertIn("0 regression", out)
+        for i, (sha, verdict) in enumerate(((self.sha_a, {"d0": True, "d1": True}), (self.sha_b, {"blocker": "no_record"}))):
+            d = self.root / f"sdn{i}"
+            d.mkdir()
+            (d / "verdicts.json").write_text(json.dumps({ROMS[2]: verdict}))
+            rc, out = self.cli("record", "--kind", "stage-d", "--sha", sha, str(d))
+        self.assertIn("0 regression", out)
+
     def test_private_writes_are_0600_whatever_was_there_before(self):
         self.ldir.mkdir(mode=0o700)
         target = self.ldir / "scoreboard.json"

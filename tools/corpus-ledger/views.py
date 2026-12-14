@@ -272,7 +272,10 @@ def stage_reached(row, kind: str) -> tuple[str, int, int | None] | None:
         rank = max((i + 1 for i, v in enumerate(shown) if v), default=0)
         return (RUNTIME_LADDER[rank - 1] if rank else "none", rank, row["vi_fields"])
     if kind == "stage-d":
-        return None if row["d_tier"] is None else (row["d_tier"], D_RANK[row["d_tier"]], None)
+        # A no_record verdict means Stage D found nothing to judge: unmeasured, not tier none.
+        if row["d_tier"] is None or row["d_blocker"] == "no_record":
+            return None
+        return (row["d_tier"], D_RANK[row["d_tier"]], row["vi_fields"])
     value = metric(row, "A" if kind == "aot-gate" else "rc0", kind)
     if value is None:
         return None
@@ -289,7 +292,10 @@ def _first_gfx_field(row) -> int | None:
 
 def regression(prev, row, kind: str) -> str | None:
     """A regression is a drop in the highest stage reached, or, at the same
-    stage, a crash at fewer VI fields than the earlier run reached. A crash on
+    stage, a crash at fewer VI fields than the earlier run reached. A drop
+    needs evidence: the earlier run's top rung must be measured and lost in
+    the new run (False, which includes a crash that printed no counters); a
+    rung the new run did not measure leaves the stage unknown, not lower. A crash on
     its own is not one: a ROM that now reaches gfx tasks and then panics has
     progressed from a clean run that never submitted one. Fields count only
     when the new run crashed: a run that exits cleanly or hits a wall or CPU
@@ -298,6 +304,8 @@ def regression(prev, row, kind: str) -> str | None:
     if a is None or b is None:
         return None
     if b[1] < a[1]:
+        if kind in RUNTIME_KINDS and metric(row, a[0], kind) is not False:
+            return None
         return f"stage {a[0]} -> {b[0]}"
     if (b[1] == a[1] and a[2] is not None and b[2] is not None and b[2] < a[2]
             and crashed(row) and not row["timed_out"]):
@@ -324,7 +332,7 @@ def regressions_vs_previous(state: State, run_id: int) -> list[dict]:
             out.append({
                 "rom": rom, "regression": what, "run_id": run_id, "kind": run["kind"], "fn64_sha": run["fn64_sha"],
                 "prev_run_id": prev_run["run_id"], "prev_fn64_sha": prev_run["fn64_sha"],
-                "first_gfx_field": [_first_gfx_field(prev), _first_gfx_field(row)],
+                "rule": "stage-reached", "first_gfx_field": [_first_gfx_field(prev), _first_gfx_field(row)],
                 "signature": row["signature"], "prev_signature": prev["signature"],
             })
     return out
