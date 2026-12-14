@@ -168,6 +168,44 @@ impl PhysicalTmemState {
         (address < TMEM_LEN).then(|| self.last_touched_generation[address])
     }
 
+    /// Snapshots durable physical TMEM into an isolated task-local shadow for
+    /// speculative Graphics HLE execution. Never mutates `self` until
+    /// [`Self::commit_hle_shadow`] runs on atomic commit.
+    pub(crate) fn snapshot_for_hle(&self) -> HlePhysicalTmemShadow {
+        HlePhysicalTmemShadow {
+            state_identity: self.identity,
+            base_generation: self.generation,
+            bytes: self.bytes.clone(),
+            valid: self.valid.clone(),
+            last_load_epoch: self.last_load_epoch,
+            modified: false,
+        }
+    }
+
+    /// Atomically commits a speculative HLE TMEM shadow onto durable physical
+    /// TMEM after the entire HLE task has succeeded.
+    pub(crate) fn commit_hle_shadow(&mut self, shadow: &HlePhysicalTmemShadow) {
+        if !shadow.modified {
+            return;
+        }
+        assert_eq!(
+            self.identity, shadow.state_identity,
+            "HlePhysicalTmemShadow cannot commit to a different PhysicalTmemState"
+        );
+        let next_gen = self.generation.saturating_add(1);
+        for address in 0..TMEM_LEN {
+            if self.bytes[address] != shadow.bytes[address]
+                || self.valid[address] != shadow.valid[address]
+            {
+                self.bytes[address] = shadow.bytes[address];
+                self.valid[address] = shadow.valid[address];
+                self.last_touched_generation[address] = next_gen;
+            }
+        }
+        self.generation = next_gen;
+        self.last_load_epoch = shadow.last_load_epoch;
+    }
+
     /// Begins the first load in one packet-local physical TMEM transaction.
     /// Later loads are chained from [`PhysicalTmemPacketTransaction`].
     pub fn stage_transfer(
@@ -521,6 +559,163 @@ impl PhysicalTmemPacketTransaction {
 }
 
 /// One in-progress complete-word load inside a packet transaction.
+/// Task-local physical TMEM shadow used by speculative Graphics HLE execution.
+///
+/// Reuses the exact `TmemTransferPlan` word-to-physical-lane projection and
+/// LoadBlock sweep validity rule as [`PhysicalTmemState`], without mutating
+/// durable TMEM until the entire HLE task commits atomically.
+#[derive(Clone, Debug)]
+pub(crate) struct HlePhysicalTmemShadow {
+    state_identity: PhysicalTmemStateIdentity,
+    base_generation: u64,
+    bytes: Box<[u8; TMEM_LEN]>,
+    valid: Box<[bool; TMEM_LEN]>,
+    last_load_epoch: Option<TmemLoadEpoch>,
+    modified: bool,
+}
+
+impl HlePhysicalTmemShadow {
+    pub(crate) fn apply_load(
+        &mut self,
+        load: &super::wire::HleTmemLoad,
+        mut read_logical: impl FnMut(u32, &mut [u8]) -> bool,
+    ) -> Result<(), PhysicalTmemError> {
+        let word_count = load.transfer_words;
+        let is_block = matches!(load.kind, super::TmemLoadKind::Block { .. });
+        let is_tlut = matches!(load.kind, super::TmemLoadKind::Tlut { .. });
+        let mut block_footprint: Option<(u16, u16)> = None;
+
+        for word_idx in 0..word_count {
+            let geometry = super::types::project_tmem_transfer_word(
+                load.descriptor,
+                load.kind,
+                load.layout,
+                load.transfer_words,
+                load.words_per_row,
+                word_idx,
+            )
+            .map_err(|_| PhysicalTmemError::InvalidPhysicalFragment)?;
+            let src_len: usize = if is_tlut { 2 } else { 8 };
+            let src_addr = match load.kind {
+                super::TmemLoadKind::Block { .. } => {
+                    let base = load
+                        .source_ranges
+                        .first()
+                        .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?;
+                    base.start()
+                        .get()
+                        .checked_add(u32::from(word_idx) * 8)
+                        .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?
+                }
+                super::TmemLoadKind::Tlut { .. } => {
+                    let base = load
+                        .source_ranges
+                        .first()
+                        .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?;
+                    base.start()
+                        .get()
+                        .checked_add(u32::from(word_idx) * 2)
+                        .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?
+                }
+                super::TmemLoadKind::Tile { .. } => {
+                    let wpr = usize::from(load.words_per_row);
+                    if wpr == 0 {
+                        return Err(PhysicalTmemError::InvalidPhysicalFragment);
+                    }
+                    let row = usize::from(word_idx) / wpr;
+                    let within = usize::from(word_idx) % wpr;
+                    let row_range = load
+                        .source_ranges
+                        .get(row)
+                        .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?;
+                    row_range
+                        .start()
+                        .get()
+                        .checked_add((within * 8) as u32)
+                        .ok_or(PhysicalTmemError::InvalidPhysicalFragment)?
+                }
+            };
+
+            let mut buf = [0u8; 8];
+            if !read_logical(src_addr, &mut buf[..src_len]) {
+                return Err(PhysicalTmemError::InvalidPhysicalFragment);
+            }
+
+            let physical = geometry.physical();
+            if is_block {
+                if let super::TmemTransferPhysicalWord::Linear(_) = physical {
+                    let dst = geometry.destination_word();
+                    block_footprint = Some(match block_footprint {
+                        None => (dst, dst),
+                        Some((low, high)) => (low.min(dst), high.max(dst)),
+                    });
+                }
+            }
+
+            let physical_lanes: [Option<u8>; 8] = if is_tlut {
+                let (hi, lo) = (Some(buf[0]), Some(buf[1]));
+                [hi, lo, hi, lo, hi, lo, hi, lo]
+            } else {
+                let mut lanes = [None; 8];
+                match physical {
+                    super::TmemTransferPhysicalWord::Linear(_) => {
+                        let exchange = usize::from(geometry.odd_row_exchange()) * 4;
+                        for (source_lane, byte) in buf[..src_len].iter().copied().enumerate() {
+                            lanes[source_lane ^ exchange] = Some(byte);
+                        }
+                    }
+                    super::TmemTransferPhysicalWord::SplitBanks { .. } => {
+                        const SOURCE_TO_PHYSICAL_LANE: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
+                        for (source_lane, byte) in buf[..src_len].iter().copied().enumerate() {
+                            lanes[SOURCE_TO_PHYSICAL_LANE[source_lane]] = Some(byte);
+                        }
+                    }
+                }
+                lanes
+            };
+
+            let addresses = fragment_lanes(physical)?;
+            for (lane, address) in addresses.into_iter().enumerate() {
+                if let Some(byte) = physical_lanes[lane] {
+                    self.bytes[address] = byte;
+                    self.valid[address] = true;
+                } else {
+                    self.valid[address] = false;
+                }
+            }
+        }
+
+        if let Some((low_word, high_word)) = block_footprint {
+            for word in low_word..=high_word {
+                let base = usize::from(word) * 8;
+                for address in base..base + 8 {
+                    if address < TMEM_LEN && !self.valid[address] {
+                        self.valid[address] = true;
+                    }
+                }
+            }
+        }
+
+        self.last_load_epoch = Some(load.epoch);
+        self.modified = true;
+        Ok(())
+    }
+}
+
+impl TmemByteSource for HlePhysicalTmemShadow {
+    fn snapshot(&self) -> TmemSnapshotIdentity {
+        TmemSnapshotIdentity::Committed(super::read::PhysicalTmemSnapshotIdentity::new(
+            self.state_identity,
+            self.base_generation,
+        ))
+    }
+
+    fn valid_byte(&self, address: u16) -> Option<u8> {
+        let address = usize::from(address);
+        (address < TMEM_LEN && self.valid[address]).then(|| self.bytes[address])
+    }
+}
+
 pub struct StagedTmemTransaction {
     packet: PhysicalTmemPacketTransaction,
     load_binding: PhysicalTmemLoadBinding,

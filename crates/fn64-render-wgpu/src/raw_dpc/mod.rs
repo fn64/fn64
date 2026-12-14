@@ -20,6 +20,7 @@ pub use texture_rectangle::{
     texture_rectangle_vertices, RawTextureRectangle, TextureRectangleVertex,
 };
 pub use triangle::{RawTriangle, TriangleDecodeError};
+pub(crate) use triangle::{triangle_word_count, TriangleFlags};
 pub use triangle_draw_data::{
     bound_tile_index, neutral_vertex_to_raster_vertex, tmem_load_tile_size,
     MissingTriangleDrawState, RetrievedTriangleDraw,

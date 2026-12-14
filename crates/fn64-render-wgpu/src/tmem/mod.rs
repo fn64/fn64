@@ -56,7 +56,9 @@ pub use gpu_projection::{
     project_committed_tmem, project_tmem, TileBindingParams, TmemGpuProjection,
     TILE_BINDING_PARAMS_BYTES, TMEM_BYTE_WORDS, TMEM_VALIDITY_WORDS,
 };
-pub(crate) use physical::{DeferredPhysicalTmemSuccessor, TmemPrefixSnapshot};
+pub(crate) use physical::{
+    DeferredPhysicalTmemSuccessor, HlePhysicalTmemShadow, TmemPrefixSnapshot,
+};
 pub use physical::{
     PendingTmemTransaction, PhysicalTmemError, PhysicalTmemPacketTransaction, PhysicalTmemState,
     PhysicalTmemStateIdentity, PhysicalTmemTransactionIdentity,
@@ -95,6 +97,6 @@ pub use types::{
 };
 
 pub(crate) use wire::{
-    decode_tmem_command, TmemCommand, TmemSourcePlanStart, LOAD_BLOCK, LOAD_SYNC, LOAD_TILE,
-    LOAD_TLUT, SET_TEXTURE_IMAGE, SET_TILE, SET_TILE_SIZE,
+    decode_tmem_command, decode_tmem_command_for_hle, TmemCommand, TmemSourcePlanStart, LOAD_BLOCK,
+    LOAD_SYNC, LOAD_TILE, LOAD_TLUT, SET_TEXTURE_IMAGE, SET_TILE, SET_TILE_SIZE,
 };

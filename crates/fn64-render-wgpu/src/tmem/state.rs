@@ -116,4 +116,18 @@ impl TmemState {
         self.last_load = Some(load);
         self.armed_load_sync = None;
     }
+
+    pub(crate) fn commit_hle_load(
+        &mut self,
+        tile: TileIndex,
+        epoch: TmemLoadEpoch,
+        size: TileSize,
+    ) {
+        let idx = tile.array_index();
+        self.tiles[idx].size = Some(size);
+        self.tiles[idx].last_load_epoch = Some(epoch);
+        self.next_load_epoch = self.next_load_epoch.max(epoch.get());
+        self.last_load = None;
+        self.armed_load_sync = None;
+    }
 }

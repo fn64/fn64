@@ -83,6 +83,224 @@ impl TmemWireError {
     }
 }
 
+/// Journal-free TMEM load plan produced by [`decode_tmem_command_for_hle`] for
+/// speculative Graphics HLE execution, reusing the exact same wire validation,
+/// `transfer_shape`, and `project_tmem_transfer_word` math as raw-DPC without
+/// forging `fn64-render-ir` submission identities.
+#[derive(Clone, Debug)]
+pub(crate) struct HleTmemLoad {
+    pub(crate) epoch: super::TmemLoadEpoch,
+    pub(crate) descriptor: TileDescriptor,
+    pub(crate) kind: TmemLoadKind,
+    pub(crate) layout: TmemTransferLayout,
+    pub(crate) transfer_words: u16,
+    pub(crate) words_per_row: u16,
+    pub(crate) source_ranges: Vec<PhysicalRange>,
+}
+
+pub(crate) fn decode_tmem_command_for_hle(
+    opcode: u8,
+    w0: u32,
+    w1: u32,
+    layout: PhysicalMemoryLayout,
+    state: &mut TmemState,
+) -> Result<Option<HleTmemLoad>, TmemWireError> {
+    match opcode {
+        SET_TEXTURE_IMAGE => {
+            let image = decode_texture_image(w0, w1, layout)?;
+            state.set_texture_image(image);
+            Ok(None)
+        }
+        SET_TILE => {
+            let tile = tile_index(w1)?;
+            let descriptor = decode_tile_descriptor(w0, w1)?;
+            state.set_tile(tile, descriptor);
+            Ok(None)
+        }
+        SET_TILE_SIZE => {
+            let tile = tile_index(w1)?;
+            let size = tile_size(w0, w1)?;
+            state.set_tile_size(tile, size);
+            Ok(None)
+        }
+        LOAD_SYNC => {
+            let _ = state.load_sync().map_err(TmemWireError::new)?;
+            Ok(None)
+        }
+        LOAD_BLOCK => {
+            let tile = tile_index(w1)?;
+            let (epoch, image, descriptor) = state
+                .load_inputs(tile, layout)
+                .map_err(TmemWireError::new)?;
+            if image.format() == ImageFormat::Yuv {
+                return Err(TmemWireError::new("YUV LoadBlock is deferred"));
+            }
+            let source_s = coordinate((w0 >> 12) & 0x0fff)?;
+            let source_t = coordinate(w0 & 0x0fff)?;
+            let high_s = coordinate((w1 >> 12) & 0x0fff)?;
+            let dxt = TmemDxt::try_new((w1 & 0x0fff) as u16).map_err(TmemWireError::new)?;
+            if high_s.raw() < source_s.raw() {
+                return Err(TmemWireError::new("LoadBlock source span is inverted"));
+            }
+            if source_t.raw() > 1023 {
+                return Err(TmemWireError::new(
+                    "LoadBlock TL exceeds the public ten-bit limit",
+                ));
+            }
+            let texels = u32::from(high_s.raw() - source_s.raw()) + 1;
+            if texels > 2048 {
+                return Err(TmemWireError::new(
+                    "LoadBlock inclusive texel count exceeds 2048",
+                ));
+            }
+            let start_texel = u32::from(source_t.raw())
+                .checked_mul(u32::from(image.width()))
+                .and_then(|v| v.checked_add(u32::from(source_s.raw())))
+                .ok_or(TmemWireError::new("LoadBlock source texel offset overflows"))?;
+            let block_bytes = texel_bytes(image.size(), texels)?
+                .div_ceil(8)
+                .checked_mul(8)
+                .ok_or(TmemWireError::new("LoadBlock padded byte count overflows"))?;
+            let range = source_row_range(layout, image, start_texel, block_bytes, "LoadBlock")?;
+            let size = TileSize::from_wire(
+                source_s,
+                source_t,
+                high_s,
+                coordinate(u32::from(dxt.get()))?,
+            );
+            let kind = TmemLoadKind::Block {
+                source_s,
+                source_t,
+                high_s,
+                dxt,
+            };
+            let shape = transfer_shape(block_bytes, image, descriptor, kind)?;
+            state.commit_hle_load(tile, epoch, size);
+            Ok(Some(HleTmemLoad {
+                epoch,
+                descriptor,
+                kind,
+                layout: shape.layout,
+                transfer_words: shape.transfer_words,
+                words_per_row: shape.words_per_row,
+                source_ranges: vec![range],
+            }))
+        }
+        LOAD_TILE => {
+            let tile = tile_index(w1)?;
+            let (epoch, image, descriptor) = state
+                .load_inputs(tile, layout)
+                .map_err(TmemWireError::new)?;
+            if image.format() == ImageFormat::Yuv {
+                return Err(TmemWireError::new("YUV LoadTile is deferred"));
+            }
+            let bounds = tile_size(w0, w1)?;
+            let low_s = u32::from(bounds.low_s().integer());
+            let low_t = u32::from(bounds.low_t().integer());
+            let high_s = u32::from(bounds.high_s().integer());
+            let high_t = u32::from(bounds.high_t().integer());
+            if high_s < low_s || high_t < low_t {
+                return Err(TmemWireError::new("LoadTile source bounds are inverted"));
+            }
+            let width = high_s - low_s + 1;
+            let row_bytes = texel_bytes(image.size(), width)?;
+            let padded_row_bytes = row_bytes
+                .div_ceil(8)
+                .checked_mul(8)
+                .ok_or(TmemWireError::new("LoadTile padded row byte count overflows"))?;
+            let rows = usize::try_from(high_t - low_t + 1)
+                .map_err(|_| TmemWireError::new("LoadTile row count overflows usize"))?;
+            if rows > MAX_RESOURCE_ACCESSES {
+                return Err(TmemWireError::new("LoadTile exceeds access limit"));
+            }
+            let mut ranges = Vec::with_capacity(rows);
+            for row in low_t..=high_t {
+                let first = row
+                    .checked_mul(u32::from(image.width()))
+                    .and_then(|v| v.checked_add(low_s))
+                    .ok_or(TmemWireError::new("LoadTile source texel offset overflows"))?;
+                ranges.push(source_row_range(
+                    layout,
+                    image,
+                    first,
+                    padded_row_bytes,
+                    "LoadTile",
+                )?);
+            }
+            let kind = TmemLoadKind::Tile { bounds };
+            let total_bytes = padded_row_bytes
+                .checked_mul(u32::try_from(rows).unwrap_or(u32::MAX))
+                .ok_or(TmemWireError::new("LoadTile total bytes overflow"))?;
+            let shape = transfer_shape(total_bytes, image, descriptor, kind)?;
+            state.commit_hle_load(tile, epoch, bounds);
+            Ok(Some(HleTmemLoad {
+                epoch,
+                descriptor,
+                kind,
+                layout: shape.layout,
+                transfer_words: shape.transfer_words,
+                words_per_row: shape.words_per_row,
+                source_ranges: ranges,
+            }))
+        }
+        LOAD_TLUT => {
+            let tile = tile_index(w1)?;
+            let (epoch, image, descriptor) = state
+                .load_inputs(tile, layout)
+                .map_err(TmemWireError::new)?;
+            if image.format() == ImageFormat::Yuv {
+                return Err(TmemWireError::new("YUV LoadTlut is deferred"));
+            }
+            if image.size() != PixelSize::Bits16 {
+                return Err(TmemWireError::new(
+                    "LoadTlut requires a 16-bit SetTextureImage source",
+                ));
+            }
+            if descriptor.tmem().get() < 256 {
+                return Err(TmemWireError::new(
+                    "LoadTlut requires a high-TMEM destination (tmem >= 256)",
+                ));
+            }
+            let bounds = tile_size(w0, w1)?;
+            if bounds.low_s().raw() != 0
+                || bounds.low_t().raw() != 0
+                || bounds.high_t().raw() != 0
+                || (bounds.high_s().raw() & 0x3) != 0
+            {
+                return Err(TmemWireError::new(
+                    "LoadTlut requires canonical gDPLoadTLUTCmd bounds",
+                ));
+            }
+            let count = TlutEntryCount::try_new(bounds.high_s().integer() + 1)
+                .map_err(TmemWireError::new)?;
+            let byte_len = u32::from(count.get()) * 2;
+            let start = image.address().get();
+            let end = start
+                .checked_add(byte_len)
+                .ok_or(TmemWireError::new("LoadTlut source exceeds RDRAM"))?;
+            let range = layout
+                .range(start, end)
+                .map_err(|_| TmemWireError::new("LoadTlut source exceeds RDRAM"))?;
+            let kind = TmemLoadKind::Tlut {
+                bounds,
+                entries: count,
+            };
+            let shape = transfer_shape(byte_len, image, descriptor, kind)?;
+            state.commit_hle_load(tile, epoch, bounds);
+            Ok(Some(HleTmemLoad {
+                epoch,
+                descriptor,
+                kind,
+                layout: shape.layout,
+                transfer_words: shape.transfer_words,
+                words_per_row: shape.words_per_row,
+                source_ranges: vec![range],
+            }))
+        }
+        _ => Err(TmemWireError::new("opcode is not a TMEM command")),
+    }
+}
+
 pub(crate) fn decode_tmem_command(
     opcode: u8,
     w0: u32,
@@ -557,7 +775,12 @@ fn transfer_plan(
     first_operation: OperationId,
     accesses: &mut Vec<ResourceAccess>,
 ) -> Result<TmemTransferPlan, TmemWireError> {
-    let shape = transfer_shape(source, inputs.image, inputs.descriptor, inputs.kind)?;
+    let shape = transfer_shape(
+        source.total_bytes(),
+        inputs.image,
+        inputs.descriptor,
+        inputs.kind,
+    )?;
     let destination_ranges = destination_ranges(inputs.descriptor, inputs.kind, shape)?;
     let first_destination_access = first_access_index
         .checked_add(u32::from(source.access_count()))
@@ -641,7 +864,7 @@ fn transfer_plan(
 }
 
 fn transfer_shape(
-    source: TmemLoadSourcePlan,
+    source_total_bytes: u32,
     image: TextureImage,
     descriptor: TileDescriptor,
     kind: TmemLoadKind,
@@ -730,7 +953,7 @@ fn transfer_shape(
                 // `project_tmem_transfer_word`'s `Tlut` arm and this
                 // repository's own `write_tlut` precedent), so the transfer
                 // is one word per entry with no row grouping.
-                let logical = source.total_bytes();
+                let logical = source_total_bytes;
                 let words = u32::from(entries.get());
                 // Every transfer-word byte is defined destination content
                 // (the entry's 2 real source bytes plus their 3 quadricated
@@ -756,7 +979,7 @@ fn transfer_shape(
             .checked_add(undefined_padding_bytes)
             .ok_or(TmemWireError::new("TMEM padded source bytes overflow"))?,
     };
-    if expected_source_bytes != source.total_bytes() {
+    if expected_source_bytes != source_total_bytes {
         return Err(TmemWireError::new(
             "TMEM transfer bytes differ from the exact source plan",
         ));

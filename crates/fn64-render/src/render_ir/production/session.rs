@@ -112,6 +112,25 @@ impl<P> RawDpcCoordinator<P> {
             .expect("the active coordinator slot is always occupied")
     }
 
+    /// Returns `true` if a raw-DPC completion or batch publication is still
+    /// pending on this coordinator (used to guard infallible HLE commit).
+    pub fn has_unpublished_completion(&self) -> bool {
+        self.ready.is_some() || !self.batch_ready.is_empty()
+    }
+
+    /// Atomically updates the active physical state when no raw-DPC
+    /// publication is pending (used by transactional HLE commit).
+    pub fn mutate_active_physical(&mut self, f: impl FnOnce(&mut P)) {
+        assert!(
+            self.ready.is_none() && self.batch_ready.is_empty(),
+            "mutate_active_physical requires no unpublished raw-DPC completion"
+        );
+        let slot = self.slots[self.active]
+            .as_mut()
+            .expect("the active coordinator slot is always occupied");
+        f(slot);
+    }
+
     /// Forwards to [`RawDpcBackendAuthority::begin_plan`] against this
     /// coordinator's own paired authority.
     pub fn begin_plan(&self, request: RawDpcPlanRequest) -> ExactRawDpcPlanWriter {

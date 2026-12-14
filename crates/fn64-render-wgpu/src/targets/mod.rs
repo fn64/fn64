@@ -1663,6 +1663,30 @@ impl ColorTargetRegistry {
         hidden_publication.apply_ref(Arc::make_mut(&mut self.hidden_coverage));
     }
 
+    pub(crate) fn commit_hle_depth_write(
+        &mut self,
+        range: PhysicalRange,
+        z_key: crate::targets::rdp_raster::ZBufferKey,
+        cells: &[DepthCell],
+    ) {
+        self.residents
+            .retain(|resident| !physical_ranges_overlap(resident.key.range(), range));
+        let range_start = range.start().get();
+        let range_end = range_start.saturating_add(range.len());
+        let buffers = Arc::make_mut(&mut self.depth_buffers);
+        buffers.surfaces.retain(|&addr, existing| {
+            let existing_end = addr.saturating_add(existing.extent.pixels().saturating_mul(2));
+            !(addr < range_end && range_start < existing_end)
+        });
+        buffers.surfaces.insert(
+            z_key.address().get(),
+            DepthSurface {
+                extent: z_key.extent(),
+                cells: Arc::new(cells.to_vec()),
+            },
+        );
+    }
+
     pub fn begin_candidate(
         &self,
         key: ColorTargetKey,

@@ -58,6 +58,10 @@ impl TexrectTileBinding {
         })
     }
 
+    pub(crate) const fn new(descriptor: TileDescriptor, size: TileSize) -> Self {
+        Self { descriptor, size }
+    }
+
     pub const fn descriptor(self) -> TileDescriptor {
         self.descriptor
     }

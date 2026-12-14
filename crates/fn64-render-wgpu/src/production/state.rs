@@ -1442,6 +1442,15 @@ impl WgpuBackend {
                 ucode_sha256: digest.as_bytes(),
             });
         };
+        if self.coordinator.has_unpublished_completion() {
+            self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
+                digest,
+                reason: crate::hle::HleFallbackReason::CoordinatorBusy,
+            });
+            return Ok(fn64_render::FrameStatus::NeedsLle {
+                ucode_sha256: digest.as_bytes(),
+            });
+        }
         let lowered = match crate::hle::lower_display_list_with_carry_in(
             ucode,
             rdram,
@@ -1461,42 +1470,73 @@ impl WgpuBackend {
             self.ensure_hle_raster_session()
                 .expect("triangle_pipeline.is_some() guarantees GPU HLE session creation");
         }
-        let hidden_coverage = self
-            .color_targets
-            .as_ref()
-            .map(|registry| registry.hidden_coverage_ref());
         match crate::hle::execute::execute_lowered_display_list_inner(
             &lowered,
             rdram,
             &self.rdp_state,
-            hidden_coverage,
+            self.coordinator.physical(),
+            self.color_targets.as_ref(),
             configured_extent,
             self.hle_raster_session.as_mut(),
             fail_on_run_index,
             max_staged_bytes,
         ) {
             Ok(committed) => {
-                // Atomic commit phase (infallible): write staged target bytes
-                // to RDRAM, publish updated durable RDP registers, update
-                // hidden coverage, and evict any overlapping resident
-                // color/depth state so subsequent raw-DPC packets observe
-                // authoritative RDRAM + coverage + registers.
-                let mut rdram_mut = fn64_runtime::RdramViewMut::from_storage(rdram);
-                for write in &committed.staged_writes {
-                    rdram_mut.write_logical_bytes(
-                        fn64_runtime::RdramAddr::from_offset(write.key.address().get()),
-                        &write.bytes,
-                    );
+                // Atomic commit phase (infallible: coordinator precondition
+                // checked before execution, TMEM shadow minted from active
+                // physical state). Replay `committed.staged_writes` in exact
+                // program order so overlapping color/Z aliases commit
+                // identically to hardware.
+                {
+                    let mut rdram_mut = fn64_runtime::RdramViewMut::from_storage(rdram);
+                    for write in &committed.staged_writes {
+                        match write {
+                            crate::hle::execute::StagedHleWrite::Color(w) => {
+                                rdram_mut.write_logical_bytes(
+                                    fn64_runtime::RdramAddr::from_offset(w.key.address().get()),
+                                    &w.bytes,
+                                );
+                            }
+                            crate::hle::execute::StagedHleWrite::Depth(z) => {
+                                rdram_mut.write_logical_bytes(
+                                    fn64_runtime::RdramAddr::from_offset(z.key.address().get()),
+                                    &z.bytes,
+                                );
+                            }
+                        }
+                    }
                 }
                 self.rdp_state = committed.rdp_state;
+                self.coordinator.mutate_active_physical(|phys| {
+                    phys.commit_hle_shadow(&committed.tmem_shadow);
+                });
                 for write in &committed.staged_writes {
-                    let range = write.key.range();
-                    self.rdp_state.evict_resident_targets_overlapping(range);
-                    if let Some(registry) = self.color_targets.as_mut() {
-                        registry.commit_hle_target_write(range, &write.hidden_publication);
-                    }
-                    if let Some(session) = self.rdp_raster_session.as_mut() {
-                        session.invalidate_overlapping_range(range);
+                    match write {
+                        crate::hle::execute::StagedHleWrite::Color(w) => {
+                            let range = w.key.range();
+                            self.rdp_state.evict_resident_targets_overlapping(range);
+                            if let Some(registry) = self.color_targets.as_mut() {
+                                registry.commit_hle_target_write(range, &w.hidden_publication);
+                            }
+                            if let Some(session) = self.rdp_raster_session.as_mut() {
+                                session.invalidate_overlapping_range(range);
+                            }
+                        }
+                        crate::hle::execute::StagedHleWrite::Depth(z) => {
+                            let range = z.range;
+                            self.rdp_state.evict_resident_targets_overlapping(range);
+                            let registry = self.color_targets.get_or_insert_with(|| {
+                                ColorTargetRegistry::try_new(
+                                    z.key.address().layout(),
+                                    COLOR_TARGET_REGISTRY_CAPACITY,
+                                )
+                                .expect("COLOR_TARGET_REGISTRY_CAPACITY is nonzero")
+                            });
+                            registry.commit_hle_depth_write(range, z.key, &z.cells);
+                            if let Some(session) = self.rdp_raster_session.as_mut() {
+                                session.invalidate_overlapping_range(range);
+                            }
+                        }
                     }
                 }
                 let dp_full_sync = lowered.dp_full_sync();
