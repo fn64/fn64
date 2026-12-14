@@ -19,6 +19,11 @@ pub struct TexrectDraw {
     pub(super) t_end: i32,
     pub(super) wire_gradients: Option<(i16, i16, bool)>,
     pub(super) flipped_axes: bool,
+    /// Whole-pixel offset from `(ulx.floor(), uly.floor())` to `(left, top)`
+    /// (`0` or `1` in `OneCycle`/`TwoCycle` when fractional `ulx`/`uly` rounds
+    /// up past the pixel center; always `0` in `Copy` and whole-pixel draws).
+    pub(super) origin_offset_x: u32,
+    pub(super) origin_offset_y: u32,
 }
 
 impl TexrectDraw {
@@ -75,7 +80,56 @@ impl TexrectDraw {
             t_end: recover(lower_right[1], TexrectAxis::T)?,
             wire_gradients: None,
             flipped_axes: false,
+            origin_offset_x: 0,
+            origin_offset_y: 0,
         })
+    }
+
+    /// Constructs a `TexrectDraw` directly from a planned wire viewport,
+    /// S10.5 `(uls, ult)`, S5.10 `(dsdx, dtdy)`, and `(origin_offset_x,
+    /// origin_offset_y)` from `(ulx.floor(), uly.floor())`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_from_planned_wire(
+        viewport: RectViewportPixels,
+        uls: i16,
+        ult: i16,
+        dsdx: i16,
+        dtdy: i16,
+        copy_mode: bool,
+        flipped_axes: bool,
+        origin_offset_x: u32,
+        origin_offset_y: u32,
+    ) -> Result<Self, TexrectExecutionError> {
+        if viewport.left < 0 || viewport.top < 0 {
+            return Err(TexrectExecutionError::NegativeViewportOrigin { viewport });
+        }
+        if viewport.right <= viewport.left || viewport.bottom <= viewport.top {
+            return Err(TexrectExecutionError::EmptyViewport { viewport });
+        }
+        let s_start = i32::from(uls);
+        let t_start = i32::from(ult);
+        Ok(Self {
+            left: viewport.left as u32,
+            top: viewport.top as u32,
+            right: viewport.right as u32,
+            bottom: viewport.bottom as u32,
+            s_start,
+            t_start,
+            s_end: s_start,
+            t_end: t_start,
+            wire_gradients: Some((dsdx, dtdy, copy_mode)),
+            flipped_axes,
+            origin_offset_x,
+            origin_offset_y,
+        })
+    }
+
+    pub(crate) const fn origin_offset_x(self) -> u32 {
+        self.origin_offset_x
+    }
+
+    pub(crate) const fn origin_offset_y(self) -> u32 {
+        self.origin_offset_y
     }
 
     /// Attaches the original wire S5.10 `(dsdx, dtdy)` gradients so per-pixel
@@ -137,19 +191,21 @@ impl TexrectDraw {
     /// `TextureCoordinateS10_5::from_texels_bounded` `.floor()`, followed by
     /// modular reduction modulo `2^16` into signed 16-bit S10.5 (`as i16`).
     pub fn s_at(self, column: u32) -> i16 {
+        let step_col = column + self.origin_offset_x;
         match self.wire_gradients {
             Some((dsdx, _, copy_mode)) => {
-                step_wire_gradient(self.s_start, dsdx, column, if copy_mode { 128 } else { 32 })
+                step_wire_gradient(self.s_start, dsdx, step_col, if copy_mode { 128 } else { 32 })
             }
-            None => step_axis(self.s_start, self.s_end, column, self.width()),
+            None => step_axis(self.s_start, self.s_end, step_col, self.width()),
         }
     }
 
     /// The S10.5 T coordinate sampled at pixel row `row` of this rectangle.
     pub fn t_at(self, row: u32) -> i16 {
+        let step_row = row + self.origin_offset_y;
         match self.wire_gradients {
-            Some((_, dtdy, _)) => step_wire_gradient(self.t_start, dtdy, row, 32),
-            None => step_axis(self.t_start, self.t_end, row, self.height()),
+            Some((_, dtdy, _)) => step_wire_gradient(self.t_start, dtdy, step_row, 32),
+            None => step_axis(self.t_start, self.t_end, step_row, self.height()),
         }
     }
 
@@ -158,14 +214,16 @@ impl TexrectDraw {
     #[inline]
     pub fn coordinates_at(self, column: u32, row: u32) -> (i16, i16) {
         if self.flipped_axes {
+            let step_col = column + self.origin_offset_x;
+            let step_row = row + self.origin_offset_y;
             match self.wire_gradients {
                 Some((dsdx, dtdy, copy_mode)) => (
-                    step_wire_gradient(self.s_start, dsdx, row, if copy_mode { 128 } else { 32 }),
-                    step_wire_gradient(self.t_start, dtdy, column, 32),
+                    step_wire_gradient(self.s_start, dsdx, step_row, if copy_mode { 128 } else { 32 }),
+                    step_wire_gradient(self.t_start, dtdy, step_col, 32),
                 ),
                 None => (
-                    step_axis(self.s_start, self.s_end, row, self.height()),
-                    step_axis(self.t_start, self.t_end, column, self.width()),
+                    step_axis(self.s_start, self.s_end, step_row, self.height()),
+                    step_axis(self.t_start, self.t_end, step_col, self.width()),
                 ),
             }
         } else {

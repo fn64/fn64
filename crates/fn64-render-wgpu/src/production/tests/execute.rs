@@ -1518,13 +1518,12 @@ fn plan_raw_dpc_admits_a_fractional_edge_fill_rectangle() {
 }
 
 #[test]
-fn plan_raw_dpc_admits_copy_mode_fractional_edge_texture_rectangle() {
+fn plan_raw_dpc_admits_fractional_edge_texture_rectangles_across_cycle_modes() {
     let (mut backend, session) = WgpuBackend::try_new().unwrap();
     configure_fill_target_height(&mut backend);
 
-    // Copy mode (cycle_type = 2 at bits 21:20 of other_mode_high) ignores
-    // fractional 10.2 screen bits identically in RT64 (`ul &= !3; lr |= 3`)
-    // and fn64-render-reference (`floor(ul)..=floor(lr)`).
+    // Copy mode ignores fractional 10.2 screen bits identically in RT64 and
+    // fn64-render-reference (`floor(ul)..=floor(lr)`).
     // ulx = 2.25 (9), uly = 1.5 (6), lrx = 6.75 (27), lry = 4.25 (17)
     // -> x in 2..=6 (5 px), y in 1..=4 (4 rows) = 20 RGBA16 pixels = 40 bytes.
     let mut copy_words = Vec::new();
@@ -1537,7 +1536,6 @@ fn plan_raw_dpc_admits_copy_mode_fractional_edge_texture_rectangle() {
         0,
         (4u32 << 26) | (1u32 << 10),
     ]);
-
     let planned = backend
         .plan_raw_dpc(session.plan_request(capture(copy_words)))
         .expect("Copy-mode fractional 10.2 TextureRectangle must plan cleanly");
@@ -1547,8 +1545,9 @@ fn plan_raw_dpc_admits_copy_mode_fractional_edge_texture_rectangle() {
         "Copy-mode fractional 10.2 TextureRectangle must declare exact 5x4 RGBA16 bytes (40)"
     );
 
-    // One-cycle fractional 10.2 TextureRectangle stays gated until RT64's
-    // `ceil(edge)` and fn64-render-reference's `ceil(edge - 0.5)` agree.
+    // One-cycle uses `pixel_min(edge) = (raw + 1) >> 2` matching
+    // fn64-render-reference (`(edge - 0.5).ceil()`):
+    // ulx=9 -> 2, lrx=27 -> 7 (5 px); uly=6 -> 1, lry=17 -> 4 (3 rows) = 30 bytes.
     let mut one_cycle_words = Vec::new();
     one_cycle_words.extend([word(0x2f, 0), 0]);
     one_cycle_words.extend(set_color_image_rgba16());
@@ -1561,12 +1560,206 @@ fn plan_raw_dpc_admits_copy_mode_fractional_edge_texture_rectangle() {
     ]);
     let one_cycle_planned = backend
         .plan_raw_dpc(session.plan_request(capture(one_cycle_words)))
-        .expect("One-cycle fractional TextureRectangle decodes without crashing");
+        .expect("One-cycle fractional 10.2 TextureRectangle must plan cleanly");
     assert_eq!(
         one_cycle_planned.declared_color_write_bytes(),
-        0,
-        "One-cycle fractional 10.2 TextureRectangle must remain gated while rounding differs from reference"
+        30,
+        "One-cycle fractional 10.2 TextureRectangle must declare exact 5x3 RGBA16 bytes (30)"
     );
+
+    // Two-cycle with ulx=2.75(11), uly=1.75(7), lrx=6.75(27), lry=4.75(19):
+    // left=(11+1)>>2=3, right=(27+1)>>2=7 (4 px); top=2, bottom=5 (3 rows) = 24 bytes.
+    let mut two_cycle_words = Vec::new();
+    two_cycle_words.extend([word(0x2f, 1 << 20), 0]);
+    two_cycle_words.extend(set_color_image_rgba16());
+    two_cycle_words.extend([word(0x2d, 0), ((16u32 << 2) << 12) | (8u32 << 2)]);
+    two_cycle_words.extend([
+        word(0x24, (27u32 << 12) | 19u32),
+        (11u32 << 12) | 7u32,
+        0,
+        (1u32 << 26) | (1u32 << 10),
+    ]);
+    let two_cycle_planned = backend
+        .plan_raw_dpc(session.plan_request(capture(two_cycle_words)))
+        .expect("Two-cycle fractional 10.2 TextureRectangle must plan cleanly");
+    assert_eq!(
+        two_cycle_planned.declared_color_write_bytes(),
+        24,
+        "Two-cycle fractional 10.2 TextureRectangle must declare exact 4x3 RGBA16 bytes (24)"
+    );
+
+    // Sub-pixel empty OneCycle rectangle (ulx=0.0, lrx=0.25 -> left=0, right=0):
+    // must plan 0 bytes as a valid 0-pixel draw rather than failing.
+    let mut empty_words = Vec::new();
+    empty_words.extend([word(0x2f, 0), 0]);
+    empty_words.extend(set_color_image_rgba16());
+    empty_words.extend([word(0x2d, 0), ((16u32 << 2) << 12) | (8u32 << 2)]);
+    empty_words.extend([
+        word(0x24, (1u32 << 12) | 4u32),
+        0,
+        0,
+        (1u32 << 26) | (1u32 << 10),
+    ]);
+    let empty_planned = backend
+        .plan_raw_dpc(session.plan_request(capture(empty_words)))
+        .expect("Sub-pixel empty OneCycle TextureRectangle must plan cleanly");
+    assert_eq!(empty_planned.declared_color_write_bytes(), 0);
+}
+
+#[test]
+fn execute_fractional_one_and_two_cycle_texrect_matches_reference_byte_for_byte() {
+    use fn64_render::RenderConfig;
+    use fn64_runtime::{RdramAddr, RdramView, RdramViewMut, TvType};
+
+    const W: u32 = 16;
+    const H: u32 = 8;
+    const FB_ADDR: u32 = FILL_TARGET_ADDRESS;
+    const FB_BYTES: usize = (W * H * 2) as usize;
+    const TEX_ADDR: u32 = 0x0000_3000;
+    const COMMAND_START: u32 = 0x0000_3800;
+
+    // 4x4 distinct non-palindromic RGBA16 texels so any S/T or X/Y off-by-one
+    // immediately produces a byte mismatch against ReferenceBackend.
+    let mut tex_logical = Vec::with_capacity(32);
+    for row in 0..4u16 {
+        for col in 0..4u16 {
+            let r = (col * 7 + 3) & 0x1f;
+            let g = (row * 7 + 5) & 0x1f;
+            let b = ((row + col) * 4 + 1) & 0x1f;
+            let pixel = (r << 11) | (g << 6) | (b << 1) | 1;
+            tex_logical.extend_from_slice(&pixel.to_be_bytes());
+        }
+    }
+    let seed_fb: Vec<u8> = (0..(W * H))
+        .flat_map(|i| (((i as u16).wrapping_mul(0x1357) | 1)).to_be_bytes())
+        .collect();
+
+    // G_CC_DECALRGBA (TEXEL0 in both cycles) so 1-cycle and 2-cycle both
+    // output TEXEL0 cleanly.
+    let decal_combine = [word(0x3c, 0x0088_7f10), 0x88fc_f279];
+
+    let cases: &[(&str, u32, u8, u32, u32, u32, u32)] = &[
+        // OneCycle, origin_offset = (0, 0)
+        ("one_cycle_frac_0_0", 0 << 20, 0x24, 9, 6, 27, 17),
+        // OneCycle, origin_offset = (1, 1): ulx=2.75(11), uly=1.75(7)
+        ("one_cycle_frac_1_1", 0 << 20, 0x24, 11, 7, 27, 19),
+        // OneCycle G_TEXRECTFLIP, origin_offset = (1, 0)
+        ("one_cycle_flip_1_0", 0 << 20, 0x25, 11, 5, 23, 19),
+        // TwoCycle, origin_offset = (1, 1)
+        ("two_cycle_frac_1_1", 1 << 20, 0x24, 7, 11, 21, 21),
+    ];
+
+    for &(label, cycle_bits, opcode, ulx, uly, lrx, lry) in cases {
+        let mut ref_storage = vec![0u8; 0x0004_0000];
+        RdramViewMut::from_storage(&mut ref_storage)
+            .write_logical_bytes(RdramAddr::from_offset(FB_ADDR), &seed_fb);
+        RdramViewMut::from_storage(&mut ref_storage)
+            .write_logical_bytes(RdramAddr::from_offset(TEX_ADDR), &tex_logical);
+        let mut wgpu_storage = ref_storage.clone();
+
+        let mut words = Vec::new();
+        words.extend([word(0x2f, cycle_bits | 0x0000_0cf0), 0x0f0a_0000]);
+        words.extend(set_color_image_rgba16());
+        words.extend([word(0x2d, 0), ((W << 2) << 12) | (H << 2)]);
+        words.extend(decal_combine);
+        // SetTextureImage + SetTile(line=0 for LoadBlock) + LoadBlock + SetTile(line=1 for sample) + SetTileSize
+        words.extend(set_texture_image(0, 2, 4, TEX_ADDR));
+        words.extend(set_tile(0, 0, 0));
+        words.extend([word(LOAD_BLOCK, 0), (15 << 12) | 2048]);
+        words.extend([word(0x35, (2 << 19) | (1 << 9)), (2 << 14) | (2 << 4)]);
+        words.extend(set_tile_size_words(0, 3 << 2, 3 << 2));
+        // Bind tile 1 identically for TwoCycle TEXEL1/second-cycle sampling.
+        words.extend([word(0x35, (2 << 19) | (1 << 9)), (1 << 24) | (2 << 14) | (2 << 4)]);
+        words.extend(set_tile_size_words(1, 3 << 2, 3 << 2));
+        // TextureRectangle / TextureRectangleFlip (dsdx=1024, dtdy=1024 -> 1.0 texel/px)
+        words.extend([
+            word(opcode, (lrx << 12) | lry),
+            (ulx << 12) | uly,
+            0,
+            (1u32 << 26) | (1u32 << 10),
+        ]);
+
+        for (i, &w) in words.iter().enumerate() {
+            let off = COMMAND_START as usize + i * 4;
+            ref_storage[off..off + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        let mut ref_backend = fn64_render_reference::ReferenceBackend::new();
+        ref_backend
+            .create(&RenderConfig {
+                width: W,
+                height: H,
+                tv_type: TvType::default(),
+            })
+            .unwrap();
+        ref_backend
+            .process_rdp_commands(
+                &mut ref_storage,
+                COMMAND_START,
+                COMMAND_START + (words.len() * 4) as u32,
+                FB_ADDR,
+                true,
+            )
+            .unwrap();
+        let mut ref_logical = vec![0u8; FB_BYTES];
+        RdramView::from_storage(&ref_storage)
+            .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut ref_logical);
+
+        let (mut wgpu_backend, mut session) = WgpuBackend::try_new().unwrap();
+        configure_fill_target_height(&mut wgpu_backend);
+        let planned = wgpu_backend
+            .plan_raw_dpc(session.plan_request(capture(words)))
+            .unwrap_or_else(|e| panic!("{label}: plan failed: {e}"));
+        let read_capture = DeferredGuestReadCapture::new(
+            planned
+                .guest_read_plan()
+                .reads()
+                .iter()
+                .map(|read| {
+                    let mut bytes = vec![0u8; read.range().len() as usize];
+                    RdramView::from_storage(&wgpu_storage).copy_logical_bytes(
+                        RdramAddr::from_offset(read.range().start().get()),
+                        &mut bytes,
+                    );
+                    CapturedGuestRead::try_new(*read, bytes).unwrap()
+                })
+                .collect(),
+        );
+        let bound = session.finalize_and_submit(planned, read_capture).unwrap();
+        let submission = bound.submission();
+        let prepared = wgpu_backend
+            .execute_raw_dpc(bound)
+            .unwrap_or_else(|e| panic!("{label}: execute failed: {e}"));
+        let staged = wgpu_backend.staged_guest_render_target_writes(submission);
+        assert!(!staged.is_empty(), "{label}: must stage non-empty writes");
+        let staged_ranges: Vec<_> = staged
+            .iter()
+            .map(|w| match w.access().region() {
+                fn64_render_ir::ResourceRegion::Rdram { range, .. } => range,
+                other => panic!("expected RDRAM write, got {other:?}"),
+            })
+            .collect();
+        let committed = session
+            .commit_guest_render_target_writes(prepared, staged)
+            .unwrap();
+        let payloads = wgpu_backend.committed_guest_render_target_bytes(submission);
+        for (range, bytes) in staged_ranges.iter().zip(payloads.iter()) {
+            RdramViewMut::from_storage(&mut wgpu_storage)
+                .write_logical_bytes(RdramAddr::from_offset(range.start().get()), bytes);
+        }
+        let mut fabric = admitted_fabric();
+        let token = fabric.pending_dpc_submission().unwrap().token;
+        let ready = fabric.prepare_dpc_commit(token).unwrap();
+        wgpu_backend.publish_raw_dpc(session.seal_publication(committed, ready).unwrap());
+
+        let mut wgpu_logical = vec![0u8; FB_BYTES];
+        RdramView::from_storage(&wgpu_storage)
+            .copy_logical_bytes(RdramAddr::from_offset(FB_ADDR), &mut wgpu_logical);
+        assert_ne!(wgpu_logical, seed_fb, "{label}: texrect must modify pixels");
+        assert_eq!(
+            wgpu_logical, ref_logical,
+            "{label}: WgpuBackend output must match ReferenceBackend byte-for-byte"
+        );
+    }
 }
 
 /// **RETARGET.** This was

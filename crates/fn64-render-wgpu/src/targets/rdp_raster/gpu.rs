@@ -487,8 +487,8 @@ impl GpuRdpRasterBackend {
             key.extent().height(),
         ) {
             let (_, _, s_delta, t_delta, _, _, flipped) = op.draw().gpu_step_params();
-            let max_col = clipped.column_limit().saturating_sub(1);
-            let max_row = clipped.row_limit().saturating_sub(1);
+            let max_col = clipped.column_limit().saturating_sub(1) + op.draw().origin_offset_x();
+            let max_row = clipped.row_limit().saturating_sub(1) + op.draw().origin_offset_y();
             let max_s_idx = if flipped { max_row } else { max_col } as i64;
             let max_t_idx = if flipped { max_col } else { max_row } as i64;
             if i32::try_from(i64::from(s_delta) * max_s_idx).is_err()
@@ -629,8 +629,8 @@ impl GpuRdpRasterBackend {
             dst_y0,
             clipped_width,
             clipped_height,
-            clipped.first_column(),
-            clipped.first_row(),
+            clipped.first_column() + op.draw().origin_offset_x(),
+            clipped.first_row() + op.draw().origin_offset_y(),
             s_start as u32,
             t_start as u32,
             s_delta as u32,

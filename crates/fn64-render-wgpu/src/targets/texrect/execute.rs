@@ -961,6 +961,8 @@ mod texrect_timing_census {
                     t_end: 256,
                     wire_gradients: None,
                     flipped_axes: false,
+                    origin_offset_x: 0,
+                    origin_offset_y: 0,
                 },
             }
         }

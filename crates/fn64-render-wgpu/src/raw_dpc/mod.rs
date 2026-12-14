@@ -2017,9 +2017,55 @@ fn clip_rectangle_to_scissor(
 /// derivation of the same rectangle is exactly the drift
 /// `ExactRawDpcPlanWriter::finish`'s access-for-access check exists to catch.
 ///
+/// Computes the half-open destination pixel viewport and `(dx, dy)` origin
+/// offset from `(ulx.floor(), uly.floor())` for one `TextureRectangle`.
+///
+/// - In `Copy` mode both RT64 (`ul &= !3; lr |= 3`) and `fn64-render-reference`
+///   (`draw.rs:364-375`, `floor(ul)..=floor(lr)`) ignore fractional 10.2 bits
+///   identically, so this delegates directly to `texture_rectangle_vertices`.
+/// - In `OneCycle` / `TwoCycle` mode, `fn64-render-reference`
+///   (`draw.rs:450-464`) includes every pixel whose center `(x + 0.5, y + 0.5)`
+///   lies in `[ul, lr)`, i.e. `pixel_min(edge) = (edge - 0.5).ceil() =
+///   (raw + 1) >> 2`, while measuring texcoord deltas from
+///   `(ulx.floor(), uly.floor())` (`origin_offset = left - (ulx >> 2)` in
+///   `{0, 1}`). For whole-pixel coordinates (`raw & 3 == 0`) this agrees
+///   identically with RT64's `texture_rectangle_vertices`.
+pub(crate) fn planned_texrect_viewport_and_origin_offset(
+    rectangle: texture_rectangle::RawTextureRectangle,
+    cycle_type: CycleType,
+) -> Option<(fn64_render::RectViewportPixels, u32, u32)> {
+    match cycle_type {
+        CycleType::Copy | CycleType::Fill => {
+            let vertices = texture_rectangle::texture_rectangle_vertices(rectangle, cycle_type)?;
+            Some((vertices.viewport, 0, 0))
+        }
+        CycleType::OneCycle | CycleType::TwoCycle => {
+            let left = (i32::from(rectangle.ulx()) + 1) >> 2;
+            let top = (i32::from(rectangle.uly()) + 1) >> 2;
+            let right = (i32::from(rectangle.lrx()) + 1) >> 2;
+            let bottom = (i32::from(rectangle.lry()) + 1) >> 2;
+            if right <= left || bottom <= top {
+                return None;
+            }
+            let origin_x = i32::from(rectangle.ulx()) >> 2;
+            let origin_y = i32::from(rectangle.uly()) >> 2;
+            Some((
+                fn64_render::RectViewportPixels {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                (left - origin_x) as u32,
+                (top - origin_y) as u32,
+            ))
+        }
+    }
+}
+
 /// A zero-count span marks a proven empty intersection. Missing or unsupported
-/// target state and fractional edges leave the footprint unplanned so the
-/// downstream admission and refusal paths still handle them.
+/// target state leaves the footprint unplanned so the downstream admission and
+/// refusal paths still handle them.
 #[allow(clippy::too_many_arguments)]
 fn plan_texture_rectangle(
     location: RawDpcCommandLocation,
@@ -2075,38 +2121,25 @@ fn plan_texture_rectangle(
         // The executor reports ZeroExtent when it derives the color target key.
         return Ok(());
     }
-    // In Copy mode both RT64 (`ul &= !3; lr |= 3`) and `fn64-render-reference`
-    // (`draw.rs:364-375`, `floor(ul)..=floor(lr)`) ignore fractional 10.2 bits
-    // identically. In OneCycle/TwoCycle, RT64's `ceil(edge)` and the reference's
-    // `ceil(edge - 0.5)` disagree on fractional edges, so keep those gated
-    // until both lanes agree.
-    if cycle_type != CycleType::Copy
-        && [
-            rectangle.ulx(),
-            rectangle.uly(),
-            rectangle.lrx(),
-            rectangle.lry(),
-        ]
-        .iter()
-        .any(|coordinate| coordinate & 0x3 != 0)
-    {
-        return Ok(());
-    }
-    // The destination footprint is read off the SAME geometry the executor
-    // will raster -- `texture_rectangle_vertices`, which is this crate's
-    // ported RT64 `drawTexRect`/`drawRect` -- never re-derived here. A second
-    // independent derivation of the rectangle is exactly the drift
-    // `ExactRawDpcPlanWriter::finish`'s access-for-access check exists to
-    // catch, and the copy-mode `lrx |= 3`/`lry |= 3` mutation and fill/copy UL
-    // rounding live inside that function, not on the wire fields.
-    //
-    // The adapter also drops a reversed or zero-area wire rectangle when
-    // RT64's vertex setup returns None.
-    let Some(vertices) = texture_rectangle::texture_rectangle_vertices(rectangle, cycle_type)
+    // Compute the destination footprint via the same shared helper the CPU and
+    // GPU texrect executors use (`planned_texrect_viewport_and_origin_offset`),
+    // so planned RDRAM write spans and rasterized pixels cannot drift.
+    let Some((viewport, _, _)) = planned_texrect_viewport_and_origin_offset(rectangle, cycle_type)
     else {
+        // Valid 0-pixel draw (e.g. reversed or sub-pixel-empty in OneCycle/TwoCycle):
+        // record a zero-count span so downstream sees `PrimitiveClip::Empty` rather
+        // than `TexrectDeclaredNoWrite`.
+        let first_access_index =
+            u32::try_from(planned.len()).map_err(|_| RawDpcDecodeError::ResourcePlanOverflow {
+                workload: location.workload,
+            })?;
+        fill_spans.push(FillAccessSpan {
+            command_index,
+            first_access_index,
+            count: 0,
+        });
         return Ok(());
     };
-    let viewport = vertices.viewport;
     // The viewport is half-open at right and bottom, in signed pixels.
     if viewport.left < 0
         || viewport.top < 0
