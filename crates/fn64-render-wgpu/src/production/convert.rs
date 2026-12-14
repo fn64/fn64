@@ -415,6 +415,18 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
         None
     };
 
+    let tile1 = if triangle.flags().textured() {
+        let tile1_index = (usize::from(triangle.tile().get()) + 1) & 7;
+        match collector.plan.triangles[triangle_index].neutral_tiles[tile1_index] {
+            (Some(descriptor1), Some(size1)) => {
+                crate::targets::TexrectTileBinding::try_from_neutral(descriptor1, size1).ok()
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let blend_registers =
         crate::targets::TexrectBlendRegisters::new(draw_state.blend_color, draw_state.fog_color);
     // **The z-buffer wiring, present when this draw enables `Z_CMP` or `Z_UPD`
@@ -431,8 +443,8 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
         source_is_primitive: draw_state.other_mode.primitive_depth_source(),
         prim_depth: draw_state.prim_depth,
     });
-    let completed = match coverage {
-        Some(coverage) => crate::targets::execute_raw_triangle_with_coverage(
+    let completed = match (coverage, tile1) {
+        (Some(coverage), tile1) => crate::targets::execute_raw_triangle_with_coverage_and_tile1(
             candidate,
             draw_state.other_mode,
             &triangle,
@@ -441,10 +453,23 @@ pub(super) fn execute_scheduled_raw_triangle<S: crate::TmemByteSource + ?Sized>(
             resident_bytes,
             &accesses,
             texture,
+            tile1,
             depth,
             coverage,
         )?,
-        None => crate::targets::execute_raw_triangle(
+        (None, Some(tile1)) => crate::targets::execute_raw_triangle_with_tile1(
+            candidate,
+            draw_state.other_mode,
+            &triangle,
+            shading,
+            blend_registers,
+            resident_bytes,
+            &accesses,
+            texture,
+            Some(tile1),
+            depth,
+        )?,
+        (None, None) => crate::targets::execute_raw_triangle(
             candidate,
             draw_state.other_mode,
             &triangle,

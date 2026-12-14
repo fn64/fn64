@@ -615,9 +615,12 @@ impl CombinerProgram {
         let Some(cycles) = evaluation.validated_cycles() else {
             return Err(RdpRasterError::UnsupportedTriangleCycle(cycle_type));
         };
-        let _ = shading
+        let validated = shading
             .validate_combiner_program_for_tiles(cycles, shade_available, texel0_available, false)
             .map_err(RdpRasterError::TexrectValidation)?;
+        if validated.references_tile1(cycles) {
+            return Err(RdpRasterError::UnsupportedTriangleTexel1);
+        }
         Ok(Self {
             cycle_type,
             shading,
@@ -1260,6 +1263,13 @@ pub(crate) enum RdpRasterError {
     /// backend; `fn64-render-reference` handles Fill-cycle triangles).
     #[error("RawTriangle is not admitted in cycle type {0:?}")]
     UnsupportedTriangleCycle(CycleType),
+    /// Temporary lane gap: `rdp_tile_raster.wgsl` samples only a single tile
+    /// for triangles and initializes `tex_val1` to zero before the 2-cycle
+    /// `TEXEL0`/`TEXEL1` swap, so any triangle combiner referencing `tile1`
+    /// (explicit `TEXEL1`/`TEXEL1_ALPHA` or 2-cycle second-pass `TEXEL0`)
+    /// must be rejected here and handled on the CPU dual-tile path.
+    #[error("RawTriangle referencing secondary tile (TEXEL1 or 2-cycle second-pass TEXEL0) is not admitted by RdpRasterBackend")]
+    UnsupportedTriangleTexel1,
     /// Temporary lane gap matching `targets/raw_triangle.rs`: `Z_CMP`/`Z_UPD`
     /// with `DepthSource::Pixel` requires Z-coefficient words on `RawTriangle`,
     /// and `DepthSource::Primitive` requires `SetPrimDepth`.

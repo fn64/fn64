@@ -251,7 +251,7 @@ pub fn execute_raw_triangle<'a, S: TmemByteSource + ?Sized>(
     texture: Option<RawTriangleTexture<'_, S>>,
     depth: Option<RawTriangleDepth<'_>>,
 ) -> Result<CompletedColorTargetWrite, TexrectExecutionError> {
-    execute_raw_triangle_selected(
+    execute_raw_triangle_with_tile1(
         candidate,
         other_mode,
         triangle,
@@ -260,12 +260,41 @@ pub fn execute_raw_triangle<'a, S: TmemByteSource + ?Sized>(
         resident_bytes,
         declared,
         texture,
+        None,
+        depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_raw_triangle_with_tile1<'a, S: TmemByteSource + ?Sized>(
+    candidate: &CandidateColorTarget,
+    other_mode: OtherMode,
+    triangle: &RawTriangle,
+    shading: TexrectShading,
+    blend_registers: TexrectBlendRegisters,
+    resident_bytes: impl Into<Cow<'a, [u8]>>,
+    declared: &[fn64_render_ir::ResourceAccess],
+    texture: Option<RawTriangleTexture<'_, S>>,
+    tile1: Option<TexrectTileBinding>,
+    depth: Option<RawTriangleDepth<'_>>,
+) -> Result<CompletedColorTargetWrite, TexrectExecutionError> {
+    execute_raw_triangle_selected_with_tile1(
+        candidate,
+        other_mode,
+        triangle,
+        shading,
+        blend_registers,
+        resident_bytes,
+        declared,
+        texture,
+        tile1,
         depth,
         None,
         FragmentProgramSelection::AdmitExact,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_raw_triangle_with_coverage<'a, S: TmemByteSource + ?Sized>(
     candidate: &CandidateColorTarget,
@@ -279,7 +308,7 @@ pub(crate) fn execute_raw_triangle_with_coverage<'a, S: TmemByteSource + ?Sized>
     depth: Option<RawTriangleDepth<'_>>,
     coverage: ColorCoverageState,
 ) -> Result<CompletedColorTargetWrite, TexrectExecutionError> {
-    execute_raw_triangle_selected(
+    execute_raw_triangle_selected_with_tile1(
         candidate,
         other_mode,
         triangle,
@@ -288,6 +317,37 @@ pub(crate) fn execute_raw_triangle_with_coverage<'a, S: TmemByteSource + ?Sized>
         resident_bytes,
         declared,
         texture,
+        None,
+        depth,
+        Some(coverage),
+        FragmentProgramSelection::AdmitExact,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_raw_triangle_with_coverage_and_tile1<'a, S: TmemByteSource + ?Sized>(
+    candidate: &CandidateColorTarget,
+    other_mode: OtherMode,
+    triangle: &RawTriangle,
+    shading: TexrectShading,
+    blend_registers: TexrectBlendRegisters,
+    resident_bytes: impl Into<Cow<'a, [u8]>>,
+    declared: &[fn64_render_ir::ResourceAccess],
+    texture: Option<RawTriangleTexture<'_, S>>,
+    tile1: Option<TexrectTileBinding>,
+    depth: Option<RawTriangleDepth<'_>>,
+    coverage: ColorCoverageState,
+) -> Result<CompletedColorTargetWrite, TexrectExecutionError> {
+    execute_raw_triangle_selected_with_tile1(
+        candidate,
+        other_mode,
+        triangle,
+        shading,
+        blend_registers,
+        resident_bytes,
+        declared,
+        texture,
+        tile1,
         depth,
         Some(coverage),
         FragmentProgramSelection::AdmitExact,
@@ -303,6 +363,7 @@ enum FragmentProgramSelection {
     FogNoiseGenericTerminalOracle,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
     candidate: &CandidateColorTarget,
@@ -313,6 +374,37 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
     resident_bytes: impl Into<Cow<'a, [u8]>>,
     declared: &[fn64_render_ir::ResourceAccess],
     texture: Option<RawTriangleTexture<'_, S>>,
+    depth: Option<RawTriangleDepth<'_>>,
+    coverage: Option<ColorCoverageState>,
+    fragment_selection: FragmentProgramSelection,
+) -> Result<CompletedColorTargetWrite, TexrectExecutionError> {
+    execute_raw_triangle_selected_with_tile1(
+        candidate,
+        other_mode,
+        triangle,
+        shading,
+        blend_registers,
+        resident_bytes,
+        declared,
+        texture,
+        None,
+        depth,
+        coverage,
+        fragment_selection,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_raw_triangle_selected_with_tile1<'a, S: TmemByteSource + ?Sized>(
+    candidate: &CandidateColorTarget,
+    other_mode: OtherMode,
+    triangle: &RawTriangle,
+    shading: TexrectShading,
+    blend_registers: TexrectBlendRegisters,
+    resident_bytes: impl Into<Cow<'a, [u8]>>,
+    declared: &[fn64_render_ir::ResourceAccess],
+    texture: Option<RawTriangleTexture<'_, S>>,
+    tile1: Option<TexrectTileBinding>,
     depth: Option<RawTriangleDepth<'_>>,
     mut coverage: Option<ColorCoverageState>,
     fragment_selection: FragmentProgramSelection,
@@ -355,8 +447,13 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
         );
     }
     let texel_available = textured && texture.is_some();
-    let base_inputs = shading
-        .validate_combiner_program_for(cycles, triangle.flags().shaded(), texel_available)
+    let validated = shading
+        .validate_combiner_program_for_tiles(
+            cycles,
+            triangle.flags().shaded(),
+            texel_available,
+            texel_available,
+        )
         .map_err(|err| {
             if textured && !texel_available {
                 TexrectExecutionError::TriangleTextureBindingDisagreesWithOpcode {
@@ -366,8 +463,21 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
             } else {
                 err
             }
-        })?
-        .base_inputs();
+        })?;
+    let base_inputs = validated.base_inputs();
+    let active_tile1 = if validated.references_tile1(cycles) {
+        if other_mode.texture_lod() {
+            return Err(TexrectExecutionError::UnsupportedLodTexel1);
+        }
+        if other_mode.texture_convert() != 6 {
+            return Err(TexrectExecutionError::UnsupportedTextureConvertForTexel1 {
+                mode: other_mode.texture_convert(),
+            });
+        }
+        Some(tile1.ok_or(TexrectExecutionError::UnboundTile)?)
+    } else {
+        None
+    };
     let blend_state = blend_registers.mode_state(other_mode);
     require_blendable_mode_with_coverage(blend_state, coverage.is_some())?;
     let stages = TexrectFragmentStages::try_new(other_mode, blend_registers.blend_color())?;
@@ -529,6 +639,7 @@ fn execute_raw_triangle_selected<'a, S: TmemByteSource + ?Sized>(
         shade,
         texture_planes,
         texture,
+        active_tile1,
         other_mode.texture_perspective(),
         blend_state,
         stages,
@@ -817,6 +928,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
     shade: Option<[triangle_span::AttributePlane; 4]>,
     texture_planes: Option<[triangle_span::AttributePlane; 3]>,
     texture: Option<RawTriangleTexture<'_, S>>,
+    tile1: Option<TexrectTileBinding>,
     perspective: bool,
     blend_state: crate::BlendModeState,
     stages: TexrectFragmentStages,
@@ -830,14 +942,18 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
 
     let parallel_enabled = parallel_raster_enabled;
 
-    let fragment_program = select_fragment_program(
-        format,
-        triangle,
-        shading,
-        blend_state,
-        evaluation,
-        fragment_selection,
-    );
+    let fragment_program = if tile1.is_some() {
+        RawTriangleFragmentProgram::GenericTerminal(TriangleCombiner::Generic)
+    } else {
+        select_fragment_program(
+            format,
+            triangle,
+            shading,
+            blend_state,
+            evaluation,
+            fragment_selection,
+        )
+    };
     let texture_filter = blend_state.other_mode.texture_filter();
     let prepared_sampler = texture
         .as_ref()
@@ -855,6 +971,26 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
             row: rows[0].y,
             source,
         })?;
+    let prepared_sampler1 = match (tile1, texture.as_ref()) {
+        (Some(tile1), Some(binding)) => {
+            let sampler1 = PreparedTextureSampler::try_new(
+                tile1.descriptor(),
+                tile1.size(),
+                binding.lut_mode,
+                texture_filter,
+            )
+            .map_err(|source| TexrectExecutionError::Sample {
+                column: rows[0].x0,
+                row: rows[0].y,
+                source,
+            })?;
+            Some((sampler1, first_row_parity(tile1)))
+        }
+        (None, _) => None,
+        (Some(_), None) => {
+            unreachable!("active_tile1 is admitted only with a primary texture binding")
+        }
+    };
     // Read the exact-stepping override ONCE, on the calling thread. The
     // rayon path below runs rows on worker threads that do not inherit this
     // thread's local, so reading it inside `raster_triangle_scalar` would
@@ -916,6 +1052,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
                     incremental_texture_planes,
                     use_span_programs,
                     prepared_sampler,
+                    prepared_sampler1,
                     coverage,
                     None,
                     band[0].y,
@@ -969,6 +1106,7 @@ fn raster_triangle<S: TmemByteSource + ?Sized>(
         incremental_texture_planes,
         use_span_programs,
         prepared_sampler,
+        prepared_sampler1,
         exact_coverage,
         depth,
         0,
@@ -1571,11 +1709,13 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
     incremental_texture_planes: bool,
     use_span_programs: bool,
     prepared_sampler: Option<PreparedTextureSampler>,
+    prepared_sampler1: Option<(PreparedTextureSampler, TmemFirstRowParity)>,
     mut exact_coverage: Option<&mut [u8]>,
     mut depth: Option<RawTriangleDepth<'_>>,
     base_y: u32,
 ) -> Result<(), TexrectExecutionError> {
     if depth.is_none()
+        && prepared_sampler1.is_none()
         && format == ColorTargetFormat::Rgba16
         && incremental_texture_planes
         && !force_exact_stepping()
@@ -1617,6 +1757,13 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             unreachable!("a prepared sampler is admitted only with a texture binding")
         }
     };
+    let mut bound_sampler1 = match (prepared_sampler1, texture.as_ref()) {
+        (Some((sampler1, parity1)), Some(binding)) => Some((sampler1.bind(binding.tmem), parity1)),
+        (None, _) => None,
+        (Some(_), None) => {
+            unreachable!("a prepared secondary sampler is admitted only with a texture binding")
+        }
+    };
     let depth_source: Option<TriangleDepthSource> = depth.as_ref().and_then(|d| d.source(triangle));
     let depth_plane_only = match depth_source {
         Some(TriangleDepthSource::PixelPlane { plane, .. }) => Some(plane),
@@ -1632,11 +1779,12 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
         RawTriangleFragmentProgram::GenericTerminal(_)
     ) && prepared_combiner_enabled())
     .then(|| {
-        PreparedCombiner::new(
+        PreparedCombiner::new_with_texel1(
             shading.combine(),
             base_inputs,
             matches!(evaluation, TexrectCombinerEvaluation::TwoCycle),
             shade.is_none(),
+            prepared_sampler1.is_none(),
         )
     });
     // Skip per-pixel shade plane stepping and centroid conversion when the
@@ -1795,7 +1943,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
             // `[0; 4]` for an untextured triangle is not a substitution: the
             // admission above refused every `Texel0`-reading selector for
             // one, so nothing reads it.
-            let texel = match (&texture, texture_planes) {
+            let (texel, texel1) = match (&texture, texture_planes) {
                 (Some(_binding), Some(planes)) => {
                     // Texture coordinates begin at the RDP's integer-pixel
                     // span latch and advance by its masked X slope.
@@ -1818,14 +1966,15 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             }
                         });
                     }
+                    let coordinates = PointSampleCoordinates::new(
+                        TextureCoordinateS10_5::from_raw(s),
+                        TextureCoordinateS10_5::from_raw(t),
+                    );
                     let request = PointSampleRequest::new(
-                        PointSampleCoordinates::new(
-                            TextureCoordinateS10_5::from_raw(s),
-                            TextureCoordinateS10_5::from_raw(t),
-                        ),
+                        coordinates,
                         first_row_parity.expect("a bound texture resolved its parity above"),
                     );
-                    bound_sampler
+                    let texel0 = bound_sampler
                         .as_mut()
                         .expect("a texture binding prepared one sampler above")
                         .sample(request)
@@ -1833,7 +1982,18 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                             column: x,
                             row: row.y,
                             source,
-                        })?
+                        })?;
+                    let texel1 = match bound_sampler1.as_mut() {
+                        Some((sampler1, parity1)) => sampler1
+                            .sample(PointSampleRequest::new(coordinates, *parity1))
+                            .map_err(|source| TexrectExecutionError::Sample {
+                                column: x,
+                                row: row.y,
+                                source,
+                            })?,
+                        None => [0; 4],
+                    };
+                    (texel0, texel1)
                 }
                 (Some(_), None) => {
                     return Err(TexrectExecutionError::TriangleAttributeSampleMissing {
@@ -1841,7 +2001,7 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                         row: row.y,
                     })
                 }
-                (None, _) => [0; 4],
+                (None, _) => ([0; 4], [0; 4]),
             };
             // **Diagnostic-only, and gated on the same flag as the program
             // census.** Records the two values the dominant measured program
@@ -2064,9 +2224,21 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     }
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
                         let combined = match prepared_combiner {
+                            Some(prepared) if prepared_sampler1.is_some() => {
+                                prepared.combine_rgba8_pair(texel, texel1, inputs.shade_color)
+                            }
                             Some(prepared) => prepared.combine_rgba8(texel, inputs.shade_color),
                             None => {
-                                combiner.combine(shading.combine(), inputs, texel, evaluation)
+                                let mut eval_inputs = inputs;
+                                if prepared_sampler1.is_some() {
+                                    eval_inputs.tex_val1 = [
+                                        f32::from(texel1[0]) / 255.0,
+                                        f32::from(texel1[1]) / 255.0,
+                                        f32::from(texel1[2]) / 255.0,
+                                        f32::from(texel1[3]) / 255.0,
+                                    ];
+                                }
+                                combiner.combine(shading.combine(), eval_inputs, texel, evaluation)
                             }
                         };
                         let outcome = prepared_terminal.execute_exact_coverage_outcome(
@@ -2150,9 +2322,21 @@ fn raster_triangle_scalar<S: TmemByteSource + ?Sized>(
                     }
                     RawTriangleFragmentProgram::GenericTerminal(combiner) => {
                         let combined = match prepared_combiner {
+                            Some(prepared) if prepared_sampler1.is_some() => {
+                                prepared.combine_rgba8_pair(texel, texel1, inputs.shade_color)
+                            }
                             Some(prepared) => prepared.combine_rgba8(texel, inputs.shade_color),
                             None => {
-                                combiner.combine(shading.combine(), inputs, texel, evaluation)
+                                let mut eval_inputs = inputs;
+                                if prepared_sampler1.is_some() {
+                                    eval_inputs.tex_val1 = [
+                                        f32::from(texel1[0]) / 255.0,
+                                        f32::from(texel1[1]) / 255.0,
+                                        f32::from(texel1[2]) / 255.0,
+                                        f32::from(texel1[3]) / 255.0,
+                                    ];
+                                }
+                                combiner.combine(shading.combine(), eval_inputs, texel, evaluation)
                             }
                         };
                         prepared_terminal.execute_without_coverage(
