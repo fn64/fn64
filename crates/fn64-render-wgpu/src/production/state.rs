@@ -1627,6 +1627,10 @@ impl WgpuBackend {
         let imem = rsp_memory.bank(fn64_runtime::RspMemoryBank::Imem);
         let (digest, maybe_ucode) = self.hle_catalog.identify_imem(imem);
         let Some(ucode) = maybe_ucode else {
+            self.geometry
+                .control()
+                .interpolation()
+                .record_scene_pipeline(crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode);
             self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::FallbackToLle {
                 digest,
                 reason: crate::hle::HleFallbackReason::UnadmittedDigest,
@@ -1661,6 +1665,12 @@ impl WgpuBackend {
         ) {
             Ok(lowered) => lowered,
             Err(reason) => {
+                self.geometry
+                    .control()
+                    .interpolation()
+                    .record_scene_pipeline(
+                        crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
+                    );
                 self.last_hle_outcome =
                     Some(crate::hle::GraphicsHleOutcome::FallbackToLle { digest, reason });
                 return Ok(fn64_render::FrameStatus::NeedsLle {
@@ -1753,6 +1763,22 @@ impl WgpuBackend {
                 }
                 let dp_full_sync = lowered.dp_full_sync();
                 self.last_dp_full_sync = dp_full_sync;
+                let pipeline_obs = match std::num::NonZeroU32::new(lowered.active_3d_matrix_count())
+                {
+                    Some(active_3d_matrices) => {
+                        crate::interpolation::SceneTransformPipeline::Hle3d {
+                            active_3d_matrices,
+                            cpu_skinned_churn: crate::interpolation::VertexChurnPercent::ZERO,
+                            framebuffer_feedback: false,
+                            correspondence_unstable: false,
+                        }
+                    }
+                    None => crate::interpolation::SceneTransformPipeline::HlePure2d,
+                };
+                self.geometry
+                    .control()
+                    .interpolation()
+                    .record_scene_pipeline(pipeline_obs);
                 self.last_hle_outcome = Some(crate::hle::GraphicsHleOutcome::Executed {
                     ucode,
                     rdp_words_emitted: lowered.rdp_words().len(),
@@ -1761,6 +1787,12 @@ impl WgpuBackend {
                 Ok(fn64_render::FrameStatus::Complete)
             }
             Err(reason) => {
+                self.geometry
+                    .control()
+                    .interpolation()
+                    .record_scene_pipeline(
+                        crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
+                    );
                 self.last_hle_outcome =
                     Some(crate::hle::GraphicsHleOutcome::FallbackToLle { digest, reason });
                 Ok(fn64_render::FrameStatus::NeedsLle {
@@ -2970,6 +3002,12 @@ impl RawDpcBackend for WgpuBackend {
         &mut self,
         bound: BoundSubmittedRawDpc,
     ) -> Result<BackendPreparedRawDpc, RenderError> {
+        self.geometry
+            .control()
+            .interpolation()
+            .record_scene_pipeline(
+                crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
+            );
         let geometry = self.geometry.single.take();
         let project_geometry = geometry.is_some_and(|plan| plan.draws());
         let dump_native_textures =
@@ -3200,6 +3238,12 @@ impl RawDpcBackend for WgpuBackend {
         &mut self,
         bounds: Vec<BoundSubmittedRawDpc>,
     ) -> Result<Vec<BackendPreparedRawDpc>, RenderError> {
+        self.geometry
+            .control()
+            .interpolation()
+            .record_scene_pipeline(
+                crate::interpolation::SceneTransformPipeline::LleOrCustomMicrocode,
+            );
         assert!(
             self.last_task_batch_execution_mechanism.is_none(),
             "raw-DPC task mechanism must be consumed before the next task batch"

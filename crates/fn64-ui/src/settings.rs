@@ -292,6 +292,29 @@ impl SettingDecl {
     }
 }
 
+/// Canonical [`SettingDecl`] for the Presentation-only host display frame-rate
+/// target (`Native`, `30 Hz`, `60 Hz`, `120 Hz`).
+///
+/// Unconditionally [`SettingScope::Presentation`] with `requires_restart: false`
+/// so switching frame rate live mid-gameplay never mutates guest simulation or
+/// [`simulation_settings_digest`].
+pub const FRAME_RATE_TARGET_SETTING: SettingDecl = SettingDecl {
+    key: "frame-rate",
+    label: "Frame rate",
+    description: "Host display pacing target (Native, 30 Hz, 60 Hz, 120 Hz). Presentation-only; guest logic and audio stay at 1.0x speed.",
+    scope: SettingScope::Presentation,
+    requires_restart: false,
+    kind: SettingKind::Enum {
+        variants: &[
+            ("native", "Native"),
+            ("30hz", "30 Hz"),
+            ("60hz", "60 Hz"),
+            ("120hz", "120 Hz"),
+        ],
+    },
+    default: SettingDefault::Enum("native"),
+};
+
 /// Active value store for a title's declarative [`SettingDecl`] slice.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SettingStore {
@@ -562,5 +585,33 @@ mod tests {
             default: SettingDefault::Enum("a"),
         };
         bad.validate_schema();
+    }
+
+    #[test]
+    fn frame_rate_target_setting_is_presentation_only_and_never_affects_simulation_digest() {
+        FRAME_RATE_TARGET_SETTING.validate_schema();
+        assert_eq!(FRAME_RATE_TARGET_SETTING.scope, SettingScope::Presentation);
+        assert!(!FRAME_RATE_TARGET_SETTING.requires_restart);
+
+        let decls = [DECLS[0], FRAME_RATE_TARGET_SETTING];
+        let mut store = SettingStore::new();
+        let baseline = simulation_settings_digest(&decls, &store);
+        for variant in ["native", "30hz", "60hz", "120hz"] {
+            store
+                .set(
+                    &FRAME_RATE_TARGET_SETTING,
+                    SettingValue::Enum(variant.to_owned()),
+                )
+                .unwrap();
+            assert_eq!(
+                simulation_settings_digest(&decls, &store),
+                baseline,
+                "changing Presentation-scoped frame-rate to {variant} must never perturb simulation digest"
+            );
+        }
+        assert!(matches!(
+            store.set(&FRAME_RATE_TARGET_SETTING, SettingValue::Enum("240hz".into())),
+            Err(SettingValidationError::InvalidVariant { key: "frame-rate", .. })
+        ));
     }
 }

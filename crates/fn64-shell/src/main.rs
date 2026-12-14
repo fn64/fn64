@@ -718,6 +718,7 @@ mod game {
         /// Presentation-only wgpu geometry/texture-pack control handle (present
         /// whenever `WgpuBackend` is active, independent of widescreen support).
         wgpu_control: Option<fn64_render_wgpu::PresentationGeometryControl>,
+        vi_standard: fn64_render_wgpu::ViStandard,
         last_interp_swap_count: u64,
         interp_capture_error_logged: bool,
         controller_pak_file: std::rc::Weak<crate::save_file::ControllerPakFile>,
@@ -1460,6 +1461,18 @@ mod game {
                                     control.set_frame_rate_target(
                                         video.effective_frame_rate().presentation(),
                                     );
+                                    video.interpolation_control = Some(control.interpolation());
+                                    if video.effective_frame_rate()
+                                        != crate::video_config::FrameRateTarget::Native
+                                    {
+                                        let compat = control.frame_rate_compatibility();
+                                        println!(
+                                            "[fn64-shell] frame rate target: {} ({}: {})",
+                                            video.effective_frame_rate().label(),
+                                            compat.short_badge(),
+                                            compat.detail_text()
+                                        );
+                                    }
                                     if let Some(hook) = title_settings.interpolation_hook() {
                                         if let Err(err) = control.set_interpolation_hook(Some(hook))
                                         {
@@ -1856,6 +1869,12 @@ mod game {
                 title_settings: Some(title_settings),
                 flight_recorder,
                 wgpu_control,
+                vi_standard: match tv_type {
+                    fn64_boot_harness::TvType::Pal => fn64_render_wgpu::ViStandard::Pal50,
+                    fn64_boot_harness::TvType::Ntsc | fn64_boot_harness::TvType::Mpal => {
+                        fn64_render_wgpu::ViStandard::Ntsc60
+                    }
+                },
                 last_interp_swap_count: 0,
                 interp_capture_error_logged: false,
                 controller_pak_file: controller_pak_file
@@ -3476,6 +3495,14 @@ mod game {
             if outcome.swapped {
                 self.last_swap_count = fn64_abi::vi_swap_count();
             }
+            // Record exactly once per completed VI field (never on boot steps,
+            // mid-field yields, or netplay stalls) so cadence inference stays exact.
+            if let Some(ctrl) = &self.wgpu_control {
+                ctrl.interpolation().record_vi_field(
+                    fn64_render_wgpu::ViSwapCount::new(fn64_abi::vi_swap_count()),
+                    self.vi_standard,
+                );
+            }
             self.report_av_sync_landmarks();
             if self.ui.surface_occluded {
                 // Hidden windows can stop receiving RedrawRequested. CPU-side
@@ -3751,15 +3778,20 @@ mod game {
                 }
                 EmuCommand::Ui(ui) => self.ui = ui,
                 EmuCommand::Video(video) => {
-                    // The window owns the settings; this thread owns the
-                    // per-field camera derived from guest state.
+                    // The window owns the settings (and is the sole live writer
+                    // to `interpolation_control` after boot, preventing queued
+                    // `EmuCommand::Video` messages from transiently reverting a
+                    // rapid double-F5 toggle); this thread owns the per-field
+                    // camera derived from guest state.
                     let field_camera = self.video.field_camera;
                     self.video = *video;
                     self.video.field_camera = field_camera;
-                    if let Some(ctrl) = &self.wgpu_control {
-                        ctrl.set_frame_rate_target(
-                            self.video.effective_frame_rate().presentation(),
-                        );
+                    if self.video.interpolation_control.is_none() {
+                        if let Some(ctrl) = &self.wgpu_control {
+                            ctrl.set_frame_rate_target(
+                                self.video.effective_frame_rate().presentation(),
+                            );
+                        }
                     }
                 }
                 EmuCommand::InvalidatePresentCache => self.invalidate_present_cache(),

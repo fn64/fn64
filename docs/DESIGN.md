@@ -248,31 +248,42 @@ Measurements live in the
   profiles opt in (no renderer Presentation fog-uniform pass is wired yet).
 - **60 / 120 Hz transform interpolation (`FrameRateTarget`).**
   `crates/fn64-render-wgpu/src/interpolation/` exposes Presentation-only
-  `FrameRateTarget::{Native, Hz60, Hz120}`, an exact integer-rational
+  `FrameRateTarget::{Native, Hz30, Hz60, Hz120}`, an exact integer-rational
   `SubframeScheduler` (drift-free across 20/25/30/50/60 Hz guest cadences),
   TRS + shortest-arc quaternion SLERP math over `fn64_render_ir::{Vec3, Vec4, Mat4}`
   (preserving mirrored negative-scale animations and snapping on camera cuts,
   projection-mode switches, teleports, or reflection parity flips, including
   column-3 jump checks on non-TRS fallback matrices), HUD transform
   interpolation with shortest-arc 2D rotation wrapping and spin-jump snapping,
-  8-byte-aligned public libultra S15.16 `Mtx` readers, and presentation-only
-  `TriangleFixture` HUD-pivot/screen-offset helpers. 3D camera/model
-  interpolation produces interpolated view/projection/model matrices for
-  guest-matrix consumers rather than reprojecting post-viewport RDP triangles.
-  Per-title `TransformInterpolationHook` implementations (exposed optionally on
+  8-byte-aligned public libultra S15.16 `Mtx` readers, presentation-only
+  `TriangleFixture` HUD-pivot/screen-offset helpers, and automatic
+  `FrameRateCompatibility` telemetry (`Supported`, `LimitedToNativeMotion`,
+  `Warning`) derived purely from runtime VI swap cadence and observed HLE 3D /
+  HLE 2D / LLE graphics tasks (zero per-game hardcoding). Per-title
+  `TransformInterpolationHook` implementations (exposed optionally on
   `TitlePlugin::interpolation_hook`) receive only a read-only `&[u8]` RDRAM
   slice, preventing guest memory mutation by construction.
-  `PresentationInterpolationControl` is the single owner of `FrameRateTarget`
-  and hook state inside `PresentationGeometryControl` (updating it does not
-  gratuitously invalidate cached presentation rasters). `fn64-ui` gates its
-  Video tab Frame rate selector behind `VideoSnapshot::interpolation_supported`
-  (currently `false` in `fn64-shell` so no no-op toggle appears), while
+  `PresentationInterpolationControl` is the single owner of `FrameRateTarget`,
+  automatic `FrameRateCompatibilityTracker`, and hook state inside
+  `PresentationGeometryControl` (updating it resets interpolation history
+  buffers cleanly without invalidating cached presentation rasters or affecting
+  guest VI cadence, audio, or `SimulationStateDigest`). `fn64-ui` declares
+  `FRAME_RATE_TARGET_SETTING` (`SettingScope::Presentation`, `requires_restart: false`)
+  and exposes the live `Native` / `30 Hz` / `60 Hz` / `120 Hz` selector plus
+  automatic compatibility status in both the Video settings tab and F3 HUD.
   `fn64-shell` persists `--frame-rate` and `[video] frame-rate` /
-  `[game.<sha256>] frame-rate`. Current nonclaims: `LinkedTitlePlugin` defaults
-  `interpolation_hook()` to `None`, the interactive window swapchain loop still
-  submits at guest VI cadence (no visible 60/120 Hz output in the window yet),
-  and `Shell::pump` captures after `emu_pump` on `vi_swap_count()` increments
-  (coalescing multi-swap pumps and using fixed `guest_tick_hz`).
+  `[game.<sha256>] frame-rate`, decouples host display presentation cadence
+  (`Native` / `33.33 ms` / `16.67 ms` / `8.33 ms`) from `EmulatedWallClock` /
+  `VI_RETRACE` via drift-free `HostDisplayPacer` in `WindowApp`, and supports
+  live mid-gameplay switching via UI or unbound `F5` without restarting the
+  process or mutating guest VI / `fn64-audio` timing. Current nonclaims:
+  automatic generic GBI 3D HLE sub-frame scene re-rendering (`alpha in (0, 1)`)
+  and CPU-skinning / framebuffer-feedback / correspondence-stability detectors
+  land in Slice 2 of `#789`; in Slice 1, `SubframeInterpolationState::Inactive`
+  keeps HLE 3D titles honestly classified under `LimitedToNativeMotion`
+  (`Hle3dReadyInterpolationInactive`) rather than claiming `Supported` before
+  sub-frame re-rendering exists, and live runtime audio/frame latency on retail
+  titles has not yet been measured end-to-end.
 - **Live N64 controller input visualizer & read-only RDRAM watchers (`fn64-ui` / `fn64-shell`).**
   `crates/fn64-ui/src/input_visualizer.rs` draws a non-interactive schematic of
   the active N64 controller (L/R bumpers, Z trigger, D-pad, octagonal-gate

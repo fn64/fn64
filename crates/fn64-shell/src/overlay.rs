@@ -28,6 +28,7 @@ pub(crate) fn resolve_shell_key(physical: PhysicalKey, logical: &Key) -> Option<
         Key::Named(NamedKey::F2) => Some(KeyCode::F2),
         Key::Named(NamedKey::F3) => Some(KeyCode::F3),
         Key::Named(NamedKey::F4) => Some(KeyCode::F4),
+        Key::Named(NamedKey::F5) => Some(KeyCode::F5),
         Key::Named(NamedKey::F11) => Some(KeyCode::F11),
         Key::Named(NamedKey::Escape) => Some(KeyCode::Escape),
         _ => None,
@@ -468,6 +469,21 @@ pub fn scale_shortcut_unbound(config: &InputConfig) -> bool {
     config.button_for_key(KeyCode::F4).is_none() && config.stick_axis(KeyCode::F4).is_none()
 }
 
+pub fn frame_rate_shortcut_unbound(config: &InputConfig) -> bool {
+    config.button_for_key(KeyCode::F5).is_none() && config.stick_axis(KeyCode::F5).is_none()
+}
+
+pub fn frame_rate_readout(
+    target: FrameRateTarget,
+    compatibility: fn64_render_wgpu::FrameRateCompatibility,
+) -> String {
+    if target == FrameRateTarget::Native {
+        "Native (F5)".to_owned()
+    } else {
+        format!("{} · {} (F5)", target.label(), compatibility.short_badge())
+    }
+}
+
 pub fn geometry_readout(
     selected: Option<RenderResolution>,
     staged_scale: u32,
@@ -545,11 +561,14 @@ fn build_snapshot<'a>(
             integer_scale: video.effective_integer_scale(),
             hdr_mode: hdr_mode_to_ui(video.effective_hdr()),
             hdr_active,
-            // Kept false until a linked title opts into `TransformInterpolationHook`
-            // AND the interactive window presenter drives high-refresh sub-frames,
-            // so the settings UI never exposes a no-op frame-rate control.
-            interpolation_supported: false,
+            // Live host display pacing (Native / 30 / 60 / 120 Hz) is active on
+            // the window presenter; compatibility telemetry surfaces any motion
+            // limits or advisories automatically.
+            interpolation_supported: true,
             frame_rate_target: frame_rate_to_ui(video.effective_frame_rate()),
+            frame_rate_compatibility: frame_rate_compatibility_to_ui(
+                video.frame_rate_compatibility(),
+            ),
             overscan: video.editable_overscan(),
             zoom_fill: video.zoom_fill,
         },
@@ -984,6 +1003,7 @@ fn hdr_mode_from_ui(mode: fn64_ui::HdrMode) -> HdrMode {
 fn frame_rate_to_ui(target: FrameRateTarget) -> fn64_ui::FrameRateTarget {
     match target {
         FrameRateTarget::Native => fn64_ui::FrameRateTarget::Native,
+        FrameRateTarget::Hz30 => fn64_ui::FrameRateTarget::Hz30,
         FrameRateTarget::Hz60 => fn64_ui::FrameRateTarget::Hz60,
         FrameRateTarget::Hz120 => fn64_ui::FrameRateTarget::Hz120,
     }
@@ -992,8 +1012,95 @@ fn frame_rate_to_ui(target: FrameRateTarget) -> fn64_ui::FrameRateTarget {
 fn frame_rate_from_ui(target: fn64_ui::FrameRateTarget) -> FrameRateTarget {
     match target {
         fn64_ui::FrameRateTarget::Native => FrameRateTarget::Native,
+        fn64_ui::FrameRateTarget::Hz30 => FrameRateTarget::Hz30,
         fn64_ui::FrameRateTarget::Hz60 => FrameRateTarget::Hz60,
         fn64_ui::FrameRateTarget::Hz120 => FrameRateTarget::Hz120,
+    }
+}
+
+fn render_frame_rate_to_ui(
+    target: fn64_render_wgpu::FrameRateTarget,
+) -> fn64_ui::FrameRateTarget {
+    match target {
+        fn64_render_wgpu::FrameRateTarget::Native => fn64_ui::FrameRateTarget::Native,
+        fn64_render_wgpu::FrameRateTarget::Hz30 => fn64_ui::FrameRateTarget::Hz30,
+        fn64_render_wgpu::FrameRateTarget::Hz60 => fn64_ui::FrameRateTarget::Hz60,
+        fn64_render_wgpu::FrameRateTarget::Hz120 => fn64_ui::FrameRateTarget::Hz120,
+    }
+}
+
+fn frame_rate_compatibility_to_ui(
+    compat: fn64_render_wgpu::FrameRateCompatibility,
+) -> fn64_ui::FrameRateCompatibility {
+    use fn64_render_wgpu::{
+        FrameRateCompatibility as RenderCompat, FrameRateCompatibilityWarning as RenderWarn,
+        NativeMotionLimitReason as RenderLimit,
+    };
+    match compat {
+        RenderCompat::Supported {
+            observed_logic,
+            active_3d_matrices,
+        } => fn64_ui::FrameRateCompatibility::Supported {
+            observed_logic_hz: std::num::NonZeroU16::new(observed_logic.hz())
+                .expect("ObservedLogicCadence is guaranteed nonzero"),
+            active_3d_matrices,
+        },
+        RenderCompat::LimitedToNativeMotion(reason) => {
+            let ui_reason = match reason {
+                RenderLimit::NativeTargetSelected => {
+                    fn64_ui::NativeMotionLimitReason::NativeTargetSelected
+                }
+                RenderLimit::LleOrCustomMicrocode => {
+                    fn64_ui::NativeMotionLimitReason::LleOrCustomMicrocode
+                }
+                RenderLimit::Pure2dNo3dMatrices => {
+                    fn64_ui::NativeMotionLimitReason::Pure2dNo3dMatrices
+                }
+                RenderLimit::AwaitingHle3dObservation => {
+                    fn64_ui::NativeMotionLimitReason::AwaitingHle3dObservation
+                }
+                RenderLimit::TargetMatchesObservedCadence { target, observed } => {
+                    fn64_ui::NativeMotionLimitReason::TargetMatchesObservedCadence {
+                        target: render_frame_rate_to_ui(target),
+                        observed_hz: std::num::NonZeroU16::new(observed.hz())
+                            .expect("ObservedLogicCadence is guaranteed nonzero"),
+                    }
+                }
+                RenderLimit::Hle3dReadyInterpolationInactive {
+                    observed,
+                    active_3d_matrices,
+                } => fn64_ui::NativeMotionLimitReason::Hle3dReadyInterpolationInactive {
+                    observed_hz: std::num::NonZeroU16::new(observed.hz())
+                        .expect("ObservedLogicCadence is guaranteed nonzero"),
+                    active_3d_matrices,
+                },
+            };
+            fn64_ui::FrameRateCompatibility::LimitedToNativeMotion(ui_reason)
+        }
+        RenderCompat::Warning(warning) => {
+            let ui_warning = match warning {
+                RenderWarn::TargetBelowObservedCadence { target, observed } => {
+                    fn64_ui::FrameRateCompatibilityWarning::TargetBelowObservedCadence {
+                        target: render_frame_rate_to_ui(target),
+                        observed_hz: std::num::NonZeroU16::new(observed.hz())
+                            .expect("ObservedLogicCadence is guaranteed nonzero"),
+                    }
+                }
+                RenderWarn::CpuSkinnedVertexChurn { churn } => {
+                    fn64_ui::FrameRateCompatibilityWarning::CpuSkinnedVertexChurn {
+                        churn: fn64_ui::model::VertexChurnPercent::try_new(churn.get())
+                            .expect("VertexChurnPercent is guaranteed 0..=100"),
+                    }
+                }
+                RenderWarn::FramebufferFeedbackDetected => {
+                    fn64_ui::FrameRateCompatibilityWarning::FramebufferFeedbackDetected
+                }
+                RenderWarn::UnstableTransformCorrespondence => {
+                    fn64_ui::FrameRateCompatibilityWarning::UnstableTransformCorrespondence
+                }
+            };
+            fn64_ui::FrameRateCompatibility::Warning(ui_warning)
+        }
     }
 }
 
@@ -1310,6 +1417,10 @@ mod tests {
             Some(KeyCode::F3)
         );
         assert_eq!(
+            resolve_shell_key(unid, &Key::Named(NamedKey::F5)),
+            Some(KeyCode::F5)
+        );
+        assert_eq!(
             resolve_shell_key(PhysicalKey::Code(KeyCode::KeyA), &Key::Named(NamedKey::F1)),
             Some(KeyCode::KeyA)
         );
@@ -1404,5 +1515,112 @@ mod tests {
         assert!(!restart);
         assert!(!video.input_overlay_visible());
         assert!(!overlay.active(&video));
+    }
+
+    #[test]
+    fn frame_rate_ui_command_and_compatibility_snapshot_work_for_all_four_targets() {
+        let interp = fn64_render_wgpu::PresentationInterpolationControl::new();
+        let mut config = scratch_config();
+        let mut video = VideoConfig {
+            persist: false,
+            interpolation_control: Some(interp.clone()),
+            ..VideoConfig::default()
+        };
+        let mut audio = crate::audio_config::AudioConfig {
+            persist: false,
+            ..crate::audio_config::AudioConfig::default()
+        };
+
+        // Simulate observed 60 Hz native cadence over one full initial lock
+        // window (30 NTSC fields) so 30 Hz emits a Warning.
+        for field in 1..=30u64 {
+            interp.record_vi_field(
+                fn64_render_wgpu::ViSwapCount::new(field),
+                fn64_render_wgpu::ViStandard::Ntsc60,
+            );
+        }
+        interp.record_scene_pipeline(fn64_render_wgpu::SceneTransformPipeline::Hle3d {
+            active_3d_matrices: std::num::NonZeroU32::new(6).unwrap(),
+            cpu_skinned_churn: fn64_render_wgpu::VertexChurnPercent::ZERO,
+            framebuffer_feedback: false,
+            correspondence_unstable: false,
+        });
+        interp.record_vi_field(
+            fn64_render_wgpu::ViSwapCount::new(31),
+            fn64_render_wgpu::ViStandard::Ntsc60,
+        );
+
+        assert!(frame_rate_shortcut_unbound(&config));
+        let restart = apply_commands_with_lock(
+            &[fn64_ui::UiCommand::SetFrameRateTarget(
+                fn64_ui::FrameRateTarget::Hz30,
+            )],
+            &mut config,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+            true,
+        );
+        assert!(!restart);
+        assert_eq!(video.effective_frame_rate(), FrameRateTarget::Hz30);
+        assert_eq!(
+            interp.frame_rate_target(),
+            fn64_render_wgpu::FrameRateTarget::Hz30
+        );
+
+        let snap = build_snapshot(
+            &config,
+            &video,
+            false,
+            fn64_ui::AudioSnapshot::default(),
+            fn64_ui::NetplaySnapshot::default(),
+            None,
+            (0.0, 0.0),
+            None,
+            None,
+            &[],
+            false,
+            None,
+        );
+        assert!(snap.video.interpolation_supported);
+        assert_eq!(snap.video.frame_rate_target, fn64_ui::FrameRateTarget::Hz30);
+        assert!(matches!(
+            snap.video.frame_rate_compatibility,
+            fn64_ui::FrameRateCompatibility::Warning(
+                fn64_ui::FrameRateCompatibilityWarning::TargetBelowObservedCadence {
+                    target: fn64_ui::FrameRateTarget::Hz30,
+                    ..
+                }
+            )
+        ));
+
+        // In Slice 1 (sub-frame interpolation inactive), 120 Hz on a 60 Hz HLE
+        // 3D title honestly reports LimitedToNativeMotion(Hle3dReadyInterpolationInactive),
+        // switching to Supported only once SubframeInterpolationState::Active is enabled.
+        apply_commands_with_lock(
+            &[fn64_ui::UiCommand::SetFrameRateTarget(
+                fn64_ui::FrameRateTarget::Hz120,
+            )],
+            &mut config,
+            &mut video,
+            &mut audio,
+            None,
+            true,
+            None,
+            true,
+        );
+        assert!(matches!(
+            video.frame_rate_compatibility(),
+            fn64_render_wgpu::FrameRateCompatibility::LimitedToNativeMotion(
+                fn64_render_wgpu::NativeMotionLimitReason::Hle3dReadyInterpolationInactive { .. }
+            )
+        ));
+        interp.set_subframe_interpolation_state(fn64_render_wgpu::SubframeInterpolationState::Active);
+        assert!(matches!(
+            video.frame_rate_compatibility(),
+            fn64_render_wgpu::FrameRateCompatibility::Supported { .. }
+        ));
     }
 }

@@ -339,12 +339,190 @@ pub enum HdrMode {
     Auto,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum FrameRateTarget {
     #[default]
     Native,
+    Hz30,
     Hz60,
     Hz120,
+}
+
+impl FrameRateTarget {
+    pub const ALL: [Self; 4] = [Self::Native, Self::Hz30, Self::Hz60, Self::Hz120];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::Hz30 => "30 Hz",
+            Self::Hz60 => "60 Hz",
+            Self::Hz120 => "120 Hz",
+        }
+    }
+
+    pub const fn setting_variant(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Hz30 => "30hz",
+            Self::Hz60 => "60hz",
+            Self::Hz120 => "120hz",
+        }
+    }
+
+    pub fn from_setting_variant(raw: &str) -> Option<Self> {
+        match raw {
+            "native" => Some(Self::Native),
+            "30hz" => Some(Self::Hz30),
+            "60hz" => Some(Self::Hz60),
+            "120hz" => Some(Self::Hz120),
+            _ => None,
+        }
+    }
+}
+
+/// UI-layer mirror of automatic runtime frame-rate compatibility diagnostics
+/// (keeps `fn64-ui` a lean leaf crate independent of `fn64-render-wgpu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeMotionLimitReason {
+    NativeTargetSelected,
+    LleOrCustomMicrocode,
+    Pure2dNo3dMatrices,
+    AwaitingHle3dObservation,
+    TargetMatchesObservedCadence {
+        target: FrameRateTarget,
+        observed_hz: std::num::NonZeroU16,
+    },
+    Hle3dReadyInterpolationInactive {
+        observed_hz: std::num::NonZeroU16,
+        active_3d_matrices: std::num::NonZeroU32,
+    },
+}
+
+/// Validated percentage (`0..=100`) of CPU-skinned vertex churn under static matrices.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VertexChurnPercent(u8);
+
+impl VertexChurnPercent {
+    pub const fn try_new(percent: u8) -> Option<Self> {
+        if percent <= 100 {
+            Some(Self(percent))
+        } else {
+            None
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// UI-layer mirror of automatic frame-rate compatibility advisories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrameRateCompatibilityWarning {
+    TargetBelowObservedCadence {
+        target: FrameRateTarget,
+        observed_hz: std::num::NonZeroU16,
+    },
+    CpuSkinnedVertexChurn {
+        churn: VertexChurnPercent,
+    },
+    FramebufferFeedbackDetected,
+    UnstableTransformCorrespondence,
+}
+
+/// Automatic runtime frame-rate compatibility status displayed in the Video
+/// settings tab and F3 HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrameRateCompatibility {
+    Supported {
+        observed_logic_hz: std::num::NonZeroU16,
+        active_3d_matrices: std::num::NonZeroU32,
+    },
+    LimitedToNativeMotion(NativeMotionLimitReason),
+    Warning(FrameRateCompatibilityWarning),
+}
+
+impl Default for FrameRateCompatibility {
+    fn default() -> Self {
+        Self::LimitedToNativeMotion(NativeMotionLimitReason::NativeTargetSelected)
+    }
+}
+
+impl FrameRateCompatibility {
+    pub const fn short_badge(self) -> &'static str {
+        match self {
+            Self::Supported { .. } => "Supported",
+            Self::LimitedToNativeMotion(_) => "Native motion",
+            Self::Warning(_) => "Warning",
+        }
+    }
+
+    pub fn detail_text(self) -> String {
+        match self {
+            Self::Supported {
+                observed_logic_hz,
+                active_3d_matrices,
+            } => format!(
+                "HLE 3D interpolation active ({} Hz native, {} 3D matrices). Game speed is 1.0x.",
+                observed_logic_hz.get(),
+                active_3d_matrices.get()
+            ),
+            Self::LimitedToNativeMotion(reason) => match reason {
+                NativeMotionLimitReason::NativeTargetSelected => {
+                    "Presenting at native guest VI cadence (1.0x speed).".to_owned()
+                }
+                NativeMotionLimitReason::LleOrCustomMicrocode => {
+                    "LLE/custom microcode active; host display paced, motion stays native (1.0x)."
+                        .to_owned()
+                }
+                NativeMotionLimitReason::Pure2dNo3dMatrices => {
+                    "Pure 2D scene (no 3D matrices); host display paced, motion stays native."
+                        .to_owned()
+                }
+                NativeMotionLimitReason::AwaitingHle3dObservation => {
+                    "Host display paced; awaiting HLE 3D transform cadence (1.0x speed).".to_owned()
+                }
+                NativeMotionLimitReason::TargetMatchesObservedCadence {
+                    target,
+                    observed_hz,
+                } => format!(
+                    "{} matches observed {} Hz native cadence (1.0x speed).",
+                    target.label(),
+                    observed_hz.get()
+                ),
+                NativeMotionLimitReason::Hle3dReadyInterpolationInactive {
+                    observed_hz,
+                    active_3d_matrices,
+                } => format!(
+                    "Display paced (1.0x speed); HLE 3D detected ({} Hz native, {} 3D matrices), sub-frame interpolation inactive.",
+                    observed_hz.get(),
+                    active_3d_matrices.get()
+                ),
+            },
+            Self::Warning(warning) => match warning {
+                FrameRateCompatibilityWarning::TargetBelowObservedCadence {
+                    target,
+                    observed_hz,
+                } => format!(
+                    "{} is below observed {} Hz native cadence; 60 Hz flicker/effects may drop (game speed stays 1.0x).",
+                    target.label(),
+                    observed_hz.get()
+                ),
+                FrameRateCompatibilityWarning::CpuSkinnedVertexChurn { churn } => format!(
+                    "CPU-skinned vertex churn ({}%) under static matrices; mesh deformation stays native.",
+                    churn.get()
+                ),
+                FrameRateCompatibilityWarning::FramebufferFeedbackDetected => {
+                    "Framebuffer feedback detected; holding native frames to avoid ghosting."
+                        .to_owned()
+                }
+                FrameRateCompatibilityWarning::UnstableTransformCorrespondence => {
+                    "Frequent camera cuts or low matrix correspondence; falling back to native frames."
+                        .to_owned()
+                }
+            },
+        }
+    }
 }
 
 /// Identity, staged image, and timing for the field being presented.
@@ -357,6 +535,9 @@ pub struct HudReadout {
     pub live: Option<String>,
     pub geometry: String,
     pub camera: String,
+    /// Concise live frame-rate target & automatic compatibility status
+    /// (e.g. `Native`, `120 Hz · Supported`, `30 Hz · Warning`).
+    pub frame_rate: String,
     pub profile: Option<&'static str>,
     pub geometry_supported: bool,
     pub scale_shortcut: bool,
@@ -400,10 +581,13 @@ pub struct VideoSnapshot<'a> {
     pub hdr_mode: HdrMode,
     /// True when the active presentation surface actually negotiated HDR.
     pub hdr_active: bool,
-    /// True only when an active title hook and high-refresh presentation path
-    /// consume `FrameRateTarget` so the selector has a real visible effect.
+    /// True when the host window presenter drives live runtime frame-rate
+    /// pacing (`Native`, `30 Hz`, `60 Hz`, `120 Hz`).
     pub interpolation_supported: bool,
     pub frame_rate_target: FrameRateTarget,
+    /// Automatic runtime frame-rate compatibility diagnostic derived from
+    /// observed VI cadence and active graphics pipeline state.
+    pub frame_rate_compatibility: FrameRateCompatibility,
     /// Editable overscan crop (the persisted value, ignoring any one-shot CLI override).
     pub overscan: u32,
     pub zoom_fill: bool,
@@ -431,6 +615,7 @@ impl Default for VideoSnapshot<'_> {
             hdr_active: false,
             interpolation_supported: false,
             frame_rate_target: FrameRateTarget::Native,
+            frame_rate_compatibility: FrameRateCompatibility::default(),
             overscan: 1,
             zoom_fill: false,
         }

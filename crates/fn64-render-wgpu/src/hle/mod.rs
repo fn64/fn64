@@ -231,6 +231,7 @@ pub struct LoweredDisplayList {
     ucode: KnownGraphicsUcode,
     rdp_words: Vec<u32>,
     dp_full_sync: DpFullSyncStatus,
+    active_3d_matrix_count: u32,
 }
 
 impl LoweredDisplayList {
@@ -244,6 +245,12 @@ impl LoweredDisplayList {
 
     pub const fn dp_full_sync(&self) -> DpFullSyncStatus {
         self.dp_full_sync
+    }
+
+    /// Count of 3D `G_MTX` loads in display lists that transformed 3D vertices
+    /// (`G_VTX`). Returns `0` for `S2DEX`/`S2DEX2` and pure-2D `TexRect` lists.
+    pub const fn active_3d_matrix_count(&self) -> u32 {
+        self.active_3d_matrix_count
     }
 }
 
@@ -506,5 +513,6 @@ pub(crate) fn lower_display_list_with_carry_in(
         ucode,
         rdp_words,
         dp_full_sync,
+        active_3d_matrix_count: gbi_state.active_3d_matrix_count(),
     })
 }
