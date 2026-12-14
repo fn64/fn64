@@ -110,7 +110,7 @@ pub struct PhysicalTmemSnapshotIdentity {
 }
 
 impl PhysicalTmemSnapshotIdentity {
-    const fn new(state: PhysicalTmemStateIdentity, generation: u64) -> Self {
+    pub(super) const fn new(state: PhysicalTmemStateIdentity, generation: u64) -> Self {
         Self { state, generation }
     }
 

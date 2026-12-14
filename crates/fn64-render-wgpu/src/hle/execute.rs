@@ -4,39 +4,57 @@
 //!
 //! Two-phase atomicity:
 //! 1. **Validate & batch (pure, read-only):** fork the backend's durable
-//!    [`RdpState`], decode all lowered RDP words into strongly-typed
-//!    [`RdpDrawBatch`] runs, and apply register mutations only to the fork. Any
+//!    [`RdpState`] and snapshot durable [`PhysicalTmemState`] into a task-local
+//!    [`HlePhysicalTmemShadow`], decode all lowered RDP words (`FillRectangle`,
+//!    `TextureRectangle`/`TextureRectangleFlip`, `RawTriangle`, TMEM loads, and
+//!    combiner/color/depth registers) into strongly-typed [`RdpDrawBatch`] runs,
+//!    and apply register/TMEM mutations only to the task-local forks. Any
 //!    unsupported RDP command returns `Err(HleFallbackReason::..)` before
-//!    touching guest RDRAM, durable RDP state, or live GPU residency.
+//!    touching guest RDRAM, durable RDP/TMEM state, or live GPU residency.
 //! 2. **Speculatively execute into bounded shadow:** execute every run on an
 //!    isolated raster session (never the live raw-DPC session) and store the
-//!    resulting logical bytes in a bounded per-target shadow (`<= 16 MiB`).
-//!    Only after EVERY run succeeds does the caller commit RDRAM writes,
-//!    durable [`RdpState`], and overlapping live residency invalidations.
+//!    resulting logical color and depth bytes in a bounded per-target shadow
+//!    (`<= 16 MiB`). Only after EVERY run succeeds does the caller commit RDRAM
+//!    writes, durable [`RdpState`], durable [`PhysicalTmemState`], hidden
+//!    coverage, and overlapping live residency invalidations.
 
-use fn64_render_ir::PhysicalMemoryLayout;
+use fn64_render_ir::{PhysicalMemoryLayout, PhysicalRange};
 use fn64_runtime::{RdramAddr, RdramView};
 
-use crate::state::{ColorImage, FillColor, OtherMode, RdpState, RdpStateDelta, ZImage};
-use crate::targets::HiddenCoveragePublication;
-use crate::targets::RdramHiddenCoverage;
+use crate::combiner::CombineParams;
+use crate::raw_dpc::{
+    texture_rectangle_vertices, triangle_word_count, RawTextureRectangle, RawTriangle,
+    TriangleFlags,
+};
+use crate::state::{
+    Color4, ColorImage, CycleType, DepthMode as StateDepthMode, FillColor, OtherMode, PrimColor,
+    PrimDepth, RdpState, RdpStateDelta, ZImage,
+};
+use crate::targets::DepthCell;
 use crate::targets::rdp_raster::cpu::CpuRdpRasterBackend;
 use crate::targets::rdp_raster::session::{DepthAttachmentSeed, GpuRdpRasterSession};
 use crate::targets::rdp_raster::{
-    RdpBatchDepthAttachment, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp, RdpRasterBackend,
-    SurfaceSeed,
+    DepthSeed, RdpBatchDepthAttachment, RdpDrawBatch, RdpDrawCommand, RdpFillRectOp,
+    RdpRasterBackend, RdpRawTriangleOp, RdpTexRectOp, RdpTriangleTexture, SurfaceSeed,
+    TmemSnapshot, ZBufferKey,
 };
+use crate::targets::texrect::{clip_texrect_extent_for_cycle, TexrectDraw};
 use crate::targets::{
-    ColorCoverageState, ColorTargetExtent, ColorTargetFormat, ColorTargetKey, RdpScissorRect,
-    TriangleTargetExtent,
+    overlay_fill_depth_bytes, unpack_fill_depth_bytes, ColorCoverageState, ColorTargetExtent,
+    ColorTargetFormat, ColorTargetKey, ColorTargetRegistry, CombinerProgramCycles,
+    HiddenCoveragePublication, PrimitiveClip, RdpScissorRect, RdramHiddenCoverage,
+    TexrectBlendRegisters, TexrectShading, TexrectTileBinding, TriangleTargetExtent,
 };
-use crate::{Coverage, FillRectangle, ImageFormat, PixelSize};
+use crate::tmem::{
+    decode_tmem_command_for_hle, project_tmem, HlePhysicalTmemShadow, PhysicalTmemState, TileIndex,
+};
+use crate::{Coverage, FillRectangle, ImageFormat, PixelSize, TextureFilter};
 
 use super::{HleFallbackReason, LoweredDisplayList};
 
-/// Hard upper bound on task-local HLE staged framebuffer bytes (16 MiB, 2×
-/// maximum N64 Expansion Pak RDRAM), preventing unbounded allocation under
-/// adversarial multi-target display lists.
+/// Hard upper bound on task-local HLE staged framebuffer + depth bytes
+/// (16 MiB, 2× maximum N64 Expansion Pak RDRAM), preventing unbounded
+/// allocation under adversarial multi-target display lists.
 pub(crate) const MAX_HLE_STAGED_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) struct StagedHleTargetWrite {
@@ -45,15 +63,46 @@ pub(crate) struct StagedHleTargetWrite {
     pub(crate) hidden_publication: HiddenCoveragePublication,
 }
 
+pub(crate) struct StagedHleDepthWrite {
+    pub(crate) key: ZBufferKey,
+    pub(crate) range: PhysicalRange,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) cells: Vec<DepthCell>,
+}
+
+/// Ordered task-local HLE write (color target or depth surface) preserving
+/// exact program-order semantics by construction (no parallel Vecs or raw `seq`).
+pub(crate) enum StagedHleWrite {
+    Color(StagedHleTargetWrite),
+    Depth(StagedHleDepthWrite),
+}
+
+impl StagedHleWrite {
+    fn range(&self) -> PhysicalRange {
+        match self {
+            Self::Color(w) => w.key.range(),
+            Self::Depth(w) => w.range,
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Color(w) => &w.bytes,
+            Self::Depth(w) => &w.bytes,
+        }
+    }
+}
+
 pub(crate) struct CommittedHleExecution {
     pub(crate) rdp_state: RdpState,
-    pub(crate) staged_writes: Vec<StagedHleTargetWrite>,
+    pub(crate) tmem_shadow: HlePhysicalTmemShadow,
+    pub(crate) staged_writes: Vec<StagedHleWrite>,
 }
 
 struct TargetBatchRun {
     key: ColorTargetKey,
+    z_key: Option<ZBufferKey>,
     batch: RdpDrawBatch,
-    first_fill_covers_full_target: bool,
 }
 
 fn decode_rdp_image_format_and_size(w0: u32) -> Option<(ImageFormat, PixelSize, ColorTargetFormat)> {
@@ -85,6 +134,14 @@ fn decode_scissor(w0: u32, w1: u32) -> RdpScissorRect {
     RdpScissorRect::from_wire_quarter_pixels(field_mode, ulx, uly, lrx, lry)
 }
 
+fn ranges_overlap(a: PhysicalRange, b: PhysicalRange) -> bool {
+    let a_start = a.start().get();
+    let a_end = a_start.saturating_add(a.len());
+    let b_start = b.start().get();
+    let b_end = b_start.saturating_add(b.len());
+    a_start < b_end && b_start < a_end
+}
+
 fn key_from_color_image(
     ci: ColorImage,
     configured_extent: TriangleTargetExtent,
@@ -98,15 +155,58 @@ fn key_from_color_image(
     (end <= rdram_len).then_some(key)
 }
 
+fn z_key_physical_range(z_key: ZBufferKey) -> Option<PhysicalRange> {
+    let start = z_key.address().get();
+    let end = start.checked_add(z_key.byte_len())?;
+    z_key.address().layout().range(start, end).ok()
+}
+
+fn full_target_scissor(extent: ColorTargetExtent) -> RdpScissorRect {
+    let lrx = u16::try_from(extent.width().saturating_mul(4)).unwrap_or(0xfff);
+    let lry = u16::try_from(extent.height().saturating_mul(4)).unwrap_or(0xfff);
+    RdpScissorRect::from_wire_quarter_pixels(0, 0, 0, lrx, lry)
+}
+
+fn push_draw_command(
+    runs: &mut Vec<(ColorTargetKey, Option<ZBufferKey>, Vec<RdpDrawCommand>)>,
+    touched_ranges: &mut Vec<PhysicalRange>,
+    key: ColorTargetKey,
+    cmd_z_key: Option<ZBufferKey>,
+    cmd: RdpDrawCommand,
+) {
+    touched_ranges.push(key.range());
+    if let Some(zk) = cmd_z_key {
+        if let Some(z_range) = z_key_physical_range(zk) {
+            touched_ranges.push(z_range);
+        }
+    }
+    if let Some((last_key, last_z_key, last_cmds)) = runs.last_mut() {
+        let z_compatible = match (*last_z_key, cmd_z_key) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        if *last_key == key && z_compatible {
+            if last_z_key.is_none() {
+                *last_z_key = cmd_z_key;
+            }
+            last_cmds.push(cmd);
+            return;
+        }
+    }
+    runs.push((key, cmd_z_key, vec![cmd]));
+}
+
 /// Phase 1 (pure, read-only): validate and lower all raw RDP words into
 /// strongly-typed per-target [`RdpDrawBatch`] runs while updating a forked
-/// [`RdpState`].
+/// [`RdpState`] and task-local [`HlePhysicalTmemShadow`].
 fn build_hle_rdp_batches(
     lowered: &LoweredDisplayList,
+    rdram: &[u8],
     durable_rdp_state: &RdpState,
+    durable_tmem: &PhysicalTmemState,
     configured_extent: TriangleTargetExtent,
-    rdram_len: usize,
-) -> Result<(Vec<TargetBatchRun>, RdpState), HleFallbackReason> {
+) -> Result<(Vec<TargetBatchRun>, RdpState, HlePhysicalTmemShadow), HleFallbackReason> {
+    let rdram_len = rdram.len();
     let words = lowered.rdp_words();
     if words.len() % 2 != 0 {
         return Err(HleFallbackReason::EmptyDisplayList);
@@ -119,6 +219,10 @@ fn build_hle_rdp_batches(
     };
 
     let mut working_state = durable_rdp_state.fork_for_decode();
+    let mut working_tmem_state = working_state.tmem().clone();
+    let mut working_physical_tmem = durable_tmem.snapshot_for_hle();
+    let mut cached_tmem_snapshot: Option<TmemSnapshot> = None;
+
     let mut current_key: Option<ColorTargetKey> = working_state
         .color_image()
         .and_then(|ci| key_from_color_image(ci, configured_extent, rdram_len));
@@ -128,24 +232,341 @@ fn build_hle_rdp_batches(
         .unwrap_or_else(|| OtherMode::from_wire(0, 0));
     let mut current_fill_color: Option<FillColor> = working_state.fill_color();
 
-    let mut runs: Vec<(ColorTargetKey, Vec<RdpDrawCommand>, bool)> = Vec::new();
+    let mut runs: Vec<(ColorTargetKey, Option<ZBufferKey>, Vec<RdpDrawCommand>)> = Vec::new();
+    let mut touched_write_ranges: Vec<PhysicalRange> = Vec::new();
+
+    let rdram_view = RdramView::from_storage(rdram);
 
     let mut idx = 0usize;
     while idx < words.len() {
+        let cmd_start = idx;
         let w0 = words[idx];
         let w1 = words[idx + 1];
         idx += 2;
         let opcode = ((w0 >> 24) & 0x3f) as u8;
 
         match opcode {
-            // SyncLoad (0x26), SyncPipe (0x27), SyncTile (0x28), SyncFull (0x29)
-            0x26..=0x29 => {}
+            // RawTriangle (0x08..=0x0f): Non-shaded, Shaded, Textured, Shaded+Textured, ±Z
+            0x08..=0x0f => {
+                let flags = TriangleFlags::from_opcode(opcode);
+                let total_u32_words = (triangle_word_count(flags) as usize) * 2;
+                let cmd_end = cmd_start.saturating_add(total_u32_words);
+                if cmd_end > words.len() {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                }
+                idx = cmd_end;
+
+                let Some(key) = current_key else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                if current_other_mode.texture_filter() == TextureFilter::Average {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                }
+                let Ok(triangle) = RawTriangle::decode_u32_words(opcode, &words[cmd_start..cmd_end])
+                else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+
+                let wants_depth = current_other_mode.depth_compare_enabled()
+                    || current_other_mode.depth_update_enabled();
+                let cmd_z_key = if wants_depth {
+                    let Some(z_img) = working_state.z_image() else {
+                        return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                    };
+                    if current_other_mode.depth_mode() == StateDepthMode::Interpenetrating
+                        && current_other_mode.image_read_enabled()
+                    {
+                        return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                    }
+                    let Ok(zk) = ZBufferKey::try_new(z_img.address(), key.extent()) else {
+                        return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                    };
+                    let Some(z_end) = (zk.address().get() as usize)
+                        .checked_add(zk.byte_len() as usize)
+                    else {
+                        return Err(HleFallbackReason::DisplayListOutOfBounds {
+                            pc: zk.address().get(),
+                        });
+                    };
+                    if z_end > rdram_len {
+                        return Err(HleFallbackReason::DisplayListOutOfBounds {
+                            pc: zk.address().get(),
+                        });
+                    }
+                    Some(zk)
+                } else {
+                    None
+                };
+
+                let Some(combine) = working_state.combine() else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                let shading = TexrectShading::new(
+                    combine,
+                    working_state.env_color(),
+                    working_state.prim_color(),
+                );
+                let texture = if triangle.flags().textured() {
+                    let tile_state = working_tmem_state.tile(triangle.tile());
+                    match (tile_state.descriptor(), tile_state.size()) {
+                        (Some(desc), Some(size)) => {
+                            let snap = cached_tmem_snapshot
+                                .get_or_insert_with(|| {
+                                    TmemSnapshot::new(project_tmem(&working_physical_tmem))
+                                })
+                                .clone();
+                            Some(RdpTriangleTexture::new(
+                                TexrectTileBinding::new(desc, size),
+                                snap,
+                                current_other_mode,
+                            ))
+                        }
+                        _ => {
+                            let cycles = match current_other_mode.cycle_type() {
+                                CycleType::OneCycle => Some(CombinerProgramCycles::OnlySecondSlice),
+                                CycleType::TwoCycle => Some(CombinerProgramCycles::BothSlices),
+                                _ => None,
+                            };
+                            let ignores_tex = cycles.is_some_and(|c| {
+                                shading
+                                    .validate_combiner_program_for(
+                                        c,
+                                        triangle.flags().shaded(),
+                                        false,
+                                    )
+                                    .is_ok()
+                            });
+                            if ignores_tex {
+                                None
+                            } else {
+                                return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let blend_registers = TexrectBlendRegisters::new(
+                    working_state.blend_color(),
+                    working_state.fog_color(),
+                );
+                let scissor =
+                    current_scissor.unwrap_or_else(|| full_target_scissor(key.extent()));
+                let Ok(maybe_op) = RdpRawTriangleOp::try_new(
+                    key,
+                    current_other_mode,
+                    triangle,
+                    shading,
+                    blend_registers,
+                    texture,
+                    working_state.prim_depth(),
+                    scissor,
+                ) else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                // Empty / fully scissored-away RDP primitives are valid 0-pixel draws.
+                let Some(op) = maybe_op else {
+                    continue;
+                };
+                push_draw_command(
+                    &mut runs,
+                    &mut touched_write_ranges,
+                    key,
+                    cmd_z_key,
+                    RdpDrawCommand::RawTriangle(op),
+                );
+            }
+            // TextureRectangle (0x24) & TextureRectangleFlip (0x25)
+            0x24 | 0x25 => {
+                if idx + 2 > words.len() {
+                    return Err(HleFallbackReason::MalformedTexRectContinuation);
+                }
+                let w2 = words[idx];
+                let w3 = words[idx + 1];
+                idx += 2;
+
+                let Some(key) = current_key else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                let mut raw_bytes = [0u8; 16];
+                raw_bytes[0..4].copy_from_slice(&w0.to_be_bytes());
+                raw_bytes[4..8].copy_from_slice(&w1.to_be_bytes());
+                raw_bytes[8..12].copy_from_slice(&w2.to_be_bytes());
+                raw_bytes[12..16].copy_from_slice(&w3.to_be_bytes());
+
+                let Ok(raw_rect) = RawTextureRectangle::decode(opcode, &raw_bytes) else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                let cycle_type = current_other_mode.cycle_type();
+                if cycle_type != CycleType::Copy
+                    && [
+                        raw_rect.ulx(),
+                        raw_rect.uly(),
+                        raw_rect.lrx(),
+                        raw_rect.lry(),
+                    ]
+                    .iter()
+                    .any(|coord| coord & 0x3 != 0)
+                {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                }
+                // Empty / reversed wire rectangles are valid 0-pixel draws.
+                let Some(vertices) = texture_rectangle_vertices(raw_rect, cycle_type) else {
+                    continue;
+                };
+                let viewport = vertices.viewport;
+                if viewport.left < 0
+                    || viewport.top < 0
+                    || viewport.right <= viewport.left
+                    || viewport.bottom <= viewport.top
+                {
+                    continue;
+                }
+                let Ok(mut draw) = TexrectDraw::try_from_viewport_and_texcoords(
+                    viewport,
+                    vertices.vertex(0).texcoord(),
+                    vertices.vertex(2).texcoord(),
+                ) else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                draw = draw.with_wire_gradients(
+                    raw_rect.dsdx(),
+                    raw_rect.dtdy(),
+                    cycle_type == CycleType::Copy,
+                );
+                if raw_rect.flip() {
+                    draw = draw.with_flipped_axes();
+                }
+
+                let scissor =
+                    current_scissor.unwrap_or_else(|| full_target_scissor(key.extent()));
+                if matches!(
+                    clip_texrect_extent_for_cycle(
+                        draw,
+                        Some(scissor),
+                        key.extent().width(),
+                        key.extent().height(),
+                        cycle_type,
+                    ),
+                    PrimitiveClip::Empty
+                ) {
+                    continue;
+                }
+
+                let Ok(tile_idx) = TileIndex::try_new(raw_rect.tile()) else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                let tile_state = working_tmem_state.tile(tile_idx);
+                let (Some(desc), Some(size)) = (tile_state.descriptor(), tile_state.size()) else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                let tile = TexrectTileBinding::new(desc, size);
+
+                let tile1_idx = TileIndex::try_new((raw_rect.tile() + 1) & 7)
+                    .expect("masked 3-bit tile index is always valid");
+                let tile1_state = working_tmem_state.tile(tile1_idx);
+                let tile1 = match (tile1_state.descriptor(), tile1_state.size()) {
+                    (Some(d1), Some(s1)) => Some(TexrectTileBinding::new(d1, s1)),
+                    _ => None,
+                };
+
+                let tmem_snap = cached_tmem_snapshot
+                    .get_or_insert_with(|| TmemSnapshot::new(project_tmem(&working_physical_tmem)))
+                    .clone();
+                let combine = match working_state.combine() {
+                    Some(c) => c,
+                    None if current_other_mode.cycle_type() == CycleType::Copy => {
+                        CombineParams::from_wire(0, 0)
+                    }
+                    None => return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode }),
+                };
+                let shading = TexrectShading::new(
+                    combine,
+                    working_state.env_color(),
+                    working_state.prim_color(),
+                );
+                let blend_registers = TexrectBlendRegisters::new(
+                    working_state.blend_color(),
+                    working_state.fog_color(),
+                );
+                let Ok(op) = RdpTexRectOp::try_new(
+                    current_other_mode,
+                    draw,
+                    tile,
+                    tile1,
+                    tmem_snap,
+                    current_other_mode.texture_lut_mode(),
+                    shading,
+                    blend_registers,
+                    Some(scissor),
+                ) else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                push_draw_command(
+                    &mut runs,
+                    &mut touched_write_ranges,
+                    key,
+                    None,
+                    RdpDrawCommand::TexRect(op),
+                );
+            }
+            // LoadSync (0x26), LoadTlut (0x30), SetTileSize (0x32), LoadBlock (0x33),
+            // LoadTile (0x34), SetTile (0x35), SetTextureImage (0x3d)
+            0x26 | 0x30 | 0x32 | 0x33 | 0x34 | 0x35 | 0x3d => {
+                let Ok(maybe_load) = decode_tmem_command_for_hle(
+                    opcode,
+                    w0,
+                    w1,
+                    layout,
+                    &mut working_tmem_state,
+                ) else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                let mut delta = RdpStateDelta::default();
+                delta.set_tmem(working_tmem_state.clone());
+                working_state.apply(&delta);
+
+                if let Some(load) = maybe_load {
+                    // Decline cleanly to LLE if a TMEM load reads from a range
+                    // written earlier in the same HLE task (intra-task RTT).
+                    if load.source_ranges.iter().any(|src| {
+                        touched_write_ranges
+                            .iter()
+                            .any(|written| ranges_overlap(*src, *written))
+                    }) {
+                        return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                    }
+                    working_physical_tmem
+                        .apply_load(&load, |addr, dst| {
+                            let start = addr as usize;
+                            let Some(end) = start.checked_add(dst.len()) else {
+                                return false;
+                            };
+                            if end > rdram_len {
+                                return false;
+                            }
+                            rdram_view.copy_logical_bytes(RdramAddr::from_offset(addr), dst);
+                            true
+                        })
+                        .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode })?;
+                    cached_tmem_snapshot = None;
+                }
+            }
+            // SyncPipe (0x27), SyncTile (0x28), SyncFull (0x29)
+            0x27..=0x29 => {}
             // SetScissor (0x2d)
             0x2d => {
                 let scissor = decode_scissor(w0, w1);
                 current_scissor = Some(scissor);
                 let mut delta = RdpStateDelta::default();
                 delta.set_scissor(scissor);
+                working_state.apply(&delta);
+            }
+            // SetPrimDepth (0x2e)
+            0x2e => {
+                let mut delta = RdpStateDelta::default();
+                delta.set_prim_depth(PrimDepth::from_wire(w1));
                 working_state.apply(&delta);
             }
             // SetOtherMode (0x2f)
@@ -156,6 +577,43 @@ fn build_hle_rdp_batches(
                 delta.set_other_mode(mode);
                 working_state.apply(&delta);
             }
+            // FillRectangle (0x36)
+            0x36 => {
+                let Some(key) = current_key else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                let Some(fill_color) = current_fill_color else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                let lrx_q = ((w0 >> 12) & 0xfff) as u16;
+                let lry_q = (w0 & 0xfff) as u16;
+                let ulx_q = ((w1 >> 12) & 0xfff) as u16;
+                let uly_q = (w1 & 0xfff) as u16;
+                let Some(scissor) = current_scissor else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                let fill = FillRectangle::from_wire_fields(ulx_q, uly_q, lrx_q, lry_q);
+                let Ok(maybe_op) = RdpFillRectOp::try_new(
+                    key,
+                    current_other_mode,
+                    fill_color,
+                    fill,
+                    scissor,
+                ) else {
+                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
+                };
+                // Empty / fully scissored-away RDP primitives are valid 0-pixel draws.
+                let Some(op) = maybe_op else {
+                    continue;
+                };
+                push_draw_command(
+                    &mut runs,
+                    &mut touched_write_ranges,
+                    key,
+                    None,
+                    RdpDrawCommand::FillRect(op),
+                );
+            }
             // SetFillColor (0x37)
             0x37 => {
                 let fill_color = FillColor::from_wire(w1);
@@ -164,8 +622,37 @@ fn build_hle_rdp_batches(
                 delta.set_fill_color(fill_color);
                 working_state.apply(&delta);
             }
-            // SetZImage (0x3e) — persisted into working_state with the installed
-            // RDRAM layout so subsequent raw-DPC packets observe it cleanly.
+            // SetFogColor (0x38)
+            0x38 => {
+                let mut delta = RdpStateDelta::default();
+                delta.set_fog_color(Color4::from_wire(w1));
+                working_state.apply(&delta);
+            }
+            // SetBlendColor (0x39)
+            0x39 => {
+                let mut delta = RdpStateDelta::default();
+                delta.set_blend_color(Color4::from_wire(w1));
+                working_state.apply(&delta);
+            }
+            // SetPrimColor (0x3a)
+            0x3a => {
+                let mut delta = RdpStateDelta::default();
+                delta.set_prim_color(PrimColor::from_wire(w0, w1));
+                working_state.apply(&delta);
+            }
+            // SetEnvColor (0x3b)
+            0x3b => {
+                let mut delta = RdpStateDelta::default();
+                delta.set_env_color(Color4::from_wire(w1));
+                working_state.apply(&delta);
+            }
+            // SetCombine (0x3c)
+            0x3c => {
+                let mut delta = RdpStateDelta::default();
+                delta.set_combine(CombineParams::from_wire(w0, w1));
+                working_state.apply(&delta);
+            }
+            // SetZImage (0x3e)
             0x3e => {
                 let Ok(addr) = layout.address(w1 & 0x00ff_ffff) else {
                     return Err(HleFallbackReason::DisplayListOutOfBounds { pc: w1 });
@@ -206,48 +693,7 @@ fn build_hle_rdp_batches(
                 delta.set_color_image(ColorImage::from_wire(fmt, size, width, addr));
                 working_state.apply(&delta);
             }
-            // FillRectangle (0x36)
-            0x36 => {
-                let Some(key) = current_key else {
-                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
-                };
-                let Some(fill_color) = current_fill_color else {
-                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
-                };
-                let lrx_q = ((w0 >> 12) & 0xfff) as u16;
-                let lry_q = (w0 & 0xfff) as u16;
-                let ulx_q = ((w1 >> 12) & 0xfff) as u16;
-                let uly_q = (w1 & 0xfff) as u16;
-                let Some(scissor) = current_scissor else {
-                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
-                };
-                let fill = FillRectangle::from_wire_fields(ulx_q, uly_q, lrx_q, lry_q);
-                let Ok(maybe_op) = RdpFillRectOp::try_new(
-                    key,
-                    current_other_mode,
-                    fill_color,
-                    fill,
-                    scissor,
-                ) else {
-                    return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
-                };
-                // Empty / fully scissored-away RDP primitives are valid 0-pixel draws.
-                let Some(op) = maybe_op else {
-                    continue;
-                };
-
-                let covers_full = false;
-                let cmd = RdpDrawCommand::FillRect(op);
-                if let Some((last_key, last_cmds, _)) = runs.last_mut() {
-                    if *last_key == key {
-                        last_cmds.push(cmd);
-                        continue;
-                    }
-                }
-                runs.push((key, vec![cmd], covers_full));
-            }
-            // Any other RDP command (e.g. SetCombine, LoadTile, TexRect, Triangle)
-            // declines atomically before any RDRAM or GPU state is mutated.
+            // Any other RDP command declines atomically before any RDRAM or GPU state is mutated.
             _ => {
                 return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode });
             }
@@ -255,16 +701,12 @@ fn build_hle_rdp_batches(
     }
 
     let mut batches = Vec::with_capacity(runs.len());
-    for (key, cmds, first_fill_covers_full_target) in runs {
+    for (key, z_key, cmds) in runs {
         let batch = RdpDrawBatch::try_new(key, cmds)
             .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
-        batches.push(TargetBatchRun {
-            key,
-            batch,
-            first_fill_covers_full_target,
-        });
+        batches.push(TargetBatchRun { key, z_key, batch });
     }
-    Ok((batches, working_state))
+    Ok((batches, working_state, working_physical_tmem))
 }
 
 fn seed_coverage_from_visible_bits(key: ColorTargetKey, bytes: &[u8]) -> ColorCoverageState {
@@ -290,25 +732,25 @@ fn seed_coverage_from_visible_bits(key: ColorTargetKey, bytes: &[u8]) -> ColorCo
     cov
 }
 
-/// Reads logical RDRAM bytes for `key`, overlaying any earlier staged HLE
-/// target writes from the same task so intra-task multi-target coherence holds
-/// without mutating guest `rdram` before the entire task succeeds.
-fn read_seed_with_staged_overlay(
+/// Reads logical RDRAM bytes for `range`, overlaying any earlier staged HLE
+/// writes from the same task in exact execution order so intra-task coherence
+/// holds without mutating guest `rdram` before atomic commit.
+fn read_range_with_staged_overlay(
     rdram: &[u8],
-    staged_targets: &[StagedHleTargetWrite],
-    key: ColorTargetKey,
+    staged: &[StagedHleWrite],
+    range: PhysicalRange,
     out: &mut Vec<u8>,
 ) {
-    let range = key.range();
     let dst_start = range.start().get() as usize;
     let dst_len = range.len() as usize;
     let dst_end = dst_start + dst_len;
 
     out.resize(dst_len, 0);
-    RdramView::from_storage(rdram).copy_logical_bytes(RdramAddr::from_offset(range.start().get()), out);
+    RdramView::from_storage(rdram)
+        .copy_logical_bytes(RdramAddr::from_offset(range.start().get()), out);
 
-    for prior in staged_targets {
-        let prior_range = prior.key.range();
+    for prior in staged {
+        let prior_range = prior.range();
         let src_start = prior_range.start().get() as usize;
         let src_end = src_start + prior_range.len() as usize;
         let ov_start = dst_start.max(src_start);
@@ -316,31 +758,98 @@ fn read_seed_with_staged_overlay(
         if ov_start < ov_end {
             let len = ov_end - ov_start;
             out[ov_start - dst_start..ov_start - dst_start + len]
-                .copy_from_slice(&prior.bytes[ov_start - src_start..ov_start - src_start + len]);
+                .copy_from_slice(&prior.bytes()[ov_start - src_start..ov_start - src_start + len]);
         }
     }
+}
+
+/// Seeds depth cells for `z_key` using the same priority chain as raw-DPC
+/// (`ColorTargetRegistry::depth_surface` -> matching resident RGBA16 target ->
+/// RDRAM bytes), then overlays any prior in-task staged color or depth writes
+/// in exact program order.
+fn seed_hle_depth_cells(
+    rdram: &[u8],
+    color_targets: Option<&ColorTargetRegistry>,
+    staged: &[StagedHleWrite],
+    z_key: ZBufferKey,
+    z_range: PhysicalRange,
+) -> Vec<DepthCell> {
+    let addr = z_key.address().get();
+    let extent = z_key.extent();
+    let mut cells = if let Some(registry) = color_targets {
+        if let Some(durable) = registry.depth_surface(addr, extent) {
+            durable.to_vec()
+        } else if let Some(resident) = registry.residents().iter().find(|r| {
+            r.key().address().get() == addr
+                && r.key().format() == ColorTargetFormat::Rgba16
+                && r.key().extent() == extent
+        }) {
+            unpack_fill_depth_bytes(resident.device_bytes().device_bytes())
+        } else {
+            let mut raw = vec![0u8; z_range.len() as usize];
+            RdramView::from_storage(rdram)
+                .copy_logical_bytes(RdramAddr::from_offset(addr), &mut raw);
+            unpack_fill_depth_bytes(&raw)
+        }
+    } else {
+        let mut raw = vec![0u8; z_range.len() as usize];
+        RdramView::from_storage(rdram).copy_logical_bytes(RdramAddr::from_offset(addr), &mut raw);
+        unpack_fill_depth_bytes(&raw)
+    };
+
+    let dst_start = z_range.start().get() as usize;
+    let dst_end = dst_start + z_range.len() as usize;
+    for prior in staged {
+        match prior {
+            StagedHleWrite::Depth(d) if d.key == z_key => {
+                cells.copy_from_slice(&d.cells);
+            }
+            other => {
+                let prior_range = other.range();
+                let src_start = prior_range.start().get() as usize;
+                let src_end = src_start + prior_range.len() as usize;
+                let ov_start = dst_start.max(src_start);
+                let ov_end = dst_end.min(src_end);
+                if ov_start < ov_end {
+                    let slice = &other.bytes()[ov_start - src_start..ov_end - src_start];
+                    overlay_fill_depth_bytes(&mut cells, ov_start - dst_start, slice);
+                }
+            }
+        }
+    }
+    cells
 }
 
 /// Executes a [`LoweredDisplayList`] atomically into a bounded task-local
 /// shadow using an isolated `hle_gpu_session` (never the live raw-DPC session).
 ///
-/// On `Err(_)`, guest `rdram`, durable `RdpState`, `ColorTargetRegistry`, and
-/// live `rdp_raster_session` are guaranteed 100% untouched.
+/// On `Err(_)`, guest `rdram`, durable `RdpState`, durable `PhysicalTmemState`,
+/// `ColorTargetRegistry`, and live `rdp_raster_session` are guaranteed 100%
+/// untouched.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_lowered_display_list_inner(
     lowered: &LoweredDisplayList,
     rdram: &[u8],
     durable_rdp_state: &RdpState,
-    hidden_coverage: Option<&RdramHiddenCoverage>,
+    durable_tmem: &PhysicalTmemState,
+    color_targets: Option<&ColorTargetRegistry>,
     configured_extent: TriangleTargetExtent,
     mut hle_gpu_session: Option<&mut GpuRdpRasterSession>,
     fail_on_run_index: Option<usize>,
     max_staged_bytes: usize,
 ) -> Result<CommittedHleExecution, HleFallbackReason> {
-    let (runs, working_rdp_state) =
-        build_hle_rdp_batches(lowered, durable_rdp_state, configured_extent, rdram.len())?;
+    let (runs, working_rdp_state, working_tmem_shadow) = build_hle_rdp_batches(
+        lowered,
+        rdram,
+        durable_rdp_state,
+        durable_tmem,
+        configured_extent,
+    )?;
 
-    let mut staged_writes: Vec<StagedHleTargetWrite> = Vec::new();
+    let hidden_coverage = color_targets.map(|registry| registry.hidden_coverage_ref());
+    let mut staged_writes: Vec<StagedHleWrite> = Vec::new();
     let mut staged_bytes_total: usize = 0;
+
     // Task-local hidden-coverage snapshot updated as each staged run finishes,
     // preserving exact RGBA16/RGBA32 hidden bits across overlapping same-format
     // AND mixed-format runs without mutating the durable registry until commit.
@@ -362,60 +871,154 @@ pub(crate) fn execute_lowered_display_list_inner(
         let key = run.key;
         let byte_len = key.range().len() as usize;
 
-        // Check bounded staging memory before allocating/executing.
-        let existing_pos = staged_writes.iter().position(|w| w.key == key);
-        if existing_pos.is_none() {
-            let next_total = staged_bytes_total.saturating_add(byte_len);
-            if next_total > max_staged_bytes {
-                return Err(HleFallbackReason::StagingBudgetExceeded);
+        // Validate Z-buffer physical range eagerly (never silently skip Z staging).
+        let z_binding = match run.z_key {
+            Some(zk) => {
+                let Some(zr) = z_key_physical_range(zk) else {
+                    return Err(HleFallbackReason::DisplayListOutOfBounds {
+                        pc: zk.address().get(),
+                    });
+                };
+                Some((zk, zr))
             }
+            None => None,
+        };
+
+        // Check bounded staging memory before allocating/executing.
+        let existing_color_pos = staged_writes
+            .iter()
+            .position(|w| matches!(w, StagedHleWrite::Color(c) if c.key == key));
+        let mut projected_total = staged_bytes_total;
+        if existing_color_pos.is_none() {
+            projected_total = projected_total.saturating_add(byte_len);
+        }
+        let existing_z_pos = z_binding.and_then(|(zk, _)| {
+            staged_writes
+                .iter()
+                .position(|w| matches!(w, StagedHleWrite::Depth(d) if d.key == zk))
+        });
+        if let Some((zk, _)) = z_binding {
+            if existing_z_pos.is_none() {
+                projected_total = projected_total.saturating_add(zk.byte_len() as usize);
+            }
+        }
+        if projected_total > max_staged_bytes {
+            return Err(HleFallbackReason::StagingBudgetExceeded);
         }
 
         let mut seed_bytes = Vec::new();
-        let seed_cov;
-        let seed = if run.first_fill_covers_full_target {
-            SurfaceSeed::ZeroedFullCoverage
-        } else {
-            read_seed_with_staged_overlay(rdram, &staged_writes, key, &mut seed_bytes);
-            seed_cov = match task_hidden_coverage.as_ref().or(hidden_coverage) {
-                Some(hidden) => hidden.project(key, &seed_bytes),
-                None => seed_coverage_from_visible_bits(key, &seed_bytes),
-            };
-            SurfaceSeed::Existing {
-                bytes: &seed_bytes,
-                coverage: &seed_cov,
-            }
+        read_range_with_staged_overlay(rdram, &staged_writes, key.range(), &mut seed_bytes);
+        let seed_cov = match task_hidden_coverage.as_ref().or(hidden_coverage) {
+            Some(hidden) => hidden.project(key, &seed_bytes),
+            None => seed_coverage_from_visible_bits(key, &seed_bytes),
+        };
+        let seed = SurfaceSeed::Existing {
+            bytes: &seed_bytes,
+            coverage: &seed_cov,
         };
 
-        let (result_bytes, result_coverage) = if let Some(session) = hle_gpu_session.as_deref_mut()
-        {
-            session.invalidate(key);
-            session.invalidate_z_overlapping_range_except(key.range(), None);
-            let res = session
-                .submit_batch(seed, DepthAttachmentSeed::None, &run.batch)
-                .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })
-                .and_then(|_fences| {
-                    let rb = session
-                        .materialize_lazy(key)
-                        .ok()
-                        .flatten()
-                        .ok_or(HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
-                    Ok((rb.bytes, rb.coverage))
-                });
-            // Always evict from the isolated HLE session so each run starts clean.
-            session.invalidate(key);
-            res?
-        } else {
-            let mut cpu = CpuRdpRasterBackend::new();
-            cpu.create_surface(key, seed)
-                .and_then(|mut surf| {
-                    let fences =
-                        cpu.submit_batch(&mut surf, RdpBatchDepthAttachment::None, &run.batch)?;
-                    cpu.readback_surface(&surf, fences.color_fence())
-                        .map(|rb| (rb.bytes, rb.coverage))
-                })
-                .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?
+        let z_seed_cells = match z_binding {
+            Some((zk, zr)) => seed_hle_depth_cells(rdram, color_targets, &staged_writes, zk, zr),
+            None => Vec::new(),
         };
+
+        let pack_depth_cells = |cells: &[DepthCell]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(cells.len() * 2);
+            for &(z, dz) in cells {
+                let encoded_z = crate::depth_mode::encode_z(z);
+                let visible = (encoded_z << 2) | (u16::from(dz >> 2) & 0x3);
+                out.extend_from_slice(&visible.to_be_bytes());
+            }
+            out
+        };
+
+        let (result_bytes, result_coverage, result_depth) =
+            if let Some(session) = hle_gpu_session.as_deref_mut() {
+                session.invalidate(key);
+                session.invalidate_z_overlapping_range_except(key.range(), None);
+                if let Some((zk, _)) = z_binding {
+                    session.invalidate_z(zk);
+                }
+                let depth_seed = match z_binding {
+                    Some((zk, _)) => DepthAttachmentSeed::Bound {
+                        key: zk,
+                        seed_if_missing: DepthSeed::ExistingCells(&z_seed_cells),
+                    },
+                    None => DepthAttachmentSeed::None,
+                };
+                let res = session
+                    .submit_batch(seed, depth_seed, &run.batch)
+                    .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })
+                    .and_then(|fences| {
+                        let rb = session
+                            .materialize_lazy(key)
+                            .ok()
+                            .flatten()
+                            .ok_or(HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
+                        let z_rb = match (z_binding, fences.depth_fence()) {
+                            (Some((zk, _)), Some(_)) => {
+                                let z = session
+                                    .materialize_z_lazy(zk)
+                                    .ok()
+                                    .flatten()
+                                    .ok_or(HleFallbackReason::UnsupportedRdpOpcode {
+                                        opcode: 0x36,
+                                    })?;
+                                let packed = pack_depth_cells(&z.cells);
+                                Some((packed, z.cells))
+                            }
+                            (None, Some(_)) => {
+                                return Err(HleFallbackReason::UnsupportedRdpOpcode {
+                                    opcode: 0x36,
+                                });
+                            }
+                            (_, None) => None,
+                        };
+                        Ok((rb.bytes, rb.coverage, z_rb))
+                    });
+                // Always evict from the isolated HLE session so each run starts clean.
+                session.invalidate(key);
+                if let Some((zk, _)) = z_binding {
+                    session.invalidate_z(zk);
+                }
+                res?
+            } else {
+                let mut cpu = CpuRdpRasterBackend::new();
+                let mut surf = cpu
+                    .create_surface(key, seed)
+                    .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
+                let mut z_handle = match z_binding {
+                    Some((zk, _)) => Some(
+                        cpu.create_z_buffer(zk, DepthSeed::ExistingCells(&z_seed_cells))
+                            .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?,
+                    ),
+                    None => None,
+                };
+                let depth_attach = match z_handle.as_mut() {
+                    Some(zh) => RdpBatchDepthAttachment::Bound(zh),
+                    None => RdpBatchDepthAttachment::None,
+                };
+                let fences = cpu
+                    .submit_batch(&mut surf, depth_attach, &run.batch)
+                    .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
+                let color_rb = cpu
+                    .readback_surface(&surf, fences.color_fence())
+                    .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
+                let z_rb = match (z_handle.as_ref(), fences.depth_fence()) {
+                    (Some(zh), Some(df)) => {
+                        let z = cpu
+                            .readback_z_buffer(zh, df)
+                            .map_err(|_| HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 })?;
+                        let packed = pack_depth_cells(&z.cells);
+                        Some((packed, z.cells))
+                    }
+                    (None, Some(_)) => {
+                        return Err(HleFallbackReason::UnsupportedRdpOpcode { opcode: 0x36 });
+                    }
+                    (_, None) => None,
+                };
+                (color_rb.bytes, color_rb.coverage, z_rb)
+            };
 
         let hidden_publication =
             HiddenCoveragePublication::try_new(key, &result_bytes, &result_coverage)
@@ -424,26 +1027,52 @@ pub(crate) fn execute_lowered_display_list_inner(
             hidden_publication.apply_ref(local_hidden);
         }
 
-        let entry = StagedHleTargetWrite {
+        let color_entry = StagedHleWrite::Color(StagedHleTargetWrite {
             key,
             bytes: result_bytes,
             hidden_publication,
-        };
+        });
 
         // Keep execution-order semantics for distinct overlapping keys while
         // updating identical keys in place so alternating A<->B<->A targets stay
         // bounded to O(unique touched keys).
-        if let Some(pos) = existing_pos {
+        if let Some(pos) = staged_writes
+            .iter()
+            .position(|w| matches!(w, StagedHleWrite::Color(c) if c.key == key))
+        {
             let _ = staged_writes.remove(pos);
-            staged_writes.push(entry);
+            staged_writes.push(color_entry);
         } else {
             staged_bytes_total = staged_bytes_total.saturating_add(byte_len);
-            staged_writes.push(entry);
+            staged_writes.push(color_entry);
+        }
+
+        if let Some((z_bytes, z_cells)) = result_depth {
+            let (zk, zr) = z_binding.ok_or(HleFallbackReason::UnsupportedRdpOpcode {
+                opcode: 0x36,
+            })?;
+            let z_entry = StagedHleWrite::Depth(StagedHleDepthWrite {
+                key: zk,
+                range: zr,
+                bytes: z_bytes,
+                cells: z_cells,
+            });
+            if let Some(pos) = staged_writes
+                .iter()
+                .position(|w| matches!(w, StagedHleWrite::Depth(d) if d.key == zk))
+            {
+                let _ = staged_writes.remove(pos);
+                staged_writes.push(z_entry);
+            } else {
+                staged_bytes_total = staged_bytes_total.saturating_add(zk.byte_len() as usize);
+                staged_writes.push(z_entry);
+            }
         }
     }
 
     Ok(CommittedHleExecution {
         rdp_state: working_rdp_state,
+        tmem_shadow: working_tmem_shadow,
         staged_writes,
     })
 }

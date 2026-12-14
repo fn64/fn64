@@ -32,7 +32,7 @@ pub struct TriangleFlags {
 }
 
 impl TriangleFlags {
-    const fn from_opcode(opcode: u8) -> Self {
+    pub(crate) const fn from_opcode(opcode: u8) -> Self {
         Self {
             depth: opcode & 0x1 != 0,
             textured: opcode & 0x2 != 0,

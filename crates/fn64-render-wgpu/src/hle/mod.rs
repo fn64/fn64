@@ -22,6 +22,8 @@ use fn64_render_ir::PhysicalAddress;
 use fn64_runtime::{RdramAddr, RdramView, RSP_MEMORY_BANK_SIZE};
 
 pub(crate) mod execute;
+pub(crate) mod gbi;
+pub(crate) mod s2dex;
 #[cfg(test)]
 mod tests;
 
@@ -185,6 +187,12 @@ pub enum HleFallbackReason {
     DisplayListOutOfBounds { pc: u32 },
     /// `G_DL` call depth exceeded the 18-level N64 RSP stack limit.
     CallStackOverflow,
+    /// `G_MTX` modelview stack depth exceeded the 10-level N64 RSP stack limit.
+    MatrixStackOverflow,
+    /// `G_VTX` / `G_TRI*` ran before any `G_MOVEMEM(G_MV_VIEWPORT)` configured a viewport.
+    UnconfiguredViewport,
+    /// Raw-DPC coordinator has an unpublished completion pending; decline cleanly before executing.
+    CoordinatorBusy,
     /// Display list exceeded the deterministic HLE command budget.
     InstructionBudgetExceeded,
     /// `G_TEXRECT` / `G_TEXRECTFLIP` was not followed by `G_RDPHALF_1` + `G_RDPHALF_2`.
@@ -273,6 +281,9 @@ pub(crate) fn lower_display_list_with_carry_in(
     let mut reached_full_sync = false;
     let mut steps = 0usize;
 
+    let mut gbi_state = gbi::GbiGeometryState::new(ucode);
+    let mut s2dex_state = s2dex::S2dexState::default();
+
     let f3dex2 = ucode.uses_f3dex2_encoding();
     let op_dl: u8 = if f3dex2 { 0xde } else { 0x06 };
     let op_enddl: u8 = if f3dex2 { 0xdf } else { 0xb8 };
@@ -298,6 +309,9 @@ pub(crate) fn lower_display_list_with_carry_in(
             // G_NOOP
             continue;
         }
+        // Notice: in F3DEX2 `0x06` is `G_TRI2` (not `G_DL`), while in legacy
+        // Fast3D/F3DEX/S2DEX `0x06` is `G_DL`. Checking `op_dl` first is exact
+        // because `op_dl` is `0xde` for F3DEX2/S2DEX2 and `0x06` for legacy.
         if opcode == op_enddl {
             if let Some(return_pc) = call_stack.pop() {
                 pc = return_pc;
@@ -428,8 +442,36 @@ pub(crate) fn lower_display_list_with_carry_in(
             continue;
         }
 
-        // Any other GBI command (e.g. G_MTX, G_VTX, G_TRI1, S2DEX sprites)
-        // falls back cleanly and atomically to cached-IMEM LLE.
+        // Dispatch S2DEX / S2DEX2 sprite & background commands.
+        let is_copy_cycle = ((other_mode_h >> 20) & 0x3) == 2;
+        if s2dex_state.handle_command(
+            ucode,
+            opcode,
+            w0,
+            w1,
+            rdram,
+            &segments,
+            is_copy_cycle,
+            &mut rdp_words,
+        )? {
+            continue;
+        }
+
+        // Dispatch Fast3D / F3DEX / F3DEX2 3D geometry commands.
+        let texture_perspective = ((other_mode_h >> 19) & 0x1) != 0;
+        if gbi_state.handle_command(
+            opcode,
+            w0,
+            w1,
+            rdram,
+            &segments,
+            texture_perspective,
+            &mut rdp_words,
+        )? {
+            continue;
+        }
+
+        // Any other GBI command falls back cleanly and atomically to cached-IMEM LLE.
         return Err(HleFallbackReason::UnsupportedGbiOpcode { ucode, opcode });
     }
 
