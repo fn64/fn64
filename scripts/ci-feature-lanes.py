@@ -30,11 +30,14 @@ import sys
 import time
 import os
 import shutil
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / ".github" / "ci" / "feature-lanes.json"
 TEST_VERB = ("nextest", "run")
+# A hung test must fail loudly with its log intact, not be cancelled by the job timeout.
+COMMAND_TIMEOUT_S = 25 * 60
 SUMMARY_RE = re.compile(r"^\s*Summary \[.*\]\s+(.*)$")
 
 
@@ -116,7 +119,11 @@ def run_lane(data: dict, lane_name: str, os_name: str, shard: str, tracked: bool
                 m = SUMMARY_RE.match(line)
                 if m:
                     summary = m.group(1).strip()
+            watchdog = threading.Timer(COMMAND_TIMEOUT_S, lambda: (print(
+                f"::error::TIMEOUT after {COMMAND_TIMEOUT_S}s: {' '.join(cmd)}", flush=True), proc.kill()))
+            watchdog.start()
             code = proc.wait()
+            watchdog.cancel()
             print("::endgroup::", flush=True)
             results.append((" ".join(cmd[1:]), code, time.monotonic() - start, summary))
     rows = ["| result | seconds | command | nextest summary |", "|---|---|---|---|"]

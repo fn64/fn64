@@ -383,6 +383,7 @@
           "args": [
             "hack",
             "check",
+            "--keep-going",
             "--workspace",
             "--each-feature",
             "--all-targets",
