@@ -9,20 +9,22 @@ command per line, in gate order:
   deny     `uses: EmbarkStudios/cargo-deny-action` -> `cargo deny check`
   clippy   `cargo clippy ...` steps of the lint job
   test     `cargo nextest run --workspace` of the test job
-  desktop  `cargo nextest ...` steps of desktop-platforms (the macOS leg)
+  desktop  `cargo build|nextest ...` steps of desktop-platforms (the macOS leg)
+  full     the same steps when the line above them is `# local-gate: full-only`
+           (slow Metal suites: skipped by `local-gate.sh --fast`)
 
 Unknown step shapes fail loudly: a `run:` that is a block scalar, a `run:` that
 is not a recognised family, or a `uses:` that is neither ignored nor mapped.
 Linux-only package installs (`sudo apt-get`) are skipped.
 
-Usage: pipeline-ci-steps.py [--skip test] [--self-test]
+Usage: pipeline-ci-steps.py [--skip FAMILY]... [--self-test]
 """
 import re
 import sys
 from pathlib import Path
 
 CI = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
-ORDER = ["python", "deny", "clippy", "test", "desktop"]
+ORDER = ["python", "deny", "clippy", "test", "desktop", "full"]
 JOB_FAMILY = {"docs": "python", "lint": "clippy", "test": "test", "desktop-platforms": "desktop"}
 USES_MAPPED = {"EmbarkStudios/cargo-deny-action": ("deny", "cargo deny check")}
 USES_IGNORED = (
@@ -36,8 +38,9 @@ RUN_PREFIX = {
     "python": "python3 ",
     "clippy": "cargo clippy ",
     "test": "cargo nextest ",
-    "desktop": "cargo nextest ",
+    "desktop": ("cargo nextest ", "cargo build "),
 }
+FULL_ONLY_MARK = "# local-gate: full-only"
 
 
 def steps(text):
@@ -45,7 +48,11 @@ def steps(text):
     job = None
     in_jobs = False
     pending_block = None
+    full_only = False
     for n, line in enumerate(text.splitlines(), 1):
+        if line.strip() == FULL_ONLY_MARK:
+            full_only = True
+            continue
         if re.match(r"^jobs:\s*$", line):
             in_jobs = True
             continue
@@ -63,12 +70,13 @@ def steps(text):
             kind, value = m.groups()
             if kind == "run" and value in ("|", ">", "|-", ">-"):
                 raise SystemExit(f"ci.yml:{n}: block-scalar run in job {job!r}; teach pipeline-ci-steps.py")
-            yield job, kind, value
+            yield job, kind, value, full_only
+            full_only = False
 
 
 def commands(text):
     out = {k: [] for k in ORDER}
-    for job, kind, value in steps(text):
+    for job, kind, value, full_only in steps(text):
         family = JOB_FAMILY.get(job)
         if kind == "uses":
             action = value.split("@")[0]
@@ -84,9 +92,9 @@ def commands(text):
             continue
         if not value.startswith(RUN_PREFIX[family]):
             raise SystemExit(f"ci.yml: unrecognised `run: {value}` in job {job!r}; teach pipeline-ci-steps.py")
-        out[family].append(value)
+        out["full" if full_only and family == "desktop" else family].append(value)
     for fam in ORDER:
-        if not out[fam]:
+        if fam != "full" and not out[fam]:
             raise SystemExit(f"ci.yml yielded no {fam!r} commands; parser out of step with the workflow")
     return out
 
@@ -99,11 +107,14 @@ def self_test():
         "  lint:\n    steps:\n      - run: cargo clippy --workspace\n"
         "  test:\n    steps:\n      - run: cargo nextest run --workspace\n"
         "  desktop-platforms:\n    steps:\n      - run: cargo nextest run -p x -E 'a | b'\n"
+        "      # local-gate: full-only\n      - run: cargo nextest run -p slow\n"
+        "      - run: cargo build -p x\n"
     )
     got = commands(sample)
+    assert got["full"] == ["cargo nextest run -p slow"], got
+    assert got["desktop"][-1] == "cargo build -p x", got
     assert got["python"] == ["python3 scripts/a.py --self-test"], got
     assert got["deny"] == ["cargo deny check"], got
-    assert got["desktop"] == ["cargo nextest run -p x -E 'a | b'"], got
     for what, bad in (
         ("unrecognised run", sample.replace("cargo clippy", "make lint")),
         ("unmapped uses", sample.replace("actions/checkout@v7", "evil/thing@v1")),
@@ -120,9 +131,7 @@ def self_test():
 def main(argv):
     if "--self-test" in argv:
         return self_test()
-    skip = set()
-    if "--skip" in argv:
-        skip.add(argv[argv.index("--skip") + 1])
+    skip = {argv[i + 1] for i, a in enumerate(argv) if a == "--skip"}
     cmds = commands(CI.read_text())
     for fam in ORDER:
         if fam not in skip:

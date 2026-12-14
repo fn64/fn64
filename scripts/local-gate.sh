@@ -8,7 +8,8 @@
 # and cargo deny (cheap, fail fast), clippy, workspace nextest, desktop tests.
 #
 # Usage: scripts/local-gate.sh [--fast]
-#   --fast  skip the full workspace nextest (python lints + clippy + desktop tests)
+#   --fast  skip the full workspace nextest and the Metal GPU suite (python lints + clippy +
+#          desktop tests + the fast feature lanes)
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -25,7 +26,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 export NEXTEST_TEST_THREADS="${NEXTEST_TEST_THREADS:-6}"
 
 python3 scripts/pipeline-ci-steps.py --self-test >/dev/null
-if [[ $fast -eq 1 ]]; then listing=$(python3 scripts/pipeline-ci-steps.py --skip test)
+if [[ $fast -eq 1 ]]; then listing=$(python3 scripts/pipeline-ci-steps.py --skip test --skip full)
 else listing=$(python3 scripts/pipeline-ci-steps.py); fi
 [[ -n "$listing" ]] || { echo "local-gate: no steps parsed from ci.yml" >&2; exit 1; }
 
@@ -35,5 +36,14 @@ while IFS= read -r cmd; do
   bash -c "$cmd" </dev/null
   count=$((count + 1))
 done <<< "$listing"
+
+# Portable feature-configuration lanes (portable-tests.yml), on this host:
+# scripts/ci-feature-lanes.py reads .github/ci/feature-lanes.json, the same data
+# CI fans out, so a lane added there runs here. --fast is the cheap subset.
+lane_args=(local)
+[[ $fast -eq 1 ]] && lane_args+=(--fast)
+printf '\n== python3 scripts/ci-feature-lanes.py %s\n' "${lane_args[*]}"
+python3 scripts/ci-feature-lanes.py "${lane_args[@]}"
+count=$((count + 1))
 
 printf '\n== local gate PASS at %s (%d steps)\n' "$(git rev-parse --short HEAD)" "$count"

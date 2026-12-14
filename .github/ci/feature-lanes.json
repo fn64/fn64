@@ -43,7 +43,7 @@
           ]
         }
       ],
-      "local": "full"
+      "local": "never"
     },
     {
       "name": "render-rest",

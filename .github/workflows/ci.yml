@@ -234,7 +234,8 @@ jobs:
       - run: cargo build -p fn64-shell -p fn64-app
       # Metal: the shipping backend on macOS. Lavapipe (Linux) and WARP/Vulkan
       # (Windows) cover the portable GPU suite; this proves Metal.
-      - run: cargo nextest run -p fn64-render-wgpu --features host-gpu-tests
+      # local-gate: full-only
+      - run: cargo nextest run -p fn64-render-wgpu --features host-gpu-tests,conformance-runner,rt64-port-characterization
       # cfg(macos) test code: proc_taskinfo thread census and virtual-size
       # reclamation, QoS, Mach-O init section.
       - run: cargo nextest run -p fn64-abi --test session_teardown --test c_smoke
