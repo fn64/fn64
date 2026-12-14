@@ -803,6 +803,7 @@ struct CaptureThreadState {
     vi_current: u32,
     sp_pc: u32,
     sp_mem: Vec<u32>,
+    sp_mem_written: Vec<bool>,
     pif_ram: [u32; 16],
     hit_rsp_or_rdp_launch: bool,
 }
@@ -890,7 +891,9 @@ impl CaptureThreadState {
         }
         if (0x0400_0000..0x0400_2000).contains(&phys) {
             let idx = ((phys - 0x0400_0000) >> 2) as usize;
-            return Some(self.sp_mem[idx]);
+            // Only guest-written SP DMEM/IMEM scratchpad words may be read;
+            // initial IPL2/IPL3 DMEM leftovers are unmodeled and fault loudly.
+            return self.sp_mem_written[idx].then_some(self.sp_mem[idx]);
         }
         if (0x1000_0000..0x1fc0_0000).contains(&phys) {
             let rom_offset = phys - 0x1000_0000;
@@ -968,6 +971,7 @@ impl CaptureThreadState {
         if (0x0400_0000..0x0400_2000).contains(&phys) {
             let idx = ((phys - 0x0400_0000) >> 2) as usize;
             self.sp_mem[idx] = value;
+            self.sp_mem_written[idx] = true;
             return true;
         }
         if (0x1fc0_07c0..0x1fc0_0800).contains(&phys) {
@@ -979,9 +983,10 @@ impl CaptureThreadState {
             // RDRAM & RI config registers (no RDRAM contents mutated)
             0x03f0_0000..=0x03f0_0024 | 0x0470_0000..=0x0470_001c => true,
             // SP_STATUS_REG: allow halt/interrupt/signal-bit management, but stop
-            // (or fault if no non-boot bank has executed yet) when guest clears HALT.
+            // (or fault if no non-boot bank has executed yet) when guest clears HALT
+            // without also setting HALT (hardware treats both bits set as a no-op).
             0x0404_0010 => {
-                if (value & 0x01) != 0 {
+                if (value & 0x03) == 0x01 {
                     self.hit_rsp_or_rdp_launch = true;
                     return false;
                 }
@@ -1001,11 +1006,11 @@ impl CaptureThreadState {
             }
             0x0404_001c => true, // SP_SEMAPHORE_REG clear
             0x0408_0000 => {
-                // SP_PC_REG: writable while RSP remains halted (no RDRAM side effect).
-                self.sp_pc = value & 0x0fff;
+                // SP_PC_REG: 12-bit word-aligned RSP PC (bits 11:2), writable while halted.
+                self.sp_pc = value & 0x0ffc;
                 true
             }
-            // DPC_STATUS_REG clear/freeze bits (DPC_START/END 0x0410_0000..0x04 fault)
+            // DPC_STATUS_REG clear/freeze bits (DPC_START/END handled above).
             0x0410_000c => true,
             // MI_MODE_REG
             0x0430_0000 => {
@@ -1090,7 +1095,7 @@ impl CaptureThreadState {
                 self.mi_intr &= !MI_INTR_SI;
                 true
             }
-            // Unsupported MMIO writes (SP DMA, PI_RD_LEN, DPC_START/END, etc.) fault loudly.
+            // Unsupported MMIO writes (e.g., PI_RD_LEN, unmodeled registers) fault loudly.
             _ => false,
         }
     }
@@ -1204,6 +1209,10 @@ impl CartridgeWordPort for BootCaptureCartridgePort {
     }
 
     fn classify_store_w(&mut self, address: AlignedDirectWordAddress) -> CartridgeStoreOutcome {
+        // `BootCaptureMmioPort::write_w` intercepts and discards direct CPU
+        // writes to cartridge ROM before this port is consulted (matching
+        // retail hardware). Retain `ReadOnlyFault` here as a fail-closed
+        // backstop for any caller bypassing the MMIO port.
         let low = address.get() as u32;
         if (0x9000_0000..0x9fc0_0000).contains(&low) || (0xb000_0000..0xbfc0_0000).contains(&low) {
             CartridgeStoreOutcome::ReadOnlyFault
@@ -1378,6 +1387,7 @@ fn execute_boot_capture_run_isolated(
         vi_current: 0,
         sp_pc: 0,
         sp_mem: vec![0u32; 2048],
+        sp_mem_written: vec![false; 2048],
         pif_ram: [0u32; 16],
         hit_rsp_or_rdp_launch: false,
     });
@@ -2912,26 +2922,26 @@ mod tests {
         put_u32(&mut raw, 0x2008, 0x0000_0000); // nop
 
         let boot_words: &[u32] = &[
-            // Write & read SP_PC_REG (0xa408_0000) -> masks to 12 bits (0x0abc).
+            // Write & read SP_PC_REG (0xa408_0000) -> masks to 12-bit word-aligned (0x0abc).
             0x3c08_a408, // lui   $t0, 0xa408
-            0x3409_1abc, // ori   $t1, $zero, 0x1abc
+            0x3409_1abf, // ori   $t1, $zero, 0x1abf (unaligned low bits cleared)
             0xad09_0000, // sw    $t1, 0($t0)
             0x8d0a_0000, // lw    $t2, 0($t0)
             0x340b_0abc, // ori   $t3, $zero, 0x0abc
-            0x154b_0028, // bne   $t2, $t3, +40 (skip payload on mismatch)
+            0x154b_002d, // bne   $t2, $t3, +45 -> word 51 (jr $ra)
             0x0000_0000, // nop
             // Write & read SP_DMEM (0xa400_0004).
             0x3c08_a400, // lui   $t0, 0xa400
             0x3409_55aa, // ori   $t1, $zero, 0x55aa
             0xad09_0004, // sw    $t1, 4($t0)
             0x8d0a_0004, // lw    $t2, 4($t0)
-            0x1549_0022, // bne   $t2, $t1, +34
+            0x1549_0027, // bne   $t2, $t1, +39 -> word 51 (jr $ra)
             0x0000_0000, // nop
             // Discard writes to unpopulated RDRAM (0xa080_0000) and cart ROM (0xb000_0000).
             0x3c08_a080, // lui   $t0, 0xa080
             0xad09_0000, // sw    $t1, 0($t0)
             0x8d0a_0000, // lw    $t2, 0($t0) -> 0
-            0x1540_001d, // bne   $t2, $zero, +29
+            0x1540_0022, // bne   $t2, $zero, +34 -> word 51 (jr $ra)
             0x0000_0000, // nop
             0x3c08_b000, // lui   $t0, 0xb000
             0xad09_0000, // sw    $t1, 0($t0) (cart ROM write discarded)
@@ -2940,23 +2950,23 @@ mod tests {
             0x8d0a_0004, // lw    $t2, 4($t0)
             0x3c0b_0004, // lui   $t3, 0x0004
             0x356b_0004, // ori   $t3, $t3, 0x0004
-            0x154b_0015, // bne   $t2, $t3, +21
+            0x154b_001a, // bne   $t2, $t3, +26 -> word 51 (jr $ra)
             0x0000_0000, // nop
             // Read absent IS-Viewer PI_DOM1_ADDR3 (0xbff0_0508 -> AD16 0x0508_0508).
             0x3c08_bff0, // lui   $t0, 0xbff0
             0x8d0a_0508, // lw    $t2, 0x0508($t0)
             0x3c0b_0508, // lui   $t3, 0x0508
             0x356b_0508, // ori   $t3, $t3, 0x0508
-            0x154b_000f, // bne   $t2, $t3, +15
+            0x154b_0014, // bne   $t2, $t3, +20 -> word 51 (jr $ra)
             0x0000_0000, // nop
             // Read absent N64DD IPL (0xa600_0000 -> 0) and ASIC (0xa500_0508 -> 0x0508_0508).
             0x3c08_a600, // lui   $t0, 0xa600
             0x8d0a_0000, // lw    $t2, 0($t0)
-            0x1540_000b, // bne   $t2, $zero, +11
+            0x1540_0010, // bne   $t2, $zero, +16 -> word 51 (jr $ra)
             0x0000_0000, // nop
             0x3c08_a500, // lui   $t0, 0xa500
             0x8d0a_0508, // lw    $t2, 0x0508($t0)
-            0x154b_0007, // bne   $t2, $t3, +7
+            0x154b_000c, // bne   $t2, $t3, +12 -> word 51 (jr $ra)
             0x0000_0000, // nop
             // Copy 12-byte payload via PI DMA and execute it.
             0x3c08_a460, // lui   $t0, 0xa460
@@ -3048,5 +3058,109 @@ mod tests {
         let admitted = admit_boot_capture_receipt(&rom, &mut facts, &receipt)
             .expect("cleanly stopped receipt must admit");
         assert_eq!(admitted.len(), 1);
+    }
+
+    #[test]
+    fn unwritten_sp_dmem_read_faults_loudly() {
+        let mut raw = vec![0u8; 0x2000];
+        raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+        put_u32(&mut raw, 0x1000, 0x3c08_a400); // lui $t0, 0xa400
+        put_u32(&mut raw, 0x1004, 0x8d09_0004); // lw  $t1, 4($t0) (never written)
+        put_u32(&mut raw, 0x1008, 0x03e0_0008); // jr  $ra
+        put_u32(&mut raw, 0x100c, 0x0000_0000); // nop
+
+        let rom = normalize(&raw).unwrap();
+        let err = run_deterministic_boot_capture(
+            &rom,
+            BootCaptureConfigV1 {
+                instruction_budget: 128,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, BootCaptureError::ExecutionFault { .. }),
+            "reading unwritten SP DMEM must fault loudly, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn post_unpack_sp_status_dpc_start_and_delay_slot_launch_stops() {
+        // Test 3 variants: SP_STATUS clear-halt (after ignoring both-bits no-op 0x3),
+        // DPC_START, and delay-slot SP_MEM_ADDR (`jr $ra; sw $zero, 0($t0)`).
+        let variants: &[(&str, &[u32])] = &[
+            (
+                "sp_status_clear_halt",
+                &[
+                    0x3c08_a404, // lui   $t0, 0xa404
+                    0x2409_0003, // addiu $t1, $zero, 0x3 (both clear+set halt: no-op)
+                    0xad09_0010, // sw    $t1, 0x10($t0)
+                    0x2409_0001, // addiu $t1, $zero, 0x1 (clear halt -> stop)
+                    0xad09_0010, // sw    $t1, 0x10($t0)
+                    0x1000_ffff, // b     .
+                    0x0000_0000, // nop
+                ],
+            ),
+            (
+                "dpc_start",
+                &[
+                    0x2402_0001, // addiu $v0, $zero, 1
+                    0x3c08_a410, // lui   $t0, 0xa410
+                    0xad00_0000, // sw    $zero, 0($t0) (DPC_START -> stop)
+                    0x1000_ffff, // b     .
+                    0x0000_0000, // nop
+                ],
+            ),
+            (
+                "delay_slot_launch",
+                &[
+                    0x3c08_a404, // lui   $t0, 0xa404
+                    0x03e0_0008, // jr    $ra
+                    0xad00_0000, // sw    $zero, 0($t0) (launch in delay slot -> stop)
+                ],
+            ),
+        ];
+
+        for &(label, payload_words) in variants {
+            let mut raw = vec![0u8; 0x3000];
+            raw[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+            raw[8..12].copy_from_slice(&0x8000_0400u32.to_be_bytes());
+            for (i, &w) in payload_words.iter().enumerate() {
+                put_u32(&mut raw, 0x2000 + i * 4, w);
+            }
+            let payload_len_minus_1 = (payload_words.len() * 4 - 1) as u32;
+            let boot_words: &[u32] = &[
+                0x3c08_a460,
+                0x3c09_0020,
+                0xad09_0000,
+                0x3c09_1000,
+                0x3529_2000,
+                0xad09_0004,
+                0x2409_0000 | payload_len_minus_1,
+                0xad09_000c,
+                0x3c08_8020,
+                0x0100_0008,
+                0x0000_0000,
+            ];
+            for (i, &w) in boot_words.iter().enumerate() {
+                put_u32(&mut raw, 0x1000 + i * 4, w);
+            }
+
+            let rom = normalize(&raw).unwrap();
+            let receipt = run_deterministic_boot_capture(
+                &rom,
+                BootCaptureConfigV1 {
+                    instruction_budget: 100_000,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: expected clean stop, got {e:?}"));
+            assert!(
+                receipt.retired_instructions < 100,
+                "{label}: expected early stop, retired {}",
+                receipt.retired_instructions
+            );
+            assert_eq!(receipt.banks.len(), 1, "{label}: expected 1 captured bank");
+            assert_eq!(receipt.banks[0].bank, "boot_capture_80200000");
+        }
     }
 }
